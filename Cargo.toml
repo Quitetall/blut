@@ -21,9 +21,8 @@ edition = "2024"
 authors = ["Brian Lam"]
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/Quitetall/blut"
-homepage = "https://github.com/Quitetall/blut"
 documentation = "https://docs.rs/blut"
-rust-version = "1.99"
+rust-version = "1.100"
 publish = ["crates-io"]
 description = "Typed DAG orchestration, caching, containment, and observability for ML training workflows."
 readme = "README.md"
@@ -117,9 +116,9 @@ cron = "0.15"
 bincode = "1.3"
 rand = "0.8"
 # P2P deps — optional, behind the `p2p` feature.
-ed25519-dalek = { version = "2.1", features = ["rand_core"], optional = true }
+ed25519-dalek = { version = "3", optional = true }
 aes-gcm = { version = "0.10", optional = true }
-x25519-dalek = { version = "2.0", features = ["static_secrets"], optional = true }
+x25519-dalek = { version = "3", features = ["static_secrets", "getrandom"], optional = true }
 # Artifact content ids (framework/artifact.rs) hash with BLAKE3 on every build,
 # so this is unconditional. It was already unconditional in practice — it just
 # arrived transitively through abir-training, which made a CORE dependency look

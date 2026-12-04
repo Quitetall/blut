@@ -587,9 +587,11 @@ impl Run {
         let mut cli = self.submitter.spawn("1", &["jobs", "--json"], "jobs.log");
         assert!(cli.wait(Duration::from_secs(60)), "{}", cli.log());
         let log = cli.log();
-        let start = log.find('[').expect("a JSON array");
+        // The array opens a line; a log line before it may hold `[` (ANSI colour codes).
+        let start = log.find("\n[").map(|i| i + 1).expect("a JSON array");
         let end = log.rfind(']').expect("a JSON array");
-        let jobs: serde_json::Value = serde_json::from_str(&log[start..=end]).unwrap();
+        let jobs: serde_json::Value = serde_json::from_str(&log[start..=end])
+            .unwrap_or_else(|e| panic!("{e}: not a JSON array in:\n{log}"));
         jobs.as_array()
             .unwrap()
             .iter()
@@ -658,9 +660,11 @@ fn eligible_stages_run_on_mesh_workers_and_the_rest_stays_home() {
         .spawn("1", &["p2p", "peers", "list", "--json"], "peers.log");
     assert!(peers.wait(Duration::from_secs(60)), "{}", peers.log());
     let log = peers.log();
-    let start = log.find('[').expect("a JSON array");
+    // The array opens a line; a log line before it may hold `[` (ANSI colour codes).
+    let start = log.find("\n[").map(|i| i + 1).expect("a JSON array");
     let end = log.rfind(']').expect("a JSON array");
-    let listed: serde_json::Value = serde_json::from_str(&log[start..=end]).unwrap();
+    let listed: serde_json::Value = serde_json::from_str(&log[start..=end])
+        .unwrap_or_else(|e| panic!("{e}: not a JSON array in:\n{log}"));
     for w in [&w1, &w2] {
         let entry = listed
             .as_array()
