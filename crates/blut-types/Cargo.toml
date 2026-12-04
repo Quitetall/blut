@@ -10,13 +10,12 @@ name = "blut-types"
 version = "0.2.0-alpha.2"
 edition = "2024"
 # Keep one tested MSRV across the public 0.2 preview crates.
-rust-version = "1.99"
+rust-version = "1.100"
 publish = ["crates-io"]
 authors = ["Brian Lam"]
 license = "AGPL-3.0-or-later"
 description = "BLUT wasm32-safe wire types — the keystone shared by the engine and its web/notify sidecars (ADR 0083)."
 repository = "https://github.com/Quitetall/blut"
-homepage = "https://github.com/Quitetall/blut"
 documentation = "https://docs.rs/blut-types"
 readme = "README.md"
 include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE"]

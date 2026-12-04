@@ -10,6 +10,20 @@ depend on this crate.
 
 ## [Unreleased]
 
+### Changed
+- **Minimum supported Rust version 1.99 → 1.100** (CI on 1.100.1). Per the MSRV
+  policy this makes the next release a minor bump (0.3).
+- Every workspace's dependencies updated to their latest compatible versions.
+- `ed25519-dalek` 2 → 3 and `x25519-dalek` 2 → 3 (feature `p2p`), which bring
+  `curve25519-dalek` 5.1. Key formats are unchanged: a stored
+  `identity.key` loads as before.
+
+### Security
+- RUSTSEC-2026-0620 (`curve25519-dalek` AVX-512 scalar multiplication),
+  RUSTSEC-2026-0592 (`url` stack overflow in `Url::origin()`) and
+  RUSTSEC-2026-0600 (`kube-client` `openssl-tls` trusting the default CA
+  store, operator) resolved by the updates above.
+
 ## [0.2.0-alpha.2] — 2026-11-19
 
 ### Added

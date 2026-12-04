@@ -1637,7 +1637,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &ring_default().signature_verification_algorithms,
         )
     }
 
@@ -1651,12 +1651,12 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &ring_default().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ring_default()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -1723,7 +1723,7 @@ impl rustls::server::danger::ClientCertVerifier for MeshClientVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &ring_default().signature_verification_algorithms,
         )
     }
 
@@ -1737,12 +1737,12 @@ impl rustls::server::danger::ClientCertVerifier for MeshClientVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &ring_default().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ring_default()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -2461,7 +2461,7 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ring_default()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -2478,5 +2478,13 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
 /// Installing a process default from a library would instead break an
 /// embedder that installs its own afterwards, so the engine never does.
 fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(ring_default())
+}
+
+/// rustls's `ring` provider, which rustls 0.23.48 deprecates because it has no post-quantum
+/// key exchange. Moving to `aws-lc-rs` (a C build) is its own change; until then every use
+/// goes through here, so there is one place to switch.
+#[allow(deprecated)]
+fn ring_default() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
