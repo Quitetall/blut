@@ -587,9 +587,7 @@ impl Run {
         let mut cli = self.submitter.spawn("1", &["jobs", "--json"], "jobs.log");
         assert!(cli.wait(Duration::from_secs(60)), "{}", cli.log());
         let log = cli.log();
-        let start = log.find('[').expect("a JSON array");
-        let end = log.rfind(']').expect("a JSON array");
-        let jobs: serde_json::Value = serde_json::from_str(&log[start..=end]).unwrap();
+        let jobs = json_array(&log);
         jobs.as_array()
             .unwrap()
             .iter()
@@ -658,9 +656,7 @@ fn eligible_stages_run_on_mesh_workers_and_the_rest_stays_home() {
         .spawn("1", &["p2p", "peers", "list", "--json"], "peers.log");
     assert!(peers.wait(Duration::from_secs(60)), "{}", peers.log());
     let log = peers.log();
-    let start = log.find('[').expect("a JSON array");
-    let end = log.rfind(']').expect("a JSON array");
-    let listed: serde_json::Value = serde_json::from_str(&log[start..=end]).unwrap();
+    let listed = json_array(&log);
     for w in [&w1, &w2] {
         let entry = listed
             .as_array()
@@ -805,4 +801,19 @@ fn a_worker_stops_the_stage_when_its_submitter_dies() {
     );
     let log = w.node.log();
     assert!(log.contains("stopped stage 'mesh_e2e.transform'"), "{log}");
+}
+
+/// The first JSON array in a child's captured output. Other text can come before it,
+/// including the test harness's `test child_entry ... ` on the same line and log lines
+/// whose ANSI colour codes contain `[`, so parse from each `[` until one is an array.
+fn json_array(log: &str) -> serde_json::Value {
+    log.match_indices('[')
+        .find_map(|(i, _)| {
+            let mut values = serde_json::Deserializer::from_str(&log[i..]).into_iter();
+            match values.next() {
+                Some(Ok(v @ serde_json::Value::Array(_))) => Some(v),
+                _ => None,
+            }
+        })
+        .unwrap_or_else(|| panic!("no JSON array in:\n{log}"))
 }

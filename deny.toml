@@ -40,6 +40,11 @@ allow = [
     "WTFPL",
     "Zlib",
 ]
+# CC0-1.0 (a public-domain dedication) for base16 only: it enters through Leptos's
+# wasm_split helpers in crates/blut-web/ui, which is publish = false.
+exceptions = [
+    { allow = ["CC0-1.0"], crate = "base16" },
+]
 
 [licenses.private]
 ignore = false

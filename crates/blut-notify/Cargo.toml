@@ -2,13 +2,12 @@
 name = "blut-notify"
 version = "0.2.0-alpha.2"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 publish = ["crates-io"]
 authors = ["Brian Lam"]
 license-file = "../../LICENSE"
 description = "BLUT notification sidecar — durable rule routing with fail-closed custody boundaries."
 repository = "https://github.com/Quitetall/blut"
-homepage = "https://github.com/Quitetall/blut"
 documentation = "https://docs.rs/blut-notify"
 readme = "README.md"
 include = ["/src/**", "/tests/**", "/Cargo.toml", "/README.md"]

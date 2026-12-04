@@ -13,7 +13,7 @@ max_regression=${BLUT_BENCH_MAX_REGRESSION:-0.10}
 max_load=${BLUT_BENCH_MAX_LOAD:-1.0}
 quiet_wait=${BLUT_BENCH_QUIET_WAIT:-900}
 mode=${1:-compare}
-cargo_cmd=(cargo +1.99.0)
+cargo_cmd=(cargo +1.100.1)
 
 # Build first, so compiling is not what the first samples are measured beside.
 build_benches() {
