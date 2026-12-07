@@ -58,7 +58,7 @@ jobs:
       - name: Install MSRV toolchain (clippy + rustfmt)
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable action
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           components: clippy, rustfmt
 
       - name: Cache cargo registry + git + target
@@ -315,7 +315,7 @@ jobs:
       - name: Install MSRV toolchain
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable action
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           components: clippy, rustfmt
       - name: Gate the operator
         working-directory: crates/blut-operator
@@ -434,7 +434,7 @@ jobs:
       - name: Install MSRV toolchain
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable action
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
       - name: Cache cargo registry + git + target
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -470,7 +470,7 @@ jobs:
       - name: Install MSRV toolchain (clippy)
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable action
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           components: clippy
       - name: Cache cargo registry + git + target
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -512,7 +512,7 @@ jobs:
       - name: Install MSRV toolchain + wasm32 target
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable action
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
       - name: Cache cargo registry + git + target
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -529,6 +529,32 @@ jobs:
       - name: blut-types host tests
         run: cargo test --locked -p blut-types
 
+  bonsai:
+    name: bonsai check (structure · leanness)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # The pinned release and its sha256 (github.com/Quitetall/bonsai/releases).
+      BONSAI_VERSION: 1.1.0
+      BONSAI_SHA256: e2556b040805d5de0e885957643ae0ad8eefd18814b724b83e8ffa61f7b828de
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+      - name: Install bonsai
+        run: |
+          name="bonsai-v${BONSAI_VERSION}-x86_64-unknown-linux-gnu"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bonsai.tar.gz" \
+            "https://github.com/Quitetall/bonsai/releases/download/v${BONSAI_VERSION}/${name}.tar.gz"
+          echo "${BONSAI_SHA256}  $RUNNER_TEMP/bonsai.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/bonsai.tar.gz" -C "$RUNNER_TEMP" "${name}/bonsai"
+          echo "$RUNNER_TEMP/${name}" >> "$GITHUB_PATH"
+      - name: bonsai check
+        # Fails on an error finding; the leanness ratchet is advisory (bonsai.toml).
+        run: bonsai check --root .
+      - name: bonsai lean (report)
+        run: bonsai lean --root .
+
   security:
     name: advisories · licenses · secrets
     runs-on: ubuntu-latest
@@ -538,10 +564,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Install Rust 1.99
+      - name: Install Rust 1.100
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable action
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
       - name: Install cargo-deny
         run: cargo install cargo-deny --version 0.20.2 --locked
       - name: Dependency policy
@@ -640,7 +666,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           components: llvm-tools-preview
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

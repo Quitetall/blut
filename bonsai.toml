@@ -1,0 +1,23 @@
+# Bonsai (https://github.com/Quitetall/bonsai) structure and leanness gate.
+# CI runs `bonsai check` with the release pinned in .github/workflows/ci.yml.
+# Every rule is opt-in; this file starts with the duplication signals only.
+
+# Files duplicated by design: counted as allowed, not as waste.
+[health]
+allow_duplicates = [
+    # Each published crate carries its own licence text (AGPL-3.0 section 4).
+    "LICENSE",
+    "LICENSE.md",
+    "crates/*/LICENSE",
+    # Each standalone crate workspace ignores its own target/.
+    "crates/*/.gitignore",
+    # Criterion stores a baseline per name; an unchanged bench is byte-identical
+    # across baselines by criterion's convention.
+    "bench-baselines/**/benchmark.json",
+    # ADR 0139 conformance producers: byte-identity across realms is the contract.
+    "tools/scripts/adr0139_producers/**",
+]
+
+[rules]
+# Report, do not block, a leanness regression: the ratchet below is advisory.
+allow = ["leanness-ratchet"]

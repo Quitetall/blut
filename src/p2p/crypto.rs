@@ -35,9 +35,12 @@ pub struct KeyPair {
 impl KeyPair {
     /// Generate a fresh random keypair (Ed25519 + X25519).
     pub fn generate() -> Self {
-        let signing = SigningKey::generate(&mut rand::thread_rng());
+        // A seed from the OS generator, so the key does not depend on dalek's rand_core.
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+        let signing = SigningKey::from_bytes(&seed);
         let verifying = signing.verifying_key();
-        let x25519_secret = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let x25519_secret = x25519_dalek::StaticSecret::random();
         let x25519_public = x25519_dalek::PublicKey::from(&x25519_secret);
         Self {
             signing,
@@ -127,7 +130,7 @@ pub fn encrypt(
 
     // Seal the AES key with the recipient's X25519 pubkey.
     // Ephemeral ECDH → shared secret → SHA-256 → AES key for sealing.
-    let eph_secret = x25519_dalek::EphemeralSecret::random_from_rng(rand::thread_rng());
+    let eph_secret = x25519_dalek::EphemeralSecret::random();
     let eph_public = x25519_dalek::PublicKey::from(&eph_secret);
     let shared = eph_secret.diffie_hellman(recipient_x25519_pub);
     let seal_key = hkdf_derive(shared.as_bytes(), b"blut-p2p-seal-v1");

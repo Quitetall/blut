@@ -472,10 +472,7 @@ impl CacheHandle {
             Ok(false) => {}
             Err(error) => return Err(store_io(error)),
         }
-        if self.global.is_some() || self.remote.is_some() {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(self.global.is_some() || self.remote.is_some())
     }
 
     /// Commit only the local/global filesystem tier for selected optional work.

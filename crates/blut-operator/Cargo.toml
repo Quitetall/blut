@@ -5,12 +5,11 @@ name = "blut-operator"
 version = "0.2.0-alpha.2"
 edition = "2024"
 # The engine's MSRV.
-rust-version = "1.99"
+rust-version = "1.100"
 publish = ["crates-io"]
 authors = ["Brian Lam"]
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/Quitetall/blut"
-homepage = "https://github.com/Quitetall/blut"
 documentation = "https://github.com/Quitetall/blut/blob/main/docs/OPERATOR.md"
 description = "Kubernetes operator for BLUT: runs BlutPlan resources as Jobs and keeps BlutWorkerPool StatefulSets alive."
 keywords = ["kubernetes", "operator", "ml", "orchestrator", "blut"]
