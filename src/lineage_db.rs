@@ -2344,12 +2344,12 @@ mod tests {
             old.git_sha, None,
             "no launch record: unknown, not the indexer's HEAD"
         );
-        let id_time = chrono::NaiveDate::from_ymd_opt(2026, 10, 23)
+        let id_time = jiff::civil::date(2026, 10, 23)
+            .at(1, 2, 3, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .unwrap()
-            .and_hms_opt(1, 2, 3)
-            .unwrap()
-            .and_utc()
-            .timestamp();
+            .timestamp()
+            .as_second();
         assert_eq!(
             old.started_unix,
             Some(id_time),

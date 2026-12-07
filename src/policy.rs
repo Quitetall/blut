@@ -378,7 +378,7 @@ pub fn validate(policy: &TrainPolicy) -> Result<()> {
         )));
     }
     parse_quiet_hours(&policy.quiet_hours).map_err(TrainError::other)?;
-    let since = humantime::parse_duration(&policy.since_window)
+    let since = crate::human_duration::parse(&policy.since_window)
         .map_err(|e| TrainError::other(format!("since_window '{}': {e}", policy.since_window)))?;
     if since.as_secs() > MAX_SINCE_SECS {
         return Err(TrainError::other(format!(
@@ -431,12 +431,12 @@ pub fn record_auto_outcome(output_name: &str, success: bool) {
 /// seconds + local minutes-of-day. Pure side-effect-free wrapper
 /// so the decision function can be tested with synthetic clocks.
 pub fn current_clock() -> (i64, u32) {
-    use chrono::{Local, Timelike};
-    let now = Local::now();
-    let secs_unix = now.timestamp();
+    let now = jiff::ZonedDateTime::now();
+    let secs_unix = now.timestamp().as_second();
     // True local minutes-of-day (honours the host timezone + DST), so
     // `quiet_hours` mean what the user wrote regardless of UTC offset.
-    let minutes = now.hour() * 60 + now.minute();
+    let minutes =
+        u32::from(now.hour().unsigned_abs()) * 60 + u32::from(now.minute().unsigned_abs());
     (secs_unix, minutes)
 }
 

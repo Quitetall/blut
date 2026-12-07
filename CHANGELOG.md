@@ -10,13 +10,29 @@ depend on this crate.
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] — 2026-12-07
+
 ### Changed
-- **Minimum supported Rust version 1.99 → 1.100** (CI on 1.100.1). Per the MSRV
-  policy this makes the next release a minor bump (0.3).
+- **Minimum supported Rust version 1.99 → 1.100** (CI on 1.100.1), which is why
+  this is a minor bump.
+- **Breaking (feature `p2p`):** `PeerInfo::last_seen`, `Introduction::expires_at`
+  and the functions taking those times use `jiff::Timestamp` instead of
+  `chrono::DateTime<Utc>`. Signed bytes are unchanged, and both types serialize
+  as RFC 3339 strings.
+- The engine no longer depends on `chrono`, `cron` or `humantime`, which are
+  unmaintained or depend on what is; dates use `jiff`. Cron triggers accept the
+  same expressions and fire at the same instants. Durations accept the same
+  units, but every number must now carry its own unit (`1 000s` is refused), and
+  error messages are worded differently. Only `object_store` (features `cloud`
+  and `s3`) still brings `chrono` and `humantime` in.
 - Every workspace's dependencies updated to their latest compatible versions.
 - `ed25519-dalek` 2 → 3 and `x25519-dalek` 2 → 3 (feature `p2p`), which bring
   `curve25519-dalek` 5.1. Key formats are unchanged: a stored
   `identity.key` loads as before.
+
+### Fixed
+- Hourly partition ranges (`2026-01-31T22:2026-02-01T00`) parse. They were always
+  refused, because the old parser needed minutes the format does not have.
 
 ### Security
 - RUSTSEC-2026-0620 (`curve25519-dalek` AVX-512 scalar multiplication),

@@ -92,7 +92,7 @@ pub fn record_completion(
             job_id: job_id.to_string(),
             final_output_hash: final_output_hash.to_hex(),
             sidecar_path,
-            completed_at: chrono::Utc::now().timestamp(),
+            completed_at: jiff::Timestamp::now().as_second(),
         },
     )
 }

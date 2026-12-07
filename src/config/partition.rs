@@ -321,23 +321,24 @@ fn expand_time_range(range: &str, granularity: TimeGranularity) -> Result<Vec<St
     let (start, end) = range.split_once(':').ok_or_else(|| {
         TrainError::other("--partitions time range must be START:END (inclusive)")
     })?;
+    use jiff::ToSpan as _;
     let mut values = Vec::new();
     match granularity {
         TimeGranularity::Day | TimeGranularity::Week => {
-            let mut current = chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d")
+            let mut current = jiff::civil::Date::strptime("%Y-%m-%d", start)
                 .map_err(|e| TrainError::other(format!("invalid time range start: {e}")))?;
-            let end = chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d")
+            let end = jiff::civil::Date::strptime("%Y-%m-%d", end)
                 .map_err(|e| TrainError::other(format!("invalid time range end: {e}")))?;
-            let step = if granularity == TimeGranularity::Day {
+            let step: i64 = if granularity == TimeGranularity::Day {
                 1
             } else {
                 7
             };
             while current <= end {
-                values.push(current.format("%Y-%m-%d").to_string());
+                values.push(current.strftime("%Y-%m-%d").to_string());
                 current = current
-                    .checked_add_days(chrono::Days::new(step))
-                    .ok_or_else(|| TrainError::other("time partition range overflow"))?;
+                    .checked_add(step.days())
+                    .map_err(|_| TrainError::other("time partition range overflow"))?;
                 if values.len() > MAX_CELLS {
                     return Err(TrainError::other(
                         "time partition range exceeds cell ceiling",
@@ -346,15 +347,15 @@ fn expand_time_range(range: &str, granularity: TimeGranularity) -> Result<Vec<St
             }
         }
         TimeGranularity::Hour => {
-            let mut current = chrono::NaiveDateTime::parse_from_str(start, "%Y-%m-%dT%H")
+            let mut current = jiff::civil::DateTime::strptime("%Y-%m-%dT%H", start)
                 .map_err(|e| TrainError::other(format!("invalid hourly range start: {e}")))?;
-            let end = chrono::NaiveDateTime::parse_from_str(end, "%Y-%m-%dT%H")
+            let end = jiff::civil::DateTime::strptime("%Y-%m-%dT%H", end)
                 .map_err(|e| TrainError::other(format!("invalid hourly range end: {e}")))?;
             while current <= end {
-                values.push(current.format("%Y-%m-%dT%H").to_string());
+                values.push(current.strftime("%Y-%m-%dT%H").to_string());
                 current = current
-                    .checked_add_signed(chrono::Duration::hours(1))
-                    .ok_or_else(|| TrainError::other("hourly partition range overflow"))?;
+                    .checked_add(1.hour())
+                    .map_err(|_| TrainError::other("hourly partition range overflow"))?;
                 if values.len() > MAX_CELLS {
                     return Err(TrainError::other(
                         "time partition range exceeds cell ceiling",
@@ -364,10 +365,12 @@ fn expand_time_range(range: &str, granularity: TimeGranularity) -> Result<Vec<St
         }
         TimeGranularity::Month => {
             let parse = |value: &str| -> Result<(i32, u32)> {
-                let date = chrono::NaiveDate::parse_from_str(&format!("{value}-01"), "%Y-%m-%d")
+                let date = jiff::civil::Date::strptime("%Y-%m-%d", format!("{value}-01"))
                     .map_err(|e| TrainError::other(format!("invalid monthly range: {e}")))?;
-                use chrono::Datelike;
-                Ok((date.year(), date.month()))
+                Ok((
+                    i32::from(date.year()),
+                    u32::from(date.month().unsigned_abs()),
+                ))
             };
             let (mut year, mut month) = parse(start)?;
             let end = parse(end)?;
@@ -835,6 +838,41 @@ impl PartitionSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_ranges_expand_inclusively_at_every_granularity() {
+        use TimeGranularity::{Day, Hour, Month, Week};
+        for (granularity, range, expected) in [
+            (
+                Day,
+                "2028-02-28:2028-03-01",
+                "2028-02-28 2028-02-29 2028-03-01",
+            ),
+            (
+                Week,
+                "2026-12-21:2027-01-05",
+                "2026-12-21 2026-12-28 2027-01-04",
+            ),
+            (
+                Hour,
+                "2026-01-31T22:2026-02-01T00",
+                "2026-01-31T22 2026-01-31T23 2026-02-01T00",
+            ),
+            (Month, "2026-11:2027-01", "2026-11 2026-12 2027-01"),
+        ] {
+            let values = expand_time_range(range, granularity).unwrap();
+            assert_eq!(values.join(" "), expected, "{granularity:?}");
+        }
+        for (granularity, range) in [
+            (Day, "2026-02-30:2026-03-01"),
+            (Day, "2026-03-02:2026-03-01"),
+            (Day, "2026-03-01"),
+            (Hour, "2026-01-31T24:2026-02-01T00"),
+            (Month, "2026-13:2027-01"),
+        ] {
+            assert!(expand_time_range(range, granularity).is_err(), "{range}");
+        }
+    }
 
     #[test]
     fn cell_status_matrix_derives_all_states() {

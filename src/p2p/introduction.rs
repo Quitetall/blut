@@ -23,8 +23,8 @@
 //! This module is the decision logic ([`Introduction::evaluate`]); persisting
 //! the resulting promotion into the registry is the caller's job.
 
-use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, VerifyingKey};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::p2p::crypto::{KeyPair, verify};
@@ -49,7 +49,7 @@ pub struct Introduction {
     /// Trust ceiling requested — clamped to [`MAX_INTRODUCED_TRUST`] on apply.
     pub max_trust: TrustLevel,
     /// Hard expiry. A voucher past this instant is ignored.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     /// Ed25519 signature by `introducer` over [`Introduction::sign_payload`].
     #[serde(with = "sig_hex")]
     pub signature: Signature,
@@ -97,7 +97,7 @@ impl Introduction {
         introducer_kp: &KeyPair,
         subject_pubkey: VerifyingKey,
         max_trust: TrustLevel,
-        expires_at: DateTime<Utc>,
+        expires_at: Timestamp,
     ) -> Self {
         // Build with a zero signature, then sign the real payload — no wasted
         // signing pass. `sign_payload` never reads `self.signature`.
@@ -124,7 +124,7 @@ impl Introduction {
         buf.extend_from_slice(&self.subject.0);
         buf.extend_from_slice(self.subject_pubkey.as_bytes());
         buf.push(self.max_trust.level());
-        buf.extend_from_slice(self.expires_at.timestamp().to_le_bytes().as_slice());
+        buf.extend_from_slice(self.expires_at.as_second().to_le_bytes().as_slice());
         buf
     }
 
@@ -136,7 +136,7 @@ impl Introduction {
     pub fn evaluate(
         &self,
         introducer: &PeerInfo,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<TrustLevel, IntroError> {
         // Bind the key we'll verify with to the claimed introducer id: derive
         // the id from the introducer's OWN pubkey rather than trusting the
@@ -218,8 +218,8 @@ mod tests {
         )
     }
 
-    fn future() -> DateTime<Utc> {
-        Utc::now() + chrono::Duration::hours(1)
+    fn future() -> Timestamp {
+        Timestamp::now() + std::time::Duration::from_secs(3_600)
     }
 
     #[test]
@@ -234,7 +234,7 @@ mod tests {
         );
         let info = peer_info(&introducer_kp, TrustLevel::Trusted);
         assert_eq!(
-            intro.evaluate(&info, Utc::now()).unwrap(),
+            intro.evaluate(&info, Timestamp::now()).unwrap(),
             TrustLevel::Registered
         );
     }
@@ -252,7 +252,7 @@ mod tests {
         );
         let info = peer_info(&introducer_kp, TrustLevel::Trusted);
         assert_eq!(
-            intro.evaluate(&info, Utc::now()).unwrap(),
+            intro.evaluate(&info, Timestamp::now()).unwrap(),
             TrustLevel::Registered, // …but only Registered is granted
         );
     }
@@ -270,7 +270,7 @@ mod tests {
         for t in [TrustLevel::Anonymous, TrustLevel::Registered] {
             let info = peer_info(&introducer_kp, t);
             assert_eq!(
-                intro.evaluate(&info, Utc::now()),
+                intro.evaluate(&info, Timestamp::now()),
                 Err(IntroError::UntrustedIntroducer)
             );
         }
@@ -280,7 +280,7 @@ mod tests {
     fn expired_introduction_is_ignored() {
         let introducer_kp = KeyPair::generate();
         let subject_kp = KeyPair::generate();
-        let past = Utc::now() - chrono::Duration::minutes(1);
+        let past = Timestamp::now() - std::time::Duration::from_secs(60);
         let intro = Introduction::create(
             &introducer_kp,
             subject_kp.verifying,
@@ -288,7 +288,10 @@ mod tests {
             past,
         );
         let info = peer_info(&introducer_kp, TrustLevel::Trusted);
-        assert_eq!(intro.evaluate(&info, Utc::now()), Err(IntroError::Expired));
+        assert_eq!(
+            intro.evaluate(&info, Timestamp::now()),
+            Err(IntroError::Expired)
+        );
     }
 
     #[test]
@@ -305,7 +308,7 @@ mod tests {
         intro.max_trust = TrustLevel::Trusted;
         let info = peer_info(&introducer_kp, TrustLevel::Trusted);
         assert_eq!(
-            intro.evaluate(&info, Utc::now()),
+            intro.evaluate(&info, Timestamp::now()),
             Err(IntroError::BadSignature)
         );
     }
@@ -324,7 +327,7 @@ mod tests {
         // Supply a DIFFERENT peer as the introducer → id mismatch.
         let info = peer_info(&impostor_kp, TrustLevel::Trusted);
         assert_eq!(
-            intro.evaluate(&info, Utc::now()),
+            intro.evaluate(&info, Timestamp::now()),
             Err(IntroError::IntroducerMismatch)
         );
     }
@@ -345,7 +348,7 @@ mod tests {
         intro.subject_pubkey = other_kp.verifying;
         let info = peer_info(&introducer_kp, TrustLevel::Trusted);
         assert_eq!(
-            intro.evaluate(&info, Utc::now()),
+            intro.evaluate(&info, Timestamp::now()),
             Err(IntroError::SubjectMismatch)
         );
     }
@@ -365,7 +368,7 @@ mod tests {
         let info = peer_info(&introducer_kp, TrustLevel::Trusted);
         // The round-tripped voucher still verifies + grants.
         assert_eq!(
-            back.evaluate(&info, Utc::now()).unwrap(),
+            back.evaluate(&info, Timestamp::now()).unwrap(),
             TrustLevel::Registered
         );
     }

@@ -4,7 +4,7 @@ Hermetic Starlark front-end for BLUT `PlanSpec` JSON. Evaluation happens out of
 process so Starlark dependency features cannot alter BLUT engine serialization.
 
 ```bash
-cargo install blut-dsl --version =0.2.0-alpha.2
+cargo install blut-dsl --version =0.3.0-alpha.1
 blut-dsl examples/demo.star --args '{"corpus":"demo","tiers":[1,2]}'
 ```
 
