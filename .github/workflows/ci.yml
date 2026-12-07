@@ -535,8 +535,8 @@ jobs:
     timeout-minutes: 10
     env:
       # The pinned release and its sha256 (github.com/Quitetall/bonsai/releases).
-      BONSAI_VERSION: 1.0.0
-      BONSAI_SHA256: 5a433d0b7dc7939adc06eeebee3e6f0139dc297162e05cad1b12a884870ddfcc
+      BONSAI_VERSION: 1.1.0
+      BONSAI_SHA256: e2556b040805d5de0e885957643ae0ad8eefd18814b724b83e8ffa61f7b828de
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
