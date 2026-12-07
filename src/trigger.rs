@@ -171,8 +171,6 @@ impl TriggerConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        use std::str::FromStr as _;
-
         if self.webhook_max_skew_secs == 0 || self.webhook_max_skew_secs > 3600 {
             return Err("webhook_max_skew_secs must be in 1..=3600".to_string());
         }
@@ -267,7 +265,7 @@ impl TriggerConfig {
                     let expression = binding.schedule.as_ref().ok_or_else(|| {
                         format!("cron trigger {:?} requires schedule", binding.name)
                     })?;
-                    cron::Schedule::from_str(expression)
+                    crate::cron_schedule::CronSchedule::parse(expression)
                         .map_err(|error| format!("invalid cron for {:?}: {error}", binding.name))?;
                     if !(1..=3600).contains(&binding.grace_secs.unwrap_or(1)) {
                         return Err(format!(
@@ -520,8 +518,8 @@ fn directory_snapshot(dir: &std::path::Path) -> std::io::Result<Vec<(String, u64
 pub struct CronTrigger {
     name: String,
     expression: String,
-    schedule: cron::Schedule,
-    grace: chrono::Duration,
+    schedule: crate::cron_schedule::CronSchedule,
+    grace: std::time::Duration,
 }
 
 impl CronTrigger {
@@ -530,13 +528,11 @@ impl CronTrigger {
         expression: impl Into<String>,
         grace: std::time::Duration,
     ) -> Result<Self, String> {
-        use std::str::FromStr as _;
         let expression = expression.into();
-        let schedule = cron::Schedule::from_str(&expression).map_err(|error| error.to_string())?;
+        let schedule = crate::cron_schedule::CronSchedule::parse(&expression)?;
         if grace > std::time::Duration::from_secs(3600) {
             return Err("cron grace must be <= 3600 seconds".to_string());
         }
-        let grace = chrono::Duration::from_std(grace).map_err(|error| error.to_string())?;
         Ok(Self {
             name: name.into(),
             expression,
@@ -545,23 +541,27 @@ impl CronTrigger {
         })
     }
 
-    fn poll_at(&self, now: chrono::DateTime<chrono::Utc>) -> Vec<TriggerEvent> {
-        let start = now - self.grace - chrono::Duration::seconds(1);
-        let Some(scheduled) = self
-            .schedule
-            .after(&start)
-            .take_while(|instant| *instant <= now)
-            .last()
-        else {
+    fn poll_at(&self, now: jiff::Timestamp) -> Vec<TriggerEvent> {
+        let Ok(oldest) = now.checked_sub(self.grace) else {
             return Vec::new();
         };
-        if now.signed_duration_since(scheduled) > self.grace {
+        // Schedules are whole seconds: the first one not older than the grace
+        // is `oldest` rounded up.
+        let first = oldest.as_second() + i64::from(oldest.subsec_nanosecond() > 0);
+        let Some(scheduled) = self.schedule.latest_between(first, now.as_second()) else {
             return Vec::new();
-        }
-        let scheduled_unix = scheduled.timestamp().to_string();
+        };
+        let scheduled_unix = scheduled.to_string();
+        let Ok(instant) = jiff::Timestamp::from_second(scheduled) else {
+            return Vec::new();
+        };
         vec![TriggerEvent {
             id: event_id(&[&self.expression, &scheduled_unix]),
-            source: format!("cron:{}@{}", self.name, scheduled.to_rfc3339()),
+            source: format!(
+                "cron:{}@{}",
+                self.name,
+                instant.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+            ),
         }]
     }
 }
@@ -572,7 +572,7 @@ impl Trigger for CronTrigger {
     }
 
     fn poll(&self) -> std::io::Result<Vec<TriggerEvent>> {
-        Ok(self.poll_at(chrono::Utc::now()))
+        Ok(self.poll_at(jiff::Timestamp::now()))
     }
 }
 
@@ -1173,25 +1173,20 @@ plan = "demo"
 
     #[test]
     fn cron_uses_scheduled_instant_as_stable_event_identity() {
-        use chrono::TimeZone as _;
+        use jiff::ToSpan as _;
         let trigger = CronTrigger::new(
             "minute",
             "0 * * * * * *",
             std::time::Duration::from_secs(10),
         )
         .unwrap();
-        let now = chrono::Utc
-            .with_ymd_and_hms(2026, 7, 20, 12, 34, 5)
-            .unwrap();
+        let now: jiff::Timestamp = "2026-07-20T12:34:05Z".parse().unwrap();
         let first = trigger.poll_at(now);
         assert_eq!(first.len(), 1);
+        assert_eq!(first[0].source, "cron:minute@2026-07-20T12:34:00+00:00");
         assert_eq!(trigger.poll_at(now)[0].id, first[0].id);
-        let next = trigger.poll_at(now + chrono::Duration::minutes(1));
+        let next = trigger.poll_at(now + 1.minute());
         assert_ne!(next[0].id, first[0].id);
-        assert!(
-            trigger
-                .poll_at(now + chrono::Duration::seconds(11))
-                .is_empty()
-        );
+        assert!(trigger.poll_at(now + 11.seconds()).is_empty());
     }
 }

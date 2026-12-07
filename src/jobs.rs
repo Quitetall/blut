@@ -182,7 +182,7 @@ pub(crate) fn write_provenance(job_id: &str, git_sha: Option<String>) -> Result<
         git_sha,
         blut_build: env!("BLUT_GIT_HASH").to_string(),
         code_identity: Some(crate::framework::code_identity::current().clone()),
-        started_unix: chrono::Utc::now().timestamp(),
+        started_unix: jiff::Timestamp::now().as_second(),
     };
     let body = serde_json::to_vec_pretty(&record)
         .map_err(|e| TrainError::other(format!("serialize {PROVENANCE_FILE}: {e}")))?;
@@ -212,8 +212,9 @@ pub(crate) fn read_provenance(job_id: &str) -> Result<Option<LaunchProvenance>> 
 /// jobs that predate [`LaunchProvenance`]. `None` for any other id shape.
 pub(crate) fn job_id_unix(job_id: &str) -> Option<i64> {
     let stamp = job_id.get(..15)?;
-    let parsed = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()?;
-    Some(parsed.and_utc().timestamp())
+    let parsed = jiff::civil::DateTime::strptime("%Y%m%d-%H%M%S", stamp).ok()?;
+    let utc = parsed.to_zoned_datetime(jiff::tz::TimeZone::UTC).ok()?;
+    Some(utc.timestamp().as_second())
 }
 
 /// When a job reached its terminal state: the modification time of its
@@ -623,7 +624,7 @@ pub fn render_log(updates: &[StatusUpdate]) -> String {
 }
 
 /// Convert UNIX seconds to (Y,M,D,h,m,s) using the same algorithm
-/// as `chrono::DateTime::from_timestamp` but without the dep.
+/// as a date-time library, but without the dep.
 /// Assumes UTC; lossless for any value in the i64 second range.
 fn unix_to_ymdhms(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
     let days = secs / 86400;
@@ -648,7 +649,7 @@ fn unix_to_ymdhms(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
 
 /// Public wrapper over `unix_to_ymdhms` for sibling modules (the
 /// TUI views formatter reuses the same dependency-free civil-from-days
-/// conversion rather than pulling in chrono just to print a date).
+/// conversion rather than pulling in a date-time library just to print a date).
 pub fn unix_to_ymdhms_pub(secs: u64) -> (u32, u32, u32, u32, u32, u32) {
     unix_to_ymdhms(secs)
 }

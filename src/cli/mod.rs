@@ -879,7 +879,7 @@ fn human_bytes(bytes: u64) -> String {
 }
 
 fn parse_duration(s: &str) -> Result<Duration, String> {
-    humantime::parse_duration(s).map_err(|e| format!("{e}"))
+    crate::human_duration::parse(s)
 }
 
 /// `blut connectors list [--check]` (ADR 0112) — enumerate connector stages +
@@ -3008,9 +3008,9 @@ fn run_experiment_cmd(cmd: ExperimentCommand) -> Result<()> {
 /// A Unix time as `YYYY-MM-DDTHH:MM:SSZ`, or the raw number when it is out of
 /// range (a hand-edited row must still print).
 fn utc_timestamp(unix: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(unix, 0)
-        .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-        .unwrap_or_else(|| unix.to_string())
+    jiff::Timestamp::from_second(unix)
+        .map(|t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(|_| unix.to_string())
 }
 
 /// The acting user recorded as a deployment's publisher.

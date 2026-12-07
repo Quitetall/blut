@@ -357,9 +357,9 @@ fn render_show(uid: &str, records: &[&Record]) -> String {
     use crate::run_ledger::{Intent, Outcome};
     use std::fmt::Write as _;
     fn when(unix: i64) -> String {
-        chrono::DateTime::from_timestamp(unix, 0)
-            .map(|t| t.format("%Y-%m-%d %H:%M:%SZ").to_string())
-            .unwrap_or_else(|| format!("@{unix}"))
+        jiff::Timestamp::from_second(unix)
+            .map(|t| t.strftime("%Y-%m-%d %H:%M:%SZ").to_string())
+            .unwrap_or_else(|_| format!("@{unix}"))
     }
     fn intent_label(intent: Intent) -> &'static str {
         match intent {
@@ -453,7 +453,7 @@ fn render_show(uid: &str, records: &[&Record]) -> String {
                     when(*ended_unix),
                     outcome_label(*outcome),
                     tier_label(*tier),
-                    humantime::format_duration(std::time::Duration::from_secs(*duration_secs))
+                    crate::human_duration::format_secs(*duration_secs)
                 );
                 if !metrics.is_empty() {
                     let metrics = metrics

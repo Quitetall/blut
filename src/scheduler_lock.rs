@@ -65,7 +65,7 @@ pub struct LockInfo {
     pub kind: LockKind,
     pub pid: u32,
     /// UNIX seconds; SystemTime is renderable in two lines on the
-    /// reading side and avoids a chrono dep.
+    /// reading side and avoids a date-time dep.
     pub since_unix: u64,
 }
 

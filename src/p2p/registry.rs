@@ -94,7 +94,7 @@ impl PeerRegistry {
     pub fn upsert(&mut self, info: PeerInfo) {
         if let Some(existing) = self.peers.get_mut(&info.id) {
             existing.capabilities = info.capabilities;
-            existing.last_seen = chrono::Utc::now();
+            existing.last_seen = jiff::Timestamp::now();
         } else {
             self.peers.insert(info.id.clone(), info);
         }
@@ -189,7 +189,7 @@ impl PeerRegistry {
     pub fn apply_introduction(
         &mut self,
         intro: &crate::p2p::introduction::Introduction,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Result<TrustLevel, TrainError> {
         let introducer = self
             .get(&intro.introducer)
@@ -264,9 +264,11 @@ mod tests {
             &introducer_kp,
             subject_kp.verifying,
             TrustLevel::Registered,
-            chrono::Utc::now() + chrono::Duration::hours(1),
+            jiff::Timestamp::now() + std::time::Duration::from_secs(3_600),
         );
-        let granted = reg.apply_introduction(&intro, chrono::Utc::now()).unwrap();
+        let granted = reg
+            .apply_introduction(&intro, jiff::Timestamp::now())
+            .unwrap();
         assert_eq!(granted, TrustLevel::Registered);
         assert_eq!(
             reg.get(&intro.subject).unwrap().trust,
@@ -288,9 +290,11 @@ mod tests {
             &introducer_kp,
             subject_kp.verifying,
             TrustLevel::Registered,
-            chrono::Utc::now() + chrono::Duration::hours(1),
+            jiff::Timestamp::now() + std::time::Duration::from_secs(3_600),
         );
-        let granted = reg.apply_introduction(&intro, chrono::Utc::now()).unwrap();
+        let granted = reg
+            .apply_introduction(&intro, jiff::Timestamp::now())
+            .unwrap();
         // Stays Trusted — an introduction can't lower it.
         assert_eq!(granted, TrustLevel::Trusted);
     }
@@ -304,15 +308,21 @@ mod tests {
             &introducer_kp,
             subject_kp.verifying,
             TrustLevel::Registered,
-            chrono::Utc::now() + chrono::Duration::hours(1),
+            jiff::Timestamp::now() + std::time::Duration::from_secs(3_600),
         );
         // Neither known.
         let mut reg = empty_registry();
-        assert!(reg.apply_introduction(&intro, chrono::Utc::now()).is_err());
+        assert!(
+            reg.apply_introduction(&intro, jiff::Timestamp::now())
+                .is_err()
+        );
         // Introducer known but not Trusted → evaluate rejects.
         reg.upsert(peer_from(&introducer_kp, TrustLevel::Registered));
         reg.upsert(peer_from(&subject_kp, TrustLevel::Anonymous));
-        assert!(reg.apply_introduction(&intro, chrono::Utc::now()).is_err());
+        assert!(
+            reg.apply_introduction(&intro, jiff::Timestamp::now())
+                .is_err()
+        );
     }
 
     #[test]

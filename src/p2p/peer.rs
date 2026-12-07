@@ -81,7 +81,7 @@ pub struct PeerInfo {
     /// Total tasks failed (timeout, bad hash, error).
     pub tasks_failed: u64,
     /// Last time the coordinator heard from this peer.
-    pub last_seen: chrono::DateTime<chrono::Utc>,
+    pub last_seen: jiff::Timestamp,
 }
 
 impl PeerInfo {
@@ -101,7 +101,7 @@ impl PeerInfo {
             reputation: 0.5,
             tasks_completed: 0,
             tasks_failed: 0,
-            last_seen: chrono::Utc::now(),
+            last_seen: jiff::Timestamp::now(),
         }
     }
 
@@ -116,7 +116,7 @@ impl PeerInfo {
             self.reputation *= 0.95;
         }
         self.reputation = self.reputation.clamp(0.0, 1.0);
-        self.last_seen = chrono::Utc::now();
+        self.last_seen = jiff::Timestamp::now();
     }
 
     /// Total tasks attempted.

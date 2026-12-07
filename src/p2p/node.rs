@@ -657,7 +657,7 @@ impl MeshNode {
                 });
             }
         }
-        PeerExchange::create(&self.keypair, chrono::Utc::now().timestamp(), records)
+        PeerExchange::create(&self.keypair, jiff::Timestamp::now().as_second(), records)
     }
 
     fn own_record(&self) -> Option<PeerRecord> {
@@ -1174,7 +1174,7 @@ impl MeshNode {
             return reject("exceeds the record limit");
         }
         // Drop stale replays (issued_at is a finite-window guard).
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         if !ex.is_fresh(now) {
             return reject("is stale or future-dated");
         }
@@ -1569,7 +1569,7 @@ mod tests {
             pubkey: advertised_kp.verifying,
             addr: "203.0.113.7:9100".parse().unwrap(),
         };
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let ex = PeerExchange::create(&client_kp, now, vec![record]);
         client
             .send_gossip(&conn, ex)
@@ -1770,7 +1770,7 @@ mod tests {
     }
 
     fn now() -> i64 {
-        chrono::Utc::now().timestamp()
+        jiff::Timestamp::now().as_second()
     }
 
     /// Plain (no-gossip) receiver S and a dialer A connected to it.
