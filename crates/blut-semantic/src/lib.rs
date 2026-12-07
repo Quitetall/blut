@@ -100,6 +100,10 @@ pub struct DurableAdaptedPlan {
 }
 
 impl DurableAdaptedPlan {
+    #[allow(
+        dead_code,
+        reason = "audit/receipt correlation API: the only way back to the semantic plan once wrapped"
+    )]
     pub fn semantic_plan(&self) -> &AuthorizedPlan {
         &self.semantic
     }
@@ -108,6 +112,10 @@ impl DurableAdaptedPlan {
         &self.durable
     }
 
+    #[allow(
+        dead_code,
+        reason = "audit/receipt correlation API: the only way back to the semantic plan once wrapped"
+    )]
     pub fn into_parts(self) -> (AuthorizedPlan, CompiledPlan) {
         (self.semantic, self.durable)
     }
