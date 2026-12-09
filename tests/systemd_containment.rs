@@ -417,9 +417,10 @@ async fn the_systemd_backend_contains_reports_and_tears_down() {
 
     // 6. A plan node's slice and needs reach its unit (#138): the unit runs in
     // the node's slice, its `cpu=1` is a 100 % quota (one second of CPU per
-    // second) and its `io=200` the IO weight. This leaves `blut-test.slice`
-    // (under `blut.slice`) in the user manager until it is collected, so it
-    // runs only on request.
+    // second) and its `io=200` the IO weight. systemd creates
+    // `blut-test.slice` (and its parent `blut.slice`) in the user manager for
+    // it, so this runs only on request; the test slice is stopped at the end,
+    // the parent left alone (an operator may use it).
     if !require_live {
         eprintln!("skipped the node slice part: set BLUT_REQUIRE_SYSTEMD_LIVE=1 to run it");
         return;
@@ -491,4 +492,7 @@ async fn the_systemd_backend_contains_reports_and_tears_down() {
         "{unit} not recorded for node 0:\n{by_node}"
     );
     wait_unit_gone(&unit).await;
+    let _ = std::process::Command::new("systemctl")
+        .args(["--user", "stop", "blut-test.slice"])
+        .status();
 }
