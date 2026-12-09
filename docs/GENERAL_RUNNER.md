@@ -469,7 +469,76 @@ To be written by P143-cache.
 
 ### SSH
 
-To be written by P144-ssh.
+`blut node-exec` (hidden) runs one plan node that another host sent. The
+submitter starts it with one `ssh` process per call and no resident master:
+
+```text
+<ssh> -o BatchMode=yes -o ControlMaster=no -o ControlPersist=no [-p PORT] [-i KEY] [user@]host -- '<blut_bin>' 'node-exec'
+```
+
+`<ssh>` is `$BLUT_SSH_PROGRAM`, else `ssh`. sshd runs the remote command
+through the login shell, so each word is single-quoted for a POSIX shell (a
+`'` becomes `'\''`). A host or user that is empty, starts with `-` or holds
+whitespace is refused before anything runs. `blut_bin` defaults to `blut`; a
+non-interactive ssh session often lacks `~/.cargo/bin` on `PATH`, so give the
+absolute path. The argv holds only the host, user, port, key path and that
+command: the request travels on standard input, and no environment is
+forwarded.
+
+The protocol is one JSON object per line in each direction:
+
+```text
+submitter -> remote   {"type":"hello","code_identity":"<hex>","protocol":1}
+                      {"type":"node_exec_request","job_id":..,"node_idx":..,"stage":..,"args":..,
+                       "input":"<hex>","needs":..,"class":..,"timeout":..}
+remote -> submitter   (an empty line)
+                      {"type":"hello_ack","code_identity":"<hex>"}
+                      {"type":"event","event":{..}}            any number
+                      {"type":"result","output":"<hex>","content_id":".."}
+                   or {"type":"error","message":".."}
+```
+
+`input` and `output` are the hex of the bincode of a stored artifact: the
+typed handle and every backing byte, so neither side needs the other's paths.
+A request without `input` runs on the graph input `()`. The submitter skips
+every output line that is not a protocol message, so login banners do no
+harm. Different code identities refuse the node, naming both digests; so does
+another protocol version. The submitter keeps the remote's standard input open
+until it has the result: the end of input before then cancels the node, and
+cancelling on the submitter kills its `ssh` process, which closes that input.
+`node-exec` exits 0 after a result and 1 after an error.
+
+The remote host admits the node itself: `node-exec` composes its admission
+from that host's `broker.toml` (rules and ledger), so the node waits in that
+host's queue and runs in that host's slice for its class. It runs as a
+one-node plan in a job directory of its own, `<jobs_dir>/<job_id>.n<node_idx>`
+(`.1`, `.2`, ... when that exists), with its own `status.jsonl`. A stage whose
+placement says restricted data is refused there too, whatever the submitter
+decided. A GPU stage gets a scheduler over that host's GPUs.
+
+On the submitter, each remote event is re-emitted with the submitter's node
+index. The remote's `stage_begin`, `stage_end`, `stage_failed`,
+`stage_skipped`, `stage_pruned`, `stage_upstream_failed` and `stage_placed`
+are not, because the submitter's executor reports those itself. Every hold
+reason without a host gets the target's, so a remote hold reads `held by
+<rule>: ... on <host>`. A transport failure (ssh could not connect, `blut` is
+missing, the remote ended without an answer) is retryable and carries the exit
+code and the end of the remote's standard error; a refusal or a stage failure
+there is not.
+
+`node-exec --probe` reads one `{"needs":..,"class":..}` line and answers
+`{"code_identity":..,"host":..,"verdict":"admit"|"hold"|"refuse",..}` with
+what that host's admission says now. It takes no lease and leaves no ticket.
+
+Files go to a remote directory with `rsync -a -e '<ssh> <options>'` when
+`$BLUT_RSYNC_PROGRAM` is set or `rsync` is on `PATH`, else with `scp -r -p -S
+<ssh>`. The remote directory is limited to letters, digits and `._-/~+@=,`, so
+neither tool needs to quote it.
+
+Tests stand in for ssh with `tests/fixtures/ssh/fake-ssh.sh`, which drops
+every option up to `--` and runs the rest through `sh` on the same host. A
+real second host is checked by hand and recorded in
+`docs/DISTRIBUTED_VALIDATION.md` (P144-route).
 
 ### Queue view
 

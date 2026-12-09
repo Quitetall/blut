@@ -3,3 +3,1241 @@
 //! SSH transport for remote node execution (#144, P144-ssh): one `ssh`
 //! process per call with `ControlPersist=no` (no resident master), the
 //! program overridable by `BLUT_SSH_PROGRAM`.
+//!
+//! - [`transport`]: [`SshTarget`](transport::SshTarget), the
+//!   [`Transport`](transport::Transport) seam, the real
+//!   [`ProcessTransport`](transport::ProcessTransport) and POSIX quoting.
+//! - [`protocol`]: the newline-delimited JSON `blut node-exec` speaks.
+//! - This module: the server side of `blut node-exec` ([`run_node_exec`]),
+//!   which the hidden CLI command runs on the remote host. It lives here, not
+//!   in `cli::node_exec`, so the in-crate loopback transport can run it.
+//! - [`crate::framework::remote_exec`]: the client side.
+//!
+//! A remote node is admitted by the remote host itself: `node-exec` builds its
+//! admission from that host's `broker.toml`
+//! ([`broker::host_admission::configured`](crate::broker::host_admission::configured)),
+//! so the node waits in that host's queue under that host's rules and ledger,
+//! and runs in that host's slice for its class. It runs as a one-node plan in
+//! a job directory of its own under that host's jobs directory, named
+//! `<job_id>.n<node_idx>` (`.1`, `.2`, ... when that exists already).
+
+pub(crate) mod protocol;
+pub(crate) mod transport;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Result, anyhow, bail};
+use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
+
+use crate::broker::host_admission::{AdmissionQuery, HostAdmission, HostVerdict};
+use crate::framework::artifact::ArtifactContentId;
+use crate::framework::artifact_store::{ArtifactRole, StoredArtifact};
+use crate::framework::cookbook::Registry;
+use crate::framework::execution::DataClassification;
+use crate::framework::stage::{ErasedArtifact, StagePlacement};
+use crate::framework::status::StageEvent;
+
+pub(crate) use protocol::{NodeExecRequest, ProbeRequest, ProbeVerdict};
+
+use protocol::{ClientMsg, ProbeReply, ServerMsg, read_line, write_line};
+
+/// The job id a probe's admission query carries.
+const PROBE_JOB_ID: &str = "node-exec-probe";
+
+/// What `blut node-exec` serves with: the host's admission, its broker config
+/// (for the class's slice), where job directories go, the host's name and its
+/// code identity.
+#[derive(Clone)]
+pub(crate) struct ServeConfig {
+    /// The host's composed admission layers; `None` admits every node.
+    pub admission: Option<Arc<dyn HostAdmission>>,
+    /// The host's `broker.toml`, for the slice of each class.
+    pub broker: Option<crate::config::broker::BrokerConfig>,
+    /// Where each node's job directory is created.
+    pub jobs_root: PathBuf,
+    /// This host's name, for messages and probe replies.
+    pub host: String,
+    /// Hex digest of this binary's code identity.
+    pub code_identity: String,
+}
+
+impl std::fmt::Debug for ServeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServeConfig")
+            .field("admission", &self.admission.as_ref().map(|a| a.name()))
+            .field("jobs_root", &self.jobs_root)
+            .field("host", &self.host)
+            .field("code_identity", &self.code_identity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServeConfig {
+    /// This host's configuration: admission from `broker.toml`, the jobs
+    /// directory, the host name and the installed code identity.
+    pub(crate) fn from_host() -> Result<Self> {
+        let configured = crate::broker::host_admission::configured()
+            .map_err(|e| anyhow!("host admission: {e}"))?;
+        let broker = crate::config::broker::load().map_err(|e| anyhow!("{e}"))?;
+        let jobs_root = crate::paths::jobs_dir().map_err(|e| anyhow!("{e}"))?;
+        Ok(Self {
+            admission: configured.admission,
+            broker: Some(broker),
+            jobs_root,
+            host: crate::host_identity::hostname(),
+            code_identity: protocol::identity_hex(crate::framework::code_identity::current_digest()),
+        })
+    }
+}
+
+/// Serve one `blut node-exec` call: a probe when `probe`, else one node.
+/// `reader` is the caller's input and `writer` the protocol output, which
+/// starts with an empty line.
+pub(crate) async fn run_node_exec<R, W>(
+    probe: bool,
+    reader: R,
+    writer: W,
+    reg: &Registry,
+    cfg: &ServeConfig,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let mut writer = writer;
+    // Output starts on a line of its own, so whatever the remote login
+    // printed without a final newline (a banner, a test harness's `test
+    // name ... `) never runs into the first message.
+    writer.write_all(b"\n").await?;
+    if probe {
+        serve_probe(reader, writer, cfg).await
+    } else {
+        serve(reader, writer, reg, cfg).await
+    }
+}
+
+/// Answer one probe: read a [`ProbeRequest`] line, ask the host admission once
+/// (taking no lease and filing nothing), write a [`ProbeReply`] line.
+pub(crate) async fn serve_probe<R, W>(mut reader: R, mut writer: W, cfg: &ServeConfig) -> Result<()>
+where
+    R: AsyncBufRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let mut buf = Vec::new();
+    let request: ProbeRequest = loop {
+        if !read_line(&mut reader, &mut buf).await? {
+            bail!("node-exec --probe: no request on stdin");
+        }
+        if buf.trim_ascii().is_empty() {
+            continue;
+        }
+        break serde_json::from_slice(&buf)
+            .map_err(|e| anyhow!("node-exec --probe: not a probe request: {e}"))?;
+    };
+    let reply = ProbeReply {
+        code_identity: cfg.code_identity.clone(),
+        host: cfg.host.clone(),
+        verdict: probe_verdict(cfg.admission.as_deref(), &request),
+    };
+    write_line(&mut writer, &reply).await?;
+    Ok(())
+}
+
+/// What `admission` says about `request` now. The lease of an admit is
+/// dropped at once.
+fn probe_verdict(admission: Option<&dyn HostAdmission>, request: &ProbeRequest) -> ProbeVerdict {
+    let Some(admission) = admission else {
+        return ProbeVerdict::Admit { grant: None };
+    };
+    let query = AdmissionQuery::new(PROBE_JOB_ID, 0, "probe")
+        .with_needs(request.needs.clone())
+        .with_class(request.class);
+    let verdict = match admission.try_admit(&query, &[]) {
+        HostVerdict::Admit(lease) => ProbeVerdict::Admit {
+            grant: lease.grant.clone(),
+        },
+        HostVerdict::Hold(hold) => ProbeVerdict::Hold { hold },
+        HostVerdict::Refuse(message) => ProbeVerdict::Refuse { message },
+    };
+    admission.withdraw(&query);
+    verdict
+}
+
+/// Serve one node (see [`protocol`]): check the client's code identity, run
+/// the request as a one-node plan under the host's admission while streaming
+/// its events, and answer with the output or an error. End of input before
+/// the result cancels the node. Returns an error whenever it answered with
+/// one.
+pub(crate) async fn serve<R, W>(
+    mut reader: R,
+    mut writer: W,
+    reg: &Registry,
+    cfg: &ServeConfig,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let mut buf = Vec::new();
+    let (client_identity, client_protocol) = match next_client_msg(&mut reader, &mut buf).await? {
+        Some(ClientMsg::Hello {
+            code_identity,
+            protocol,
+        }) => (code_identity, protocol),
+        other => {
+            return refuse(
+                &mut writer,
+                format!("node-exec: expected hello first, got {}", describe(&other)),
+            )
+            .await;
+        }
+    };
+    write_line(
+        &mut writer,
+        &ServerMsg::HelloAck {
+            code_identity: cfg.code_identity.clone(),
+        },
+    )
+    .await?;
+    if client_protocol != protocol::PROTOCOL_VERSION {
+        return refuse(
+            &mut writer,
+            format!(
+                "node-exec protocol {client_protocol} is not supported on {} (it speaks {})",
+                cfg.host,
+                protocol::PROTOCOL_VERSION
+            ),
+        )
+        .await;
+    }
+    if client_identity != cfg.code_identity {
+        return refuse(
+            &mut writer,
+            format!(
+                "code identity mismatch: the submitter runs {client_identity}, {} runs {}; \
+                 run the same build on both",
+                cfg.host, cfg.code_identity
+            ),
+        )
+        .await;
+    }
+    let request = match next_client_msg(&mut reader, &mut buf).await? {
+        Some(ClientMsg::NodeExecRequest(request)) => *request,
+        other => {
+            return refuse(
+                &mut writer,
+                format!(
+                    "node-exec: expected node_exec_request, got {}",
+                    describe(&other)
+                ),
+            )
+            .await;
+        }
+    };
+    tracing::info!(
+        job = %request.job_id,
+        node = request.node_idx,
+        stage = %request.stage,
+        "node-exec: running a remote node"
+    );
+    match run_request(&mut reader, &mut writer, reg, cfg, request).await {
+        Ok((output, content_id)) => {
+            write_line(&mut writer, &ServerMsg::Result { output, content_id }).await?;
+            Ok(())
+        }
+        Err(message) => refuse(&mut writer, message).await,
+    }
+}
+
+/// Answer `message` as an [`ServerMsg::Error`] and return it as the error.
+async fn refuse<W: AsyncWrite + Unpin + Send>(writer: &mut W, message: String) -> Result<()> {
+    // The client may be gone; the message is still returned.
+    let _ = write_line(
+        writer,
+        &ServerMsg::Error {
+            message: message.clone(),
+        },
+    )
+    .await;
+    Err(anyhow!(message))
+}
+
+fn describe(msg: &Option<ClientMsg>) -> &'static str {
+    match msg {
+        None => "end of input",
+        Some(ClientMsg::Hello { .. }) => "hello",
+        Some(ClientMsg::NodeExecRequest(_)) => "node_exec_request",
+    }
+}
+
+/// The next client message, skipping blank lines; `None` at end of input.
+async fn next_client_msg<R: AsyncBufRead + Unpin + Send>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<Option<ClientMsg>> {
+    loop {
+        if !read_line(reader, buf).await? {
+            return Ok(None);
+        }
+        if buf.trim_ascii().is_empty() {
+            continue;
+        }
+        return serde_json::from_slice(buf)
+            .map(Some)
+            .map_err(|e| anyhow!("node-exec: not a protocol message: {e}"));
+    }
+}
+
+/// A job id is used as a directory name: ASCII letters, digits, `.`, `_`
+/// and `-`, not starting with `.` or `-`, at most 128 bytes.
+fn check_job_id(job_id: &str) -> Result<(), String> {
+    let ok = !job_id.is_empty()
+        && job_id.len() <= 128
+        && !job_id.starts_with(['.', '-'])
+        && job_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "job id '{}' is not a plain name (letters, digits, '.', '_', '-')",
+            job_id.escape_debug()
+        ))
+    }
+}
+
+/// Create `<root>/<job_id>.n<node_idx>`, or the first free `.1`, `.2`, ...
+/// suffix of it.
+fn create_job_dir(root: &Path, job_id: &str, node_idx: u32) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(root).map_err(|e| format!("create {}: {e}", root.display()))?;
+    let base = format!("{job_id}.n{node_idx}");
+    for attempt in 0..1000u32 {
+        let name = if attempt == 0 {
+            base.clone()
+        } else {
+            format!("{base}.{attempt}")
+        };
+        let dir = root.join(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create {}: {e}", dir.display())),
+        }
+    }
+    Err(format!(
+        "no free job directory for {base} under {}",
+        root.display()
+    ))
+}
+
+/// Run `request` as a one-node plan; the output and its content id, or the
+/// message to answer with.
+async fn run_request<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    reg: &Registry,
+    cfg: &ServeConfig,
+    request: NodeExecRequest,
+) -> Result<(StoredArtifact, ArtifactContentId), String>
+where
+    R: AsyncBufRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    use crate::framework::plan::CompiledPlan;
+    use crate::framework::resource::Resource;
+
+    check_job_id(&request.job_id)?;
+    let ctor = reg.find_erased_stage(&request.stage).ok_or_else(|| {
+        format!(
+            "no stage named '{}' is registered on {}",
+            request.stage, cfg.host
+        )
+    })?;
+    let stage = ctor();
+    stage
+        .check_args(&request.args)
+        .map_err(|e| format!("stage '{}': {e}", request.stage))?;
+    // Restricted data never leaves the host that holds it, whatever the
+    // submitter decided; this is the second, independent check.
+    if matches!(
+        stage.placement_erased(&request.args),
+        StagePlacement::Remote {
+            data_class: DataClassification::Restricted
+        }
+    ) {
+        return Err(format!(
+            "stage '{}' handles restricted data, which never runs on another host",
+            request.stage
+        ));
+    }
+    let input = match &request.input {
+        Some(_) => None,
+        None => {
+            let kind = stage.input_kind();
+            if kind != "()" && kind != crate::framework::upstream::ANY_UPSTREAM_KIND {
+                return Err(format!(
+                    "stage '{}' takes '{kind}', but the request carries no input",
+                    request.stage
+                ));
+            }
+            Some(ErasedArtifact::from_typed(&()).map_err(|e| format!("graph input: {e}"))?)
+        }
+    };
+    let job_dir = create_job_dir(&cfg.jobs_root, &request.job_id, request.node_idx)?;
+    let input = match (input, &request.input) {
+        (Some(unit), _) => unit,
+        (None, Some(stored)) => crate::framework::artifact_store::restore(
+            &*stage,
+            stored,
+            &job_dir.join("_input"),
+            ArtifactRole::Input,
+            stored.manifest.semantic_content_id(),
+        )
+        .map_err(|e| format!("input of stage '{}': {e}", request.stage))?,
+        (None, None) => unreachable!("a request without input took the unit graph input"),
+    };
+    let mut plan = CompiledPlan::from_erased_template(
+        &input.kind,
+        vec![(stage.clone(), request.args.clone())],
+        Vec::new(),
+    )
+    .map_err(|e| format!("stage '{}': {e}", request.stage))?
+    .instantiate(format!("node-exec:{}", request.stage));
+    plan.initial.insert(0, input);
+    if let Some(needs) = &request.needs {
+        plan.apply_default_needs(needs);
+    }
+    if let Some(timeout) = request.timeout {
+        plan.nodes[0].timeout = Some(timeout);
+    }
+
+    let mut ctx = crate::framework::ExecCtx::new(job_dir.clone())
+        .with_class(request.class)
+        .with_host_admission(cfg.admission.clone());
+    if let Some(broker) = &cfg.broker {
+        ctx.node_slice = crate::config::broker::pools::slice_for(broker, request.class);
+    }
+    if stage.resources().contains(&Resource::Gpu) {
+        let inventory = crate::broker::gpu::GpuInventory::probe();
+        let inventory = if inventory.is_empty() {
+            crate::broker::gpu::GpuInventory::homogeneous(1, 0)
+        } else {
+            inventory
+        };
+        ctx = ctx.with_gpu_scheduler(crate::broker::gpu::GpuScheduler::new(inventory));
+    }
+    let cancel = ctx.cancel.clone();
+    let mut events = ctx.status.subscribe();
+    let exec = crate::framework::SequentialExecutor::execute(plan, ctx);
+    tokio::pin!(exec);
+
+    let mut stdin_open = true;
+    let mut events_open = true;
+    let mut writer_ok = true;
+    let mut line = Vec::new();
+    let result = loop {
+        tokio::select! {
+            result = &mut exec => break result,
+            event = events.recv(), if events_open => {
+                use tokio::sync::broadcast::error::RecvError;
+                let event = match event {
+                    Ok(event) => event,
+                    Err(RecvError::Lagged(dropped)) => StageEvent::StepGap { dropped },
+                    Err(RecvError::Closed) => {
+                        events_open = false;
+                        continue;
+                    }
+                };
+                if writer_ok && write_line(writer, &ServerMsg::Event { event }).await.is_err() {
+                    // The client is gone: nobody wants the result.
+                    writer_ok = false;
+                    cancel.cancel();
+                }
+            }
+            read = read_line(reader, &mut line), if stdin_open => {
+                // Anything after the request is ignored; its end cancels.
+                if !matches!(read, Ok(true)) {
+                    stdin_open = false;
+                    if !cancel.is_cancelled() {
+                        tracing::info!("node-exec: input closed before the result; cancelling the node");
+                        cancel.cancel();
+                    }
+                }
+            }
+        }
+    };
+    // Every event the node emitted is buffered by now.
+    loop {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let event = match events.try_recv() {
+            Ok(event) => event,
+            Err(TryRecvError::Lagged(dropped)) => StageEvent::StepGap { dropped },
+            Err(_) => break,
+        };
+        if writer_ok
+            && write_line(writer, &ServerMsg::Event { event })
+                .await
+                .is_err()
+        {
+            writer_ok = false;
+        }
+    }
+    let result = match result {
+        Ok(result) => result,
+        Err(_) if !stdin_open || !writer_ok => {
+            return Err(format!(
+                "node {} of job {} cancelled: the submitter closed the connection",
+                request.node_idx, request.job_id
+            ));
+        }
+        Err(e) => return Err(format!("stage '{}' on {}: {e}", request.stage, cfg.host)),
+    };
+    let output = result
+        .final_output
+        .ok_or_else(|| format!("stage '{}' produced no output", request.stage))?;
+    let stored = crate::framework::artifact_store::capture(
+        &*stage,
+        output,
+        &job_dir,
+        ArtifactRole::Output,
+        None,
+    )
+    .map_err(|e| format!("output of stage '{}': {e}", request.stage))?;
+    let content_id = stored.manifest.content_id;
+    Ok((stored, content_id))
+}
+
+#[cfg(test)]
+mod tests {
+    // The tests serialize on TEST_ENV_LOCK, held across `.await` while the
+    // environment points at their sandbox; it is never contended by real
+    // async work.
+    #![allow(clippy::await_holding_lock)]
+
+    use super::transport::loopback::LoopbackTransport;
+    use super::transport::{SshTarget, Transport};
+    use super::*;
+    use crate::framework::artifact::{Artifact, ContentHash};
+    use crate::framework::cookbook::Cookbook;
+    use crate::framework::error::StageError;
+    use crate::framework::remote_exec::{RemoteExecError, RemoteExecutor};
+    use crate::framework::resource::Resource;
+    use crate::framework::stage::{ErasedStageCtor, Stage, StageContext};
+    use crate::framework::status::StatusHub;
+    use crate::recipes::recipe::RecipeDef;
+    use async_trait::async_trait;
+    use blut_types::admission::{HoldKind, HoldReason, QueueClass, ResourceNeeds};
+    use serde::{Deserialize, Serialize};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    use tokio_util::sync::CancellationToken;
+
+    const IDENTITY: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const BOUND: Duration = Duration::from_secs(30);
+
+    // ── the stages the loopback host runs ───────────────────────────────
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct Note(String);
+
+    impl Artifact for Note {
+        const KIND: &'static str = "ssh-test.note";
+        const SCHEMA: u32 = 1;
+        const INLINE: bool = true;
+        fn content_hash(&self) -> ContentHash {
+            ContentHash::of_bytes(self.0.as_bytes())
+        }
+        fn primary_path(&self) -> &Path {
+            Path::new("")
+        }
+        fn recompute_content_hash(&self) -> std::io::Result<ContentHash> {
+            Ok(self.content_hash())
+        }
+    }
+
+    #[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
+    struct TextArgs {
+        #[serde(default)]
+        text: String,
+    }
+
+    /// `()` → the text it is given.
+    struct Say;
+    #[async_trait]
+    impl Stage for Say {
+        const NAME: &'static str = "ssh-test.say";
+        const SCHEMA: u32 = 1;
+        const RESOURCES: &'static [Resource] = &[];
+        const DETERMINISTIC: bool = false;
+        type Input = ();
+        type Output = Note;
+        type Args = TextArgs;
+        async fn run(&self, _: &StageContext, _: (), args: &TextArgs) -> Result<Note, StageError> {
+            Ok(Note(args.text.clone()))
+        }
+    }
+
+    /// Its input, upper-cased.
+    struct Upper;
+    #[async_trait]
+    impl Stage for Upper {
+        const NAME: &'static str = "ssh-test.upper";
+        const SCHEMA: u32 = 1;
+        const RESOURCES: &'static [Resource] = &[];
+        const DETERMINISTIC: bool = false;
+        type Input = Note;
+        type Output = Note;
+        type Args = TextArgs;
+        async fn run(
+            &self,
+            _: &StageContext,
+            input: Note,
+            _: &TextArgs,
+        ) -> Result<Note, StageError> {
+            Ok(Note(input.0.to_uppercase()))
+        }
+    }
+
+    static WAIT_STARTED: AtomicBool = AtomicBool::new(false);
+    static WAIT_STOPPED: AtomicBool = AtomicBool::new(false);
+
+    struct StopFlag;
+    impl Drop for StopFlag {
+        fn drop(&mut self) {
+            WAIT_STOPPED.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Waits until cancelled (or dropped).
+    struct Wait;
+    #[async_trait]
+    impl Stage for Wait {
+        const NAME: &'static str = "ssh-test.wait";
+        const SCHEMA: u32 = 1;
+        const RESOURCES: &'static [Resource] = &[];
+        const DETERMINISTIC: bool = false;
+        type Input = ();
+        type Output = Note;
+        type Args = TextArgs;
+        async fn run(&self, ctx: &StageContext, _: (), _: &TextArgs) -> Result<Note, StageError> {
+            let _flag = StopFlag;
+            WAIT_STARTED.store(true, Ordering::SeqCst);
+            ctx.cancel.cancelled().await;
+            Err(StageError::Cancelled)
+        }
+    }
+
+    /// Declares restricted data.
+    struct Secret;
+    #[async_trait]
+    impl Stage for Secret {
+        const NAME: &'static str = "ssh-test.secret";
+        const SCHEMA: u32 = 1;
+        const RESOURCES: &'static [Resource] = &[];
+        const DETERMINISTIC: bool = false;
+        type Input = ();
+        type Output = Note;
+        type Args = TextArgs;
+        fn placement(&self, _: &TextArgs) -> StagePlacement {
+            StagePlacement::remote(DataClassification::Restricted)
+        }
+        async fn run(&self, _: &StageContext, _: (), _: &TextArgs) -> Result<Note, StageError> {
+            Ok(Note("secret".into()))
+        }
+    }
+
+    struct TestCookbook;
+    impl Cookbook for TestCookbook {
+        fn name(&self) -> &'static str {
+            "ssh-test"
+        }
+        fn recipes(&self) -> &'static [&'static RecipeDef] {
+            &[]
+        }
+        fn stages_erased(&self) -> &'static [(&'static str, ErasedStageCtor)] {
+            static S: &[(&str, ErasedStageCtor)] = &[
+                ("ssh-test.say", || Arc::new(Say)),
+                ("ssh-test.upper", || Arc::new(Upper)),
+                ("ssh-test.wait", || Arc::new(Wait)),
+                ("ssh-test.secret", || Arc::new(Secret)),
+            ];
+            S
+        }
+    }
+
+    fn registry() -> Registry {
+        let mut reg = Registry::new();
+        reg.register(Box::new(TestCookbook));
+        reg
+    }
+
+    // ── host admission the loopback host answers with ───────────────────
+
+    /// Holds the first `holds` asks, then admits; or always refuses.
+    #[derive(Debug)]
+    struct Scripted {
+        holds: usize,
+        refuse: bool,
+        asked: AtomicUsize,
+    }
+
+    impl Scripted {
+        fn holding(holds: usize) -> Arc<Self> {
+            Arc::new(Self {
+                holds,
+                refuse: false,
+                asked: AtomicUsize::new(0),
+            })
+        }
+        fn refusing() -> Arc<Self> {
+            Arc::new(Self {
+                holds: 0,
+                refuse: true,
+                asked: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl HostAdmission for Scripted {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        fn try_admit(&self, _: &AdmissionQuery, _: &[HoldReason]) -> HostVerdict {
+            if self.refuse {
+                return HostVerdict::Refuse("this host never runs it".into());
+            }
+            if self.asked.fetch_add(1, Ordering::SeqCst) < self.holds {
+                HostVerdict::Hold(vec![
+                    HoldReason::new("free_ram", HoldKind::Ambient)
+                        .with_resource("ram")
+                        .with_current(4.0)
+                        .with_limit(">=", 12.0)
+                        .with_unit("G"),
+                ])
+            } else {
+                HostVerdict::Admit(crate::broker::host_admission::HostLease::new("scripted"))
+            }
+        }
+        fn poll_interval(&self) -> Duration {
+            Duration::from_millis(10)
+        }
+    }
+
+    // ── sandbox ─────────────────────────────────────────────────────────
+
+    const ENV: [&str; 10] = [
+        "BLUT_ADMISSION_DIR",
+        "BLUT_BROKER_CONFIG",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+        "LAMU_TRAIN_JOBS_DIR",
+        "LAMU_TRAIN_DATA_DIR",
+    ];
+
+    /// Holds TEST_ENV_LOCK and points every state directory at a temp dir.
+    struct Sandbox {
+        dir: tempfile::TempDir,
+        prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Sandbox {
+        fn new() -> Self {
+            let lock = crate::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let dir = tempfile::tempdir().unwrap();
+            let prev = ENV
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect();
+            for name in ENV {
+                let value = match name {
+                    "BLUT_BROKER_CONFIG" => dir.path().join("absent-broker.toml"),
+                    other => dir.path().join(other.to_ascii_lowercase()),
+                };
+                // SAFETY: TEST_ENV_LOCK serializes env mutation; restored on drop.
+                unsafe { std::env::set_var(name, value) };
+            }
+            WAIT_STARTED.store(false, Ordering::SeqCst);
+            WAIT_STOPPED.store(false, Ordering::SeqCst);
+            Self {
+                dir,
+                prev,
+                _lock: lock,
+            }
+        }
+
+        fn cfg(&self, admission: Option<Arc<dyn HostAdmission>>) -> ServeConfig {
+            ServeConfig {
+                admission,
+                broker: None,
+                jobs_root: self.dir.path().join("remote-jobs"),
+                host: "loopback-host".into(),
+                code_identity: IDENTITY.into(),
+            }
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            for (name, value) in self.prev.drain(..) {
+                // SAFETY: TEST_ENV_LOCK is still held.
+                unsafe {
+                    match value {
+                        Some(v) => std::env::set_var(name, v),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+    }
+
+    fn target() -> SshTarget {
+        SshTarget::new("gpu-box").with_blut_bin("/opt/blut")
+    }
+
+    fn executor(transport: &LoopbackTransport, identity: &str) -> RemoteExecutor {
+        RemoteExecutor::new(Arc::new(transport.clone()), vec![target()])
+            .with_code_identity(identity)
+    }
+
+    fn note(stored: &StoredArtifact) -> String {
+        stored
+            .manifest
+            .erased
+            .clone()
+            .into_typed::<Note>()
+            .unwrap()
+            .0
+    }
+
+    fn drain(rx: &mut tokio::sync::broadcast::Receiver<StageEvent>) -> Vec<StageEvent> {
+        let mut out = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            out.push(event);
+        }
+        out
+    }
+
+    fn node_exec_argv() -> Vec<String> {
+        vec!["blut".to_string(), "node-exec".to_string()]
+    }
+
+    /// Everything the loopback server writes, read to its end; the last line
+    /// parsed as a server message.
+    async fn last_reply(stdout: transport::ChildOutput) -> ServerMsg {
+        let out = tokio::time::timeout(BOUND, transport::read_tail(stdout, 1 << 16))
+            .await
+            .expect("the server ends");
+        protocol::parse(out.lines().last().expect("a reply").as_bytes()).expect("a server message")
+    }
+
+    // ── tests ───────────────────────────────────────────────────────────
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exec_round_trips_output_and_input() {
+        let sandbox = Sandbox::new();
+        let transport = LoopbackTransport::new(registry(), sandbox.cfg(None));
+        let remote = executor(&transport, IDENTITY);
+        assert_eq!(remote.target("gpu-box"), Some(&target()));
+        let (status, _lifecycle) = StatusHub::new();
+        let cancel = CancellationToken::new();
+
+        let said = tokio::time::timeout(
+            BOUND,
+            remote.run(
+                &target(),
+                &NodeExecRequest::new(
+                    "job-1",
+                    2,
+                    "ssh-test.say",
+                    serde_json::json!({"text": "it's remote"}),
+                ),
+                &status,
+                &cancel,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(said.host, "gpu-box");
+        assert_eq!(said.content_id, said.output.manifest.content_id);
+        assert_eq!(note(&said.output), "it's remote");
+
+        // The output goes back as the next node's input.
+        let upper = tokio::time::timeout(
+            BOUND,
+            remote.run(
+                &target(),
+                &NodeExecRequest::new("job-1", 3, "ssh-test.upper", serde_json::json!({}))
+                    .with_input(said.output.clone()),
+                &status,
+                &cancel,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(note(&upper.output), "IT'S REMOTE");
+
+        let spawned = transport.spawned();
+        assert_eq!(spawned.len(), 2);
+        assert_eq!(
+            spawned[0],
+            (
+                "gpu-box".to_string(),
+                vec!["/opt/blut".to_string(), "node-exec".to_string()]
+            )
+        );
+        // Each node ran in a job directory of its own on the remote host.
+        let jobs = sandbox.dir.path().join("remote-jobs");
+        assert!(jobs.join("job-1.n2").join("status.jsonl").is_file());
+        assert!(jobs.join("job-1.n3").is_dir());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identity_mismatch_is_refused_naming_both_digests() {
+        let sandbox = Sandbox::new();
+        let transport = LoopbackTransport::new(registry(), sandbox.cfg(None));
+        let other = "2".repeat(64);
+        let (status, _lifecycle) = StatusHub::new();
+        let err = tokio::time::timeout(
+            BOUND,
+            executor(&transport, &other).run(
+                &target(),
+                &NodeExecRequest::new("job-2", 0, "ssh-test.say", serde_json::json!({})),
+                &status,
+                &CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(&err, RemoteExecError::IdentityMismatch { local, remote, .. }
+                if *local == other && remote == IDENTITY),
+            "{err:?}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains(&other) && message.contains(IDENTITY),
+            "{message}"
+        );
+        assert!(
+            !sandbox
+                .dir
+                .path()
+                .join("remote-jobs")
+                .join("job-2.n0")
+                .exists(),
+            "nothing ran there"
+        );
+
+        // The server refuses on its own too, naming both, when a client
+        // skips its check.
+        let mut child = transport.spawn(&target(), &node_exec_argv()).unwrap();
+        let mut stdin = child.stdin().unwrap();
+        let stdout = child.stdout().unwrap();
+        protocol::write_line(
+            &mut stdin,
+            &ClientMsg::Hello {
+                code_identity: other.clone(),
+                protocol: protocol::PROTOCOL_VERSION,
+            },
+        )
+        .await
+        .unwrap();
+        match last_reply(stdout).await {
+            ServerMsg::Error { message } => assert!(
+                message.contains(&other) && message.contains(IDENTITY),
+                "{message}"
+            ),
+            reply => panic!("{reply:?}"),
+        }
+        drop(stdin);
+        assert_eq!(child.wait().await.unwrap(), Some(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn end_of_input_before_the_result_cancels_the_node() {
+        let sandbox = Sandbox::new();
+        let transport = LoopbackTransport::new(registry(), sandbox.cfg(None));
+        let mut child = transport.spawn(&target(), &node_exec_argv()).unwrap();
+        let mut stdin = child.stdin().unwrap();
+        let stdout = child.stdout().unwrap();
+        protocol::write_line(
+            &mut stdin,
+            &ClientMsg::Hello {
+                code_identity: IDENTITY.into(),
+                protocol: protocol::PROTOCOL_VERSION,
+            },
+        )
+        .await
+        .unwrap();
+        protocol::write_line(
+            &mut stdin,
+            &ClientMsg::NodeExecRequest(Box::new(NodeExecRequest::new(
+                "job-3",
+                0,
+                "ssh-test.wait",
+                serde_json::json!({}),
+            ))),
+        )
+        .await
+        .unwrap();
+        let started = tokio::time::timeout(BOUND, async {
+            while !WAIT_STARTED.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(started.is_ok(), "the stage started");
+        stdin.shutdown().await.unwrap();
+        drop(stdin);
+        let reply = last_reply(stdout).await;
+        assert!(
+            matches!(&reply, ServerMsg::Error { message } if message.contains("cancelled")),
+            "{reply:?}"
+        );
+        assert_eq!(child.wait().await.unwrap(), Some(1));
+        assert!(WAIT_STOPPED.load(Ordering::SeqCst), "the stage stopped");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_kills_the_remote_child() {
+        let sandbox = Sandbox::new();
+        let transport = LoopbackTransport::new(registry(), sandbox.cfg(None));
+        let (status, _lifecycle) = StatusHub::new();
+        let cancel = CancellationToken::new();
+        let trip = cancel.clone();
+        tokio::spawn(async move {
+            while !WAIT_STARTED.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            trip.cancel();
+        });
+        let err = tokio::time::timeout(
+            BOUND,
+            executor(&transport, IDENTITY).run(
+                &target(),
+                &NodeExecRequest::new("job-4", 0, "ssh-test.wait", serde_json::json!({})),
+                &status,
+                &cancel,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(matches!(err, RemoteExecError::Cancelled { .. }), "{err:?}");
+        // run() returns once the child has exited.
+        assert!(
+            WAIT_STOPPED.load(Ordering::SeqCst),
+            "the remote stage stopped"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remote_hold_surfaces_as_stage_held_with_the_host() {
+        let sandbox = Sandbox::new();
+        let layer = Scripted::holding(1);
+        let transport = LoopbackTransport::new(registry(), sandbox.cfg(Some(layer.clone())));
+        let (status, _lifecycle) = StatusHub::new();
+        let mut rx = status.subscribe();
+        let done = tokio::time::timeout(
+            BOUND,
+            executor(&transport, IDENTITY).run(
+                &target(),
+                &NodeExecRequest::new(
+                    "job-5",
+                    7,
+                    "ssh-test.say",
+                    serde_json::json!({"text": "held"}),
+                )
+                .with_needs(ResourceNeeds::new().with_cpu_millis(1000))
+                .with_class(QueueClass::Batch),
+                &status,
+                &CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(note(&done.output), "held");
+        assert!(layer.asked.load(Ordering::SeqCst) >= 2);
+        let events = drain(&mut rx);
+        let held: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                StageEvent::StageHeld {
+                    node_idx,
+                    stage_name,
+                    hold,
+                } => Some((*node_idx, stage_name.clone(), hold.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(held.len(), 1, "{events:?}");
+        let (node_idx, stage_name, hold) = &held[0];
+        assert_eq!(*node_idx, 7, "the submitter's node index");
+        assert_eq!(stage_name, "ssh-test.say");
+        assert_eq!(hold[0].rule, "free_ram");
+        assert_eq!(hold[0].host.as_deref(), Some("gpu-box"));
+        assert_eq!(
+            hold[0].to_string(),
+            "held by free_ram: 4G (limit >= 12G) on gpu-box"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StageEvent::StageAdmitted { node_idx: 7, .. })),
+            "{events:?}"
+        );
+        // The submitter's own executor reports begin and end.
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                StageEvent::StageBegin { .. } | StageEvent::StageEnd { .. }
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn probe_answers_the_host_verdict() {
+        let sandbox = Sandbox::new();
+        let request = ProbeRequest {
+            needs: ResourceNeeds::new().with_cpu_millis(500),
+            class: QueueClass::Ci,
+        };
+
+        let open = LoopbackTransport::new(registry(), sandbox.cfg(None));
+        let verdict = executor(&open, IDENTITY)
+            .probe(&target(), &request)
+            .await
+            .unwrap();
+        assert_eq!(verdict, ProbeVerdict::Admit { grant: None });
+
+        let layer = Scripted::holding(usize::MAX);
+        let held = LoopbackTransport::new(registry(), sandbox.cfg(Some(layer.clone())));
+        match executor(&held, IDENTITY)
+            .probe(&target(), &request)
+            .await
+            .unwrap()
+        {
+            ProbeVerdict::Hold { hold } => {
+                assert_eq!(hold[0].rule, "free_ram");
+                assert_eq!(hold[0].host.as_deref(), Some("gpu-box"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(layer.asked.load(Ordering::SeqCst), 1, "one ask per probe");
+        assert_eq!(
+            held.spawned()[0].1,
+            ["/opt/blut", "node-exec", "--probe"].map(String::from)
+        );
+
+        let refusing = LoopbackTransport::new(registry(), sandbox.cfg(Some(Scripted::refusing())));
+        assert_eq!(
+            executor(&refusing, IDENTITY)
+                .probe(&target(), &request)
+                .await
+                .unwrap(),
+            ProbeVerdict::Refuse {
+                message: "this host never runs it".into()
+            }
+        );
+
+        let err = executor(&refusing, &"3".repeat(64))
+            .probe(&target(), &request)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RemoteExecError::IdentityMismatch { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bad_requests_are_answered_with_errors() {
+        let sandbox = Sandbox::new();
+        let transport = LoopbackTransport::new(registry(), sandbox.cfg(None));
+        let remote = executor(&transport, IDENTITY);
+        let (status, _lifecycle) = StatusHub::new();
+        let cancel = CancellationToken::new();
+        for (request, expect) in [
+            (
+                NodeExecRequest::new("job-6", 0, "ssh-test.nope", serde_json::json!({})),
+                "no stage named 'ssh-test.nope' is registered on loopback-host",
+            ),
+            (
+                NodeExecRequest::new("../escape", 0, "ssh-test.say", serde_json::json!({})),
+                "is not a plain name",
+            ),
+            (
+                NodeExecRequest::new("job-6", 0, "ssh-test.upper", serde_json::json!({})),
+                "takes 'ssh-test.note', but the request carries no input",
+            ),
+            (
+                NodeExecRequest::new("job-6", 0, "ssh-test.secret", serde_json::json!({})),
+                "restricted data",
+            ),
+        ] {
+            let err =
+                tokio::time::timeout(BOUND, remote.run(&target(), &request, &status, &cancel))
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+            assert!(
+                matches!(&err, RemoteExecError::Remote { message, .. } if message.contains(expect)),
+                "{expect}: {err:?}"
+            );
+        }
+        assert!(
+            !sandbox.dir.path().join("escape.n0").exists()
+                && !sandbox
+                    .dir
+                    .path()
+                    .join("remote-jobs")
+                    .join("job-6.n0")
+                    .exists(),
+            "a refused request creates no job directory"
+        );
+        // A refusing host fails the node with its message.
+        let refusing = LoopbackTransport::new(registry(), sandbox.cfg(Some(Scripted::refusing())));
+        let err = tokio::time::timeout(
+            BOUND,
+            executor(&refusing, IDENTITY).run(
+                &target(),
+                &NodeExecRequest::new("job-7", 0, "ssh-test.say", serde_json::json!({})),
+                &status,
+                &cancel,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(err.to_string().contains("this host never runs it"), "{err}");
+    }
+
+    #[test]
+    fn job_dirs_never_collide_and_ids_are_plain() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = create_job_dir(dir.path(), "j", 1).unwrap();
+        let b = create_job_dir(dir.path(), "j", 1).unwrap();
+        assert_eq!(a.file_name().unwrap(), "j.n1");
+        assert_eq!(b.file_name().unwrap(), "j.n1.1");
+        let long = "x".repeat(129);
+        for bad in ["", ".hidden", "-x", "a/b", "a b", "..", long.as_str()] {
+            assert!(check_job_id(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_job_id("plan-20261209.ab_C").is_ok());
+    }
+}
