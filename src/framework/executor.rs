@@ -8410,6 +8410,8 @@ impl ParallelExecutor {
         // Keep-going (#137): every independent branch ran; the plan still fails
         // because some node did. Any other error takes precedence.
         if first_error.is_none() && !failed.is_empty() {
+            // Completion order varies between runs; report in plan order.
+            failed.sort_unstable_by_key(|(idx, _)| *idx);
             first_error = Some(PlanError::NodesFailed { failed, not_run });
         }
         if let Some(err) = first_error {
