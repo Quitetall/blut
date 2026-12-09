@@ -27,11 +27,11 @@ cd "$(dirname "$0")/.." || exit 2
 
 # crate:baseline-version:manifest ("" manifest = root workspace member)
 TARGETS=(
-  "blut:0.2.0-alpha.1:"
-  "blut-types:0.2.0-alpha.1:"
-  "blut-notify:0.2.0-alpha.1:"
-  "blut-dsl:0.2.0-alpha.1:crates/blut-dsl/Cargo.toml"
-  "blut-tui:0.2.0-alpha.1:crates/blut-tui/Cargo.toml"
+  "blut:0.3.0-alpha.1:"
+  "blut-types:0.3.0-alpha.1:"
+  "blut-notify:0.3.0-alpha.1:"
+  "blut-dsl:0.3.0-alpha.1:crates/blut-dsl/Cargo.toml"
+  "blut-tui:0.3.0-alpha.1:crates/blut-tui/Cargo.toml"
   "blut-graph-core:0.3.0:crates/blut-graph-core/Cargo.toml"
 )
 

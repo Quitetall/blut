@@ -96,6 +96,59 @@ now point at the records' current numbers. What is left: plain-text
 data — an SDK test fixture exported from a cookbook, and recorded graph-runtime
 evidence — still carries non-federated numbers verbatim.
 
+## General runner (#146)
+
+Run, admit, queue and contain any host command; see docs/GENERAL_RUNNER.md.
+The foundation (shared types, seams and a hidden CLI surface) is in.
+
+### #137
+
+Generic command nodes: any host command as a plan node, `blut run`, `--keep-going`.
+
+Status: planned
+
+### #138
+
+A resource broker that admits CPU, RAM, GPU, IO and named pools all-or-nothing and queues instead of refusing, across processes.
+
+Status: planned
+
+### #139
+
+Ambient admission rules (load, free RAM, a busy GPU, a free-disk floor), each with a limit and a reason.
+
+Status: planned
+
+### #141
+
+Duration estimates from run history, and queue finish estimates.
+
+Status: planned
+
+### #142
+
+Pause and resume through the cgroup freezer; queued and paused work survives a reboot.
+
+Status: planned
+
+### #143
+
+A content-addressed node cache over inputs, toolchain and declared environment, with pluggable stores.
+
+Status: planned
+
+### #144
+
+Per-node placement: local, SSH or P2P, admitted under the same rules.
+
+Status: planned
+
+### #145
+
+A read-only queue snapshot (`blut queue --json`) and a dashboard in the sidecars.
+
+Status: planned
+
 ## Explicitly not planned
 
 These are charter decisions (ADR 0034), not gaps:

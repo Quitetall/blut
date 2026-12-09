@@ -615,6 +615,43 @@ the defaulted `CloudQueue::{renew, release, refusals}`, and
 `CloudSubmitter::{with_pickup_timeout, with_job_record}`. `cli::run_from` runs
 the CLI on an explicit argument list.
 
+## General runner
+
+The general runner's public surface (docs/GENERAL_RUNNER.md). Hidden or
+unstable until the release that ships it.
+
+### Command nodes (#137)
+
+To be documented when #137 lands.
+
+### Resource broker (#138)
+
+To be documented when #138 lands.
+
+### Admission rules (#139)
+
+To be documented when #139 lands.
+
+### Estimates (#141)
+
+To be documented when #141 lands.
+
+### Pause and resume (#142)
+
+To be documented when #142 lands.
+
+### Node cache (#143)
+
+To be documented when #143 lands.
+
+### Multi-host execution (#144)
+
+To be documented when #144 lands.
+
+### Queue snapshot (#145)
+
+To be documented when #145 lands.
+
 ## Preview surface (targeted for the 1.0 contract)
 
 The current `0.3.0-alpha.1` line is a development preview, not a semver-stable

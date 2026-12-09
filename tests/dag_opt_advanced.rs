@@ -1114,6 +1114,7 @@ fn compiled_graph(nodes: &[(&str, &str, Option<i32>)], edges: &[(u32, u32)]) -> 
                 timeout: None,
                 priority: *priority,
                 pure: false,
+                ..Default::default()
             })
             .collect(),
         edges: edges.to_vec(),
@@ -1138,6 +1139,7 @@ fn speculation_discard_plan() -> CompiledPlan {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             },
             SpecNode {
                 stage: "record_order".into(),
@@ -1146,6 +1148,7 @@ fn speculation_discard_plan() -> CompiledPlan {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             },
             SpecNode {
                 stage: "record_speculative_after".into(),
@@ -1154,6 +1157,7 @@ fn speculation_discard_plan() -> CompiledPlan {
                 timeout: None,
                 priority: None,
                 pure: true,
+                ..Default::default()
             },
         ],
         edges: vec![(1, 2)],
@@ -1181,6 +1185,7 @@ fn pipeline_plan(case: PipelineCase) -> CompiledPlan {
             timeout: None,
             priority: None,
             pure: false,
+            ..Default::default()
         }],
         edges: Vec::new(),
         expansions: vec![MapSpec {
@@ -1196,6 +1201,7 @@ fn pipeline_plan(case: PipelineCase) -> CompiledPlan {
                     // PlanSpec v1 rejects pure map templates. The child stage's
                     // PIPELINE_INPUT_SAFE const is the independent certificate.
                     pure: false,
+                    ..Default::default()
                 }],
                 edges: Vec::new(),
                 expansions: Vec::new(),
@@ -1224,6 +1230,7 @@ fn pipeline_with_running_sibling_plan() -> CompiledPlan {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             },
             SpecNode {
                 stage: "pipeline_parent".into(),
@@ -1232,6 +1239,7 @@ fn pipeline_with_running_sibling_plan() -> CompiledPlan {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             },
         ],
         edges: Vec::new(),
@@ -1246,6 +1254,7 @@ fn pipeline_with_running_sibling_plan() -> CompiledPlan {
                     timeout: None,
                     priority: None,
                     pure: false,
+                    ..Default::default()
                 }],
                 edges: Vec::new(),
                 expansions: Vec::new(),

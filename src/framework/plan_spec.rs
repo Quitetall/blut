@@ -55,7 +55,7 @@ type ResolvedNodes = Vec<(
 /// execution-control, NOT computation: they are NOT part of a node's cache key
 /// (which is over stage code + args + input), so adding them never invalidates a
 /// cached artifact. Omitted `args` default to JSON `null` (the declarative path).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpecNode {
     /// Stage name — must resolve via [`Registry::find_erased_stage`].
@@ -83,6 +83,30 @@ pub struct SpecNode {
     /// `Stage::SPECULATION_SAFE`; neither side can authorize speculation alone.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pure: bool,
+    /// General runner (#138): what the node needs from the host before it may
+    /// start. Admission metadata only: never in the cache key or canonical
+    /// args, and omitted from the wire when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<blut_types::admission::ResourceNeeds>,
+    /// General runner (#144): where the node may run (`local`, `ssh:h1,h2`,
+    /// `p2p` or `auto`). Never in the cache key; omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<blut_types::admission::NodeLaunch>,
+    /// General runner (#143): `never` turns caching off for this node. Never
+    /// in the cache key; omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<blut_types::admission::CachePolicy>,
+}
+
+impl SpecNode {
+    /// A node running `stage` with `args` and every optional knob unset.
+    pub fn new(stage: impl Into<String>, args: serde_json::Value) -> Self {
+        Self {
+            stage: stage.into(),
+            args,
+            ..Self::default()
+        }
+    }
 }
 
 /// A control dependency distinct from typed data edges (ADR 0102).
@@ -473,6 +497,11 @@ impl PlanSpec {
                 timeout: n.timeout,
                 priority: n.priority,
                 pure: n.pure,
+                control: crate::framework::plan::NodeControl {
+                    needs: n.needs.clone(),
+                    launch: n.launch.clone(),
+                    cache: n.cache,
+                },
             })
             .collect();
         plan.apply_execution_overrides(&overrides);
@@ -738,6 +767,7 @@ mod tests {
                     timeout: None,
                     priority: None,
                     pure: false,
+                    ..Default::default()
                 },
                 SpecNode {
                     stage: "spec_a_to_b".into(),
@@ -746,6 +776,7 @@ mod tests {
                     timeout: None,
                     priority: None,
                     pure: false,
+                    ..Default::default()
                 },
             ],
             edges: vec![(0, 1)],
@@ -766,6 +797,7 @@ mod tests {
                     timeout: None,
                     priority: None,
                     pure: false,
+                    ..Default::default()
                 },
                 SpecNode {
                     stage: target.into(),
@@ -774,6 +806,7 @@ mod tests {
                     timeout: None,
                     priority: None,
                     pure: false,
+                    ..Default::default()
                 },
             ],
             edges: Vec::new(),
@@ -934,6 +967,7 @@ mod tests {
             timeout: None,
             priority: None,
             pure: false,
+            ..Default::default()
         });
         spec.nodes.push(SpecNode {
             stage: "spec_a_to_b".into(),
@@ -942,6 +976,7 @@ mod tests {
             timeout: None,
             priority: None,
             pure: false,
+            ..Default::default()
         });
         spec.edges = vec![(1, 3), (2, 3)];
 
@@ -977,6 +1012,7 @@ mod tests {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             }],
             edges: vec![],
             expansions: Vec::new(),
@@ -1050,6 +1086,7 @@ mod tests {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             }],
             edges: vec![],
             expansions: Vec::new(),
@@ -1087,6 +1124,7 @@ mod tests {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             }],
             edges: vec![],
             expansions: Vec::new(),
@@ -1102,6 +1140,7 @@ mod tests {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             }],
             edges: vec![],
             expansions: Vec::new(),
@@ -1119,6 +1158,7 @@ mod tests {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             }],
             edges: vec![],
             expansions: Vec::new(),
@@ -1157,6 +1197,7 @@ mod tests {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             }],
             edges: vec![],
             expansions: Vec::new(),
@@ -1184,6 +1225,7 @@ mod tests {
                     timeout: None,
                     priority: None,
                     pure: false,
+                    ..Default::default()
                 },
                 SpecNode {
                     stage: "spec_make_a".into(),
@@ -1192,6 +1234,7 @@ mod tests {
                     timeout: None,
                     priority: None,
                     pure: false,
+                    ..Default::default()
                 },
             ],
             edges: vec![(0, 1)],
@@ -1255,6 +1298,7 @@ mod tests {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             }],
             edges: vec![],
             expansions: vec![MapSpec {
@@ -1268,6 +1312,7 @@ mod tests {
                         timeout: None,
                         priority: None,
                         pure: false,
+                        ..Default::default()
                     }],
                     edges: vec![],
                     expansions: Vec::new(),
@@ -1305,6 +1350,7 @@ mod tests {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             }],
             edges: vec![],
             expansions: vec![MapSpec {
@@ -1318,6 +1364,7 @@ mod tests {
                         timeout: None,
                         priority: None,
                         pure: false,
+                        ..Default::default()
                     }],
                     edges: vec![],
                     expansions: Vec::new(),
@@ -1350,6 +1397,7 @@ mod tests {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             }],
             edges: vec![],
             expansions: vec![MapSpec {
@@ -1363,6 +1411,7 @@ mod tests {
                         timeout: None,
                         priority: None,
                         pure: false,
+                        ..Default::default()
                     }],
                     edges: vec![],
                     expansions: Vec::new(),
@@ -1408,6 +1457,7 @@ mod tests {
                     timeout: None,
                     priority: None,
                     pure: false,
+                    ..Default::default()
                 }],
                 edges: vec![],
                 expansions: Vec::new(),
@@ -1423,6 +1473,45 @@ mod tests {
             Err(e) => panic!("expected BadMap, got {e:?}"),
             Ok(_) => panic!("expected BadMap, got Ok"),
         }
+    }
+
+    #[test]
+    fn node_needs_launch_and_cache_stay_out_of_the_cache_identity() {
+        use blut_types::admission::{CachePolicy, ResourceNeeds};
+        let reg = toy_registry();
+        let plain = linear_spec().compile(&reg).unwrap();
+        let mut spec = linear_spec();
+        spec.nodes[0].needs = Some(ResourceNeeds::new().with_cpu_millis(4000));
+        spec.nodes[1].cache = Some(CachePolicy::Never);
+        let declared = spec.compile(&reg).unwrap();
+        assert_eq!(plain.nodes.len(), declared.nodes.len());
+        for (a, b) in plain.nodes.iter().zip(&declared.nodes) {
+            assert_eq!(a.canon_args, b.canon_args, "needs never reach the args");
+            assert_eq!(a.partition, b.partition);
+        }
+        assert_eq!(
+            declared.nodes[0]
+                .control
+                .needs
+                .as_ref()
+                .map(|n| n.cpu_millis),
+            Some(4000)
+        );
+        assert_eq!(declared.nodes[1].control.cache, Some(CachePolicy::Never));
+        assert_eq!(plain.nodes[0].control, Default::default());
+    }
+
+    #[test]
+    fn unset_node_knobs_serialize_byte_identically() {
+        let json = serde_json::to_string(&linear_spec()).unwrap();
+        for key in ["\"needs\"", "\"launch\"", "\"cache\""] {
+            assert!(
+                !json.contains(key),
+                "{key} must be omitted when unset: {json}"
+            );
+        }
+        let reparsed: PlanSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(serde_json::to_string(&reparsed).unwrap(), json);
     }
 
     #[test]

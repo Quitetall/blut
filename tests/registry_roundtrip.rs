@@ -72,6 +72,7 @@ fn valid_spec(min_rows: u64) -> PlanSpec {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             },
             SpecNode {
                 stage: "check_jsonl".into(),
@@ -80,6 +81,7 @@ fn valid_spec(min_rows: u64) -> PlanSpec {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             },
         ],
         edges: vec![(0, 1)],
@@ -158,6 +160,7 @@ fn registry_roundtrip() {
             timeout: None,
             priority: None,
             pure: false,
+            ..Default::default()
         }],
         edges: vec![],
         condition_gates: Vec::new(),

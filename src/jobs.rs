@@ -48,13 +48,23 @@ pub fn new_job_id() -> String {
 
 /// Lifecycle state for one job. Persisted as a single-word file so
 /// `lamu-train jobs` doesn't need to parse JSON to filter.
+///
+/// `Queued` and `Paused` are display states of a live job (general runner,
+/// #138 and #142): [`list_jobs`] derives them from a `running` job's status
+/// stream and pause records. The on-disk state file is never written with
+/// either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum JobState {
     Running,
     Done,
     Failed,
     Cancelled,
+    /// Live, but every waiting node is held by host admission.
+    Queued,
+    /// Live, with paused nodes.
+    Paused,
 }
 
 impl JobState {
@@ -64,6 +74,8 @@ impl JobState {
             Self::Done => "done",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Queued => "queued",
+            Self::Paused => "paused",
         }
     }
     pub fn parse_label(s: &str) -> Option<Self> {
@@ -72,8 +84,15 @@ impl JobState {
             "done" => Some(Self::Done),
             "failed" => Some(Self::Failed),
             "cancelled" => Some(Self::Cancelled),
+            "queued" => Some(Self::Queued),
+            "paused" => Some(Self::Paused),
             _ => None,
         }
+    }
+
+    /// The job's driver may still be working on it: running, queued or paused.
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Running | Self::Queued | Self::Paused)
     }
 }
 
@@ -399,7 +418,13 @@ fn progress_from_line(line: &str) -> Option<Progress> {
 /// can hold EITHER format depending on the launch path, so consumers
 /// parse tolerantly.
 pub fn read_status_lines(job_id: &str) -> Result<Vec<String>> {
-    let path = paths::job_dir(job_id)?.join("status.jsonl");
+    read_status_lines_at(&paths::job_dir(job_id)?)
+}
+
+/// [`read_status_lines`] for a job directory given by path. Unlike
+/// `paths::job_dir`, it never creates the directory.
+pub fn read_status_lines_at(job_dir: &Path) -> Result<Vec<String>> {
+    let path = job_dir.join("status.jsonl");
     let mut out = Vec::new();
     for p in [path.with_extension("jsonl.1"), path] {
         if !p.exists() {
@@ -516,6 +541,11 @@ fn summarize(id: &str) -> JobSummary {
         JobState::Failed
     } else {
         reconcile_liveness(on_disk_state, pid)
+    };
+    let state = if on_disk_state == JobState::Running && state == JobState::Running {
+        live_display_state(id)
+    } else {
+        state
     };
     JobSummary {
         id: id.to_string(),
@@ -898,9 +928,90 @@ fn stop_slurm_jobs(job_id: &str) {
 /// placed in ([`record_systemd_unit`]).
 const SYSTEMD_UNITS_FILE: &str = "systemd_units";
 
+/// Display state of a job whose on-disk state is `running` and whose driver
+/// is alive: `paused` when it has paused nodes, `queued` when no node runs or
+/// is paused and some unfinished node is held by host admission, otherwise
+/// `running`. Display only; never written to the state file.
+fn live_display_state(id: &str) -> JobState {
+    if crate::pause::paused_nodes(id).is_ok_and(|nodes| !nodes.is_empty()) {
+        return JobState::Paused;
+    }
+    let Ok(jobs_dir) = paths::jobs_dir() else {
+        return JobState::Running;
+    };
+    let job_dir = jobs_dir.join(id);
+    let Some(plan) = crate::framework::graph::PlanGraph::read_from(&job_dir) else {
+        return JobState::Running;
+    };
+    let lines = read_status_lines_at(&job_dir).unwrap_or_default();
+    let observed = crate::framework::graph::fold_job(&plan, &lines);
+    use crate::framework::graph::NodeStatus;
+    let active = observed
+        .iter()
+        .any(|o| matches!(o.status, Some(NodeStatus::Running | NodeStatus::Paused)));
+    let held = observed
+        .iter()
+        .any(|o| !o.holds.is_empty() && !o.status.is_some_and(NodeStatus::is_terminal));
+    if !active && held {
+        JobState::Queued
+    } else {
+        JobState::Running
+    }
+}
+
+/// What the current task is doing for a job: the job directory, and the plan
+/// node when the executor runs one ([`in_node`]).
+#[derive(Clone, Debug)]
+struct JobScope {
+    job_dir: PathBuf,
+    node: Option<NodeScope>,
+}
+
+/// The plan node a task runs (general runner): its index, queue class, the
+/// systemd slice it must run in and its declared host needs. Containment
+/// reads it when it places a process (`LocalSystemd::spawn_contained_with`).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeScope {
+    /// Plan node index (topo position).
+    pub node_idx: u32,
+    /// Queue class of the launch.
+    pub class: blut_types::admission::QueueClass,
+    /// The systemd slice the node's processes must run in, when the launch
+    /// maps one. A slice-bearing node never runs outside it (fail closed).
+    pub slice: Option<String>,
+    /// The node's declared host needs.
+    pub needs: Option<blut_types::admission::ResourceNeeds>,
+}
+
+impl NodeScope {
+    /// Node `node_idx` in `class`, with no slice and no needs.
+    pub fn new(node_idx: u32, class: blut_types::admission::QueueClass) -> Self {
+        Self {
+            node_idx,
+            class,
+            slice: None,
+            needs: None,
+        }
+    }
+
+    /// Set (or clear) the slice.
+    pub fn with_slice(mut self, slice: Option<String>) -> Self {
+        self.slice = slice;
+        self
+    }
+
+    /// Set (or clear) the needs.
+    pub fn with_needs(mut self, needs: Option<blut_types::admission::ResourceNeeds>) -> Self {
+        self.needs = needs;
+        self
+    }
+}
+
 tokio::task_local! {
-    /// The job directory of the work running on this task ([`in_job`]).
-    static JOB_DIR: PathBuf;
+    /// The job (and node) of the work running on this task ([`in_job`],
+    /// [`in_node`]).
+    static JOB_SCOPE: JobScope;
 }
 
 /// Run `fut` as work of the job in `job_dir`. While it runs, every process
@@ -914,13 +1025,70 @@ tokio::task_local! {
 /// its process from a task of its own (`tokio::spawn`) wraps that task's
 /// future in this too: a task does not inherit it.
 pub async fn in_job<F: std::future::Future>(job_dir: PathBuf, fut: F) -> F::Output {
-    JOB_DIR.scope(job_dir, fut).await
+    JOB_SCOPE
+        .scope(
+            JobScope {
+                job_dir,
+                node: None,
+            },
+            fut,
+        )
+        .await
+}
+
+/// [`in_job`] for one plan node: also makes `scope` the
+/// [`current_node_scope`] while `fut` runs. The executor runs every local
+/// stage attempt this way.
+pub async fn in_node<F: std::future::Future>(
+    job_dir: PathBuf,
+    scope: NodeScope,
+    fut: F,
+) -> F::Output {
+    JOB_SCOPE
+        .scope(
+            JobScope {
+                job_dir,
+                node: Some(scope),
+            },
+            fut,
+        )
+        .await
 }
 
 /// The job directory [`in_job`] set for the current task, if any.
 #[cfg(target_os = "linux")]
 pub(crate) fn current_job_dir() -> Option<PathBuf> {
-    JOB_DIR.try_with(Clone::clone).ok()
+    JOB_SCOPE.try_with(|scope| scope.job_dir.clone()).ok()
+}
+
+/// The plan node [`in_node`] set for the current task, if any.
+pub fn current_node_scope() -> Option<NodeScope> {
+    JOB_SCOPE
+        .try_with(|scope| scope.node.clone())
+        .ok()
+        .flatten()
+}
+
+/// The id (job directory name) of the job the current task works for, if any.
+pub fn current_job_id() -> Option<String> {
+    JOB_SCOPE
+        .try_with(|scope| {
+            scope
+                .job_dir
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .ok()
+        .flatten()
+}
+
+/// A `systemctl` command: the program is `$BLUT_SYSTEMCTL` when set and
+/// non-empty (a test shim), else `systemctl` from `PATH`.
+pub(crate) fn systemctl_command() -> std::process::Command {
+    let program = std::env::var_os("BLUT_SYSTEMCTL")
+        .filter(|program| !program.is_empty())
+        .unwrap_or_else(|| "systemctl".into());
+    std::process::Command::new(program)
 }
 
 /// The `Description=` of a systemd unit recorded for the job in `job_dir`:
@@ -962,6 +1130,55 @@ pub fn record_systemd_unit(job_dir: &Path, unit: &str) -> Result<()> {
     writeln!(f, "{unit}").map_err(|source| TrainError::Io { path, source })
 }
 
+/// File listing `<node idx> <unit>`, one per line: which plan node each
+/// recorded systemd unit belongs to ([`record_systemd_unit_for_node`]).
+const SYSTEMD_UNITS_BY_NODE_FILE: &str = "systemd_units_by_node";
+
+/// Record that `unit` (with or without `.service`) runs plan node `node_idx`
+/// of the job in `job_dir`, once. Recorded next to [`record_systemd_unit`].
+pub fn record_systemd_unit_for_node(job_dir: &Path, node_idx: u32, unit: &str) -> Result<()> {
+    let unit = unit.strip_suffix(".service").unwrap_or(unit);
+    if !valid_unit_name(unit) {
+        return Err(TrainError::other(format!(
+            "not a unit name BLUT gives a stage: {unit:?}"
+        )));
+    }
+    let line = format!("{node_idx} {unit}");
+    let path = job_dir.join(SYSTEMD_UNITS_BY_NODE_FILE);
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    if existing.lines().any(|l| l == line) {
+        return Ok(());
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|source| TrainError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    use std::io::Write;
+    writeln!(f, "{line}").map_err(|source| TrainError::Io { path, source })
+}
+
+/// The systemd units recorded for node `node_idx` of `job_id`, without the
+/// `.service` suffix.
+pub fn systemd_units_for_node(job_id: &str, node_idx: u32) -> Result<Vec<String>> {
+    let path = paths::jobs_dir()?
+        .join(job_id)
+        .join(SYSTEMD_UNITS_BY_NODE_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(body) => Ok(body
+            .lines()
+            .filter_map(|l| l.trim().split_once(' '))
+            .filter(|(idx, unit)| idx.parse::<u32>() == Ok(node_idx) && valid_unit_name(unit))
+            .map(|(_, unit)| unit.to_string())
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(source) => Err(TrainError::Io { path, source }),
+    }
+}
+
 /// A unit name as `LocalSystemd::spawn_contained` makes them: `[A-Za-z0-9_-]`
 /// only. Anything else in the record is skipped, never passed to `systemctl`.
 fn valid_unit_name(unit: &str) -> bool {
@@ -998,13 +1215,24 @@ pub fn systemd_unit_names(job_id: &str) -> Result<Vec<String>> {
 /// asked (no user bus): then no user unit can be running here either, which
 /// is why the resume check does not block on that error.
 pub fn live_systemd_units(job_id: &str) -> Result<Vec<String>> {
-    let names = systemd_unit_names(job_id)?;
+    live_units_among(job_id, systemd_unit_names(job_id)?)
+}
+
+/// [`live_systemd_units`] restricted to the units recorded for plan node
+/// `node_idx` ([`record_systemd_unit_for_node`]).
+pub fn live_systemd_units_for_node(job_id: &str, node_idx: u32) -> Result<Vec<String>> {
+    live_units_among(job_id, systemd_units_for_node(job_id, node_idx)?)
+}
+
+/// Which of `names` (unit names without `.service`) still run for `job_id`,
+/// as `<name>.service`. See [`live_systemd_units`].
+fn live_units_among(job_id: &str, names: Vec<String>) -> Result<Vec<String>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
     let description = systemd_unit_description(&paths::jobs_dir()?.join(job_id));
     let services: Vec<String> = names.iter().map(|n| format!("{n}.service")).collect();
-    let out = std::process::Command::new("systemctl")
+    let out = systemctl_command()
         .args([
             "--user",
             "show",
@@ -1103,7 +1331,7 @@ pub fn cancel_systemd_units(job_id: &str) -> Result<Vec<String>> {
     if live.is_empty() {
         return Ok(live);
     }
-    let mut stop = std::process::Command::new("systemctl")
+    let mut stop = systemctl_command()
         .args(["--user", "stop", "--"])
         .args(&live)
         .stdin(std::process::Stdio::null())

@@ -616,6 +616,7 @@ fn node(stage: &str, args: serde_json::Value) -> SpecNode {
         timeout: None,
         priority: None,
         pure: false,
+        ..Default::default()
     }
 }
 

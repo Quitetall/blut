@@ -141,6 +141,7 @@ pub enum StageError {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum PlanError {
     #[error("plan has no nodes")]
     Empty,
@@ -208,6 +209,57 @@ pub enum PlanError {
     DuplicateEdge { from: u32, to: u32 },
     #[error("plan: {0}")]
     Other(String),
+    /// A node was held by host admission longer than the launch's `--wait`
+    /// (general runner, #138). `blut plan run` and `blut run` exit 75 on it.
+    #[error(
+        "node {node_idx} ({stage}) not admitted within {}: {}",
+        fmt_waited(waited),
+        join_holds(holds)
+    )]
+    NotAdmitted {
+        node_idx: usize,
+        stage: String,
+        waited: std::time::Duration,
+        holds: Vec<blut_types::admission::HoldReason>,
+    },
+    /// Under `--keep-going`, one or more nodes failed and the independent
+    /// branches ran to completion (general runner, #137). Each failure's text
+    /// is in its `StageFailed` event.
+    #[error("{} node(s) failed: {}; {not_run} not run", failed.len(), join_failed(failed))]
+    NodesFailed {
+        failed: Vec<(usize, String)>,
+        not_run: usize,
+    },
+}
+
+fn fmt_waited(waited: &std::time::Duration) -> String {
+    let ms = waited.as_millis();
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{:.1}s", waited.as_secs_f64())
+    }
+}
+
+fn join_holds(holds: &[blut_types::admission::HoldReason]) -> String {
+    if holds.is_empty() {
+        return "no hold reason recorded".to_string();
+    }
+    holds
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn join_failed(failed: &[(usize, String)]) -> String {
+    failed
+        .iter()
+        .map(|(idx, stage)| format!("{idx} {stage}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[derive(Debug, thiserror::Error)]

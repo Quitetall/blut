@@ -76,6 +76,7 @@ pub fn job_lineage(job_id: &str) -> Result<Vec<LineageNode>> {
                 stage_name,
                 invocation_key: _,
                 content_id,
+                tier: _,
             } => {
                 let n = ensure_node(&mut by_idx, node_idx, &stage_name);
                 n.cached = true;

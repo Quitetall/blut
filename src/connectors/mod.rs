@@ -418,6 +418,7 @@ mod tests {
             timeout: None,
             priority: None,
             pure: false,
+            ..Default::default()
         };
         let tool = serde_json::json!({ "tool": "true" });
         // object → fetch → store: ObjectRef → DatasetRef → ObjectRef. Kind-checks.

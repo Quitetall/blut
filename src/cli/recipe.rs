@@ -404,6 +404,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Registry, cmd: RecipeComm
                                 crate::registry_db::parse_pointer_uri(&name)
                                     .map(|ptr| format!("plan.{ptr}"))
                             }),
+                            super::launch_options::LaunchOptions::default().resolve()?,
                         )
                         .await;
                         if let Some(mesh) = mesh {
@@ -788,6 +789,7 @@ pub(super) fn prepare_one_partitioned_recipe(
         tenant,
         None,
         tenant_admission,
+        super::launch_options::LaunchOptions::default().resolve()?,
     )?;
     Ok(PreparedPartitionedRecipeLaunch {
         launch,
@@ -849,6 +851,7 @@ async fn run_one_recipe_resolved(
         sync_io,
         tenant,
         experiment,
+        super::launch_options::LaunchOptions::default().resolve()?,
     )
     .await
     .map(|job_id| (job_id, persisted_args, input_fingerprint))
@@ -1075,6 +1078,8 @@ pub(super) struct PreparedRecipeLaunch {
     device_index: Option<usize>,
     #[cfg(feature = "cloud")]
     cloud: Option<super::cloud::CloudRun>,
+    /// General-runner launch options, recorded in `launch.json`.
+    launch: super::launch_options::LaunchOptions,
 }
 
 impl PreparedRecipeLaunch {
@@ -1112,6 +1117,7 @@ impl PreparedRecipeLaunch {
             device_index,
             #[cfg(feature = "cloud")]
             cloud,
+            launch,
         } = self;
 
         // The cloud queue is reached before anything is written for the job,
@@ -1137,30 +1143,25 @@ impl PreparedRecipeLaunch {
         let runs_here = cloud.is_none();
         #[cfg(not(feature = "cloud"))]
         let runs_here = true;
-        let _tenant_reservation = if runs_here {
-            Some(
-                tenant_admission
-                    .reserve(&footprint, crate::broker::admission::DEFAULT_FLOOR_GIB)
-                    .map_err(|reason| anyhow!("recipe '{name}' admission refused: {reason}"))?,
-            )
-        } else {
-            None
-        };
-
-        let holder = format!("blut-recipe:{job_id}");
-        let lock = if runs_here {
-            Some(
-                match device_index {
-                    Some(dev) => {
-                        scheduler_lock::acquire_exclusive_device(dev, holder, LockKind::Training)
-                    }
-                    None => scheduler_lock::acquire_exclusive(holder, LockKind::Training),
-                }
-                .map_err(|error| anyhow!("acquire_exclusive: {error}"))?,
-            )
-        } else {
-            None
-        };
+        let super::launch_admission::LaunchGuards {
+            reservation: _tenant_reservation,
+            lock,
+        } = super::launch_admission::reserve_and_lock(super::launch_admission::LaunchLockRequest {
+            runs_here,
+            tenant_admission: &tenant_admission,
+            footprint: &footprint,
+            device_index,
+            holder: format!("blut-recipe:{job_id}"),
+            launch: &launch,
+        })
+        .map_err(|error| match error {
+            super::launch_admission::LaunchLockError::Admission(reason) => {
+                anyhow!("recipe '{name}' admission refused: {reason}")
+            }
+            super::launch_admission::LaunchLockError::Lock(error) => {
+                anyhow!("acquire_exclusive: {error}")
+            }
+        })?;
 
         // Preparation may wait behind an outer scheduler, so it must not leave
         // an orphan job directory merely by computing an admission witness.
@@ -1236,6 +1237,21 @@ impl PreparedRecipeLaunch {
             persist_plan_graph_as(&plan, &job_dir, &name);
         } else {
             persist_plan_graph(&plan, &job_dir);
+        }
+        // The general runner's resume records: the PlanSpec a `plan run` job
+        // ran, and how the job was launched. Best-effort, like the graph.
+        if let Some(spec) = &launch.resume_spec {
+            match serde_json::to_vec_pretty(spec) {
+                Ok(body) => {
+                    if let Err(e) = std::fs::write(job_dir.join("planspec.json"), body) {
+                        tracing::warn!("write planspec.json for {job_id}: {e}");
+                    }
+                }
+                Err(e) => tracing::warn!("encode planspec.json for {job_id}: {e}"),
+            }
+        }
+        if let Err(e) = launch.persist(&job_dir) {
+            tracing::warn!("write launch.json for {job_id}: {e:#}");
         }
         // `ctx` owns the private preparation witness, so `execute_plan`
         // dispatches this exact post-DCE plan/profile without resolving again.
@@ -1415,8 +1431,13 @@ pub(super) fn prepare_compiled_plan_launch(
     tenant: crate::tenant::Tenant,
     experiment: Option<String>,
     tenant_admission: std::sync::Arc<crate::broker::tenant_quota::TenantAdmission>,
+    launch: super::launch_options::LaunchOptions,
 ) -> Result<PreparedRecipeLaunch> {
     use crate::framework::ExecCtx;
+    let mut plan = plan;
+    if let Some(needs) = &launch.default_needs {
+        plan.apply_default_needs(needs);
+    }
 
     refuse_unplaced_local_launch(name, launch_target)?;
 
@@ -1448,7 +1469,8 @@ pub(super) fn prepare_compiled_plan_launch(
 
     let job_id = crate::jobs::new_job_id();
     let job_dir = crate::paths::jobs_dir()?.join(&job_id);
-    let mut ctx = ExecCtx::new(job_dir.clone())
+    let mut ctx = launch
+        .apply(ExecCtx::new(job_dir.clone()))
         .with_tenant(tenant.clone())
         .with_sync_io(sync_io);
     if let Some(budget) = tenant_admission
@@ -1533,6 +1555,7 @@ pub(super) fn prepare_compiled_plan_launch(
         device_index,
         #[cfg(feature = "cloud")]
         cloud,
+        launch,
     })
 }
 
@@ -1632,6 +1655,7 @@ pub(super) async fn launch_compiled_plan(
     sync_io: bool,
     tenant: crate::tenant::Tenant,
     experiment: Option<String>,
+    launch: super::launch_options::LaunchOptions,
 ) -> Result<String> {
     let tenant_admission = std::sync::Arc::new(
         crate::broker::tenant_quota::TenantAdmission::prepare(tenant.clone())
@@ -1651,6 +1675,7 @@ pub(super) async fn launch_compiled_plan(
         tenant,
         experiment,
         tenant_admission,
+        launch,
     )?
     .execute()
     .await
@@ -1977,6 +2002,8 @@ mod launch_refusal_tests {
             "LAMU_TRAIN_JOBS_DIR",
             "LAMU_TRAIN_DATA_DIR",
             "XDG_DATA_HOME",
+            "BLUT_BROKER_CONFIG",
+            "BLUT_ADMISSION_DIR",
         ];
         let prev: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
         // SAFETY: TEST_ENV_LOCK serializes env mutation; restored below.
@@ -1984,6 +2011,8 @@ mod launch_refusal_tests {
             std::env::set_var("LAMU_TRAIN_JOBS_DIR", td.path().join("jobs"));
             std::env::set_var("LAMU_TRAIN_DATA_DIR", td.path().join("data"));
             std::env::set_var("XDG_DATA_HOME", td.path().join("xdg"));
+            std::env::set_var("BLUT_BROKER_CONFIG", td.path().join("absent-broker.toml"));
+            std::env::set_var("BLUT_ADMISSION_DIR", td.path().join("admission"));
         }
         let held = crate::scheduler_lock::acquire_exclusive(
             "test-holder",
@@ -2008,6 +2037,7 @@ mod launch_refusal_tests {
             false,
             crate::tenant::Tenant::default(),
             None,
+            crate::cli::launch_options::LaunchOptions::default(),
         )
         .await;
         let jobs = crate::jobs::list_jobs();
@@ -2061,13 +2091,15 @@ mod pointer_launch_identity_tests {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let td = tempfile::tempdir().unwrap();
-        let vars: [(&'static str, std::path::PathBuf); 6] = [
+        let vars: [(&'static str, std::path::PathBuf); 8] = [
             ("LAMU_TRAIN_JOBS_DIR", td.path().join("jobs")),
             ("LAMU_TRAIN_DATA_DIR", td.path().join("data")),
             ("XDG_DATA_HOME", td.path().join("xdg-data")),
             ("XDG_CACHE_HOME", td.path().join("xdg-cache")),
             ("BLUT_NO_CONTAIN", "1".into()),
             ("CUDA_VISIBLE_DEVICES", std::path::PathBuf::new()),
+            ("BLUT_BROKER_CONFIG", td.path().join("absent-broker.toml")),
+            ("BLUT_ADMISSION_DIR", td.path().join("admission")),
         ];
         let _env = EnvRestore(
             vars.iter()
@@ -2097,6 +2129,7 @@ mod pointer_launch_identity_tests {
             false,
             crate::tenant::Tenant::default(),
             Some("plan.prod".into()),
+            crate::cli::launch_options::LaunchOptions::default(),
         )
         .await
         .expect("the pointer launch runs");

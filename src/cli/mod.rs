@@ -13,7 +13,6 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::scheduler_lock::{self, LockKind};
 use crate::{
     jobs::{self, JobState},
     paths,
@@ -290,6 +289,26 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Run a host command, or a command DAG file, as a plan (general runner,
+    /// #137).
+    #[command(hide = true)]
+    Run(run_cmd::RunArgs),
+    /// The host queue (general runner, #138-#145).
+    #[command(hide = true)]
+    Queue {
+        #[command(subcommand)]
+        cmd: queue::QueueCommand,
+    },
+    /// Pause a job, or one node of it (general runner, #142).
+    #[command(hide = true)]
+    Pause(pause::PauseArgs),
+    /// Resume a paused job or node (general runner, #142).
+    #[command(hide = true)]
+    Unpause(pause::UnpauseArgs),
+    /// Run one plan node sent from another host (general runner, #144).
+    /// Internal: invoked over SSH, never by hand.
+    #[command(hide = true)]
+    NodeExec(node_exec::NodeExecArgs),
     /// A cargo-style EXTERNAL subcommand (ADR 0083): `blut <cmd> …` with no
     /// built-in match execs `blut-<cmd>` from PATH with the remaining args — the
     /// seam by which `blut web`/`blut notify` (and eventually `blut tui`) route
@@ -435,6 +454,9 @@ enum PlanCommand {
         /// "would this launch?" without spending the machine on finding out.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+        /// General-runner launch options (hidden until the runner ships).
+        #[command(flatten)]
+        launch: launch_options::LaunchFlags,
     },
     /// Publish a `.json` PlanSpec to the deployment registry (ADR 0085):
     /// typecheck fail-closed, then store an immutable fingerprint-keyed row.
@@ -1201,19 +1223,32 @@ fn install_code_identity(reg: &crate::framework::Registry) {
 /// the cookbooks it ships and passes them here). This is the library seam that
 /// keeps the engine domain-agnostic; the engine crate itself has no binary.
 /// No cockpit attached — `blut tui` execs the `blut-tui` sidecar from PATH.
+///
+/// An error that carries a [`CliExit`] (a usage error, a node the host did not
+/// admit) is printed here and the process exits with its code; every other
+/// error is returned unchanged.
 pub async fn run(reg: crate::framework::Registry) -> Result<()> {
     run_with_tui(reg, None).await
 }
 
 /// [`run`] with an optional in-process cockpit (see [`TuiHook`]).
 pub async fn run_with_tui(reg: crate::framework::Registry, tui: Option<TuiHook>) -> Result<()> {
-    run_parsed(reg, tui, None).await
+    let result = run_parsed(reg, tui, None).await;
+    // run_parsed has returned, so every drop inside it has run.
+    if let Err(err) = &result
+        && let Some(code) = exit::cli_exit_in(err)
+    {
+        eprintln!("Error: {err:?}");
+        std::process::exit(code);
+    }
+    result
 }
 
 /// [`run`] with an explicit argument list instead of the process's own
 /// (`args[0]` is the program name, as in `std::env::args`). For binaries that
 /// rewrite their arguments, and for tests that drive the CLI in a child
-/// process.
+/// process. It never exits the process: a usage error, or any error carrying
+/// an exit code, is returned; read the code with [`exit_code_of`].
 pub async fn run_from<I, T>(reg: crate::framework::Registry, args: I) -> Result<()>
 where
     I: IntoIterator<Item = T>,
@@ -1238,9 +1273,22 @@ async fn run_parsed(
     // ADR 0112: the built-in `connectors` cookbook so an integration graph
     // (`blut recipe declare s3_roundtrip.json`) resolves + kind-checks.
     crate::connectors::register(&mut reg);
+    crate::commands::register(&mut reg);
     install_code_identity(&reg);
     let cli = match args {
-        Some(args) => Cli::parse_from(args),
+        Some(args) => match Cli::try_parse_from(args) {
+            Ok(cli) => cli,
+            Err(error) => {
+                use clap::error::ErrorKind;
+                return match error.kind() {
+                    ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                        error.print().ok();
+                        Ok(())
+                    }
+                    _ => Err(CliExit::new(exit::EXIT_USAGE, error.render())),
+                };
+            }
+        },
         None => Cli::parse(),
     };
     let result = match cli.command {
@@ -1324,6 +1372,11 @@ async fn run_parsed(
             }
         },
         Some(Command::Update { check, yes }) => run_update(check, yes),
+        Some(Command::Run(args)) => run_cmd::run(&reg, args).await,
+        Some(Command::Queue { cmd }) => queue::run(&reg, cmd).await,
+        Some(Command::Pause(args)) => pause::pause(args),
+        Some(Command::Unpause(args)) => pause::unpause(args),
+        Some(Command::NodeExec(args)) => node_exec::run(&reg, args).await,
         Some(Command::External(argv)) => run_external(argv),
         // Bare invocation: a binary with an attached cockpit opens it (the
         // cookbook binaries); the bare engine prints help — interactive mode
@@ -2018,6 +2071,7 @@ mod registry_completion_cli_tests {
                     sync_io,
                     tenant,
                     dry_run,
+                    ..
                 },
         }) = cli.command
         else {
@@ -2317,7 +2371,17 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
             }
             let job_dir =
                 paths::job_dir(&job_id).with_context(|| format!("resolve job dir for {job_id}"))?;
-            let marker = RecipeMarker::read_from(&job_dir)?;
+            let marker = match RecipeMarker::read_from(&job_dir) {
+                Ok(marker) => marker,
+                // A `plan run` or `blut run` job records its PlanSpec instead.
+                Err(err) if job_dir.join("planspec.json").is_file() => {
+                    return plan_resume_spec::resume(reg, &job_id, &job_dir, err).await;
+                }
+                Err(err) => return Err(err),
+            };
+            let launch = launch_options::LaunchOptions::from_persisted(&job_dir)?
+                .unwrap_or_default()
+                .resolve()?;
             let tenant = crate::jobs::read_tenant(&job_id)
                 .with_context(|| format!("read tenant for {job_id}"))?;
             let source_args = marker.source_args.as_ref().unwrap_or(&marker.args).clone();
@@ -2394,7 +2458,7 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
                 &marker.name,
             )?;
 
-            let mut ctx = ExecCtx::new(job_dir.clone());
+            let mut ctx = launch.apply(ExecCtx::new(job_dir.clone()));
             ctx = ctx
                 .with_tenant(tenant.clone())
                 .with_sync_io(sync_io)
@@ -2467,32 +2531,26 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
             let runs_here = cloud.is_none();
             #[cfg(not(feature = "cloud"))]
             let runs_here = true;
-            let _tenant_reservation = if runs_here {
-                Some(
-                    tenant_admission
-                        .reserve(&footprint, crate::broker::admission::DEFAULT_FLOOR_GIB)
-                        .map_err(|reason| {
-                            anyhow!("resume '{}' admission refused: {reason}", marker.name)
-                        })?,
-                )
-            } else {
-                None
-            };
-
             // GPU lock — same arbitration as initial runs. Without
             // this, two resumes (or a resume + a fresh recipe run)
             // on the same machine could both touch the GPU.
-            let lock = if runs_here {
-                Some(
-                    scheduler_lock::acquire_exclusive(
-                        format!("blut-resume:{job_id}"),
-                        LockKind::Training,
-                    )
-                    .map_err(|e| anyhow!("acquire_exclusive: {e}"))?,
-                )
-            } else {
-                None
-            };
+            let launch_admission::LaunchGuards {
+                reservation: _tenant_reservation,
+                lock,
+            } = launch_admission::reserve_and_lock(launch_admission::LaunchLockRequest {
+                runs_here,
+                tenant_admission: &tenant_admission,
+                footprint: &footprint,
+                device_index: None,
+                holder: format!("blut-resume:{job_id}"),
+                launch: &launch,
+            })
+            .map_err(|error| match error {
+                launch_admission::LaunchLockError::Admission(reason) => {
+                    anyhow!("resume '{}' admission refused: {reason}", marker.name)
+                }
+                launch_admission::LaunchLockError::Lock(e) => anyhow!("acquire_exclusive: {e}"),
+            })?;
 
             crate::jobs::write_state(&job_id, JobState::Running)
                 .with_context(|| format!("write Running state for {job_id}"))?;
@@ -2623,7 +2681,9 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
             sync_io,
             tenant,
             dry_run,
+            launch,
         } => {
+            let launch = launch_options::LaunchOptions::from_flags(&launch)?;
             let text = std::fs::read_to_string(&spec)
                 .with_context(|| format!("read PlanSpec {}", spec.display()))?;
             // The SAME gate `check` and `publish` use. A plan that typechecks
@@ -2653,6 +2713,7 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
                 );
                 return Ok(());
             }
+            let launch = launch.with_resume_spec(accepted.spec.clone()).resolve()?;
             let job_id = recipe::launch_compiled_plan(
                 reg,
                 &accepted.spec.name,
@@ -2671,8 +2732,10 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
                 sync_io,
                 tenant,
                 None,
+                launch,
             )
-            .await?;
+            .await
+            .map_err(exit::plan_exit)?;
             println!(
                 "launched {job_id}  (plan {}, fingerprint {})",
                 accepted.spec.name, accepted.fingerprint
@@ -4017,6 +4080,15 @@ mod registry_export;
 mod stale;
 mod study;
 use stale::*;
+mod exit;
+pub use exit::{CliExit, exit_code_of};
+mod launch_admission;
+pub(crate) mod launch_options;
+mod node_exec;
+mod pause;
+mod plan_resume_spec;
+mod queue;
+mod run_cmd;
 
 #[cfg(test)]
 mod launcher_refusal_tests;

@@ -623,7 +623,8 @@ pub(super) async fn run_hpo(
     // admission witness for both initial and runtime-injected trials.
     let job_id = crate::jobs::new_job_id();
     let job_dir = crate::paths::jobs_dir()?.join(&job_id);
-    let mut ctx = ExecCtx::new(job_dir.clone());
+    let launch = super::launch_options::LaunchOptions::default().resolve()?;
+    let mut ctx = launch.apply(ExecCtx::new(job_dir.clone()));
     ctx = ctx.with_tenant(tenant.clone());
     ctx = ctx.with_sync_io(sync_io);
 
@@ -954,27 +955,38 @@ pub(super) async fn run_hpo(
     // Admission gate on a SINGLE trial's footprint — the executor's per-stage
     // memory admission gates concurrency ACROSS trials, so the box can't OOM
     // even with the full fan-out in flight (memory-admission, unchanged).
-    let _tenant_reservation =
-        match tenant_admission.reserve(&footprint, crate::broker::admission::DEFAULT_FLOOR_GIB) {
-            Ok(reservation) => reservation,
-            Err(reason) => {
-                crate::python_kill::unbind_current_job();
-                let _ = crate::jobs::write_state(&job_id, JobState::Failed);
-                return Err(anyhow!("hpo '{name}' admission refused: {reason}"));
-            }
-        };
-    let lock =
-        match scheduler_lock::acquire_exclusive(format!("blut-hpo:{job_id}"), LockKind::Training) {
-            Ok(l) => l,
-            Err(e) => {
-                crate::python_kill::unbind_current_job();
-                let _ = crate::jobs::write_state(&job_id, JobState::Failed);
-                return Err(anyhow!("acquire_exclusive: {e}"));
-            }
-        };
+    let super::launch_admission::LaunchGuards {
+        reservation: _tenant_reservation,
+        lock,
+    } = match super::launch_admission::reserve_and_lock(
+        super::launch_admission::LaunchLockRequest {
+            runs_here: true,
+            tenant_admission: &tenant_admission,
+            footprint: &footprint,
+            device_index: None,
+            holder: format!("blut-hpo:{job_id}"),
+            launch: &launch,
+        },
+    ) {
+        Ok(guards) => guards,
+        Err(error) => {
+            crate::python_kill::unbind_current_job();
+            let _ = crate::jobs::write_state(&job_id, JobState::Failed);
+            return Err(match error {
+                super::launch_admission::LaunchLockError::Admission(reason) => {
+                    anyhow!("hpo '{name}' admission refused: {reason}")
+                }
+                super::launch_admission::LaunchLockError::Lock(e) => {
+                    anyhow!("acquire_exclusive: {e}")
+                }
+            });
+        }
+    };
     eprintln!("job    {job_id}");
     eprintln!("dir    {}", job_dir.display());
-    eprintln!("lock   {}", lock.path().display());
+    if let Some(lock) = &lock {
+        eprintln!("lock   {}", lock.path().display());
+    }
 
     persist_plan_graph(&plan, &job_dir);
     let result = crate::framework::execute_plan(plan, ctx).await;

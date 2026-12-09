@@ -362,6 +362,12 @@ pub struct StageContext {
     /// `None` for stages that do not opt in, remote attempts, and fused or
     /// pipelined execution.
     pub checkpoint: Option<crate::framework::stage_checkpoint::CheckpointSlot>,
+    /// The node's declared host needs (general runner, #138), from the plan
+    /// node's `needs` or `--default-needs`. `None` when nothing declared them.
+    /// Execution policy only: never part of the cache key.
+    pub needs: Option<blut_types::admission::ResourceNeeds>,
+    /// The queue class the job was launched in (`--class`).
+    pub class: blut_types::admission::QueueClass,
 }
 
 impl StageContext {
@@ -402,6 +408,8 @@ impl StageContext {
             attempt: 1,
             resume_from: None,
             checkpoint: None,
+            needs: None,
+            class: blut_types::admission::QueueClass::Interactive,
         }
     }
 
@@ -440,6 +448,8 @@ impl StageContext {
             attempt: 1,
             resume_from: None,
             checkpoint: None,
+            needs: None,
+            class: blut_types::admission::QueueClass::Interactive,
         }
     }
 
@@ -674,6 +684,25 @@ pub trait Stage: Send + Sync + 'static {
     /// doesn't re-execute just because its upstream was retrained.
     const DETERMINISTIC: bool = true;
 
+    /// The stage's execution semantics (general runner; docs/GENERAL_RUNNER.md):
+    /// determinism, effect and partiality, which decide whether the optimizer
+    /// may drop, fuse, speculate or rerun it. `None` (the default) means
+    /// [`StageSemantics::legacy`]`(DETERMINISTIC)`: pure and atomic, as every
+    /// stage was before.
+    ///
+    /// A stage that sets `SEMANTICS` must also set
+    /// [`DETERMINISTIC`](Self::DETERMINISTIC) so that `DETERMINISTIC ==
+    /// (determinism == Deterministic)`: downstream cache identity still keys on
+    /// `DETERMINISTIC`. Debug builds assert the two agree.
+    const SEMANTICS: Option<blut_types::semantics::StageSemantics> = None;
+
+    /// Whether the stage reports invocation identity outside its args
+    /// ([`cache_extras`](Self::cache_extras)): input file digests, environment
+    /// digests, toolchain versions. The executor then resolves the extras
+    /// before its cache lookup and folds them into the cache key. Default
+    /// false: the key is the args alone, as before.
+    const RESOLVES_CACHE_EXTRAS: bool = false;
+
     /// Execution-boundary declaration consumed by optimizer policy.
     ///
     /// Default `Opaque` preserves the normal per-stage executor boundary. A
@@ -874,6 +903,50 @@ pub trait Stage: Send + Sync + 'static {
     /// stages keep it. A cookbook stage overrides to check script-exists, the
     /// recipe↔script arg contract, free disk, etc.
     async fn preflight(&self, _args: &Self::Args) -> Result<(), StageError> {
+        Ok(())
+    }
+
+    /// The semantics of this invocation. Default: [`SEMANTICS`](Self::SEMANTICS),
+    /// else [`StageSemantics::legacy`](blut_types::semantics::StageSemantics::legacy)
+    /// of [`DETERMINISTIC`](Self::DETERMINISTIC).
+    fn semantics(&self, _args: &Self::Args) -> blut_types::semantics::StageSemantics {
+        Self::SEMANTICS
+            .unwrap_or_else(|| blut_types::semantics::StageSemantics::legacy(Self::DETERMINISTIC))
+    }
+
+    /// A short human label for this node in graphs and queue views (a command
+    /// node shows its command). Default `None`: the stage name is shown.
+    fn node_label(&self, _args: &Self::Args) -> Option<String> {
+        None
+    }
+
+    /// Invocation identity outside the args, folded into the cache key when
+    /// [`RESOLVES_CACHE_EXTRAS`](Self::RESOLVES_CACHE_EXTRAS) is set. Runs on a
+    /// blocking thread before the cache lookup. Environment values must be
+    /// digests, never raw values. Default: none.
+    fn cache_extras(
+        &self,
+        _args: &Self::Args,
+    ) -> crate::framework::invocation_identity::NodeCacheExtras {
+        crate::framework::invocation_identity::NodeCacheExtras::default()
+    }
+
+    /// Whether this invocation's output may be cached at all. `false` makes
+    /// the executor skip both the lookup and the insert. Default `true`.
+    fn cacheable(&self, _args: &Self::Args) -> bool {
+        true
+    }
+
+    /// Called on a cache hit, before the node is reported skipped: put the
+    /// cached artifact's effects back where the stage expects them (a
+    /// command's output files, say). Runs on a blocking thread. An error is
+    /// logged and the node runs as a miss. Default: nothing to restore.
+    fn restore_on_hit(
+        &self,
+        _args: &Self::Args,
+        _artifact: &ErasedArtifact,
+        _stage_dir: &std::path::Path,
+    ) -> Result<(), StageError> {
         Ok(())
     }
 
@@ -1223,6 +1296,45 @@ pub trait StageDyn: Send + Sync + 'static {
     /// compiling and get no slot.
     fn checkpoint_slot_erased(&self, _args: &serde_json::Value) -> bool {
         false
+    }
+
+    /// Erased [`Stage::semantics`]. Undecodable args give the legacy
+    /// semantics of [`deterministic`](Self::deterministic).
+    fn semantics_erased(&self, _args: &serde_json::Value) -> blut_types::semantics::StageSemantics {
+        blut_types::semantics::StageSemantics::legacy(self.deterministic())
+    }
+
+    /// Erased [`Stage::node_label`]. Undecodable args give `None`.
+    fn node_label_erased(&self, _args: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    /// Erased [`Stage::RESOLVES_CACHE_EXTRAS`].
+    fn resolves_cache_extras(&self) -> bool {
+        false
+    }
+
+    /// Erased [`Stage::cache_extras`]. Undecodable args give no extras.
+    fn cache_extras_erased(
+        &self,
+        _args: &serde_json::Value,
+    ) -> crate::framework::invocation_identity::NodeCacheExtras {
+        crate::framework::invocation_identity::NodeCacheExtras::default()
+    }
+
+    /// Erased [`Stage::cacheable`]. Undecodable args give `true`.
+    fn cacheable_erased(&self, _args: &serde_json::Value) -> bool {
+        true
+    }
+
+    /// Erased [`Stage::restore_on_hit`]. Undecodable args give `Ok(())`.
+    fn restore_on_hit_erased(
+        &self,
+        _args: &serde_json::Value,
+        _artifact: &ErasedArtifact,
+        _stage_dir: &std::path::Path,
+    ) -> Result<(), StageError> {
+        Ok(())
     }
 
     /// Erased [`Stage::placement`]. Args that do not deserialize are
@@ -1751,6 +1863,55 @@ impl<S: Stage> StageDyn for S {
         serde_json::from_value::<S::Args>(args.clone())
             .map(|typed| self.checkpoint_slot(&typed))
             .unwrap_or(false)
+    }
+
+    fn semantics_erased(&self, args: &serde_json::Value) -> blut_types::semantics::StageSemantics {
+        let s = serde_json::from_value::<S::Args>(args.clone())
+            .map(|typed| Stage::semantics(self, &typed))
+            .unwrap_or_else(|_| blut_types::semantics::StageSemantics::legacy(S::DETERMINISTIC));
+        debug_assert_eq!(
+            s.determinism == blut_types::semantics::Determinism::Deterministic,
+            S::DETERMINISTIC,
+            "stage {}: SEMANTICS.determinism disagrees with DETERMINISTIC",
+            S::NAME
+        );
+        s
+    }
+
+    fn node_label_erased(&self, args: &serde_json::Value) -> Option<String> {
+        let typed = serde_json::from_value::<S::Args>(args.clone()).ok()?;
+        Stage::node_label(self, &typed)
+    }
+
+    fn resolves_cache_extras(&self) -> bool {
+        S::RESOLVES_CACHE_EXTRAS
+    }
+
+    fn cache_extras_erased(
+        &self,
+        args: &serde_json::Value,
+    ) -> crate::framework::invocation_identity::NodeCacheExtras {
+        serde_json::from_value::<S::Args>(args.clone())
+            .map(|typed| Stage::cache_extras(self, &typed))
+            .unwrap_or_default()
+    }
+
+    fn cacheable_erased(&self, args: &serde_json::Value) -> bool {
+        serde_json::from_value::<S::Args>(args.clone())
+            .map(|typed| Stage::cacheable(self, &typed))
+            .unwrap_or(true)
+    }
+
+    fn restore_on_hit_erased(
+        &self,
+        args: &serde_json::Value,
+        artifact: &ErasedArtifact,
+        stage_dir: &std::path::Path,
+    ) -> Result<(), StageError> {
+        match serde_json::from_value::<S::Args>(args.clone()) {
+            Ok(typed) => Stage::restore_on_hit(self, &typed, artifact, stage_dir),
+            Err(_) => Ok(()),
+        }
     }
 
     fn placement_erased(&self, args: &serde_json::Value) -> StagePlacement {

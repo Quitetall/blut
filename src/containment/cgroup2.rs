@@ -407,6 +407,7 @@ mod tests {
             // Zero would mean "default"; this is as close to no swap as a
             // knob gets, so the hog dies instead of paging out.
             swap_max: Some(1024 * 1024),
+            ..Default::default()
         };
         let run = |script: &str, unit: &str| {
             CgroupV2Direct
@@ -474,6 +475,7 @@ mod tests {
             mem_max: Some(256 * 1024 * 1024),
             mem_high: None,
             swap_max: None,
+            ..Default::default()
         };
         let run = crate::jobs::in_job(job_dir.clone(), async {
             CgroupV2Direct.wrap_command(
@@ -579,6 +581,7 @@ mod tests {
             mem_max: Some(4 * 1024 * 1024 * 1024),
             mem_high: None,
             swap_max: None,
+            ..Default::default()
         };
 
         let result = write_caps_or_cleanup(&cgdir, &caps);

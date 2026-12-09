@@ -4,4 +4,41 @@
 # break still fails the gate. Record why in CHANGELOG.md.
 #
 # crate	baseline	lint	item (as cargo-semver-checks prints it, before " in ")
-blut	0.2.0-alpha.1	enum_marked_non_exhaustive	enum WireMessage
+
+# FND
+
+# P137
+
+# P138-ledger
+
+# P138-exec
+
+# P138-slices
+
+# P139-rules
+
+# P142-pause
+
+# P143-cache
+
+# P141-history
+
+# P145-reader
+
+# P144-ssh
+
+# P144-mesh
+
+# P143-cmd
+
+# P143-s3
+
+# P142-durable
+
+# P141-estimate
+
+# P144-route
+
+# P145-ui
+
+# REL-blut

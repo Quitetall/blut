@@ -309,6 +309,7 @@ mod tests {
             mem_max: Some(8 * 1024 * 1024 * 1024),
             mem_high: None,
             swap_max: None,
+            ..Default::default()
         };
         let wr = be
             .wrap_command(

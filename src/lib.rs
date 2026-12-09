@@ -40,6 +40,7 @@ pub mod cli;
 /// object store. Gated behind the `cloud` feature (which implies `p2p`).
 #[cfg(feature = "cloud")]
 pub mod cloud;
+pub mod commands;
 pub mod config;
 pub mod connectors;
 pub mod containment;
@@ -50,6 +51,8 @@ pub mod datasets_db;
 pub mod error;
 pub mod experiment_registry;
 pub mod framework;
+pub(crate) mod fslock;
+pub mod host_identity;
 pub mod hpo;
 mod human_duration;
 pub mod jobs;
@@ -62,9 +65,11 @@ pub mod model_registry;
 pub mod p2p;
 
 pub mod paths;
+pub mod pause;
 pub mod policy;
 pub mod protocol;
 pub mod python_kill;
+pub mod queue;
 /// Highly-available scheduler state via embedded Raft (ADR 0106) — leader
 /// election plus replicated dispatch decisions, so losing the coordinator
 /// mid-DAG cannot lose the in-flight table or re-dispatch running work.
@@ -85,6 +90,7 @@ pub mod sensor;
 pub mod sensord;
 pub mod sla;
 pub mod spec;
+pub(crate) mod ssh;
 pub mod tenant;
 pub mod trigger;
 pub mod trust;

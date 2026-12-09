@@ -47,6 +47,8 @@ fn speculative_admission_request() -> AdmissionRequest {
         resources: vec![Resource::Cpu, Resource::Network, Resource::Disk],
         gpu: Some(crate::broker::gpu::GpuRequest::default()),
         memory_gib: 3,
+        host_needs: blut_types::admission::ResourceNeeds::default(),
+        host_label: None,
     }
 }
 
@@ -161,6 +163,8 @@ fn speculative_admission_preserves_ordinary_heterogeneous_vram_device() {
             exclusive: true,
         }),
         memory_gib: 0,
+        host_needs: blut_types::admission::ResourceNeeds::default(),
+        host_label: None,
     };
     let ordinary = AdmissionRequest {
         resources: Vec::new(),
@@ -170,6 +174,8 @@ fn speculative_admission_preserves_ordinary_heterogeneous_vram_device() {
             exclusive: true,
         }),
         memory_gib: 0,
+        host_needs: blut_types::admission::ResourceNeeds::default(),
+        host_label: None,
     };
     let ordinary_demands = HashMap::from([(7, ordinary.clone())]);
 
@@ -362,6 +368,13 @@ fn dag_opt_advanced_gate_pipeline_cancel_after_cache_rename_rolls_back_before_li
         dispatch_policy: None,
         #[cfg(feature = "p2p")]
         execution_adapter: None,
+        job_id: String::new(),
+        host_admission: None,
+        class: blut_types::admission::QueueClass::Interactive,
+        admission_wait: None,
+        node_slice: None,
+        remote: None,
+        admission_notify: Arc::new(tokio::sync::Notify::new()),
     };
 
     let parent_key = InvocationKey::from_digest(ContentHash::of_bytes(b"pipeline-parent-key"));
@@ -482,6 +495,13 @@ fn ordinary_speculation_cache_insert_is_the_cancellation_linearization_point() {
         dispatch_policy: None,
         #[cfg(feature = "p2p")]
         execution_adapter: None,
+        job_id: String::new(),
+        host_admission: None,
+        class: blut_types::admission::QueueClass::Interactive,
+        admission_wait: None,
+        node_slice: None,
+        remote: None,
+        admission_notify: Arc::new(tokio::sync::Notify::new()),
     };
 
     let child_key =
@@ -596,6 +616,13 @@ fn speculative_external_reference_succeeds_without_portable_cache() {
         dispatch_policy: None,
         #[cfg(feature = "p2p")]
         execution_adapter: None,
+        job_id: String::new(),
+        host_admission: None,
+        class: blut_types::admission::QueueClass::Interactive,
+        admission_wait: None,
+        node_slice: None,
+        remote: None,
+        admission_notify: Arc::new(tokio::sync::Notify::new()),
     };
 
     let key = InvocationKey::from_digest(ContentHash::of_bytes(b"external-speculative-key"));

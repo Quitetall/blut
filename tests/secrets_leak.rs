@@ -63,6 +63,7 @@ fn plaintext_absent_from_all_four_surfaces() {
             timeout: None,
             priority: None,
             pure: false,
+            ..Default::default()
         }],
         edges: vec![],
         condition_gates: Vec::new(),

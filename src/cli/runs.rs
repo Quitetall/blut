@@ -361,7 +361,8 @@ pub(super) fn run_jobs(json: bool) -> Result<()> {
         let pid = j
             .pid
             .or_else(|| {
-                (j.state == JobState::Running)
+                j.state
+                    .is_live()
                     .then(|| jobs::live_driver(&j.id))
                     .flatten()
             })

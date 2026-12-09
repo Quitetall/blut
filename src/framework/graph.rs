@@ -36,6 +36,14 @@ pub struct PlanGraphNode {
     pub stage_name: String,
     /// A compact one-line digest of the node's args (top-level scalars).
     pub args_summary: String,
+    /// The stage's human label for this node (`Stage::node_label`), when it
+    /// gives one. Omitted when unset, so a legacy plan.json is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The node's declared host needs (general runner, #138). Omitted when
+    /// unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<blut_types::admission::ResourceNeeds>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,6 +119,7 @@ pub fn summarize_args(args: &Value) -> String {
 /// A node's runtime status, derived from the status stream + graph topology.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum NodeStatus {
     /// Has an upstream dependency that has not finished.
     Pending,
@@ -132,6 +141,11 @@ pub enum NodeStatus {
     NotSelected,
     /// Never ran because an upstream node was killed/failed.
     Pruned,
+    /// Paused (general runner, #142). Not terminal.
+    Paused,
+    /// Will not run because an upstream node failed under `--keep-going`
+    /// (general runner, #137). Terminal.
+    UpstreamFailed,
 }
 
 impl NodeStatus {
@@ -147,6 +161,8 @@ impl NodeStatus {
             NodeStatus::Killed => "killed",
             NodeStatus::NotSelected => "not_selected",
             NodeStatus::Pruned => "pruned",
+            NodeStatus::Paused => "paused",
+            NodeStatus::UpstreamFailed => "upstream_failed",
         }
     }
     fn is_terminal_good(self) -> bool {
@@ -155,11 +171,14 @@ impl NodeStatus {
     fn is_terminal_bad(self) -> bool {
         matches!(
             self,
-            NodeStatus::Killed | NodeStatus::Failed | NodeStatus::Pruned
+            NodeStatus::Killed
+                | NodeStatus::Failed
+                | NodeStatus::Pruned
+                | NodeStatus::UpstreamFailed
         )
     }
 
-    fn is_terminal(self) -> bool {
+    pub(crate) fn is_terminal(self) -> bool {
         self.is_terminal_good() || self.is_terminal_bad() || self == NodeStatus::NotSelected
     }
 }
@@ -188,6 +207,12 @@ pub struct GraphNode {
     pub cache_hit: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hpo: Option<HpoNodeInfo>,
+    /// Why the node is held: the first hold reason's text (general runner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
+    /// The host the node was placed on (general runner, #144).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 /// The full job graph snapshot.
@@ -201,14 +226,31 @@ pub struct GraphSnapshot {
     pub condition_gates: Vec<PlanGraphConditionGate>,
 }
 
-/// Per-node accumulator while folding the status stream.
-#[derive(Default, Clone)]
-struct Obs {
-    status: Option<NodeStatus>,
-    input_hash: Option<String>,
-    output_hash: Option<String>,
-    elapsed_secs: Option<f64>,
-    cache_hit: bool,
+/// What the status stream says about one node, folded by [`fold_job`].
+#[derive(Default, Clone, Debug)]
+pub(crate) struct NodeObservation {
+    /// Live status; `None` when no event names the node yet.
+    pub status: Option<NodeStatus>,
+    pub input_hash: Option<String>,
+    pub output_hash: Option<String>,
+    pub elapsed_secs: Option<f64>,
+    pub cache_hit: bool,
+    /// Current hold reasons (replaced by each `stage_held`, cleared on
+    /// `stage_admitted`).
+    pub holds: Vec<blut_types::admission::HoldReason>,
+    /// Host from the last `stage_placed`.
+    pub host: Option<String>,
+    /// Write time (`at_ms`) of the last `stage_begin`.
+    pub begin_at_ms: Option<u64>,
+    /// Write time of the last `stage_admitted`.
+    pub admit_at_ms: Option<u64>,
+    /// Write time of the terminal `stage_end` / `stage_failed` / `stage_skipped`.
+    pub end_at_ms: Option<u64>,
+    /// Grant from the last `stage_admitted`.
+    pub grant: Option<blut_types::admission::NodeResources>,
+    /// The last progress payload: a `stage_step` update, or a `telemetry`
+    /// line that names the node.
+    pub last_telemetry: Option<Value>,
 }
 
 fn dur_secs(v: &Value) -> Option<f64> {
@@ -221,11 +263,20 @@ fn dur_secs(v: &Value) -> Option<f64> {
     Some(secs + nanos / 1e9)
 }
 
+/// Fold a job's status.jsonl lines into one [`NodeObservation`] per plan node.
+///
+/// The arms follow the executor's real event order: `stage_begin` is emitted
+/// before host admission, so a held node has already begun (`Running`), then
+/// reads `Blocked` while `stage_held`, and `Running` again on `stage_admitted`.
+pub(crate) fn fold_job(plan: &PlanGraph, lines: &[String]) -> Vec<NodeObservation> {
+    fold_status(lines, plan.nodes.len())
+}
+
 /// Fold the raw status.jsonl lines into a per-node observation table. Each line
 /// is a `StageEvent` JSON object keyed by topo `node_idx`. Last-write-wins for
 /// the live status; terminal states are never downgraded by a later event.
-fn fold_status(lines: &[String], n_nodes: usize) -> Vec<Obs> {
-    let mut obs = vec![Obs::default(); n_nodes];
+fn fold_status(lines: &[String], n_nodes: usize) -> Vec<NodeObservation> {
+    let mut obs = vec![NodeObservation::default(); n_nodes];
     for line in lines {
         let Ok(ev) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -249,6 +300,7 @@ fn fold_status(lines: &[String], n_nodes: usize) -> Vec<Obs> {
         let reattempt = matches!(kind, "stage_begin" | "stage_skipped")
             && matches!(o.status, Some(NodeStatus::Failed | NodeStatus::Killed));
         let terminal = terminal && !reattempt;
+        let at_ms = ev.get("at_ms").and_then(Value::as_u64);
         match kind {
             "stage_begin" => {
                 if let Some(h) = ev.get("input_hash").and_then(|v| v.as_str()) {
@@ -256,11 +308,60 @@ fn fold_status(lines: &[String], n_nodes: usize) -> Vec<Obs> {
                 }
                 if !terminal {
                     o.status = Some(NodeStatus::Running);
+                    o.begin_at_ms = at_ms.or(o.begin_at_ms);
                 }
             }
             "stage_step" | "stage_retrying" => {
                 if !terminal {
                     o.status = Some(NodeStatus::Running);
+                }
+                if kind == "stage_step"
+                    && let Some(update) = ev.get("update")
+                {
+                    o.last_telemetry = Some(update.clone());
+                }
+            }
+            "telemetry" => {
+                o.last_telemetry = Some(ev.clone());
+            }
+            "stage_held" => {
+                if !terminal {
+                    o.status = Some(NodeStatus::Blocked);
+                    o.holds = ev
+                        .get("hold")
+                        .cloned()
+                        .and_then(|h| serde_json::from_value(h).ok())
+                        .unwrap_or_default();
+                }
+            }
+            "stage_admitted" => {
+                if !terminal {
+                    o.status = Some(NodeStatus::Running);
+                    o.holds.clear();
+                    o.grant = ev
+                        .get("grant")
+                        .cloned()
+                        .and_then(|g| serde_json::from_value(g).ok());
+                    o.admit_at_ms = at_ms;
+                }
+            }
+            "stage_paused" => {
+                if !terminal {
+                    o.status = Some(NodeStatus::Paused);
+                }
+            }
+            "stage_resumed" => {
+                if !terminal {
+                    o.status = Some(NodeStatus::Running);
+                }
+            }
+            "stage_upstream_failed" if !terminal => {
+                o.status = Some(NodeStatus::UpstreamFailed);
+                o.end_at_ms = at_ms;
+            }
+            "stage_placed" => {
+                if let Some(host) = ev.get("host").and_then(Value::as_str) {
+                    o.host = Some(host.to_string());
                 }
             }
             "stage_blocked" => {
@@ -273,6 +374,7 @@ fn fold_status(lines: &[String], n_nodes: usize) -> Vec<Obs> {
             // downgrade a node (e.g. a stray stage_skipped flipping Done→Skipped).
             "stage_end" if !terminal => {
                 o.status = Some(NodeStatus::Done);
+                o.end_at_ms = at_ms;
                 if let Some(h) = ev.get("content_id").and_then(|v| v.as_str()) {
                     o.output_hash = Some(h.to_string());
                 }
@@ -283,6 +385,7 @@ fn fold_status(lines: &[String], n_nodes: usize) -> Vec<Obs> {
             "stage_skipped" if !terminal => {
                 o.status = Some(NodeStatus::Skipped);
                 o.cache_hit = true;
+                o.end_at_ms = at_ms;
                 if let Some(h) = ev.get("content_id").and_then(|v| v.as_str()) {
                     o.output_hash = Some(h.to_string());
                 }
@@ -296,6 +399,7 @@ fn fold_status(lines: &[String], n_nodes: usize) -> Vec<Obs> {
                 } else {
                     NodeStatus::Failed
                 });
+                o.end_at_ms = at_ms;
             }
             "stage_pruned" if !terminal => {
                 o.status = Some(NodeStatus::NotSelected);
@@ -314,7 +418,7 @@ pub fn graph_snapshot(job_id: &str) -> Result<GraphSnapshot, String> {
         .ok_or_else(|| format!("job '{job_id}' has no plan.json (pre-v0.20 run?)"))?;
     let n = plan.nodes.len();
     let lines = crate::jobs::read_status_lines(job_id).unwrap_or_default();
-    let obs = fold_status(&lines, n);
+    let obs = fold_job(&plan, &lines);
 
     // Optional HPO attribution: trial-of-topo → overlay per node. Index the
     // trials by id ONCE (O(trials)) so the per-node lookup is O(1) — a linear
@@ -394,6 +498,8 @@ pub fn graph_snapshot(job_id: &str) -> Result<GraphSnapshot, String> {
                 elapsed_secs: o.elapsed_secs,
                 cache_hit: o.cache_hit,
                 hpo: hpo_for(i),
+                held_by: o.holds.first().map(ToString::to_string),
+                host: o.host,
             }
         })
         .collect();
@@ -414,6 +520,142 @@ mod tests {
 
     fn lines(evs: &[Value]) -> Vec<String> {
         evs.iter().map(|v| v.to_string()).collect()
+    }
+
+    /// One status line exactly as the writer emits it, stamped at `at_ms`.
+    fn written(event: crate::framework::status::StageEvent, at_ms: u64) -> String {
+        serde_json::to_string(
+            &crate::framework::status::HostedEvent::new(None, event).with_at_ms(at_ms),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn fold_follows_begin_held_admitted_end() {
+        use crate::framework::status::StageEvent;
+        use blut_types::admission::{HoldKind, HoldReason, NodeResources};
+        let hold = vec![
+            HoldReason::new("load", HoldKind::Ambient)
+                .with_current(9.0)
+                .with_limit("<=", 4.0),
+        ];
+        let begin = written(
+            StageEvent::StageBegin {
+                node_idx: 0,
+                stage_name: "a".into(),
+                input_hash: crate::framework::artifact::ContentHash::of_bytes(b""),
+                input_content_ids: Vec::new(),
+            },
+            10,
+        );
+        let held = written(
+            StageEvent::StageHeld {
+                node_idx: 0,
+                stage_name: "a".into(),
+                hold: hold.clone(),
+            },
+            11,
+        );
+        let admitted = written(
+            StageEvent::StageAdmitted {
+                node_idx: 0,
+                stage_name: "a".into(),
+                waited_ms: 5,
+                grant: Some(NodeResources::new().with_gpu_devices(vec![1])),
+            },
+            16,
+        );
+
+        let o = fold_status(std::slice::from_ref(&begin), 1);
+        assert_eq!(o[0].status, Some(NodeStatus::Running), "a begun node runs");
+        assert_eq!(o[0].begin_at_ms, Some(10));
+
+        let o = fold_status(&[begin.clone(), held.clone()], 1);
+        assert_eq!(o[0].status, Some(NodeStatus::Blocked));
+        assert_eq!(o[0].holds, hold);
+        assert_eq!(o[0].begin_at_ms, Some(10), "a hold keeps the begin time");
+
+        let o = fold_status(&[begin.clone(), held.clone(), admitted.clone()], 1);
+        assert_eq!(o[0].status, Some(NodeStatus::Running));
+        assert!(o[0].holds.is_empty(), "admission clears the holds");
+        assert_eq!(o[0].admit_at_ms, Some(16));
+        assert_eq!(
+            o[0].grant.as_ref().map(|g| g.gpu_devices.clone()),
+            Some(vec![1])
+        );
+
+        let end = lines(&[
+            json!({"kind":"stage_end","node_idx":0,"stage_name":"a","content_id":"bb","elapsed":{"secs":1,"nanos":0},"at_ms":20}),
+        ]);
+        let mut all = vec![begin, held, admitted];
+        all.extend(end);
+        let o = fold_status(&all, 1);
+        assert_eq!(o[0].status, Some(NodeStatus::Done));
+        assert_eq!(o[0].end_at_ms, Some(20));
+    }
+
+    #[test]
+    fn fold_pause_upstream_failed_and_placement_arms() {
+        use crate::framework::status::StageEvent;
+        let paused = written(
+            StageEvent::StagePaused {
+                node_idx: 0,
+                stage_name: "a".into(),
+                reason: Some("by hand".into()),
+            },
+            1,
+        );
+        let resumed = written(
+            StageEvent::StageResumed {
+                node_idx: 0,
+                stage_name: "a".into(),
+                paused_ms: 4,
+            },
+            5,
+        );
+        let upstream_failed = written(
+            StageEvent::StageUpstreamFailed {
+                node_idx: 1,
+                stage_name: "b".into(),
+                upstream_idx: 0,
+            },
+            7,
+        );
+        let placed = written(
+            StageEvent::StagePlaced {
+                node_idx: 2,
+                stage_name: "c".into(),
+                target: "ssh".into(),
+                host: Some("worker-1".into()),
+            },
+            8,
+        );
+
+        let o = fold_status(std::slice::from_ref(&paused), 3);
+        assert_eq!(o[0].status, Some(NodeStatus::Paused));
+        let o = fold_status(&[paused, resumed], 3);
+        assert_eq!(o[0].status, Some(NodeStatus::Running));
+
+        let late_begin = lines(&[json!({"kind":"stage_begin","node_idx":1,"stage_name":"b"})]);
+        let o = fold_status(&[vec![upstream_failed], late_begin].concat(), 3);
+        assert_eq!(o[1].status, Some(NodeStatus::UpstreamFailed), "terminal");
+        assert_eq!(o[1].end_at_ms, Some(7));
+
+        let o = fold_status(&[placed], 3);
+        assert_eq!(o[2].host.as_deref(), Some("worker-1"));
+        assert_eq!(o[2].status, None, "placement alone is no status");
+    }
+
+    #[test]
+    fn fold_reads_lines_without_at_ms() {
+        let l = lines(&[
+            json!({"kind":"stage_begin","node_idx":0,"stage_name":"a"}),
+            json!({"kind":"stage_end","node_idx":0,"stage_name":"a","content_id":"bb"}),
+        ]);
+        let o = fold_status(&l, 1);
+        assert_eq!(o[0].status, Some(NodeStatus::Done));
+        assert_eq!(o[0].begin_at_ms, None);
+        assert_eq!(o[0].end_at_ms, None);
     }
 
     #[test]

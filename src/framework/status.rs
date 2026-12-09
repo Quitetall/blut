@@ -95,6 +95,10 @@ pub enum StageEvent {
         /// Absent only when replaying a pre-A09 status record.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content_id: Option<ArtifactContentId>,
+        /// Which cache tier served the hit (for example `local` or a remote
+        /// store name). `None` today; filled by the remote cache (#143).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<String>,
     },
     /// Stage failed. `error` is the `Display` form of the
     /// `StageError`. When the error chain contains a [`crate::framework::error_domain::StageFailure`],
@@ -174,6 +178,50 @@ pub enum StageEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    /// Host admission holds the node (general runner, #138). Emitted after
+    /// `StageBegin`, and again only when the set of reasons changes.
+    StageHeld {
+        node_idx: u32,
+        stage_name: String,
+        hold: Vec<blut_types::admission::HoldReason>,
+    },
+    /// Host admission admitted the node after `waited_ms` (general runner,
+    /// #138). `grant` is what the host granted, when it says.
+    StageAdmitted {
+        node_idx: u32,
+        stage_name: String,
+        waited_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<blut_types::admission::NodeResources>,
+    },
+    /// The node was paused (general runner, #142).
+    StagePaused {
+        node_idx: u32,
+        stage_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// The node resumed after `paused_ms` (general runner, #142).
+    StageResumed {
+        node_idx: u32,
+        stage_name: String,
+        paused_ms: u64,
+    },
+    /// The node will not run because upstream node `upstream_idx` failed
+    /// (general runner, `--keep-going`, #137).
+    StageUpstreamFailed {
+        node_idx: u32,
+        stage_name: String,
+        upstream_idx: u32,
+    },
+    /// The node was placed on a launch target (general runner, #144).
+    StagePlaced {
+        node_idx: u32,
+        stage_name: String,
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
 }
 
 impl StageEvent {
@@ -202,7 +250,12 @@ impl StageEvent {
 /// are flattened in, plus an optional `host` (a peer's short-hex id). `host`
 /// is omitted when `None` (local events), so old single-host readers are
 /// unaffected — the field is purely additive.
+///
+/// `at_ms` is the unix time (ms) the line was written. The status writer
+/// stamps it on every line it writes; a forwarded remote line that already
+/// carries one keeps it. Lines without it (older writers) still parse.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HostedEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -213,20 +266,47 @@ pub struct HostedEvent {
     pub trace_id: Option<blut_types::telemetry::TraceId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_span_id: Option<blut_types::telemetry::SpanId>,
+    /// When the line was written (unix ms); see the type docs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
     #[serde(flatten)]
     pub event: StageEvent,
 }
 
 impl HostedEvent {
+    /// `event` tagged with `host` (`None` for a local line), with no trace
+    /// context and no write time.
+    pub fn new(host: Option<String>, event: StageEvent) -> Self {
+        Self {
+            host,
+            trace_id: None,
+            parent_span_id: None,
+            at_ms: None,
+            event,
+        }
+    }
+
+    /// Attach the ADR 0097 trace context.
+    pub fn with_trace(
+        mut self,
+        trace_id: Option<blut_types::telemetry::TraceId>,
+        parent_span_id: Option<blut_types::telemetry::SpanId>,
+    ) -> Self {
+        self.trace_id = trace_id;
+        self.parent_span_id = parent_span_id;
+        self
+    }
+
+    /// Set the write time (unix ms).
+    pub fn with_at_ms(mut self, ms: u64) -> Self {
+        self.at_ms = Some(ms);
+        self
+    }
+
     /// Tag `event` with `host` (clone of the local node id, or a forwarded
     /// peer's id). `None` host ⇒ a local, untagged line.
     pub fn wrap(host: &Option<String>, event: StageEvent) -> Self {
-        Self {
-            host: host.clone(),
-            trace_id: None,
-            parent_span_id: None,
-            event,
-        }
+        Self::new(host.clone(), event)
     }
 
     /// Tag with host AND the ADR 0097 trace context. `ctx` supplies the trace
@@ -237,13 +317,19 @@ impl HostedEvent {
         event: StageEvent,
         ctx: Option<&blut_types::telemetry::SpanContext>,
     ) -> Self {
-        Self {
-            host: host.clone(),
-            trace_id: ctx.map(|c| c.trace_id.clone()),
-            parent_span_id: ctx.map(|c| c.span_id.clone()),
-            event,
-        }
+        Self::new(host.clone(), event).with_trace(
+            ctx.map(|c| c.trace_id.clone()),
+            ctx.map(|c| c.span_id.clone()),
+        )
     }
+}
+
+/// Current unix time in milliseconds (0 if the clock is before the epoch).
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 /// Fan-out hub for stage status. A single [`emit`](StatusHub::emit)
@@ -321,12 +407,7 @@ impl StatusHub {
         // event rather than block/OOM; it's a display trail.
         if self
             .remote_tx
-            .try_send(HostedEvent {
-                host: Some(host.into()),
-                trace_id: None,
-                parent_span_id: None,
-                event,
-            })
+            .try_send(HostedEvent::new(Some(host.into()), event))
             .is_err()
         {
             tracing::warn!("status: remote event channel full/closed; dropped a forwarded event");
@@ -469,9 +550,15 @@ pub fn spawn_status_writer_checked(
         // `flush = true` is the lifecycle durability boundary. Propagate every
         // serialization/write/flush failure through the JoinHandle so a plan
         // cannot report success after losing its authoritative profile record.
+        // The one place a line's write time is stamped: a local line gets the
+        // current unix ms; a forwarded remote line that has one keeps it.
         macro_rules! write_event {
             ($ev:expr, $flush:expr) => {{
-                let line = serde_json::to_string(&$ev)
+                let mut hosted: HostedEvent = $ev;
+                if hosted.at_ms.is_none() {
+                    hosted.at_ms = Some(now_unix_ms());
+                }
+                let line = serde_json::to_string(&hosted)
                     .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
                 writeln!(writer, "{line}")?;
                 if $flush {
@@ -643,6 +730,7 @@ mod tests {
             stage_name: "cached".into(),
             invocation_key: invocation,
             content_id: Some(content),
+            tier: None,
         };
 
         let value = serde_json::to_value(&event).unwrap();

@@ -87,6 +87,23 @@ pub(crate) struct PlanNode {
     /// metadata: the executor appends it to the cache key after every legacy
     /// cache-key input. `None` therefore preserves the exact pre-partition key.
     pub partition: Option<blut_types::partition::PartitionKey>,
+    /// General-runner node controls (#138, #143, #144): host needs, launch
+    /// placement and cache policy. Execution metadata only: never a cache-key
+    /// input and never hashed into the plan identity.
+    pub(crate) control: NodeControl,
+}
+
+/// Per-node general-runner controls carried from a PlanSpec node (`needs`,
+/// `launch`, `cache`) into execution. None of them enters the node's cache
+/// key, its canonical args or the plan hash.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct NodeControl {
+    /// What the node needs from the host before it may start.
+    pub needs: Option<blut_types::admission::ResourceNeeds>,
+    /// Where the node may run.
+    pub launch: Option<blut_types::admission::NodeLaunch>,
+    /// Whether the node's result may be cached.
+    pub cache: Option<blut_types::admission::CachePolicy>,
 }
 
 /// Per-node execution-control overrides applied after `from_erased_graph`
@@ -95,12 +112,14 @@ pub(crate) struct PlanNode {
 /// none of these fields is ever a node cache-key input. A named struct (rather
 /// than a positional tuple) so later 0102 increments (e.g. a `pure` flag for
 /// speculative execution) extend it without churning every call site.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ExecutionOverrides {
     pub retry: Option<crate::framework::retry::RetryPolicy>,
     pub timeout: Option<crate::framework::retry::StageTimeout>,
     pub priority: Option<i32>,
     pub pure: bool,
+    /// General-runner node controls, copied verbatim into `PlanNode::control`.
+    pub control: NodeControl,
 }
 
 impl std::fmt::Debug for PlanNode {
@@ -113,6 +132,7 @@ impl std::fmt::Debug for PlanNode {
             .field("args", &self.args)
             .field("pure", &self.pure)
             .field("partition", &self.partition)
+            .field("control", &self.control)
             .finish()
     }
 }
@@ -209,6 +229,7 @@ impl<B: TrainingBackend> Plan<(), B> {
             priority: None,
             pure: false,
             partition: None,
+            control: Default::default(),
         });
         // Graph input: provide () as the input artifact.
         let unit = ErasedArtifact::from_typed(&()).expect("() always serializes");
@@ -297,6 +318,7 @@ impl<O: Artifact, B: TrainingBackend> Plan<O, B> {
             priority: None,
             pure: false,
             partition: None,
+            control: Default::default(),
         });
         // Edge from each previous leading node to this one. For
         // linear chains this is always one edge; commit 6's
@@ -382,6 +404,7 @@ impl<O: Artifact, B: TrainingBackend> Plan<O, B> {
             priority: None,
             pure: false,
             partition: None,
+            control: Default::default(),
         });
         let r_id = self.nodes.len() as NodeId;
         let r_args_json = serde_json::to_value(&r_args).expect("Stage::Args serialize");
@@ -398,6 +421,7 @@ impl<O: Artifact, B: TrainingBackend> Plan<O, B> {
             priority: None,
             pure: false,
             partition: None,
+            control: Default::default(),
         });
         for &from in &self.leading {
             self.edges.push(PlanEdge { from, to: l_id });
@@ -460,6 +484,7 @@ impl<O: Artifact, B: TrainingBackend> Plan<O, B> {
                 priority: None,
                 pure: false,
                 partition: None,
+                control: Default::default(),
             });
             for &from in &self.leading {
                 self.edges.push(PlanEdge { from, to: id });
@@ -500,6 +525,7 @@ impl<A1: Artifact, A2: Artifact, B: TrainingBackend> Plan<(A1, A2), B> {
             priority: None,
             pure: false,
             partition: None,
+            control: Default::default(),
         });
         for &from in &self.leading {
             self.edges.push(PlanEdge { from, to: id });
@@ -538,6 +564,7 @@ impl<A1: Artifact, A2: Artifact, A3: Artifact, B: TrainingBackend> Plan<(A1, A2,
             priority: None,
             pure: false,
             partition: None,
+            control: Default::default(),
         });
         for &from in &self.leading {
             self.edges.push(PlanEdge { from, to: id });
@@ -1039,6 +1066,8 @@ impl CompiledPlan {
                     idx: p,
                     stage_name: node.stage.name().to_string(),
                     args_summary: crate::framework::graph::summarize_args(&node.args),
+                    label: node.stage.node_label_erased(&node.args),
+                    needs: node.control.needs.clone(),
                 }
             })
             .collect();
@@ -1169,7 +1198,11 @@ impl CompiledPlan {
         // The first stage must take the unit graph input. (Errors name the
         // STAGES/kinds only — the caller adds recipe context.)
         let first_in = chain[0].0.input_kind();
-        if first_in != <() as Artifact>::KIND {
+        // An any_upstream stage accepts any predecessor set, the empty one
+        // included (docs/GENERAL_RUNNER.md, any_upstream fan-in).
+        if first_in != <() as Artifact>::KIND
+            && first_in != crate::framework::upstream::ANY_UPSTREAM_KIND
+        {
             return Err(PlanError::Other(format!(
                 "first stage '{}' must be graph-input (input_kind \"()\"), but it \
                  expects '{first_in}'",
@@ -1180,7 +1213,7 @@ impl CompiledPlan {
         for pair in chain.windows(2) {
             let out = pair[0].0.output_kind();
             let inp = pair[1].0.input_kind();
-            if out != inp {
+            if inp != crate::framework::upstream::ANY_UPSTREAM_KIND && out != inp {
                 return Err(PlanError::Other(format!(
                     "kind-chain break — stage '{}' outputs '{out}' but the next stage \
                      '{}' expects '{inp}'",
@@ -1214,6 +1247,7 @@ impl CompiledPlan {
                 priority: None,
                 pure: false,
                 partition: None,
+                control: Default::default(),
             });
             if i > 0 {
                 edges.push(PlanEdge {
@@ -1260,11 +1294,23 @@ impl CompiledPlan {
                 node.priority = ov.priority;
             }
             node.pure = ov.pure;
+            node.control = ov.control.clone();
         }
         // `pure` is an input to optimizer-owned speculation eligibility. A
         // caller mutating overrides after optimization must not retain a stale
         // witness for the old declaration.
         self.speculation_candidates.clear();
+    }
+
+    /// Give every node that declares no host needs the launch-wide default
+    /// (`--needs`). Nodes with their own `needs` keep them. Execution metadata
+    /// only: cache keys and the plan hash are unchanged.
+    pub(crate) fn apply_default_needs(&mut self, needs: &blut_types::admission::ResourceNeeds) {
+        for node in &mut self.nodes {
+            if node.control.needs.is_none() {
+                node.control.needs = Some(needs.clone());
+            }
+        }
     }
 
     /// Build an ARBITRARY-topology erased plan from `nodes` + `edges` — the
@@ -1331,6 +1377,11 @@ impl CompiledPlan {
         // Kind-check every node against its predecessor set.
         for (id, (stage, _)) in nodes.iter().enumerate() {
             let in_kind = stage.input_kind();
+            // An any_upstream stage accepts any predecessor set (zero to N, of
+            // any kinds); every other stage keeps the checks below.
+            if in_kind == crate::framework::upstream::ANY_UPSTREAM_KIND {
+                continue;
+            }
             match preds[id].as_slice() {
                 [] => {
                     if in_kind != <() as Artifact>::KIND {
@@ -1388,6 +1439,7 @@ impl CompiledPlan {
                 priority: None,
                 pure: false,
                 partition: None,
+                control: Default::default(),
             });
         }
         let plan_edges: Vec<PlanEdge> = edges
@@ -1481,6 +1533,14 @@ impl CompiledPlan {
         let mut roots: Vec<NodeId> = Vec::new();
         for (id, (stage, _)) in nodes.iter().enumerate() {
             let in_kind = stage.input_kind();
+            // An any_upstream stage accepts any predecessor set; as a root it
+            // receives the element as its single member.
+            if in_kind == crate::framework::upstream::ANY_UPSTREAM_KIND {
+                if preds[id].is_empty() {
+                    roots.push(id as NodeId);
+                }
+                continue;
+            }
             match preds[id].as_slice() {
                 [] => {
                     // A template root consumes the ELEMENT, not `()`.
@@ -1540,6 +1600,7 @@ impl CompiledPlan {
                 priority: None,
                 pure: false,
                 partition: None,
+                control: Default::default(),
             })
             .collect();
         let plan_edges: Vec<PlanEdge> = edges
@@ -2102,6 +2163,7 @@ mod tests {
             priority: None,
             pure: false,
             partition: None,
+            control: Default::default(),
         }
     }
 

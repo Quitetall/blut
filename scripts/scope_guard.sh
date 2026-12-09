@@ -6,11 +6,14 @@
 # repo); the meta-repo's tools/blut_scope_guard.sh is a thin wrapper that
 # delegates here. CI runs it in the build-test-lint job.
 #
-# BLUT OWNS the orchestration nouns (recipes / artifacts / lineage / parity).
-# It must NOT reimplement: system/GPU monitoring, metrics plotting, log
-# aggregation, process supervision, or HTTP servers. Those are delegated to
-# systemd-run / journald / wandb-offline / sidecar crates (crates/* are
-# OUTSIDE this guard's scope by design — the ADR 0079/0083 sidecar boundary).
+# BLUT OWNS orchestration (recipes / artifacts / lineage / parity) and, by
+# owner decision 2026-11-12 ('Widen the charter: BLUT admits and contains any
+# host command'), the admission and containment of any host command, enforced
+# through systemd (see docs/GENERAL_RUNNER.md). It must NOT reimplement:
+# system/GPU monitoring, metrics plotting, log aggregation, process
+# supervision, or HTTP servers. Those are delegated to systemd-run / journald /
+# wandb-offline / sidecar crates (crates/* are OUTSIDE this guard's scope by
+# design — the ADR 0079/0083 sidecar boundary).
 #
 # Mechanism: grep src/**.rs for the fingerprints the four scope audits
 # flagged as bloat_signals. Any match => non-zero exit => CI red.
@@ -61,7 +64,9 @@ while IFS= read -r -d '' f; do
   fi
   # strip whole-line // comments, trailing `//`, and inline /* */ block comments,
   # keep line nums (grep -n -> 'N:line', which the patterns account for).
-  code="$(grep -nv '^[[:space:]]*//' "$f" | sed 's://[^"]*$::' | sed 's:/\*[^*]*\*/::g')"
+  # A file of comments only (a documented placeholder module) has no code
+  # lines; grep's no-match status must not abort the scan under pipefail.
+  code="$({ grep -nv '^[[:space:]]*//' "$f" || true; } | sed 's://[^"]*$::' | sed 's:/\*[^*]*\*/::g')"
   for entry in "${PATTERNS[@]}"; do
     label="${entry%%|*}"
     rx="${entry#*|}"

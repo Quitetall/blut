@@ -1,0 +1,282 @@
+# General runner (#146)
+
+BLUT runs any host command as a plan node, admits it against the host's
+resources, queues it while the host is busy, contains it with systemd, and
+shows the queue. This file is the decision record for that work (epic #146,
+issues #137-#145, no #140). The federated ADR log is frozen
+(docs/adr/README.md), so the charter amendment lives here and no file under
+docs/adr/ is edited.
+
+Status: the foundation is merged. The seams, types and hidden CLI surface
+exist; the features behind them land package by package (section 6). Until
+then nothing changes for a host without a `broker.toml`, apart from the four
+documented items in section 18.
+
+## 1. Charter amendment
+
+Owner decision, 2026-11-12, verbatim:
+
+> Widen the charter: BLUT admits and contains any host command
+
+ADR 0034's in-scope test (docs/adr/0034-blut-scope-charter.md, "The
+falsifiable 'in scope?' test"; rationale under "Rationale") is amended: clause
+(1) is also met by a feature that admits, contains, queues or observes a host
+command or a plan node. Clause (2) is unchanged, and it is why the mechanisms
+stay delegated:
+
+- Enforcement is delegated to systemd: slices and unit properties on
+  `.service` units. The broker and the ledger never write cgroup files.
+- There is no daemon. The queue is a file ledger polled by each waiting blut
+  process. Recovery after a reboot is a user systemd oneshot; it needs
+  `loginctl enable-linger`, which the engine never enables.
+- There is no HTTP server in the engine. The UI is the `blut-web` sidecar and
+  remote cache stores are sidecar crates.
+- There are no dynamic plugins. Store backends are registered in code.
+- `scripts/scope_guard.sh` still keeps host probes (`nvidia-smi`, `/proc`,
+  `df`, process-group calls) in their allowlisted files. Site-specific probes
+  are `command` metrics in `broker.toml`, never engine code (orchestrator
+  decision 6: the engine ships generic metrics only).
+
+## 2. Fail closed on slices
+
+A node whose scope resolves to a slice (its class is mapped in
+`[queue.slices]`, or a slice is given explicitly) runs only under the
+`systemd` containment backend. Every other backend refuses it with an error
+naming the node and the slice; nothing runs silently outside its slice
+(orchestrator decision 5). A class or `--pool` with no configured slice is
+admission-only and runs on any backend.
+
+In this build `containment::node_caps::apply_node_scope` refuses every
+slice-bearing scope, because slice support (P138-slices) is not in yet; no
+scope carries a slice until then.
+
+## 3. GPU
+
+Once a `broker.toml` exists, every GPU path is admitted by the ledger: `plan
+run`, `blut run`, `recipe run`, partitioned recipes, HPO, `plan resume`, the
+pipelined and speculative pre-acquire (both decline while host admission is
+active) and fusion (which goes through `acquire_admission`). A ledger GPU node
+runs on the devices the ledger locked: `StageContext::gpu_devices` follows the
+host lease's grant, not the in-process `GpuScheduler`'s pick. While the
+ledger is active the launch-wide scheduler lock is not taken; GPU exclusivity
+comes from each node's lease.
+
+## 4. SSH
+
+Remote nodes (#144) run over `ssh` with `ControlPersist=no`: one process per
+call, no resident master (orchestrator decision 4). The program is
+overridable with `BLUT_SSH_PROGRAM`.
+
+## 5. Remaining owner decisions
+
+Decided by the orchestrator: 1, the version moves to `0.3.0-alpha.2`; 2,
+after a reboot, queued and paused nodes are restored and running nodes come
+back only when rerun-safe; 4, no resident SSH master; 5, fail closed on
+slices; 6, generic metrics only, site specifics in `broker.toml`.
+
+Open for the owner, verbatim from the plan:
+
+1. Fail-closed scope (decision 5) is interpreted as follows: a launch is
+   refused on a non-systemd backend when its resolved node scope carries a
+   slice, meaning its class is mapped in `[queue.slices]` or a slice is given
+   explicitly. A class or `--pool` with no configured slice is admission-only
+   and runs on any backend; otherwise every `--class batch` launch (the
+   non-TTY default) would be refused on CI runners without a user systemd. Is
+   that the intended reading? The alternative is to refuse any non-interactive
+   class or pool launch on non-systemd backends.
+2. `[queue] legacy_gpu_lock` defaults to true. Ledger GPU leases then share
+   the box-wide scheduler.lock host-wide (handing it between processes), so
+   GPU nodes on different devices no longer serialise each other, but any
+   pre-ledger blut binary is kept off the GPU entirely while a ledger GPU
+   lease is live, and after a SIGKILLed ledger holder there is a window until
+   the next ledger GPU admission re-takes the lock. Keep that default until
+   every binary on the host runs 0.3.0-alpha.2?
+3. Launch defaults (P138-ledger):
+   - class is interactive when stdin is a TTY, else batch;
+   - --wait is unlimited for interactive and 6h for ci and batch.
+
+   Are these right for the CI wrapper and for cron jobs?
+4. A command node's cache key includes its TOML node id, so two identical
+   commands never share a key or get merged, but renaming a node invalidates
+   its cache. Acceptable?
+
+## 6. Issues and packages
+
+| Issue | What | Packages |
+|---|---|---|
+| #137 | Generic command nodes, `blut run`, `--keep-going` | P137, P143-cmd |
+| #138 | Resource broker: ledger, slices, GPU leases, pools | P138-ledger, P138-exec, P138-slices |
+| #139 | Ambient admission rules | P139-rules |
+| #141 | Duration history and queue estimates | P141-history, P141-estimate |
+| #142 | Pause, resume, recovery after reboot | P142-pause, P142-durable |
+| #143 | Content-addressed node cache, remote stores | P143-cache, P143-cmd, P143-s3 |
+| #144 | Multi-host execution over SSH and P2P | P144-ssh, P144-mesh, P144-route |
+| #145 | Queue snapshot and dashboard | P145-reader, P145-ui |
+| #146 | Release | REL-blut |
+
+The foundation (FND) added every shared type and seam first; later packages
+fill named functions and files.
+
+## 7. Admission state directory
+
+`paths::admission_state_dir()`: `$BLUT_ADMISSION_DIR` (absolute), else
+`%LOCALAPPDATA%\blut\admission` on Windows, else
+`$XDG_STATE_HOME/blut/admission`, else `~/.local/state/blut/admission`. Never
+`XDG_RUNTIME_DIR` (it is cleared at logout), except for the legacy `heavy`
+slot shim.
+
+```text
+<admission_state_dir>/
+  ledger.lock               flock serialising ledger updates
+  leases/                   one file per admitted node
+  tickets/                  one file per waiting node
+  events.jsonl              ledger transitions
+  pause/                    pause records per job and node
+  history/durations.jsonl   one duration sample per finished node
+  freezer_selftest.json     result of the cgroup freezer self-test
+```
+
+## 8. Job directory additions
+
+```text
+<job_dir>/
+  planspec.json             the PlanSpec a `plan run` / `blut run` job ran
+  launch.json               how the job was launched (schema blut.launch/v1)
+  systemd_units_by_node     `<node_idx> <unit>` per line
+  logs/<idx>-<stage>/attempt-<n>/   command stdout.log, stderr.log, exit_code
+```
+
+`launch.json` holds the class, default needs, pools, wait, failure policy,
+the launching binary's code identity and path, the boot id and the host. It
+never holds argv or environment values.
+
+## 9. `broker.toml`
+
+`paths::broker_config_path()`: `$BLUT_BROKER_CONFIG`, else
+`$XDG_CONFIG_HOME/blut/broker.toml`, else `~/.config/blut/broker.toml`. A
+missing file means no host admission. Unknown keys are an error.
+
+```toml
+[pools]      # named slot pools, e.g. licence = 2           (P138-ledger)
+[queue]      # class order, slices per class, legacy_gpu_lock (P138-*)
+[[rules]]    # ambient rules: metric, limit, reason          (P139-rules)
+[hosts]      # remote hosts for #144                         (P144-*)
+```
+
+## 10. Events
+
+New `StageEvent` variants, all on the lossless lane: `stage_held` (holds),
+`stage_admitted` (waited_ms, grant), `stage_paused` (reason), `stage_resumed`
+(paused_ms), `stage_upstream_failed` (upstream_idx) and `stage_placed`
+(target, host). `stage_skipped` gains an optional `tier`. Every status line
+the writer emits carries `at_ms` (unix milliseconds); a forwarded remote line
+keeps its own.
+
+Order per node: `stage_begin`, then zero or more `stage_held` (one per change
+of the hold set), then `stage_admitted`, then `stage_end` / `stage_failed`.
+A held node has begun.
+
+`HoldReason` displays as `held by <rule>: <current><unit> (limit <cmp>
+<limit><unit>) on <host> - <reason>`, each tail part only when present; a
+missing reading prints `unreadable`; a hold with neither reading nor limit is
+just `held by <rule>`.
+
+## 11. Queue classes
+
+`interactive` (a person waits on it), `ci` and `batch`, admitted in that order
+when resources free up. The class maps to a slice when `[queue.slices]` says
+so, and to its default `--wait`.
+
+## 12. Command DAG TOML
+
+`blut run FILE.toml` lowers a file of command nodes and their dependencies to
+a PlanSpec of command stages (`commands::dag_file::lower_toml`, P137).
+
+## 13. Exit codes
+
+`blut run`: 0 ok; 1 a node failed (the single-command form exits with the
+command's own code); 2 usage or spec error; 75 a node was not admitted within
+`--wait` (as `heavy` does); 130 cancelled.
+
+`plan run`: 75 when a node is not admitted within `--wait`; otherwise as
+before.
+
+Library callers read the code from the error: `blut::cli::run_from` never
+exits the process, and `blut::cli::exit_code_of(&err)` gives the code.
+
+`blut run` used to fall through to an external `blut-run` binary on PATH; it
+is now a built-in (hidden) subcommand.
+
+## 14. `any_upstream` fan-in
+
+A stage whose `Input` is `framework::upstream::Upstream` accepts any
+predecessor set (none, one, many, of any kinds) and receives every
+predecessor's output in edge order. Plan compilation skips its kind checks.
+
+## 15. `EnvMode::Clean`
+
+`LocalSystemd::spawn_contained_with` with `EnvMode::Clean` does not forward
+the caller's environment, only the request's `env`. A systemd unit still
+starts from the user manager's environment, plus `PATH` and `HOME`.
+
+## 16. Test overrides
+
+| Variable | Effect |
+|---|---|
+| `BLUT_ADMISSION_DIR` | admission state directory |
+| `BLUT_BROKER_CONFIG` | `broker.toml` path (a missing file means none) |
+| `BLUT_SYSTEMCTL` | the `systemctl` program for job-unit queries |
+| `BLUT_BOOT_ID` | the boot id recorded in leases and `launch.json` |
+| `BLUT_SSH_PROGRAM` | the `ssh` program (#144) |
+| `BLUT_REQUIRE_SYSTEMD_LIVE`, `BLUT_REQUIRE_FREEZER_LIVE`, `BLUT_REQUIRE_GPU_LIVE`, `BLUT_REQUIRE_SSH_LIVE`, `BLUT_REQUIRE_S3_LIVE` | make the matching live test fail instead of skip |
+
+## 17. Sections the packages fill in
+
+### Command DAG TOML
+
+To be written by P137.
+
+### Ledger
+
+To be written by P138-ledger.
+
+### Launch
+
+To be written by P138-ledger.
+
+### Rules
+
+To be written by P139-rules, with the table mapping existing interlock gates
+to rules.
+
+### Pause
+
+To be written by P142-pause.
+
+### Recovery
+
+To be written by P142-durable.
+
+### Cache
+
+To be written by P143-cache.
+
+### SSH
+
+To be written by P144-ssh.
+
+### Queue view
+
+To be written by P145-reader.
+
+## 18. Behaviour changes in the foundation
+
+With no `broker.toml`, no new flag and no new TOML field, four things change:
+
+- status lines gain `at_ms`;
+- `blut::cli::run_from` returns an error with exit code 2 on a usage error
+  instead of exiting the process;
+- `plan run` exits 75 when a node is not admitted within `--wait` (nothing
+  can produce that yet);
+- `blut jobs` may show `queued` or `paused` for a live job (nothing produces
+  either yet).

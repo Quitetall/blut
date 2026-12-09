@@ -11,11 +11,7 @@ use std::path::PathBuf;
 async fn rlimit_caps_a_runaway_allocation() {
     let be = RlimitAddressSpace;
     // 512 MiB address-space cap; the kernel allocates 100 GiB → MemoryError.
-    let caps = CapSpec {
-        mem_max: Some(512 * 1024 * 1024),
-        mem_high: None,
-        swap_max: None,
-    };
+    let caps = CapSpec::new().with_mem_max(Some(512 * 1024 * 1024));
     let tmp = tempfile::tempdir().unwrap();
     let wr = be
         .wrap_command(
@@ -68,11 +64,7 @@ async fn rlimit_allows_a_small_allocation_under_the_cap() {
     // A generous 4 GiB cap; a 64 MiB allocation succeeds. Proves the cap isn't
     // so blunt that it breaks normal work (above CUDA's VA caveat threshold a
     // real GPU job needs a much larger cap — documented in the backend).
-    let caps = CapSpec {
-        mem_max: Some(4 * 1024 * 1024 * 1024),
-        mem_high: None,
-        swap_max: None,
-    };
+    let caps = CapSpec::new().with_mem_max(Some(4 * 1024 * 1024 * 1024));
     let tmp = tempfile::tempdir().unwrap();
     let wr = be
         .wrap_command(

@@ -32,11 +32,7 @@ fn python() -> PathBuf {
 }
 
 fn caps(mem_max: Option<u64>) -> CapSpec {
-    CapSpec {
-        mem_max,
-        mem_high: None,
-        swap_max: None,
-    }
+    CapSpec::new().with_mem_max(mem_max)
 }
 
 fn wrap(cwd: &Path, script: &str, caps: &CapSpec) -> WrappedRun {

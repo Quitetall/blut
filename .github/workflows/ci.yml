@@ -200,6 +200,20 @@ jobs:
           cargo test
           ./target/debug/blut-tui --check
 
+      # General runner (#143, P143-s3): the S3 cache store is a SIDECAR crate
+      # (the engine links no network client). A no-op until the crate exists.
+      - name: Build + lint + test blut-store-s3 (sidecar, when present)
+        run: |
+          if [ -f crates/blut-store-s3/Cargo.toml ]; then
+            cd crates/blut-store-s3
+            cargo fmt --all -- --check
+            cargo build --locked --all-targets
+            cargo clippy --locked --all-targets -- -D warnings
+            cargo test --locked
+          else
+            echo "crates/blut-store-s3 not present; nothing to check"
+          fi
+
       - name: Rustdoc (deny broken public docs)
         env:
           RUSTDOCFLAGS: -D warnings

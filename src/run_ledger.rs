@@ -473,123 +473,13 @@ fn rank(t: Tier) -> u8 {
     }
 }
 
-/// Take an exclusive advisory lock, returning a handle that writes through to
-/// the file and unlocks on drop.
-///
-/// `nix::fcntl::Flock` OWNS the `File` and already is the RAII guard — it
-/// `Deref`s to `File` so writes go through it, and unlocks in `Drop`. An
-/// earlier draft of this module hand-rolled a borrow-based guard around the
-/// free `nix::fcntl::flock`, which was wrong three ways: that function has been
-/// deprecated since nix 0.28 (and this crate lints `-D warnings`), it takes a
-/// `RawFd` rather than the `BorrowedFd` that was passed, and the separate guard
-/// duplicated what `Flock` already provides.
-///
-/// Note `Flock::drop` PANICS if the unlock syscall fails and the thread is not
-/// already panicking. That is upstream behaviour and it is the right trade here
-/// — a ledger append that cannot release its lock has corrupted the invariant
-/// every other writer depends on, and failing loudly beats leaving the file
-/// wedged for every later process.
-#[cfg(unix)]
-fn lock_exclusive(file: std::fs::File) -> Result<nix::fcntl::Flock<std::fs::File>> {
-    use nix::fcntl::{Flock, FlockArg};
-    Flock::lock(file, FlockArg::LockExclusive)
-        .map_err(|(_file, errno)| TrainError::other(format!("lock ledger: {errno}")))
-}
-
-/// Windows: an exclusive `LockFileEx` lock, held until the guard drops. It
-/// is the same cross-process exclusion `flock` gives on Unix, so checked
-/// curation works here too.
-///
-/// Windows byte-range locks are MANDATORY: a locked range refuses reads and
-/// writes from every other handle. Locking the data itself would make a
-/// concurrent [`RunLedger::read`] fail while an append is in flight, so the
-/// lock covers one byte at [`LEDGER_LOCK_OFFSET`], far past any real ledger
-/// length. Locking beyond end-of-file is allowed, and no I/O ever touches that
-/// byte, so the lock excludes other appenders and nothing else.
-#[cfg(windows)]
-fn lock_exclusive(file: std::fs::File) -> Result<WindowsFileLock> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
-    use windows_sys::Win32::System::IO::OVERLAPPED;
-
-    let mut overlapped = lock_overlapped();
-    // SAFETY: the handle is live for the call (owned by `file`); `overlapped`
-    // is a valid OVERLAPPED that outlives this synchronous (blocking) call.
-    #[allow(unsafe_code)]
-    let ok = unsafe {
-        LockFileEx(
-            file.as_raw_handle() as _,
-            LOCKFILE_EXCLUSIVE_LOCK,
-            0,
-            1,
-            0,
-            &mut overlapped as *mut OVERLAPPED,
-        )
-    } != 0;
-    if !ok {
-        return Err(TrainError::other(format!(
-            "lock ledger: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    Ok(WindowsFileLock(file))
-}
-
-/// Where the Windows ledger lock byte lives: 2^62, beyond any ledger.
-#[cfg(windows)]
-const LEDGER_LOCK_OFFSET: u64 = 1 << 62;
-
-#[cfg(windows)]
-fn lock_overlapped() -> windows_sys::Win32::System::IO::OVERLAPPED {
-    let mut o = windows_sys::Win32::System::IO::OVERLAPPED::default();
-    o.Anonymous.Anonymous.Offset = LEDGER_LOCK_OFFSET as u32;
-    o.Anonymous.Anonymous.OffsetHigh = (LEDGER_LOCK_OFFSET >> 32) as u32;
-    o
-}
-
-/// The Windows counterpart of `Flock<File>`: owns the locked file, derefs to
-/// it so writes go through the locked handle, and unlocks on drop. (Closing
-/// the handle would release the lock as well; the explicit unlock makes the
-/// release immediate rather than whenever the OS finishes closing.)
-#[cfg(windows)]
-struct WindowsFileLock(std::fs::File);
-
-#[cfg(windows)]
-impl Drop for WindowsFileLock {
-    fn drop(&mut self) {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
-        let mut overlapped = lock_overlapped();
-        // SAFETY: same live handle and range that `lock_exclusive` locked.
-        #[allow(unsafe_code)]
-        unsafe {
-            UnlockFileEx(self.0.as_raw_handle() as _, 0, 1, 0, &mut overlapped);
-        }
-    }
-}
-
-#[cfg(windows)]
-impl std::ops::Deref for WindowsFileLock {
-    type Target = std::fs::File;
-    fn deref(&self) -> &std::fs::File {
-        &self.0
-    }
-}
-
-#[cfg(windows)]
-impl std::ops::DerefMut for WindowsFileLock {
-    fn deref_mut(&mut self) -> &mut std::fs::File {
-        &mut self.0
-    }
-}
-
-/// Neither Unix nor Windows: ordinary append safety degrades to `O_APPEND`.
-/// Checked curation is rejected by [`RunLedger::append_checked`] before
-/// reaching this fallback.
-#[cfg(not(any(unix, windows)))]
-fn lock_exclusive(file: std::fs::File) -> Result<Box<std::fs::File>> {
-    // Boxed only so `&mut *file` reads the same as the guard types above.
-    Ok(Box::new(file))
+/// Take the ledger's exclusive advisory lock (see [`crate::fslock`]): a guard
+/// that writes through to the file and unlocks on drop. On a platform with
+/// neither `flock` nor `LockFileEx`, ordinary appends degrade to `O_APPEND`
+/// and checked curation is rejected before reaching here.
+fn lock_exclusive(file: std::fs::File) -> Result<crate::fslock::Guard> {
+    crate::fslock::lock_exclusive(file)
+        .map_err(|error| TrainError::other(format!("lock ledger: {error}")))
 }
 
 #[cfg(test)]

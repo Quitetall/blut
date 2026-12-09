@@ -509,6 +509,7 @@ fn plan(stage: &str) -> blut::framework::plan::CompiledPlan {
             timeout: None,
             priority: None,
             pure: false,
+            ..Default::default()
         }],
         edges: Vec::new(),
         expansions: Vec::new(),
@@ -530,6 +531,7 @@ fn dce_before_profile_plan() -> blut::framework::plan::CompiledPlan {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             },
             SpecNode {
                 stage: "async_profile_stage".into(),
@@ -538,6 +540,7 @@ fn dce_before_profile_plan() -> blut::framework::plan::CompiledPlan {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             },
             SpecNode {
                 stage: "async_sink_stage".into(),
@@ -546,6 +549,7 @@ fn dce_before_profile_plan() -> blut::framework::plan::CompiledPlan {
                 timeout: None,
                 priority: None,
                 pure: false,
+                ..Default::default()
             },
         ],
         edges: vec![(1, 2)],

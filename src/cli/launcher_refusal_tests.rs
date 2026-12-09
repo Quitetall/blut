@@ -141,7 +141,7 @@ struct Sandbox {
 impl Sandbox {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let vars: [(&'static str, std::ffi::OsString); 10] = [
+        let vars: [(&'static str, std::ffi::OsString); 12] = [
             // No cloud queue configured: the cloud cases below are refusals.
             ("BLUT_CLOUD_QUEUE", "".into()),
             ("LAMU_TRAIN_JOBS_DIR", dir.path().join("jobs").into()),
@@ -153,6 +153,12 @@ impl Sandbox {
             ("BLUT_SCHED_DEVICES", "0".into()),
             ("CUDA_VISIBLE_DEVICES", "".into()),
             ("BLUT_NO_CONTAIN", "1".into()),
+            // No host broker.toml or admission ledger leaks into the test.
+            (
+                "BLUT_BROKER_CONFIG",
+                dir.path().join("absent-broker.toml").into(),
+            ),
+            ("BLUT_ADMISSION_DIR", dir.path().join("admission").into()),
         ];
         let saved = vars
             .iter()
@@ -622,6 +628,7 @@ async fn the_local_launch_path_refuses_p2p_and_cloud_before_writing_a_job() {
             false,
             crate::tenant::Tenant::default(),
             None,
+            crate::cli::launch_options::LaunchOptions::default(),
         )
         .await
         .expect_err("refused")

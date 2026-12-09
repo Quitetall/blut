@@ -8,12 +8,16 @@
 //! The engine RE-EXPORTS these at their old paths, so moving a type here is
 //! zero-churn downstream (ADR 0083 §2).
 
+pub mod admission;
 pub mod cost;
 pub mod envelope;
 pub mod gpu;
+pub mod history;
 pub mod partition;
+pub mod queue;
 pub mod report;
 pub mod secrets;
+pub mod semantics;
 pub mod sla;
 pub mod telemetry;
 pub mod tenant;
