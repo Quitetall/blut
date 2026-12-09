@@ -46,9 +46,15 @@ naming the node and the slice; nothing runs silently outside its slice
 (orchestrator decision 5). A class or `--pool` with no configured slice is
 admission-only and runs on any backend.
 
-In this build `containment::node_caps::apply_node_scope` refuses every
-slice-bearing scope, because slice support (P138-slices) is not in yet; no
-scope carries a slice until then.
+`containment::node_caps::apply_node_scope` maps a node's scope to its caps
+(P138-slices). Under `systemd` the slice becomes `--slice=` on the node's
+transient `.service` unit, `cpu` a `CPUQuota=` (millicores / 10, rounded up:
+`cpu=4` is 400 %), `io` an `IOWeight=`, and `ram` lowers `MemoryMax=`.
+`cgroup2` and `windows-job-object` apply `ram` only; `rlimit` and `bare`
+apply no caps. Off `systemd` the refusal reads `node <idx>: class <class>
+runs in <slice>, which needs the systemd containment backend; this host
+selected <kind>. Start a user systemd manager or remove
+[queue.slices].<class>`. Scope units are not used.
 
 ## 3. GPU
 
