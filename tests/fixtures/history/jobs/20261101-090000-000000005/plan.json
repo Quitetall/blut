@@ -1,0 +1,11 @@
+{
+  "name": "train",
+  "nodes": [
+    {
+      "idx": 0,
+      "stage_name": "train",
+      "args_summary": ""
+    }
+  ],
+  "edges": []
+}

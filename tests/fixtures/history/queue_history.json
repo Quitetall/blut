@@ -1,0 +1,58 @@
+{
+  "schema": "blut.queue-history/v1",
+  "keys": [
+    {
+      "workload": "make lint",
+      "done": 0,
+      "failed": 1,
+      "cancelled": 0,
+      "estimate": {
+        "kind": "no_history",
+        "samples": 0,
+        "min_samples": 3
+      },
+      "last_finished_unix_ms": 1796112023000
+    },
+    {
+      "repo": "https://example.org/acme/app.git",
+      "workload": "fetch",
+      "done": 1,
+      "failed": 0,
+      "cancelled": 0,
+      "estimate": {
+        "kind": "no_history",
+        "samples": 1,
+        "min_samples": 3
+      },
+      "last_finished_unix_ms": 1796112004500
+    },
+    {
+      "repo": "https://example.org/acme/app.git",
+      "workload": "make test",
+      "done": 4,
+      "failed": 0,
+      "cancelled": 0,
+      "estimate": {
+        "kind": "known",
+        "samples": 4,
+        "median_ms": 4200,
+        "p80_ms": 5000,
+        "remaining_ms": null
+      },
+      "last_finished_unix_ms": 1796112080000
+    },
+    {
+      "repo": "https://example.org/acme/app.git",
+      "workload": "sleep 60",
+      "done": 0,
+      "failed": 0,
+      "cancelled": 1,
+      "estimate": {
+        "kind": "no_history",
+        "samples": 0,
+        "min_samples": 3
+      },
+      "last_finished_unix_ms": 1796112032000
+    }
+  ]
+}

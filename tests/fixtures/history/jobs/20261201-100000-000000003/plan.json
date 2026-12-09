@@ -1,0 +1,12 @@
+{
+  "name": "wait",
+  "nodes": [
+    {
+      "idx": 0,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "sleep 60"
+    }
+  ],
+  "edges": []
+}

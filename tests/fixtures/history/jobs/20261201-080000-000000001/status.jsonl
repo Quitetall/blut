@@ -1,0 +1,10 @@
+{"kind":"stage_begin","node_idx":0,"stage_name":"fetch","input_hash":"aa","at_ms":1796112001000}
+{"kind":"stage_held","node_idx":0,"stage_name":"fetch","hold":[{"rule":"capacity","kind":"capacity","resource":"cpu"}],"at_ms":1796112001100}
+{"kind":"stage_admitted","node_idx":0,"stage_name":"fetch","waited_ms":500,"grant":{"cpu_millis":1000},"at_ms":1796112001500}
+{"kind":"stage_end","node_idx":0,"stage_name":"fetch","elapsed":{"secs":3,"nanos":0},"at_ms":1796112004500}
+{"kind":"stage_begin","node_idx":1,"stage_name":"command","input_hash":"bb","at_ms":1796112004600}
+{"kind":"stage_placed","node_idx":1,"stage_name":"command","target":"ssh","host":"worker-7","at_ms":1796112004650}
+{"kind":"stage_paused","node_idx":1,"stage_name":"command","reason":"maintenance","at_ms":1796112005000}
+{"kind":"stage_resumed","node_idx":1,"stage_name":"command","paused_ms":400,"at_ms":1796112005400}
+{"kind":"stage_end","node_idx":1,"stage_name":"command","elapsed":{"secs":4,"nanos":600000000},"at_ms":1796112009600}
+{"kind":"stage_skipped","node_idx":2,"stage_name":"report","invocation_key":"cc","at_ms":1796112009700}

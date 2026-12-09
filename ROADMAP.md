@@ -123,7 +123,7 @@ Status: planned
 
 Duration estimates from run history, and queue finish estimates.
 
-Status: planned
+Status: duration history landed (P141-history; `blut queue history` is hidden). Queue finish estimates are planned (P141-estimate).
 
 ### #142
 

@@ -1,0 +1,2 @@
+{"kind":"stage_begin","node_idx":0,"stage_name":"train","input_hash":"11"}
+{"kind":"stage_end","node_idx":0,"stage_name":"train","elapsed":{"secs":60,"nanos":0}}

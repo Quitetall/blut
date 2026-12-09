@@ -634,7 +634,55 @@ To be documented when #139 lands.
 
 ### Estimates (#141)
 
-To be documented when #141 lands.
+Duration history (P141-history). Every node of a finished job that ran to
+an end leaves one `blut_types::history::DurationSample` (non-exhaustive;
+`DurationSample::new(job_id, node_idx, stage, outcome, elapsed_ms,
+finished_unix_ms)` and `with_label`, `with_repo`, `with_host`, `with_class`,
+`with_needs`, `with_queued_ms`): the repository, the workload (the node's
+label, else its stage name), stage, label, host, queue class, declared
+needs, `elapsed_ms`, `queued_ms`, `outcome` (`SampleOutcome::{Done, Failed,
+Cancelled}`), `finished_unix_ms`, `job_id` and `node_idx`.
+
+The status log is the only data path. Elapsed runs from the node's
+`stage_admitted` (its `stage_begin` when the host queue did not admit it) to
+its end, less the `paused_ms` of its `stage_resumed` lines; `queued_ms` is
+`stage_admitted`'s `waited_ms`. Labels and needs come from `plan.json`, the
+class and host from `launch.json` (the host from `stage_placed` when the node
+was placed), the repository from `provenance.json`. A cache hit, a node that
+never ran, a job still running and a job whose status lines carry no `at_ms`
+give no sample.
+
+`blut queue history [--repo R] [--workload W] [--json] [--rebuild]` (hidden)
+ingests, then prints one row per repository and workload: the done, failed
+and cancelled counts and the estimate the done runs give. `--json` prints
+`{"schema": "blut.queue-history/v1", "keys": [{repo, workload, done, failed,
+cancelled, estimate, last_finished_unix_ms}]}`. `--rebuild` drops the history
+and ingests every job directory again; samples of jobs whose directories are
+gone are lost.
+
+Library surface, module `blut::broker::history`:
+
+- `ingest(jobs_dir) -> Result<usize>`: folds the jobs whose `state` became
+  done, failed or cancelled since `history/watermark.json` and appends their
+  samples under `history/durations.lock`; returns how many it added. It never
+  writes to the jobs directory. A sample is recorded once per job, node and
+  end time, so ingesting again or a `plan resume` adds no duplicates. Above
+  `COMPACT_ABOVE_BYTES` (16 MiB) the file keeps the newest
+  `COMPACT_KEEP_PER_KEY` (200) samples of each repository and workload.
+- `rebuild(jobs_dir)`, `read_samples()`, `history_dir()` and
+  `durations_path()` (`<admission_state_dir>/history/durations.jsonl`).
+- `estimate_node(&EstimateKey) -> Estimate`: ingests at most once per
+  `INGEST_INTERVAL` (30 s) per process, then takes the last `WINDOW` (50) done
+  samples of `(repo, workload)`, or of `(None, workload)` when the repository
+  has none. Fewer than `DEFAULT_MIN_SAMPLES` (3) give `NoHistory { samples,
+  min_samples }`; otherwise `Known { samples, median_ms, p80_ms, remaining_ms:
+  None }`, percentiles by nearest rank. `estimate_from(samples, key)` is the
+  same over given samples, with no ingest.
+
+Behaviour change: `provenance.json` records `repo` at launch: the remote URL
+of the launch directory's git toplevel (`origin`, else the first remote) with
+any `user:password@` removed, else the toplevel path. Old records without it
+still parse.
 
 ### Pause and resume (#142)
 
