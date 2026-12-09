@@ -733,6 +733,10 @@ pub fn resolve_job_id(query: &str) -> Result<String> {
 /// stopped; its state is never rewritten.
 /// Refuses, without signalling anything, when the driver also runs other
 /// jobs (a sweep or backfill), because stopping it would stop them all.
+///
+/// A paused job (#142) is cancelled like any other: its frozen units are
+/// thawed before they are stopped ([`cancel_systemd_units`]), and its pause
+/// records are removed last.
 pub async fn cancel_job(job_id: &str, grace: std::time::Duration) -> Result<()> {
     let state = read_state(job_id).ok();
     let driver = read_driver(job_id)?
@@ -763,6 +767,7 @@ pub async fn cancel_job(job_id: &str, grace: std::time::Duration) -> Result<()> 
         stop_slurm_jobs(job_id);
         stop_systemd_units(job_id);
         stop_cgroup_leaves(job_id);
+        clear_pause_records(job_id);
         return stop_cloud_jobs(job_id).await;
     }
     let pid = read_pid(job_id)?;
@@ -782,8 +787,18 @@ pub async fn cancel_job(job_id: &str, grace: std::time::Duration) -> Result<()> 
     let _ = write_state(job_id, JobState::Cancelled);
     let _ = clear_pid(job_id);
     let _ = clear_driver(job_id);
+    // After everything is stopped, so no node waiting at its pause gate can
+    // start in between.
+    clear_pause_records(job_id);
     // Last, so the job reads cancelled even when the queue cannot be reached.
     stop_cloud_jobs(job_id).await
+}
+
+/// Remove a cancelled job's pause records (#142), warning on failure.
+fn clear_pause_records(job_id: &str) {
+    if let Err(e) = crate::pause::clear_pause(job_id, None) {
+        eprintln!("warning: could not remove the pause records of {job_id}: {e}");
+    }
 }
 
 /// Cancel every stage the job submitted to a cloud queue that is still queued
@@ -1326,11 +1341,15 @@ const SYSTEMD_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(30
 /// for it ([`live_systemd_units`]), and wait for them to stop: SIGTERM to
 /// every process in the unit, SIGKILL after the unit's stop timeout. Returns
 /// the units stopped, as `<name>.service`; errors naming any still running.
+///
+/// The units are thawed first (`systemctl --user thaw`, #142): a process of
+/// a paused, frozen unit cannot handle its SIGTERM until it is thawed.
 pub fn cancel_systemd_units(job_id: &str) -> Result<Vec<String>> {
     let live = live_systemd_units(job_id)?;
     if live.is_empty() {
         return Ok(live);
     }
+    crate::containment::freezer::thaw_all(&live);
     let mut stop = systemctl_command()
         .args(["--user", "stop", "--"])
         .args(&live)
@@ -1647,8 +1666,14 @@ fn stop_cgroup_leaves(job_id: &str) {
 /// one of its stages started still runs. Resuming next to any of them would
 /// put two trainers on one job's work. A check that cannot be made (no
 /// `squeue`, no systemd user bus) does not block.
+///
+/// A live job that is paused (#142) is named as such: it is unpaused, not
+/// resumed.
 pub fn resume_blocker(job_id: &str) -> Option<String> {
     if let Some(pid) = live_driver(job_id) {
+        if crate::pause::paused_nodes(job_id).is_ok_and(|nodes| !nodes.is_empty()) {
+            return Some(format!("job {job_id} is paused; run blut unpause {job_id}"));
+        }
         return Some(format!(
             "job {job_id} is still running (blut pid {pid}); wait for it to finish, \
              or stop it with `blut cancel {job_id}`, then resume"
