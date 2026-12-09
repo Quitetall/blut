@@ -13,7 +13,13 @@
 //! (`TimeoutStopSec=10s`). The unit survives a SIGKILL of the process that
 //! started it; `LocalSystemd::spawn_contained` records it with the BLUT job so
 //! `blut cancel` can still stop it (`jobs::cancel_systemd_units`).
+//!
+//! A plan node's slice and CPU and IO caps (`containment::node_caps`, #138)
+//! go on the same transient `.service` unit: `--slice=`, `-p CPUQuota=`,
+//! `-p CPUWeight=` and `-p IOWeight=`. systemd enforces them; BLUT writes no
+//! cgroup files. `systemd_run_argv` builds the whole command line.
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -215,78 +221,46 @@ impl SystemdCgroup {
         if program.as_os_str().is_empty() {
             return Err(TrainError::other("systemd wrap: empty program"));
         }
+        check_unit_caps(caps)?;
         // Resolve each cgroup knob: TYPED bytes (wins) → env → default. The
         // typed field is the load-bearing transport — it MUST NOT travel via
         // the child env (`--setenv`, dead for the `-p MemoryMax=` param).
-        let memmax = resolve_mem_knob(caps.mem_max, "MEMMAX", "44G");
-        let memhigh = resolve_mem_knob(caps.mem_high, "MEMHIGH", "40G");
+        let mem_max = resolve_mem_knob(caps.mem_max, "MEMMAX", "44G");
+        let mem_high = resolve_mem_knob(caps.mem_high, "MEMHIGH", "40G");
         // A SMALL swap ceiling (default 2G) so a residual overshoot OOM-kills
         // the UNIT fast instead of thrashing host swap.
-        let swapmax = resolve_mem_knob(caps.swap_max, "SWAPMAX", "2G");
+        let swap_max = resolve_mem_knob(caps.swap_max, "SWAPMAX", "2G");
+        // PATH + HOME are forwarded too: the --user manager's environment is
+        // minimal otherwise.
+        let home_and_path: Vec<(&str, String)> = ["PATH", "HOME"]
+            .into_iter()
+            .filter_map(|key| Some((key, std::env::var(key).ok()?)))
+            .collect();
+        let env_by_name = imports_env_by_name();
+        let argv = systemd_run_argv(&SystemdRun {
+            unit,
+            cwd,
+            description,
+            mem_max: &mem_max,
+            mem_high: &mem_high,
+            swap_max: &swap_max,
+            caps,
+            home_and_path: &home_and_path,
+            env,
+            env_by_name,
+            verbatim: expansion_can_be_disabled(),
+            program,
+            args,
+        });
 
         let mut c = tokio::process::Command::new("systemd-run");
-        c.arg("--user")
-            .arg("--pipe")
-            .arg("--wait")
-            .arg("--collect")
-            .arg(format!("--unit={unit}"))
-            .arg("-p")
-            .arg("MemoryAccounting=yes")
-            .arg("-p")
-            .arg(format!("MemoryMax={memmax}"))
-            .arg("-p")
-            .arg(format!("MemoryHigh={memhigh}"))
-            .arg("-p")
-            .arg(format!("MemorySwapMax={swapmax}"))
-            .arg("-p")
-            .arg(format!("TimeoutStopSec={}s", STOP_TIMEOUT.as_secs()))
-            .arg(format!("--working-directory={}", cwd.display()));
-        if let Some(description) = description {
-            c.arg(format!("--description={description}"));
-        }
-        // Propagate PATH + HOME (minimal --user env otherwise), then the
-        // invocation env (incl. PYTHONPATH + BLUT_* identity). Where
-        // systemd-run can import a variable by name, the value is set on the
-        // client's own environment and only the name goes on its command line:
-        // a command line is readable by every user on the host, an
-        // environment only by its owner.
-        let by_name = imports_env_by_name();
-        for key in ["PATH", "HOME"] {
-            if let Ok(value) = std::env::var(key) {
-                if by_name {
-                    c.arg(format!("--setenv={key}"));
-                } else {
-                    c.arg(format!("--setenv={key}={value}"));
-                }
-            }
-        }
-        for (k, v) in env {
-            if by_name {
+        c.args(argv);
+        // Imported by name: the invocation's values ride the client's own
+        // environment, which only its owner can read (`PATH` and `HOME` are
+        // the client's already).
+        if env_by_name {
+            for (k, v) in env {
                 c.env(k, v);
-                c.arg(format!("--setenv={k}"));
-            } else {
-                c.arg(format!("--setenv={k}={v}"));
-            }
-        }
-        // A service's command line is expanded like `ExecStart=`: `$VAR`,
-        // `${VAR}` and `$$` are rewritten, so an argument holding a `$` (a
-        // JSON spec, a password, a regex) would reach the stage changed.
-        // Turn expansion off where systemd-run can; escape `$` elsewhere.
-        let verbatim = expansion_can_be_disabled();
-        if verbatim {
-            c.arg("--expand-environment=no");
-        }
-        // Terminator, then the actual kernel command (program + full argv).
-        c.arg("--");
-        match program.to_str() {
-            Some(p) if !verbatim => c.arg(escape_dollars(p)),
-            _ => c.arg(program),
-        };
-        for a in args {
-            if verbatim {
-                c.arg(a);
-            } else {
-                c.arg(escape_dollars(a));
             }
         }
         Ok(WrappedRun {
@@ -297,10 +271,415 @@ impl SystemdCgroup {
     }
 }
 
+/// Everything a `systemd-run` command line is built from, with every host
+/// dependency already resolved: the memory knobs, the forwarded variables,
+/// and what the installed `systemd-run` can do. [`systemd_run_argv`] reads
+/// nothing else, so its output is a function of these fields alone.
+pub(crate) struct SystemdRun<'a> {
+    /// Unit name (`--unit=`), without the `.service` suffix.
+    pub(crate) unit: &'a str,
+    /// The service's working directory.
+    pub(crate) cwd: &'a Path,
+    /// The unit's `Description=`, when given.
+    pub(crate) description: Option<&'a str>,
+    /// `MemoryMax=`, as a systemd memory size.
+    pub(crate) mem_max: &'a str,
+    /// `MemoryHigh=`, as a systemd memory size.
+    pub(crate) mem_high: &'a str,
+    /// `MemorySwapMax=`, as a systemd memory size.
+    pub(crate) swap_max: &'a str,
+    /// The slice and the CPU and IO properties; the memory knobs above are
+    /// already resolved from it. Checked with [`check_unit_caps`].
+    pub(crate) caps: &'a CapSpec,
+    /// `PATH` and `HOME` with their values, when set; forwarded first.
+    pub(crate) home_and_path: &'a [(&'a str, String)],
+    /// The invocation's variables, forwarded after them.
+    pub(crate) env: &'a [(String, String)],
+    /// Whether `--setenv=NAME` imports the value from the client's
+    /// environment ([`imports_env_by_name`]).
+    pub(crate) env_by_name: bool,
+    /// Whether `--expand-environment=no` is available
+    /// ([`EXPAND_ENVIRONMENT_SINCE`]).
+    pub(crate) verbatim: bool,
+    /// The program the service runs.
+    pub(crate) program: &'a Path,
+    /// The program's arguments.
+    pub(crate) args: &'a [String],
+}
+
+/// The `systemd-run` arguments (after the program name) for `run`.
+///
+/// The unit is a transient `.service`, the form `jobs::live_systemd_units`
+/// queries. `--slice=` and the `CPUQuota=`, `CPUWeight=` and `IOWeight=`
+/// properties appear only when `run.caps` sets them, so a run without them
+/// gets exactly the arguments it got before they existed. The caller checks
+/// `run.caps` with [`check_unit_caps`] first.
+///
+/// Where `run.env_by_name`, a variable goes on the command line by name only
+/// and the caller puts its value on the client's environment: a command line
+/// is readable by every user on the host, an environment only by its owner.
+pub(crate) fn systemd_run_argv(run: &SystemdRun<'_>) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = vec![
+        "--user".into(),
+        "--pipe".into(),
+        "--wait".into(),
+        "--collect".into(),
+        format!("--unit={}", run.unit).into(),
+    ];
+    if let Some(slice) = &run.caps.slice {
+        argv.push(format!("--slice={slice}").into());
+    }
+    let mut properties = vec![
+        "MemoryAccounting=yes".to_string(),
+        format!("MemoryMax={}", run.mem_max),
+        format!("MemoryHigh={}", run.mem_high),
+        format!("MemorySwapMax={}", run.swap_max),
+        format!("TimeoutStopSec={}s", STOP_TIMEOUT.as_secs()),
+    ];
+    if let Some(pct) = run.caps.cpu_quota_pct {
+        properties.push(format!("CPUQuota={pct}%"));
+    }
+    if let Some(weight) = run.caps.cpu_weight {
+        properties.push(format!("CPUWeight={weight}"));
+    }
+    if let Some(weight) = run.caps.io_weight {
+        properties.push(format!("IOWeight={weight}"));
+    }
+    for property in properties {
+        argv.push("-p".into());
+        argv.push(property.into());
+    }
+    argv.push(format!("--working-directory={}", run.cwd.display()).into());
+    if let Some(description) = run.description {
+        argv.push(format!("--description={description}").into());
+    }
+    // PATH + HOME, then the invocation env (incl. PYTHONPATH + BLUT_*
+    // identity).
+    let forwarded = run
+        .home_and_path
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .chain(run.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    for (k, v) in forwarded {
+        argv.push(if run.env_by_name {
+            format!("--setenv={k}").into()
+        } else {
+            format!("--setenv={k}={v}").into()
+        });
+    }
+    // A service's command line is expanded like `ExecStart=`: `$VAR`,
+    // `${VAR}` and `$$` are rewritten, so an argument holding a `$` (a
+    // JSON spec, a password, a regex) would reach the stage changed.
+    // Turn expansion off where systemd-run can; escape `$` elsewhere.
+    if run.verbatim {
+        argv.push("--expand-environment=no".into());
+    }
+    // Terminator, then the actual kernel command (program + full argv).
+    argv.push("--".into());
+    argv.push(match run.program.to_str() {
+        Some(p) if !run.verbatim => escape_dollars(p).into(),
+        _ => run.program.as_os_str().to_os_string(),
+    });
+    argv.extend(run.args.iter().map(|a| {
+        if run.verbatim {
+            OsString::from(a)
+        } else {
+            escape_dollars(a).into()
+        }
+    }));
+    argv
+}
+
+/// The largest weight systemd accepts for `CPUWeight=` and `IOWeight=`.
+const MAX_UNIT_WEIGHT: u64 = 10_000;
+
+/// Refuse caps that systemd would reject or misread: a slice that is not a
+/// slice unit name ([`valid_slice_name`]), a CPU or IO weight outside
+/// 1..=10000, or a 0 % CPU quota.
+pub(crate) fn check_unit_caps(caps: &CapSpec) -> Result<()> {
+    if let Some(slice) = &caps.slice
+        && !valid_slice_name(slice)
+    {
+        return Err(TrainError::other(format!(
+            "systemd containment: slice {slice:?} is not a slice unit name \
+             ([A-Za-z0-9_.:-], ending in .slice)"
+        )));
+    }
+    for (name, weight) in [("CPUWeight", caps.cpu_weight), ("IOWeight", caps.io_weight)] {
+        if let Some(w) = weight
+            && !(1..=MAX_UNIT_WEIGHT).contains(&w)
+        {
+            return Err(TrainError::other(format!(
+                "systemd containment: {name}={w} is outside 1..={MAX_UNIT_WEIGHT}"
+            )));
+        }
+    }
+    if caps.cpu_quota_pct == Some(0) {
+        return Err(TrainError::other(
+            "systemd containment: CPUQuota=0% would never let the unit run; \
+             leave the quota unset for none",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `--slice=` takes `name` as one slice unit: `[A-Za-z0-9_.:-]+`
+/// ending in `.slice`, with something before the suffix, at most 255 bytes
+/// (systemd's unit-name limit). A `-` separates the levels of a slice
+/// hierarchy: `blut-test.slice` sits under `blut.slice`.
+pub(crate) fn valid_slice_name(name: &str) -> bool {
+    name.len() <= 255
+        && name
+            .strip_suffix(".slice")
+            .is_some_and(|stem| !stem.is_empty())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// `systemd_run_argv` for a fixed run: unit `blut-job-stage-7-1` in
+    /// `/tmp/job`, described, 8G/40G/2G memory, PATH and HOME plus two
+    /// invocation variables, `python3 train.py a$b`.
+    fn golden_argv(caps: &CapSpec, env_by_name: bool, verbatim: bool) -> Vec<String> {
+        let home_and_path = [
+            ("PATH", "/usr/bin".to_string()),
+            ("HOME", "/home/u".to_string()),
+        ];
+        let env = [
+            ("PYTHONPATH".to_string(), "/x".to_string()),
+            ("BLUT_JOB".to_string(), "j1".to_string()),
+        ];
+        let args = ["train.py".to_string(), "a$b".to_string()];
+        systemd_run_argv(&SystemdRun {
+            unit: "blut-job-stage-7-1",
+            cwd: Path::new("/tmp/job"),
+            description: Some("blut job 20261209-000000-000000001"),
+            mem_max: "8G",
+            mem_high: "40G",
+            swap_max: "2G",
+            caps,
+            home_and_path: &home_and_path,
+            env: &env,
+            env_by_name,
+            verbatim,
+            program: Path::new("python3"),
+            args: &args,
+        })
+        .into_iter()
+        .map(|a| a.into_string().unwrap())
+        .collect()
+    }
+
+    /// Without a slice or CPU and IO properties the argv is the one
+    /// `wrap_described` built before they existed (recorded from it on
+    /// systemd 262, which imports by name and can turn expansion off).
+    #[test]
+    fn argv_without_the_new_fields_is_unchanged() {
+        let caps = CapSpec::new().with_mem_max(Some(8 * GIB));
+        assert_eq!(
+            golden_argv(&caps, true, true),
+            [
+                "--user",
+                "--pipe",
+                "--wait",
+                "--collect",
+                "--unit=blut-job-stage-7-1",
+                "-p",
+                "MemoryAccounting=yes",
+                "-p",
+                "MemoryMax=8G",
+                "-p",
+                "MemoryHigh=40G",
+                "-p",
+                "MemorySwapMax=2G",
+                "-p",
+                "TimeoutStopSec=10s",
+                "--working-directory=/tmp/job",
+                "--description=blut job 20261209-000000-000000001",
+                "--setenv=PATH",
+                "--setenv=HOME",
+                "--setenv=PYTHONPATH",
+                "--setenv=BLUT_JOB",
+                "--expand-environment=no",
+                "--",
+                "python3",
+                "train.py",
+                "a$b",
+            ]
+        );
+        // An older systemd-run: values on the command line, `$` escaped.
+        assert_eq!(
+            golden_argv(&caps, false, false),
+            [
+                "--user",
+                "--pipe",
+                "--wait",
+                "--collect",
+                "--unit=blut-job-stage-7-1",
+                "-p",
+                "MemoryAccounting=yes",
+                "-p",
+                "MemoryMax=8G",
+                "-p",
+                "MemoryHigh=40G",
+                "-p",
+                "MemorySwapMax=2G",
+                "-p",
+                "TimeoutStopSec=10s",
+                "--working-directory=/tmp/job",
+                "--description=blut job 20261209-000000-000000001",
+                "--setenv=PATH=/usr/bin",
+                "--setenv=HOME=/home/u",
+                "--setenv=PYTHONPATH=/x",
+                "--setenv=BLUT_JOB=j1",
+                "--",
+                "python3",
+                "train.py",
+                "a$$b",
+            ]
+        );
+    }
+
+    #[test]
+    fn argv_places_the_unit_in_its_slice_with_cpu_and_io_properties() {
+        let caps = CapSpec::new()
+            .with_mem_max(Some(8 * GIB))
+            .with_slice(Some("blut-ci.slice".into()))
+            .with_cpu_quota_pct(Some(400))
+            .with_cpu_weight(Some(50))
+            .with_io_weight(Some(200));
+        assert_eq!(
+            golden_argv(&caps, true, true),
+            [
+                "--user",
+                "--pipe",
+                "--wait",
+                "--collect",
+                "--unit=blut-job-stage-7-1",
+                "--slice=blut-ci.slice",
+                "-p",
+                "MemoryAccounting=yes",
+                "-p",
+                "MemoryMax=8G",
+                "-p",
+                "MemoryHigh=40G",
+                "-p",
+                "MemorySwapMax=2G",
+                "-p",
+                "TimeoutStopSec=10s",
+                "-p",
+                "CPUQuota=400%",
+                "-p",
+                "CPUWeight=50",
+                "-p",
+                "IOWeight=200",
+                "--working-directory=/tmp/job",
+                "--description=blut job 20261209-000000-000000001",
+                "--setenv=PATH",
+                "--setenv=HOME",
+                "--setenv=PYTHONPATH",
+                "--setenv=BLUT_JOB",
+                "--expand-environment=no",
+                "--",
+                "python3",
+                "train.py",
+                "a$b",
+            ]
+        );
+        // Each one alone, in its place, and still a `.service` unit.
+        let slice_only = golden_argv(
+            &CapSpec::new().with_slice(Some("a.slice".into())),
+            true,
+            true,
+        );
+        assert_eq!(
+            slice_only[4..6],
+            ["--unit=blut-job-stage-7-1", "--slice=a.slice"]
+        );
+        assert!(
+            !slice_only
+                .iter()
+                .any(|a| a.starts_with("CPU") || a.starts_with("IO"))
+        );
+        assert!(!slice_only.iter().any(|a| a.contains("--scope")));
+        let io_only = golden_argv(&CapSpec::new().with_io_weight(Some(1)), true, true);
+        let at = io_only.iter().position(|a| a == "IOWeight=1").unwrap();
+        assert_eq!(io_only[at - 1], "-p");
+        assert!(!io_only.iter().any(|a| a.starts_with("--slice")));
+    }
+
+    #[test]
+    fn invalid_slice_names_are_rejected() {
+        for good in ["ci.slice", "blut-test.slice", "a_b.c:d-e.slice", "-.slice"] {
+            assert!(valid_slice_name(good), "{good}");
+        }
+        let long = format!("{}.slice", "a".repeat(250));
+        for bad in [
+            "",
+            ".slice",
+            "ci",
+            "ci.service",
+            "ci.slice ",
+            "ci slice.slice",
+            "../ci.slice",
+            "ci.slice\n",
+            "c=i.slice",
+            "çi.slice",
+            long.as_str(),
+        ] {
+            assert!(!valid_slice_name(bad), "{bad:?}");
+            let err = SystemdCgroup
+                .wrap_command(
+                    Path::new("sleep"),
+                    &["1".into()],
+                    Path::new("/tmp/job"),
+                    &[],
+                    "blut-job-stage",
+                    &CapSpec::new().with_slice(Some(bad.to_string())),
+                )
+                .err()
+                .unwrap_or_else(|| panic!("slice {bad:?} accepted"));
+            assert!(err.to_string().contains("not a slice unit name"), "{err}");
+        }
+    }
+
+    #[test]
+    fn weights_and_quotas_systemd_would_refuse_are_rejected() {
+        let wrap = |caps: CapSpec| {
+            SystemdCgroup.wrap_command(
+                Path::new("sleep"),
+                &["1".into()],
+                Path::new("/tmp/job"),
+                &[],
+                "blut-job-stage",
+                &caps,
+            )
+        };
+        for caps in [
+            CapSpec::new().with_cpu_weight(Some(0)),
+            CapSpec::new().with_cpu_weight(Some(10_001)),
+            CapSpec::new().with_io_weight(Some(0)),
+            CapSpec::new().with_io_weight(Some(10_001)),
+            CapSpec::new().with_cpu_quota_pct(Some(0)),
+        ] {
+            assert!(wrap(caps.clone()).is_err(), "{caps:?} accepted");
+        }
+        for caps in [
+            CapSpec::new().with_cpu_weight(Some(1)),
+            CapSpec::new().with_io_weight(Some(10_000)),
+            CapSpec::new().with_cpu_quota_pct(Some(1)),
+            CapSpec::new().with_cpu_quota_pct(Some(6400)),
+        ] {
+            assert!(wrap(caps.clone()).is_ok(), "{caps:?} refused");
+        }
+    }
 
     #[test]
     fn wrap_shapes_systemd_run_argv() {
