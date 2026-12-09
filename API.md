@@ -638,7 +638,38 @@ To be documented when #141 lands.
 
 ### Pause and resume (#142)
 
-To be documented when #142 lands.
+`blut pause <job> [--node N] [--reason TEXT]` and `blut unpause <job> [--node
+N]` (hidden). Pause runs the freezer self-test, writes the pause records and
+then freezes the job's (or the node's) live systemd units; unpause thaws them
+and then removes the records. Neither applies RBAC, like `blut cancel`.
+
+Library surface, module `blut::pause`:
+
+- `pause_job(job, node, reason)` and `unpause_job(job, node)`: what the CLI
+  runs. A failed pause rolls back the records and freezes it made.
+- `PauseRecord { paused_unix_ms, by, reason, units }` (non-exhaustive;
+  `PauseRecord::new(reason)`, `with_units`), one per node at
+  `<admission_state_dir>/pause/<job>/<node>.json`; `record_pause`,
+  `read_pause`, `clear_pause(job, Option<node>)`, `paused_nodes(job)`,
+  `is_paused(job, node)` and `list_all() -> Vec<PausedNode>`.
+- `watch(job, node) -> PauseWatch`: `is_paused`, `record` and `changed().await
+  -> PauseChange::{Paused(record), Resumed}`, reading the record at most once
+  per `POLL_INTERVAL` (1 s).
+- `wait_until_unpaused(job, scope)`: what `LocalSystemd::spawn_contained_with`
+  awaits before it places a process of a node.
+
+Module `blut::containment::freezer` (Linux; elsewhere every call returns
+`FreezerError::Unsupported`): `freeze(unit)`, `thaw(unit)` and `state(unit) ->
+FreezerState` through `systemctl --user` (honouring `$BLUT_SYSTEMCTL`),
+`self_test(slice)`, `ensure_self_test()` (cached per boot and `systemctl`
+version in `<admission_state_dir>/freezer_selftest.json`) and
+`selftest_slice()` (`broker.toml` `[queue] freezer_selftest_slice`, default
+`DEFAULT_SELFTEST_SLICE` = `blut-selftest.slice`).
+
+Behaviour changes: `jobs::cancel_systemd_units` thaws the live units before it
+stops them, `jobs::cancel_job` removes the job's pause records, and
+`jobs::resume_blocker` names a paused live job (`job <id> is paused; run blut
+unpause <id>`).
 
 ### Node cache (#143)
 
