@@ -11,10 +11,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use blut::broker::host_admission::{AdmissionQuery, HostAdmission, HostVerdict};
-use blut::broker::rules::{
-    self, FixedReadings, LiveReadings, Metric, Reading, Readings, Rule, RuleVerdict,
-};
+use blut::broker::host_admission::{AdmissionQuery, HostVerdict};
+use blut::broker::rules::{self, FixedReadings, Rule, RuleVerdict};
 use blut::framework::cookbook::Registry;
 use blut_types::admission::{HoldKind, HoldReason, QueueClass};
 
@@ -241,53 +239,57 @@ fn a_credit_command_that_timed_out_reads_as_zero_under_on_unknown_zero() {
     );
 }
 
-/// Fixed readings, except that `command` metrics run for real.
+/// A credit command run for real (Unix: it needs `sh`).
 #[cfg(unix)]
-struct LiveCommands(FixedReadings, LiveReadings);
+mod live_command {
+    use super::*;
+    use blut::broker::rules::{LiveReadings, Metric, Reading, Readings};
 
-#[cfg(unix)]
-impl Readings for LiveCommands {
-    fn read(&self, metric: &Metric) -> Reading {
-        match metric {
-            Metric::Command { .. } => self.1.read(metric),
-            other => self.0.read(other),
+    /// Fixed readings, except that `command` metrics run for real.
+    struct LiveCommands(FixedReadings, LiveReadings);
+
+    impl Readings for LiveCommands {
+        fn read(&self, metric: &Metric) -> Reading {
+            match metric {
+                Metric::Command { .. } => self.1.read(metric),
+                other => self.0.read(other),
+            }
+        }
+
+        fn cpu_count(&self) -> Reading {
+            self.0.cpu_count()
         }
     }
 
-    fn cpu_count(&self) -> Reading {
-        self.0.cpu_count()
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn a_live_credit_command_that_overruns_is_killed_and_counts_as_zero() {
-    let _sandbox = Sandbox::with_config("");
-    let rule = Rule::new(
-        "load",
-        Metric::Load1,
-        rules::Cmp::Le,
-        rules::Limit::PerCore(3.0),
-    )
-    .with_credit(
-        rules::Credit::new(
-            Metric::command(vec!["sh".into(), "-c".into(), "sleep 30".into()], 1),
-            6.0,
+    #[test]
+    fn a_live_credit_command_that_overruns_is_killed_and_counts_as_zero() {
+        let _sandbox = Sandbox::with_config("");
+        let rule = Rule::new(
+            "load",
+            Metric::Load1,
+            rules::Cmp::Le,
+            rules::Limit::PerCore(3.0),
         )
-        .with_on_unknown(rules::OnUnknown::Zero),
-    );
-    let fixed = readings(r#"{"cpu_count": 4, "load1": 20}"#);
-    let live = LiveCommands(fixed, LiveReadings::new(std::time::Duration::ZERO));
-    let started = std::time::Instant::now();
-    let report = rules::explain(&[rule], &live, QueueClass::Ci);
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
-    assert_eq!(report.checks[0].limit, Some(12.0));
-    assert!(!report.admitted());
-    let recorded = &report.readings["command:sh -c sleep 30"];
-    assert!(
-        matches!(recorded, Reading::Error(why) if why.contains("timed out after 1s")),
-        "{recorded:?}"
-    );
+        .with_credit(
+            rules::Credit::new(
+                Metric::command(vec!["sh".into(), "-c".into(), "sleep 30".into()], 1),
+                6.0,
+            )
+            .with_on_unknown(rules::OnUnknown::Zero),
+        );
+        let fixed = readings(r#"{"cpu_count": 4, "load1": 20}"#);
+        let live = LiveCommands(fixed, LiveReadings::new(std::time::Duration::ZERO));
+        let started = std::time::Instant::now();
+        let report = rules::explain(&[rule], &live, QueueClass::Ci);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(report.checks[0].limit, Some(12.0));
+        assert!(!report.admitted());
+        let recorded = &report.readings["command:sh -c sleep 30"];
+        assert!(
+            matches!(recorded, Reading::Error(why) if why.contains("timed out after 1s")),
+            "{recorded:?}"
+        );
+    }
 }
 
 // ── disk ───────────────────────────────────────────────────────────────
