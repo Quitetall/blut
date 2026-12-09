@@ -3,7 +3,7 @@
 //! Queue ordering policy (#138, P138-ledger): which waiting ledger entry is
 //! admitted next, by queue class and arrival.
 //!
-//! [`decide`] is pure: the ledger reads its files, calls it for one waiting
+//! `decide` is pure: the ledger reads its files, calls it for one waiting
 //! node and acts on the answer. The rules:
 //! - tickets are ordered by class rank ([`QueueClass::rank`]), less one rank
 //!   per `age_step` waited (never below 0), then by arrival (FIFO);
