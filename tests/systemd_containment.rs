@@ -16,14 +16,21 @@
 //   - dropping the value stops the unit too;
 //   - a tree that ignores SIGTERM is SIGKILLed 10 s into a cancel
 //     (`TimeoutStopSec=10s` in the unit), not after the manager's default;
-//   - no unit is left behind.
+//   - no unit is left behind;
+//   - with BLUT_REQUIRE_SYSTEMD_LIVE set (it creates `blut-test.slice` in the
+//     user manager, so only on request), a plan node's slice and CPU and IO
+//     needs land on its unit: `Slice=`, `CPUQuota=` and `IOWeight=` (#138).
+// With BLUT_REQUIRE_SYSTEMD_LIVE set, a host without a usable user manager is
+// a failure instead of a skip.
 #![cfg(target_os = "linux")]
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use blut::config::launcher::LocalSystemd;
+use blut::config::launcher::{LocalSystemd, SpawnRequest};
+use blut::jobs::NodeScope;
+use blut_types::admission::QueueClass;
 use tokio_util::sync::CancellationToken;
 
 fn user_bus_with_setenv_by_name() -> bool {
@@ -120,8 +127,17 @@ fn stubborn_tree_script(pidfile: &Path) -> Vec<String> {
 
 #[tokio::test]
 async fn the_systemd_backend_contains_reports_and_tears_down() {
+    let require_live = std::env::var_os("BLUT_REQUIRE_SYSTEMD_LIVE").is_some_and(|v| !v.is_empty());
     if !user_bus_with_setenv_by_name() {
-        eprintln!("skipped: no systemd user bus here, or systemd older than 250");
+        assert!(
+            !require_live,
+            "BLUT_REQUIRE_SYSTEMD_LIVE is set, but there is no systemd user bus here or \
+             systemd is older than 250"
+        );
+        eprintln!(
+            "skipped: no systemd user bus here, or systemd older than 250 \
+             (BLUT_REQUIRE_SYSTEMD_LIVE=1 makes that a failure)"
+        );
         return;
     }
     // SAFETY: the only test in this binary.
@@ -396,6 +412,83 @@ async fn the_systemd_backend_contains_reports_and_tears_down() {
         started.elapsed() >= Duration::from_secs(9),
         "the tree ended {:?} into the cancel, before the stop timeout",
         started.elapsed()
+    );
+    wait_unit_gone(&unit).await;
+
+    // 6. A plan node's slice and needs reach its unit (#138): the unit runs in
+    // the node's slice, its `cpu=1` is a 100 % quota (one second of CPU per
+    // second) and its `io=200` the IO weight. This leaves `blut-test.slice`
+    // (under `blut.slice`) in the user manager until it is collected, so it
+    // runs only on request.
+    if !require_live {
+        eprintln!("skipped the node slice part: set BLUT_REQUIRE_SYSTEMD_LIVE=1 to run it");
+        return;
+    }
+    let job = tmp.path().join("20261209-000000-000000001");
+    std::fs::create_dir_all(&job).unwrap();
+    let scope = NodeScope::new(0, QueueClass::Ci)
+        .with_slice(Some("blut-test.slice".into()))
+        .with_needs(Some("cpu=1,io=200".parse().unwrap()));
+    // Long enough to read the properties while the unit is loaded:
+    // `--collect` unloads it once it exits.
+    let inner = ["sleep".to_string(), "5".to_string()];
+    let spawn = launcher.spawn_contained_with(
+        SpawnRequest::new("blut-systemd-test", &inner, tmp.path()),
+        |_| {},
+    );
+    let mut child = blut::jobs::in_node(job.clone(), scope, spawn)
+        .await
+        .expect("spawn a slice-bearing node under systemd");
+    let unit = child.unit().to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while unit_state(&unit) != "active" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{unit} not active 30 s after the spawn"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let shown = std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "-p",
+            "Slice",
+            "-p",
+            "CPUQuotaPerSecUSec",
+            "-p",
+            "IOWeight",
+            "-p",
+            "ControlGroup",
+            &format!("{unit}.service"),
+        ])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap();
+    let property = |name: &str| {
+        shown
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{name}=")))
+            .unwrap_or_else(|| panic!("no {name} for {unit}:\n{shown}"))
+            .to_string()
+    };
+    assert_eq!(property("Slice"), "blut-test.slice", "{shown}");
+    assert_eq!(property("CPUQuotaPerSecUSec"), "1s", "{shown}");
+    assert_eq!(property("IOWeight"), "200", "{shown}");
+    assert!(
+        property("ControlGroup").ends_with(&format!("/blut.slice/blut-test.slice/{unit}.service")),
+        "{unit} is not in the slice's cgroup:\n{shown}"
+    );
+    let status = tokio::time::timeout(Duration::from_secs(60), child.wait())
+        .await
+        .expect("sleep exited")
+        .expect("wait");
+    assert!(status.success(), "{status:?}");
+    // The unit is the node's, recorded with the job.
+    let by_node = std::fs::read_to_string(job.join("systemd_units_by_node")).unwrap();
+    assert!(
+        by_node.lines().any(|l| l == format!("0 {unit}")),
+        "{unit} not recorded for node 0:\n{by_node}"
     );
     wait_unit_gone(&unit).await;
 }
