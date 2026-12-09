@@ -6,6 +6,20 @@
 # crate	baseline	lint	item (as cargo-semver-checks prints it, before " in ")
 
 # FND
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field GraphNode.held_by
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field GraphNode.host
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field SpecNode.needs
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field SpecNode.launch
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field SpecNode.cache
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field PlanGraphNode.label
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field PlanGraphNode.needs
+blut	0.3.0-alpha.1	derive_trait_impl_removed	type CapSpec no longer derives Copy,
+blut	0.3.0-alpha.1	enum_marked_non_exhaustive	enum JobState
+blut	0.3.0-alpha.1	enum_marked_non_exhaustive	enum NodeStatus
+blut	0.3.0-alpha.1	enum_marked_non_exhaustive	enum PlanError
+blut	0.3.0-alpha.1	enum_struct_variant_field_added	field tier of variant StageEvent::StageSkipped
+blut	0.3.0-alpha.1	struct_marked_non_exhaustive	struct CapSpec
+blut	0.3.0-alpha.1	struct_marked_non_exhaustive	struct HostedEvent
 
 # P137
 

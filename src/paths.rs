@@ -645,6 +645,24 @@ mod tests {
         out
     }
 
+    /// The explicit overrides win on every platform.
+    #[test]
+    fn explicit_admission_and_broker_overrides_win_everywhere() {
+        let _g = lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let explicit = tmp.path().join("explicit");
+        let broker = tmp.path().join("broker.toml");
+        let (dir, config) = with_env(
+            &[
+                ("BLUT_ADMISSION_DIR", Some(explicit.to_str().unwrap())),
+                ("BLUT_BROKER_CONFIG", Some(broker.to_str().unwrap())),
+            ],
+            || (admission_state_dir(), broker_config_path()),
+        );
+        assert_eq!(dir.unwrap(), explicit);
+        assert_eq!(config, Some(broker));
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn admission_state_dir_precedence() {

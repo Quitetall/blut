@@ -687,8 +687,8 @@ pub trait Stage: Send + Sync + 'static {
     /// The stage's execution semantics (general runner; docs/GENERAL_RUNNER.md):
     /// determinism, effect and partiality, which decide whether the optimizer
     /// may drop, fuse, speculate or rerun it. `None` (the default) means
-    /// [`StageSemantics::legacy`]`(DETERMINISTIC)`: pure and atomic, as every
-    /// stage was before.
+    /// [`StageSemantics::legacy`](blut_types::semantics::StageSemantics::legacy)`(DETERMINISTIC)`:
+    /// pure and atomic, as every stage was before.
     ///
     /// A stage that sets `SEMANTICS` must also set
     /// [`DETERMINISTIC`](Self::DETERMINISTIC) so that `DETERMINISTIC ==

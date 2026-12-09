@@ -7,7 +7,7 @@
 //! files, environment variables, the toolchain. A stage that sets
 //! `Stage::RESOLVES_CACHE_EXTRAS` reports them before its cache lookup as
 //! [`NodeCacheExtras`], and the executor folds them into the node's canonical
-//! args with [`extend_canon_args`], so the cache key changes when they do.
+//! args with `extend_canon_args`, so the cache key changes when they do.
 //!
 //! The executor's downstream identity (`compute_logical_output_hash`) folds
 //! the canonical args of a NONDETERMINISTIC stage, so extras also reach the
