@@ -1524,8 +1524,8 @@ pub(super) fn prepare_compiled_plan_launch(
         }
         ctx.cache = std::sync::Arc::new(cache_handle);
     }
-    if let Some(remote) = remote_cache_from_env(&tenant)? {
-        let cache_handle = (*ctx.cache).clone().with_remote(remote);
+    if let Some(remote) = remote_cache_from_env(reg, &tenant)? {
+        let cache_handle = (*ctx.cache).clone().with_remote_tier(remote);
         ctx.cache = std::sync::Arc::new(cache_handle);
     }
     #[cfg(feature = "cloud")]
@@ -1560,9 +1560,10 @@ pub(super) fn prepare_compiled_plan_launch(
 }
 
 /// Environment variable naming the content-addressed remote cache tier for a
-/// recipe launch: a directory, or (with the `s3` feature) a `file://` or
-/// `s3://bucket/prefix` URL. Stage outputs are written through to it and a
-/// cold machine or pod reads earlier results back from it.
+/// recipe launch: a directory or `file://` URL, a URL of a registered store
+/// backend's scheme, or (with the `s3` feature) an `s3://bucket/prefix` URL.
+/// Stage outputs are written through to it and a cold machine or pod reads
+/// earlier results back from it.
 pub(super) const REMOTE_CACHE_ENV: &str = "BLUT_REMOTE_CACHE";
 
 /// Open the remote cache tier named by [`REMOTE_CACHE_ENV`], if set.
@@ -1573,8 +1574,9 @@ pub(super) const REMOTE_CACHE_ENV: &str = "BLUT_REMOTE_CACHE";
 /// remote tier are best-effort later on, and a run that silently kept its
 /// outputs local would look like a success to whoever reads the store.
 fn remote_cache_from_env(
+    reg: &crate::framework::Registry,
     tenant: &crate::tenant::Tenant,
-) -> Result<Option<crate::framework::object_store::BlockingObjectStore>> {
+) -> Result<Option<std::sync::Arc<dyn crate::framework::store_backend::RemoteTier>>> {
     let Some(raw) = std::env::var_os(REMOTE_CACHE_ENV) else {
         return Ok(None);
     };
@@ -1590,21 +1592,40 @@ fn remote_cache_from_env(
     } else {
         format!("cache/{}", tenant.as_path().display())
     };
-    let store = open_remote_cache(raw, &prefix)?;
+    let tier = open_remote_tier(reg, raw, &prefix)?;
     let probe =
-        crate::framework::object_store::ObjectKey::Chunk(crate::framework::ContentHash([0; 32]));
-    store
-        .contains(probe)
+        crate::framework::object_store::ObjectKey::Chunk(crate::framework::ContentHash([0; 32]))
+            .relative_path();
+    tier.exists(&probe)
         .map_err(|error| anyhow!("{REMOTE_CACHE_ENV}: remote cache is not reachable: {error}"))?;
     eprintln!("remote cache {}", redact_store_location(raw));
-    Ok(Some(store))
+    Ok(Some(tier))
+}
+
+/// Dispatch by scheme (#143): a store backend registered for the location's
+/// scheme wins, then the built-in local directory backend (a path or a
+/// `file://` URL), then the built-in `s3` support.
+fn open_remote_tier(
+    reg: &crate::framework::Registry,
+    raw: &str,
+    prefix: &str,
+) -> Result<std::sync::Arc<dyn crate::framework::store_backend::RemoteTier>> {
+    use crate::framework::store_backend::{Dispatch, LocalDirBackend, dispatch};
+    match dispatch(reg, raw) {
+        Dispatch::Registered(backend) => backend
+            .open(raw, prefix)
+            .map_err(|error| anyhow!("{REMOTE_CACHE_ENV}: {error:#}")),
+        Dispatch::LocalDir => Ok(std::sync::Arc::new(LocalDirBackend::open_store(
+            raw, prefix,
+        )?)),
+        Dispatch::Builtin => Ok(std::sync::Arc::new(open_remote_cache(raw, prefix)?)),
+    }
 }
 
 fn open_remote_cache(
     raw: &str,
     prefix: &str,
 ) -> Result<crate::framework::object_store::BlockingObjectStore> {
-    use crate::framework::object_store::BlockingObjectStore;
     if raw.contains("://") {
         #[cfg(feature = "s3")]
         {
@@ -1621,10 +1642,7 @@ fn open_remote_cache(
             ));
         }
     }
-    let root = std::path::Path::new(raw).join(prefix);
-    std::fs::create_dir_all(&root)
-        .with_context(|| format!("create remote cache dir {}", root.display()))?;
-    Ok(BlockingObjectStore::filesystem(root))
+    crate::framework::store_backend::LocalDirBackend::open_store(raw, prefix)
 }
 
 /// Scheme and bucket only: a remote-cache location is printed in job logs, so

@@ -148,17 +148,42 @@ pub trait Cookbook: Send + Sync + 'static {
 /// composed catalog, not any static slice).
 pub struct Registry {
     cookbooks: Vec<Box<dyn Cookbook>>,
+    store_backends: Vec<Box<dyn crate::framework::store_backend::StoreBackend>>,
 }
 
 impl Registry {
     pub fn new() -> Self {
         Self {
             cookbooks: Vec::new(),
+            store_backends: Vec::new(),
         }
     }
 
     pub fn register(&mut self, c: Box<dyn Cookbook>) {
         self.cookbooks.push(c);
+    }
+
+    /// Register a remote cache store backend (#143). `BLUT_REMOTE_CACHE`
+    /// locations with its [`scheme`](crate::framework::store_backend::StoreBackend::scheme)
+    /// open through it; a later registration of the same scheme replaces an
+    /// earlier one. A registered `file` backend also takes plain paths.
+    pub fn register_store_backend(
+        &mut self,
+        backend: Box<dyn crate::framework::store_backend::StoreBackend>,
+    ) {
+        self.store_backends.push(backend);
+    }
+
+    /// The backend registered last for `scheme` (case-insensitive).
+    pub(crate) fn store_backend(
+        &self,
+        scheme: &str,
+    ) -> Option<&dyn crate::framework::store_backend::StoreBackend> {
+        self.store_backends
+            .iter()
+            .rev()
+            .find(|backend| backend.scheme().eq_ignore_ascii_case(scheme))
+            .map(|backend| backend.as_ref())
     }
 
     /// The code these cookbooks and this engine make up: what

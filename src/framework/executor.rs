@@ -2687,7 +2687,7 @@ async fn run_node_with_admission(
             stage_name: stage_name.clone(),
             invocation_key: task.key,
             content_id: Some(hit.content_id),
-            tier: None,
+            tier: Some(hit.tier.to_string()),
         });
         let logical = compute_logical_output_hash(
             task.stage.as_ref(),
