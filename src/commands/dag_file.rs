@@ -511,7 +511,7 @@ version = 1
 
 [[node]]
 id = "test"
-sh = "make test"
+run = ["make", "test"]
 after = ["build", "fetch"]
 
 [[node]]
@@ -529,7 +529,10 @@ run = ["git", "pull"]
         // Edges in `after` order: test's inputs are build then fetch.
         assert_eq!(spec.edges, vec![(0, 1), (1, 2), (0, 2)]);
         assert!(spec.nodes.iter().all(|n| n.stage == "command"));
-        assert_eq!(spec.nodes[2].args["shell"], "make test");
+        assert_eq!(
+            spec.nodes[2].args["argv"],
+            serde_json::json!(["make", "test"])
+        );
         assert_eq!(
             spec.nodes[1].args["argv"],
             serde_json::json!(["make", "all"])
@@ -538,6 +541,20 @@ run = ["git", "pull"]
             spec.nodes[0].args["cwd"].as_str().unwrap(),
             base().to_str().unwrap()
         );
+    }
+
+    #[test]
+    fn a_shell_node_runs_under_sh_and_is_refused_on_windows() {
+        let result = lower("version = 1\n[[node]]\nid = \"a\"\nsh = \"make test\"\n");
+        if cfg!(windows) {
+            let message = format!("{:#}", result.expect_err("no POSIX shell"));
+            assert!(message.contains("POSIX shell"), "{message}");
+            assert!(message.contains("node 'a' (line 3)"), "{message}");
+        } else {
+            let spec = result.expect("a shell node lowers");
+            assert_eq!(spec.nodes[0].args["shell"], "make test");
+            assert!(spec.nodes[0].args.get("argv").is_none());
+        }
     }
 
     #[test]
