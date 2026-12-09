@@ -626,7 +626,18 @@ To be documented when #137 lands.
 
 ### Resource broker (#138)
 
-To be documented when #138 lands.
+Ledger: `broker::ledger::admission(&BrokerConfig)` gives the host's ledger
+layer, a `HostAdmission`, when `broker.toml` exists. `broker::ledger::{
+queue_entries, pool_usage}` read the ledger without changing it.
+`config::broker::pools` types `[pools.<name>]` (`PoolsConfig`, `PoolConfig`)
+and `[queue]` (`QueueConfig`, `CapacityConfig`, `SlicesConfig`) and maps a
+queue class to its slice (`slice_for`). Hidden commands: `blut queue pools
+[--json]` and `blut queue gc [--dry-run]`.
+
+Launch: the hidden `--class`, `--needs`, `--pool` and `--wait` flags settle
+as docs/GENERAL_RUNNER.md "Launch" describes. With a `broker.toml`, GPU
+exclusivity comes from each node's ledger lease instead of the launch-wide
+scheduler lock.
 
 ### Admission rules (#139)
 

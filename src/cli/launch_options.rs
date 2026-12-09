@@ -103,6 +103,15 @@ fn parse_wait(text: &str) -> Result<Duration> {
     crate::human_duration::parse(text).map_err(|e| anyhow!("--wait {text}: {e}"))
 }
 
+/// How long a node of `class` waits for host admission when `--wait` is not
+/// given: unlimited for interactive work, 6 h for ci and batch.
+fn default_wait(class: QueueClass) -> Option<Duration> {
+    match class {
+        QueueClass::Interactive => None,
+        _ => Some(Duration::from_secs(6 * 3600)),
+    }
+}
+
 fn policy_str(policy: FailurePolicy) -> &'static str {
     match policy {
         FailurePolicy::FailFast => "fail_fast",
@@ -151,17 +160,53 @@ impl LaunchOptions {
         self
     }
 
-    /// Add what the host's `broker.toml` configures: its admission layers,
-    /// whether the ledger takes over GPU exclusivity, and the class's slice.
-    /// With no `broker.toml` nothing changes.
-    pub(crate) fn resolve(mut self) -> Result<Self> {
+    /// Settle the options against the host: the queue class (`--class`,
+    /// else interactive when stdin is a terminal, else batch), the default
+    /// needs (`--needs` plus one slot of each `--pool`), the admission wait
+    /// (`--wait`, else unlimited for interactive and 6 h for ci and batch),
+    /// and what `broker.toml` configures: its admission layers, whether the
+    /// ledger takes over GPU exclusivity, and the class's slice. With no
+    /// `broker.toml` there is no host admission, so neither the class nor the
+    /// wait changes how the launch runs.
+    pub(crate) fn resolve(self) -> Result<Self> {
+        use std::io::IsTerminal;
         let configured = crate::broker::host_admission::configured()
             .map_err(|e| anyhow!("host admission: {e}"))?;
+        let cfg = crate::config::broker::load().map_err(|e| anyhow!("{e}"))?;
+        self.resolve_with(&cfg, configured, std::io::stdin().is_terminal())
+    }
+
+    /// [`resolve`](Self::resolve) against an explicit config and terminal.
+    fn resolve_with(
+        mut self,
+        cfg: &crate::config::broker::BrokerConfig,
+        configured: crate::broker::host_admission::ConfiguredAdmission,
+        stdin_is_terminal: bool,
+    ) -> Result<Self> {
+        let class = self.class.unwrap_or(if stdin_is_terminal {
+            QueueClass::Interactive
+        } else {
+            QueueClass::Batch
+        });
+        self.class = Some(class);
+        if !self.pools.is_empty() {
+            let mut needs = self.default_needs.take().unwrap_or_default();
+            for pool in &self.pools {
+                if let Some(source) = &cfg.source
+                    && cfg.pools.get(pool).is_none()
+                {
+                    bail!("--pool {pool}: {} has no [pools.{pool}]", source.display());
+                }
+                needs.pools.entry(pool.clone()).or_insert(1);
+            }
+            self.default_needs = Some(needs);
+        }
+        if self.wait.is_none() {
+            self.wait = default_wait(class);
+        }
         self.host_admission = configured.admission;
         self.gpu_via_ledger = configured.ledger_active;
-        let cfg = crate::config::broker::load().map_err(|e| anyhow!("{e}"))?;
-        self.node_slice =
-            crate::config::broker::pools::slice_for(&cfg, self.class.unwrap_or_default());
+        self.node_slice = crate::config::broker::pools::slice_for(cfg, class);
         Ok(self)
     }
 
@@ -325,6 +370,120 @@ mod tests {
     fn keep_going_and_fail_fast_conflict() {
         let err = parse(&["--keep-going", "--fail-fast"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    fn broker(text: &str) -> crate::config::broker::BrokerConfig {
+        let mut cfg: crate::config::broker::BrokerConfig = toml::from_str(text).unwrap();
+        cfg.source = Some(std::path::PathBuf::from("/etc/test/broker.toml"));
+        cfg
+    }
+
+    fn none() -> crate::broker::host_admission::ConfiguredAdmission {
+        crate::broker::host_admission::ConfiguredAdmission::default()
+    }
+
+    #[test]
+    fn class_defaults_to_the_terminal() {
+        let cfg = crate::config::broker::BrokerConfig::default();
+        let at_tty = LaunchOptions::default()
+            .resolve_with(&cfg, none(), true)
+            .unwrap();
+        assert_eq!(at_tty.class, Some(QueueClass::Interactive));
+        let piped = LaunchOptions::default()
+            .resolve_with(&cfg, none(), false)
+            .unwrap();
+        assert_eq!(piped.class, Some(QueueClass::Batch));
+        let flagged = LaunchOptions::from_flags(&parse(&["--class", "ci"]).unwrap())
+            .unwrap()
+            .resolve_with(&cfg, none(), true)
+            .unwrap();
+        assert_eq!(flagged.class, Some(QueueClass::Ci));
+    }
+
+    #[test]
+    fn wait_defaults_by_class() {
+        let cfg = crate::config::broker::BrokerConfig::default();
+        let resolve = |args: &[&str]| {
+            LaunchOptions::from_flags(&parse(args).unwrap())
+                .unwrap()
+                .resolve_with(&cfg, none(), false)
+                .unwrap()
+                .wait
+        };
+        assert_eq!(resolve(&["--class", "interactive"]), None, "unlimited");
+        assert_eq!(
+            resolve(&["--class", "ci"]),
+            Some(Duration::from_secs(6 * 3600))
+        );
+        assert_eq!(resolve(&[]), Some(Duration::from_secs(6 * 3600)), "batch");
+        assert_eq!(
+            resolve(&["--class", "interactive", "--wait", "90s"]),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            resolve(&["--wait", "0"]),
+            Some(Duration::ZERO),
+            "0 stays a single try"
+        );
+    }
+
+    #[test]
+    fn pools_join_the_default_needs() {
+        let cfg = broker("[pools.licence]\nslots = 2\n[pools.scanner]\nslots = 1\n");
+        let options = LaunchOptions::from_flags(
+            &parse(&[
+                "--needs",
+                "cpu=2,pool=licence:2",
+                "--pool",
+                "licence",
+                "--pool",
+                "scanner",
+            ])
+            .unwrap(),
+        )
+        .unwrap()
+        .resolve_with(&cfg, none(), false)
+        .unwrap();
+        assert_eq!(
+            options.default_needs,
+            Some(
+                ResourceNeeds::new()
+                    .with_cpu_millis(2000)
+                    .with_pool("licence", 2)
+                    .with_pool("scanner", 1)
+            )
+        );
+        let only_pool = LaunchOptions::from_flags(&parse(&["--pool", "scanner"]).unwrap())
+            .unwrap()
+            .resolve_with(&cfg, none(), false)
+            .unwrap();
+        assert_eq!(
+            only_pool.default_needs,
+            Some(ResourceNeeds::new().with_pool("scanner", 1))
+        );
+        let err = LaunchOptions::from_flags(&parse(&["--pool", "tape"]).unwrap())
+            .unwrap()
+            .resolve_with(&cfg, none(), false)
+            .unwrap_err();
+        assert!(err.to_string().contains("--pool tape"), "{err}");
+    }
+
+    #[test]
+    fn slice_follows_the_class() {
+        let cfg = broker("[queue.slices]\nci = \"ci.slice\"\n");
+        let ci = LaunchOptions::from_flags(&parse(&["--class", "ci"]).unwrap())
+            .unwrap()
+            .resolve_with(&cfg, none(), true)
+            .unwrap();
+        assert_eq!(ci.node_slice.as_deref(), Some("ci.slice"));
+        let ctx = ci.apply(crate::framework::ExecCtx::new(std::path::PathBuf::from(
+            "/tmp/x",
+        )));
+        assert_eq!(ctx.node_slice.as_deref(), Some("ci.slice"));
+        let interactive = LaunchOptions::default()
+            .resolve_with(&cfg, none(), true)
+            .unwrap();
+        assert_eq!(interactive.node_slice, None);
     }
 
     #[test]
