@@ -1,0 +1,9 @@
+{
+  "ram_available_gib": 51.02,
+  "gpu_largest_proc_mib": 1113,
+  "cpu_count": 32,
+  "load1": 101.5,
+  "command:sh -c echo 2": 1,
+  "disk_free_gib:/srv/ci/containers": 212.6,
+  "disk_free_gib:/srv/ci/runner": 212.6
+}

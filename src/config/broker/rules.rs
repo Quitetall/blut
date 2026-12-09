@@ -1,11 +1,288 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `[[rules]]` of `broker.toml` (#139): ambient admission rules. A placeholder
-//! that accepts any list of tables until P139-rules types it.
+//! `[[rules]]` of `broker.toml` (#139): ambient admission rules, one table
+//! per rule (docs/GENERAL_RUNNER.md, Rules).
+//!
+//! ```toml
+//! [[rules]]
+//! name = "gpu_busy"
+//! metric = "gpu_largest_proc_mib"
+//! cmp = "<="
+//! limit = 4096
+//! reason = "a training process holds the GPU"
+//! on_missing = "admit"
+//! ```
+//!
+//! Loading rejects, naming the rule, an unknown key, an unknown metric, a
+//! value of the wrong type, a duplicate name, an empty command and a zero
+//! command timeout. A rule without `metric`, `cmp` or `limit` still loads,
+//! but is incomplete: [`RulesConfig::checked`] fails naming it, so the rules
+//! layer refuses every node and `blut queue rules` fails until it is fixed.
 
-use serde::Deserialize;
+use std::collections::BTreeSet;
 
-/// `[[rules]]`: one table per rule.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(transparent)]
-pub struct RulesConfig(#[allow(dead_code)] pub(crate) Vec<toml::Value>); // read by P139-rules
+use blut_types::admission::QueueClass;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
+
+use crate::broker::rules::{Cmp, Credit, Limit, Metric, OnUnreadable, Rule};
+
+/// `[[rules]]`: the parsed rules, in file order.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default)]
+pub struct RulesConfig {
+    rules: Vec<Rule>,
+    /// One message per incomplete rule.
+    incomplete: Vec<String>,
+}
+
+impl RulesConfig {
+    /// A configuration of these rules.
+    pub fn new(rules: Vec<Rule>) -> Self {
+        Self {
+            rules,
+            incomplete: Vec::new(),
+        }
+    }
+
+    /// The complete rules, in file order.
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
+    /// Whether `[[rules]]` declares nothing at all.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty() && self.incomplete.is_empty()
+    }
+
+    /// The rules, or an error naming every incomplete one.
+    pub fn checked(&self) -> Result<&[Rule], String> {
+        if self.incomplete.is_empty() {
+            Ok(&self.rules)
+        } else {
+            Err(format!(
+                "broker.toml [[rules]]: {}",
+                self.incomplete.join("; ")
+            ))
+        }
+    }
+}
+
+/// One `[[rules]]` table before the completeness check.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleDraft {
+    name: String,
+    metric: Option<Metric>,
+    cmp: Option<Cmp>,
+    limit: Option<Limit>,
+    #[serde(default)]
+    credits: Vec<Credit>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    classes: Vec<QueueClass>,
+    #[serde(default)]
+    on_missing: OnUnreadable,
+    #[serde(default)]
+    on_error: OnUnreadable,
+}
+
+impl<'de> Deserialize<'de> for RulesConfig {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let tables = Vec::<toml::Value>::deserialize(d)?;
+        let mut config = RulesConfig::default();
+        let mut names = BTreeSet::new();
+        for (index, table) in tables.into_iter().enumerate() {
+            let label = match table.get("name").and_then(toml::Value::as_str) {
+                Some(name) => format!("rule `{name}`"),
+                None => format!("rule {}", index + 1),
+            };
+            let draft = RuleDraft::deserialize(table)
+                .map_err(|e| D::Error::custom(format!("[[rules]] {label}: {}", e.message())))?;
+            let name = draft.name.trim().to_string();
+            if name.is_empty() {
+                return Err(D::Error::custom(format!(
+                    "[[rules]] {label}: the name is empty"
+                )));
+            }
+            if !names.insert(name.clone()) {
+                return Err(D::Error::custom(format!(
+                    "[[rules]] {label}: another rule has this name"
+                )));
+            }
+            let (Some(metric), Some(cmp), Some(limit)) = (draft.metric, draft.cmp, draft.limit)
+            else {
+                config.incomplete.push(format!(
+                    "{label} is incomplete: it needs metric, cmp and limit"
+                ));
+                continue;
+            };
+            let mut rule = Rule::new(name, metric, cmp, limit)
+                .with_classes(draft.classes)
+                .with_on_missing(draft.on_missing)
+                .with_on_error(draft.on_error);
+            rule.credits = draft.credits;
+            rule.reason = draft.reason;
+            rule.validate()
+                .map_err(|e| D::Error::custom(format!("[[rules]] {label}: {e}")))?;
+            config.rules.push(rule);
+        }
+        Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broker::rules::OnUnknown;
+
+    #[derive(Deserialize)]
+    struct Doc {
+        #[serde(default)]
+        rules: RulesConfig,
+    }
+
+    fn parse(text: &str) -> Result<RulesConfig, String> {
+        toml::from_str::<Doc>(text)
+            .map(|doc| doc.rules)
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn every_field_parses() {
+        let cfg = parse(
+            r#"
+[[rules]]
+name = "free_ram"
+metric = "ram_available_gib"
+cmp = ">="
+limit = 12
+
+[[rules]]
+name = "load"
+metric = "load1"
+cmp = "<="
+limit = { per_core = 3.0 }
+credits = [{ metric = { command = { argv = ["sh", "-c", "echo 2"], timeout_secs = 5 } }, scale = 6, on_unknown = "zero" }]
+reason = "the host is overloaded"
+classes = ["ci", "batch"]
+on_missing = "admit"
+on_error = "admit"
+
+[[rules]]
+name = "disk"
+metric = { disk_free_gib = { path = "/srv" } }
+cmp = ">"
+limit = 30.5
+"#,
+        )
+        .unwrap();
+        let rules = cfg.checked().unwrap();
+        assert_eq!(rules.len(), 3);
+        assert_eq!(
+            rules[0],
+            Rule::new(
+                "free_ram",
+                Metric::RamAvailableGib,
+                Cmp::Ge,
+                Limit::Value(12.0)
+            )
+        );
+        let load = &rules[1];
+        assert_eq!(load.limit, Limit::PerCore(3.0));
+        assert_eq!(
+            load.credits,
+            vec![
+                Credit::new(
+                    Metric::command(vec!["sh".into(), "-c".into(), "echo 2".into()], 5),
+                    6.0
+                )
+                .with_on_unknown(OnUnknown::Zero)
+            ]
+        );
+        assert_eq!(load.classes, vec![QueueClass::Ci, QueueClass::Batch]);
+        assert_eq!(load.on_missing, OnUnreadable::Admit);
+        assert_eq!(load.on_error, OnUnreadable::Admit);
+        assert_eq!(load.reason.as_deref(), Some("the host is overloaded"));
+        assert_eq!(rules[2].metric, Metric::disk_free_gib("/srv"));
+        assert_eq!(rules[2].cmp, Cmp::Gt);
+    }
+
+    #[test]
+    fn defaults_hold_on_unreadable_and_apply_to_every_class() {
+        let cfg = parse(
+            "[[rules]]\nname = \"g\"\nmetric = \"gpu_used_mib\"\ncmp = \"<\"\nlimit = 1\n\
+             credits = [{ metric = \"load1\" }]\n",
+        )
+        .unwrap();
+        let rule = &cfg.rules()[0];
+        assert_eq!(rule.on_missing, OnUnreadable::Hold);
+        assert_eq!(rule.on_error, OnUnreadable::Hold);
+        assert!(rule.classes.is_empty());
+        assert_eq!(rule.credits[0].scale, 1.0);
+        assert_eq!(rule.credits[0].on_unknown, OnUnknown::Hold);
+    }
+
+    #[test]
+    fn an_unknown_metric_is_rejected_naming_the_rule() {
+        let err = parse(
+            "[[rules]]\nname = \"temp\"\nmetric = \"cpu_temperature\"\ncmp = \"<\"\nlimit = 80\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("rule `temp`"), "{err}");
+        assert!(err.contains("cpu_temperature"), "{err}");
+    }
+
+    #[test]
+    fn unknown_keys_bad_limits_and_bad_cmps_are_rejected() {
+        let unknown = parse(
+            "[[rules]]\nname = \"x\"\nmetric = \"load1\"\ncmp = \"<\"\nlimit = 1\nthreshold = 2\n",
+        )
+        .unwrap_err();
+        assert!(
+            unknown.contains("rule `x`") && unknown.contains("threshold"),
+            "{unknown}"
+        );
+        let limit = parse(
+            "[[rules]]\nname = \"x\"\nmetric = \"load1\"\ncmp = \"<\"\nlimit = { per_cpu = 2 }\n",
+        )
+        .unwrap_err();
+        assert!(limit.contains("per_cpu"), "{limit}");
+        let cmp = parse("[[rules]]\nname = \"x\"\nmetric = \"load1\"\ncmp = \"=<\"\nlimit = 1\n")
+            .unwrap_err();
+        assert!(cmp.contains("rule `x`"), "{cmp}");
+        let timeout = parse(
+            "[[rules]]\nname = \"x\"\nmetric = { command = { argv = [\"true\"], timeout_secs = 0 } }\n\
+             cmp = \"<\"\nlimit = 1\n",
+        )
+        .unwrap_err();
+        assert!(timeout.contains("timeout_secs"), "{timeout}");
+    }
+
+    #[test]
+    fn duplicate_and_empty_names_are_rejected() {
+        let rule = "[[rules]]\nname = \"x\"\nmetric = \"load1\"\ncmp = \"<\"\nlimit = 1\n";
+        let err = parse(&format!("{rule}{rule}")).unwrap_err();
+        assert!(err.contains("another rule"), "{err}");
+        let err = parse("[[rules]]\nname = \" \"\nmetric = \"load1\"\ncmp = \"<\"\nlimit = 1\n")
+            .unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn an_incomplete_rule_loads_but_does_not_check() {
+        let cfg = parse("[[rules]]\nname = \"load\"\n").unwrap();
+        assert!(!cfg.is_empty());
+        assert!(cfg.rules().is_empty());
+        let err = cfg.checked().unwrap_err();
+        assert!(err.contains("rule `load` is incomplete"), "{err}");
+    }
+
+    #[test]
+    fn no_rules_is_empty() {
+        let cfg = parse("").unwrap();
+        assert!(cfg.is_empty());
+        assert!(cfg.checked().unwrap().is_empty());
+    }
+}

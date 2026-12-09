@@ -1,0 +1,10 @@
+RULE                  METRIC                            READING   LIMIT       VERDICT  NOTE
+free_ram              ram_available_gib                 48.31GiB  >= 12GiB    admit
+gpu_trainer_resident  gpu_largest_proc_mib              9800MiB   <= 6144MiB  HOLD
+load                  load1                             20.5      <= 108      admit    limit 108 = 32 cpus x 3 + 2 x 6 (command)
+disk_containers       disk_free_gib:/srv/ci/containers  missing   >= 30GiB    admit    missing: /srv/ci/containers does not exist; on_missing = admit
+disk_runner           disk_free_gib:/srv/ci/runner      error     >= 30GiB    HOLD     unreadable: statvfs /srv/ci/runner: EACCES; on_error = hold
+nightly_quiet         load1_per_core                    0.64      < 0.5       n/a      only for batch
+verdict: held (class ci)
+  held by gpu_trainer_resident: 9800MiB (limit <= 6144MiB) - a training process holds the GPU
+  held by disk_runner: unreadable (limit >= 30GiB) - statvfs /srv/ci/runner: EACCES; a job dies mid-step on a full disk
