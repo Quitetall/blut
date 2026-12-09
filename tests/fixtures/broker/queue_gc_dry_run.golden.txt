@@ -1,0 +1,2 @@
+would remove ticket job-dead node 3 (train)
+1 dead entry would be removed; 0 entries from an earlier boot kept; 1 live

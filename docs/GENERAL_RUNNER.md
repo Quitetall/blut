@@ -238,11 +238,101 @@ To be written by P137.
 
 ### Ledger
 
-To be written by P138-ledger.
+`broker::ledger` (P138-ledger). Every blut process that launches work on a
+host with a `broker.toml` admits each plan node through the same files under
+the admission state directory (section 7). There is no daemon: the waiting
+process polls.
+
+- `ledger.lock` is flocked only while a process decides: it collects dead
+  entries, reads the tickets and leases, and admits or holds its own ticket.
+- A waiting node is a ticket, `tickets/<enqueued_ms>-<job>-<node>.json`,
+  whose `.lock` the waiting process holds. An admitted node is a lease,
+  `leases/<lease_id>.json`, with its own `.lock`. Both record the pid, boot
+  id, host, class and needs. A ticket also records the holds of earlier
+  layers (ambient rules, pause); a lease records the GPU devices and legacy
+  slots it holds.
+- An entry is alive while its `.lock` is held, or while a systemd unit
+  recorded for its node still runs for its job (`systemctl --user show`
+  through `$BLUT_SYSTEMCTL`; an error counts as no unit). A driver killed
+  with SIGKILL frees its lease at once, unless its unit still runs.
+- Dead entries of the current boot are removed by the next decision or by
+  `blut queue gc`. Entries of an earlier boot are kept for recovery and never
+  count. The next process that files the same job and node adopts an
+  earlier boot's ticket, with its place in the queue.
+- `events.jsonl` gets an `admit`, a `hold` (once per change of a node's hold
+  set) and a `release` record, each with `at_ms`. It moves to
+  `events.jsonl.1` at 8 MiB.
+
+Capacity: `cpu` is `available_parallelism` cores, `ram` is MemTotal, `gpu`
+the probed devices; `[queue].capacity` overrides each. IO is not an admitted
+resource: a node's `io` weight is enforced as systemd `IOWeight=`
+(P138-slices).
+
+Order: class rank (interactive, ci, batch), less one rank per
+`age_step_secs` waited (300 by default, so a batch ticket can be overtaken
+by later interactive work only during its first two steps), then arrival.
+A node is admitted all-or-nothing. With `backfill` (the default) a node
+behind others starts only if it still fits after reserving the needs of every
+ticket ahead of it that no earlier layer holds, so it never delays them. A
+ticket an earlier layer holds keeps its place and reserves nothing.
+
+Holds: `capacity.cpu`, `capacity.ram` and `capacity.gpu` (reading: in use,
+limit: capacity), `pool.<name>` (slots in use, limit: slots) and
+`queue.order` (`behind N higher-priority node(s)`). A node whose needs exceed
+the whole capacity, or that names a pool `broker.toml` does not declare, is
+refused.
+
+GPU: a GPU lease takes the lowest free device indices whose
+`scheduler-gpu-<i>.lock` it can take, and the node runs on those devices.
+With `legacy_gpu_lock` (the default) the ledger's GPU leases also share the
+box-wide `scheduler.lock` under the holder name `blut-ledger`, so a blut that
+predates the ledger sees the GPU held. The first process takes it and later
+ones share it. The last process to drop its GPU lease removes it, or hands it
+to another process that still holds a ledger GPU lease. While any other live
+holder has `scheduler.lock`, GPU nodes are held with `capacity.gpu` -
+`held by a pre-ledger blut (scheduler.lock)`. Remaining gap: after a holder
+is killed with SIGKILL the lock names a dead pid, which the next checker
+treats as free. Until the next ledger GPU admission takes it again, a blut
+that predates the ledger could take the GPU.
+
+Pools: `[pools.<name>] slots = N`. With `legacy_flock_dir` (for example
+`"${XDG_RUNTIME_DIR}/heavy"`, the one piece of state outside the admission
+directory) a lease also flocks one free `<legacy_prefix><i>` file per slot
+(`i` from 1; the prefix defaults to `<name>-slot`). `heavy` then sees blut's
+slots taken, and slot files `heavy` holds count as used. Slot files are never
+deleted.
+
+`blut queue pools [--json]` prints each pool's slots, ledger use and legacy
+use. `blut queue gc [--dry-run]` removes (or lists) the dead entries of this
+boot.
 
 ### Launch
 
-To be written by P138-ledger.
+`cli::launch_options` (P138-ledger). Every launch (`plan run`, `blut run`,
+`recipe run`, `hpo run`, `plan resume`) settles its options against the host
+before it starts:
+
+- class: `--class`, else `interactive` when stdin is a terminal, else
+  `batch`;
+- default needs: `--needs` plus one slot of each `--pool`, given to every
+  node that declares no needs of its own. A `--pool` that `broker.toml` does
+  not declare is an error;
+- wait: `--wait`, else unlimited for interactive work and 6 h for ci and
+  batch; `0` tries once;
+- slice: the class's `[queue.slices]` entry, which every node of the launch
+  runs in (P138-slices enforces it);
+- host admission: the layers `broker.toml` configures.
+
+`launch.json` records the settled class, needs and wait, so `plan resume`
+admits the job as it was launched.
+
+With the ledger active a launch does not take the job-wide `scheduler.lock`:
+each GPU node's ledger lease takes its devices and shares the box-wide lock
+instead. The tenant RAM reservation (`broker/tenant_quota.rs`) is still
+taken once per launch and stays authoritative. The ledger admits each node's
+declared RAM need against the host's capacity, a separate account, so
+nothing is counted twice. Without a `broker.toml` a launch runs exactly as
+before.
 
 ### Rules
 

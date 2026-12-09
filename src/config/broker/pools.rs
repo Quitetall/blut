@@ -1,28 +1,556 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `[pools.<name>]` and `[queue]` of `broker.toml` (#138). Placeholders that
-//! accept any table until the ledger package (P138-ledger) types them.
+//! `[pools.<name>]` and `[queue]` of `broker.toml` (#138): the named slot
+//! pools the host ledger admits against, and the queue settings (ageing,
+//! backfill, the shared GPU lock, capacity overrides and the systemd slice of
+//! each queue class). See docs/GENERAL_RUNNER.md, "Ledger".
+//!
+//! ```toml
+//! [pools.licence]
+//! slots = 2
+//!
+//! [pools.disk]
+//! slots = 2
+//! legacy_flock_dir = "${XDG_RUNTIME_DIR}/heavy"   # also take a `heavy` slot
+//!
+//! [queue]
+//! age_step_secs = 300
+//! backfill = true
+//! legacy_gpu_lock = true
+//! capacity = { cpu = 16, ram = "64G", gpu = 2 }
+//!
+//! [queue.slices]
+//! ci = "ci.slice"
+//! batch = "ci.slice"
+//! ```
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use blut_types::admission::QueueClass;
+use blut_types::admission::{QueueClass, ResourceNeeds};
 
 use super::BrokerConfig;
 
 /// `[pools.<name>]`: named slot pools, one table per pool.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct PoolsConfig(#[allow(dead_code)] pub(crate) BTreeMap<String, toml::Value>); // read by P138-ledger
+pub struct PoolsConfig(pub(crate) BTreeMap<String, PoolConfig>);
+
+impl PoolsConfig {
+    /// No pools.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add (or replace) pool `name`.
+    pub fn with_pool(mut self, name: impl Into<String>, pool: PoolConfig) -> Self {
+        self.0.insert(name.into(), pool);
+        self
+    }
+
+    /// Pool `name`, when configured.
+    pub fn get(&self, name: &str) -> Option<&PoolConfig> {
+        self.0.get(name)
+    }
+
+    /// Every pool, by name.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &PoolConfig)> {
+        self.0.iter().map(|(name, pool)| (name.as_str(), pool))
+    }
+
+    /// Whether no pool is configured.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// One named slot pool.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolConfig {
+    /// Slots in the pool.
+    pub slots: u32,
+    /// Directory of the legacy `heavy` slot files. When set, a ledger lease
+    /// on this pool also flocks one free `<legacy_prefix><i>` file per slot
+    /// (`i` from 1), and slot files held outside the ledger count as used.
+    /// `${VAR}` and `${VAR:-default}` expand from the environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_flock_dir: Option<String>,
+    /// File name prefix of the legacy slot files; `<name>-slot` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_prefix: Option<String>,
+}
+
+impl PoolConfig {
+    /// A pool of `slots` slots with no legacy slot files.
+    pub fn new(slots: u32) -> Self {
+        Self {
+            slots,
+            legacy_flock_dir: None,
+            legacy_prefix: None,
+        }
+    }
+
+    /// Mirror the legacy slot files in `dir` (unexpanded, as in the file).
+    pub fn with_legacy_flock_dir(mut self, dir: impl Into<String>) -> Self {
+        self.legacy_flock_dir = Some(dir.into());
+        self
+    }
+
+    /// Set the legacy slot file prefix.
+    pub fn with_legacy_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.legacy_prefix = Some(prefix.into());
+        self
+    }
+
+    /// The legacy slot file prefix of pool `name`.
+    pub fn legacy_prefix_for(&self, name: &str) -> String {
+        self.legacy_prefix
+            .clone()
+            .unwrap_or_else(|| format!("{name}-slot"))
+    }
+
+    /// The legacy slot directory with its variables expanded; `Ok(None)` when
+    /// the pool has none, `Err` naming the variable when one is unset.
+    pub fn legacy_dir(&self) -> Result<Option<PathBuf>, String> {
+        self.legacy_flock_dir
+            .as_deref()
+            .map(|dir| expand_vars(dir, |name| std::env::var(name).ok()).map(PathBuf::from))
+            .transpose()
+    }
+}
+
+/// Expand `${NAME}` and `${NAME:-default}` in `text`. An unset or empty
+/// variable without a default is an error that names it.
+fn expand_vars(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            return Err(format!("unterminated ${{ in {text:?}"));
+        };
+        let body = &after[..end];
+        let (name, default) = match body.split_once(":-") {
+            Some((name, default)) => (name, Some(default)),
+            None => (body, None),
+        };
+        match (lookup(name).filter(|v| !v.is_empty()), default) {
+            (Some(value), _) => out.push_str(&value),
+            (None, Some(default)) => out.push_str(default),
+            (None, None) => return Err(format!("${{{name}}} is not set (in {text:?})")),
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
 
 /// `[queue]`: queue settings, with `[queue.slices]` and `[queue.capacity]`.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(transparent)]
-pub struct QueueConfig(#[allow(dead_code)] pub(crate) toml::Table); // read by P138-ledger
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QueueConfig {
+    /// A waiting ticket moves up one class rank per this many seconds of
+    /// waiting (`0` turns ageing off).
+    pub age_step_secs: u64,
+    /// Let a lower ticket start early when it fits without delaying any
+    /// higher one (conservative backfill).
+    pub backfill: bool,
+    /// Share the box-wide `scheduler.lock` between the ledger's GPU leases,
+    /// so a blut that predates the ledger still sees the GPU held.
+    pub legacy_gpu_lock: bool,
+    /// Capacity overrides; unset resources are probed.
+    pub capacity: CapacityConfig,
+    /// The systemd slice of each queue class.
+    pub slices: SlicesConfig,
+}
 
-/// The systemd slice the nodes of `class` must run in, when the config maps
-/// one. Always `None` until slice support (P138-slices) lands.
-pub fn slice_for(_cfg: &BrokerConfig, _class: QueueClass) -> Option<String> {
-    None
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            age_step_secs: 300,
+            backfill: true,
+            legacy_gpu_lock: true,
+            capacity: CapacityConfig::default(),
+            slices: SlicesConfig::default(),
+        }
+    }
+}
+
+impl QueueConfig {
+    /// The defaults: ageing every 300 s, backfill on, the shared GPU lock on,
+    /// probed capacity and no slices.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the ageing step.
+    pub fn with_age_step_secs(mut self, secs: u64) -> Self {
+        self.age_step_secs = secs;
+        self
+    }
+
+    /// Turn backfill on or off.
+    pub fn with_backfill(mut self, backfill: bool) -> Self {
+        self.backfill = backfill;
+        self
+    }
+
+    /// Turn the shared box-wide GPU lock on or off.
+    pub fn with_legacy_gpu_lock(mut self, on: bool) -> Self {
+        self.legacy_gpu_lock = on;
+        self
+    }
+
+    /// Set the capacity overrides.
+    pub fn with_capacity(mut self, capacity: CapacityConfig) -> Self {
+        self.capacity = capacity;
+        self
+    }
+
+    /// Set the slices.
+    pub fn with_slices(mut self, slices: SlicesConfig) -> Self {
+        self.slices = slices;
+        self
+    }
+}
+
+/// `[queue].capacity`: what the ledger may hand out, overriding the probe.
+/// `cpu` is in cores (`16`, `0.5`), `ram` in bytes or with a binary suffix
+/// (`"64G"`), `gpu` a device count.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawCapacity", into = "RawCapacity")]
+pub struct CapacityConfig {
+    /// CPU in millicores.
+    pub cpu_millis: Option<u32>,
+    /// RAM in bytes.
+    pub ram_bytes: Option<u64>,
+    /// GPU devices.
+    pub gpu: Option<u32>,
+}
+
+impl CapacityConfig {
+    /// No overrides.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Override the CPU capacity (millicores).
+    pub fn with_cpu_millis(mut self, millis: u32) -> Self {
+        self.cpu_millis = Some(millis);
+        self
+    }
+
+    /// Override the RAM capacity (bytes).
+    pub fn with_ram_bytes(mut self, bytes: u64) -> Self {
+        self.ram_bytes = Some(bytes);
+        self
+    }
+
+    /// Override the GPU capacity (devices).
+    pub fn with_gpu(mut self, devices: u32) -> Self {
+        self.gpu = Some(devices);
+        self
+    }
+}
+
+/// The TOML form of [`CapacityConfig`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawCapacity {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu: Option<toml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ram: Option<toml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gpu: Option<u32>,
+}
+
+/// One scalar of a capacity table as the text the needs parser reads.
+fn scalar_text(key: &str, value: &toml::Value) -> Result<String, String> {
+    match value {
+        toml::Value::Integer(n) if *n >= 0 => Ok(n.to_string()),
+        toml::Value::Float(x) if x.is_finite() && *x >= 0.0 => Ok(format!("{x}")),
+        toml::Value::String(s) => Ok(s.trim().to_string()),
+        other => Err(format!(
+            "capacity.{key}: expected a non-negative number or a string, got {other}"
+        )),
+    }
+}
+
+/// The value of `key` in the canonical needs form of `needs`.
+fn canonical_part(needs: &ResourceNeeds, key: &str) -> String {
+    needs
+        .to_string()
+        .split(',')
+        .find_map(|token| {
+            token
+                .strip_prefix(key)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
+impl TryFrom<RawCapacity> for CapacityConfig {
+    type Error = String;
+
+    fn try_from(raw: RawCapacity) -> Result<Self, String> {
+        // Read through the needs parser, so `capacity` takes exactly the
+        // forms `--needs` takes.
+        let parse = |key: &str, value: &toml::Value| -> Result<ResourceNeeds, String> {
+            let text = scalar_text(key, value)?;
+            format!("{key}={text}")
+                .parse::<ResourceNeeds>()
+                .map_err(|e| format!("capacity.{e}"))
+        };
+        Ok(Self {
+            cpu_millis: raw
+                .cpu
+                .as_ref()
+                .map(|v| parse("cpu", v).map(|n| n.cpu_millis))
+                .transpose()?,
+            ram_bytes: raw
+                .ram
+                .as_ref()
+                .map(|v| parse("ram", v).map(|n| n.ram_bytes))
+                .transpose()?,
+            gpu: raw.gpu,
+        })
+    }
+}
+
+impl From<CapacityConfig> for RawCapacity {
+    fn from(cap: CapacityConfig) -> Self {
+        Self {
+            cpu: cap.cpu_millis.map(|millis| {
+                let text = canonical_part(&ResourceNeeds::new().with_cpu_millis(millis), "cpu");
+                match text.parse::<i64>() {
+                    Ok(whole) => toml::Value::Integer(whole),
+                    Err(_) => toml::Value::String(text),
+                }
+            }),
+            ram: cap.ram_bytes.map(|bytes| {
+                toml::Value::String(canonical_part(
+                    &ResourceNeeds::new().with_ram_bytes(bytes),
+                    "ram",
+                ))
+            }),
+            gpu: cap.gpu,
+        }
+    }
+}
+
+/// `[queue.slices]`: the systemd slice each queue class runs in. A class
+/// without one runs where the launcher puts it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SlicesConfig {
+    /// Slice of interactive work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<String>,
+    /// Slice of CI work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci: Option<String>,
+    /// Slice of batch work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
+}
+
+impl SlicesConfig {
+    /// No slices.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Run `class` in `slice`. A class this build does not know is ignored.
+    pub fn with_slice(mut self, class: QueueClass, slice: impl Into<String>) -> Self {
+        let slice = Some(slice.into());
+        match class {
+            QueueClass::Interactive => self.interactive = slice,
+            QueueClass::Ci => self.ci = slice,
+            QueueClass::Batch => self.batch = slice,
+            _ => {}
+        }
+        self
+    }
+
+    /// The slice of `class`, when one is configured.
+    pub fn for_class(&self, class: QueueClass) -> Option<&str> {
+        match class {
+            QueueClass::Interactive => self.interactive.as_deref(),
+            QueueClass::Ci => self.ci.as_deref(),
+            QueueClass::Batch => self.batch.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// The systemd slice the nodes of `class` must run in, when `[queue.slices]`
+/// maps one.
+pub fn slice_for(cfg: &BrokerConfig, class: QueueClass) -> Option<String> {
+    cfg.queue.slices.for_class(class).map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL: &str = r#"
+[pools.licence]
+slots = 2
+
+[pools.disk]
+slots = 2
+legacy_flock_dir = "${XDG_RUNTIME_DIR}/heavy"
+legacy_prefix = "disk-slot"
+
+[queue]
+age_step_secs = 120
+backfill = false
+legacy_gpu_lock = false
+capacity = { cpu = 16, ram = "64G", gpu = 2 }
+
+[queue.slices]
+ci = "ci.slice"
+batch = "batch.slice"
+"#;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Doc {
+        #[serde(default)]
+        pools: PoolsConfig,
+        #[serde(default)]
+        queue: QueueConfig,
+    }
+
+    #[test]
+    fn full_tables_parse_into_types() {
+        let doc: Doc = toml::from_str(FULL).unwrap();
+        assert_eq!(doc.pools.get("licence"), Some(&PoolConfig::new(2)));
+        let disk = doc.pools.get("disk").unwrap();
+        assert_eq!(disk.slots, 2);
+        assert_eq!(
+            disk.legacy_flock_dir.as_deref(),
+            Some("${XDG_RUNTIME_DIR}/heavy")
+        );
+        assert_eq!(disk.legacy_prefix_for("disk"), "disk-slot");
+        assert_eq!(
+            doc.queue,
+            QueueConfig::new()
+                .with_age_step_secs(120)
+                .with_backfill(false)
+                .with_legacy_gpu_lock(false)
+                .with_capacity(
+                    CapacityConfig::new()
+                        .with_cpu_millis(16_000)
+                        .with_ram_bytes(64 << 30)
+                        .with_gpu(2)
+                )
+                .with_slices(
+                    SlicesConfig::new()
+                        .with_slice(QueueClass::Ci, "ci.slice")
+                        .with_slice(QueueClass::Batch, "batch.slice")
+                )
+        );
+    }
+
+    #[test]
+    fn toml_round_trips() {
+        let doc: Doc = toml::from_str(FULL).unwrap();
+        let text = toml::to_string(&doc).unwrap();
+        let back: Doc = toml::from_str(&text).unwrap();
+        assert_eq!(back, doc, "{text}");
+
+        let fractional = Doc {
+            pools: PoolsConfig::new().with_pool("a", PoolConfig::new(3)),
+            queue: QueueConfig::new().with_capacity(
+                CapacityConfig::new()
+                    .with_cpu_millis(1_500)
+                    .with_ram_bytes(3 << 20),
+            ),
+        };
+        let text = toml::to_string(&fractional).unwrap();
+        let back: Doc = toml::from_str(&text).unwrap();
+        assert_eq!(back, fractional, "{text}");
+    }
+
+    #[test]
+    fn defaults_and_capacity_forms() {
+        let doc: Doc = toml::from_str("").unwrap();
+        assert_eq!(doc.queue.age_step_secs, 300);
+        assert!(doc.queue.backfill && doc.queue.legacy_gpu_lock);
+        assert_eq!(doc.queue.capacity, CapacityConfig::default());
+        assert_eq!(PoolConfig::new(1).legacy_prefix_for("wd"), "wd-slot");
+
+        let doc: Doc =
+            toml::from_str("[queue.capacity]\ncpu = 0.5\nram = 1073741824\ngpu = 0\n").unwrap();
+        assert_eq!(
+            doc.queue.capacity,
+            CapacityConfig::new()
+                .with_cpu_millis(500)
+                .with_ram_bytes(1 << 30)
+                .with_gpu(0)
+        );
+        let doc: Doc = toml::from_str("[queue.capacity]\ncpu = \"2\"\nram = \"512M\"\n").unwrap();
+        assert_eq!(doc.queue.capacity.cpu_millis, Some(2_000));
+        assert_eq!(doc.queue.capacity.ram_bytes, Some(512 << 20));
+    }
+
+    #[test]
+    fn bad_values_are_errors() {
+        for bad in [
+            "[queue.capacity]\nram = \"8Q\"\n",
+            "[queue.capacity]\ncpu = -1\n",
+            "[queue.capacity]\ndisk = 1\n",
+            "[queue]\nunknown = 1\n",
+            "[queue.slices]\nnightly = \"x.slice\"\n",
+            "[pools.a]\nslots = 1\nflavour = 2\n",
+            "[pools.a]\nlegacy_prefix = \"a\"\n",
+        ] {
+            assert!(toml::from_str::<Doc>(bad).is_err(), "accepted: {bad}");
+        }
+    }
+
+    #[test]
+    fn slice_for_maps_each_class() {
+        let mut cfg = BrokerConfig::default();
+        assert_eq!(slice_for(&cfg, QueueClass::Ci), None);
+        cfg.queue = QueueConfig::new().with_slices(
+            SlicesConfig::new()
+                .with_slice(QueueClass::Ci, "ci.slice")
+                .with_slice(QueueClass::Interactive, "user.slice"),
+        );
+        assert_eq!(slice_for(&cfg, QueueClass::Ci).as_deref(), Some("ci.slice"));
+        assert_eq!(
+            slice_for(&cfg, QueueClass::Interactive).as_deref(),
+            Some("user.slice")
+        );
+        assert_eq!(slice_for(&cfg, QueueClass::Batch), None);
+    }
+
+    #[test]
+    fn legacy_dir_expands_variables() {
+        let env = |name: &str| (name == "RUN").then(|| "/run/user/1".to_string());
+        assert_eq!(
+            expand_vars("${RUN}/heavy", env).unwrap(),
+            "/run/user/1/heavy"
+        );
+        assert_eq!(
+            expand_vars("${MISSING:-/tmp}/heavy", env).unwrap(),
+            "/tmp/heavy"
+        );
+        let err = expand_vars("${MISSING}/heavy", env).unwrap_err();
+        assert!(err.contains("${MISSING} is not set"), "{err}");
+        assert!(expand_vars("${RUN/heavy", env).is_err());
+        assert_eq!(PoolConfig::new(1).legacy_dir().unwrap(), None);
+    }
 }

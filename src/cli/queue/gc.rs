@@ -2,11 +2,80 @@
 // Copyright (C) 2026 Brian Lam
 //! `blut queue gc`: remove stale leases and tickets from the host ledger (general runner, #138).
 
+use anyhow::anyhow;
+
+use crate::broker::ledger::GcReport;
+
 /// Arguments of `blut queue gc`.
 #[derive(clap::Args, Debug)]
-pub(crate) struct GcArgs {}
+pub(crate) struct GcArgs {
+    /// List what would be removed without removing anything.
+    #[arg(long)]
+    dry_run: bool,
+}
 
-/// Run `blut queue gc`. Not implemented yet.
-pub(crate) async fn run(_reg: &crate::framework::Registry, _args: GcArgs) -> anyhow::Result<()> {
-    anyhow::bail!("not implemented (#138)")
+/// Run `blut queue gc`: remove the ledger entries of this boot whose process
+/// is gone and whose node has no running unit. Entries of an earlier boot are
+/// kept for recovery.
+pub(crate) async fn run(_reg: &crate::framework::Registry, args: GcArgs) -> anyhow::Result<()> {
+    let report = crate::broker::ledger::gc(args.dry_run).map_err(|e| anyhow!("queue gc: {e}"))?;
+    print!("{}", render(&report, args.dry_run));
+    Ok(())
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The output of `blut queue gc`.
+fn render(report: &GcReport, dry_run: bool) -> String {
+    let verb = if dry_run { "would remove" } else { "removed" };
+    let mut out = String::new();
+    for entry in &report.dead {
+        out.push_str(&format!(
+            "{verb} {} {} node {} ({})\n",
+            entry.kind, entry.job_id, entry.node_idx, entry.stage
+        ));
+    }
+    out.push_str(&format!(
+        "{} {}; {} from an earlier boot kept; {} live\n",
+        plural(report.dead.len(), "dead entry", "dead entries"),
+        if dry_run {
+            "would be removed"
+        } else {
+            "removed"
+        },
+        plural(report.previous_boot, "entry", "entries"),
+        report.live
+    ));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broker::ledger::GcEntry;
+
+    #[test]
+    fn dry_run_and_real_shapes() {
+        let report = GcReport {
+            dead: vec![GcEntry {
+                kind: "lease",
+                job_id: "job-a".into(),
+                node_idx: 2,
+                stage: "train".into(),
+            }],
+            previous_boot: 1,
+            live: 3,
+        };
+        assert_eq!(
+            render(&report, true),
+            "would remove lease job-a node 2 (train)\n\
+             1 dead entry would be removed; 1 entry from an earlier boot kept; 3 live\n"
+        );
+        assert_eq!(
+            render(&GcReport::default(), false),
+            "0 dead entries removed; 0 entries from an earlier boot kept; 0 live\n"
+        );
+    }
 }

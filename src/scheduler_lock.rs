@@ -244,6 +244,91 @@ fn read_lock(path: &Path) -> Option<LockInfo> {
     serde_json::from_str(&content).ok()
 }
 
+/// The lock body at `path`, `None` when there is no file or it does not parse.
+/// For the host ledger (#138), which shares the box-wide lock between its
+/// GPU leases.
+pub(crate) fn read_lock_at(path: &Path) -> Option<LockInfo> {
+    read_lock(path)
+}
+
+/// Whether the process a lock body names is still running.
+pub(crate) fn holder_alive(info: &LockInfo) -> bool {
+    pid_alive(info.pid)
+}
+
+/// Give a held lock to the process `to_pid`: rewrite the body (atomically,
+/// through a temp file and a rename) to name it, keeping the holder name and
+/// kind, then let go of `lock` without removing the file or warning. The new
+/// holder releases it with [`remove_if_holder_at`] or passes it on with
+/// [`hand_off_at`].
+pub(crate) fn hand_off(lock: ExclusiveLock, to_pid: u32) -> Result<()> {
+    let handed = hand_off_at(&lock.path, lock.info.pid, to_pid);
+    // Whatever the rewrite did, the file is no longer this handle's to remove:
+    // on success it names `to_pid`; on failure the body is unchanged and the
+    // caller decides.
+    let from_pid = lock.info.pid;
+    disarm(lock);
+    match handed {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Error::Other(format!(
+            "scheduler lock hand-off to pid {to_pid}: the lock no longer names pid {from_pid}"
+        ))),
+        Err(error) => Err(error),
+    }
+}
+
+/// [`hand_off`] by path: when the body at `path` names `from_pid`, rewrite it
+/// to name `to_pid`. `Ok(false)` when the body names another process or there
+/// is none.
+pub(crate) fn hand_off_at(path: &Path, from_pid: u32, to_pid: u32) -> Result<bool> {
+    use std::io::Write;
+    let Some(mut info) = read_lock(path) else {
+        return Ok(false);
+    };
+    if info.pid != from_pid {
+        return Ok(false);
+    }
+    info.pid = to_pid;
+    let body = serde_json::to_vec_pretty(&info)
+        .map_err(|e| Error::Other(format!("serialize LockInfo: {e}")))?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| LOCK_FILENAME.to_string());
+    let tmp = path.with_file_name(format!(".{file_name}.{from_pid}.tmp"));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&body)?;
+        let _ = f.sync_all();
+    }
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(true)
+}
+
+/// Remove the lock at `path` when its body names `pid`. `Ok(true)` when it
+/// was removed, `Ok(false)` when it names another process or is absent.
+pub(crate) fn remove_if_holder_at(path: &Path, pid: u32) -> Result<bool> {
+    match read_lock(path) {
+        Some(info) if info.pid == pid => match std::fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        },
+        _ => Ok(false),
+    }
+}
+
+/// Let go of `lock` without its `Drop`: the file stays and no warning is
+/// logged. For a handle whose file now belongs to another process.
+pub(crate) fn disarm(lock: ExclusiveLock) {
+    let mut lock = std::mem::ManuallyDrop::new(lock);
+    // Free the heap fields by hand; the rest is plain data.
+    drop(std::mem::take(&mut lock.path));
+    drop(std::mem::take(&mut lock.info.holder));
+}
+
 fn write_lock(path: &Path, holder: &str, kind: LockKind) -> Result<ExclusiveLock> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
@@ -482,5 +567,64 @@ mod tests {
             .expect("device 0 free after its holder drops");
         assert_eq!(l0b.info().holder, "dev0c");
         assert_eq!(l1.info().holder, "dev1", "device 1 unaffected throughout");
+    }
+
+    #[test]
+    fn hand_off_renames_the_holder_and_keeps_the_file() {
+        let (_td, path) = temp_lock();
+        let lock = acquire_exclusive_at(&path, "blut-ledger", LockKind::Training).unwrap();
+        let since = lock.info().since_unix;
+        hand_off(lock, 0xDEAD_BEEF).expect("hand off");
+        let after = read_lock_at(&path).expect("the lock stays after the hand-off");
+        assert_eq!(after.pid, 0xDEAD_BEEF);
+        assert_eq!(after.holder, "blut-ledger");
+        assert_eq!(after.kind, LockKind::Training);
+        assert_eq!(after.since_unix, since);
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "no temp file left: {leftovers:?}");
+    }
+
+    #[test]
+    fn hand_off_at_only_moves_a_lock_that_names_the_sender() {
+        let (_td, path) = temp_lock();
+        assert!(!hand_off_at(&path, 1, 2).unwrap(), "no lock, nothing moved");
+        let held = acquire_exclusive_at(&path, "blut-ledger", LockKind::Training).unwrap();
+        let me = std::process::id();
+        assert!(!hand_off_at(&path, me.wrapping_add(1), 7).unwrap());
+        assert_eq!(read_lock_at(&path).unwrap().pid, me);
+        assert!(hand_off_at(&path, me, 7).unwrap());
+        assert_eq!(read_lock_at(&path).unwrap().pid, 7);
+        // The old handle no longer owns the file: dropping it leaves it.
+        drop(held);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn remove_if_holder_at_removes_only_the_named_holders_lock() {
+        let (_td, path) = temp_lock();
+        assert!(!remove_if_holder_at(&path, 7).unwrap(), "absent");
+        let info = LockInfo {
+            holder: "blut-ledger".into(),
+            kind: LockKind::Training,
+            pid: 7,
+            since_unix: 0,
+        };
+        std::fs::write(&path, serde_json::to_vec(&info).unwrap()).unwrap();
+        assert!(!remove_if_holder_at(&path, 8).unwrap());
+        assert!(path.exists(), "another holder's lock stays");
+        assert!(remove_if_holder_at(&path, 7).unwrap());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn disarm_leaves_the_file() {
+        let (_td, path) = temp_lock();
+        let lock = acquire_exclusive_at(&path, "x", LockKind::Training).unwrap();
+        disarm(lock);
+        assert!(path.exists(), "a disarmed lock is not removed");
+        assert!(holder_alive(&read_lock_at(&path).unwrap()));
     }
 }
