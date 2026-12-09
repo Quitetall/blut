@@ -41,7 +41,9 @@ pub mod bare;
 #[cfg(target_os = "linux")]
 pub mod cgroup2;
 mod contained;
+pub mod freezer;
 pub mod memsize;
+pub(crate) mod node_caps;
 #[cfg(unix)]
 pub mod rlimit;
 #[cfg(target_os = "linux")]
@@ -76,7 +78,12 @@ pub enum Availability {
 /// The memory knobs, in BYTES. Each backend formats / applies them in its
 /// native units (systemd memsize string, cgroup decimal bytes, `RLIMIT_AS`
 /// rlim_t). `None` = leave that knob at the system default.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// The general runner (#138) adds the slice a unit runs in and CPU and IO
+/// weights. No backend renders them yet (P138-slices does, as systemd unit
+/// properties on `.service` units).
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CapSpec {
     /// Hard cap → the process/tree is OOM-killed if it exceeds this.
     pub mem_max: Option<u64>,
@@ -84,6 +91,63 @@ pub struct CapSpec {
     pub mem_high: Option<u64>,
     /// Swap ceiling (small = fail-fast instead of thrash). cgroup/systemd only.
     pub swap_max: Option<u64>,
+    /// The systemd slice the unit runs in (`Slice=`).
+    pub slice: Option<String>,
+    /// Relative CPU weight (`CPUWeight=`).
+    pub cpu_weight: Option<u64>,
+    /// CPU quota in percent of one core (`CPUQuota=`).
+    pub cpu_quota_pct: Option<u32>,
+    /// Relative IO weight (`IOWeight=`).
+    pub io_weight: Option<u64>,
+}
+
+impl CapSpec {
+    /// No caps: every knob at the system default.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set (or clear) the hard memory cap.
+    pub fn with_mem_max(mut self, bytes: Option<u64>) -> Self {
+        self.mem_max = bytes;
+        self
+    }
+
+    /// Set (or clear) the soft memory throttle.
+    pub fn with_mem_high(mut self, bytes: Option<u64>) -> Self {
+        self.mem_high = bytes;
+        self
+    }
+
+    /// Set (or clear) the swap ceiling.
+    pub fn with_swap_max(mut self, bytes: Option<u64>) -> Self {
+        self.swap_max = bytes;
+        self
+    }
+
+    /// Set (or clear) the slice.
+    pub fn with_slice(mut self, slice: Option<String>) -> Self {
+        self.slice = slice;
+        self
+    }
+
+    /// Set (or clear) the CPU weight.
+    pub fn with_cpu_weight(mut self, weight: Option<u64>) -> Self {
+        self.cpu_weight = weight;
+        self
+    }
+
+    /// Set (or clear) the CPU quota in percent.
+    pub fn with_cpu_quota_pct(mut self, pct: Option<u32>) -> Self {
+        self.cpu_quota_pct = pct;
+        self
+    }
+
+    /// Set (or clear) the IO weight.
+    pub fn with_io_weight(mut self, weight: Option<u64>) -> Self {
+        self.io_weight = weight;
+        self
+    }
 }
 
 /// Where this backend's peak-RAM measurement comes from, so the runner knows

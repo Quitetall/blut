@@ -525,6 +525,9 @@ pub(super) fn draw_jobs(f: &mut Frame<'_>, area: Rect, app: &mut App) {
                     JobState::Done => theme::highlight(),
                     JobState::Failed => theme::error().add_modifier(Modifier::BOLD),
                     JobState::Cancelled => theme::warning().add_modifier(Modifier::BOLD),
+                    JobState::Queued => theme::warning(),
+                    JobState::Paused => theme::highlight(),
+                    _ => theme::dim(),
                 };
                 let pid = j.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
                 let output = j.output_name.clone().unwrap_or_else(|| "-".into());
@@ -882,8 +885,10 @@ pub(super) fn node_status_style(s: blut::framework::NodeStatus) -> ratatui::styl
         N::Done | N::Skipped => theme::success(),
         N::Running => theme::key_hint(),
         N::Failed | N::Killed | N::Pruned => theme::error(),
-        N::Blocked => theme::warning(),
+        N::Blocked | N::Paused => theme::warning(),
+        N::UpstreamFailed => theme::error(),
         N::Pending | N::Ready | N::NotSelected => theme::dim(),
+        _ => theme::dim(),
     }
 }
 

@@ -38,6 +38,7 @@ impl PlanDraft {
             timeout: None,
             priority: None,
             pure: false,
+            ..Default::default()
         });
         for &p in after {
             self.edges.push((p, id));

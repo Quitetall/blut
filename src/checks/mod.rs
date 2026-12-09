@@ -2415,6 +2415,7 @@ mod line_check_tests {
             timeout: None,
             priority: None,
             pure: false,
+            ..Default::default()
         };
         let spec = |args| PlanSpec {
             name: "bad-schema".into(),

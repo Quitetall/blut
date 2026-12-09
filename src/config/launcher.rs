@@ -304,6 +304,7 @@ impl LocalSystemd {
             mem_max: knob("mem_max", &self.mem_max)?,
             mem_high: knob("mem_high", &self.mem_high)?,
             swap_max: knob("swap_max", &self.swap_max)?,
+            ..Default::default()
         })
     }
 
@@ -356,19 +357,54 @@ impl LocalSystemd {
         env: &[(String, String)],
         configure: impl FnOnce(&mut tokio::process::Command),
     ) -> Result<ContainedChild> {
+        self.spawn_contained_with(SpawnRequest::new(unit, inner, cwd).with_env(env), configure)
+            .await
+    }
+
+    /// [`spawn_contained`](Self::spawn_contained) with the general runner's
+    /// options ([`SpawnRequest`]): explicit caps instead of
+    /// [`cap_spec`](Self::cap_spec), and [`EnvMode::Clean`] to keep the
+    /// caller's environment from the process.
+    ///
+    /// Inside a plan node ([`jobs::in_node`](crate::jobs::in_node)) it also
+    /// - waits while the node is paused (`pause::wait_until_unpaused`);
+    /// - applies the node's caps (`containment::node_caps::apply_node_scope`),
+    ///   refusing a node whose scope carries a slice on any backend that cannot
+    ///   honour it, so nothing runs silently outside its slice;
+    /// - records a `systemd` unit for the node
+    ///   ([`jobs::record_systemd_unit_for_node`](crate::jobs::record_systemd_unit_for_node))
+    ///   next to the job-wide record.
+    pub async fn spawn_contained_with(
+        &self,
+        req: SpawnRequest<'_>,
+        configure: impl FnOnce(&mut tokio::process::Command),
+    ) -> Result<ContainedChild> {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let Some((program, args)) = inner.split_first() else {
+        let Some((program, args)) = req.inner.split_first() else {
             return Err(TrainError::other("spawn_contained: empty inner command"));
         };
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let unit = format!("{}-{}-{seq}", sanitize_unit(unit), std::process::id());
+        let unit = format!("{}-{}-{seq}", sanitize_unit(req.unit), std::process::id());
         let (backend, note) = local_stage_backend()?;
-        let mut caps = self.cap_spec()?;
+        let mut caps = match req.caps_override {
+            Some(caps) => caps,
+            None => self.cap_spec()?,
+        };
         let kind = backend.kind();
+        if kind == "rlimit" {
+            caps = CapSpec::default();
+        }
+        let node_scope = crate::jobs::current_node_scope();
+        crate::pause::wait_until_unpaused(
+            crate::jobs::current_job_id().as_deref(),
+            node_scope.as_ref(),
+        )
+        .await?;
+        let caps =
+            crate::containment::node_caps::apply_node_scope(caps, node_scope.as_ref(), kind)?;
         let applied = match kind {
             "bare" => "no memory cap, no tree teardown".to_string(),
             "rlimit" => {
-                caps = CapSpec::default();
                 "no memory cap (an address-space cap would refuse CUDA's reservations)".to_string()
             }
             _ => format!(
@@ -377,14 +413,27 @@ impl LocalSystemd {
                     .map_or_else(|| "none".to_string(), |b| format!("{b} bytes"))
             ),
         };
+        let clean = req.env_mode == EnvMode::Clean;
         #[cfg(target_os = "linux")]
-        let env = if kind == "systemd" {
-            crate::containment::systemd::inherited_env(env)
+        let env = if kind == "systemd" && !clean {
+            crate::containment::systemd::inherited_env(req.env)
         } else {
-            env.to_vec()
+            req.env.to_vec()
         };
         #[cfg(not(target_os = "linux"))]
-        let env = env.to_vec();
+        let env = req.env.to_vec();
+        // Clean outside systemd: the child gets exactly `req.env`. The backend
+        // has already put `env` on the command; ContainedChild::spawn runs
+        // `configure` after that, so clear and re-add here, then let the
+        // caller's configure run.
+        let clean_child_env = (clean && kind != "systemd").then(|| req.env.to_vec());
+        let configure = move |command: &mut tokio::process::Command| {
+            if let Some(explicit) = &clean_child_env {
+                command.env_clear();
+                command.envs(explicit.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            }
+            configure(command);
+        };
         // A systemd unit outlives this process when it is SIGKILLed. Inside a
         // job the unit is recorded before it starts, so `blut cancel` and
         // `plan resume` find it, and its description names the job, so they
@@ -398,20 +447,30 @@ impl LocalSystemd {
                         job_dir.display()
                     );
                 }
+                if let Some(scope) = &node_scope
+                    && let Err(e) =
+                        crate::jobs::record_systemd_unit_for_node(&job_dir, scope.node_idx, &unit)
+                {
+                    tracing::warn!(
+                        "containment: record {unit} for node {} of job {}: {e}",
+                        scope.node_idx,
+                        job_dir.display()
+                    );
+                }
                 crate::containment::systemd::SystemdCgroup.wrap_described(
                     Path::new(program),
                     args,
-                    cwd,
+                    req.cwd,
                     &env,
                     &unit,
                     &caps,
                     Some(&crate::jobs::systemd_unit_description(&job_dir)),
                 )?
             }
-            None => backend.wrap_command(Path::new(program), args, cwd, &env, &unit, &caps)?,
+            None => backend.wrap_command(Path::new(program), args, req.cwd, &env, &unit, &caps)?,
         };
         #[cfg(not(target_os = "linux"))]
-        let run = backend.wrap_command(Path::new(program), args, cwd, &env, &unit, &caps)?;
+        let run = backend.wrap_command(Path::new(program), args, req.cwd, &env, &unit, &caps)?;
         let line =
             format!("containment: {unit} placed by LocalSystemd under {kind}, {applied}{note}");
         if matches!(kind, "bare" | "rlimit") {
@@ -420,6 +479,72 @@ impl LocalSystemd {
             tracing::info!("{line}");
         }
         ContainedChild::spawn(backend, run, unit, configure).await
+    }
+}
+
+/// Whether a contained process sees the caller's environment.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EnvMode {
+    /// The caller's environment plus the request's `env` (today's behaviour).
+    #[default]
+    Inherit,
+    /// Only the request's `env`, not the caller's environment. Under the
+    /// `systemd` backend this is not an empty environment: the unit still
+    /// starts from the user manager's environment, and `PATH` and `HOME` are
+    /// still forwarded.
+    Clean,
+}
+
+/// One process to spawn with
+/// [`LocalSystemd::spawn_contained_with`]. Build it with [`SpawnRequest::new`].
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct SpawnRequest<'a> {
+    /// Unit name stem (sanitized; pid and a sequence number are appended).
+    pub unit: &'a str,
+    /// Program, then its arguments.
+    pub inner: &'a [String],
+    /// Working directory.
+    pub cwd: &'a Path,
+    /// Extra environment.
+    pub env: &'a [(String, String)],
+    /// Whether the caller's environment is forwarded too.
+    pub env_mode: EnvMode,
+    /// Caps to use instead of the launcher's [`LocalSystemd::cap_spec`].
+    pub caps_override: Option<CapSpec>,
+}
+
+impl<'a> SpawnRequest<'a> {
+    /// Run `inner` in `cwd` as unit `unit`, with no extra environment, the
+    /// caller's environment inherited and the launcher's caps.
+    pub fn new(unit: &'a str, inner: &'a [String], cwd: &'a Path) -> Self {
+        Self {
+            unit,
+            inner,
+            cwd,
+            env: &[],
+            env_mode: EnvMode::Inherit,
+            caps_override: None,
+        }
+    }
+
+    /// Set the extra environment.
+    pub fn with_env(mut self, env: &'a [(String, String)]) -> Self {
+        self.env = env;
+        self
+    }
+
+    /// Set the environment mode.
+    pub fn with_env_mode(mut self, mode: EnvMode) -> Self {
+        self.env_mode = mode;
+        self
+    }
+
+    /// Use these caps instead of the launcher's.
+    pub fn with_caps_override(mut self, caps: CapSpec) -> Self {
+        self.caps_override = Some(caps);
+        self
     }
 }
 

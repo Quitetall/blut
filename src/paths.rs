@@ -35,9 +35,14 @@
 //! | tenant quotas | `BLUT_TENANTS_CONFIG` | `tenants.toml` | `~/.config/blut/tenants.toml` |
 //! | declarative recipes | `BLUT_USER_RECIPES_DIR` | `recipes/` | `~/.config/blut/recipes/` |
 //! | `~/.blut` files (SLA, cost, budget, triggers, events) | per file | the root itself | `~/.blut/` |
+//! | host admission state ([`admission_state_dir`]) | `BLUT_ADMISSION_DIR` | not moved | `$XDG_STATE_HOME/blut/admission/` or `~/.local/state/blut/admission/` (Windows: `%LOCALAPPDATA%\blut\admission\`) |
+//! | host broker config ([`broker_config_path`]) | `BLUT_BROKER_CONFIG` | not moved | `$XDG_CONFIG_HOME/blut/broker.toml` or `~/.config/blut/broker.toml` |
 //!
 //! Not moved: the scheduler lock (it arbitrates the GPU between every
 //! process on the machine, so separate installs must still see one lock),
+//! the host admission state and broker config (one host, one admission
+//! ledger, whichever install a process belongs to; never `$XDG_RUNTIME_DIR`,
+//! so queued work survives a logout),
 //! the systemd timer units of `blut schedule` (systemd reads only
 //! `~/.config/systemd/user`), and the materialized training data, which
 //! already lived in `$LAMU_TRAIN_DATA_DIR`.
@@ -278,6 +283,77 @@ pub fn blut_home() -> PathBuf {
             .unwrap_or_default()
             .join(".blut")
     })
+}
+
+/// The host admission ledger's state directory (general runner, #138), created
+/// if missing: `$BLUT_ADMISSION_DIR` (must be absolute), else
+/// `$XDG_STATE_HOME/blut/admission`, else `~/.local/state/blut/admission`; on
+/// Windows `%LOCALAPPDATA%\blut\admission`. Never `$XDG_RUNTIME_DIR`, and
+/// independent of [`state_root`]: one host has one admission ledger.
+pub fn admission_state_dir() -> Result<PathBuf> {
+    let dir = if let Some(dir) = std::env::var_os("BLUT_ADMISSION_DIR").filter(|v| !v.is_empty()) {
+        let dir = PathBuf::from(dir);
+        if !dir.is_absolute() {
+            return Err(TrainError::other(format!(
+                "$BLUT_ADMISSION_DIR must be an absolute path, got {}",
+                dir.display()
+            )));
+        }
+        dir
+    } else {
+        default_admission_state_dir()?
+    };
+    std::fs::create_dir_all(&dir).map_err(|source| TrainError::Io {
+        path: dir.clone(),
+        source,
+    })?;
+    Ok(dir)
+}
+
+#[cfg(windows)]
+fn default_admission_state_dir() -> Result<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::data_local_dir)
+        .ok_or_else(|| TrainError::other("%LOCALAPPDATA% unset; set $BLUT_ADMISSION_DIR"))?;
+    Ok(base.join("blut").join("admission"))
+}
+
+#[cfg(not(windows))]
+fn default_admission_state_dir() -> Result<PathBuf> {
+    if let Some(state) = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(state.join("blut").join("admission"));
+    }
+    let home = dirs::home_dir()
+        .ok_or_else(|| TrainError::other("home directory unknown; set $BLUT_ADMISSION_DIR"))?;
+    Ok(home
+        .join(".local")
+        .join("state")
+        .join("blut")
+        .join("admission"))
+}
+
+/// Where the host broker config lives (general runner, #138):
+/// `$BLUT_BROKER_CONFIG`, else `$XDG_CONFIG_HOME/blut/broker.toml`, else
+/// `~/.config/blut/broker.toml`. `None` only when no home directory is known.
+/// The file need not exist: no file means no host admission.
+pub fn broker_config_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("BLUT_BROKER_CONFIG").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Some(config.join("blut").join("broker.toml"));
+    }
+    dirs::home_dir().map(|home| home.join(".config").join("blut").join("broker.toml"))
 }
 
 /// Directory holding all per-job state. One subdir per job id.
@@ -539,6 +615,134 @@ mod tests {
         crate::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Set (`Some`) or remove (`None`) each variable, run `f`, then restore
+    /// them. The caller holds `TEST_ENV_LOCK`.
+    fn with_env<T>(vars: &[(&str, Option<&str>)], f: impl FnOnce() -> T) -> T {
+        let saved: Vec<_> = vars
+            .iter()
+            .map(|(k, _)| (*k, std::env::var_os(k)))
+            .collect();
+        // SAFETY: TEST_ENV_LOCK serializes env mutation; restored below.
+        unsafe {
+            for (k, v) in vars {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        let out = f();
+        unsafe {
+            for (k, v) in saved {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        out
+    }
+
+    /// The explicit overrides win on every platform.
+    #[test]
+    fn explicit_admission_and_broker_overrides_win_everywhere() {
+        let _g = lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let explicit = tmp.path().join("explicit");
+        let broker = tmp.path().join("broker.toml");
+        let (dir, config) = with_env(
+            &[
+                ("BLUT_ADMISSION_DIR", Some(explicit.to_str().unwrap())),
+                ("BLUT_BROKER_CONFIG", Some(broker.to_str().unwrap())),
+            ],
+            || (admission_state_dir(), broker_config_path()),
+        );
+        assert_eq!(dir.unwrap(), explicit);
+        assert_eq!(config, Some(broker));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn admission_state_dir_precedence() {
+        let _g = lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let explicit = tmp.path().join("explicit");
+        let state = tmp.path().join("state");
+        let explicit_s = explicit.to_str().unwrap();
+        let state_s = state.to_str().unwrap();
+        let got = with_env(
+            &[
+                ("BLUT_ADMISSION_DIR", Some(explicit_s)),
+                ("XDG_STATE_HOME", Some(state_s)),
+            ],
+            admission_state_dir,
+        )
+        .unwrap();
+        assert_eq!(got, explicit);
+        assert!(got.is_dir(), "the directory is created");
+        let got = with_env(
+            &[
+                ("BLUT_ADMISSION_DIR", None),
+                ("XDG_STATE_HOME", Some(state_s)),
+                ("LAMU_TRAIN_DATA_DIR", Some("/nonexistent/other-install")),
+            ],
+            admission_state_dir,
+        )
+        .unwrap();
+        assert_eq!(got, state.join("blut").join("admission"));
+        let home = tmp.path().join("home");
+        let got = with_env(
+            &[
+                ("BLUT_ADMISSION_DIR", None),
+                ("XDG_STATE_HOME", None),
+                ("HOME", Some(home.to_str().unwrap())),
+            ],
+            admission_state_dir,
+        )
+        .unwrap();
+        assert_eq!(got, home.join(".local/state/blut/admission"));
+        let err = with_env(
+            &[("BLUT_ADMISSION_DIR", Some("relative/dir"))],
+            admission_state_dir,
+        )
+        .expect_err("a relative dir is refused");
+        assert!(err.to_string().contains("BLUT_ADMISSION_DIR"), "{err}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn broker_config_path_precedence() {
+        let _g = lock();
+        let got = with_env(
+            &[
+                ("BLUT_BROKER_CONFIG", Some("/x/broker.toml")),
+                ("XDG_CONFIG_HOME", Some("/cfg")),
+            ],
+            broker_config_path,
+        );
+        assert_eq!(got, Some(PathBuf::from("/x/broker.toml")));
+        let got = with_env(
+            &[
+                ("BLUT_BROKER_CONFIG", None),
+                ("XDG_CONFIG_HOME", Some("/cfg")),
+            ],
+            broker_config_path,
+        );
+        assert_eq!(got, Some(PathBuf::from("/cfg/blut/broker.toml")));
+        let got = with_env(
+            &[
+                ("BLUT_BROKER_CONFIG", None),
+                ("XDG_CONFIG_HOME", None),
+                ("HOME", Some("/home/someone")),
+            ],
+            broker_config_path,
+        );
+        assert_eq!(
+            got,
+            Some(PathBuf::from("/home/someone/.config/blut/broker.toml"))
+        );
     }
 
     #[test]

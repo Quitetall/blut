@@ -16,10 +16,12 @@
 //!      Independent of the TUI's `SystemSnapshot` so the broker has no
 //!      coupling to the presentation layer.
 //!   3. [`admission`] — a PURE `decide()` fn: fits → Ok, footprint >
-//!      free RAM → Refuse, footprint > box capacity → Refuse. NO
-//!      poll-queue: the review verified `scheduler_lock` already
-//!      serializes blut-vs-blut GPU jobs (fail-fast), so admission is
-//!      a single-job over-subscription guard placed BEFORE the lock.
+//!      free RAM → Refuse, footprint > box capacity → Refuse. It is a
+//!      single-job over-subscription guard placed BEFORE the lock.
+//!
+//! The general runner (docs/GENERAL_RUNNER.md) adds per-node host admission
+//! ([`host_admission`]): the queue is a file ledger ([`ledger`]) polled by
+//! the waiting blut process itself; there is no daemon.
 //!
 //! SLICE-2 adds the [`footprint::FootprintStore`] calibration store:
 //! measured cgroup-attributed peak RAM (recorded at job exit by the
@@ -39,9 +41,17 @@
 //! runner.
 
 pub mod admission;
+pub mod estimate;
 pub mod footprint;
 pub mod gpu;
+pub mod history;
+pub mod host_admission;
+pub mod ledger;
+pub(crate) mod placement;
 pub mod probe;
+pub mod queue_policy;
+pub mod recover;
+pub mod rules;
 pub mod tenant_quota;
 
 pub use admission::{AdmitDecision, decide, gate};

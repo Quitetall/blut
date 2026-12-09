@@ -183,8 +183,17 @@ impl DagOptimizer {
 // Pass 2 (ADR 0102): static stage-fusion representation
 // ---------------------------------------------------------------------------
 
+/// Whether the optimizer may treat `node` as a pure function of its input:
+/// its semantics are pure and its cache key is fully known before it runs (no
+/// cache extras, which run_node folds into canon_args). Every legacy stage
+/// qualifies, so their optimisation is unchanged.
+fn pure_and_static(node: &PlanNode) -> bool {
+    node.stage.semantics_erased(&node.args).is_pure() && !node.stage.resolves_cache_extras()
+}
+
 fn fusion_candidate(node: &PlanNode) -> bool {
-    node.stage.deterministic()
+    pure_and_static(node)
+        && node.stage.deterministic()
         && !node.stage.is_advisory()
         && node.stage.execution_boundary() == StageExecutionBoundary::InProcess
         && node.stage.supports_in_process_handoff()
@@ -257,10 +266,13 @@ fn find_speculation_candidates(plan: &CompiledPlan) -> Vec<SpeculationCandidate>
         .iter()
         .filter_map(|gate| {
             let target = plan.nodes.get(gate.target as usize)?;
-            (target.pure && target.stage.deterministic() && target.stage.speculation_safe())
-                .then_some(SpeculationCandidate {
-                    target: gate.target,
-                })
+            (target.pure
+                && pure_and_static(target)
+                && target.stage.deterministic()
+                && target.stage.speculation_safe())
+            .then_some(SpeculationCandidate {
+                target: gate.target,
+            })
         })
         .collect()
 }
@@ -281,6 +293,8 @@ fn mark_pipeline_expansions(plan: &mut CompiledPlan) {
     };
     let eligible = expansion.template.edges.is_empty()
         && expansion.template.root == consumer.id
+        && pure_and_static(parent)
+        && pure_and_static(consumer)
         && parent.stage.deterministic()
         && !parent.stage.is_advisory()
         && parent.stage.pipeline_output_safe()
@@ -333,7 +347,7 @@ fn eliminate_dead_code(plan: CompiledPlan) -> CompiledPlan {
     // Find roots (no predecessors) that have at least one successor.
     // A root with no successors and no predecessors is a disconnected
     // node — dead code. Exception: single-node plans are always live.
-    let roots: Vec<NodeId> = if n == 1 {
+    let mut roots: Vec<NodeId> = if n == 1 {
         vec![0]
     } else {
         (0..n as NodeId)
@@ -342,6 +356,12 @@ fn eliminate_dead_code(plan: CompiledPlan) -> CompiledPlan {
             })
             .collect()
     };
+    // A node with effects (a command node) is never dead code: its effect is
+    // the point even when nothing consumes its output.
+    roots.extend((0..n as NodeId).filter(|&id| {
+        let node = &plan.nodes[id as usize];
+        node.stage.semantics_erased(&node.args).effect != blut_types::semantics::Effect::Pure
+    }));
 
     // If there are no live roots, the plan is all disconnected nodes
     // — return as-is.
@@ -651,6 +671,7 @@ mod tests {
                 priority: None,
                 pure: false,
                 partition: None,
+                control: Default::default(),
             })
             .collect();
 
@@ -670,6 +691,67 @@ mod tests {
             speculation_candidates: Vec::new(),
             condition_gates: Vec::new(),
         }
+    }
+
+    /// An isolated node of stage `S` next to a live 0 -> 1 chain of dummies.
+    fn plan_with_isolated<S: crate::framework::stage::Stage>(stage: S) -> CompiledPlan {
+        let mut plan = make_plan(3, &[(0, 1)]);
+        plan.nodes[2].stage = Arc::new(stage) as Arc<dyn StageDyn>;
+        plan
+    }
+
+    #[derive(Clone, Copy)]
+    struct ToyStage<const COMMAND: bool>;
+
+    #[async_trait::async_trait]
+    impl<const COMMAND: bool> crate::framework::stage::Stage for ToyStage<COMMAND> {
+        const NAME: &'static str = "dag_opt_toy";
+        const SCHEMA: u32 = 1;
+        const RESOURCES: &'static [crate::framework::resource::Resource] = &[];
+        const DETERMINISTIC: bool = !COMMAND;
+        const SEMANTICS: Option<blut_types::semantics::StageSemantics> = if COMMAND {
+            Some(blut_types::semantics::StageSemantics::COMMAND_DEFAULT)
+        } else {
+            None
+        };
+        type Input = ();
+        type Output = ();
+        type Args = ();
+
+        async fn run(
+            &self,
+            _ctx: &crate::framework::stage::StageContext,
+            _input: (),
+            _args: &(),
+        ) -> Result<(), crate::framework::error::StageError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn dead_code_elim_keeps_an_isolated_effectful_node() {
+        let (pure, _) = DagOptimizer::new().optimize(plan_with_isolated(ToyStage::<false>));
+        assert_eq!(
+            pure.n_nodes(),
+            2,
+            "an isolated pure node is pruned as today"
+        );
+
+        let (command, _) = DagOptimizer::new().optimize(plan_with_isolated(ToyStage::<true>));
+        assert_eq!(command.n_nodes(), 3, "an isolated command node survives");
+        assert!(
+            command
+                .nodes
+                .iter()
+                .any(|node| node.stage.name() == "dag_opt_toy")
+        );
+    }
+
+    #[test]
+    fn effectful_nodes_are_never_fusion_candidates() {
+        let plan = plan_with_isolated(ToyStage::<true>);
+        assert!(!pure_and_static(&plan.nodes[2]));
+        assert!(pure_and_static(&plan.nodes[0]));
     }
 
     #[test]

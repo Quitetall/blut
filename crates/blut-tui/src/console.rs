@@ -390,6 +390,7 @@ impl ConsoleModel {
                     stage_name,
                     invocation_key,
                     content_id,
+                    ..
                 } => {
                     let observed = content_id.map(|id| id.to_hex());
                     hits += 1;
@@ -1167,12 +1168,7 @@ mod tests {
     fn applies_a_real_status_jsonl() {
         use blut::framework::artifact::{ArtifactContentId, ContentHash, InvocationKey};
         use std::time::Duration;
-        let h = |e| HostedEvent {
-            host: None,
-            trace_id: None,
-            parent_span_id: None,
-            event: e,
-        };
+        let h = |e| HostedEvent::new(None, e);
         let lines = [
             h(StageEvent::StageSkipped {
                 node_idx: 0,
@@ -1181,6 +1177,7 @@ mod tests {
                 content_id: Some(ArtifactContentId::from_digest(ContentHash::of_bytes(
                     b"cached",
                 ))),
+                tier: None,
             }),
             h(StageEvent::StageBegin {
                 node_idx: 1,
@@ -1253,11 +1250,9 @@ mod tests {
         use std::time::Duration;
 
         let events = [
-            HostedEvent {
-                host: None,
-                trace_id: None,
-                parent_span_id: None,
-                event: StageEvent::StageEnd {
+            HostedEvent::new(
+                None,
+                StageEvent::StageEnd {
                     node_idx: 0,
                     stage_name: "decision".into(),
                     content_id: Some(ArtifactContentId::from_digest(ContentHash::of_bytes(
@@ -1266,17 +1261,15 @@ mod tests {
                     legacy_output_hash: None,
                     elapsed: Duration::from_millis(1),
                 },
-            },
-            HostedEvent {
-                host: None,
-                trace_id: None,
-                parent_span_id: None,
-                event: StageEvent::StagePruned {
+            ),
+            HostedEvent::new(
+                None,
+                StageEvent::StagePruned {
                     node_idx: 1,
                     stage_name: "guarded".into(),
                     reason: "condition false".into(),
                 },
-            },
+            ),
         ];
         let td = tempfile::tempdir().unwrap();
         let path = td.path().join("status.jsonl");

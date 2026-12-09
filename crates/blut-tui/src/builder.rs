@@ -246,6 +246,7 @@ impl DagBuilder {
                     timeout: None,
                     priority: None,
                     pure: false,
+                    ..Default::default()
                 })
                 .collect(),
             edges: self

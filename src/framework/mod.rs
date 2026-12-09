@@ -41,16 +41,20 @@ pub mod execution;
 pub mod executor;
 pub mod gpu_sampler;
 pub mod graph;
+pub mod invocation_identity;
 pub mod lineage;
 pub mod object_store;
 pub mod plan;
 pub mod plan_spec;
+pub(crate) mod remote_exec;
 pub mod resource;
 pub mod resume;
 pub mod retry;
 pub mod stage;
 pub mod stage_checkpoint;
 pub mod status;
+pub mod store_backend;
+pub mod upstream;
 
 pub use artifact::{
     Artifact, ArtifactContentId, ArtifactMetadata, BranchDecision, ContentHash, InvocationKey,
@@ -82,8 +86,11 @@ pub use execution::{
     ExecutionResources, ExecutionResult, ExecutionSnapshot, ExecutionTerminal, LifecycleError,
     LocalExecutionAdapter, drive_execution,
 };
-pub use executor::{ExecCtx, ParallelExecutor, PlanResult, SequentialExecutor, execute_plan};
+pub use executor::{
+    ExecCtx, FailurePolicy, ParallelExecutor, PlanResult, SequentialExecutor, execute_plan,
+};
 pub use graph::{GraphSnapshot, NodeStatus, PlanGraph, graph_snapshot};
+pub use invocation_identity::NodeCacheExtras;
 pub use object_store::{
     BlockingObjectStore, MAX_OBJECT_SIZE, ObjectKey, ObjectNamespace, ObjectStore,
     ObjectStoreAdapter, PutOutcome, StoreError,

@@ -75,6 +75,8 @@ fn graph(n: usize) -> blut::framework::GraphSnapshot {
             elapsed_secs: Some(1.5 * i as f64),
             cache_hit: i % 2 == 0,
             hpo: None,
+            held_by: None,
+            host: None,
         })
         .collect();
     let edges = (1..n)

@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "blut"
-version = "0.3.0-alpha.1"
+version = "0.3.0-alpha.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "blut-types"
-version = "0.3.0-alpha.1"
+version = "0.3.0-alpha.2"
 dependencies = [
  "faster-hex",
  "schemars",

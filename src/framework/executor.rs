@@ -274,6 +274,35 @@ pub struct ExecCtx {
     /// execution. The established DCE/critical-path/memory passes default on;
     /// advanced cache-aware and user-priority ordering default off.
     pub dag_optimizer: Option<crate::framework::dag_opt::DagOptimizer>,
+    /// What a failed node does to the rest of the plan (general runner,
+    /// #137). The executor ignores it until P137; today every plan fails fast.
+    pub failure_policy: FailurePolicy,
+    /// Host admission (general runner, #138): consulted for every node before
+    /// the in-process resource semaphores. `None` (the default) skips it.
+    pub host_admission: Option<Arc<dyn crate::broker::host_admission::HostAdmission>>,
+    /// The queue class this job runs in (`--class`).
+    pub class: blut_types::admission::QueueClass,
+    /// How long a node may wait for host admission before the run fails with
+    /// [`PlanError::NotAdmitted`]. `None` waits until cancelled or the plan
+    /// deadline; zero tries once.
+    pub admission_wait: Option<std::time::Duration>,
+    /// The systemd slice the job's nodes run in (#138, P138-slices).
+    pub(crate) node_slice: Option<String>,
+    /// Remote node execution over SSH (#144).
+    #[allow(dead_code)] // read by P144-route
+    pub(crate) remote: Option<Arc<crate::framework::remote_exec::RemoteExecutor>>,
+}
+
+/// What a failed node does to the rest of the plan (general runner, #137).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FailurePolicy {
+    /// Cancel the plan at the first failed node (today's behaviour).
+    #[default]
+    FailFast,
+    /// Keep running every node that does not depend on a failed one; the plan
+    /// still fails at the end ([`PlanError::NodesFailed`]).
+    ContinueIndependent,
 }
 
 impl ExecCtx {
@@ -344,7 +373,40 @@ impl ExecCtx {
             #[cfg(feature = "p2p")]
             execution_adapter: None,
             dag_optimizer: Some(crate::framework::dag_opt::DagOptimizer::new()),
+            failure_policy: FailurePolicy::FailFast,
+            host_admission: None,
+            class: blut_types::admission::QueueClass::Interactive,
+            admission_wait: None,
+            node_slice: None,
+            remote: None,
         }
+    }
+
+    /// Set what a failed node does to the rest of the plan.
+    pub fn with_failure_policy(mut self, policy: FailurePolicy) -> Self {
+        self.failure_policy = policy;
+        self
+    }
+
+    /// Consult `host` before admitting each node (general runner, #138).
+    pub fn with_host_admission(
+        mut self,
+        host: Option<Arc<dyn crate::broker::host_admission::HostAdmission>>,
+    ) -> Self {
+        self.host_admission = host;
+        self
+    }
+
+    /// Run in queue class `class`.
+    pub fn with_class(mut self, class: blut_types::admission::QueueClass) -> Self {
+        self.class = class;
+        self
+    }
+
+    /// Bound how long a node waits for host admission (`None` = unbounded).
+    pub fn with_admission_wait(mut self, wait: Option<std::time::Duration>) -> Self {
+        self.admission_wait = wait;
+        self
     }
 
     /// Place stages on `target` (#3). Default `Local`.
@@ -611,6 +673,22 @@ struct NodeEnv {
     /// Identity of this plan execution, shared by in-process retries and
     /// different for a `plan resume` or a requeued job.
     invocation: String,
+    /// The job id (the job directory's file name), for host admission.
+    job_id: String,
+    /// Host admission (#138); see [`ExecCtx::host_admission`].
+    host_admission: Option<Arc<dyn crate::broker::host_admission::HostAdmission>>,
+    /// The job's queue class.
+    class: blut_types::admission::QueueClass,
+    /// Bound on a node's host-admission wait; see [`ExecCtx::admission_wait`].
+    admission_wait: Option<std::time::Duration>,
+    /// The systemd slice the job's nodes run in.
+    node_slice: Option<String>,
+    /// Remote node execution over SSH (#144).
+    #[allow(dead_code)] // read by P144-route
+    remote: Option<Arc<crate::framework::remote_exec::RemoteExecutor>>,
+    /// Woken when a host lease is released so waiting nodes re-poll at once.
+    #[allow(dead_code)] // read by P138-exec
+    admission_notify: Arc<tokio::sync::Notify>,
 }
 
 impl NodeEnv {
@@ -731,6 +809,10 @@ struct NodeTask {
     /// The stage must explicitly emit manifest-indexed items through this
     /// semantic lane; ordinary/default-off tasks retain `None`.
     pipeline_emitter: Option<crate::framework::stage::PipelineEmitter>,
+    /// The node's general-runner control (needs, launch, cache policy).
+    control: crate::framework::plan::NodeControl,
+    /// The node's partition, for re-keying after cache extras.
+    partition: Option<blut_types::partition::PartitionKey>,
 }
 
 /// A node's result, fed back to the coordinator to advance scheduling.
@@ -1821,6 +1903,11 @@ struct AdmissionRequest {
     resources: Vec<Resource>,
     gpu: Option<crate::broker::gpu::GpuRequest>,
     memory_gib: u32,
+    /// What host admission (#138) is asked for: the node's declared needs,
+    /// else needs derived from the stage's resource envelope.
+    host_needs: blut_types::admission::ResourceNeeds,
+    /// The node's label for queue views.
+    host_label: Option<String>,
 }
 
 impl AdmissionRequest {
@@ -1829,7 +1916,16 @@ impl AdmissionRequest {
         args: &serde_json::Value,
         memory_budget_gib: u32,
         profile: Option<&crate::framework::async_io::TrainingIoProfile>,
+        explicit_needs: Option<&blut_types::admission::ResourceNeeds>,
     ) -> Result<Self, String> {
+        let host_needs = explicit_needs.cloned().unwrap_or_else(|| {
+            blut_types::admission::ResourceNeeds::from_envelope(
+                &stage.resource_envelope(args),
+                stage.resources().contains(&Resource::Gpu),
+                stage.cpu_cores(),
+            )
+        });
+        let host_label = stage.node_label_erased(args);
         let mut resources: Vec<Resource> = stage
             .resources()
             .iter()
@@ -1848,6 +1944,8 @@ impl AdmissionRequest {
                     .contains(&Resource::Gpu)
                     .then(|| stage.gpu_request(args)),
                 memory_gib: stage.memory_gib_for(args).min(memory_budget_gib),
+                host_needs,
+                host_label,
             });
         }
         let base_bytes = profile.map_or_else(
@@ -1877,6 +1975,8 @@ impl AdmissionRequest {
                 .contains(&Resource::Gpu)
                 .then(|| stage.gpu_request(args)),
             memory_gib,
+            host_needs,
+            host_label,
         })
     }
 
@@ -1887,6 +1987,7 @@ impl AdmissionRequest {
             &task.args,
             env.memory_budget_gib,
             selected.as_ref().map(|selected| &selected.profile),
+            task.control.needs.as_ref(),
         )
     }
 
@@ -1895,7 +1996,14 @@ impl AdmissionRequest {
         memory_budget_gib: u32,
     ) -> Option<Self> {
         let request_for = |node: &crate::framework::plan::PlanNode| {
-            Self::for_stage(node.stage.as_ref(), &node.args, memory_budget_gib, None).ok()
+            Self::for_stage(
+                node.stage.as_ref(),
+                &node.args,
+                memory_budget_gib,
+                None,
+                node.control.needs.as_ref(),
+            )
+            .ok()
         };
         let mut requests = nodes.iter().map(request_for);
         let first = requests.next()??;
@@ -1922,6 +2030,14 @@ impl AdmissionRequest {
         parent.resources.extend(child.resources);
         parent.resources.sort();
         parent.memory_gib = parent.memory_gib.checked_add(child.memory_gib)?;
+        parent.host_needs.cpu_millis = parent
+            .host_needs
+            .cpu_millis
+            .checked_add(child.host_needs.cpu_millis)?;
+        parent.host_needs.ram_bytes = parent
+            .host_needs
+            .ram_bytes
+            .checked_add(child.host_needs.ram_bytes)?;
         (parent.memory_gib <= memory_budget_gib).then_some(parent)
     }
 }
@@ -1930,6 +2046,8 @@ struct AdmissionLease {
     resources: Vec<tokio::sync::OwnedSemaphorePermit>,
     gpu: Option<crate::broker::gpu::GpuGrant>,
     _memory: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// The host admission lease (#138), released when this lease drops.
+    host: Option<crate::broker::host_admission::HostLease>,
 }
 
 impl AdmissionLease {
@@ -1938,6 +2056,7 @@ impl AdmissionLease {
             resources: Vec::new(),
             gpu: None,
             _memory: None,
+            host: None,
         }
     }
 
@@ -1974,6 +2093,7 @@ fn try_acquire_admission_from(
         resources: permits,
         gpu,
         _memory: memory,
+        host: None,
     })
 }
 
@@ -2082,6 +2202,14 @@ async fn acquire_admission(
     idx: u32,
     stage_name: &str,
 ) -> Result<AdmissionLease, NodeFailure> {
+    // Host admission (#138) comes first: a node held by the host takes no
+    // in-process permit while it waits.
+    let host = match &env.host_admission {
+        Some(host) => {
+            Some(acquire_host_admission(host.clone(), request, env, idx, stage_name).await?)
+        }
+        None => None,
+    };
     let mut permits = Vec::with_capacity(request.resources.len());
     for &resource in &request.resources {
         let Some(sem) = env.resources.get(&resource) else {
@@ -2144,7 +2272,138 @@ async fn acquire_admission(
         resources: permits,
         gpu,
         _memory: memory,
+        host,
     })
+}
+
+/// What identifies a hold for change detection: the rule, its kind, the
+/// resource and the host, not the reading, which moves on every poll.
+fn hold_identity(
+    holds: &[blut_types::admission::HoldReason],
+) -> Vec<(
+    String,
+    blut_types::admission::HoldKind,
+    String,
+    Option<String>,
+)> {
+    holds
+        .iter()
+        .map(|hold| {
+            (
+                hold.rule.clone(),
+                hold.kind,
+                hold.resource.clone(),
+                hold.host.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Wait for the host to admit one node (#138). Files the node once, then
+/// polls the host's layers until it is admitted, refused, its `--wait` runs
+/// out, the plan is cancelled or the plan deadline passes; the node is
+/// withdrawn from the host whenever this gives up. Layers do file I/O, so
+/// every call runs on a blocking thread.
+async fn acquire_host_admission(
+    host: Arc<dyn crate::broker::host_admission::HostAdmission>,
+    request: &AdmissionRequest,
+    env: &NodeEnv,
+    idx: u32,
+    stage_name: &str,
+) -> Result<crate::broker::host_admission::HostLease, NodeFailure> {
+    use crate::broker::host_admission::{AdmissionQuery, HostVerdict};
+
+    async fn blocking<T: Send + 'static>(
+        what: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, NodeFailure> {
+        tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|error| NodeFailure::Other(format!("host admission {what}: {error}")))
+    }
+    async fn withdraw(
+        host: &Arc<dyn crate::broker::host_admission::HostAdmission>,
+        query: AdmissionQuery,
+    ) {
+        let host = host.clone();
+        if let Err(NodeFailure::Other(error)) =
+            blocking("withdraw", move || host.withdraw(&query)).await
+        {
+            tracing::warn!("{error}");
+        }
+    }
+
+    let started = Instant::now();
+    let base = AdmissionQuery::new(env.job_id.clone(), idx, stage_name)
+        .with_label(request.host_label.clone())
+        .with_needs(request.host_needs.clone())
+        .with_class(env.class);
+    {
+        let host = host.clone();
+        let query = base.clone();
+        blocking("enqueue", move || host.enqueue(&query)).await?;
+    }
+    let mut last_holds: Vec<blut_types::admission::HoldReason> = Vec::new();
+    let mut emitted = false;
+    loop {
+        let waited = started.elapsed();
+        let query = base.clone().with_waited(waited);
+        let verdict = {
+            let host = host.clone();
+            let query = query.clone();
+            let prior = last_holds.clone();
+            blocking("poll", move || host.try_admit(&query, &prior)).await?
+        };
+        match verdict {
+            HostVerdict::Admit(lease) => {
+                env.status.emit(StageEvent::StageAdmitted {
+                    node_idx: idx,
+                    stage_name: stage_name.to_string(),
+                    waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                    grant: lease.grant.clone(),
+                });
+                return Ok(lease);
+            }
+            HostVerdict::Refuse(message) => {
+                withdraw(&host, query).await;
+                return Err(NodeFailure::Other(message));
+            }
+            HostVerdict::Hold(holds) => {
+                if !emitted || hold_identity(&holds) != hold_identity(&last_holds) {
+                    env.status.emit(StageEvent::StageHeld {
+                        node_idx: idx,
+                        stage_name: stage_name.to_string(),
+                        hold: holds.clone(),
+                    });
+                    emitted = true;
+                }
+                last_holds = holds;
+                let remaining = env.admission_wait.map(|wait| wait.saturating_sub(waited));
+                if remaining == Some(std::time::Duration::ZERO) {
+                    withdraw(&host, query).await;
+                    return Err(NodeFailure::Plan(PlanError::NotAdmitted {
+                        node_idx: idx as usize,
+                        stage: stage_name.to_string(),
+                        waited,
+                        holds: last_holds,
+                    }));
+                }
+                let poll = host.poll_interval();
+                let pause = remaining.map_or(poll, |remaining| remaining.min(poll));
+                tokio::select! {
+                    _ = env.cancel.cancelled() => {
+                        withdraw(&host, query).await;
+                        return Err(NodeFailure::Cancelled);
+                    }
+                    _ = sleep_until_opt(env.deadline) => {
+                        withdraw(&host, query).await;
+                        return Err(deadline_failure(env));
+                    }
+                    _ = tokio::time::sleep(pause) => {}
+                }
+            }
+        }
+    }
 }
 
 fn execution_deadline(task: &NodeTask, env: &NodeEnv) -> ExecutionDeadline {
@@ -2332,13 +2591,49 @@ async fn run_node_with_admission(
     let stage_name = task.stage.name().to_string();
     let stages_root = env.job_dir.join("stages");
     let final_stage_dir = stages_root.join(format!("{idx}-{stage_name}"));
+
+    // ── Cache extras (general runner, #143) ─────────────────────────
+    // A stage that resolves cache extras reports identity outside its args
+    // (input digests, env digests, toolchain) before the lookup; they are
+    // folded into canon_args and the key. The coordinator's in-flight dedup
+    // still uses the pre-extras key from build_task: that only serialises two
+    // such nodes, never merges them, because each looks up its own
+    // post-extras key here.
+    if task.stage.resolves_cache_extras() {
+        task.prepared_cache_hit = None;
+        let stage = task.stage.clone();
+        let args = task.args.clone();
+        let extras = tokio::task::spawn_blocking(move || stage.cache_extras_erased(&args))
+            .await
+            .map_err(|error| {
+                NodeFailure::Other(format!(
+                    "cache extras worker failed for {stage_name}: {error}"
+                ))
+            })?;
+        if !extras.is_empty() {
+            task.canon_args =
+                crate::framework::invocation_identity::extend_canon_args(&task.canon_args, &extras);
+            task.key = CacheHandle::key_for_canon_bytes_partitioned(
+                task.stage.name(),
+                task.stage.schema(),
+                task.input_hash,
+                &task.canon_args,
+                &node_code_sha(task.stage.as_ref()),
+                task.partition.as_ref(),
+            );
+        }
+    }
+    // `cache = "never"` on the node, or a stage that says this invocation is
+    // not cacheable: no lookup and no insert.
+    let cache_disabled = task.control.cache == Some(blut_types::admission::CachePolicy::Never)
+        || !task.stage.cacheable_erased(&task.args);
     let tmp_stage_dir = stages_root.join(format!(".tmp-{idx}-{stage_name}-{}", task.key.to_hex()));
 
     // ── Cache lookup ────────────────────────────────────────────────
     // INC D (S4): `bypass_cache` forces a recompute — skip the READ so the
     // stage always runs even with a warm entry. The fresh result is still
     // inserted into the cache below the run path, so later runs hit again.
-    let cache_hit: Option<Arc<CacheHit>> = if env.bypass_cache {
+    let cache_hit: Option<Arc<CacheHit>> = if env.bypass_cache || cache_disabled {
         None
     } else if let Some(hit) = task.prepared_cache_hit.take() {
         Some(hit)
@@ -2357,6 +2652,34 @@ async fn run_node_with_admission(
         })?
         .map(Arc::new)
     };
+    // A hit restores the stage's effects first (a command's output files);
+    // when that fails the node runs as a miss.
+    let cache_hit = match cache_hit {
+        Some(hit) => {
+            let stage = task.stage.clone();
+            let args = task.args.clone();
+            let restore_hit = hit.clone();
+            let stage_dir = final_stage_dir.clone();
+            let restored = tokio::task::spawn_blocking(move || {
+                stage.restore_on_hit_erased(&args, &restore_hit.artifact, &stage_dir)
+            })
+            .await;
+            match restored {
+                Ok(Ok(())) => Some(hit),
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        "{stage_name}: restoring the cached result failed ({error}); running it"
+                    );
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!("{stage_name}: restore worker failed ({error}); running it");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
     if let Some(hit) = cache_hit {
         let hit = Arc::try_unwrap(hit).unwrap_or_else(|shared| (*shared).clone());
         env.status.emit(StageEvent::StageSkipped {
@@ -2364,6 +2687,7 @@ async fn run_node_with_admission(
             stage_name: stage_name.clone(),
             invocation_key: task.key,
             content_id: Some(hit.content_id),
+            tier: None,
         });
         let logical = compute_logical_output_hash(
             task.stage.as_ref(),
@@ -2621,6 +2945,8 @@ async fn run_node_with_admission(
             attempt,
             resume_from: None,
             checkpoint: None,
+            needs: task.control.needs.clone(),
+            class: env.class,
         };
 
         // ── Auto-resume on retry (S3 / P7) ──────────────────────────
@@ -2779,6 +3105,23 @@ async fn run_node_with_admission(
                 .first()
                 .copied()
                 .or(stage_ctx.device_index);
+        }
+        // With host admission the device a node uses is the one the host's
+        // ledger locked, not the in-process GpuScheduler's pick.
+        if let Some(devices) = admission
+            .host
+            .as_ref()
+            .and_then(|host| host.grant.as_ref())
+            .map(|grant| &grant.gpu_devices)
+            .filter(|devices| !devices.is_empty())
+        {
+            let requested = task.stage.gpu_request(&task.args).count.max(1) as usize;
+            stage_ctx.gpu_devices = devices
+                .iter()
+                .map(|&device| device as usize)
+                .take(requested)
+                .collect();
+            stage_ctx.device_index = stage_ctx.gpu_devices.first().copied();
         }
 
         // Keep the canonical handle alive for the attempt's whole run. Local
@@ -2948,7 +3291,13 @@ async fn run_node_with_admission(
                 // A systemd unit the stage places a process in is recorded
                 // with the job before the process starts, so `blut cancel`
                 // and `plan resume` find it after this process is killed.
-                let run_fut = crate::jobs::in_job(env.job_dir.clone(), run_fut);
+                let run_fut = crate::jobs::in_node(
+                    env.job_dir.clone(),
+                    crate::jobs::NodeScope::new(idx, env.class)
+                        .with_slice(env.node_slice.clone())
+                        .with_needs(task.control.needs.clone()),
+                    run_fut,
+                );
                 let timed_fut = run_with_timeout(
                     run_fut,
                     &stage_cancel,
@@ -3339,7 +3688,7 @@ async fn run_node_with_admission(
     // FW-2 ordering: the resume oracle appears only once the output is
     // fully in place).
     let mut keep_slot: Option<String> = None;
-    if let Some(stored) = stored {
+    if let Some(stored) = stored.filter(|_| !cache_disabled) {
         match env.cache.insert_stored(task.key, stored) {
             Ok(stored_id) => {
                 debug_assert_eq!(stored_id, content_id);
@@ -3707,6 +4056,13 @@ async fn prepare_private(
         dispatch_policy: None,
         #[cfg(feature = "p2p")]
         execution_adapter: None,
+        job_id: canonical_env.job_id.clone(),
+        host_admission: canonical_env.host_admission.clone(),
+        class: canonical_env.class,
+        admission_wait: canonical_env.admission_wait,
+        node_slice: canonical_env.node_slice.clone(),
+        remote: canonical_env.remote.clone(),
+        admission_notify: canonical_env.admission_notify.clone(),
     });
     let started = Instant::now();
     // Keep the explicit scratch owner outside the unwind boundary. If plugin
@@ -3919,6 +4275,8 @@ async fn run_pipeline_parent(
             timeout,
             node_cancel: KillSlot::new(child_cancel.clone()),
             pipeline_emitter: None,
+            control: child.node.control.clone(),
+            partition: child.node.partition.clone(),
         };
         let scratch_root = env.job_dir.join(".pipeline").join(format!(
             "{parent_id}-{index}-{}",
@@ -4533,11 +4891,17 @@ fn predecessors(edges: &[crate::framework::plan::PlanEdge], node_id: NodeId) -> 
 
 /// Build a node's input artifact from its predecessors' outputs
 /// (or, for a graph-input node, from the pre-seeded `initial` output).
+/// An `any_upstream` stage gets every predecessor output as one
+/// [`Upstream`](crate::framework::upstream::Upstream) instead.
 fn gather_input(
+    stage: &dyn StageDyn,
     node_id: NodeId,
     preds: &[NodeId],
     outputs: &HashMap<NodeId, ErasedArtifact>,
 ) -> Result<ErasedArtifact, PlanError> {
+    if stage.input_kind() == crate::framework::upstream::ANY_UPSTREAM_KIND {
+        return crate::framework::upstream::gather_any_upstream(node_id, preds, outputs);
+    }
     match preds {
         [] => outputs.get(&node_id).cloned().ok_or_else(|| {
             PlanError::Other(format!(
@@ -4645,7 +5009,7 @@ fn build_task(
     node_cancel: KillSlot,
 ) -> Result<NodeTask, PlanError> {
     let preds = predecessors(edges, node.id);
-    let input = gather_input(node.id, &preds, outputs)?;
+    let input = gather_input(node.stage.as_ref(), node.id, &preds, outputs)?;
     let input_hash = gather_input_hash(node.id, &preds, logical_outputs)?;
     let input_content_ids = preds
         .iter()
@@ -4670,6 +5034,8 @@ fn build_task(
         timeout,
         node_cancel,
         pipeline_emitter: None,
+        control: node.control.clone(),
+        partition: node.partition.clone(),
     })
 }
 
@@ -4764,6 +5130,14 @@ async fn refresh_cache_warm_hints(
             continue;
         }
         let node = node_at(view, appended, orig_n, node_id);
+        // A node whose key depends on cache extras resolved at run time, or
+        // that is never cached, has no probeable key here: it is cold.
+        if node.stage.resolves_cache_extras()
+            || node.control.cache == Some(blut_types::admission::CachePolicy::Never)
+        {
+            hints.entry(node_id).or_default().cache_warm = false;
+            continue;
+        }
         let preds = predecessors(edges, node_id);
         let input_hash = gather_input_hash(node_id, &preds, logical_outputs)?;
         let key = node_cache_key(node, input_hash);
@@ -5158,6 +5532,7 @@ fn try_prepare_pipeline_launch(
             profiles
                 .get(&child.node.id)
                 .map(|selected| &selected.profile),
+            child.node.control.needs.as_ref(),
         )
         .map_err(|error| SpawnInjectionError::Structural(PlanError::Other(error)))?;
         if child_request
@@ -5178,6 +5553,12 @@ fn try_prepare_pipeline_launch(
     else {
         return Ok(PipelineLaunchDecision::ResolvedFallback(resolved_fallback()));
     };
+    // With host admission (#138) every node, GPU or not, goes through the
+    // host's ledger in acquire_admission; a pre-acquired private lease would
+    // bypass it, so the pipelined lane declines.
+    if env.host_admission.is_some() {
+        return Ok(PipelineLaunchDecision::ResolvedFallback(resolved_fallback()));
+    }
     let Some(lease) = try_acquire_admission_from(&combined, &env.resources, &env.gpu, &env.memory)
     else {
         return Ok(PipelineLaunchDecision::ResolvedFallback(resolved_fallback()));
@@ -5478,6 +5859,11 @@ fn prelude(mut ctx: ExecCtx, plan: &CompiledPlan) -> Result<Prelude, PlanError> 
             .clone()
             .unwrap_or_else(|| crate::framework::stage_checkpoint::checkpoints_root(&ctx.job_dir)),
     );
+    let job_id = ctx
+        .job_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let env = Arc::new(NodeEnv {
         checkpoint_root,
         invocation: new_invocation_id(),
@@ -5507,6 +5893,13 @@ fn prelude(mut ctx: ExecCtx, plan: &CompiledPlan) -> Result<Prelude, PlanError> 
         dispatch_policy: ctx.dispatch_policy,
         #[cfg(feature = "p2p")]
         execution_adapter: ctx.execution_adapter,
+        job_id,
+        host_admission: ctx.host_admission,
+        class: ctx.class,
+        admission_wait: ctx.admission_wait,
+        node_slice: ctx.node_slice,
+        remote: ctx.remote,
+        admission_notify: Arc::new(tokio::sync::Notify::new()),
     });
 
     Ok(Prelude {
@@ -5815,7 +6208,14 @@ fn internal_linear_fusion_groups(
 ) -> HashMap<NodeId, FusionGroup> {
     let request_for = |id: NodeId| {
         let node = &plan.nodes[id as usize];
-        AdmissionRequest::for_stage(node.stage.as_ref(), &node.args, memory_budget_gib, None).ok()
+        AdmissionRequest::for_stage(
+            node.stage.as_ref(),
+            &node.args,
+            memory_budget_gib,
+            None,
+            node.control.needs.as_ref(),
+        )
+        .ok()
     };
     let static_ids: Vec<InvocationKey> = plan
         .nodes
@@ -6802,6 +7202,11 @@ impl ParallelExecutor {
                             if inflight_keys.contains(&task.key)
                                 || speculative_keys.contains_key(&task.key) =>
                         {
+                            speculation.insert(target, SpeculationState::Declined);
+                        }
+                        // With host admission (#138) a speculative lease would
+                        // bypass the host's ledger: decline.
+                        Ok(_) if env.host_admission.is_some() => {
                             speculation.insert(target, SpeculationState::Declined);
                         }
                         Ok(task) => {
@@ -8065,6 +8470,24 @@ fn map_element_logical(parent_logical: &ContentHash, i: usize) -> ContentHash {
 // executor_tests.rs, mounted here as a child module so it keeps access to the
 // executor's private items. Rationale for the file-level clippy allow is
 // documented at the top of that file.
+#[cfg(test)]
+#[path = "executor_tests_fnd.rs"]
+mod executor_tests_fnd;
+#[cfg(test)]
+#[path = "executor_tests_gr137.rs"]
+mod executor_tests_gr137;
+#[cfg(test)]
+#[path = "executor_tests_gr138.rs"]
+mod executor_tests_gr138;
+#[cfg(test)]
+#[path = "executor_tests_gr142.rs"]
+mod executor_tests_gr142;
+#[cfg(test)]
+#[path = "executor_tests_gr143.rs"]
+mod executor_tests_gr143;
+#[cfg(test)]
+#[path = "executor_tests_gr144.rs"]
+mod executor_tests_gr144;
 #[cfg(test)]
 #[path = "executor_tests.rs"]
 mod tests;

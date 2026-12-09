@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use crate::error::{Result, TrainError};
 
+pub mod broker;
 pub mod hydra;
 pub mod k8s;
 pub(crate) mod k8s_cluster;
