@@ -129,7 +129,7 @@ Status: planned
 
 Pause and resume through the cgroup freezer; queued and paused work survives a reboot.
 
-Status: planned
+Status: pause and unpause landed (P142-pause; `blut pause` and `blut unpause` are hidden). Recovery after a reboot is planned (P142-durable).
 
 ### #143
 
