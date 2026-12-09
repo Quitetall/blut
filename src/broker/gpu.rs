@@ -630,3 +630,94 @@ mod gpu_sched {
         assert!(r.exclusive);
     }
 }
+
+// ── readings for admission rules (#139) ────────────────────────────────
+
+/// How long one nvidia-smi query for an admission rule may run.
+const RULE_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Run `nvidia-smi <args>` for a rule reading and parse its stdout with
+/// `parse`. Missing when nvidia-smi is not installed; an error when it fails,
+/// times out or prints something unparsable.
+fn nvidia_smi_reading(
+    args: &[&str],
+    parse: fn(&str) -> super::rules::Reading,
+) -> super::rules::Reading {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args(args);
+    match super::rules::run_for_stdout(&mut cmd, RULE_QUERY_TIMEOUT) {
+        Ok(stdout) => parse(&stdout),
+        Err(reading) => reading,
+    }
+}
+
+/// GPU memory of the largest single compute process, MiB, for the
+/// `gpu_largest_proc_mib` rule metric. A device total would count the
+/// desktop's many small clients; one large process is what a trainer looks
+/// like. Missing without nvidia-smi; zero when no compute process runs.
+pub fn largest_compute_app_mib() -> super::rules::Reading {
+    nvidia_smi_reading(
+        &[
+            "--query-compute-apps=used_memory",
+            "--format=csv,noheader,nounits",
+        ],
+        parse_largest_mib,
+    )
+}
+
+/// GPU memory in use on the busiest device, MiB, for the `gpu_used_mib` rule
+/// metric. Missing without nvidia-smi.
+pub fn gpu_used_mib() -> super::rules::Reading {
+    nvidia_smi_reading(
+        &["--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+        parse_largest_mib,
+    )
+}
+
+/// The largest of one MiB value per line (`csv,noheader,nounits` output of
+/// a single-field query). No lines is zero; any line that is not a number
+/// (such as `[N/A]`) makes the whole reading an error, since a process whose
+/// memory cannot be read could be the trainer.
+pub fn parse_largest_mib(stdout: &str) -> super::rules::Reading {
+    use super::rules::Reading;
+    let mut largest = 0.0_f64;
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match line.parse::<f64>() {
+            Ok(mib) if mib.is_finite() => largest = largest.max(mib),
+            _ => return Reading::error(format!("nvidia-smi printed `{line}`, not MiB")),
+        }
+    }
+    Reading::Value(largest)
+}
+
+#[cfg(test)]
+mod rule_readings {
+    use super::*;
+    use crate::broker::rules::Reading;
+
+    #[test]
+    fn the_largest_compute_app_is_the_reading() {
+        let idle = include_str!("../../tests/fixtures/admission/nvidia-smi-compute-apps-idle.txt");
+        assert_eq!(parse_largest_mib(idle), Reading::Value(1113.0));
+        let trainer =
+            include_str!("../../tests/fixtures/admission/nvidia-smi-compute-apps-trainer.txt");
+        assert_eq!(parse_largest_mib(trainer), Reading::Value(9800.0));
+    }
+
+    #[test]
+    fn no_compute_apps_is_zero() {
+        assert_eq!(parse_largest_mib(""), Reading::Value(0.0));
+        assert_eq!(parse_largest_mib("\n\n"), Reading::Value(0.0));
+    }
+
+    #[test]
+    fn an_unparsable_line_is_an_error() {
+        let na = include_str!("../../tests/fixtures/admission/nvidia-smi-compute-apps-na.txt");
+        assert!(matches!(parse_largest_mib(na), Reading::Error(why) if why.contains("[N/A]")));
+    }
+
+    #[test]
+    fn device_memory_is_the_busiest_device() {
+        assert_eq!(parse_largest_mib("4036\n512\n"), Reading::Value(4036.0));
+    }
+}
