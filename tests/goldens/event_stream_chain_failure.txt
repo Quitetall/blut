@@ -1,1 +1,3 @@
-PENDING event_stream_chain_failure.txt: recorded from the first CI run
+node 0: stage_begin stage_end
+node 1: stage_begin stage_failed
+error: plan stage 'golden_step' (idx 1) failed: input did not satisfy precondition: golden toy failure requested

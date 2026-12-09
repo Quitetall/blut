@@ -1,1 +1,41 @@
-PENDING help_top.txt: recorded from the first CI run
+BLUT — typed-DAG orchestrator for local ML training. Subcommands: recipe, jobs, log, cancel, plan, cache, footprint, partition, schedule, sensor, policy, tui.
+
+Usage: blut [COMMAND]
+
+Commands:
+  jobs        List training jobs (running + completed)
+  cancel      SIGTERM a running training job
+  log         Print rendered training log for a job
+  runs        Compare two runs: spec/args provenance diff + one-line outcomes
+  lineage     Query the lineage index: per-job view, reproducibility trace, reindex
+  ledger      The append-only run ledger (ADR 0154): list, promote, collect, verify
+  hpo         Hyperparameter optimization: adaptive search over a recipe (v0.20)
+  registry    Read-only registry manifest (ADR 0111): the recipe catalog + arg schemas that `blut-sdk` validates against before submitting a plan
+  study       Multi-objective studies (ADR 0109): run trials through the ordinary HPO path and report the Pareto front instead of a single winner
+  dag         Render a job's DAG: per-node status + edges (the graph backend, v0.20)
+  compare     Compare two runs: provenance + a final-metric panel + GPU saturation (reads the queryable metric store). `blut compare <jobA> <jobB>`
+  results     One run's results from the metric store (ADR 0156 A3): best val_r + trajectory + per-band PRD + ckpt path. `blut results <job> [--json]` — replaces grepping BLUT_METRIC out of raw logs + `ls -t`-hunting a CSV
+  errors      Error-domain catalog + per-job failure breakdown (ADR 0072 A4)
+  checks      Data-quality checks (ADR 0091): report a run's guardrail breaches
+  connectors  Ecosystem connectors (ADR 0112): list the registered connector stages + their typed I/O kinds, and validate the registry
+  partition   Declared, persistent partition key-space over a recipe + per-cell backfill (Dagster-class partitions, v0.20 Phase G)
+  artifact    Inspect materialized artifacts via their sidecars
+  schedule    Manage recipe schedules (systemd --user timers; no daemon)
+  dataset     Dataset lifecycle: ingest sources, pin/resolve immutable versions, and inspect the read-only catalog projection (ADR 0170)
+  policy      Inspect or modify the auto-trigger policy
+  recipe      Recipe catalog. List / show / run named recipes
+  plan        Plan-level operations: resume a partially-run job
+  model       Model registry (ADR 0090): bind a name + alias to a checkpoint hash and move that binding under audit — `model://<name>@<alias>`. Same verbs as `plan`
+  exp         Experiment registry views over lineage (`experiment://<recipe>/<run>`) [alias: experiment]
+  cache       Inspect / prune the BLUT cache
+  footprint   Inspect / heal the resource-footprint calibration store (ADR 0046)
+  sensor      Named sensors (G2): observe external state (GPU lock, auto-train policy gates) and report a typed READY/SKIP/WAIT outcome
+  sla         SLA rules (ADR 0094): evaluate `max_runtime` / `deadline` / `freshness` over recorded runs and append breaches to `sla.jsonl`. A pure lineage read — never mutates a run
+  sensord     Trigger daemon (ADR 0094): poll file/spool/cron events, evaluate SLA rules, and dispatch bound plans through broker admission (never bypassed). `--once` runs a single poll and exits (for smoke/CI)
+  tui         Open the canonical interactive training cockpit (ratatui). The single, complete cockpit: recipe launcher + live jobs/log/system panels + run history / leaderboard / compare / checkpoints / presets / live-metrics / reset views. Keys: ↑↓ select, Enter log, c cancel, R recipe picker, J/L/Y/H/B/K/P/M/X switch views, q quit
+  update      Report whether the installed binary is behind what is published, and optionally perform the upgrade. Asks `cargo info` rather than a registry over HTTP: ADR 0034 keeps network clients out of the engine, and cargo already holds the user's registry configuration
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
