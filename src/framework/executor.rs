@@ -1923,14 +1923,15 @@ impl AdmissionRequest {
         profile: Option<&crate::framework::async_io::TrainingIoProfile>,
         explicit_needs: Option<&blut_types::admission::ResourceNeeds>,
     ) -> Result<Self, String> {
-        let host_needs = explicit_needs.cloned().unwrap_or_else(|| {
-            blut_types::admission::ResourceNeeds::from_envelope(
-                &stage.resource_envelope(args),
-                stage.resources().contains(&Resource::Gpu),
-                stage.cpu_cores(),
-            )
-        });
         let host_label = stage.node_label_erased(args);
+        if let Some(needs) = explicit_needs {
+            return Self::for_explicit_needs(stage, needs, memory_budget_gib, host_label);
+        }
+        let host_needs = blut_types::admission::ResourceNeeds::from_envelope(
+            &stage.resource_envelope(args),
+            stage.resources().contains(&Resource::Gpu),
+            stage.cpu_cores(),
+        );
         let mut resources: Vec<Resource> = stage
             .resources()
             .iter()
@@ -1981,6 +1982,70 @@ impl AdmissionRequest {
                 .then(|| stage.gpu_request(args)),
             memory_gib,
             host_needs,
+            host_label,
+        })
+    }
+
+    /// The in-process envelope of a node that declares its needs (#138,
+    /// P138-exec). The declaration replaces the stage's own resource
+    /// declarations for CPU, RAM and GPU, as it does for host admission:
+    /// - CPU: `ceil(cpu_millis / 1000)` permits, at least one, as that many
+    ///   repeated `Resource::Cpu` entries (repeated entries are repeated
+    ///   permits, as in `combine_pipeline`);
+    /// - RAM: `ceil(ram_bytes / GiB)` memory permits, which replaces the
+    ///   stage's `MEMORY_GIB` and any training-I/O profile envelope;
+    /// - GPU: `gpu.count` devices with `gpu.min_vram_mib` each, none for zero.
+    ///
+    /// The stage's network and disk declarations are kept. A need that can
+    /// never fit is an error naming both numbers, instead of a wait that never
+    /// ends.
+    fn for_explicit_needs(
+        stage: &dyn StageDyn,
+        needs: &blut_types::admission::ResourceNeeds,
+        memory_budget_gib: u32,
+        host_label: Option<String>,
+    ) -> Result<Self, String> {
+        let cpu_permits = needs.cpu_millis.div_ceil(1000).max(1);
+        // The size ExecCtx::new gives the Cpu semaphore. A tokio semaphore
+        // does not report its size, so a library caller that resizes it with
+        // `with_resource_limit` is not checked here.
+        let cpu_capacity = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        if cpu_permits as usize > cpu_capacity {
+            return Err(format!(
+                "stage '{}' needs {cpu_permits} CPU cores but the executor has {cpu_capacity} CPU permits",
+                stage.name()
+            ));
+        }
+        let memory_gib = needs.ram_bytes.div_ceil(crate::broker::footprint::GIB);
+        let memory_gib = u32::try_from(memory_gib)
+            .ok()
+            .filter(|gib| *gib <= memory_budget_gib)
+            .ok_or_else(|| {
+                format!(
+                    "stage '{}' needs {memory_gib} GiB RAM but the memory budget is {memory_budget_gib} GiB",
+                    stage.name()
+                )
+            })?;
+        let mut resources: Vec<Resource> = stage
+            .resources()
+            .iter()
+            .copied()
+            .filter(|resource| !matches!(resource, Resource::Gpu | Resource::Cpu))
+            .chain(std::iter::repeat_n(Resource::Cpu, cpu_permits as usize))
+            .collect();
+        resources.sort();
+        let gpu = (needs.gpu.count > 0).then(|| crate::broker::gpu::GpuRequest {
+            count: needs.gpu.count,
+            min_vram_mib: needs.gpu.min_vram_mib,
+            ..crate::broker::gpu::GpuRequest::default()
+        });
+        Ok(Self {
+            resources,
+            gpu,
+            memory_gib,
+            host_needs: needs.clone(),
             host_label,
         })
     }
@@ -2053,6 +2118,11 @@ struct AdmissionLease {
     _memory: Option<tokio::sync::OwnedSemaphorePermit>,
     /// The host admission lease (#138), released when this lease drops.
     host: Option<crate::broker::host_admission::HostLease>,
+    /// Signalled once this lease gives permits back, so nodes waiting in
+    /// `acquire_admission` retry at once (#138, P138-exec). Only granted
+    /// leases carry it: a failed try's rollback must not wake the other
+    /// waiters, or two waiters would wake each other in a loop.
+    released: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl AdmissionLease {
@@ -2062,11 +2132,32 @@ impl AdmissionLease {
             gpu: None,
             _memory: None,
             host: None,
+            released: None,
         }
     }
 
     fn release_non_gpu_resources(&mut self) {
+        if self.resources.is_empty() {
+            return;
+        }
         self.resources.clear();
+        if let Some(released) = &self.released {
+            released.notify_waiters();
+        }
+    }
+}
+
+impl Drop for AdmissionLease {
+    fn drop(&mut self) {
+        // Give everything back first, then signal: a waiter woken by the
+        // notify must find the permits already free.
+        self.resources.clear();
+        self.gpu.take();
+        self._memory.take();
+        self.host.take();
+        if let Some(released) = self.released.take() {
+            released.notify_waiters();
+        }
     }
 }
 
@@ -2079,27 +2170,162 @@ fn try_acquire_admission_from(
     gpu_scheduler: &crate::broker::gpu::GpuScheduler,
     memory: &Arc<tokio::sync::Semaphore>,
 ) -> Option<AdmissionLease> {
+    try_in_process(request, resources, gpu_scheduler, memory, true).ok()
+}
+
+/// Why one in-process try failed: the first part of the envelope that was
+/// not free, or a closed semaphore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum InProcessMiss {
+    Resource(Resource),
+    Gpu,
+    Memory,
+    Closed(&'static str),
+}
+
+/// One all-or-nothing try at an in-process envelope (#138, P138-exec): the
+/// resource semaphores, then the GPU, then memory, never waiting. At the first
+/// part that is not free every permit already taken drops before this
+/// returns, so a failed try holds nothing. A resource with no semaphore is a
+/// miss when `unknown_is_miss` (the speculative rule) and free otherwise
+/// (`acquire_admission`'s historical rule).
+fn try_in_process(
+    request: &AdmissionRequest,
+    resources: &HashMap<Resource, Arc<tokio::sync::Semaphore>>,
+    gpu_scheduler: &crate::broker::gpu::GpuScheduler,
+    memory: &Arc<tokio::sync::Semaphore>,
+    unknown_is_miss: bool,
+) -> Result<AdmissionLease, InProcessMiss> {
+    use tokio::sync::TryAcquireError;
     let mut permits = Vec::with_capacity(request.resources.len());
-    for resource in &request.resources {
-        let semaphore = resources.get(resource)?;
-        permits.push(semaphore.clone().try_acquire_owned().ok()?);
+    for &resource in &request.resources {
+        let Some(semaphore) = resources.get(&resource) else {
+            if unknown_is_miss {
+                return Err(InProcessMiss::Resource(resource));
+            }
+            continue;
+        };
+        let permit = semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|error| match error {
+                TryAcquireError::Closed => InProcessMiss::Closed("resource"),
+                TryAcquireError::NoPermits => InProcessMiss::Resource(resource),
+            })?;
+        permits.push(permit);
     }
 
     let gpu = match request.gpu {
-        Some(request) => Some(gpu_scheduler.try_acquire(request)?),
+        Some(request) => Some(
+            gpu_scheduler
+                .try_acquire(request)
+                .ok_or(InProcessMiss::Gpu)?,
+        ),
         None => None,
     };
     let memory = match request.memory_gib {
         0 => None,
-        count => Some(memory.clone().try_acquire_many_owned(count).ok()?),
+        count => Some(memory.clone().try_acquire_many_owned(count).map_err(
+            |error| match error {
+                TryAcquireError::Closed => InProcessMiss::Closed("memory"),
+                TryAcquireError::NoPermits => InProcessMiss::Memory,
+            },
+        )?),
     };
 
-    Some(AdmissionLease {
+    Ok(AdmissionLease {
         resources: permits,
         gpu,
         _memory: memory,
         host: None,
+        released: None,
     })
+}
+
+/// Every part of `request` that looks short right now, `first` (the part the
+/// failed try stopped at) included. Read from free counts without taking
+/// anything, so it is a report for status events, not a decision.
+fn in_process_misses(
+    request: &AdmissionRequest,
+    env: &NodeEnv,
+    first: InProcessMiss,
+) -> Vec<InProcessMiss> {
+    let mut misses = vec![first];
+    let mut wanted: Vec<(Resource, usize)> = Vec::new();
+    for &resource in &request.resources {
+        match wanted.iter_mut().find(|(seen, _)| *seen == resource) {
+            Some((_, count)) => *count += 1,
+            None => wanted.push((resource, 1)),
+        }
+    }
+    for (resource, count) in wanted {
+        if env
+            .resources
+            .get(&resource)
+            .is_some_and(|semaphore| semaphore.available_permits() < count)
+        {
+            misses.push(InProcessMiss::Resource(resource));
+        }
+    }
+    if let Some(gpu) = request.gpu {
+        let need = (gpu.count.max(1) as usize).min(env.gpu.device_count());
+        if env.gpu.available_device_count() < need {
+            misses.push(InProcessMiss::Gpu);
+        }
+    }
+    if request.memory_gib > 0 && env.memory.available_permits() < request.memory_gib as usize {
+        misses.push(InProcessMiss::Memory);
+    }
+    let mut seen = HashSet::new();
+    misses.retain(|miss| seen.insert(*miss));
+    misses
+}
+
+/// The hold reasons a node waiting on in-process permits reports when its
+/// wait runs out.
+fn in_process_holds(
+    request: &AdmissionRequest,
+    env: &NodeEnv,
+    misses: &[InProcessMiss],
+) -> Vec<blut_types::admission::HoldReason> {
+    use blut_types::admission::{HoldKind, HoldReason};
+    misses
+        .iter()
+        .filter_map(|miss| {
+            let hold = HoldReason::new("executor", HoldKind::Capacity);
+            Some(match *miss {
+                InProcessMiss::Resource(resource) => {
+                    let wanted = request
+                        .resources
+                        .iter()
+                        .filter(|&&item| item == resource)
+                        .count();
+                    let free = env
+                        .resources
+                        .get(&resource)
+                        .map_or(0, |semaphore| semaphore.available_permits());
+                    hold.with_resource(resource.tag())
+                        .with_current(free as f64)
+                        .with_limit(">=", wanted as f64)
+                        .with_reason("free in-process permits")
+                }
+                InProcessMiss::Gpu => {
+                    let wanted = request.gpu.map_or(1, |gpu| gpu.count.max(1));
+                    hold.with_resource("gpu")
+                        .with_current(env.gpu.available_device_count() as f64)
+                        .with_limit(">=", f64::from(wanted))
+                        .with_reason("free in-process GPU devices")
+                }
+                InProcessMiss::Memory => hold
+                    .with_resource("memory")
+                    .with_current(env.memory.available_permits() as f64)
+                    .with_limit(">=", f64::from(request.memory_gib))
+                    .with_unit("G")
+                    .with_reason("free in-process memory budget"),
+                InProcessMiss::Closed(_) => return None,
+            })
+        })
+        .collect()
 }
 
 /// Whether a speculative request can fit after reserving every ordinary
@@ -2201,84 +2427,159 @@ impl FusionAdmission {
     }
 }
 
+/// How long a node short of in-process permits sleeps before it tries again
+/// when no lease release wakes it first. Leases taken by the speculative and
+/// pipelined pre-acquire paths (`try_acquire_admission_from`) do not signal
+/// their release, so this tick bounds how late a waiter notices them.
+const ADMISSION_RETRY_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Admit one node: all of its in-process permits at once, then the host.
+///
+/// Ordering (#138, P138-exec):
+/// 1. One all-or-nothing try at the whole in-process envelope (resource
+///    semaphores, GPU, memory; `try_in_process`). A miss takes nothing, so a
+///    node never holds some permits while it waits for others, and two nodes
+///    whose needs cross cannot deadlock. Each resource the node waits on is
+///    reported with one `StageBlocked` per wait.
+/// 2. Only with every in-process permit in hand is the host layer asked; the
+///    node is filed with the host once, at its first ask. Admit: the host lease
+///    joins the in-process lease and the node runs. Hold: the in-process
+///    permits go back before the node waits, so a node held by the host never
+///    keeps local permits from the plan's other nodes. Refuse: the node fails.
+/// 3. The wait ends on a release (`NodeEnv::admission_notify`, signalled when
+///    a granted lease gives permits back), after the host's poll interval
+///    (held by the host) or `ADMISSION_RETRY_TICK` (short in process), on
+///    cancel or at the plan deadline. Then back to 1.
+///
+/// `admission_wait` bounds the time from the node's first host ask to its
+/// grant, as `ExecCtx::admission_wait` documents it (a wait for host
+/// admission): before that first ask the node waits for permits its own
+/// plan's nodes hold, which is scheduling and runs until cancel or the
+/// deadline, as it always has. On expiry the node is withdrawn from the host
+/// and fails with `PlanError::NotAdmitted`. Without a host layer
+/// `admission_wait` is not consulted.
+///
+/// Retries are not fair: a node that needs many permits may wait while
+/// smaller nodes keep taking them, but it runs once they are done.
 async fn acquire_admission(
     request: &AdmissionRequest,
     env: &NodeEnv,
     idx: u32,
     stage_name: &str,
 ) -> Result<AdmissionLease, NodeFailure> {
-    // Host admission (#138) comes first: a node held by the host takes no
-    // in-process permit while it waits.
-    let host = match &env.host_admission {
-        Some(host) => {
-            Some(acquire_host_admission(host.clone(), request, env, idx, stage_name).await?)
+    let mut host = env
+        .host_admission
+        .clone()
+        .map(|layer| HostAsk::new(layer, request, env, idx, stage_name));
+    let mut blocked: HashSet<Resource> = HashSet::new();
+    let mut gpu_checked = false;
+    loop {
+        // Registered before the try, so a release between the try and the
+        // wait below still wakes this node.
+        let released = env.admission_notify.notified();
+        tokio::pin!(released);
+        released.as_mut().enable();
+
+        let (pause, holds) =
+            match try_in_process(request, &env.resources, &env.gpu, &env.memory, false) {
+                Ok(mut lease) => {
+                    let Some(host) = host.as_mut() else {
+                        lease.released = Some(env.admission_notify.clone());
+                        return Ok(lease);
+                    };
+                    // On a hold or an error the in-process permits drop here
+                    // without signalling: they were never granted, and a
+                    // signal would wake the other held nodes into asking the
+                    // host again, round after round.
+                    match host.ask(env, idx, stage_name).await? {
+                        HostAnswer::Admit(host_lease) => {
+                            lease.host = Some(host_lease);
+                            lease.released = Some(env.admission_notify.clone());
+                            return Ok(lease);
+                        }
+                        HostAnswer::Hold => {
+                            drop(lease);
+                            (host.layer.poll_interval(), host.last_holds.clone())
+                        }
+                    }
+                }
+                Err(InProcessMiss::Closed(what)) => {
+                    if let Some(host) = &host {
+                        host.withdraw().await;
+                    }
+                    return Err(NodeFailure::Other(format!("{what} semaphore closed")));
+                }
+                Err(first) => {
+                    let misses = in_process_misses(request, env, first);
+                    for miss in &misses {
+                        let resource = match *miss {
+                            InProcessMiss::Resource(resource) => resource,
+                            InProcessMiss::Gpu => Resource::Gpu,
+                            InProcessMiss::Memory | InProcessMiss::Closed(_) => continue,
+                        };
+                        if blocked.insert(resource) {
+                            env.status.emit(StageEvent::StageBlocked {
+                                node_idx: idx,
+                                stage_name: stage_name.to_string(),
+                                resource,
+                            });
+                        }
+                    }
+                    // A GPU request no device set can ever satisfy (a VRAM
+                    // floor above every device) fails now instead of waiting:
+                    // the scheduler's blocking acquire reports that before its
+                    // first await, so one poll of it is enough.
+                    if !gpu_checked && let Some(gpu) = request.gpu {
+                        gpu_checked = true;
+                        if let Some(Err(error)) = env.gpu.acquire(gpu).now_or_never() {
+                            if let Some(host) = &host {
+                                host.withdraw().await;
+                            }
+                            return Err(NodeFailure::Other(format!("GPU admission: {error}")));
+                        }
+                    }
+                    (
+                        ADMISSION_RETRY_TICK,
+                        in_process_holds(request, env, &misses),
+                    )
+                }
+            };
+
+        let mut pause = pause;
+        if let Some(waited) = host.as_ref().and_then(HostAsk::waited)
+            && let Some(wait) = env.admission_wait
+        {
+            let remaining = wait.saturating_sub(waited);
+            if remaining.is_zero() {
+                if let Some(host) = &host {
+                    host.withdraw().await;
+                }
+                return Err(NodeFailure::Plan(PlanError::NotAdmitted {
+                    node_idx: idx as usize,
+                    stage: stage_name.to_string(),
+                    waited,
+                    holds,
+                }));
+            }
+            pause = pause.min(remaining);
         }
-        None => None,
-    };
-    let mut permits = Vec::with_capacity(request.resources.len());
-    for &resource in &request.resources {
-        let Some(sem) = env.resources.get(&resource) else {
-            continue;
-        };
-        let permit = match sem.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                env.status.emit(StageEvent::StageBlocked {
-                    node_idx: idx,
-                    stage_name: stage_name.to_string(),
-                    resource,
-                });
-                tokio::select! {
-                    permit = sem.clone().acquire_owned() => permit.map_err(|_| {
-                        NodeFailure::Other(format!("resource '{resource}' semaphore closed"))
-                    })?,
-                    _ = env.cancel.cancelled() => return Err(NodeFailure::Cancelled),
-                    _ = sleep_until_opt(env.deadline) => return Err(deadline_failure(env)),
+        tokio::select! {
+            _ = &mut released => {}
+            _ = env.cancel.cancelled() => {
+                if let Some(host) = &host {
+                    host.withdraw().await;
                 }
+                return Err(NodeFailure::Cancelled);
             }
-        };
-        permits.push(permit);
+            _ = sleep_until_opt(env.deadline) => {
+                if let Some(host) = &host {
+                    host.withdraw().await;
+                }
+                return Err(deadline_failure(env));
+            }
+            _ = tokio::time::sleep(pause) => {}
+        }
     }
-
-    let gpu = if let Some(request) = request.gpu {
-        let grant = match env.gpu.try_acquire(request) {
-            Some(grant) => grant,
-            None => {
-                env.status.emit(StageEvent::StageBlocked {
-                    node_idx: idx,
-                    stage_name: stage_name.to_string(),
-                    resource: Resource::Gpu,
-                });
-                tokio::select! {
-                    grant = env.gpu.acquire(request) => grant
-                        .map_err(|error| NodeFailure::Other(format!("GPU admission: {error}")))?,
-                    _ = env.cancel.cancelled() => return Err(NodeFailure::Cancelled),
-                    _ = sleep_until_opt(env.deadline) => return Err(deadline_failure(env)),
-                }
-            }
-        };
-        Some(grant)
-    } else {
-        None
-    };
-
-    let memory = if request.memory_gib > 0 {
-        Some(tokio::select! {
-            permit = env.memory.clone().acquire_many_owned(request.memory_gib) => permit
-                .map_err(|_| NodeFailure::Other("memory semaphore closed".into()))?,
-            _ = env.cancel.cancelled() => return Err(NodeFailure::Cancelled),
-            _ = sleep_until_opt(env.deadline) => return Err(deadline_failure(env)),
-        })
-    } else {
-        None
-    };
-
-    Ok(AdmissionLease {
-        resources: permits,
-        gpu,
-        _memory: memory,
-        host,
-    })
 }
 
 /// What identifies a hold for change detection: the rule, its kind, the
@@ -2304,60 +2605,83 @@ fn hold_identity(
         .collect()
 }
 
-/// Wait for the host to admit one node (#138). Files the node once, then
-/// polls the host's layers until it is admitted, refused, its `--wait` runs
-/// out, the plan is cancelled or the plan deadline passes; the node is
-/// withdrawn from the host whenever this gives up. Layers do file I/O, so
-/// every call runs on a blocking thread.
-async fn acquire_host_admission(
-    host: Arc<dyn crate::broker::host_admission::HostAdmission>,
-    request: &AdmissionRequest,
-    env: &NodeEnv,
-    idx: u32,
-    stage_name: &str,
-) -> Result<crate::broker::host_admission::HostLease, NodeFailure> {
-    use crate::broker::host_admission::{AdmissionQuery, HostVerdict};
+/// The host layer's answer to one ask, once `HostAsk::ask` has handled
+/// refusals and events.
+enum HostAnswer {
+    Admit(crate::broker::host_admission::HostLease),
+    Hold,
+}
 
-    async fn blocking<T: Send + 'static>(
-        what: &str,
-        f: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<T, NodeFailure> {
-        tokio::task::spawn_blocking(f)
-            .await
-            .map_err(|error| NodeFailure::Other(format!("host admission {what}: {error}")))
-    }
-    async fn withdraw(
-        host: &Arc<dyn crate::broker::host_admission::HostAdmission>,
-        query: AdmissionQuery,
-    ) {
-        let host = host.clone();
-        if let Err(NodeFailure::Other(error)) =
-            blocking("withdraw", move || host.withdraw(&query)).await
-        {
-            tracing::warn!("{error}");
+/// One node's standing with the host admission layer (#138) across
+/// `acquire_admission`'s tries. Layers do file I/O, so every call runs on a
+/// blocking thread.
+struct HostAsk {
+    layer: Arc<dyn crate::broker::host_admission::HostAdmission>,
+    base: crate::broker::host_admission::AdmissionQuery,
+    /// When the node was filed with the host; `None` before its first ask.
+    filed: Option<Instant>,
+    /// The last hold's reasons, handed back to the layer as `prior_holds` and
+    /// reported by `PlanError::NotAdmitted`.
+    last_holds: Vec<blut_types::admission::HoldReason>,
+    /// Whether this wait has emitted a `StageHeld` yet.
+    held_emitted: bool,
+}
+
+impl HostAsk {
+    fn new(
+        layer: Arc<dyn crate::broker::host_admission::HostAdmission>,
+        request: &AdmissionRequest,
+        env: &NodeEnv,
+        idx: u32,
+        stage_name: &str,
+    ) -> Self {
+        let base =
+            crate::broker::host_admission::AdmissionQuery::new(env.job_id.clone(), idx, stage_name)
+                .with_label(request.host_label.clone())
+                .with_needs(request.host_needs.clone())
+                .with_class(env.class);
+        Self {
+            layer,
+            base,
+            filed: None,
+            last_holds: Vec::new(),
+            held_emitted: false,
         }
     }
 
-    let started = Instant::now();
-    let base = AdmissionQuery::new(env.job_id.clone(), idx, stage_name)
-        .with_label(request.host_label.clone())
-        .with_needs(request.host_needs.clone())
-        .with_class(env.class);
-    {
-        let host = host.clone();
-        let query = base.clone();
-        blocking("enqueue", move || host.enqueue(&query)).await?;
+    /// How long since the node was filed with the host, once it has been.
+    fn waited(&self) -> Option<std::time::Duration> {
+        self.filed.map(|filed| filed.elapsed())
     }
-    let mut last_holds: Vec<blut_types::admission::HoldReason> = Vec::new();
-    let mut emitted = false;
-    loop {
-        let waited = started.elapsed();
-        let query = base.clone().with_waited(waited);
+
+    /// Ask the host once, filing the node first if this is its first ask.
+    /// Emits `StageAdmitted` on admission and `StageHeld` when the hold's
+    /// reasons differ from the last one emitted. A refusal withdraws the node
+    /// and fails it.
+    async fn ask(
+        &mut self,
+        env: &NodeEnv,
+        idx: u32,
+        stage_name: &str,
+    ) -> Result<HostAnswer, NodeFailure> {
+        use crate::broker::host_admission::HostVerdict;
+        let filed = match self.filed {
+            Some(filed) => filed,
+            None => {
+                let filed = Instant::now();
+                let layer = self.layer.clone();
+                let query = self.base.clone();
+                host_blocking("enqueue", move || layer.enqueue(&query)).await?;
+                self.filed = Some(filed);
+                filed
+            }
+        };
+        let waited = filed.elapsed();
         let verdict = {
-            let host = host.clone();
-            let query = query.clone();
-            let prior = last_holds.clone();
-            blocking("poll", move || host.try_admit(&query, &prior)).await?
+            let layer = self.layer.clone();
+            let query = self.base.clone().with_waited(waited);
+            let prior = self.last_holds.clone();
+            host_blocking("poll", move || layer.try_admit(&query, &prior)).await?
         };
         match verdict {
             HostVerdict::Admit(lease) => {
@@ -2367,48 +2691,51 @@ async fn acquire_host_admission(
                     waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
                     grant: lease.grant.clone(),
                 });
-                return Ok(lease);
+                Ok(HostAnswer::Admit(lease))
             }
             HostVerdict::Refuse(message) => {
-                withdraw(&host, query).await;
-                return Err(NodeFailure::Other(message));
+                self.withdraw().await;
+                Err(NodeFailure::Other(message))
             }
             HostVerdict::Hold(holds) => {
-                if !emitted || hold_identity(&holds) != hold_identity(&last_holds) {
+                if !self.held_emitted || hold_identity(&holds) != hold_identity(&self.last_holds) {
                     env.status.emit(StageEvent::StageHeld {
                         node_idx: idx,
                         stage_name: stage_name.to_string(),
                         hold: holds.clone(),
                     });
-                    emitted = true;
+                    self.held_emitted = true;
                 }
-                last_holds = holds;
-                let remaining = env.admission_wait.map(|wait| wait.saturating_sub(waited));
-                if remaining == Some(std::time::Duration::ZERO) {
-                    withdraw(&host, query).await;
-                    return Err(NodeFailure::Plan(PlanError::NotAdmitted {
-                        node_idx: idx as usize,
-                        stage: stage_name.to_string(),
-                        waited,
-                        holds: last_holds,
-                    }));
-                }
-                let poll = host.poll_interval();
-                let pause = remaining.map_or(poll, |remaining| remaining.min(poll));
-                tokio::select! {
-                    _ = env.cancel.cancelled() => {
-                        withdraw(&host, query).await;
-                        return Err(NodeFailure::Cancelled);
-                    }
-                    _ = sleep_until_opt(env.deadline) => {
-                        withdraw(&host, query).await;
-                        return Err(deadline_failure(env));
-                    }
-                    _ = tokio::time::sleep(pause) => {}
-                }
+                self.last_holds = holds;
+                Ok(HostAnswer::Hold)
             }
         }
     }
+
+    /// Withdraw the node from the host, if it was filed. A failure is logged,
+    /// since the node is giving up either way.
+    async fn withdraw(&self) {
+        let Some(waited) = self.waited() else {
+            return;
+        };
+        let layer = self.layer.clone();
+        let query = self.base.clone().with_waited(waited);
+        if let Err(NodeFailure::Other(error)) =
+            host_blocking("withdraw", move || layer.withdraw(&query)).await
+        {
+            tracing::warn!("{error}");
+        }
+    }
+}
+
+/// Run one host layer call on a blocking thread.
+async fn host_blocking<T: Send + 'static>(
+    what: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, NodeFailure> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|error| NodeFailure::Other(format!("host admission {what}: {error}")))
 }
 
 fn execution_deadline(task: &NodeTask, env: &NodeEnv) -> ExecutionDeadline {
@@ -3061,6 +3388,50 @@ async fn run_node_with_admission(
                 name
             });
 
+        // ── Pause gate (#142) ───────────────────────────────────────
+        // A node paused before its admission waits here holding no lease:
+        // its host-queue ticket is filed first, so it keeps its place, and it
+        // reports StageHeld with rule `paused`.
+        if crate::pause::is_paused(&env.job_id, idx) {
+            let host = match env.host_admission.as_ref() {
+                Some(host) => match AdmissionRequest::for_task(&task, &env) {
+                    Ok(request) => Some((
+                        host.clone(),
+                        crate::broker::host_admission::AdmissionQuery::new(
+                            env.job_id.clone(),
+                            idx,
+                            &stage_name,
+                        )
+                        .with_label(request.host_label.clone())
+                        .with_needs(request.host_needs.clone())
+                        .with_class(env.class),
+                    )),
+                    Err(error) => {
+                        let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+                        return Err(NodeFailure::Other(error));
+                    }
+                },
+                None => None,
+            };
+            if let Err(stop) = crate::pause::hold_while_paused(
+                &env.job_id,
+                idx,
+                &stage_name,
+                host,
+                &env.status,
+                &env.cancel,
+                env.deadline,
+            )
+            .await
+            {
+                let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+                return Err(match stop {
+                    crate::pause::GateStop::Cancelled => NodeFailure::Cancelled,
+                    crate::pause::GateStop::Deadline => deadline_failure(&env),
+                });
+            }
+        }
+
         // ── Resource/GPU/memory admission ───────────────────────────
         // Ordinary nodes acquire their own canonical envelope per attempt. A
         // fused linear chain supplies one pre-acquired identical lease instead,
@@ -3309,6 +3680,8 @@ async fn run_node_with_admission(
                     task.timeout.soft,
                     hard_timeout,
                     stage_started,
+                    env.deadline,
+                    crate::pause::NodePause::new(&env.job_id, idx, &stage_name, env.status.clone()),
                 );
                 match std::panic::AssertUnwindSafe(timed_fut).catch_unwind().await {
                     Ok(Ok(output)) => Ok((output, None, Some(local_attempt))),
@@ -4819,39 +5192,61 @@ fn publish_speculative_inner(
 /// exceeded budget and must not be promoted). The HARD deadline drops
 /// the run future (its `kill_on_drop` subprocess is reaped) and returns
 /// `Timeout`.
+///
+/// Pause (#142): `pause` watches the node's pause record and reports
+/// `StagePaused` / `StageResumed`. Time spent paused does not count: both
+/// deadlines move by the paused total and neither fires while the node is
+/// paused. `plan_deadline` stays wall-clock: the hard deadline never moves
+/// past it, paused or not. `elapsed` in a `Timeout` is the unpaused time.
 async fn run_with_timeout<T>(
     run_fut: impl std::future::Future<Output = Result<T, StageError>>,
     stage_cancel: &CancellationToken,
     soft: Option<std::time::Duration>,
     hard: Option<std::time::Duration>,
     started: Instant,
+    plan_deadline: Option<Instant>,
+    mut pause: crate::pause::NodePause,
 ) -> Result<T, StageError> {
-    if soft.is_none() && hard.is_none() {
-        return run_fut.await;
-    }
     tokio::pin!(run_fut);
-    let soft_at = soft.map(|d| started + d);
-    let hard_at = hard.map(|d| started + d);
+    pause.start(Instant::now());
+    let active = |pause: &crate::pause::NodePause| {
+        let now = Instant::now();
+        now.saturating_duration_since(started)
+            .saturating_sub(pause.paused_total(now))
+    };
     let mut soft_fired = false;
     loop {
+        let shift = pause.paused_total(Instant::now());
+        let paused = pause.is_paused();
+        let soft_at = soft
+            .filter(|_| !paused && !soft_fired)
+            .map(|d| started + d + shift);
+        let hard_at = match hard {
+            None => None,
+            Some(_) if paused => plan_deadline,
+            Some(d) => Some(
+                plan_deadline.map_or(started + d + shift, |plan| (started + d + shift).min(plan)),
+            ),
+        };
         tokio::select! {
             res = &mut run_fut => {
                 return if soft_fired {
-                    Err(StageError::Timeout { limit: soft.unwrap(), elapsed: started.elapsed() })
+                    Err(StageError::Timeout { limit: soft.unwrap(), elapsed: active(&pause) })
                 } else {
                     res
                 };
             }
-            _ = sleep_until_opt(soft_at), if soft_at.is_some() && !soft_fired => {
+            _ = sleep_until_opt(soft_at), if soft_at.is_some() => {
                 soft_fired = true;
                 stage_cancel.cancel();
             }
             _ = sleep_until_opt(hard_at), if hard_at.is_some() => {
                 return Err(StageError::Timeout {
                     limit: hard.unwrap(),
-                    elapsed: started.elapsed(),
+                    elapsed: active(&pause),
                 });
             }
+            () = pause.next() => {}
         }
     }
 }
