@@ -1,0 +1,10 @@
+run first
+node 0: stage_begin stage_end
+node 1: stage_begin stage_end
+node 2: stage_begin stage_end
+node 3: stage_begin stage_end
+run second
+node 0: stage_skipped
+node 1: stage_skipped
+node 2: stage_skipped
+node 3: stage_skipped

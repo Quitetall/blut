@@ -1,0 +1,30 @@
+{
+  "name": "golden-plan-graph",
+  "nodes": [
+    {
+      "idx": 0,
+      "stage_name": "golden_graph_emit",
+      "args_summary": "label=left seed=7"
+    },
+    {
+      "idx": 1,
+      "stage_name": "golden_graph_emit",
+      "args_summary": "label=right rate=0.5"
+    },
+    {
+      "idx": 2,
+      "stage_name": "golden_graph_concat",
+      "args_summary": "label=join"
+    }
+  ],
+  "edges": [
+    {
+      "from": 1,
+      "to": 2
+    },
+    {
+      "from": 0,
+      "to": 2
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+EXECUTE a `.json` PlanSpec: typecheck it, then launch it as a job
+
+Usage: blut plan run [OPTIONS] <SPEC>
+
+Arguments:
+  <SPEC>  Path to a `.json` PlanSpec
+
+Options:
+      --shared-cache     Promote outputs to the global cache for future re-use
+      --no-cache         Bypass the stage cache READ so every stage runs
+      --sync-io          Force async-I/O lanes onto their synchronous fallback
+      --tenant <TENANT>  Tenant that owns the launched job (ADR 0096). Every verb defaults to `default`, the tenant the quota policy admits out of the box [default: default]
+      --dry-run          Validate and compile without running anything: typecheck the spec, admit the tenant, confirm the plan compiles, then stop. Answers "would this launch?" without spending the machine on finding out
+  -h, --help             Print help (see more with '--help')

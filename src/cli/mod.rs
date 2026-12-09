@@ -4164,3 +4164,6 @@ mod utc_timestamp_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod help_golden_tests;

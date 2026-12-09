@@ -1,0 +1,1 @@
+{"name":"golden-plan-graph","nodes":[{"stage":"golden_graph_emit","args":{"label":"left","seed":7}},{"stage":"golden_graph_emit","args":{"label":"right","opts":{"deep":true},"rate":0.5}},{"stage":"golden_graph_concat","args":{"label":"join","weights":[1,2]}}],"edges":[[1,2],[0,2]],"expansions":[],"version":1}
