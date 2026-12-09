@@ -47,8 +47,8 @@ impl Policy {
     /// The policy of a `[queue]` table.
     pub(crate) fn from_config(queue: &crate::config::broker::pools::QueueConfig) -> Self {
         Self {
-            age_step_ms: queue.age_step_secs.saturating_mul(1000),
-            backfill: queue.backfill,
+            age_step_ms: queue.age_step_secs().saturating_mul(1000),
+            backfill: queue.backfill(),
         }
     }
 }

@@ -152,26 +152,35 @@ fn expand_vars(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<St
 }
 
 /// `[queue]`: queue settings, with `[queue.slices]` and `[queue.capacity]`.
+///
+/// The keys this module types are read through the accessors. Any other key
+/// of `[queue]` belongs to another unit (`freezer_selftest_slice`, #142) and
+/// is kept, untyped, in `.0` for that unit to read.
 #[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QueueConfig(pub(crate) toml::Table, QueueSettings);
+
+/// The `[queue]` keys this module types, as one TOML table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct QueueConfig {
-    /// A waiting ticket moves up one class rank per this many seconds of
-    /// waiting (`0` turns ageing off).
-    pub age_step_secs: u64,
-    /// Let a lower ticket start early when it fits without delaying any
-    /// higher one (conservative backfill).
-    pub backfill: bool,
-    /// Share the box-wide `scheduler.lock` between the ledger's GPU leases,
-    /// so a blut that predates the ledger still sees the GPU held.
-    pub legacy_gpu_lock: bool,
-    /// Capacity overrides; unset resources are probed.
-    pub capacity: CapacityConfig,
-    /// The systemd slice of each queue class.
-    pub slices: SlicesConfig,
+struct QueueSettings {
+    age_step_secs: u64,
+    backfill: bool,
+    legacy_gpu_lock: bool,
+    capacity: CapacityConfig,
+    slices: SlicesConfig,
 }
 
-impl Default for QueueConfig {
+/// The keys of [`QueueSettings`], split off `[queue]` before it is typed.
+const QUEUE_KEYS: [&str; 5] = [
+    "age_step_secs",
+    "backfill",
+    "legacy_gpu_lock",
+    "capacity",
+    "slices",
+];
+
+impl Default for QueueSettings {
     fn default() -> Self {
         Self {
             age_step_secs: 300,
@@ -183,6 +192,33 @@ impl Default for QueueConfig {
     }
 }
 
+impl Serialize for QueueConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+        let mut table = self.0.clone();
+        match toml::Value::try_from(&self.1).map_err(S::Error::custom)? {
+            toml::Value::Table(typed) => table.extend(typed),
+            other => return Err(S::Error::custom(format!("[queue] serialized as {other}"))),
+        }
+        table.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for QueueConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let mut rest = toml::Table::deserialize(deserializer)?;
+        let typed: toml::Table = QUEUE_KEYS
+            .iter()
+            .filter_map(|key| rest.remove(*key).map(|value| (key.to_string(), value)))
+            .collect();
+        let settings = toml::Value::Table(typed)
+            .try_into::<QueueSettings>()
+            .map_err(D::Error::custom)?;
+        Ok(Self(rest, settings))
+    }
+}
+
 impl QueueConfig {
     /// The defaults: ageing every 300 s, backfill on, the shared GPU lock on,
     /// probed capacity and no slices.
@@ -190,33 +226,61 @@ impl QueueConfig {
         Self::default()
     }
 
+    /// A waiting ticket moves up one class rank per this many seconds of
+    /// waiting (`0` turns ageing off).
+    pub fn age_step_secs(&self) -> u64 {
+        self.1.age_step_secs
+    }
+
+    /// Whether a lower ticket may start early when it fits without delaying
+    /// any higher one (conservative backfill).
+    pub fn backfill(&self) -> bool {
+        self.1.backfill
+    }
+
+    /// Whether the ledger's GPU leases share the box-wide `scheduler.lock`,
+    /// so a blut that predates the ledger still sees the GPU held.
+    pub fn legacy_gpu_lock(&self) -> bool {
+        self.1.legacy_gpu_lock
+    }
+
+    /// Capacity overrides; unset resources are probed.
+    pub fn capacity(&self) -> &CapacityConfig {
+        &self.1.capacity
+    }
+
+    /// The systemd slice of each queue class.
+    pub fn slices(&self) -> &SlicesConfig {
+        &self.1.slices
+    }
+
     /// Set the ageing step.
     pub fn with_age_step_secs(mut self, secs: u64) -> Self {
-        self.age_step_secs = secs;
+        self.1.age_step_secs = secs;
         self
     }
 
     /// Turn backfill on or off.
     pub fn with_backfill(mut self, backfill: bool) -> Self {
-        self.backfill = backfill;
+        self.1.backfill = backfill;
         self
     }
 
     /// Turn the shared box-wide GPU lock on or off.
     pub fn with_legacy_gpu_lock(mut self, on: bool) -> Self {
-        self.legacy_gpu_lock = on;
+        self.1.legacy_gpu_lock = on;
         self
     }
 
     /// Set the capacity overrides.
     pub fn with_capacity(mut self, capacity: CapacityConfig) -> Self {
-        self.capacity = capacity;
+        self.1.capacity = capacity;
         self
     }
 
     /// Set the slices.
     pub fn with_slices(mut self, slices: SlicesConfig) -> Self {
-        self.slices = slices;
+        self.1.slices = slices;
         self
     }
 }
@@ -397,7 +461,7 @@ impl SlicesConfig {
 /// The systemd slice the nodes of `class` must run in, when `[queue.slices]`
 /// maps one.
 pub fn slice_for(cfg: &BrokerConfig, class: QueueClass) -> Option<String> {
-    cfg.queue.slices.for_class(class).map(str::to_string)
+    cfg.queue.slices().for_class(class).map(str::to_string)
 }
 
 #[cfg(test)]
@@ -486,23 +550,23 @@ batch = "batch.slice"
     #[test]
     fn defaults_and_capacity_forms() {
         let doc: Doc = toml::from_str("").unwrap();
-        assert_eq!(doc.queue.age_step_secs, 300);
-        assert!(doc.queue.backfill && doc.queue.legacy_gpu_lock);
-        assert_eq!(doc.queue.capacity, CapacityConfig::default());
+        assert_eq!(doc.queue.age_step_secs(), 300);
+        assert!(doc.queue.backfill() && doc.queue.legacy_gpu_lock());
+        assert_eq!(doc.queue.capacity(), &CapacityConfig::default());
         assert_eq!(PoolConfig::new(1).legacy_prefix_for("wd"), "wd-slot");
 
         let doc: Doc =
             toml::from_str("[queue.capacity]\ncpu = 0.5\nram = 1073741824\ngpu = 0\n").unwrap();
         assert_eq!(
-            doc.queue.capacity,
-            CapacityConfig::new()
+            doc.queue.capacity(),
+            &CapacityConfig::new()
                 .with_cpu_millis(500)
                 .with_ram_bytes(1 << 30)
                 .with_gpu(0)
         );
         let doc: Doc = toml::from_str("[queue.capacity]\ncpu = \"2\"\nram = \"512M\"\n").unwrap();
-        assert_eq!(doc.queue.capacity.cpu_millis, Some(2_000));
-        assert_eq!(doc.queue.capacity.ram_bytes, Some(512 << 20));
+        assert_eq!(doc.queue.capacity().cpu_millis, Some(2_000));
+        assert_eq!(doc.queue.capacity().ram_bytes, Some(512 << 20));
     }
 
     #[test]
@@ -511,13 +575,50 @@ batch = "batch.slice"
             "[queue.capacity]\nram = \"8Q\"\n",
             "[queue.capacity]\ncpu = -1\n",
             "[queue.capacity]\ndisk = 1\n",
-            "[queue]\nunknown = 1\n",
+            "[queue]\nbackfill = 1\n",
             "[queue.slices]\nnightly = \"x.slice\"\n",
             "[pools.a]\nslots = 1\nflavour = 2\n",
             "[pools.a]\nlegacy_prefix = \"a\"\n",
         ] {
             assert!(toml::from_str::<Doc>(bad).is_err(), "accepted: {bad}");
         }
+    }
+
+    #[test]
+    fn other_units_queue_keys_are_kept_untyped() {
+        let text = "[queue]\nfreezer_selftest_slice = \"selftest.slice\"\nbackfill = false\n";
+        let doc: Doc = toml::from_str(text).unwrap();
+        assert!(!doc.queue.backfill());
+        assert_eq!(
+            doc.queue
+                .0
+                .get("freezer_selftest_slice")
+                .and_then(|v| v.as_str()),
+            Some("selftest.slice")
+        );
+        assert!(doc.queue.0.get("backfill").is_none(), "typed keys move out");
+        let back: Doc = toml::from_str(&toml::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(back, doc);
+    }
+
+    #[test]
+    fn queue_keys_name_every_typed_key() {
+        let settings = QueueSettings {
+            capacity: CapacityConfig::new()
+                .with_cpu_millis(1_000)
+                .with_ram_bytes(1 << 30)
+                .with_gpu(1),
+            slices: SlicesConfig::new().with_slice(QueueClass::Ci, "ci.slice"),
+            ..QueueSettings::default()
+        };
+        let toml::Value::Table(table) = toml::Value::try_from(&settings).unwrap() else {
+            panic!("settings serialize as a table");
+        };
+        let mut keys: Vec<&str> = table.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut expected = QUEUE_KEYS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
     }
 
     #[test]

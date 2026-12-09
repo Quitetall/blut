@@ -747,7 +747,7 @@ struct HostCapacity {
 
 impl HostCapacity {
     fn probe(queue: &QueueConfig, pools: &PoolsConfig) -> Self {
-        let over = &queue.capacity;
+        let over = queue.capacity();
         let snapshot = (over.ram_bytes.is_none() || over.gpu.is_none())
             .then(super::probe::ResourceSnapshot::probe);
         let cpu_millis = over.cpu_millis.unwrap_or_else(|| {
@@ -1076,7 +1076,7 @@ impl Ledger {
         let mut devices = Vec::new();
         let gpu = q.needs.gpu.count;
         if gpu > 0 {
-            if self.queue.legacy_gpu_lock {
+            if self.queue.legacy_gpu_lock() {
                 match acquire_box_share()? {
                     Ok(share) => guard.share = Some(share),
                     Err(hold) => return Ok(Grant::Held(vec![hold])),
