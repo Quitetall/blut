@@ -1,0 +1,9 @@
+{
+  "ram_available_gib": 48.31,
+  "gpu_largest_proc_mib": 9800,
+  "cpu_count": 32,
+  "load1": 20.5,
+  "command:sh -c echo 2": 2,
+  "disk_free_gib:/srv/ci/containers": { "missing": "/srv/ci/containers does not exist" },
+  "disk_free_gib:/srv/ci/runner": { "error": "statvfs /srv/ci/runner: EACCES" }
+}
