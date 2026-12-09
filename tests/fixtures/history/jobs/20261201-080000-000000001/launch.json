@@ -1,0 +1,6 @@
+{
+  "schema": "blut.launch/v1",
+  "class": "ci",
+  "code_identity": "00",
+  "host": "builder-1"
+}

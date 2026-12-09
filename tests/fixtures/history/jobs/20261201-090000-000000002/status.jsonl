@@ -1,0 +1,3 @@
+{"kind":"stage_begin","node_idx":0,"stage_name":"command","input_hash":"dd","at_ms":1796112020000}
+{"kind":"stage_failed","node_idx":0,"stage_name":"command","error":"command exited with status 2","at_ms":1796112023000}
+{"kind":"stage_upstream_failed","node_idx":1,"stage_name":"command","upstream_idx":0,"at_ms":1796112023001}

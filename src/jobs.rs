@@ -186,6 +186,12 @@ pub(crate) struct LaunchProvenance {
     pub code_identity: Option<crate::framework::code_identity::CodeIdentity>,
     /// Unix seconds when execution started.
     pub started_unix: i64,
+    /// The repository the job was launched from (#141): the remote URL of
+    /// the launch directory's git toplevel, credentials removed, else the
+    /// toplevel path. Absent outside a repository and on jobs launched
+    /// before it was recorded. Duration history is keyed on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 const PROVENANCE_FILE: &str = "provenance.json";
@@ -202,6 +208,7 @@ pub(crate) fn write_provenance(job_id: &str, git_sha: Option<String>) -> Result<
         blut_build: env!("BLUT_GIT_HASH").to_string(),
         code_identity: Some(crate::framework::code_identity::current().clone()),
         started_unix: jiff::Timestamp::now().as_second(),
+        repo: crate::broker::history::launch_repo(),
     };
     let body = serde_json::to_vec_pretty(&record)
         .map_err(|e| TrainError::other(format!("serialize {PROVENANCE_FILE}: {e}")))?;
@@ -216,7 +223,13 @@ pub(crate) fn write_provenance(job_id: &str, git_sha: Option<String>) -> Result<
 /// Read a job's [`LaunchProvenance`]. Jobs launched before it existed return
 /// `None`; a present but unreadable record is an error, never a guess.
 pub(crate) fn read_provenance(job_id: &str) -> Result<Option<LaunchProvenance>> {
-    let path = paths::jobs_dir()?.join(job_id).join(PROVENANCE_FILE);
+    read_provenance_at(&paths::jobs_dir()?.join(job_id))
+}
+
+/// [`read_provenance`] for a job directory given by path. It never creates
+/// the directory.
+pub(crate) fn read_provenance_at(job_dir: &Path) -> Result<Option<LaunchProvenance>> {
+    let path = job_dir.join(PROVENANCE_FILE);
     let body = match std::fs::read(&path) {
         Ok(body) => body,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

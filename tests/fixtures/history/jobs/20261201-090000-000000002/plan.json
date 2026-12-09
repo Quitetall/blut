@@ -1,0 +1,23 @@
+{
+  "name": "lint",
+  "nodes": [
+    {
+      "idx": 0,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "make lint"
+    },
+    {
+      "idx": 1,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "make docs"
+    }
+  ],
+  "edges": [
+    {
+      "from": 0,
+      "to": 1
+    }
+  ]
+}

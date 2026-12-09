@@ -2,9 +2,65 @@
 // Copyright (C) 2026 Brian Lam
 //! Duration history for queue estimates (#141, P141-history): one sample per
 //! finished node, keyed by repository and workload.
+//!
+//! The status log is the only data path. [`ingest`] folds the `status.jsonl`
+//! of every job that finished since the last ingest (through
+//! `graph::fold_job`, with labels and needs from the job's `plan.json` and
+//! the repository from its `provenance.json`) into [`DurationSample`]s, and
+//! appends them to `<admission_state_dir>/history/durations.jsonl` under a
+//! file lock (`history/durations.lock`). `history/watermark.json` records
+//! how far the job directories have been scanned. Ingest only reads job
+//! directories; it never writes or creates anything in them.
+//!
+//! A node gives a sample when it ended done, failed or cancelled and its
+//! status lines carry write times (`at_ms`): elapsed runs from its host
+//! admission (from its `stage_begin`, when the host queue did not admit
+//! it) to its end, less the time it spent paused. A cache hit, a node that
+//! never ran and a job written before status lines carried `at_ms` give
+//! none. A sample is recorded once per job, node and end time, so ingesting
+//! again, or a `plan resume` of the job, does not duplicate it.
+//!
+//! [`estimate_node`] ingests at most once per [`INGEST_INTERVAL`] per
+//! process, then estimates from the last [`WINDOW`] done samples of the key.
 
-use blut_types::history::DEFAULT_MIN_SAMPLES;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{BufRead, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use blut_types::admission::QueueClass;
+use blut_types::history::{DEFAULT_MIN_SAMPLES, DurationSample, SampleOutcome};
 use blut_types::queue::Estimate;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{Result, TrainError};
+use crate::framework::graph::{NodeStatus, PlanGraph};
+use crate::jobs::JobState;
+
+/// Directory under `paths::admission_state_dir()` holding the history.
+pub const HISTORY_DIR: &str = "history";
+/// The samples, one JSON [`DurationSample`] per line.
+pub const DURATIONS_FILE: &str = "durations.jsonl";
+/// How far [`ingest`] has scanned the job directories.
+pub const WATERMARK_FILE: &str = "watermark.json";
+/// The lock every writer of the history takes.
+const LOCK_FILE: &str = "durations.lock";
+/// Done samples an estimate uses: the most recent ones of its key.
+pub const WINDOW: usize = 50;
+/// [`estimate_node`] ingests at most this often per process.
+pub const INGEST_INTERVAL: Duration = Duration::from_secs(30);
+/// Above this size, an ingest compacts `durations.jsonl`.
+pub const COMPACT_ABOVE_BYTES: u64 = 16 * 1024 * 1024;
+/// What compaction keeps: the most recent samples of each key.
+pub const COMPACT_KEEP_PER_KEY: usize = 200;
+/// A job whose state changed this long before the last scan is looked at
+/// again, so one that finished while that scan ran is not missed.
+const RESCAN_OVERLAP_MS: u64 = 60_000;
+const WATERMARK_SCHEMA: &str = "blut.history-watermark/v1";
+/// The job's launch record (`cli::launch_options::LAUNCH_FILE`).
+const LAUNCH_FILE: &str = "launch.json";
 
 /// What a duration estimate is keyed on.
 #[non_exhaustive]
@@ -12,7 +68,7 @@ use blut_types::queue::Estimate;
 pub struct EstimateKey {
     /// The repository the work came from, when known.
     pub repo: Option<String>,
-    /// The workload identity (stage and args digest, or command node id).
+    /// The workload: the node's label, else its stage name.
     pub workload: String,
 }
 
@@ -26,7 +82,950 @@ impl EstimateKey {
     }
 }
 
-/// The duration estimate for one node. No history yet.
-pub fn estimate_node(_: &EstimateKey) -> Estimate {
-    Estimate::no_history(0, DEFAULT_MIN_SAMPLES)
+/// `<admission_state_dir>/history`, created when missing.
+pub fn history_dir() -> Result<PathBuf> {
+    let dir = crate::paths::admission_state_dir()?.join(HISTORY_DIR);
+    std::fs::create_dir_all(&dir).map_err(|source| TrainError::Io {
+        path: dir.clone(),
+        source,
+    })?;
+    Ok(dir)
+}
+
+/// `<admission_state_dir>/history/durations.jsonl`.
+pub fn durations_path() -> Result<PathBuf> {
+    Ok(history_dir()?.join(DURATIONS_FILE))
+}
+
+/// Fold every job in `jobs_dir` that finished since the last ingest into
+/// duration samples and append them to the history. Returns how many
+/// samples were added. A job whose files cannot be read is skipped with a
+/// warning.
+pub fn ingest(jobs_dir: &Path) -> Result<usize> {
+    ingest_into(jobs_dir, &history_dir()?)
+}
+
+/// Drop the history and ingest every finished job in `jobs_dir` again.
+/// Samples of jobs whose directories are gone are lost.
+pub fn rebuild(jobs_dir: &Path) -> Result<usize> {
+    let dir = history_dir()?;
+    let _lock = lock(&dir)?;
+    for name in [DURATIONS_FILE, WATERMARK_FILE] {
+        let path = dir.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(TrainError::Io { path, source }),
+        }
+    }
+    ingest_locked(jobs_dir, &dir, Watermark::default())
+}
+
+/// Every sample on record, in file order. A line that does not parse (a
+/// write cut short, a newer format) is skipped.
+pub fn read_samples() -> Result<Vec<DurationSample>> {
+    read_samples_at(&durations_path()?)
+}
+
+/// The duration estimate for one node.
+///
+/// It first ingests the jobs directory, at most once per [`INGEST_INTERVAL`]
+/// per process, then uses the last [`WINDOW`] done samples of `key`. When
+/// the key names a repository with no done samples of the workload, it uses
+/// the workload's samples recorded without a repository. Fewer than
+/// [`DEFAULT_MIN_SAMPLES`] samples give [`Estimate::NoHistory`].
+pub fn estimate_node(key: &EstimateKey) -> Estimate {
+    lazy_ingest();
+    match cached_samples() {
+        Ok(samples) => estimate_from(&samples, key),
+        Err(e) => {
+            tracing::warn!("duration history unreadable: {e}");
+            Estimate::no_history(0, DEFAULT_MIN_SAMPLES)
+        }
+    }
+}
+
+/// [`estimate_node`] over `samples` instead of the history on disk, with no
+/// ingest.
+pub fn estimate_from(samples: &[DurationSample], key: &EstimateKey) -> Estimate {
+    let done = key_done(samples, key.repo.as_deref(), &key.workload);
+    if done.is_empty() && key.repo.is_some() {
+        return window_estimate(key_done(samples, None, &key.workload));
+    }
+    window_estimate(done)
+}
+
+/// The estimate from exactly the samples of `(repo, workload)`, with no
+/// fallback to samples recorded without a repository.
+pub(crate) fn key_estimate(
+    samples: &[DurationSample],
+    repo: Option<&str>,
+    workload: &str,
+) -> Estimate {
+    window_estimate(key_done(samples, repo, workload))
+}
+
+fn key_done<'a>(
+    samples: &'a [DurationSample],
+    repo: Option<&str>,
+    workload: &str,
+) -> Vec<&'a DurationSample> {
+    samples
+        .iter()
+        .filter(|s| {
+            s.outcome == SampleOutcome::Done && s.workload == workload && s.repo.as_deref() == repo
+        })
+        .collect()
+}
+
+/// Median and 80th percentile (nearest rank) of the last [`WINDOW`]
+/// samples by end time.
+fn window_estimate(mut done: Vec<&DurationSample>) -> Estimate {
+    done.sort_by(|a, b| {
+        (a.finished_unix_ms, &a.job_id, a.node_idx).cmp(&(
+            b.finished_unix_ms,
+            &b.job_id,
+            b.node_idx,
+        ))
+    });
+    let window = &done[done.len().saturating_sub(WINDOW)..];
+    let n = u32::try_from(window.len()).unwrap_or(u32::MAX);
+    if n < DEFAULT_MIN_SAMPLES {
+        return Estimate::no_history(n, DEFAULT_MIN_SAMPLES);
+    }
+    let mut ms: Vec<u64> = window.iter().map(|s| s.elapsed_ms).collect();
+    ms.sort_unstable();
+    Estimate::known(n, nearest_rank(&ms, 50), nearest_rank(&ms, 80), None)
+}
+
+/// The `pct` percentile of non-empty ascending `sorted` by nearest rank:
+/// the smallest value with at least `pct`% of the values at or below it.
+fn nearest_rank(sorted: &[u64], pct: usize) -> u64 {
+    let rank = (pct * sorted.len()).div_ceil(100).max(1);
+    sorted[rank.min(sorted.len()) - 1]
+}
+
+// ── ingest ──────────────────────────────────────────────────────────────
+
+fn ingest_into(jobs_dir: &Path, dir: &Path) -> Result<usize> {
+    // Cheap check first: no lock and no history read when nothing finished.
+    if scan(jobs_dir, &Watermark::read(dir))?.is_empty() {
+        return Ok(0);
+    }
+    let _lock = lock(dir)?;
+    ingest_locked(jobs_dir, dir, Watermark::read(dir))
+}
+
+fn lock(dir: &Path) -> Result<crate::fslock::Guard> {
+    let path = dir.join(LOCK_FILE);
+    crate::fslock::lock_path(&path).map_err(|source| TrainError::Io { path, source })
+}
+
+/// The ingest proper; the caller holds the history lock.
+fn ingest_locked(jobs_dir: &Path, dir: &Path, mut watermark: Watermark) -> Result<usize> {
+    let started = now_unix_ms();
+    let jobs = scan(jobs_dir, &watermark)?;
+    if jobs.is_empty() {
+        return Ok(0);
+    }
+    let path = dir.join(DURATIONS_FILE);
+    let ids: BTreeSet<&str> = jobs.iter().map(|job| job.id.as_str()).collect();
+    let mut recorded = recorded_keys(&path, &ids)?;
+    let mut fresh = Vec::new();
+    for job in &jobs {
+        match job_samples(&job.dir, &job.id) {
+            Ok(samples) => fresh.extend(
+                samples
+                    .into_iter()
+                    .filter(|sample| recorded.insert(SampleKey::of(sample))),
+            ),
+            Err(e) => tracing::warn!("duration history: skipping job {}: {e}", job.id),
+        }
+    }
+    append(&path, &fresh)?;
+    watermark.advance(started, &jobs);
+    watermark.write(dir)?;
+    compact_if_above(&path, COMPACT_ABOVE_BYTES, COMPACT_KEEP_PER_KEY)?;
+    Ok(fresh.len())
+}
+
+/// A finished job not yet ingested at its current state.
+struct FinishedJob {
+    id: String,
+    dir: PathBuf,
+    /// Modification time (unix ms) of the job's `state` file.
+    state_ms: u64,
+}
+
+/// Jobs whose `state` is done, failed or cancelled and changed after the
+/// watermark, oldest first.
+fn scan(jobs_dir: &Path, watermark: &Watermark) -> Result<Vec<FinishedJob>> {
+    let entries = match std::fs::read_dir(jobs_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(TrainError::Io {
+                path: jobs_dir.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let floor = watermark.floor();
+    let mut jobs = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
+        let dir = entry.path();
+        let state = dir.join("state");
+        let Ok(label) = std::fs::read_to_string(&state) else {
+            continue;
+        };
+        if !matches!(
+            JobState::parse_label(&label),
+            Some(JobState::Done | JobState::Failed | JobState::Cancelled)
+        ) {
+            continue;
+        }
+        let Some(state_ms) = modified_unix_ms(&state) else {
+            continue;
+        };
+        if floor.is_some_and(|floor| state_ms <= floor)
+            || watermark.seen.get(&id) == Some(&state_ms)
+        {
+            continue;
+        }
+        jobs.push(FinishedJob { id, dir, state_ms });
+    }
+    jobs.sort_by(|a, b| (a.state_ms, &a.id).cmp(&(b.state_ms, &b.id)));
+    Ok(jobs)
+}
+
+fn modified_unix_ms(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let since = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_millis()).ok()
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// `history/watermark.json`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Watermark {
+    #[serde(default)]
+    schema: String,
+    /// When the last ingest that found work began its scan (unix ms).
+    #[serde(default)]
+    scanned_to_unix_ms: u64,
+    /// Jobs ingested whose state changed after [`Watermark::floor`], by the
+    /// modification time (unix ms) of their `state` file.
+    #[serde(default)]
+    seen: BTreeMap<String, u64>,
+}
+
+impl Watermark {
+    /// A missing watermark starts from nothing. So does a corrupt one: every
+    /// job is looked at again, and the per-sample check keeps the history
+    /// free of duplicates.
+    fn read(dir: &Path) -> Self {
+        let path = dir.join(WATERMARK_FILE);
+        let Ok(body) = std::fs::read(&path) else {
+            return Self::default();
+        };
+        serde_json::from_slice(&body).unwrap_or_else(|e| {
+            tracing::warn!("{}: {e}; rescanning every job", path.display());
+            Self::default()
+        })
+    }
+
+    /// Jobs whose state last changed at or before this are done with.
+    fn floor(&self) -> Option<u64> {
+        (self.scanned_to_unix_ms > 0)
+            .then(|| self.scanned_to_unix_ms.saturating_sub(RESCAN_OVERLAP_MS))
+    }
+
+    fn advance(&mut self, scan_started_ms: u64, jobs: &[FinishedJob]) {
+        self.schema = WATERMARK_SCHEMA.to_string();
+        self.scanned_to_unix_ms = self.scanned_to_unix_ms.max(scan_started_ms);
+        for job in jobs {
+            self.seen.insert(job.id.clone(), job.state_ms);
+        }
+        if let Some(floor) = self.floor() {
+            self.seen.retain(|_, state_ms| *state_ms > floor);
+        }
+    }
+
+    fn write(&self, dir: &Path) -> Result<()> {
+        let body = serde_json::to_vec_pretty(self)
+            .map_err(|e| TrainError::other(format!("serialize {WATERMARK_FILE}: {e}")))?;
+        write_atomic(&dir.join(WATERMARK_FILE), &body)
+    }
+}
+
+fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    let tmp = path.with_file_name(name);
+    std::fs::write(&tmp, body).map_err(|source| TrainError::Io {
+        path: tmp.clone(),
+        source,
+    })?;
+    std::fs::rename(&tmp, path).map_err(|source| TrainError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// What makes a sample unique: a node of a job ends once per attempt.
+#[derive(Debug, PartialEq, Eq, Hash, Deserialize)]
+struct SampleKey {
+    job_id: String,
+    node_idx: u32,
+    finished_unix_ms: u64,
+}
+
+impl SampleKey {
+    fn of(sample: &DurationSample) -> Self {
+        Self {
+            job_id: sample.job_id.clone(),
+            node_idx: sample.node_idx,
+            finished_unix_ms: sample.finished_unix_ms,
+        }
+    }
+}
+
+/// The keys already recorded for the jobs in `ids`.
+fn recorded_keys(path: &Path, ids: &BTreeSet<&str>) -> Result<HashSet<SampleKey>> {
+    let mut keys = HashSet::new();
+    for_each_line(path, |line| {
+        if let Ok(key) = serde_json::from_slice::<SampleKey>(line)
+            && ids.contains(key.job_id.as_str())
+        {
+            keys.insert(key);
+        }
+    })?;
+    Ok(keys)
+}
+
+/// Call `f` with each non-empty line of `path` (without its newline). A
+/// missing file has no lines.
+fn for_each_line(path: &Path, mut f: impl FnMut(&[u8])) -> Result<()> {
+    let io = |source| TrainError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(io(source)),
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(io)? == 0 {
+            return Ok(());
+        }
+        let trimmed = line.trim_ascii();
+        if !trimmed.is_empty() {
+            f(trimmed);
+        }
+    }
+}
+
+/// The samples in `path`, in file order, skipping lines that do not parse.
+fn read_samples_at(path: &Path) -> Result<Vec<DurationSample>> {
+    let mut samples = Vec::new();
+    let mut malformed = 0usize;
+    for_each_line(path, |line| match serde_json::from_slice(line) {
+        Ok(sample) => samples.push(sample),
+        Err(_) => malformed += 1,
+    })?;
+    if malformed > 0 {
+        tracing::debug!(
+            "{}: skipped {malformed} line(s) that do not parse",
+            path.display()
+        );
+    }
+    Ok(samples)
+}
+
+/// Append `samples` in one write. A writer that died mid-line left an
+/// unterminated tail; the new lines start on a line of their own, so that
+/// tail stays one unreadable line instead of spoiling the first new one.
+fn append(path: &Path, samples: &[DurationSample]) -> Result<()> {
+    if samples.is_empty() {
+        return Ok(());
+    }
+    let io = |source| TrainError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut body = to_lines(samples)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(path)
+        .map_err(io)?;
+    if file.metadata().map_err(io)?.len() > 0 {
+        let mut last = [0u8; 1];
+        file.seek(std::io::SeekFrom::End(-1)).map_err(io)?;
+        file.read_exact(&mut last).map_err(io)?;
+        if last[0] != b'\n' {
+            body.insert(0, b'\n');
+        }
+    }
+    file.write_all(&body).map_err(io)
+}
+
+/// One JSON line per sample.
+fn to_lines(samples: &[DurationSample]) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    for sample in samples {
+        serde_json::to_writer(&mut body, sample)
+            .map_err(|e| TrainError::other(format!("serialize a duration sample: {e}")))?;
+        body.push(b'\n');
+    }
+    Ok(body)
+}
+
+/// When `path` is larger than `above` bytes, keep only the `per_key` most
+/// recent samples (by end time) of each repository and workload, in file
+/// order, and replace the file atomically. The caller holds the lock.
+fn compact_if_above(path: &Path, above: u64, per_key: usize) -> Result<bool> {
+    let len = match std::fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(TrainError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if len <= above {
+        return Ok(false);
+    }
+    let kept = compact(read_samples_at(path)?, per_key);
+    write_atomic(path, &to_lines(&kept)?)?;
+    Ok(true)
+}
+
+/// A sample's key: repository and workload.
+type KeyRef<'a> = (Option<&'a str>, &'a str);
+
+fn compact(samples: Vec<DurationSample>, per_key: usize) -> Vec<DurationSample> {
+    let mut by_key: HashMap<KeyRef<'_>, Vec<(u64, usize)>> = HashMap::new();
+    for (i, sample) in samples.iter().enumerate() {
+        by_key
+            .entry((sample.repo.as_deref(), sample.workload.as_str()))
+            .or_default()
+            .push((sample.finished_unix_ms, i));
+    }
+    let mut keep = vec![false; samples.len()];
+    for ends in by_key.values_mut() {
+        ends.sort_unstable();
+        for &(_, i) in ends.iter().rev().take(per_key) {
+            keep[i] = true;
+        }
+    }
+    samples
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(sample, keep)| keep.then_some(sample))
+        .collect()
+}
+
+// ── one job ─────────────────────────────────────────────────────────────
+
+/// The samples of one finished job. A job without `plan.json` gives none.
+fn job_samples(job_dir: &Path, job_id: &str) -> Result<Vec<DurationSample>> {
+    let Some(plan) = PlanGraph::read_from(job_dir) else {
+        return Ok(Vec::new());
+    };
+    let lines = crate::jobs::read_status_lines_at(job_dir)?;
+    let observed = crate::framework::graph::fold_job(&plan, &lines);
+    let extras = fold_extras(&lines, plan.nodes.len());
+    let repo = match crate::jobs::read_provenance_at(job_dir) {
+        Ok(provenance) => provenance.and_then(|p| p.repo),
+        Err(e) => {
+            tracing::warn!("duration history: job {job_id}: {e}; no repository");
+            None
+        }
+    };
+    let launch = LaunchFacts::read(job_dir);
+    let mut samples = Vec::new();
+    for node in &plan.nodes {
+        let (Some(seen), Some(extra), Ok(node_idx)) = (
+            observed.get(node.idx),
+            extras.get(node.idx),
+            u32::try_from(node.idx),
+        ) else {
+            continue;
+        };
+        let outcome = match seen.status {
+            Some(NodeStatus::Done) => SampleOutcome::Done,
+            Some(NodeStatus::Failed) => SampleOutcome::Failed,
+            Some(NodeStatus::Killed) => SampleOutcome::Cancelled,
+            _ => continue,
+        };
+        let Some(end) = seen.end_at_ms else {
+            continue;
+        };
+        // `stage_begin` precedes host admission, so the run starts at the
+        // admission when there is one. A stale admission from an earlier
+        // attempt precedes the new attempt's begin, hence the max.
+        let start = match (seen.begin_at_ms, seen.admit_at_ms) {
+            (Some(begin), Some(admit)) => begin.max(admit),
+            (Some(at), None) | (None, Some(at)) => at,
+            (None, None) => continue,
+        };
+        let elapsed = end.saturating_sub(start).saturating_sub(extra.paused_ms);
+        let mut sample =
+            DurationSample::new(job_id, node_idx, &node.stage_name, outcome, elapsed, end);
+        if let Some(label) = &node.label {
+            sample = sample.with_label(label);
+        }
+        if let Some(repo) = &repo {
+            sample = sample.with_repo(repo);
+        }
+        if let Some(host) = seen.host.as_ref().or(launch.host.as_ref()) {
+            sample = sample.with_host(host);
+        }
+        if let Some(class) = launch.class {
+            sample = sample.with_class(class);
+        }
+        if let Some(needs) = &node.needs {
+            sample = sample.with_needs(needs.clone());
+        }
+        if let Some(waited) = extra.waited_ms {
+            sample = sample.with_queued_ms(waited);
+        }
+        samples.push(sample);
+    }
+    Ok(samples)
+}
+
+/// What `launch.json` says that a sample records. Read leniently: a job
+/// launched before it existed, or a record this reader cannot parse, gives
+/// nothing.
+#[derive(Debug, Default, Deserialize)]
+struct LaunchFacts {
+    #[serde(default)]
+    class: Option<QueueClass>,
+    #[serde(default)]
+    host: Option<String>,
+}
+
+impl LaunchFacts {
+    fn read(job_dir: &Path) -> Self {
+        let path = job_dir.join(LAUNCH_FILE);
+        let Ok(body) = std::fs::read(&path) else {
+            return Self::default();
+        };
+        serde_json::from_slice(&body).unwrap_or_else(|e| {
+            tracing::warn!("{}: {e}", path.display());
+            Self::default()
+        })
+    }
+}
+
+/// What `fold_job` does not keep: the admission wait and the paused time of
+/// each node's last attempt.
+#[derive(Debug, Default, Clone)]
+struct NodeExtras {
+    waited_ms: Option<u64>,
+    paused_ms: u64,
+    closed: Closed,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Closed {
+    #[default]
+    Open,
+    /// Failed or cancelled: a later attempt (`plan resume`) reopens it, as
+    /// in `fold_job`.
+    Reopenable,
+    Final,
+}
+
+fn fold_extras(lines: &[String], n_nodes: usize) -> Vec<NodeExtras> {
+    let mut out = vec![NodeExtras::default(); n_nodes];
+    for line in lines {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(node) = event
+            .get("node_idx")
+            .and_then(Value::as_u64)
+            .and_then(|idx| usize::try_from(idx).ok())
+            .and_then(|idx| out.get_mut(idx))
+        else {
+            continue;
+        };
+        let kind = event.get("kind").and_then(Value::as_str).unwrap_or("");
+        let begins = matches!(kind, "stage_begin" | "stage_skipped");
+        if begins && node.closed == Closed::Reopenable {
+            *node = NodeExtras::default();
+        }
+        if node.closed != Closed::Open {
+            continue;
+        }
+        let field = |name| event.get(name).and_then(Value::as_u64);
+        match kind {
+            // A begin while still open is a re-run of a node whose driver
+            // died: its run starts over.
+            "stage_begin" => *node = NodeExtras::default(),
+            "stage_admitted" => node.waited_ms = field("waited_ms"),
+            "stage_resumed" => {
+                node.paused_ms = node
+                    .paused_ms
+                    .saturating_add(field("paused_ms").unwrap_or(0));
+            }
+            "stage_end" | "stage_skipped" | "stage_upstream_failed" | "stage_pruned" => {
+                node.closed = Closed::Final;
+            }
+            "stage_failed" => node.closed = Closed::Reopenable,
+            _ => {}
+        }
+    }
+    out
+}
+
+// ── estimate_node's process-wide state ───────────────────────────────────
+
+/// When each (jobs dir, history file) pair was last ingested by
+/// [`estimate_node`].
+static LAST_INGEST: Mutex<BTreeMap<(PathBuf, PathBuf), Instant>> = Mutex::new(BTreeMap::new());
+
+fn lazy_ingest() {
+    let (Ok(jobs_dir), Ok(durations)) = (crate::paths::jobs_dir(), durations_path()) else {
+        return;
+    };
+    {
+        let mut last = LAST_INGEST.lock().unwrap_or_else(|p| p.into_inner());
+        let key = (jobs_dir.clone(), durations);
+        if last
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < INGEST_INTERVAL)
+        {
+            return;
+        }
+        last.insert(key, Instant::now());
+    }
+    if let Err(e) = ingest(&jobs_dir) {
+        tracing::warn!("duration history ingest: {e}");
+    }
+}
+
+/// The parsed history, re-read only when the file's size or modification
+/// time changes.
+struct CachedSamples {
+    path: PathBuf,
+    stamp: (u64, Option<SystemTime>),
+    samples: Arc<Vec<DurationSample>>,
+}
+
+static CACHE: Mutex<Option<CachedSamples>> = Mutex::new(None);
+
+fn cached_samples() -> Result<Arc<Vec<DurationSample>>> {
+    let path = durations_path()?;
+    let stamp = match std::fs::metadata(&path) {
+        Ok(meta) => (meta.len(), meta.modified().ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
+        Err(source) => return Err(TrainError::Io { path, source }),
+    };
+    let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(cached) = cache.as_ref()
+        && cached.path == path
+        && cached.stamp == stamp
+    {
+        return Ok(cached.samples.clone());
+    }
+    let samples = Arc::new(read_samples_at(&path)?);
+    *cache = Some(CachedSamples {
+        path,
+        stamp,
+        samples: samples.clone(),
+    });
+    Ok(samples)
+}
+
+// ── the repository of a launch ──────────────────────────────────────────
+
+/// The repository a launch runs in, recorded in `provenance.json`: the
+/// remote URL of the current directory's git toplevel (`origin`, else its
+/// first remote) with any credentials removed, else the toplevel path.
+/// `None` outside a repository or without git.
+pub(crate) fn launch_repo() -> Option<String> {
+    launch_repo_in(&std::env::current_dir().ok()?)
+}
+
+/// [`launch_repo`] for the repository holding `dir`.
+fn launch_repo_in(dir: &Path) -> Option<String> {
+    let toplevel = git(Some(dir), &["rev-parse", "--show-toplevel"])?;
+    let top = Some(Path::new(&toplevel));
+    let remote = git(top, &["config", "--get", "remote.origin.url"]).or_else(|| {
+        let remotes = git(top, &["remote"])?;
+        let first = remotes.lines().next()?.trim();
+        git(top, &["config", "--get", &format!("remote.{first}.url")])
+    });
+    Some(remote.map_or(toplevel, |url| strip_credentials(&url)))
+}
+
+fn git(dir: Option<&Path>, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    if let Some(dir) = dir {
+        cmd.arg("-C").arg(dir);
+    }
+    let out = cmd
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// `scheme://user:secret@host/path` without `user:secret@`. Other forms
+/// (`git@host:path`, a path) are returned as they are.
+fn strip_credentials(url: &str) -> String {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://{host}{path}"),
+        None => url.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(job: &str, idx: u32, workload: &str, ms: u64, end: u64) -> DurationSample {
+        DurationSample::new(job, idx, "stage", SampleOutcome::Done, ms, end).with_label(workload)
+    }
+
+    #[test]
+    fn credentials_are_stripped_from_remote_urls() {
+        assert_eq!(
+            strip_credentials("https://user:tok3n@github.com/o/r.git\n"),
+            "https://github.com/o/r.git"
+        );
+        assert_eq!(
+            strip_credentials("ssh://git@host:22/o/r"),
+            "ssh://host:22/o/r"
+        );
+        assert_eq!(
+            strip_credentials("https://github.com/o/r"),
+            "https://github.com/o/r"
+        );
+        assert_eq!(
+            strip_credentials("git@github.com:o/r.git"),
+            "git@github.com:o/r.git"
+        );
+        assert_eq!(strip_credentials("/srv/repos/r"), "/srv/repos/r");
+    }
+
+    /// Skipped (with a note) where no `git` is installed.
+    #[test]
+    fn launch_repo_is_the_remote_else_the_toplevel() {
+        let run = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .is_ok_and(|out| out.status.success());
+            assert!(ok, "git {args:?}");
+        };
+        if git(None, &["--version"]).is_none() {
+            eprintln!("skipped: no git");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let checkout = tmp.path().join("checkout");
+        std::fs::create_dir_all(checkout.join("sub")).unwrap();
+        run(&checkout, &["init", "-q"]);
+        let canonical = |p: &str| Path::new(p).canonicalize().unwrap();
+        let toplevel = launch_repo_in(&checkout.join("sub")).unwrap();
+        assert_eq!(canonical(&toplevel), checkout.canonicalize().unwrap());
+
+        run(
+            &checkout,
+            &["remote", "add", "upstream", "https://example.org/up/r.git"],
+        );
+        assert_eq!(
+            launch_repo_in(&checkout).as_deref(),
+            Some("https://example.org/up/r.git")
+        );
+        run(
+            &checkout,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://user:s3cret@example.org/o/r.git",
+            ],
+        );
+        assert_eq!(
+            launch_repo_in(&checkout.join("sub")).as_deref(),
+            Some("https://example.org/o/r.git"),
+            "origin wins, without its credentials"
+        );
+    }
+
+    #[test]
+    fn nearest_rank_percentiles() {
+        let five = [1000, 2000, 3000, 4000, 5000];
+        assert_eq!(nearest_rank(&five, 50), 3000);
+        assert_eq!(nearest_rank(&five, 80), 4000);
+        let four = [10, 20, 30, 40];
+        assert_eq!(nearest_rank(&four, 50), 20);
+        assert_eq!(nearest_rank(&four, 80), 40);
+        assert_eq!(nearest_rank(&[7], 50), 7);
+        assert_eq!(nearest_rank(&[7], 80), 7);
+    }
+
+    #[test]
+    fn estimate_uses_the_last_window_of_done_samples() {
+        // 60 samples of 1..=60 s, then the window keeps the last 50 by end time.
+        let mut samples: Vec<_> = (1..=60u64)
+            .map(|i| sample(&format!("j{i:02}"), 0, "w", i * 1000, 1_000 + i))
+            .collect();
+        samples.push(
+            DurationSample::new("failed", 0, "stage", SampleOutcome::Failed, 999_999, 5_000)
+                .with_label("w"),
+        );
+        samples.reverse();
+        let est = estimate_from(&samples, &EstimateKey::new(None, "w"));
+        // Window = 11..=60 s: nearest-rank median is the 25th (35 s), p80 the 40th (50 s).
+        assert_eq!(est, Estimate::known(50, 35_000, 50_000, None));
+    }
+
+    #[test]
+    fn repo_falls_back_to_unkeyed_samples_only_when_it_has_none() {
+        let mut samples = vec![
+            sample("a", 0, "w", 1000, 1),
+            sample("b", 0, "w", 1000, 2),
+            sample("c", 0, "w", 1000, 3),
+        ];
+        let repo = EstimateKey::new(Some("r".into()), "w");
+        assert_eq!(
+            estimate_from(&samples, &repo),
+            Estimate::known(3, 1000, 1000, None)
+        );
+        samples.push(sample("d", 0, "w", 5000, 4).with_repo("r"));
+        assert_eq!(
+            estimate_from(&samples, &repo),
+            Estimate::no_history(1, DEFAULT_MIN_SAMPLES)
+        );
+        assert_eq!(
+            key_estimate(&samples, Some("other"), "w"),
+            Estimate::no_history(0, DEFAULT_MIN_SAMPLES)
+        );
+    }
+
+    #[test]
+    fn compaction_keeps_the_newest_per_key_in_file_order() {
+        let samples = vec![
+            sample("a", 0, "x", 1, 30),
+            sample("b", 0, "x", 1, 10),
+            sample("c", 0, "y", 1, 5),
+            sample("d", 0, "x", 1, 20),
+        ];
+        let kept: Vec<String> = compact(samples, 2).into_iter().map(|s| s.job_id).collect();
+        assert_eq!(kept, ["a", "c", "d"]);
+    }
+
+    #[test]
+    fn compact_if_above_rewrites_only_a_large_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DURATIONS_FILE);
+        let samples: Vec<_> = (0..10u64)
+            .map(|i| sample(&format!("j{i}"), 0, "w", 1, i))
+            .collect();
+        append(&path, &samples).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(!compact_if_above(&path, len, 3).unwrap());
+        assert_eq!(read_samples_at(&path).unwrap().len(), 10);
+        assert!(compact_if_above(&path, len - 1, 3).unwrap());
+        let left: Vec<String> = read_samples_at(&path)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.job_id)
+            .collect();
+        assert_eq!(left, ["j7", "j8", "j9"]);
+    }
+
+    #[test]
+    fn append_after_an_unterminated_tail_starts_a_new_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DURATIONS_FILE);
+        std::fs::write(&path, "{\"workload\":\"cut").unwrap();
+        append(&path, &[sample("j", 0, "w", 5, 6)]).unwrap();
+        let read = read_samples_at(&path).unwrap();
+        assert_eq!(read, [sample("j", 0, "w", 5, 6)]);
+    }
+
+    fn line(kind: &str, idx: u32, extra: &str) -> String {
+        format!(r#"{{"kind":"{kind}","node_idx":{idx},"stage_name":"s"{extra}}}"#)
+    }
+
+    #[test]
+    fn extras_keep_the_last_attempts_wait_and_pauses() {
+        let lines = vec![
+            line("stage_begin", 0, ""),
+            line("stage_admitted", 0, r#","waited_ms":900"#),
+            line("stage_resumed", 0, r#","paused_ms":100"#),
+            line("stage_resumed", 0, r#","paused_ms":50"#),
+            line("stage_failed", 0, r#","error":"boom""#),
+            // A stray event after the end changes nothing.
+            line("stage_resumed", 0, r#","paused_ms":7"#),
+            line("stage_begin", 1, ""),
+            line("stage_resumed", 1, r#","paused_ms":40"#),
+            line("stage_end", 1, ""),
+            line("stage_begin", 1, ""),
+        ];
+        let extras = fold_extras(&lines, 2);
+        assert_eq!(extras[0].waited_ms, Some(900));
+        assert_eq!(extras[0].paused_ms, 150);
+        assert_eq!(extras[1].paused_ms, 40, "a done node is not reopened");
+
+        // A resume re-runs the failed node: its first attempt no longer counts.
+        let mut resumed = lines;
+        resumed.push(line("stage_begin", 0, ""));
+        resumed.push(line("stage_resumed", 0, r#","paused_ms":3"#));
+        resumed.push(line("stage_end", 0, ""));
+        let extras = fold_extras(&resumed, 2);
+        assert_eq!(extras[0].waited_ms, None);
+        assert_eq!(extras[0].paused_ms, 3);
+    }
+
+    #[test]
+    fn watermark_floor_and_seen_pruning() {
+        let mut mark = Watermark::default();
+        assert_eq!(mark.floor(), None);
+        let job = |id: &str, state_ms| FinishedJob {
+            id: id.into(),
+            dir: PathBuf::new(),
+            state_ms,
+        };
+        mark.advance(1_000_000, &[job("old", 900_000), job("new", 990_000)]);
+        assert_eq!(mark.floor(), Some(1_000_000 - RESCAN_OVERLAP_MS));
+        assert_eq!(mark.seen.keys().collect::<Vec<_>>(), ["new"]);
+    }
 }

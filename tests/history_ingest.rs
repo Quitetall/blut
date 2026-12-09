@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! Duration history (#141, P141-history): `broker::history::ingest` over
+//! fixture job directories (tests/fixtures/history/jobs: plan.json,
+//! status.jsonl lines with `at_ms`, provenance.json, launch.json), the
+//! samples it records, idempotent re-ingest, `estimate_node`, repository
+//! keying, and `blut queue history --json` against its golden
+//! (tests/fixtures/history/queue_history.json).
+//!
+//! The CLI golden runs `blut::cli::run_from` in a child process (this test
+//! binary re-executed) so its stdout can be read.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
+
+use blut::broker::history::{self, EstimateKey};
+use blut_types::admission::{QueueClass, ResourceNeeds};
+use blut_types::history::{DEFAULT_MIN_SAMPLES, DurationSample, SampleOutcome};
+use blut_types::queue::Estimate;
+
+/// One test at a time: the cases share the process environment.
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+const FIXTURES: &str = "tests/fixtures/history";
+const GOLDEN: &str = include_str!("fixtures/history/queue_history.json");
+const CHILD_ARGS_ENV: &str = "BLUT_HISTORY_TEST_CLI_ARGS";
+const BEGIN: &str = "HISTORY-CLI-BEGIN";
+const END: &str = "HISTORY-CLI-END";
+
+/// `at_ms` base of the fixtures.
+const T: u64 = 1_796_112_000_000;
+const REPO: &str = "https://example.org/acme/app.git";
+const JOB_A: &str = "20261201-080000-000000001";
+const JOB_B: &str = "20261201-090000-000000002";
+const JOB_C: &str = "20261201-100000-000000003";
+const JOB_D: &str = "20261201-110000-000000004";
+
+/// Holds the test lock and points every state directory into a temp dir,
+/// restoring the environment on drop.
+struct Sandbox {
+    dir: tempfile::TempDir,
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let vars: Vec<(&'static str, std::ffi::OsString)> = vec![
+            ("BLUT_ADMISSION_DIR", root.join("admission").into()),
+            ("BLUT_BROKER_CONFIG", root.join("absent-broker.toml").into()),
+            ("LAMU_TRAIN_JOBS_DIR", root.join("jobs").into()),
+            ("LAMU_TRAIN_DATA_DIR", root.join("data").into()),
+            ("HOME", root.join("home").into()),
+            ("XDG_DATA_HOME", root.join("xdg-data").into()),
+            ("XDG_CACHE_HOME", root.join("xdg-cache").into()),
+            ("XDG_CONFIG_HOME", root.join("xdg-config").into()),
+            ("XDG_STATE_HOME", root.join("xdg-state").into()),
+        ];
+        let saved = vars
+            .iter()
+            .map(|(key, _)| (*key, std::env::var_os(key)))
+            .collect();
+        for (key, value) in &vars {
+            // SAFETY: TEST_LOCK serialises every test in this binary.
+            unsafe { std::env::set_var(key, value) };
+        }
+        std::fs::create_dir_all(root.join("jobs")).unwrap();
+        Self {
+            dir,
+            saved,
+            _lock: lock,
+        }
+    }
+
+    fn jobs(&self) -> PathBuf {
+        self.dir.path().join("jobs")
+    }
+
+    /// Copy every fixture job into the jobs directory.
+    fn with_fixture_jobs(self) -> Self {
+        copy_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(FIXTURES)
+                .join("jobs"),
+            &self.jobs(),
+        );
+        self
+    }
+
+    fn history_file(&self) -> PathBuf {
+        self.dir
+            .path()
+            .join("admission")
+            .join("history")
+            .join("durations.jsonl")
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        for (key, value) in &self.saved {
+            // SAFETY: still under TEST_LOCK.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// Every path under `root` with its contents (files) and modification time.
+fn tree(root: &Path) -> BTreeMap<PathBuf, (Option<Vec<u8>>, SystemTime)> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, (Option<Vec<u8>>, SystemTime)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = std::fs::metadata(&path).unwrap();
+            let rel = path.strip_prefix(root).unwrap().to_path_buf();
+            if meta.is_dir() {
+                out.insert(rel, (None, meta.modified().unwrap()));
+                walk(root, &path, out);
+            } else {
+                out.insert(
+                    rel,
+                    (
+                        Some(std::fs::read(&path).unwrap()),
+                        meta.modified().unwrap(),
+                    ),
+                );
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// A one-node done job of `workload` in `repo` that ran `ms` and ended at
+/// `T + end`.
+fn write_job(jobs: &Path, id: &str, repo: Option<&str>, workload: &str, ms: u64, end: u64) {
+    let dir = jobs.join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let plan = serde_json::json!({
+        "name": "run",
+        "nodes": [{"idx": 0, "stage_name": "command", "args_summary": "", "label": workload}],
+        "edges": [],
+    });
+    std::fs::write(dir.join("plan.json"), plan.to_string()).unwrap();
+    let line = |kind: &str, at: u64| {
+        serde_json::json!({"kind": kind, "node_idx": 0, "stage_name": "command", "at_ms": T + at})
+            .to_string()
+    };
+    std::fs::write(
+        dir.join("status.jsonl"),
+        format!(
+            "{}\n{}\n",
+            line("stage_begin", end - ms),
+            line("stage_end", end)
+        ),
+    )
+    .unwrap();
+    let mut provenance = serde_json::json!({"blut_build": "0123456789ab", "started_unix": 0});
+    if let Some(repo) = repo {
+        provenance["repo"] = repo.into();
+    }
+    std::fs::write(dir.join("provenance.json"), provenance.to_string()).unwrap();
+    std::fs::write(dir.join("state"), "done").unwrap();
+}
+
+fn sorted(mut samples: Vec<DurationSample>) -> Vec<DurationSample> {
+    samples.sort_by(|a, b| (&a.job_id, a.node_idx).cmp(&(&b.job_id, b.node_idx)));
+    samples
+}
+
+fn fixture_samples() -> Vec<DurationSample> {
+    vec![
+        DurationSample::new(JOB_A, 0, "fetch", SampleOutcome::Done, 3_000, T + 4_500)
+            .with_repo(REPO)
+            .with_host("builder-1")
+            .with_class(QueueClass::Ci)
+            .with_needs(ResourceNeeds::new().with_cpu_millis(1000))
+            .with_queued_ms(500),
+        // Placed on worker-7, and 400 ms of its 5 s were paused.
+        DurationSample::new(JOB_A, 1, "command", SampleOutcome::Done, 4_600, T + 9_600)
+            .with_label("make test")
+            .with_repo(REPO)
+            .with_host("worker-7")
+            .with_class(QueueClass::Ci),
+        // provenance.json from before `repo` was recorded; no launch.json.
+        DurationSample::new(
+            JOB_B,
+            0,
+            "command",
+            SampleOutcome::Failed,
+            3_000,
+            T + 23_000,
+        )
+        .with_label("make lint"),
+        DurationSample::new(
+            JOB_C,
+            0,
+            "command",
+            SampleOutcome::Cancelled,
+            2_000,
+            T + 32_000,
+        )
+        .with_label("sleep 60")
+        .with_repo(REPO)
+        .with_host("builder-1")
+        .with_class(QueueClass::Batch),
+    ]
+}
+
+#[test]
+fn ingest_records_one_sample_per_node_that_ran_to_an_end() {
+    let sandbox = Sandbox::new().with_fixture_jobs();
+    let before = tree(&sandbox.jobs());
+
+    let added = history::ingest(&sandbox.jobs()).unwrap();
+
+    // The cache hit, the upstream-failed node, the running job, the job
+    // without at_ms and the job without plan.json give nothing.
+    assert_eq!(added, 4);
+    assert_eq!(sorted(history::read_samples().unwrap()), fixture_samples());
+    assert_eq!(
+        tree(&sandbox.jobs()),
+        before,
+        "ingest must not write, create or touch anything in the jobs directory"
+    );
+
+    // The running job is ingested once it finishes.
+    std::fs::write(sandbox.jobs().join(JOB_D).join("state"), "done").unwrap();
+    assert_eq!(history::ingest(&sandbox.jobs()).unwrap(), 1);
+    let d: Vec<_> = history::read_samples()
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.job_id == JOB_D)
+        .collect();
+    assert_eq!(
+        d,
+        [
+            DurationSample::new(JOB_D, 0, "command", SampleOutcome::Done, 4_000, T + 44_000)
+                .with_label("make test")
+                .with_repo(REPO)
+                .with_host("builder-1")
+                .with_class(QueueClass::Ci)
+        ]
+    );
+}
+
+#[test]
+fn provenance_without_repo_still_parses() {
+    let sandbox = Sandbox::new().with_fixture_jobs();
+    let provenance =
+        std::fs::read_to_string(sandbox.jobs().join(JOB_B).join("provenance.json")).unwrap();
+    assert!(!provenance.contains("repo"), "the fixture predates `repo`");
+    history::ingest(&sandbox.jobs()).unwrap();
+    let b: Vec<_> = history::read_samples()
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.job_id == JOB_B)
+        .collect();
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].repo, None);
+    assert_eq!(b[0].workload, "make lint");
+}
+
+#[test]
+fn reingest_is_idempotent() {
+    let sandbox = Sandbox::new().with_fixture_jobs();
+    assert_eq!(history::ingest(&sandbox.jobs()).unwrap(), 4);
+    let recorded = std::fs::read(sandbox.history_file()).unwrap();
+
+    assert_eq!(history::ingest(&sandbox.jobs()).unwrap(), 0);
+    assert_eq!(std::fs::read(sandbox.history_file()).unwrap(), recorded);
+
+    // Without the watermark every job is looked at again; nothing is
+    // recorded twice.
+    std::fs::remove_file(
+        sandbox
+            .history_file()
+            .with_file_name(history::WATERMARK_FILE),
+    )
+    .unwrap();
+    assert_eq!(history::ingest(&sandbox.jobs()).unwrap(), 0);
+    assert_eq!(std::fs::read(sandbox.history_file()).unwrap(), recorded);
+
+    // A job whose state is rewritten (a `plan resume` that ends the same
+    // way) adds nothing new either.
+    std::fs::write(sandbox.jobs().join(JOB_A).join("state"), "done").unwrap();
+    assert_eq!(history::ingest(&sandbox.jobs()).unwrap(), 0);
+
+    // A rebuild gives the same samples.
+    assert_eq!(history::rebuild(&sandbox.jobs()).unwrap(), 4);
+    assert_eq!(sorted(history::read_samples().unwrap()), fixture_samples());
+}
+
+#[test]
+fn estimates_need_three_done_samples() {
+    let sandbox = Sandbox::new();
+    let jobs = sandbox.jobs();
+    let key = EstimateKey::new(Some(REPO.into()), "sleep 2");
+    write_job(
+        &jobs,
+        "20261202-000000-000000001",
+        Some(REPO),
+        "sleep 2",
+        2_000,
+        10_000,
+    );
+    write_job(
+        &jobs,
+        "20261202-000000-000000002",
+        Some(REPO),
+        "sleep 2",
+        2_100,
+        20_000,
+    );
+    assert_eq!(history::ingest(&jobs).unwrap(), 2);
+    assert_eq!(
+        history::estimate_node(&key),
+        Estimate::no_history(2, DEFAULT_MIN_SAMPLES)
+    );
+    assert_eq!(DEFAULT_MIN_SAMPLES, 3);
+
+    write_job(
+        &jobs,
+        "20261202-000000-000000003",
+        Some(REPO),
+        "sleep 2",
+        1_900,
+        30_000,
+    );
+    write_job(
+        &jobs,
+        "20261202-000000-000000004",
+        Some(REPO),
+        "sleep 2",
+        2_300,
+        40_000,
+    );
+    write_job(
+        &jobs,
+        "20261202-000000-000000005",
+        Some(REPO),
+        "sleep 2",
+        2_050,
+        50_000,
+    );
+    assert_eq!(history::ingest(&jobs).unwrap(), 3);
+    // Sorted 1900, 2000, 2050, 2100, 2300: nearest-rank median is the 3rd,
+    // p80 the 4th.
+    assert_eq!(
+        history::estimate_node(&key),
+        Estimate::known(5, 2_050, 2_100, None)
+    );
+}
+
+#[test]
+fn repositories_keep_separate_histories() {
+    let sandbox = Sandbox::new();
+    let jobs = sandbox.jobs();
+    for i in 0..3u64 {
+        write_job(
+            &jobs,
+            &format!("20261203-000000-00000000{i}"),
+            Some("https://example.org/one.git"),
+            "make",
+            1_000 + i,
+            10_000 * (i + 1),
+        );
+        write_job(
+            &jobs,
+            &format!("20261203-000000-00000001{i}"),
+            Some("/srv/checkouts/two"),
+            "make",
+            5_000 + i,
+            10_000 * (i + 1),
+        );
+    }
+    assert_eq!(history::ingest(&jobs).unwrap(), 6);
+    let estimate = |repo: Option<&str>| {
+        history::estimate_node(&EstimateKey::new(repo.map(str::to_string), "make"))
+    };
+    assert_eq!(
+        estimate(Some("https://example.org/one.git")),
+        Estimate::known(3, 1_001, 1_002, None)
+    );
+    assert_eq!(
+        estimate(Some("/srv/checkouts/two")),
+        Estimate::known(3, 5_001, 5_002, None)
+    );
+    // Neither repository's runs stand in for a third one, or for none.
+    assert_eq!(
+        estimate(Some("https://example.org/three.git")),
+        Estimate::no_history(0, DEFAULT_MIN_SAMPLES)
+    );
+    assert_eq!(estimate(None), Estimate::no_history(0, DEFAULT_MIN_SAMPLES));
+
+    // Runs recorded without a repository stand in for a repository that
+    // has none of its own.
+    for i in 0..3u64 {
+        write_job(
+            &jobs,
+            &format!("20261203-000000-00000002{i}"),
+            None,
+            "make",
+            9_000,
+            90_000 + i,
+        );
+    }
+    assert_eq!(history::ingest(&jobs).unwrap(), 3);
+    assert_eq!(
+        estimate(Some("https://example.org/three.git")),
+        Estimate::known(3, 9_000, 9_000, None)
+    );
+    assert_eq!(
+        estimate(Some("/srv/checkouts/two")),
+        Estimate::known(3, 5_001, 5_002, None)
+    );
+}
+
+/// The child process: run the CLI with the arguments in `CHILD_ARGS_ENV`,
+/// between two marker lines. A no-op in a normal test run.
+#[test]
+fn cli_child() {
+    let Ok(args) = std::env::var(CHILD_ARGS_ENV) else {
+        return;
+    };
+    let args: Vec<String> = serde_json::from_str(&args).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    println!("\n{BEGIN}");
+    let result = rt.block_on(blut::cli::run_from(
+        blut::framework::cookbook::Registry::new(),
+        args,
+    ));
+    println!("{END}");
+    if let Err(error) = result {
+        eprintln!("child error: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run_cli(args: &[&str]) -> String {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "cli_child", "--nocapture", "--test-threads=1"])
+        .env(CHILD_ARGS_ENV, serde_json::to_string(args).unwrap())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert!(
+        out.status.success(),
+        "blut {args:?} failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body = stdout
+        .split_once(&format!("\n{BEGIN}\n"))
+        .and_then(|(_, rest)| rest.split_once(&format!("{END}\n")))
+        .map(|(body, _)| body.to_string());
+    body.unwrap_or_else(|| panic!("no CLI output between the markers:\n{stdout}"))
+}
+
+#[test]
+fn queue_history_json_matches_golden() {
+    let sandbox = Sandbox::new().with_fixture_jobs();
+    let jobs = sandbox.jobs();
+    for (i, ms) in [4_000u64, 5_000, 4_200].into_iter().enumerate() {
+        write_job(
+            &jobs,
+            &format!("20261204-000000-00000000{i}"),
+            Some(REPO),
+            "make test",
+            ms,
+            60_000 + 10_000 * i as u64,
+        );
+    }
+
+    let actual = run_cli(&["blut", "queue", "history", "--json"]);
+    let golden = GOLDEN.replace("\r\n", "\n");
+    assert!(
+        golden == actual,
+        "`blut queue history --json` differs from {FIXTURES}/queue_history.json; update it \
+         only if the change is intended.\n--- golden ---\n{golden}--- actual ---\n{actual}--- end ---"
+    );
+
+    // The filters select keys; --rebuild gives the same history.
+    let filtered = run_cli(&[
+        "blut",
+        "queue",
+        "history",
+        "--json",
+        "--rebuild",
+        "--repo",
+        REPO,
+        "--workload",
+        "make test",
+    ]);
+    let view: serde_json::Value = serde_json::from_str(&filtered).unwrap();
+    let keys = view["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 1, "{filtered}");
+    assert_eq!(keys[0]["workload"], "make test");
+    assert_eq!(keys[0]["done"], 4);
+
+    let table = run_cli(&["blut", "queue", "history"]);
+    assert!(table.starts_with("WORKLOAD"), "{table}");
+    assert!(
+        table.contains("median 4.2s, p80 5.0s (4 samples)"),
+        "{table}"
+    );
+}

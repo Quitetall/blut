@@ -1,0 +1,12 @@
+{
+  "name": "build",
+  "nodes": [
+    {
+      "idx": 0,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "make test"
+    }
+  ],
+  "edges": []
+}
