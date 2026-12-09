@@ -251,7 +251,69 @@ to rules.
 
 ### Pause
 
-To be written by P142-pause.
+`blut pause <job> [--node N] [--reason TEXT]` freezes a job, or one node of
+it, through systemd's cgroup freezer, and `blut unpause` thaws it. A paused
+node keeps every admission it holds. Neither command applies RBAC, like `blut
+cancel`.
+
+Pause, in order:
+
+1. The freezer self-test. A throwaway `systemd-run --user --slice=<slice>
+   sleep 30` unit is frozen, checked frozen, thawed, checked running and
+   stopped. The slice is `[queue] freezer_selftest_slice` in `broker.toml`,
+   default `blut-selftest.slice`. The outcome, pass or fail, is cached in
+   `<admission_state_dir>/freezer_selftest.json` per boot id, `systemctl
+   --version` and slice; delete the file to test again. A failed self-test
+   refuses the pause. Off Linux there is no freezer, and pause is refused.
+2. The records, one per node, `<admission_state_dir>/pause/<job>/<node>.json`
+   with `paused_unix_ms`, `by` (`user@host`), `reason` and `units`. A whole-job
+   pause covers every unfinished node of `plan.json` and every unfinished node
+   with a recorded unit; nodes added later at run time are not covered.
+3. The freeze: `systemctl --user freeze` of every live unit of the job (or of
+   the node, from `systemd_units_by_node`), read back with `show -p
+   FreezerState`. The unit records are read again until two reads in a row
+   find nothing new, so a node that started just before the records were
+   written is frozen too. A unit that cannot be frozen rolls back the whole
+   pause.
+
+The records come before the freeze, so every node that starts later sees
+them:
+
+- a node that has not been admitted waits at a gate before its admission,
+  holding no lease. With host admission its ticket is filed first, so it
+  keeps its place in the queue. It reports `stage_held` with rule `paused`
+  and the record's reason, and once unpaused either host admission's own
+  events follow or, without host admission, `stage_admitted` with no grant;
+- a running node reports `stage_paused` (with the reason) and, once
+  unpaused, `stage_resumed` (`paused_ms`). Its soft and hard timeouts do not
+  count paused time and do not fire while it is paused. The plan deadline is
+  wall-clock and still applies;
+- a process a paused node starts waits in `pause::wait_until_unpaused` before
+  it is placed.
+
+Every record read is a poll, at most once a second per node. `blut jobs`
+shows a live job with any record as `paused`.
+
+What is not frozen: a stage that runs inside the BLUT process (no unit of its
+own) keeps running, and `blut pause` warns about it; only a process it starts
+later waits. Remote nodes are not frozen. A frozen node keeps its RAM, VRAM
+and any locks it holds; peers and watchdogs of the workload see a jump in
+wall-clock time on thaw. systemd thaws a unit before any job against it, so
+`systemctl --user stop` or `restart` of the unit by hand ends its freeze.
+Pause records survive a reboot; frozen processes do not (P142-durable).
+
+`blut unpause` thaws the live units first and then removes the records, so
+a waiting node starts only once its units run again. `blut cancel` thaws a
+job's units before it stops them and removes its pause records. `blut plan
+resume` of a paused live job says `job <id> is paused; run blut unpause <id>`.
+
+Every `systemctl` call here goes through `$BLUT_SYSTEMCTL` when set; with it
+set the self-test starts no unit and asks the shim for the states.
+`BLUT_REQUIRE_FREEZER_LIVE=1 cargo test --test pause_records` runs the live
+self-test.
+
+The first plan run on a host creates the admission state directory: every
+node checks for its pause record there.
 
 ### Recovery
 

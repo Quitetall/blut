@@ -3383,6 +3383,50 @@ async fn run_node_with_admission(
                 name
             });
 
+        // ── Pause gate (#142) ───────────────────────────────────────
+        // A node paused before its admission waits here holding no lease:
+        // its host-queue ticket is filed first, so it keeps its place, and it
+        // reports StageHeld with rule `paused`.
+        if crate::pause::is_paused(&env.job_id, idx) {
+            let host = match env.host_admission.as_ref() {
+                Some(host) => match AdmissionRequest::for_task(&task, &env) {
+                    Ok(request) => Some((
+                        host.clone(),
+                        crate::broker::host_admission::AdmissionQuery::new(
+                            env.job_id.clone(),
+                            idx,
+                            &stage_name,
+                        )
+                        .with_label(request.host_label.clone())
+                        .with_needs(request.host_needs.clone())
+                        .with_class(env.class),
+                    )),
+                    Err(error) => {
+                        let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+                        return Err(NodeFailure::Other(error));
+                    }
+                },
+                None => None,
+            };
+            if let Err(stop) = crate::pause::hold_while_paused(
+                &env.job_id,
+                idx,
+                &stage_name,
+                host,
+                &env.status,
+                &env.cancel,
+                env.deadline,
+            )
+            .await
+            {
+                let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+                return Err(match stop {
+                    crate::pause::GateStop::Cancelled => NodeFailure::Cancelled,
+                    crate::pause::GateStop::Deadline => deadline_failure(&env),
+                });
+            }
+        }
+
         // ── Resource/GPU/memory admission ───────────────────────────
         // Ordinary nodes acquire their own canonical envelope per attempt. A
         // fused linear chain supplies one pre-acquired identical lease instead,
@@ -3631,6 +3675,8 @@ async fn run_node_with_admission(
                     task.timeout.soft,
                     hard_timeout,
                     stage_started,
+                    env.deadline,
+                    crate::pause::NodePause::new(&env.job_id, idx, &stage_name, env.status.clone()),
                 );
                 match std::panic::AssertUnwindSafe(timed_fut).catch_unwind().await {
                     Ok(Ok(output)) => Ok((output, None, Some(local_attempt))),
@@ -5141,39 +5187,61 @@ fn publish_speculative_inner(
 /// exceeded budget and must not be promoted). The HARD deadline drops
 /// the run future (its `kill_on_drop` subprocess is reaped) and returns
 /// `Timeout`.
+///
+/// Pause (#142): `pause` watches the node's pause record and reports
+/// `StagePaused` / `StageResumed`. Time spent paused does not count: both
+/// deadlines move by the paused total and neither fires while the node is
+/// paused. `plan_deadline` stays wall-clock: the hard deadline never moves
+/// past it, paused or not. `elapsed` in a `Timeout` is the unpaused time.
 async fn run_with_timeout<T>(
     run_fut: impl std::future::Future<Output = Result<T, StageError>>,
     stage_cancel: &CancellationToken,
     soft: Option<std::time::Duration>,
     hard: Option<std::time::Duration>,
     started: Instant,
+    plan_deadline: Option<Instant>,
+    mut pause: crate::pause::NodePause,
 ) -> Result<T, StageError> {
-    if soft.is_none() && hard.is_none() {
-        return run_fut.await;
-    }
     tokio::pin!(run_fut);
-    let soft_at = soft.map(|d| started + d);
-    let hard_at = hard.map(|d| started + d);
+    pause.start(Instant::now());
+    let active = |pause: &crate::pause::NodePause| {
+        let now = Instant::now();
+        now.saturating_duration_since(started)
+            .saturating_sub(pause.paused_total(now))
+    };
     let mut soft_fired = false;
     loop {
+        let shift = pause.paused_total(Instant::now());
+        let paused = pause.is_paused();
+        let soft_at = soft
+            .filter(|_| !paused && !soft_fired)
+            .map(|d| started + d + shift);
+        let hard_at = match hard {
+            None => None,
+            Some(_) if paused => plan_deadline,
+            Some(d) => Some(
+                plan_deadline.map_or(started + d + shift, |plan| (started + d + shift).min(plan)),
+            ),
+        };
         tokio::select! {
             res = &mut run_fut => {
                 return if soft_fired {
-                    Err(StageError::Timeout { limit: soft.unwrap(), elapsed: started.elapsed() })
+                    Err(StageError::Timeout { limit: soft.unwrap(), elapsed: active(&pause) })
                 } else {
                     res
                 };
             }
-            _ = sleep_until_opt(soft_at), if soft_at.is_some() && !soft_fired => {
+            _ = sleep_until_opt(soft_at), if soft_at.is_some() => {
                 soft_fired = true;
                 stage_cancel.cancel();
             }
             _ = sleep_until_opt(hard_at), if hard_at.is_some() => {
                 return Err(StageError::Timeout {
                     limit: hard.unwrap(),
-                    elapsed: started.elapsed(),
+                    elapsed: active(&pause),
                 });
             }
+            () = pause.next() => {}
         }
     }
 }
