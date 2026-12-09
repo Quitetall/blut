@@ -1,0 +1,55 @@
+# A CI host's four interlock gates as admission rules (docs/GENERAL_RUNNER.md,
+# Rules). The credit command stands in for counting the host's own running CI
+# jobs; tests/admission_rules.rs supplies every reading from a readings file.
+
+[[rules]]
+name = "free_ram"
+metric = "ram_available_gib"
+cmp = ">="
+limit = 12
+reason = "a job that starts must be able to reach its memory cap"
+
+[[rules]]
+name = "gpu_trainer_resident"
+metric = "gpu_largest_proc_mib"
+cmp = "<="
+limit = 6144
+reason = "a training process holds the GPU"
+on_missing = "admit"
+on_error = "hold"
+
+[[rules]]
+name = "load"
+metric = "load1"
+cmp = "<="
+limit = { per_core = 3.0 }
+credits = [{ metric = { command = { argv = ["sh", "-c", "echo 2"], timeout_secs = 5 } }, scale = 6, on_unknown = "zero" }]
+reason = "the host is thrashing"
+on_missing = "admit"
+on_error = "admit"
+
+[[rules]]
+name = "disk_containers"
+metric = { disk_free_gib = { path = "/srv/ci/containers" } }
+cmp = ">="
+limit = 30
+reason = "a job dies mid-step on a full disk"
+on_missing = "admit"
+on_error = "hold"
+
+[[rules]]
+name = "disk_runner"
+metric = { disk_free_gib = { path = "/srv/ci/runner" } }
+cmp = ">="
+limit = 30
+reason = "a job dies mid-step on a full disk"
+on_missing = "admit"
+on_error = "hold"
+
+[[rules]]
+name = "nightly_quiet"
+metric = "load1_per_core"
+cmp = "<"
+limit = 0.5
+reason = "batch work waits for a quiet host"
+classes = ["batch"]

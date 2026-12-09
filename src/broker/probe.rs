@@ -110,3 +110,133 @@ fn probe_all_gpus() -> Vec<GpuInfo> {
         })
         .collect()
 }
+
+// ── readings for admission rules (#139) ────────────────────────────────
+
+use super::rules::Reading;
+
+/// Free RAM (`MemAvailable`, the source [`ResourceSnapshot::probe`] reads),
+/// GiB, for the `ram_available_gib` rule metric. Unlike the snapshot, an
+/// unreadable value is an error rather than 0. Missing off Linux.
+pub fn mem_available_gib() -> Reading {
+    if !cfg!(target_os = "linux") {
+        return Reading::missing("free RAM is read from /proc/meminfo, which only Linux has");
+    }
+    let text = match std::fs::read_to_string("/proc/meminfo") {
+        Ok(text) => text,
+        Err(e) => return Reading::error(format!("/proc/meminfo: {e}")),
+    };
+    let kib = text
+        .lines()
+        .find(|l| l.starts_with("MemAvailable:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|n| n.parse::<f64>().ok());
+    match kib {
+        Some(kib) => Reading::Value(kib / 1024.0 / 1024.0),
+        None => Reading::error("/proc/meminfo has no readable MemAvailable line"),
+    }
+}
+
+/// The one-minute load average (`/proc/loadavg`). Missing off Linux.
+pub fn load1() -> Reading {
+    if !cfg!(target_os = "linux") {
+        return Reading::missing(
+            "the load average is read from /proc/loadavg, which only Linux has",
+        );
+    }
+    match std::fs::read_to_string("/proc/loadavg") {
+        Ok(text) => parse_load1(&text),
+        Err(e) => Reading::error(format!("/proc/loadavg: {e}")),
+    }
+}
+
+/// The first field of `/proc/loadavg` text.
+fn parse_load1(text: &str) -> Reading {
+    match text.split_whitespace().next().map(str::parse::<f64>) {
+        Some(Ok(v)) => Reading::Value(v),
+        _ => Reading::error(format!("/proc/loadavg reads `{}`", text.trim())),
+    }
+}
+
+/// The CPUs this process may use (`std::thread::available_parallelism`).
+pub fn cpu_count() -> Reading {
+    match std::thread::available_parallelism() {
+        Ok(n) => Reading::Value(n.get() as f64),
+        Err(e) => Reading::error(format!("cpu count: {e}")),
+    }
+}
+
+/// Free space for unprivileged users on the filesystem holding `path`, GiB
+/// (`statvfs`: available blocks times the fragment size). Missing when `path`
+/// does not exist, and off Unix; an error when it cannot be read.
+pub fn disk_free_gib(path: &std::path::Path) -> Reading {
+    match std::fs::metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Reading::missing(format!("{} does not exist", path.display()));
+        }
+        Err(e) => return Reading::error(format!("{}: {e}", path.display())),
+    }
+    statvfs_free_gib(path)
+}
+
+#[cfg(unix)]
+fn statvfs_free_gib(path: &std::path::Path) -> Reading {
+    match nix::sys::statvfs::statvfs(path) {
+        Ok(stat) => {
+            let bytes = stat.blocks_available() as f64 * stat.fragment_size() as f64;
+            Reading::Value(bytes / (1024.0 * 1024.0 * 1024.0))
+        }
+        Err(e) => Reading::error(format!("statvfs {}: {e}", path.display())),
+    }
+}
+
+#[cfg(not(unix))]
+fn statvfs_free_gib(path: &std::path::Path) -> Reading {
+    Reading::missing(format!(
+        "free disk space at {} is read with statvfs, which only Unix has",
+        path.display()
+    ))
+}
+
+#[cfg(test)]
+mod reading_tests {
+    use super::*;
+
+    #[test]
+    fn load1_is_the_first_loadavg_field() {
+        assert_eq!(
+            parse_load1("66.60 157.53 185.87 3/7664 2964137\n"),
+            Reading::Value(66.6)
+        );
+        assert!(matches!(parse_load1(""), Reading::Error(_)));
+        assert!(matches!(parse_load1("busy 1 2"), Reading::Error(_)));
+    }
+
+    #[test]
+    fn cpu_count_is_at_least_one() {
+        assert!(cpu_count().value().is_some_and(|n| n >= 1.0));
+    }
+
+    #[test]
+    fn a_path_that_does_not_exist_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let reading = disk_free_gib(&dir.path().join("absent"));
+        assert!(matches!(reading, Reading::Missing(_)), "{reading:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn statvfs_reads_free_space_of_a_tempdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let reading = disk_free_gib(dir.path());
+        assert!(reading.value().is_some_and(|gib| gib > 0.0), "{reading:?}");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn load_and_ram_are_missing_off_linux() {
+        assert!(matches!(load1(), Reading::Missing(_)));
+        assert!(matches!(mem_available_gib(), Reading::Missing(_)));
+    }
+}
