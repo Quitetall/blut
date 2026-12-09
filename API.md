@@ -630,7 +630,29 @@ To be documented when #138 lands.
 
 ### Admission rules (#139)
 
-To be documented when #139 lands.
+`[[rules]]` in `broker.toml`: named host readings compared against a limit
+that hold nodes back (docs/GENERAL_RUNNER.md, Rules).
+
+- `broker::rules`: `Rule` (`new` plus `with_credit`, `with_reason`,
+  `with_classes`, `with_on_missing`, `with_on_error`; `applies_to`), `Metric`
+  (`disk_free_gib`, `command`; `key`, `name`, `label`, `unit`), `Cmp`, `Limit`,
+  `Credit` (`new`, `with_on_unknown`), `OnUnreadable`, `OnUnknown`;
+  `Reading` (`Value`, `Missing`, `Error`) and the `Readings` trait, with
+  `LiveReadings::new(ttl)` and `FixedReadings` (`new`, `from_json`,
+  `from_file`); `explain(rules, readings, class) -> Report` (`checks`,
+  `readings`, `holds()`, `admitted()`, `render(all)`; `RuleCheck`,
+  `RuleVerdict`) and `evaluate(rules, readings, class) -> Vec<HoldReason>`;
+  `admission(&BrokerConfig)`, the host-admission layer `rules`;
+  `READINGS_ENV` (`BLUT_ADMISSION_READINGS`), `POLL_INTERVAL`,
+  `CPU_COUNT_KEY`.
+- `broker::probe`: `mem_available_gib`, `load1`, `cpu_count`,
+  `disk_free_gib(path)`, each returning a `Reading`.
+- `broker::gpu`: `largest_compute_app_mib`, `gpu_used_mib` and the pure
+  parser `parse_largest_mib`.
+- `config::broker::rules::RulesConfig`: `new`, `rules`, `is_empty`,
+  `checked` (an error naming each incomplete rule).
+- CLI (hidden): `blut queue rules [--explain] [--eval] [--all] [--class C]
+  [--json] [--readings FILE]`; `--eval` exits 1 when a rule holds.
 
 ### Estimates (#141)
 

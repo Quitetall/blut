@@ -1,0 +1,7 @@
+RULE                  METRIC                            READING   LIMIT       VERDICT  NOTE
+free_ram              ram_available_gib                 51.02GiB  >= 12GiB    admit
+gpu_trainer_resident  gpu_largest_proc_mib              1113MiB   <= 6144MiB  admit
+load                  load1                             101.5     <= 102      admit    limit 102 = 32 cpus x 3 + 1 x 6 (command)
+disk_containers       disk_free_gib:/srv/ci/containers  212.6GiB  >= 30GiB    admit
+disk_runner           disk_free_gib:/srv/ci/runner      212.6GiB  >= 30GiB    admit
+verdict: admitted (class ci)

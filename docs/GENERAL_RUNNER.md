@@ -46,9 +46,15 @@ naming the node and the slice; nothing runs silently outside its slice
 (orchestrator decision 5). A class or `--pool` with no configured slice is
 admission-only and runs on any backend.
 
-In this build `containment::node_caps::apply_node_scope` refuses every
-slice-bearing scope, because slice support (P138-slices) is not in yet; no
-scope carries a slice until then.
+`containment::node_caps::apply_node_scope` maps a node's scope to its caps
+(P138-slices). Under `systemd` the slice becomes `--slice=` on the node's
+transient `.service` unit, `cpu` a `CPUQuota=` (millicores / 10, rounded up:
+`cpu=4` is 400 %), `io` an `IOWeight=`, and `ram` lowers `MemoryMax=`.
+`cgroup2` and `windows-job-object` apply `ram` only; `rlimit` and `bare`
+apply no caps. Off `systemd` the refusal reads `node <idx>: class <class>
+runs in <slice>, which needs the systemd containment backend; this host
+selected <kind>. Start a user systemd manager or remove
+[queue.slices].<class>`. Scope units are not used.
 
 ## 3. GPU
 
@@ -246,8 +252,152 @@ To be written by P138-ledger.
 
 ### Rules
 
-To be written by P139-rules, with the table mapping existing interlock gates
-to rules.
+`[[rules]]` in `broker.toml` declares ambient admission rules (#139). Each rule
+compares one host reading against a limit; while the reading is on the wrong
+side, nodes of the classes the rule applies to are held, and the hold names the
+rule, the reading and the limit:
+
+```text
+held by gpu_trainer_resident: 9800MiB (limit <= 6144MiB) - a training process holds the GPU
+```
+
+The rules layer (`broker::rules::admission`) runs before the ledger, files
+nothing and re-reads every 5 s while a node waits. Live readings are reused for
+that interval, so many waiting nodes share one `nvidia-smi` call.
+
+| Key | Meaning |
+|---|---|
+| `name` | Required, unique. Holds report it. |
+| `metric` | What to read (below). |
+| `cmp` | `"<="`, `"<"`, `">="` or `">"`: the comparison that admits. |
+| `limit` | A number, or `{ per_core = N }` (N times the CPU count). |
+| `credits` | `[{ metric, scale = 1, on_unknown = "hold" \| "zero" }]`: each adds `scale x reading` to the limit. |
+| `reason` | Shown after each hold. |
+| `classes` | `["interactive", "ci", "batch"]`; empty (the default) means every class. |
+| `on_missing` | `"hold"` (default) or `"admit"` when the reading does not exist here. |
+| `on_error` | `"hold"` (default) or `"admit"` when the reading exists but cannot be taken. |
+
+Effective limit = `limit` (times the CPU count for `per_core`) + the sum of
+`credit reading x scale`. A credit that cannot be read holds the node, or with
+`on_unknown = "zero"` counts as 0. When a `per_core` limit cannot get the CPU
+count, `on_missing`/`on_error` decide as for the reading itself.
+
+| Metric | Unit | Missing when | Error when |
+|---|---|---|---|
+| `"ram_available_gib"` | GiB | not Linux | `/proc/meminfo` unreadable |
+| `"load1"` | | not Linux | `/proc/loadavg` unreadable |
+| `"load1_per_core"` | | as `load1` | as `load1` |
+| `{ disk_free_gib = { path = "..." } }` | GiB | the path does not exist; not Unix | `statvfs` fails |
+| `"gpu_largest_proc_mib"` | MiB | no `nvidia-smi` | `nvidia-smi` fails, times out or prints a non-number such as `[N/A]` |
+| `"gpu_used_mib"` | MiB | no `nvidia-smi` | as above |
+| `{ command = { argv = [...], timeout_secs = 10 } }` | | the program does not exist | non-zero exit, timeout (the command is killed), or stdout that is not a number |
+
+`gpu_largest_proc_mib` is the largest single compute process
+(`--query-compute-apps=used_memory`), 0 when none runs; `gpu_used_mib` is the
+used memory of the busiest device. `disk_free_gib` is the space unprivileged
+users may use (`statvfs` available blocks times the fragment size). A `command`
+runs without a shell; site-specific readings are `command` metrics, never engine
+code.
+
+Loading `broker.toml` rejects, naming the rule, an unknown key, an unknown
+metric, a wrong type, a duplicate name, an empty `argv` and `timeout_secs = 0`.
+A rule without `metric`, `cmp` or `limit` loads, but it is incomplete: every
+node is then refused with a message naming it, and `blut queue rules` fails.
+
+`blut queue rules` (hidden until the release):
+
+- no flags: list the rules;
+- `--explain`: read every rule and print the reading, the effective limit, the
+  verdict and a note (how the limit was computed, why a reading was missing);
+- `--eval`: exit 0 when a node of `--class` would be admitted now, 1 (with the
+  holds as the error) when a rule holds it;
+- `--class interactive|ci|batch` (default interactive), `--all` (also show
+  rules for other classes), `--json`;
+- `--readings FILE`, or `$BLUT_ADMISSION_READINGS`, takes the readings from a
+  JSON file instead of the host. The admission layer reads
+  `$BLUT_ADMISSION_READINGS` too, again on every poll.
+
+A readings file maps reading keys to a number, `{"missing": "why"}` or
+`{"error": "why"}`. Keys are the metric names, `disk_free_gib:<path>`,
+`command:<argv joined by spaces>` and `cpu_count`. A key the file lacks reads as
+missing (`load1_per_core` is derived from `load1` and `cpu_count` when absent).
+The `readings` object of `--explain --json` output is a readings file, so a
+live check can be replayed.
+
+#### From `interlock.sh` to rules
+
+A CI host's `interlock.sh` (the installed copy, which credits running CI
+containers) answers "is it safe to start a CI job now?" with four gates. Each
+becomes a rule; these thresholds are that host's, an example and not engine
+defaults.
+
+| Gate in `interlock.sh` | Rule | Unreadable |
+|---|---|---|
+| free RAM: `MemAvailable` >= `CI_MIN_FREE_RAM_GB` (12) | `free_ram`: `ram_available_gib >= 12` | refuses: the default `hold` |
+| GPU: largest compute process <= `CI_MAX_GPU_USED_MB` (6144) | `gpu_trainer_resident`: `gpu_largest_proc_mib <= 6144` | no `nvidia-smi` is idle: `on_missing = "admit"`; failing is unknown: `on_error = "hold"` |
+| load: `load1` <= cores x `CI_MAX_LOAD_RATIO` (3.0) + CI containers x `CI_RUNNER_CPUS` (6) | `load`: `load1 <= { per_core = 3.0 }`, credit `command` (count of CI containers) x 6 | unreadable load is skipped: `on_missing = on_error = "admit"`; a failing `podman` counts 0: `on_unknown = "zero"` |
+| disk: free >= `CI_MIN_FREE_DISK_GB` (30) on each of `CI_DISK_PATHS` | one rule per path: `disk_free_gib >= 30` | a missing path is skipped: `on_missing = "admit"`; unreadable refuses: `on_error = "hold"` |
+
+```toml
+[[rules]]
+name = "free_ram"
+metric = "ram_available_gib"
+cmp = ">="
+limit = 12
+reason = "a job that starts must be able to reach its 12 GB memory cap"
+
+[[rules]]
+name = "gpu_trainer_resident"
+metric = "gpu_largest_proc_mib"
+cmp = "<="
+limit = 6144
+reason = "a training process holds the GPU"
+on_missing = "admit"
+on_error = "hold"
+
+[[rules]]
+name = "load"
+metric = "load1"
+cmp = "<="
+limit = { per_core = 3.0 }
+credits = [{ metric = { command = { argv = ["sh", "-c", "podman ps --filter 'name=^lamquant-ci-' --format '{{.Names}}' | grep -c . || true"], timeout_secs = 5 } }, scale = 6, on_unknown = "zero" }]
+reason = "the box is thrashing"
+on_missing = "admit"
+on_error = "admit"
+
+[[rules]]
+name = "disk_containers"
+metric = { disk_free_gib = { path = "/home/ci/.local/share/containers" } }
+cmp = ">="
+limit = 30
+reason = "jobs die mid-step on a full disk"
+on_missing = "admit"
+on_error = "hold"
+
+[[rules]]
+name = "disk_host_runner"
+metric = { disk_free_gib = { path = "/home/ci/.local/share/lamquant-ci-host-runner" } }
+cmp = ">="
+limit = 30
+reason = "jobs die mid-step on a full disk"
+on_missing = "admit"
+on_error = "hold"
+```
+
+Paths are taken as written (`$HOME` and `~` are not expanded).
+
+`blut queue rules --all --class ci --explain` is the counterpart of
+`interlock.sh --explain`, and `blut queue rules --eval --class ci` of its exit
+status. They differ in three small ways:
+
+- the script truncates free RAM to whole GiB and `df -BG` rounds free disk up;
+  rules compare the unrounded GiB;
+- the script counts `[N/A]` process memory as 0; the rule reads it as an error,
+  which holds under `on_error = "hold"`;
+- `nproc` honours CPU affinity; the CPU count here
+  (`available_parallelism`) also honours a cgroup CPU quota.
+
+`CI_MAX_LOAD_RATIO=off` corresponds to leaving the `load` rule out.
 
 ### Pause
 
