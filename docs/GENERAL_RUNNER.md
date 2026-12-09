@@ -234,7 +234,82 @@ starts from the user manager's environment, plus `PATH` and `HOME`.
 
 ### Command DAG TOML
 
-To be written by P137.
+`blut run FILE.toml` runs a file of command nodes; `blut run -- PROGRAM
+[ARGS...]` runs one command in the current directory. Both go through the
+same typecheck and launcher as `plan run`, so the job directory holds
+`planspec.json` and `launch.json`, and `--dry-run` prints the PlanSpec
+instead of running it.
+
+```toml
+version = 1                      # required
+
+[defaults]                       # optional; every key is optional
+cwd = "."                        # relative to the file's directory
+env = { RUST_LOG = "info" }
+env_pass = ["GITHUB_TOKEN"]      # names; values come from the caller
+needs = "cpu=2,ram=4G"
+timeout = "30m"                  # units required
+retry = 2                        # attempts, counting the first
+
+[[node]]
+id = "build"                     # [a-z0-9_-]+, unique
+run = ["cargo", "build", "--release"]
+outputs = ["target/release/app"]
+
+[[node]]
+id = "test"
+sh = "cargo test 2>&1 | tee test.log"
+after = ["build"]
+inputs = ["target/release/app"]
+```
+
+Node keys:
+
+| Key | Meaning |
+|---|---|
+| `id` | the node's name, used in messages |
+| `run` / `sh` | exactly one: an argv, or a `/bin/sh -c` script (refused on Windows) |
+| `after` | ids this node waits for |
+| `needs` | resources (`cpu=4,ram=16G,gpu=1,vram=10G`); a GPU need makes the node `command_gpu` |
+| `launch`, `cache` | the PlanSpec node fields (`cache = "auto"` or `"never"`) |
+| `timeout` | soft limit, which cancels the node; the hard limit is 30 s later |
+| `retry` | a number of attempts, or a `RetryPolicy` table |
+| `inputs`, `outputs` | paths relative to `cwd`; a missing input refuses the node, a missing output fails it |
+| `env`, `env_pass`, `cwd` | as in `[defaults]` |
+| `toolchain` | free-form names recorded with the node |
+| `label` | the display label (default: the command, cut to 80 characters) |
+| `effect` | `at_least_once` (default), `idempotent` or `at_most_once`; `pure` is refused |
+| `success_codes` | exit codes that count as success (default `[0]`) |
+
+A node's `env` and `env_pass` add to the defaults; its `needs`, `timeout`,
+`retry` and `cwd` replace them. `cwd` and `success_codes` are additions to the
+keys the plan listed.
+
+Lowering refuses, naming the node and its line: a missing or other
+`version`, an unknown key, a bad or duplicate id, an `after` id that names no
+node, a dependency cycle (printed as a path) and `effect = "pure"`. Nodes are
+ordered topologically with ties broken by file order, the order the executor
+itself uses, so a node's index in `logs/<idx>-command/` and in `blut dag` is
+its position in that order.
+
+A command runs under the host's containment backend with a clean
+environment: `PATH`, `HOME`, `USER`, `LANG` and `TMPDIR` (plus `SYSTEMROOT`,
+`COMSPEC` and `PATHEXT` on Windows) from `blut`, then the `env_pass`
+variables, then `env`. `command_gpu` sets `CUDA_VISIBLE_DEVICES` to the
+devices it was granted. `env_pass` values never reach the PlanSpec,
+`launch.json` or anything else `blut` writes. Each attempt writes
+`stdout.log`, `stderr.log`, `exit_code` and, when outputs are declared,
+`outputs.json` (path, size and SHA-256 of each) under
+`logs/<idx>-<stage>/attempt-<n>/`. Command nodes are not cached yet
+(P143-cmd).
+
+A failed node in a file stops only the nodes that depend on it: each reports
+`stage_upstream_failed` (`upstream_failed` in `blut dag`), the other branches
+run to the end, and the run exits 1 naming the failed nodes. `--fail-fast`
+cancels everything at the first failure instead. A node not admitted within
+`--wait`, a cancellation and an advisory stage keep their own paths. The
+single-command form is always fail-fast and exits with the command's own
+code.
 
 ### Ledger
 

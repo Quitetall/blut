@@ -1582,7 +1582,12 @@ fn install_builtin_control(ctx: &mut ExecCtx) {
 }
 
 fn plan_requires_parallel(plan: &CompiledPlan, ctx: &ExecCtx) -> bool {
-    ctx.control.is_some() || plan.has_condition_gates() || !plan.expansions().is_empty()
+    // Keep-going (#137) lives in the parallel coordinator's failure arm; the
+    // sequential executor stops at the first failure.
+    ctx.control.is_some()
+        || plan.has_condition_gates()
+        || !plan.expansions().is_empty()
+        || ctx.failure_policy == FailurePolicy::ContinueIndependent
 }
 
 fn auto_executor_mode(plan: &CompiledPlan, ctx: &ExecCtx) -> PreparedExecutorMode {
@@ -6663,6 +6668,7 @@ impl ParallelExecutor {
         // the pre-control path.
         let control = ctx.control.clone();
         let isolate_stage_failures = ctx.isolate_stage_failures;
+        let continue_independent = ctx.failure_policy == FailurePolicy::ContinueIndependent;
         let Prelude {
             writer_handle,
             env,
@@ -6755,6 +6761,10 @@ impl ParallelExecutor {
         let mut first_error: Option<PlanError> = None;
         let mut completed = 0usize;
         let mut warnings: Vec<StageWarning> = Vec::new();
+        // Keep-going (#137): the nodes that failed, and how many of their
+        // descendants were pruned unrun.
+        let mut failed: Vec<(usize, String)> = Vec::new();
+        let mut not_run = 0usize;
 
         // Pre-cancel: honour a token already fired before the first spawn.
         if env.cancel.is_cancelled() {
@@ -8240,6 +8250,9 @@ impl ParallelExecutor {
                     // latch. Capture whether the failing stage is ADVISORY (ADR
                     // 0071) BEFORE removing it from `node_stages`.
                     let mut advisory: Option<(u32, String, String, NodeId)> = None;
+                    // Keep-going (#137): under ContinueIndependent an ordinary
+                    // stage failure stops only the failed node's dependants.
+                    let mut keep_going: Option<(u32, String, String, NodeId)> = None;
                     if let NodeFailure::Stage { idx, stage, source } = &f
                         && let Some(&nid) = order.get(*idx as usize)
                     {
@@ -8258,6 +8271,10 @@ impl ParallelExecutor {
                         kill_flagged.remove(&nid);
                         if is_adv {
                             advisory = Some((*idx, stage.clone(), source.to_string(), nid));
+                        } else if continue_independent && !matches!(source, StageError::Cancelled) {
+                            // A cancelled stage is a stop request, not a node
+                            // failure: it keeps the fail-fast path below.
+                            keep_going = Some((*idx, stage.clone(), source.to_string(), nid));
                         }
                     }
                     if let Some((idx, stage, reason, nid)) = advisory {
@@ -8306,6 +8323,52 @@ impl ParallelExecutor {
                                 }
                             }
                         }
+                    } else if let Some((idx, stage, reason, nid)) = keep_going {
+                        // The failed node already emitted StageFailed. Prune its
+                        // descendants as the advisory path does, name the failed
+                        // node in a StageUpstreamFailed for each, and leave the
+                        // plan token alone so independent branches keep running.
+                        // The plan still fails at the end (NodesFailed).
+                        tracing::warn!(
+                            "stage '{stage}' (node {idx}) failed: {reason}; the nodes that \
+                             depend on it will not run, the rest of the plan continues"
+                        );
+                        failed.push((idx as usize, stage));
+                        if let Some(k) = node_key_of.remove(&nid) {
+                            inflight_keys.remove(&k);
+                            if let Some(waiters) = deferred.remove(&k) {
+                                for w in waiters {
+                                    if !pruned.contains(&w) {
+                                        ready.insert(w);
+                                    }
+                                }
+                            }
+                        }
+                        let mut stack = vec![nid];
+                        while let Some(d) = stack.pop() {
+                            if pruned.insert(d) {
+                                ready.remove(&d);
+                                outputs.remove(&d);
+                                logical_outputs.remove(&d);
+                                if d != nid {
+                                    not_run += 1;
+                                    if let Some(&node_idx) = node_idx_of.get(&d) {
+                                        let node = node_at(&view, &appended, orig_n, d);
+                                        env.status.emit(StageEvent::StageUpstreamFailed {
+                                            node_idx,
+                                            stage_name: node.stage.name().to_string(),
+                                            upstream_idx: idx,
+                                        });
+                                    }
+                                }
+                                if let Some(ss) = succs.get(&d) {
+                                    stack.extend(ss.iter().copied());
+                                }
+                                if let Some(targets) = condition_targets.get(&d) {
+                                    stack.extend(targets.iter().map(|(target, _)| *target));
+                                }
+                            }
+                        }
                     } else if matches!(
                         &f,
                         NodeFailure::SpeculationCleanup { .. }
@@ -8344,6 +8407,11 @@ impl ParallelExecutor {
             });
         }
 
+        // Keep-going (#137): every independent branch ran; the plan still fails
+        // because some node did. Any other error takes precedence.
+        if first_error.is_none() && !failed.is_empty() {
+            first_error = Some(PlanError::NodesFailed { failed, not_run });
+        }
         if let Some(err) = first_error {
             return Err(finish_writer_after_error(env, writer_handle, err).await);
         }

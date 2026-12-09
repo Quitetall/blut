@@ -622,7 +622,35 @@ unstable until the release that ships it.
 
 ### Command nodes (#137)
 
-To be documented when #137 lands.
+Any host command as a plan node, and a TOML file of them as a plan
+(`blut run`, docs/GENERAL_RUNNER.md "Command DAG TOML").
+
+- `commands::spec::CommandSpec`: a node's args. `from_argv(node_id, argv,
+  cwd)` or `from_shell(node_id, script, cwd)`, then `with_env`,
+  `with_env_pass`, `with_inputs`, `with_outputs`, `with_toolchain`,
+  `with_label`, `with_success_codes`, `with_effect` and `with_gpus`.
+  `validate()` refuses empty argv, both or neither of argv and shell, a
+  relative `cwd`, duplicate outputs and `Effect::Pure`; deserializing
+  validates too, and unknown fields are refused.
+- `commands::stage::{CommandStage, CommandGpuStage}`: stages `command` and
+  `command_gpu`. Input `framework::upstream::Upstream` (any predecessors),
+  output `commands::output::CommandOutput { exit_code, log_dir, outputs:
+  Vec<OutputFile { path, size, sha256 }> }` (kind `command_output`, schema
+  1). Nondeterministic, with the effect the spec declares; not cacheable
+  until P143-cmd.
+- `commands::stage::CommandExited { code }`: the source of a node's
+  `StageError::Backend` when the command exits outside its success codes (a
+  signal death on unix is `128 + signal`); `command_exit_code(&err)` finds
+  it in an error chain.
+- `commands::dag_file::{lower_toml, lower_file, apply_default_needs}`: a
+  command DAG file to a `PlanSpec`.
+- `commands::{CommandsCookbook, register}`: the built-in cookbook, registered
+  in every CLI registry. It uses the engine's build identity, so it leaves
+  `Registry::code_identity()` unchanged.
+- `FailurePolicy::ContinueIndependent` (`ExecCtx::with_failure_policy`, the
+  default of `blut run FILE.toml`, `--keep-going` elsewhere): a failed node
+  stops only its dependants, which emit `StageEvent::StageUpstreamFailed`;
+  the plan ends in `PlanError::NodesFailed { failed, not_run }`.
 
 ### Resource broker (#138)
 
