@@ -1561,10 +1561,18 @@ The steps and what each showed:
 5. `SIGTERM` to the submitter 6 s into a remote `sleep 41` exited 130 (`plan
    cancelled`). The remote unit kept running, and was gone 36 s later when
    the sleep ended. fake ssh
-   `exec`s into the remote command, so killing "ssh" killed `node-exec`
-   itself before it could stop its unit. With real ssh, killing the client
-   closes the connection and `node-exec` cancels the node on the end of its
-   input. The two-host run must check that no unit is left behind.
+   `exec`s into the remote command, and the submitter killed "ssh" as soon
+   as it closed its input, so it killed `node-exec` itself before
+   `node-exec` could stop its unit.
+
+   Commit `72af7bae` gives the remote 10 s after its input closes to stop
+   the node itself; ssh is killed only after that. Re-run on 2026-12-10 at
+   commit `1ac8f6af` with the same setup: `SIGTERM` 6.2 s into the
+   remote `sleep 41` exited 130 within 0.1 s. The unit
+   `blut-cmd-remote-sleep-*` and `node-exec` were gone by then, and still
+   gone 12 s later. The remote `<job_id>.n0/status.jsonl` ended with
+   `stage_failed` `error: "cancelled"`, as did the submitter's. The two-host
+   run must still check that real ssh leaves no unit behind.
 
 In-tree tests cover the same paths without a second host:
 
