@@ -1,0 +1,3 @@
+{"kind": "stage_begin", "node_idx": 0, "stage_name": "command", "at_ms": 1765238400010}
+{"kind": "stage_end", "node_idx": 0, "stage_name": "command", "elapsed": {"secs": 0, "nanos": 10000000}, "at_ms": 1765238400020}
+{"kind": "stage_begin", "node_idx": 1, "stage_name": "command", "at_ms": 1765238400030}

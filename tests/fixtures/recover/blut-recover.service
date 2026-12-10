@@ -1,0 +1,18 @@
+[Unit]
+Description=blut: resume queued and paused jobs after a reboot
+
+[Service]
+Type=oneshot
+Environment="LAMU_TRAIN_DATA_DIR=<ROOT>/data"
+Environment="LAMU_TRAIN_JOBS_DIR=<ROOT>/jobs"
+Environment="XDG_DATA_HOME=<ROOT>/xdg-data"
+Environment="XDG_CONFIG_HOME=<ROOT>/xdg-config"
+Environment="XDG_CACHE_HOME=<ROOT>/xdg-cache"
+Environment="BLUT_NO_CONTAIN=1"
+Environment="BLUT_ADMISSION_DIR=<ROOT>/admission"
+Environment="BLUT_BROKER_CONFIG=<ROOT>/absent-broker.toml"
+Environment="XDG_STATE_HOME=<ROOT>/xdg-state"
+ExecStart='<BINARY>' queue recover
+
+[Install]
+WantedBy=default.target

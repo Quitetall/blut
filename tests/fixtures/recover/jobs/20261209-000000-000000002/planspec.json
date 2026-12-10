@@ -1,0 +1,19 @@
+{
+  "name": "paused",
+  "nodes": [
+    {
+      "stage": "command",
+      "args": {
+        "argv": [
+          "true"
+        ],
+        "cwd": "<DIR>",
+        "label": "lint",
+        "node_id": "lint"
+      }
+    }
+  ],
+  "edges": [],
+  "expansions": [],
+  "version": 1
+}

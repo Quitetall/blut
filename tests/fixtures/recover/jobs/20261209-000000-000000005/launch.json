@@ -1,0 +1,10 @@
+{
+  "schema": "blut.launch/v1",
+  "class": "batch",
+  "wait_secs": 21600.0,
+  "failure_policy": "continue_independent",
+  "code_identity": "<CODE_IDENTITY>",
+  "binary": "<BINARY>",
+  "boot_id": "boot-after",
+  "host": "fixture-host"
+}

@@ -1,0 +1,2 @@
+{"kind": "stage_begin", "node_idx": 0, "stage_name": "command", "at_ms": 1765238400010}
+{"kind": "stage_held", "node_idx": 0, "stage_name": "command", "hold": [{"rule": "capacity.cpu", "kind": "capacity", "resource": "cpu", "current": null, "limit": null, "cmp": "", "unit": "", "reason": null, "host": null, "observed_unix_ms": null}], "at_ms": 1765238400020}
