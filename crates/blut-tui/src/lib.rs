@@ -24,6 +24,8 @@
 //!   * `Metrics`     — the selected run's final metric values
 //!   * `Catalog`     — registered recipes by course + their args schema
 //!   * `Reset`       — generic maintenance (prune cache / clear job / forget footprints)
+//!   * `Queue`       — this host's queue as `blut queue status` shows it, with
+//!                     pause / unpause / cancel behind a y/N confirm (#145)
 //!
 //! ## Keybindings (cockpit view)
 //!   ↑ / ↓ / j / k   move selection (jobs/list rows)
@@ -36,6 +38,7 @@
 //!   J/L/Y/H/B/C/G/I/A/M/P/X  switch to Jobs / Log / sYstem / History /
 //!                      leaderBoard / Compare / daG / lIneage / Artifacts /
 //!                      Metrics / catalog(P) / maintenance(X) views
+//!   Q               the Queue view (from the console and the cockpit)
 //!   Esc / b         back to cockpit view (or quit from cockpit)
 //!   q / Ctrl-C      quit
 //! (cockpit + output + file_browser). T1/T2 of the BLUT cockpit track;
@@ -252,6 +255,7 @@ fn isolate_datasets_db_for_tests() {
 
 mod builder;
 mod console;
+mod queue_view;
 mod render;
 mod system;
 mod theme;
@@ -282,6 +286,8 @@ enum View {
     Metrics,
     Catalog,
     Reset,
+    /// This host's queue (#145): `blut queue status` with key actions.
+    Queue,
 }
 
 impl View {
@@ -301,6 +307,7 @@ impl View {
             View::Metrics => "Run Metrics",
             View::Catalog => "Recipe Catalog",
             View::Reset => "Maintenance",
+            View::Queue => "Queue",
         }
     }
 }
@@ -452,6 +459,8 @@ struct App {
     /// Reset view: which destructive action is armed (two-press confirm).
     reset_cursor: usize,
     reset_armed: Option<(usize, Instant)>,
+    /// The Queue view: its snapshot rows, selection and pending actions.
+    queue: queue_view::QueueView,
     /// The cookbook registry this session was launched with (the binary
     /// composes it). Source of the recipe catalog + per-recipe default
     /// args — the TUI indexes the composed catalog, not any static slice,
@@ -520,6 +529,7 @@ impl App {
             marked: Vec::new(),
             reset_cursor: 0,
             reset_armed: None,
+            queue: queue_view::QueueView::new(),
             registry,
             catalog,
             pending_focus: false,
@@ -579,6 +589,7 @@ impl App {
             View::Dag => self.dag = job.and_then(views::dag_for),
             View::Lineage => self.lineage = job.map(views::lineage_for).unwrap_or_default(),
             View::Metrics => self.metrics = job.map(views::metrics_for).unwrap_or_default(),
+            View::Queue => self.queue.reload(),
             _ => {}
         }
         // A refresh may have SHRUNK the active list (a job disappeared, the DB
@@ -613,6 +624,11 @@ impl App {
             && let Some(j) = self.selected.selected().and_then(|i| self.jobs.get(i))
         {
             return Some(j.id.clone());
+        }
+        if self.view == View::Queue
+            && let Some(job) = self.queue.selected_job()
+        {
+            return Some(job);
         }
         if let Some(r) = self.runs.get(self.list_cursor) {
             return Some(r.job_id.clone());
@@ -1137,6 +1153,11 @@ impl App {
     /// Refresh every live data source: jobs, system probes, log tail,
     /// and — if a diagnostic view is active — its scanned rows.
     fn refresh_all(&mut self) {
+        // Report the Queue view's actions that finished since the last tick.
+        let done = self.queue.take_outcomes();
+        if !done.is_empty() {
+            self.set_status(done.join("; "));
+        }
         self.refresh_jobs();
         self.refresh_console();
         self.refresh_system();
@@ -1146,6 +1167,14 @@ impl App {
         let job = self.current_job_id();
         self.load_view_data(self.view, job.as_deref());
         self.last_refresh = Instant::now();
+    }
+
+    /// Open the Queue view; Esc and `b` return to the view it was opened from.
+    fn open_queue(&mut self) {
+        if self.view != View::Queue {
+            self.queue.back = self.view;
+        }
+        self.set_view(View::Queue);
     }
 
     /// Toggle the run under the list cursor in/out of the Compare selection
@@ -1481,6 +1510,7 @@ pub fn check(registry: impl Into<std::sync::Arc<blut::framework::Registry>>) -> 
         View::Metrics,
         View::Catalog,
         View::Reset,
+        View::Queue,
     ];
     let mut app = App::new(registry);
     app.refresh_jobs();
@@ -1561,6 +1591,12 @@ pub fn check(registry: impl Into<std::sync::Arc<blut::framework::Registry>>) -> 
         overlays_checked += render_overlay_check(&mut term, &mut app, "DatasetPicker")?;
     }
     app.overlay = Overlay::None;
+    // The Queue view with rows and its y/N confirm, from a built-in sample:
+    // the check never reads this host's queue.
+    app.view = View::Queue;
+    app.queue = queue_view::QueueView::sample();
+    overlays_checked += render_overlay_check(&mut term, &mut app, "Queue(confirm)")?;
+    app.queue = queue_view::QueueView::new();
 
     println!(
         "blut tui --check: OK ({} views + {tabs_checked} console tabs + {overlays_checked} overlays render)",
@@ -1809,6 +1845,11 @@ fn handle_key(app: &mut App, k: event::KeyEvent) {
 /// (jobs nav + recipe hotkeys + view switches); the detail views handle
 /// their own list nav + actions and route Esc/b back to the cockpit.
 fn handle_key_main(app: &mut App, k: event::KeyEvent) {
+    // The Queue view takes its own keys first; while its y/N confirm is open
+    // that is every key.
+    if app.view == View::Queue && queue_view::handle_key(app, k) {
+        return;
+    }
     // ── View switching (works from any view) ───────────────────────
     // Capital letters jump straight to a detail view. Chosen so they
     // don't collide with the lowercase recipe-hotkey pool (1-9,a-z).
@@ -1855,6 +1896,8 @@ fn handle_key_main(app: &mut App, k: event::KeyEvent) {
         KeyCode::Char('M') if app.cookbook_mode => return app.set_view(View::Metrics),
         KeyCode::Char('P') if app.cookbook_mode => return app.set_view(View::Catalog),
         KeyCode::Char('X') if app.cookbook_mode => return app.set_view(View::Reset),
+        // The queue, from the console and the cockpit alike.
+        KeyCode::Char('Q') => return app.open_queue(),
         // Ctrl-C handled by caller; q always quits.
         KeyCode::Char('q') => {
             app.quit = true;
@@ -1977,3 +2020,9 @@ mod state_tests;
 #[cfg(test)]
 #[path = "harness_tests.rs"]
 mod harness_tests;
+
+/// The Queue view (#145) rendered from a fixture snapshot, and its key
+/// actions with their confirm step.
+#[cfg(test)]
+#[path = "queue_view_tests.rs"]
+mod queue_view_tests;

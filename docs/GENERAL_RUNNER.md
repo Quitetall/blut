@@ -829,6 +829,15 @@ or job lock (the ledger's liveness probe only tries each entry's `.lock`).
 `estimate_node` may first ingest finished jobs into the duration history
 under the admission state directory, at most once per 30 s per process.
 
+The cockpit and the web sidecar show the same snapshot (P145-ui). In `blut
+tui`, `Q` opens the Queue view: the same columns, the selected row in full
+under the table, `a` for finished jobs. `p`, `u` and `c` pause, unpause and
+cancel the selected node or job, each after a `y` to confirm, through
+`blut::pause` and `jobs::cancel_job`; a paused node then reads `paused` on the
+next refresh. blut-web serves `GET /api/queue` (the JSON, or the view frame
+with `format=text`, without restricted tenants) and a `/queue` page that
+polls it. Both are read-only; web writes are deferred.
+
 ## 18. Behaviour changes in the foundation
 
 With no `broker.toml`, no new flag and no new TOML field, four things change:

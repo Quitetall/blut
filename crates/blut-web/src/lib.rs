@@ -34,6 +34,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 
+mod queue;
+
 /// The web surface is an EXPORT: restricted/clinical rows are excluded from
 /// every response, unconditionally. This is a constant so "make it
 /// configurable" has to touch — and justify itself against — ADR 0061 here.
@@ -805,11 +807,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/lineage/card/{hash}", get(lineage_card))
         .route("/api/lineage/diff/{a}/{b}", get(lineage_diff))
         .route("/api/models/{name}/{alias}", get(model_pointer))
+        .route("/api/queue", get(queue::api_queue))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token))
         // Unauthenticated below: liveness + the embedded dashboard SHELL
         // (static assets carry no data; every read/mutation is `/api`).
         .route("/healthz", get(healthz))
         .route("/", get(ui_index))
+        .route("/queue", get(queue::page))
         .route("/{*path}", get(ui_asset))
         .with_state(state)
 }

@@ -884,6 +884,29 @@ terminal with `ESC[2J ESC[H` and redraws every `--interval` (at least 200 ms)
 until Ctrl-C. Neither pauses nor cancels; the view's footer names `blut pause`
 and `blut cancel`.
 
+The sidecars (P145-ui) show the same snapshot, through `snapshot_with` only:
+
+- blut-tui: the Queue view (`Q` from the console or the cockpit; Esc or `b`
+  returns). Its table has the `render::COLUMNS`, with the cells of
+  `render::rows`. Long HELD BY, RESOURCES and NODE cells are cut in the
+  table and shown whole for the selected row below it. `a` adds the finished
+  jobs, `r` reads again, and while the view is open it reads on every refresh
+  tick. `p` pauses the selected node (or, on a job row, the whole job), `u`
+  unpauses it, and `c` cancels its job. Each asks first, and only `y` (or
+  `Y`) goes ahead; every other key leaves the job as it is. They call
+  `blut::pause::pause_job` (reason `paused from blut tui`), `unpause_job` and
+  `jobs::cancel_job` with `blut cancel`'s 10 s grace, on a blocking thread;
+  the outcome shows in the status bar. `blut tui --check` renders the view
+  from a built-in sample and never reads the queue.
+- blut-web: `GET /api/queue[?all=true][&job=ID][&format=json|text]`,
+  token-gated like every `/api` read. It serves the `QueueSnapshot` JSON, or
+  with `format=text` the `render::frame` that `blut queue view` prints. A job
+  whose tenant is restricted (or unreadable) is left out, as from `GET
+  /api/jobs`; `job=` naming one is a 404. `GET /queue` is a static page with
+  no data in it that reads the text form every 2 s with the bearer token typed
+  into it. Both are read-only: pausing and cancelling from the web are
+  deferred.
+
 ## Preview surface (targeted for the 1.0 contract)
 
 The current `0.3.0-alpha.1` line is a development preview, not a semver-stable
