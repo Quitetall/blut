@@ -152,8 +152,7 @@ fn was_running(status: Option<NodeStatus>) -> bool {
 /// (`skipped`) does not run again.
 fn refused(observed: Option<&NodeObservation>, facts: NodeFacts) -> bool {
     let status = observed.and_then(|o| o.status);
-    !facts.may_rerun
-        && (was_running(status) || (status == Some(NodeStatus::Done) && !facts.cached))
+    !facts.may_rerun && (was_running(status) || (status == Some(NodeStatus::Done) && !facts.cached))
 }
 
 /// A node's label: its stage's label for it, else its stage name.
@@ -641,6 +640,7 @@ pub(crate) struct SystemdRun;
 
 /// The `systemd-run` arguments that start `request`. Every `$` of the
 /// command is doubled: systemd expands `$NAME` in a service's command line.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn systemd_run_argv(request: &RelaunchRequest) -> Vec<String> {
     let mut argv = vec![
         "--user".to_string(),
@@ -801,15 +801,13 @@ pub(crate) fn apply(plans: &[JobRecovery], relauncher: &dyn Relauncher) -> Vec<A
             (Decision::Fail(message), _) => {
                 fail_job(&plan.job_id, &plan.job_dir, message).map_err(|e| format!("{e:#}"))
             }
-            (decision, Some(request)) if decision.resumes() => {
-                match relauncher.relaunch(request) {
-                    Ok(()) => {
-                        write_record(&plan.job_dir, decision.as_str(), None);
-                        Ok(())
-                    }
-                    Err(e) => Err(e.to_string()),
+            (decision, Some(request)) if decision.resumes() => match relauncher.relaunch(request) {
+                Ok(()) => {
+                    write_record(&plan.job_dir, decision.as_str(), None);
+                    Ok(())
                 }
-            }
+                Err(e) => Err(e.to_string()),
+            },
             _ => continue,
         };
         out.push(Applied {
@@ -1017,8 +1015,14 @@ mod tests {
             };
             let root = sandbox.dir.path().to_path_buf();
             sandbox.set("LAMU_TRAIN_JOBS_DIR", root.join("jobs").into_os_string());
-            sandbox.set("BLUT_ADMISSION_DIR", root.join("admission").into_os_string());
-            sandbox.set("BLUT_BROKER_CONFIG", root.join("absent.toml").into_os_string());
+            sandbox.set(
+                "BLUT_ADMISSION_DIR",
+                root.join("admission").into_os_string(),
+            );
+            sandbox.set(
+                "BLUT_BROKER_CONFIG",
+                root.join("absent.toml").into_os_string(),
+            );
             sandbox.set("BLUT_BOOT_ID", boot.into());
             std::fs::create_dir_all(root.join("jobs")).unwrap();
             sandbox
@@ -1184,7 +1188,14 @@ mod tests {
         let running = "20261209-000000-000000002";
         let once = "20261209-000000-000000003";
         let live = "20261209-000000-000000004";
-        job(&jobs, queued, &spec("q", Effect::AtLeastOnce, cwd), "boot-before", &binary, &[]);
+        job(
+            &jobs,
+            queued,
+            &spec("q", Effect::AtLeastOnce, cwd),
+            "boot-before",
+            &binary,
+            &[],
+        );
         job(
             &jobs,
             running,
@@ -1202,7 +1213,14 @@ mod tests {
             &[begin()],
         );
         // A job of this boot is not recovery's.
-        job(&jobs, live, &spec("l", Effect::AtLeastOnce, cwd), "boot-after", &binary, &[begin()]);
+        job(
+            &jobs,
+            live,
+            &spec("l", Effect::AtLeastOnce, cwd),
+            "boot-after",
+            &binary,
+            &[begin()],
+        );
 
         let env = vec![("PATH".to_string(), "/usr/bin".to_string())];
         let plans = plan_recovery(&registry(), &env).unwrap();
@@ -1293,7 +1311,12 @@ mod tests {
         );
         assert_eq!(
             names(relaunch_environment(lookup).unwrap()),
-            ["LAMU_TRAIN_JOBS_DIR", "BLUT_ADMISSION_DIR", "PATH", "BLUT_BOOT_ID"]
+            [
+                "LAMU_TRAIN_JOBS_DIR",
+                "BLUT_ADMISSION_DIR",
+                "PATH",
+                "BLUT_BOOT_ID"
+            ]
         );
         let bad = |name: &str| (name == "XDG_STATE_HOME").then(|| "a\nb".into());
         assert!(state_environment(bad).is_err());
@@ -1355,12 +1378,22 @@ mod tests {
         );
         let frozen_and_running = observed([Some(NodeStatus::Paused), Some(NodeStatus::Running)]);
         assert_eq!(
-            decide(&classify(&graph, &frozen_and_running, Some(&[rerun, rerun]), &paused)),
+            decide(&classify(
+                &graph,
+                &frozen_and_running,
+                Some(&[rerun, rerun]),
+                &paused
+            )),
             Decision::Relaunch
         );
         // A frozen at-most-once node already started: the job fails.
         assert_eq!(
-            decide(&classify(&graph, &frozen_and_running, Some(&[once, rerun]), &paused)),
+            decide(&classify(
+                &graph,
+                &frozen_and_running,
+                Some(&[once, rerun]),
+                &paused
+            )),
             Decision::Fail("interrupted by reboot: node 0 (a) is at-most-once".into())
         );
         // An at-most-once node that finished with a cached result, or never
@@ -1372,11 +1405,21 @@ mod tests {
         };
         let none = BTreeSet::new();
         assert_eq!(
-            decide(&classify(&graph, &done_and_waiting, Some(&[cached_once, once]), &none)),
+            decide(&classify(
+                &graph,
+                &done_and_waiting,
+                Some(&[cached_once, once]),
+                &none
+            )),
             Decision::Requeue
         );
         assert_eq!(
-            first_refusal(&graph, &done_and_waiting, &[once, once], Interruption::Ended),
+            first_refusal(
+                &graph,
+                &done_and_waiting,
+                &[once, once],
+                Interruption::Ended
+            ),
             Some("node 0 (a) is at-most-once and already ran; start a new run".into())
         );
         // Without facts nothing is refused here.

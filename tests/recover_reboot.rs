@@ -130,11 +130,7 @@ impl Sandbox {
                 .replace("<BINARY>", binary.to_str().unwrap())
                 .replace("<CODE_IDENTITY>", &identity)
         };
-        copy_tree(
-            &Path::new(FIXTURES).join("jobs"),
-            &self.jobs(),
-            &fill,
-        );
+        copy_tree(&Path::new(FIXTURES).join("jobs"), &self.jobs(), &fill);
         copy_tree(
             &Path::new(FIXTURES).join("admission"),
             &self.root().join("admission"),
@@ -235,7 +231,12 @@ fn recover_dry_run_decides_per_job_and_changes_nothing() {
     let jobs = report["jobs"].as_array().unwrap();
     let decisions: Vec<(&str, &str)> = jobs
         .iter()
-        .map(|j| (j["job_id"].as_str().unwrap(), j["decision"].as_str().unwrap()))
+        .map(|j| {
+            (
+                j["job_id"].as_str().unwrap(),
+                j["decision"].as_str().unwrap(),
+            )
+        })
         .collect();
     // ...005 runs in this boot and ...006 is done: neither is recovery's.
     assert_eq!(
@@ -292,9 +293,7 @@ fn recover_dry_run_decides_per_job_and_changes_nothing() {
     let text = run_cli(&["blut", "queue", "recover", "--dry-run"]);
     assert!(text.contains(&format!("{ONCE}  fail")), "{text}");
     assert!(
-        text.ends_with(
-            "4 job(s) of an earlier boot: would resume 3, would fail 1, skip 0\n"
-        ),
+        text.ends_with("4 job(s) of an earlier boot: would resume 3, would fail 1, skip 0\n"),
         "{text}"
     );
 }
@@ -329,7 +328,10 @@ async fn resume_of_an_at_most_once_node_interrupted_by_reboot_fails_the_job() {
         "{err:#}"
     );
     let job = sandbox.jobs().join(ONCE);
-    assert_eq!(std::fs::read_to_string(job.join("state")).unwrap(), "failed");
+    assert_eq!(
+        std::fs::read_to_string(job.join("state")).unwrap(),
+        "failed"
+    );
     let record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(job.join("recovery.json")).unwrap()).unwrap();
     assert_eq!(record["decision"], "fail");
@@ -539,7 +541,11 @@ async fn plan_resume_reruns_only_the_uncached_nodes_and_refuses_changed_code() {
     std::fs::write(&spec_path, spec.to_string()).unwrap();
     std::fs::write(work.join("fail-b"), "").unwrap();
 
-    let first = blut_with(resume_registry(), &["plan", "run", spec_path.to_str().unwrap()]).await;
+    let first = blut_with(
+        resume_registry(),
+        &["plan", "run", spec_path.to_str().unwrap()],
+    )
+    .await;
     assert!(first.is_err(), "b fails the first run");
     let job_ids: Vec<String> = std::fs::read_dir(sandbox.jobs())
         .unwrap()
@@ -549,7 +555,10 @@ async fn plan_resume_reruns_only_the_uncached_nodes_and_refuses_changed_code() {
     let job_id = job_ids[0].clone();
     let job = sandbox.jobs().join(&job_id);
     assert!(job.join("planspec.json").is_file() && job.join("launch.json").is_file());
-    assert_eq!(std::fs::read_to_string(job.join("state")).unwrap(), "failed");
+    assert_eq!(
+        std::fs::read_to_string(job.join("state")).unwrap(),
+        "failed"
+    );
     let expected = |pairs: &[(&str, usize)]| -> std::collections::BTreeMap<String, usize> {
         pairs.iter().map(|(t, n)| (t.to_string(), *n)).collect()
     };

@@ -43,7 +43,12 @@ pub(crate) async fn run(reg: &crate::framework::Registry, args: RecoverArgs) -> 
     let applied = recover::apply(&plans, &SystemdRun);
     let failures: Vec<String> = applied
         .iter()
-        .filter_map(|a| a.result.as_ref().err().map(|e| format!("{}: {e}", a.job_id)))
+        .filter_map(|a| {
+            a.result
+                .as_ref()
+                .err()
+                .map(|e| format!("{}: {e}", a.job_id))
+        })
         .collect();
     if !failures.is_empty() {
         bail!("queue recover: {}", failures.join("; "));
