@@ -1,0 +1,19 @@
+{
+  "name": "queued",
+  "nodes": [
+    {
+      "stage": "command",
+      "args": {
+        "argv": [
+          "true"
+        ],
+        "cwd": "<DIR>",
+        "label": "build",
+        "node_id": "build"
+      }
+    }
+  ],
+  "edges": [],
+  "expansions": [],
+  "version": 1
+}

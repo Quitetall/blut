@@ -1,0 +1,12 @@
+{
+  "name": "paused",
+  "nodes": [
+    {
+      "idx": 0,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "lint"
+    }
+  ],
+  "edges": []
+}

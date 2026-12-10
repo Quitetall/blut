@@ -1,0 +1,19 @@
+{
+  "name": "live",
+  "nodes": [
+    {
+      "stage": "command",
+      "args": {
+        "argv": [
+          "true"
+        ],
+        "cwd": "<DIR>",
+        "label": "serve",
+        "node_id": "serve"
+      }
+    }
+  ],
+  "edges": [],
+  "expansions": [],
+  "version": 1
+}

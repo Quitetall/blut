@@ -632,7 +632,90 @@ node checks for its pause record there.
 
 ### Recovery
 
-To be written by P142-durable.
+A reboot ends every blut process and every unit it started. What survives is
+on disk: the job directory, the host-queue tickets and the pause records. A
+job's `driver` record now ends in `boot=<boot id>` (`<pid>[ <start time>]
+boot=<id>`; older records without it still read), so a job whose state still
+reads `running` and whose driver ran in an earlier boot is recognised as one
+a reboot interrupted. A record without a boot id, written by an older blut,
+is not.
+
+`blut queue recover [--dry-run] [--json]` (hidden) decides, for every such
+job:
+
+| decision | when | what happens |
+|---|---|---|
+| `requeue` | no node was running | the job resumes; each waiting node's ticket is adopted with its `enqueued_ms`, so it keeps its place |
+| `restore-paused` | a node has a pause record | the job resumes; the record stays, so the node waits at the pause gate until `blut unpause` |
+| `relaunch` | a node was running and may run again | the job resumes; the node runs again, an ML stage from its newest checkpoint |
+| `fail` | an at-most-once node already started | the job is marked failed: `interrupted by reboot: node <idx> (<label>) is at-most-once` |
+| `skip` | the job cannot be resumed from here | nothing; the reason says what to run instead |
+
+A node "already started" when it was running or frozen when the job stopped,
+or finished without a result in the cache (its stage does not cache it, or
+the node says `cache = "never"`). "May run again" is
+`StageSemantics::may_rerun`: true for pure, idempotent and at-least-once
+effects, false for at-most-once. A node that waited for admission never
+started. A node that failed is run again, as `plan resume` always did.
+
+A job that resumes is relaunched as `<binary> plan resume <job>` in a
+transient user unit: `systemd-run --user --unit=blut-recover-<job> --collect`.
+`<binary>` is the one `launch.json` names, which has the registry the job ran
+with; when it is gone the job is skipped. The relaunched process gets the
+state variables of `blut schedule install`'s allow-list plus
+`BLUT_ADMISSION_DIR`, `BLUT_BROKER_CONFIG`, `XDG_STATE_HOME`, `PATH`, `HOME`
+and `BLUT_BOOT_ID`, and otherwise the user manager's environment: an
+`env_pass` variable that only the launching shell had is not there. Each job
+recovery failed or relaunched gets a `recovery.json` (decision, message, boot
+id, time). `--dry-run` writes nothing. Recovery is one-shot: it is safe to
+run again, since a resumed job's driver record names the current boot.
+
+Semantics are read by compiling the job's `planspec.json` (or, for a recipe
+job, its `recipe.json`) against the recovering binary's registry. When that
+fails, a PlanSpec job is still relaunched, because its resume checks again in
+the binary that launched it; a recipe job is skipped, because the recipe
+resume has no such check. Install the unit from the binary that launches
+your jobs.
+
+`blut plan resume` of a `plan run` or `blut run` job (one with
+`planspec.json` and no `recipe.json`):
+
+1. checks `planspec.json` through the gate `plan check` and `plan run` use;
+2. refuses when `launch.json`'s code identity is not this binary's: `code
+   changed since launch; start a new run`. A job without `launch.json` is
+   refused the same way;
+3. refuses when an at-most-once node already started. A job whose state
+   still reads `running` is then marked failed with the message above
+   (`interrupted:` instead of `interrupted by reboot:` when its driver died in
+   this boot); a finished job keeps its state;
+4. runs the plan again in the same job directory under the recorded launch
+   options, through the same admission and scheduler lock as `plan run`.
+   Finished nodes whose stage caches them are cache hits; the others run
+   again.
+
+`blut queue install-recovery` writes
+`$XDG_CONFIG_HOME/systemd/user/blut-recover.service` (`~/.config/...` by
+default):
+
+```ini
+[Unit]
+Description=blut: resume queued and paused jobs after a reboot
+
+[Service]
+Type=oneshot
+Environment="LAMU_TRAIN_JOBS_DIR=/data/jobs"
+ExecStart='/home/me/.cargo/bin/blut' queue recover
+
+[Install]
+WantedBy=default.target
+```
+
+with one `Environment=` line per state variable set in the installing shell.
+It prints how to enable it (`systemctl --user daemon-reload && systemctl
+--user enable blut-recover.service`); it enables nothing itself. The unit
+runs when the user manager starts, at login. To run it at boot, before
+anyone logs in, the user needs lingering (`loginctl enable-linger $USER`),
+which an administrator turns on; blut never runs `loginctl`.
 
 ### Cache
 
