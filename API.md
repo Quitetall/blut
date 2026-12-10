@@ -840,7 +840,23 @@ write-through to an existing key is no longer a logged conflict.
 
 ### Multi-host execution (#144)
 
-To be documented when #144 lands.
+SSH transport (P144-ssh). `blut node-exec [--probe]` (hidden) runs one plan
+node sent from another host, admitted by that host's own `broker.toml`, in a
+job directory `<jobs_dir>/<job_id>.n<node_idx>` there. The submitter runs it
+as `ssh -o BatchMode=yes -o ControlMaster=no -o ControlPersist=no [-p PORT]
+[-i KEY] [user@]host -- '<blut>' 'node-exec'` (`$BLUT_SSH_PROGRAM` replaces
+`ssh`; copies use `rsync`, `$BLUT_RSYNC_PROGRAM`, or `scp`) and speaks
+newline-delimited JSON over its standard streams: `hello` with the code
+identity and `node_exec_request` in; `hello_ack`, `event`s and `result` (the
+output as hex of the bincode of a `StoredArtifact`) or `error` out. A
+different code identity is refused, naming both digests; the end of standard
+input before the result cancels the node. `--probe` reads `{needs, class}` and
+answers the host's verdict without taking a lease. The protocol and every
+type behind it (`ssh`, `framework::remote_exec`) are crate-internal, so there
+is no new library surface; `docs/GENERAL_RUNNER.md` (SSH) has the details.
+
+Routing nodes to hosts (P144-route) and the P2P transport (P144-mesh): to be
+documented when they land.
 
 ### Queue snapshot (#145)
 
