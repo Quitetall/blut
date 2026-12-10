@@ -1457,3 +1457,75 @@ exercised, here or by a test: no operator reporting within
 
 Exact test counts belong to CI at a commit SHA and are intentionally omitted;
 counts drift while capability evidence should remain auditable.
+
+## SSH placement across two hosts (P144-route): pending a second host
+
+The required run: two real hosts over real `ssh`, a command DAG with one
+`launch = "ssh:<host>"` node and one local node after it, and a `[[rules]]`
+entry in the remote host's own `broker.toml` that first holds the ssh node and
+then admits it. It has not run yet, because no second host was available. Until
+it does, SSH placement is component-tested only, as described below.
+
+**Rehearsed on one host through fake ssh (2026-12-09, commit `ec7436f9`).**
+The `blut_cli` example (`cargo build --locked -p blut --example blut_cli`) ran
+as both sides. Each side had scratch `HOME`, `XDG_*`, `LAMU_TRAIN_JOBS_DIR`,
+`BLUT_ADMISSION_DIR` and `BLUT_BROKER_CONFIG`.
+
+- ssh was `tests/fixtures/ssh/fake-ssh.sh` (`BLUT_SSH_PROGRAM`) with a login
+  banner.
+- The submitter's `broker.toml` had a `[queue] capacity` and `[hosts.fake]`,
+  whose `blut_bin` was a wrapper giving the "remote" side its own state
+  directories, `broker.toml` and readings file
+  (`BLUT_ADMISSION_READINGS`).
+- The remote rule was `free_ram`: `ram_available_gib >= 12`.
+
+The steps and what each showed:
+
+1. `blut queue hosts` listed `fake  fakehost  -  <wrapper>`. With
+   `--probe --needs cpu=1,ram=1G` and no remote `broker.toml`, the verdict was
+   `admit`.
+2. With the readings at 4 GiB, `--probe` showed `hold: held by free_ram: 4GiB
+   (limit >= 12GiB) on fake - a node must reach its memory cap`. `--json` gave
+   the same reasons with `host: "fake"`.
+3. `blut run two.toml --wait 0` exited 75: `node 0 (command) not admitted
+   within 93ms: held by free_ram: 4GiB ... on fake`. No remote job directory
+   was created.
+4. `blut run two.toml` without `--wait`, with the readings raised to 16 GiB
+   12 s in, exited 0. The submitter's `status.jsonl`, in order:
+   - node 0 `stage_held` (2 reasons, the first `kind: host`, `host: fake`,
+     rule `free_ram`);
+   - `stage_admitted` (`waited_ms` 15629, at the first probe after the change;
+     probes are 5 s apart);
+   - `stage_placed {target: ssh, host: fake}`;
+   - the remote's own forwarded `stage_admitted`;
+   - `stage_end`;
+   - node 1 (local) `stage_begin`, `stage_admitted`, `stage_end`.
+
+   The remote job directory `<job_id>.n0` held its own `status.jsonl`, logs
+   and systemd unit records. The remote command ran in a transient systemd
+   unit on the "remote" side. The local node read the file the remote node
+   wrote, which works only because both sides shared one filesystem here.
+5. `SIGTERM` to the submitter 6 s into a remote `sleep 41` exited 130 (`plan
+   cancelled`). The remote unit kept running, and was gone 36 s later when
+   the sleep ended. fake ssh
+   `exec`s into the remote command, so killing "ssh" killed `node-exec`
+   itself before it could stop its unit. With real ssh, killing the client
+   closes the connection and `node-exec` cancels the node on the end of its
+   input. The two-host run must check that no unit is left behind.
+
+In-tree tests cover the same paths without a second host:
+
+- `src/framework/executor_tests_gr144.rs`: placement decisions against a
+  scripted probe, and whole plans over the loopback transport;
+- `tests/route_ssh.rs`: the public CLI through fake ssh, re-executing the
+  test binary as `node-exec`.
+
+**To record when a second host is available.** Use the same commit on both
+hosts, the remote `blut` installed at an absolute `blut_bin`, and
+`[hosts.<name>]` with `ssh`, `port` and `identity`. Then record:
+
+- `blut queue hosts --probe` before and after the remote rule changes;
+- the submitter's `status.jsonl` for the held-then-admitted node;
+- the remote `<job_id>.n0` directory;
+- `systemctl --user list-units 'blut-*'` on the remote host after a cancel
+  mid-node.
