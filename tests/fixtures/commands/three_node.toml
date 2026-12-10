@@ -1,0 +1,25 @@
+# A three-node command DAG (#137): a, then b and c. Each node appends its id
+# to order.txt in the file's directory; a also writes a.txt, which b and c
+# declare as an input. Run it from a copy: it writes next to itself.
+version = 1
+
+[defaults]
+env = { LC_ALL = "C" }
+
+[[node]]
+id = "a"
+sh = "printf 'a\\n' >> order.txt && printf a > a.txt"
+outputs = ["a.txt"]
+
+[[node]]
+id = "b"
+sh = "printf 'b\\n' >> order.txt"
+after = ["a"]
+inputs = ["a.txt"]
+
+[[node]]
+id = "c"
+run = ["sh", "-c", "printf 'c\\n' >> order.txt"]
+after = ["a"]
+inputs = ["a.txt"]
+label = "append c"

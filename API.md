@@ -622,7 +622,35 @@ unstable until the release that ships it.
 
 ### Command nodes (#137)
 
-To be documented when #137 lands.
+Any host command as a plan node, and a TOML file of them as a plan
+(`blut run`, docs/GENERAL_RUNNER.md "Command DAG TOML").
+
+- `commands::spec::CommandSpec`: a node's args. `from_argv(node_id, argv,
+  cwd)` or `from_shell(node_id, script, cwd)`, then `with_env`,
+  `with_env_pass`, `with_inputs`, `with_outputs`, `with_toolchain`,
+  `with_label`, `with_success_codes`, `with_effect` and `with_gpus`.
+  `validate()` refuses empty argv, both or neither of argv and shell, a
+  relative `cwd`, duplicate outputs and `Effect::Pure`; deserializing
+  validates too, and unknown fields are refused.
+- `commands::stage::{CommandStage, CommandGpuStage}`: stages `command` and
+  `command_gpu`. Input `framework::upstream::Upstream` (any predecessors),
+  output `commands::output::CommandOutput { exit_code, log_dir, outputs:
+  Vec<OutputFile { path, size, sha256 }> }` (kind `command_output`, schema
+  1). Nondeterministic, with the effect the spec declares; not cacheable
+  until P143-cmd.
+- `commands::stage::CommandExited { code }`: the source of a node's
+  `StageError::Backend` when the command exits outside its success codes (a
+  signal death on unix is `128 + signal`); `command_exit_code(&err)` finds
+  it in an error chain.
+- `commands::dag_file::{lower_toml, lower_file, apply_default_needs}`: a
+  command DAG file to a `PlanSpec`.
+- `commands::{CommandsCookbook, register}`: the built-in cookbook, registered
+  in every CLI registry. It uses the engine's build identity, so it leaves
+  `Registry::code_identity()` unchanged.
+- `FailurePolicy::ContinueIndependent` (`ExecCtx::with_failure_policy`, the
+  default of `blut run FILE.toml`, `--keep-going` elsewhere): a failed node
+  stops only its dependants, which emit `StageEvent::StageUpstreamFailed`;
+  the plan ends in `PlanError::NodesFailed { failed, not_run }`.
 
 ### Resource broker (#138)
 
@@ -754,11 +782,81 @@ unpause <id>`).
 
 ### Node cache (#143)
 
-To be documented when #143 lands.
+Module `blut::framework::store_backend` (pluggable remote cache stores):
+
+- `RemoteTier` (`Send + Sync + Debug`): `get`, `put_if_absent`, `exists`,
+  `delete` and `list_prefix` over `&str` keys and byte values, each returning
+  `std::io::Result`. A key is `ObjectKey::relative_path()`,
+  `v1/<namespace>/<64 hex>`. `put_if_absent` is atomic and returns whether
+  this call stored the bytes; a present key is left as it was. A `get` error
+  of kind `InvalidData` means the tier's own integrity check failed; no other
+  failure may use that kind.
+- `StoreBackend` (`Send + Sync`): `scheme()` and `open(location, prefix) ->
+  anyhow::Result<Arc<dyn RemoteTier>>`. `location` is the whole
+  `BLUT_REMOTE_CACHE` value and `prefix` is `cache` or `cache/<tenant>`.
+- `LocalDirBackend` (non-exhaustive; `new()`, `SCHEME` = `file`,
+  `root(location, prefix)`): a plain path or a `file://` URL (empty or
+  `localhost` host, percent-decoded), opened as a `BlockingObjectStore` over
+  `<path>/<prefix>`, the layout a directory `BLUT_REMOTE_CACHE` always had.
+- `conformance::run_conformance(backend, location) -> Result<(), String>`,
+  always compiled: scheme syntax, round trip, `put_if_absent` idempotence,
+  eight concurrent writers of one key (exactly one stores), `list_prefix`,
+  `delete`, atomic visibility of a 4 MiB value, prefix isolation, and that the
+  cache rejects and deletes a payload changed in the tier. A backend crate runs
+  it from its own tests.
+- `impl RemoteTier for BlockingObjectStore`: a `Conflict` on
+  `put_if_absent` is `Ok(false)`; `Corrupt`, `HashMismatch` and `TooLarge` read
+  as `InvalidData`; `list_prefix` lists the filesystem store only (other
+  adapters return `Unsupported`).
+
+`Registry::register_store_backend(Box<dyn StoreBackend>)`. `BLUT_REMOTE_CACHE`
+dispatches by the location's scheme (the text before `://`; a plain path is
+`file`): a registered backend wins (the last one registered for a scheme,
+matched case-insensitively), then `LocalDirBackend`, then the built-in `s3`
+support. The other error texts are unchanged.
+
+Module `blut::framework::cache`:
+
+- `CacheHandle.remote_tier: Option<Arc<dyn RemoteTier>>` and
+  `with_remote_tier(tier)`. When set it is the remote tier and `remote` is not
+  read; `remote` and `with_remote(BlockingObjectStore)` are unchanged.
+- `CacheHit.tier: CacheTier`, where `CacheTier` is `Local` (job-local or
+  `--shared-cache` global) or `Remote` (non-exhaustive; `as_str()`,
+  `Display`). The executor reports it on `stage_skipped` as `tier`: `local` or
+  `remote`.
+- Corrupt entries. Every read is checked against its address: a record must
+  decode and name its key, an object must decode, name its content id and
+  restore with its recomputed pack hash and content id. A corrupt local entry
+  moves to `<cache_root>/quarantine/<id>-<unix_ms>` (`<id>` is the hex of the
+  record's key or the object's content id), a corrupt remote one is deleted
+  when the tier allows, and when the object is the bad part the record that
+  pointed at it goes too. The lookup is a miss and `quarantined corrupt cache
+  entry <id>` is logged at warn, without the payload.
+
+Behaviour changes: a `file://` `BLUT_REMOTE_CACHE` opens `LocalDirBackend` in
+every build (it needed the `s3` feature before); a corrupt local entry is
+quarantined at lookup instead of being replaced at the next insert; a remote
+write-through to an existing key is no longer a logged conflict.
 
 ### Multi-host execution (#144)
 
-To be documented when #144 lands.
+SSH transport (P144-ssh). `blut node-exec [--probe]` (hidden) runs one plan
+node sent from another host, admitted by that host's own `broker.toml`, in a
+job directory `<jobs_dir>/<job_id>.n<node_idx>` there. The submitter runs it
+as `ssh -o BatchMode=yes -o ControlMaster=no -o ControlPersist=no [-p PORT]
+[-i KEY] [user@]host -- '<blut>' 'node-exec'` (`$BLUT_SSH_PROGRAM` replaces
+`ssh`; copies use `rsync`, `$BLUT_RSYNC_PROGRAM`, or `scp`) and speaks
+newline-delimited JSON over its standard streams: `hello` with the code
+identity and `node_exec_request` in; `hello_ack`, `event`s and `result` (the
+output as hex of the bincode of a `StoredArtifact`) or `error` out. A
+different code identity is refused, naming both digests; the end of standard
+input before the result cancels the node. `--probe` reads `{needs, class}` and
+answers the host's verdict without taking a lease. The protocol and every
+type behind it (`ssh`, `framework::remote_exec`) are crate-internal, so there
+is no new library surface; `docs/GENERAL_RUNNER.md` (SSH) has the details.
+
+Routing nodes to hosts (P144-route) and the P2P transport (P144-mesh): to be
+documented when they land.
 
 ### Queue snapshot (#145)
 

@@ -730,6 +730,100 @@ impl BlockingObjectStore {
     }
 }
 
+/// The object store as a remote cache tier (#143). Keys are
+/// [`ObjectKey::relative_path`] strings; values are payloads, wrapped in the
+/// store's integrity envelope on disk. An envelope that fails its check
+/// reads as [`std::io::ErrorKind::InvalidData`].
+impl crate::framework::store_backend::RemoteTier for BlockingObjectStore {
+    fn get(&self, key: &str) -> std::io::Result<Option<Vec<u8>>> {
+        BlockingObjectStore::get(self, tier_object_key(key)?).map_err(tier_io_error)
+    }
+
+    fn put_if_absent(&self, key: &str, bytes: &[u8]) -> std::io::Result<bool> {
+        match BlockingObjectStore::put(self, tier_object_key(key)?, bytes) {
+            Ok(PutOutcome::Stored) => Ok(true),
+            Ok(PutOutcome::AlreadyPresent) | Err(StoreError::Conflict { .. }) => Ok(false),
+            Err(error) => Err(tier_io_error(error)),
+        }
+    }
+
+    fn exists(&self, key: &str) -> std::io::Result<bool> {
+        BlockingObjectStore::contains(self, tier_object_key(key)?).map_err(tier_io_error)
+    }
+
+    fn delete(&self, key: &str) -> std::io::Result<bool> {
+        BlockingObjectStore::remove(self, tier_object_key(key)?).map_err(tier_io_error)
+    }
+
+    fn list_prefix(&self, prefix: &str) -> std::io::Result<Vec<String>> {
+        let mut keys = Vec::new();
+        for namespace in [
+            ObjectNamespace::CacheInvocation,
+            ObjectNamespace::Artifact,
+            ObjectNamespace::DispatchBundle,
+            ObjectNamespace::Chunk,
+        ] {
+            let directory = format!("v{OBJECT_FORMAT_VERSION}/{}/", namespace.path_segment());
+            if !(directory.starts_with(prefix) || prefix.starts_with(&directory)) {
+                continue;
+            }
+            for object in self.list_namespace(namespace).map_err(tier_io_error)? {
+                let key = object.key.relative_path();
+                if key.starts_with(prefix) {
+                    keys.push(key);
+                }
+            }
+        }
+        Ok(keys)
+    }
+}
+
+/// Parse a remote-tier key, `v1/<namespace>/<hex>`, back into its typed key.
+fn tier_object_key(key: &str) -> std::io::Result<ObjectKey> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{key:?} is not a cache store key (v{OBJECT_FORMAT_VERSION}/<namespace>/<hex>)"
+            ),
+        )
+    };
+    let mut parts = key.split('/');
+    let (Some(version), Some(segment), Some(hex), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid());
+    };
+    if version != format!("v{OBJECT_FORMAT_VERSION}") {
+        return Err(invalid());
+    }
+    let namespace = [
+        ObjectNamespace::CacheInvocation,
+        ObjectNamespace::Artifact,
+        ObjectNamespace::DispatchBundle,
+        ObjectNamespace::Chunk,
+    ]
+    .into_iter()
+    .find(|namespace| namespace.path_segment() == segment)
+    .ok_or_else(invalid)?;
+    let digest = ContentHash::from_hex(hex).map_err(|_| invalid())?;
+    Ok(ObjectKey::from_parts(namespace, digest))
+}
+
+/// An integrity failure is `InvalidData`, which the cache reads as a corrupt
+/// entry; everything else keeps a kind the cache leaves alone.
+fn tier_io_error(error: StoreError) -> std::io::Error {
+    let kind = match &error {
+        StoreError::Corrupt { .. }
+        | StoreError::HashMismatch { .. }
+        | StoreError::TooLarge { .. } => std::io::ErrorKind::InvalidData,
+        StoreError::Unsupported { .. } => std::io::ErrorKind::Unsupported,
+        StoreError::InvalidAddress(_) => std::io::ErrorKind::InvalidInput,
+        _ => std::io::ErrorKind::Other,
+    };
+    std::io::Error::new(kind, error)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RawCreate {
     Created,

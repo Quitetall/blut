@@ -105,7 +105,7 @@ The foundation (shared types, seams and a hidden CLI surface) is in.
 
 Generic command nodes: any host command as a plan node, `blut run`, `--keep-going`.
 
-Status: planned
+Status: in (hidden until the general runner ships); command-node caching is P143-cmd
 
 ### #138
 
@@ -135,7 +135,7 @@ Status: pause and unpause landed (P142-pause; `blut pause` and `blut unpause` ar
 
 A content-addressed node cache over inputs, toolchain and declared environment, with pluggable stores.
 
-Status: planned
+Status: keys over cache extras, pluggable store backends with a conformance suite, the tier on each hit, and quarantine of corrupt entries landed (P143-cache). Caching of command nodes (P143-cmd) and the S3 backend sidecar (P143-s3) are planned.
 
 ### #144
 

@@ -1,9 +1,704 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
 //! Client side of remote node execution over SSH (#144, P144-ssh).
+//!
+//! [`RemoteExecutor::run`] runs one plan node on an [`SshTarget`] through
+//! `blut node-exec` there (protocol: [`crate::ssh::protocol`]):
+//!
+//! 1. spawn `<blut_bin> node-exec` over the [`Transport`] (one `ssh` process,
+//!    no resident master);
+//! 2. send `hello` with this binary's code identity, then the request;
+//! 3. read the replies, skipping lines that are not protocol messages: a
+//!    `hello_ack` with another code identity refuses the node, naming both
+//!    digests; each `event` is re-emitted on the submitter's status hub (see
+//!    below); `result` or `error` ends the node;
+//! 4. close the remote's input (its end tells `node-exec` the client is done)
+//!    and wait for the process.
+//!
+//! Cancelling the token kills the child: the local `ssh` process dies, sshd
+//! closes the remote command's input, and `node-exec` cancels the node.
+//!
+//! Forwarded events carry the submitter's node index. The remote's own
+//! `stage_begin`, `stage_end`, `stage_failed`, `stage_skipped`,
+//! `stage_pruned`, `stage_upstream_failed` and `stage_placed` are not
+//! forwarded: the submitter's executor reports the node's begin, placement
+//! and outcome itself. Each `stage_held` reason without a host gets the
+//! target's host, so a remote hold reads `held by <rule>: ... on <host>`.
+//!
+//! [`RemoteExecutor::probe`] asks `node-exec --probe` what the target's host
+//! admission says now about some needs, without taking a lease.
 
-/// Runs one plan node on a remote host. Filled in by P144-ssh.
-#[allow(dead_code)]
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufRead, BufReader};
+use tokio_util::sync::CancellationToken;
+
+use crate::framework::artifact::ArtifactContentId;
+use crate::framework::artifact_store::StoredArtifact;
+use crate::framework::execution::{ExecutionFailure, ExecutionFailureKind};
+use crate::framework::status::{StageEvent, StatusHub};
+use crate::ssh::protocol::{
+    self, ClientMsg, NodeExecRequest, ProbeReply, ProbeRequest, ProbeVerdict, RequestLine,
+    ServerMsg,
+};
+use crate::ssh::transport::{
+    self, ChildStdin, ProcessTransport, RemoteChild, SshTarget, Transport,
+};
+
+/// How long a probe may take, connection included, by default.
+const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a finished or killed child may take to exit before it is killed
+/// (again) and abandoned.
+const EXIT_GRACE: Duration = Duration::from_secs(10);
+/// How much of the remote's standard error an error message keeps.
+const STDERR_TAIL: usize = 2048;
+
+/// Runs plan nodes on remote hosts over SSH.
+#[allow(dead_code)] // read by P144-route
 pub(crate) struct RemoteExecutor {
-    _private: (),
+    transport: Arc<dyn Transport>,
+    targets: Vec<SshTarget>,
+    code_identity: String,
+    probe_timeout: Duration,
+}
+
+impl std::fmt::Debug for RemoteExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteExecutor")
+            .field("transport", &self.transport)
+            .field("targets", &self.targets)
+            .field("code_identity", &self.code_identity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A node that ran remotely: its output and where it ran.
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // read by P144-route
+pub(crate) struct NodeExecResult {
+    /// The node's output, with every backing byte.
+    pub output: StoredArtifact,
+    /// The output's content id.
+    pub content_id: ArtifactContentId,
+    /// The target's host.
+    pub host: String,
+}
+
+/// Why a remote node or probe did not succeed.
+#[derive(Debug, thiserror::Error)]
+#[allow(dead_code)] // read by P144-route
+pub(crate) enum RemoteExecError {
+    /// The process could not be started or talked to, or it ended without
+    /// an answer (ssh could not connect, `blut` is missing there, ...).
+    #[error("ssh host {host}: {message}")]
+    Transport {
+        /// The target's host.
+        host: String,
+        /// What happened, with the end of the remote's standard error.
+        message: String,
+    },
+    /// The remote answered something that is not the protocol.
+    #[error("ssh host {host}: node-exec protocol error: {message}")]
+    Protocol {
+        /// The target's host.
+        host: String,
+        /// What was wrong.
+        message: String,
+    },
+    /// The remote runs a different build.
+    #[error(
+        "ssh host {host} runs other code: code identity {remote} there, {local} here; \
+         run the same build on both"
+    )]
+    IdentityMismatch {
+        /// The target's host.
+        host: String,
+        /// This binary's code identity digest.
+        local: String,
+        /// The remote binary's code identity digest.
+        remote: String,
+    },
+    /// `node-exec` answered with an error: the node was refused, failed or
+    /// could not be set up there.
+    #[error("ssh host {host}: {message}")]
+    Remote {
+        /// The target's host.
+        host: String,
+        /// The remote's message.
+        message: String,
+    },
+    /// The node was cancelled here.
+    #[error("ssh host {host}: cancelled")]
+    Cancelled {
+        /// The target's host.
+        host: String,
+    },
+}
+
+#[allow(dead_code)] // read by P144-route
+impl RemoteExecError {
+    /// The failure the executor's retry and error paths understand. Only a
+    /// transport failure is retryable: another build or a refusal there
+    /// stays the same on the next attempt.
+    pub(crate) fn into_execution_failure(self) -> ExecutionFailure {
+        let message = self.to_string();
+        match self {
+            Self::Transport { .. } => ExecutionFailure::transport(message),
+            Self::Protocol { .. } => ExecutionFailure::protocol(message),
+            Self::IdentityMismatch { .. } => ExecutionFailure::new(
+                ExecutionFailureKind::Protocol,
+                "EXECUTION_IDENTITY_MISMATCH",
+                message,
+            ),
+            Self::Remote { .. } => {
+                ExecutionFailure::new(ExecutionFailureKind::Stage, "EXECUTION_REMOTE", message)
+            }
+            Self::Cancelled { .. } => {
+                ExecutionFailure::new(ExecutionFailureKind::Stage, "EXECUTION_CANCELLED", message)
+            }
+        }
+    }
+}
+
+#[allow(dead_code)] // read by P144-route
+impl RemoteExecutor {
+    /// Run nodes on `targets` through `transport`, as this binary's installed
+    /// code identity.
+    pub(crate) fn new(transport: Arc<dyn Transport>, targets: Vec<SshTarget>) -> Self {
+        Self {
+            transport,
+            targets,
+            code_identity: protocol::identity_hex(crate::framework::code_identity::current_digest()),
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
+        }
+    }
+
+    /// Run nodes on `targets` over real `ssh` (`$BLUT_SSH_PROGRAM`).
+    pub(crate) fn over_ssh(targets: Vec<SshTarget>) -> Self {
+        Self::new(Arc::new(ProcessTransport::from_env()), targets)
+    }
+
+    /// Present `code_identity` (a hex digest) instead of the installed one.
+    pub(crate) fn with_code_identity(mut self, code_identity: impl Into<String>) -> Self {
+        self.code_identity = code_identity.into();
+        self
+    }
+
+    /// Bound each probe by `timeout`.
+    pub(crate) fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_timeout = timeout;
+        self
+    }
+
+    /// The configured targets.
+    pub(crate) fn targets(&self) -> &[SshTarget] {
+        &self.targets
+    }
+
+    /// The configured target for `host`.
+    pub(crate) fn target(&self, host: &str) -> Option<&SshTarget> {
+        self.targets.iter().find(|target| target.host == host)
+    }
+
+    /// Run `request` on `target`, re-emitting its events on `status`. A
+    /// cancelled `cancel` kills the remote process and returns
+    /// [`RemoteExecError::Cancelled`].
+    pub(crate) async fn run(
+        &self,
+        target: &SshTarget,
+        request: &NodeExecRequest,
+        status: &StatusHub,
+        cancel: &CancellationToken,
+    ) -> Result<NodeExecResult, RemoteExecError> {
+        let host = target.host.clone();
+        let argv = vec![target.blut_bin.clone(), "node-exec".to_string()];
+        let mut session = Session::start(self.transport.as_ref(), target, &argv)?;
+        let outcome = self
+            .converse(target, request, status, cancel, &mut session)
+            .await;
+        let finished_ok = outcome.is_ok();
+        let (code, stderr) = session.finish(finished_ok).await;
+        outcome
+            .map_err(|err| match err {
+                RemoteExecError::Transport { host, message } => RemoteExecError::Transport {
+                    host,
+                    message: with_exit(message, code, &stderr),
+                },
+                other => other,
+            })
+            .map(|(output, content_id)| NodeExecResult {
+                output,
+                content_id,
+                host,
+            })
+    }
+
+    async fn converse(
+        &self,
+        target: &SshTarget,
+        request: &NodeExecRequest,
+        status: &StatusHub,
+        cancel: &CancellationToken,
+        session: &mut Session,
+    ) -> Result<(StoredArtifact, ArtifactContentId), RemoteExecError> {
+        let host = &target.host;
+        // A write that fails (the remote already gave up) is not the error to
+        // report: the remote's answer or its standard error says why.
+        if let Some(stdin) = session.stdin.as_mut() {
+            let hello = ClientMsg::Hello {
+                code_identity: self.code_identity.clone(),
+                protocol: protocol::PROTOCOL_VERSION,
+            };
+            if protocol::write_line(stdin, &hello).await.is_ok() {
+                let _ = protocol::write_line(stdin, &RequestLine::new(request)).await;
+            }
+        }
+        let mut buf = Vec::new();
+        loop {
+            let read = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(RemoteExecError::Cancelled { host: host.clone() });
+                }
+                read = protocol::read_line(&mut session.stdout, &mut buf) => read,
+            };
+            match read {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(RemoteExecError::Transport {
+                        host: host.clone(),
+                        message: "node-exec ended before the node's result".to_string(),
+                    });
+                }
+                Err(e) => {
+                    return Err(RemoteExecError::Protocol {
+                        host: host.clone(),
+                        message: e.to_string(),
+                    });
+                }
+            }
+            let Some(msg) = protocol::parse::<ServerMsg>(&buf) else {
+                tracing::debug!(host = %host, line = %String::from_utf8_lossy(&buf), "node-exec: skipping a non-protocol line");
+                continue;
+            };
+            match msg {
+                ServerMsg::HelloAck { code_identity } => {
+                    if code_identity != self.code_identity {
+                        return Err(RemoteExecError::IdentityMismatch {
+                            host: host.clone(),
+                            local: self.code_identity.clone(),
+                            remote: code_identity,
+                        });
+                    }
+                }
+                ServerMsg::Event { event } => {
+                    if let Some(event) = localize(event, request.node_idx, host) {
+                        status.emit(event);
+                    }
+                }
+                ServerMsg::Result { output, content_id } => {
+                    if output.manifest.content_id != content_id {
+                        return Err(RemoteExecError::Protocol {
+                            host: host.clone(),
+                            message: format!(
+                                "result content id {content_id} does not match its output's {}",
+                                output.manifest.content_id
+                            ),
+                        });
+                    }
+                    return Ok((output, content_id));
+                }
+                ServerMsg::Error { message } => {
+                    return Err(RemoteExecError::Remote {
+                        host: host.clone(),
+                        message,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Ask `target`'s host admission about `request` now. Holds without a
+    /// host get the target's host.
+    pub(crate) async fn probe(
+        &self,
+        target: &SshTarget,
+        request: &ProbeRequest,
+    ) -> Result<ProbeVerdict, RemoteExecError> {
+        let host = target.host.clone();
+        let argv = vec![
+            target.blut_bin.clone(),
+            "node-exec".to_string(),
+            "--probe".to_string(),
+        ];
+        let mut session = Session::start(self.transport.as_ref(), target, &argv)?;
+        let asked = async {
+            if let Some(mut stdin) = session.stdin.take() {
+                let _ = protocol::write_line(&mut stdin, request).await;
+            }
+            let mut buf = Vec::new();
+            loop {
+                match protocol::read_line(&mut session.stdout, &mut buf).await {
+                    Ok(true) => {
+                        if let Some(reply) = protocol::parse::<ProbeReply>(&buf) {
+                            return Ok(reply);
+                        }
+                    }
+                    Ok(false) => {
+                        return Err(RemoteExecError::Transport {
+                            host: host.clone(),
+                            message: "node-exec --probe ended without a reply".to_string(),
+                        });
+                    }
+                    Err(e) => {
+                        return Err(RemoteExecError::Protocol {
+                            host: host.clone(),
+                            message: e.to_string(),
+                        });
+                    }
+                }
+            }
+        };
+        let reply = match tokio::time::timeout(self.probe_timeout, asked).await {
+            Ok(reply) => reply,
+            Err(_) => Err(RemoteExecError::Transport {
+                host: host.clone(),
+                message: format!(
+                    "node-exec --probe gave no reply within {:?}",
+                    self.probe_timeout
+                ),
+            }),
+        };
+        let (code, stderr) = session.finish(reply.is_ok()).await;
+        let reply = reply.map_err(|err| match err {
+            RemoteExecError::Transport { host, message } => RemoteExecError::Transport {
+                host,
+                message: with_exit(message, code, &stderr),
+            },
+            other => other,
+        })?;
+        if reply.code_identity != self.code_identity {
+            return Err(RemoteExecError::IdentityMismatch {
+                host,
+                local: self.code_identity.clone(),
+                remote: reply.code_identity,
+            });
+        }
+        Ok(match reply.verdict {
+            ProbeVerdict::Hold { hold } => ProbeVerdict::Hold {
+                hold: hold
+                    .into_iter()
+                    .map(|reason| stamp_host(reason, &host))
+                    .collect(),
+            },
+            other => other,
+        })
+    }
+}
+
+/// One remote process and its streams.
+struct Session {
+    child: Box<dyn RemoteChild>,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<transport::ChildOutput>,
+    stderr: Option<tokio::task::JoinHandle<String>>,
+}
+
+impl Session {
+    fn start(
+        transport: &dyn Transport,
+        target: &SshTarget,
+        argv: &[String],
+    ) -> Result<Self, RemoteExecError> {
+        let failed = |message: String| RemoteExecError::Transport {
+            host: target.host.clone(),
+            message,
+        };
+        let mut child = transport
+            .spawn(target, argv)
+            .map_err(|e| failed(format!("{e:#}")))?;
+        let stdin = child.stdin();
+        let stdout = child
+            .stdout()
+            .ok_or_else(|| failed("the remote process has no standard output".into()))?;
+        let stderr = child
+            .stderr()
+            .map(|stderr| tokio::spawn(transport::read_tail(stderr, STDERR_TAIL)));
+        Ok(Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            stderr,
+        })
+    }
+
+    /// Close the remote's input and wait for it to exit; kill it first
+    /// unless the conversation finished, and kill it anyway if it does not
+    /// exit in time. The exit code (if any) and the end of its standard error.
+    async fn finish(mut self, finished: bool) -> (Option<i32>, String) {
+        drop(self.stdin.take());
+        if !finished && let Err(e) = self.child.kill() {
+            tracing::debug!("node-exec: kill: {e}");
+        }
+        let code = match tokio::time::timeout(EXIT_GRACE, self.child.wait()).await {
+            Ok(Ok(code)) => code,
+            Ok(Err(e)) => {
+                tracing::debug!("node-exec: wait: {e}");
+                None
+            }
+            Err(_) => {
+                let _ = self.child.kill();
+                tokio::time::timeout(EXIT_GRACE, self.child.wait())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+            }
+        };
+        drain(&mut self.stdout).await;
+        let stderr = match self.stderr.take() {
+            Some(task) => tokio::time::timeout(EXIT_GRACE, task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        (code, stderr)
+    }
+}
+
+/// Read what is left of `stdout` (bounded), so the writer never blocks on a
+/// full pipe while it exits.
+async fn drain<R: AsyncBufRead + Unpin>(stdout: &mut R) {
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while matches!(protocol::read_line(stdout, &mut buf).await, Ok(true)) {}
+    })
+    .await;
+}
+
+fn with_exit(message: String, code: Option<i32>, stderr: &str) -> String {
+    let mut out = message;
+    match code {
+        Some(code) => out.push_str(&format!(" (exit {code})")),
+        None => out.push_str(" (no exit code)"),
+    }
+    if !stderr.is_empty() {
+        out.push_str(": ");
+        out.push_str(stderr);
+    }
+    out
+}
+
+fn stamp_host(
+    reason: blut_types::admission::HoldReason,
+    host: &str,
+) -> blut_types::admission::HoldReason {
+    if reason.host.is_some() {
+        reason
+    } else {
+        reason.with_host(host)
+    }
+}
+
+/// `event` as the submitter reports it for node `node_idx` placed on `host`,
+/// or `None` when the submitter's executor reports it itself.
+fn localize(event: StageEvent, node_idx: u32, host: &str) -> Option<StageEvent> {
+    use StageEvent::*;
+    Some(match event {
+        StageBegin { .. }
+        | StageEnd { .. }
+        | StageSkipped { .. }
+        | StageFailed { .. }
+        | StagePruned { .. }
+        | StageUpstreamFailed { .. }
+        | StagePlaced { .. } => return None,
+        StageIoConfigured {
+            stage_name,
+            profile,
+            ..
+        } => StageIoConfigured {
+            node_idx,
+            stage_name,
+            profile,
+        },
+        StageBlocked {
+            stage_name,
+            resource,
+            ..
+        } => StageBlocked {
+            node_idx,
+            stage_name,
+            resource,
+        },
+        StageStep {
+            stage_name, update, ..
+        } => StageStep {
+            node_idx,
+            stage_name,
+            update,
+        },
+        StepGap { dropped } => StepGap { dropped },
+        Telemetry { record } => Telemetry { record },
+        StageRetrying {
+            stage_name,
+            attempt,
+            max_attempts,
+            error,
+            backoff_ms,
+            ..
+        } => StageRetrying {
+            node_idx,
+            stage_name,
+            attempt,
+            max_attempts,
+            error,
+            backoff_ms,
+        },
+        StageCheckpoint {
+            stage_name,
+            attempt,
+            action,
+            step,
+            detail,
+            ..
+        } => StageCheckpoint {
+            node_idx,
+            stage_name,
+            attempt,
+            action,
+            step,
+            detail,
+        },
+        StageHeld {
+            stage_name, hold, ..
+        } => StageHeld {
+            node_idx,
+            stage_name,
+            hold: hold
+                .into_iter()
+                .map(|reason| stamp_host(reason, host))
+                .collect(),
+        },
+        StageAdmitted {
+            stage_name,
+            waited_ms,
+            grant,
+            ..
+        } => StageAdmitted {
+            node_idx,
+            stage_name,
+            waited_ms,
+            grant,
+        },
+        StagePaused {
+            stage_name, reason, ..
+        } => StagePaused {
+            node_idx,
+            stage_name,
+            reason,
+        },
+        StageResumed {
+            stage_name,
+            paused_ms,
+            ..
+        } => StageResumed {
+            node_idx,
+            stage_name,
+            paused_ms,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blut_types::admission::{HoldKind, HoldReason};
+
+    #[test]
+    fn events_take_the_submitters_node_index_and_holds_the_host() {
+        let held = localize(
+            StageEvent::StageHeld {
+                node_idx: 0,
+                stage_name: "s".into(),
+                hold: vec![
+                    HoldReason::new("a", HoldKind::Ambient),
+                    HoldReason::new("b", HoldKind::Ambient).with_host("elsewhere"),
+                ],
+            },
+            9,
+            "gpu-box",
+        );
+        match held {
+            Some(StageEvent::StageHeld { node_idx, hold, .. }) => {
+                assert_eq!(node_idx, 9);
+                assert_eq!(hold[0].host.as_deref(), Some("gpu-box"));
+                assert_eq!(hold[1].host.as_deref(), Some("elsewhere"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            localize(
+                StageEvent::StageFailed {
+                    node_idx: 0,
+                    stage_name: "s".into(),
+                    error: "e".into(),
+                    failure: None,
+                },
+                9,
+                "h"
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            localize(
+                StageEvent::StageStep {
+                    node_idx: 0,
+                    stage_name: "s".into(),
+                    update: serde_json::json!({"loss": 1}),
+                },
+                4,
+                "h"
+            ),
+            Some(StageEvent::StageStep { node_idx: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn errors_map_to_execution_failures() {
+        let host = || "h".to_string();
+        let transport = RemoteExecError::Transport {
+            host: host(),
+            message: "m".into(),
+        }
+        .into_execution_failure();
+        assert!(transport.retryable);
+        let mismatch = RemoteExecError::IdentityMismatch {
+            host: host(),
+            local: "a".into(),
+            remote: "b".into(),
+        }
+        .into_execution_failure();
+        assert!(mismatch.message.contains('a') && mismatch.message.contains('b'));
+        assert!(!mismatch.retryable);
+        assert_eq!(mismatch.code, "EXECUTION_IDENTITY_MISMATCH");
+        let remote = RemoteExecError::Remote {
+            host: host(),
+            message: "stage failed".into(),
+        }
+        .into_execution_failure();
+        assert!(!remote.retryable);
+        assert_eq!(remote.code, "EXECUTION_REMOTE");
+    }
+
+    #[test]
+    fn transport_errors_carry_the_exit_and_stderr() {
+        assert_eq!(
+            with_exit("ended".into(), Some(255), "Permission denied (publickey)."),
+            "ended (exit 255): Permission denied (publickey)."
+        );
+        assert_eq!(with_exit("ended".into(), None, ""), "ended (no exit code)");
+    }
 }
