@@ -106,6 +106,9 @@ cpu = 8
 
 [[rules]]
 name = "load"
+metric = "load1"
+cmp = "<="
+limit = 4
 
 [hosts.peer]
 address = "peer.example"

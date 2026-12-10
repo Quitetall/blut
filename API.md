@@ -689,7 +689,7 @@ that hold nodes back (docs/GENERAL_RUNNER.md, Rules).
 - `broker::gpu`: `largest_compute_app_mib`, `gpu_used_mib` and the pure
   parser `parse_largest_mib`.
 - `config::broker::rules::RulesConfig`: `new`, `rules`, `is_empty`,
-  `checked` (an error naming each incomplete rule).
+  `checked` (always `Ok`: loading rejects an incomplete rule).
 - CLI (hidden): `blut queue rules [--explain] [--eval] [--all] [--class C]
   [--json] [--readings FILE]`; `--eval` exits 1 when a rule holds.
 

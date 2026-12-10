@@ -1255,7 +1255,6 @@ fn unix_ms() -> Option<u64> {
 
 /// The rules layer for this host, when `broker.toml` declares rules. It reads
 /// the file `$BLUT_ADMISSION_READINGS` names when that is set, else the host.
-/// An incomplete rule makes every node fail with a message naming it.
 pub fn admission(cfg: &BrokerConfig) -> Option<Arc<dyn HostAdmission>> {
     if cfg.rules.is_empty() {
         return None;

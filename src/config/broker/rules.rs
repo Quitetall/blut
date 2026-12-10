@@ -14,10 +14,9 @@
 //! ```
 //!
 //! Loading rejects, naming the rule, an unknown key, an unknown metric, a
-//! value of the wrong type, a duplicate name, an empty command and a zero
-//! command timeout. A rule without `metric`, `cmp` or `limit` still loads,
-//! but is incomplete: [`RulesConfig::checked`] fails naming it, so the rules
-//! layer refuses every node and `blut queue rules` fails until it is fixed.
+//! value of the wrong type, a duplicate name, an empty command, a zero
+//! command timeout and an incomplete rule (one without `metric`, `cmp` or
+//! `limit`; the message names each missing key).
 
 use std::collections::BTreeSet;
 
@@ -32,17 +31,12 @@ use crate::broker::rules::{Cmp, Credit, Limit, Metric, OnUnreadable, Rule};
 #[derive(Debug, Clone, Default)]
 pub struct RulesConfig {
     rules: Vec<Rule>,
-    /// One message per incomplete rule.
-    incomplete: Vec<String>,
 }
 
 impl RulesConfig {
     /// A configuration of these rules.
     pub fn new(rules: Vec<Rule>) -> Self {
-        Self {
-            rules,
-            incomplete: Vec::new(),
-        }
+        Self { rules }
     }
 
     /// The complete rules, in file order.
@@ -52,19 +46,12 @@ impl RulesConfig {
 
     /// Whether `[[rules]]` declares nothing at all.
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty() && self.incomplete.is_empty()
+        self.rules.is_empty()
     }
 
-    /// The rules, or an error naming every incomplete one.
+    /// The rules. Loading rejects an incomplete rule, so this is always `Ok`.
     pub fn checked(&self) -> Result<&[Rule], String> {
-        if self.incomplete.is_empty() {
-            Ok(&self.rules)
-        } else {
-            Err(format!(
-                "broker.toml [[rules]]: {}",
-                self.incomplete.join("; ")
-            ))
-        }
+        Ok(&self.rules)
     }
 }
 
@@ -111,12 +98,20 @@ impl<'de> Deserialize<'de> for RulesConfig {
                     "[[rules]] {label}: another rule has this name"
                 )));
             }
+            let missing: Vec<&str> = [
+                ("`metric`", draft.metric.is_none()),
+                ("`cmp`", draft.cmp.is_none()),
+                ("`limit`", draft.limit.is_none()),
+            ]
+            .into_iter()
+            .filter_map(|(key, absent)| absent.then_some(key))
+            .collect();
             let (Some(metric), Some(cmp), Some(limit)) = (draft.metric, draft.cmp, draft.limit)
             else {
-                config.incomplete.push(format!(
-                    "{label} is incomplete: it needs metric, cmp and limit"
-                ));
-                continue;
+                return Err(D::Error::custom(format!(
+                    "[[rules]] {label} is incomplete: missing {}",
+                    missing.join(", ")
+                )));
             };
             let mut rule = Rule::new(name, metric, cmp, limit)
                 .with_classes(draft.classes)
@@ -271,12 +266,18 @@ limit = 30.5
     }
 
     #[test]
-    fn an_incomplete_rule_loads_but_does_not_check() {
-        let cfg = parse("[[rules]]\nname = \"load\"\n").unwrap();
-        assert!(!cfg.is_empty());
-        assert!(cfg.rules().is_empty());
-        let err = cfg.checked().unwrap_err();
-        assert!(err.contains("rule `load` is incomplete"), "{err}");
+    fn an_incomplete_rule_is_rejected_naming_the_missing_keys() {
+        let err = parse("[[rules]]\nname = \"load\"\n").unwrap_err();
+        assert!(
+            err.contains("rule `load` is incomplete: missing `metric`, `cmp`, `limit`"),
+            "{err}"
+        );
+        let err =
+            parse("[[rules]]\nname = \"load\"\nmetric = \"load1\"\ncmp = \"<\"\n").unwrap_err();
+        assert!(
+            err.contains("rule `load` is incomplete: missing `limit`"),
+            "{err}"
+        );
     }
 
     #[test]
