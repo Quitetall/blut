@@ -855,8 +855,28 @@ answers the host's verdict without taking a lease. The protocol and every
 type behind it (`ssh`, `framework::remote_exec`) are crate-internal, so there
 is no new library surface; `docs/GENERAL_RUNNER.md` (SSH) has the details.
 
-Routing nodes to hosts (P144-route) and the P2P transport (P144-mesh): to be
-documented when they land.
+Mesh workers (P144-mesh, feature `p2p`). A mesh worker asks its own host's
+admission before it runs a task it accepted, as a node of a plan run on that
+host would. `MeshStageWorker` (the stage plane behind `--launcher p2p`) and
+`SharedCacheRunner` (the task frame behind `p2p node --dispatch-stage`) take
+`with_host_admission(Option<Arc<dyn HostAdmission>>)` and
+`with_queue_class(QueueClass)`. With no layer given, which is what `blut p2p
+node` does, the worker uses `broker::host_admission::configured()`, read at
+its first task, so the host's `broker.toml` rules and ledger apply; with no
+`broker.toml` nothing changes. The query is job `p2p-<task id>`, node 0, the
+stage's label, the needs a local run of the stage asks for (raised to what the
+signed manifest requests) and the worker's class (default `batch`; the
+submitter's launch class does not travel with a dispatch). The worker files
+the task, asks once, and withdraws it unless admitted. A hold goes back on the
+stage plane as a typed refusal carrying the `HoldReason`s, each naming the
+worker's host, and the worker's poll interval; the submitter offers the stage
+to its other peers and asks the held one again after that interval, until
+`--p2p-peer-wait` runs out, when the attempt fails as `EXECUTION_UNAVAILABLE`
+naming every hold. On the task frame a hold is an error naming the holds. An
+admitted task keeps its lease until it ends and runs as its class, on the GPU
+devices the lease granted.
+
+Routing nodes to hosts (P144-route): to be documented when it lands.
 
 ### Queue snapshot (#145)
 
