@@ -190,7 +190,10 @@ fn keys_outside_the_layout_are_invalid_input_and_foreign_objects_are_not_listed(
             format!("elsewhere/v1/artifacts/{hex}"),
         ] {
             client
-                .put(&Path::parse(foreign).unwrap(), PutPayload::from_static(b"x"))
+                .put(
+                    &Path::parse(foreign).unwrap(),
+                    PutPayload::from_static(b"x"),
+                )
                 .await
                 .unwrap();
         }
@@ -245,7 +248,10 @@ fn locations_parse_to_bucket_and_path() {
     assert_eq!(parsed("s3://bucket/runs/a/").path, "runs/a");
     assert_eq!(parsed(" s3://bucket/runs ").path, "runs");
     assert_eq!(parsed("s3://bucket/runs").redacted(), "s3://bucket/…");
-    assert_eq!(crate::location::join_prefix("runs/a", "cache"), "runs/a/cache");
+    assert_eq!(
+        crate::location::join_prefix("runs/a", "cache"),
+        "runs/a/cache"
+    );
     assert_eq!(crate::location::join_prefix("", "/cache/t/"), "cache/t");
     assert_eq!(crate::location::join_prefix("/runs/", ""), "runs");
 }
@@ -266,7 +272,9 @@ fn a_plain_http_endpoint_is_refused_unless_allowed() {
         )
     };
     for name in ["AWS_ENDPOINT", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3"] {
-        let error = open(&[(name, "http://127.0.0.1:9/")]).unwrap_err().to_string();
+        let error = open(&[(name, "http://127.0.0.1:9/")])
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("AWS_ALLOW_HTTP"), "{error}");
         assert!(error.contains("127.0.0.1:9"), "{error}");
         assert!(!error.contains(SENTINEL), "{error}");

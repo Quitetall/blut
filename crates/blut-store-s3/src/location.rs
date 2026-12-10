@@ -23,7 +23,10 @@ impl S3Location {
     pub(crate) fn parse(location: &str) -> anyhow::Result<Self> {
         let parsed = url::Url::parse(location.trim())
             .map_err(|error| anyhow!("the s3 store location is not a URL: {error}"))?;
-        if !parsed.scheme().eq_ignore_ascii_case(crate::S3Backend::SCHEME) {
+        if !parsed
+            .scheme()
+            .eq_ignore_ascii_case(crate::S3Backend::SCHEME)
+        {
             bail!("the s3 store serves s3://bucket[/prefix] locations only");
         }
         if !parsed.username().is_empty()

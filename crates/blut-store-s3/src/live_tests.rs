@@ -54,7 +54,10 @@ fn live_s3_conformance_then_cleanup() {
 fn exercise(scratch: &str) {
     let started = std::time::Instant::now();
     run_conformance(&S3Backend::new(), scratch).unwrap();
-    eprintln!("live S3 test: conformance passed in {:?}", started.elapsed());
+    eprintln!(
+        "live S3 test: conformance passed in {:?}",
+        started.elapsed()
+    );
 
     // Many sequential calls through one tier and its one runtime.
     let started = std::time::Instant::now();
@@ -96,7 +99,11 @@ fn remove_everything_under(scratch: &str) -> usize {
             client.delete(path).await.unwrap();
         }
         let left: Vec<_> = client.list(Some(&prefix)).try_collect().await.unwrap();
-        assert!(left.is_empty(), "{} objects left under the scratch prefix", left.len());
+        assert!(
+            left.is_empty(),
+            "{} objects left under the scratch prefix",
+            left.len()
+        );
         paths.len()
     })
 }

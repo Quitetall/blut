@@ -286,7 +286,12 @@ impl ProviderAdapter {
         }
     }
 
-    fn backend(&self, operation: &'static str, key: ObjectKey, error: object_store::Error) -> StoreError {
+    fn backend(
+        &self,
+        operation: &'static str,
+        key: ObjectKey,
+        error: object_store::Error,
+    ) -> StoreError {
         self.failed(operation, key, error.to_string())
     }
 }
