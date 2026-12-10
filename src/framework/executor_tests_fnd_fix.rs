@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! Executor tests for the general runner's FND-fix package (#146): a plan
+//! whose nodes declare needs, or are command nodes, runs under the parallel
+//! executor without `BLUT_EXECUTOR=parallel`.
+
+// The tests serialize on crate::TEST_ENV_LOCK, a std Mutex held across
+// `.await`; it is never contended by real async work.
+#![allow(clippy::await_holding_lock)]
+
+use super::*;
+use crate::commands::stage::{CommandGpuStage, CommandStage};
+use crate::framework::artifact::Artifact;
+use crate::framework::stage::Stage;
+use async_trait::async_trait;
+use blut_types::admission::ResourceNeeds;
+use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::path::Path;
+use std::time::Duration;
+
+/// Holds `crate::TEST_ENV_LOCK` with `BLUT_EXECUTOR` unset and
+/// `BLUT_ADMISSION_DIR` pointed at a fresh directory, restoring both on drop.
+struct Hermetic {
+    _admission: tempfile::TempDir,
+    saved: Vec<(&'static str, Option<OsString>)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Hermetic {
+    fn new() -> Self {
+        let lock = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let admission = tempfile::tempdir().unwrap();
+        let saved = ["BLUT_EXECUTOR", "BLUT_ADMISSION_DIR"]
+            .into_iter()
+            .map(|name| (name, std::env::var_os(name)))
+            .collect();
+        // SAFETY: TEST_ENV_LOCK serializes env mutation; restored on drop.
+        unsafe {
+            std::env::remove_var("BLUT_EXECUTOR");
+            std::env::set_var("BLUT_ADMISSION_DIR", admission.path());
+        }
+        Self {
+            _admission: admission,
+            saved,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for Hermetic {
+    fn drop(&mut self) {
+        for (name, value) in &self.saved {
+            // SAFETY: TEST_ENV_LOCK is still held (dropped after this).
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Tag(u32);
+
+impl Artifact for Tag {
+    const KIND: &'static str = "fnd-fix-test.tag";
+    const SCHEMA: u32 = 1;
+    const INLINE: bool = true;
+    fn content_hash(&self) -> ContentHash {
+        ContentHash::of_bytes(&self.0.to_le_bytes())
+    }
+    fn primary_path(&self) -> &Path {
+        Path::new("")
+    }
+    fn recompute_content_hash(&self) -> std::io::Result<ContentHash> {
+        Ok(self.content_hash())
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+struct NapArgs {
+    /// Keeps otherwise identical nodes distinct.
+    id: u32,
+    /// How long the stage runs.
+    run_ms: u64,
+}
+
+/// When each node ran: `(id, start, stop)`.
+static SPANS: std::sync::Mutex<Vec<(u32, Instant, Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// Sleeps for `run_ms` and records when.
+struct Nap;
+#[async_trait]
+impl Stage for Nap {
+    const NAME: &'static str = "fnd_fix_nap";
+    const SCHEMA: u32 = 1;
+    const RESOURCES: &'static [Resource] = &[];
+    const DETERMINISTIC: bool = false;
+    type Input = ();
+    type Output = Tag;
+    type Args = NapArgs;
+    async fn run(&self, _: &StageContext, _: (), args: &NapArgs) -> Result<Tag, StageError> {
+        let start = Instant::now();
+        tokio::time::sleep(Duration::from_millis(args.run_ms)).await;
+        SPANS.lock().unwrap().push((args.id, start, Instant::now()));
+        Ok(Tag(args.id))
+    }
+}
+
+fn plan_of(
+    nodes: Vec<(Arc<dyn StageDyn>, serde_json::Value)>,
+    needs: Vec<Option<ResourceNeeds>>,
+) -> CompiledPlan {
+    let mut plan =
+        CompiledPlan::from_erased_graph("fnd-fix", serde_json::Value::Null, nodes, vec![])
+            .unwrap();
+    for (node, needs) in plan.nodes.iter_mut().zip(needs) {
+        node.control.needs = needs;
+    }
+    plan
+}
+
+fn nap(id: u32, run_ms: u64) -> (Arc<dyn StageDyn>, serde_json::Value) {
+    (
+        Arc::new(Nap) as Arc<dyn StageDyn>,
+        serde_json::json!({ "id": id, "run_ms": run_ms }),
+    )
+}
+
+fn command_node(stage: Arc<dyn StageDyn>) -> (Arc<dyn StageDyn>, serde_json::Value) {
+    let args = serde_json::json!({
+        "node_id": "a",
+        "argv": ["true"],
+        "cwd": std::env::temp_dir(),
+    });
+    (stage, args)
+}
+
+#[test]
+fn needs_or_a_command_node_pick_the_parallel_executor() {
+    let _env = Hermetic::new();
+    let ctx = ExecCtx::new(PathBuf::from("/nonexistent-fnd-fix"));
+    let mode = |node: (Arc<dyn StageDyn>, serde_json::Value), needs: Option<ResourceNeeds>| {
+        auto_executor_mode(&plan_of(vec![node], vec![needs]), &ctx)
+    };
+    use PreparedExecutorMode::{Parallel, Sequential};
+    assert_eq!(mode(nap(0, 0), None), Sequential, "a plain node");
+    assert_eq!(
+        mode(nap(0, 0), Some(ResourceNeeds::new())),
+        Sequential,
+        "empty needs ask for nothing"
+    );
+    assert_eq!(
+        mode(nap(0, 0), Some(ResourceNeeds::new().with_cpu_millis(8000))),
+        Parallel,
+        "a cpu need"
+    );
+    assert_eq!(
+        mode(nap(0, 0), Some(ResourceNeeds::new().with_pool("disk", 1))),
+        Parallel,
+        "a pool need"
+    );
+    assert_eq!(
+        mode(command_node(Arc::new(CommandStage)), None),
+        Parallel,
+        "a command node"
+    );
+    assert_eq!(
+        mode(command_node(Arc::new(CommandGpuStage)), None),
+        Parallel,
+        "a command_gpu node"
+    );
+    // One such node anywhere in the plan is enough.
+    let mixed = plan_of(
+        vec![nap(0, 0), nap(1, 0)],
+        vec![None, Some(ResourceNeeds::new().with_cpu_millis(1000))],
+    );
+    assert_eq!(auto_executor_mode(&mixed, &ctx), Parallel);
+}
+
+#[tokio::test]
+async fn independent_nodes_with_needs_run_side_by_side() {
+    let _env = Hermetic::new();
+    SPANS.lock().unwrap().clear();
+    let jobs = tempfile::tempdir().unwrap();
+    let job_dir = jobs.path().join("job-fnd-fix-side-by-side");
+    std::fs::create_dir_all(&job_dir).unwrap();
+    let ctx = ExecCtx::new(job_dir).with_resource_limit(Resource::Cpu, 2);
+    let one_core = || Some(ResourceNeeds::new().with_cpu_millis(1000));
+    let plan = plan_of(vec![nap(0, 600), nap(1, 600)], vec![one_core(), one_core()]);
+    tokio::time::timeout(Duration::from_secs(30), execute_plan(plan, ctx))
+        .await
+        .expect("the plan finishes")
+        .expect("the plan runs");
+    let spans = std::mem::take(&mut *SPANS.lock().unwrap());
+    assert_eq!(spans.len(), 2, "{spans:?}");
+    let (a, b) = (spans[0], spans[1]);
+    assert!(
+        a.1 < b.2 && b.1 < a.2,
+        "two independent nodes that fit together overlap: {spans:?}"
+    );
+}

@@ -1588,6 +1588,23 @@ fn plan_requires_parallel(plan: &CompiledPlan, ctx: &ExecCtx) -> bool {
         || plan.has_condition_gates()
         || !plan.expansions().is_empty()
         || ctx.failure_policy == FailurePolicy::ContinueIndependent
+        || plan.nodes.iter().any(admission_sizes_node)
+}
+
+/// Whether admission, not plan order, should decide when `node` runs: it
+/// declares non-empty `needs`, or it is a command node (#137). The sequential
+/// executor would run such nodes one at a time even when the host has room
+/// for several.
+fn admission_sizes_node(node: &crate::framework::plan::PlanNode) -> bool {
+    use crate::commands::stage::{CommandGpuStage, CommandStage};
+    use crate::framework::stage::Stage;
+    let has_needs = node
+        .control
+        .needs
+        .as_ref()
+        .is_some_and(|needs| *needs != blut_types::admission::ResourceNeeds::default());
+    let name = node.stage.name();
+    has_needs || name == CommandStage::NAME || name == CommandGpuStage::NAME
 }
 
 fn auto_executor_mode(plan: &CompiledPlan, ctx: &ExecCtx) -> PreparedExecutorMode {
@@ -8938,6 +8955,9 @@ fn map_element_logical(parent_logical: &ContentHash, i: usize) -> ContentHash {
 #[cfg(test)]
 #[path = "executor_tests_fnd.rs"]
 mod executor_tests_fnd;
+#[cfg(test)]
+#[path = "executor_tests_fnd_fix.rs"]
+mod executor_tests_fnd_fix;
 #[cfg(test)]
 #[path = "executor_tests_gr137.rs"]
 mod executor_tests_gr137;
