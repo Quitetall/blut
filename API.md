@@ -635,9 +635,9 @@ Any host command as a plan node, and a TOML file of them as a plan
 - `commands::stage::{CommandStage, CommandGpuStage}`: stages `command` and
   `command_gpu`. Input `framework::upstream::Upstream` (any predecessors),
   output `commands::output::CommandOutput { exit_code, log_dir, outputs:
-  Vec<OutputFile { path, size, sha256 }> }` (kind `command_output`, schema
-  1). Nondeterministic, with the effect the spec declares; not cacheable
-  until P143-cmd.
+  Vec<OutputFile { path, size, sha256 }>, blobs: Vec<OutputBlob>, captured }`
+  (kind `command_output`, schema 2). Nondeterministic, with the effect the
+  spec declares; cached when the node declares outputs (Node cache (#143)).
 - `commands::stage::CommandExited { code }`: the source of a node's
   `StageError::Backend` when the command exits outside its success codes (a
   signal death on unix is `128 + signal`); `command_exit_code(&err)` finds
@@ -838,6 +838,32 @@ every build (it needed the `s3` feature before); a corrupt local entry is
 quarantined at lookup instead of being replaced at the next insert; a remote
 write-through to an existing key is no longer a logged conflict.
 
+Command nodes (P143-cmd): `command` and `command_gpu` set
+`RESOLVES_CACHE_EXTRAS`. Their `cache_extras` digests each `env` and
+`env_pass` value, each `toolchain` probe's stdout and each declared input;
+`cacheable` is true when the node declares outputs, its inputs exist, nothing
+is a glob pattern and every probe succeeded; `restore_on_hit` writes the
+captured outputs back atomically, checks each against its recorded SHA-256
+and writes `logs/<idx>-<stage>/cache_hit.json` (`{tier, restored}`).
+
+- `commands::output::OutputBlob { rel_path, mode, bytes }` (non-exhaustive;
+  `new(rel_path, mode, bytes)` normalises `mode` to `0o644` or `0o755`): one
+  captured output file, `rel_path` `/`-separated and relative to the node's
+  `cwd` (absolute for an output declared absolute). Its `Debug` prints the
+  byte count, not the bytes.
+- `CommandOutput.blobs` (sorted by path), `CommandOutput.captured` (false
+  when the outputs were over 256 MiB or held a symlink) and
+  `CommandOutput::with_blobs(blobs)`. In bincode a blob's bytes are one byte
+  string. `CommandOutput::SCHEMA` is 2. Its content hash is unchanged for an
+  output without blobs and covers each blob's path, mode and bytes otherwise;
+  its portable identity carries each blob's size and SHA-256, not its bytes.
+
+Behaviour changes: a command node that declares outputs is now cached; a
+glob pattern (`*`, `?`, `[`, `]`, `{`, `}`) in `inputs` or `outputs` fails
+the node when it starts, naming the deferral; the cache's manifest bound is
+272 MiB (it was 16 MiB), so an inline artifact of up to 256 MiB can be
+stored.
+
 ### Multi-host execution (#144)
 
 SSH transport (P144-ssh). `blut node-exec [--probe]` (hidden) runs one plan
@@ -855,8 +881,28 @@ answers the host's verdict without taking a lease. The protocol and every
 type behind it (`ssh`, `framework::remote_exec`) are crate-internal, so there
 is no new library surface; `docs/GENERAL_RUNNER.md` (SSH) has the details.
 
-Routing nodes to hosts (P144-route) and the P2P transport (P144-mesh): to be
-documented when they land.
+Mesh workers (P144-mesh, feature `p2p`). A mesh worker asks its own host's
+admission before it runs a task it accepted, as a node of a plan run on that
+host would. `MeshStageWorker` (the stage plane behind `--launcher p2p`) and
+`SharedCacheRunner` (the task frame behind `p2p node --dispatch-stage`) take
+`with_host_admission(Option<Arc<dyn HostAdmission>>)` and
+`with_queue_class(QueueClass)`. With no layer given, which is what `blut p2p
+node` does, the worker uses `broker::host_admission::configured()`, read at
+its first task, so the host's `broker.toml` rules and ledger apply; with no
+`broker.toml` nothing changes. The query is job `p2p-<task id>`, node 0, the
+stage's label, the needs a local run of the stage asks for (raised to what the
+signed manifest requests) and the worker's class (default `batch`; the
+submitter's launch class does not travel with a dispatch). The worker files
+the task, asks once, and withdraws it unless admitted. A hold goes back on the
+stage plane as a typed refusal carrying the `HoldReason`s, each naming the
+worker's host, and the worker's poll interval; the submitter offers the stage
+to its other peers and asks the held one again after that interval, until
+`--p2p-peer-wait` runs out, when the attempt fails as `EXECUTION_UNAVAILABLE`
+naming every hold. On the task frame a hold is an error naming the holds. An
+admitted task keeps its lease until it ends and runs as its class, on the GPU
+devices the lease granted.
+
+Routing nodes to hosts (P144-route): to be documented when it lands.
 
 ### Queue snapshot (#145)
 

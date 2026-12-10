@@ -282,7 +282,7 @@ Node keys:
 | `retry` | a number of attempts, or a `RetryPolicy` table |
 | `inputs`, `outputs` | paths relative to `cwd`; a missing input refuses the node, a missing output fails it |
 | `env`, `env_pass`, `cwd` | as in `[defaults]` |
-| `toolchain` | free-form names recorded with the node |
+| `toolchain` | probe commands, such as `rustc -Vv`, whose stdout is part of the node's cache key (see Cache) |
 | `label` | the display label (default: the command, cut to 80 characters) |
 | `effect` | `at_least_once` (default), `idempotent` or `at_most_once`; `pure` is refused |
 | `success_codes` | exit codes that count as success (default `[0]`) |
@@ -306,8 +306,8 @@ devices it was granted. `env_pass` values never reach the PlanSpec,
 `launch.json` or anything else `blut` writes. Each attempt writes
 `stdout.log`, `stderr.log`, `exit_code` and, when outputs are declared,
 `outputs.json` (path, size and SHA-256 of each) under
-`logs/<idx>-<stage>/attempt-<n>/`. Command nodes are not cached yet
-(P143-cmd).
+`logs/<idx>-<stage>/attempt-<n>/`. A node that declares outputs is cached
+(see Cache).
 
 A failed node in a file stops only the nodes that depend on it: each reports
 `stage_upstream_failed` (`upstream_failed` in `blut dag`), the other branches
@@ -682,6 +682,47 @@ hashes matching. A corrupt local entry is moved to
 can be deleted at any time. A corrupt remote entry is deleted if the store
 allows it. The node then runs and publishes a fresh entry. The log line is
 `quarantined corrupt cache entry <id>`, without the payload.
+
+#### Command nodes
+
+A command node is cached when it declares `outputs`, every declared input
+exists, no input or output is a glob pattern (globs are not supported yet)
+and every `toolchain` probe succeeds; `cache = "never"` turns it off. Before
+the lookup the node resolves its extras:
+
+- `env`: a digest of each `env` value and each `env_pass` value, by name. An
+  `env_pass` variable that is not set keys as `unset`. Other variables of the
+  caller's environment (`PATH`, `HOME`, `LANG`) are not keyed: declare a
+  variable that changes the result.
+- `toolchain`: the SHA-256 of each probe's stdout. A probe is split on
+  whitespace and run without a shell, in the node's `cwd` with its
+  environment, for at most 60 s. Its result is reused within one `blut`
+  process while the command line, directory, environment and the program
+  file (size and modification time) stay the same. A probe that fails or
+  exits non-zero makes the node uncacheable, with a warning.
+- `input_digests`: the SHA-256 of each declared input file. A directory is
+  walked in sorted order, hashing each entry's relative path, type and
+  content; a symlink inside it is hashed as its target and not followed.
+
+The node's spec is its args, so its command, `cwd`, node id and declared
+paths are part of the key as well: a checkout at another path, or a renamed
+node, is another key.
+
+After the command exits, its outputs are captured into the node's output
+(`CommandOutput.blobs`: path, mode `0o644` or `0o755`, bytes; sorted by
+path) when they total at most 256 MiB and hold no symlink. Larger outputs
+are recorded without bytes, and a hit on them runs the node again. On a hit
+every output is written back through a temp file and a rename, and checked
+against the SHA-256 recorded when it was produced; a file already holding the
+same bytes is left as it is. Any mismatch (a stale extra file in an output
+directory, say) runs the node instead. A hit writes
+`logs/<idx>-<stage>/cache_hit.json`, `{"tier": "local" | "remote",
+"restored": <files>}`.
+
+`blut run` uses the job's own cache and `BLUT_REMOTE_CACHE`, so a second
+`blut run` of the same file hits only through a remote tier; `blut plan run
+SPEC --shared-cache` (with the PlanSpec from `blut run FILE --dry-run`) uses
+the global cache.
 
 ### SSH
 
