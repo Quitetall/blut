@@ -1,0 +1,22 @@
+{
+  "schema": "blut.ledger.ticket/v1",
+  "job_id": "20261201-101000-000000003",
+  "node_idx": 1,
+  "stage": "command",
+  "label": "sweep b",
+  "class": "batch",
+  "needs": {
+    "cpu_millis": 1000
+  },
+  "enqueued_ms": 1796119890800,
+  "pid": 4244,
+  "boot_id": "boot-1",
+  "host": "builder-1",
+  "holds": [
+    {
+      "rule": "paused",
+      "kind": "paused",
+      "reason": "maintenance"
+    }
+  ]
+}

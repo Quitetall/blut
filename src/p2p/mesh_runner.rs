@@ -29,11 +29,25 @@
 //! way ([`dispatch_stage`]). A shared store still works and skips the transfer:
 //! an object already in the store is never fetched.
 //!
+//! **The worker host's admission (#144).** Like the stage-plane worker
+//! ([`MeshStageWorker`](crate::p2p::mesh_exec::MeshStageWorker)), the runner
+//! asks its host's admission whether a verified task may start before it
+//! fetches or runs anything: the layer
+//! [`SharedCacheRunner::with_host_admission`] names, else the layers the
+//! host's `broker.toml` configures, read at the first task. A hold fails the
+//! task with an error naming every hold reason and this host (the task frame
+//! carries it as text), and nothing stays filed; an admitted task holds its
+//! lease, and runs on the GPU devices the lease granted, until its output is
+//! published.
+//!
 //! [`publish_input`]: SharedCacheRunner::publish_input
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use blut_types::admission::QueueClass;
+
+use crate::broker::host_admission::HostAdmission;
 use crate::error::TrainError;
 use crate::framework::artifact::ArtifactContentId;
 use crate::framework::artifact_store::StoredArtifact;
@@ -44,6 +58,7 @@ use crate::framework::stage::{ErasedArtifact, StageContext};
 use crate::p2p::bundle::{self, BlobDir};
 use crate::p2p::crypto::{KeyPair, verify};
 use crate::p2p::dispatch::DispatchPolicy;
+use crate::p2p::mesh_exec::{WorkerAdmission, WorkerVerdict};
 use crate::p2p::node::{MeshNode, MeshTaskRunner, TaskOrigin};
 use crate::p2p::objects::MeshObjects;
 use crate::p2p::peer::PeerId;
@@ -65,6 +80,8 @@ pub struct SharedCacheRunner {
     /// When set, an input missing from `store` is fetched from the task's
     /// origin peer over the mesh.
     objects: Option<Arc<MeshObjects>>,
+    /// The worker host's admission (#144).
+    admission: WorkerAdmission,
 }
 
 impl SharedCacheRunner {
@@ -84,6 +101,7 @@ impl SharedCacheRunner {
             policy,
             coordinator_verifying,
             objects: None,
+            admission: WorkerAdmission::new(),
         }
     }
 
@@ -91,6 +109,23 @@ impl SharedCacheRunner {
     /// `objects` (which should wrap the same store).
     pub fn with_mesh_objects(mut self, objects: Arc<MeshObjects>) -> Self {
         self.objects = Some(objects);
+        self
+    }
+
+    /// Ask `host` whether each verified task may start (#144). With `None`
+    /// (the default) the runner asks the layers this host's `broker.toml`
+    /// configures ([`configured`](crate::broker::host_admission::configured)),
+    /// read at its first task; with no `broker.toml` there are none and every
+    /// task starts as before.
+    pub fn with_host_admission(mut self, host: Option<Arc<dyn HostAdmission>>) -> Self {
+        self.admission.set_layer(host);
+        self
+    }
+
+    /// Ask the host's admission as `class` (default `batch`: the dispatcher's
+    /// launch class does not travel with a task).
+    pub fn with_queue_class(mut self, class: QueueClass) -> Self {
+        self.admission.set_class(class);
         self
     }
 
@@ -202,6 +237,37 @@ impl SharedCacheRunner {
             )));
         }
 
+        // 3b. The worker host's own admission (#144): its rules and ledger
+        //     decide whether the task starts now. The lease lives until this
+        //     function returns, after the output is published.
+        let query = self.admission.query(&*stage, &task);
+        let needs = query.needs.clone();
+        let refused = |message: String| {
+            tracing::info!(
+                "mesh runner: task {} from {}: {message}",
+                task.task_id,
+                task.coordinator_id.short()
+            );
+            TrainError::other(message)
+        };
+        let host_lease = match self.admission.admit(query).await {
+            WorkerVerdict::Admit(lease) => lease,
+            WorkerVerdict::Held { holds, .. } => {
+                return Err(refused(format!(
+                    "this worker's host admission holds stage '{}': {}",
+                    task.stage_name,
+                    crate::p2p::mesh_exec::hold_list(&holds)
+                )));
+            }
+            WorkerVerdict::Refused(message) => {
+                return Err(refused(format!(
+                    "this worker's host admission refuses stage '{}': {message}",
+                    task.stage_name
+                )));
+            }
+        };
+        let gpu_devices = crate::p2p::mesh_exec::granted_gpu_devices(host_lease.as_ref(), &needs);
+
         // 4. Per-task work dir (task_id validated safe above).
         let stage_dir = self.work_root.join(&task.task_id);
         std::fs::create_dir_all(&stage_dir)
@@ -258,12 +324,13 @@ impl SharedCacheRunner {
 
         // 6. Run the stage under the coordinator's deadline.
         let cache = Arc::new(CacheHandle::job_local(stage_dir.join(".cache")));
-        let ctx = StageContext::for_peer(
+        let mut ctx = StageContext::for_peer(
             stage_dir.clone(),
             stage_dir.clone(),
             cache,
             task.invocation_key,
         );
+        crate::p2p::mesh_exec::place_context(&mut ctx, self.admission.class(), gpu_devices);
         let started = std::time::Instant::now();
         let output =
             tokio::time::timeout(timeout, stage.run_erased(&ctx, input, task.args.clone()))
@@ -297,6 +364,8 @@ impl SharedCacheRunner {
             .put(ObjectKey::Artifact(output_content_id), out_bytes)
             .await
             .map_err(|e| TrainError::other(format!("publish output bundle: {e}")))?;
+        // The output is on the store: the task no longer holds the host.
+        drop(host_lease);
 
         // Best-effort cleanup of the work dir (the output is on the store now).
         let _ = std::fs::remove_dir_all(&stage_dir);

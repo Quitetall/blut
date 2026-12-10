@@ -7,7 +7,10 @@
 //!   environment, declared inputs and outputs, success codes and effect;
 //! - [`stage::CommandStage`] (`command`) and [`stage::CommandGpuStage`]
 //!   (`command_gpu`) run it under the host's containment backend;
-//! - [`output::CommandOutput`] is what a node produced;
+//! - [`output::CommandOutput`] is what a node produced, with the bytes of
+//!   its outputs when they are captured for the cache;
+//! - `cache` keys a node on its inputs, environment and toolchain, and
+//!   captures and restores its outputs (#143);
 //! - [`dag_file::lower_toml`] turns a command DAG file into a PlanSpec, which
 //!   `blut run FILE.toml` launches as `plan run` launches a PlanSpec.
 //!
@@ -15,6 +18,7 @@
 //! It is part of the engine build, so it leaves the registry's code identity
 //! (and so every cache key) unchanged.
 
+pub(crate) mod cache;
 pub mod dag_file;
 pub mod output;
 pub mod spec;

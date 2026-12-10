@@ -1,0 +1,40 @@
+{
+  "name": "nightly",
+  "nodes": [
+    {
+      "idx": 0,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "make test",
+      "needs": {
+        "cpu_millis": 2000,
+        "ram_bytes": 4294967296,
+        "pools": {
+          "licence": 1
+        }
+      }
+    },
+    {
+      "idx": 1,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "lint"
+    },
+    {
+      "idx": 2,
+      "stage_name": "fetch",
+      "args_summary": ""
+    },
+    {
+      "idx": 3,
+      "stage_name": "unpack",
+      "args_summary": ""
+    }
+  ],
+  "edges": [
+    {
+      "from": 2,
+      "to": 3
+    }
+  ]
+}
