@@ -1,0 +1,4 @@
+{"kind":"stage_begin","node_idx":0,"stage_name":"command","input_hash":"c90","at_ms":1796126465100}
+{"kind":"stage_held","node_idx":0,"stage_name":"command","hold":[{"rule":"load-high","kind":"ambient","resource":"load","current":14.2,"limit":8.0,"cmp":"<=","unit":"","reason":null,"host":null,"observed_unix_ms":1796126465280},{"rule":"queue.order","kind":"queue","resource":"queue","current":null,"limit":null,"cmp":"","unit":"","reason":"behind 0 higher-priority node(s)","host":null,"observed_unix_ms":null}],"at_ms":1796126465320}
+{"kind":"stage_admitted","node_idx":0,"stage_name":"command","waited_ms":1435100,"grant":{"cpu_millis":2000,"ram_bytes":4294967296},"at_ms":1796127900420}
+{"kind":"stage_end","node_idx":0,"stage_name":"command","content_id":"blake3:09dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","elapsed":{"secs":300,"nanos":0},"at_ms":1796128200420}

@@ -1,0 +1,7 @@
+{"kind":"stage_begin","node_idx":0,"stage_name":"command","input_hash":"b40","at_ms":1796126430100}
+{"kind":"stage_held","node_idx":0,"stage_name":"command","hold":[{"rule":"pool.build","kind":"pool","resource":"build","current":2.0,"limit":2.0,"cmp":"<=","unit":"","reason":"needs 1","host":null,"observed_unix_ms":null},{"rule":"queue.order","kind":"queue","resource":"queue","current":null,"limit":null,"cmp":"","unit":"","reason":"behind 1 higher-priority node(s)","host":null,"observed_unix_ms":null}],"at_ms":1796126430320}
+{"kind":"stage_admitted","node_idx":0,"stage_name":"command","waited_ms":405800,"grant":{"cpu_millis":4000,"ram_bytes":8589934592,"pools":{"build":1}},"at_ms":1796126836120}
+{"kind":"stage_end","node_idx":0,"stage_name":"command","content_id":"blake3:04bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","elapsed":{"secs":417,"nanos":0},"at_ms":1796127253120}
+{"kind":"stage_begin","node_idx":1,"stage_name":"command","input_hash":"t41","at_ms":1796127253170}
+{"kind":"stage_admitted","node_idx":1,"stage_name":"command","waited_ms":50,"grant":{"cpu_millis":2000,"ram_bytes":4294967296},"at_ms":1796127253440}
+{"kind":"stage_end","node_idx":1,"stage_name":"command","content_id":"blake3:04cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","elapsed":{"secs":95,"nanos":0},"at_ms":1796127348440}

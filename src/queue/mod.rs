@@ -107,6 +107,7 @@ pub fn snapshot_with(opts: SnapshotOptions) -> Result<QueueSnapshot> {
     for pool in crate::broker::ledger::pool_usage()? {
         snap = snap.with_pool(pool);
     }
+    crate::broker::estimate::fill_snapshot(&mut snap, now_ms);
     Ok(snap)
 }
 

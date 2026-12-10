@@ -1,0 +1,3 @@
+{"kind":"stage_begin","node_idx":0,"stage_name":"command","input_hash":"b10","at_ms":1796126400100}
+{"kind":"stage_admitted","node_idx":0,"stage_name":"command","waited_ms":100,"grant":{"cpu_millis":4000,"ram_bytes":8589934592,"pools":{"build":1}},"at_ms":1796126400420}
+{"kind":"stage_end","node_idx":0,"stage_name":"command","content_id":"blake3:01bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","elapsed":{"secs":418,"nanos":0},"at_ms":1796126818420}

@@ -1,0 +1,19 @@
+{
+  "name": "build-5",
+  "nodes": [
+    {
+      "idx": 0,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "cargo build",
+      "needs": {
+        "cpu_millis": 4000,
+        "ram_bytes": 8589934592,
+        "pools": {
+          "build": 1
+        }
+      }
+    }
+  ],
+  "edges": []
+}

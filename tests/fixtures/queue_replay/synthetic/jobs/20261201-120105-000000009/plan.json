@@ -1,0 +1,16 @@
+{
+  "name": "ci",
+  "nodes": [
+    {
+      "idx": 0,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "ci suite",
+      "needs": {
+        "cpu_millis": 2000,
+        "ram_bytes": 4294967296
+      }
+    }
+  ],
+  "edges": []
+}
