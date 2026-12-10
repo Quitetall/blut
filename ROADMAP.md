@@ -105,7 +105,7 @@ The foundation (shared types, seams and a hidden CLI surface) is in.
 
 Generic command nodes: any host command as a plan node, `blut run`, `--keep-going`.
 
-Status: planned
+Status: in (hidden until the general runner ships); command-node caching is P143-cmd
 
 ### #138
 
