@@ -2468,7 +2468,8 @@ const ADMISSION_RETRY_TICK: std::time::Duration = std::time::Duration::from_secs
 ///    semaphores, GPU, memory; `try_in_process`). A miss takes nothing, so a
 ///    node never holds some permits while it waits for others, and two nodes
 ///    whose needs cross cannot deadlock. Each resource the node waits on is
-///    reported with one `StageBlocked` per wait.
+///    reported with one `StageBlocked` per wait; without a host layer, a node
+///    that reported one emits `StageAdmitted` (no grant) when it is granted.
 /// 2. Only with every in-process permit in hand is the host layer asked; the
 ///    node is filed with the host once, at its first ask. Admit: the host lease
 ///    joins the in-process lease and the node runs. Hold: the in-process
@@ -2501,6 +2502,7 @@ async fn acquire_admission(
         .map(|layer| HostAsk::new(layer, request, env, idx, stage_name));
     let mut blocked: HashSet<Resource> = HashSet::new();
     let mut gpu_checked = false;
+    let asked = Instant::now();
     loop {
         // Registered before the try, so a release between the try and the
         // wait below still wakes this node.
@@ -2512,6 +2514,19 @@ async fn acquire_admission(
             match try_in_process(request, &env.resources, &env.gpu, &env.memory, false) {
                 Ok(mut lease) => {
                     let Some(host) = host.as_mut() else {
+                        // A wait that reported `StageBlocked` ends here. Say so,
+                        // or status readers keep the node blocked until it ends.
+                        // With a host layer the host's own `StageAdmitted` or
+                        // `StageHeld` does this.
+                        if !blocked.is_empty() {
+                            env.status.emit(StageEvent::StageAdmitted {
+                                node_idx: idx,
+                                stage_name: stage_name.to_string(),
+                                waited_ms: u64::try_from(asked.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                                grant: None,
+                            });
+                        }
                         lease.released = Some(env.admission_notify.clone());
                         return Ok(lease);
                     };

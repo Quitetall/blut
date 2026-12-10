@@ -3,7 +3,8 @@
 //! Executor tests for the general runner's FND-fix package (#146): a plan
 //! whose nodes declare needs, or are command nodes, runs under the parallel
 //! executor without `BLUT_EXECUTOR=parallel`; a pre-acquired lease wakes the
-//! nodes waiting for its permits when it is released.
+//! nodes waiting for its permits when it is released; and a node granted
+//! after an in-process wait reports `StageAdmitted`, so it folds as running.
 
 // The tests serialize on crate::TEST_ENV_LOCK, a std Mutex held across
 // `.await`; it is never contended by real async work.
@@ -307,5 +308,95 @@ async fn a_released_pre_acquired_lease_wakes_an_admission_waiter_at_once() {
     assert!(
         late < ADMISSION_RETRY_TICK / 2,
         "the waiter noticed the release {late:?} after it, not at once"
+    );
+}
+
+#[tokio::test]
+async fn an_in_process_wait_that_blocked_ends_with_stage_admitted() {
+    let _env = Hermetic::new();
+    let jobs = tempfile::tempdir().unwrap();
+    let ctx = ExecCtx::new(jobs.path().join("job-fnd-fix-admitted"))
+        .with_resource_limit(Resource::Cpu, 1);
+    let mut events = ctx.status.subscribe();
+    let env = node_env(ctx);
+    let request = one_cpu();
+
+    // Granted at once: no wait, so nothing to end.
+    let Ok(first) = acquire_admission(&request, &env, 0, "first").await else {
+        panic!("the idle permit is free");
+    };
+    let waiter = acquire_admission(&request, &env, 1, "waiter");
+    let release = async {
+        blocked(&mut events, 1).await;
+        drop(first);
+    };
+    let (granted, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(waiter, release)
+    })
+    .await
+    .expect("the waiter is granted");
+    assert!(granted.is_ok(), "the waiter is admitted");
+
+    let mut admitted = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let StageEvent::StageAdmitted {
+            node_idx, grant, ..
+        } = event
+        {
+            admitted.push((node_idx, grant));
+        }
+    }
+    assert_eq!(
+        admitted,
+        vec![(1, None)],
+        "only the node that waited reports its admission, with no host grant"
+    );
+}
+
+#[tokio::test]
+async fn a_node_admitted_after_an_in_process_wait_folds_as_running() {
+    let _env = Hermetic::new();
+    SPANS.lock().unwrap().clear();
+    let jobs = tempfile::tempdir().unwrap();
+    let job_dir = jobs.path().join("job-fnd-fix-fold");
+    std::fs::create_dir_all(&job_dir).unwrap();
+    let ctx = ExecCtx::new(job_dir.clone()).with_resource_limit(Resource::Cpu, 1);
+    let one_core = || Some(ResourceNeeds::new().with_cpu_millis(1000));
+    let plan = plan_of(vec![nap(0, 300), nap(1, 300)], vec![one_core(), one_core()]);
+    let graph = plan.graph_structure().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), execute_plan(plan, ctx))
+        .await
+        .expect("the plan finishes")
+        .expect("the plan runs");
+
+    let lines: Vec<String> = std::fs::read_to_string(job_dir.join("status.jsonl"))
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let line_of = |kind: &str, idx: u64| {
+        lines.iter().position(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            value["kind"] == kind && value["node_idx"] == idx
+        })
+    };
+    // The two nodes cannot share the one permit, so one of them waited.
+    let waiter = (0..2u64)
+        .find(|&idx| line_of("stage_blocked", idx).is_some())
+        .unwrap_or_else(|| panic!("one node waits for the permit: {lines:#?}"));
+    let end = line_of("stage_end", waiter).expect("the waiter ends");
+    let blocked_at = line_of("stage_blocked", waiter).unwrap();
+    let status = |upto: usize| {
+        crate::framework::graph::fold_job(&graph, &lines[..upto])[waiter as usize].status
+    };
+    assert_eq!(
+        status(blocked_at + 1),
+        Some(crate::framework::graph::NodeStatus::Blocked),
+        "the wait reads as blocked"
+    );
+    assert_eq!(
+        status(end),
+        Some(crate::framework::graph::NodeStatus::Running),
+        "once granted, the node reads as running before it ends: {lines:#?}"
     );
 }
