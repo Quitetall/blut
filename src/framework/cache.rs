@@ -72,7 +72,10 @@ use crate::framework::store_backend::RemoteTier;
 const CACHE_RECORD_VERSION: u16 = 1;
 /// Directory under a local cache root that corrupt entries are moved to.
 const QUARANTINE_DIR: &str = "quarantine";
-const MAX_CACHE_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+/// Bound on an artifact manifest. An inline artifact's payload is part of
+/// its manifest, and a command node's output carries up to 256 MiB of
+/// captured output bytes inline (#143), so the bound is 16 MiB above that.
+pub(crate) const MAX_CACHE_MANIFEST_BYTES: u64 = 272 * 1024 * 1024;
 const MAX_CACHE_RECORD_BYTES: u64 = 1024 * 1024;
 const MAX_CACHE_PROOF_BYTES: u64 = 1024 * 1024;
 
@@ -327,6 +330,19 @@ impl CacheHandle {
     /// executor's cold path removes the enclosing final stage directory before
     /// atomic promotion, so a failed lookup cannot poison a rerun.
     pub fn lookup(
+        &self,
+        key: InvocationKey,
+        stage: &dyn StageDyn,
+        into_stage_dir: &Path,
+    ) -> Option<CacheHit> {
+        let hit = self.lookup_tiers(key, stage, into_stage_dir);
+        if stage.resolves_cache_extras() {
+            note_hit_tier(into_stage_dir, hit.as_ref().map(|hit| hit.tier));
+        }
+        hit
+    }
+
+    fn lookup_tiers(
         &self,
         key: InvocationKey,
         stage: &dyn StageDyn,
@@ -1235,6 +1251,42 @@ pub struct CacheHit {
     pub content_id: ArtifactContentId,
     /// The tier that served the hit (#143), reported on `stage_skipped`.
     pub tier: CacheTier,
+}
+
+/// The tier of the last hit [`CacheHandle::lookup`] restored beneath each
+/// stage directory, for stages that resolve cache extras.
+fn hit_tiers() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, CacheTier>> {
+    static TIERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, CacheTier>>,
+    > = std::sync::OnceLock::new();
+    TIERS.get_or_init(Default::default)
+}
+
+/// Record (or, on a miss, forget) the tier of a lookup beneath `stage_dir`.
+fn note_hit_tier(stage_dir: &Path, tier: Option<CacheTier>) {
+    let mut tiers = hit_tiers()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match tier {
+        Some(tier) => {
+            tiers.insert(stage_dir.to_path_buf(), tier);
+        }
+        None => {
+            tiers.remove(stage_dir);
+        }
+    }
+}
+
+/// The tier that served the last [`CacheHandle::lookup`] hit restored beneath
+/// `stage_dir`, removed as it is read (#143). Recorded only for stages that
+/// resolve cache extras: the executor calls their `restore_on_hit` right
+/// after the lookup, with the same directory, and that hook has no other way
+/// to learn the tier (a command node writes it to `cache_hit.json`).
+pub(crate) fn take_hit_tier(stage_dir: &Path) -> Option<CacheTier> {
+    hit_tiers()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(stage_dir)
 }
 
 /// Which cache tier served a hit.
