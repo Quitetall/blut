@@ -27,6 +27,10 @@
 //!
 //! [`RemoteExecutor::probe`] asks `node-exec --probe` what the target's host
 //! admission says now about some needs, without taking a lease.
+//!
+//! An executor built with [`RemoteExecutor::named`] (from `[hosts.<name>]`,
+//! P144-route) reports each target by its configured name, in events, holds
+//! and errors alike, instead of by its ssh host.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,6 +63,9 @@ const STDERR_TAIL: usize = 2048;
 pub(crate) struct RemoteExecutor {
     transport: Arc<dyn Transport>,
     targets: Vec<SshTarget>,
+    /// The `[hosts.<name>]` each target was configured as, by position in
+    /// `targets` (#144, P144-route); empty when the targets are unnamed.
+    names: Vec<String>,
     code_identity: String,
     probe_timeout: Duration,
 }
@@ -68,6 +75,7 @@ impl std::fmt::Debug for RemoteExecutor {
         f.debug_struct("RemoteExecutor")
             .field("transport", &self.transport)
             .field("targets", &self.targets)
+            .field("names", &self.names)
             .field("code_identity", &self.code_identity)
             .finish_non_exhaustive()
     }
@@ -169,9 +177,50 @@ impl RemoteExecutor {
         Self {
             transport,
             targets,
+            names: Vec::new(),
             code_identity: protocol::identity_hex(crate::framework::code_identity::current_digest()),
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
         }
+    }
+
+    /// Run nodes on `named` targets (`[hosts.<name>]`, #144 P144-route)
+    /// through `transport`. Events, holds and errors then name a target by
+    /// its configured name, the name a node's `launch = "ssh:<name>"` uses.
+    pub(crate) fn named(transport: Arc<dyn Transport>, named: Vec<(String, SshTarget)>) -> Self {
+        let (names, targets) = named.into_iter().unzip();
+        Self {
+            names,
+            ..Self::new(transport, targets)
+        }
+    }
+
+    /// The target configured as `name`; for unnamed targets, the one whose
+    /// host is `name`.
+    pub(crate) fn by_name(&self, name: &str) -> Option<&SshTarget> {
+        if self.names.is_empty() {
+            return self.target(name);
+        }
+        self.names
+            .iter()
+            .position(|candidate| candidate == name)
+            .map(|at| &self.targets[at])
+    }
+
+    /// The name `target` was configured as, else its host.
+    pub(crate) fn name_of<'a>(&'a self, target: &'a SshTarget) -> &'a str {
+        self.targets
+            .iter()
+            .position(|candidate| candidate == target)
+            .and_then(|at| self.names.get(at))
+            .map_or(target.host.as_str(), String::as_str)
+    }
+
+    /// Every target with the name it reports under, in configured order.
+    pub(crate) fn named_targets(&self) -> Vec<(String, SshTarget)> {
+        self.targets
+            .iter()
+            .map(|target| (self.name_of(target).to_string(), target.clone()))
+            .collect()
     }
 
     /// Run nodes on `targets` over real `ssh` (`$BLUT_SSH_PROGRAM`).
@@ -211,9 +260,9 @@ impl RemoteExecutor {
         status: &StatusHub,
         cancel: &CancellationToken,
     ) -> Result<NodeExecResult, RemoteExecError> {
-        let host = target.host.clone();
+        let host = self.name_of(target).to_string();
         let argv = vec![target.blut_bin.clone(), "node-exec".to_string()];
-        let mut session = Session::start(self.transport.as_ref(), target, &argv)?;
+        let mut session = Session::start(self.transport.as_ref(), target, &host, &argv)?;
         let outcome = self
             .converse(target, request, status, cancel, &mut session)
             .await;
@@ -242,7 +291,7 @@ impl RemoteExecutor {
         cancel: &CancellationToken,
         session: &mut Session,
     ) -> Result<(StoredArtifact, ArtifactContentId), RemoteExecError> {
-        let host = &target.host;
+        let host = &self.name_of(target).to_string();
         // A write that fails (the remote already gave up) is not the error to
         // report: the remote's answer or its standard error says why.
         if let Some(stdin) = session.stdin.as_mut() {
@@ -326,13 +375,13 @@ impl RemoteExecutor {
         target: &SshTarget,
         request: &ProbeRequest,
     ) -> Result<ProbeVerdict, RemoteExecError> {
-        let host = target.host.clone();
+        let host = self.name_of(target).to_string();
         let argv = vec![
             target.blut_bin.clone(),
             "node-exec".to_string(),
             "--probe".to_string(),
         ];
-        let mut session = Session::start(self.transport.as_ref(), target, &argv)?;
+        let mut session = Session::start(self.transport.as_ref(), target, &host, &argv)?;
         let asked = async {
             if let Some(mut stdin) = session.stdin.take() {
                 let _ = protocol::write_line(&mut stdin, request).await;
@@ -409,10 +458,11 @@ impl Session {
     fn start(
         transport: &dyn Transport,
         target: &SshTarget,
+        host: &str,
         argv: &[String],
     ) -> Result<Self, RemoteExecError> {
         let failed = |message: String| RemoteExecError::Transport {
-            host: target.host.clone(),
+            host: host.to_string(),
             message,
         };
         let mut child = transport

@@ -63,6 +63,8 @@ pub(crate) struct LaunchOptions {
     pub(crate) gpu_via_ledger: bool,
     node_slice: Option<String>,
     pub(crate) resume_spec: Option<PlanSpec>,
+    /// The SSH hosts of `[hosts]` nodes may be placed on (#144).
+    remote: Option<Arc<crate::framework::remote_exec::RemoteExecutor>>,
 }
 
 /// `launch.json`: how a job was launched.
@@ -165,9 +167,11 @@ impl LaunchOptions {
     /// needs (`--needs` plus one slot of each `--pool`), the admission wait
     /// (`--wait`, else unlimited for interactive and 6 h for ci and batch),
     /// and what `broker.toml` configures: its admission layers, whether the
-    /// ledger takes over GPU exclusivity, and the class's slice. With no
-    /// `broker.toml` there is no host admission, so neither the class nor the
-    /// wait changes how the launch runs.
+    /// ledger takes over GPU exclusivity, the class's slice, and the SSH
+    /// hosts of `[hosts]` that nodes may be placed on (over `ssh`, or
+    /// `$BLUT_SSH_PROGRAM`). With no `broker.toml` there is no host admission
+    /// and no host, so neither the class nor the wait changes how the launch
+    /// runs.
     pub(crate) fn resolve(self) -> Result<Self> {
         use std::io::IsTerminal;
         let configured = crate::broker::host_admission::configured()
@@ -207,6 +211,20 @@ impl LaunchOptions {
         self.host_admission = configured.admission;
         self.gpu_via_ledger = configured.ledger_active;
         self.node_slice = crate::config::broker::pools::slice_for(cfg, class);
+        self.remote = if cfg.hosts.is_empty() {
+            None
+        } else {
+            let named = cfg.hosts.targets().map_err(|e| match &cfg.source {
+                Some(source) => anyhow!("{}: {e}", source.display()),
+                None => e,
+            })?;
+            Some(Arc::new(
+                crate::framework::remote_exec::RemoteExecutor::named(
+                    Arc::new(crate::ssh::transport::ProcessTransport::from_env()),
+                    named,
+                ),
+            ))
+        };
         Ok(self)
     }
 
@@ -228,6 +246,9 @@ impl LaunchOptions {
         }
         if self.node_slice.is_some() {
             ctx.node_slice = self.node_slice.clone();
+        }
+        if self.remote.is_some() {
+            ctx.remote = self.remote.clone();
         }
         ctx
     }
@@ -484,6 +505,57 @@ mod tests {
             .resolve_with(&cfg, none(), true)
             .unwrap();
         assert_eq!(interactive.node_slice, None);
+    }
+
+    #[test]
+    fn hosts_give_the_context_a_remote_executor() {
+        let cfg = broker("[hosts.gpu-box]\nssh = \"me@gpu-box.lan\"\nport = 2222\n[hosts.lab]\n");
+        let options = LaunchOptions::default()
+            .resolve_with(&cfg, none(), false)
+            .unwrap();
+        let ctx = options.apply(crate::framework::ExecCtx::new(std::path::PathBuf::from(
+            "/tmp/x",
+        )));
+        let remote = ctx.remote.expect("a remote executor");
+        let names: Vec<String> = remote
+            .named_targets()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["gpu-box", "lab"]);
+        let target = remote.by_name("gpu-box").unwrap();
+        assert_eq!(target.host, "gpu-box.lan");
+        assert_eq!(target.port, Some(2222));
+
+        let without = LaunchOptions::default()
+            .resolve_with(
+                &crate::config::broker::BrokerConfig::default(),
+                none(),
+                false,
+            )
+            .unwrap();
+        assert!(
+            without
+                .apply(crate::framework::ExecCtx::new(std::path::PathBuf::from(
+                    "/tmp/x"
+                )))
+                .remote
+                .is_none(),
+            "no [hosts], no remote executor"
+        );
+
+        let err = LaunchOptions::default()
+            .resolve_with(
+                &broker("[hosts.bad]\nssh = \"-oProxyCommand=x\"\n"),
+                none(),
+                false,
+            )
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("/etc/test/broker.toml") && err.contains("[hosts.bad]"),
+            "{err}"
+        );
     }
 
     #[test]

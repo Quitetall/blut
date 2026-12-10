@@ -756,6 +756,85 @@ every option up to `--` and runs the rest through `sh` on the same host. A
 real second host is checked by hand and recorded in
 `docs/DISTRIBUTED_VALIDATION.md` (P144-route).
 
+#### Placement
+
+A plan node's `launch` (a PlanSpec node field; `launch = ".."` in a command
+DAG TOML) says where it may run (P144-route):
+
+| `launch` | Where the node runs |
+|---|---|
+| none, `local` | this host, as before |
+| `ssh:h1,h2` | the first listed host whose own admission admits it now |
+| `auto` | this host if its admission would start the node now, else the first configured host that admits it now, else this host (in its local queue) |
+| `p2p` | a peer, through the p2p adapter (`--features p2p`); without a peer that takes it the node fails |
+
+The hosts are the `[hosts.<name>]` tables of the submitter's `broker.toml`:
+
+```toml
+[hosts.gpu-box]
+ssh = "me@gpu-box.lan"                # [user@]host; default: the table's name
+port = 2222                           # default: ssh's own configuration
+identity = "~/.ssh/id_ed25519"        # passed with -i; default: ssh's own
+blut_bin = "/home/me/.cargo/bin/blut" # default: blut on the remote PATH
+```
+
+A name is ASCII letters, digits, `.`, `_` and `-`. Unknown keys are an error,
+and so is a destination ssh could read as an option. `address` is read as
+another name for `ssh`.
+
+To place an `ssh:` node, the submitter asks each listed host in order with
+`node-exec --probe`, which takes no lease. The node goes to the first host
+that admits it. While none does, the node is held here: `stage_held` carries
+one reason per held host, with `kind: "host"`, the host's name, and the
+remote rule, reading and limit (`held by free_ram: 4G (limit >= 12G) on
+gpu-box`). An unreachable host holds the node with the rule `ssh`. The hosts
+are asked again every 5 seconds. That wait counts against `--wait`, and its
+clock starts at the first probe; `--wait 0` asks once, and a node still held
+fails with exit 75 and its holds. These fail the node instead of holding it:
+
+- a name that `broker.toml` does not configure, or no `[hosts]` at all;
+- a host that refuses the node;
+- a host that runs other code (its code identity differs).
+
+`auto` takes one round and never holds a node for a remote host. It first
+asks this host's own admission: the in-process envelope and, when a
+`broker.toml` is active, the host admission layer. If both would admit the
+node now, it runs here. Otherwise the configured hosts are asked in name
+order, and the node goes to the first that admits it, or stays here when
+none does.
+
+A node is placed on another host only when its data may leave this one. A
+node stays here under `auto`, and fails under `ssh:`, when its stage handles
+restricted data, its tenant is restricted, it is a training-I/O node, it is
+part of a fused chain, or a lease was taken for it in advance. An
+`any_upstream` stage other than a command that reads upstream artifacts
+cannot be sent yet. The remote host checks restricted data again itself.
+
+The executor emits `stage_placed` with `target: "ssh"` and the host's
+configured name when a node goes to a host, and with `target: "local"` when
+`auto` keeps it here. A node without `launch` emits none, as before. The
+job's graph snapshot gives each placed node its `host`. An SSH-placed node
+takes no local lease:
+the remote host's `broker.toml` admits it and runs it in that host's slice
+for its class. Its events stream back under the submitter's node index.
+Cancelling the plan, or passing its deadline, kills the `ssh` process, which
+cancels the node there. A failure on the remote host is a stage failure that
+the node's `retry` decides about. A transport failure is retryable.
+
+Outputs stay remote unless cached. The node's output artifact comes back
+byte for byte, and this host promotes and caches it like a local one.
+Everything else stays on the remote host: its job directory
+`<job_id>.n<node_idx>` there, with its logs and `status.jsonl`, and every
+file a command writes into its working directory. A command node's `cwd`
+names a path on the remote host. A later node that reads such a file needs
+shared storage, a cached output, or to run on that host too.
+
+`blut queue hosts` lists the configured hosts: name, ssh destination, port
+and remote blut. `--probe` adds each host's verdict for a node with `--needs
+SPEC` in `--class` (default `batch`): `admit`, `hold: <reasons>`,
+`refuse: <message>` or `error: <message>` (unreachable, other code). The
+probes run in parallel. `--json` prints the rows as JSON.
+
 ### Queue view
 
 To be written by P145-reader.

@@ -855,8 +855,25 @@ answers the host's verdict without taking a lease. The protocol and every
 type behind it (`ssh`, `framework::remote_exec`) are crate-internal, so there
 is no new library surface; `docs/GENERAL_RUNNER.md` (SSH) has the details.
 
-Routing nodes to hosts (P144-route) and the P2P transport (P144-mesh): to be
-documented when they land.
+Routing nodes to hosts (P144-route). A node's `launch` now places it: `ssh:h1,h2`
+on the first of those `[hosts.<name>]` of `broker.toml` whose own admission
+admits it (`node-exec --probe`), held here meanwhile with `kind: "host"`
+reasons that name the host and count against `--wait`; `auto` here when this
+host admits it now, else on the first host that does, else here; `p2p`
+through the p2p adapter. `stage_placed` reports `target` `ssh` with the host's
+name, or `local` for an `auto` node kept here; `GraphNode::host` shows it. The
+output artifact comes back and is promoted and cached here; everything else a
+remote node writes stays on that host. New public API:
+`config::broker::{HostsConfig, HostConfig}` (`BrokerConfig::hosts`, typed
+`[hosts.<name>] ssh, port, identity, blut_bin`; `address` is an alias of
+`ssh`), both `#[non_exhaustive]` with `new` and `with_*` builders. New
+command: `blut queue hosts [--probe] [--needs SPEC] [--class C] [--json]`.
+Behaviour change: an `ssh:` or `p2p` node fails, instead of running here,
+when it cannot go where its `launch` says (no `[hosts]`, an unknown host, a
+host that refuses it, restricted data, a build without `p2p`).
+`docs/GENERAL_RUNNER.md` (SSH, Placement) has the details.
+
+The P2P transport (P144-mesh): to be documented when it lands.
 
 ### Queue snapshot (#145)
 
