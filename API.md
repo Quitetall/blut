@@ -635,9 +635,9 @@ Any host command as a plan node, and a TOML file of them as a plan
 - `commands::stage::{CommandStage, CommandGpuStage}`: stages `command` and
   `command_gpu`. Input `framework::upstream::Upstream` (any predecessors),
   output `commands::output::CommandOutput { exit_code, log_dir, outputs:
-  Vec<OutputFile { path, size, sha256 }> }` (kind `command_output`, schema
-  1). Nondeterministic, with the effect the spec declares; not cacheable
-  until P143-cmd.
+  Vec<OutputFile { path, size, sha256 }>, blobs: Vec<OutputBlob>, captured }`
+  (kind `command_output`, schema 2). Nondeterministic, with the effect the
+  spec declares; cached when the node declares outputs (Node cache (#143)).
 - `commands::stage::CommandExited { code }`: the source of a node's
   `StageError::Backend` when the command exits outside its success codes (a
   signal death on unix is `128 + signal`); `command_exit_code(&err)` finds
@@ -837,6 +837,32 @@ Behaviour changes: a `file://` `BLUT_REMOTE_CACHE` opens `LocalDirBackend` in
 every build (it needed the `s3` feature before); a corrupt local entry is
 quarantined at lookup instead of being replaced at the next insert; a remote
 write-through to an existing key is no longer a logged conflict.
+
+Command nodes (P143-cmd): `command` and `command_gpu` set
+`RESOLVES_CACHE_EXTRAS`. Their `cache_extras` digests each `env` and
+`env_pass` value, each `toolchain` probe's stdout and each declared input;
+`cacheable` is true when the node declares outputs, its inputs exist, nothing
+is a glob pattern and every probe succeeded; `restore_on_hit` writes the
+captured outputs back atomically, checks each against its recorded SHA-256
+and writes `logs/<idx>-<stage>/cache_hit.json` (`{tier, restored}`).
+
+- `commands::output::OutputBlob { rel_path, mode, bytes }` (non-exhaustive;
+  `new(rel_path, mode, bytes)` normalises `mode` to `0o644` or `0o755`): one
+  captured output file, `rel_path` `/`-separated and relative to the node's
+  `cwd` (absolute for an output declared absolute). Its `Debug` prints the
+  byte count, not the bytes.
+- `CommandOutput.blobs` (sorted by path), `CommandOutput.captured` (false
+  when the outputs were over 256 MiB or held a symlink) and
+  `CommandOutput::with_blobs(blobs)`. In bincode a blob's bytes are one byte
+  string. `CommandOutput::SCHEMA` is 2. Its content hash is unchanged for an
+  output without blobs and covers each blob's path, mode and bytes otherwise;
+  its portable identity carries each blob's size and SHA-256, not its bytes.
+
+Behaviour changes: a command node that declares outputs is now cached; a
+glob pattern (`*`, `?`, `[`, `]`, `{`, `}`) in `inputs` or `outputs` fails
+the node when it starts, naming the deferral; the cache's manifest bound is
+272 MiB (it was 16 MiB), so an inline artifact of up to 256 MiB can be
+stored.
 
 ### Multi-host execution (#144)
 
