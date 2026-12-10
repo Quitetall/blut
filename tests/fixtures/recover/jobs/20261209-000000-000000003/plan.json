@@ -1,0 +1,23 @@
+{
+  "name": "running",
+  "nodes": [
+    {
+      "idx": 0,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "fetch"
+    },
+    {
+      "idx": 1,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "train"
+    }
+  ],
+  "edges": [
+    {
+      "from": 0,
+      "to": 1
+    }
+  ]
+}

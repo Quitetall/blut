@@ -1,0 +1,12 @@
+{
+  "name": "finished",
+  "nodes": [
+    {
+      "idx": 0,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "done"
+    }
+  ],
+  "edges": []
+}
