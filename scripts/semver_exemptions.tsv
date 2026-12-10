@@ -34,6 +34,8 @@ blut	0.3.0-alpha.1	struct_marked_non_exhaustive	struct HostedEvent
 # P142-pause
 
 # P143-cache
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field CacheHit.tier
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field CacheHandle.remote_tier
 
 # P141-history
 

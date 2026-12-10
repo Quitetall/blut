@@ -636,7 +636,52 @@ To be written by P142-durable.
 
 ### Cache
 
-To be written by P143-cache.
+A node's cache key is `sha256(stage name, schema, input hash, code identity,
+canonical args)`. A stage that sets `RESOLVES_CACHE_EXTRAS` also reports
+`NodeCacheExtras` before its lookup: environment variables, toolchain
+versions and input files, each as a digest. The executor folds their digest
+into the canonical args, so a change to any of them is a miss. Raw values
+never reach a key, the cache or a log: the stage hands over digests only.
+
+Downstream nodes see the change too when the node is nondeterministic,
+because a nondeterministic node passes on a fingerprint of its canonical
+args. A deterministic node passes on the content hash of its output instead,
+so when it reruns and produces the same bytes its downstream nodes stay
+cached.
+
+Tiers, searched in order:
+
+1. the global cache, with `--shared-cache`;
+2. the job's own cache;
+3. the remote tier named by `BLUT_REMOTE_CACHE`, if set.
+
+A remote hit is copied into the local write tier. `stage_skipped` says which
+kind of tier served the hit, in `tier`: `local` or `remote`.
+
+`BLUT_REMOTE_CACHE` picks a store backend by the scheme of its value:
+
+- a backend the binary registered for that scheme
+  (`Registry::register_store_backend`); store backends are registered in
+  code, never loaded at run time;
+- otherwise a plain path or `file://` URL opens a directory, keys under
+  `<path>/cache` (`cache/<tenant>` for a tenant);
+- otherwise `s3://bucket/prefix` uses the engine's built-in S3 support (feature
+  `s3`), with credentials from `AWS_*` only.
+
+The tier is probed once at launch, so an unreachable store fails the launch
+before any node runs. A backend is a `StoreBackend` that opens a
+`RemoteTier`, five calls over content-addressed keys.
+`store_backend::conformance::run_conformance` is its contract; a backend
+crate runs it from its own tests.
+
+A corrupt entry is a miss, never a wrong result. Every read is checked
+against its address: the invocation record must name its key, and the
+content object must name its content id and restore with its recomputed
+hashes matching. A corrupt local entry is moved to
+`<cache_root>/quarantine/<id>-<unix_ms>`, where it stays for inspection and
+can be deleted at any time. A corrupt remote entry is deleted if the store
+allows it. The node then runs and publishes a fresh entry. The log line is
+`quarantined corrupt cache entry <id>`, without the payload.
 
 ### SSH
 

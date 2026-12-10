@@ -782,7 +782,61 @@ unpause <id>`).
 
 ### Node cache (#143)
 
-To be documented when #143 lands.
+Module `blut::framework::store_backend` (pluggable remote cache stores):
+
+- `RemoteTier` (`Send + Sync + Debug`): `get`, `put_if_absent`, `exists`,
+  `delete` and `list_prefix` over `&str` keys and byte values, each returning
+  `std::io::Result`. A key is `ObjectKey::relative_path()`,
+  `v1/<namespace>/<64 hex>`. `put_if_absent` is atomic and returns whether
+  this call stored the bytes; a present key is left as it was. A `get` error
+  of kind `InvalidData` means the tier's own integrity check failed; no other
+  failure may use that kind.
+- `StoreBackend` (`Send + Sync`): `scheme()` and `open(location, prefix) ->
+  anyhow::Result<Arc<dyn RemoteTier>>`. `location` is the whole
+  `BLUT_REMOTE_CACHE` value and `prefix` is `cache` or `cache/<tenant>`.
+- `LocalDirBackend` (non-exhaustive; `new()`, `SCHEME` = `file`,
+  `root(location, prefix)`): a plain path or a `file://` URL (empty or
+  `localhost` host, percent-decoded), opened as a `BlockingObjectStore` over
+  `<path>/<prefix>`, the layout a directory `BLUT_REMOTE_CACHE` always had.
+- `conformance::run_conformance(backend, location) -> Result<(), String>`,
+  always compiled: scheme syntax, round trip, `put_if_absent` idempotence,
+  eight concurrent writers of one key (exactly one stores), `list_prefix`,
+  `delete`, atomic visibility of a 4 MiB value, prefix isolation, and that the
+  cache rejects and deletes a payload changed in the tier. A backend crate runs
+  it from its own tests.
+- `impl RemoteTier for BlockingObjectStore`: a `Conflict` on
+  `put_if_absent` is `Ok(false)`; `Corrupt`, `HashMismatch` and `TooLarge` read
+  as `InvalidData`; `list_prefix` lists the filesystem store only (other
+  adapters return `Unsupported`).
+
+`Registry::register_store_backend(Box<dyn StoreBackend>)`. `BLUT_REMOTE_CACHE`
+dispatches by the location's scheme (the text before `://`; a plain path is
+`file`): a registered backend wins (the last one registered for a scheme,
+matched case-insensitively), then `LocalDirBackend`, then the built-in `s3`
+support. The other error texts are unchanged.
+
+Module `blut::framework::cache`:
+
+- `CacheHandle.remote_tier: Option<Arc<dyn RemoteTier>>` and
+  `with_remote_tier(tier)`. When set it is the remote tier and `remote` is not
+  read; `remote` and `with_remote(BlockingObjectStore)` are unchanged.
+- `CacheHit.tier: CacheTier`, where `CacheTier` is `Local` (job-local or
+  `--shared-cache` global) or `Remote` (non-exhaustive; `as_str()`,
+  `Display`). The executor reports it on `stage_skipped` as `tier`: `local` or
+  `remote`.
+- Corrupt entries. Every read is checked against its address: a record must
+  decode and name its key, an object must decode, name its content id and
+  restore with its recomputed pack hash and content id. A corrupt local entry
+  moves to `<cache_root>/quarantine/<id>-<unix_ms>` (`<id>` is the hex of the
+  record's key or the object's content id), a corrupt remote one is deleted
+  when the tier allows, and when the object is the bad part the record that
+  pointed at it goes too. The lookup is a miss and `quarantined corrupt cache
+  entry <id>` is logged at warn, without the payload.
+
+Behaviour changes: a `file://` `BLUT_REMOTE_CACHE` opens `LocalDirBackend` in
+every build (it needed the `s3` feature before); a corrupt local entry is
+quarantined at lookup instead of being replaced at the next insert; a remote
+write-through to an existing key is no longer a logged conflict.
 
 ### Multi-host execution (#144)
 
