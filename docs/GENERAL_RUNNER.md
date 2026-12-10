@@ -761,8 +761,10 @@ A request without `input` runs on the graph input `()`. The submitter skips
 every output line that is not a protocol message, so login banners do no
 harm. Different code identities refuse the node, naming both digests; so does
 another protocol version. The submitter keeps the remote's standard input open
-until it has the result: the end of input before then cancels the node, and
-cancelling on the submitter kills its `ssh` process, which closes that input.
+until it has the result: the end of input before then cancels the node.
+Cancelling on the submitter closes that input, so `node-exec` stops the node
+and its unit itself; its `ssh` process is killed only if it has not exited
+10 s later.
 `node-exec` exits 0 after a result and 1 after an error.
 
 The remote host admits the node itself: `node-exec` composes its admission
@@ -858,8 +860,9 @@ job's graph snapshot gives each placed node its `host`. An SSH-placed node
 takes no local lease:
 the remote host's `broker.toml` admits it and runs it in that host's slice
 for its class. Its events stream back under the submitter's node index.
-Cancelling the plan, or passing its deadline, kills the `ssh` process, which
-cancels the node there. A failure on the remote host is a stage failure that
+Cancelling the plan, or passing its deadline, closes the remote's input,
+which cancels the node there; its `ssh` process is killed if it has not
+exited 10 s later. A failure on the remote host is a stage failure that
 the node's `retry` decides about. A transport failure is retryable.
 
 Outputs stay remote unless cached. The node's output artifact comes back

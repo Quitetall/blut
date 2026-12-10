@@ -25,9 +25,9 @@ use crate::framework::remote_exec::{RemoteExecError, RemoteExecutor};
 use crate::framework::stage::{ErasedStageCtor, Stage, StagePlacement};
 use crate::recipes::recipe::RecipeDef;
 use crate::ssh::ServeConfig;
-use crate::ssh::protocol::{ProbeRequest, ProbeVerdict};
-use crate::ssh::transport::SshTarget;
-use crate::ssh::transport::loopback::LoopbackTransport;
+use crate::ssh::protocol::{NodeExecRequest, ProbeRequest, ProbeVerdict};
+use crate::ssh::transport::loopback::{KILLED, LoopbackTransport};
+use crate::ssh::transport::{ChildOutput, ChildStdin, RemoteChild, SshTarget, Transport};
 use async_trait::async_trait;
 use blut_types::admission::{HoldKind, HoldReason, NodeLaunch, QueueClass, ResourceNeeds};
 use serde::{Deserialize, Serialize};
@@ -576,6 +576,8 @@ impl Stage for Secret {
 }
 
 static WAIT_STARTED: AtomicBool = AtomicBool::new(false);
+/// Set when a [`Wait`] saw its cancel and returned, rather than being dropped.
+static WAIT_STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// Waits until cancelled.
 struct Wait;
@@ -591,6 +593,7 @@ impl Stage for Wait {
     async fn run(&self, ctx: &StageContext, _: (), _: &TextArgs) -> Result<Note, StageError> {
         WAIT_STARTED.store(true, Ordering::SeqCst);
         ctx.cancel.cancelled().await;
+        WAIT_STOPPED.store(true, Ordering::SeqCst);
         Err(StageError::Cancelled)
     }
 }
@@ -673,6 +676,7 @@ impl Sandbox {
             unsafe { std::env::set_var(name, value) };
         }
         WAIT_STARTED.store(false, Ordering::SeqCst);
+        WAIT_STOPPED.store(false, Ordering::SeqCst);
         Self {
             dir,
             prev,
@@ -989,5 +993,220 @@ async fn cancelling_the_plan_stops_the_remote_node() {
         matches!(result, Err(PlanError::Cancelled)),
         "{:?}",
         result.map(|r| r.n_stages)
+    );
+}
+
+// ── stopping a cancelled remote node ────────────────────────────────────
+
+/// Each spawned child's argv and exit code, and every kill.
+#[derive(Debug, Default)]
+struct Watch {
+    exits: Mutex<Vec<(Vec<String>, Option<i32>)>>,
+    kills: AtomicUsize,
+}
+
+/// A transport that records what its children exit with and every kill.
+#[derive(Debug)]
+struct Watched {
+    inner: LoopbackTransport,
+    watch: Arc<Watch>,
+}
+
+impl Transport for Watched {
+    fn spawn(&self, target: &SshTarget, argv: &[String]) -> anyhow::Result<Box<dyn RemoteChild>> {
+        Ok(Box::new(WatchedChild {
+            inner: self.inner.spawn(target, argv)?,
+            argv: argv.to_vec(),
+            watch: self.watch.clone(),
+        }))
+    }
+}
+
+struct WatchedChild {
+    inner: Box<dyn RemoteChild>,
+    argv: Vec<String>,
+    watch: Arc<Watch>,
+}
+
+#[async_trait]
+impl RemoteChild for WatchedChild {
+    fn stdin(&mut self) -> Option<ChildStdin> {
+        self.inner.stdin()
+    }
+    fn stdout(&mut self) -> Option<ChildOutput> {
+        self.inner.stdout()
+    }
+    fn stderr(&mut self) -> Option<ChildOutput> {
+        self.inner.stderr()
+    }
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.watch.kills.fetch_add(1, Ordering::SeqCst);
+        self.inner.kill()
+    }
+    async fn wait(&mut self) -> std::io::Result<Option<i32>> {
+        let code = self.inner.wait().await?;
+        self.watch
+            .exits
+            .lock()
+            .unwrap()
+            .push((self.argv.clone(), code));
+        Ok(code)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_remote_node_stops_on_its_own_before_any_kill() {
+    let sandbox = Sandbox::new();
+    let watch = Arc::new(Watch::default());
+    let transport = Watched {
+        inner: sandbox.host(None),
+        watch: watch.clone(),
+    };
+    let remote = Arc::new(RemoteExecutor::named(
+        Arc::new(transport),
+        vec![(
+            "gpu".to_string(),
+            SshTarget::new("gpu-box.lan").with_blut_bin("/opt/blut"),
+        )],
+    ));
+    let job = sandbox.job("job-gr144-stop");
+    let mut plan = compile(vec![(Arc::new(Wait), text(""))], vec![]);
+    plan.nodes[0].control.launch = Some(ssh(&["gpu"]));
+    let ctx = context(&job, Some(remote));
+    let cancel = ctx.cancel.clone();
+    let stopper = tokio::spawn(async move {
+        let deadline = Instant::now() + BOUND;
+        while !WAIT_STARTED.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cancel.cancel();
+    });
+    let (result, _lines) = run(plan, ctx).await;
+    stopper.await.unwrap();
+    assert!(
+        matches!(result, Err(PlanError::Cancelled)),
+        "{:?}",
+        result.map(|r| r.n_stages)
+    );
+    // The closed input cancelled the node there: the stage returned and
+    // node-exec answered and exited on its own, so nothing was killed.
+    assert!(
+        WAIT_STOPPED.load(Ordering::SeqCst),
+        "the remote stage stopped"
+    );
+    assert_eq!(watch.kills.load(Ordering::SeqCst), 0, "no kill");
+    let exits = watch.exits.lock().unwrap().clone();
+    let node = exits
+        .iter()
+        .find(|(argv, _)| argv.last().map(String::as_str) == Some("node-exec"))
+        .expect("the node's session exited");
+    assert_eq!(node.1, Some(1), "node-exec exits 1 after its error");
+    assert_ne!(node.1, Some(KILLED));
+}
+
+/// A remote that never answers, ignores its input closing and exits only
+/// when killed.
+#[derive(Debug, Default)]
+struct Deaf {
+    kills: Arc<AtomicUsize>,
+    /// Whether the input had closed when the (first) kill came.
+    closed_before_kill: Arc<AtomicBool>,
+}
+
+impl Transport for Deaf {
+    fn spawn(&self, _: &SshTarget, _: &[String]) -> anyhow::Result<Box<dyn RemoteChild>> {
+        let (client_in, mut server_in) = tokio::io::duplex(1 << 16);
+        let (server_out, client_out) = tokio::io::duplex(1 << 16);
+        let closed = Arc::new(AtomicBool::new(false));
+        let seen = closed.clone();
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut server_in, &mut tokio::io::sink()).await;
+            seen.store(true, Ordering::SeqCst);
+        });
+        Ok(Box::new(DeafChild {
+            stdin: Some(Box::new(client_in)),
+            stdout: Some(Box::new(client_out)),
+            _out: server_out,
+            closed,
+            killed: CancellationToken::new(),
+            kills: self.kills.clone(),
+            closed_before_kill: self.closed_before_kill.clone(),
+        }))
+    }
+}
+
+struct DeafChild {
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildOutput>,
+    /// Held open: the remote never ends its output on its own.
+    _out: tokio::io::DuplexStream,
+    closed: Arc<AtomicBool>,
+    killed: CancellationToken,
+    kills: Arc<AtomicUsize>,
+    closed_before_kill: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl RemoteChild for DeafChild {
+    fn stdin(&mut self) -> Option<ChildStdin> {
+        self.stdin.take()
+    }
+    fn stdout(&mut self) -> Option<ChildOutput> {
+        self.stdout.take()
+    }
+    fn stderr(&mut self) -> Option<ChildOutput> {
+        None
+    }
+    fn kill(&mut self) -> std::io::Result<()> {
+        if self.kills.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.closed_before_kill
+                .store(self.closed.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        self.killed.cancel();
+        Ok(())
+    }
+    async fn wait(&mut self) -> std::io::Result<Option<i32>> {
+        self.killed.cancelled().await;
+        Ok(Some(KILLED))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_that_ignores_its_closed_input_is_killed_after_the_grace() {
+    let deaf = Deaf::default();
+    let kills = deaf.kills.clone();
+    let closed_before_kill = deaf.closed_before_kill.clone();
+    let grace = Duration::from_millis(300);
+    let remote = RemoteExecutor::new(
+        Arc::new(deaf),
+        vec![SshTarget::new("gpu-box.lan").with_blut_bin("/opt/blut")],
+    )
+    .with_stop_grace(grace);
+    let (status, _lifecycle) = StatusHub::new();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let started = Instant::now();
+    let err = tokio::time::timeout(
+        BOUND,
+        remote.run(
+            &remote.targets()[0].clone(),
+            &NodeExecRequest::new("job-gr144-deaf", 0, "gr144.wait", text("")),
+            &status,
+            &cancel,
+        ),
+    )
+    .await
+    .expect("a deaf remote does not hang the cancel")
+    .unwrap_err();
+    assert!(matches!(err, RemoteExecError::Cancelled { .. }), "{err:?}");
+    assert_eq!(kills.load(Ordering::SeqCst), 1, "killed once");
+    assert!(
+        closed_before_kill.load(Ordering::SeqCst),
+        "its input closed before the kill"
+    );
+    assert!(
+        started.elapsed() >= grace,
+        "killed only after the grace: {:?}",
+        started.elapsed()
     );
 }
