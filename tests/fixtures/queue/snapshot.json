@@ -1,0 +1,322 @@
+{
+  "schema": "blut.queue/v1",
+  "generated_unix_ms": 1796120100000,
+  "host": "fixture-host",
+  "jobs": [
+    {
+      "job_id": "20261201-100000-000000001",
+      "name": "train-gpu",
+      "class": "ci",
+      "state": "queued",
+      "submitted_unix_ms": 1796119200000,
+      "nodes": [
+        {
+          "idx": 0,
+          "stage": "prep",
+          "label": null,
+          "state": "done",
+          "held_by": [],
+          "elapsed_ms": 3000,
+          "estimate": {
+            "kind": "no_history",
+            "samples": 0,
+            "min_samples": 3
+          },
+          "needs": {
+            "cpu_millis": 1000,
+            "ram_bytes": 0,
+            "gpu": {
+              "count": 0,
+              "min_vram_mib": 0
+            },
+            "io": null,
+            "pools": {}
+          },
+          "granted": {
+            "cpu_millis": 1000,
+            "ram_bytes": 0,
+            "gpu_devices": [],
+            "pools": {}
+          },
+          "observed": null,
+          "host": null,
+          "queue_position": null
+        },
+        {
+          "idx": 1,
+          "stage": "command",
+          "label": "train fold 1",
+          "state": "held",
+          "held_by": [
+            {
+              "rule": "gpu_trainer_resident",
+              "kind": "ambient",
+              "resource": "gpu_largest_proc_mib",
+              "current": 9800.0,
+              "limit": 6144.0,
+              "cmp": "<=",
+              "unit": "MiB",
+              "reason": null,
+              "host": null,
+              "observed_unix_ms": 1796119205050
+            }
+          ],
+          "elapsed_ms": 895000,
+          "estimate": {
+            "kind": "no_history",
+            "samples": 0,
+            "min_samples": 3
+          },
+          "needs": {
+            "cpu_millis": 4000,
+            "ram_bytes": 17179869184,
+            "gpu": {
+              "count": 1,
+              "min_vram_mib": 8192
+            },
+            "io": null,
+            "pools": {}
+          },
+          "granted": null,
+          "observed": null,
+          "host": null,
+          "queue_position": 1
+        },
+        {
+          "idx": 2,
+          "stage": "report",
+          "label": null,
+          "state": "pending",
+          "held_by": [],
+          "elapsed_ms": null,
+          "estimate": {
+            "kind": "no_history",
+            "samples": 0,
+            "min_samples": 3
+          },
+          "needs": null,
+          "granted": null,
+          "observed": null,
+          "host": null,
+          "queue_position": null
+        }
+      ],
+      "estimate_finish_unix_ms": null,
+      "estimate_is_lower_bound": false
+    },
+    {
+      "job_id": "20261201-100500-000000002",
+      "name": "nightly",
+      "class": "interactive",
+      "state": "running",
+      "submitted_unix_ms": 1796119500000,
+      "nodes": [
+        {
+          "idx": 0,
+          "stage": "command",
+          "label": "make test",
+          "state": "running",
+          "held_by": [],
+          "elapsed_ms": 598500,
+          "estimate": {
+            "kind": "no_history",
+            "samples": 1,
+            "min_samples": 3
+          },
+          "needs": {
+            "cpu_millis": 2000,
+            "ram_bytes": 4294967296,
+            "gpu": {
+              "count": 0,
+              "min_vram_mib": 0
+            },
+            "io": null,
+            "pools": {
+              "licence": 1
+            }
+          },
+          "granted": {
+            "cpu_millis": 2000,
+            "ram_bytes": 4294967296,
+            "gpu_devices": [],
+            "pools": {
+              "licence": 1
+            }
+          },
+          "observed": {
+            "cpu_pct": null,
+            "rss_bytes": 3221225472,
+            "gpu_mem_mib": null,
+            "sampled_unix_ms": 1796120050000
+          },
+          "host": "worker-7",
+          "queue_position": null
+        },
+        {
+          "idx": 1,
+          "stage": "command",
+          "label": "lint",
+          "state": "queued",
+          "held_by": [],
+          "elapsed_ms": null,
+          "estimate": {
+            "kind": "no_history",
+            "samples": 0,
+            "min_samples": 3
+          },
+          "needs": null,
+          "granted": null,
+          "observed": null,
+          "host": null,
+          "queue_position": null
+        },
+        {
+          "idx": 2,
+          "stage": "fetch",
+          "label": null,
+          "state": "failed",
+          "held_by": [],
+          "elapsed_ms": 1000,
+          "estimate": {
+            "kind": "no_history",
+            "samples": 0,
+            "min_samples": 3
+          },
+          "needs": null,
+          "granted": null,
+          "observed": null,
+          "host": null,
+          "queue_position": null
+        },
+        {
+          "idx": 3,
+          "stage": "unpack",
+          "label": null,
+          "state": "upstream_failed",
+          "held_by": [],
+          "elapsed_ms": null,
+          "estimate": {
+            "kind": "no_history",
+            "samples": 0,
+            "min_samples": 3
+          },
+          "needs": null,
+          "granted": null,
+          "observed": null,
+          "host": null,
+          "queue_position": null
+        }
+      ],
+      "estimate_finish_unix_ms": null,
+      "estimate_is_lower_bound": false
+    },
+    {
+      "job_id": "20261201-101000-000000003",
+      "name": "sweep",
+      "class": "batch",
+      "state": "paused",
+      "submitted_unix_ms": 1796119800000,
+      "nodes": [
+        {
+          "idx": 0,
+          "stage": "command",
+          "label": "sweep a",
+          "state": "paused",
+          "held_by": [],
+          "elapsed_ms": 298900,
+          "estimate": {
+            "kind": "no_history",
+            "samples": 0,
+            "min_samples": 3
+          },
+          "needs": null,
+          "granted": null,
+          "observed": null,
+          "host": null,
+          "queue_position": null
+        },
+        {
+          "idx": 1,
+          "stage": "command",
+          "label": "sweep b",
+          "state": "paused",
+          "held_by": [
+            {
+              "rule": "paused",
+              "kind": "paused",
+              "resource": "",
+              "current": null,
+              "limit": null,
+              "cmp": "<=",
+              "unit": "",
+              "reason": "maintenance",
+              "host": null,
+              "observed_unix_ms": null
+            }
+          ],
+          "elapsed_ms": 209200,
+          "estimate": {
+            "kind": "no_history",
+            "samples": 0,
+            "min_samples": 3
+          },
+          "needs": null,
+          "granted": null,
+          "observed": null,
+          "host": null,
+          "queue_position": 2
+        }
+      ],
+      "estimate_finish_unix_ms": null,
+      "estimate_is_lower_bound": false
+    },
+    {
+      "job_id": "20261130-090000-000000004",
+      "name": "build",
+      "class": "ci",
+      "state": "done",
+      "submitted_unix_ms": 1796029200000,
+      "nodes": [
+        {
+          "idx": 0,
+          "stage": "command",
+          "label": "make test",
+          "state": "done",
+          "held_by": [],
+          "elapsed_ms": 60000,
+          "estimate": {
+            "kind": "no_history",
+            "samples": 1,
+            "min_samples": 3
+          },
+          "needs": {
+            "cpu_millis": 2000,
+            "ram_bytes": 4294967296,
+            "gpu": {
+              "count": 0,
+              "min_vram_mib": 0
+            },
+            "io": null,
+            "pools": {
+              "licence": 1
+            }
+          },
+          "granted": null,
+          "observed": null,
+          "host": null,
+          "queue_position": null
+        }
+      ],
+      "estimate_finish_unix_ms": null,
+      "estimate_is_lower_bound": false
+    }
+  ],
+  "pools": [
+    {
+      "name": "licence",
+      "capacity": 2,
+      "used": 1,
+      "legacy_used": 0
+    }
+  ]
+}
