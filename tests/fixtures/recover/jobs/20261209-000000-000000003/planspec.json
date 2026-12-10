@@ -1,0 +1,35 @@
+{
+  "name": "running",
+  "nodes": [
+    {
+      "stage": "command",
+      "args": {
+        "argv": [
+          "true"
+        ],
+        "cwd": "<DIR>",
+        "label": "fetch",
+        "node_id": "fetch"
+      }
+    },
+    {
+      "stage": "command",
+      "args": {
+        "argv": [
+          "true"
+        ],
+        "cwd": "<DIR>",
+        "label": "train",
+        "node_id": "train"
+      }
+    }
+  ],
+  "edges": [
+    [
+      0,
+      1
+    ]
+  ],
+  "expansions": [],
+  "version": 1
+}

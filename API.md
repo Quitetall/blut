@@ -856,6 +856,26 @@ stops them, `jobs::cancel_job` removes the job's pause records, and
 `jobs::resume_blocker` names a paused live job (`job <id> is paused; run blut
 unpause <id>`).
 
+Recovery after a reboot (P142-durable; docs/GENERAL_RUNNER.md, "Recovery").
+`blut queue recover [--dry-run] [--json]` and `blut queue install-recovery`
+(hidden). `recover` finds jobs whose state reads `running` and whose driver
+ran in an earlier boot, and requeues, restores paused, relaunches (`<binary>
+plan resume <job>` in `systemd-run --user --unit=blut-recover-<job>`) or
+fails each one; `--json` prints schema `blut.queue-recover/v1` (`boot_id`,
+`dry_run`, and per job `job_id`, `decision`, `message`, `relaunch {unit,
+argv}` and `nodes [{idx, label, status, action}]`). A job it fails or
+relaunches gets `recovery.json` (schema `blut.recovery/v1`). `install-recovery`
+writes the user oneshot `blut-recover.service` and enables nothing. `blut
+plan resume` now resumes a `plan run` or `blut run` job from its
+`planspec.json` and `launch.json`, refusing changed code and at-most-once
+nodes that already started.
+
+Library surface, module `blut::jobs`: the driver record carries the boot id
+(`<pid>[ <start time>] boot=<id>`). `DriverInfo { identity, boot_id }`
+(non-exhaustive; `DriverInfo::new`), `read_driver_info(job)` and
+`read_driver_info_at(job_dir)`; `read_driver` reads every form and returns
+the identity as before.
+
 ### Node cache (#143)
 
 Module `blut::framework::store_backend` (pluggable remote cache stores):

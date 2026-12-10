@@ -1,0 +1,19 @@
+{
+  "name": "finished",
+  "nodes": [
+    {
+      "stage": "command",
+      "args": {
+        "argv": [
+          "true"
+        ],
+        "cwd": "<DIR>",
+        "label": "done",
+        "node_id": "done"
+      }
+    }
+  ],
+  "edges": [],
+  "expansions": [],
+  "version": 1
+}
