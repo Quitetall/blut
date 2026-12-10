@@ -1,0 +1,32 @@
+{
+  "schema": "blut.ledger.ticket/v1",
+  "job_id": "20261201-100000-000000001",
+  "node_idx": 1,
+  "stage": "command",
+  "label": "train fold 1",
+  "class": "ci",
+  "needs": {
+    "cpu_millis": 4000,
+    "ram_bytes": 17179869184,
+    "gpu": {
+      "count": 1,
+      "min_vram_mib": 8192
+    }
+  },
+  "enqueued_ms": 1796119205000,
+  "pid": 4242,
+  "boot_id": "boot-1",
+  "host": "builder-1",
+  "holds": [
+    {
+      "rule": "gpu_trainer_resident",
+      "kind": "ambient",
+      "resource": "gpu_largest_proc_mib",
+      "current": 9800.0,
+      "limit": 6144.0,
+      "cmp": "<=",
+      "unit": "MiB",
+      "observed_unix_ms": 1796119205050
+    }
+  ]
+}

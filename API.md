@@ -880,7 +880,29 @@ Routing nodes to hosts (P144-route): to be documented when it lands.
 
 ### Queue snapshot (#145)
 
-To be documented when #145 lands.
+Module `blut::queue` (P145-reader): one read-only `blut_types::queue::
+QueueSnapshot` (schema `blut.queue/v1`) of the jobs on this host. How each
+field is read is in docs/GENERAL_RUNNER.md "Queue view".
+
+- `snapshot()`: every live job (running, queued, paused) at the current time.
+- `snapshot_with(SnapshotOptions)`: `SnapshotOptions` is non-exhaustive, with
+  `new()`, `with_all(bool)` (also the last `FINISHED_JOBS_SHOWN` (20) finished
+  jobs), `with_job(id or unique prefix)` (that job only, live or finished; no
+  match or several is an error) and `at_unix_ms(ms)` (measure elapsed times
+  to a fixed time instead of the clock). Jobs come in submission order, live
+  ones first.
+- `queue::render`: the text forms. `COLUMNS` (`JOB`, `NODE`, `STATE`, `HELD
+  BY`, `ELAPSED`, `ESTIMATE`, `RESOURCES`), `rows(&snapshot)` (one row per job,
+  then one per node), `table(&snapshot)` (what `blut queue status` prints, with
+  the pools), `frame(&snapshot, every)` (what `blut queue view` draws),
+  `FOOTER`, `node_state_name`, `job_state_name` and `elapsed(ms)`.
+
+CLI (hidden): `blut queue status [--json] [--all] [--job ID]` and `blut queue
+view [--follow] [--interval 2s]`. `--json` prints the snapshot; the text is
+the `render::table`. `view` prints one frame, or with `--follow` clears the
+terminal with `ESC[2J ESC[H` and redraws every `--interval` (at least 200 ms)
+until Ctrl-C. Neither pauses nor cancels; the view's footer names `blut pause`
+and `blut cancel`.
 
 ## Preview surface (targeted for the 1.0 contract)
 

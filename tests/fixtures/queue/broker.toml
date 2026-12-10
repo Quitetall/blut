@@ -1,0 +1,3 @@
+# The pools the fixture ledger's lease draws on.
+[pools.licence]
+slots = 2
