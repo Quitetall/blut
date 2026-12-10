@@ -745,6 +745,82 @@ of the launch directory's git toplevel (`origin`, else the first remote) with
 any `user:password@` removed, else the toplevel path. Old records without it
 still parse.
 
+Queue finish estimates (P141-estimate). `blut queue estimate [--json] [--job
+ID]` simulates every live job of the host queue and prints one row per job
+(its finish, `(p80 …)`, `or later` when it is a lower bound, `blocked by
+<rule>`, `refused` or `no estimate`) and one per open node (its duration
+estimate with the sample count, start and finish). `--job` (an id or a
+unique prefix) filters what is printed, not what is simulated; a job that
+matches no live job is an error (exit 1). `--json` prints `{"schema":
+"blut.queue-estimate/v1", "now_unix_ms", "jobs": [JobEstimate]}`.
+
+The simulation is discrete-event, from now:
+
+- a running node finishes at its admission plus its median duration (now,
+  when it already ran longer; that finish is a lower bound);
+- at each event the waiting tickets are decided again in queue order by the
+  ledger's own `queue_policy::decide` (class rank with ageing, FIFO,
+  conservative backfill, refusal of needs that never fit) until a pass
+  admits nothing; time then moves to the next finish or the next ageing step
+  of a waiting ticket;
+- a node files a ticket when its predecessors (plan edges and condition
+  gates) have all finished, with its job's class and its needs (the ledger
+  entry's, else `plan.json`'s);
+- a node held by an `ambient` or `paused` hold never starts and a paused
+  running node never finishes (it keeps what it holds); they and their
+  dependants are blocked by that rule and get no time, and a ticket that
+  waits only on what such a node keeps is blocked by its own hold (for
+  example `pool.build`);
+- a node with fewer than 3 samples takes no time: its times, its dependants'
+  and those of any later admission that would not have fitted had it still
+  run are lower bounds;
+- the same run with 80th-percentile durations gives the `p80` figures.
+
+Capacity is the ledger's: `[queue.capacity]` overrides, else the available
+parallelism and the probed RAM and GPUs, plus every pool's slots. The probe
+runs only when some open node has history. Without `broker.toml` capacity is
+unlimited and only the DAG is simulated. Legacy slot holders outside the
+ledger hold their slots throughout.
+
+Behaviour change: the queue snapshot (`blut queue status`, `queue view`, the
+TUI and blut-web) now fills `QueueJob.estimate_finish_unix_ms` and
+`estimate_is_lower_bound` from the same simulation of all live jobs, so
+`queue status --job X` and `queue estimate` agree. A job gets a finish only
+when no open node is blocked or refused and at least one has history. A
+blocked node with history shows `Estimate::Blocked { rule }` in place of its
+duration; a blocked node without history keeps `NoHistory { samples,
+min_samples }`, so the sample count is always shown. A failure to read the
+state leaves the fields empty with a warning.
+
+Library surface, module `blut::broker::estimate` (every struct and enum is
+non-exhaustive, with constructors):
+
+- `estimate_queue(state: AdmissionState, history: &dyn HistorySource,
+  now_ms) -> QueueEstimate`.
+- `HistorySource` (`fn estimate(&self, &EstimateKey) -> Estimate`),
+  implemented by `Vec<DurationSample>` (`history::estimate_from`) and
+  `DiskHistory::new()` (`history::estimate_node`).
+- `AdmissionState::read(now_ms)`: `broker.toml`, `ledger::queue_entries`,
+  `ledger::pool_usage`, and every live job's `plan.json`, status log, class,
+  repository and pause records. `AdmissionState::replay(cfg, admission_dir,
+  jobs_dir, at_ms)`: the state of a recorded queue at `at_ms`, from the
+  ledger's `events.jsonl` (an admit without a release is a lease, a hold
+  without an admit a ticket waiting since its first hold) and the job status
+  logs cut at `at_ms` (lines without `at_ms` are left out). Both read only.
+  `AdmissionState::new()` (unlimited, default policy) with `with_capacity`,
+  `with_outside`, `with_age_step_ms`, `with_backfill`, `with_job` and
+  `jobs()` builds one by hand from `JobProgress::new(job_id, class)`
+  (`with_repo`, `with_node`), `NodeProgress::new(idx, workload, state)`
+  (`with_needs`, `with_preds`) and `NodeState::{Pending, Waiting {
+  since_unix_ms, holds }, Running { admitted_unix_ms }, Paused { rule },
+  Finished, Dead}` (`waiting`, `running`, `paused`).
+- `QueueEstimate { now_unix_ms, jobs }`; `JobEstimate { job_id, class,
+  finish_unix_ms, finish_p80_unix_ms, is_lower_bound, blocked_by, nodes }`
+  with the job's open nodes; `NodeEstimate { idx, workload, samples,
+  estimate, start_unix_ms, finish_unix_ms, finish_p80_unix_ms, lower_bound,
+  blocked_by, refused }`. `ESTIMATE_SCHEMA`, `MAX_EVENTS` (100 000 events,
+  after which the nodes not yet placed get no time).
+
 ### Pause and resume (#142)
 
 `blut pause <job> [--node N] [--reason TEXT]` and `blut unpause <job> [--node
