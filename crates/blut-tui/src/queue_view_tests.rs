@@ -208,21 +208,21 @@ fn a_adds_the_finished_jobs_and_takes_them_away() {
 #[test]
 fn q_opens_the_queue_and_esc_or_b_returns_where_it_came_from() {
     // The bare `blut-tui` lands on the console: Q is its way to the queue.
-    let mut app = opened(false);
-    assert_eq!(app.queue.back, View::Console);
-    handle_key(&mut app, key('b'));
-    assert_eq!(app.view, View::Console);
+    let mut console = opened(false);
+    assert_eq!(console.queue.back, View::Console);
+    handle_key(&mut console, key('b'));
+    assert_eq!(console.view, View::Console);
 
     // From a cockpit view, Esc returns to that view.
-    let mut app = app(true);
-    handle_key(&mut app, key('J'));
-    assert_eq!(app.view, View::Jobs);
-    handle_key(&mut app, key('Q'));
-    assert_eq!(app.view, View::Queue);
-    handle_key(&mut app, key('Q'));
-    assert_eq!(app.queue.back, View::Jobs, "Q again keeps the way back");
-    handle_key(&mut app, code(event::KeyCode::Esc));
-    assert_eq!(app.view, View::Jobs);
+    let mut cockpit = app(true);
+    handle_key(&mut cockpit, key('J'));
+    assert_eq!(cockpit.view, View::Jobs);
+    handle_key(&mut cockpit, key('Q'));
+    assert_eq!(cockpit.view, View::Queue);
+    handle_key(&mut cockpit, key('Q'));
+    assert_eq!(cockpit.queue.back, View::Jobs, "Q again keeps the way back");
+    handle_key(&mut cockpit, code(event::KeyCode::Esc));
+    assert_eq!(cockpit.view, View::Jobs);
 }
 
 #[test]

@@ -902,7 +902,9 @@ The sidecars (P145-ui) show the same snapshot, through `snapshot_with` only:
   token-gated like every `/api` read. It serves the `QueueSnapshot` JSON, or
   with `format=text` the `render::frame` that `blut queue view` prints. A job
   whose tenant is restricted (or unreadable) is left out, as from `GET
-  /api/jobs`; `job=` naming one is a 404. `GET /queue` is a static page with
+  /api/jobs`, and `job=` (an id or a unique prefix) is matched among the
+  other jobs only: no match is a 404, a prefix of several a 400 that lists
+  no ids. `GET /queue` is a static page with
   no data in it that reads the text form every 2 s with the bearer token typed
   into it. Both are read-only: pausing and cancelling from the web are
   deferred.

@@ -11,7 +11,9 @@
 //!   selects one job, as `blut queue status --all --job` do.
 //! - The web is an export surface: a job whose tenant is restricted, or whose
 //!   tenant marker does not parse, is left out of the response, as from
-//!   `GET /api/jobs`. Pool usage is aggregate counts and stays.
+//!   `GET /api/jobs`, and `job=` never matches one (no such job is a 404, a
+//!   prefix of several exportable jobs a 400). Pool usage is aggregate counts
+//!   and stays.
 //! - `GET /queue` is a static page with no data in it, served like the
 //!   dashboard shell. Its script reads the text form every two seconds with
 //!   the bearer token typed into it, which stays in the page's memory.
@@ -55,24 +57,65 @@ pub(crate) async fn api_queue(Query(q): Query<QueueQuery>) -> Response {
     {
         return err(StatusCode::BAD_REQUEST, "invalid job id");
     }
-    let mut opts = blut::queue::SnapshotOptions::new().with_all(q.all.unwrap_or(false));
-    if let Some(job) = &q.job {
-        opts = opts.with_job(job.clone());
+    let all = q.all.unwrap_or(false);
+    // Reading lists and folds the job directories and the ledger: blocking
+    // work.
+    let read = tokio::task::spawn_blocking(move || read_exported(all, q.job.as_deref())).await;
+    match read {
+        Ok(Ok(snap)) => respond(&snap, format),
+        Ok(Err(Unread::Job(status, msg))) => err(status, msg),
+        Ok(Err(Unread::Engine(e))) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-    // Reading folds status logs and may update the duration history under the
-    // admission state directory: blocking work.
-    let read = tokio::task::spawn_blocking(move || blut::queue::snapshot_with(opts)).await;
-    let snap = match read {
-        Ok(Ok(snap)) => exported(snap),
-        // No job, or several, match `job`.
-        Ok(Err(e)) if q.job.is_some() => return err(StatusCode::NOT_FOUND, e),
-        Ok(Err(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    if q.job.is_some() && snap.jobs.is_empty() {
-        return err(StatusCode::NOT_FOUND, "no such job");
+}
+
+/// Why [`read_exported`] served nothing.
+#[derive(Debug)]
+enum Unread {
+    /// `job` named no exportable job, or several.
+    Job(StatusCode, String),
+    /// The engine could not read the queue.
+    Engine(blut::error::TrainError),
+}
+
+/// The exported snapshot: every job `all` selects, or the one job `job`
+/// names, without the jobs the web may not show.
+///
+/// `job` is matched here, among the exportable jobs only, and the engine is
+/// then asked for that exact id. The engine's own matching would see the
+/// restricted jobs too, and its error for an ambiguous prefix lists every id
+/// that matched.
+fn read_exported(all: bool, job: Option<&str>) -> Result<QueueSnapshot, Unread> {
+    let mut opts = blut::queue::SnapshotOptions::new().with_all(all);
+    if let Some(query) = job {
+        opts = opts.with_job(exportable_job(query)?);
     }
-    respond(&snap, format)
+    blut::queue::snapshot_with(opts)
+        .map(exported)
+        .map_err(Unread::Engine)
+}
+
+/// The id of the one exportable job that `query` names: its id, or a prefix
+/// of exactly one exportable id.
+fn exportable_job(query: &str) -> Result<String, Unread> {
+    let ids: Vec<String> = blut::jobs::list_jobs()
+        .map_err(Unread::Engine)?
+        .into_iter()
+        .map(|job| job.id)
+        .filter(|id| exportable_job_dir(id).is_ok())
+        .collect();
+    if ids.iter().any(|id| id == query) {
+        return Ok(query.to_string());
+    }
+    let mut matches = ids.into_iter().filter(|id| id.starts_with(query));
+    match (matches.next(), matches.next()) {
+        (Some(id), None) => Ok(id),
+        (None, _) => Err(Unread::Job(StatusCode::NOT_FOUND, "no such job".into())),
+        (Some(_), Some(_)) => Err(Unread::Job(
+            StatusCode::BAD_REQUEST,
+            format!("'{query}' is a prefix of several jobs; give more of the id"),
+        )),
+    }
 }
 
 /// `snap` without the jobs the web may not show (fail-closed: a job whose

@@ -1520,6 +1520,7 @@ mod render_tests {
             View::Metrics,
             View::Catalog,
             View::Reset,
+            View::Queue,
         ];
         for view in views {
             let mut app = test_app();
@@ -1549,6 +1550,7 @@ mod render_tests {
                 View::Metrics => "Run Metrics",
                 View::Catalog => "Recipe Catalog",
                 View::Reset => "Maintenance",
+                View::Queue => "Queue",
             };
             assert!(
                 text.contains(needle),

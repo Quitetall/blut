@@ -30,8 +30,9 @@ const JOB_A: &str = "20261201-100000-000000001";
 const JOB_B: &str = "20261201-100500-000000002";
 const JOB_C: &str = "20261201-101000-000000003";
 const JOB_D: &str = "20261130-090000-000000004";
-/// A copy of job B under a restricted tenant.
-const RESTRICTED: &str = "20261201-100600-000000005";
+/// A copy of job B under a restricted tenant, submitted a second after it, so
+/// that the two share every id prefix down to `20261201-10050`.
+const RESTRICTED: &str = "20261201-100501-000000005";
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/queue")
@@ -302,13 +303,29 @@ async fn one_job_by_id_or_prefix_and_never_a_restricted_one() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert!(!body.contains("nightly"), "nothing of it leaks: {body}");
 
+    // The restricted job is the only one under this prefix, so for the web it
+    // names nothing.
+    let (status, body) = get("/api/queue?job=20261201-100501").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Job B is the only exportable job under this prefix, which the
+    // restricted job shares: the prefix names job B.
+    let (status, body) = get("/api/queue?job=20261201-1005").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let served: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(job_ids(&served), [JOB_B]);
+
     let (status, body) = get("/api/queue?job=20991231").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     let (status, body) = get("/api/queue?job=20261201").await;
     assert_eq!(
         status,
-        StatusCode::NOT_FOUND,
+        StatusCode::BAD_REQUEST,
         "a prefix of several jobs: {body}"
+    );
+    assert!(
+        !body.contains(RESTRICTED) && !body.contains(JOB_A),
+        "an ambiguous prefix lists no ids: {body}"
     );
 }
 
