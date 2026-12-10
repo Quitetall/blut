@@ -257,10 +257,12 @@ pub fn frame(snap: &QueueSnapshot, every: Option<Duration>) -> String {
         .unwrap_or_else(|| format!("@{}", snap.generated_unix_ms));
     let mut out = format!("blut queue on {} at {at}", snap.host);
     if let Some(every) = every {
-        out.push_str(&format!(
-            " (every {}; Ctrl-C to stop)",
-            crate::human_duration::format_secs(every.as_secs().max(1))
-        ));
+        let every = if every.as_secs() == 0 || every.subsec_millis() != 0 {
+            format!("{}ms", every.as_millis())
+        } else {
+            crate::human_duration::format_secs(every.as_secs())
+        };
+        out.push_str(&format!(" (every {every}; Ctrl-C to stop)"));
     }
     out.push_str("\n\n");
     out.push_str(&table(snap));
@@ -346,5 +348,12 @@ licence  2      1     0       1
         );
         assert!(frame.ends_with(&format!("{FOOTER}\n")), "{frame}");
         assert!(FOOTER.contains("blut pause") && FOOTER.contains("blut cancel"));
+        let fast = super::frame(&empty, Some(Duration::from_millis(500)));
+        assert!(fast.contains("(every 500ms; Ctrl-C to stop)"), "{fast}");
+        let once = super::frame(&empty, None);
+        assert!(
+            once.starts_with("blut queue on box at 2026-12-01 10:00:00Z\n\n"),
+            "{once}"
+        );
     }
 }
