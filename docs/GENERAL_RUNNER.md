@@ -799,7 +799,76 @@ real second host is checked by hand and recorded in
 
 ### Queue view
 
-To be written by P145-reader.
+`blut::queue` (P145-reader). `blut queue status` prints one read-only
+`QueueSnapshot` of the host; `--json` prints it whole (schema
+`blut.queue/v1`), `--all` adds the 20 most recently submitted finished jobs,
+`--job ID` shows one job (an id or a unique prefix, live or finished).
+`blut queue view` prints the same table under a heading, and with `--follow`
+clears the terminal (`ESC[2J ESC[H`) and redraws it every `--interval`
+(default 2 s). The view never pauses or cancels: its footer names `blut pause
+<job> [--node N]` and `blut cancel <job>`.
+
+```text
+JOB                        NODE            STATE    HELD BY                                                   ELAPSED  ESTIMATE                     RESOURCES
+20261201-100000-000000001  train-gpu       queued   -                                                         15m00s   -                            class=ci
+                           0 prep          done     -                                                         3s       no history (0 of 3 samples)  cpu=1,ram=0,gpu=0
+                           1 train fold 1  held #1  held by gpu_trainer_resident: 9800MiB (limit <= 6144MiB)  14m55s   no history (0 of 3 samples)  cpu=4,ram=16G,gpu=1,vram=8G
+                           2 report        pending  -                                                         -        no history (0 of 3 samples)  -
+```
+
+(`blut queue status --job 20261201-100000` over the test fixture,
+tests/fixtures/queue, without its pools.) A job row shows the
+job's name, state, time since submission, finish estimate and class; a node
+row its index and label (else stage), state and `#<queue position>`, every
+hold, elapsed time, duration estimate, and declared needs followed by the
+granted GPU devices (`gpu#0,1`) and the last observed usage (`used
+cpu=..%,rss=..,vram=..MiB`). Pools follow the table.
+
+Every field comes from what jobs and the ledger already record; nothing is
+copied or cached:
+
+| Field | Source |
+|---|---|
+| jobs, job state | `jobs::list_jobs`: live jobs (`running`, `queued`, `paused`, as `blut jobs` shows them), in submission order, then the finished ones `--all` adds |
+| job class | `launch.json` (`interactive` for a job launched before it existed) |
+| submitted | the job id's timestamp, else `provenance.json` `started_unix` |
+| node state, holds, host, grant, times | the job's `status.jsonl`, folded by `graph::fold_job` (the fold `blut dag` uses) |
+| needs, label | `plan.json` |
+| observed usage | the node's last progress payload in the same log: a `telemetry` gauge naming the node (`node_idx`) called `cpu_pct`, `rss_bytes` or `gpu_mem_mib`, or a `stage_step` update carrying those keys (the GPU sampler's `gpu_gauge` carries `gpu_mem_mib`) |
+| queue position | the node's waiting ticket in `ledger::queue_entries()` (1 is next), the ledger's own order |
+| pools | `ledger::pool_usage()` |
+| estimate | `broker::history::estimate_node` with the job's repository and the node's workload |
+
+Node states, from the folded status:
+
+- `stage_begin` makes a node `running`. The executor emits it before
+  admission, so a node that then reports `stage_held` reads `held`, or
+  `paused` when a hold is of kind `paused` (a paused node not yet admitted);
+  `stage_admitted` turns it `running` again. `stage_paused` reads `paused`
+  until `stage_resumed`.
+- A node waiting with no hold (`stage_blocked`, in-process permits) and a node
+  no event names whose predecessors all finished read `queued`; one whose
+  predecessors have not finished reads `pending`.
+- `stage_end` reads `done`; a cache hit or an unselected branch `skipped`;
+  `stage_failed` `failed` (`cancelled` when its error names a cancel);
+  `stage_upstream_failed`, and a node no event names under a failed
+  predecessor, `upstream_failed`.
+- In a job that is no longer live, a node that never finished reads
+  `cancelled`.
+
+`held_by` lists the node's current holds while it is `held` or `paused`.
+Elapsed time runs from the node's `stage_admitted` (its `stage_begin` when it
+was never admitted, so a held node shows how long it has waited) to now, or
+to its end once it finished; status lines without `at_ms` fall back to the
+elapsed time `stage_end` records. A running node with a known estimate gets
+`remaining_ms` = median less elapsed. The reader sets no job finish estimate
+(`estimate_finish_unix_ms` stays empty): simulating the queue is `blut queue
+estimate` (#141, P141-estimate).
+
+Reading creates no job directory, writes nothing into one and takes no ledger
+or job lock (the ledger's liveness probe only tries each entry's `.lock`).
+`estimate_node` may first ingest finished jobs into the duration history
+under the admission state directory, at most once per 30 s per process.
 
 ## 18. Behaviour changes in the foundation
 

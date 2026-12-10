@@ -1,0 +1,19 @@
+{
+  "name": "build",
+  "nodes": [
+    {
+      "idx": 0,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "make test",
+      "needs": {
+        "cpu_millis": 2000,
+        "ram_bytes": 4294967296,
+        "pools": {
+          "licence": 1
+        }
+      }
+    }
+  ],
+  "edges": []
+}
