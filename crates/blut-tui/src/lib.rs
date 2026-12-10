@@ -24,8 +24,7 @@
 //!   * `Metrics`     — the selected run's final metric values
 //!   * `Catalog`     — registered recipes by course + their args schema
 //!   * `Reset`       — generic maintenance (prune cache / clear job / forget footprints)
-//!   * `Queue`       — this host's queue as `blut queue status` shows it, with
-//!                     pause / unpause / cancel behind a y/N confirm (#145)
+//!   * `Queue`       — this host's queue (`blut queue status`) + pause / unpause / cancel
 //!
 //! ## Keybindings (cockpit view)
 //!   ↑ / ↓ / j / k   move selection (jobs/list rows)
