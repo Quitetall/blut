@@ -635,9 +635,9 @@ Any host command as a plan node, and a TOML file of them as a plan
 - `commands::stage::{CommandStage, CommandGpuStage}`: stages `command` and
   `command_gpu`. Input `framework::upstream::Upstream` (any predecessors),
   output `commands::output::CommandOutput { exit_code, log_dir, outputs:
-  Vec<OutputFile { path, size, sha256 }> }` (kind `command_output`, schema
-  1). Nondeterministic, with the effect the spec declares; not cacheable
-  until P143-cmd.
+  Vec<OutputFile { path, size, sha256 }>, blobs: Vec<OutputBlob>, captured }`
+  (kind `command_output`, schema 2). Nondeterministic, with the effect the
+  spec declares; cached when the node declares outputs (Node cache (#143)).
 - `commands::stage::CommandExited { code }`: the source of a node's
   `StageError::Backend` when the command exits outside its success codes (a
   signal death on unix is `128 + signal`); `command_exit_code(&err)` finds
@@ -838,6 +838,32 @@ every build (it needed the `s3` feature before); a corrupt local entry is
 quarantined at lookup instead of being replaced at the next insert; a remote
 write-through to an existing key is no longer a logged conflict.
 
+Command nodes (P143-cmd): `command` and `command_gpu` set
+`RESOLVES_CACHE_EXTRAS`. Their `cache_extras` digests each `env` and
+`env_pass` value, each `toolchain` probe's stdout and each declared input;
+`cacheable` is true when the node declares outputs, its inputs exist, nothing
+is a glob pattern and every probe succeeded; `restore_on_hit` writes the
+captured outputs back atomically, checks each against its recorded SHA-256
+and writes `logs/<idx>-<stage>/cache_hit.json` (`{tier, restored}`).
+
+- `commands::output::OutputBlob { rel_path, mode, bytes }` (non-exhaustive;
+  `new(rel_path, mode, bytes)` normalises `mode` to `0o644` or `0o755`): one
+  captured output file, `rel_path` `/`-separated and relative to the node's
+  `cwd` (absolute for an output declared absolute). Its `Debug` prints the
+  byte count, not the bytes.
+- `CommandOutput.blobs` (sorted by path), `CommandOutput.captured` (false
+  when the outputs were over 256 MiB or held a symlink) and
+  `CommandOutput::with_blobs(blobs)`. In bincode a blob's bytes are one byte
+  string. `CommandOutput::SCHEMA` is 2. Its content hash is unchanged for an
+  output without blobs and covers each blob's path, mode and bytes otherwise;
+  its portable identity carries each blob's size and SHA-256, not its bytes.
+
+Behaviour changes: a command node that declares outputs is now cached; a
+glob pattern (`*`, `?`, `[`, `]`, `{`, `}`) in `inputs` or `outputs` fails
+the node when it starts, naming the deferral; the cache's manifest bound is
+272 MiB (it was 16 MiB), so an inline artifact of up to 256 MiB can be
+stored.
+
 ### Multi-host execution (#144)
 
 SSH transport (P144-ssh). `blut node-exec [--probe]` (hidden) runs one plan
@@ -873,11 +899,77 @@ when it cannot go where its `launch` says (no `[hosts]`, an unknown host, a
 host that refuses it, restricted data, a build without `p2p`).
 `docs/GENERAL_RUNNER.md` (SSH, Placement) has the details.
 
-The P2P transport (P144-mesh): to be documented when it lands.
+Mesh workers (P144-mesh, feature `p2p`). A mesh worker asks its own host's
+admission before it runs a task it accepted, as a node of a plan run on that
+host would. `MeshStageWorker` (the stage plane behind `--launcher p2p`) and
+`SharedCacheRunner` (the task frame behind `p2p node --dispatch-stage`) take
+`with_host_admission(Option<Arc<dyn HostAdmission>>)` and
+`with_queue_class(QueueClass)`. With no layer given, which is what `blut p2p
+node` does, the worker uses `broker::host_admission::configured()`, read at
+its first task, so the host's `broker.toml` rules and ledger apply; with no
+`broker.toml` nothing changes. The query is job `p2p-<task id>`, node 0, the
+stage's label, the needs a local run of the stage asks for (raised to what the
+signed manifest requests) and the worker's class (default `batch`; the
+submitter's launch class does not travel with a dispatch). The worker files
+the task, asks once, and withdraws it unless admitted. A hold goes back on the
+stage plane as a typed refusal carrying the `HoldReason`s, each naming the
+worker's host, and the worker's poll interval; the submitter offers the stage
+to its other peers and asks the held one again after that interval, until
+`--p2p-peer-wait` runs out, when the attempt fails as `EXECUTION_UNAVAILABLE`
+naming every hold. On the task frame a hold is an error naming the holds. An
+admitted task keeps its lease until it ends and runs as its class, on the GPU
+devices the lease granted.
 
 ### Queue snapshot (#145)
 
-To be documented when #145 lands.
+Module `blut::queue` (P145-reader): one read-only `blut_types::queue::
+QueueSnapshot` (schema `blut.queue/v1`) of the jobs on this host. How each
+field is read is in docs/GENERAL_RUNNER.md "Queue view".
+
+- `snapshot()`: every live job (running, queued, paused) at the current time.
+- `snapshot_with(SnapshotOptions)`: `SnapshotOptions` is non-exhaustive, with
+  `new()`, `with_all(bool)` (also the last `FINISHED_JOBS_SHOWN` (20) finished
+  jobs), `with_job(id or unique prefix)` (that job only, live or finished; no
+  match or several is an error) and `at_unix_ms(ms)` (measure elapsed times
+  to a fixed time instead of the clock). Jobs come in submission order, live
+  ones first.
+- `queue::render`: the text forms. `COLUMNS` (`JOB`, `NODE`, `STATE`, `HELD
+  BY`, `ELAPSED`, `ESTIMATE`, `RESOURCES`), `rows(&snapshot)` (one row per job,
+  then one per node), `table(&snapshot)` (what `blut queue status` prints, with
+  the pools), `frame(&snapshot, every)` (what `blut queue view` draws),
+  `FOOTER`, `node_state_name`, `job_state_name` and `elapsed(ms)`.
+
+CLI (hidden): `blut queue status [--json] [--all] [--job ID]` and `blut queue
+view [--follow] [--interval 2s]`. `--json` prints the snapshot; the text is
+the `render::table`. `view` prints one frame, or with `--follow` clears the
+terminal with `ESC[2J ESC[H` and redraws every `--interval` (at least 200 ms)
+until Ctrl-C. Neither pauses nor cancels; the view's footer names `blut pause`
+and `blut cancel`.
+
+The sidecars (P145-ui) show the same snapshot, through `snapshot_with` only:
+
+- blut-tui: the Queue view (`Q` from the console or the cockpit; Esc or `b`
+  returns). Its table has the `render::COLUMNS`, with the cells of
+  `render::rows`. Long HELD BY, RESOURCES and NODE cells are cut in the
+  table and shown whole for the selected row below it. `a` adds the finished
+  jobs, `r` reads again, and while the view is open it reads on every refresh
+  tick. `p` pauses the selected node (or, on a job row, the whole job), `u`
+  unpauses it, and `c` cancels its job. Each asks first, and only `y` (or
+  `Y`) goes ahead; every other key leaves the job as it is. They call
+  `blut::pause::pause_job` (reason `paused from blut tui`), `unpause_job` and
+  `jobs::cancel_job` with `blut cancel`'s 10 s grace, on a blocking thread;
+  the outcome shows in the status bar. `blut tui --check` renders the view
+  from a built-in sample and never reads the queue.
+- blut-web: `GET /api/queue[?all=true][&job=ID][&format=json|text]`,
+  token-gated like every `/api` read. It serves the `QueueSnapshot` JSON, or
+  with `format=text` the `render::frame` that `blut queue view` prints. A job
+  whose tenant is restricted (or unreadable) is left out, as from `GET
+  /api/jobs`, and `job=` (an id or a unique prefix) is matched among the
+  other jobs only: no match is a 404, a prefix of several a 400 that lists
+  no ids. `GET /queue` is a static page with
+  no data in it that reads the text form every 2 s with the bearer token typed
+  into it. Both are read-only: pausing and cancelling from the web are
+  deferred.
 
 ## Preview surface (targeted for the 1.0 contract)
 

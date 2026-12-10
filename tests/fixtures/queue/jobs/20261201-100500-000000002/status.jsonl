@@ -1,0 +1,8 @@
+{"kind":"stage_begin","node_idx":0,"stage_name":"command","input_hash":"b0","at_ms":1796119501000}
+{"kind":"stage_placed","node_idx":0,"stage_name":"command","target":"ssh","host":"worker-7","at_ms":1796119501050}
+{"kind":"stage_admitted","node_idx":0,"stage_name":"command","waited_ms":0,"grant":{"cpu_millis":2000,"ram_bytes":4294967296,"pools":{"licence":1}},"at_ms":1796119501500}
+{"kind":"stage_begin","node_idx":2,"stage_name":"fetch","input_hash":"b2","at_ms":1796119502000}
+{"kind":"stage_failed","node_idx":2,"stage_name":"fetch","error":"exit status 1","at_ms":1796119503000}
+{"kind":"stage_upstream_failed","node_idx":3,"stage_name":"unpack","upstream_idx":2,"at_ms":1796119503100}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"kind":"gpu_gauge","wall_unix":1796120000,"gpu_util":80.0,"gpu_mem_mib":2048.0,"gpu_temp_c":60.0,"gpu_power_w":120.0},"at_ms":1796120000000}
+{"kind":"telemetry","telemetry":"gauge","name":"rss_bytes","value":3221225472.0,"node_idx":0,"at_ms":1796120050000}

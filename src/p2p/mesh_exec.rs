@@ -42,6 +42,20 @@
 //! with a [`StageContext`] placed `Local`, so a stage that starts processes
 //! starts them contained exactly as on the submitting machine.
 //!
+//! **The worker host's admission (#144).** Before it runs an accepted stage,
+//! the worker asks its own host's admission ([`HostAdmission`]; unless
+//! [`MeshStageWorker::with_host_admission`] names one, the layers the host's
+//! `broker.toml` configures, read at the first stage) whether the stage may
+//! start now. It asks with the needs a local run of the stage would ask for,
+//! raised to what the dispatch requests, and the worker's queue class
+//! ([`MeshStageWorker::with_queue_class`], default `batch`). A hold goes back
+//! as a typed refusal carrying the hold reasons, each naming the host, and
+//! nothing stays filed or starts: the submitter offers the stage to its other
+//! peers and asks this one again after the worker's poll interval, until its
+//! peer wait runs out; then the attempt fails naming the holds. An admitted
+//! stage keeps its lease, and runs on the GPU devices the lease granted, until
+//! it ends.
+//!
 //! **Cancel and loss.** The submitter keeps the stage's stream open while the
 //! stage runs. Cancelling (`blut cancel <job>`, Ctrl-C) writes a cancel
 //! message; a submitter that exits closes its connection; one that dies without
@@ -56,16 +70,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use blut_types::admission::{HoldReason, QueueClass, ResourceNeeds};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use crate::broker::host_admission::{AdmissionQuery, HostAdmission, HostLease, HostVerdict};
 use crate::error::TrainError;
 use crate::framework::artifact::{ArtifactContentId, ContentHash};
 use crate::framework::artifact_store::{ArtifactRole, StoredArtifact, bundle, unbundle};
@@ -110,6 +126,12 @@ const HELLO_TTL: Duration = Duration::from_secs(30);
 
 /// How long a peer that answered "busy" is left alone.
 const BUSY_BACKOFF: Duration = Duration::from_secs(1);
+
+/// How long a peer whose host held the stage is left alone when it does not
+/// say (#144), and the bounds on what it may ask for.
+const HELD_BACKOFF: Duration = Duration::from_secs(1);
+const HELD_BACKOFF_MIN: Duration = Duration::from_millis(100);
+const HELD_BACKOFF_MAX: Duration = Duration::from_secs(10);
 
 /// How often a waiting stage looks at the mesh again.
 const WAIT_POLL: Duration = Duration::from_millis(250);
@@ -209,12 +231,26 @@ enum RefusalCode {
     /// a worker too small for the stage would otherwise hold it forever.
     NoMemory,
     BadRequest,
+    /// The worker host's admission holds it (#144): its rules or ledger say
+    /// not now. The refusal carries the reasons; ask again later, or place
+    /// the stage elsewhere.
+    Held,
+    /// The worker host's admission refuses it outright (#144): a need its
+    /// host can never meet, or an admission configuration it cannot use.
+    NotAdmitted,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StageRefusal {
     code: RefusalCode,
     message: String,
+    /// With [`RefusalCode::Held`]: why, each reason naming the worker's host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    holds: Vec<HoldReason>,
+    /// With [`RefusalCode::Held`]: when to ask again (the worker's admission
+    /// poll interval), in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_after_ms: Option<u64>,
 }
 
 impl StageRefusal {
@@ -222,8 +258,35 @@ impl StageRefusal {
         Self {
             code,
             message: message.into(),
+            holds: Vec::new(),
+            retry_after_ms: None,
         }
     }
+
+    /// The worker host's admission holds the stage for `holds`.
+    fn held(holds: Vec<HoldReason>, retry_after: Duration) -> Self {
+        Self {
+            code: RefusalCode::Held,
+            message: format!(
+                "this worker's host admission holds it: {}",
+                hold_list(&holds)
+            ),
+            holds,
+            retry_after_ms: Some(u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX)),
+        }
+    }
+}
+
+/// Hold reasons as one line.
+pub(crate) fn hold_list(holds: &[HoldReason]) -> String {
+    if holds.is_empty() {
+        return "held (no reason given)".to_string();
+    }
+    holds
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 async fn write_msg<T: Serialize>(
@@ -284,6 +347,183 @@ async fn open_stage_stream(
     Ok((send, recv))
 }
 
+// ── the worker host's admission (#144) ────────────────────────────────────
+
+/// A mesh worker's host admission: the layer it was given, else the layers
+/// the host's `broker.toml` configures, read once at its first task. Shared by
+/// [`MeshStageWorker`] and [`SharedCacheRunner`](crate::p2p::mesh_runner::SharedCacheRunner).
+pub(crate) struct WorkerAdmission {
+    given: Option<Arc<dyn HostAdmission>>,
+    configured: OnceLock<Option<Arc<dyn HostAdmission>>>,
+    class: QueueClass,
+}
+
+/// What the worker host's admission said about one task.
+pub(crate) enum WorkerVerdict {
+    /// Run it, holding the lease (none when the host has no admission layer)
+    /// until it ends.
+    Admit(Option<HostLease>),
+    /// Not now. Nothing stays filed. The reasons each name this host; ask
+    /// again after `retry_after`.
+    Held {
+        holds: Vec<HoldReason>,
+        retry_after: Duration,
+    },
+    /// Never on this host, with why.
+    Refused(String),
+}
+
+impl WorkerAdmission {
+    /// The host's configured admission, the `batch` class.
+    pub(crate) fn new() -> Self {
+        Self {
+            given: None,
+            configured: OnceLock::new(),
+            class: QueueClass::Batch,
+        }
+    }
+
+    /// Admit through `layer`; `None` goes back to the host's configured layers.
+    pub(crate) fn set_layer(&mut self, layer: Option<Arc<dyn HostAdmission>>) {
+        self.given = layer;
+    }
+
+    /// Admit tasks as `class`.
+    pub(crate) fn set_class(&mut self, class: QueueClass) {
+        self.class = class;
+    }
+
+    /// The class tasks are admitted as.
+    pub(crate) fn class(&self) -> QueueClass {
+        self.class
+    }
+
+    /// The query for one dispatched task of `stage`: job `p2p-<task id>`,
+    /// node 0, the stage's label (else the submitter), [`task_needs`] and
+    /// this worker's class.
+    pub(crate) fn query(&self, stage: &dyn StageDyn, manifest: &TaskManifest) -> AdmissionQuery {
+        let label = stage
+            .node_label_erased(&manifest.args)
+            .unwrap_or_else(|| format!("p2p task from {}", manifest.coordinator_id.short()));
+        AdmissionQuery::new(format!("p2p-{}", manifest.task_id), 0, &manifest.stage_name)
+            .with_label(Some(label))
+            .with_needs(task_needs(stage, manifest))
+            .with_class(self.class)
+    }
+
+    async fn layer(&self) -> Result<Option<Arc<dyn HostAdmission>>, String> {
+        if let Some(layer) = &self.given {
+            return Ok(Some(layer.clone()));
+        }
+        if let Some(resolved) = self.configured.get() {
+            return Ok(resolved.clone());
+        }
+        // Reading broker.toml is file I/O; a failure is not cached, so a fixed
+        // file is read again at the next task.
+        let resolved = tokio::task::spawn_blocking(crate::broker::host_admission::configured)
+            .await
+            .map_err(|e| format!("read this host's broker.toml: {e}"))?
+            .map_err(|e| format!("this host's admission configuration: {e}"))?
+            .admission;
+        Ok(self.configured.get_or_init(|| resolved).clone())
+    }
+
+    /// Ask the host once: file the task, ask, and withdraw it unless it was
+    /// admitted. The layers do file I/O, so this runs on a blocking thread.
+    pub(crate) async fn admit(&self, query: AdmissionQuery) -> WorkerVerdict {
+        let layer = match self.layer().await {
+            Ok(Some(layer)) => layer,
+            Ok(None) => return WorkerVerdict::Admit(None),
+            Err(message) => return WorkerVerdict::Refused(message),
+        };
+        let asked = tokio::task::spawn_blocking(move || {
+            layer.enqueue(&query);
+            let verdict = layer.try_admit(&query, &[]);
+            if !matches!(verdict, HostVerdict::Admit(_)) {
+                layer.withdraw(&query);
+            }
+            (verdict, layer.poll_interval())
+        })
+        .await;
+        match asked {
+            Ok((HostVerdict::Admit(lease), _)) => WorkerVerdict::Admit(Some(lease)),
+            Ok((HostVerdict::Hold(holds), interval)) => {
+                let host = crate::host_identity::hostname();
+                WorkerVerdict::Held {
+                    holds: holds
+                        .into_iter()
+                        .map(|hold| {
+                            if hold.host.is_some() {
+                                hold
+                            } else {
+                                hold.with_host(host.clone())
+                            }
+                        })
+                        .collect(),
+                    retry_after: interval,
+                }
+            }
+            Ok((HostVerdict::Refuse(message), _)) => WorkerVerdict::Refused(message),
+            Err(e) => WorkerVerdict::Refused(format!("host admission: {e}")),
+        }
+    }
+}
+
+/// What a dispatched task asks of the worker's host: the needs a local run of
+/// the stage asks for (its resource envelope, GPU declaration and cores), each
+/// raised to what the signed manifest requests.
+pub(crate) fn task_needs(stage: &dyn StageDyn, manifest: &TaskManifest) -> ResourceNeeds {
+    let mut needs = ResourceNeeds::from_envelope(
+        &stage.resource_envelope(&manifest.args),
+        stage
+            .resources()
+            .contains(&crate::framework::resource::Resource::Gpu),
+        stage.cpu_cores(),
+    );
+    let asked = &manifest.resources;
+    needs.cpu_millis = needs.cpu_millis.max(asked.cpu_cores.saturating_mul(1000));
+    needs.ram_bytes = needs
+        .ram_bytes
+        .max(u64::from(asked.memory_gib).saturating_mul(crate::broker::GIB));
+    if asked.gpu {
+        needs.gpu.count = needs.gpu.count.max(1);
+        if let Some(gib) = asked.gpu_vram_gib {
+            needs.gpu.min_vram_mib = needs
+                .gpu
+                .min_vram_mib
+                .max(u64::from(gib).saturating_mul(1024));
+        }
+    }
+    needs
+}
+
+/// The GPU devices a host lease granted a task that needs `needs`, as the
+/// stage sees them (the executor's rule: at most the count it asked for, at
+/// least one).
+pub(crate) fn granted_gpu_devices(lease: Option<&HostLease>, needs: &ResourceNeeds) -> Vec<usize> {
+    lease
+        .and_then(|lease| lease.grant.as_ref())
+        .map(|grant| {
+            grant
+                .gpu_devices
+                .iter()
+                .map(|&device| device as usize)
+                .take(needs.gpu.count.max(1) as usize)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Place a task's context the way its host admission granted: its class and,
+/// when the lease granted devices, those GPUs.
+pub(crate) fn place_context(ctx: &mut StageContext, class: QueueClass, gpu_devices: Vec<usize>) {
+    ctx.class = class;
+    if !gpu_devices.is_empty() {
+        ctx.device_index = gpu_devices.first().copied();
+        ctx.gpu_devices = gpu_devices;
+    }
+}
+
 // ── worker ────────────────────────────────────────────────────────────────
 
 /// Runs stages dispatched over the stage plane by the submitters it accepts.
@@ -302,6 +542,7 @@ pub struct MeshStageWorker {
     max_tasks: u32,
     running: AtomicU32,
     memory_gib: u32,
+    admission: WorkerAdmission,
 }
 
 impl MeshStageWorker {
@@ -337,6 +578,7 @@ impl MeshStageWorker {
             )
             .map(|admission| admission.snapshot().mem_total_gb.max(0.0) as u32)
             .unwrap_or(0),
+            admission: WorkerAdmission::new(),
         }
     }
 
@@ -366,6 +608,23 @@ impl MeshStageWorker {
     /// each stage's own declaration).
     pub fn with_policy(mut self, policy: Arc<dyn DispatchPolicy>) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Ask `host` whether each accepted stage may start (#144). With `None`
+    /// (the default) the worker asks the layers this host's `broker.toml`
+    /// configures ([`configured`](crate::broker::host_admission::configured)),
+    /// read at its first stage; with no `broker.toml` there are none and every
+    /// accepted stage starts as before.
+    pub fn with_host_admission(mut self, host: Option<Arc<dyn HostAdmission>>) -> Self {
+        self.admission.set_layer(host);
+        self
+    }
+
+    /// Ask the host's admission as `class` (default `batch`: the submitter's
+    /// launch class does not travel with a dispatch).
+    pub fn with_queue_class(mut self, class: QueueClass) -> Self {
+        self.admission.set_class(class);
         self
     }
 
@@ -594,6 +853,29 @@ impl MeshStageWorker {
             let _ = send.finish();
             return None;
         };
+        // The worker host's own admission (#144): its rules and ledger decide
+        // whether the stage starts now, as for a node of a plan run here.
+        let query = self.admission.query(stage.as_ref(), &manifest);
+        let needs = query.needs.clone();
+        let host_lease = match self.admission.admit(query).await {
+            WorkerVerdict::Admit(lease) => lease,
+            WorkerVerdict::Held { holds, retry_after } => {
+                let refusal = refuse(StageRefusal::held(holds, retry_after));
+                let _ = write_msg(&mut send, &StageReply::Refused(refusal)).await;
+                let _ = send.finish();
+                return None;
+            }
+            WorkerVerdict::Refused(message) => {
+                let refusal = refuse(StageRefusal::new(
+                    RefusalCode::NotAdmitted,
+                    format!("this worker's host admission refuses it: {message}"),
+                ));
+                let _ = write_msg(&mut send, &StageReply::Refused(refusal)).await;
+                let _ = send.finish();
+                return None;
+            }
+        };
+        let gpu_devices = granted_gpu_devices(host_lease.as_ref(), &needs);
         // Memory admission, as for a local run of the same stage.
         let envelope = stage.resource_envelope(&manifest.args);
         let footprint = crate::broker::Footprint {
@@ -659,7 +941,15 @@ impl MeshStageWorker {
         };
 
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel::<()>(1);
-        let run = self.execute(stage, &manifest, peer, conn, cancel.clone(), progress_tx);
+        let run = self.execute(
+            stage,
+            &manifest,
+            peer,
+            conn,
+            cancel.clone(),
+            progress_tx,
+            gpu_devices,
+        );
         tokio::pin!(run);
         let outcome = loop {
             tokio::select! {
@@ -669,6 +959,8 @@ impl MeshStageWorker {
                 }
             }
         };
+        // The host lease lasts as long as the stage, output included.
+        drop(host_lease);
         drop(reservation);
         drop(slot);
         self.running.fetch_sub(1, Ordering::Relaxed);
@@ -715,6 +1007,7 @@ impl MeshStageWorker {
 
     /// Fetch the input, run the stage, publish the output.
     #[allow(clippy::result_large_err)] // Canonical adapter trait fixes ExecutionFailure by value.
+    #[allow(clippy::too_many_arguments)]
     async fn execute(
         &self,
         stage: Arc<dyn StageDyn>,
@@ -723,6 +1016,7 @@ impl MeshStageWorker {
         conn: &quinn::Connection,
         cancel: CancellationToken,
         progress: tokio::sync::mpsc::Sender<()>,
+        gpu_devices: Vec<usize>,
     ) -> Result<TaskResult, ExecutionFailure> {
         let stage_dir = self.work_root.join(&manifest.task_id);
         let _cleanup = RemoveOnDrop(stage_dir.clone());
@@ -795,6 +1089,7 @@ impl MeshStageWorker {
             manifest.invocation_key,
         );
         ctx.cancel = cancel.child_token();
+        place_context(&mut ctx, self.admission.class(), gpu_devices);
         let started = Instant::now();
         let run = stage.run_erased(&ctx, input, manifest.args.clone());
         tokio::pin!(run);
@@ -912,6 +1207,10 @@ struct PeerState {
     in_flight: u32,
     dispatched: u64,
     busy_until: Option<Instant>,
+    /// Until when the peer's host holds this submitter's stages (#144), and
+    /// its reasons. A held peer is asked again after that, and is not waited
+    /// for past the peer wait.
+    held: Option<(Instant, String)>,
 }
 
 /// One connected peer as the selection sees it.
@@ -1205,10 +1504,14 @@ impl AdapterInner {
                 let peers = self.peers.lock();
                 peers
                     .get(&id)
-                    .map(|s| (s.in_flight, s.dispatched, s.busy_until))
-                    .unwrap_or((0, 0, None))
+                    .map(|s| (s.in_flight, s.dispatched, s.busy_until, s.held.clone()))
+                    .unwrap_or((0, 0, None, None))
             };
-            let (in_flight, dispatched, busy_until) = state;
+            let (in_flight, dispatched, busy_until, held) = state;
+            if let Some((_, holds)) = held.filter(|(until, _)| *until > Instant::now()) {
+                passed_over.push(format!("{name}: its host holds the stage ({holds})"));
+                continue;
+            }
             if in_flight >= hello.max_tasks || busy_until.is_some_and(|t| t > Instant::now()) {
                 busy += 1;
                 passed_over.push(format!("{name}: busy"));
@@ -1353,7 +1656,7 @@ async fn run_dispatch(
             );
             return;
         }
-        let (mut candidates, passed_over, busy) = inner.candidates(&request, &excluded).await;
+        let (mut candidates, mut passed_over, busy) = inner.candidates(&request, &excluded).await;
         let mut accepted = None;
         // Choose and reserve under one lock, from the counts as they are now:
         // stages placed concurrently each see the others' reservations, so
@@ -1373,6 +1676,33 @@ async fn run_dispatch(
                         .entry(candidate.id.clone())
                         .or_default()
                         .busy_until = Some(Instant::now() + BUSY_BACKOFF);
+                }
+                // The peer's host holds it (#144): try the other peers now,
+                // and this one again once its admission polls again.
+                Offer::Refused(refusal) if refusal.code == RefusalCode::Held => {
+                    inner.release(&candidate.id, true);
+                    let holds = hold_list(&refusal.holds);
+                    let backoff = refusal
+                        .retry_after_ms
+                        .map_or(HELD_BACKOFF, Duration::from_millis)
+                        .clamp(HELD_BACKOFF_MIN, HELD_BACKOFF_MAX);
+                    let changed = {
+                        let mut peers = inner.peers.lock();
+                        let state = peers.entry(candidate.id.clone()).or_default();
+                        let changed = state.held.as_ref().is_none_or(|(_, last)| *last != holds);
+                        state.held = Some((Instant::now() + backoff, holds.clone()));
+                        changed
+                    };
+                    if changed {
+                        tracing::info!(
+                            "stage {stage_name}: the host of {} holds it: {holds}",
+                            candidate.id.short()
+                        );
+                    }
+                    passed_over.push(format!(
+                        "{}: its host holds the stage ({holds})",
+                        candidate.id.short()
+                    ));
                 }
                 Offer::Refused(refusal) => {
                     inner.release(&candidate.id, true);

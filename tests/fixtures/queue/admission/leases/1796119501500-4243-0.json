@@ -1,0 +1,21 @@
+{
+  "schema": "blut.ledger.lease/v1",
+  "job_id": "20261201-100500-000000002",
+  "node_idx": 0,
+  "stage": "command",
+  "label": "make test",
+  "class": "interactive",
+  "needs": {
+    "cpu_millis": 2000,
+    "ram_bytes": 4294967296,
+    "pools": {
+      "licence": 1
+    }
+  },
+  "enqueued_ms": 1796119501000,
+  "pid": 4243,
+  "boot_id": "boot-1",
+  "host": "builder-1",
+  "lease_id": "1796119501500-4243-0",
+  "admitted_ms": 1796119501500
+}
