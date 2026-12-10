@@ -25,14 +25,14 @@
 //!
 //! A job that resumes is relaunched as `<binary> plan resume <job>` in a
 //! transient user unit, `systemd-run --user --unit=blut-recover-<job>`,
-//! through a [`Relauncher`]. `<binary>` is the one `launch.json` names: it
+//! through a `Relauncher`. `<binary>` is the one `launch.json` names: it
 //! has the registry the job ran with. There is no resident process: `blut
 //! queue install-recovery` writes a user systemd oneshot that runs `blut
 //! queue recover` when the user manager starts, and the engine never enables
 //! lingering.
 //!
 //! `blut plan resume` of a PlanSpec job runs the same rerun check
-//! ([`first_refusal`]) in the binary that launched it.
+//! (`first_refusal`) in the binary that launched it.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
