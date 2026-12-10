@@ -21,8 +21,9 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
 
-/// Holds `crate::TEST_ENV_LOCK` with `BLUT_EXECUTOR` unset and
-/// `BLUT_ADMISSION_DIR` pointed at a fresh directory, restoring both on drop.
+/// Holds `crate::TEST_ENV_LOCK` with `BLUT_EXECUTOR` unset,
+/// `BLUT_ADMISSION_DIR` pointed at a fresh directory and `BLUT_BROKER_CONFIG`
+/// at a missing file, restoring all three on drop.
 struct Hermetic {
     _admission: tempfile::TempDir,
     saved: Vec<(&'static str, Option<OsString>)>,
@@ -35,7 +36,7 @@ impl Hermetic {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let admission = tempfile::tempdir().unwrap();
-        let saved = ["BLUT_EXECUTOR", "BLUT_ADMISSION_DIR"]
+        let saved = ["BLUT_EXECUTOR", "BLUT_ADMISSION_DIR", "BLUT_BROKER_CONFIG"]
             .into_iter()
             .map(|name| (name, std::env::var_os(name)))
             .collect();
@@ -43,6 +44,10 @@ impl Hermetic {
         unsafe {
             std::env::remove_var("BLUT_EXECUTOR");
             std::env::set_var("BLUT_ADMISSION_DIR", admission.path());
+            std::env::set_var(
+                "BLUT_BROKER_CONFIG",
+                admission.path().join("absent-broker.toml"),
+            );
         }
         Self {
             _admission: admission,
@@ -399,4 +404,43 @@ async fn a_node_admitted_after_an_in_process_wait_folds_as_running() {
         Some(crate::framework::graph::NodeStatus::Running),
         "once granted, the node reads as running before it ends: {lines:#?}"
     );
+}
+
+#[tokio::test]
+async fn reading_admission_state_creates_no_directory() {
+    let _env = Hermetic::new();
+    let root = tempfile::tempdir().unwrap();
+    let admission = root.path().join("admission");
+    // SAFETY: Hermetic holds TEST_ENV_LOCK and restores the variable.
+    unsafe { std::env::set_var("BLUT_ADMISSION_DIR", &admission) };
+    let job = "job-fnd-fix-reads";
+    let job_dir = root.path().join("jobs").join(job);
+    std::fs::create_dir_all(&job_dir).unwrap();
+
+    // A plan run asks whether each node is paused before admitting it.
+    let plan = plan_of(vec![nap(0, 0), nap(1, 0)], vec![None, None]);
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        execute_plan(plan, ExecCtx::new(job_dir)),
+    )
+    .await
+    .expect("the plan finishes")
+    .expect("the plan runs");
+    assert!(!crate::pause::is_paused(job, 0));
+    assert!(crate::pause::paused_nodes(job).unwrap().is_empty());
+    assert!(crate::pause::read_pause(job, 0).unwrap().is_none());
+    assert!(crate::pause::list_all().unwrap().is_empty());
+    crate::pause::clear_pause(job, None).unwrap();
+    assert!(crate::broker::ledger::queue_entries().unwrap().is_empty());
+    assert!(crate::broker::ledger::pool_usage().unwrap().is_empty());
+    assert!(
+        !admission.exists(),
+        "a read created {}",
+        admission.display()
+    );
+
+    // A write creates it.
+    crate::pause::record_pause(job, 0, &crate::pause::PauseRecord::new(None)).unwrap();
+    assert!(crate::pause::is_paused(job, 0));
+    assert!(admission.is_dir());
 }
