@@ -242,17 +242,25 @@ impl SharedCacheRunner {
         //     function returns, after the output is published.
         let query = self.admission.query(&*stage, &task);
         let needs = query.needs.clone();
+        let refused = |message: String| {
+            tracing::info!(
+                "mesh runner: task {} from {}: {message}",
+                task.task_id,
+                task.coordinator_id.short()
+            );
+            TrainError::other(message)
+        };
         let host_lease = match self.admission.admit(query).await {
             WorkerVerdict::Admit(lease) => lease,
             WorkerVerdict::Held { holds, .. } => {
-                return Err(TrainError::other(format!(
+                return Err(refused(format!(
                     "this worker's host admission holds stage '{}': {}",
                     task.stage_name,
                     crate::p2p::mesh_exec::hold_list(&holds)
                 )));
             }
             WorkerVerdict::Refused(message) => {
-                return Err(TrainError::other(format!(
+                return Err(refused(format!(
                     "this worker's host admission refuses stage '{}': {message}",
                     task.stage_name
                 )));
