@@ -64,11 +64,13 @@ fn exercise(scratch: &str) {
     let tier = S3Backend::new().open(scratch, "sequential").unwrap();
     const KEYS: usize = 50;
     for i in 0..KEYS {
+        // A chunk is content-addressed: its key is the hash of the bytes the
+        // tier stores, or the envelope refuses the write as a hash mismatch.
+        let bytes = format!("sequential value {i}").into_bytes();
         let key = blut::framework::object_store::ObjectKey::Chunk(
-            blut::framework::ContentHash::of_bytes(format!("sequential-{i}").as_bytes()),
+            blut::framework::ContentHash::of_bytes(&bytes),
         )
         .relative_path();
-        let bytes = format!("value {i}").into_bytes();
         assert!(!tier.exists(&key).unwrap(), "{key}");
         assert!(tier.put_if_absent(&key, &bytes).unwrap(), "{key}");
         assert!(!tier.put_if_absent(&key, &bytes).unwrap(), "{key}");
