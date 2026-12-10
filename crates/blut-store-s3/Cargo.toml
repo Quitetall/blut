@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# blut-store-s3 (#143) — the S3 remote cache store as a SIDECAR crate. The
+# engine links no network client for its pluggable cache stores: a binary that
+# wants `BLUT_REMOTE_CACHE=s3://bucket/prefix` links this crate and registers
+# its backend in code (`Registry::register_store_backend`; the charter forbids
+# dynamic plugins).
+#
+# Standalone workspace: a sidecar is deliberately not a member of the engine
+# workspace (the engine never links it; it links the engine). Every direct
+# dependency below except object_store's `aws` feature is already in the
+# engine's dependency graph, so this crate adds no package the engine's
+# `s3` feature does not already audit.
+[workspace]
+
+[package]
+name = "blut-store-s3"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.100"
+authors = ["Brian Lam"]
+license = "AGPL-3.0-or-later"
+description = "S3 remote cache store for the BLUT engine's node cache: a StoreBackend for the s3:// scheme."
+repository = "https://github.com/Quitetall/blut"
+readme = "README.md"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+blut = { path = "../.." }
+# The same release line the engine's `s3` feature uses. `aws` brings the HTTP
+# client, request signing and TLS; `fs` (the default) is left off because the
+# tier never touches the local filesystem.
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
+# Versions match the engine's, so the lockfile resolves the packages it has.
+anyhow = "1"
+async-trait = "0.1"
+futures = "0.3"
+# One long-lived runtime per tier runs every call; `time` backs off between
+# retried create-only writes.
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+url = "2"
+
+[dev-dependencies]
+# The conformance suite also runs over object_store's local filesystem store.
+object_store = { version = "0.14", default-features = false, features = ["aws", "fs"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
