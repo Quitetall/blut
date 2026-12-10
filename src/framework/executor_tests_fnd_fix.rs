@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Brian Lam
 //! Executor tests for the general runner's FND-fix package (#146): a plan
 //! whose nodes declare needs, or are command nodes, runs under the parallel
-//! executor without `BLUT_EXECUTOR=parallel`.
+//! executor without `BLUT_EXECUTOR=parallel`; a pre-acquired lease wakes the
+//! nodes waiting for its permits when it is released.
 
 // The tests serialize on crate::TEST_ENV_LOCK, a std Mutex held across
 // `.await`; it is never contended by real async work.
@@ -118,8 +119,7 @@ fn plan_of(
     needs: Vec<Option<ResourceNeeds>>,
 ) -> CompiledPlan {
     let mut plan =
-        CompiledPlan::from_erased_graph("fnd-fix", serde_json::Value::Null, nodes, vec![])
-            .unwrap();
+        CompiledPlan::from_erased_graph("fnd-fix", serde_json::Value::Null, nodes, vec![]).unwrap();
     for (node, needs) in plan.nodes.iter_mut().zip(needs) {
         node.control.needs = needs;
     }
@@ -204,5 +204,108 @@ async fn independent_nodes_with_needs_run_side_by_side() {
     assert!(
         a.1 < b.2 && b.1 < a.2,
         "two independent nodes that fit together overlap: {spans:?}"
+    );
+}
+
+/// A node environment over `ctx`, as the executor builds one, with no host
+/// admission layer.
+fn node_env(ctx: ExecCtx) -> NodeEnv {
+    let training_io_resolver = TrainingIoResolver::from_ctx(&ctx).unwrap();
+    NodeEnv {
+        checkpoint_root: None,
+        invocation: String::new(),
+        started_at: Instant::now(),
+        job_dir: ctx.job_dir,
+        cache: ctx.cache,
+        tenant: ctx.tenant,
+        status: ctx.status,
+        cancel: ctx.cancel,
+        resources: ctx.resources,
+        gpu: ctx.gpu,
+        memory: ctx.memory,
+        memory_budget_gib: ctx.memory_budget_gib,
+        launch_target: ctx.launch_target,
+        device_index: ctx.device_index,
+        fb_warm: ctx.fb_warm,
+        admitted_workers: ctx.admitted_workers,
+        admitted_batch_size: ctx.admitted_batch_size,
+        training_io_profiles: std::sync::RwLock::new(HashMap::new()),
+        training_io_resolver,
+        bypass_cache: false,
+        recipe_name: "fnd-fix".into(),
+        on_retry: None,
+        deadline: ctx.deadline,
+        diverged: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        #[cfg(feature = "p2p")]
+        dispatch_policy: None,
+        #[cfg(feature = "p2p")]
+        execution_adapter: None,
+        job_id: String::new(),
+        host_admission: None,
+        class: blut_types::admission::QueueClass::Interactive,
+        admission_wait: None,
+        node_slice: None,
+        remote: None,
+        admission_notify: Arc::new(tokio::sync::Notify::new()),
+    }
+}
+
+/// One Cpu permit, nothing else.
+fn one_cpu() -> AdmissionRequest {
+    AdmissionRequest {
+        resources: vec![Resource::Cpu],
+        gpu: None,
+        memory_gib: 0,
+        host_needs: ResourceNeeds::default(),
+        host_label: None,
+    }
+}
+
+/// Wait until node `idx` reports `StageBlocked`: it has tried, missed and
+/// is waiting.
+async fn blocked(events: &mut tokio::sync::broadcast::Receiver<StageEvent>, idx: u32) {
+    loop {
+        match events.recv().await {
+            Ok(StageEvent::StageBlocked { node_idx, .. }) if node_idx == idx => return,
+            Ok(_) => {}
+            Err(error) => panic!("status stream ended before node {idx} blocked: {error}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_released_pre_acquired_lease_wakes_an_admission_waiter_at_once() {
+    let _env = Hermetic::new();
+    let jobs = tempfile::tempdir().unwrap();
+    let ctx =
+        ExecCtx::new(jobs.path().join("job-fnd-fix-notify")).with_resource_limit(Resource::Cpu, 1);
+    let mut events = ctx.status.subscribe();
+    let env = node_env(ctx);
+    let request = one_cpu();
+    let lease = try_preacquire_admission(&request, &env).expect("the idle permit is free");
+
+    let waiter = async {
+        let lease = acquire_admission(&request, &env, 1, "waiter").await;
+        (lease, Instant::now())
+    };
+    let release = async {
+        blocked(&mut events, 1).await;
+        // Well inside the waiter's retry tick, so only a signal wakes it soon.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let released = Instant::now();
+        drop(lease);
+        released
+    };
+    let ((granted, granted_at), released_at) =
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(waiter, release)
+        })
+        .await
+        .expect("the waiter is granted");
+    assert!(granted.is_ok(), "the waiter is admitted");
+    let late = granted_at.saturating_duration_since(released_at);
+    assert!(
+        late < ADMISSION_RETRY_TICK / 2,
+        "the waiter noticed the release {late:?} after it, not at once"
     );
 }

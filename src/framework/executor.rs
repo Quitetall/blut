@@ -2190,6 +2190,17 @@ fn try_acquire_admission_from(
     try_in_process(request, resources, gpu_scheduler, memory, true).ok()
 }
 
+/// [`try_acquire_admission_from`] for the pipelined and speculative
+/// pre-acquire paths. A granted lease signals `NodeEnv::admission_notify`
+/// when it gives its permits back, as `acquire_admission`'s grants do, so a
+/// node waiting for those permits retries at once instead of at its next
+/// `ADMISSION_RETRY_TICK`.
+fn try_preacquire_admission(request: &AdmissionRequest, env: &NodeEnv) -> Option<AdmissionLease> {
+    let mut lease = try_acquire_admission_from(request, &env.resources, &env.gpu, &env.memory)?;
+    lease.released = Some(env.admission_notify.clone());
+    Some(lease)
+}
+
 /// Why one in-process try failed: the first part of the envelope that was
 /// not free, or a closed semaphore.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2445,9 +2456,9 @@ impl FusionAdmission {
 }
 
 /// How long a node short of in-process permits sleeps before it tries again
-/// when no lease release wakes it first. Leases taken by the speculative and
-/// pipelined pre-acquire paths (`try_acquire_admission_from`) do not signal
-/// their release, so this tick bounds how late a waiter notices them.
+/// when no lease release wakes it first. Every granted lease, the speculative
+/// and pipelined pre-acquired ones included (`try_preacquire_admission`),
+/// signals its release, so the tick is only a fallback.
 const ADMISSION_RETRY_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Admit one node: all of its in-process permits at once, then the host.
@@ -5976,8 +5987,7 @@ fn try_prepare_pipeline_launch(
     if env.host_admission.is_some() {
         return Ok(PipelineLaunchDecision::ResolvedFallback(resolved_fallback()));
     }
-    let Some(lease) = try_acquire_admission_from(&combined, &env.resources, &env.gpu, &env.memory)
-    else {
+    let Some(lease) = try_preacquire_admission(&combined, env) else {
         return Ok(PipelineLaunchDecision::ResolvedFallback(resolved_fallback()));
     };
     let (emitter, receiver) = crate::framework::stage::pipeline_channel(
@@ -7660,12 +7670,7 @@ impl ParallelExecutor {
                             }
                             if !cache_cold {
                                 speculation.insert(target, SpeculationState::Declined);
-                            } else if let Some(lease) = try_acquire_admission_from(
-                                &request,
-                                &env.resources,
-                                env.gpu.as_ref(),
-                                &env.memory,
-                            ) {
+                            } else if let Some(lease) = try_preacquire_admission(&request, &env) {
                                 let scratch_root = env.job_dir.join(".speculation").join(format!(
                                     "{target}-{}-{}",
                                     key.to_hex(),
