@@ -301,20 +301,20 @@ mod tests {
     }
 
     /// An output without blobs hashes as #137 hashed it: the JSON of its
-    /// three fields.
+    /// three fields, in struct order. The digest is the one #137 produced.
     #[test]
     fn an_output_without_blobs_keeps_the_137_hash() {
-        let json = serde_json::to_vec(&serde_json::json!({
-            "exit_code": 0,
-            "log_dir": "logs/0-command/attempt-1",
-            "outputs": [{
-                "path": "a.txt",
-                "size": 1,
-                "sha256": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
-            }],
-        }))
-        .unwrap();
-        assert_eq!(sample().content_hash(), ContentHash::of_bytes(&json));
+        let json = concat!(
+            r#"{"exit_code":0,"log_dir":"logs/0-command/attempt-1","outputs":"#,
+            r#"[{"path":"a.txt","size":1,"#,
+            r#""sha256":"ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"}]}"#
+        );
+        let hash = sample().content_hash();
+        assert_eq!(hash, ContentHash::of_bytes(json.as_bytes()));
+        assert_eq!(
+            hash.to_hex(),
+            "1e859e38953a5f4c1cde31bae5f4479e4ab8cb5d618afa2048fb4eb2091d76a8"
+        );
     }
 
     #[test]

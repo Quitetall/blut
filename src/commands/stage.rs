@@ -227,6 +227,7 @@ fn restore_hit(
     artifact: &ErasedArtifact,
     stage_dir: &Path,
 ) -> Result<(), StageError> {
+    let tier = crate::framework::cache::take_hit_tier(stage_dir);
     let cached = CommandOutput::decode_erased(artifact.clone())
         .map_err(|e| StageError::Backend(anyhow::anyhow!("decode the cached output: {e}")))?;
     let restored = cache::restore(spec, &cached).map_err(|e| {
@@ -235,7 +236,6 @@ fn restore_hit(
             spec.display_label()
         ))
     })?;
-    let tier = crate::framework::cache::take_hit_tier(stage_dir);
     cache::record_hit(stage_dir, tier.map(|tier| tier.as_str()), restored);
     Ok(())
 }
