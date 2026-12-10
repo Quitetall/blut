@@ -282,7 +282,7 @@ Node keys:
 | `retry` | a number of attempts, or a `RetryPolicy` table |
 | `inputs`, `outputs` | paths relative to `cwd`; a missing input refuses the node, a missing output fails it |
 | `env`, `env_pass`, `cwd` | as in `[defaults]` |
-| `toolchain` | free-form names recorded with the node |
+| `toolchain` | probe commands, such as `rustc -Vv`, whose stdout is part of the node's cache key (see Cache) |
 | `label` | the display label (default: the command, cut to 80 characters) |
 | `effect` | `at_least_once` (default), `idempotent` or `at_most_once`; `pure` is refused |
 | `success_codes` | exit codes that count as success (default `[0]`) |
@@ -306,8 +306,8 @@ devices it was granted. `env_pass` values never reach the PlanSpec,
 `launch.json` or anything else `blut` writes. Each attempt writes
 `stdout.log`, `stderr.log`, `exit_code` and, when outputs are declared,
 `outputs.json` (path, size and SHA-256 of each) under
-`logs/<idx>-<stage>/attempt-<n>/`. Command nodes are not cached yet
-(P143-cmd).
+`logs/<idx>-<stage>/attempt-<n>/`. A node that declares outputs is cached
+(see Cache).
 
 A failed node in a file stops only the nodes that depend on it: each reports
 `stage_upstream_failed` (`upstream_failed` in `blut dag`), the other branches
@@ -683,6 +683,47 @@ can be deleted at any time. A corrupt remote entry is deleted if the store
 allows it. The node then runs and publishes a fresh entry. The log line is
 `quarantined corrupt cache entry <id>`, without the payload.
 
+#### Command nodes
+
+A command node is cached when it declares `outputs`, every declared input
+exists, no input or output is a glob pattern (globs are not supported yet)
+and every `toolchain` probe succeeds; `cache = "never"` turns it off. Before
+the lookup the node resolves its extras:
+
+- `env`: a digest of each `env` value and each `env_pass` value, by name. An
+  `env_pass` variable that is not set keys as `unset`. Other variables of the
+  caller's environment (`PATH`, `HOME`, `LANG`) are not keyed: declare a
+  variable that changes the result.
+- `toolchain`: the SHA-256 of each probe's stdout. A probe is split on
+  whitespace and run without a shell, in the node's `cwd` with its
+  environment, for at most 60 s. Its result is reused within one `blut`
+  process while the command line, directory, environment and the program
+  file (size and modification time) stay the same. A probe that fails or
+  exits non-zero makes the node uncacheable, with a warning.
+- `input_digests`: the SHA-256 of each declared input file. A directory is
+  walked in sorted order, hashing each entry's relative path, type and
+  content; a symlink inside it is hashed as its target and not followed.
+
+The node's spec is its args, so its command, `cwd`, node id and declared
+paths are part of the key as well: a checkout at another path, or a renamed
+node, is another key.
+
+After the command exits, its outputs are captured into the node's output
+(`CommandOutput.blobs`: path, mode `0o644` or `0o755`, bytes; sorted by
+path) when they total at most 256 MiB and hold no symlink. Larger outputs
+are recorded without bytes, and a hit on them runs the node again. On a hit
+every output is written back through a temp file and a rename, and checked
+against the SHA-256 recorded when it was produced; a file already holding the
+same bytes is left as it is. Any mismatch (a stale extra file in an output
+directory, say) runs the node instead. A hit writes
+`logs/<idx>-<stage>/cache_hit.json`, `{"tier": "local" | "remote",
+"restored": <files>}`.
+
+`blut run` uses the job's own cache and `BLUT_REMOTE_CACHE`, so a second
+`blut run` of the same file hits only through a remote tier; `blut plan run
+SPEC --shared-cache` (with the PlanSpec from `blut run FILE --dry-run`) uses
+the global cache.
+
 ### SSH
 
 `blut node-exec` (hidden) runs one plan node that another host sent. The
@@ -758,7 +799,85 @@ real second host is checked by hand and recorded in
 
 ### Queue view
 
-To be written by P145-reader.
+`blut::queue` (P145-reader). `blut queue status` prints one read-only
+`QueueSnapshot` of the host; `--json` prints it whole (schema
+`blut.queue/v1`), `--all` adds the 20 most recently submitted finished jobs,
+`--job ID` shows one job (an id or a unique prefix, live or finished).
+`blut queue view` prints the same table under a heading, and with `--follow`
+clears the terminal (`ESC[2J ESC[H`) and redraws it every `--interval`
+(default 2 s). The view never pauses or cancels: its footer names `blut pause
+<job> [--node N]` and `blut cancel <job>`.
+
+```text
+JOB                        NODE            STATE    HELD BY                                                   ELAPSED  ESTIMATE                     RESOURCES
+20261201-100000-000000001  train-gpu       queued   -                                                         15m00s   -                            class=ci
+                           0 prep          done     -                                                         3s       no history (0 of 3 samples)  cpu=1,ram=0,gpu=0
+                           1 train fold 1  held #1  held by gpu_trainer_resident: 9800MiB (limit <= 6144MiB)  14m55s   no history (0 of 3 samples)  cpu=4,ram=16G,gpu=1,vram=8G
+                           2 report        pending  -                                                         -        no history (0 of 3 samples)  -
+```
+
+(`blut queue status --job 20261201-100000` over the test fixture,
+tests/fixtures/queue, without its pools.) A job row shows the
+job's name, state, time since submission, finish estimate and class; a node
+row its index and label (else stage), state and `#<queue position>`, every
+hold, elapsed time, duration estimate, and declared needs followed by the
+granted GPU devices (`gpu#0,1`) and the last observed usage (`used
+cpu=..%,rss=..,vram=..MiB`). Pools follow the table.
+
+Every field comes from what jobs and the ledger already record; nothing is
+copied or cached:
+
+| Field | Source |
+|---|---|
+| jobs, job state | `jobs::list_jobs`: live jobs (`running`, `queued`, `paused`, as `blut jobs` shows them), in submission order, then the finished ones `--all` adds |
+| job class | `launch.json` (`interactive` for a job launched before it existed) |
+| submitted | the job id's timestamp, else `provenance.json` `started_unix` |
+| node state, holds, host, grant, times | the job's `status.jsonl`, folded by `graph::fold_job` (the fold `blut dag` uses) |
+| needs, label | `plan.json` |
+| observed usage | the node's last progress payload in the same log: a `telemetry` gauge naming the node (`node_idx`) called `cpu_pct`, `rss_bytes` or `gpu_mem_mib`, or a `stage_step` update carrying those keys (the GPU sampler's `gpu_gauge` carries `gpu_mem_mib`) |
+| queue position | the node's waiting ticket in `ledger::queue_entries()` (1 is next), the ledger's own order |
+| pools | `ledger::pool_usage()` |
+| estimate | `broker::history::estimate_node` with the job's repository and the node's workload |
+
+Node states, from the folded status:
+
+- `stage_begin` makes a node `running`. The executor emits it before
+  admission, so a node that then reports `stage_held` reads `held`, or
+  `paused` when a hold is of kind `paused` (a paused node not yet admitted);
+  `stage_admitted` turns it `running` again. `stage_paused` reads `paused`
+  until `stage_resumed`.
+- A node waiting with no hold (`stage_blocked`, in-process permits) and a node
+  no event names whose predecessors all finished read `queued`; one whose
+  predecessors have not finished reads `pending`.
+- `stage_end` reads `done`; a cache hit or an unselected branch `skipped`;
+  `stage_failed` `failed` (`cancelled` when its error names a cancel);
+  `stage_upstream_failed`, and a node no event names under a failed
+  predecessor, `upstream_failed`.
+- In a job that is no longer live, a node that never finished reads
+  `cancelled`.
+
+`held_by` lists the node's current holds while it is `held` or `paused`.
+Elapsed time runs from the node's `stage_admitted` (its `stage_begin` when it
+was never admitted, so a held node shows how long it has waited) to now, or
+to its end once it finished; status lines without `at_ms` fall back to the
+elapsed time `stage_end` records. A running node with a known estimate gets
+`remaining_ms` = median less elapsed. The reader sets no job finish estimate
+(`estimate_finish_unix_ms` stays empty): simulating the queue is `blut queue
+estimate` (#141, P141-estimate).
+
+Reading creates no job directory, writes nothing into one and takes no ledger
+or job lock (the ledger's liveness probe only tries each entry's `.lock`).
+`estimate_node` may first ingest finished jobs into the duration history
+under the admission state directory, at most once per 30 s per process.
+
+The cockpit and the web sidecar show the same snapshot (P145-ui). In `blut
+tui`, `Q` opens the Queue view: the same columns, the selected row in full
+under the table, `a` for finished jobs. `p`, `u` and `c` pause, unpause and
+cancel the selected node or job, each after a `y` to confirm, through
+`blut::pause` and `jobs::cancel_job`; a paused node then reads `paused` on the
+next refresh. blut-web serves `GET /api/queue` (the JSON, or the view frame
+with `format=text`, without restricted tenants) and a `/queue` page that
+polls it. Both are read-only; web writes are deferred.
 
 ## 18. Behaviour changes in the foundation
 

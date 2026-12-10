@@ -1,0 +1,5 @@
+{"kind":"stage_begin","node_idx":0,"stage_name":"prep","input_hash":"a0","at_ms":1796119201000}
+{"kind":"stage_admitted","node_idx":0,"stage_name":"prep","waited_ms":200,"grant":{"cpu_millis":1000},"at_ms":1796119201200}
+{"kind":"stage_end","node_idx":0,"stage_name":"prep","elapsed":{"secs":3,"nanos":0},"at_ms":1796119204200}
+{"kind":"stage_begin","node_idx":1,"stage_name":"command","input_hash":"a1","at_ms":1796119205000}
+{"kind":"stage_held","node_idx":1,"stage_name":"command","hold":[{"rule":"gpu_trainer_resident","kind":"ambient","resource":"gpu_largest_proc_mib","current":9800.0,"limit":6144.0,"cmp":"<=","unit":"MiB","observed_unix_ms":1796119205050}],"at_ms":1796119205100}

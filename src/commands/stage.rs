@@ -7,8 +7,14 @@
 //! outputs: its input is [`Upstream`], so it may follow any node. It is
 //! nondeterministic with the effect its spec declares (by default
 //! `at_least_once`), so the plan optimizer never drops, fuses, speculates or
-//! pipelines it, and its output is not cached until #143 can restore a
-//! command's files on a hit.
+//! pipelines it.
+//!
+//! A node that declares outputs is cached (#143, `commands::cache`): its key
+//! also covers the digests of its inputs, its `env` and `env_pass` values and
+//! its toolchain probes, which reach downstream keys too. Its outputs are
+//! captured into the [`CommandOutput`], and a hit writes them back and
+//! records `cache_hit.json` in the node's log directory instead of running
+//! the command.
 //!
 //! The process runs under this host's containment backend
 //! ([`LocalSystemd::spawn_contained_with`]) with a clean environment: `PATH`,
@@ -30,13 +36,15 @@ use std::process::{ExitStatus, Stdio};
 use async_trait::async_trait;
 use blut_types::semantics::{Determinism, Partiality, StageSemantics};
 
+use super::cache;
 use super::output::{CommandOutput, OutputFile};
 use super::spec::CommandSpec;
 use crate::config::launcher::{EnvMode, LocalSystemd, SpawnRequest};
-use crate::framework::artifact::ContentHash;
+use crate::framework::artifact::{Artifact as _, ContentHash};
 use crate::framework::error::StageError;
+use crate::framework::invocation_identity::NodeCacheExtras;
 use crate::framework::resource::Resource;
-use crate::framework::stage::{Stage, StageContext, StageExecutionBoundary};
+use crate::framework::stage::{ErasedArtifact, Stage, StageContext, StageExecutionBoundary};
 use crate::framework::upstream::Upstream;
 
 /// Variables passed from the launching process to every command.
@@ -105,6 +113,7 @@ impl Stage for CommandStage {
     const RESOURCES: &'static [Resource] = &[Resource::Cpu];
     const DETERMINISTIC: bool = false;
     const SEMANTICS: Option<StageSemantics> = Some(StageSemantics::COMMAND_DEFAULT);
+    const RESOLVES_CACHE_EXTRAS: bool = true;
     const EXECUTION_BOUNDARY: StageExecutionBoundary = StageExecutionBoundary::Subprocess;
 
     type Input = Upstream;
@@ -128,10 +137,25 @@ impl Stage for CommandStage {
         Some(spec.display_label())
     }
 
-    /// Not cached: a hit would skip the command without restoring the files
-    /// it writes, and the key does not cover its inputs yet (#143).
-    fn cacheable(&self, _spec: &CommandSpec) -> bool {
-        false
+    /// Input, environment and toolchain digests (see `commands::cache`).
+    fn cache_extras(&self, spec: &CommandSpec) -> NodeCacheExtras {
+        cache::cache_extras(spec)
+    }
+
+    /// Only a node that declares outputs, whose inputs exist and whose
+    /// toolchain probes succeed.
+    fn cacheable(&self, spec: &CommandSpec) -> bool {
+        cache::cacheable(spec)
+    }
+
+    /// Write the cached outputs back and record the hit.
+    fn restore_on_hit(
+        &self,
+        spec: &CommandSpec,
+        artifact: &ErasedArtifact,
+        stage_dir: &Path,
+    ) -> Result<(), StageError> {
+        restore_hit(spec, artifact, stage_dir)
     }
 }
 
@@ -142,6 +166,7 @@ impl Stage for CommandGpuStage {
     const RESOURCES: &'static [Resource] = &[Resource::Gpu, Resource::Cpu];
     const DETERMINISTIC: bool = false;
     const SEMANTICS: Option<StageSemantics> = Some(StageSemantics::COMMAND_DEFAULT);
+    const RESOLVES_CACHE_EXTRAS: bool = true;
     const EXECUTION_BOUNDARY: StageExecutionBoundary = StageExecutionBoundary::Subprocess;
 
     type Input = Upstream;
@@ -173,34 +198,78 @@ impl Stage for CommandGpuStage {
         Some(spec.display_label())
     }
 
-    /// Not cached; see [`CommandStage`].
-    fn cacheable(&self, _spec: &CommandSpec) -> bool {
-        false
+    /// As [`CommandStage`].
+    fn cache_extras(&self, spec: &CommandSpec) -> NodeCacheExtras {
+        cache::cache_extras(spec)
+    }
+
+    /// As [`CommandStage`].
+    fn cacheable(&self, spec: &CommandSpec) -> bool {
+        cache::cacheable(spec)
+    }
+
+    /// As [`CommandStage`].
+    fn restore_on_hit(
+        &self,
+        spec: &CommandSpec,
+        artifact: &ErasedArtifact,
+        stage_dir: &Path,
+    ) -> Result<(), StageError> {
+        restore_hit(spec, artifact, stage_dir)
     }
 }
 
-/// The environment a command starts with (see the module docs).
-fn command_env(spec: &CommandSpec, ctx: &StageContext, gpu: bool) -> Vec<(String, String)> {
-    fn set(env: &mut Vec<(String, String)>, name: &str, value: String) {
-        match env.iter_mut().find(|(n, _)| n == name) {
-            Some(slot) => slot.1 = value,
-            None => env.push((name.to_string(), value)),
-        }
+/// A cache hit: decode the cached output, write its files back (verified
+/// by digest) and record `cache_hit.json`. An error makes the executor run
+/// the node instead.
+fn restore_hit(
+    spec: &CommandSpec,
+    artifact: &ErasedArtifact,
+    stage_dir: &Path,
+) -> Result<(), StageError> {
+    let tier = crate::framework::cache::take_hit_tier(stage_dir);
+    let cached = CommandOutput::decode_erased(artifact.clone())
+        .map_err(|e| StageError::Backend(anyhow::anyhow!("decode the cached output: {e}")))?;
+    let restored = cache::restore(spec, &cached).map_err(|e| {
+        StageError::Backend(anyhow::anyhow!(
+            "restore the outputs of '{}': {e}",
+            spec.display_label()
+        ))
+    })?;
+    cache::record_hit(stage_dir, tier.map(|tier| tier.as_str()), restored);
+    Ok(())
+}
+
+fn set_var(env: &mut Vec<(String, String)>, name: &str, value: String) {
+    match env.iter_mut().find(|(n, _)| n == name) {
+        Some(slot) => slot.1 = value,
+        None => env.push((name.to_string(), value)),
     }
+}
+
+/// The environment `spec` declares: the base variables from the launching
+/// process, then `env_pass`, then `env`. Toolchain probes run with it too.
+pub(super) fn spec_env(spec: &CommandSpec) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = Vec::new();
     for name in BASE_ENV {
         if let Ok(value) = std::env::var(name) {
-            set(&mut env, name, value);
+            set_var(&mut env, name, value);
         }
     }
     for name in &spec.env_pass {
         if let Ok(value) = std::env::var(name) {
-            set(&mut env, name, value);
+            set_var(&mut env, name, value);
         }
     }
     for (name, value) in &spec.env {
-        set(&mut env, name, value.clone());
+        set_var(&mut env, name, value.clone());
     }
+    env
+}
+
+/// The environment a command starts with (see the module docs).
+fn command_env(spec: &CommandSpec, ctx: &StageContext, gpu: bool) -> Vec<(String, String)> {
+    let mut env = spec_env(spec);
     if gpu {
         // The granted devices win over anything the spec set: two nodes must
         // never share a device by accident. No grant hides every device.
@@ -214,7 +283,7 @@ fn command_env(spec: &CommandSpec, ctx: &StageContext, gpu: bool) -> Vec<(String
             .map(usize::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        set(&mut env, "CUDA_VISIBLE_DEVICES", list);
+        set_var(&mut env, "CUDA_VISIBLE_DEVICES", list);
     }
     env
 }
@@ -242,7 +311,7 @@ fn io_error(path: &Path, source: std::io::Error) -> StageError {
 }
 
 /// Size and hex SHA-256 of an output file or directory.
-fn digest_output(path: &Path) -> std::io::Result<(u64, String)> {
+pub(super) fn digest_output(path: &Path) -> std::io::Result<(u64, String)> {
     let meta = std::fs::metadata(path)?;
     if meta.is_dir() {
         let hash = ContentHash::hash_dir(path)?;
@@ -275,6 +344,7 @@ async fn run_command(
     gpu: bool,
 ) -> Result<CommandOutput, StageError> {
     spec.validate().map_err(StageError::BadInput)?;
+    cache::check_patterns(spec).map_err(StageError::BadInput)?;
     let argv = spec.program_argv().map_err(StageError::BadInput)?;
     if !spec.cwd.is_dir() {
         return Err(StageError::BadInput(format!(
@@ -363,7 +433,28 @@ async fn run_command(
             .map_err(|e| StageError::Backend(anyhow::anyhow!("encode outputs.json: {e}")))?;
         std::fs::write(&path, body).map_err(|e| io_error(&path, e))?;
     }
-    Ok(CommandOutput::new(code, log_rel).with_outputs(outputs))
+    let output = CommandOutput::new(code, log_rel).with_outputs(outputs);
+    if !cache::cacheable(spec) {
+        return Ok(output);
+    }
+    // Capture the outputs for the cache. Over the cap, or with a symlink,
+    // the output carries no bytes and a later hit on it runs the node.
+    let captured = {
+        let spec = spec.clone();
+        tokio::task::spawn_blocking(move || cache::capture(&spec, cache::MAX_CAPTURE_BYTES))
+            .await
+            .map_err(|e| StageError::Backend(anyhow::anyhow!("capture outputs: {e}")))?
+    };
+    match captured {
+        Ok(blobs) => Ok(output.with_blobs(blobs)),
+        Err(why) => {
+            tracing::info!(
+                "command node {}: outputs not captured for the cache: {why}",
+                spec.node_id
+            );
+            Ok(output)
+        }
+    }
 }
 
 #[cfg(test)]

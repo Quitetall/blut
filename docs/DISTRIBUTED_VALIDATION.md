@@ -35,6 +35,7 @@ first if you are deciding whether to depend on this.
 | Cloud queue over local object storage | Validated | `blut cloud smoke` round-trip through the shipped cookbook binary, 2026-09-19 |
 | `--launcher cloud` on run commands | Validated (R2 over public TLS; MinIO; one host) | `recipe run`, `recipe declare --run` and `plan resume` place every stage on `blut cloud worker` processes through a durable queue on object storage. A four-stage standard-cookbook recipe on Cloudflare R2 with two workers as separate processes; claim races, lease expiry, cancellation, code-identity refusal, SIGTERM release, SIGKILL requeue and resume on R2 and MinIO, 2026-11-05 — see below. Workers and submitter on one host; no GPU stage; `hpo`, `study` and `partition` still refuse it |
 | `--launcher p2p` on `recipe run` and `recipe declare --run` | Validated (independent hosts, CPU) | A five-stage cookbook plan from a workstation behind NAT: its four eligible stages ran on vast.ai hosts in Norway, New Zealand and Wisconsin found by gossip from one seed, the local-only stage stayed home, 4.8 MB of stage data moved over the mesh, and the output bytes equalled a local run; an anonymous peer and a peer running other code each failed the run with nothing placed, 2026-11-05 — see below. Cancel and a lost submitter are loopback tests only; no GPU stage, no contained process on a worker. `hpo`, `study`, `partition` and `plan resume` refuse the launcher |
+| Mesh workers admitted by their host's `broker.toml` (#144) | Validated (two processes, one host) | A `p2p node` worker whose scratch `broker.toml` held a GPU rule on the live `nvidia-smi` reading, plus the ledger, refused a `--dispatch-stage` task naming the rule, the reading, the limit and the host, kept nothing filed, and ran it under a ledger lease once the limit was above the reading, 2026-12-09 — see below. The stage plane (`--launcher p2p`) under a worker's admission is tested in one process only; no second host; no task with a GPU need |
 | Network object storage (S3-compatible) | Validated (R2 over public TLS; MinIO) | `s3` feature; cloud round-trip against Cloudflare R2 over public TLS with create-only writes enforced, 2026-10-22; MinIO over HTTP and TLS; Backblaze B2 refused (no conditional writes) — see below |
 | `blut-worker` REST prototype | Deleted (ADR 0083 M3) | Superseded by `src/cloud` + the `blut-web` sidecar |
 | Kubernetes operator | Validated (kind) | `blut-operator` on a three-node kind cluster, Kubernetes 1.35.0, with MinIO in the cluster: a real CPU plan to Succeeded with per-stage status, outputs in S3, a rerun and a retry served from the store, bad specs refused, deletion cleaning up, a deleted pod and a drained node retried, an operator restart without duplicate work, least-privilege RBAC, 2026-10-24; `--launcher k8s` from the CLI submits, follows, cancels and refuses, 2026-10-30 — see below. One host; no GPUs, no managed Kubernetes, no mesh traffic between pool pods |
@@ -501,6 +502,58 @@ claim.
   including stages that run elsewhere.
 - Worker progress events do not reach the submitter's status log.
 - The published cookbook has not declared placement for its stages.
+
+## Recorded run: a mesh worker held by its host's rules (2026-12-09)
+
+Two `p2p node` processes on one host over 127.0.0.1, each with its own
+identity, data, state and config directories under `/tmp`, built at commit
+6f39277a with `cargo build --locked -p blut --features p2p --example blut_cli`
+(Rust 1.100.1). The worker's `BLUT_BROKER_CONFIG`:
+
+```toml
+[queue]
+capacity = { cpu = 4, ram = "16G", gpu = 1 }
+
+[[rules]]
+name = "gpu_trainer_resident"
+metric = "gpu_largest_proc_mib"
+cmp = "<="
+limit = 512
+reason = "a training process holds the GPU"
+```
+
+The rule reads the host live: the largest GPU compute process held 1111 MiB
+(`nvidia-smi --query-compute-apps=used_memory`), so a 512 MiB limit trips it.
+The worker ran `blut_cli p2p node --listen 127.0.0.1:<port> --no-gossip
+--no-scheduler --coordinator-pubkey <submitter>`; the submitter ran `blut_cli
+p2p node --listen 127.0.0.1:0 --no-gossip --no-worker --seed <worker> --to
+<worker> --dispatch-stage p2p-echo --input in.txt --out out.txt
+--timeout-secs 30`. The submitter exited 1 with no output:
+
+```
+Error: dispatch to b91699c3a0abe462: task execution failed: this worker's host admission holds stage 'p2p-echo': held by gpu_trainer_resident: 1111MiB (limit <= 512MiB) on <host> - a training process holds the GPU; held by queue.order on <host> - behind 0 higher-priority node(s)
+```
+
+The worker's ledger kept no ticket and recorded one `hold` event for job
+`p2p-mesh-2bb44802ae899d3a`. (`queue.order` is the ledger keeping the task's
+place behind the ambient hold, as it does for a local node.)
+
+With `limit = 6144` and the same reading, a fresh worker ran the task: the
+submitter printed `verified: output == uppercase(input)` and exited 0, and the
+worker's ledger recorded `admit` (1000 millicores and 4 GiB, the default task
+request `--dispatch-stage` sends) and `release` 4 ms later, keeping no lease.
+The script, both logs and the ledger events are in
+`/mnt/4tb/artifacts/BLUT/keep/2026-12-09-p144-mesh-host-verification/` on the
+build machine.
+
+**What this does NOT prove.** One host and loopback, not a second machine.
+Only the task frame (`--dispatch-stage`) ran across processes: the stage plane
+under a worker's admission (the typed hold, the submitter asking again,
+placement on another worker) is covered by the in-process tests in
+`tests/p2p_mesh_admission.rs`, because the engine CLI alone has no recipe to
+run with `--launcher p2p`. The task needed no GPU: `--dispatch-stage` sends no
+GPU need and the stage plane does not place GPU stages, so a ledger GPU grant
+on a worker is tested only with a fake admission layer.
 
 ## Recorded run: hostile conditions on a real WAN (2026-10-20)
 

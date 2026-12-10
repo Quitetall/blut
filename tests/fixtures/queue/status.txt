@@ -1,0 +1,18 @@
+JOB                        NODE            STATE            HELD BY                                                   ELAPSED  ESTIMATE                     RESOURCES
+20261201-100000-000000001  train-gpu       queued           -                                                         15m00s   -                            class=ci
+                           0 prep          done             -                                                         3s       no history (0 of 3 samples)  cpu=1,ram=0,gpu=0
+                           1 train fold 1  held #1          held by gpu_trainer_resident: 9800MiB (limit <= 6144MiB)  14m55s   no history (0 of 3 samples)  cpu=4,ram=16G,gpu=1,vram=8G
+                           2 report        pending          -                                                         -        no history (0 of 3 samples)  -
+20261201-100500-000000002  nightly         running          -                                                         10m00s   -                            class=interactive
+                           0 make test     running          -                                                         9m58s    no history (1 of 3 samples)  cpu=2,ram=4G,gpu=0,pool=licence used rss=3.0G
+                           1 lint          queued           -                                                         -        no history (0 of 3 samples)  -
+                           2 fetch         failed           -                                                         1s       no history (0 of 3 samples)  -
+                           3 unpack        upstream_failed  -                                                         -        no history (0 of 3 samples)  -
+20261201-101000-000000003  sweep           paused           -                                                         5m00s    -                            class=batch
+                           0 sweep a       paused           -                                                         4m58s    no history (0 of 3 samples)  -
+                           1 sweep b       paused #2        held by paused - maintenance                              3m29s    no history (0 of 3 samples)  -
+20261130-090000-000000004  build           done             -                                                         -        -                            class=ci
+                           0 make test     done             -                                                         1m00s    no history (1 of 3 samples)  cpu=2,ram=4G,gpu=0,pool=licence
+
+POOL     SLOTS  USED  LEGACY  FREE
+licence  2      1     0       1
