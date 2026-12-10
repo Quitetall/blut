@@ -240,7 +240,82 @@ starts from the user manager's environment, plus `PATH` and `HOME`.
 
 ### Command DAG TOML
 
-To be written by P137.
+`blut run FILE.toml` runs a file of command nodes; `blut run -- PROGRAM
+[ARGS...]` runs one command in the current directory. Both go through the
+same typecheck and launcher as `plan run`, so the job directory holds
+`planspec.json` and `launch.json`, and `--dry-run` prints the PlanSpec
+instead of running it.
+
+```toml
+version = 1                      # required
+
+[defaults]                       # optional; every key is optional
+cwd = "."                        # relative to the file's directory
+env = { RUST_LOG = "info" }
+env_pass = ["GITHUB_TOKEN"]      # names; values come from the caller
+needs = "cpu=2,ram=4G"
+timeout = "30m"                  # units required
+retry = 2                        # attempts, counting the first
+
+[[node]]
+id = "build"                     # [a-z0-9_-]+, unique
+run = ["cargo", "build", "--release"]
+outputs = ["target/release/app"]
+
+[[node]]
+id = "test"
+sh = "cargo test 2>&1 | tee test.log"
+after = ["build"]
+inputs = ["target/release/app"]
+```
+
+Node keys:
+
+| Key | Meaning |
+|---|---|
+| `id` | the node's name, used in messages |
+| `run` / `sh` | exactly one: an argv, or a `/bin/sh -c` script (refused on Windows) |
+| `after` | ids this node waits for |
+| `needs` | resources (`cpu=4,ram=16G,gpu=1,vram=10G`); a GPU need makes the node `command_gpu` |
+| `launch`, `cache` | the PlanSpec node fields (`cache = "auto"` or `"never"`) |
+| `timeout` | soft limit, which cancels the node; the hard limit is 30 s later |
+| `retry` | a number of attempts, or a `RetryPolicy` table |
+| `inputs`, `outputs` | paths relative to `cwd`; a missing input refuses the node, a missing output fails it |
+| `env`, `env_pass`, `cwd` | as in `[defaults]` |
+| `toolchain` | free-form names recorded with the node |
+| `label` | the display label (default: the command, cut to 80 characters) |
+| `effect` | `at_least_once` (default), `idempotent` or `at_most_once`; `pure` is refused |
+| `success_codes` | exit codes that count as success (default `[0]`) |
+
+A node's `env` and `env_pass` add to the defaults; its `needs`, `timeout`,
+`retry` and `cwd` replace them. `cwd` and `success_codes` are additions to the
+keys the plan listed.
+
+Lowering refuses, naming the node and its line: a missing or other
+`version`, an unknown key, a bad or duplicate id, an `after` id that names no
+node, a dependency cycle (printed as a path) and `effect = "pure"`. Nodes are
+ordered topologically with ties broken by file order, the order the executor
+itself uses, so a node's index in `logs/<idx>-command/` and in `blut dag` is
+its position in that order.
+
+A command runs under the host's containment backend with a clean
+environment: `PATH`, `HOME`, `USER`, `LANG` and `TMPDIR` (plus `SYSTEMROOT`,
+`COMSPEC` and `PATHEXT` on Windows) from `blut`, then the `env_pass`
+variables, then `env`. `command_gpu` sets `CUDA_VISIBLE_DEVICES` to the
+devices it was granted. `env_pass` values never reach the PlanSpec,
+`launch.json` or anything else `blut` writes. Each attempt writes
+`stdout.log`, `stderr.log`, `exit_code` and, when outputs are declared,
+`outputs.json` (path, size and SHA-256 of each) under
+`logs/<idx>-<stage>/attempt-<n>/`. Command nodes are not cached yet
+(P143-cmd).
+
+A failed node in a file stops only the nodes that depend on it: each reports
+`stage_upstream_failed` (`upstream_failed` in `blut dag`), the other branches
+run to the end, and the run exits 1 naming the failed nodes. `--fail-fast`
+cancels everything at the first failure instead. A node not admitted within
+`--wait`, a cancellation and an advisory stage keep their own paths. The
+single-command form is always fail-fast and exits with the command's own
+code.
 
 ### Ledger
 
@@ -561,11 +636,125 @@ To be written by P142-durable.
 
 ### Cache
 
-To be written by P143-cache.
+A node's cache key is `sha256(stage name, schema, input hash, code identity,
+canonical args)`. A stage that sets `RESOLVES_CACHE_EXTRAS` also reports
+`NodeCacheExtras` before its lookup: environment variables, toolchain
+versions and input files, each as a digest. The executor folds their digest
+into the canonical args, so a change to any of them is a miss. Raw values
+never reach a key, the cache or a log: the stage hands over digests only.
+
+Downstream nodes see the change too when the node is nondeterministic,
+because a nondeterministic node passes on a fingerprint of its canonical
+args. A deterministic node passes on the content hash of its output instead,
+so when it reruns and produces the same bytes its downstream nodes stay
+cached.
+
+Tiers, searched in order:
+
+1. the global cache, with `--shared-cache`;
+2. the job's own cache;
+3. the remote tier named by `BLUT_REMOTE_CACHE`, if set.
+
+A remote hit is copied into the local write tier. `stage_skipped` says which
+kind of tier served the hit, in `tier`: `local` or `remote`.
+
+`BLUT_REMOTE_CACHE` picks a store backend by the scheme of its value:
+
+- a backend the binary registered for that scheme
+  (`Registry::register_store_backend`); store backends are registered in
+  code, never loaded at run time;
+- otherwise a plain path or `file://` URL opens a directory, keys under
+  `<path>/cache` (`cache/<tenant>` for a tenant);
+- otherwise `s3://bucket/prefix` uses the engine's built-in S3 support (feature
+  `s3`), with credentials from `AWS_*` only.
+
+The tier is probed once at launch, so an unreachable store fails the launch
+before any node runs. A backend is a `StoreBackend` that opens a
+`RemoteTier`, five calls over content-addressed keys.
+`store_backend::conformance::run_conformance` is its contract; a backend
+crate runs it from its own tests.
+
+A corrupt entry is a miss, never a wrong result. Every read is checked
+against its address: the invocation record must name its key, and the
+content object must name its content id and restore with its recomputed
+hashes matching. A corrupt local entry is moved to
+`<cache_root>/quarantine/<id>-<unix_ms>`, where it stays for inspection and
+can be deleted at any time. A corrupt remote entry is deleted if the store
+allows it. The node then runs and publishes a fresh entry. The log line is
+`quarantined corrupt cache entry <id>`, without the payload.
 
 ### SSH
 
-To be written by P144-ssh.
+`blut node-exec` (hidden) runs one plan node that another host sent. The
+submitter starts it with one `ssh` process per call and no resident master:
+
+```text
+<ssh> -o BatchMode=yes -o ControlMaster=no -o ControlPersist=no [-p PORT] [-i KEY] [user@]host -- '<blut_bin>' 'node-exec'
+```
+
+`<ssh>` is `$BLUT_SSH_PROGRAM`, else `ssh`. sshd runs the remote command
+through the login shell, so each word is single-quoted for a POSIX shell (a
+`'` becomes `'\''`). A host or user that is empty, starts with `-` or holds
+whitespace is refused before anything runs. `blut_bin` defaults to `blut`; a
+non-interactive ssh session often lacks `~/.cargo/bin` on `PATH`, so give the
+absolute path. The argv holds only the host, user, port, key path and that
+command: the request travels on standard input, and no environment is
+forwarded.
+
+The protocol is one JSON object per line in each direction:
+
+```text
+submitter -> remote   {"type":"hello","code_identity":"<hex>","protocol":1}
+                      {"type":"node_exec_request","job_id":..,"node_idx":..,"stage":..,"args":..,
+                       "input":"<hex>","needs":..,"class":..,"timeout":..}
+remote -> submitter   (an empty line)
+                      {"type":"hello_ack","code_identity":"<hex>"}
+                      {"type":"event","event":{..}}            any number
+                      {"type":"result","output":"<hex>","content_id":".."}
+                   or {"type":"error","message":".."}
+```
+
+`input` and `output` are the hex of the bincode of a stored artifact: the
+typed handle and every backing byte, so neither side needs the other's paths.
+A request without `input` runs on the graph input `()`. The submitter skips
+every output line that is not a protocol message, so login banners do no
+harm. Different code identities refuse the node, naming both digests; so does
+another protocol version. The submitter keeps the remote's standard input open
+until it has the result: the end of input before then cancels the node, and
+cancelling on the submitter kills its `ssh` process, which closes that input.
+`node-exec` exits 0 after a result and 1 after an error.
+
+The remote host admits the node itself: `node-exec` composes its admission
+from that host's `broker.toml` (rules and ledger), so the node waits in that
+host's queue and runs in that host's slice for its class. It runs as a
+one-node plan in a job directory of its own, `<jobs_dir>/<job_id>.n<node_idx>`
+(`.1`, `.2`, ... when that exists), with its own `status.jsonl`. A stage whose
+placement says restricted data is refused there too, whatever the submitter
+decided. A GPU stage gets a scheduler over that host's GPUs.
+
+On the submitter, each remote event is re-emitted with the submitter's node
+index. The remote's `stage_begin`, `stage_end`, `stage_failed`,
+`stage_skipped`, `stage_pruned`, `stage_upstream_failed` and `stage_placed`
+are not, because the submitter's executor reports those itself. Every hold
+reason without a host gets the target's, so a remote hold reads `held by
+<rule>: ... on <host>`. A transport failure (ssh could not connect, `blut` is
+missing, the remote ended without an answer) is retryable and carries the exit
+code and the end of the remote's standard error; a refusal or a stage failure
+there is not.
+
+`node-exec --probe` reads one `{"needs":..,"class":..}` line and answers
+`{"code_identity":..,"host":..,"verdict":"admit"|"hold"|"refuse",..}` with
+what that host's admission says now. It takes no lease and leaves no ticket.
+
+Files go to a remote directory with `rsync -a -e '<ssh> <options>'` when
+`$BLUT_RSYNC_PROGRAM` is set or `rsync` is on `PATH`, else with `scp -r -p -S
+<ssh>`. The remote directory is limited to letters, digits and `._-/~+@=,`, so
+neither tool needs to quote it.
+
+Tests stand in for ssh with `tests/fixtures/ssh/fake-ssh.sh`, which drops
+every option up to `--` and runs the rest through `sh` on the same host. A
+real second host is checked by hand and recorded in
+`docs/DISTRIBUTED_VALIDATION.md` (P144-route).
 
 ### Queue view
 

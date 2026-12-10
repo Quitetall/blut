@@ -1,0 +1,64 @@
+{
+  "name": "three_node",
+  "nodes": [
+    {
+      "stage": "command",
+      "args": {
+        "cwd": "<DIR>",
+        "env": {
+          "LC_ALL": "C"
+        },
+        "node_id": "a",
+        "outputs": [
+          "a.txt"
+        ],
+        "shell": "printf 'a\\n' >> order.txt && printf a > a.txt"
+      }
+    },
+    {
+      "stage": "command",
+      "args": {
+        "cwd": "<DIR>",
+        "env": {
+          "LC_ALL": "C"
+        },
+        "inputs": [
+          "a.txt"
+        ],
+        "node_id": "b",
+        "shell": "printf 'b\\n' >> order.txt"
+      }
+    },
+    {
+      "stage": "command",
+      "args": {
+        "argv": [
+          "sh",
+          "-c",
+          "printf 'c\\n' >> order.txt"
+        ],
+        "cwd": "<DIR>",
+        "env": {
+          "LC_ALL": "C"
+        },
+        "inputs": [
+          "a.txt"
+        ],
+        "label": "append c",
+        "node_id": "c"
+      }
+    }
+  ],
+  "edges": [
+    [
+      0,
+      1
+    ],
+    [
+      0,
+      2
+    ]
+  ],
+  "expansions": [],
+  "version": 1
+}

@@ -36,8 +36,26 @@
 //! object beneath the consumer's stage directory before returning a handle.
 //! Pre-A09 `<key>/output.bin` entries intentionally cold-miss: cache data is
 //! non-authoritative and cannot be migrated safely because it owns no payload.
+//!
+//! Tiers (#143): lookups search the local tiers (global first with
+//! `--shared-cache`, then job-local), then the remote tier, a
+//! [`RemoteTier`] opened by a store backend
+//! ([`crate::framework::store_backend`]). A hit records the tier that served
+//! it ([`CacheTier`]).
+//!
+//! Corrupt entries: every read is checked against the address it was read
+//! from. An invocation record must decode and name the key it is stored under;
+//! a content object must decode, name its content id, and restore with its
+//! recomputed hashes matching. An entry that fails is a miss, and it is taken
+//! out of the way so the rerun can publish a fresh one: a local entry is moved
+//! to `<cache_root>/quarantine/<id>-<unix_ms>` (kept for inspection; safe to
+//! delete), a remote one is deleted when the tier allows it, and either way
+//! `quarantined corrupt cache entry <id>` is logged, without the payload.
+//! When the object is the corrupt part, the invocation record that pointed at
+//! it is dropped as well.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bincode::Options;
 use serde::de::DeserializeOwned;
@@ -49,8 +67,11 @@ use crate::framework::object_store::{
     BlockingObjectStore, MAX_OBJECT_SIZE, ObjectKey, ObjectNamespace,
 };
 use crate::framework::stage::{ErasedArtifact, StageDyn};
+use crate::framework::store_backend::RemoteTier;
 
 const CACHE_RECORD_VERSION: u16 = 1;
+/// Directory under a local cache root that corrupt entries are moved to.
+const QUARANTINE_DIR: &str = "quarantine";
 const MAX_CACHE_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CACHE_RECORD_BYTES: u64 = 1024 * 1024;
 const MAX_CACHE_PROOF_BYTES: u64 = 1024 * 1024;
@@ -109,8 +130,11 @@ pub struct CacheHandle {
     /// lookup (after the local dirs), and — on a remote hit — written through
     /// to the active local write target so the entry is a real local `CacheHit`.
     /// `insert` writes through to it too (best-effort). A shared cache across
-    /// machines / pods.
+    /// machines / pods. Ignored when [`remote_tier`](Self::remote_tier) is set.
     pub remote: Option<BlockingObjectStore>,
+    /// The remote tier as a store backend opened it (#143). When set it is the
+    /// remote tier, and [`remote`](Self::remote) is not consulted.
+    pub remote_tier: Option<Arc<dyn RemoteTier>>,
 }
 
 impl CacheHandle {
@@ -120,6 +144,7 @@ impl CacheHandle {
             job_local: path,
             global: None,
             remote: None,
+            remote_tier: None,
         }
     }
 
@@ -153,6 +178,25 @@ impl CacheHandle {
         Self {
             remote: Some(remote),
             ..self
+        }
+    }
+
+    /// Attach a remote tier a store backend opened (#143). It takes the place
+    /// of any [`with_remote`](Self::with_remote) store: checked after the
+    /// local dirs on lookup, written through on insert.
+    pub fn with_remote_tier(self, tier: Arc<dyn RemoteTier>) -> Self {
+        Self {
+            remote_tier: Some(tier),
+            ..self
+        }
+    }
+
+    /// The remote tier lookups and inserts use: `remote_tier`, else `remote`.
+    fn remote_view(&self) -> Option<&dyn RemoteTier> {
+        match (&self.remote_tier, &self.remote) {
+            (Some(tier), _) => Some(tier.as_ref()),
+            (None, Some(store)) => Some(store),
+            (None, None) => None,
         }
     }
 
@@ -277,10 +321,11 @@ impl CacheHandle {
 
     /// Resolve an invocation to a content object, restore that object beneath
     /// `into_stage_dir`, and validate it as this stage's output. Any missing,
-    /// corrupt, mismatched, or unrehydratable value is a cache miss. Restore
-    /// removes its private `.artifact-import/<ArtifactContentId>` subtree on failure;
-    /// the executor's cold path removes the enclosing final stage directory
-    /// before atomic promotion, so a failed lookup cannot poison a rerun.
+    /// corrupt, mismatched, or unrehydratable value is a cache miss, and a
+    /// corrupt one is quarantined (see the module docs). Restore removes its
+    /// private `.artifact-import/<ArtifactContentId>` subtree on failure; the
+    /// executor's cold path removes the enclosing final stage directory before
+    /// atomic promotion, so a failed lookup cannot poison a rerun.
     pub fn lookup(
         &self,
         key: InvocationKey,
@@ -288,47 +333,10 @@ impl CacheHandle {
         into_stage_dir: &Path,
     ) -> Option<CacheHit> {
         for base in self.search_order() {
-            let store = BlockingObjectStore::filesystem(base);
-            let record_key = ObjectKey::CacheInvocation(key);
-            let record_path = store
-                .filesystem_path(record_key)
-                .expect("filesystem store exposes paths");
-            let record_bytes = match store.get(record_key) {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::warn!(
-                        "cache: read {}: {error}; treating as miss",
-                        record_path.display()
-                    );
-                    continue;
-                }
-            };
-            let Some(record) = decode_record(&record_bytes, key, stage, &record_path) else {
-                continue;
-            };
-            let object_key = ObjectKey::Artifact(record.content_id);
-            let object_path = store
-                .filesystem_path(object_key)
-                .expect("filesystem store exposes paths");
-            let object_bytes = match store.get(object_key) {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::warn!(
-                        "cache: read {}: {error}; treating as miss",
-                        object_path.display()
-                    );
-                    continue;
-                }
-            };
-            if let Some(hit) =
-                materialize_hit(&record, object_bytes, stage, into_stage_dir, &object_path)
-            {
+            if let Some(hit) = lookup_local(base, key, stage, into_stage_dir) {
                 return Some(hit);
             }
         }
-
         self.lookup_remote(key, stage, into_stage_dir)
     }
 
@@ -338,10 +346,15 @@ impl CacheHandle {
         stage: &dyn StageDyn,
         into_stage_dir: &Path,
     ) -> Option<CacheHit> {
-        let remote = self.remote.as_ref()?;
-        let record_bytes = match remote.get(ObjectKey::CacheInvocation(key)) {
+        let remote = self.remote_view()?;
+        let record_key = ObjectKey::CacheInvocation(key);
+        let record_bytes = match remote.get(&record_key.relative_path()) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                discard_remote(remote, &[record_key], &error.to_string());
+                return None;
+            }
             Err(error) => {
                 tracing::warn!(
                     "cache: remote invocation lookup for {}: {error}; treating as miss",
@@ -351,10 +364,22 @@ impl CacheHandle {
             }
         };
         let diagnostic_path = PathBuf::from(format!("remote:invocations/{}", key.to_hex()));
-        let record = decode_record(&record_bytes, key, stage, &diagnostic_path)?;
-        let object_bytes = match remote.get(ObjectKey::Artifact(record.content_id)) {
+        let record = match check_record(&record_bytes, key, stage, &diagnostic_path) {
+            Verdict::Valid(record) => record,
+            Verdict::Miss => return None,
+            Verdict::Corrupt(reason) => {
+                discard_remote(remote, &[record_key], &reason);
+                return None;
+            }
+        };
+        let object_key = ObjectKey::Artifact(record.content_id);
+        let object_bytes = match remote.get(&object_key.relative_path()) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                discard_remote(remote, &[object_key, record_key], &error.to_string());
+                return None;
+            }
             Err(error) => {
                 tracing::warn!(
                     "cache: remote object lookup for {}: {error}; treating as miss",
@@ -367,26 +392,37 @@ impl CacheHandle {
         // record remains the visibility marker and lands only after typed restore
         // validates the remote object.
         let local = self.write_store();
-        let local_object_ready = match put_local_repairing_corrupt(
-            &local,
-            ObjectKey::Artifact(record.content_id),
-            &object_bytes,
-        ) {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(
-                    "cache: remote object verified by storage envelope but local write-through failed: {error}"
-                );
-                false
-            }
-        };
-        let hit = materialize_hit(
+        let local_object_ready =
+            match put_local_repairing_corrupt(&local, object_key, &object_bytes) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(
+                        "cache: remote object read but local write-through failed: {error}"
+                    );
+                    false
+                }
+            };
+        let artifact = match materialize(
             &record,
             object_bytes,
             stage,
             into_stage_dir,
             &PathBuf::from(format!("remote:objects/{}", record.content_id)),
-        )?;
+        ) {
+            Verdict::Valid(artifact) => artifact,
+            Verdict::Miss => return None,
+            Verdict::Corrupt(reason) => {
+                // The write-through above copied the same corrupt bytes.
+                if local_object_ready && let Err(error) = local.remove(object_key) {
+                    tracing::warn!(
+                        "cache: could not remove the local copy of corrupt object {}: {error}",
+                        record.content_id
+                    );
+                }
+                discard_remote(remote, &[object_key, record_key], &reason);
+                return None;
+            }
+        };
 
         if local_object_ready
             && let Err(error) =
@@ -396,7 +432,11 @@ impl CacheHandle {
                 "cache: remote hit verified but invocation write-through failed: {error}"
             );
         }
-        Some(hit)
+        Some(CacheHit {
+            artifact,
+            content_id: record.content_id,
+            tier: CacheTier::Remote,
+        })
     }
 
     /// Capture `output` into the canonical object representation, write the
@@ -437,10 +477,16 @@ impl CacheHandle {
         put_local_repairing_corrupt(&target, ObjectKey::Artifact(content_id), &object_bytes)?;
         put_local_repairing_corrupt(&target, ObjectKey::CacheInvocation(key), &record_bytes)?;
 
-        if let Some(remote) = &self.remote {
-            match remote.put(ObjectKey::Artifact(content_id), &object_bytes) {
+        if let Some(remote) = self.remote_view() {
+            match remote.put_if_absent(
+                &ObjectKey::Artifact(content_id).relative_path(),
+                &object_bytes,
+            ) {
                 Ok(_) => {
-                    if let Err(error) = remote.put(ObjectKey::CacheInvocation(key), &record_bytes) {
+                    if let Err(error) = remote.put_if_absent(
+                        &ObjectKey::CacheInvocation(key).relative_path(),
+                        &record_bytes,
+                    ) {
                         tracing::warn!(
                             "cache: remote invocation write-through for {}: {error}",
                             key.to_hex()
@@ -472,7 +518,7 @@ impl CacheHandle {
             Ok(false) => {}
             Err(error) => return Err(store_io(error)),
         }
-        Ok(self.global.is_some() || self.remote.is_some())
+        Ok(self.global.is_some() || self.remote_view().is_some())
     }
 
     /// Commit only the local/global filesystem tier for selected optional work.
@@ -513,10 +559,16 @@ impl CacheHandle {
     /// Plugin panics and remote errors remain contained; the committed local
     /// entry is already sufficient for correctness.
     pub(crate) fn replicate_optional(&self, write: &OptionalCacheWrite) {
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote_view() {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                remote.put(ObjectKey::Artifact(write.content_id), &write.object_bytes)?;
-                remote.put(ObjectKey::CacheInvocation(write.key), &write.record_bytes)
+                remote.put_if_absent(
+                    &ObjectKey::Artifact(write.content_id).relative_path(),
+                    &write.object_bytes,
+                )?;
+                remote.put_if_absent(
+                    &ObjectKey::CacheInvocation(write.key).relative_path(),
+                    &write.record_bytes,
+                )
             })) {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => {
@@ -742,24 +794,69 @@ fn decode_stored(mut object: Vec<u8>) -> std::io::Result<StoredArtifact> {
     })
 }
 
-fn decode_record(
+/// What checking one value read from a cache tier found.
+enum Verdict<T> {
+    Valid(T),
+    /// Not usable here, but not corrupt either: a record of another version
+    /// or output contract, or a local I/O failure while restoring. A miss
+    /// that leaves the entry alone.
+    Miss,
+    /// The bytes fail a check against the address they were read from. A
+    /// miss, and the entry is quarantined. The reason never quotes the
+    /// payload.
+    Corrupt(String),
+}
+
+/// A store error that means the stored bytes are bad (an envelope that fails
+/// its checksum, an impossible size), as opposed to an I/O failure.
+fn store_corruption(error: &crate::framework::object_store::StoreError) -> Option<String> {
+    use crate::framework::object_store::StoreError;
+    matches!(
+        error,
+        StoreError::Corrupt { .. } | StoreError::HashMismatch { .. } | StoreError::TooLarge { .. }
+    )
+    .then(|| error.to_string())
+}
+
+/// A restore failure that means the object is bad. Reasons that would quote
+/// a path from the payload are replaced by a fixed description.
+fn restore_corruption(
+    error: &crate::framework::artifact_store::ArtifactStoreError,
+) -> Option<String> {
+    use crate::framework::artifact_store::ArtifactStoreError as E;
+    match error {
+        E::BlobHash { .. }
+        | E::BlobLength { .. }
+        | E::ContentMismatch { .. }
+        | E::IdentityBinding { .. }
+        | E::MalformedPack(_)
+        | E::TooLarge { .. }
+        | E::Undecodable
+        | E::Rebase => Some(error.to_string()),
+        E::FileHash { .. } => Some("a packed file failed its hash".into()),
+        E::UnsafePath { .. } => Some("the pack names an unsafe path".into()),
+        _ => None,
+    }
+}
+
+/// Decode an invocation record read under `key`. It must decode and name
+/// `key`; one for another version or output contract is a plain miss.
+fn check_record(
     bytes: &[u8],
     key: InvocationKey,
     stage: &dyn StageDyn,
     source: &Path,
-) -> Option<CacheRecord> {
-    let record = match deserialize_capped::<CacheRecord>(bytes, MAX_CACHE_RECORD_BYTES) {
-        Ok(record) => record,
-        Err(error) => {
-            tracing::warn!(
-                "cache: corrupt invocation record at {}: {error}; treating as miss",
-                source.display()
-            );
-            return None;
-        }
+) -> Verdict<CacheRecord> {
+    let Ok(record) = deserialize_capped::<CacheRecord>(bytes, MAX_CACHE_RECORD_BYTES) else {
+        return Verdict::Corrupt("the invocation record does not decode".into());
     };
+    if record.invocation_key != key {
+        return Verdict::Corrupt(format!(
+            "the invocation record names key {}",
+            record.invocation_key.to_hex()
+        ));
+    }
     if record.version != CACHE_RECORD_VERSION
-        || record.invocation_key != key
         || record.kind != stage.output_kind()
         || record.schema != stage.output_schema()
     {
@@ -767,37 +864,36 @@ fn decode_record(
             "cache: invocation record contract mismatch at {}; treating as miss",
             source.display()
         );
-        return None;
+        return Verdict::Miss;
     }
-    Some(record)
+    Verdict::Valid(record)
 }
 
-fn materialize_hit(
+/// Decode a content object read under `record.content_id` and restore it
+/// beneath `into_stage_dir`. Restore recomputes the pack hash and the content
+/// id from the bytes received, so a changed byte anywhere is caught here.
+fn materialize(
     record: &CacheRecord,
     object_bytes: Vec<u8>,
     stage: &dyn StageDyn,
     into_stage_dir: &Path,
     source: &Path,
-) -> Option<CacheHit> {
-    let stored = match decode_stored(object_bytes) {
-        Ok(stored) => stored,
-        Err(error) => {
-            tracing::warn!(
-                "cache: corrupt content object at {}: {error}; treating as miss",
-                source.display()
-            );
-            return None;
-        }
+) -> Verdict<ErasedArtifact> {
+    let Ok(stored) = decode_stored(object_bytes) else {
+        return Verdict::Corrupt("the content object does not decode".into());
     };
-    if stored.manifest.content_id != record.content_id
-        || stored.manifest.kind != record.kind
-        || stored.manifest.schema != record.schema
-    {
+    if stored.manifest.content_id != record.content_id {
+        return Verdict::Corrupt(format!(
+            "the content object names content id {}",
+            stored.manifest.content_id
+        ));
+    }
+    if stored.manifest.kind != record.kind || stored.manifest.schema != record.schema {
         tracing::warn!(
             "cache: content object contract mismatch at {}; treating as miss",
             source.display()
         );
-        return None;
+        return Verdict::Miss;
     }
     match restore(
         stage,
@@ -806,17 +902,170 @@ fn materialize_hit(
         ArtifactRole::Output,
         Some(record.content_id),
     ) {
-        Ok(artifact) => Some(CacheHit {
+        Ok(artifact) => Verdict::Valid(artifact),
+        Err(error) => match restore_corruption(&error) {
+            Some(reason) => Verdict::Corrupt(reason),
+            None => {
+                tracing::warn!(
+                    "cache: failed to restore content object at {}: {error}; treating as miss",
+                    source.display()
+                );
+                Verdict::Miss
+            }
+        },
+    }
+}
+
+/// One local tier's lookup: the invocation record, then its content object.
+fn lookup_local(
+    base: &Path,
+    key: InvocationKey,
+    stage: &dyn StageDyn,
+    into_stage_dir: &Path,
+) -> Option<CacheHit> {
+    let store = BlockingObjectStore::filesystem(base);
+    let record_key = ObjectKey::CacheInvocation(key);
+    let record_path = store
+        .filesystem_path(record_key)
+        .expect("filesystem store exposes paths");
+    let record_bytes = match store.get(record_key) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return None,
+        Err(error) => {
+            match store_corruption(&error) {
+                Some(reason) => quarantine_local(base, record_key, &reason),
+                None => tracing::warn!(
+                    "cache: read {}: {error}; treating as miss",
+                    record_path.display()
+                ),
+            }
+            return None;
+        }
+    };
+    let record = match check_record(&record_bytes, key, stage, &record_path) {
+        Verdict::Valid(record) => record,
+        Verdict::Miss => return None,
+        Verdict::Corrupt(reason) => {
+            quarantine_local(base, record_key, &reason);
+            return None;
+        }
+    };
+    let object_key = ObjectKey::Artifact(record.content_id);
+    let object_path = store
+        .filesystem_path(object_key)
+        .expect("filesystem store exposes paths");
+    let object_bytes = match store.get(object_key) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return None,
+        Err(error) => {
+            match store_corruption(&error) {
+                Some(reason) => discard_local_object(&store, base, record_key, object_key, &reason),
+                None => tracing::warn!(
+                    "cache: read {}: {error}; treating as miss",
+                    object_path.display()
+                ),
+            }
+            return None;
+        }
+    };
+    match materialize(&record, object_bytes, stage, into_stage_dir, &object_path) {
+        Verdict::Valid(artifact) => Some(CacheHit {
             artifact,
             content_id: record.content_id,
+            tier: CacheTier::Local,
         }),
-        Err(error) => {
-            tracing::warn!(
-                "cache: failed to validate content object at {}: {error}; treating as miss",
-                source.display()
-            );
+        Verdict::Miss => None,
+        Verdict::Corrupt(reason) => {
+            discard_local_object(&store, base, record_key, object_key, &reason);
             None
         }
+    }
+}
+
+/// Quarantine a corrupt content object and drop the invocation record that
+/// led to it, so the rerun publishes a fresh pair instead of colliding with a
+/// record whose object is gone.
+fn discard_local_object(
+    store: &BlockingObjectStore,
+    base: &Path,
+    record_key: ObjectKey,
+    object_key: ObjectKey,
+    reason: &str,
+) {
+    quarantine_local(base, object_key, reason);
+    if let Err(error) = store.remove(record_key) {
+        tracing::warn!(
+            "cache: could not drop the invocation record {} of a corrupt object: {error}",
+            record_key.digest().to_hex()
+        );
+    }
+}
+
+/// Move a corrupt local entry to `<base>/quarantine/<id>-<unix_ms>`. When it
+/// cannot be moved it is deleted, so it is never read again.
+///
+/// Two lookups racing on one corrupt entry move it once; the other finds it
+/// gone. A writer republishing the key between the read and the move can lose
+/// its fresh entry to the quarantine, which costs one more miss.
+fn quarantine_local(base: &Path, key: ObjectKey, reason: &str) {
+    let id = key.digest().to_hex();
+    let source = base.join(key.relative_path());
+    let directory = base.join(QUARANTINE_DIR);
+    let moved = std::fs::create_dir_all(&directory).and_then(|()| {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis());
+        let mut target = directory.join(format!("{id}-{stamp}"));
+        let mut attempt = 1;
+        while target.exists() {
+            target = directory.join(format!("{id}-{stamp}-{attempt}"));
+            attempt += 1;
+        }
+        std::fs::rename(&source, &target).map(|()| target)
+    });
+    match moved {
+        Ok(target) => tracing::warn!(
+            "quarantined corrupt cache entry {id}: {reason}; moved to {}",
+            target.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            let removed = match std::fs::remove_file(&source) {
+                Ok(()) => "removed it".to_string(),
+                Err(remove) => format!("could not remove it either: {remove}"),
+            };
+            tracing::warn!(
+                "quarantined corrupt cache entry {id}: {reason}; could not move it ({error}), {removed}"
+            );
+        }
+    }
+}
+
+/// Delete a corrupt entry's keys from the remote tier, the first key naming
+/// the entry. A tier that refuses keeps it; the lookup is a miss either way.
+fn discard_remote(remote: &dyn RemoteTier, keys: &[ObjectKey], reason: &str) {
+    let Some(first) = keys.first() else {
+        return;
+    };
+    let id = first.digest().to_hex();
+    let refused: Vec<String> = keys
+        .iter()
+        .filter_map(|key| {
+            remote
+                .delete(&key.relative_path())
+                .err()
+                .map(|error| format!("{key}: {error}"))
+        })
+        .collect();
+    if refused.is_empty() {
+        tracing::warn!(
+            "quarantined corrupt cache entry {id}: {reason}; deleted it from the remote tier"
+        );
+    } else {
+        tracing::warn!(
+            "quarantined corrupt cache entry {id}: {reason}; the remote tier kept it ({})",
+            refused.join("; ")
+        );
     }
 }
 
@@ -984,6 +1233,35 @@ fn dir_size(path: &Path) -> std::io::Result<u64> {
 pub struct CacheHit {
     pub artifact: ErasedArtifact,
     pub content_id: ArtifactContentId,
+    /// The tier that served the hit (#143), reported on `stage_skipped`.
+    pub tier: CacheTier,
+}
+
+/// Which cache tier served a hit.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CacheTier {
+    /// This machine: the job-local cache, or the global one with
+    /// `--shared-cache`.
+    Local,
+    /// The remote tier (`BLUT_REMOTE_CACHE`).
+    Remote,
+}
+
+impl CacheTier {
+    /// `local` or `remote`, as `stage_skipped` reports it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+        }
+    }
+}
+
+impl std::fmt::Display for CacheTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Durable proof tying a completed stage to the cache entry that made it
@@ -1802,6 +2080,328 @@ mod tests {
         assert!(
             entries.is_empty(),
             "no tmp files should survive successful insert"
+        );
+    }
+
+    // ── #143: tiers and quarantine ──────────────────────────────────────
+
+    /// Names under `<base>/quarantine`.
+    fn quarantined(base: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(base.join(QUARANTINE_DIR))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// `<hex>-<unix_ms>`.
+    fn is_quarantine_name(name: &str, hex: &str) -> bool {
+        name.strip_prefix(hex)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    fn flip_last_byte(path: &Path) {
+        let mut raw = std::fs::read(path).unwrap();
+        *raw.last_mut().unwrap() ^= 0xFF;
+        std::fs::write(path, raw).unwrap();
+    }
+
+    #[test]
+    fn cache_lookup_quarantines_a_corrupt_local_object_and_drops_its_record() {
+        let td = tempfile::tempdir().unwrap();
+        let cache = td.path().join("cache");
+        let producer = td.path().join("producer");
+        let h = CacheHandle::job_local(cache.clone());
+        let key = invocation(b"quarantine-object");
+        let (artifact, _) = file_artifact(&producer, b"quarantined payload");
+        let content_id = h.insert(key, &FileStage, &artifact, &producer).unwrap();
+        let object = object_path(&cache, content_id);
+        flip_last_byte(&object);
+        let corrupt = std::fs::read(&object).unwrap();
+
+        assert!(
+            h.lookup(key, &FileStage, &td.path().join("consumer"))
+                .is_none()
+        );
+        let names = quarantined(&cache);
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(
+            is_quarantine_name(&names[0], &content_id.to_hex()),
+            "{names:?}"
+        );
+        assert_eq!(
+            std::fs::read(cache.join(QUARANTINE_DIR).join(&names[0])).unwrap(),
+            corrupt,
+            "the quarantined file is the corrupt object, as it was"
+        );
+        assert!(!object.exists(), "the corrupt object left its address");
+        assert!(
+            !record_path(&cache, key).exists(),
+            "the record that pointed at it is dropped"
+        );
+
+        // The rerun's insert publishes a fresh pair that hits.
+        h.insert(key, &FileStage, &artifact, &producer).unwrap();
+        let hit = h
+            .lookup(key, &FileStage, &td.path().join("consumer-2"))
+            .expect("the republished entry hits");
+        assert_eq!(hit.tier, CacheTier::Local);
+        assert_eq!(
+            std::fs::read(restored_file(&hit).path).unwrap(),
+            b"quarantined payload"
+        );
+    }
+
+    #[test]
+    fn cache_lookup_quarantines_a_corrupt_local_record() {
+        let td = tempfile::tempdir().unwrap();
+        let cache = td.path().join("cache");
+        let producer = td.path().join("producer");
+        let h = CacheHandle::job_local(cache.clone());
+        let key = invocation(b"quarantine-record");
+        let (artifact, _) = file_artifact(&producer, b"record payload");
+        let content_id = h.insert(key, &FileStage, &artifact, &producer).unwrap();
+        flip_last_byte(&record_path(&cache, key));
+
+        assert!(
+            h.lookup(key, &FileStage, &td.path().join("consumer"))
+                .is_none()
+        );
+        let names = quarantined(&cache);
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(is_quarantine_name(&names[0], &key.to_hex()), "{names:?}");
+        assert!(!record_path(&cache, key).exists());
+        assert!(
+            object_path(&cache, content_id).exists(),
+            "a sound object stays where it is"
+        );
+    }
+
+    #[test]
+    fn cache_a_record_stored_under_another_key_is_corrupt() {
+        let td = tempfile::tempdir().unwrap();
+        let cache = td.path().join("cache");
+        let producer = td.path().join("producer");
+        let h = CacheHandle::job_local(cache.clone());
+        let (artifact, _) = file_artifact(&producer, b"misfiled");
+        let right = invocation(b"right");
+        h.insert(right, &FileStage, &artifact, &producer).unwrap();
+        let wrong = invocation(b"wrong");
+        let store = BlockingObjectStore::filesystem(&cache);
+        let record = store
+            .get(ObjectKey::CacheInvocation(right))
+            .unwrap()
+            .unwrap();
+        store
+            .put(ObjectKey::CacheInvocation(wrong), &record)
+            .unwrap();
+
+        assert!(
+            h.lookup(wrong, &FileStage, &td.path().join("consumer"))
+                .is_none(),
+            "a record must name the key it is stored under"
+        );
+        let names = quarantined(&cache);
+        assert!(
+            names.len() == 1 && is_quarantine_name(&names[0], &wrong.to_hex()),
+            "{names:?}"
+        );
+        assert!(
+            h.lookup(right, &FileStage, &td.path().join("consumer-right"))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn cache_quarantine_keeps_two_entries_from_one_millisecond_apart() {
+        let td = tempfile::tempdir().unwrap();
+        let key = ObjectKey::CacheInvocation(invocation(b"twice"));
+        for round in 0..2u8 {
+            let path = td.path().join(key.relative_path());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, [round]).unwrap();
+            quarantine_local(td.path(), key, "test");
+        }
+        let names = quarantined(td.path());
+        assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    #[test]
+    fn cache_hits_report_their_tier() {
+        let td = tempfile::tempdir().unwrap();
+        let remote = BlockingObjectStore::filesystem(td.path().join("remote"));
+        let key = invocation(b"tiers");
+        let producer = td.path().join("producer");
+        let (artifact, _) = file_artifact(&producer, b"tiered");
+        let writer = CacheHandle::job_local(td.path().join("writer")).with_remote(remote.clone());
+        writer
+            .insert(key, &FileStage, &artifact, &producer)
+            .unwrap();
+
+        let local = writer
+            .lookup(key, &FileStage, &td.path().join("local-consumer"))
+            .unwrap();
+        assert_eq!(local.tier, CacheTier::Local);
+        assert_eq!(local.tier.to_string(), "local");
+
+        let cold = CacheHandle::job_local(td.path().join("cold")).with_remote(remote);
+        let first = cold
+            .lookup(key, &FileStage, &td.path().join("cold-consumer"))
+            .unwrap();
+        assert_eq!(first.tier, CacheTier::Remote);
+        assert_eq!(first.tier.to_string(), "remote");
+        let second = cold
+            .lookup(key, &FileStage, &td.path().join("cold-consumer-2"))
+            .unwrap();
+        assert_eq!(
+            second.tier,
+            CacheTier::Local,
+            "the remote hit was written through"
+        );
+    }
+
+    #[test]
+    fn cache_remote_tier_wins_over_the_remote_store() {
+        let td = tempfile::tempdir().unwrap();
+        let store_root = td.path().join("store");
+        let tier_root = td.path().join("tier");
+        let key = invocation(b"which-remote");
+        let producer = td.path().join("producer");
+        let (artifact, _) = file_artifact(&producer, b"tiered");
+        let h = CacheHandle::job_local(td.path().join("job"))
+            .with_remote(BlockingObjectStore::filesystem(&store_root))
+            .with_remote_tier(Arc::new(BlockingObjectStore::filesystem(&tier_root)));
+        let content_id = h.insert(key, &FileStage, &artifact, &producer).unwrap();
+        assert!(record_path(&tier_root, key).is_file());
+        assert!(object_path(&tier_root, content_id).is_file());
+        assert!(
+            !store_root.exists(),
+            "the store is not written once a tier is set"
+        );
+        assert!(h.probe_presence(key).unwrap());
+    }
+
+    /// A tier that refuses every delete, around a filesystem store.
+    #[derive(Debug)]
+    struct NoDelete(BlockingObjectStore);
+
+    impl RemoteTier for NoDelete {
+        fn get(&self, key: &str) -> std::io::Result<Option<Vec<u8>>> {
+            RemoteTier::get(&self.0, key)
+        }
+        fn put_if_absent(&self, key: &str, bytes: &[u8]) -> std::io::Result<bool> {
+            RemoteTier::put_if_absent(&self.0, key, bytes)
+        }
+        fn exists(&self, key: &str) -> std::io::Result<bool> {
+            RemoteTier::exists(&self.0, key)
+        }
+        fn delete(&self, _key: &str) -> std::io::Result<bool> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this tier is append-only",
+            ))
+        }
+        fn list_prefix(&self, prefix: &str) -> std::io::Result<Vec<String>> {
+            RemoteTier::list_prefix(&self.0, prefix)
+        }
+    }
+
+    #[test]
+    fn cache_a_corrupt_remote_envelope_is_deleted_from_the_tier() {
+        let td = tempfile::tempdir().unwrap();
+        let remote_root = td.path().join("remote");
+        let tier: Arc<dyn RemoteTier> = Arc::new(BlockingObjectStore::filesystem(&remote_root));
+        let key = invocation(b"remote-envelope");
+        let producer = td.path().join("producer");
+        let (artifact, _) = file_artifact(&producer, b"remote envelope payload");
+        let content_id = CacheHandle::job_local(td.path().join("writer"))
+            .with_remote_tier(tier.clone())
+            .insert(key, &FileStage, &artifact, &producer)
+            .unwrap();
+        flip_last_byte(&object_path(&remote_root, content_id));
+
+        let cold_root = td.path().join("cold");
+        let cold = CacheHandle::job_local(cold_root.clone()).with_remote_tier(tier);
+        assert!(
+            cold.lookup(key, &FileStage, &td.path().join("consumer"))
+                .is_none()
+        );
+        assert!(!object_path(&remote_root, content_id).exists());
+        assert!(!record_path(&remote_root, key).exists());
+        assert!(!object_path(&cold_root, content_id).exists());
+        assert!(!record_path(&cold_root, key).exists());
+    }
+
+    #[test]
+    fn cache_a_corrupt_remote_payload_is_deleted_and_not_written_through() {
+        let td = tempfile::tempdir().unwrap();
+        let remote_root = td.path().join("remote");
+        let remote = BlockingObjectStore::filesystem(&remote_root);
+        let key = invocation(b"remote-payload");
+        let producer = td.path().join("producer");
+        let (artifact, _) = file_artifact(&producer, b"remote payload bytes");
+        let content_id = CacheHandle::job_local(td.path().join("writer"))
+            .with_remote(remote.clone())
+            .insert(key, &FileStage, &artifact, &producer)
+            .unwrap();
+        // A sound envelope around a changed payload: only the cache's own
+        // checks can tell.
+        let object = ObjectKey::Artifact(content_id);
+        let mut payload = remote.get(object).unwrap().unwrap();
+        *payload.last_mut().unwrap() ^= 0xFF;
+        remote.remove(object).unwrap();
+        remote.put(object, &payload).unwrap();
+
+        let cold_root = td.path().join("cold");
+        let cold = CacheHandle::job_local(cold_root.clone()).with_remote(remote.clone());
+        assert!(
+            cold.lookup(key, &FileStage, &td.path().join("consumer"))
+                .is_none()
+        );
+        assert!(!remote.contains(object).unwrap());
+        assert!(!remote.contains(ObjectKey::CacheInvocation(key)).unwrap());
+        assert!(
+            !object_path(&cold_root, content_id).exists(),
+            "the write-through copy of the corrupt object is taken back out"
+        );
+    }
+
+    #[test]
+    fn cache_a_tier_that_cannot_delete_still_misses_on_corruption() {
+        let td = tempfile::tempdir().unwrap();
+        let remote_root = td.path().join("remote");
+        let tier: Arc<dyn RemoteTier> =
+            Arc::new(NoDelete(BlockingObjectStore::filesystem(&remote_root)));
+        let key = invocation(b"append-only");
+        let producer = td.path().join("producer");
+        let (artifact, _) = file_artifact(&producer, b"append-only payload");
+        let content_id = CacheHandle::job_local(td.path().join("writer"))
+            .with_remote_tier(tier.clone())
+            .insert(key, &FileStage, &artifact, &producer)
+            .unwrap();
+        flip_last_byte(&object_path(&remote_root, content_id));
+
+        let cold = CacheHandle::job_local(td.path().join("cold")).with_remote_tier(tier);
+        for round in 0..2 {
+            assert!(
+                cold.lookup(
+                    key,
+                    &FileStage,
+                    &td.path().join(format!("consumer-{round}"))
+                )
+                .is_none(),
+                "round {round}"
+            );
+        }
+        assert!(
+            object_path(&remote_root, content_id).exists(),
+            "the tier kept it"
         );
     }
 }
