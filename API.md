@@ -1203,6 +1203,10 @@ arm's unverified checkpoint when the experiment's `use_policy` says so.
 
 ### EX-tui
 
+No public items: the Experiments view is internal to `blut-tui` and reads
+`exp::view` and `exp::render`. `blut_tui::check` (`blut tui --check`) now also
+draws its three levels from a built-in sample.
+
 ### EX-web
 
 ### EX-sdk-track
