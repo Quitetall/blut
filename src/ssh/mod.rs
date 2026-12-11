@@ -497,10 +497,15 @@ where
     let output = result
         .final_output
         .ok_or_else(|| format!("stage '{}' produced no output", request.stage))?;
+    // Captured from the node's promoted stage directory, the root the
+    // submitter's executor captures the restored output from, so both reach
+    // the same content id. A job-relative path in the output (a command's
+    // `log_dir`) is not a backing there, and the logs stay on this host.
+    let stage_root = job_dir.join("stages").join(format!("0-{}", stage.name()));
     let stored = crate::framework::artifact_store::capture(
         &*stage,
         output,
-        &job_dir,
+        &stage_root,
         ArtifactRole::Output,
         None,
     )

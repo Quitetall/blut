@@ -3219,17 +3219,173 @@ async fn run_node_with_admission(
         // divergence retry the slot holds a FRESH (un-poisoned) token, so this
         // attempt starts clean yet stays killable by the coordinator.
         let stage_cancel = task.node_cancel.current().child_token();
+        // ── Placement (#144, P144-route) ────────────────────────────
+        // A node's `launch` says where it may run (crate::broker::placement):
+        // `ssh:h1,h2` on the first of those hosts whose own admission takes
+        // it, held here until one does; `auto` here when this host would
+        // admit it now, else on the first host that would, else here; `p2p`
+        // through the p2p execution adapter; `local` and no `launch` as
+        // before. An SSH-placed node runs through `env.remote` and, like a p2p
+        // node, takes no local admission lease.
+        let ssh_run = match task.control.launch.as_ref() {
+            Some(
+                launch @ (blut_types::admission::NodeLaunch::Ssh { .. }
+                | blut_types::admission::NodeLaunch::Auto),
+            ) => {
+                let pinned = if shared_admission.is_some()
+                    || pre_acquired_admission.is_some()
+                    || fused_handoff
+                {
+                    Some("it runs in a fused chain or with a lease admitted ahead of it")
+                } else if env.tenant.is_restricted() {
+                    Some("its tenant is restricted, and restricted data never leaves this machine")
+                } else if env.training_io_node(task.node_id).is_some() {
+                    Some("it uses this machine's admitted training I/O")
+                } else {
+                    None
+                };
+                let local = matches!(launch, blut_types::admission::NodeLaunch::Auto).then(|| {
+                    let request = AdmissionRequest::for_task(&task, &env);
+                    let host =
+                        env.host_admission
+                            .clone()
+                            .zip(request.as_ref().ok().map(|request| {
+                                crate::broker::host_admission::AdmissionQuery::new(
+                                    env.job_id.clone(),
+                                    idx,
+                                    &stage_name,
+                                )
+                                .with_label(request.host_label.clone())
+                                .with_needs(request.host_needs.clone())
+                                .with_class(env.class)
+                            }));
+                    let probe_env = env.clone();
+                    crate::broker::placement::LocalAdmission::new(
+                        Box::new(move || {
+                            request.as_ref().is_ok_and(|request| {
+                                try_in_process(
+                                    request,
+                                    &probe_env.resources,
+                                    &probe_env.gpu,
+                                    &probe_env.memory,
+                                    false,
+                                )
+                                .is_ok()
+                            })
+                        }),
+                        host,
+                    )
+                });
+                let site = crate::broker::placement::NodeSite {
+                    launch,
+                    job_id: &env.job_id,
+                    job_dir: &env.job_dir,
+                    node_idx: idx,
+                    stage: &task.stage,
+                    args: &task.args,
+                    input: &task.input,
+                    needs: task.control.needs.as_ref(),
+                    class: env.class,
+                    timeout: task.timeout,
+                    pinned,
+                };
+                let wait = crate::broker::placement::HoldWait {
+                    node_idx: idx,
+                    stage_name: &stage_name,
+                    status: &env.status,
+                    cancel: &stage_cancel,
+                    deadline: env.deadline,
+                    admission_wait: env.admission_wait,
+                    poll: crate::broker::placement::HOLD_POLL,
+                };
+                let placed = crate::broker::placement::place_node(
+                    site,
+                    env.remote.as_deref(),
+                    local
+                        .as_ref()
+                        .map(|local| local as &dyn crate::broker::placement::LocalProbe),
+                    &wait,
+                )
+                .await;
+                match placed {
+                    Ok(placed) => placed,
+                    Err(stop) => {
+                        use crate::broker::placement::PlacementStop;
+                        let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+                        return Err(match stop {
+                            PlacementStop::NotAdmitted { waited, holds } => {
+                                NodeFailure::Plan(PlanError::NotAdmitted {
+                                    node_idx: idx as usize,
+                                    stage: stage_name,
+                                    waited,
+                                    holds,
+                                })
+                            }
+                            PlacementStop::Cancelled => {
+                                cancel_failure(task.node_id, &task.node_cancel, &env.cancel)
+                            }
+                            PlacementStop::Deadline => deadline_failure(&env),
+                            PlacementStop::Refused(message) => {
+                                let source = crate::broker::placement::refusal(message);
+                                env.status.emit(StageEvent::StageFailed {
+                                    node_idx: idx,
+                                    stage_name: stage_name.clone(),
+                                    error: source.to_string(),
+                                    failure: None,
+                                });
+                                NodeFailure::Stage {
+                                    idx,
+                                    stage: stage_name,
+                                    source,
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            _ => None,
+        };
+        // `launch = "p2p"` asks for a peer: a node no peer takes fails rather
+        // than running here.
+        let wants_p2p = matches!(
+            task.control.launch,
+            Some(blut_types::admission::NodeLaunch::P2p)
+        );
+        #[cfg(not(feature = "p2p"))]
+        if wants_p2p {
+            let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+            let source = crate::broker::placement::refusal(format!(
+                "node {idx} ({stage_name}) has launch p2p, but this blut was built without \
+                 the p2p feature"
+            ));
+            env.status.emit(StageEvent::StageFailed {
+                node_idx: idx,
+                stage_name: stage_name.clone(),
+                error: source.to_string(),
+                failure: None,
+            });
+            return Err(NodeFailure::Stage {
+                idx,
+                stage: stage_name,
+                source,
+            });
+        }
         #[cfg(feature = "p2p")]
         let remote_request = if remote_enabled
+            && (task.control.launch.is_none() || wants_p2p)
             && shared_admission.is_none()
             && pre_acquired_admission.is_none()
             && !fused_handoff
         {
             match build_remote_request(&task, &env, attempt) {
                 Ok(request) => request,
-                // `--launcher p2p` was asked for: an eligible stage that cannot
-                // be placed fails rather than running here.
-                Err(reason) if env.launch_target == crate::config::launcher::LaunchTarget::P2P => {
+                // `--launcher p2p` or `launch = "p2p"` was asked for: an
+                // eligible stage that cannot be placed fails rather than
+                // running here.
+                Err(reason)
+                    if wants_p2p
+                        || env.launch_target == crate::config::launcher::LaunchTarget::P2P =>
+                {
                     let _ = std::fs::remove_dir_all(&tmp_stage_dir);
                     let source = ExecutionFailure::artifact(reason).into_stage_error();
                     env.status.emit(StageEvent::StageFailed {
@@ -3253,9 +3409,29 @@ async fn run_node_with_admission(
             None
         };
         #[cfg(feature = "p2p")]
-        let is_remote = remote_request.is_some();
+        if wants_p2p && remote_request.is_none() {
+            let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+            let source = crate::broker::placement::refusal(format!(
+                "node {idx} ({stage_name}) has launch p2p, but no p2p peer can take it \
+                 (no execution adapter, a fused chain, or a stage that stays on this machine; \
+                 the log says which)"
+            ));
+            env.status.emit(StageEvent::StageFailed {
+                node_idx: idx,
+                stage_name: stage_name.clone(),
+                error: source.to_string(),
+                failure: None,
+            });
+            return Err(NodeFailure::Stage {
+                idx,
+                stage: stage_name,
+                source,
+            });
+        }
+        #[cfg(feature = "p2p")]
+        let is_remote = remote_request.is_some() || ssh_run.is_some();
         #[cfg(not(feature = "p2p"))]
-        let is_remote = false;
+        let is_remote = ssh_run.is_some();
         // `--launcher cloud` promises that stages run on the workers: a stage
         // the cloud adapter cannot take fails here, named, instead of quietly
         // running on the submitting machine.
@@ -3617,6 +3793,7 @@ async fn run_node_with_admission(
                 // (the arm below), never running it here in silence.
                 ExecutionResult::Failed(failure)
                     if failure.kind == ExecutionFailureKind::Unavailable
+                        && !wants_p2p
                         && !matches!(
                             env.launch_target,
                             crate::config::launcher::LaunchTarget::P2P
@@ -3667,6 +3844,46 @@ async fn run_node_with_admission(
         #[cfg(feature = "p2p")]
         let remote_result = remote_result
             .map(|result| result.map(|(output, content_id)| (output, content_id, None)));
+
+        // An SSH-placed node (#144, P144-route): run it there and restore its
+        // output into this attempt's stage directory, so promotion, the
+        // cache insert and StageEnd treat it as a local result. Its logs and
+        // other files stay on that host.
+        let remote_result = match ssh_run.as_ref() {
+            Some(run) => {
+                let remote = env
+                    .remote
+                    .as_deref()
+                    .expect("an SSH placement requires env.remote");
+                let ran =
+                    crate::broker::placement::run_on_host(crate::broker::placement::RemoteRun {
+                        remote,
+                        run,
+                        stage: task.stage.clone(),
+                        stage_dir: &tmp_stage_dir,
+                        status: &env.status,
+                        cancel: &stage_cancel,
+                        deadline: env.deadline,
+                    })
+                    .await;
+                Some(match ran {
+                    Ok((erased, content_id)) => Ok((
+                        StageRunOutput {
+                            erased,
+                            in_process: None,
+                        },
+                        Some(content_id),
+                        None,
+                    )),
+                    Err(crate::broker::placement::RunStop::Stage(error)) => Err(error),
+                    Err(crate::broker::placement::RunStop::Deadline) => {
+                        let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+                        return Err(deadline_failure(&env));
+                    }
+                })
+            }
+            None => remote_result,
+        };
 
         let run_result = match remote_result {
             Some(result) => result,

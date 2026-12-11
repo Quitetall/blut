@@ -1,3 +1,1212 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
 //! Executor tests for node placement and remote execution over SSH (#144, P144-route).
+//!
+//! Placement decisions run against a scripted probe. Routing runs whole plans
+//! whose SSH nodes go through the in-crate loopback transport, which serves
+//! `blut node-exec` in process with its own registry, admission and jobs
+//! directory, as a remote host would.
+
+// The routing tests hold TEST_ENV_LOCK (a std Mutex) across `.await` while
+// the environment points at their sandbox; it is never contended by real
+// async work.
+#![allow(clippy::await_holding_lock)]
+
+use super::*;
+use crate::broker::host_admission::{AdmissionQuery, HostAdmission, HostLease, HostVerdict};
+use crate::broker::placement::{
+    Decision, HoldWait, HostProbe, LocalAdmission, LocalProbe, Placement, PlacementStop, place,
+    place_until_admitted,
+};
+use crate::framework::artifact::Artifact;
+use crate::framework::cookbook::{Cookbook, Registry};
+use crate::framework::execution::DataClassification;
+use crate::framework::remote_exec::{RemoteExecError, RemoteExecutor};
+use crate::framework::stage::{ErasedStageCtor, Stage, StagePlacement};
+use crate::recipes::recipe::RecipeDef;
+use crate::ssh::ServeConfig;
+use crate::ssh::protocol::{NodeExecRequest, ProbeRequest, ProbeVerdict};
+use crate::ssh::transport::loopback::{KILLED, LoopbackTransport};
+use crate::ssh::transport::{ChildOutput, ChildStdin, RemoteChild, SshTarget, Transport};
+use async_trait::async_trait;
+use blut_types::admission::{HoldKind, HoldReason, NodeLaunch, QueueClass, ResourceNeeds};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+/// Every wait in these tests is bounded by this.
+const BOUND: Duration = Duration::from_secs(60);
+
+// ── placement decisions against a scripted probe ───────────────────────
+
+/// How a scripted host answers.
+#[derive(Clone, Copy, Debug)]
+enum Script {
+    Admit,
+    Hold,
+    /// Hold the first `n` probes, then admit.
+    HoldFor(usize),
+    Refuse,
+    Unreachable,
+    OtherCode,
+}
+
+/// Answers probes by host, recording each host asked.
+#[derive(Default)]
+struct ScriptedProbe {
+    scripts: Vec<(String, Script)>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl ScriptedProbe {
+    fn new(scripts: &[(&str, Script)]) -> Self {
+        Self {
+            scripts: scripts
+                .iter()
+                .map(|(host, script)| (host.to_string(), *script))
+                .collect(),
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The configured hosts, each named after its ssh host.
+    fn hosts(&self) -> Vec<(String, SshTarget)> {
+        self.scripts
+            .iter()
+            .map(|(host, _)| (host.clone(), SshTarget::new(host.clone())))
+            .collect()
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+fn ram_hold() -> HoldReason {
+    HoldReason::new("free_ram", HoldKind::Ambient)
+        .with_resource("ram")
+        .with_current(4.0)
+        .with_limit(">=", 12.0)
+        .with_unit("G")
+}
+
+#[async_trait]
+impl HostProbe for ScriptedProbe {
+    async fn probe(
+        &self,
+        target: &SshTarget,
+        _request: &ProbeRequest,
+    ) -> Result<ProbeVerdict, RemoteExecError> {
+        let asked = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(target.host.clone());
+            asked.iter().filter(|host| **host == target.host).count()
+        };
+        let host = target.host.clone();
+        let script = self
+            .scripts
+            .iter()
+            .find(|(name, _)| *name == host)
+            .map(|(_, script)| *script)
+            .expect("a scripted host");
+        match script {
+            Script::Admit => Ok(ProbeVerdict::Admit { grant: None }),
+            Script::HoldFor(n) if asked > n => Ok(ProbeVerdict::Admit { grant: None }),
+            Script::Hold | Script::HoldFor(_) => Ok(ProbeVerdict::Hold {
+                hold: vec![ram_hold().with_current(asked as f64)],
+            }),
+            Script::Refuse => Ok(ProbeVerdict::Refuse {
+                message: "this host never runs it".into(),
+            }),
+            Script::Unreachable => Err(RemoteExecError::Transport {
+                host,
+                message: "Connection refused (exit 255)".into(),
+            }),
+            Script::OtherCode => Err(RemoteExecError::IdentityMismatch {
+                host,
+                local: "a".repeat(64),
+                remote: "b".repeat(64),
+            }),
+        }
+    }
+}
+
+/// This host's answer under `auto`.
+struct FixedLocal(bool);
+
+#[async_trait]
+impl LocalProbe for FixedLocal {
+    async fn admits_now(&self) -> bool {
+        self.0
+    }
+}
+
+fn ssh(hosts: &[&str]) -> NodeLaunch {
+    NodeLaunch::ssh(hosts.iter().map(|h| h.to_string()).collect())
+}
+
+async fn decide(launch: &NodeLaunch, probe: &ScriptedProbe, local: Option<bool>) -> Decision {
+    let local = local.map(FixedLocal);
+    place(
+        launch,
+        &ResourceNeeds::new().with_cpu_millis(1000),
+        QueueClass::Batch,
+        &probe.hosts(),
+        probe,
+        local.as_ref().map(|l| l as &dyn LocalProbe),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn ssh_places_on_the_first_host_that_admits() {
+    let probe = ScriptedProbe::new(&[
+        ("a", Script::Hold),
+        ("b", Script::Admit),
+        ("c", Script::Admit),
+    ]);
+    let decision = decide(&ssh(&["a", "b", "c"]), &probe, None).await;
+    assert_eq!(
+        decision,
+        Decision::Placed(Placement::Ssh(SshTarget::new("b")), None)
+    );
+    assert_eq!(
+        probe.asked(),
+        ["a", "b"],
+        "in the node's order, until one admits"
+    );
+}
+
+#[tokio::test]
+async fn ssh_holds_are_host_holds_naming_each_host() {
+    let probe = ScriptedProbe::new(&[("a", Script::Hold), ("b", Script::Unreachable)]);
+    let Decision::Held(holds) = decide(&ssh(&["a", "b"]), &probe, None).await else {
+        panic!("held");
+    };
+    assert_eq!(holds.len(), 2, "{holds:?}");
+    assert!(holds.iter().all(|hold| hold.kind == HoldKind::Host));
+    assert_eq!(
+        holds[0].rule, "free_ram",
+        "the remote rule and reading stay"
+    );
+    assert_eq!(holds[0].host.as_deref(), Some("a"));
+    assert_eq!(holds[0].limit, Some(12.0));
+    assert_eq!(holds[1].rule, "ssh");
+    assert_eq!(holds[1].host.as_deref(), Some("b"));
+    assert!(
+        holds[1]
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("unreachable") && r.contains("Connection refused")),
+        "{:?}",
+        holds[1]
+    );
+    assert!(holds[0].to_string().contains("on a"), "{}", holds[0]);
+}
+
+#[tokio::test]
+async fn ssh_refuses_unknown_names_and_hosts_that_never_take_the_node() {
+    let probe = ScriptedProbe::new(&[("a", Script::Refuse), ("b", Script::OtherCode)]);
+    let Decision::Refused(message) = decide(&ssh(&["a", "zz"]), &probe, None).await else {
+        panic!("refused");
+    };
+    assert!(
+        message.contains("'zz'") && message.contains("configured: a, b"),
+        "{message}"
+    );
+    assert!(
+        probe.asked().is_empty(),
+        "a typo is refused before any probe"
+    );
+
+    let Decision::Refused(message) = decide(&ssh(&["a", "b"]), &probe, None).await else {
+        panic!("refused");
+    };
+    assert!(message.contains("never runs it"), "{message}");
+    assert!(message.contains("runs other code"), "{message}");
+
+    let empty = ScriptedProbe::new(&[]);
+    let Decision::Refused(message) = decide(&ssh(&["a"]), &empty, None).await else {
+        panic!("refused");
+    };
+    assert!(message.contains("no [hosts]"), "{message}");
+}
+
+#[tokio::test]
+async fn auto_prefers_this_host_then_the_first_host_that_admits() {
+    let probe = ScriptedProbe::new(&[("a", Script::Hold), ("b", Script::Admit)]);
+    assert_eq!(
+        decide(&NodeLaunch::Auto, &probe, Some(true)).await,
+        Decision::Placed(Placement::Local, None)
+    );
+    assert!(
+        probe.asked().is_empty(),
+        "no host is asked when this one admits"
+    );
+
+    assert_eq!(
+        decide(&NodeLaunch::Auto, &probe, Some(false)).await,
+        Decision::Placed(Placement::Ssh(SshTarget::new("b")), None)
+    );
+
+    let busy = ScriptedProbe::new(&[("a", Script::Hold), ("b", Script::Unreachable)]);
+    assert_eq!(
+        decide(&NodeLaunch::Auto, &busy, Some(false)).await,
+        Decision::Placed(Placement::Local, None),
+        "with no host free the node waits here"
+    );
+}
+
+#[tokio::test]
+async fn local_and_p2p_are_not_placed_on_ssh_hosts() {
+    let probe = ScriptedProbe::new(&[("a", Script::Admit)]);
+    for launch in [NodeLaunch::Local, NodeLaunch::P2p] {
+        assert_eq!(
+            decide(&launch, &probe, Some(false)).await,
+            Decision::Placed(Placement::Local, None)
+        );
+    }
+    assert!(probe.asked().is_empty());
+}
+
+/// Every lifecycle event emitted so far.
+fn lifecycle(rx: &mut tokio::sync::mpsc::UnboundedReceiver<StageEvent>) -> Vec<StageEvent> {
+    let mut out = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        out.push(event);
+    }
+    out
+}
+
+fn hold_wait<'a>(
+    status: &'a StatusHub,
+    cancel: &'a CancellationToken,
+    admission_wait: Option<Duration>,
+) -> HoldWait<'a> {
+    HoldWait {
+        node_idx: 3,
+        stage_name: "s",
+        status,
+        cancel,
+        deadline: None,
+        admission_wait,
+        poll: Duration::from_millis(10),
+    }
+}
+
+#[tokio::test]
+async fn a_held_node_reports_its_holds_once_and_runs_when_a_host_admits() {
+    let probe = ScriptedProbe::new(&[("a", Script::HoldFor(3))]);
+    let (status, mut rx) = StatusHub::new();
+    let cancel = CancellationToken::new();
+    let placement = place_until_admitted(
+        &ssh(&["a"]),
+        &ResourceNeeds::default(),
+        QueueClass::Ci,
+        &probe.hosts(),
+        &probe,
+        None,
+        &hold_wait(&status, &cancel, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(placement, Placement::Ssh(SshTarget::new("a")));
+    assert_eq!(probe.asked().len(), 4, "three holds, then the admit");
+    let events = lifecycle(&mut rx);
+    let held: Vec<&StageEvent> = events
+        .iter()
+        .filter(|e| matches!(e, StageEvent::StageHeld { .. }))
+        .collect();
+    assert_eq!(held.len(), 1, "the reasons did not change: {events:?}");
+    let StageEvent::StageHeld { node_idx, hold, .. } = held[0] else {
+        unreachable!()
+    };
+    assert_eq!(*node_idx, 3);
+    assert_eq!(hold[0].kind, HoldKind::Host);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, StageEvent::StageAdmitted { node_idx: 3, .. })),
+        "admission clears the hold: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_admission_wait_counts_from_the_first_probe() {
+    let probe = ScriptedProbe::new(&[("a", Script::Hold)]);
+    let (status, _rx) = StatusHub::new();
+    let cancel = CancellationToken::new();
+    let once = place_until_admitted(
+        &ssh(&["a"]),
+        &ResourceNeeds::default(),
+        QueueClass::Batch,
+        &probe.hosts(),
+        &probe,
+        None,
+        &hold_wait(&status, &cancel, Some(Duration::ZERO)),
+    )
+    .await
+    .unwrap_err();
+    let PlacementStop::NotAdmitted { holds, .. } = once else {
+        panic!("not admitted: {once:?}");
+    };
+    assert_eq!(holds[0].host.as_deref(), Some("a"));
+    assert_eq!(probe.asked().len(), 1, "--wait 0 tries once");
+
+    let started = Instant::now();
+    let bounded = place_until_admitted(
+        &ssh(&["a"]),
+        &ResourceNeeds::default(),
+        QueueClass::Batch,
+        &probe.hosts(),
+        &probe,
+        None,
+        &hold_wait(&status, &cancel, Some(Duration::from_millis(120))),
+    )
+    .await
+    .unwrap_err();
+    let PlacementStop::NotAdmitted { waited, .. } = bounded else {
+        panic!("not admitted: {bounded:?}");
+    };
+    assert!(waited >= Duration::from_millis(120), "{waited:?}");
+    assert!(started.elapsed() < BOUND);
+    assert!(probe.asked().len() > 2, "it re-asked while it waited");
+}
+
+#[tokio::test]
+async fn cancel_and_the_deadline_end_the_wait() {
+    let probe = ScriptedProbe::new(&[("a", Script::Hold)]);
+    let (status, _rx) = StatusHub::new();
+    let cancel = CancellationToken::new();
+    let stopper = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stopper.cancel();
+    });
+    let stop = place_until_admitted(
+        &ssh(&["a"]),
+        &ResourceNeeds::default(),
+        QueueClass::Batch,
+        &probe.hosts(),
+        &probe,
+        None,
+        &hold_wait(&status, &cancel, None),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(stop, PlacementStop::Cancelled), "{stop:?}");
+
+    let cancel = CancellationToken::new();
+    let mut wait = hold_wait(&status, &cancel, None);
+    wait.deadline = Some(Instant::now() + Duration::from_millis(50));
+    let stop = place_until_admitted(
+        &ssh(&["a"]),
+        &ResourceNeeds::default(),
+        QueueClass::Batch,
+        &probe.hosts(),
+        &probe,
+        None,
+        &wait,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(stop, PlacementStop::Deadline), "{stop:?}");
+}
+
+/// Admits or holds, recording withdrawals.
+#[derive(Debug)]
+struct OnceLayer {
+    admit: bool,
+    withdrawn: AtomicUsize,
+}
+
+impl HostAdmission for OnceLayer {
+    fn name(&self) -> &str {
+        "once"
+    }
+    fn try_admit(&self, _q: &AdmissionQuery, _prior: &[HoldReason]) -> HostVerdict {
+        if self.admit {
+            HostVerdict::Admit(HostLease::new("once"))
+        } else {
+            HostVerdict::Hold(vec![ram_hold()])
+        }
+    }
+    fn withdraw(&self, _q: &AdmissionQuery) {
+        self.withdrawn.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn local_admission_needs_the_envelope_and_the_host_layer() {
+    let query = AdmissionQuery::new("job", 0, "s");
+    let layer = |admit| {
+        Arc::new(OnceLayer {
+            admit,
+            withdrawn: AtomicUsize::new(0),
+        })
+    };
+    assert!(
+        !LocalAdmission::new(Box::new(|| false), None)
+            .admits_now()
+            .await
+    );
+    assert!(
+        LocalAdmission::new(Box::new(|| true), None)
+            .admits_now()
+            .await
+    );
+    let holding = layer(false);
+    assert!(
+        !LocalAdmission::new(
+            Box::new(|| true),
+            Some((holding.clone() as Arc<dyn HostAdmission>, query.clone()))
+        )
+        .admits_now()
+        .await
+    );
+    assert_eq!(
+        holding.withdrawn.load(Ordering::SeqCst),
+        1,
+        "asked once, withdrawn"
+    );
+    let admitting = layer(true);
+    assert!(
+        LocalAdmission::new(
+            Box::new(|| true),
+            Some((admitting.clone() as Arc<dyn HostAdmission>, query))
+        )
+        .admits_now()
+        .await
+    );
+    assert_eq!(admitting.withdrawn.load(Ordering::SeqCst), 1);
+}
+
+// ── routing through the loopback transport ─────────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Note(String);
+
+impl Artifact for Note {
+    const KIND: &'static str = "gr144-test.note";
+    const SCHEMA: u32 = 1;
+    const INLINE: bool = true;
+    fn content_hash(&self) -> ContentHash {
+        ContentHash::of_bytes(self.0.as_bytes())
+    }
+    fn primary_path(&self) -> &Path {
+        Path::new("")
+    }
+    fn recompute_content_hash(&self) -> std::io::Result<ContentHash> {
+        Ok(self.content_hash())
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
+struct TextArgs {
+    #[serde(default)]
+    text: String,
+}
+
+/// `<text>@<job directory name>`: where the stage ran.
+fn here(ctx: &StageContext, text: &str) -> String {
+    let job = ctx
+        .job_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!("{text}@{job}")
+}
+
+/// `()` → where it ran.
+struct Where;
+#[async_trait]
+impl Stage for Where {
+    const NAME: &'static str = "gr144.where";
+    const SCHEMA: u32 = 1;
+    const RESOURCES: &'static [Resource] = &[Resource::Cpu];
+    const DETERMINISTIC: bool = false;
+    type Input = ();
+    type Output = Note;
+    type Args = TextArgs;
+    async fn run(&self, ctx: &StageContext, _: (), args: &TextArgs) -> Result<Note, StageError> {
+        Ok(Note(here(ctx, &args.text)))
+    }
+}
+
+/// Its input, then where it ran.
+struct Append;
+#[async_trait]
+impl Stage for Append {
+    const NAME: &'static str = "gr144.append";
+    const SCHEMA: u32 = 1;
+    const RESOURCES: &'static [Resource] = &[Resource::Cpu];
+    const DETERMINISTIC: bool = false;
+    type Input = Note;
+    type Output = Note;
+    type Args = TextArgs;
+    async fn run(
+        &self,
+        ctx: &StageContext,
+        input: Note,
+        args: &TextArgs,
+    ) -> Result<Note, StageError> {
+        Ok(Note(format!("{}+{}", input.0, here(ctx, &args.text))))
+    }
+}
+
+/// Declares restricted data.
+struct Secret;
+#[async_trait]
+impl Stage for Secret {
+    const NAME: &'static str = "gr144.secret";
+    const SCHEMA: u32 = 1;
+    const RESOURCES: &'static [Resource] = &[];
+    const DETERMINISTIC: bool = false;
+    type Input = ();
+    type Output = Note;
+    type Args = TextArgs;
+    fn placement(&self, _: &TextArgs) -> StagePlacement {
+        StagePlacement::remote(DataClassification::Restricted)
+    }
+    async fn run(&self, ctx: &StageContext, _: (), args: &TextArgs) -> Result<Note, StageError> {
+        Ok(Note(here(ctx, &args.text)))
+    }
+}
+
+static WAIT_STARTED: AtomicBool = AtomicBool::new(false);
+/// Set when a [`Wait`] saw its cancel and returned, rather than being dropped.
+static WAIT_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Waits until cancelled.
+struct Wait;
+#[async_trait]
+impl Stage for Wait {
+    const NAME: &'static str = "gr144.wait";
+    const SCHEMA: u32 = 1;
+    const RESOURCES: &'static [Resource] = &[];
+    const DETERMINISTIC: bool = false;
+    type Input = ();
+    type Output = Note;
+    type Args = TextArgs;
+    async fn run(&self, ctx: &StageContext, _: (), _: &TextArgs) -> Result<Note, StageError> {
+        WAIT_STARTED.store(true, Ordering::SeqCst);
+        ctx.cancel.cancelled().await;
+        WAIT_STOPPED.store(true, Ordering::SeqCst);
+        Err(StageError::Cancelled)
+    }
+}
+
+struct RouteCookbook;
+impl Cookbook for RouteCookbook {
+    fn name(&self) -> &'static str {
+        "gr144-test"
+    }
+    fn recipes(&self) -> &'static [&'static RecipeDef] {
+        &[]
+    }
+    fn stages_erased(&self) -> &'static [(&'static str, ErasedStageCtor)] {
+        static S: &[(&str, ErasedStageCtor)] = &[
+            ("gr144.where", || Arc::new(Where)),
+            ("gr144.append", || Arc::new(Append)),
+            ("gr144.secret", || Arc::new(Secret)),
+            ("gr144.wait", || Arc::new(Wait)),
+        ];
+        S
+    }
+}
+
+fn registry() -> Registry {
+    let mut reg = Registry::new();
+    reg.register(Box::new(RouteCookbook));
+    reg
+}
+
+/// The remote host's admission: holds every node.
+#[derive(Debug)]
+struct AlwaysHold;
+
+impl HostAdmission for AlwaysHold {
+    fn name(&self) -> &str {
+        "always-hold"
+    }
+    fn try_admit(&self, _q: &AdmissionQuery, _prior: &[HoldReason]) -> HostVerdict {
+        HostVerdict::Hold(vec![ram_hold()])
+    }
+}
+
+const ENV: [&str; 10] = [
+    "BLUT_ADMISSION_DIR",
+    "BLUT_BROKER_CONFIG",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "LAMU_TRAIN_JOBS_DIR",
+    "LAMU_TRAIN_DATA_DIR",
+];
+
+/// Holds TEST_ENV_LOCK and points every state directory at a temp dir; the
+/// loopback "remote host" keeps its jobs under `remote-jobs`.
+struct Sandbox {
+    dir: tempfile::TempDir,
+    prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let lock = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let prev = ENV
+            .iter()
+            .map(|name| (*name, std::env::var_os(name)))
+            .collect();
+        for name in ENV {
+            let value = match name {
+                "BLUT_BROKER_CONFIG" => dir.path().join("absent-broker.toml"),
+                other => dir.path().join(other.to_ascii_lowercase()),
+            };
+            // SAFETY: TEST_ENV_LOCK serializes env mutation; restored on drop.
+            unsafe { std::env::set_var(name, value) };
+        }
+        WAIT_STARTED.store(false, Ordering::SeqCst);
+        WAIT_STOPPED.store(false, Ordering::SeqCst);
+        Self {
+            dir,
+            prev,
+            _lock: lock,
+        }
+    }
+
+    /// A loopback host serving the route cookbook under `admission`.
+    fn host(&self, admission: Option<Arc<dyn HostAdmission>>) -> LoopbackTransport {
+        LoopbackTransport::new(
+            registry(),
+            ServeConfig {
+                admission,
+                broker: None,
+                jobs_root: self.remote_jobs(),
+                host: "loopback-host".into(),
+                code_identity: crate::ssh::protocol::identity_hex(
+                    crate::framework::code_identity::current_digest(),
+                ),
+            },
+        )
+    }
+
+    fn remote_jobs(&self) -> PathBuf {
+        self.dir.path().join("remote-jobs")
+    }
+
+    /// A fresh job directory whose name is the job id.
+    fn job(&self, name: &str) -> PathBuf {
+        let job = self.dir.path().join("jobs").join(name);
+        std::fs::create_dir_all(&job).unwrap();
+        job
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        for (name, value) in self.prev.drain(..) {
+            // SAFETY: TEST_ENV_LOCK is still held.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(name, v),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+/// `[hosts.gpu] ssh = "gpu-box.lan", blut_bin = "/opt/blut"` over `transport`.
+fn remote(transport: &LoopbackTransport) -> Arc<RemoteExecutor> {
+    Arc::new(RemoteExecutor::named(
+        Arc::new(transport.clone()),
+        vec![(
+            "gpu".to_string(),
+            SshTarget::new("gpu-box.lan").with_blut_bin("/opt/blut"),
+        )],
+    ))
+}
+
+fn compile(
+    nodes: Vec<(Arc<dyn StageDyn>, serde_json::Value)>,
+    edges: Vec<(NodeId, NodeId)>,
+) -> CompiledPlan {
+    CompiledPlan::from_erased_graph("gr144", serde_json::Value::Null, nodes, edges).unwrap()
+}
+
+fn text(text: &str) -> serde_json::Value {
+    serde_json::json!({ "text": text })
+}
+
+fn context(job: &Path, remote: Option<Arc<RemoteExecutor>>) -> ExecCtx {
+    let mut ctx = ExecCtx::new(job.to_path_buf());
+    ctx.dag_optimizer = None;
+    ctx.remote = remote;
+    ctx
+}
+
+/// Run `plan` within [`BOUND`]; the result and the job's status lines.
+async fn run(
+    plan: CompiledPlan,
+    ctx: ExecCtx,
+) -> (Result<PlanResult, PlanError>, Vec<serde_json::Value>) {
+    let job = ctx.job_dir.clone();
+    let result = tokio::time::timeout(BOUND, execute_plan(plan, ctx))
+        .await
+        .expect("the plan ends");
+    let body = std::fs::read_to_string(job.join("status.jsonl")).unwrap_or_default();
+    let lines = body
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (result, lines)
+}
+
+fn of_kind<'a>(lines: &'a [serde_json::Value], kind: &str) -> Vec<&'a serde_json::Value> {
+    lines.iter().filter(|line| line["kind"] == kind).collect()
+}
+
+fn final_note(result: &Result<PlanResult, PlanError>) -> String {
+    let result = result.as_ref().expect("the plan succeeds");
+    result
+        .final_output
+        .clone()
+        .expect("an output")
+        .into_typed::<Note>()
+        .unwrap()
+        .0
+}
+
+/// The `stage_failed` error of node `idx`.
+fn failure(lines: &[serde_json::Value], idx: u64) -> String {
+    of_kind(lines, "stage_failed")
+        .into_iter()
+        .find(|line| line["node_idx"] == idx)
+        .and_then(|line| line["error"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ssh_node_runs_on_its_host_between_local_nodes() {
+    let sandbox = Sandbox::new();
+    let transport = sandbox.host(None);
+    let job = sandbox.job("job-gr144-chain");
+    let mut plan = compile(
+        vec![
+            (Arc::new(Where), text("a")),
+            (Arc::new(Append), text("b")),
+            (Arc::new(Append), text("c")),
+        ],
+        vec![(0, 1), (1, 2)],
+    );
+    plan.nodes[1].control.launch = Some(ssh(&["gpu"]));
+
+    let (result, lines) = run(plan, context(&job, Some(remote(&transport)))).await;
+    assert_eq!(
+        final_note(&result),
+        "a@job-gr144-chain+b@job-gr144-chain.n1+c@job-gr144-chain",
+        "node 1 ran in its own job directory on the host, its input went there \
+         and its output came back"
+    );
+
+    let placed = of_kind(&lines, "stage_placed");
+    assert_eq!(placed.len(), 1, "{placed:?}");
+    assert_eq!(placed[0]["node_idx"], 1);
+    assert_eq!(placed[0]["target"], "ssh");
+    assert_eq!(placed[0]["host"], "gpu", "the configured name");
+    let begins = of_kind(&lines, "stage_begin")
+        .into_iter()
+        .filter(|line| line["node_idx"] == 1)
+        .count();
+    assert_eq!(begins, 1, "the remote's own begin is not forwarded");
+    assert!(
+        of_kind(&lines, "stage_end")
+            .iter()
+            .any(|line| line["node_idx"] == 1),
+        "the submitter reports the node's end"
+    );
+
+    let probe = vec![
+        "/opt/blut".to_string(),
+        "node-exec".to_string(),
+        "--probe".to_string(),
+    ];
+    let exec = vec!["/opt/blut".to_string(), "node-exec".to_string()];
+    assert_eq!(
+        transport.spawned(),
+        vec![
+            ("gpu-box.lan".to_string(), probe),
+            ("gpu-box.lan".to_string(), exec),
+        ],
+        "one probe, then the node"
+    );
+    assert!(
+        sandbox
+            .remote_jobs()
+            .join("job-gr144-chain.n1")
+            .join("status.jsonl")
+            .is_file()
+    );
+    assert!(
+        job.join("stages").join("1-gr144.append").is_dir(),
+        "the output was promoted here"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_its_hosts_hold_fails_not_admitted_within_its_wait() {
+    let sandbox = Sandbox::new();
+    let transport = sandbox.host(Some(Arc::new(AlwaysHold)));
+    let job = sandbox.job("job-gr144-held");
+    let mut plan = compile(vec![(Arc::new(Where), text("a"))], vec![]);
+    plan.nodes[0].control.launch = Some(ssh(&["gpu"]));
+    let ctx = context(&job, Some(remote(&transport))).with_admission_wait(Some(Duration::ZERO));
+
+    let (result, lines) = run(plan, ctx).await;
+    let Err(PlanError::NotAdmitted { holds, .. }) = &result else {
+        panic!("not admitted: {:?}", result.map(|r| r.n_stages));
+    };
+    assert_eq!(holds[0].kind, HoldKind::Host);
+    assert_eq!(holds[0].host.as_deref(), Some("gpu"));
+    assert_eq!(holds[0].rule, "free_ram");
+    let held = of_kind(&lines, "stage_held");
+    assert_eq!(held.len(), 1, "{lines:?}");
+    assert_eq!(held[0]["hold"][0]["kind"], "host");
+    assert_eq!(held[0]["hold"][0]["host"], "gpu");
+    assert!(of_kind(&lines, "stage_placed").is_empty());
+    let spawned = transport.spawned();
+    assert!(
+        spawned
+            .iter()
+            .all(|(_, argv)| argv.last().map(String::as_str) == Some("--probe")),
+        "only probes: {spawned:?}"
+    );
+    assert!(!sandbox.remote_jobs().join("job-gr144-held.n0").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ssh_node_that_cannot_go_there_fails_and_auto_keeps_it_here() {
+    let sandbox = Sandbox::new();
+    let transport = sandbox.host(None);
+
+    // No [hosts] at all.
+    let job = sandbox.job("job-gr144-nohosts");
+    let mut plan = compile(vec![(Arc::new(Where), text("a"))], vec![]);
+    plan.nodes[0].control.launch = Some(ssh(&["gpu"]));
+    let (result, lines) = run(plan, context(&job, None)).await;
+    assert!(result.is_err());
+    assert!(failure(&lines, 0).contains("no [hosts]"), "{lines:?}");
+
+    // A name broker.toml does not configure.
+    let job = sandbox.job("job-gr144-typo");
+    let mut plan = compile(vec![(Arc::new(Where), text("a"))], vec![]);
+    plan.nodes[0].control.launch = Some(ssh(&["gpu", "gpux"]));
+    let (result, lines) = run(plan, context(&job, Some(remote(&transport)))).await;
+    assert!(result.is_err());
+    let error = failure(&lines, 0);
+    assert!(
+        error.contains("'gpux'") && error.contains("configured: gpu"),
+        "{error}"
+    );
+
+    // Restricted data never leaves.
+    let job = sandbox.job("job-gr144-secret");
+    let mut plan = compile(vec![(Arc::new(Secret), text("s"))], vec![]);
+    plan.nodes[0].control.launch = Some(ssh(&["gpu"]));
+    let (result, lines) = run(plan, context(&job, Some(remote(&transport)))).await;
+    assert!(result.is_err());
+    assert!(failure(&lines, 0).contains("restricted data"), "{lines:?}");
+    assert!(transport.spawned().is_empty(), "nothing was sent anywhere");
+
+    // ... and under auto it runs here.
+    let job = sandbox.job("job-gr144-secret-auto");
+    let mut plan = compile(vec![(Arc::new(Secret), text("s"))], vec![]);
+    plan.nodes[0].control.launch = Some(NodeLaunch::Auto);
+    let (result, lines) = run(plan, context(&job, Some(remote(&transport)))).await;
+    assert_eq!(final_note(&result), "s@job-gr144-secret-auto");
+    let placed = of_kind(&lines, "stage_placed");
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0]["target"], "local");
+    assert!(transport.spawned().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_runs_here_when_this_host_admits_and_on_a_host_when_it_does_not() {
+    let sandbox = Sandbox::new();
+    let transport = sandbox.host(None);
+
+    let job = sandbox.job("job-gr144-auto-here");
+    let mut plan = compile(vec![(Arc::new(Where), text("a"))], vec![]);
+    plan.nodes[0].control.launch = Some(NodeLaunch::Auto);
+    let (result, lines) = run(plan, context(&job, Some(remote(&transport)))).await;
+    assert_eq!(final_note(&result), "a@job-gr144-auto-here");
+    assert_eq!(of_kind(&lines, "stage_placed")[0]["target"], "local");
+    assert!(transport.spawned().is_empty(), "no host was asked");
+
+    // No CPU permit is free here, so the node goes to the host that admits it.
+    let job = sandbox.job("job-gr144-auto-there");
+    let mut plan = compile(vec![(Arc::new(Where), text("a"))], vec![]);
+    plan.nodes[0].control.launch = Some(NodeLaunch::Auto);
+    let ctx = context(&job, Some(remote(&transport))).with_resource_limit(Resource::Cpu, 0);
+    let (result, lines) = run(plan, ctx).await;
+    assert_eq!(final_note(&result), "a@job-gr144-auto-there.n0");
+    let placed = of_kind(&lines, "stage_placed");
+    assert_eq!(placed[0]["target"], "ssh");
+    assert_eq!(placed[0]["host"], "gpu");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_the_plan_stops_the_remote_node() {
+    let sandbox = Sandbox::new();
+    let transport = sandbox.host(None);
+    let job = sandbox.job("job-gr144-cancel");
+    let mut plan = compile(vec![(Arc::new(Wait), text(""))], vec![]);
+    plan.nodes[0].control.launch = Some(ssh(&["gpu"]));
+    let ctx = context(&job, Some(remote(&transport)));
+    let cancel = ctx.cancel.clone();
+    let stopper = tokio::spawn(async move {
+        let deadline = Instant::now() + BOUND;
+        while !WAIT_STARTED.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cancel.cancel();
+    });
+    let (result, _lines) = run(plan, ctx).await;
+    stopper.await.unwrap();
+    assert!(
+        WAIT_STARTED.load(Ordering::SeqCst),
+        "the node ran on the host"
+    );
+    assert!(
+        matches!(result, Err(PlanError::Cancelled)),
+        "{:?}",
+        result.map(|r| r.n_stages)
+    );
+}
+
+// ── stopping a cancelled remote node ────────────────────────────────────
+
+/// Each spawned child's argv and exit code, and every kill.
+#[derive(Debug, Default)]
+struct Watch {
+    exits: Mutex<Vec<(Vec<String>, Option<i32>)>>,
+    kills: AtomicUsize,
+}
+
+/// A transport that records what its children exit with and every kill.
+#[derive(Debug)]
+struct Watched {
+    inner: LoopbackTransport,
+    watch: Arc<Watch>,
+}
+
+impl Transport for Watched {
+    fn spawn(&self, target: &SshTarget, argv: &[String]) -> anyhow::Result<Box<dyn RemoteChild>> {
+        Ok(Box::new(WatchedChild {
+            inner: self.inner.spawn(target, argv)?,
+            argv: argv.to_vec(),
+            watch: self.watch.clone(),
+        }))
+    }
+}
+
+struct WatchedChild {
+    inner: Box<dyn RemoteChild>,
+    argv: Vec<String>,
+    watch: Arc<Watch>,
+}
+
+#[async_trait]
+impl RemoteChild for WatchedChild {
+    fn stdin(&mut self) -> Option<ChildStdin> {
+        self.inner.stdin()
+    }
+    fn stdout(&mut self) -> Option<ChildOutput> {
+        self.inner.stdout()
+    }
+    fn stderr(&mut self) -> Option<ChildOutput> {
+        self.inner.stderr()
+    }
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.watch.kills.fetch_add(1, Ordering::SeqCst);
+        self.inner.kill()
+    }
+    async fn wait(&mut self) -> std::io::Result<Option<i32>> {
+        let code = self.inner.wait().await?;
+        self.watch
+            .exits
+            .lock()
+            .unwrap()
+            .push((self.argv.clone(), code));
+        Ok(code)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_remote_node_stops_on_its_own_before_any_kill() {
+    let sandbox = Sandbox::new();
+    let watch = Arc::new(Watch::default());
+    let transport = Watched {
+        inner: sandbox.host(None),
+        watch: watch.clone(),
+    };
+    let remote = Arc::new(RemoteExecutor::named(
+        Arc::new(transport),
+        vec![(
+            "gpu".to_string(),
+            SshTarget::new("gpu-box.lan").with_blut_bin("/opt/blut"),
+        )],
+    ));
+    let job = sandbox.job("job-gr144-stop");
+    let mut plan = compile(vec![(Arc::new(Wait), text(""))], vec![]);
+    plan.nodes[0].control.launch = Some(ssh(&["gpu"]));
+    let ctx = context(&job, Some(remote));
+    let cancel = ctx.cancel.clone();
+    let stopper = tokio::spawn(async move {
+        let deadline = Instant::now() + BOUND;
+        while !WAIT_STARTED.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cancel.cancel();
+    });
+    let (result, _lines) = run(plan, ctx).await;
+    stopper.await.unwrap();
+    assert!(
+        matches!(result, Err(PlanError::Cancelled)),
+        "{:?}",
+        result.map(|r| r.n_stages)
+    );
+    // The closed input cancelled the node there: the stage returned and
+    // node-exec answered and exited on its own, so nothing was killed.
+    assert!(
+        WAIT_STOPPED.load(Ordering::SeqCst),
+        "the remote stage stopped"
+    );
+    assert_eq!(watch.kills.load(Ordering::SeqCst), 0, "no kill");
+    let exits = watch.exits.lock().unwrap().clone();
+    let node = exits
+        .iter()
+        .find(|(argv, _)| argv.last().map(String::as_str) == Some("node-exec"))
+        .expect("the node's session exited");
+    assert_eq!(node.1, Some(1), "node-exec exits 1 after its error");
+    assert_ne!(node.1, Some(KILLED));
+}
+
+/// A remote that never answers, ignores its input closing and exits only
+/// when killed.
+#[derive(Debug, Default)]
+struct Deaf {
+    kills: Arc<AtomicUsize>,
+    /// Whether the input had closed when the (first) kill came.
+    closed_before_kill: Arc<AtomicBool>,
+}
+
+impl Transport for Deaf {
+    fn spawn(&self, _: &SshTarget, _: &[String]) -> anyhow::Result<Box<dyn RemoteChild>> {
+        let (client_in, mut server_in) = tokio::io::duplex(1 << 16);
+        let (server_out, client_out) = tokio::io::duplex(1 << 16);
+        let closed = Arc::new(AtomicBool::new(false));
+        let seen = closed.clone();
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut server_in, &mut tokio::io::sink()).await;
+            seen.store(true, Ordering::SeqCst);
+        });
+        Ok(Box::new(DeafChild {
+            stdin: Some(Box::new(client_in)),
+            stdout: Some(Box::new(client_out)),
+            _out: server_out,
+            closed,
+            killed: CancellationToken::new(),
+            kills: self.kills.clone(),
+            closed_before_kill: self.closed_before_kill.clone(),
+        }))
+    }
+}
+
+struct DeafChild {
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildOutput>,
+    /// Held open: the remote never ends its output on its own.
+    _out: tokio::io::DuplexStream,
+    closed: Arc<AtomicBool>,
+    killed: CancellationToken,
+    kills: Arc<AtomicUsize>,
+    closed_before_kill: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl RemoteChild for DeafChild {
+    fn stdin(&mut self) -> Option<ChildStdin> {
+        self.stdin.take()
+    }
+    fn stdout(&mut self) -> Option<ChildOutput> {
+        self.stdout.take()
+    }
+    fn stderr(&mut self) -> Option<ChildOutput> {
+        None
+    }
+    fn kill(&mut self) -> std::io::Result<()> {
+        if self.kills.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.closed_before_kill
+                .store(self.closed.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        self.killed.cancel();
+        Ok(())
+    }
+    async fn wait(&mut self) -> std::io::Result<Option<i32>> {
+        self.killed.cancelled().await;
+        Ok(Some(KILLED))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_that_ignores_its_closed_input_is_killed_after_the_grace() {
+    let deaf = Deaf::default();
+    let kills = deaf.kills.clone();
+    let closed_before_kill = deaf.closed_before_kill.clone();
+    let grace = Duration::from_millis(300);
+    let remote = RemoteExecutor::new(
+        Arc::new(deaf),
+        vec![SshTarget::new("gpu-box.lan").with_blut_bin("/opt/blut")],
+    )
+    .with_stop_grace(grace);
+    let (status, _lifecycle) = StatusHub::new();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let started = Instant::now();
+    let err = tokio::time::timeout(
+        BOUND,
+        remote.run(
+            &remote.targets()[0].clone(),
+            &NodeExecRequest::new("job-gr144-deaf", 0, "gr144.wait", text("")),
+            &status,
+            &cancel,
+        ),
+    )
+    .await
+    .expect("a deaf remote does not hang the cancel")
+    .unwrap_err();
+    assert!(matches!(err, RemoteExecError::Cancelled { .. }), "{err:?}");
+    assert_eq!(kills.load(Ordering::SeqCst), 1, "killed once");
+    assert!(
+        closed_before_kill.load(Ordering::SeqCst),
+        "its input closed before the kill"
+    );
+    assert!(
+        started.elapsed() >= grace,
+        "killed only after the grace: {:?}",
+        started.elapsed()
+    );
+}

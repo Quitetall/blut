@@ -15,8 +15,10 @@
 //! 4. close the remote's input (its end tells `node-exec` the client is done)
 //!    and wait for the process.
 //!
-//! Cancelling the token kills the child: the local `ssh` process dies, sshd
-//! closes the remote command's input, and `node-exec` cancels the node.
+//! Cancelling the token ends the conversation the same way: the remote's
+//! input closes, so `node-exec` cancels the node, stops its unit and exits.
+//! Only a remote that has not exited [`STOP_GRACE`] later is killed (the
+//! local `ssh` process dies and sshd closes the remote command's input).
 //!
 //! Forwarded events carry the submitter's node index. The remote's own
 //! `stage_begin`, `stage_end`, `stage_failed`, `stage_skipped`,
@@ -27,6 +29,10 @@
 //!
 //! [`RemoteExecutor::probe`] asks `node-exec --probe` what the target's host
 //! admission says now about some needs, without taking a lease.
+//!
+//! An executor built with [`RemoteExecutor::named`] (from `[hosts.<name>]`,
+//! P144-route) reports each target by its configured name, in events, holds
+//! and errors alike, instead of by its ssh host.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,6 +57,11 @@ const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a finished or killed child may take to exit before it is killed
 /// (again) and abandoned.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
+/// How long a node's remote gets, once its input is closed before the
+/// result (a cancel or a failed conversation), to stop the node on its own
+/// before it is killed: `node-exec` cancels the node and stops its unit,
+/// whose own stop timeout is 10 s, then exits.
+const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How much of the remote's standard error an error message keeps.
 const STDERR_TAIL: usize = 2048;
 
@@ -59,8 +70,12 @@ const STDERR_TAIL: usize = 2048;
 pub(crate) struct RemoteExecutor {
     transport: Arc<dyn Transport>,
     targets: Vec<SshTarget>,
+    /// The `[hosts.<name>]` each target was configured as, by position in
+    /// `targets` (#144, P144-route); empty when the targets are unnamed.
+    names: Vec<String>,
     code_identity: String,
     probe_timeout: Duration,
+    stop_grace: Duration,
 }
 
 impl std::fmt::Debug for RemoteExecutor {
@@ -68,6 +83,7 @@ impl std::fmt::Debug for RemoteExecutor {
         f.debug_struct("RemoteExecutor")
             .field("transport", &self.transport)
             .field("targets", &self.targets)
+            .field("names", &self.names)
             .field("code_identity", &self.code_identity)
             .finish_non_exhaustive()
     }
@@ -169,9 +185,51 @@ impl RemoteExecutor {
         Self {
             transport,
             targets,
+            names: Vec::new(),
             code_identity: protocol::identity_hex(crate::framework::code_identity::current_digest()),
             probe_timeout: DEFAULT_PROBE_TIMEOUT,
+            stop_grace: STOP_GRACE,
         }
+    }
+
+    /// Run nodes on `named` targets (`[hosts.<name>]`, #144 P144-route)
+    /// through `transport`. Events, holds and errors then name a target by
+    /// its configured name, the name a node's `launch = "ssh:<name>"` uses.
+    pub(crate) fn named(transport: Arc<dyn Transport>, named: Vec<(String, SshTarget)>) -> Self {
+        let (names, targets) = named.into_iter().unzip();
+        Self {
+            names,
+            ..Self::new(transport, targets)
+        }
+    }
+
+    /// The target configured as `name`; for unnamed targets, the one whose
+    /// host is `name`.
+    pub(crate) fn by_name(&self, name: &str) -> Option<&SshTarget> {
+        if self.names.is_empty() {
+            return self.target(name);
+        }
+        self.names
+            .iter()
+            .position(|candidate| candidate == name)
+            .map(|at| &self.targets[at])
+    }
+
+    /// The name `target` was configured as, else its host.
+    pub(crate) fn name_of<'a>(&'a self, target: &'a SshTarget) -> &'a str {
+        self.targets
+            .iter()
+            .position(|candidate| candidate == target)
+            .and_then(|at| self.names.get(at))
+            .map_or(target.host.as_str(), String::as_str)
+    }
+
+    /// Every target with the name it reports under, in configured order.
+    pub(crate) fn named_targets(&self) -> Vec<(String, SshTarget)> {
+        self.targets
+            .iter()
+            .map(|target| (self.name_of(target).to_string(), target.clone()))
+            .collect()
     }
 
     /// Run nodes on `targets` over real `ssh` (`$BLUT_SSH_PROGRAM`).
@@ -188,6 +246,13 @@ impl RemoteExecutor {
     /// Bound each probe by `timeout`.
     pub(crate) fn with_probe_timeout(mut self, timeout: Duration) -> Self {
         self.probe_timeout = timeout;
+        self
+    }
+
+    /// Give a cancelled node's remote `grace` to stop on its own before it
+    /// is killed ([`STOP_GRACE`] by default).
+    pub(crate) fn with_stop_grace(mut self, grace: Duration) -> Self {
+        self.stop_grace = grace;
         self
     }
 
@@ -211,14 +276,14 @@ impl RemoteExecutor {
         status: &StatusHub,
         cancel: &CancellationToken,
     ) -> Result<NodeExecResult, RemoteExecError> {
-        let host = target.host.clone();
+        let host = self.name_of(target).to_string();
         let argv = vec![target.blut_bin.clone(), "node-exec".to_string()];
-        let mut session = Session::start(self.transport.as_ref(), target, &argv)?;
+        let mut session = Session::start(self.transport.as_ref(), target, &host, &argv)?;
         let outcome = self
             .converse(target, request, status, cancel, &mut session)
             .await;
         let finished_ok = outcome.is_ok();
-        let (code, stderr) = session.finish(finished_ok).await;
+        let (code, stderr) = session.finish(finished_ok, self.stop_grace).await;
         outcome
             .map_err(|err| match err {
                 RemoteExecError::Transport { host, message } => RemoteExecError::Transport {
@@ -242,7 +307,7 @@ impl RemoteExecutor {
         cancel: &CancellationToken,
         session: &mut Session,
     ) -> Result<(StoredArtifact, ArtifactContentId), RemoteExecError> {
-        let host = &target.host;
+        let host = &self.name_of(target).to_string();
         // A write that fails (the remote already gave up) is not the error to
         // report: the remote's answer or its standard error says why.
         if let Some(stdin) = session.stdin.as_mut() {
@@ -326,13 +391,13 @@ impl RemoteExecutor {
         target: &SshTarget,
         request: &ProbeRequest,
     ) -> Result<ProbeVerdict, RemoteExecError> {
-        let host = target.host.clone();
+        let host = self.name_of(target).to_string();
         let argv = vec![
             target.blut_bin.clone(),
             "node-exec".to_string(),
             "--probe".to_string(),
         ];
-        let mut session = Session::start(self.transport.as_ref(), target, &argv)?;
+        let mut session = Session::start(self.transport.as_ref(), target, &host, &argv)?;
         let asked = async {
             if let Some(mut stdin) = session.stdin.take() {
                 let _ = protocol::write_line(&mut stdin, request).await;
@@ -370,7 +435,8 @@ impl RemoteExecutor {
                 ),
             }),
         };
-        let (code, stderr) = session.finish(reply.is_ok()).await;
+        // A probe takes no lease and starts nothing there: nothing to stop.
+        let (code, stderr) = session.finish(reply.is_ok(), Duration::ZERO).await;
         let reply = reply.map_err(|err| match err {
             RemoteExecError::Transport { host, message } => RemoteExecError::Transport {
                 host,
@@ -409,10 +475,11 @@ impl Session {
     fn start(
         transport: &dyn Transport,
         target: &SshTarget,
+        host: &str,
         argv: &[String],
     ) -> Result<Self, RemoteExecError> {
         let failed = |message: String| RemoteExecError::Transport {
-            host: target.host.clone(),
+            host: host.to_string(),
             message,
         };
         let mut child = transport
@@ -433,22 +500,29 @@ impl Session {
         })
     }
 
-    /// Close the remote's input and wait for it to exit; kill it first
-    /// unless the conversation finished, and kill it anyway if it does not
-    /// exit in time. The exit code (if any) and the end of its standard error.
-    async fn finish(mut self, finished: bool) -> (Option<i32>, String) {
+    /// Close the remote's input and wait for it to exit, reading and
+    /// dropping what it still writes. A finished conversation gives it
+    /// [`EXIT_GRACE`]; an unfinished one gives it `stop_grace` to act on the
+    /// end of its input (`node-exec` cancels the node and stops its unit).
+    /// Then it is killed, and abandoned if it still has not exited
+    /// [`EXIT_GRACE`] later. The exit code (if any) and the end of its
+    /// standard error.
+    async fn finish(mut self, finished: bool, stop_grace: Duration) -> (Option<i32>, String) {
         drop(self.stdin.take());
-        if !finished && let Err(e) = self.child.kill() {
-            tracing::debug!("node-exec: kill: {e}");
-        }
-        let code = match tokio::time::timeout(EXIT_GRACE, self.child.wait()).await {
+        let grace = if finished { EXIT_GRACE } else { stop_grace };
+        let exited =
+            tokio::time::timeout(grace, wait_draining(self.child.as_mut(), &mut self.stdout)).await;
+        let code = match exited {
             Ok(Ok(code)) => code,
             Ok(Err(e)) => {
                 tracing::debug!("node-exec: wait: {e}");
+                let _ = self.child.kill();
                 None
             }
             Err(_) => {
-                let _ = self.child.kill();
+                if let Err(e) = self.child.kill() {
+                    tracing::debug!("node-exec: kill: {e}");
+                }
                 tokio::time::timeout(EXIT_GRACE, self.child.wait())
                     .await
                     .ok()
@@ -466,6 +540,26 @@ impl Session {
             None => String::new(),
         };
         (code, stderr)
+    }
+}
+
+/// Wait for `child` to exit while reading and dropping its output, so a
+/// remote that reports on its way out never blocks on a full pipe.
+async fn wait_draining<R: AsyncBufRead + Unpin>(
+    child: &mut dyn RemoteChild,
+    stdout: &mut R,
+) -> std::io::Result<Option<i32>> {
+    let mut buf = Vec::new();
+    let mut open = true;
+    let wait = child.wait();
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            code = &mut wait => return code,
+            read = protocol::read_line(stdout, &mut buf), if open => {
+                open = matches!(read, Ok(true));
+            }
+        }
     }
 }
 
