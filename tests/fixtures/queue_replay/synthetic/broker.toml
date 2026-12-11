@@ -1,0 +1,13 @@
+# The synthetic record's host: 64 cores, 128 GiB, no GPU, and a two-slot
+# pool every `cargo build` draws on.
+[queue]
+age_step_secs = 300
+backfill = true
+
+[queue.capacity]
+cpu = 64
+ram = "128G"
+gpu = 0
+
+[pools.build]
+slots = 2
