@@ -768,7 +768,120 @@ prefill keep their own reading:
 
 ### EX-spec: experiment and arm files
 
-To be written by EX-spec.
+`exp::spec` reads, checks and finds the files of an experiment, and `blut exp init`
+writes the first one. Nothing here runs anything from the project.
+
+**Reading.** Each file is read strictly: an unknown key is an error, with the
+closest known key for a top-level one. Every table is read on its own and every
+error is collected with its line, so one run lists them all. Only an error that
+stops TOML itself, such as an integer too large for 64 bits, is reported alone.
+`schema` is required and must be `blut.experiment/v1` or `blut.arm/v1` exactly.
+
+`experiment.toml`:
+
+| Key or table | Holds |
+|---|---|
+| `schema`, `name`, `tenant`, `description` | `name` is required; `tenant` defaults to the default tenant |
+| `class`, `project`, `priority`, `comparability`, `max_parallel` | queue class (batch only), fair-share key, -8..=8, comparability keys, trials at once |
+| `[target]` | `kind = "recipe"` with `recipe` and `model_stage`, or `kind = "script"` with the keys of a cookbook node: `run` or `call`, `args`, `python`, `lock`, `data`, `loader`, `saves`, `smoke`, `env_pass`, `include`, `exclude`, `root`. `model` for both; it defaults to the experiment's name |
+| `[trial]` | `seed_arg`, `run_arg` (recipes only), `fixed`, `locked`, `needs` (a needs string), `timeout` (a duration) |
+| `[preflight]` | `enabled`, `run_secs` (10 to 600), `smoke_steps` |
+| `[seeds]` | `list`, `per_arm` |
+| `[suite]` | exactly one of `name`; `recipe` with `model_arg`, `args` and `datasets`; or `score` (`file.py:function`) with `files`, `data`, `loader`, `python`, `args` and `needs`. `rescore_champion` for all |
+| `[[metric]]` | `metric`, `source`, `direction` (`maximize` or `minimize`), `role`, `min_effect`, `margin`, `unit`, `requires` |
+| `[stats]` | every field of the statistics policy |
+| `[policy]` | `promotion`, `approval` |
+| `[budget]` | `gpu_hours` (a number or `"unlimited"`), `wall` (a duration), `usd`, `timeout_factor` |
+| `[arms]`, `[use]` | `max_generated`, `allow_open_paths`; `allow_unverified` |
+| `[retry]` | `attempts`, `on`, `exit_codes`, `backoff` (a duration) |
+| `[early_stop]` | `metric`, `rule` (`margin`, `percentile` or `asha`) and that rule's own keys (`margin` and `patience`; `p`; `min`, `max` and `eta`), `budget_key`, `grace`, `invariant_keys` |
+| `[track]` | `project`, `group`, `tags`, `mirror` |
+
+A duration is a number of seconds or text such as `"2h"` or `"1h 30m"`.
+
+A script target trains as the recipe `node`, its model stage is
+`exp-<experiment>.train` and its seed key is `seed`; writing `recipe`,
+`model_stage`, `seed_arg` or `run_arg` for it is an error. Its declaration is node
+`train` with one output, `model`, of kind `exp-<experiment>.model`: the whole output
+folder, or the file `saves` names (an output's `from`), loaded by `loader`.
+`[target.args]` is read by `cookbooks::manifest::parse_args_table` and the node is
+checked by `validate_node`, so a script and a cookbook node obey the same rules.
+
+Arm files, `arms/<arm>.toml` or `arms/<arm>/arm.toml` (both at once is an error):
+`schema`, `name` (the file's stem or its folder's name; `champion` and
+`champion-*` are refused), `hypothesis` (not empty, not `TODO`), `author`
+(`kind`, `id`, `on_behalf_of`), `tags`, `created`, `control`, `[parent]`
+(`reference`, default `@champion`), `[set]`, `overrides`, `[seeds]` (`count` or
+`list`), `[generator]` and `[script]`. An arm's `[script]` changes a script, so it
+needs its own `run` or `call`, or a script target.
+
+**Checks** (`validate`), all collected: valid names; seeds unique and at most
+`i64::MAX`, `per_arm` from 1 to the number of seeds; a recipe target's recipe
+compiles with its default arguments or its cookbook's prefill, `model_stage` is a
+stage of that plan, and the trial keys are arguments of the recipe; a script
+target's node passes `validate_node`, and its project folder is known; each
+target has a `min_effect` of 0 or more and each guardrail a `margin` above 0,
+and neither has the other's key; metric names are unique and one is a target;
+`alpha`, `guardrail_alpha` and `power` lie in (0, 1), `resamples` is at least 99,
+`max_looks` at least 1 and `min_units_shifted` at least 10; the suite is one this
+binary's cookbooks offer, or a recipe they have that compiles with its args;
+`class` is not interactive or ci; `priority` is in -8..=8; `project` is not empty;
+`max_generated` and `max_parallel` are at least 1; `timeout_factor` is at least
+1.5; `run_secs` is in 10..=600.
+
+**Finding a spec directory** (`find_spec_dir`): `--dir`; `$BLUT_EXP_DIR/<exp>`;
+`experiments/<exp>/experiment.toml`, walking up from the current directory and
+stopping at the first folder that holds `.git`; the folder of the latest
+`experiment_declared` record of the tenant and experiment; then
+`~/.config/blut/experiments/<exp>`. Each place but `--dir` counts only when it
+holds `experiment.toml`. A script's project folder is `[target] root`, else the
+folder that holds `experiments/`; a spec directory anywhere else needs `root`.
+
+**Hashes.** `policy_hash` is `ids::policy_hash` of the metrics. `suite_hash` is
+`ids::suite_hash` of `suite_canonical`, the only implementation:
+
+- a recipe suite is its recipe, model argument, args, datasets and the schema
+  version of each stage of its plan; a suite by name is the cookbook's suite;
+- each `dataset://` handle, in the args or the datasets, is replaced by its
+  manifest sha256. One that does not resolve is an error, unless `--offline`:
+  then every handle becomes the sha256 of its text and `"offline": true` is
+  recorded. A suite with no handles hashes the same either way;
+- a `score` suite is the frozen pins of `script_suite::pins`, and nothing about
+  any arm.
+
+`declared` builds `experiment_declared`: the sha256 of the file's bytes, the
+spec directory as an absolute path, both hashes, the policies, project and
+priority, the pins of a `score` suite, and the acting user.
+
+**`blut exp init`.** It writes `experiment.toml` with `create_new`, after checking
+the text it would write; a check that fails writes nothing. It then appends one
+`experiment_declared` and nothing else: the model name is claimed by the first
+`exp champion set` (D3). A second run is refused, and so is an experiment the
+ledger already declares.
+
+- `--recipe R --model M` takes `model_stage`, `seed_arg`, `run_arg` and `locked`
+  from the cookbook's `experiment_hints`. Without a stage hint it needs
+  `--model-stage`, and the error lists the recipe's stages. Without a seed hint
+  the seed key is `seed`, which the check then requires the recipe to have.
+- `--script FILE` and `-- PROGRAM ARGS…` take `[target]` from SA-script's
+  scaffold, which reads the file and runs nothing, and print what it read.
+- The suite is `--suite NAME`, `--suite-recipe R --model-arg A` or
+  `--score FILE:FUNC`; the scorer's data files come from the scaffold, and a file
+  given to both training and scoring is a warning.
+- `--metric NAME:higher|lower:MIN_EFFECT`, repeated, declares the targets.
+- Every experiment gets `[seeds] list = [0, 1, 2, 3, 4]` and `promotion =
+  "approve"`. A `--score` suite adds `level = "auto"`, `max_looks = 2` and
+  `gpu_hours = "unlimited"`; with `--recipe` it also says that `[suite]` needs
+  `python` and `loader`.
+- `--dir` chooses the folder; else `$BLUT_EXP_DIR/<exp>`, else
+  `experiments/<exp>` here. `--tenant`, `--offline` and `--json` work as
+  elsewhere.
+
+**Not yet.** Until CF-manifest lands, `[target.args]` and `[script] args` are
+refused and every script target fails its check, because `parse_args_table` and
+`validate_node` are still stubs. Until SA-script and SA-score land, `exp init
+--script`, `-- PROGRAM` and `--score` stop at the scaffold, and a `score` suite
+has no hash.
 
 ### EX-track-wire: trainer wire lines
 

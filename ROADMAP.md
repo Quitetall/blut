@@ -212,7 +212,7 @@ Status: landed as a library (`config::overlay`, `schema_path_status`, `validate_
 
 `experiment.toml` and arm files, and `blut exp init`.
 
-Status: planned
+Status: landed (`exp::spec`, hidden `blut exp init` for recipes); script targets wait for CF-manifest and SA-script.
 
 ### EX-track-wire
 
