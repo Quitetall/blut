@@ -590,7 +590,109 @@ enum is `#[non_exhaustive]`.
 
 ### EX-stats: comparison engine
 
-To be written by EX-stats.
+Crate `blut-stats`, `blut_stats::evaluate`. It compares an arm with the champion
+under the metric policy and returns one verdict per metric, a decision, the level it
+used and whether it used a look. It does no I/O and reads no clock and no
+environment; EX-score gathers the evidence and records the verdict.
+
+**Levels (D6).** `checkpoint` pairs the arm's first declared seed (the checkpoint
+that can be promoted, never the best seed) with the champion's checkpoint, item by
+item. It needs per-item scores with equal `ids_sha256` and a `mean` or
+`weighted_mean` aggregate on both sides; without them the target is not tested and
+the verdict is indeterminate, "no per-item scores: use level = config". With
+`replication = "each_seed"` every declared seed's checkpoint is tested and must
+win; seed 0 is still the one promoted. `config` compares the per-seed values of the
+arm's seeds with those of the champion's config, at least 2 a side, one per
+(config fingerprint, seed), all under one comparability digest. Two seeds of one
+side with the same model count once, with a note: the program ignored its seed.
+`auto` uses config level when both sides have 2 scored seeds and an exact test can
+reach the level, `1 / C(n + m, n) <= alpha'_c` (4 seeds a side at 0.025), else
+checkpoint level.
+
+**Tests.** Improvements are signed so that better is positive.
+
+- Paired: the unit is an item, or the weighted mean of a cluster's items with the
+  cluster's total weight; a cluster on one side only is not comparable, and so are
+  unequal item weights of a weighted mean. The statistic is `T = mean / se` of the
+  units (weighted for weighted means and clusters), with `T = +inf, -inf, 0` for a
+  positive, negative or zero mean when `se = 0`. Every sign assignment is counted
+  up to 16 units, else `resamples` random ones with `p = (1 + #{T* >= T}) /
+  (resamples + 1)`, which is never 0.
+- Seeds: the difference of the seed means, every relabelling counted up to 200 000,
+  else Monte Carlo the same way. The smallest p is 1/20 at 3 against 3 and 1/70 at
+  4 against 4.
+- A null shifted by `c` tests the improvement minus `c`. For the paired test that
+  is approximate when differences are not symmetric (discrete scores), so tests
+  against a shifted null need `min_units_shifted` units (30); below that the
+  metric is indeterminate and says how many it needs.
+- The streams are xoshiro256** seeded by SplitMix64 from `rng_seed ^
+  fnv1a64(metric) ^ look`.
+- Intervals are percentile bootstraps at level `1 - 2 alpha'` over units, and over
+  seeds only with 8 or more a side (fewer is far too narrow).
+
+**Outcomes.** Each target and look is tested at `alpha' = alpha / max_looks /
+family_size`, guardrails at `gamma' = guardrail_alpha / max_looks /
+family_size`. Under `target_rule = "any"` the p-values of the targets are adjusted
+with Holm's method; under `"all"` every target must win, which needs none. With
+`m = min_effect`:
+
+| Outcome | When |
+|---|---|
+| Win | better (`H0: gain <= 0` rejected) and not shown smaller than `m` (`H0: gain >= m` not rejected) |
+| Trivial | better, or worse, but shown within `m` |
+| Loss | worse (`H0: gain >= 0` rejected) and not shown within `m` |
+| Tie | shown within `m` both ways (two one-sided tests), neither direction significant |
+| Pass, Fail | a guardrail: `H0: gain <= -margin` rejected, or `H0: gain >= -margin` rejected |
+| Indeterminate | anything else, or the smallest p this many units can give is above the level |
+
+A guardrail's verdict carries the pass test in `p_noninferior` and the fail test in
+`p_worse_adj`. Cost and information metrics are reported with their difference and
+interval; a requirement of theirs that differs marks only them not comparable.
+
+**Decision**, the first that applies: not comparable (suite, tenant, a declared or
+shared comparability key, mixed digests, a target or guardrail missing or not
+finite, a `null` item score, other item ids, other weights); past `max_looks`,
+indeterminate, "this config has used its looks against this champion and suite",
+even for a win; a control arm is reported; the champion's checkpoint (checkpoint
+level) or config (config level) is rejected as identical; a declared seed stopped
+early or diverged rejects the arm (only seed 0 at checkpoint level with
+`first_seed`), never computed over the seeds that survived; missing evidence is
+indeterminate and names the seed to rerun; a lost target or failed guardrail
+rejects; then promote (`any`: a win, no loss, every guardrail passed; `all`: every
+target won, every guardrail passed); every target a tie or trivial rejects with no
+meaningful improvement; otherwise indeterminate with what would settle it.
+
+**Looks and families (D14).** A verdict uses a look when a target or guardrail test
+ran, or when a seed that stopped early or diverged rejected the arm; never when not
+comparable, past its looks, identical, a control arm or short of evidence, so a
+failed seed never costs one. A sweep's generated arms are tested at family size
+`[arms].max_generated` (EX-score sets it), so splitting a sweep gains nothing.
+
+**What would settle it** (`Needs`). The components are the targets (one under
+`any`, each under `all`) and the guardrails, times the tested seeds under
+`each_seed`; each needs power `power^(1/c)` at Holm's first-step level (`alpha' /
+k`) or `gamma'`. Items: `ceil(((z_{1-a} + z_p) * sd / effect)^2)` units, at least
+the exact floor and `min_units_shifted`, in items at the current items per
+cluster. Seeds a side, with the champion's `m_c` seeds fixed: `ceil(1 / (D^2/K^2 -
+1/m_c)) + ceil(z^2/4)` for `D = effect / sigma_seed`; when no number is enough the
+champion's config needs `ceil(2K^2/D^2) + ceil(z^2/4)` seeds too, "replicate the
+champion".
+
+**Determinism.** Every transcendental function comes from `libm` (a test fails on
+any standard-library call in the crate's `src/`), sums run in a fixed order, and
+`tests/goldens/evaluation_v1.json` (which records `ALGO`) is reproduced byte for
+byte on Linux and Windows. A change to any number the crate returns bumps `ALGO` in
+its own pull request (conflict rule 17).
+
+**Calibration.** `src/calibration.rs` simulates item scores with item difficulty,
+a checkpoint effect per trained seed, an arm-by-cluster effect and noise. Against
+exact binomial bounds it checks the raw p-values, A/A promotions, five null
+targets under Holm, guardrails at their margin (continuous and binary, 30 and 200
+items), clustered and config-level A/A, three looks, a family of 16 generated arms,
+`auto` at 5 seeds a side and the production 9999 resamples; that the sample sizes
+`Needs` states give the power they claim; and that five wrong analyses are caught:
+unadjusted targets, clusters ignored, full alpha at every look, full alpha for every
+generated arm, and items pooled across seeds for a config claim.
 
 ### EX-overlay: overrides
 
