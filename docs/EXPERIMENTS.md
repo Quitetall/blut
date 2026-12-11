@@ -1358,7 +1358,75 @@ reads no ledger.
 
 ### EX-web: web pages
 
-To be written by EX-web.
+Read-only experiment pages in the `blut-web` sidecar (ADR 0093 v1), over
+EX-view's reader: each route calls one `exp::view` function and serves what it
+returns, as JSON or as an HTML fragment rendered on the server. The pages are
+rendered on the server because `release.yml` does not build the Leptos UI, so a
+Leptos page would not ship; the 0.5 GUI can read the same JSON.
+
+| Route (`GET`, token-gated) | JSON | HTML fragment |
+|---|---|---|
+| `/api/exp` | `ExpList` | the experiments, each linked to its page |
+| `/api/exp/{exp}` | `ExpBoard` | its summary (champion, policy, budget), then the runs table |
+| `/api/exp/{exp}/runs` | the board's `arms` | the runs table |
+| `/api/exp/{exp}/arms/{arm}/curves` | `CurveSet` | one SVG per metric |
+| `/api/exp/{exp}/arms/{arm}/scorecard` | `ScorecardDiff` | the scorecard diff |
+| `/api/exp/{exp}/verdicts` | `VerdictHistory` | the verdict history |
+
+Every route takes `format=json` (the default) or `format=html`, and `tenant=T`
+to keep one tenant; the curves route also takes `metric=M`.
+
+**Custody.** Each route reads with `ViewOptions::export()` on a blocking thread.
+An experiment whose tenant is restricted or does not parse reads as absent: it
+gets the same 404 body as an experiment that does not exist, and the list leaves
+it out (counting it in `withheld_restricted`). A `tenant=` that is restricted or
+does not parse gets that 404 too. Experiment and arm names must pass
+`is_valid_exp_name`, else 400; an unknown `format` or an empty, control-character
+or over-long `metric` is a 400 as well. There is no write route: any other
+method gets 405, and promote, reject and cancel stay `blut exp` verbs (a later
+web action would go through the exec bridge, rbac and the audit log, ADR 0093
+v2). With a token store every route needs a bearer token, else 401. Responses
+carry `Cache-Control: no-store`, and a fragment carries
+`Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; sandbox`,
+so one opened directly runs nothing.
+
+**Fragments.** Their cells are `exp::render`'s, as `blut exp board` prints them
+(`-` for a value that is not known).
+
+- Runs table: the columns of `exp::render::COLUMNS` and one of tracker links.
+  Each arm's row links to the arm's page. A held trial names its holds
+  (`capacity`, `presence.cpu`, …), and a stale verdict is marked.
+- Curves: one inline SVG per metric, `viewBox="0 0 720 300"` and
+  `width="100%"`. The champion arm's trials are dashed gray, and each seed of the
+  arm gets a colour of its own (eight, in turn). A legend holds up to nine
+  entries, then `+N more`, and each curve has a `<title>` tooltip; a curve of one
+  point is a dot. Coordinates are numbers to a tenth, computed from the view's
+  points; no text from a view goes into an attribute of the drawing.
+- Scorecard diff: target metrics first, then guardrail, cost, info and metrics
+  outside the policy, with `—` for a missing value. A row is coloured by the sign
+  of its delta in the metric's direction (`better`, `worse`, `same`); that is the
+  recorded values only, and the verdict decides. When the two scorecards are not
+  comparable, a NOT COMPARABLE banner lists each mismatch, or the scorecard that
+  is missing.
+- Verdict history: newest first, verdicts and champion moves interleaved; of a
+  verdict and a move in the same second, the move shows above. Stale verdicts,
+  external moves and rollbacks are marked.
+
+Every string from a view goes through one `esc()` (`&`, `<`, `>`, `"`, `'`). A
+tracker link becomes an `<a>` only for an `http` or `https` URL, with
+`rel="noopener noreferrer"`; any other URL (`javascript:`, `data:`) is dropped
+and its text shown.
+
+**The page.** `GET /exp?e=<exp>&arm=<arm>[&tenant=T]` is served without a token,
+like the dashboard shell and `/queue`: a static page with no data in it. Its
+script reads which experiment and arm to show from the address, fetches the
+fragments with the bearer token typed into it (held in the page's memory, never
+stored), inserts them, and reads again 5 s after the last read finished. Without
+`e` it shows the list; with `e`, the board and the verdicts; with `arm` as well,
+the board, the arm's curves and its scorecard diff. Links between experiment
+pages change the address without reloading, so the token stays. Its content
+security policy allows only the page's own script and style, by hash, and
+fetches to the same origin.
 
 ### EX-sdk-track: SDK tracking
 

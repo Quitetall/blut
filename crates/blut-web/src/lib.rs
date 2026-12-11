@@ -34,6 +34,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 
+mod exp;
+mod exp_render;
 mod queue;
 
 /// The web surface is an EXPORT: restricted/clinical rows are excluded from
@@ -808,12 +810,22 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/lineage/diff/{a}/{b}", get(lineage_diff))
         .route("/api/models/{name}/{alias}", get(model_pointer))
         .route("/api/queue", get(queue::api_queue))
+        .route("/api/exp", get(exp::api_list))
+        .route("/api/exp/{exp}", get(exp::api_board))
+        .route("/api/exp/{exp}/runs", get(exp::api_runs))
+        .route("/api/exp/{exp}/arms/{arm}/curves", get(exp::api_curves))
+        .route(
+            "/api/exp/{exp}/arms/{arm}/scorecard",
+            get(exp::api_scorecard),
+        )
+        .route("/api/exp/{exp}/verdicts", get(exp::api_verdicts))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token))
         // Unauthenticated below: liveness + the embedded dashboard SHELL
         // (static assets carry no data; every read/mutation is `/api`).
         .route("/healthz", get(healthz))
         .route("/", get(ui_index))
         .route("/queue", get(queue::page))
+        .route("/exp", get(exp::page))
         .route("/{*path}", get(ui_asset))
         .with_state(state)
 }

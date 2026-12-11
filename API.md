@@ -1223,6 +1223,23 @@ draws its three levels from a built-in sample.
 
 ### EX-web
 
+Routes of the `blut-web` sidecar (preview, may change). Each is token-gated
+like every `/api` read, takes `format=json|html` and `tenant=T`, and serves the
+`blut_types::experiment::view` struct named or a server-rendered HTML fragment.
+
+| Item | Role |
+|---|---|
+| `GET /api/exp` | `ExpList` of the experiments the web shows |
+| `GET /api/exp/{exp}` | `ExpBoard` |
+| `GET /api/exp/{exp}/runs` | The board's arms (`[ArmRow]`); the HTML is the runs table |
+| `GET /api/exp/{exp}/arms/{arm}/curves[?metric=M]` | `CurveSet`; the HTML is one SVG per metric |
+| `GET /api/exp/{exp}/arms/{arm}/scorecard` | `ScorecardDiff` |
+| `GET /api/exp/{exp}/verdicts` | `VerdictHistory` |
+| `GET /exp?e=<exp>&arm=<arm>` | The page, without a token: static, polls the fragments every 5 s |
+
+An experiment of a restricted or unparseable tenant is the same 404 as an absent
+one; a bad name is 400; any method but `GET` is 405.
+
 ### EX-sdk-track
 
 ### EX-driver
