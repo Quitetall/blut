@@ -1,0 +1,115 @@
+# Every table of experiment.toml, for tests/exp_spec.rs. The recipes and the
+# suite `quick` belong to the test's toy cookbook.
+schema = "blut.experiment/v1"
+name = "digits"
+tenant = "lab"
+description = "A toy experiment that sets every table."
+class = "batch"
+project = "digits"
+priority = -2
+comparability = ["blut.eval_code", "device"]
+max_parallel = 2
+
+[target]
+kind = "recipe"
+recipe = "toy_train"
+model = "digits"
+model_stage = "command_gpu"
+
+[trial]
+seed_arg = "seed"
+run_arg = "run"
+locked = ["data"]
+needs = "gpu=1"
+timeout = "2h"
+
+[trial.fixed]
+lr = 0.001
+
+[preflight]
+enabled = true
+run_secs = 60
+smoke_steps = 20
+
+[seeds]
+list = [0, 1, 2, 3, 4]
+per_arm = 3
+
+[suite]
+recipe = "toy_eval"
+model_arg = "model"
+datasets = ["dataset://digits-test@v1"]
+rescore_champion = "pinned"
+
+[suite.args]
+split = "test"
+data = "dataset://digits-test@v1"
+
+[[metric]]
+metric = "accuracy"
+direction = "maximize"
+role = "target"
+min_effect = 0.002
+unit = "fraction"
+
+[[metric]]
+metric = "latency_ms"
+source = "eval.latency_ms"
+direction = "minimize"
+role = "guardrail"
+margin = 5.0
+requires = ["device"]
+
+[[metric]]
+metric = "wall_s"
+direction = "minimize"
+role = "cost"
+
+[stats]
+alpha = 0.05
+guardrail_alpha = 0.1
+power = 0.8
+resamples = 999
+target_rule = "all"
+max_looks = 2
+level = "auto"
+replication = "each_seed"
+generated_family = "per_arm"
+min_units_shifted = 20
+
+[policy]
+promotion = "approve"
+approval = "each_launch"
+
+[budget]
+gpu_hours = 12.5
+wall = "2d"
+usd = 40.0
+timeout_factor = 2.0
+
+[arms]
+max_generated = 8
+allow_open_paths = false
+
+[use]
+allow_unverified = false
+
+[retry]
+attempts = 2
+on = ["oom", "driver_lost"]
+exit_codes = [75]
+backoff = "1m"
+
+[early_stop]
+metric = "loss"
+rule = "margin"
+margin = 0.1
+patience = 3
+grace = 2
+invariant_keys = ["lr"]
+
+[track]
+project = "digits"
+group = "toy"
+tags = ["toy"]
+mirror = ["wandb"]

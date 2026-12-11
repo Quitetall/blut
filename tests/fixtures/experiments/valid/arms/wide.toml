@@ -1,0 +1,16 @@
+schema = "blut.arm/v1"
+name = "wide"
+hypothesis = "a wider hidden layer fits the digits better"
+author = { kind = "agent", id = "claude", on_behalf_of = "me" }
+tags = ["width"]
+created = "2026-12-11T09:00:00Z"
+overrides = ["+warmup=100"]
+
+[parent]
+reference = "@champion"
+
+[set]
+lr = 0.0005
+
+[seeds]
+list = [0, 1]
