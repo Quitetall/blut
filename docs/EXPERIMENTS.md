@@ -443,9 +443,8 @@ restarts it.
 ## 7. Open questions and recorded deviations
 
 - **The Hugging Face trainer does not use `blut_sdk.track`.** The approved plan
-  had it report through the SDK. `blut_sdk` is AGPL-3.0-or-later, while
-  blut-core and the trainer's Python environment are Apache-2.0, so the trainer
-  prints the same CONTRACT wire lines itself (CB-eval-d).
+  had it report through the SDK. The trainer prints the same CONTRACT wire lines
+  itself (CB-eval-d), so its Python environment needs no extra package.
 - **A second store.** `exp-ledger.jsonl` departs from the approved plan's "no
   second store". D1 gives the reason.
 - **A champion set by bare hash cannot be replicated.** It has no origin job, so
