@@ -194,6 +194,61 @@ and the hidden `blut host` and `blut queue` stubs.
 
 <!-- S1a-class-props:begin -->
 ### S1a-class-props
+
+BLUT's own transient units get their class's `[queue.class.<class>]`
+settings as unit properties. BLUT owns those units, so no one's consent is
+needed, and no controller is involved: CPU weights and `cpu.idle` are
+work-conserving, so the owner's work wins while they are present and batch
+gets the whole machine while they are away. The engine ships no values;
+`broker.toml` sets them.
+
+`containment::node_caps::apply_node_scope` applies three layers in order:
+the launcher's caps, then the class settings, then the node's needs.
+
+| Setting | `systemd` | other backends |
+|---|---|---|
+| `cpu_weight = N` | `CPUWeight=N` | dropped |
+| `cpu_weight = "idle"` | `CPUWeight=idle`; before systemd 252 `CPUWeight=1`, and the launch warns | dropped |
+| `io_weight` | `IOWeight=`; a node's `io=` need replaces it | dropped |
+| `mem_max`, `mem_high`, `swap_max` | replace the launcher's `MemoryMax=`, `MemoryHigh=`, `MemorySwapMax=`; `infinity` is none | dropped |
+| `oom_score_adjust`, `oom_policy` | `OOMScoreAdjust=`, `OOMPolicy=` | dropped |
+| `mem_high_from_needs = true` | `MemoryHigh=` lowered to the node's `ram=` | dropped |
+| `cpu_quota_from_needs` (default `true`) | `cpu=` becomes `CPUQuota=`; with `false` it is admission-only | `cpu=` is admission-only |
+| (any class) `ram=` need | lowers `MemoryMax=`, never raises it | the same on `cgroup2` and `windows-job-object` |
+
+"Dropped" is how the `cpu` and `io` needs already behave off systemd: the
+node runs, and the setting does nothing there.
+
+**Idle and what a node holds.** A node whose needs hit the class's
+`idle_except` (`gpu`: any GPU; `pools`: any pool slot; both by default)
+never gets the idle weight: it gets the launcher's numeric weight, else 100
+(systemd's default). An idle unit runs only on CPU time nothing else wants,
+so an idle node holding a GPU or a pool slot could keep a waiting `ci` node
+from it for as long as the desktop is busy. `idle_except = ["gpu"]` lets a
+pooled batch node go idle; host verification measures what that costs a
+waiting `ci` node before the owner drops `pools`.
+
+**Refused at launch**, before a unit is started:
+- a class memory setting of 0 bytes, or a percentage (`50%`): `broker.toml`
+  parses one, but turning it into bytes would take the host's memory size,
+  which only the admission probe reads (ADR 0034), and
+  `mem_high_from_needs` compares bytes. Give a size such as `48G`, or
+  `infinity`;
+- `CPUWeight=idle` together with a numeric weight
+  (`containment::systemd::check_unit_caps`);
+- an `OOMScoreAdjust=` above 1000 (`CapSpec` holds a `u16`, and
+  `broker.toml` refuses a negative one at parse);
+- an `OOMScoreAdjust=` below the user manager's own. An unprivileged
+  manager cannot give a child less than its own `oom_score_adj` (on the
+  owner's machine `user@1000.service` has `OOMScoreAdjust=100`). BLUT reads
+  it once per process with `systemctl show user@<uid>.service -p
+  OOMScoreAdjust` (`$BLUT_SYSTEMCTL` in tests), and the refusal names both
+  values. If the answer cannot be read, the launch warns and goes on.
+
+With `cpu_quota_from_needs = false` a node's `cpu=` is admission-only: it
+still counts against the host's CPU capacity, and the unit gets no quota,
+so a build may use idle cores. The owner's configuration sets this (H2),
+which honours `README-ci.md:25`; the default keeps 0.3's quota.
 <!-- S1a-class-props:end -->
 
 <!-- S1b-host-show:begin -->
