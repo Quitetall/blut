@@ -13,6 +13,7 @@ pub mod hydra;
 pub mod k8s;
 pub(crate) mod k8s_cluster;
 pub mod launcher;
+pub(crate) mod overlay;
 pub mod partition;
 pub mod sweep;
 pub mod sweep_index;

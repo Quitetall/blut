@@ -290,6 +290,9 @@ pub struct ExecCtx {
     pub(crate) node_slice: Option<String>,
     /// Remote node execution over SSH (#144).
     pub(crate) remote: Option<Arc<crate::framework::remote_exec::RemoteExecutor>>,
+    /// Variables every process of the run gets, last and so above whatever a
+    /// node declares ([`with_run_env`](Self::with_run_env)).
+    run_env: Arc<Vec<(String, String)>>,
 }
 
 /// What a failed node does to the rest of the plan (general runner, #137).
@@ -378,6 +381,7 @@ impl ExecCtx {
             admission_wait: None,
             node_slice: None,
             remote: None,
+            run_env: Arc::new(Vec::new()),
         }
     }
 
@@ -568,6 +572,14 @@ impl ExecCtx {
         self
     }
 
+    /// Set the variables that tell every process of the run which run it is:
+    /// its job, its experiment and its trial. Stages read them from
+    /// `StageContext::track`. They are not part of any cache key.
+    pub fn with_run_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.run_env = Arc::new(env);
+        self
+    }
+
     pub fn with_retry_hook(mut self, hook: crate::framework::retry::RetryHook) -> Self {
         self.on_retry = Some(hook);
         self
@@ -686,6 +698,8 @@ struct NodeEnv {
     remote: Option<Arc<crate::framework::remote_exec::RemoteExecutor>>,
     /// Woken when a host lease is released so waiting nodes re-poll at once.
     admission_notify: Arc<tokio::sync::Notify>,
+    /// See [`ExecCtx::with_run_env`].
+    run_env: Arc<Vec<(String, String)>>,
 }
 
 impl NodeEnv {
@@ -3495,6 +3509,7 @@ async fn run_node_with_admission(
             checkpoint: None,
             needs: task.control.needs.clone(),
             class: env.class,
+            track: crate::framework::track::MetricSink::with_env(env.run_env.clone()),
         };
 
         // ── Auto-resume on retry (S3 / P7) ──────────────────────────
@@ -3745,10 +3760,11 @@ async fn run_node_with_admission(
         // no samples, run unaffected.
         let gpu_sampler =
             (!is_remote && task.stage.resources().contains(&Resource::Gpu)).then(|| {
-                crate::framework::gpu_sampler::spawn_gpu_sampler(
+                crate::framework::gpu_sampler::spawn_gpu_sampler_on(
                     env.status.clone(),
                     idx,
                     stage_name.clone(),
+                    stage_ctx.gpu_devices.clone(),
                 )
             });
 
@@ -4698,6 +4714,7 @@ async fn prepare_private(
         node_slice: canonical_env.node_slice.clone(),
         remote: canonical_env.remote.clone(),
         admission_notify: canonical_env.admission_notify.clone(),
+        run_env: canonical_env.run_env.clone(),
     });
     let started = Instant::now();
     // Keep the explicit scratch owner outside the unwind boundary. If plugin
@@ -6556,6 +6573,7 @@ fn prelude(mut ctx: ExecCtx, plan: &CompiledPlan) -> Result<Prelude, PlanError> 
         node_slice: ctx.node_slice,
         remote: ctx.remote,
         admission_notify: Arc::new(tokio::sync::Notify::new()),
+        run_env: ctx.run_env,
     });
 
     Ok(Prelude {

@@ -1073,6 +1073,107 @@ The sidecars (P145-ui) show the same snapshot, through `snapshot_with` only:
   into it. Both are read-only: pausing and cancelling from the web are
   deferred.
 
+## Experiments (0.4)
+
+Hidden until `0.4.0-alpha.1` is released: no command below is in the help, and all
+of it may change (docs/EXPERIMENTS.md). Each package adds to its own subsection.
+
+### EX-FND: foundation
+
+| Item | Role |
+|---|---|
+| `blut_types::experiment` | The wire types: `ExperimentSpec`, `ArmSpec`, `ResolvedArm` (`spec`); `ScorecardBlock`, `ItemLine`, `Scorecard`, `ExpVerdict` (`score`); `champion`, `trial`, `ExpRecord` (`record`) |
+| `blut_types::experiment::{preflight, headline}` | What a preflight found, with no field for a score; `headline(&ExpVerdict)`, the sentence every front end prints |
+| `blut_types::cookbook` | Cookbook format v0.1 as data: `CookbookManifest`, `NodeDecl`, `CodeSnapshot`, `EnvSnapshot`, `NodeArgs`, `NodeOutputFile` |
+| `blut::exp::ledger::{ExpLedger, ExpLedgerRead}` | `exp-ledger.jsonl`: `append`, `append_checked`, `update` (read, decide and append under one lock), `read` |
+| `blut::exp::ids` | `scorecard_id`, `scorecard_key`, `verdict_id`, `evidence_digest`, `suite_hash`, `policy_hash`, `pins_digest`, `comparability_digest` |
+| `blut::exp::fingerprint::arm_fingerprint` | The fingerprint of a config, without its seed and run name |
+| `blut::exp::marker::{write_trial_marker, read_trial_marker}` | `<job>/trial.json` |
+| `Cookbook::{eval_suites, metric_defs, experiment_hints}` | Defaulted methods with which a cookbook offers suites, describes metrics and says which stage makes the model. `Registry::{suite, metric_def, experiment_hints}` look them up |
+| `framework::{lru_prune_protected, PruneReport}` | A cache prune that keeps the given artifacts |
+| `framework::track::{MetricSink, Fed}`, `StageContext::track`, `ExecCtx::with_run_env` | Where a stage's output lines go, and the variables the engine sets for its processes. Inert for now |
+| `LineageDb::{open_read_only_at, metric_series_node}`, `framework::lineage::fold_metrics_at`, `model_registry::open_read_only`, `SnapshotOptions::without_history_ingest` | Reads that create and change nothing |
+| `registry_args::{ResolvedHandles, ModelResolution}` | `ResolvedHandles.models`: what `model://` handles pointed at. Empty until EX-alias-core |
+| `run_ledger::{DatasetPin, Record::run_started}` | New optional fields of `run_started`, and a constructor that leaves them unset. `LedgerRead.unknown` counts lines of a later version |
+| `commands::spec::CommandSpec::checkpoint` | A command node with `checkpoint = true` gets `BLUT_CHECKPOINT_DIR` and `BLUT_RESUME` |
+| `commands::node::output::{read_output_file, model_path}` | Where the model is in a node's output or a recipe's checkpoint |
+| `blut::cookbooks` | Cookbooks from a manifest. `install::read_installed` works; the rest is CF-manifest's and CF-catalog's |
+| `node`, `node_gpu`, `node_to_eval_report` | The engine stages that run a node and that turn its raw scores into an eval report. Not registered before SA-node |
+| `cli::launch_trial_plan` (crate-private) | The only way a trial is launched. Its doc comment is the trial ticket contract |
+
+The `blut-stats` crate holds the statistics. It exports `ALGO`, the version a
+verdict records, and nothing else yet.
+
+### EX-stats
+
+### EX-overlay
+
+### EX-spec
+
+### EX-track-wire
+
+### EX-runrec
+
+### EX-alias-core
+
+### EX-view
+
+### EX-launch
+
+### EX-notify
+
+### EX-budget
+
+### EX-stop
+
+### EX-score
+
+### EX-arms
+
+### EX-track-store
+
+### EX-model-cli
+
+### EX-champion-ops
+
+### EX-trial
+
+### EX-tui
+
+### EX-web
+
+### EX-sdk-track
+
+### EX-driver
+
+### EX-sweep
+
+### EX-sinks-core
+
+### EX-submit
+
+### EX-sinks-py
+
+### EX-sdk-exp
+
+### CF-manifest
+
+### SA-snapshot
+
+### SA-node
+
+### SA-script
+
+### SA-score
+
+### SA-diagnose
+
+### SA-preflight
+
+### CF-catalog
+
+### CF-examples
+
 ## Dataset sources and licences (`dataset_sources`)
 
 A registered dataset declares the sources it was built from, each with the

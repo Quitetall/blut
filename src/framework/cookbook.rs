@@ -16,6 +16,8 @@
 //! [`Cookbook::artifacts`] (today DESCRIPTORS only — name / kind /
 //! schema, not executable handles).
 
+use blut_types::experiment::{ExperimentHints, MetricDef, SuiteDef};
+
 use crate::framework::error_domain::ErrorDomainDef;
 use crate::recipes::recipe::{RecipeCategory, RecipeDef};
 use std::future::Future;
@@ -137,6 +139,22 @@ pub trait Cookbook: Send + Sync + 'static {
     /// cache unable to tell two builds of this cookbook apart, and the CLI
     /// warns about it.
     fn identity(&self) -> Option<crate::framework::code_identity::BuildIdentity> {
+        None
+    }
+    /// The benchmark suites this cookbook offers to experiments, which name one
+    /// in `[suite] name` (docs/EXPERIMENTS.md). The engine knows no suite.
+    fn eval_suites(&self) -> Vec<SuiteDef> {
+        Vec::new()
+    }
+    /// The metrics this cookbook's suites report: which way each is better, its
+    /// unit, what it means.
+    fn metric_defs(&self) -> Vec<MetricDef> {
+        Vec::new()
+    }
+    /// How an experiment should use `recipe`, one of this cookbook's: the stage
+    /// that makes the model and the arguments that take the seed and the run
+    /// name. The engine never guesses them.
+    fn experiment_hints(&self, _recipe: &str) -> Option<ExperimentHints> {
         None
     }
 }
@@ -302,6 +320,44 @@ impl Registry {
     /// supplies defaults — the caller falls back to the schema template.
     pub fn default_args(&self, recipe: &str) -> Option<String> {
         self.cookbooks.iter().find_map(|c| c.default_args(recipe))
+    }
+
+    /// Every suite the registered cookbooks offer, in registration order.
+    pub fn eval_suites(&self) -> Vec<SuiteDef> {
+        self.cookbooks
+            .iter()
+            .flat_map(|c| c.eval_suites())
+            .collect()
+    }
+
+    /// The suite named `name` (first match wins).
+    pub fn suite(&self, name: &str) -> Option<SuiteDef> {
+        self.eval_suites()
+            .into_iter()
+            .find(|suite| suite.name == name)
+    }
+
+    /// Every metric the registered cookbooks describe, in registration order.
+    pub fn metric_defs(&self) -> Vec<MetricDef> {
+        self.cookbooks
+            .iter()
+            .flat_map(|c| c.metric_defs())
+            .collect()
+    }
+
+    /// The description of the metric `name` (first match wins).
+    pub fn metric_def(&self, name: &str) -> Option<MetricDef> {
+        self.metric_defs()
+            .into_iter()
+            .find(|metric| metric.name == name)
+    }
+
+    /// How an experiment should use `recipe`, from whichever cookbook says so
+    /// (first match wins).
+    pub fn experiment_hints(&self, recipe: &str) -> Option<ExperimentHints> {
+        self.cookbooks
+            .iter()
+            .find_map(|c| c.experiment_hints(recipe))
     }
 
     /// Resolve an erased stage CONSTRUCTOR by name across all registered

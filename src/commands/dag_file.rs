@@ -29,9 +29,10 @@
 //! A node gives exactly one of `run` (argv) and `sh` (a `/bin/sh -c`
 //! script). Its other keys are `after`, `needs`, `launch`, `cache`,
 //! `timeout`, `retry`, `inputs`, `outputs`, `env`, `env_pass`, `toolchain`,
-//! `label`, `effect`, `cwd` and `success_codes`. A node's `env` adds to the
-//! default `env`, its `env_pass` to the default `env_pass`; its `needs`,
-//! `timeout`, `retry` and `cwd` replace the defaults.
+//! `label`, `effect`, `cwd`, `success_codes` and `checkpoint` (true gives the
+//! command a checkpoint directory that a retry finds again). A node's `env`
+//! adds to the default `env`, its `env_pass` to the default `env_pass`; its
+//! `needs`, `timeout`, `retry`, `cwd` and `checkpoint` replace the defaults.
 //!
 //! Lowering refuses, naming the node and its line: a missing or unsupported
 //! `version`, an unknown key, a bad or duplicate id, an `after` id that names
@@ -88,6 +89,7 @@ struct Defaults {
     #[serde(default)]
     env_pass: Vec<String>,
     cwd: Option<String>,
+    checkpoint: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +119,7 @@ struct NodeToml {
     effect: Option<String>,
     cwd: Option<String>,
     success_codes: Option<Vec<i32>>,
+    checkpoint: Option<bool>,
 }
 
 /// 1-based line of byte `offset` in `text`.
@@ -443,7 +446,8 @@ fn lower_node(
         .with_inputs(node.inputs.clone())
         .with_outputs(node.outputs.clone())
         .with_toolchain(node.toolchain.clone())
-        .with_label(node.label.clone());
+        .with_label(node.label.clone())
+        .with_checkpoint(node.checkpoint.or(defaults.checkpoint).unwrap_or(false));
     if let Some(codes) = &node.success_codes {
         command = command.with_success_codes(codes.clone());
     }

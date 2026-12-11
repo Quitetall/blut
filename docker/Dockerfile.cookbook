@@ -29,6 +29,7 @@ ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} CARGO_TARGET_DIR=/target \
 COPY --from=engine Cargo.toml Cargo.lock build.rs README.md API.md /src/engine/
 COPY --from=engine src/ /src/engine/src/
 COPY --from=engine crates/blut-types/ /src/engine/crates/blut-types/
+COPY --from=engine crates/blut-stats/ /src/engine/crates/blut-stats/
 COPY --from=engine scripts/run_contained.sh /src/engine/scripts/run_contained.sh
 COPY --from=engine benches/ /src/engine/benches/
 COPY --from=cookbook . /src/cookbook/

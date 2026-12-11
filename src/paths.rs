@@ -35,6 +35,10 @@
 //! | tenant quotas | `BLUT_TENANTS_CONFIG` | `tenants.toml` | `~/.config/blut/tenants.toml` |
 //! | declarative recipes | `BLUT_USER_RECIPES_DIR` | `recipes/` | `~/.config/blut/recipes/` |
 //! | `~/.blut` files (SLA, cost, budget, triggers, events) | per file | the root itself | `~/.blut/` |
+//! | experiment records ([`exp_ledger_path`]) | none | `exp-ledger.jsonl` | `~/.local/share/lamu/train-data/exp-ledger.jsonl` |
+//! | experiment state ([`exp_state_dir`]) | `BLUT_EXP_STATE_DIR` | `exp/` | `~/.local/share/lamu/train-data/exp/` |
+//! | code snapshots ([`code_store_dir`]) | `BLUT_CODE_DIR` | `code/` | `~/.local/share/lamu/train-data/code/` |
+//! | installed cookbooks ([`cookbooks_file`]) | `BLUT_COOKBOOKS_FILE` | `cookbooks.json` | `~/.local/share/lamu/train-data/cookbooks.json` |
 //! | host admission state ([`admission_state_dir`]) | `BLUT_ADMISSION_DIR` | not moved | `$XDG_STATE_HOME/blut/admission/` or `~/.local/state/blut/admission/` (Windows: `%LOCALAPPDATA%\blut\admission\`) |
 //! | host broker config ([`broker_config_path`]) | `BLUT_BROKER_CONFIG` | not moved | `$XDG_CONFIG_HOME/blut/broker.toml` or `~/.config/blut/broker.toml` |
 //!
@@ -420,6 +424,38 @@ pub fn data_dir() -> Result<PathBuf> {
         TrainError::other("data_local_dir() unavailable; set $LAMU_TRAIN_DATA_DIR")
     })?;
     Ok(base.join("lamu").join("train-data"))
+}
+
+/// `$<name>` when it is set, else `<data dir>/<file>`.
+fn under_data_dir(name: &str, file: &str) -> Result<PathBuf> {
+    match utf8_path_env(name)?.filter(|path| !path.as_os_str().is_empty()) {
+        Some(path) => Ok(path),
+        None => Ok(data_dir()?.join(file)),
+    }
+}
+
+/// The experiment ledger, beside the run ledger: `<data dir>/exp-ledger.jsonl`.
+pub fn exp_ledger_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("exp-ledger.jsonl"))
+}
+
+/// Locks, scratch and per-item scores of experiments: `$BLUT_EXP_STATE_DIR`,
+/// else `<data dir>/exp`. Not created here.
+pub fn exp_state_dir() -> Result<PathBuf> {
+    under_data_dir("BLUT_EXP_STATE_DIR", "exp")
+}
+
+/// The code, environment and data snapshots of scripts and cookbooks:
+/// `$BLUT_CODE_DIR`, else `<data dir>/code`. Not created here. It holds source
+/// code, so whoever creates it gives it mode 0700.
+pub fn code_store_dir() -> Result<PathBuf> {
+    under_data_dir("BLUT_CODE_DIR", "code")
+}
+
+/// The list of installed cookbooks: `$BLUT_COOKBOOKS_FILE`, else
+/// `<data dir>/cookbooks.json`.
+pub fn cookbooks_file() -> Result<PathBuf> {
+    under_data_dir("BLUT_COOKBOOKS_FILE", "cookbooks.json")
 }
 
 // ─────────────────────────────────────────────────────────────────

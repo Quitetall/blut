@@ -37,17 +37,64 @@ use crate::tenant::Tenant;
 /// Order is first-appearance in the recursive walk and duplicates are collapsed,
 /// so the same handle used twice in one arg set is recorded once and the record
 /// is deterministic for a given `raw` — it can be hashed or diffed across runs.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedHandles {
     /// Dataset bindings, each carrying the digest that was re-verified.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datasets: Vec<DatasetResolution>,
+    /// Model bindings. No resolver fills them in yet (EX-alias-core does), so
+    /// an empty list does not mean the args name no model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelResolution>,
+}
+
+/// What a `model://<name>@<alias>` handle pointed at when it was resolved. The
+/// alias may move later; this says which checkpoint the run read.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelResolution {
+    /// The tenant the name belongs to.
+    pub tenant: String,
+    /// The model name.
+    pub name: String,
+    /// The alias.
+    pub alias: String,
+    /// The checkpoint.
+    pub hash: String,
+    /// How far the checkpoint had come, such as `unverified` or `champion`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+impl ModelResolution {
+    /// `model://<name>@<alias>` of `tenant` was `hash`.
+    pub fn new(
+        tenant: impl Into<String>,
+        name: impl Into<String>,
+        alias: impl Into<String>,
+        hash: impl Into<String>,
+    ) -> Self {
+        Self {
+            tenant: tenant.into(),
+            name: name.into(),
+            alias: alias.into(),
+            hash: hash.into(),
+            status: None,
+        }
+    }
+
+    /// Set how far the checkpoint had come.
+    pub fn with_status(mut self, status: Option<String>) -> Self {
+        self.status = status;
+        self
+    }
 }
 
 impl ResolvedHandles {
     /// True when no registry handle appeared in the args at all.
     pub fn is_empty(&self) -> bool {
-        self.datasets.is_empty()
+        self.datasets.is_empty() && self.models.is_empty()
     }
 
     /// Fold another resolution's handles in, collapsing repeats.
@@ -59,6 +106,24 @@ impl ResolvedHandles {
     pub fn absorb(&mut self, other: Self) {
         for resolved in other.datasets {
             self.push_dataset(resolved);
+        }
+        for resolved in other.models {
+            self.push_model(resolved);
+        }
+    }
+
+    /// Record a model binding, ignoring a repeat of one already held.
+    ///
+    /// The key includes the hash, unlike a dataset's: an alias can move between
+    /// two resolution passes, and then both checkpoints were read.
+    fn push_model(&mut self, resolved: ModelResolution) {
+        if !self.models.iter().any(|held| {
+            held.tenant == resolved.tenant
+                && held.name == resolved.name
+                && held.alias == resolved.alias
+                && held.hash == resolved.hash
+        }) {
+            self.models.push(resolved);
         }
     }
 

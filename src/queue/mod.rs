@@ -21,7 +21,8 @@
 //!   of node data;
 //! - the duration estimate: [`history::estimate_node`]. It may first ingest
 //!   finished jobs into the duration history under the admission state
-//!   directory (never into a job directory).
+//!   directory (never into a job directory), unless
+//!   [`SnapshotOptions::without_history_ingest`] says not to.
 
 pub mod render;
 
@@ -29,6 +30,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use blut_types::admission::{HoldKind, HoldReason, QueueClass};
+use blut_types::history::DurationSample;
 use blut_types::queue::{
     Estimate, JobQueueState, NodeQueueState, ObservedUsage, QueueEntry, QueueEntryState, QueueJob,
     QueueNode, QueueSnapshot,
@@ -36,6 +38,7 @@ use blut_types::queue::{
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::broker::estimate::{DiskHistory, HistorySource};
 use crate::broker::history::{self, EstimateKey};
 use crate::error::{Result, TrainError};
 use crate::framework::graph::{self, NodeObservation, NodeStatus, PlanGraph};
@@ -57,6 +60,9 @@ pub struct SnapshotOptions {
     /// measured to. `None` reads the system clock; a fixed value makes a
     /// snapshot of recorded state reproducible.
     pub now_unix_ms: Option<u64>,
+    /// Estimate durations from the history as it is, without adding the jobs
+    /// that finished since. The snapshot then writes nothing at all.
+    pub no_history_ingest: bool,
 }
 
 impl SnapshotOptions {
@@ -74,6 +80,13 @@ impl SnapshotOptions {
     /// Only the job `job` (an id or a unique prefix of one).
     pub fn with_job(mut self, job: impl Into<String>) -> Self {
         self.job = Some(job.into());
+        self
+    }
+
+    /// Write nothing: estimate from the duration history as it is, without
+    /// adding the jobs that finished since.
+    pub fn without_history_ingest(mut self) -> Self {
+        self.no_history_ingest = true;
         self
     }
 
@@ -100,15 +113,33 @@ pub fn snapshot_with(opts: SnapshotOptions) -> Result<QueueSnapshot> {
     let jobs_dir = crate::paths::jobs_dir()?;
     let selected = select_jobs(jobs::list_jobs()?, &opts)?;
     let positions = waiting_positions(&crate::broker::ledger::queue_entries()?);
+    let history: Box<dyn HistorySource> = if opts.no_history_ingest {
+        Box::new(recorded_history()?)
+    } else {
+        Box::new(DiskHistory::new())
+    };
     let mut snap = QueueSnapshot::empty(crate::host_identity::hostname(), now_ms);
     for summary in &selected {
-        snap = snap.with_job(read_job(&jobs_dir, summary, &positions, now_ms));
+        snap = snap.with_job(read_job(
+            &jobs_dir,
+            summary,
+            &positions,
+            history.as_ref(),
+            now_ms,
+        ));
     }
     for pool in crate::broker::ledger::pool_usage()? {
         snap = snap.with_pool(pool);
     }
-    crate::broker::estimate::fill_snapshot(&mut snap, now_ms);
+    crate::broker::estimate::fill_snapshot(&mut snap, history.as_ref(), now_ms);
     Ok(snap)
+}
+
+/// The duration history as it is. Nothing is created: without a history there
+/// are no samples.
+fn recorded_history() -> Result<Vec<DurationSample>> {
+    let dir = crate::paths::locate_admission_state_dir()?.join(history::HISTORY_DIR);
+    history::read_samples_at(&dir.join(history::DURATIONS_FILE))
 }
 
 fn now_unix_ms() -> u64 {
@@ -219,6 +250,7 @@ fn read_job(
     jobs_dir: &Path,
     summary: &JobSummary,
     positions: &BTreeMap<(String, u32), u32>,
+    history: &dyn HistorySource,
     now_ms: u64,
 ) -> QueueJob {
     let job_dir = jobs_dir.join(&summary.id);
@@ -263,7 +295,7 @@ fn read_job(
             .label
             .clone()
             .unwrap_or_else(|| plan_node.stage_name.clone());
-        node.estimate = history::estimate_node(&EstimateKey::new(repo.clone(), workload));
+        node.estimate = history.estimate(&EstimateKey::new(repo.clone(), workload));
         if state == NodeQueueState::Running
             && let Estimate::Known {
                 median_ms,

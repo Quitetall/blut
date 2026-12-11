@@ -22,32 +22,15 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Which way an objective is better.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Direction {
-    Minimize,
-    Maximize,
-}
+/// Which way an objective is better. It is the type an experiment's metrics use
+/// too.
+pub use blut_types::experiment::Direction;
 
-impl Direction {
-    /// Parse the `max`/`min` vocabulary [`HpoManifest`](crate::hpo::results::HpoManifest)
-    /// already uses, so a multi-objective study config does not invent a second
-    /// spelling of the same idea.
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "max" | "maximize" => Some(Self::Maximize),
-            "min" | "minimize" => Some(Self::Minimize),
-            _ => None,
-        }
-    }
-
-    /// `true` when `a` is strictly better than `b` on this axis.
-    fn better(self, a: f64, b: f64) -> bool {
-        match self {
-            Self::Minimize => a < b,
-            Self::Maximize => a > b,
-        }
+/// `true` when `a` is strictly better than `b` in direction `dir`.
+fn better(dir: Direction, a: f64, b: f64) -> bool {
+    match dir {
+        Direction::Minimize => a < b,
+        Direction::Maximize => a > b,
     }
 }
 
@@ -93,10 +76,10 @@ pub fn dominates(a: &[f64], b: &[f64], dirs: &[Direction]) -> bool {
     }
     let mut strictly_better_somewhere = false;
     for ((&x, &y), &d) in a.iter().zip(b.iter()).zip(dirs.iter()) {
-        if d.better(y, x) {
+        if better(d, y, x) {
             return false; // b wins this axis ⇒ a cannot dominate
         }
-        if d.better(x, y) {
+        if better(d, x, y) {
             strictly_better_somewhere = true;
         }
     }

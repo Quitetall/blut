@@ -12,7 +12,9 @@
 //! - `cache` keys a node on its inputs, environment and toolchain, and
 //!   captures and restores its outputs (#143);
 //! - [`dag_file::lower_toml`] turns a command DAG file into a PlanSpec, which
-//!   `blut run FILE.toml` launches as `plan run` launches a PlanSpec.
+//!   `blut run FILE.toml` launches as `plan run` launches a PlanSpec;
+//! - [`node`] is the node of a cookbook or a script, which runs through the same
+//!   function as a command.
 //!
 //! [`register`] adds the built-in `commands` cookbook to every CLI registry.
 //! It is part of the engine build, so it leaves the registry's code identity
@@ -20,6 +22,7 @@
 
 pub(crate) mod cache;
 pub mod dag_file;
+pub mod node;
 pub mod output;
 pub mod spec;
 pub mod stage;

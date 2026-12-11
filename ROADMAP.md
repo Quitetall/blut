@@ -194,7 +194,7 @@ Status: planned
 
 The foundation: experiment types, the experiment ledger, and the seams and hidden commands the other packages fill in.
 
-Status: planned
+Status: landed; every new command is hidden and not implemented yet.
 
 ### EX-stats
 
@@ -352,6 +352,60 @@ Status: planned
 
 Status: planned
 
+### CF-manifest
+
+The cookbook format `blut-cookbook.toml` v0.1: its parser, its command-line rules and its reference document.
+
+Status: planned
+
+### SA-snapshot
+
+Snapshots: a project's code is copied, its environment and its data are identified; a script's text is read without running it.
+
+Status: planned
+
+### SA-node
+
+The engine stages `node` and `node_gpu`, which run a cookbook node or a script in a contained copy of its project.
+
+Status: planned
+
+### SA-script
+
+A plain training script as an experiment's target or as an arm.
+
+Status: planned
+
+### SA-score
+
+A scoring function in the project as the suite, with the model rebuilt by the arm's own code.
+
+Status: planned
+
+### SA-diagnose
+
+What a run used, how fast it goes and what went wrong; `exp watch`.
+
+Status: planned
+
+### SA-preflight
+
+Checks and a short capped run of an arm before its first trial.
+
+Status: planned
+
+### CF-catalog
+
+`blut cookbook`: install, list, show, check and run cookbooks, and a check that they work without BLUT.
+
+Status: planned
+
+### CF-examples
+
+Example cookbooks in Python and Rust, and `exp try`: from a script to a verdict in one command.
+
+Status: planned
+
 ### REL
 
 Release 0.4.0-alpha.1, together with the scheduling track.
@@ -388,7 +442,9 @@ These are charter decisions (ADR 0034, as amended by
 [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) §1), not gaps:
 
 - **No HTTP server in the engine.** The dashboard is the `blut-web` sidecar.
-- **No dynamic plugin loading.** Cookbooks are compiled in.
+- **No dynamic plugin loading.** No cookbook code is loaded into the engine. A
+  cookbook is compiled in, or is a manifest whose programs run as contained
+  processes.
 - **No domain code.** No stages, recipes or model knowledge ship here; that is
   what a cookbook is for.
 - **No plotting or log aggregation in the engine crate.** Curves belong to the

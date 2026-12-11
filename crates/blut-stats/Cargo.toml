@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# blut-stats: the comparison engine behind `blut exp` verdicts. It reads
+# blut-types values and returns blut-types values: no I/O, no clock, no
+# environment. The transcendental functions come from `libm`, a pure-Rust
+# library, so a recorded verdict has the same bits on every platform.
+[package]
+name = "blut-stats"
+version = "0.4.0-alpha.1"
+edition = "2024"
+rust-version = "1.100"
+publish = ["crates-io"]
+authors = ["Brian Lam"]
+license = "AGPL-3.0-or-later"
+description = "Paired and seed-level comparison of a challenger model with a champion, for BLUT experiments."
+repository = "https://github.com/Quitetall/blut"
+documentation = "https://docs.rs/blut-stats"
+readme = "README.md"
+include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE"]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+blut-types = { path = "../blut-types", version = "=0.4.0-alpha.1" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Already in the engine's lockfile, so it adds no package there.
+libm = "0.2"

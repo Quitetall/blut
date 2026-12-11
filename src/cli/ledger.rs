@@ -171,6 +171,14 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
                     println!("{uid}  {}{note}", tier_label(*t));
                 }
             }
+            if let Some(note) = unknown_note(read.unknown) {
+                // Beside `--json` it goes to stderr: stdout is the document.
+                if json {
+                    eprintln!("{note}");
+                } else {
+                    println!("{note}");
+                }
+            }
         }
         LedgerCommand::Show { uid, json } => {
             let uid = resolve_uid(&ledger, &uid)?;
@@ -325,6 +333,9 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
                     truth_ledger_root.as_deref(),
                 )?);
             }
+            if let Some(note) = unknown_note(read.unknown) {
+                println!("{note}");
+            }
             if problems.is_empty() {
                 println!("ledger verify: OK ({} record(s))", read.records.len());
             } else {
@@ -336,6 +347,12 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What to say about lines of a kind only a later version knows. They are no
+/// problem of the file, but what this version prints is then not all of it.
+fn unknown_note(unknown: usize) -> Option<String> {
+    (unknown > 0).then(|| format!("unknown {unknown} (written by a later version of blut)"))
 }
 
 /// Runs that `ledger gc` has tombstoned.
@@ -1098,21 +1115,18 @@ mod tests {
     const HEADER: &str = "| # | Value | Run id / source |\n|---|---|---|\n";
 
     fn started(uid: &str, tenant: &str, rows: &[&str]) -> Record {
-        Record::RunStarted {
-            schema: SCHEMA.into(),
-            run_uid: uid.into(),
-            recipe: "test".into(),
-            intent: Intent::Campaign,
-            started_unix: 0,
-            tenant: tenant.into(),
-            experiment: None,
-            seed: None,
-            identity: RunIdentity {
+        Record::run_started(
+            uid,
+            "test",
+            Intent::Campaign,
+            0,
+            tenant,
+            RunIdentity {
                 trainer_run_id: Some(uid.into()),
                 ledger_rows: rows.iter().map(|row| (*row).into()).collect(),
                 ..RunIdentity::default()
             },
-        }
+        )
     }
 
     fn ended(uid: &str, rows: &[&str]) -> Record {
@@ -1596,6 +1610,30 @@ mod tests {
         assert!(append_promotion(&ledger, "x", "reason".into(), "user".into()).is_err());
         assert!(append_clear(&ledger, "x", "test".into()).is_err());
         assert_eq!(std::fs::read(ledger.path()).unwrap(), before);
+    }
+
+    /// Lines of a kind from a later version are no damage: curation goes on.
+    #[test]
+    fn curation_accepts_lines_of_an_unknown_kind() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = RunLedger::at(root.path().join("ledger.jsonl"));
+        ledger.append(&started("x", "lamquant", &[])).unwrap();
+        ledger.append(&ended("x", &[])).unwrap();
+        let mut text = std::fs::read_to_string(ledger.path()).unwrap();
+        text.push_str("{\"kind\":\"from_the_future\",\"run_uid\":\"x\"}\n");
+        std::fs::write(ledger.path(), text).unwrap();
+
+        append_promotion(&ledger, "x", "reason".into(), "user".into()).unwrap();
+        let read = ledger.read().unwrap();
+        assert_eq!(
+            (read.records.len(), read.unknown, read.malformed),
+            (3, 1, 0)
+        );
+        assert_eq!(
+            unknown_note(read.unknown).as_deref(),
+            Some("unknown 1 (written by a later version of blut)")
+        );
+        assert_eq!(unknown_note(0), None);
     }
 
     #[test]

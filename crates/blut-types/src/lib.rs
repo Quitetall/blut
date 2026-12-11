@@ -8,9 +8,14 @@
 //! The engine RE-EXPORTS these at their old paths, so moving a type here is
 //! zero-churn downstream (ADR 0083 §2).
 
+#[macro_use]
+mod builder;
+
 pub mod admission;
+pub mod cookbook;
 pub mod cost;
 pub mod envelope;
+pub mod experiment;
 pub mod gpu;
 pub mod history;
 pub mod partition;
@@ -21,4 +26,5 @@ pub mod semantics;
 pub mod sla;
 pub mod telemetry;
 pub mod tenant;
+pub mod track;
 pub mod trust;

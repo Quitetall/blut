@@ -27,7 +27,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TrainError};
@@ -315,6 +315,20 @@ pub struct TraceStep {
     pub run: Option<RunRow>,
 }
 
+/// Refuse a database that a later binary wrote.
+fn refuse_newer_schema(conn: &Connection) -> Result<()> {
+    let existing: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| TrainError::other(format!("read user_version: {e}")))?;
+    if existing > SCHEMA_VERSION {
+        return Err(TrainError::other(format!(
+            "lineage.db schema v{existing} is newer than this binary (v{SCHEMA_VERSION}); \
+             upgrade blut or `blut lineage reindex` a fresh db"
+        )));
+    }
+    Ok(())
+}
+
 /// The embedded lineage index.
 pub struct LineageDb {
     conn: Connection,
@@ -343,15 +357,7 @@ impl LineageDb {
         // reports 0; a NEWER db (written by a future binary) must error loudly,
         // not get silently re-stamped to this (older) version. Older-than-current
         // is where future migrations would run before the version bump.
-        let existing: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(|e| TrainError::other(format!("read user_version: {e}")))?;
-        if existing > SCHEMA_VERSION {
-            return Err(TrainError::other(format!(
-                "lineage.db schema v{existing} is newer than this binary (v{SCHEMA_VERSION}); \
-                 upgrade blut or `blut lineage reindex` a fresh db"
-            )));
-        }
+        refuse_newer_schema(&conn)?;
         conn.execute_batch(CREATE_SCHEMA)
             .map_err(|e| TrainError::other(format!("create lineage schema: {e}")))?;
         // v2→v3 (ADR 0096): add `runs.tenant` to a pre-existing v2 db. CREATE
@@ -400,6 +406,25 @@ impl LineageDb {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(|e| TrainError::other(format!("set user_version: {e}")))?;
         Ok(Self { conn })
+    }
+
+    /// Open the index at `path` for reading. `None` when there is no file; it is
+    /// never created and never migrated. A newer schema is refused, as by
+    /// [`open_at`](Self::open_at).
+    pub fn open_read_only_at(path: impl AsRef<Path>) -> Result<Option<Self>> {
+        let path = path.as_ref();
+        let exists = path
+            .try_exists()
+            .map_err(|e| TrainError::other(format!("find {}: {e}", path.display())))?;
+        if !exists {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| TrainError::other(format!("open lineage.db: {e}")))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| TrainError::other(format!("busy_timeout: {e}")))?;
+        refuse_newer_schema(&conn)?;
+        Ok(Some(Self { conn }))
     }
 
     /// Idempotent upsert of a run row (re-ingest = no-op-equivalent overwrite).
@@ -946,6 +971,30 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("metric_series collect: {e}")))
     }
 
+    /// [`metric_series`](Self::metric_series) of one plan node. A job whose
+    /// nodes report the same metric has one curve per node.
+    pub fn metric_series_node(
+        &self,
+        job_id: &str,
+        node_idx: i64,
+        metric: &str,
+    ) -> Result<Vec<(i64, f64)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT step, value FROM metrics
+                 WHERE job_id=?1 AND node_idx=?2 AND metric=?3 AND step>=0 ORDER BY step",
+            )
+            .map_err(|e| TrainError::other(format!("metric_series_node prepare: {e}")))?;
+        let rows = stmt
+            .query_map(params![job_id, node_idx, metric], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
+            })
+            .map_err(|e| TrainError::other(format!("metric_series_node query: {e}")))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| TrainError::other(format!("metric_series_node collect: {e}")))
+    }
+
     /// The BEST (peak) value of `metric` over the real trajectory (`step >= 0`) —
     /// the best-EVER, distinct from `final_metric`'s ended value (which can collapse
     /// after the peak). `maximize` picks MAX else MIN; ties → earliest step. `None`
@@ -1414,15 +1463,13 @@ impl LineageDb {
         // content hash is provably determined HERE (not by an upstream invariant)
         // — cross-process byte-identical regardless of HashMap iteration order.
         data_sources.sort();
-        let content = crate::lineage_report::CardContent {
-            model_hash: root,
-            job_id,
-            recipe: run.as_ref().map(|r| r.recipe.clone()),
-            config_fingerprint: run.as_ref().and_then(|r| r.config_fingerprint.clone()),
-            gate_outcome: run.as_ref().and_then(|r| r.outcome.clone()),
-            data_sources,
-            metrics,
-        };
+        let content = crate::lineage_report::CardContent::new(root)
+            .with_job_id(job_id)
+            .with_recipe(run.as_ref().map(|r| r.recipe.clone()))
+            .with_config_fingerprint(run.as_ref().and_then(|r| r.config_fingerprint.clone()))
+            .with_gate_outcome(run.as_ref().and_then(|r| r.outcome.clone()))
+            .with_data_sources(data_sources)
+            .with_metrics(metrics);
         Ok(Some(crate::lineage_report::ModelCard::new(content)))
     }
 
@@ -1555,7 +1602,7 @@ impl LineageDb {
     }
 }
 
-fn diff_args_json(
+pub(crate) fn diff_args_json(
     raw_a: Option<&str>,
     raw_b: Option<&str>,
     run_a: &str,
@@ -1591,7 +1638,7 @@ fn diff_args_json(
         .collect())
 }
 
-fn flatten_arg_leaves(
+pub(crate) fn flatten_arg_leaves(
     value: &serde_json::Value,
     path: &str,
     out: &mut std::collections::BTreeMap<String, serde_json::Value>,

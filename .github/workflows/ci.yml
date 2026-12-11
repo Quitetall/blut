@@ -240,10 +240,10 @@ jobs:
           ver=$(cargo metadata --locked --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "blut") | .version')
           test -n "$ver"
-          if indexed "blut-types@$ver"; then
+          if indexed "blut-types@$ver" && indexed "blut-stats@$ver"; then
             cargo package --locked
           else
-            echo "::notice::blut tarball verification awaits blut-types $ver indexing; rerun this exact SHA after publishing blut-types"
+            echo "::notice::blut tarball verification awaits blut-types $ver and blut-stats $ver indexing; rerun this exact SHA after publishing both"
           fi
           if indexed "blut@$ver"; then
             cargo package --locked --manifest-path crates/blut-dsl/Cargo.toml

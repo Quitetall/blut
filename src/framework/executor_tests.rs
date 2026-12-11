@@ -375,6 +375,7 @@ fn dag_opt_advanced_gate_pipeline_cancel_after_cache_rename_rolls_back_before_li
         node_slice: None,
         remote: None,
         admission_notify: Arc::new(tokio::sync::Notify::new()),
+        run_env: Arc::new(Vec::new()),
     };
 
     let parent_key = InvocationKey::from_digest(ContentHash::of_bytes(b"pipeline-parent-key"));
@@ -502,6 +503,7 @@ fn ordinary_speculation_cache_insert_is_the_cancellation_linearization_point() {
         node_slice: None,
         remote: None,
         admission_notify: Arc::new(tokio::sync::Notify::new()),
+        run_env: Arc::new(Vec::new()),
     };
 
     let child_key =
@@ -623,6 +625,7 @@ fn speculative_external_reference_succeeds_without_portable_cache() {
         node_slice: None,
         remote: None,
         admission_notify: Arc::new(tokio::sync::Notify::new()),
+        run_env: Arc::new(Vec::new()),
     };
 
     let key = InvocationKey::from_digest(ContentHash::of_bytes(b"external-speculative-key"));

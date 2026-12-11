@@ -118,6 +118,23 @@ pub fn open_at(path: &std::path::Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Open the registry at `path` for reading. `None` when there is no file; it is
+/// never created and never migrated, so a view can look without changing what
+/// an older binary shares.
+pub fn open_read_only(path: &std::path::Path) -> Result<Option<Connection>> {
+    let exists = path
+        .try_exists()
+        .map_err(|e| TrainError::other(format!("find {}: {e}", path.display())))?;
+    if !exists {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| TrainError::other(format!("open {}: {e}", path.display())))?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))
+        .map_err(|e| TrainError::other(format!("busy_timeout: {e}")))?;
+    Ok(Some(conn))
+}
+
 /// A checkpoint hash is a lowercase 64-char sha256 hex (what
 /// `datasets_db::compute_file_sha256`'s `{:x}` and the cache both emit). Reject
 /// anything else fail-closed — a malformed hash must never enter the registry or

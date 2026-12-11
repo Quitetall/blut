@@ -20,8 +20,10 @@
 //! ([`LocalSystemd::spawn_contained_with`]) with a clean environment: `PATH`,
 //! `HOME`, `USER`, `LANG` and `TMPDIR` (plus `SYSTEMROOT`, `COMSPEC` and
 //! `PATHEXT` on Windows) from the launching process, then the `env_pass`
-//! variables, then the literal `env`. `command_gpu` sets
-//! `CUDA_VISIBLE_DEVICES` to the devices the node was granted.
+//! variables, then the literal `env`, then what the engine sets: the checkpoint
+//! directory of a node with `checkpoint`, and the variables that identify the
+//! run. `command_gpu` sets `CUDA_VISIBLE_DEVICES` to the devices the node was
+//! granted.
 //!
 //! Its stdout, stderr and exit code are written under
 //! `<job_dir>/logs/<node_idx>-<stage>/attempt-<n>/` (`stdout.log`,
@@ -137,6 +139,11 @@ impl Stage for CommandStage {
         Some(spec.display_label())
     }
 
+    /// Only a node that asks for one with `checkpoint`.
+    fn checkpoint_slot(&self, spec: &CommandSpec) -> bool {
+        spec.checkpoint
+    }
+
     /// Input, environment and toolchain digests (see `commands::cache`).
     fn cache_extras(&self, spec: &CommandSpec) -> NodeCacheExtras {
         cache::cache_extras(spec)
@@ -196,6 +203,11 @@ impl Stage for CommandGpuStage {
 
     fn node_label(&self, spec: &CommandSpec) -> Option<String> {
         Some(spec.display_label())
+    }
+
+    /// Only a node that asks for one with `checkpoint`.
+    fn checkpoint_slot(&self, spec: &CommandSpec) -> bool {
+        spec.checkpoint
     }
 
     /// As [`CommandStage`].
@@ -270,6 +282,16 @@ pub(super) fn spec_env(spec: &CommandSpec) -> Vec<(String, String)> {
 /// The environment a command starts with (see the module docs).
 fn command_env(spec: &CommandSpec, ctx: &StageContext, gpu: bool) -> Vec<(String, String)> {
     let mut env = spec_env(spec);
+    if let Some(slot) = ctx.checkpoint.as_ref().filter(|_| spec.checkpoint) {
+        for (name, value) in slot.env_vars() {
+            set_var(&mut env, name, value);
+        }
+    }
+    // The engine's own variables replace whatever the spec set: a run must not
+    // be able to pass for another.
+    for (name, value) in ctx.track.run_env() {
+        set_var(&mut env, name, value.clone());
+    }
     if gpu {
         // The granted devices win over anything the spec set: two nodes must
         // never share a device by accident. No grant hides every device.
@@ -336,8 +358,10 @@ fn dir_size(path: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
-/// Run one attempt of a command node.
-async fn run_command(
+/// Run one attempt of a command node. The node stages
+/// ([`super::node`]) start their programs with it too, so there is one way to
+/// start a process, one environment and one log layout.
+pub(super) async fn run_command(
     ctx: &StageContext,
     spec: &CommandSpec,
     stage_name: &str,
