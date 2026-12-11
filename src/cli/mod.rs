@@ -335,7 +335,7 @@ enum CatalogCommand {
     /// Re-project the catalog index from the datasets registry + lineage
     /// (verifies each entry's schema against its source); prints the count.
     Rebuild,
-    /// Filter the catalog: `modality: fs: kind: tag: hash: licence:` terms (AND).
+    /// Filter the catalog: `modality: fs: kind: tag: hash:` terms (AND).
     Search {
         /// e.g. `"modality:eeg fs:256 tag:sleep"`.
         query: String,
@@ -1120,8 +1120,15 @@ fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
             // Fail-closed consistency: a drifted schema is an error, not a serve.
             catalog::verify_consistency(&entry, &record).map_err(|e| anyhow!("{e}"))?;
             let entry_tags = catalog::tags_for(&tags, &entry.name).map_err(|e| anyhow!("{e}"))?;
+            let licences = crate::dataset_sources::from_metadata(record.metadata.as_deref())
+                .map_err(|e| anyhow!("{e}"))?
+                .map(|s| crate::dataset_sources::licences_of(&s));
             if json {
-                emit_json(&serde_json::json!({ "entry": entry, "tags": entry_tags }))?;
+                emit_json(&serde_json::json!({
+                    "entry": entry,
+                    "tags": entry_tags,
+                    "licences": licences,
+                }))?;
             } else {
                 println!(
                     "name       : {}{}",
@@ -1157,11 +1164,10 @@ fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
                 println!("clinical   : {}", entry.clinical);
                 println!(
                     "licences   : {}",
-                    if entry.licences.is_empty() {
-                        "undeclared".to_string()
-                    } else {
-                        entry.licences.join(", ")
-                    }
+                    licences
+                        .as_ref()
+                        .map(|l| l.join(", "))
+                        .unwrap_or_else(|| "undeclared".into())
                 );
                 println!(
                     "produced_by: {}",

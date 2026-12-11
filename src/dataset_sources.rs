@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TrainError};
 use crate::lineage_db::LineageDb;
-use crate::lineage_report::{CardLicence, CardLicences, ModelCard};
+use crate::lineage_report::{CardLicence, CardLicences, LicensedModelCard};
 
 /// The metadata key holding a dataset's declared sources.
 pub const SOURCES_KEY: &str = "sources";
@@ -298,37 +298,33 @@ pub fn upstream_licences(
         }
     }
 
-    Ok(CardLicences {
-        licences: by_licence
+    Ok(CardLicences::new(
+        by_licence
             .into_iter()
-            .map(|(licence, sources)| CardLicence {
-                licence,
-                sources: sources.into_iter().collect(),
-            })
+            .map(|(licence, sources)| CardLicence::new(licence, sources.into_iter().collect()))
             .collect(),
-        undeclared: undeclared.into_iter().collect(),
-    })
+        undeclared.into_iter().collect(),
+    ))
 }
 
-/// The model card of `hash` ([`LineageDb::model_card`]) with its licence
-/// section filled from the declarations upstream ([`upstream_licences`]).
+/// The model card of `hash` ([`LineageDb::model_card`]) with the licences
+/// declared upstream of it ([`upstream_licences`]).
 pub fn model_card_with_licences(
     lineage: &LineageDb,
     datasets: &Connection,
     hash: &str,
     exclude_restricted: bool,
-) -> Result<Option<ModelCard>> {
+) -> Result<Option<LicensedModelCard>> {
     let Some(card) = lineage.model_card(hash, exclude_restricted)? else {
         return Ok(None);
     };
-    let mut content = card.content;
-    content.licences = Some(upstream_licences(
+    let licences = upstream_licences(
         lineage,
         datasets,
-        &content.model_hash,
+        &card.content.model_hash,
         exclude_restricted,
-    )?);
-    Ok(Some(ModelCard::new(content)))
+    )?;
+    Ok(Some(LicensedModelCard::new(card, licences)))
 }
 
 #[cfg(test)]

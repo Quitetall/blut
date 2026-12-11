@@ -1422,7 +1422,6 @@ impl LineageDb {
             gate_outcome: run.as_ref().and_then(|r| r.outcome.clone()),
             data_sources,
             metrics,
-            licences: None,
         };
         Ok(Some(crate::lineage_report::ModelCard::new(content)))
     }

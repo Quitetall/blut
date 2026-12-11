@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
 //! Per-source licences on registered datasets: declared at registration,
-//! refused when malformed, projected into the catalog, and collected through
-//! lineage into the model card, with every input no declaration covers named.
+//! refused when malformed, and collected through lineage beside the model card,
+//! with every input no declaration covers named.
 
-use blut::catalog::{self, CatalogQuery};
 use blut::dataset_sources::{self, model_card_with_licences, upstream_licences};
 use blut::datasets_db;
 use blut::lineage_db::{ArtifactRow, EdgeRow, LineageDb, RunRow};
+use blut::lineage_report::LicensedModelCard;
 
 /// A 64-hex content hash built by repeating `c`.
 fn h(c: char) -> String {
@@ -153,28 +153,34 @@ fn a_declaration_on_a_derived_dataset_covers_what_is_upstream_of_it() {
 }
 
 #[test]
-fn the_licence_section_is_hashed_and_a_card_without_it_is_unchanged() {
+fn the_licence_section_has_its_own_hash_and_leaves_the_card_alone() {
     let (_td, lineage, datasets) = fixture();
     let plain = lineage.model_card(&h('z'), true).unwrap().unwrap();
-    assert!(plain.content.licences.is_none());
-    let json = serde_json::to_value(&plain).unwrap();
-    assert!(
-        json.get("licences").is_none(),
-        "a card built without the registry keeps its old bytes"
-    );
-
     let card = model_card_with_licences(&lineage, &datasets, &h('z'), true)
         .unwrap()
         .unwrap();
-    assert!(card.verify());
-    assert_ne!(
-        card.card_hash, plain.card_hash,
-        "the licence section is content"
+    assert_eq!(
+        card.card, plain,
+        "the card inside is the one built without it"
     );
-    let again = model_card_with_licences(&lineage, &datasets, &h('z'), true)
-        .unwrap()
-        .unwrap();
-    assert_eq!(card.card_hash, again.card_hash);
+    assert!(card.verify());
+
+    // The JSON keeps every key of the plain card and adds the section.
+    let (with, without) = (
+        serde_json::to_value(&card).unwrap(),
+        serde_json::to_value(&plain).unwrap(),
+    );
+    for (key, value) in without.as_object().unwrap() {
+        assert_eq!(&with[key], value, "{key}");
+    }
+    let back: LicensedModelCard = serde_json::from_value(with).unwrap();
+    assert_eq!(back, card);
+
+    // Dropping an undeclared input from an exported card is detected.
+    let mut edited = card.clone();
+    edited.licences.undeclared.clear();
+    assert!(edited.card.verify() && !edited.verify());
+
     let text = card.render();
     assert!(text.contains("CC0-1.0: corpus/lichess-2026-09"), "{text}");
     assert!(text.contains("undeclared (1)"), "{text}");
@@ -194,20 +200,6 @@ fn registration_refuses_a_malformed_declaration() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("declared twice"), "{err}");
-}
-
-#[test]
-fn the_catalog_projects_licences_and_filters_on_them() {
-    let (_td, lineage, datasets) = fixture();
-    let entries = catalog::build_index(&datasets, &lineage).unwrap();
-    let corpus = entries.iter().find(|e| e.name == "corpus").unwrap();
-    assert_eq!(corpus.licences, vec!["CC0-1.0"]);
-
-    let q = CatalogQuery::parse("licence:CC0-1.0").unwrap();
-    let hits = catalog::search(&entries, |_| Vec::new(), &q, false);
-    let names: Vec<&str> = hits.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, vec!["corpus"]);
-    assert!(CatalogQuery::parse("license:MIT").is_ok());
 }
 
 #[test]

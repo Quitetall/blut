@@ -998,17 +998,14 @@ undeclared sources, and its licence is unknown.
   exits non-zero unless every source's licence is allowed. A dataset with no
   declaration always fails, since its licence is unknown. Run it before
   training as a licence gate.
-- `blut dataset catalog show` prints the licences; `dataset catalog search`
-  takes a `licence:` term; each `CatalogEntry` carries `licences` (sorted,
-  empty when undeclared).
-- `blut lineage card` adds a `licences` section to the model card
-  (`CardContent::licences: Option<CardLicences>`). It is the union of every
-  declaration upstream of the model, as `<dataset>/<source>` under each
-  licence, plus `undeclared`: the upstream inputs reached without passing a
-  declaration, whose licence is unknown. A declaration on a derived dataset (a
-  mixture, say) covers everything upstream of it. A card built without the
-  registry (`LineageDb::model_card`) leaves the section out, so its
-  `card_hash` is unchanged.
+- `blut dataset catalog show` prints the licences, or `undeclared`.
+- `blut lineage card` follows the model card with a `licences` section
+  (`LicensedModelCard`). It is the union of every declaration upstream of the
+  model, as `<dataset>/<source>` under each licence, plus `undeclared`: the
+  upstream inputs reached without passing a declaration, whose licence is
+  unknown. A declaration on a derived dataset (a mixture, say) covers
+  everything upstream of it. The card inside and its `card_hash` are unchanged;
+  `licences_hash` covers the section.
 
 Library: `dataset_sources::{from_metadata, validate, with_cli_sources,
 licences_of, check, upstream_licences, model_card_with_licences}`, the

@@ -64,10 +64,6 @@ pub struct CatalogEntry {
     /// Downstream consumer artifact hashes (lineage neighborhood).
     pub consumers: Vec<String>,
     pub ingest_unix: i64,
-    /// The distinct licences of the declared sources, sorted
-    /// ([`crate::dataset_sources`]). Empty when no sources are declared.
-    #[serde(default)]
-    pub licences: Vec<String>,
 }
 
 /// Project a catalog entry from a dataset record + the lineage DB. Schema comes
@@ -109,11 +105,6 @@ pub fn project(record: &DatasetRecord, lineage: &LineageDb) -> Result<CatalogEnt
         produced_by: lineage.producing_stage(&record.sha256)?,
         consumers: lineage.consumers_of(&record.sha256)?,
         ingest_unix: record.created_at,
-        licences: crate::dataset_sources::from_metadata(record.metadata.as_deref())
-            .map_err(|e| TrainError::other(format!("dataset '{}': {e}", record.name)))?
-            .as_deref()
-            .map(crate::dataset_sources::licences_of)
-            .unwrap_or_default(),
     })
 }
 
@@ -141,12 +132,10 @@ pub struct CatalogQuery {
     pub kind: Option<String>,
     pub tag: Option<String>,
     pub hash: Option<String>,
-    /// Entries with a declared source under this licence (exact match).
-    pub licence: Option<String>,
 }
 
 impl CatalogQuery {
-    /// Parse `"modality:eeg fs:256 tag:sleep kind:x hash:ab licence:CC0-1.0"`. Fail-loud on an
+    /// Parse `"modality:eeg fs:256 tag:sleep kind:x hash:ab"`. Fail-loud on an
     /// unknown key or a malformed term (fail-closed: a bad query never silently
     /// matches everything).
     pub fn parse(q: &str) -> std::result::Result<CatalogQuery, String> {
@@ -166,10 +155,9 @@ impl CatalogQuery {
                 "kind" => out.kind = Some(v.to_string()),
                 "tag" => out.tag = Some(v.to_string()),
                 "hash" => out.hash = Some(v.to_lowercase()),
-                "licence" | "license" => out.licence = Some(v.to_string()),
                 _ => {
                     return Err(format!(
-                        "unknown query key '{k}' (modality/fs/kind/tag/hash/licence)"
+                        "unknown query key '{k}' (modality/fs/kind/tag/hash)"
                     ));
                 }
             }
@@ -207,11 +195,6 @@ impl CatalogQuery {
         }
         if let Some(t) = &self.tag
             && !tags.iter().any(|x| x == t)
-        {
-            return false;
-        }
-        if let Some(l) = &self.licence
-            && !e.licences.iter().any(|x| x == l)
         {
             return false;
         }
