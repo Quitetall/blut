@@ -10,7 +10,7 @@ depend on this crate.
 
 ## [Unreleased]
 
-## [0.3.0-alpha.2] — unreleased
+## [0.3.0-alpha.2] — 2026-12-10
 
 The general runner (epic #146): BLUT runs arbitrary commands and plan nodes
 under host-wide admission, a queue, pause, a node cache and placement on other
@@ -146,7 +146,8 @@ hosts, with no daemon. Design and limits: `docs/GENERAL_RUNNER.md`.
   `#[non_exhaustive]`; `CapSpec` is no longer `Copy` (build it with
   `CapSpec::new().with_*`); `SpecNode`, `PlanGraphNode` and `GraphNode` gain
   fields (use `SpecNode::new` or `..Default::default()`);
-  `StageEvent::StageSkipped` gains `tier`.
+  `StageEvent::StageSkipped` and `CacheHit` gain `tier`, and `CacheHandle`
+  gains `remote_tier`.
 
 ### Fixed
 - A node waiting for in-process permits wakes as soon as a pre-acquired lease

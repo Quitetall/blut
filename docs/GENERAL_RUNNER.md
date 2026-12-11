@@ -715,6 +715,18 @@ runs when the user manager starts, at login. To run it at boot, before
 anyone logs in, the user needs lingering (`loginctl enable-linger $USER`),
 which an administrator turns on; blut never runs `loginctl`.
 
+### Estimates
+
+Every finished node leaves one duration sample, keyed by repository and
+workload (its label, else its stage name), in
+`<admission_state_dir>/history/durations.jsonl`. `blut queue history` lists
+them; `blut queue estimate` says when each live job and its open nodes should
+start and finish. It plays the queue forward from now with the ledger's own
+admission policy and the median duration of each workload; the 80th
+percentiles give the upper figure. A workload needs 3 samples. With fewer, the
+times that depend on it are lower bounds, and a node held by a rule or a pause
+has no time at all. API.md "Estimates (#141)" has the details and the library.
+
 ### Cache
 
 A node's cache key is `sha256(stage name, schema, input hash, code identity,

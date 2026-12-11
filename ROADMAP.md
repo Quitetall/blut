@@ -124,7 +124,7 @@ Status: done. `[[rules]]` in `broker.toml`, `blut queue rules`.
 
 Duration estimates from run history, and queue finish estimates.
 
-Status: done. `blut queue history` and `blut queue estimate`; a recorded queue of real builds is replayed in CI (`tests/queue_estimate_recorded.rs`).
+Status: done. `blut queue history` and `blut queue estimate`. CI replays a hand-built queue record; a record of real builds is still to come.
 
 ### #142
 
@@ -159,6 +159,9 @@ Status: done. `blut queue status`, `blut queue view`, the cockpit's Queue view (
   [`crates/blut-store-s3/README.md`](crates/blut-store-s3/README.md)). A GPU
   node on real devices through the ledger, and recovery across a real reboot,
   have not run either.
+- **Queue estimates on a real queue.** Checked live on one host with short
+  sleeps, at most 4.3 % off the remaining time (PR #171, commit `a391e62`). A
+  recorded queue of real builds has not been compared yet.
 - **Queue class on the mesh.** The submitter's class does not travel with an
   `ExecutionRequest`, so a mesh worker admits every stage in its own class
   (`batch` by default).
