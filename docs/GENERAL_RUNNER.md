@@ -465,9 +465,9 @@ runs without a shell; site-specific readings are `command` metrics, never engine
 code.
 
 Loading `broker.toml` rejects, naming the rule, an unknown key, an unknown
-metric, a wrong type, a duplicate name, an empty `argv` and `timeout_secs = 0`.
-A rule without `metric`, `cmp` or `limit` loads, but it is incomplete: every
-node is then refused with a message naming it, and `blut queue rules` fails.
+metric, a wrong type, a duplicate name, an empty `argv`, `timeout_secs = 0` and
+an incomplete rule: one without `metric`, `cmp` or `limit` fails to load with a
+message naming each missing key.
 
 `blut queue rules` (hidden until the release):
 

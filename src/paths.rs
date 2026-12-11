@@ -291,7 +291,19 @@ pub fn blut_home() -> PathBuf {
 /// Windows `%LOCALAPPDATA%\blut\admission`. Never `$XDG_RUNTIME_DIR`, and
 /// independent of [`state_root`]: one host has one admission ledger.
 pub fn admission_state_dir() -> Result<PathBuf> {
-    let dir = if let Some(dir) = std::env::var_os("BLUT_ADMISSION_DIR").filter(|v| !v.is_empty()) {
+    let dir = locate_admission_state_dir()?;
+    std::fs::create_dir_all(&dir).map_err(|source| TrainError::Io {
+        path: dir.clone(),
+        source,
+    })?;
+    Ok(dir)
+}
+
+/// Where [`admission_state_dir`] is, without creating it. For readers, which
+/// take a missing directory as empty state, so looking something up never
+/// creates the directory; only a write does.
+pub(crate) fn locate_admission_state_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("BLUT_ADMISSION_DIR").filter(|v| !v.is_empty()) {
         let dir = PathBuf::from(dir);
         if !dir.is_absolute() {
             return Err(TrainError::other(format!(
@@ -299,15 +311,9 @@ pub fn admission_state_dir() -> Result<PathBuf> {
                 dir.display()
             )));
         }
-        dir
-    } else {
-        default_admission_state_dir()?
-    };
-    std::fs::create_dir_all(&dir).map_err(|source| TrainError::Io {
-        path: dir.clone(),
-        source,
-    })?;
-    Ok(dir)
+        return Ok(dir);
+    }
+    default_admission_state_dir()
 }
 
 #[cfg(windows)]

@@ -392,16 +392,14 @@ fn no_rules_means_no_layer() {
 }
 
 #[test]
-fn an_incomplete_rule_refuses_every_node_naming_it() {
+fn an_incomplete_rule_fails_to_load_naming_the_missing_keys() {
     let _sandbox = Sandbox::with_config("[[rules]]\nname = \"load\"\nmetric = \"load1\"\n");
-    let cfg = blut::config::broker::load().unwrap();
-    let layer = rules::admission(&cfg).expect("an incomplete rule still makes a layer");
-    match layer.try_admit(&AdmissionQuery::new("job", 0, "stage"), &[]) {
-        HostVerdict::Refuse(message) => {
-            assert!(message.contains("rule `load` is incomplete"), "{message}")
-        }
-        other => panic!("expected a refusal, got {other:?}"),
-    }
+    let err = blut::config::broker::load().expect_err("an incomplete rule");
+    let message = err.to_string();
+    assert!(
+        message.contains("rule `load` is incomplete: missing `cmp`, `limit`"),
+        "{message}"
+    );
 }
 
 #[test]

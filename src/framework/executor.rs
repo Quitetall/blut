@@ -1588,6 +1588,23 @@ fn plan_requires_parallel(plan: &CompiledPlan, ctx: &ExecCtx) -> bool {
         || plan.has_condition_gates()
         || !plan.expansions().is_empty()
         || ctx.failure_policy == FailurePolicy::ContinueIndependent
+        || plan.nodes.iter().any(admission_sizes_node)
+}
+
+/// Whether admission, not plan order, should decide when `node` runs: it
+/// declares non-empty `needs`, or it is a command node (#137). The sequential
+/// executor would run such nodes one at a time even when the host has room
+/// for several.
+fn admission_sizes_node(node: &crate::framework::plan::PlanNode) -> bool {
+    use crate::commands::stage::{CommandGpuStage, CommandStage};
+    use crate::framework::stage::Stage;
+    let has_needs = node
+        .control
+        .needs
+        .as_ref()
+        .is_some_and(|needs| *needs != blut_types::admission::ResourceNeeds::default());
+    let name = node.stage.name();
+    has_needs || name == CommandStage::NAME || name == CommandGpuStage::NAME
 }
 
 fn auto_executor_mode(plan: &CompiledPlan, ctx: &ExecCtx) -> PreparedExecutorMode {
@@ -2173,6 +2190,17 @@ fn try_acquire_admission_from(
     try_in_process(request, resources, gpu_scheduler, memory, true).ok()
 }
 
+/// [`try_acquire_admission_from`] for the pipelined and speculative
+/// pre-acquire paths. A granted lease signals `NodeEnv::admission_notify`
+/// when it gives its permits back, as `acquire_admission`'s grants do, so a
+/// node waiting for those permits retries at once instead of at its next
+/// `ADMISSION_RETRY_TICK`.
+fn try_preacquire_admission(request: &AdmissionRequest, env: &NodeEnv) -> Option<AdmissionLease> {
+    let mut lease = try_acquire_admission_from(request, &env.resources, &env.gpu, &env.memory)?;
+    lease.released = Some(env.admission_notify.clone());
+    Some(lease)
+}
+
 /// Why one in-process try failed: the first part of the envelope that was
 /// not free, or a closed semaphore.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2428,9 +2456,9 @@ impl FusionAdmission {
 }
 
 /// How long a node short of in-process permits sleeps before it tries again
-/// when no lease release wakes it first. Leases taken by the speculative and
-/// pipelined pre-acquire paths (`try_acquire_admission_from`) do not signal
-/// their release, so this tick bounds how late a waiter notices them.
+/// when no lease release wakes it first. Every granted lease, the speculative
+/// and pipelined pre-acquired ones included (`try_preacquire_admission`),
+/// signals its release, so the tick is only a fallback.
 const ADMISSION_RETRY_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Admit one node: all of its in-process permits at once, then the host.
@@ -2440,7 +2468,8 @@ const ADMISSION_RETRY_TICK: std::time::Duration = std::time::Duration::from_secs
 ///    semaphores, GPU, memory; `try_in_process`). A miss takes nothing, so a
 ///    node never holds some permits while it waits for others, and two nodes
 ///    whose needs cross cannot deadlock. Each resource the node waits on is
-///    reported with one `StageBlocked` per wait.
+///    reported with one `StageBlocked` per wait; without a host layer, a node
+///    that reported one emits `StageAdmitted` (no grant) when it is granted.
 /// 2. Only with every in-process permit in hand is the host layer asked; the
 ///    node is filed with the host once, at its first ask. Admit: the host lease
 ///    joins the in-process lease and the node runs. Hold: the in-process
@@ -2473,6 +2502,7 @@ async fn acquire_admission(
         .map(|layer| HostAsk::new(layer, request, env, idx, stage_name));
     let mut blocked: HashSet<Resource> = HashSet::new();
     let mut gpu_checked = false;
+    let asked = Instant::now();
     loop {
         // Registered before the try, so a release between the try and the
         // wait below still wakes this node.
@@ -2484,6 +2514,19 @@ async fn acquire_admission(
             match try_in_process(request, &env.resources, &env.gpu, &env.memory, false) {
                 Ok(mut lease) => {
                     let Some(host) = host.as_mut() else {
+                        // A wait that reported `StageBlocked` ends here. Say so,
+                        // or status readers keep the node blocked until it ends.
+                        // With a host layer the host's own `StageAdmitted` or
+                        // `StageHeld` does this.
+                        if !blocked.is_empty() {
+                            env.status.emit(StageEvent::StageAdmitted {
+                                node_idx: idx,
+                                stage_name: stage_name.to_string(),
+                                waited_ms: u64::try_from(asked.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                                grant: None,
+                            });
+                        }
                         lease.released = Some(env.admission_notify.clone());
                         return Ok(lease);
                     };
@@ -5959,8 +6002,7 @@ fn try_prepare_pipeline_launch(
     if env.host_admission.is_some() {
         return Ok(PipelineLaunchDecision::ResolvedFallback(resolved_fallback()));
     }
-    let Some(lease) = try_acquire_admission_from(&combined, &env.resources, &env.gpu, &env.memory)
-    else {
+    let Some(lease) = try_preacquire_admission(&combined, env) else {
         return Ok(PipelineLaunchDecision::ResolvedFallback(resolved_fallback()));
     };
     let (emitter, receiver) = crate::framework::stage::pipeline_channel(
@@ -7643,12 +7685,7 @@ impl ParallelExecutor {
                             }
                             if !cache_cold {
                                 speculation.insert(target, SpeculationState::Declined);
-                            } else if let Some(lease) = try_acquire_admission_from(
-                                &request,
-                                &env.resources,
-                                env.gpu.as_ref(),
-                                &env.memory,
-                            ) {
+                            } else if let Some(lease) = try_preacquire_admission(&request, &env) {
                                 let scratch_root = env.job_dir.join(".speculation").join(format!(
                                     "{target}-{}-{}",
                                     key.to_hex(),
@@ -8938,6 +8975,9 @@ fn map_element_logical(parent_logical: &ContentHash, i: usize) -> ContentHash {
 #[cfg(test)]
 #[path = "executor_tests_fnd.rs"]
 mod executor_tests_fnd;
+#[cfg(test)]
+#[path = "executor_tests_fnd_fix.rs"]
+mod executor_tests_fnd_fix;
 #[cfg(test)]
 #[path = "executor_tests_gr137.rs"]
 mod executor_tests_gr137;

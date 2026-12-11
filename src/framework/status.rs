@@ -186,7 +186,9 @@ pub enum StageEvent {
         hold: Vec<blut_types::admission::HoldReason>,
     },
     /// Host admission admitted the node after `waited_ms` (general runner,
-    /// #138). `grant` is what the host granted, when it says.
+    /// #138). `grant` is what the host granted, when it says. Also emitted,
+    /// with no `grant`, when an in-process wait that reported `StageBlocked`
+    /// ends without a host layer.
     StageAdmitted {
         node_idx: u32,
         stage_name: String,

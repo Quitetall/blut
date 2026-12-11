@@ -78,7 +78,7 @@ pub fn admission(cfg: &BrokerConfig) -> Option<Arc<dyn HostAdmission>> {
 /// leases by admission time. A read-only scan: nothing is collected or
 /// locked for longer than a liveness probe.
 pub fn queue_entries() -> Result<Vec<QueueEntry>> {
-    let dir = crate::paths::admission_state_dir()?;
+    let dir = crate::paths::locate_admission_state_dir()?;
     let cfg = crate::config::broker::load()?;
     let policy = Policy::from_config(&cfg.queue);
     let boot = crate::host_identity::boot_id();
@@ -108,7 +108,7 @@ pub fn pool_usage() -> Result<Vec<PoolUsage>> {
     if cfg.pools.is_empty() {
         return Ok(Vec::new());
     }
-    let dir = crate::paths::admission_state_dir()?;
+    let dir = crate::paths::locate_admission_state_dir()?;
     let boot = crate::host_identity::boot_id();
     let scan = Scan::read(&dir, boot.as_deref());
     let mut out = Vec::new();

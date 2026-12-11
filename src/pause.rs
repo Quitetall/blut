@@ -132,7 +132,7 @@ fn job_pause_dir(job_id: &str) -> Result<PathBuf> {
     if !valid_job_id(job_id) {
         return Err(TrainError::other(format!("not a job id: {job_id:?}")));
     }
-    Ok(crate::paths::admission_state_dir()?
+    Ok(crate::paths::locate_admission_state_dir()?
         .join(PAUSE_DIR)
         .join(job_id))
 }
@@ -228,7 +228,7 @@ pub fn is_paused(job_id: &str, node: u32) -> bool {
 
 /// Every paused node of every job, ordered by job and node.
 pub fn list_all() -> Result<Vec<PausedNode>> {
-    let root = crate::paths::admission_state_dir()?.join(PAUSE_DIR);
+    let root = crate::paths::locate_admission_state_dir()?.join(PAUSE_DIR);
     let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
