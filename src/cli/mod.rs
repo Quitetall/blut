@@ -3440,6 +3440,8 @@ fn run_cache_cmd(cmd: CacheCommand) -> Result<()> {
             let cap_bytes = (cap_gb * 1024.0 * 1024.0 * 1024.0) as u64;
             let protected = crate::exp::retention::protected_content_ids()
                 .context("find the checkpoints experiments still need")?;
+            let snapshots = crate::exp::retention::protected_snapshot_ids()
+                .context("find the code snapshots experiments still need")?;
             let report =
                 crate::framework::cache::lru_prune_protected(&global, cap_bytes, &protected)
                     .with_context(|| format!("lru_prune {}", global.display()))?;
@@ -3455,8 +3457,6 @@ fn run_cache_cmd(cmd: CacheCommand) -> Result<()> {
                     human_bytes(report.kept_protected_bytes),
                 );
             }
-            let snapshots = crate::exp::retention::protected_snapshot_ids()
-                .context("find the code snapshots experiments still need")?;
             let freed =
                 crate::snapshot::code::prune_unprotected(&snapshots, CODE_SNAPSHOT_MAX_AGE)?;
             if freed > 0 {
