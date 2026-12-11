@@ -16,8 +16,15 @@
 //!
 //! A plan node's slice and CPU and IO caps (`containment::node_caps`, #138)
 //! go on the same transient `.service` unit: `--slice=`, `-p CPUQuota=`,
-//! `-p CPUWeight=` and `-p IOWeight=`. systemd enforces them; BLUT writes no
-//! cgroup files. `systemd_run_argv` builds the whole command line.
+//! `-p CPUWeight=` and `-p IOWeight=`. So do its class's settings (0.4,
+//! docs/HOST_SCHEDULING.md section S1a): `-p CPUWeight=idle` (`CPUWeight=1`
+//! before systemd 252, with a warning), `-p OOMScoreAdjust=` and
+//! `-p OOMPolicy=`. systemd enforces them; BLUT writes no cgroup files.
+//! `systemd_run_argv` builds the whole command line.
+//!
+//! BLUT owns these transient units, so setting their properties needs no
+//! one's consent. CPU weights and `cpu.idle` are work-conserving: an idle
+//! unit gets every CPU nothing else wants.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -25,6 +32,7 @@ use std::sync::OnceLock;
 
 use super::memsize::{parse_memory_peak_line, parse_unit_result_oom, resolve_mem_knob};
 use super::{Availability, CapSpec, Containment, PeakSource, TeardownHandle, WrappedRun};
+use crate::config::broker::classes::OomPolicy;
 use crate::error::{Result, TrainError};
 
 #[derive(Debug, Default)]
@@ -94,6 +102,15 @@ pub(crate) const EXPAND_ENVIRONMENT_SINCE: u32 = 254;
 /// Whether this systemd-run can pass a service's arguments unexpanded.
 pub(crate) fn expansion_can_be_disabled() -> bool {
     systemd_run_version().is_some_and(|v| v >= EXPAND_ENVIRONMENT_SINCE)
+}
+
+/// The first systemd release that takes `CPUWeight=idle`.
+pub(crate) const CPU_WEIGHT_IDLE_SINCE: u32 = 252;
+
+/// Whether systemd-run `version` takes `CPUWeight=idle`. An unknown version
+/// does not: `CPUWeight=1` is what every release takes.
+pub(crate) fn cpu_idle_supported(version: Option<u32>) -> bool {
+    version.is_some_and(|v| v >= CPU_WEIGHT_IDLE_SINCE)
 }
 
 /// An argument that survives `ExecStart=` expansion unchanged: every `$`
@@ -221,15 +238,18 @@ impl SystemdCgroup {
         if program.as_os_str().is_empty() {
             return Err(TrainError::other("systemd wrap: empty program"));
         }
-        check_unit_caps(caps)?;
+        let version = systemd_run_version();
+        for note in unit_preflight(caps, version, user_manager_oom_score_adjust)? {
+            tracing::warn!("{unit}: {note}");
+        }
         // Resolve each cgroup knob: TYPED bytes (wins) → env → default. The
         // typed field is the load-bearing transport — it MUST NOT travel via
         // the child env (`--setenv`, dead for the `-p MemoryMax=` param).
-        let mem_max = resolve_mem_knob(caps.mem_max, "MEMMAX", "44G");
-        let mem_high = resolve_mem_knob(caps.mem_high, "MEMHIGH", "40G");
+        let mem_max = mem_knob(caps.mem_max, "MEMMAX", "44G");
+        let mem_high = mem_knob(caps.mem_high, "MEMHIGH", "40G");
         // A SMALL swap ceiling (default 2G) so a residual overshoot OOM-kills
         // the UNIT fast instead of thrashing host swap.
-        let swap_max = resolve_mem_knob(caps.swap_max, "SWAPMAX", "2G");
+        let swap_max = mem_knob(caps.swap_max, "SWAPMAX", "2G");
         // PATH + HOME are forwarded too: the --user manager's environment is
         // minimal otherwise.
         let home_and_path: Vec<(&str, String)> = ["PATH", "HOME"]
@@ -249,6 +269,7 @@ impl SystemdCgroup {
             env,
             env_by_name,
             verbatim: expansion_can_be_disabled(),
+            cpu_idle_supported: cpu_idle_supported(version),
             program,
             args,
         });
@@ -268,6 +289,126 @@ impl SystemdCgroup {
             peak_source: PeakSource::StderrLine,
             teardown: TeardownHandle::default(),
         })
+    }
+}
+
+/// [`resolve_mem_knob`], with `u64::MAX` bytes as systemd's `infinity`.
+fn mem_knob(typed: Option<u64>, env_key: &str, default: &str) -> String {
+    match typed {
+        Some(u64::MAX) => "infinity".to_string(),
+        typed => resolve_mem_knob(typed, env_key, default),
+    }
+}
+
+/// What is checked before a unit is started from `caps`, on systemd-run
+/// `version` with the user manager's `OOMScoreAdjust=` from `oom_floor`
+/// (read only when `caps` sets one): [`check_unit_caps`], then
+/// [`check_oom_floor`]. Ok holds the warnings to print: an `OOMScoreAdjust=`
+/// that could not be checked, and an idle CPU weight this systemd-run cannot
+/// set ([`cpu_idle_note`]).
+pub(crate) fn unit_preflight(
+    caps: &CapSpec,
+    version: Option<u32>,
+    oom_floor: impl FnOnce() -> std::result::Result<i32, String>,
+) -> Result<Vec<String>> {
+    check_unit_caps(caps)?;
+    let mut notes = Vec::new();
+    if let Some(adjust) = caps.oom_score_adjust {
+        notes.extend(check_oom_floor(adjust, &oom_floor())?);
+    }
+    notes.extend(cpu_idle_note(caps, version));
+    Ok(notes)
+}
+
+/// The warning for an idle CPU weight on a systemd-run `version` that
+/// cannot set one ([`CPU_WEIGHT_IDLE_SINCE`]): the unit gets `CPUWeight=1`.
+pub(crate) fn cpu_idle_note(caps: &CapSpec, version: Option<u32>) -> Option<String> {
+    (caps.cpu_idle && !cpu_idle_supported(version)).then(|| {
+        let version = version.map_or_else(|| "of unknown version".to_string(), |v| v.to_string());
+        format!(
+            "systemd-run {version} is older than {CPU_WEIGHT_IDLE_SINCE}, which takes \
+             CPUWeight=idle; the unit gets CPUWeight=1, the lowest weight, which still \
+             competes with the desktop"
+        )
+    })
+}
+
+/// The user manager's own `OOMScoreAdjust=`, from `systemctl show
+/// user@<uid>.service` ([`crate::jobs::systemctl_command`], so
+/// `$BLUT_SYSTEMCTL` in tests), read once per process. An unprivileged
+/// manager cannot give a unit less than this: Linux keeps a process's
+/// `oom_score_adj` at or above the `oom_score_adj_min` it started with.
+/// Err says why it could not be read.
+pub(crate) fn user_manager_oom_score_adjust() -> std::result::Result<i32, String> {
+    static FLOOR: OnceLock<std::result::Result<i32, String>> = OnceLock::new();
+    FLOOR
+        .get_or_init(|| read_user_manager_oom_score_adjust(crate::jobs::systemctl_command()))
+        .clone()
+}
+
+/// [`user_manager_oom_score_adjust`], uncached, through `systemctl`.
+fn read_user_manager_oom_score_adjust(
+    mut systemctl: std::process::Command,
+) -> std::result::Result<i32, String> {
+    let uid = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| parse_real_uid(&status))
+        .ok_or("this process's uid is not in /proc/self/status")?;
+    let unit = format!("user@{uid}.service");
+    let out = systemctl
+        .args(["show", "-p", "OOMScoreAdjust", "--", &unit])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("`systemctl show {unit}` did not run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("`systemctl show {unit}` failed ({})", out.status));
+    }
+    parse_oom_score_adjust(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| format!("`systemctl show {unit}` printed no OOMScoreAdjust"))
+}
+
+/// The real uid in a `/proc/<pid>/status` text (`Uid:` real, effective,
+/// saved, filesystem).
+fn parse_real_uid(status: &str) -> Option<u32> {
+    status.lines().find_map(|line| {
+        line.strip_prefix("Uid:")?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
+/// `N` of an `OOMScoreAdjust=N` line in `systemctl show` output.
+fn parse_oom_score_adjust(text: &str) -> Option<i32> {
+    text.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("OOMScoreAdjust=")?
+            .trim()
+            .parse()
+            .ok()
+    })
+}
+
+/// Refuse an `OOMScoreAdjust=` below the user manager's own (`floor`),
+/// naming both: systemd would refuse the unit or run it at the manager's
+/// value, and either way the class's setting would not hold. A floor that
+/// could not be read is a warning (Ok with it), not a refusal.
+pub(crate) fn check_oom_floor(
+    adjust: u16,
+    floor: &std::result::Result<i32, String>,
+) -> Result<Option<String>> {
+    match floor {
+        Ok(floor) if i32::from(adjust) < *floor => Err(TrainError::other(format!(
+            "systemd containment: OOMScoreAdjust={adjust} is below {floor}, the user \
+             manager's own OOMScoreAdjust; an unprivileged manager cannot give a unit less \
+             than its own. Set the class's oom_score_adjust to {floor} or more"
+        ))),
+        Ok(_) => Ok(None),
+        Err(why) => Ok(Some(format!(
+            "OOMScoreAdjust={adjust} is not checked against the user manager's own: {why}"
+        ))),
     }
 }
 
@@ -301,6 +442,9 @@ pub(crate) struct SystemdRun<'a> {
     /// Whether `--expand-environment=no` is available
     /// ([`EXPAND_ENVIRONMENT_SINCE`]).
     pub(crate) verbatim: bool,
+    /// Whether `CPUWeight=idle` is available ([`CPU_WEIGHT_IDLE_SINCE`]);
+    /// without it an idle unit gets `CPUWeight=1`.
+    pub(crate) cpu_idle_supported: bool,
     /// The program the service runs.
     pub(crate) program: &'a Path,
     /// The program's arguments.
@@ -310,10 +454,12 @@ pub(crate) struct SystemdRun<'a> {
 /// The `systemd-run` arguments (after the program name) for `run`.
 ///
 /// The unit is a transient `.service`, the form `jobs::live_systemd_units`
-/// queries. `--slice=` and the `CPUQuota=`, `CPUWeight=` and `IOWeight=`
-/// properties appear only when `run.caps` sets them, so a run without them
-/// gets exactly the arguments it got before they existed. The caller checks
-/// `run.caps` with [`check_unit_caps`] first.
+/// queries. `--slice=` and the `CPUQuota=`, `CPUWeight=`, `IOWeight=`,
+/// `OOMScoreAdjust=` and `OOMPolicy=` properties appear only when `run.caps`
+/// sets them, so a run without them gets exactly the arguments it got before
+/// they existed. An idle CPU weight is `CPUWeight=idle`, or `CPUWeight=1`
+/// where `run.cpu_idle_supported` is false. The caller checks `run.caps` with
+/// [`check_unit_caps`] first.
 ///
 /// Where `run.env_by_name`, a variable goes on the command line by name only
 /// and the caller puts its value on the client's environment: a command line
@@ -339,11 +485,23 @@ pub(crate) fn systemd_run_argv(run: &SystemdRun<'_>) -> Vec<OsString> {
     if let Some(pct) = run.caps.cpu_quota_pct {
         properties.push(format!("CPUQuota={pct}%"));
     }
-    if let Some(weight) = run.caps.cpu_weight {
+    if run.caps.cpu_idle {
+        properties.push(if run.cpu_idle_supported {
+            "CPUWeight=idle".to_string()
+        } else {
+            "CPUWeight=1".to_string()
+        });
+    } else if let Some(weight) = run.caps.cpu_weight {
         properties.push(format!("CPUWeight={weight}"));
     }
     if let Some(weight) = run.caps.io_weight {
         properties.push(format!("IOWeight={weight}"));
+    }
+    if let Some(adjust) = run.caps.oom_score_adjust {
+        properties.push(format!("OOMScoreAdjust={adjust}"));
+    }
+    if let Some(policy) = run.caps.oom_policy {
+        properties.push(format!("OOMPolicy={}", oom_policy_name(policy)));
     }
     for property in properties {
         argv.push("-p".into());
@@ -390,12 +548,26 @@ pub(crate) fn systemd_run_argv(run: &SystemdRun<'_>) -> Vec<OsString> {
     argv
 }
 
+/// `OOMPolicy=`'s value for `policy`.
+fn oom_policy_name(policy: OomPolicy) -> &'static str {
+    match policy {
+        OomPolicy::Kill => "kill",
+        OomPolicy::Stop => "stop",
+        OomPolicy::Continue => "continue",
+    }
+}
+
 /// The largest weight systemd accepts for `CPUWeight=` and `IOWeight=`.
 const MAX_UNIT_WEIGHT: u64 = 10_000;
 
+/// The largest `OOMScoreAdjust=` (the kernel's `oom_score_adj` range ends
+/// there). BLUT sets none below 0: an unprivileged user manager cannot.
+const MAX_OOM_SCORE_ADJUST: u16 = 1000;
+
 /// Refuse caps that systemd would reject or misread: a slice that is not a
 /// slice unit name ([`valid_slice_name`]), a CPU or IO weight outside
-/// 1..=10000, or a 0 % CPU quota.
+/// 1..=10000, the idle CPU weight together with a numeric one, an
+/// `OOMScoreAdjust=` outside 0..=1000, or a 0 % CPU quota.
 pub(crate) fn check_unit_caps(caps: &CapSpec) -> Result<()> {
     if let Some(slice) = &caps.slice
         && !valid_slice_name(slice)
@@ -413,6 +585,21 @@ pub(crate) fn check_unit_caps(caps: &CapSpec) -> Result<()> {
                 "systemd containment: {name}={w} is outside 1..={MAX_UNIT_WEIGHT}"
             )));
         }
+    }
+    if caps.cpu_idle
+        && let Some(weight) = caps.cpu_weight
+    {
+        return Err(TrainError::other(format!(
+            "systemd containment: CPUWeight=idle and CPUWeight={weight} are both set; \
+             a unit takes one"
+        )));
+    }
+    if let Some(adjust) = caps.oom_score_adjust
+        && adjust > MAX_OOM_SCORE_ADJUST
+    {
+        return Err(TrainError::other(format!(
+            "systemd containment: OOMScoreAdjust={adjust} is outside 0..={MAX_OOM_SCORE_ADJUST}"
+        )));
     }
     if caps.cpu_quota_pct == Some(0) {
         return Err(TrainError::other(
@@ -442,6 +629,12 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    use blut_types::admission::QueueClass;
+
+    use crate::config::broker::BrokerConfig;
+    use crate::config::broker::classes::class_settings_for;
+    use crate::jobs::NodeScope;
+
     const GIB: u64 = 1024 * 1024 * 1024;
 
     /// `systemd_run_argv` for a fixed run: unit `blut-job-stage-7-1` in
@@ -469,6 +662,7 @@ mod tests {
             env: &env,
             env_by_name,
             verbatim,
+            cpu_idle_supported: true,
             program: Path::new("python3"),
             args: &args,
         })
@@ -828,5 +1022,366 @@ mod tests {
             Some(4 * 1024 * 1024 * 1024)
         );
         assert_eq!(be.parse_peak("nope"), None);
+    }
+
+    // ── Per-class settings (S1a) ────────────────────────────────────────
+
+    /// Class tables for the goldens (fixtures: the engine ships no values).
+    /// `interactive` has none.
+    const CLASS_TABLES: &str = r#"
+[queue.class.ci]
+cpu_weight = 200
+oom_score_adjust = 400
+
+[queue.class.batch]
+cpu_weight = "idle"
+oom_score_adjust = 700
+oom_policy = "kill"
+cpu_quota_from_needs = false
+"#;
+
+    /// The caps of a `cpu=4,ram=8G` node of `class` under [`CLASS_TABLES`],
+    /// from the launcher's default 44G/40G/12G.
+    fn class_caps(class: QueueClass) -> CapSpec {
+        let cfg: BrokerConfig = toml::from_str(CLASS_TABLES).unwrap();
+        let scope = NodeScope::new(3, class)
+            .with_needs(Some("cpu=4,ram=8G".parse().unwrap()))
+            .with_class_settings(class_settings_for(&cfg, class));
+        let base = CapSpec::new()
+            .with_mem_max(Some(44 * GIB))
+            .with_mem_high(Some(40 * GIB))
+            .with_swap_max(Some(12 * GIB));
+        crate::containment::node_caps::apply_node_scope(base, Some(&scope), "systemd").unwrap()
+    }
+
+    /// `systemd_run_argv` for `caps` as systemd-run `version` would get it
+    /// from `wrap_described`: the memory knobs resolved from the caps, and
+    /// what `version` can do. No environment, no description.
+    fn argv_on(caps: &CapSpec, version: u32) -> Vec<String> {
+        let mem_max = mem_knob(caps.mem_max, "MEMMAX", "44G");
+        let mem_high = mem_knob(caps.mem_high, "MEMHIGH", "40G");
+        let swap_max = mem_knob(caps.swap_max, "SWAPMAX", "2G");
+        systemd_run_argv(&SystemdRun {
+            unit: "blut-job-stage-7-1",
+            cwd: Path::new("/tmp/job"),
+            description: None,
+            mem_max: &mem_max,
+            mem_high: &mem_high,
+            swap_max: &swap_max,
+            caps,
+            home_and_path: &[],
+            env: &[],
+            env_by_name: version >= SETENV_BY_NAME_SINCE,
+            verbatim: version >= EXPAND_ENVIRONMENT_SINCE,
+            cpu_idle_supported: cpu_idle_supported(Some(version)),
+            program: Path::new("python3"),
+            args: &["train.py".to_string()],
+        })
+        .into_iter()
+        .map(|a| a.into_string().unwrap())
+        .collect()
+    }
+
+    /// The start of every golden below: the unit and its memory properties.
+    const HEAD: [&str; 15] = [
+        "--user",
+        "--pipe",
+        "--wait",
+        "--collect",
+        "--unit=blut-job-stage-7-1",
+        "-p",
+        "MemoryAccounting=yes",
+        "-p",
+        "MemoryMax=8G",
+        "-p",
+        "MemoryHigh=40G",
+        "-p",
+        "MemorySwapMax=12G",
+        "-p",
+        "TimeoutStopSec=10s",
+    ];
+
+    fn golden(properties: &[&str], tail: &[&str]) -> Vec<String> {
+        let mut argv: Vec<String> = HEAD.iter().map(|a| a.to_string()).collect();
+        for property in properties {
+            argv.push("-p".into());
+            argv.push(property.to_string());
+        }
+        argv.extend(tail.iter().map(|a| a.to_string()));
+        argv
+    }
+
+    const TAIL_262: [&str; 5] = [
+        "--working-directory=/tmp/job",
+        "--expand-environment=no",
+        "--",
+        "python3",
+        "train.py",
+    ];
+
+    #[test]
+    fn class_goldens_on_systemd_262() {
+        assert_eq!(
+            argv_on(&class_caps(QueueClass::Batch), 262),
+            golden(
+                &["CPUWeight=idle", "OOMScoreAdjust=700", "OOMPolicy=kill"],
+                &TAIL_262
+            )
+        );
+        assert_eq!(
+            argv_on(&class_caps(QueueClass::Ci), 262),
+            golden(
+                &["CPUQuota=400%", "CPUWeight=200", "OOMScoreAdjust=400"],
+                &TAIL_262
+            )
+        );
+        // No table: the 0.3 mapping, nothing new on the command line.
+        assert_eq!(
+            argv_on(&class_caps(QueueClass::Interactive), 262),
+            golden(&["CPUQuota=400%"], &TAIL_262)
+        );
+        // 262 sets the idle weight with no warning.
+        let caps = class_caps(QueueClass::Batch);
+        assert_eq!(
+            unit_preflight(&caps, Some(262), || Ok(100)).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn before_252_idle_is_cpu_weight_1_with_a_note() {
+        let caps = class_caps(QueueClass::Batch);
+        assert_eq!(
+            argv_on(&caps, 251),
+            golden(
+                &["CPUWeight=1", "OOMScoreAdjust=700", "OOMPolicy=kill"],
+                &["--working-directory=/tmp/job", "--", "python3", "train.py"]
+            )
+        );
+        assert_eq!(
+            unit_preflight(&caps, Some(251), || Ok(100)).unwrap(),
+            [
+                "systemd-run 251 is older than 252, which takes CPUWeight=idle; the unit gets \
+              CPUWeight=1, the lowest weight, which still competes with the desktop"
+            ]
+        );
+        // An unknown version is treated the same way.
+        let notes = unit_preflight(&caps, None, || Ok(100)).unwrap();
+        assert!(
+            notes.len() == 1 && notes[0].starts_with("systemd-run of unknown version"),
+            "{notes:?}"
+        );
+        assert!(!cpu_idle_supported(None) && cpu_idle_supported(Some(252)));
+        // No idle weight, no note.
+        assert!(cpu_idle_note(&class_caps(QueueClass::Ci), Some(200)).is_none());
+    }
+
+    #[test]
+    fn idle_with_a_numeric_weight_and_oom_scores_above_1000_are_refused() {
+        let idle_and_weight = CapSpec::new().with_cpu_idle(true).with_cpu_weight(Some(50));
+        let err = check_unit_caps(&idle_and_weight).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "systemd containment: CPUWeight=idle and CPUWeight=50 are both set; a unit takes one"
+        );
+        let err = check_unit_caps(&CapSpec::new().with_oom_score_adjust(Some(1001)))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "systemd containment: OOMScoreAdjust=1001 is outside 0..=1000"
+        );
+        // -1 cannot be built: the field is a u16, and `broker.toml` refuses a
+        // negative value at parse (tests/class_caps.rs).
+        for ok in [
+            CapSpec::new().with_cpu_idle(true),
+            CapSpec::new().with_oom_score_adjust(Some(0)),
+            CapSpec::new().with_oom_score_adjust(Some(1000)),
+        ] {
+            check_unit_caps(&ok).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+        }
+        // A launch checks before it builds anything (no floor is read: the
+        // refusal comes first).
+        for caps in [
+            idle_and_weight,
+            CapSpec::new().with_oom_score_adjust(Some(1001)),
+        ] {
+            assert!(
+                SystemdCgroup
+                    .wrap_command(
+                        Path::new("sleep"),
+                        &["1".into()],
+                        Path::new("/tmp/job"),
+                        &[],
+                        "blut-job-stage",
+                        &caps,
+                    )
+                    .is_err(),
+                "{caps:?} accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn oom_policies_render_by_name() {
+        for (policy, name) in [
+            (OomPolicy::Kill, "OOMPolicy=kill"),
+            (OomPolicy::Stop, "OOMPolicy=stop"),
+            (OomPolicy::Continue, "OOMPolicy=continue"),
+        ] {
+            let argv = argv_on(&CapSpec::new().with_oom_policy(Some(policy)), 262);
+            let at = argv.iter().position(|a| a == name).expect(name);
+            assert_eq!(argv[at - 1], "-p");
+        }
+    }
+
+    #[test]
+    fn infinity_is_rendered_by_name() {
+        assert_eq!(mem_knob(Some(u64::MAX), "MEMHIGH", "40G"), "infinity");
+        assert_eq!(mem_knob(Some(16 * GIB), "MEMHIGH", "40G"), "16G");
+    }
+
+    /// Sets `BLUT_SYSTEMCTL` under the crate's env lock; restores it on drop.
+    struct SystemctlShim {
+        dir: tempfile::TempDir,
+        saved: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl SystemctlShim {
+        fn new() -> Self {
+            let lock = crate::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                saved: std::env::var_os("BLUT_SYSTEMCTL"),
+                _lock: lock,
+            }
+        }
+
+        /// Make `$BLUT_SYSTEMCTL` a script running `body`, which may log its
+        /// arguments to `$0.args`.
+        fn answer(&self, name: &str, body: &str) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let script = self.dir.path().join(name);
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\nprintf '%s ' \"$@\" > \"$0.args\"\n{body}\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // SAFETY: TEST_ENV_LOCK is held; restored on drop.
+            unsafe { std::env::set_var("BLUT_SYSTEMCTL", &script) };
+        }
+
+        fn args(&self, name: &str) -> String {
+            std::fs::read_to_string(self.dir.path().join(format!("{name}.args"))).unwrap()
+        }
+    }
+
+    impl Drop for SystemctlShim {
+        fn drop(&mut self) {
+            // SAFETY: TEST_ENV_LOCK is still held.
+            unsafe {
+                match self.saved.take() {
+                    Some(v) => std::env::set_var("BLUT_SYSTEMCTL", v),
+                    None => std::env::remove_var("BLUT_SYSTEMCTL"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_class_below_the_user_managers_oom_score_adjust_is_refused() {
+        let shim = SystemctlShim::new();
+        shim.answer("answers", "echo OOMScoreAdjust=100");
+        let floor = read_user_manager_oom_score_adjust(crate::jobs::systemctl_command());
+        assert_eq!(floor, Ok(100));
+        let uid = parse_real_uid(&std::fs::read_to_string("/proc/self/status").unwrap()).unwrap();
+        assert_eq!(
+            shim.args("answers"),
+            format!("show -p OOMScoreAdjust -- user@{uid}.service ")
+        );
+        let caps = |adjust| CapSpec::new().with_oom_score_adjust(Some(adjust));
+        let err = unit_preflight(&caps(50), Some(262), || floor.clone())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "systemd containment: OOMScoreAdjust=50 is below 100, the user manager's own \
+             OOMScoreAdjust; an unprivileged manager cannot give a unit less than its own. Set \
+             the class's oom_score_adjust to 100 or more"
+        );
+        for adjust in [100, 400, 1000] {
+            assert_eq!(
+                unit_preflight(&caps(adjust), Some(262), || floor.clone()).unwrap(),
+                Vec::<String>::new(),
+                "{adjust}"
+            );
+        }
+        // No OOMScoreAdjust: the floor is never read.
+        unit_preflight(
+            &CapSpec::new(),
+            Some(262),
+            || -> std::result::Result<i32, String> {
+                panic!("read the floor with no OOMScoreAdjust")
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_oom_floor_is_a_warning_not_a_refusal() {
+        let shim = SystemctlShim::new();
+        let mut whys = Vec::new();
+        for (name, body) in [
+            ("fails", "exit 1"),
+            ("silent", "echo Id=user@1000.service"),
+            ("garbled", "echo OOMScoreAdjust=lots"),
+        ] {
+            shim.answer(name, body);
+            let floor = read_user_manager_oom_score_adjust(crate::jobs::systemctl_command());
+            let why = floor.clone().expect_err(name);
+            let notes = unit_preflight(
+                &CapSpec::new().with_oom_score_adjust(Some(50)),
+                Some(262),
+                || floor,
+            )
+            .unwrap_or_else(|e| panic!("{name}: refused: {e}"));
+            assert_eq!(
+                notes,
+                [format!(
+                    "OOMScoreAdjust=50 is not checked against the user manager's own: {why}"
+                )],
+                "{name}"
+            );
+            whys.push(why);
+        }
+        assert!(whys[0].contains("failed"), "{}", whys[0]);
+        assert!(
+            whys[1].ends_with("printed no OOMScoreAdjust"),
+            "{}",
+            whys[1]
+        );
+        let missing = std::process::Command::new(shim.dir.path().join("no-such-systemctl"));
+        let why = read_user_manager_oom_score_adjust(missing).unwrap_err();
+        assert!(why.contains("did not run"), "{why}");
+    }
+
+    #[test]
+    fn systemctl_show_and_status_lines_parse() {
+        assert_eq!(parse_oom_score_adjust("OOMScoreAdjust=100\n"), Some(100));
+        assert_eq!(
+            parse_oom_score_adjust("Id=x\nOOMScoreAdjust=-50\n"),
+            Some(-50)
+        );
+        assert_eq!(parse_oom_score_adjust("OOMScoreAdjust=\n"), None);
+        assert_eq!(parse_oom_score_adjust(""), None);
+        assert_eq!(
+            parse_real_uid("Name:\tx\nUid:\t1000\t1001\t1002\t1003\n"),
+            Some(1000)
+        );
+        assert_eq!(parse_real_uid("Gid:\t5\n"), None);
     }
 }
