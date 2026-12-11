@@ -1217,6 +1217,10 @@ finite input gives what it gave before.
 
 ### EX-tui
 
+No public items: the Experiments view is internal to `blut-tui` and reads
+`exp::view` and `exp::render`. `blut_tui::check` (`blut tui --check`) now also
+draws its three levels from a built-in sample.
+
 ### EX-web
 
 ### EX-sdk-track

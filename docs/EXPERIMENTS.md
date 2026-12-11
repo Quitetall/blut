@@ -1299,7 +1299,62 @@ To be written by EX-trial.
 
 ### EX-tui: TUI
 
-To be written by EX-tui.
+`blut-tui` has an Experiments view, opened with `E` from the console and from a
+cookbook's cockpit. It is read only: it shows what `exp::view` returns, with the
+cells `exp::render` prints for the CLI, and nothing in it promotes, rejects or
+cancels. blut-tui does not link `blut-types`, so, as in the Queue view, each
+view is taken in its JSON form and read back with its type fixed by the
+`render` function that prints it.
+
+Three levels, walked down with Enter and up with Esc or `b`:
+
+1. **List**: the cells of `blut exp list`: name, tenant, model, champion (`!`
+   when the registry's `@champion` is not the recorded champion, `ext` when it
+   moved outside `blut exp`), arms, live trials, the last verdict (its label
+   carries the level, `(stale)` once the champion moved) and the policy. Under
+   the table, the selected experiment's last verdict in words and what `!` and
+   `ext` mean.
+2. **Board**: the lines `blut exp board` prints above its table, then its rows
+   (`render::rows`), with a SEEDS column in front: an arm's trials as one glyph
+   each, ● scored, ◐ running, ○ queued, ✕ failed, ■ stopped (`* o . x #` when
+   the terminal is ASCII only), and a trial's own glyph on its row. The selected
+   trial shows its holds by name (`presence.cpu`, `fair.cap`, …) and its job.
+3. **Detail** of one arm: its rows of the verdict table (`render::verdict_rows`),
+   a chart of its training curves beside the champion arm's (`exp::view::curves`;
+   champion seeds dim, challenger seeds coloured, a legend naming each seed and
+   whether it is live), and the commands that act on the arm (`render::FOOTER`
+   with the names filled in). Braille points, or `.` for the champion and `*`
+   for the challenger when the terminal is ASCII only. A window too small for a
+   chart shows the curves as `blut exp curves` prints them.
+
+| Key | Where | Does |
+|---|---|---|
+| `E` | console, cockpit, any view | open the Experiments view where it was left |
+| Enter | list, board | open the experiment's board, the arm's detail |
+| Esc, `b` | every level | detail to board, board to list, list to the view `E` came from |
+| ↑↓, `j`, `k` | list, board; detail | select; the previous or next arm |
+| `m` | detail | the next metric of the curves |
+| `s` | detail | each side's mean over its seeds, or every seed |
+| `r` | every level | read again now, curves and verdicts included |
+| `Q` | board, detail | the Queue view with the selected trial's job selected (finished jobs shown when it ended) |
+| `L`, `G`, `M` | board, detail | that job's log, DAG and metrics; Esc or `b` there come back |
+
+On an arm row, `Q`, `L`, `G` and `M` take the arm's trial that runs or waits,
+else its last trial with a job. The mean is drawn at every step any seed of the
+side has, each seed read linearly between its points and only within its own
+first and last step; it is a way to look at the curves, not a statistic.
+
+**Refresh.** While the view is shown, every refresh tick (1.5 s) reads the list,
+or the open board. Curves are read on opening an arm and on `r`; after that at
+most every 5 s, only while a trial of the arm or of the champion's arm is live
+(a live series, or a running or paused trial on the board), and only when a live
+job's `status.jsonl` changed length or modification time since the last read.
+Verdicts are read on opening an arm, on `r`, and when the arm's verdict cell on
+the board changes. Nothing is read while another view is shown. A failed read
+keeps what the last good one showed and says why.
+
+`blut tui --check` draws every level from a sample built into the binary and
+reads no ledger.
 
 ### EX-web: web pages
 

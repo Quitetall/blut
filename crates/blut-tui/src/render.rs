@@ -49,6 +49,7 @@ pub(super) fn draw(f: &mut Frame<'_>, app: &mut App) {
         View::Catalog => draw_catalog(f, body, app),
         View::Reset => draw_reset(f, body, app),
         View::Queue => super::queue_view::draw(f, body, app),
+        View::Experiments => super::exp_view::draw(f, body, app),
     }
     draw_status(f, outer[1], app);
     draw_overlay(f, app);
@@ -1274,10 +1275,10 @@ pub(super) fn truncate(s: &str, max: usize) -> String {
 pub(super) fn draw_status(f: &mut Frame<'_>, area: Rect, app: &App) {
     let base = match app.view {
         View::Console => {
-            "q quit • r refresh • 0–7 tabs (…/Cache/Recipes/Build) • c open a cookbook TUI • Q queue"
+            "q quit • r refresh • 0–7 tabs (…/Cache/Recipes/Build) • c open a cookbook TUI • Q queue • E experiments"
         }
         View::Cockpit => {
-            "q quit • ↑↓ select • Enter log • r refresh • c cancel • R recipe • J/L/Y/H/B/C/G/I/A/M/P/X/Q views"
+            "q quit • ↑↓ select • Enter log • r refresh • c cancel • R recipe • J/L/Y/H/B/C/G/I/A/M/P/X/Q views • E experiments"
         }
         View::Jobs => "↑↓ select • Enter log • c cancel • r refresh • b back • q quit",
         View::Log => "↑↓ select job • c cancel • r refresh • b back • q quit",
@@ -1293,6 +1294,7 @@ pub(super) fn draw_status(f: &mut Frame<'_>, area: Rect, app: &App) {
         View::Queue => {
             "↑↓ select • p pause • u unpause • c cancel (y confirms) • a all • r refresh • b back • q quit"
         }
+        View::Experiments => app.exp.hint(),
     };
     let para = if let Some((msg, _)) = &app.status_msg {
         // Status message segment in the success-tinted bar style, the
@@ -1521,6 +1523,7 @@ mod render_tests {
             View::Catalog,
             View::Reset,
             View::Queue,
+            View::Experiments,
         ];
         for view in views {
             let mut app = test_app();
@@ -1551,6 +1554,7 @@ mod render_tests {
                 View::Catalog => "Recipe Catalog",
                 View::Reset => "Maintenance",
                 View::Queue => "Queue",
+                View::Experiments => "Experiments",
             };
             assert!(
                 text.contains(needle),
