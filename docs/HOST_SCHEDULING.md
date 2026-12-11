@@ -389,6 +389,52 @@ nvme0n1 and nvme1n1 (scheduler none, `io.cost.qos` empty).
 
 <!-- S3-sched:begin -->
 ### S3-sched
+
+Every host-queue ticket, and the lease it becomes, carries two facts about
+its node: a duration estimate (`estimate`) and the remaining critical path
+(`cp_ms`). The executor computes them once per plan, before it files any
+node (`broker::sched::plan_facts`), and they are frozen at filing: a waiting
+ticket is never estimated again, so every process that decides the queue
+reads the same numbers, whatever history arrives in the meantime.
+
+- **Estimate.** The duration history's estimate for the node's
+  `EstimateKey`: the launch repository (as `provenance.json` records it) and
+  the workload (the node's label, else its stage name). It comes from
+  `broker::history`, the same source as `blut queue status`, `blut queue
+  estimate` and the experiments track. It uses the last 50 done samples, and
+  gives the median and p80 by nearest rank. With fewer than 3 done samples it
+  is `no_history`, and stays that way on the ticket: each decider substitutes
+  `[queue] unknown_estimate` (default 30m) itself. When the repository has no
+  samples of the workload, the samples recorded without a repository count.
+- **Critical path.** `cp_ms(n) = d(n) + max over the successors s of
+  cp_ms(s)`, over plan edges and condition gates, in saturating `u64`
+  milliseconds. `d(n)` is the median of a known estimate, else
+  `unknown_estimate`. This is the node's upward rank: from its admission,
+  how long until the last node that depends on it could finish, given
+  unlimited parallelism. A node without successors has its own duration.
+- **Not a fact here:** the hard timeout. The executor files the node's own
+  hard timeout as `timeout_ms`.
+
+Nodes added while a plan runs (map expansions, spawned trials) are filed
+without facts. A launch without a host queue computes none and reads no
+history. `blut queue status --json` shows a filed node's critical path at
+`jobs[].nodes[].cp_ms`.
+
+Nothing orders by these facts yet. `fifo` and conservative backfill ignore
+them, so the queue orders and admits exactly as before. The policies and the
+backfill mode that use them (S3-wspt-cp, S3-hybrid, S3-easy) read them from
+the ticket.
+
+**GitHub CI.** A CI job reaches the queue as a one-node plan (a `heavy` shim
+call or a blut-gha job), so its `cp_ms` equals its own duration: the critical
+path sees nothing beyond the job. Dependency order inside a workflow run
+comes from GitHub's own `needs:`, and across jobs from `--after` (S3-after).
+
+Example (tests/sched_facts.rs): fetch, then build, then unit and lint side by
+side, then report after unit. The medians are fetch 2 s, build 6 s and unit
+25 s; lint and report have too little history, so each counts as
+`unknown_estimate = "10m"`. The critical paths are report 600 000 ms, lint
+600 000, unit 625 000, build 631 000 and fetch 633 000.
 <!-- S3-sched:end -->
 
 <!-- S3-wspt-cp:begin -->
