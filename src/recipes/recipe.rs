@@ -499,6 +499,622 @@ pub struct RecipeDef {
 // free-fn lookups + the static catalog slices moved out with the recipes
 // (C2a/C2b).
 
+// ── Dotted paths into an args schema (EX-overlay) ───────────────────
+//
+// `validate_args_against_schema` stays shallow, as `recipe run` has always
+// used it. The two readers below go as deep as the schema does: they follow
+// `$ref`s into `definitions`, read the `allOf` a documented or flattened field
+// produces as a union, and read `anyOf`/`oneOf` (an `Option` or an enum) as a
+// union too. A map (`additionalProperties`) and an untyped value (a
+// `serde_json::Value`) admit any key, so a path under one is open, never
+// unknown. An object schema without `additionalProperties` lists every key it
+// takes, the same reading as `closed_object`.
+
+/// What a recipe's args schema says about one dotted path (`a.b.c`).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathStatus {
+    /// The schema declares the path, and its value has type `ty`.
+    Known {
+        /// The declared type.
+        ty: ArgType,
+    },
+    /// The schema has no such path.
+    Unknown {
+        /// The declared path closest to it: the key that went wrong replaced
+        /// by a declared key at most two edits away. `None` when no key is
+        /// that close.
+        suggestion: Option<String>,
+        /// The keys declared where the path went wrong, sorted.
+        accepted: Vec<String>,
+    },
+    /// The schema admits the path without describing it: it is under a map,
+    /// under or at an untyped value, or behind a `$ref` that does not resolve.
+    Open,
+}
+
+/// The kind of value an argument takes.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArgKind {
+    /// A JSON string.
+    String,
+    /// A whole number.
+    Integer,
+    /// Any number.
+    Number,
+    /// `true` or `false`.
+    Boolean,
+    /// A list.
+    Array,
+    /// A table.
+    Object,
+    /// More than one kind, or a schema that names none.
+    Any,
+}
+
+/// The type of a declared argument.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArgType {
+    /// What it takes.
+    pub kind: ArgKind,
+    /// `null` is accepted too (an `Option`).
+    pub nullable: bool,
+    /// The type of a list's items, when the schema gives one.
+    pub items: Option<Box<ArgType>>,
+}
+
+impl ArgType {
+    /// A `kind` that does not take `null`.
+    pub fn new(kind: ArgKind) -> Self {
+        Self {
+            kind,
+            nullable: false,
+            items: None,
+        }
+    }
+}
+
+/// Where a schema chain gives up: `$ref` hops, and nested combinators.
+const SCHEMA_DEPTH_LIMIT: usize = 64;
+
+/// Follow `$ref`s (any local pointer: `#/definitions/X`, `#/$defs/X`) to the
+/// schema they name. A ref that does not resolve is returned as it is, and
+/// reads as untyped.
+fn deref_schema<'a>(
+    root: &'a serde_json::Value,
+    mut node: &'a serde_json::Value,
+) -> &'a serde_json::Value {
+    for _ in 0..SCHEMA_DEPTH_LIMIT {
+        let target = node
+            .get("$ref")
+            .and_then(|r| r.as_str())
+            .and_then(|r| r.strip_prefix('#'))
+            .and_then(|pointer| root.pointer(pointer));
+        match target {
+            Some(target) => node = target,
+            None => return node,
+        }
+    }
+    node
+}
+
+/// The node a path starts from: the `$ref`'d root definition of a
+/// `schema_of` schema, `definitions.Args` when there is no `$ref` (the
+/// fallback of `schema_root`), else the schema itself.
+fn args_root(schema: &serde_json::Value) -> &serde_json::Value {
+    if schema.get("$ref").is_none()
+        && schema.get("properties").is_none()
+        && let Some(args) = schema.get("definitions").and_then(|d| d.get("Args"))
+    {
+        return args;
+    }
+    deref_schema(schema, schema)
+}
+
+/// Whether a schema node says nothing about its value: `true`, `{}`, a bare
+/// description, or an unresolved `$ref`.
+fn schema_is_untyped(root: &serde_json::Value, node: &serde_json::Value) -> bool {
+    const DESCRIBING: [&str; 10] = [
+        "type",
+        "enum",
+        "const",
+        "properties",
+        "additionalProperties",
+        "patternProperties",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "items",
+    ];
+    match deref_schema(root, node) {
+        serde_json::Value::Bool(admits) => *admits,
+        serde_json::Value::Object(obj) => !DESCRIBING.iter().any(|k| obj.contains_key(*k)),
+        _ => true,
+    }
+}
+
+/// What a union of schema nodes says about one key of an object.
+#[derive(Default)]
+struct KeyLookup<'a> {
+    /// The key's schemas, one per node that declares it.
+    found: Vec<&'a serde_json::Value>,
+    /// Some node admits any key.
+    open: bool,
+    /// Every key the nodes declare.
+    names: std::collections::BTreeSet<String>,
+}
+
+fn lookup_key<'a>(
+    root: &'a serde_json::Value,
+    node: &'a serde_json::Value,
+    key: &str,
+    out: &mut KeyLookup<'a>,
+    depth: usize,
+) {
+    if depth > SCHEMA_DEPTH_LIMIT || schema_is_untyped(root, node) {
+        out.open = true;
+        return;
+    }
+    let Some(obj) = deref_schema(root, node).as_object() else {
+        return; // `false` admits nothing
+    };
+    if let Some(props) = obj.get("properties").and_then(|p| p.as_object()) {
+        out.names.extend(props.keys().cloned());
+        if let Some(sub) = props.get(key) {
+            out.found.push(sub);
+        }
+    }
+    if !matches!(
+        obj.get("additionalProperties"),
+        None | Some(serde_json::Value::Bool(false))
+    ) || obj.contains_key("patternProperties")
+    {
+        out.open = true;
+    }
+    for combinator in ["allOf", "anyOf", "oneOf"] {
+        for branch in obj
+            .get(combinator)
+            .and_then(|b| b.as_array())
+            .into_iter()
+            .flatten()
+        {
+            lookup_key(root, branch, key, out, depth + 1);
+        }
+    }
+}
+
+/// Collect the types a schema node allows; `nullable` is set when it
+/// allows `null`.
+fn collect_arg_types(
+    root: &serde_json::Value,
+    node: &serde_json::Value,
+    out: &mut Vec<ArgType>,
+    nullable: &mut bool,
+    depth: usize,
+) {
+    use serde_json::Value;
+    if depth > SCHEMA_DEPTH_LIMIT || schema_is_untyped(root, node) {
+        out.push(ArgType::new(ArgKind::Any));
+        return;
+    }
+    let Some(obj) = deref_schema(root, node).as_object() else {
+        return;
+    };
+    let mut named = |name: &str, out: &mut Vec<ArgType>| {
+        let kind = match name {
+            "null" => {
+                *nullable = true;
+                return;
+            }
+            "string" => ArgKind::String,
+            "integer" => ArgKind::Integer,
+            "number" => ArgKind::Number,
+            "boolean" => ArgKind::Boolean,
+            "object" => ArgKind::Object,
+            "array" => ArgKind::Array,
+            _ => ArgKind::Any,
+        };
+        let mut ty = ArgType::new(kind);
+        if kind == ArgKind::Array
+            && let Some(items) = obj.get("items").filter(|i| !i.is_array())
+        {
+            ty.items = Some(Box::new(arg_type_of(root, &[items])));
+        }
+        out.push(ty);
+    };
+    match obj.get("type") {
+        Some(Value::String(name)) => return named(name, out),
+        Some(Value::Array(names)) => {
+            for name in names.iter().filter_map(Value::as_str) {
+                named(name, out);
+            }
+            return;
+        }
+        _ => {}
+    }
+    let values: Vec<&Value> = match (obj.get("enum"), obj.get("const")) {
+        (Some(Value::Array(values)), _) => values.iter().collect(),
+        (_, Some(value)) => vec![value],
+        _ => Vec::new(),
+    };
+    if !values.is_empty() {
+        for value in values {
+            match value {
+                Value::Null => *nullable = true,
+                Value::String(_) => out.push(ArgType::new(ArgKind::String)),
+                Value::Bool(_) => out.push(ArgType::new(ArgKind::Boolean)),
+                Value::Number(n) if n.is_f64() => out.push(ArgType::new(ArgKind::Number)),
+                Value::Number(_) => out.push(ArgType::new(ArgKind::Integer)),
+                Value::Array(_) => out.push(ArgType::new(ArgKind::Array)),
+                Value::Object(_) => out.push(ArgType::new(ArgKind::Object)),
+            }
+        }
+        return;
+    }
+    let mut branches = ["allOf", "anyOf", "oneOf"]
+        .iter()
+        .filter_map(|c| obj.get(*c).and_then(Value::as_array))
+        .flatten()
+        .peekable();
+    if branches.peek().is_some() {
+        for branch in branches {
+            collect_arg_types(root, branch, out, nullable, depth + 1);
+        }
+    } else if obj.contains_key("properties")
+        || obj.contains_key("additionalProperties")
+        || obj.contains_key("patternProperties")
+    {
+        out.push(ArgType::new(ArgKind::Object));
+    } else {
+        out.push(ArgType::new(ArgKind::Any));
+    }
+}
+
+/// The one type a union of schema nodes allows: their common kind, a number
+/// for integers mixed with numbers, else [`ArgKind::Any`].
+fn arg_type_of(root: &serde_json::Value, nodes: &[&serde_json::Value]) -> ArgType {
+    let mut types = Vec::new();
+    let mut nullable = false;
+    for node in nodes {
+        collect_arg_types(root, node, &mut types, &mut nullable, 0);
+    }
+    let mut kinds = types.iter().map(|t| t.kind);
+    let kind = match kinds.next() {
+        None => ArgKind::Any,
+        Some(first) => kinds.fold(first, |acc, k| match (acc, k) {
+            (a, b) if a == b => a,
+            (ArgKind::Integer, ArgKind::Number) | (ArgKind::Number, ArgKind::Integer) => {
+                ArgKind::Number
+            }
+            _ => ArgKind::Any,
+        }),
+    };
+    let items = match kind {
+        ArgKind::Array => {
+            let mut each = types.iter().map(|t| t.items.clone());
+            let first = each.next().flatten();
+            if each.all(|items| items == first) {
+                first
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    ArgType {
+        kind,
+        nullable,
+        items,
+    }
+}
+
+/// The edit distance between `a` and `b` (insert, delete, substitute).
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != *cb);
+            cur.push((prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// The name in `names` closest to `key`, if it is at most two edits away.
+/// Ties go to the name that sorts first.
+pub(crate) fn closest_name<'a>(
+    key: &str,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let mut sorted: Vec<&str> = names.into_iter().filter(|n| *n != key).collect();
+    sorted.sort_unstable();
+    sorted
+        .into_iter()
+        .map(|name| (edit_distance(key, name), name))
+        .filter(|(distance, _)| *distance <= 2)
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, name)| name)
+}
+
+/// What `schema` (a recipe's args schema) says about the dotted `path`.
+/// See [`PathStatus`]; the reading rules are at the top of this section.
+pub fn schema_path_status(schema: &serde_json::Value, path: &str) -> PathStatus {
+    let keys: Vec<&str> = path.split('.').collect();
+    let mut nodes: Vec<&serde_json::Value> = vec![args_root(schema)];
+    for (i, key) in keys.iter().enumerate() {
+        let mut look = KeyLookup::default();
+        for node in &nodes {
+            lookup_key(schema, node, key, &mut look, 0);
+        }
+        if !look.found.is_empty() {
+            nodes = look.found;
+            continue;
+        }
+        if look.open {
+            return PathStatus::Open;
+        }
+        let suggestion = closest_name(key, look.names.iter().map(String::as_str)).map(|near| {
+            let mut fixed = keys.clone();
+            fixed[i] = near;
+            fixed.join(".")
+        });
+        return PathStatus::Unknown {
+            suggestion,
+            accepted: look.names.into_iter().collect(),
+        };
+    }
+    if nodes.iter().any(|node| schema_is_untyped(schema, node)) {
+        return PathStatus::Open;
+    }
+    PathStatus::Known {
+        ty: arg_type_of(schema, &nodes),
+    }
+}
+
+/// The object a union of schema nodes describes: its keys, the keys it
+/// requires, and whether it takes keys it does not list.
+#[derive(Default)]
+struct ObjectShape<'a> {
+    properties: std::collections::BTreeMap<String, Vec<&'a serde_json::Value>>,
+    required: std::collections::BTreeSet<String>,
+    open: bool,
+    is_object: bool,
+}
+
+fn collect_object_shape<'a>(
+    root: &'a serde_json::Value,
+    node: &'a serde_json::Value,
+    shape: &mut ObjectShape<'a>,
+    depth: usize,
+) {
+    use serde_json::Value;
+    if depth > SCHEMA_DEPTH_LIMIT || schema_is_untyped(root, node) {
+        shape.open = true;
+        shape.is_object = true;
+        return;
+    }
+    let Some(obj) = deref_schema(root, node).as_object() else {
+        return;
+    };
+    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+        shape.is_object = true;
+        for (key, sub) in props {
+            shape.properties.entry(key.clone()).or_default().push(sub);
+        }
+        if let Some(required) = obj.get("required").and_then(Value::as_array) {
+            shape.required.extend(
+                required
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string),
+            );
+        }
+    }
+    if !matches!(
+        obj.get("additionalProperties"),
+        None | Some(Value::Bool(false))
+    ) || obj.contains_key("patternProperties")
+    {
+        shape.open = true;
+        shape.is_object = true;
+    }
+    let names_object = |t: &Value| match t {
+        Value::String(name) => name == "object",
+        Value::Array(names) => names.iter().any(|n| n == "object"),
+        _ => false,
+    };
+    if obj.get("type").is_some_and(names_object) {
+        shape.is_object = true;
+    }
+    // Every `allOf` branch applies, so its required keys count.
+    for branch in obj
+        .get("allOf")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        collect_object_shape(root, branch, shape, depth + 1);
+    }
+    // Of `anyOf`/`oneOf`, only the branches that describe an object matter.
+    // One such branch (an `Option` of a struct) applies whole; of several (an
+    // enum), a key is known if any knows it, and none is required.
+    for combinator in ["anyOf", "oneOf"] {
+        let objects: Vec<ObjectShape<'a>> = obj
+            .get(combinator)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|branch| {
+                let mut sub = ObjectShape::default();
+                collect_object_shape(root, branch, &mut sub, depth + 1);
+                sub
+            })
+            .filter(|sub| sub.is_object)
+            .collect();
+        let single = objects.len() == 1;
+        for sub in objects {
+            shape.is_object = true;
+            shape.open |= sub.open;
+            for (key, subs) in sub.properties {
+                shape.properties.entry(key).or_default().extend(subs);
+            }
+            if single {
+                shape.required.extend(sub.required);
+            }
+        }
+    }
+}
+
+fn kind_name(kind: ArgKind) -> &'static str {
+    match kind {
+        ArgKind::String => "string",
+        ArgKind::Integer => "integer",
+        ArgKind::Number => "number",
+        ArgKind::Boolean => "boolean",
+        ArgKind::Array => "array",
+        ArgKind::Object => "object",
+        ArgKind::Any => "any",
+    }
+}
+
+fn join_arg_path(path: &str, key: &str) -> String {
+    if path.is_empty() {
+        key.to_string()
+    } else {
+        format!("{path}.{key}")
+    }
+}
+
+fn check_arg_value(
+    root: &serde_json::Value,
+    nodes: &[&serde_json::Value],
+    value: &serde_json::Value,
+    path: &str,
+    out: &mut Vec<String>,
+) {
+    use serde_json::Value;
+    if nodes.is_empty() || nodes.iter().any(|n| schema_is_untyped(root, n)) {
+        return;
+    }
+    if !path.is_empty() && !value.is_null() {
+        let ty = arg_type_of(root, nodes);
+        if ty.kind != ArgKind::Any && !json_type_matches(value, kind_name(ty.kind)) {
+            out.push(format!(
+                "arg '{path}' expected {}, got {}",
+                kind_name(ty.kind),
+                json_kind(value)
+            ));
+            return;
+        }
+    }
+    match value {
+        Value::Object(obj) => {
+            let mut shape = ObjectShape::default();
+            for node in nodes {
+                collect_object_shape(root, node, &mut shape, 0);
+            }
+            if !shape.is_object {
+                return;
+            }
+            for key in &shape.required {
+                if !obj.contains_key(key) {
+                    out.push(format!(
+                        "missing required arg '{}'",
+                        join_arg_path(path, key)
+                    ));
+                }
+            }
+            let mut unknown = Vec::new();
+            for (key, child) in obj {
+                let child_path = join_arg_path(path, key);
+                match shape.properties.get(key) {
+                    Some(subs) => check_arg_value(root, subs, child, &child_path, out),
+                    None if !shape.open => unknown.push(format!("'{child_path}'")),
+                    None => {}
+                }
+            }
+            if !unknown.is_empty() {
+                let accepted: Vec<&str> = shape.properties.keys().map(String::as_str).collect();
+                let place = if path.is_empty() {
+                    String::new()
+                } else {
+                    format!(" in '{path}'")
+                };
+                out.push(format!(
+                    "unknown arg(s) {} (accepted{place}: {})",
+                    unknown.join(", "),
+                    accepted.join(", ")
+                ));
+            }
+        }
+        Value::Array(items) => {
+            let mut item_nodes = Vec::new();
+            for node in nodes {
+                collect_item_schemas(root, node, &mut item_nodes, 0);
+            }
+            if item_nodes.is_empty() {
+                return;
+            }
+            for (i, item) in items.iter().enumerate() {
+                check_arg_value(root, &item_nodes, item, &format!("{path}[{i}]"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The `items` schemas of a list schema, through `$ref`s and combinators.
+/// A tuple (`items` as a list) gives none.
+fn collect_item_schemas<'a>(
+    root: &'a serde_json::Value,
+    node: &'a serde_json::Value,
+    out: &mut Vec<&'a serde_json::Value>,
+    depth: usize,
+) {
+    if depth > SCHEMA_DEPTH_LIMIT {
+        return;
+    }
+    let Some(obj) = deref_schema(root, node).as_object() else {
+        return;
+    };
+    if let Some(items) = obj.get("items").filter(|i| !i.is_array()) {
+        out.push(items);
+    }
+    for combinator in ["allOf", "anyOf", "oneOf"] {
+        for branch in obj
+            .get(combinator)
+            .and_then(|b| b.as_array())
+            .into_iter()
+            .flatten()
+        {
+            collect_item_schemas(root, branch, out, depth + 1);
+        }
+    }
+}
+
+/// [`validate_args_against_schema`]'s rules at every depth: each required
+/// key is there, each value has its declared type, and a closed object has
+/// no key it does not declare. Returns every problem, each naming its dotted
+/// path (`a.b`, `a.list[2].c`); empty means none. A `null` value is never
+/// type-checked, and nothing under an open map or an untyped value is
+/// checked, as in the shallow check. serde still checks the rest.
+pub fn validate_args_deep(schema: &serde_json::Value, args: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match args {
+        serde_json::Value::Null => {}
+        serde_json::Value::Object(_) => {
+            check_arg_value(schema, &[args_root(schema)], args, "", &mut out);
+        }
+        _ => out.push("args must be a JSON object".to_string()),
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
