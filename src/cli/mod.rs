@@ -291,19 +291,15 @@ enum Command {
     },
     /// Run a host command, or a command DAG file, as a plan (general runner,
     /// #137).
-    #[command(hide = true)]
     Run(run_cmd::RunArgs),
     /// The host queue (general runner, #138-#145).
-    #[command(hide = true)]
     Queue {
         #[command(subcommand)]
         cmd: queue::QueueCommand,
     },
     /// Pause a job, or one node of it (general runner, #142).
-    #[command(hide = true)]
     Pause(pause::PauseArgs),
     /// Resume a paused job or node (general runner, #142).
-    #[command(hide = true)]
     Unpause(pause::UnpauseArgs),
     /// Run one plan node sent from another host (general runner, #144).
     /// Internal: invoked over SSH, never by hand.
@@ -454,7 +450,7 @@ enum PlanCommand {
         /// "would this launch?" without spending the machine on finding out.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
-        /// General-runner launch options (hidden until the runner ships).
+        /// General-runner launch options.
         #[command(flatten)]
         launch: launch_options::LaunchFlags,
     },

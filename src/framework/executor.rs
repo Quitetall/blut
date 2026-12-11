@@ -289,7 +289,6 @@ pub struct ExecCtx {
     /// The systemd slice the job's nodes run in (#138, P138-slices).
     pub(crate) node_slice: Option<String>,
     /// Remote node execution over SSH (#144).
-    #[allow(dead_code)] // read by P144-route
     pub(crate) remote: Option<Arc<crate::framework::remote_exec::RemoteExecutor>>,
 }
 
@@ -684,10 +683,8 @@ struct NodeEnv {
     /// The systemd slice the job's nodes run in.
     node_slice: Option<String>,
     /// Remote node execution over SSH (#144).
-    #[allow(dead_code)] // read by P144-route
     remote: Option<Arc<crate::framework::remote_exec::RemoteExecutor>>,
     /// Woken when a host lease is released so waiting nodes re-poll at once.
-    #[allow(dead_code)] // read by P138-exec
     admission_notify: Arc<tokio::sync::Notify>,
 }
 

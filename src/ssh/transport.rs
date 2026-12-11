@@ -69,7 +69,6 @@ pub(crate) struct SshTarget {
     pub blut_bin: String,
 }
 
-#[allow(dead_code)] // read by P144-route
 impl SshTarget {
     /// `host` with ssh's default user, port and key, running `blut`.
     pub(crate) fn new(host: impl Into<String>) -> Self {
@@ -195,7 +194,6 @@ pub(crate) struct ProcessTransport {
 
 /// How [`ProcessTransport::sync_up`] copies files.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // read by P144-route
 pub(crate) enum SyncTool {
     /// `rsync -a`, this program.
     Rsync(PathBuf),
@@ -203,7 +201,6 @@ pub(crate) enum SyncTool {
     Scp(PathBuf),
 }
 
-#[allow(dead_code)] // read by P144-route
 impl ProcessTransport {
     /// `$BLUT_SSH_PROGRAM` when set and not empty, else `ssh`.
     pub(crate) fn from_env() -> Self {

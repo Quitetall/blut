@@ -80,8 +80,8 @@ pub enum Availability {
 /// rlim_t). `None` = leave that knob at the system default.
 ///
 /// The general runner (#138) adds the slice a unit runs in and CPU and IO
-/// weights. No backend renders them yet (P138-slices does, as systemd unit
-/// properties on `.service` units).
+/// weights, which only the systemd backend renders, as unit properties on
+/// `.service` units.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CapSpec {

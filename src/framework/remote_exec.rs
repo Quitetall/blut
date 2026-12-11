@@ -66,7 +66,6 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 const STDERR_TAIL: usize = 2048;
 
 /// Runs plan nodes on remote hosts over SSH.
-#[allow(dead_code)] // read by P144-route
 pub(crate) struct RemoteExecutor {
     transport: Arc<dyn Transport>,
     targets: Vec<SshTarget>,
@@ -91,7 +90,6 @@ impl std::fmt::Debug for RemoteExecutor {
 
 /// A node that ran remotely: its output and where it ran.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // read by P144-route
 pub(crate) struct NodeExecResult {
     /// The node's output, with every backing byte.
     pub output: StoredArtifact,
@@ -103,7 +101,6 @@ pub(crate) struct NodeExecResult {
 
 /// Why a remote node or probe did not succeed.
 #[derive(Debug, thiserror::Error)]
-#[allow(dead_code)] // read by P144-route
 pub(crate) enum RemoteExecError {
     /// The process could not be started or talked to, or it ended without
     /// an answer (ssh could not connect, `blut` is missing there, ...).
@@ -152,7 +149,6 @@ pub(crate) enum RemoteExecError {
     },
 }
 
-#[allow(dead_code)] // read by P144-route
 impl RemoteExecError {
     /// The failure the executor's retry and error paths understand. Only a
     /// transport failure is retryable: another build or a refusal there
@@ -177,7 +173,6 @@ impl RemoteExecError {
     }
 }
 
-#[allow(dead_code)] // read by P144-route
 impl RemoteExecutor {
     /// Run nodes on `targets` through `transport`, as this binary's installed
     /// code identity.

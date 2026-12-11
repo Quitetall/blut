@@ -62,7 +62,6 @@ pub(crate) fn lock_exclusive(file: File) -> std::io::Result<Guard> {
 /// Take the lock only if it is free right now: `Ok(None)` when another
 /// handle holds it.
 #[cfg(unix)]
-#[allow(dead_code)] // read by P138-ledger
 pub(crate) fn try_lock_exclusive(file: File) -> std::io::Result<Option<Guard>> {
     use nix::errno::Errno;
     use nix::fcntl::{Flock, FlockArg};
@@ -95,7 +94,6 @@ pub(crate) fn lock_exclusive(file: File) -> std::io::Result<Guard> {
 /// Windows: [`lock_exclusive`] with `LOCKFILE_FAIL_IMMEDIATELY`; `Ok(None)`
 /// when another handle holds the lock.
 #[cfg(windows)]
-#[allow(dead_code)] // read by P138-ledger
 pub(crate) fn try_lock_exclusive(file: File) -> std::io::Result<Option<Guard>> {
     use windows_sys::Win32::Storage::FileSystem::{
         LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
@@ -196,14 +194,12 @@ pub(crate) fn lock_exclusive(file: File) -> std::io::Result<Guard> {
 
 /// Neither Unix nor Windows: always "acquired" (see [`lock_exclusive`]).
 #[cfg(not(any(unix, windows)))]
-#[allow(dead_code)] // read by P138-ledger
 pub(crate) fn try_lock_exclusive(file: File) -> std::io::Result<Option<Guard>> {
     Ok(Some(Guard { inner: file }))
 }
 
 /// Open (creating it if needed) the file at `path` and lock it exclusively,
 /// waiting until the lock is free.
-#[allow(dead_code)] // read by P138-ledger
 pub(crate) fn lock_path(path: &Path) -> std::io::Result<Guard> {
     let file = std::fs::OpenOptions::new()
         .create(true)
