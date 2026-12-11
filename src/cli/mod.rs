@@ -300,6 +300,13 @@ enum Command {
         #[command(subcommand)]
         cmd: queue::QueueCommand,
     },
+    /// This host's setup for the queue, and presence (0.4 scheduling track;
+    /// hidden until release).
+    #[command(hide = true)]
+    Host {
+        #[command(subcommand)]
+        cmd: host::HostCommand,
+    },
     /// Pause a job, or one node of it (general runner, #142).
     Pause(pause::PauseArgs),
     /// Resume a paused job or node (general runner, #142).
@@ -1390,6 +1397,7 @@ async fn run_parsed(
         Some(Command::Update { check, yes }) => run_update(check, yes),
         Some(Command::Run(args)) => run_cmd::run(&reg, args).await,
         Some(Command::Queue { cmd }) => queue::run(&reg, cmd).await,
+        Some(Command::Host { cmd }) => host::run(&reg, cmd).await,
         Some(Command::Pause(args)) => pause::pause(args),
         Some(Command::Unpause(args)) => pause::unpause(args),
         Some(Command::NodeExec(args)) => node_exec::run(&reg, args).await,
@@ -2594,12 +2602,15 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
             let launch_admission::LaunchGuards {
                 reservation: _tenant_reservation,
                 lock,
+                ticker: _presence_ticker,
+                supersede: _supersede,
             } = launch_admission::reserve_and_lock(launch_admission::LaunchLockRequest {
                 runs_here,
                 tenant_admission: &tenant_admission,
                 footprint: &footprint,
                 device_index: None,
                 holder: format!("blut-resume:{job_id}"),
+                job_id: &job_id,
                 launch: &launch,
             })
             .map_err(|error| match error {
@@ -4181,6 +4192,7 @@ mod model;
 pub use exit::{CliExit, exit_code_of};
 #[allow(unused_imports)] // read by EX-driver, SA-preflight
 pub(crate) use recipe::{PreflightLaunchError, launch_preflight_plan, launch_trial_plan};
+mod host;
 mod launch_admission;
 pub(crate) mod launch_options;
 mod node_exec;

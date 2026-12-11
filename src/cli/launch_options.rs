@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use blut_types::admission::{QueueClass, ResourceNeeds};
+use blut_types::sched::{SupersedeTag, TicketMeta};
 use serde::{Deserialize, Serialize};
 
 use crate::broker::host_admission::HostAdmission;
@@ -51,6 +52,49 @@ pub struct LaunchFlags {
     /// `blut run` DAG file).
     #[arg(long)]
     pub fail_fast: bool,
+    /// The 0.4 scheduling track's flags, hidden until release. Boxed: the
+    /// subcommand enums that flatten these flags stay small.
+    #[command(flatten)]
+    pub sched: Box<SchedLaunchFlags>,
+}
+
+/// The hidden launch flags of the 0.4 scheduling track
+/// (docs/HOST_SCHEDULING.md).
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct SchedLaunchFlags {
+    /// Priority within the class, -8..=8; higher runs first (0.4 scheduling
+    /// track, hidden until release).
+    #[arg(
+        long,
+        value_name = "N",
+        hide = true,
+        allow_negative_numbers = true,
+        value_parser = clap::value_parser!(i8).range(-8..=8)
+    )]
+    pub priority: Option<i8>,
+    /// The project the work is accounted to (default: the launch
+    /// repository).
+    #[arg(long, value_name = "NAME", hide = true)]
+    pub project: Option<String>,
+    /// Supersede key: a later generation of it replaces this job.
+    #[arg(long, value_name = "KEY", hide = true)]
+    pub supersede: Option<String>,
+    /// The git ref the superseding work builds.
+    #[arg(long, value_name = "REF", hide = true, requires = "supersede")]
+    pub supersede_ref: Option<String>,
+    /// The generation of the supersede key.
+    #[arg(long, value_name = "N", hide = true, requires = "supersede")]
+    pub generation: Option<u64>,
+    /// The nodes may be frozen while the owner is present (batch only; a
+    /// promise that they hold no lock another job waits on).
+    #[arg(long, hide = true)]
+    pub freezable: bool,
+    /// Start only after this job has finished (repeatable).
+    #[arg(long = "after", value_name = "JOB", hide = true)]
+    pub after: Vec<String>,
+    /// Keep the job directory this long after the job finishes.
+    #[arg(long, value_name = "DURATION", hide = true)]
+    pub retain: Option<String>,
 }
 
 /// A control policy to launch with. `ControlPolicy` promises neither `Debug`
@@ -93,6 +137,15 @@ pub(crate) struct LaunchOptions {
     /// Which experiment, trial and attempt the run is.
     #[allow(dead_code)] // read by EX-launch, EX-runrec
     pub(crate) run_facts: Option<RunFacts>,
+    /// What every node's ticket carries besides class and needs (0.4).
+    pub(crate) ticket_meta: TicketMeta,
+    /// Never nested under a parent lease, even when one is found (EX
+    /// trials).
+    pub(crate) top_level: bool,
+    /// What `[queue.class.<class>]` sets for the nodes' units.
+    pub(crate) node_class_settings: Option<crate::config::broker::classes::ClassSettings>,
+    /// Keep the job directory this long after the job ends (`--retain`).
+    pub(crate) retain: Option<Duration>,
 }
 
 /// `launch.json`: how a job was launched.
@@ -119,6 +172,12 @@ pub(crate) struct PersistedLaunch {
     boot_id: Option<String>,
     /// The host the job was launched on.
     host: String,
+    /// What the job's tickets carry (0.4); left out when empty.
+    #[serde(default, skip_serializing_if = "TicketMeta::is_empty")]
+    ticket: TicketMeta,
+    /// `--retain`, in seconds (0.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retain_secs: Option<u64>,
 }
 
 fn parse_class(text: &str) -> Result<QueueClass> {
@@ -180,8 +239,33 @@ impl LaunchOptions {
             default_needs,
             pools: flags.pools.clone(),
             wait: flags.wait.as_deref().map(parse_wait).transpose()?,
+            ticket_meta: ticket_meta_of(&flags.sched)?,
+            retain: flags
+                .sched
+                .retain
+                .as_deref()
+                .map(|text| {
+                    crate::human_duration::parse(text).map_err(|e| anyhow!("--retain {text}: {e}"))
+                })
+                .transpose()?,
             ..Self::default()
         })
+    }
+
+    /// Carry `meta` on every node's ticket (EX trials: project and priority
+    /// from the experiment).
+    #[allow(dead_code)] // read by EX-launch
+    pub(crate) fn with_ticket_meta(mut self, meta: TicketMeta) -> Self {
+        self.ticket_meta = meta;
+        self
+    }
+
+    /// Never run nested under a parent lease: keep this launch's class, slice
+    /// and needs even when one is found (EX trials).
+    #[allow(dead_code)] // read by EX-launch
+    pub(crate) fn top_level(mut self) -> Self {
+        self.top_level = true;
+        self
     }
 
     /// Record the PlanSpec the job runs, so it can be resumed from it.
@@ -292,6 +376,7 @@ impl LaunchOptions {
                 ),
             ))
         };
+        self.resolve_sched(cfg)?;
         Ok(self)
     }
 
@@ -317,7 +402,7 @@ impl LaunchOptions {
         if self.remote.is_some() {
             ctx.remote = self.remote.clone();
         }
-        ctx
+        self.apply_sched(ctx)
     }
 
     fn to_persisted(&self) -> PersistedLaunch {
@@ -337,6 +422,8 @@ impl LaunchOptions {
                 .map(|path| path.display().to_string()),
             boot_id: crate::host_identity::boot_id(),
             host: crate::host_identity::hostname(),
+            ticket: self.ticket_meta.clone(),
+            retain_secs: self.retain.map(|retain| retain.as_secs()),
         }
     }
 
@@ -361,6 +448,8 @@ impl LaunchOptions {
                 .map(Duration::try_from_secs_f64)
                 .transpose()
                 .map_err(|e| anyhow!("launch record wait: {e}"))?,
+            ticket_meta: record.ticket,
+            retain: record.retain_secs.map(Duration::from_secs),
             ..Self::default()
         })
     }
@@ -387,6 +476,155 @@ impl LaunchOptions {
         std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
         std::fs::rename(&tmp, &path).with_context(|| format!("write {}", path.display()))?;
         Ok(())
+    }
+}
+
+/// The ticket metadata the hidden 0.4 flags ask for.
+fn ticket_meta_of(flags: &SchedLaunchFlags) -> Result<TicketMeta> {
+    let mut meta = TicketMeta::new()
+        .with_freezable(flags.freezable)
+        .with_after(flags.after.clone());
+    if let Some(priority) = flags.priority {
+        meta = meta
+            .with_priority(priority)
+            .map_err(|e| anyhow!("--priority: {e}"))?;
+    }
+    if let Some(project) = &flags.project {
+        meta = meta.with_project(project.trim());
+    }
+    if let Some(key) = &flags.supersede {
+        let mut tag = SupersedeTag::new(key, flags.generation.unwrap_or(0));
+        if let Some(ref_name) = &flags.supersede_ref {
+            tag = tag.with_ref_name(ref_name);
+        }
+        meta = meta.with_supersede(tag);
+    } else if flags.supersede_ref.is_some() || flags.generation.is_some() {
+        bail!("--supersede-ref and --generation need --supersede");
+    }
+    Ok(meta)
+}
+
+/// The project of the repository holding the launch directory: its remote
+/// normalized ([`blut_types::sched::normalize_project`]), or for a
+/// repository without one, `local:` and the main worktree's path, so every
+/// worktree of one repository is one project.
+fn launch_project() -> Option<String> {
+    project_of_repo(&crate::broker::history::launch_repo()?)
+}
+
+/// [`launch_project`] from what the run's provenance records as its repo: a
+/// remote URL, or the toplevel path of a repository without one.
+fn project_of_repo(repo: &str) -> Option<String> {
+    let path = Path::new(repo);
+    if !path.is_absolute() {
+        return Some(blut_types::sched::normalize_project(repo));
+    }
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let common = String::from_utf8(out.stdout).ok()?;
+    let common = Path::new(common.trim());
+    let main = if out.status.success() && common.file_name().is_some_and(|n| n == ".git") {
+        common.parent().unwrap_or(path)
+    } else if out.status.success() && !common.as_os_str().is_empty() {
+        // A bare repository's worktree: the common dir itself.
+        common
+    } else {
+        path
+    };
+    Some(blut_types::sched::normalize_project(&format!(
+        "{}{}",
+        blut_types::sched::LOCAL_PROJECT_PREFIX,
+        main.display()
+    )))
+}
+
+/// The usage error of a `--freezable` launch the owner's rule refuses.
+fn freezable_refusal(why: impl std::fmt::Display) -> anyhow::Error {
+    super::exit::CliExit::new(
+        super::exit::EXIT_USAGE,
+        format!(
+            "--freezable: {why}. Only batch work may be frozen, never CI, interactive, GPU, pool \
+             or lock holders, or nested drivers (docs/HOST_SCHEDULING.md)"
+        ),
+    )
+}
+
+impl LaunchOptions {
+    /// The 0.4 scheduling part of [`resolve`](Self::resolve): the project,
+    /// the class settings, `[queue.default_needs]`, a parent lease, and the
+    /// `--freezable` rule.
+    fn resolve_sched(&mut self, cfg: &crate::config::broker::BrokerConfig) -> Result<()> {
+        let parent = if self.top_level {
+            None
+        } else {
+            crate::broker::nested::parent_lease()
+        };
+        if let Some(parent) = &parent {
+            // Nested: the parent's lease holds the cpu, ram and GPU; this
+            // launch asks only for pools, in the parent's class and slice.
+            self.class = Some(parent.class);
+            self.node_slice = parent.slice.clone();
+            self.default_needs = self.default_needs.take().map(|needs| {
+                let mut pools = ResourceNeeds::new();
+                pools.pools = needs.pools;
+                pools
+            });
+        }
+        let class = self.class.unwrap_or(QueueClass::Batch);
+        if self.ticket_meta.project.is_none()
+            && let Some(project) = launch_project()
+        {
+            self.ticket_meta.project = Some(project);
+        }
+        self.node_class_settings = crate::config::broker::classes::class_settings_for(cfg, class);
+        if self.default_needs.is_none()
+            && parent.is_none()
+            && let Some(needs) = cfg.queue.default_needs(class)
+        {
+            self.default_needs = Some(needs.clone());
+        }
+        if self.ticket_meta.freezable {
+            if class != QueueClass::Batch {
+                return Err(freezable_refusal(format_args!(
+                    "this launch is class {class}, not batch"
+                )));
+            }
+            if let Some(pool) = self.pools.first().or_else(|| {
+                self.default_needs
+                    .as_ref()
+                    .and_then(|needs| needs.pools.keys().next())
+            }) {
+                return Err(freezable_refusal(format_args!(
+                    "this launch holds a slot of pool {pool}"
+                )));
+            }
+            if self
+                .default_needs
+                .as_ref()
+                .is_some_and(|needs| needs.gpu.count > 0 || needs.gpu.min_vram_mib > 0)
+            {
+                return Err(freezable_refusal("this launch needs a GPU"));
+            }
+            if parent.is_some() {
+                return Err(freezable_refusal(
+                    "this launch runs nested under a parent lease",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The 0.4 scheduling part of [`apply`](Self::apply).
+    fn apply_sched(&self, ctx: crate::framework::ExecCtx) -> crate::framework::ExecCtx {
+        let mut ctx = ctx.with_ticket_meta(self.ticket_meta.clone());
+        ctx.node_class_settings = self.node_class_settings.clone();
+        ctx
     }
 }
 
@@ -689,5 +927,237 @@ mod tests {
         for forbidden in ["argv", "args", "env"] {
             assert!(!keys.contains(&forbidden), "{keys:?}");
         }
+    }
+
+    fn parent(class: QueueClass) -> crate::broker::nested::ParentLease {
+        crate::broker::nested::ParentLease::for_test(
+            blut_types::sched::LeaseParentRef::new("lease-1", "parent-job", 2),
+            class,
+            Some("parent.slice".into()),
+        )
+    }
+
+    #[test]
+    fn the_hidden_flags_fill_the_ticket_metadata_and_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = LaunchOptions::from_flags(
+            &parse(&[
+                "--priority",
+                "-3",
+                "--project",
+                "p",
+                "--supersede",
+                "k",
+                "--supersede-ref",
+                "refs/heads/x",
+                "--generation",
+                "3",
+                "--freezable",
+                "--after",
+                "J",
+                "--after",
+                "K",
+                "--retain",
+                "2d",
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let meta = &options.ticket_meta;
+        assert_eq!(meta.priority, -3);
+        assert_eq!(meta.project.as_deref(), Some("p"));
+        assert_eq!(
+            meta.supersede,
+            Some(SupersedeTag::new("k", 3).with_ref_name("refs/heads/x"))
+        );
+        assert!(meta.freezable);
+        assert_eq!(meta.after, ["J", "K"]);
+        assert_eq!(options.retain, Some(Duration::from_secs(2 * 86_400)));
+        options.persist(dir.path()).unwrap();
+        let back = LaunchOptions::from_persisted(dir.path()).unwrap().unwrap();
+        assert_eq!(&back.ticket_meta, meta);
+        assert_eq!(back.retain, options.retain);
+
+        // Without the flags launch.json is as it was.
+        LaunchOptions::default().persist(dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(LAUNCH_FILE)).unwrap();
+        assert!(
+            !text.contains("ticket") && !text.contains("retain"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn bad_hidden_flags_are_usage_errors() {
+        for args in [
+            &["--priority", "9"][..],
+            &["--priority", "-9"][..],
+            &["--supersede-ref", "refs/heads/x"][..],
+            &["--generation", "2"][..],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        let err = LaunchOptions::from_flags(&parse(&["--retain", "soon"]).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("--retain soon"), "{err}");
+    }
+
+    #[test]
+    fn freezable_is_refused_under_a_parent_lease() {
+        let cfg = crate::config::broker::BrokerConfig::default();
+        crate::broker::nested::with_test_parent(parent(QueueClass::Batch), || {
+            let err =
+                LaunchOptions::from_flags(&parse(&["--class", "batch", "--freezable"]).unwrap())
+                    .unwrap()
+                    .resolve_with(&cfg, none(), false)
+                    .unwrap_err();
+            assert_eq!(super::super::exit::exit_code_of(&err), 2);
+            assert!(err.to_string().contains("nested"), "{err}");
+        });
+        let ok = LaunchOptions::from_flags(&parse(&["--class", "batch", "--freezable"]).unwrap())
+            .unwrap()
+            .resolve_with(&cfg, none(), false)
+            .unwrap();
+        assert!(ok.ticket_meta.freezable);
+    }
+
+    #[test]
+    fn a_nested_launch_takes_its_parents_class_and_asks_only_for_pools() {
+        let cfg = crate::config::broker::BrokerConfig::default();
+        let needs: ResourceNeeds = "cpu=2,ram=1G,gpu=1,pool=licence".parse().unwrap();
+        crate::broker::nested::with_test_parent(parent(QueueClass::Ci), || {
+            let mut options = LaunchOptions::default().with_class(QueueClass::Batch);
+            options.default_needs = Some(needs.clone());
+            let nested = options.resolve_with(&cfg, none(), false).unwrap();
+            assert_eq!(nested.class, Some(QueueClass::Ci));
+            assert_eq!(nested.node_slice.as_deref(), Some("parent.slice"));
+            assert_eq!(
+                nested.default_needs,
+                Some(ResourceNeeds::new().with_pool("licence", 1))
+            );
+
+            // An EX trial: top-level, so it keeps its class, needs and project.
+            let mut trial = LaunchOptions::default()
+                .with_class(QueueClass::Batch)
+                .with_ticket_meta(
+                    TicketMeta::new()
+                        .with_project("p")
+                        .with_priority(3)
+                        .unwrap(),
+                )
+                .top_level();
+            trial.default_needs = Some(needs.clone());
+            let trial = trial.resolve_with(&cfg, none(), false).unwrap();
+            assert_eq!(trial.class, Some(QueueClass::Batch));
+            assert_eq!(trial.default_needs, Some(needs.clone()));
+            assert_eq!(trial.node_slice, None);
+            assert_eq!(trial.ticket_meta.project.as_deref(), Some("p"));
+            assert_eq!(trial.ticket_meta.priority, 3);
+        });
+    }
+
+    #[test]
+    fn queue_default_needs_apply_only_when_the_launch_declares_none() {
+        let cfg = broker("[queue.default_needs]\nbatch = \"cpu=1,ram=2G\"\n");
+        let filled = LaunchOptions::default()
+            .resolve_with(&cfg, none(), false)
+            .unwrap();
+        assert_eq!(
+            filled.default_needs,
+            Some(
+                ResourceNeeds::new()
+                    .with_cpu_millis(1000)
+                    .with_ram_bytes(2 << 30)
+            )
+        );
+        let declared = LaunchOptions::from_flags(&parse(&["--needs", "cpu=3"]).unwrap())
+            .unwrap()
+            .resolve_with(&cfg, none(), false)
+            .unwrap();
+        assert_eq!(
+            declared.default_needs,
+            Some(ResourceNeeds::new().with_cpu_millis(3000))
+        );
+        let ci = LaunchOptions::from_flags(&parse(&["--class", "ci"]).unwrap())
+            .unwrap()
+            .resolve_with(&cfg, none(), false)
+            .unwrap();
+        assert_eq!(ci.default_needs, None, "only the class it names");
+    }
+
+    #[test]
+    fn class_settings_reach_the_context() {
+        let cfg = broker("[queue.class.batch]\ncpu_weight = 50\n");
+        let options = LaunchOptions::default()
+            .resolve_with(&cfg, none(), false)
+            .unwrap();
+        let ctx = options.apply(crate::framework::ExecCtx::new(std::path::PathBuf::from(
+            "/tmp/x",
+        )));
+        assert_eq!(
+            ctx.node_class_settings.and_then(|s| s.cpu_weight),
+            Some(crate::config::broker::classes::CpuWeight::Weight(50))
+        );
+    }
+
+    /// `git` in `dir`, which must succeed.
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    #[test]
+    fn every_worktree_of_one_repo_without_a_remote_is_one_project() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut projects = Vec::new();
+        for name in ["a", "b"] {
+            let repo = root.path().join(name).join("code");
+            std::fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-q"]);
+            git(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "x",
+                ],
+            );
+            let worktree = root.path().join(format!("{name}-wt"));
+            git(
+                &repo,
+                &["worktree", "add", "-q", worktree.to_str().unwrap()],
+            );
+            let main = project_of_repo(repo.to_str().unwrap()).unwrap();
+            let other = project_of_repo(worktree.to_str().unwrap()).unwrap();
+            assert_eq!(main, other, "worktrees of {name}");
+            assert!(main.starts_with("local:"), "{main}");
+            projects.push(main);
+        }
+        assert_ne!(projects[0], projects[1], "two checkouts at two paths");
+        assert_eq!(
+            project_of_repo("git@github.com:o/r.git").as_deref(),
+            Some("github.com/o/r")
+        );
     }
 }

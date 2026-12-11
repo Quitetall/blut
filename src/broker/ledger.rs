@@ -36,12 +36,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use blut_types::admission::{HoldKind, HoldReason, NodeResources, QueueClass, ResourceNeeds};
-use blut_types::queue::{PoolUsage, QueueEntry, QueueEntryState};
+use blut_types::queue::{Estimate, PoolUsage, QueueEntry, QueueEntryState};
+use blut_types::sched::{LeaseParentRef, TicketMeta};
 use serde::{Deserialize, Serialize};
 
 use crate::config::broker::BrokerConfig;
@@ -51,7 +54,7 @@ use crate::fslock;
 use crate::scheduler_lock::{self, ExclusiveLock, LockKind};
 
 use super::host_admission::{AdmissionQuery, HostAdmission, HostLease, HostVerdict};
-use super::queue_policy::{self, Decision, Policy, Waiting};
+use super::queue_policy::{self, Decision, LeaseView, OrderCtx, Policy, Waiting};
 
 const LEDGER_LOCK: &str = "ledger.lock";
 const TICKETS: &str = "tickets";
@@ -80,13 +83,26 @@ pub fn admission(cfg: &BrokerConfig) -> Option<Arc<dyn HostAdmission>> {
 pub fn queue_entries() -> Result<Vec<QueueEntry>> {
     let dir = crate::paths::locate_admission_state_dir()?;
     let cfg = crate::config::broker::load()?;
-    let policy = Policy::from_config(&cfg.queue);
+    let policy =
+        Policy::from_config(&cfg.queue).map_err(|e| TrainError::other(format!("[queue]: {e}")))?;
     let boot = crate::host_identity::boot_id();
     let scan = Scan::read(&dir, boot.as_deref());
     let now = now_ms();
     let waiting: Vec<Waiting> = scan.tickets.iter().map(|(p, e)| e.waiting(p)).collect();
+    // The order the next decision would see, read-only: no ledger.lock, no
+    // capacity probe (ordering never reads the capacity).
+    let leases: Vec<LeaseView> = scan.leases.iter().map(|(_, e)| e.lease_view()).collect();
+    let fair = super::fair_share::usage(&dir, cfg.queue.fair_share(), &leases, now);
+    let capacity = ResourceNeeds::new();
+    let ctx = OrderCtx {
+        capacity: &capacity,
+        leases: &leases,
+        waiting: &waiting,
+        fair: &fair,
+        now_ms: now,
+    };
     let mut out = Vec::new();
-    for ticket in queue_policy::queue_order(&waiting, now, &policy) {
+    for ticket in queue_policy::queue_order(&ctx, &policy) {
         if let Some((_, entry)) = scan.tickets.iter().find(|(p, _)| stem(p) == ticket.id) {
             out.push(entry.to_queue_entry(QueueEntryState::Waiting));
         }
@@ -216,6 +232,39 @@ struct Entry {
     /// Legacy slot indices a lease flocks, per pool.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     legacy_slots: BTreeMap<String, Vec<u32>>,
+    /// What the ticket carries besides class and needs (0.4).
+    #[serde(default, skip_serializing_if = "TicketMeta::is_empty")]
+    meta: TicketMeta,
+    /// The node's duration estimate (0.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    estimate: Option<Estimate>,
+    /// The node's remaining critical path, ms (0.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cp_ms: Option<u64>,
+    /// The node's declared hard timeout, ms (0.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_ms: Option<u64>,
+    /// A lease admitted ahead of unheld tickets (0.4; leases only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    backfilled: bool,
+    /// The lease a nested launch runs under (0.4). Such an entry counts only
+    /// its pools: its parent's lease holds its cpu, ram and GPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<LeaseParentRef>,
+    /// The blut that wrote the entry: version and code identity (0.4).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    engine: String,
+}
+
+/// `<version> <code identity, 12 hex digits>` of this binary, as entries
+/// record it.
+fn engine_id() -> String {
+    let digest: String = crate::framework::code_identity::current_digest()
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{} {digest}", env!("CARGO_PKG_VERSION"))
 }
 
 impl Entry {
@@ -238,16 +287,46 @@ impl Entry {
             admitted_ms: None,
             gpu_devices: Vec::new(),
             legacy_slots: BTreeMap::new(),
+            meta: q.meta.clone(),
+            estimate: q.estimate.clone(),
+            cp_ms: q.cp_ms,
+            timeout_ms: q.timeout_ms,
+            backfilled: false,
+            parent: q.parent.clone(),
+            engine: engine_id(),
         }
     }
 
     fn waiting(&self, path: &Path) -> Waiting {
-        Waiting {
-            id: stem(path),
-            class: self.class,
-            needs: self.needs.clone(),
-            enqueued_ms: self.enqueued_ms,
-            held: !self.holds.is_empty(),
+        Waiting::new(stem(path), self.class, self.needs.clone(), self.enqueued_ms)
+            .with_held(!self.holds.is_empty())
+            .with_meta(self.meta.clone())
+            .with_estimate(self.estimate.clone())
+            .with_cp_ms(self.cp_ms)
+            .with_timeout_ms(self.timeout_ms)
+            .with_nested(self.parent.is_some())
+    }
+
+    /// The needs this entry holds on the host: all of them, or only its
+    /// pools when it is nested under a parent lease.
+    fn held_needs(&self) -> ResourceNeeds {
+        if self.parent.is_none() {
+            return self.needs.clone();
+        }
+        let mut pools = ResourceNeeds::new();
+        pools.pools = self.needs.pools.clone();
+        pools
+    }
+
+    /// The lease as the policy sees it.
+    fn lease_view(&self) -> LeaseView {
+        LeaseView {
+            needs: self.held_needs(),
+            class: Some(self.class),
+            project: self.meta.project.clone(),
+            admitted_ms: self.admitted_ms,
+            p80_ms: p80_of(self.estimate.as_ref()),
+            timeout_ms: self.timeout_ms,
         }
     }
 
@@ -270,6 +349,13 @@ impl Entry {
         out.pid = Some(self.pid);
         out.boot_id = self.boot_id.clone();
         out.host = Some(self.host.clone());
+        out.meta = (!self.meta.is_empty()).then(|| self.meta.clone());
+        out.estimate = self.estimate.clone();
+        out.cp_ms = self.cp_ms;
+        out.timeout_ms = self.timeout_ms;
+        out.backfilled = self.backfilled;
+        out.parent = self.parent.clone();
+        out.engine = (!self.engine.is_empty()).then(|| self.engine.clone());
         out
     }
 
@@ -282,6 +368,14 @@ impl Entry {
             grant = grant.with_pool(pool.clone(), *slots);
         }
         grant
+    }
+}
+
+/// The 80th-percentile duration of a known estimate.
+fn p80_of(estimate: Option<&Estimate>) -> Option<u64> {
+    match estimate {
+        Some(Estimate::Known { p80_ms, .. }) => Some(*p80_ms),
+        _ => None,
     }
 }
 
@@ -407,7 +501,7 @@ fn entry_alive(json: &Path, entry: &Entry) -> bool {
 
 /// Append one record to `events.jsonl` (the caller holds `ledger.lock`),
 /// rotating the file at [`EVENTS_ROTATE_BYTES`]. Best effort.
-fn append_event(dir: &Path, event: serde_json::Value) {
+pub(crate) fn append_event(dir: &Path, event: serde_json::Value) {
     let path = dir.join(EVENTS);
     if std::fs::metadata(&path).is_ok_and(|m| m.len() >= EVENTS_ROTATE_BYTES) {
         let _ = std::fs::rename(&path, dir.join(format!("{EVENTS}.1")));
@@ -436,22 +530,81 @@ thread_local! {
 }
 
 /// `ledger.lock`, held while it lives.
-struct LedgerLock {
+///
+/// Not `Send`: the re-entrancy count ([`LEDGER_DEPTH`]) is per thread, so a
+/// guard held across an `.await` could be dropped on another thread with a
+/// wrong depth. With the marker, a `Send` future that holds one does not
+/// compile.
+pub(crate) struct LedgerLock {
     _guard: Option<fslock::Guard>,
+    _not_send: PhantomData<*const ()>,
 }
 
-fn lock_ledger(dir: &Path) -> Result<LedgerLock> {
+// LedgerLock is not Send: with a Send LedgerLock both impls below would
+// apply and the call would be ambiguous (the `assert_not_impl_any` idiom,
+// without a crate).
+const _: fn() = || {
+    trait AmbiguousIfSend<A> {
+        fn some_item() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    #[allow(dead_code)]
+    struct Invalid;
+    impl<T: ?Sized + Send> AmbiguousIfSend<Invalid> for T {}
+    let _ = <LedgerLock as AmbiguousIfSend<_>>::some_item;
+};
+
+impl LedgerLock {
+    fn held(guard: Option<fslock::Guard>) -> Self {
+        Self {
+            _guard: guard,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+pub(crate) fn lock_ledger(dir: &Path) -> Result<LedgerLock> {
     if LEDGER_DEPTH.get() > 0 {
         LEDGER_DEPTH.set(LEDGER_DEPTH.get() + 1);
-        return Ok(LedgerLock { _guard: None });
+        return Ok(LedgerLock::held(None));
     }
     std::fs::create_dir_all(dir).map_err(|e| io_error(dir, e))?;
     let path = dir.join(LEDGER_LOCK);
     let guard = fslock::lock_path(&path).map_err(|e| io_error(&path, e))?;
     LEDGER_DEPTH.set(1);
-    Ok(LedgerLock {
-        _guard: Some(guard),
-    })
+    Ok(LedgerLock::held(Some(guard)))
+}
+
+/// Run `f` on the admission state directory while holding `ledger.lock`
+/// (for the scheduling hooks of a launch, `supersede::mark`).
+pub(crate) fn with_ledger_lock<T>(f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let dir = crate::paths::admission_state_dir()?;
+    let _ledger = lock_ledger(&dir)?;
+    f(&dir)
+}
+
+/// `ledger.lock` if it can be taken within `timeout`, polling: for the
+/// presence tick only, which must never wait unbounded ([`lock_ledger`]
+/// waits as long as it takes). `Ok(None)` when it stayed held.
+#[allow(dead_code)] // read by S2c-tick-freeze
+pub(crate) fn try_lock_ledger(dir: &Path, timeout: Duration) -> Result<Option<LedgerLock>> {
+    if LEDGER_DEPTH.get() > 0 {
+        LEDGER_DEPTH.set(LEDGER_DEPTH.get() + 1);
+        return Ok(Some(LedgerLock::held(None)));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| io_error(dir, e))?;
+    let path = dir.join(LEDGER_LOCK);
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(guard) = try_lock_file(&path)? {
+            LEDGER_DEPTH.set(1);
+            return Ok(Some(LedgerLock::held(Some(guard))));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 impl Drop for LedgerLock {
@@ -680,6 +833,39 @@ fn release_box_share(share: Arc<BoxShare>, dir: &Path) {
 
 // ── Leases ─────────────────────────────────────────────────────────────────
 
+/// A lease as it ends: what fair share and backfill record on release. It
+/// is built before the lease file is removed, from what the grant copied;
+/// nothing is read from `broker.toml` or probed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LeaseRelease {
+    pub(crate) job_id: String,
+    pub(crate) node_idx: u32,
+    pub(crate) lease_id: String,
+    pub(crate) class: QueueClass,
+    pub(crate) needs: ResourceNeeds,
+    pub(crate) meta: TicketMeta,
+    pub(crate) admitted_ms: u64,
+    pub(crate) released_ms: u64,
+    pub(crate) p80_ms: Option<u64>,
+    pub(crate) timeout_ms: Option<u64>,
+    pub(crate) backfilled: bool,
+    /// The `[queue]` capacity the admission was decided against.
+    pub(crate) capacity: ResourceNeeds,
+    pub(crate) parent: Option<LeaseParentRef>,
+}
+
+/// A test's view of each release, with whether the lease file still existed.
+#[cfg(test)]
+type ReleaseHook = Box<dyn FnMut(&LeaseRelease, bool)>;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's view of each release on its thread, with whether the lease
+    /// file still existed when the hooks ran.
+    static RELEASE_HOOK: std::cell::RefCell<Option<ReleaseHook>> =
+        std::cell::RefCell::new(None);
+}
+
 /// What an admitted node holds until it ends. Dropping it removes the lease
 /// and releases its locks under `ledger.lock`.
 struct LeaseGuard {
@@ -695,6 +881,35 @@ struct LeaseGuard {
     legacy: Vec<fslock::Guard>,
     /// Whether the lease was written (and its admission recorded).
     recorded: bool,
+    class: QueueClass,
+    needs: ResourceNeeds,
+    meta: TicketMeta,
+    p80_ms: Option<u64>,
+    timeout_ms: Option<u64>,
+    backfilled: bool,
+    parent: Option<LeaseParentRef>,
+    /// The capacity the admission was decided against.
+    capacity: ResourceNeeds,
+}
+
+impl LeaseGuard {
+    fn release(&self, released_ms: u64) -> LeaseRelease {
+        LeaseRelease {
+            job_id: self.job_id.clone(),
+            node_idx: self.node_idx,
+            lease_id: self.lease_id.clone(),
+            class: self.class,
+            needs: self.needs.clone(),
+            meta: self.meta.clone(),
+            admitted_ms: self.admitted_ms,
+            released_ms,
+            p80_ms: self.p80_ms,
+            timeout_ms: self.timeout_ms,
+            backfilled: self.backfilled,
+            capacity: self.capacity.clone(),
+            parent: self.parent.clone(),
+        }
+    }
 }
 
 impl Drop for LeaseGuard {
@@ -702,6 +917,18 @@ impl Drop for LeaseGuard {
         let _ledger = lock_ledger(&self.dir)
             .inspect_err(|e| tracing::warn!("host ledger: release {}: {e}", self.lease_id))
             .ok();
+        if self.recorded {
+            // Before the lease file goes, under the ledger.lock held above.
+            let rel = self.release(now_ms());
+            super::fair_share::on_release(&self.dir, &rel);
+            super::backfill::on_release(&self.dir, &rel);
+            #[cfg(test)]
+            RELEASE_HOOK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook(&rel, self.json.exists());
+                }
+            });
+        }
         let _ = std::fs::remove_file(&self.json);
         if let Some(share) = self.share.take() {
             release_box_share(share, &self.dir);
@@ -725,6 +952,29 @@ impl Drop for LeaseGuard {
             );
         }
     }
+}
+
+/// Record a filed (or adopted) ticket in `events.jsonl`, when
+/// [`super::trace::RECORD_FILE_EVENTS`] asks for it. The caller holds
+/// `ledger.lock`.
+fn record_file_event(dir: &Path, json: &Path, entry: &Entry, adopted: bool) {
+    if !super::trace::RECORD_FILE_EVENTS {
+        return;
+    }
+    append_event(
+        dir,
+        serde_json::json!({
+            "at_ms": now_ms(),
+            "event": blut_types::sched::EVENT_FILE,
+            "job_id": entry.job_id,
+            "node_idx": entry.node_idx,
+            "stage": entry.stage,
+            "class": entry.class,
+            "ticket": stem(json),
+            "adopted": adopted,
+            "meta": entry.meta,
+        }),
+    );
 }
 
 // ── The layer ──────────────────────────────────────────────────────────────
@@ -792,6 +1042,14 @@ impl HostCapacity {
     }
 }
 
+/// When and how a grant was decided.
+#[derive(Debug, Clone, Copy)]
+struct Admission {
+    now: u64,
+    /// Unheld tickets were ahead ([`Decision::Admit`]).
+    backfilled: bool,
+}
+
 /// What a grant attempt produced.
 enum Grant {
     Granted(Box<LeaseGuard>, NodeResources),
@@ -801,6 +1059,9 @@ enum Grant {
 /// The ledger layer of one blut process.
 struct Ledger {
     dir: std::result::Result<PathBuf, String>,
+    /// The whole config, for the layers that read more than `[queue]`
+    /// (presence).
+    cfg: BrokerConfig,
     pools: PoolsConfig,
     queue: QueueConfig,
     capacity: OnceLock<HostCapacity>,
@@ -823,6 +1084,7 @@ impl Ledger {
     fn new(cfg: &BrokerConfig) -> Self {
         Self {
             dir: crate::paths::admission_state_dir().map_err(|e| e.to_string()),
+            cfg: cfg.clone(),
             pools: cfg.pools.clone(),
             queue: cfg.queue.clone(),
             capacity: OnceLock::new(),
@@ -867,6 +1129,7 @@ impl Ledger {
             if let Some(guard) = try_lock_file(&lock_file_of(&json))? {
                 let entry = Entry::ticket(q, old.enqueued_ms);
                 write_json_atomic(&json, &entry)?;
+                record_file_event(&dir, &json, &entry, true);
                 self.tickets().insert(
                     key,
                     Ticket {
@@ -896,6 +1159,7 @@ impl Ledger {
             };
             let entry = Entry::ticket(q, at);
             write_json_atomic(&json, &entry)?;
+            record_file_event(&dir, &json, &entry, false);
             self.tickets().insert(
                 key,
                 Ticket {
@@ -923,29 +1187,53 @@ impl Ledger {
         let scan = Scan::read(&dir, boot.as_deref());
         scan.collect();
         let now = now_ms();
-        // Only holds of earlier layers keep a ticket in place without
-        // reserving; the ledger's own holds from the last poll do not.
-        let external: Vec<HoldReason> = prior
-            .iter()
-            .filter(|h| matches!(h.kind, HoldKind::Ambient | HoldKind::Paused))
-            .cloned()
-            .collect();
+        let policy = match Policy::from_config(&self.queue) {
+            Ok(policy) => policy,
+            Err(refusal) => return Ok(HostVerdict::Refuse(format!("host ledger: {refusal}"))),
+        };
 
         let mut tickets = self.tickets();
         let ticket = tickets
             .get_mut(&key)
             .ok_or_else(|| TrainError::other("host ledger: ticket vanished"))?;
+        let filed = ticket.entry.waiting(&ticket.json);
+        // A ticket a later generation superseded is withdrawn.
+        if let Some(why) = super::supersede::check(&dir, &filed) {
+            if let Some(ticket) = tickets.remove(&key) {
+                remove_entry_files(&ticket.json);
+            }
+            return Ok(HostVerdict::Refuse(format!(
+                "host ledger: superseded: {why}"
+            )));
+        }
+        let leases: Vec<LeaseView> = scan.leases.iter().map(|(_, e)| e.lease_view()).collect();
+        // Only holds of earlier layers (and presence and dependencies) keep a
+        // ticket in place without reserving; the ledger's own holds from the
+        // last poll do not.
+        let mut external: Vec<HoldReason> = prior
+            .iter()
+            .filter(|h| queue_policy::is_external_hold(h.kind))
+            .cloned()
+            .collect();
+        match super::after::holds(&filed.meta, now) {
+            Ok(holds) => external.extend(holds),
+            Err(why) => {
+                if let Some(ticket) = tickets.remove(&key) {
+                    remove_entry_files(&ticket.json);
+                }
+                return Ok(HostVerdict::Refuse(format!("host ledger: {why}")));
+            }
+        }
+        if !filed.nested {
+            external.extend(super::presence::envelope_holds(
+                &dir, &self.cfg, &filed, &leases, now,
+            ));
+        }
         if ticket.entry.holds != external {
             ticket.entry.holds = external.clone();
             write_json_atomic(&ticket.json, &ticket.entry)?;
         }
-        let me = Waiting {
-            id: stem(&ticket.json),
-            class: q.class,
-            needs: q.needs.clone(),
-            enqueued_ms: ticket.entry.enqueued_ms,
-            held: !external.is_empty(),
-        };
+        let me = filed.with_held(!external.is_empty());
         let mut waiting: Vec<Waiting> = scan
             .tickets
             .iter()
@@ -970,23 +1258,39 @@ impl Ledger {
                 }
             }
         }
-        let mut used: Vec<ResourceNeeds> =
-            scan.leases.iter().map(|(_, e)| e.needs.clone()).collect();
+        let fair = super::fair_share::usage(&dir, self.queue.fair_share(), &leases, now);
+        let mut used = leases;
         for (name, pool) in self.pools.iter() {
             if let Ok(Some(l)) = LegacyPool::of(name, pool) {
                 let outside = l.held_outside(&scan.leases);
                 if outside > 0 {
-                    used.push(ResourceNeeds::new().with_pool(name, outside));
+                    used.push(LeaseView::of_needs(
+                        ResourceNeeds::new().with_pool(name, outside),
+                    ));
                 }
             }
         }
-        let policy = Policy::from_config(&self.queue);
-        let holds = match queue_policy::decide(&host.needs, &used, &waiting, &me, now, &policy) {
+        let ctx = OrderCtx {
+            capacity: &host.needs,
+            leases: &used,
+            waiting: &waiting,
+            fair: &fair,
+            now_ms: now,
+        };
+        let holds = match queue_policy::decide(&ctx, &me, &policy) {
             Decision::Refuse(message) => {
                 return Ok(HostVerdict::Refuse(format!("host ledger: {message}")));
             }
             Decision::Hold(holds) => holds,
-            Decision::Admit => match self.grant(&dir, ticket, q, &scan, host, &legacy, now)? {
+            Decision::Admit { backfilled } => match self.grant(
+                &dir,
+                ticket,
+                q,
+                &scan,
+                host,
+                &legacy,
+                Admission { now, backfilled },
+            )? {
                 Grant::Granted(guard, grant) => {
                     if let Some(ticket) = tickets.remove(&key) {
                         remove_entry_files(&ticket.json);
@@ -1031,8 +1335,9 @@ impl Ledger {
         scan: &Scan,
         host: &HostCapacity,
         legacy: &[(LegacyPool, u32)],
-        now: u64,
+        admission: Admission,
     ) -> Result<Grant> {
+        let Admission { now, backfilled } = admission;
         let pid = std::process::id();
         let lease_id = format!(
             "{now:013}-{pid}-{}",
@@ -1054,6 +1359,14 @@ impl Ledger {
             share: None,
             legacy: Vec::new(),
             recorded: false,
+            class: q.class,
+            needs: q.needs.clone(),
+            meta: ticket.entry.meta.clone(),
+            p80_ms: p80_of(ticket.entry.estimate.as_ref()),
+            timeout_ms: ticket.entry.timeout_ms,
+            backfilled,
+            parent: ticket.entry.parent.clone(),
+            capacity: host.needs.clone(),
         };
         let mut legacy_slots: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         for (pool, n) in legacy {
@@ -1134,6 +1447,8 @@ impl Ledger {
         entry.admitted_ms = Some(now);
         entry.gpu_devices = devices;
         entry.legacy_slots = legacy_slots;
+        entry.backfilled = backfilled;
+        entry.engine = engine_id();
         write_json_atomic(&json, &entry)?;
         guard.recorded = true;
         let grant = entry.grant();
@@ -1175,8 +1490,23 @@ impl HostAdmission for Ledger {
         let Some(ticket) = self.tickets().remove(&(q.job_id.clone(), q.node_idx)) else {
             return;
         };
-        let _ledger = self.dir().ok().and_then(|dir| lock_ledger(&dir).ok());
+        let dir = self.dir().ok();
+        let _ledger = dir.as_deref().and_then(|dir| lock_ledger(dir).ok());
         remove_entry_files(&ticket.json);
+        if let Some(dir) = dir.as_deref()
+            && super::trace::RECORD_FILE_EVENTS
+        {
+            append_event(
+                dir,
+                serde_json::json!({
+                    "at_ms": now_ms(),
+                    "event": blut_types::sched::EVENT_WITHDRAW,
+                    "job_id": q.job_id,
+                    "node_idx": q.node_idx,
+                    "ticket": stem(&ticket.json),
+                }),
+            );
+        }
         drop(ticket);
     }
 }
@@ -1252,5 +1582,218 @@ mod tests {
         assert_eq!(LEDGER_DEPTH.get(), 0);
         let again = lock_ledger(dir.path()).unwrap();
         drop(again);
+    }
+
+    /// Points the admission dir, the broker config, the jobs dir and the
+    /// boot id at a temp dir while held.
+    struct Sandbox {
+        dir: tempfile::TempDir,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Sandbox {
+        fn new(broker: &str) -> Self {
+            let lock = crate::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("broker.toml"), broker).unwrap();
+            let mut sandbox = Self {
+                dir,
+                saved: Vec::new(),
+                _lock: lock,
+            };
+            let root = sandbox.dir.path().to_path_buf();
+            sandbox.set("BLUT_ADMISSION_DIR", root.join("admission"));
+            sandbox.set("BLUT_BROKER_CONFIG", root.join("broker.toml"));
+            sandbox.set("LAMU_TRAIN_JOBS_DIR", root.join("jobs"));
+            sandbox.set("BLUT_BOOT_ID", "boot-1".into());
+            sandbox.set("BLUT_SYSTEMCTL", root.join("no-systemctl"));
+            sandbox
+        }
+
+        fn set(&mut self, key: &'static str, value: PathBuf) {
+            self.saved.push((key, std::env::var_os(key)));
+            // SAFETY: TEST_ENV_LOCK serializes env mutation; restored on drop.
+            unsafe { std::env::set_var(key, value) };
+        }
+
+        fn ledger(&self) -> Ledger {
+            Ledger::new(&crate::config::broker::load().unwrap())
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..).rev() {
+                // SAFETY: TEST_ENV_LOCK is still held.
+                unsafe {
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    const LIC_HOST: &str = "[pools.lic]\nslots = 1\n\n[queue]\nlegacy_gpu_lock = false\n\n\
+                            [queue.capacity]\ncpu = 4\nram = \"8G\"\ngpu = 0\n";
+
+    fn query(job: &str, needs: &str, class: QueueClass) -> AdmissionQuery {
+        AdmissionQuery::new(job, 0, "stage")
+            .with_needs(needs.parse().unwrap())
+            .with_class(class)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backfilled_admission_says_so_on_the_lease_the_entry_and_the_release() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let sb = Sandbox::new(LIC_HOST);
+        let ledger = sb.ledger();
+        let seen: Rc<RefCell<Vec<(LeaseRelease, bool)>>> = Rc::default();
+        let sink = seen.clone();
+        RELEASE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |rel: &LeaseRelease, existed: bool| {
+                sink.borrow_mut().push((rel.clone(), existed));
+            }));
+        });
+
+        // `a` takes the only pool slot; nothing is ahead of it.
+        let holder = query("a", "cpu=1,pool=lic", QueueClass::Interactive)
+            .with_meta(
+                TicketMeta::new()
+                    .with_project("p")
+                    .with_priority(3)
+                    .unwrap(),
+            )
+            .with_estimate(Some(Estimate::known(5, 1_000, 2_000, None)))
+            .with_timeout_ms(Some(60_000));
+        let HostVerdict::Admit(first) = ledger.try_admit(&holder, &[]) else {
+            panic!("the first lease is admitted");
+        };
+        // `h` waits for the slot, unheld, so it is ahead of `s`.
+        let head = query("h", "cpu=1,pool=lic", QueueClass::Interactive);
+        assert!(matches!(ledger.try_admit(&head, &[]), HostVerdict::Hold(_)));
+        let small = query("s", "cpu=1", QueueClass::Batch);
+        let HostVerdict::Admit(second) = ledger.try_admit(&small, &[]) else {
+            panic!("the small ticket fits beside the reservation");
+        };
+
+        let leases = read_entries(&sb.dir.path().join("admission").join(LEASES));
+        let by_job = |job: &str| {
+            leases
+                .iter()
+                .find(|(_, e)| e.job_id == job)
+                .map(|(_, e)| e.clone())
+                .unwrap()
+        };
+        assert!(!by_job("a").backfilled, "nothing was ahead of a");
+        assert!(by_job("s").backfilled, "h was ahead of s");
+        assert!(by_job("s").engine.starts_with(env!("CARGO_PKG_VERSION")));
+        let entries = queue_entries().unwrap();
+        let entry = |job: &str| entries.iter().find(|e| e.job_id == job).unwrap();
+        assert!(entry("s").backfilled);
+        assert!(!entry("a").backfilled);
+        assert_eq!(
+            entry("a").meta.as_ref().and_then(|m| m.project.as_deref()),
+            Some("p")
+        );
+        assert!(entry("a").engine.is_some());
+
+        drop(second);
+        drop(first);
+        RELEASE_HOOK.with(|hook| *hook.borrow_mut() = None);
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 2);
+        let (small_rel, existed) = &seen[0];
+        assert!(*existed, "captured before the lease file is removed");
+        assert_eq!(small_rel.job_id, "s");
+        assert!(small_rel.backfilled);
+        let (rel, existed) = &seen[1];
+        assert!(*existed);
+        assert_eq!(rel.job_id, "a");
+        assert_eq!(rel.class, QueueClass::Interactive);
+        assert_eq!(
+            rel.needs,
+            "cpu=1,pool=lic".parse::<ResourceNeeds>().unwrap()
+        );
+        assert_eq!(rel.meta.priority, 3);
+        assert_eq!(rel.meta.project.as_deref(), Some("p"));
+        assert_eq!(rel.p80_ms, Some(2_000));
+        assert_eq!(rel.timeout_ms, Some(60_000));
+        assert!(!rel.backfilled);
+        assert_eq!(rel.capacity.cpu_millis, 4_000);
+        assert_eq!(rel.capacity.pools.get("lic"), Some(&1));
+        assert!(rel.released_ms >= rel.admitted_ms);
+        ledger.withdraw(&head);
+    }
+
+    #[test]
+    fn a_legacy_ticket_parses_with_defaults_and_writes_back_the_same() {
+        let legacy = r#"{
+  "schema": "blut.ledger.ticket/v1",
+  "job_id": "j",
+  "node_idx": 0,
+  "stage": "s",
+  "class": "batch",
+  "needs": {
+    "cpu_millis": 1000,
+    "ram_bytes": 0,
+    "gpu": {
+      "count": 0,
+      "min_vram_mib": 0
+    },
+    "io": null,
+    "pools": {}
+  },
+  "enqueued_ms": 5,
+  "pid": 1,
+  "boot_id": "b",
+  "host": "h"
+}"#;
+        let entry: Entry = serde_json::from_str(legacy).unwrap();
+        assert!(entry.meta.is_empty());
+        assert!(entry.estimate.is_none() && entry.parent.is_none() && !entry.backfilled);
+        assert!(entry.engine.is_empty());
+        assert_eq!(serde_json::to_string_pretty(&entry).unwrap(), legacy);
+    }
+
+    #[test]
+    fn a_nested_entry_holds_only_its_pools() {
+        let q = query("n", "cpu=2,ram=1G,gpu=1,pool=lic", QueueClass::Batch)
+            .with_parent(Some(LeaseParentRef::new("l", "p", 0)));
+        let entry = Entry::ticket(&q, 1);
+        let view = entry.lease_view();
+        assert_eq!(view.needs, ResourceNeeds::new().with_pool("lic", 1));
+        assert!(entry.waiting(Path::new("t.json")).nested);
+        let plain = Entry::ticket(&q.clone().with_parent(None), 1);
+        assert_eq!(plain.lease_view().needs, plain.needs);
+    }
+
+    #[test]
+    fn try_lock_ledger_gives_up_when_the_lock_stays_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LEDGER_LOCK);
+        let other = try_lock_file(&path).unwrap().expect("free");
+        let started = std::time::Instant::now();
+        let got = std::thread::scope(|s| {
+            s.spawn(|| try_lock_ledger(dir.path(), Duration::from_millis(200)).map(|l| l.is_some()))
+                .join()
+                .unwrap()
+        });
+        assert!(!got.unwrap(), "held by another handle");
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        drop(other);
+        let got = std::thread::scope(|s| {
+            s.spawn(|| try_lock_ledger(dir.path(), Duration::from_millis(200)).map(|l| l.is_some()))
+                .join()
+                .unwrap()
+        });
+        assert!(got.unwrap());
     }
 }

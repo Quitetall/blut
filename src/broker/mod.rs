@@ -41,18 +41,30 @@
 //! runner.
 
 pub mod admission;
+pub(crate) mod after;
+pub(crate) mod backfill;
 pub mod estimate;
+pub(crate) mod fair_share;
 pub mod footprint;
 pub mod gpu;
 pub mod history;
 pub mod host_admission;
 pub mod ledger;
+pub(crate) mod nested;
+pub(crate) mod objective;
 pub(crate) mod placement;
+pub(crate) mod presence;
+pub(crate) mod presence_tick;
 pub mod probe;
 pub mod queue_policy;
 pub mod recover;
 pub mod rules;
+pub(crate) mod sched;
+pub(crate) mod sim;
+pub(crate) mod starvation;
+pub(crate) mod supersede;
 pub mod tenant_quota;
+pub(crate) mod trace;
 
 pub use admission::{AdmitDecision, decide, gate};
 pub use footprint::{
@@ -60,3 +72,4 @@ pub use footprint::{
     UNCALIBRATED_WORKER_CAP, footprint_key,
 };
 pub use probe::ResourceSnapshot;
+pub use queue_policy::HostConfigRefusal;

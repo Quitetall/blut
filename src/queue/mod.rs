@@ -112,21 +112,23 @@ pub fn snapshot_with(opts: SnapshotOptions) -> Result<QueueSnapshot> {
     let now_ms = opts.now_unix_ms.unwrap_or_else(now_unix_ms);
     let jobs_dir = crate::paths::jobs_dir()?;
     let selected = select_jobs(jobs::list_jobs()?, &opts)?;
-    let positions = waiting_positions(&crate::broker::ledger::queue_entries()?);
+    let entries = crate::broker::ledger::queue_entries()?;
+    let positions = waiting_positions(&entries);
+    let ledger = ledger_entries(&entries);
     let history: Box<dyn HistorySource> = if opts.no_history_ingest {
         Box::new(recorded_history()?)
     } else {
         Box::new(DiskHistory::new())
     };
     let mut snap = QueueSnapshot::empty(crate::host_identity::hostname(), now_ms);
+    if let Ok(dir) = crate::paths::locate_admission_state_dir() {
+        let cfg = crate::config::broker::load()?;
+        snap.presence = crate::broker::presence::view(&dir, &cfg);
+    }
     for summary in &selected {
-        snap = snap.with_job(read_job(
-            &jobs_dir,
-            summary,
-            &positions,
-            history.as_ref(),
-            now_ms,
-        ));
+        let mut job = read_job(&jobs_dir, summary, &positions, history.as_ref(), now_ms);
+        fill_sched(&mut job, &jobs_dir, &ledger);
+        snap = snap.with_job(job);
     }
     for pool in crate::broker::ledger::pool_usage()? {
         snap = snap.with_pool(pool);
@@ -201,6 +203,35 @@ fn waiting_positions(entries: &[QueueEntry]) -> BTreeMap<(String, u32), u32> {
     out
 }
 
+/// Each ledger entry by job and node (a waiting ticket ahead of a lease of
+/// the same node, as `queue_entries` lists them).
+fn ledger_entries(entries: &[QueueEntry]) -> BTreeMap<(String, u32), &QueueEntry> {
+    let mut out = BTreeMap::new();
+    for entry in entries {
+        out.entry((entry.job_id.clone(), entry.node_idx))
+            .or_insert(entry);
+    }
+    out
+}
+
+/// The 0.4 scheduling facts of `job`'s nodes: the ticket metadata and the
+/// critical path of each node's ledger entry, else the metadata the job's
+/// `launch.json` recorded.
+fn fill_sched(job: &mut QueueJob, jobs_dir: &Path, ledger: &BTreeMap<(String, u32), &QueueEntry>) {
+    let launched = LaunchFacts::read(&jobs_dir.join(&job.job_id)).ticket;
+    for node in &mut job.nodes {
+        match ledger.get(&(job.job_id.clone(), node.idx)) {
+            Some(entry) => {
+                node.meta = entry.meta.clone();
+                node.cp_ms = entry.cp_ms;
+            }
+            None => {
+                node.meta = launched.clone().filter(|meta| !meta.is_empty());
+            }
+        }
+    }
+}
+
 /// What `launch.json` says that the view shows, read leniently: a job
 /// launched before it existed, or a record this reader cannot parse, gives
 /// nothing.
@@ -208,6 +239,9 @@ fn waiting_positions(entries: &[QueueEntry]) -> BTreeMap<(String, u32), u32> {
 struct LaunchFacts {
     #[serde(default)]
     class: Option<QueueClass>,
+    /// What the job's tickets carry (0.4).
+    #[serde(default)]
+    ticket: Option<blut_types::sched::TicketMeta>,
 }
 
 impl LaunchFacts {

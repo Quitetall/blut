@@ -1146,12 +1146,15 @@ impl PreparedRecipeLaunch {
         let super::launch_admission::LaunchGuards {
             reservation: _tenant_reservation,
             lock,
+            ticker: _presence_ticker,
+            supersede: _supersede,
         } = super::launch_admission::reserve_and_lock(super::launch_admission::LaunchLockRequest {
             runs_here,
             tenant_admission: &tenant_admission,
             footprint: &footprint,
             device_index,
             holder: format!("blut-recipe:{job_id}"),
+            job_id: &job_id,
             launch: &launch,
         })
         .map_err(|error| match error {

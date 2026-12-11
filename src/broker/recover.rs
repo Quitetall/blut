@@ -795,6 +795,11 @@ pub(crate) struct Applied {
 /// that resume through `relauncher`, and leave the skipped ones. Each job
 /// failed or relaunched gets a `recovery.json`.
 pub(crate) fn apply(plans: &[JobRecovery], relauncher: &dyn Relauncher) -> Vec<Applied> {
+    // Presence state from before the reboot is stale: no node it froze is
+    // frozen any more (0.4 scheduling track).
+    if let Ok(dir) = crate::paths::locate_admission_state_dir() {
+        crate::broker::presence_tick::on_recover(&dir);
+    }
     let mut out = Vec::new();
     for plan in plans {
         let result = match (&plan.decision, &plan.relaunch) {

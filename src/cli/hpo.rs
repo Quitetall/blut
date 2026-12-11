@@ -958,6 +958,8 @@ pub(super) async fn run_hpo(
     let super::launch_admission::LaunchGuards {
         reservation: _tenant_reservation,
         lock,
+        ticker: _presence_ticker,
+        supersede: _supersede,
     } = match super::launch_admission::reserve_and_lock(
         super::launch_admission::LaunchLockRequest {
             runs_here: true,
@@ -965,6 +967,7 @@ pub(super) async fn run_hpo(
             footprint: &footprint,
             device_index: None,
             holder: format!("blut-hpo:{job_id}"),
+            job_id: &job_id,
             launch: &launch,
         },
     ) {

@@ -55,6 +55,10 @@ runs in <slice>, which needs the systemd containment backend; this host
 selected <kind>. Start a user systemd manager or remove
 [queue.slices].<class>`. Scope units are not used.
 
+The 0.4 scheduling track adds per-class unit settings (`[queue.class.<class>]`:
+CPU and IO weights, memory limits, OOM settings) on top of the slice; see
+[HOST_SCHEDULING.md](HOST_SCHEDULING.md).
+
 ## 3. GPU
 
 Once a `broker.toml` exists, every GPU path is admitted by the ledger: `plan
@@ -191,6 +195,10 @@ just `held by <rule>`.
 `interactive` (a person waits on it), `ci` and `batch`, admitted in that order
 when resources free up. The class maps to a slice when `[queue.slices]` says
 so, and to its default `--wait`.
+
+Queue policies, priorities, fair share, supersede, `--after`, presence and
+`--freezable` (0.4 scheduling track) are in
+[HOST_SCHEDULING.md](HOST_SCHEDULING.md).
 
 ## 12. Command DAG TOML
 
@@ -345,8 +353,11 @@ process polls.
 
 Capacity: `cpu` is `available_parallelism` cores, `ram` is MemTotal, `gpu`
 the probed devices; `[queue].capacity` overrides each. IO is not an admitted
-resource: a node's `io` weight is enforced as systemd `IOWeight=`
-(P138-slices).
+resource: a node's `io` weight is passed as systemd `IOWeight=`
+(P138-slices), which has no effect unless the block device uses the BFQ
+scheduler or the cgroup iocost controller is configured (`io.cost.qos`). On
+the reference host both NVMe drives use scheduler `none` and `io.cost.qos` is
+empty, so there it changes nothing.
 
 Order: class rank (interactive, ci, batch), less one rank per
 `age_step_secs` waited (300 by default, so a batch ticket can be overtaken

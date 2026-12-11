@@ -24,6 +24,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use blut_types::admission::{HoldReason, NodeResources, QueueClass, ResourceNeeds};
+use blut_types::queue::Estimate;
+use blut_types::sched::{LeaseParentRef, TicketMeta};
 
 use crate::error::Result;
 
@@ -45,6 +47,16 @@ pub struct AdmissionQuery {
     pub class: QueueClass,
     /// How long the node has waited so far.
     pub waited: Duration,
+    /// What the launch's ticket carries besides class and needs (0.4).
+    pub meta: TicketMeta,
+    /// The node's duration estimate, when known (0.4).
+    pub estimate: Option<Estimate>,
+    /// The node's remaining critical path in ms, when known (0.4).
+    pub cp_ms: Option<u64>,
+    /// The node's declared hard timeout in ms (0.4).
+    pub timeout_ms: Option<u64>,
+    /// The lease a nested launch runs under (0.4).
+    pub parent: Option<LeaseParentRef>,
 }
 
 impl AdmissionQuery {
@@ -59,6 +71,11 @@ impl AdmissionQuery {
             needs: ResourceNeeds::default(),
             class: QueueClass::default(),
             waited: Duration::ZERO,
+            meta: TicketMeta::default(),
+            estimate: None,
+            cp_ms: None,
+            timeout_ms: None,
+            parent: None,
         }
     }
 
@@ -83,6 +100,36 @@ impl AdmissionQuery {
     /// Set the time waited so far.
     pub fn with_waited(mut self, waited: Duration) -> Self {
         self.waited = waited;
+        self
+    }
+
+    /// Set the ticket metadata.
+    pub fn with_meta(mut self, meta: TicketMeta) -> Self {
+        self.meta = meta;
+        self
+    }
+
+    /// Set (or clear) the duration estimate.
+    pub fn with_estimate(mut self, estimate: Option<Estimate>) -> Self {
+        self.estimate = estimate;
+        self
+    }
+
+    /// Set (or clear) the remaining critical path.
+    pub fn with_cp_ms(mut self, cp_ms: Option<u64>) -> Self {
+        self.cp_ms = cp_ms;
+        self
+    }
+
+    /// Set (or clear) the hard timeout.
+    pub fn with_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Set (or clear) the parent lease.
+    pub fn with_parent(mut self, parent: Option<LeaseParentRef>) -> Self {
+        self.parent = parent;
         self
     }
 }

@@ -1,24 +1,37 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! Queue ordering policy (#138, P138-ledger): which waiting ledger entry is
-//! admitted next, by queue class and arrival.
+//! Queue ordering policy (#138, P138-ledger; 0.4 scheduling track,
+//! docs/HOST_SCHEDULING.md): which waiting ledger entry is admitted next.
 //!
-//! `decide` is pure: the ledger reads its files, calls it for one waiting
-//! node and acts on the answer. The rules:
-//! - tickets are ordered by class rank ([`QueueClass::rank`]), less one rank
-//!   per `age_step` waited (never below 0), then by arrival (FIFO);
+//! `decide` is pure: the ledger reads its files, builds an [`OrderCtx`] and
+//! calls it for one waiting node, then acts on the answer. The rules:
+//! - tickets are ordered by [`order_key`]: a starving ticket first
+//!   ([`super::starvation`]), then class rank ([`QueueClass::rank`]) less one
+//!   rank per `age_step` waited (never below 0), then fair share
+//!   ([`super::fair_share::rank`]), then the policy's objective
+//!   ([`super::objective::key`]; `fifo` is higher priority first), then
+//!   arrival (FIFO). With every new key at its default this is the 0.3 order;
 //! - a node is admitted all-or-nothing: every resource it needs must fit what
 //!   the live leases leave free;
 //! - conservative backfill: a node behind others starts only when it still
 //!   fits after reserving the needs of every ticket ahead of it that is not
-//!   held by an earlier layer, so it never delays them;
-//! - a ticket held by an earlier layer (an ambient rule, a pause) keeps its
-//!   place but reserves nothing;
+//!   held by an earlier layer, so it never delays them; EASY backfill asks
+//!   [`super::backfill::check`] instead;
+//! - a ticket held by an earlier layer (an ambient rule, a pause, presence, a
+//!   dependency) or over its fair-share cap keeps its place but reserves
+//!   nothing;
 //! - a node whose needs exceed the host's whole capacity is refused.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use blut_types::admission::{HoldKind, HoldReason, QueueClass, ResourceNeeds};
+use blut_types::queue::Estimate;
+use blut_types::sched::{BackfillMode, QueuePolicyName, TicketMeta};
+
+use super::fair_share::{self, FairUsage};
+use super::objective::{self, ObjectiveKey};
+use super::starvation;
 
 /// The rule name of a queue-order hold.
 pub(crate) const QUEUE_ORDER: &str = "queue.order";
@@ -33,69 +46,312 @@ pub(crate) struct Waiting {
     pub(crate) enqueued_ms: u64,
     /// Held by an earlier layer: keeps its place, reserves nothing.
     pub(crate) held: bool,
+    /// What the ticket carries besides class and needs.
+    pub(crate) meta: TicketMeta,
+    /// Its duration estimate, when known.
+    pub(crate) estimate: Option<Estimate>,
+    /// Its remaining critical path (ms), when known.
+    pub(crate) cp_ms: Option<u64>,
+    /// Its declared hard timeout (ms).
+    pub(crate) timeout_ms: Option<u64>,
+    /// Filed by a nested launch under a parent lease.
+    pub(crate) nested: bool,
 }
 
-/// The `[queue]` settings the policy reads.
+impl Waiting {
+    /// An unheld ticket with no metadata, estimate or timeout.
+    pub(crate) fn new(
+        id: impl Into<String>,
+        class: QueueClass,
+        needs: ResourceNeeds,
+        enqueued_ms: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            class,
+            needs,
+            enqueued_ms,
+            held: false,
+            meta: TicketMeta::default(),
+            estimate: None,
+            cp_ms: None,
+            timeout_ms: None,
+            nested: false,
+        }
+    }
+
+    /// Mark it held (or not) by an earlier layer.
+    pub(crate) fn with_held(mut self, held: bool) -> Self {
+        self.held = held;
+        self
+    }
+
+    /// Set its metadata.
+    pub(crate) fn with_meta(mut self, meta: TicketMeta) -> Self {
+        self.meta = meta;
+        self
+    }
+
+    /// Set its estimate.
+    pub(crate) fn with_estimate(mut self, estimate: Option<Estimate>) -> Self {
+        self.estimate = estimate;
+        self
+    }
+
+    /// Set its remaining critical path.
+    pub(crate) fn with_cp_ms(mut self, cp_ms: Option<u64>) -> Self {
+        self.cp_ms = cp_ms;
+        self
+    }
+
+    /// Set its hard timeout.
+    pub(crate) fn with_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Mark it nested (or not).
+    pub(crate) fn with_nested(mut self, nested: bool) -> Self {
+        self.nested = nested;
+        self
+    }
+}
+
+/// One live lease as the policy sees it. Use outside the ledger (legacy
+/// slot holders) is a view with only `needs`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LeaseView {
+    pub(crate) needs: ResourceNeeds,
+    pub(crate) class: Option<QueueClass>,
+    pub(crate) project: Option<String>,
+    pub(crate) admitted_ms: Option<u64>,
+    pub(crate) p80_ms: Option<u64>,
+    pub(crate) timeout_ms: Option<u64>,
+}
+
+impl LeaseView {
+    /// Use of `needs` with nothing else known.
+    pub(crate) fn of_needs(needs: ResourceNeeds) -> Self {
+        Self {
+            needs,
+            ..Self::default()
+        }
+    }
+}
+
+/// What one decision reads: the host's capacity (its `pools` holds each
+/// pool's slot count, `gpu.min_vram_mib` the largest device's VRAM), the
+/// live leases and use outside the ledger, the waiting tickets (which may
+/// include the candidate) and the fair-share usage.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OrderCtx<'a> {
+    pub(crate) capacity: &'a ResourceNeeds,
+    pub(crate) leases: &'a [LeaseView],
+    pub(crate) waiting: &'a [Waiting],
+    pub(crate) fair: &'a FairUsage,
+    pub(crate) now_ms: u64,
+}
+
+/// Fair-share settings the policy carries. Per-project weights travel in
+/// [`FairUsage`], so this stays `Copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FairPolicy {
+    pub(crate) enabled: bool,
+    pub(crate) half_life_ms: u64,
+    pub(crate) default_weight: u32,
+    pub(crate) cap_permille: Option<u16>,
+}
+
+/// The `[queue]` settings the policy reads. Arrays indexed by class are in
+/// [`QueueClass::rank`] order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Policy {
     /// One class rank of ageing per this many milliseconds; `0` is no ageing.
     pub(crate) age_step_ms: u64,
-    pub(crate) backfill: bool,
+    pub(crate) objective: QueuePolicyName,
+    pub(crate) backfill: BackfillMode,
+    /// Starvation bound per class.
+    pub(crate) max_wait_ms: [Option<u64>; 3],
+    /// Class weights (interactive, ci, batch).
+    pub(crate) class_weights: [u32; 3],
+    /// `hybrid` weights (time, dependency, pack, age, fair).
+    pub(crate) hybrid: [u32; 5],
+    pub(crate) reserve_depth: u32,
+    pub(crate) unknown_estimate_ms: u64,
+    pub(crate) fair: FairPolicy,
+}
+
+/// A `[queue]` setting this build refuses to run with: an objective or a
+/// backfill mode whose package has not landed. Every refusal of
+/// `Policy::from_config` is this type, so a caller classifies it by a
+/// downcast through `anyhow::Error::chain()`, never by its text.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostConfigRefusal {
+    /// Why, naming the package that implements the setting.
+    pub reason: String,
+}
+
+impl HostConfigRefusal {
+    /// A refusal for `reason`.
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl fmt::Display for HostConfigRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for HostConfigRefusal {}
+
+/// Whether a hold of `kind` comes from a layer outside the queue (an ambient
+/// rule, a pause, presence or a dependency). A ticket carrying one keeps its
+/// place but reserves nothing, and never starves.
+pub(crate) fn is_external_hold(kind: HoldKind) -> bool {
+    matches!(
+        kind,
+        HoldKind::Ambient | HoldKind::Paused | HoldKind::Presence | HoldKind::Dependency
+    )
+}
+
+/// The index of `class` in the per-class arrays of [`Policy`].
+pub(crate) fn class_index(class: QueueClass) -> usize {
+    usize::from(class.rank()).min(2)
 }
 
 impl Policy {
-    /// The policy of a `[queue]` table.
-    pub(crate) fn from_config(queue: &crate::config::broker::pools::QueueConfig) -> Self {
+    /// The policy of an empty `[queue]` table: ageing every 300 s, fifo,
+    /// conservative backfill, no starvation bound, fair share off.
+    pub(crate) const fn legacy() -> Self {
         Self {
-            age_step_ms: queue.age_step_secs().saturating_mul(1000),
-            backfill: queue.backfill(),
+            age_step_ms: 300_000,
+            objective: QueuePolicyName::Fifo,
+            backfill: BackfillMode::Conservative,
+            max_wait_ms: [None; 3],
+            class_weights: [4, 2, 1],
+            hybrid: [1; 5],
+            reserve_depth: 1,
+            unknown_estimate_ms: 30 * 60 * 1000,
+            fair: FairPolicy {
+                enabled: false,
+                half_life_ms: 6 * 3600 * 1000,
+                default_weight: 1,
+                cap_permille: None,
+            },
         }
+    }
+
+    /// The policy of a `[queue]` table. An objective or backfill mode this
+    /// build does not implement is refused, naming the package that does.
+    pub(crate) fn from_config(
+        queue: &crate::config::broker::pools::QueueConfig,
+    ) -> Result<Self, HostConfigRefusal> {
+        let objective = queue.policy();
+        if !objective::implemented(objective) {
+            return Err(HostConfigRefusal::new(format!(
+                "[queue] policy = \"{objective}\" is not implemented in this build ({})",
+                objective::package(objective)
+            )));
+        }
+        let backfill = queue.backfill_mode();
+        if backfill == BackfillMode::Easy && !super::backfill::IMPLEMENTED {
+            return Err(HostConfigRefusal::new(format!(
+                "[queue] backfill = \"easy\" is not implemented in this build ({})",
+                super::backfill::PACKAGE
+            )));
+        }
+        let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let classes = [QueueClass::Interactive, QueueClass::Ci, QueueClass::Batch];
+        let fair = queue.fair_share();
+        let hybrid = queue.hybrid().as_array();
+        Ok(Self {
+            age_step_ms: queue.age_step_secs().saturating_mul(1000),
+            objective,
+            backfill,
+            max_wait_ms: classes.map(|c| queue.max_wait(c).map(ms)),
+            class_weights: classes.map(|c| queue.class_weight(c)),
+            hybrid,
+            reserve_depth: queue.reserve_depth(),
+            unknown_estimate_ms: ms(queue.unknown_estimate()),
+            fair: FairPolicy {
+                enabled: fair.enabled,
+                half_life_ms: fair.half_life.as_millis_u64(),
+                default_weight: fair.default_weight,
+                cap_permille: fair.cap_permille,
+            },
+        })
+    }
+
+    /// The starvation bound of `class`.
+    pub(crate) fn max_wait_ms(&self, class: QueueClass) -> Option<u64> {
+        self.max_wait_ms[class_index(class)]
     }
 }
 
 /// The policy's answer for one node.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Decision {
-    /// Start now.
-    Admit,
+    /// Start now. `backfilled` is true exactly when unheld tickets were ahead
+    /// of it.
+    Admit { backfilled: bool },
     /// Not yet, for these reasons.
     Hold(Vec<HoldReason>),
     /// Never: the needs exceed the host's capacity.
     Refuse(String),
 }
 
-/// Sort key of a ticket at `now_ms`: aged class rank, then arrival, then id.
-fn order_key<'a>(ticket: &'a Waiting, now_ms: u64, policy: &Policy) -> (u64, u64, &'a str) {
+/// The sort key of a ticket: starving first, then the aged class band, fair
+/// share, the objective, arrival and id.
+type OrderKey<'a> = (u8, u64, u128, ObjectiveKey, u64, &'a str);
+
+/// Sort key of `ticket` at `ctx.now_ms`.
+fn order_key<'a>(ticket: &'a Waiting, ctx: &OrderCtx<'_>, policy: &Policy) -> OrderKey<'a> {
+    let starving = u8::from(!starvation::is_starving(ticket, policy, ctx.now_ms));
     let rank = u64::from(ticket.class.rank());
-    let steps = now_ms
+    let steps = ctx
+        .now_ms
         .saturating_sub(ticket.enqueued_ms)
         .checked_div(policy.age_step_ms)
         .unwrap_or(0);
-    (rank.saturating_sub(steps), ticket.enqueued_ms, &ticket.id)
+    let fair = fair_share::rank(
+        ticket.class,
+        ticket.meta.project.as_deref(),
+        ctx.fair,
+        policy,
+    );
+    (
+        starving,
+        rank.saturating_sub(steps),
+        fair,
+        objective::key(policy, ticket, ctx),
+        ticket.enqueued_ms,
+        &ticket.id,
+    )
 }
 
-/// `tickets` in queue order at `now_ms`.
-pub(crate) fn queue_order<'a>(
-    tickets: &'a [Waiting],
-    now_ms: u64,
-    policy: &Policy,
-) -> Vec<&'a Waiting> {
-    let mut ordered: Vec<&Waiting> = tickets.iter().collect();
-    ordered.sort_by(|a, b| order_key(a, now_ms, policy).cmp(&order_key(b, now_ms, policy)));
-    ordered
-}
-
-/// The tickets ahead of `candidate` (not including it).
-fn ahead<'a>(
-    tickets: &'a [Waiting],
-    candidate: &Waiting,
-    now_ms: u64,
-    policy: &Policy,
-) -> Vec<&'a Waiting> {
-    let key = order_key(candidate, now_ms, policy);
-    tickets
+/// The waiting tickets of `ctx` in queue order.
+pub(crate) fn queue_order<'a>(ctx: &OrderCtx<'a>, policy: &Policy) -> Vec<&'a Waiting> {
+    let waiting: &'a [Waiting] = ctx.waiting;
+    let mut keyed: Vec<(OrderKey<'a>, &'a Waiting)> = waiting
         .iter()
-        .filter(|t| t.id != candidate.id && order_key(t, now_ms, policy) < key)
+        .map(|t| (order_key(t, ctx, policy), t))
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.into_iter().map(|(_, t)| t).collect()
+}
+
+/// The tickets of `ctx` ahead of `candidate` (not including it).
+fn ahead<'a>(ctx: &OrderCtx<'a>, candidate: &Waiting, policy: &Policy) -> Vec<&'a Waiting> {
+    let key = order_key(candidate, ctx, policy);
+    let waiting: &'a [Waiting] = ctx.waiting;
+    waiting
+        .iter()
+        .filter(|t| t.id != candidate.id && order_key(t, ctx, policy) < key)
         .collect()
 }
 
@@ -201,21 +457,11 @@ pub(crate) fn queue_hold(n: usize) -> HoldReason {
         .with_reason(format!("behind {n} higher-priority node(s)"))
 }
 
-/// Decide whether `candidate` may start now.
-///
-/// `capacity` is what the host may hand out (its `pools` holds each pool's
-/// slot count, `gpu.min_vram_mib` the largest device's VRAM); `leases` are
-/// the needs of every live lease, plus any use outside the ledger (legacy
-/// slot holders); `tickets` are the waiting tickets, which may include
-/// `candidate` itself.
-pub(crate) fn decide(
-    capacity: &ResourceNeeds,
-    leases: &[ResourceNeeds],
-    tickets: &[Waiting],
-    candidate: &Waiting,
-    now_ms: u64,
-    policy: &Policy,
-) -> Decision {
+/// Decide whether `candidate` may start now against `ctx`: its leases are
+/// every live lease plus any use outside the ledger, its tickets the waiting
+/// ones (which may include `candidate` itself).
+pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -> Decision {
+    let capacity = ctx.capacity;
     if let Err(over) = candidate.needs.fits_within(capacity) {
         return Decision::Refuse(format!(
             "needs {} can never fit this host ({})",
@@ -223,14 +469,24 @@ pub(crate) fn decide(
             over.join("; ")
         ));
     }
-    let ahead = ahead(tickets, candidate, now_ms, policy);
+    let ahead = ahead(ctx, candidate, policy);
     if candidate.held {
         return Decision::Hold(vec![queue_hold(ahead.len())]);
     }
-    let blocking: Vec<&Waiting> = ahead.into_iter().filter(|t| !t.held).collect();
+    let capped = fair_share::cap_holds(candidate, ctx, policy);
+    if !capped.is_empty() {
+        return Decision::Hold(capped);
+    }
+    // A ticket over its fair-share cap counts as held: it keeps its place
+    // and reserves nothing.
+    let blocking: Vec<&Waiting> = ahead
+        .into_iter()
+        .filter(|t| !t.held && fair_share::cap_holds(t, ctx, policy).is_empty())
+        .collect();
+    let leases: Vec<&ResourceNeeds> = ctx.leases.iter().map(|l| &l.needs).collect();
     let dims = dims(
         std::iter::once(capacity)
-            .chain(leases)
+            .chain(leases.iter().copied())
             .chain(std::iter::once(&candidate.needs))
             .chain(blocking.iter().map(|t| &t.needs)),
     );
@@ -242,14 +498,14 @@ pub(crate) fn decide(
             continue;
         }
         let cap = dim.get(capacity);
-        let used = sum(dim, leases);
+        let used = sum(dim, leases.iter().copied());
         if used.saturating_add(need) > cap {
             holds.push(capacity_hold(dim, used, cap, need));
         }
     }
     if blocking.is_empty() {
         return if holds.is_empty() {
-            Decision::Admit
+            Decision::Admit { backfilled: false }
         } else {
             Decision::Hold(holds)
         };
@@ -259,22 +515,29 @@ pub(crate) fn decide(
         holds.push(behind);
         return Decision::Hold(holds);
     }
-    if !policy.backfill {
-        return Decision::Hold(vec![behind]);
-    }
-    // Conservative backfill: fit after reserving every unheld ticket ahead.
-    let fits = dims.iter().all(|dim| {
-        let need = dim.get(&candidate.needs);
-        need == 0
-            || sum(dim, leases)
-                .saturating_add(sum(dim, blocking.iter().map(|t| &t.needs)))
-                .saturating_add(need)
-                <= dim.get(capacity)
-    });
-    if fits {
-        Decision::Admit
-    } else {
-        Decision::Hold(vec![behind])
+    match policy.backfill {
+        BackfillMode::Off => Decision::Hold(vec![behind]),
+        BackfillMode::Easy => match super::backfill::check(candidate, ctx, policy, &blocking) {
+            Ok(()) => Decision::Admit { backfilled: true },
+            Err(holds) => Decision::Hold(holds),
+        },
+        // Conservative backfill: fit after reserving every unheld ticket
+        // ahead.
+        _ => {
+            let fits = dims.iter().all(|dim| {
+                let need = dim.get(&candidate.needs);
+                need == 0
+                    || sum(dim, leases.iter().copied())
+                        .saturating_add(sum(dim, blocking.iter().map(|t| &t.needs)))
+                        .saturating_add(need)
+                        <= dim.get(capacity)
+            });
+            if fits {
+                Decision::Admit { backfilled: true }
+            } else {
+                Decision::Hold(vec![behind])
+            }
+        }
     }
 }
 
@@ -283,10 +546,60 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    const POLICY: Policy = Policy {
-        age_step_ms: 300_000,
-        backfill: true,
-    };
+    const POLICY: Policy = Policy::legacy();
+    static NO_FAIR: std::sync::LazyLock<FairUsage> = std::sync::LazyLock::new(FairUsage::default);
+    /// Ordering never reads the capacity.
+    static NO_CAPACITY: std::sync::LazyLock<ResourceNeeds> =
+        std::sync::LazyLock::new(ResourceNeeds::new);
+
+    /// [`decide`] with the leases as bare needs, as the 0.3 signature took
+    /// them.
+    fn decide_at(
+        capacity: &ResourceNeeds,
+        leases: &[ResourceNeeds],
+        tickets: &[Waiting],
+        candidate: &Waiting,
+        now_ms: u64,
+        policy: &Policy,
+    ) -> Decision {
+        let leases: Vec<LeaseView> = leases.iter().cloned().map(LeaseView::of_needs).collect();
+        let ctx = OrderCtx {
+            capacity,
+            leases: &leases,
+            waiting: tickets,
+            fair: &NO_FAIR,
+            now_ms,
+        };
+        decide(&ctx, candidate, policy)
+    }
+
+    /// [`queue_order`] of `tickets` at `now_ms`, nothing leased.
+    fn order_at<'a>(tickets: &'a [Waiting], now_ms: u64, policy: &Policy) -> Vec<&'a Waiting> {
+        let ctx = OrderCtx {
+            capacity: &NO_CAPACITY,
+            leases: &[],
+            waiting: tickets,
+            fair: &NO_FAIR,
+            now_ms,
+        };
+        queue_order(&ctx, policy)
+    }
+
+    fn ahead_at<'a>(
+        tickets: &'a [Waiting],
+        candidate: &Waiting,
+        now_ms: u64,
+        policy: &Policy,
+    ) -> Vec<&'a Waiting> {
+        let ctx = OrderCtx {
+            capacity: &NO_CAPACITY,
+            leases: &[],
+            waiting: tickets,
+            fair: &NO_FAIR,
+            now_ms,
+        };
+        ahead(&ctx, candidate, policy)
+    }
 
     fn cap(cpu: u32, gpu: u32) -> ResourceNeeds {
         let mut cap = ResourceNeeds::new()
@@ -302,19 +615,13 @@ mod tests {
     }
 
     fn ticket(id: &str, class: QueueClass, needs: ResourceNeeds, at: u64) -> Waiting {
-        Waiting {
-            id: id.into(),
-            class,
-            needs,
-            enqueued_ms: at,
-            held: false,
-        }
+        Waiting::new(id, class, needs, at)
     }
 
     fn rules(d: &Decision) -> Vec<String> {
         match d {
             Decision::Hold(h) => h.iter().map(|h| h.rule.clone()).collect(),
-            Decision::Admit => vec!["admit".into()],
+            Decision::Admit { .. } => vec!["admit".into()],
             Decision::Refuse(m) => vec![format!("refuse: {m}")],
         }
     }
@@ -322,11 +629,11 @@ mod tests {
     #[test]
     fn a_lone_ticket_is_admitted_when_it_fits_and_held_when_not() {
         let me = ticket("a", QueueClass::Batch, cpu(3), 0);
-        assert_eq!(
-            decide(&cap(4, 0), &[], std::slice::from_ref(&me), &me, 0, &POLICY),
-            Decision::Admit
-        );
-        match decide(
+        assert!(matches!(
+            decide_at(&cap(4, 0), &[], std::slice::from_ref(&me), &me, 0, &POLICY),
+            Decision::Admit { .. }
+        ));
+        match decide_at(
             &cap(4, 0),
             &[cpu(2)],
             std::slice::from_ref(&me),
@@ -353,7 +660,7 @@ mod tests {
     fn needs_beyond_capacity_are_refused() {
         let me = ticket("a", QueueClass::Batch, cpu(5), 0);
         assert!(matches!(
-            decide(&cap(4, 0), &[], &[], &me, 0, &POLICY),
+            decide_at(&cap(4, 0), &[], &[], &me, 0, &POLICY),
             Decision::Refuse(m) if m.contains("cpu")
         ));
         let pool = ticket(
@@ -363,7 +670,7 @@ mod tests {
             0,
         );
         assert!(matches!(
-            decide(&cap(4, 0), &[], &[], &pool, 0, &POLICY),
+            decide_at(&cap(4, 0), &[], &[], &pool, 0, &POLICY),
             Decision::Refuse(m) if m.contains("pool nope: not configured")
         ));
     }
@@ -373,7 +680,7 @@ mod tests {
         let mut lic = ResourceNeeds::new();
         lic.pools.insert("lic".into(), 1);
         let me = ticket("a", QueueClass::Batch, lic.clone(), 0);
-        match decide(&cap(4, 0), &[lic], &[], &me, 0, &POLICY) {
+        match decide_at(&cap(4, 0), &[lic], &[], &me, 0, &POLICY) {
             Decision::Hold(h) => {
                 assert_eq!(h[0].rule, "pool.lic");
                 assert_eq!(h[0].kind, HoldKind::Pool);
@@ -389,20 +696,20 @@ mod tests {
         let ci = ticket("c", QueueClass::Ci, cpu(4), 10);
         let tickets = [batch.clone(), ci.clone()];
         // Both fit only one at a time: the CI ticket goes first.
+        assert!(matches!(
+            decide_at(&cap(4, 0), &[], &tickets, &ci, 20, &POLICY),
+            Decision::Admit { .. }
+        ));
         assert_eq!(
-            decide(&cap(4, 0), &[], &tickets, &ci, 20, &POLICY),
-            Decision::Admit
-        );
-        assert_eq!(
-            rules(&decide(&cap(4, 0), &[], &tickets, &batch, 20, &POLICY)),
+            rules(&decide_at(&cap(4, 0), &[], &tickets, &batch, 20, &POLICY)),
             [QUEUE_ORDER]
         );
         // One age step later the batch ticket ranks with CI and is older.
         let later = 300_000 + 5;
-        assert_eq!(
-            decide(&cap(4, 0), &[], &tickets, &batch, later, &POLICY),
-            Decision::Admit
-        );
+        assert!(matches!(
+            decide_at(&cap(4, 0), &[], &tickets, &batch, later, &POLICY),
+            Decision::Admit { .. }
+        ));
     }
 
     #[test]
@@ -415,23 +722,23 @@ mod tests {
         let tickets = [head.clone(), small.clone(), big.clone()];
         let leases = [lic];
         assert_eq!(
-            rules(&decide(&cap(4, 0), &leases, &tickets, &head, 3, &POLICY)),
+            rules(&decide_at(&cap(4, 0), &leases, &tickets, &head, 3, &POLICY)),
             ["pool.lic"]
         );
+        assert!(matches!(
+            decide_at(&cap(4, 0), &leases, &tickets, &small, 3, &POLICY),
+            Decision::Admit { .. }
+        ));
         assert_eq!(
-            decide(&cap(4, 0), &leases, &tickets, &small, 3, &POLICY),
-            Decision::Admit
-        );
-        assert_eq!(
-            rules(&decide(&cap(4, 0), &leases, &tickets, &big, 3, &POLICY)),
+            rules(&decide_at(&cap(4, 0), &leases, &tickets, &big, 3, &POLICY)),
             [QUEUE_ORDER]
         );
         let no_backfill = Policy {
-            backfill: false,
+            backfill: BackfillMode::Off,
             ..POLICY
         };
         assert_eq!(
-            rules(&decide(
+            rules(&decide_at(
                 &cap(4, 0),
                 &leases,
                 &tickets,
@@ -449,12 +756,12 @@ mod tests {
         held.held = true;
         let big = ticket("g", QueueClass::Batch, cpu(3), 2);
         let tickets = [held.clone(), big.clone()];
-        assert_eq!(
-            decide(&cap(4, 0), &[cpu(1)], &tickets, &big, 3, &POLICY),
-            Decision::Admit
-        );
-        assert_eq!(ahead(&tickets, &big, 3, &POLICY).len(), 1);
-        match decide(&cap(4, 0), &[], &tickets, &held, 3, &POLICY) {
+        assert!(matches!(
+            decide_at(&cap(4, 0), &[cpu(1)], &tickets, &big, 3, &POLICY),
+            Decision::Admit { .. }
+        ));
+        assert_eq!(ahead_at(&tickets, &big, 3, &POLICY).len(), 1);
+        match decide_at(&cap(4, 0), &[], &tickets, &held, 3, &POLICY) {
             Decision::Hold(h) => {
                 assert_eq!(h.len(), 1);
                 assert_eq!(
@@ -495,12 +802,8 @@ mod tests {
         .prop_map(|v| {
             v.into_iter()
                 .enumerate()
-                .map(|(i, (class, needs, at, held))| Waiting {
-                    id: format!("t{i}"),
-                    class,
-                    needs,
-                    enqueued_ms: at,
-                    held,
+                .map(|(i, (class, needs, at, held))| {
+                    Waiting::new(format!("t{i}"), class, needs, at).with_held(held)
                 })
                 .collect()
         })
@@ -526,14 +829,14 @@ mod tests {
         /// never puts more in use than the capacity.
         #[test]
         fn never_over_commits(mut tickets in arb_tickets(), backfill in any::<bool>(), now in 0u64..4_000_000) {
-            let policy = Policy { age_step_ms: 300_000, backfill };
+            let policy = Policy { backfill: BackfillMode::from_bool(backfill), ..Policy::legacy() };
             let cap = host();
             let mut leases: Vec<ResourceNeeds> = Vec::new();
             for _round in 0..3 {
                 let mut i = 0;
                 while i < tickets.len() {
                     let candidate = tickets[i].clone();
-                    if let Decision::Admit = decide(&cap, &leases, &tickets, &candidate, now, &policy) {
+                    if let Decision::Admit { .. } = decide_at(&cap, &leases, &tickets, &candidate, now, &policy) {
                         leases.push(candidate.needs.clone());
                         tickets.remove(i);
                         prop_assert!(within(&leases, &cap), "{leases:?}");
@@ -559,12 +862,12 @@ mod tests {
                 .map(|mut t| { t.held = false; t })
                 .collect();
             prop_assume!(!tickets.is_empty());
-            let head = queue_order(&tickets, now, &POLICY)[0].clone();
+            let head = order_at(&tickets, now, &POLICY)[0].clone();
             tickets.retain(|t| t.id != head.id);
             tickets.push(head.clone());
             let mut admitted = false;
             for _ in 0..=leases.len() {
-                if decide(&cap, &leases, &tickets, &head, now, &POLICY) == Decision::Admit {
+                if matches!(decide_at(&cap, &leases, &tickets, &head, now, &POLICY), Decision::Admit { .. }) {
                     admitted = true;
                     break;
                 }
@@ -586,14 +889,258 @@ mod tests {
             let batch = ticket("b", QueueClass::Batch, cpu(4), t0);
             let inter = ticket("i", QueueClass::Interactive, cpu(4), t1);
             let tickets = [batch.clone(), inter.clone()];
-            let first = &queue_order(&tickets, now, &POLICY)[0].id;
+            let first = &order_at(&tickets, now, &POLICY)[0].id;
             let bound = 2 * POLICY.age_step_ms;
             if now - t0 < bound {
                 prop_assert_eq!(first, "i");
-                prop_assert_eq!(decide(&cap(4, 0), &[], &tickets, &inter, now, &POLICY), Decision::Admit);
+                let admitted = matches!(decide_at(&cap(4, 0), &[], &tickets, &inter, now, &POLICY), Decision::Admit { .. });
+                prop_assert!(admitted);
             } else {
                 prop_assert_eq!(first, "b");
             }
         }
+    }
+
+    /// The 0.3 order and decision, frozen as they were before SCH-FND, for
+    /// [`fifo_matches_legacy_order`].
+    mod legacy {
+        use super::super::{capacity_hold, dims, queue_hold, sum};
+        use blut_types::admission::{QueueClass, ResourceNeeds};
+
+        #[derive(Debug, Clone)]
+        pub(super) struct Ticket {
+            pub(super) id: String,
+            pub(super) class: QueueClass,
+            pub(super) needs: ResourceNeeds,
+            pub(super) enqueued_ms: u64,
+            pub(super) held: bool,
+        }
+
+        #[derive(Debug, Clone, PartialEq)]
+        pub(super) enum Decision {
+            Admit,
+            Hold(Vec<blut_types::admission::HoldReason>),
+            Refuse(String),
+        }
+
+        fn order_key(t: &Ticket, now_ms: u64, age_step_ms: u64) -> (u64, u64, &str) {
+            let rank = u64::from(t.class.rank());
+            let steps = now_ms
+                .saturating_sub(t.enqueued_ms)
+                .checked_div(age_step_ms)
+                .unwrap_or(0);
+            (rank.saturating_sub(steps), t.enqueued_ms, &t.id)
+        }
+
+        pub(super) fn queue_order(
+            tickets: &[Ticket],
+            now_ms: u64,
+            age_step_ms: u64,
+        ) -> Vec<&Ticket> {
+            let mut ordered: Vec<&Ticket> = tickets.iter().collect();
+            ordered.sort_by(|a, b| {
+                order_key(a, now_ms, age_step_ms).cmp(&order_key(b, now_ms, age_step_ms))
+            });
+            ordered
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn decide(
+            capacity: &ResourceNeeds,
+            leases: &[ResourceNeeds],
+            tickets: &[Ticket],
+            candidate: &Ticket,
+            now_ms: u64,
+            age_step_ms: u64,
+            backfill: bool,
+        ) -> Decision {
+            if let Err(over) = candidate.needs.fits_within(capacity) {
+                return Decision::Refuse(format!(
+                    "needs {} can never fit this host ({})",
+                    candidate.needs,
+                    over.join("; ")
+                ));
+            }
+            let key = order_key(candidate, now_ms, age_step_ms);
+            let ahead: Vec<&Ticket> = tickets
+                .iter()
+                .filter(|t| t.id != candidate.id && order_key(t, now_ms, age_step_ms) < key)
+                .collect();
+            if candidate.held {
+                return Decision::Hold(vec![queue_hold(ahead.len())]);
+            }
+            let blocking: Vec<&Ticket> = ahead.into_iter().filter(|t| !t.held).collect();
+            let dims = dims(
+                std::iter::once(capacity)
+                    .chain(leases)
+                    .chain(std::iter::once(&candidate.needs))
+                    .chain(blocking.iter().map(|t| &t.needs)),
+            );
+            let mut holds = Vec::new();
+            for dim in &dims {
+                let need = dim.get(&candidate.needs);
+                if need == 0 {
+                    continue;
+                }
+                let cap = dim.get(capacity);
+                let used = sum(dim, leases);
+                if used.saturating_add(need) > cap {
+                    holds.push(capacity_hold(dim, used, cap, need));
+                }
+            }
+            if blocking.is_empty() {
+                return if holds.is_empty() {
+                    Decision::Admit
+                } else {
+                    Decision::Hold(holds)
+                };
+            }
+            let behind = queue_hold(blocking.len());
+            if !holds.is_empty() {
+                holds.push(behind);
+                return Decision::Hold(holds);
+            }
+            if !backfill {
+                return Decision::Hold(vec![behind]);
+            }
+            let fits = dims.iter().all(|dim| {
+                let need = dim.get(&candidate.needs);
+                need == 0
+                    || sum(dim, leases)
+                        .saturating_add(sum(dim, blocking.iter().map(|t| &t.needs)))
+                        .saturating_add(need)
+                        <= dim.get(capacity)
+            });
+            if fits {
+                Decision::Admit
+            } else {
+                Decision::Hold(vec![behind])
+            }
+        }
+    }
+
+    fn as_legacy(t: &Waiting) -> legacy::Ticket {
+        legacy::Ticket {
+            id: t.id.clone(),
+            class: t.class,
+            needs: t.needs.clone(),
+            enqueued_ms: t.enqueued_ms,
+            held: t.held,
+        }
+    }
+
+    /// `Admit { .. }` compared as the 0.3 `Admit`.
+    fn same(now: &Decision, then: &legacy::Decision) -> bool {
+        match (now, then) {
+            (Decision::Admit { .. }, legacy::Decision::Admit) => true,
+            (Decision::Hold(a), legacy::Decision::Hold(b)) => a == b,
+            (Decision::Refuse(a), legacy::Decision::Refuse(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    proptest! {
+        /// With default metadata, no estimates and no starvation bound, the
+        /// order and every decision are the 0.3 ones, backfill on or off.
+        #[test]
+        fn fifo_matches_legacy_order(
+            tickets in arb_tickets(),
+            leases in prop::collection::vec(arb_needs(), 0..4),
+            backfill in any::<bool>(),
+            now in 0u64..4_000_000,
+        ) {
+            let policy = Policy { backfill: BackfillMode::from_bool(backfill), ..Policy::legacy() };
+            let cap = host();
+            let frozen: Vec<legacy::Ticket> = tickets.iter().map(as_legacy).collect();
+            let ours: Vec<&str> = order_at(&tickets, now, &policy).iter().map(|t| t.id.as_str()).collect();
+            let theirs: Vec<&str> = legacy::queue_order(&frozen, now, policy.age_step_ms)
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect();
+            prop_assert_eq!(ours, theirs);
+            for (candidate, old) in tickets.iter().zip(&frozen) {
+                let now_d = decide_at(&cap, &leases, &tickets, candidate, now, &policy);
+                let then_d = legacy::decide(&cap, &leases, &frozen, old, now, policy.age_step_ms, backfill);
+                prop_assert!(same(&now_d, &then_d), "{now_d:?} vs {then_d:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_is_the_policy_of_an_empty_queue_table() {
+        let empty = crate::config::broker::pools::QueueConfig::new();
+        assert_eq!(Policy::from_config(&empty).unwrap(), Policy::legacy());
+    }
+
+    #[test]
+    fn an_unimplemented_objective_is_a_refusal_naming_its_package() {
+        use blut_types::sched::QueuePolicyName;
+        let queue =
+            crate::config::broker::pools::QueueConfig::new().with_policy(QueuePolicyName::Wspt);
+        let refusal = Policy::from_config(&queue).unwrap_err();
+        assert!(refusal.reason.contains("S3-wspt-cp"), "{refusal}");
+        let err = anyhow::Error::new(refusal).context("host admission");
+        let found = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::broker::HostConfigRefusal>())
+            .expect("a HostConfigRefusal in the chain");
+        assert!(found.reason.contains("S3-wspt-cp"));
+        for (name, package) in [
+            (QueuePolicyName::CriticalPath, "S3-wspt-cp"),
+            (QueuePolicyName::Pack, "S3-pack"),
+            (QueuePolicyName::Hybrid, "S3-hybrid"),
+        ] {
+            let queue = crate::config::broker::pools::QueueConfig::new().with_policy(name);
+            let refusal = Policy::from_config(&queue).unwrap_err();
+            assert!(refusal.reason.contains(package), "{refusal}");
+        }
+        let easy =
+            crate::config::broker::pools::QueueConfig::new().with_backfill_mode(BackfillMode::Easy);
+        let refusal = Policy::from_config(&easy).unwrap_err();
+        assert!(refusal.reason.contains("S3-easy"), "{refusal}");
+    }
+
+    #[test]
+    fn priority_orders_tickets_within_a_band() {
+        let low = ticket("a", QueueClass::Batch, cpu(1), 0);
+        let high = ticket("b", QueueClass::Batch, cpu(1), 5)
+            .with_meta(TicketMeta::new().with_priority(5).unwrap());
+        let tickets = [low, high];
+        let order: Vec<&str> = order_at(&tickets, 10, &POLICY)
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(order, ["b", "a"], "higher priority first");
+        let ci = ticket("c", QueueClass::Ci, cpu(1), 9);
+        let tickets = [tickets[1].clone(), ci];
+        assert_eq!(
+            order_at(&tickets, 10, &POLICY)[0].id,
+            "c",
+            "class before priority"
+        );
+    }
+
+    #[test]
+    fn admit_says_whether_it_backfilled() {
+        let mut lic = cpu(1);
+        lic.pools.insert("lic".into(), 1);
+        let head = ticket("h", QueueClass::Interactive, lic.clone(), 0);
+        let small = ticket("s", QueueClass::Batch, cpu(1), 1);
+        let tickets = [head.clone(), small.clone()];
+        assert_eq!(
+            decide_at(&cap(4, 0), &[lic], &tickets, &small, 3, &POLICY),
+            Decision::Admit { backfilled: true }
+        );
+        assert_eq!(
+            decide_at(
+                &cap(4, 0),
+                &[],
+                std::slice::from_ref(&small),
+                &small,
+                3,
+                &POLICY
+            ),
+            Decision::Admit { backfilled: false }
+        );
     }
 }

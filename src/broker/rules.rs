@@ -148,11 +148,128 @@ pub enum Metric {
         #[serde(default = "default_command_timeout")]
         timeout_secs: u64,
     },
+    /// Seconds the owner's graphical session has been idle (logind's
+    /// `IdleSinceHint`), generic on systemd hosts. The live reader lands with
+    /// S2a; until then it reads missing.
+    SessionIdleSecs,
+    /// Seconds the owner's session has been locked (logind's `LockedHint`).
+    /// The live reader lands with S2a.
+    SessionLockedSecs,
+    /// Remote (SSH, remote desktop) sessions logind reports. The live reader
+    /// lands with S2a.
+    RemoteSessions,
+    /// A pressure stall reading of the kernel (PSI): `resource` (`cpu`,
+    /// `memory` or `io`), `kind` (`some` or `full`) and `window` (`avg10`,
+    /// `avg60` or `avg300`) of `cgroup` (`/` for the whole host), percent.
+    /// The live reader lands with S2a.
+    Psi {
+        /// The cgroup, relative to the cgroup root; `/` is the whole host.
+        #[serde(default = "default_psi_cgroup")]
+        cgroup: String,
+        /// What stalls.
+        resource: PsiResource,
+        /// Some or all tasks stalled.
+        #[serde(default)]
+        kind: PsiKind,
+        /// The averaging window.
+        #[serde(default)]
+        window: PsiWindow,
+    },
 }
 
 fn default_command_timeout() -> u64 {
     DEFAULT_COMMAND_TIMEOUT_SECS
 }
+
+fn default_psi_cgroup() -> String {
+    "/".to_string()
+}
+
+/// The resource of a [`Metric::Psi`] reading.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PsiResource {
+    /// CPU.
+    Cpu,
+    /// Memory.
+    Memory,
+    /// IO.
+    Io,
+}
+
+impl PsiResource {
+    /// The lowercase name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PsiResource::Cpu => "cpu",
+            PsiResource::Memory => "memory",
+            PsiResource::Io => "io",
+        }
+    }
+}
+
+/// Which line of a PSI file: some tasks stalled, or all of them.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PsiKind {
+    /// At least one task stalled.
+    #[default]
+    Some,
+    /// Every non-idle task stalled.
+    Full,
+}
+
+impl PsiKind {
+    /// The lowercase name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PsiKind::Some => "some",
+            PsiKind::Full => "full",
+        }
+    }
+}
+
+/// The averaging window of a PSI reading.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PsiWindow {
+    /// Ten seconds.
+    #[default]
+    Avg10,
+    /// One minute.
+    Avg60,
+    /// Five minutes.
+    Avg300,
+}
+
+impl PsiWindow {
+    /// The name as the kernel writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PsiWindow::Avg10 => "avg10",
+            PsiWindow::Avg60 => "avg60",
+            PsiWindow::Avg300 => "avg300",
+        }
+    }
+}
+
+/// Which nodes a rule applies to by what they need (`needs = "gpu"` or
+/// `"cpu-only"`); unset applies to every node. Package S2a evaluates it.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuleNeeds {
+    /// Nodes that need a GPU.
+    Gpu,
+    /// Nodes that need no GPU.
+    CpuOnly,
+}
+
+/// What a live reading of a metric this build cannot read yet says.
+const LIVE_READER_LATER: &str = "live reader lands with S2a";
 
 impl Metric {
     /// A `disk_free_gib` metric for `path`.
@@ -165,13 +282,40 @@ impl Metric {
         Metric::Command { argv, timeout_secs }
     }
 
+    /// A `psi` metric of `cgroup` (`/` for the whole host).
+    pub fn psi(
+        cgroup: impl Into<String>,
+        resource: PsiResource,
+        kind: PsiKind,
+        window: PsiWindow,
+    ) -> Self {
+        Metric::Psi {
+            cgroup: cgroup.into(),
+            resource,
+            kind,
+            window,
+        }
+    }
+
     /// The key of this reading in a readings file and in `--json` output:
     /// the metric's name, then `:<path>` for `disk_free_gib` and `:<argv
-    /// joined by spaces>` for `command`.
+    /// joined by spaces>` for `command` and
+    /// `:<cgroup>:<resource>:<kind>:<window>` for `psi`.
     pub fn key(&self) -> String {
         match self {
             Metric::DiskFreeGib { path } => format!("disk_free_gib:{}", path.display()),
             Metric::Command { argv, .. } => format!("command:{}", argv.join(" ")),
+            Metric::Psi {
+                cgroup,
+                resource,
+                kind,
+                window,
+            } => format!(
+                "psi:{cgroup}:{}:{}:{}",
+                resource.as_str(),
+                kind.as_str(),
+                window.as_str()
+            ),
             other => other.name().to_string(),
         }
     }
@@ -186,6 +330,10 @@ impl Metric {
             Metric::GpuLargestProcMib => "gpu_largest_proc_mib",
             Metric::GpuUsedMib => "gpu_used_mib",
             Metric::Command { .. } => "command",
+            Metric::SessionIdleSecs => "session_idle_secs",
+            Metric::SessionLockedSecs => "session_locked_secs",
+            Metric::RemoteSessions => "remote_sessions",
+            Metric::Psi { .. } => "psi",
         }
     }
 
@@ -203,7 +351,12 @@ impl Metric {
         match self {
             Metric::RamAvailableGib | Metric::DiskFreeGib { .. } => "GiB",
             Metric::GpuLargestProcMib | Metric::GpuUsedMib => "MiB",
-            Metric::Load1 | Metric::Load1PerCore | Metric::Command { .. } => "",
+            Metric::SessionIdleSecs | Metric::SessionLockedSecs => "s",
+            Metric::Psi { .. } => "%",
+            Metric::Load1
+            | Metric::Load1PerCore
+            | Metric::Command { .. }
+            | Metric::RemoteSessions => "",
         }
     }
 
@@ -448,6 +601,9 @@ pub struct Rule {
     pub on_missing: OnUnreadable,
     /// What a failed reading does (default `hold`).
     pub on_error: OnUnreadable,
+    /// The nodes it applies to by what they need; `None` is every node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs: Option<RuleNeeds>,
 }
 
 impl Rule {
@@ -464,7 +620,14 @@ impl Rule {
             classes: Vec::new(),
             on_missing: OnUnreadable::default(),
             on_error: OnUnreadable::default(),
+            needs: None,
         }
+    }
+
+    /// Apply only to nodes that need (or do not need) a GPU.
+    pub fn with_needs(mut self, needs: Option<RuleNeeds>) -> Self {
+        self.needs = needs;
+        self
     }
 
     /// Add a credit.
@@ -618,6 +781,10 @@ impl Readings for LiveReadings {
             Metric::Command { argv, timeout_secs } => self.cached(metric.key(), || {
                 read_command(argv, Duration::from_secs(*timeout_secs))
             }),
+            Metric::SessionIdleSecs
+            | Metric::SessionLockedSecs
+            | Metric::RemoteSessions
+            | Metric::Psi { .. } => Reading::missing(LIVE_READER_LATER),
         }
     }
 
@@ -1580,5 +1747,36 @@ mod tests {
         assert!(live.read(&Metric::Load1PerCore).value().is_some());
         let ram = live.read(&Metric::RamAvailableGib);
         assert!(ram.value().is_some_and(|v| v > 0.0), "{ram:?}");
+    }
+    #[test]
+    fn fixed_readings_serve_the_scheduling_metrics_and_live_ones_wait_for_s2a() {
+        let psi = Metric::psi("/", PsiResource::Cpu, PsiKind::Some, PsiWindow::Avg10);
+        assert_eq!(psi.key(), "psi:/:cpu:some:avg10");
+        assert_eq!(psi.unit(), "%");
+        let readings = FixedReadings::from_json(
+            r#"{"session_idle_secs": 120, "session_locked_secs": 0, "remote_sessions": 1,
+                "psi:/:cpu:some:avg10": 37.5}"#,
+        )
+        .unwrap();
+        for (metric, value) in [
+            (Metric::SessionIdleSecs, 120.0),
+            (Metric::SessionLockedSecs, 0.0),
+            (Metric::RemoteSessions, 1.0),
+            (psi.clone(), 37.5),
+        ] {
+            assert_eq!(readings.read(&metric), Reading::Value(value), "{metric:?}");
+        }
+        let live = LiveReadings::new(Duration::ZERO);
+        for metric in [
+            Metric::SessionIdleSecs,
+            Metric::SessionLockedSecs,
+            Metric::RemoteSessions,
+            psi,
+        ] {
+            match live.read(&metric) {
+                Reading::Missing(why) => assert!(why.contains("S2a"), "{why}"),
+                other => panic!("{metric:?}: {other:?}"),
+            }
+        }
     }
 }

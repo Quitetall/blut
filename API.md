@@ -1174,6 +1174,33 @@ verdict records, and nothing else yet.
 
 ### CF-examples
 
+## Scheduling track (0.4)
+
+Hidden until `0.4.0-alpha.1` is released: no flag, key or command below is in
+the help, and all of it may change (docs/HOST_SCHEDULING.md). Each package
+adds to its own block.
+
+<!-- SCH-FND:begin -->
+### SCH-FND: foundation
+
+| Item | Role |
+|---|---|
+| `blut_types::sched` | `TicketMeta`, `SupersedeTag`, `LeaseParentRef`, `CancelOrigin` (and `CANCEL_ORIGIN_FILE`), `PresenceState`, `PresenceView`, `QueuePolicyName`, `BackfillMode`; `normalize_project`, `supersede_key`; the `events.jsonl` kinds |
+| `blut_types::trace` | `TRACE_SCHEMA`, `SIM_SCHEMA` |
+| `blut_types::admission::HoldKind::{Presence, Dependency}` | External holds: the ticket keeps its place and reserves nothing |
+| `blut_types::queue` | `QueueSnapshot.presence`; `QueueNode.{meta, cp_ms}`; `QueueEntry.{meta, estimate, cp_ms, timeout_ms, backfilled, parent, engine}`, each left out of the JSON when unset |
+| `config::broker::{classes, policy, presence, protect}` | `[queue.class.<class>]`; the `[queue]` scheduling keys (`policy`, `backfill`, `unknown_estimate`, `reserve_depth`, `max_wait`, `weights`, `hybrid`, `fair_share`, `default_needs`, `supersede`); `[presence]` and `[protect]` placeholders |
+| `config::broker::pools::{QueueConfig, UNTYPED_QUEUE_KEYS}` | The accessors of those keys; an unknown `[queue]` key is refused naming the closest typed key |
+| `broker::HostConfigRefusal` | Every refusal of an objective or backfill mode this build does not implement |
+| `broker::rules::{Metric::{SessionIdleSecs, SessionLockedSecs, RemoteSessions, Psi}, RuleNeeds}` | Data-only metrics (the live reader lands with S2a) and `[[rules]] needs = "gpu"` or `"cpu-only"` |
+| `broker::host_admission::AdmissionQuery::{with_meta, with_estimate, with_cp_ms, with_timeout_ms, with_parent}` | What a node's ticket carries |
+| `cancel_origin::{record, read, cancel_by_user}` | `<job_dir>/cancel_origin.json`, first writer wins |
+| `pause::{PauseOrigin, PauseRecord::{origin, expires_unix_ms, event_reason}}` | Who paused a node; a 0.3 record reads as `Manual` |
+| `jobs::NodeScope::class_settings` | The node's `[queue.class.<class>]` settings |
+| `blut run` / `plan run` hidden flags | `--priority`, `--project`, `--supersede` (`--supersede-ref`, `--generation`), `--freezable`, `--after`, `--retain` |
+| `blut host show / setup / presence`, `blut queue tick / install-tick / simulate / trace export / prune-jobs` | Hidden; each says `not implemented in this build (<package>)` |
+<!-- SCH-FND:end -->
+
 ## Dataset sources and licences (`dataset_sources`)
 
 A registered dataset declares the sources it was built from, each with the
