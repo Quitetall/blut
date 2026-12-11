@@ -132,15 +132,40 @@ pub fn open_at(path: &std::path::Path) -> Result<Connection> {
 /// before rollbacks walked the history. Rows written before it are counted as
 /// promotions: the old trail did not record which moves were rollbacks.
 fn migrate_history_kind(conn: &Connection) -> Result<()> {
-    add_move_kind_column(conn, "pointer_history")
+    add_column_if_missing(
+        conn,
+        "pointer_history",
+        "kind",
+        "TEXT NOT NULL DEFAULT 'promote'",
+    )
 }
 
-/// Add a `kind TEXT NOT NULL DEFAULT 'promote'` column to an audit-trail
-/// `table` that predates it; a no-op when the column exists. Shared by the plan
-/// trail and the model registry's (`model_pointer_history`), which live in the
-/// same database. `table` is a fixed name from this crate, never user input.
-pub(crate) fn add_move_kind_column(conn: &Connection, table: &'static str) -> Result<()> {
-    let has_kind = conn
+/// Add `column` with the declaration `decl` to `table` when the table
+/// predates it; a no-op when the column exists. Shared by the plan trail and
+/// the model registry, which live in the same database. Each is a fixed name
+/// from this crate, never user input.
+///
+/// Only additive changes go through here (D5): a nullable column, or one with
+/// a default, so binaries that do not know it keep reading and writing.
+pub(crate) fn add_column_if_missing(
+    conn: &Connection,
+    table: &'static str,
+    column: &'static str,
+    decl: &'static str,
+) -> Result<()> {
+    if !has_column(conn, table, column)? {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+            [],
+        )
+        .map_err(|e| TrainError::other(format!("add {table}.{column}: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Whether `table` has `column`. `false` when there is no such table.
+pub(crate) fn has_column(conn: &Connection, table: &'static str, column: &str) -> Result<bool> {
+    Ok(conn
         .prepare(&format!("PRAGMA table_info({table})"))
         .and_then(|mut stmt| {
             stmt.query_map([], |row| row.get::<_, String>(1))?
@@ -148,15 +173,7 @@ pub(crate) fn add_move_kind_column(conn: &Connection, table: &'static str) -> Re
         })
         .map_err(|e| TrainError::other(format!("{table} columns: {e}")))?
         .iter()
-        .any(|c| c == "kind");
-    if !has_kind {
-        conn.execute(
-            &format!("ALTER TABLE {table} ADD COLUMN kind TEXT NOT NULL DEFAULT 'promote'"),
-            [],
-        )
-        .map_err(|e| TrainError::other(format!("add {table}.kind: {e}")))?;
-    }
-    Ok(())
+        .any(|c| c == column))
 }
 
 /// A pointer's promotion stack, replayed from its audit trail: a promotion
@@ -178,17 +195,29 @@ fn promotion_stack(conn: &Connection, tenant: &str, name: &str) -> Result<Vec<St
 pub(crate) fn replay_promotion_stack(
     moves: impl IntoIterator<Item = (String, MoveKind)>,
 ) -> Vec<String> {
-    let mut stack: Vec<String> = Vec::new();
-    for (target, kind) in moves {
+    replay_promotion_stack_tagged(moves.into_iter().map(|(target, kind)| (target, kind, ())))
+        .into_iter()
+        .map(|(target, ())| target)
+        .collect()
+}
+
+/// [`replay_promotion_stack`] where each move carries a tag, such as the seq of
+/// its trail row. Each entry keeps the tag of the move that last set it: a
+/// re-promotion of the top target is still not a new step, but its tag
+/// replaces the top's, so the entry names the newest row for that target.
+pub(crate) fn replay_promotion_stack_tagged<T>(
+    moves: impl IntoIterator<Item = (String, MoveKind, T)>,
+) -> Vec<(String, T)> {
+    let mut stack: Vec<(String, T)> = Vec::new();
+    for (target, kind, tag) in moves {
         match kind {
             MoveKind::Rollback => {
                 stack.pop();
             }
-            MoveKind::Promote => {
-                if stack.last() != Some(&target) {
-                    stack.push(target);
-                }
-            }
+            MoveKind::Promote => match stack.last_mut() {
+                Some((top, held)) if *top == target => *held = tag,
+                _ => stack.push((target, tag)),
+            },
         }
     }
     stack
@@ -610,4 +639,42 @@ pub fn parse_pointer_uri(uri: &str) -> Option<&str> {
         return None;
     }
     Some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A re-promotion of the top keeps the step and takes the newer tag; a
+    /// rollback restores the entry below with the tag it had.
+    #[test]
+    fn the_tagged_replay_keeps_the_newest_tag_of_each_step() {
+        use MoveKind::{Promote, Rollback};
+        let moves = [
+            ("a", Promote, 1),
+            ("b", Promote, 2),
+            ("b", Promote, 3),
+            ("c", Promote, 4),
+            ("c", Rollback, 5),
+        ];
+        let tagged = replay_promotion_stack_tagged(
+            moves.iter().map(|(t, k, seq)| (t.to_string(), *k, *seq)),
+        );
+        assert_eq!(tagged, [("a".to_string(), 1), ("b".to_string(), 3)]);
+        assert_eq!(
+            replay_promotion_stack(moves.iter().map(|(t, k, _)| (t.to_string(), *k))),
+            ["a", "b"]
+        );
+    }
+
+    #[test]
+    fn add_column_if_missing_adds_once() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE t (a TEXT)").unwrap();
+        assert!(!has_column(&c, "t", "b").unwrap());
+        add_column_if_missing(&c, "t", "b", "TEXT").unwrap();
+        add_column_if_missing(&c, "t", "b", "TEXT").unwrap();
+        assert!(has_column(&c, "t", "b").unwrap());
+        assert!(!has_column(&c, "absent", "b").unwrap());
+    }
 }
