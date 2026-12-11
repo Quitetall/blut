@@ -236,7 +236,7 @@ Status: landed as a library (`model_registry` champion and arm functions, `exp::
 
 One reader behind the CLI, the TUI, the web pages and the SDK: `blut exp board`, `list` and `curves`.
 
-Status: planned
+Status: landed (`exp::view`, `exp::render`, `blut_types::experiment::view`, hidden `exp board|list|curves`); the TUI and web pages that read it come with EX-tui and EX-web.
 
 ### EX-launch
 

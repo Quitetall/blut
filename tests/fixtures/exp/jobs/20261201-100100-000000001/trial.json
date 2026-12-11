@@ -1,0 +1,14 @@
+{
+  "schema": "blut.exp.trial/v1",
+  "exp": "digits",
+  "tenant": "default",
+  "arm": "conv",
+  "seed": 0,
+  "seed_index": 0,
+  "trial_id": "digits.conv.s0",
+  "trial_attempt": 1,
+  "role": "train",
+  "purpose": "challenger",
+  "config_fingerprint": "sha256:f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+  "model_node": 0
+}

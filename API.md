@@ -1172,6 +1172,15 @@ arm's unverified checkpoint when the experiment's `use_policy` says so.
 
 ### EX-view
 
+| Item | Role |
+|---|---|
+| `blut_types::experiment::view` | The views every front end shows: `ExpList`, `ExpSummary`, `ChampionView`, `VerdictBrief`, `ExpBoard`, `PolicyRow`, `BudgetView`, `ArmRow`, `ArmStatus`, `TrialRow`, `TrialState`, `HeadlineMetric`, `TrackerLink`, `CurveSet`, `CurveSeries`, `CurvePoint`, `ScorecardDiff`, `DiffRow`, `VerdictHistory`, `VerdictEntry`, `ChampionChangeRow`; their schema tags and `RECONCILE_HINT` |
+| `exp::view::{list, board, curves, scorecard_diff, verdicts}` | The one reader: each takes `Sources` and `ViewOptions` and returns a view, `None` for an experiment that is absent or withheld |
+| `exp::view::{Sources, ViewOptions}` | Where it reads (`Sources::from_env`), and for whom: `for_tenant`, `export` (fail closed), `at_unix_ms`, `without_queue`, `all_revisions` |
+| `exp::view::{hold_name, trial_state_from_queue, trial_state_from_outcome, downsample, CURVE_POINTS}` | The rules the views apply: hold names, trial states, curve downsampling |
+| `exp::render` | The text forms: `COLUMNS`, `rows`, `arm_row`, `trial_row`, `verdict_rows`, `list_row`, `table`, `markdown`, `frame`, `list_table`, `curves_table` |
+| `blut exp board\|list\|curves` (hidden) | The CLI, each with `--json` |
+
 ### EX-launch
 
 ### EX-notify

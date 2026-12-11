@@ -1,0 +1,19 @@
+{
+  "name": "train_digits",
+  "nodes": [
+    {
+      "idx": 0,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "train",
+      "needs": {
+        "cpu_millis": 4000,
+        "gpu": {
+          "count": 1,
+          "min_vram_mib": 8192
+        }
+      }
+    }
+  ],
+  "edges": []
+}

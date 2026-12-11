@@ -990,7 +990,135 @@ alias moved.
 
 ### EX-view: board and views
 
-To be written by EX-view.
+One reader and one cell formatter, as the queue view has them (#145):
+`exp::view` reads, `exp::render` turns what it read into text, and the CLI, the
+TUI, the web pages and the SDK show those values and compute none of their own.
+The types are in `blut_types::experiment::view`. A value that is not known is
+`None` in the JSON and `-` in text, never `0`.
+
+**Sources, all read only.** `exp-ledger.jsonl`; the host queue
+(`snapshot_with` without history ingest), joined to trials by
+`TrialStarted.job_id` and read only when a trial has a job the ledger has not
+seen end; `lineage.db` and a live job's `status.jsonl`, for curves;
+`registry.db`, for the `@champion` and `@arm.<arm>` pointers; a train job's
+`trial.json` and `plan.json`, for its train node. Nothing reads
+`experiment.toml`, recomputes a statistic, creates a file or reconciles a record.
+A read-only connection to a WAL database may create its `-wal` and `-shm` files;
+SQLite does that by design.
+
+| Function | Returns | Schema |
+|---|---|---|
+| `list(src, opts)` | every experiment the options show, with withheld, malformed and unknown counts | `blut.exp-list/v1` |
+| `board(src, exp, opts)` | the experiment, its champion, policy, budget, arms and trials | `blut.exp-board/v1` |
+| `curves(src, exp, arm, metric, opts)` | the arm's training curves beside the champion arm's | `blut.exp-curves/v1` |
+| `scorecard_diff(src, exp, arm, opts)` | the arm's first-seed scorecard beside the champion's | `blut.exp-scorecard-diff/v1` |
+| `verdicts(src, exp, opts)` | every verdict and every champion move | `blut.exp-verdicts/v1` |
+
+`ViewOptions` has `for_tenant`, `export`, `at_unix_ms` (the time elapsed times are
+measured to), `without_queue` and `all_revisions`. An export withholds an
+experiment whose tenant is restricted or cannot be parsed
+(`run_ledger::exportable`), and a withheld experiment reads as absent, the same
+`None` as one that does not exist. A name declared in two shown tenants is an
+error that names them.
+
+**The champion** comes from the newest `ChampionChanged` of the experiment's
+model: its checkpoint, arm, seed, time, suite and cause. `external` is true when
+that cause is `External` (reconcile wrote it, D2). `consistent` is true when the
+registry's `@champion` points at the same checkpoint. A move made outside
+`blut exp` and not yet reconciled is therefore inconsistent, and the board says
+to run `blut exp reconcile`; so is a registry pointer the ledger records no move
+for.
+
+**Verdicts.** An arm shows the newest verdict of its current revision, labelled
+as its headline is: the word, with `1 seed` beside it for a checkpoint-level
+verdict (`WIN, 1 seed`). A verdict is stale once the champion moved after it,
+unless that move rests on the verdict itself.
+
+**Arm states**, the first that holds:
+
+1. `promoted`: the champion's newest move went to this arm;
+2. `rejected`, `killed`, `parked` or `withdrawn`: its newest disposition, until
+   one revives it;
+3. `scored`: its current revision has a verdict;
+4. `scoring`: a trial is being scored, or one was scored and the verdict is not
+   in;
+5. `running`: a trial trains, or has a job the queue cannot place;
+6. `queued`: a trial waits to start or to be admitted, or is held or paused;
+7. `awaiting_approval`;
+8. `draft` when nothing was queued, else `ended`: every trial ended and none was
+   scored.
+
+Trials of an earlier revision are left out unless `all_revisions` asks for
+them; the arm counts how many.
+
+**Trial states.** While its newest job runs, from the queue:
+
+| Job | Node that runs or waits | Trial |
+|---|---|---|
+| queued or running | held | `held` |
+| queued or running | paused | `paused` |
+| queued or running | pending or queued | `queued` |
+| running | running, or none | `running` for a train job, `scoring` for an eval job |
+| paused | any | `paused` |
+| done, `TrialEnded` not recorded yet | | `scoring` |
+| failed, cancelled | | `failed`, `cancelled` |
+
+Once it ended, from its `TrialEnded`: `scored` when an eval job after the newest
+train job has a scorecard; else `completed` gives `scoring` for a train or
+champion-eval job and `failed` for an eval job; `early_stopped`, `preempted`,
+`budget_exhausted` and `not_admitted` give `stopped`; `diverged`, `oom`,
+`failed`, `lost` and `timed_out` give `failed`; `cancelled` and `refused` stay
+themselves. Before a job: `refused`, `awaiting_approval` or `queued`. When the
+queue cannot be read, the board carries `queue_error` and a running trial is
+`unknown`; so is one whose job the live queue no longer lists.
+
+A waiting trial shows its holds by name: `capacity`, `pool`, `paused`,
+`presence.cpu|ram|gpu`, `fair.cap` and `dependency`. Any other hold, and a hold
+kind a later version adds, shows its full text. Its priority and project come
+from its ticket.
+
+**Curves.** Only the train node of train jobs: `trial.json`'s `model_node`, else
+the plan node whose stage or label is `model_stage`, else a plan's only node. An
+ended job is read from the lineage index (`metric_series_node`), a live one, or
+one the index lacks, from its log (`fold_metrics_at`); both give one point per
+step, the later value of a repeated step, so they agree. The x axis is the
+update's `step`, else its `epoch`, else its place. Points that are not finite are
+dropped. A curve longer than 500 points keeps its first and last point and the
+lowest and highest of each bucket between them. `metric` picks the metric, else
+the experiment's `display_curves`, else every metric the node reports.
+
+**Scorecard diff.** The scorecard of the arm's seed-index-0 trial (the checkpoint
+that can be promoted) beside the champion's scorecard on the same suite, else its
+newest. It is comparable when both exist with one suite and equal comparability
+keys; every difference is listed.
+
+**CLI** (hidden; every command takes `--json`):
+
+```text
+blut exp board <exp> [--tenant T] [--format text|md] [--follow [--interval 2s]] [--all-revisions]
+blut exp list [--tenant T]
+blut exp curves <exp> <arm> [--metric M] [--tenant T] [--all-revisions]
+```
+
+An experiment or arm that does not exist exits 2. `exp curves` without `--json`
+prints one line per curve: its first, last and lowest point.
+
+**Measured** on 2026-12-11 at commit 25052cd7, with `examples/blut_cli` built by
+`cargo build --release --example blut_cli` with LTO off and 16 codegen units, on
+this 32-thread host at load 32. The data was synthetic, because this host has no
+experiment ledger yet: the fixture ledger repeated for 3,000 experiments (114,000
+lines, 55 MB) and a live job whose `status.jsonl` is 64 MiB (410,000 steps).
+
+| Command | Wall time, 3 runs | Peak memory |
+|---|---|---|
+| `blut exp board digits` | 2.57 to 2.82 s | 374 MiB |
+| `blut exp curves digits conv --json` | 0.76 to 0.81 s | 436 MiB |
+| `blut exp list` | 0.31 s | 240 MiB |
+
+Most of the board's time is the host queue snapshot, which reads the live job's
+log three times (the job summary, its display state and the node fold). The
+ledger costs what `list` costs. Pull request #198 lists the generator, the
+commands and every run. A timing against a real ledger is still owed.
 
 ### EX-launch: launch and driver unit
 
