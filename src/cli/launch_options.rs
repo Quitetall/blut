@@ -560,6 +560,16 @@ impl LaunchOptions {
     /// the class settings, `[queue.default_needs]`, a parent lease, and the
     /// `--freezable` rule.
     fn resolve_sched(&mut self, cfg: &crate::config::broker::BrokerConfig) -> Result<()> {
+        if cfg.source.is_some() {
+            // A policy or backfill mode this build does not implement is
+            // refused before anything is filed, as a typed refusal.
+            crate::broker::queue_policy::Policy::from_config(&cfg.queue).map_err(|refusal| {
+                anyhow::Error::new(refusal).context(match &cfg.source {
+                    Some(source) => format!("{}", source.display()),
+                    None => "broker.toml".to_string(),
+                })
+            })?;
+        }
         let parent = if self.top_level {
             None
         } else {
@@ -1082,6 +1092,22 @@ mod tests {
             .resolve_with(&cfg, none(), false)
             .unwrap();
         assert_eq!(ci.default_needs, None, "only the class it names");
+    }
+
+    #[test]
+    fn an_unimplemented_policy_is_refused_at_launch_as_a_typed_refusal() {
+        let err = LaunchOptions::default()
+            .resolve_with(&broker("[queue]\npolicy = \"wspt\"\n"), none(), false)
+            .unwrap_err();
+        let refusal = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::broker::HostConfigRefusal>())
+            .expect("a HostConfigRefusal in the chain");
+        assert!(refusal.reason.contains("S3-wspt-cp"), "{refusal}");
+        assert!(
+            format!("{err:#}").contains("/etc/test/broker.toml"),
+            "{err:#}"
+        );
     }
 
     #[test]

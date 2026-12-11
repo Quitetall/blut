@@ -3,20 +3,20 @@
 //! Queue ordering policy (#138, P138-ledger; 0.4 scheduling track,
 //! docs/HOST_SCHEDULING.md): which waiting ledger entry is admitted next.
 //!
-//! `decide` is pure: the ledger reads its files, builds an [`OrderCtx`] and
+//! `decide` is pure: the ledger reads its files, builds an `OrderCtx` and
 //! calls it for one waiting node, then acts on the answer. The rules:
-//! - tickets are ordered by [`order_key`]: a starving ticket first
-//!   ([`super::starvation`]), then class rank ([`QueueClass::rank`]) less one
-//!   rank per `age_step` waited (never below 0), then fair share
-//!   ([`super::fair_share::rank`]), then the policy's objective
-//!   ([`super::objective::key`]; `fifo` is higher priority first), then
-//!   arrival (FIFO). With every new key at its default this is the 0.3 order;
+//! - tickets are ordered by a starving ticket first (`broker::starvation`),
+//!   then class rank ([`QueueClass::rank`]) less one rank per `age_step`
+//!   waited (never below 0), then fair share (`broker::fair_share`), then the
+//!   policy's objective (`broker::objective`; `fifo` is higher priority
+//!   first), then arrival (FIFO). With every new key at its default this is
+//!   the 0.3 order;
 //! - a node is admitted all-or-nothing: every resource it needs must fit what
 //!   the live leases leave free;
 //! - conservative backfill: a node behind others starts only when it still
 //!   fits after reserving the needs of every ticket ahead of it that is not
 //!   held by an earlier layer, so it never delays them; EASY backfill asks
-//!   [`super::backfill::check`] instead;
+//!   `broker::backfill` instead;
 //! - a ticket held by an earlier layer (an ambient rule, a pause, presence, a
 //!   dependency) or over its fair-share cap keeps its place but reserves
 //!   nothing;
