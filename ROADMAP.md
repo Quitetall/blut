@@ -200,7 +200,7 @@ Status: landed; every new command is hidden and not implemented yet.
 
 The comparison engine: a paired per-item test for checkpoints, a seed permutation test for configs, guardrails, and corrections for repeated looks and for sweeps.
 
-Status: planned
+Status: landed; the crate is complete and calibrated, and nothing calls it until EX-score.
 
 ### EX-overlay
 
