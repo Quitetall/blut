@@ -35,7 +35,8 @@ is faster than a round trip.
 - [ ] This belongs in the **engine**, not a cookbook. The engine is
       domain-agnostic: it ships no domain stages, no recipes, no HTTP server and
       no dynamic plugins. `scripts/scope_guard.sh` enforces part of that and
-      will tell you if it disagrees.
+      will tell you if it disagrees. Experiment features (arms, trials,
+      verdicts, trackers): see [docs/EXPERIMENTS.md §1](../docs/EXPERIMENTS.md).
 
 ---
 

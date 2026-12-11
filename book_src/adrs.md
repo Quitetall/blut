@@ -16,6 +16,12 @@ document you can open.
   the decision, its status, context and consequences are otherwise intact.
 - **Drift:** the source log is frozen, so a federated copy cannot fall behind
   its original.
+- **Amendments:** because the log is frozen, later changes to these decisions are
+  recorded beside the work that needed them, and override the record they name.
+  [`docs/GENERAL_RUNNER.md`](https://github.com/Quitetall/blut/blob/main/docs/GENERAL_RUNNER.md)
+  §1 amends 0034.
+  [`docs/EXPERIMENTS.md`](https://github.com/Quitetall/blut/blob/main/docs/EXPERIMENTS.md)
+  §1 amends 0034, 0090 and 0154, and widens 0111.
 - **Not federated:** decisions about the LamQuant product rather than the engine
   (codec research, hardware, the ABIR graph program) stay private. Where a
   federated record mentions one, it reads `ADR NNNN [not federated]`. Two kinds
@@ -29,8 +35,8 @@ taxonomy record as 0051. Those citations now read 0156 and 0055.
 
 Load-bearing engine ADRs:
 
-- **0034** — scope charter (the engine stays HTTP-server-free; delegated
-  concerns live in sidecar crates).
+- **0034** — scope charter (the engine stays free of HTTP servers and clients;
+  delegated concerns live in sidecar crates).
 - **0083** — the interface stack: `blut-types` keystone, external-subcommand
   dispatch, the `blut-tui` / `blut-web` / `blut-notify` sidecars, the exec
   bridge.

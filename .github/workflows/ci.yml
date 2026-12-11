@@ -79,6 +79,9 @@ jobs:
       - name: Scope guard (ADR 0034 charter)
         run: bash scripts/scope_guard.sh
 
+      - name: Engine dependency guard (docs/EXPERIMENTS.md §1)
+        run: python3 tools/check_engine_deps.py
+
       - name: Format check
         run: cargo fmt --all -- --check
 
@@ -752,7 +755,7 @@ jobs:
         # arrived, and the suites it names never executed in CI at all.
         # `-m unittest` runs the same tests with nothing to install.
         working-directory: tools
-        run: python -m unittest -v test_check_blut_release_state test_check_blut_i4_evidence test_bench_regression_gate
+        run: python -m unittest -v test_scope_guard test_check_blut_release_state test_check_blut_i4_evidence test_bench_regression_gate
       - name: The release-state checker still runs and still reports
         # NOT a pass/fail gate on the release itself -- see above. It asserts
         # that the command executes against the committed catalog and produces
