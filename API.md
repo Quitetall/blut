@@ -1225,6 +1225,17 @@ adds to its own block.
 | `blut host show / setup / presence`, `blut queue tick / install-tick / simulate / trace export / prune-jobs` | Hidden; each says `not implemented in this build (<package>)` |
 <!-- SCH-FND:end -->
 
+<!-- S1b-host-show:begin -->
+### S1b-host-show: `blut host show`
+
+| Item | Role |
+|---|---|
+| `blut host show [--json]` (hidden) | Read-only report of the slices, the user manager's ancestors, systemd-oomd, IO schedulers and iocost, the transient `systemd-run` units in `app.slice`, the blut builds deciding in the host ledger and the engine-linked binaries, then findings. Exits 1 when a finding is an error |
+| `blut.host/v1` | The `--json` schema; each finding is `{id, severity: info\|warn\|error, message, evidence}` (docs/HOST_SCHEDULING.md, S1b-host-show) |
+| `blut.install-manifest/v1` | `$XDG_STATE_HOME/blut/install-manifest.json`: `binaries[]` of `{name, path, sha256, …}`, written by the H packages, read by `host show` |
+| `$BLUT_SYSFS_ROOT` | Test seam: stands for `/sys`, in `blut host show` only |
+<!-- S1b-host-show:end -->
+
 ## Dataset sources and licences (`dataset_sources`)
 
 A registered dataset declares the sources it was built from, each with the

@@ -1,0 +1,17 @@
+{
+  "schema": "blut.ledger.lease/v1",
+  "job_id": "20261211-091000-000000002",
+  "node_idx": 1,
+  "stage": "command",
+  "class": "batch",
+  "needs": {
+    "cpu_millis": 1000
+  },
+  "enqueued_ms": 1796119290000,
+  "pid": 4243,
+  "boot_id": "host-show-boot",
+  "host": "fixture-host",
+  "lease_id": "1796119300000-4243-0",
+  "admitted_ms": 1796119300000,
+  "engine": "0.4.0-alpha.1 0123456789ab"
+}

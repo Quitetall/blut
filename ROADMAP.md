@@ -436,7 +436,7 @@ configuration.
 
 - **SCH-FND** The foundation: types, `[queue]` keys, seams, stubs and hidden commands. Status: landed; nothing it adds does anything yet.
 - **S1a-class-props** Per-class settings on BLUT's own units. Status: planned
-- **S1b-host-show** `blut host show`. Status: planned
+- **S1b-host-show** `blut host show`: the read-only slice, decider and inert-control report (`blut.host/v1`). Status: landed, hidden.
 - **S1c-host-setup** `blut host setup` and `[protect]`. Status: planned
 - **S2a-readings-rules** Session, logind and PSI readings; rules by needs. Status: planned
 - **S2b-presence-state** Presence and its admission envelope. Status: planned
