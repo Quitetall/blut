@@ -6,8 +6,7 @@
 //! class on each containment backend, from `[queue.class.<class>]` settings
 //! parsed out of a `broker.toml` text.
 //!
-//! Pure: no systemd, no cgroup, no `/proc` (no setting here is a percentage,
-//! the only thing that reads the host), so it runs on every CI platform,
+//! Pure: no systemd, no cgroup, no `/proc`, so it runs on every CI platform,
 //! Windows included. How the `systemd` backend renders these caps on a
 //! `systemd-run` command line is pinned in-crate (`containment::systemd`).
 

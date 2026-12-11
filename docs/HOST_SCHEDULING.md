@@ -210,7 +210,7 @@ the launcher's caps, then the class settings, then the node's needs.
 | `cpu_weight = N` | `CPUWeight=N` | dropped |
 | `cpu_weight = "idle"` | `CPUWeight=idle`; before systemd 252 `CPUWeight=1`, and the launch warns | dropped |
 | `io_weight` | `IOWeight=`; a node's `io=` need replaces it | dropped |
-| `mem_max`, `mem_high`, `swap_max` | replace the launcher's `MemoryMax=`, `MemoryHigh=`, `MemorySwapMax=`; a percentage is of the host's RAM (swap for `swap_max`), `infinity` is none | dropped |
+| `mem_max`, `mem_high`, `swap_max` | replace the launcher's `MemoryMax=`, `MemoryHigh=`, `MemorySwapMax=`; `infinity` is none | dropped |
 | `oom_score_adjust`, `oom_policy` | `OOMScoreAdjust=`, `OOMPolicy=` | dropped |
 | `mem_high_from_needs = true` | `MemoryHigh=` lowered to the node's `ram=` | dropped |
 | `cpu_quota_from_needs` (default `true`) | `cpu=` becomes `CPUQuota=`; with `false` it is admission-only | `cpu=` is admission-only |
@@ -228,9 +228,14 @@ from it for as long as the desktop is busy. `idle_except = ["gpu"]` lets a
 pooled batch node go idle; host verification measures what that costs a
 waiting `ci` node before the owner drops `pools`.
 
-**Refused at launch** (`containment::systemd::check_unit_caps` and the OOM
-floor), before a unit is started:
-- `CPUWeight=idle` together with a numeric weight;
+**Refused at launch**, before a unit is started:
+- a class memory setting of 0 bytes, or a percentage (`50%`): `broker.toml`
+  parses one, but turning it into bytes would take the host's memory size,
+  which only the admission probe reads (ADR 0034), and
+  `mem_high_from_needs` compares bytes. Give a size such as `48G`, or
+  `infinity`;
+- `CPUWeight=idle` together with a numeric weight
+  (`containment::systemd::check_unit_caps`);
 - an `OOMScoreAdjust=` above 1000 (`CapSpec` holds a `u16`, and
   `broker.toml` refuses a negative one at parse);
 - an `OOMScoreAdjust=` below the user manager's own. An unprivileged
