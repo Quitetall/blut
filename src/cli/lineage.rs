@@ -188,8 +188,8 @@ pub(super) fn run_lineage_graph(hash: &str, json: bool) -> Result<()> {
 pub(super) fn run_lineage_card(hash: &str, json: bool) -> Result<()> {
     let db = crate::lineage_db::LineageDb::open().map_err(|e| anyhow!("{e}"))?;
     let hash = &resolve_indexed_hash(&db, hash)?;
-    let card = db
-        .model_card(hash, true)
+    let datasets = crate::datasets_db::open().map_err(|e| anyhow!("{e}"))?;
+    let card = crate::dataset_sources::model_card_with_licences(&db, &datasets, hash, true)
         .map_err(|e| anyhow!("{e}"))?
         .ok_or_else(|| {
             anyhow!("no exportable card for {hash} (unknown hash, or a restricted model)")

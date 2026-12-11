@@ -124,6 +124,32 @@ pub struct CardContent {
     pub data_sources: Vec<String>,
     /// The run's headline metrics (sorted by name).
     pub metrics: Vec<(String, f64)>,
+    /// The licences of the data upstream, from the sources declared on
+    /// registered datasets. `None` when the card was built without the datasets
+    /// registry; absent from the JSON then, so such a card's `card_hash` is
+    /// what it was before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licences: Option<CardLicences>,
+}
+
+/// The licence section of a [`ModelCard`]: every licence declared upstream of
+/// the model, and every upstream input nothing declares.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardLicences {
+    /// One entry per licence, sorted by licence.
+    pub licences: Vec<CardLicence>,
+    /// Content hashes of upstream inputs reached without passing a
+    /// declaration (sorted): their licence is unknown.
+    pub undeclared: Vec<String>,
+}
+
+/// One licence and the declared sources under it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardLicence {
+    /// The licence, as declared (an SPDX identifier where one exists).
+    pub licence: String,
+    /// The sources under it, as `<dataset>/<source id>` (sorted).
+    pub sources: Vec<String>,
 }
 
 impl CardContent {
@@ -197,6 +223,18 @@ impl ModelCard {
         let _ = writeln!(s, "metrics ({}):", c.metrics.len());
         for (k, v) in &c.metrics {
             let _ = writeln!(s, "  {k} = {v}");
+        }
+        if let Some(l) = &c.licences {
+            let _ = writeln!(s, "licences ({}):", l.licences.len());
+            for entry in &l.licences {
+                let _ = writeln!(s, "  {}: {}", entry.licence, entry.sources.join(", "));
+            }
+            if !l.undeclared.is_empty() {
+                let _ = writeln!(s, "undeclared ({}):", l.undeclared.len());
+                for h in &l.undeclared {
+                    let _ = writeln!(s, "  {}", h.get(..12).unwrap_or(h));
+                }
+            }
         }
         s
     }

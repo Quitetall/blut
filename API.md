@@ -975,6 +975,46 @@ The sidecars (P145-ui) show the same snapshot, through `snapshot_with` only:
   into it. Both are read-only: pausing and cancelling from the web are
   deferred.
 
+## Dataset sources and licences (`dataset_sources`)
+
+A registered dataset declares the sources it was built from, each with the
+licence its bytes are under, in its record's `metadata` under `"sources"`:
+
+```json
+{"sources": [{"id": "lichess-2026-09", "licence": "CC0-1.0", "sha256": "…", "rows": 120000}]}
+```
+
+`id` and `licence` are required, `sha256` and `rows` optional; `license` is
+accepted as a spelling of `licence`. Use an SPDX identifier where one exists:
+licences compare as exact strings. The declaration is checked when the record
+is written, and a malformed one is refused there. A record without the key has
+undeclared sources, and its licence is unknown.
+
+- `blut dataset ingest add NAME PATH --source ID=LICENCE` (repeatable) writes
+  the declaration; a `--metadata` object that already holds `sources` cannot
+  be combined with `--source`.
+- `blut dataset licences NAME|dataset://NAME@VERSION [--allow LICENCE]...
+  [--json]` (alias `licenses`) prints the declaration. With `--allow`, it
+  exits non-zero unless every source's licence is allowed. A dataset with no
+  declaration always fails, since its licence is unknown. Run it before
+  training as a licence gate.
+- `blut dataset catalog show` prints the licences; `dataset catalog search`
+  takes a `licence:` term; each `CatalogEntry` carries `licences` (sorted,
+  empty when undeclared).
+- `blut lineage card` adds a `licences` section to the model card
+  (`CardContent::licences: Option<CardLicences>`). It is the union of every
+  declaration upstream of the model, as `<dataset>/<source>` under each
+  licence, plus `undeclared`: the upstream inputs reached without passing a
+  declaration, whose licence is unknown. A declaration on a derived dataset (a
+  mixture, say) covers everything upstream of it. A card built without the
+  registry (`LineageDb::model_card`) leaves the section out, so its
+  `card_hash` is unchanged.
+
+Library: `dataset_sources::{from_metadata, validate, with_cli_sources,
+licences_of, check, upstream_licences, model_card_with_licences}`, the
+`SourceLicence` record, and `datasets_db::list_by_sha256` (every record holding
+the same bytes).
+
 ## Preview surface (targeted for the 1.0 contract)
 
 The current `0.3.0-alpha.1` line is a development preview, not a semver-stable
