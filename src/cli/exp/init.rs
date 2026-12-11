@@ -26,9 +26,16 @@ use crate::tenant::Tenant;
 /// The seeds a new experiment lists.
 const FIRST_SEEDS: &str = "[0, 1, 2, 3, 4]";
 
-/// Arguments of `exp init`.
+/// Arguments of `exp init`. Boxed, so the frozen `ExpCommand` stays small.
 #[derive(clap::Args, Debug)]
 pub(crate) struct InitArgs {
+    #[command(flatten)]
+    flags: Box<InitFlags>,
+}
+
+/// The flags of `exp init`.
+#[derive(clap::Args, Debug)]
+struct InitFlags {
     /// The experiment's name: 1 to 64 of A-Z, a-z, 0-9, _ and -.
     exp: String,
     /// The recipe that trains.
@@ -105,7 +112,8 @@ pub(crate) async fn run(reg: &Registry, args: InitArgs) -> Result<()> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
     let ledger = ExpLedger::at(ExpLedger::default_path()?);
-    let report = init(reg, &args, &cwd, exp_dir.as_deref(), &ledger)?;
+    let args = &*args.flags;
+    let report = init(reg, args, &cwd, exp_dir.as_deref(), &ledger)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report.to_json())?);
     } else {
@@ -179,7 +187,7 @@ fn short(hash: &str) -> &str {
 
 fn init(
     reg: &Registry,
-    args: &InitArgs,
+    args: &InitFlags,
     cwd: &Path,
     exp_dir: Option<&Path>,
     ledger: &ExpLedger,
