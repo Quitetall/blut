@@ -221,9 +221,10 @@ pub(crate) fn run_action(action: &QueueAction) -> Result<String, String> {
     }
 }
 
-/// `blut::jobs::cancel_job`, from a thread that may block.
+/// `blut::cancel_origin::cancel_by_user` (the user's cancel is recorded,
+/// then `blut::jobs::cancel_job`), from a thread that may block.
 fn cancel(job: &str) -> Result<(), String> {
-    let cancel = blut::jobs::cancel_job(job, CANCEL_GRACE);
+    let cancel = blut::cancel_origin::cancel_by_user(job, CANCEL_GRACE);
     let done = match tokio::runtime::Handle::try_current() {
         // A blocking thread of the cockpit's runtime (QueueView::start).
         Ok(handle) => handle.block_on(cancel),

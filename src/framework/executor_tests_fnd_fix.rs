@@ -254,6 +254,9 @@ fn node_env(ctx: ExecCtx) -> NodeEnv {
         remote: None,
         admission_notify: Arc::new(tokio::sync::Notify::new()),
         run_env: Arc::new(Vec::new()),
+        ticket_meta: blut_types::sched::TicketMeta::default(),
+        node_class_settings: None,
+        plan_facts: Arc::new(Vec::new()),
     }
 }
 
@@ -292,7 +295,7 @@ async fn a_released_pre_acquired_lease_wakes_an_admission_waiter_at_once() {
     let lease = try_preacquire_admission(&request, &env).expect("the idle permit is free");
 
     let waiter = async {
-        let lease = acquire_admission(&request, &env, 1, "waiter").await;
+        let lease = acquire_admission(&request, &env, 1, "waiter", None).await;
         (lease, Instant::now())
     };
     let release = async {
@@ -328,10 +331,10 @@ async fn an_in_process_wait_that_blocked_ends_with_stage_admitted() {
     let request = one_cpu();
 
     // Granted at once: no wait, so nothing to end.
-    let Ok(first) = acquire_admission(&request, &env, 0, "first").await else {
+    let Ok(first) = acquire_admission(&request, &env, 0, "first", None).await else {
         panic!("the idle permit is free");
     };
-    let waiter = acquire_admission(&request, &env, 1, "waiter");
+    let waiter = acquire_admission(&request, &env, 1, "waiter", None);
     let release = async {
         blocked(&mut events, 1).await;
         drop(first);

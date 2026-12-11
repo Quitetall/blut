@@ -14,6 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::admission::{HoldReason, NodeResources, QueueClass, ResourceNeeds};
+use crate::sched::{LeaseParentRef, PresenceView, TicketMeta};
 
 /// Schema tag of [`QueueSnapshot`].
 pub const QUEUE_SCHEMA: &str = "blut.queue/v1";
@@ -32,6 +33,9 @@ pub struct QueueSnapshot {
     pub jobs: Vec<QueueJob>,
     /// Pool usage.
     pub pools: Vec<PoolUsage>,
+    /// Presence, when `[presence]` is configured (0.4 scheduling track).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<PresenceView>,
 }
 
 impl QueueSnapshot {
@@ -43,6 +47,7 @@ impl QueueSnapshot {
             host: host.into(),
             jobs: Vec::new(),
             pools: Vec::new(),
+            presence: None,
         }
     }
 
@@ -279,6 +284,12 @@ pub struct QueueNode {
     pub host: Option<String>,
     /// Position in the host queue.
     pub queue_position: Option<u32>,
+    /// What the node's ticket carries besides class and needs (0.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<TicketMeta>,
+    /// The node's remaining critical path (ms), when known (0.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cp_ms: Option<u64>,
 }
 
 impl QueueNode {
@@ -297,6 +308,8 @@ impl QueueNode {
             observed: None,
             host: None,
             queue_position: None,
+            meta: None,
+            cp_ms: None,
         }
     }
 }
@@ -376,6 +389,27 @@ pub struct QueueEntry {
     pub boot_id: Option<String>,
     /// Host of the owning process.
     pub host: Option<String>,
+    /// What the ticket carries besides class and needs (0.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<TicketMeta>,
+    /// The duration estimate the decision used (0.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<Estimate>,
+    /// The node's remaining critical path (ms), when known (0.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cp_ms: Option<u64>,
+    /// The node's declared hard timeout (ms), which bounds EASY backfill (0.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// The lease was admitted ahead of unheld tickets (0.4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backfilled: bool,
+    /// The lease a nested launch runs under (0.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<LeaseParentRef>,
+    /// The blut version that wrote the entry; absent before 0.4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 impl QueueEntry {
@@ -399,6 +433,13 @@ impl QueueEntry {
             pid: None,
             boot_id: None,
             host: None,
+            meta: None,
+            estimate: None,
+            cp_ms: None,
+            timeout_ms: None,
+            backfilled: false,
+            parent: None,
+            engine: None,
         }
     }
 }
@@ -459,6 +500,44 @@ mod tests {
         assert_eq!(json, GOLDEN);
         let back: QueueSnapshot = serde_json::from_str(GOLDEN).unwrap();
         assert_eq!(back, snap);
+    }
+
+    #[test]
+    fn scheduling_fields_are_left_out_when_unset_and_round_trip_when_set() {
+        let mut entry = QueueEntry::new("j", 1, QueueClass::Batch, ResourceNeeds::new(), 5);
+        let bare = serde_json::to_value(&entry).unwrap();
+        for key in [
+            "meta",
+            "estimate",
+            "cp_ms",
+            "timeout_ms",
+            "backfilled",
+            "parent",
+            "engine",
+        ] {
+            assert!(bare.get(key).is_none(), "{key} left out");
+        }
+        entry.meta = Some(TicketMeta::new().with_project("p"));
+        entry.estimate = Some(Estimate::known(3, 10, 20, None));
+        entry.cp_ms = Some(7);
+        entry.timeout_ms = Some(9);
+        entry.backfilled = true;
+        entry.parent = Some(LeaseParentRef::new("l", "pj", 2));
+        entry.engine = Some("0.4.0-alpha.1".into());
+        let json = serde_json::to_string(&entry).unwrap();
+        assert_eq!(serde_json::from_str::<QueueEntry>(&json).unwrap(), entry);
+
+        let mut node = QueueNode::new(0, "s", NodeQueueState::Queued);
+        node.meta = Some(TicketMeta::new().with_priority(5).unwrap());
+        node.cp_ms = Some(1);
+        let snap = QueueSnapshot::empty("h", 1).with_job({
+            let mut job = QueueJob::new("j", QueueClass::Batch, JobQueueState::Queued);
+            job.nodes = vec![node];
+            job
+        });
+        let value = serde_json::to_value(&snap).unwrap();
+        assert_eq!(value["jobs"][0]["nodes"][0]["meta"]["priority"], 5);
+        assert!(value.get("presence").is_none());
     }
 
     #[test]

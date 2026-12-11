@@ -20,6 +20,14 @@
 //! A paused node keeps every admission it holds. [`unpause_job`] thaws the
 //! units and then removes the records. No RBAC is applied, as for `blut
 //! cancel`.
+//!
+//! A record says who paused the node ([`PauseOrigin`]): a person (`blut
+//! pause`, the default and the only origin 0.3 knew) or presence (0.4
+//! scheduling track, docs/HOST_SCHEDULING.md), which pauses one node at a
+//! time with `pause_node_with` and resumes only its own records with
+//! `unpause_origin`. The executor treats both alike: a paused node reports
+//! `StagePaused` and `StageResumed`, and the paused time stays out of its
+//! timeouts.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -64,6 +72,53 @@ pub struct PauseRecord {
     /// The node's systemd units the pause froze, as `<name>.service`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub units: Vec<String>,
+    /// Who paused it. Left out for a person's pause, so 0.3 records read
+    /// and write back byte-identical.
+    #[serde(default, skip_serializing_if = "PauseOrigin::is_manual")]
+    pub origin: PauseOrigin,
+    /// When the pause ends by itself (Unix milliseconds), if it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_unix_ms: Option<u64>,
+}
+
+/// Who paused a node.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PauseOrigin {
+    /// A person, with `blut pause` or a UI.
+    #[default]
+    Manual,
+    /// Presence froze it: the owner is at the machine and `resource` is
+    /// under pressure (`signal` names the reading).
+    Presence {
+        /// The resource under pressure (`cpu`).
+        resource: String,
+        /// The reading that tripped (a PSI key, a rule name).
+        signal: String,
+    },
+}
+
+impl PauseOrigin {
+    /// Whether a person paused it.
+    pub fn is_manual(&self) -> bool {
+        matches!(self, PauseOrigin::Manual)
+    }
+
+    /// A presence pause for `resource`, tripped by `signal`.
+    pub fn presence(resource: impl Into<String>, signal: impl Into<String>) -> Self {
+        PauseOrigin::Presence {
+            resource: resource.into(),
+            signal: signal.into(),
+        }
+    }
+
+    /// Whether `self` and `other` are the same kind of origin (any two
+    /// presence pauses are).
+    #[allow(dead_code)] // read through unpause_origin
+    fn same_kind(&self, other: &PauseOrigin) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
 }
 
 impl PauseRecord {
@@ -74,6 +129,8 @@ impl PauseRecord {
             by: who(),
             reason,
             units: Vec::new(),
+            origin: PauseOrigin::Manual,
+            expires_unix_ms: None,
         }
     }
 
@@ -81,6 +138,32 @@ impl PauseRecord {
     pub fn with_units(mut self, units: Vec<String>) -> Self {
         self.units = units;
         self
+    }
+
+    /// Set who paused the node.
+    pub fn with_origin(mut self, origin: PauseOrigin) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    /// Set when the pause ends by itself.
+    pub fn with_expires_unix_ms(mut self, at: Option<u64>) -> Self {
+        self.expires_unix_ms = at;
+        self
+    }
+
+    /// The reason the executor reports with `StagePaused` and the `paused`
+    /// hold: the given reason, which for a presence pause always names
+    /// presence.
+    pub fn event_reason(&self) -> Option<String> {
+        match &self.origin {
+            PauseOrigin::Presence { resource, signal } => Some(match &self.reason {
+                Some(reason) if reason.contains("presence") => reason.clone(),
+                Some(reason) => format!("presence: {reason}"),
+                None => format!("presence: {resource} pressure ({signal})"),
+            }),
+            _ => self.reason.clone(),
+        }
     }
 
     /// Stand-in for a record file that exists but does not parse: the node is
@@ -91,6 +174,8 @@ impl PauseRecord {
             by: String::new(),
             reason: Some("unreadable pause record".into()),
             units: Vec::new(),
+            origin: PauseOrigin::Manual,
+            expires_unix_ms: None,
         }
     }
 }
@@ -446,7 +531,7 @@ impl NodePause {
             .emit(crate::framework::status::StageEvent::StagePaused {
                 node_idx: self.node_idx,
                 stage_name: self.stage_name.clone(),
-                reason: record.reason,
+                reason: record.event_reason(),
             });
     }
 
@@ -513,7 +598,7 @@ pub(crate) async fn hold_while_paused(
         }
     }
     let mut hold = HoldReason::new("paused", HoldKind::Paused);
-    if let Some(reason) = record.reason {
+    if let Some(reason) = record.event_reason() {
         hold = hold.with_reason(reason);
     }
     if record.paused_unix_ms > 0 {
@@ -592,7 +677,16 @@ pub(crate) struct UnpauseReport {
 /// written, then the live systemd units are frozen. A failure rolls back
 /// what this call did.
 pub fn pause_job(job_id: &str, node: Option<u32>, reason: Option<String>) -> anyhow::Result<()> {
-    pause_job_report(job_id, node, reason).map(|_| ())
+    pause_job_report(job_id, node, reason.clone())?;
+    if node.is_none() {
+        // A nested launch pauses with its parent.
+        for child in crate::broker::nested::children_of(job_id) {
+            if let Err(e) = pause_job_report(&child, None, reason.clone()) {
+                tracing::warn!("pause {child}, nested under {job_id}: {e:#}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resume job `job_id`, or one node of it: thaw its live systemd units, then
@@ -748,28 +842,269 @@ pub(crate) fn pause_job_report(
     }
     crate::containment::freezer::ensure_self_test()
         .map_err(|e| anyhow!("cannot pause {job_id}: {e}"))?;
+    pause_nodes(
+        job_id,
+        &nodes,
+        node,
+        &PauseRecord::new(reason),
+        FreezeMode::Settle,
+    )
+}
 
-    // The records first: a node that starts from now on sees them.
-    let record = PauseRecord::new(reason);
+/// How a pause freezes the node's units.
+#[allow(dead_code)] // Once is read by S2c-tick-freeze
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FreezeMode {
+    /// `blut pause`: freeze, then re-read the units until no new one shows
+    /// up (up to 20 rounds of 200 ms, each `systemctl` call bounded by the
+    /// freezer's own 15 s and 5 s waits).
+    Settle,
+    /// The presence tick: read the node's live units once and freeze each
+    /// within `call_timeout`. Any failure thaws what it froze and removes
+    /// the record. It never runs the freezer self-test: it needs a passed
+    /// one cached for this boot, and is an error otherwise.
+    Once {
+        /// The bound of each read and each freeze.
+        call_timeout: Duration,
+    },
+}
+
+/// One node's pause as [`pause_node_with`] takes it.
+#[allow(dead_code)] // read by S2c-tick-freeze
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PauseRequest {
+    pub(crate) reason: Option<String>,
+    pub(crate) origin: PauseOrigin,
+    pub(crate) expires_unix_ms: Option<u64>,
+    pub(crate) freeze: FreezeMode,
+}
+
+#[allow(dead_code)] // read by S2c-tick-freeze
+impl PauseRequest {
+    /// A pause by `origin`, settled like `blut pause`, with no reason and
+    /// no expiry.
+    pub(crate) fn new(origin: PauseOrigin) -> Self {
+        Self {
+            reason: None,
+            origin,
+            expires_unix_ms: None,
+            freeze: FreezeMode::Settle,
+        }
+    }
+
+    /// Set the reason.
+    pub(crate) fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+
+    /// Set the expiry.
+    pub(crate) fn with_expires_unix_ms(mut self, at: u64) -> Self {
+        self.expires_unix_ms = Some(at);
+        self
+    }
+
+    /// Set the freeze mode.
+    pub(crate) fn with_freeze(mut self, freeze: FreezeMode) -> Self {
+        self.freeze = freeze;
+        self
+    }
+}
+
+/// Whether a freezer self-test passed in this boot, as
+/// `<admission_state_dir>/freezer_selftest.json` caches it. Nothing is run.
+#[allow(dead_code)] // read through pause_node_with
+fn self_test_passed_this_boot() -> bool {
+    let Some(boot) = crate::host_identity::boot_id() else {
+        return false;
+    };
+    let Ok(dir) = crate::paths::locate_admission_state_dir() else {
+        return false;
+    };
+    std::fs::read(dir.join(crate::containment::freezer::SELFTEST_CACHE_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|record| {
+            record.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
+                && record.get("boot_id").and_then(serde_json::Value::as_str) == Some(boot.as_str())
+        })
+}
+
+/// Pause node `node` of `job_id` as `req` asks: write its record, then
+/// freeze its live units. The record comes first, as for `blut pause`, so
+/// the executor sees a presence pause exactly like a manual one. A node
+/// that is paused already is left as it is (`already`). A failure thaws
+/// what was frozen and removes the record.
+#[allow(dead_code)] // read by S2c-tick-freeze
+pub(crate) fn pause_node_with(
+    job_id: &str,
+    node: u32,
+    req: &PauseRequest,
+) -> anyhow::Result<PauseReport> {
+    if !valid_job_id(job_id) {
+        bail!("not a job id: {job_id:?}");
+    }
+    if matches!(req.freeze, FreezeMode::Once { .. }) && !self_test_passed_this_boot() {
+        bail!(
+            "cannot pause node {node} of {job_id}: no freezer self-test has passed in this boot \
+             (`blut pause` runs one; a presence freeze never does)"
+        );
+    }
+    let record = PauseRecord::new(req.reason.clone())
+        .with_origin(req.origin.clone())
+        .with_expires_unix_ms(req.expires_unix_ms);
+    pause_nodes(job_id, &[node], Some(node), &record, req.freeze)
+}
+
+/// Resume node `node` of `job_id` when `origin` paused it: thaw its live
+/// units, then remove the record. A record of another origin (a person's
+/// pause, when presence resumes) stays as it is, and so does its freeze.
+#[allow(dead_code)] // read by S2c-tick-freeze
+pub(crate) fn unpause_origin(
+    job_id: &str,
+    node: u32,
+    origin: &PauseOrigin,
+) -> anyhow::Result<UnpauseReport> {
+    if !valid_job_id(job_id) {
+        bail!("not a job id: {job_id:?}");
+    }
+    let mut report = UnpauseReport::default();
+    let Some(record) = read_pause(job_id, node)? else {
+        return Ok(report);
+    };
+    if !record.origin.same_kind(origin) {
+        return Ok(report);
+    }
+    let live = live_units(job_id, Some(node))
+        .map_err(|e| anyhow!("cannot list the systemd units of {job_id}: {e}"))?;
+    for unit in live {
+        crate::containment::freezer::thaw(&unit)
+            .map_err(|e| anyhow!("could not thaw {unit} of {job_id}: {e}"))?;
+        report.thawed.push(unit);
+    }
+    clear_pause(job_id, Some(node))?;
+    report.nodes.push(node);
+    Ok(report)
+}
+
+/// Run `f` on its own thread and wait at most `timeout` for it. `None` when
+/// it did not finish in time; it then finishes on its own, and `abandoned`
+/// gets its result.
+fn within<T: Send + 'static>(
+    timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+    abandoned: impl FnOnce(T) + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Err(unsent) = tx.send(f()) {
+            abandoned(unsent.0);
+        }
+    });
+    rx.recv_timeout(timeout).ok()
+}
+
+/// [`FreezeMode::Once`]: read the node's live units once and freeze each
+/// within `timeout`. On failure, the error and the units frozen (or maybe
+/// frozen) so far.
+fn freeze_once(
+    job_id: &str,
+    node: u32,
+    timeout: Duration,
+) -> std::result::Result<Vec<String>, (anyhow::Error, Vec<String>)> {
+    let job = job_id.to_string();
+    let live = match within(timeout, move || live_units(&job, Some(node)), |_| {}) {
+        Some(Ok(live)) => live,
+        Some(Err(e)) => {
+            return Err((
+                anyhow!("cannot list the systemd units of {job_id}: {e}"),
+                Vec::new(),
+            ));
+        }
+        None => {
+            return Err((
+                anyhow!("listing the systemd units of {job_id} took over {timeout:?}"),
+                Vec::new(),
+            ));
+        }
+    };
+    let mut frozen = Vec::new();
+    for unit in live {
+        let target = unit.clone();
+        let late = unit.clone();
+        let done = within(
+            timeout,
+            move || crate::containment::freezer::freeze(&target),
+            // A freeze that finished after we gave up is undone.
+            move |result| {
+                if result.is_ok() {
+                    crate::containment::freezer::thaw_all(&[late]);
+                }
+            },
+        );
+        match done {
+            Some(Ok(())) => frozen.push(unit),
+            Some(Err(e)) => return Err((anyhow!("could not freeze {unit}: {e}"), frozen)),
+            None => {
+                frozen.push(unit.clone());
+                return Err((anyhow!("freezing {unit} took over {timeout:?}"), frozen));
+            }
+        }
+    }
+    Ok(frozen)
+}
+
+/// Pause `nodes` of `job_id` (`scope` is the one node, or `None` for the
+/// whole job): the records first, so a node that starts from now on sees
+/// them, then the freeze `mode` asks for, then each record names the units
+/// it froze. A failure rolls back what this call did.
+fn pause_nodes(
+    job_id: &str,
+    nodes: &[u32],
+    scope: Option<u32>,
+    record: &PauseRecord,
+    mode: FreezeMode,
+) -> anyhow::Result<PauseReport> {
+    let job_dir = crate::paths::jobs_dir()?.join(job_id);
     let mut report = PauseReport::default();
-    for &n in &nodes {
+    for &n in nodes {
         if is_paused(job_id, n) {
             report.already.push(n);
             continue;
         }
-        if let Err(e) = record_pause(job_id, n, &record) {
+        if let Err(e) = record_pause(job_id, n, record) {
             rollback(job_id, &report.paused, &[]);
             return Err(anyhow!("cannot pause {job_id}: {e}"));
         }
         report.paused.push(n);
     }
+    if report.paused.is_empty() && matches!(mode, FreezeMode::Once { .. }) {
+        // Paused already, by someone else: leave it as it is.
+        return Ok(report);
+    }
 
     // Then freeze what runs.
-    report.frozen = match freeze_until_stable(job_id, node) {
-        Ok(frozen) => frozen,
-        Err((e, frozen)) => {
-            rollback(job_id, &report.paused, &frozen);
-            return Err(e.context(format!("pause {job_id} rolled back")));
+    report.frozen = match mode {
+        FreezeMode::Settle => match freeze_until_stable(job_id, scope) {
+            Ok(frozen) => frozen,
+            Err((e, frozen)) => {
+                rollback(job_id, &report.paused, &frozen);
+                return Err(e.context(format!("pause {job_id} rolled back")));
+            }
+        },
+        FreezeMode::Once { call_timeout } => {
+            let node = scope.ok_or_else(|| anyhow!("a single freeze pauses one node"))?;
+            match freeze_once(job_id, node, call_timeout) {
+                Ok(frozen) => frozen,
+                Err((e, frozen)) => {
+                    // Bounded: one thaw call, no settling.
+                    crate::containment::freezer::thaw_all(&frozen);
+                    rollback(job_id, &report.paused, &[]);
+                    return Err(e.context(format!("pause {job_id} rolled back")));
+                }
+            }
         }
     };
 
@@ -1046,5 +1381,231 @@ mod tests {
         )
         .unwrap();
         assert_eq!(job_nodes(dir.path()), vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn a_legacy_record_reads_as_a_manual_pause_and_writes_back_the_same() {
+        let legacy = "{\n  \"paused_unix_ms\": 5,\n  \"by\": \"me@box\",\n  \"reason\": \"lunch\",\n  \
+                      \"units\": [\n    \"u.service\"\n  ]\n}";
+        let record: PauseRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(record.origin, PauseOrigin::Manual);
+        assert_eq!(record.expires_unix_ms, None);
+        assert_eq!(serde_json::to_string_pretty(&record).unwrap(), legacy);
+        let presence = record
+            .clone()
+            .with_origin(PauseOrigin::presence("cpu", "psi:/:cpu:some:avg10"))
+            .with_expires_unix_ms(Some(9));
+        let json = serde_json::to_string(&presence).unwrap();
+        assert!(json.contains(r#""origin":{"kind":"presence""#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<PauseRecord>(&json).unwrap(),
+            presence
+        );
+        assert!(presence.event_reason().unwrap().contains("presence"));
+        assert_eq!(record.event_reason().as_deref(), Some("lunch"));
+    }
+
+    #[test]
+    fn presence_resumes_only_its_own_pauses() {
+        let _state = StateDir::new();
+        record_pause("job-m", 0, &PauseRecord::new(Some("manual".into()))).unwrap();
+        let presence = PauseOrigin::presence("cpu", "load");
+        let report = unpause_origin("job-m", 0, &presence).unwrap();
+        assert!(report.nodes.is_empty());
+        assert!(is_paused("job-m", 0), "a person's pause stays");
+        record_pause(
+            "job-p",
+            1,
+            &PauseRecord::new(None).with_origin(PauseOrigin::presence("cpu", "other")),
+        )
+        .unwrap();
+        assert!(
+            unpause_origin("job-p", 1, &PauseOrigin::Manual)
+                .unwrap()
+                .nodes
+                .is_empty()
+        );
+        assert!(is_paused("job-p", 1));
+        assert_eq!(
+            unpause_origin("job-p", 1, &presence).unwrap().nodes,
+            vec![1]
+        );
+        assert!(!is_paused("job-p", 1));
+    }
+
+    #[test]
+    fn a_single_freeze_needs_a_self_test_that_passed_this_boot() {
+        let state = StateDir::new();
+        let req =
+            PauseRequest::new(PauseOrigin::presence("cpu", "load")).with_freeze(FreezeMode::Once {
+                call_timeout: Duration::from_secs(3),
+            });
+        let err = pause_node_with("job-o", 0, &req).unwrap_err().to_string();
+        assert!(err.contains("self-test"), "{err}");
+        assert!(!is_paused("job-o", 0), "nothing was written");
+        assert!(
+            !state
+                .dir
+                .path()
+                .join(crate::containment::freezer::SELFTEST_CACHE_FILE)
+                .exists(),
+            "no self-test ran"
+        );
+    }
+
+    /// Linux: a shim `systemctl` that logs each call with whether the pause
+    /// record of node 0 of `job` existed, hangs on `freeze` when told to, and
+    /// otherwise answers like tests/fixtures/pause/systemctl-shim.sh.
+    #[cfg(target_os = "linux")]
+    mod shimmed {
+        use super::*;
+
+        pub(super) struct Shim {
+            pub(super) root: tempfile::TempDir,
+            saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+            _lock: std::sync::MutexGuard<'static, ()>,
+        }
+
+        impl Shim {
+            pub(super) fn new(job: &str, unit: &str) -> Self {
+                let lock = crate::TEST_ENV_LOCK
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let root = tempfile::tempdir().unwrap();
+                let shim_dir = root.path().join("shim");
+                std::fs::create_dir_all(&shim_dir).unwrap();
+                std::fs::write(shim_dir.join("job"), job).unwrap();
+                let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/pause/systemctl-shim.sh");
+                let record = root.path().join("admission/pause").join(job).join("0.json");
+                let script = shim_dir.join("systemctl");
+                std::fs::write(
+                    &script,
+                    format!(
+                        "#!/bin/sh\nverb=\"\"\nfor a in \"$@\"; do case \"$a\" in --*|-p|--) ;; *) [ -z \"$verb\" ] && verb=\"$a\" ;; esac; done\n\
+                         if [ -e '{record}' ]; then r=yes; else r=no; fi\n\
+                         echo \"$verb record=$r|$*\" >> '{log}'\n\
+                         if [ \"$verb\" = freeze ] && [ -e '{hang}' ]; then exec sleep 30; fi\n\
+                         exec sh '{fixture}' \"$@\"\n",
+                        record = record.display(),
+                        log = shim_dir.join("order.log").display(),
+                        hang = shim_dir.join("freeze_hangs").display(),
+                        fixture = fixture.display(),
+                    ),
+                )
+                .unwrap();
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let job_dir = root.path().join("jobs").join(job);
+                std::fs::create_dir_all(&job_dir).unwrap();
+                std::fs::write(job_dir.join("systemd_units"), format!("{unit}\n")).unwrap();
+                std::fs::write(job_dir.join(UNITS_BY_NODE_FILE), format!("0 {unit}\n")).unwrap();
+                let mut shim = Self {
+                    root,
+                    saved: Vec::new(),
+                    _lock: lock,
+                };
+                let base = shim.root.path().to_path_buf();
+                shim.set("BLUT_ADMISSION_DIR", base.join("admission").into());
+                shim.set("LAMU_TRAIN_JOBS_DIR", base.join("jobs").into());
+                shim.set("BLUT_SYSTEMCTL", script.into());
+                shim.set("BLUT_SHIM_DIR", shim_dir.into());
+                shim.set("BLUT_BOOT_ID", "pause-shim-boot".into());
+                shim
+            }
+
+            fn set(&mut self, key: &'static str, value: std::ffi::OsString) {
+                self.saved.push((key, std::env::var_os(key)));
+                // SAFETY: TEST_ENV_LOCK serializes env mutation; restored on drop.
+                unsafe { std::env::set_var(key, value) };
+            }
+
+            pub(super) fn log(&self) -> Vec<String> {
+                std::fs::read_to_string(self.root.path().join("shim/order.log"))
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            }
+
+            pub(super) fn self_test_passed(&self) {
+                let dir = self.root.path().join("admission");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(
+                    dir.join(crate::containment::freezer::SELFTEST_CACHE_FILE),
+                    r#"{"boot_id":"pause-shim-boot","systemctl_version":"systemd 999","slice":"s","ok":true,"at_unix_ms":1}"#,
+                )
+                .unwrap();
+            }
+        }
+
+        impl Drop for Shim {
+            fn drop(&mut self) {
+                for (key, value) in self.saved.drain(..).rev() {
+                    // SAFETY: TEST_ENV_LOCK is still held.
+                    unsafe {
+                        match value {
+                            Some(v) => std::env::set_var(key, v),
+                            None => std::env::remove_var(key),
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_presence_pause_writes_its_record_before_it_freezes() {
+            let shim = Shim::new("job-presence", "blut-presence-unit");
+            let req = PauseRequest::new(PauseOrigin::presence("cpu", "psi")).with_reason("busy");
+            let report = pause_node_with("job-presence", 0, &req).unwrap();
+            assert_eq!(report.paused, vec![0]);
+            assert_eq!(
+                report.frozen,
+                vec!["blut-presence-unit.service".to_string()]
+            );
+            let log = shim.log();
+            let freeze = log
+                .iter()
+                .find(|l| l.starts_with("freeze"))
+                .expect("a freeze call");
+            assert!(freeze.starts_with("freeze record=yes"), "{log:?}");
+            let record = read_pause("job-presence", 0).unwrap().unwrap();
+            assert_eq!(record.origin, PauseOrigin::presence("cpu", "psi"));
+            assert_eq!(record.units, vec!["blut-presence-unit.service".to_string()]);
+            let resumed =
+                unpause_origin("job-presence", 0, &PauseOrigin::presence("x", "y")).unwrap();
+            assert_eq!(
+                resumed.thawed,
+                vec!["blut-presence-unit.service".to_string()]
+            );
+            assert!(!is_paused("job-presence", 0));
+        }
+
+        #[test]
+        fn a_hanging_single_freeze_gives_up_in_time_thaws_and_leaves_no_record() {
+            let shim = Shim::new("job-hang", "blut-hang-unit");
+            shim.self_test_passed();
+            std::fs::write(shim.root.path().join("shim/freeze_hangs"), "").unwrap();
+            let req = PauseRequest::new(PauseOrigin::presence("cpu", "psi")).with_freeze(
+                FreezeMode::Once {
+                    call_timeout: Duration::from_secs(3),
+                },
+            );
+            let started = Instant::now();
+            let err = pause_node_with("job-hang", 0, &req).unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(4),
+                "{:?}",
+                started.elapsed()
+            );
+            assert!(format!("{err:#}").contains("took over"), "{err:#}");
+            assert!(!is_paused("job-hang", 0), "the record is gone");
+            let log = shim.log();
+            assert!(log.iter().any(|l| l.starts_with("thaw")), "thawed: {log:?}");
+            assert!(
+                !log.iter().any(|l| l.contains("--version")),
+                "no self-test ran: {log:?}"
+            );
+        }
     }
 }

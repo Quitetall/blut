@@ -8,10 +8,15 @@ mod estimate;
 mod gc;
 mod history;
 mod hosts;
+mod install_tick;
 mod pools;
+mod prune_jobs;
 mod recover;
 mod rules;
+mod simulate;
 mod status;
+mod tick;
+mod trace;
 mod view;
 
 /// `blut queue` subcommands.
@@ -37,6 +42,24 @@ pub(crate) enum QueueCommand {
     Recover(recover::RecoverArgs),
     /// Install the user systemd oneshot that runs `queue recover` at login.
     InstallRecovery(recover::InstallRecoveryArgs),
+    /// One presence tick now (0.4, hidden until release).
+    #[command(hide = true)]
+    Tick(tick::TickArgs),
+    /// Write the user timer that runs the presence tick (0.4).
+    #[command(hide = true)]
+    InstallTick(install_tick::InstallTickArgs),
+    /// Replay a queue trace under another policy (0.4).
+    #[command(hide = true)]
+    Simulate(simulate::SimulateArgs),
+    /// Queue traces (0.4).
+    #[command(hide = true)]
+    Trace {
+        #[command(subcommand)]
+        cmd: trace::TraceCommand,
+    },
+    /// Remove job directories past their `--retain` (0.4).
+    #[command(hide = true)]
+    PruneJobs(prune_jobs::PruneJobsArgs),
 }
 
 /// Run one `blut queue` subcommand.
@@ -52,5 +75,10 @@ pub(crate) async fn run(reg: &crate::framework::Registry, cmd: QueueCommand) -> 
         QueueCommand::Hosts(args) => hosts::run(reg, args).await,
         QueueCommand::Recover(args) => recover::run(reg, args).await,
         QueueCommand::InstallRecovery(args) => recover::install(reg, args).await,
+        QueueCommand::Tick(args) => tick::run(reg, args).await,
+        QueueCommand::InstallTick(args) => install_tick::run(reg, args).await,
+        QueueCommand::Simulate(args) => simulate::run(reg, args).await,
+        QueueCommand::Trace { cmd } => trace::run(reg, cmd).await,
+        QueueCommand::PruneJobs(args) => prune_jobs::run(reg, args).await,
     }
 }

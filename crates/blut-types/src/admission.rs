@@ -529,6 +529,13 @@ pub enum HoldKind {
     Host,
     /// Higher-priority work is queued ahead.
     Queue,
+    /// The owner is at the machine and the node's class waits for them to
+    /// leave (docs/HOST_SCHEDULING.md). An external hold: the ticket keeps
+    /// its place and reserves nothing.
+    Presence,
+    /// A job named by `--after` has not finished. An external hold: the
+    /// ticket keeps its place and reserves nothing.
+    Dependency,
 }
 
 /// Why a node is held. `Display` reads
@@ -964,6 +971,20 @@ mod tests {
         );
         let bare = HoldReason::new("pause", HoldKind::Paused).with_reason("paused by user");
         assert_eq!(bare.to_string(), "held by pause - paused by user");
+    }
+
+    #[test]
+    fn presence_and_dependency_holds_name_themselves() {
+        for (kind, name) in [
+            (HoldKind::Presence, "presence"),
+            (HoldKind::Dependency, "dependency"),
+        ] {
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(json, format!("\"{name}\""));
+            assert_eq!(serde_json::from_str::<HoldKind>(&json).unwrap(), kind);
+            let hold = HoldReason::new(name, kind).with_reason("waits");
+            assert_eq!(hold.to_string(), format!("held by {name} - waits"));
+        }
     }
 
     #[test]

@@ -39,10 +39,11 @@ use blut_types::queue::{Estimate, QueueEntry, QueueEntryState, QueueSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::fair_share::FairUsage;
 use super::history::{self, EstimateKey};
-use super::queue_policy::{self, Decision, Policy, Waiting};
+use super::queue_policy::{self, Decision, LeaseView, OrderCtx, Policy, Waiting};
 use crate::config::broker::BrokerConfig;
-use crate::config::broker::pools::{CapacityConfig, QueueConfig};
+use crate::config::broker::pools::CapacityConfig;
 use crate::error::{Result, TrainError};
 use crate::framework::graph::{self, NodeObservation, NodeStatus, PlanGraph};
 
@@ -342,7 +343,8 @@ impl AdmissionState {
         Self {
             capacity: CapacitySource::Unlimited,
             outside: Vec::new(),
-            policy: Policy::from_config(&QueueConfig::new()),
+            // The policy of an empty `[queue]` table.
+            policy: Policy::legacy(),
             jobs: Vec::new(),
         }
     }
@@ -369,7 +371,7 @@ impl AdmissionState {
 
     /// Turn conservative backfill on or off.
     pub fn with_backfill(mut self, backfill: bool) -> Self {
-        self.policy.backfill = backfill;
+        self.policy.backfill = blut_types::sched::BackfillMode::from_bool(backfill);
         self
     }
 
@@ -386,13 +388,14 @@ impl AdmissionState {
 
     /// The state of `cfg`'s host queue with no jobs: its policy and its
     /// capacity (unlimited when `cfg` was read from no file).
-    fn of_config(cfg: &BrokerConfig) -> Self {
+    fn of_config(cfg: &BrokerConfig) -> Result<Self> {
         let mut state = Self::new();
-        state.policy = Policy::from_config(&cfg.queue);
+        state.policy = Policy::from_config(&cfg.queue)
+            .map_err(|e| TrainError::other(format!("[queue]: {e}")))?;
         if cfg.source.is_some() {
             state.capacity = CapacitySource::of(cfg);
         }
-        state
+        Ok(state)
     }
 
     /// The live state of this host at `now_ms`: `broker.toml` (with none,
@@ -401,7 +404,7 @@ impl AdmissionState {
     /// repository and pause records. Read-only.
     pub fn read(now_ms: u64) -> Result<Self> {
         let cfg = crate::config::broker::load()?;
-        let mut state = Self::of_config(&cfg);
+        let mut state = Self::of_config(&cfg)?;
         for pool in super::ledger::pool_usage()? {
             if pool.legacy_used > 0 {
                 state
@@ -442,7 +445,7 @@ impl AdmissionState {
         jobs_dir: &Path,
         at_ms: u64,
     ) -> Result<Self> {
-        let mut state = Self::of_config(cfg);
+        let mut state = Self::of_config(cfg)?;
         state.capacity = CapacitySource::of(cfg);
         let ledger = replay_ledger(admission_dir, at_ms)?;
         let entries = std::fs::read_dir(jobs_dir).map_err(|source| TrainError::Io {
@@ -918,13 +921,15 @@ impl SimNode {
         let Phase::Ticket { enqueued, held } = self.phase else {
             return None;
         };
-        Some(Waiting {
-            id: format!("{enqueued:013}-{}", self.tag),
-            class: self.class,
-            needs: self.needs.clone(),
-            enqueued_ms: enqueued,
-            held,
-        })
+        Some(
+            Waiting::new(
+                format!("{enqueued:013}-{}", self.tag),
+                self.class,
+                self.needs.clone(),
+                enqueued,
+            )
+            .with_held(held),
+        )
     }
 }
 
@@ -1049,12 +1054,13 @@ fn file_ready(nodes: &mut [SimNode], t: u64) -> bool {
 }
 
 /// The needs of every running node, plus the use outside the ledger.
-fn leases(nodes: &[SimNode], outside: &[ResourceNeeds]) -> Vec<ResourceNeeds> {
+fn leases(nodes: &[SimNode], outside: &[ResourceNeeds]) -> Vec<LeaseView> {
     nodes
         .iter()
         .filter(|n| matches!(n.phase, Phase::Running { .. }))
         .map(|n| n.needs.clone())
         .chain(outside.iter().cloned())
+        .map(LeaseView::of_needs)
         .collect()
 }
 
@@ -1086,22 +1092,33 @@ fn admit_one(
     let index: BTreeMap<&str, usize> = tickets.iter().map(|(i, w)| (w.id.as_str(), *i)).collect();
     let waiting: Vec<Waiting> = tickets.iter().map(|(_, w)| w.clone()).collect();
     let leases = leases(nodes, outside);
-    for candidate in queue_policy::queue_order(&waiting, t, policy) {
+    let no_fair = FairUsage::default();
+    let ctx = OrderCtx {
+        capacity,
+        leases: &leases,
+        waiting: &waiting,
+        fair: &no_fair,
+        now_ms: t,
+    };
+    for candidate in queue_policy::queue_order(&ctx, policy) {
         if candidate.held {
             continue;
         }
         let Some(&i) = index.get(candidate.id.as_str()) else {
             continue;
         };
-        match queue_policy::decide(capacity, &leases, &waiting, candidate, t, policy) {
-            Decision::Admit => {
+        match queue_policy::decide(&ctx, candidate, policy) {
+            Decision::Admit { .. } => {
                 // Had the nodes that may still run held on, would it start?
                 if !phantoms.is_empty() {
                     let mut held_on = leases.clone();
-                    held_on.extend(phantoms.iter().cloned());
-                    let decision =
-                        queue_policy::decide(capacity, &held_on, &waiting, candidate, t, policy);
-                    if decision != Decision::Admit {
+                    held_on.extend(phantoms.iter().cloned().map(LeaseView::of_needs));
+                    let held_ctx = OrderCtx {
+                        leases: &held_on,
+                        ..ctx
+                    };
+                    let decision = queue_policy::decide(&held_ctx, candidate, policy);
+                    if !matches!(decision, Decision::Admit { .. }) {
                         nodes[i].lower_bound = true;
                     }
                 }
@@ -1185,6 +1202,14 @@ fn simulate(
     if let Some(capacity) = capacity {
         let waiting: Vec<Waiting> = nodes.iter().filter_map(SimNode::waiting).collect();
         let leases = leases(nodes, outside);
+        let no_fair = FairUsage::default();
+        let ctx = OrderCtx {
+            capacity,
+            leases: &leases,
+            waiting: &waiting,
+            fair: &no_fair,
+            now_ms: t,
+        };
         for node in nodes.iter_mut() {
             let Some(ticket) = node.waiting() else {
                 continue;
@@ -1192,9 +1217,7 @@ fn simulate(
             if ticket.held {
                 continue;
             }
-            if let Decision::Hold(holds) =
-                queue_policy::decide(capacity, &leases, &waiting, &ticket, t, policy)
-            {
+            if let Decision::Hold(holds) = queue_policy::decide(&ctx, &ticket, policy) {
                 node.blocked_by = holds.first().map(|h| h.rule.clone());
             }
         }

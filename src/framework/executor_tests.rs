@@ -376,6 +376,9 @@ fn dag_opt_advanced_gate_pipeline_cancel_after_cache_rename_rolls_back_before_li
         remote: None,
         admission_notify: Arc::new(tokio::sync::Notify::new()),
         run_env: Arc::new(Vec::new()),
+        ticket_meta: blut_types::sched::TicketMeta::default(),
+        node_class_settings: None,
+        plan_facts: Arc::new(Vec::new()),
     };
 
     let parent_key = InvocationKey::from_digest(ContentHash::of_bytes(b"pipeline-parent-key"));
@@ -504,6 +507,9 @@ fn ordinary_speculation_cache_insert_is_the_cancellation_linearization_point() {
         remote: None,
         admission_notify: Arc::new(tokio::sync::Notify::new()),
         run_env: Arc::new(Vec::new()),
+        ticket_meta: blut_types::sched::TicketMeta::default(),
+        node_class_settings: None,
+        plan_facts: Arc::new(Vec::new()),
     };
 
     let child_key =
@@ -626,6 +632,9 @@ fn speculative_external_reference_succeeds_without_portable_cache() {
         remote: None,
         admission_notify: Arc::new(tokio::sync::Notify::new()),
         run_env: Arc::new(Vec::new()),
+        ticket_meta: blut_types::sched::TicketMeta::default(),
+        node_class_settings: None,
+        plan_facts: Arc::new(Vec::new()),
     };
 
     let key = InvocationKey::from_digest(ContentHash::of_bytes(b"external-speculative-key"));

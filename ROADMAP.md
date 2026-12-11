@@ -424,7 +424,41 @@ A short track of its own, in the same release. It starts after the foundation.
 
 ## Scheduling track (0.4)
 
-<!-- Filled in by the scheduling track's foundation (SCH-FND). -->
+One desktop that also runs CI and builds: queue policies beyond FIFO,
+backfill, fair share between projects, supersede, dependencies between jobs,
+per-class systemd settings, presence and opt-in freezing, nested launches,
+job-directory retention, and the GitHub Actions sidecar. The contracts are in
+[`docs/HOST_SCHEDULING.md`](docs/HOST_SCHEDULING.md). Everything is hidden
+until 0.4.0-alpha.1 is released, and nothing changes without new
+configuration.
+
+### 0.4 scheduling track
+
+- **SCH-FND** The foundation: types, `[queue]` keys, seams, stubs and hidden commands. Status: landed; nothing it adds does anything yet.
+- **S1a-class-props** Per-class settings on BLUT's own units. Status: planned
+- **S1b-host-show** `blut host show`. Status: planned
+- **S1c-host-setup** `blut host setup` and `[protect]`. Status: planned
+- **S2a-readings-rules** Session, logind and PSI readings; rules by needs. Status: planned
+- **S2b-presence-state** Presence and its admission envelope. Status: planned
+- **S2c-tick-freeze** The presence tick: opt-in freezing. Status: planned
+- **S3-sched** Per-node estimates and critical paths. Status: planned
+- **S3-wspt-cp** The `wspt` and `critical_path` policies. Status: planned
+- **S3-pack** The `pack` policy. Status: planned
+- **S3-fair** Fair share between projects. Status: planned
+- **S3-easy** EASY backfill. Status: planned
+- **S3-supersede** Supersede. Status: planned
+- **S3-after** `--after`. Status: planned
+- **S3-hybrid** The `hybrid` policy. Status: planned
+- **S3-sim** Queue traces and the simulator. Status: planned
+- **S3-gates** Per-policy acceptance gates. Status: planned
+- **S4-env** `--env-pass`, `--attach`, `--log-max-bytes`. Status: planned
+- **S4-nest** Nested launches under a parent lease. Status: planned
+- **S4-gha-core** `blut-gha`, shadow mode. Status: planned
+- **S4-gha-live** `blut-gha`, live mode. Status: planned
+- **S5-retention** `--retain` and `blut queue prune-jobs`. Status: planned
+- **S5-shims** The `heavy`, `oneoff` and `priority-build` shims on the queue. Status: planned
+- **S6-harness** The responsiveness and utilisation harness. Status: planned
+- **S6-record** The recorded comparison of the arms. Status: planned
 
 ## The GUI (0.5)
 

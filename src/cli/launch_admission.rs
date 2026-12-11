@@ -7,6 +7,11 @@
 //!
 //! When the host ledger is active (general runner, #138) the scheduler lock is
 //! not taken: GPU exclusivity then comes from each node's ledger lease.
+//!
+//! With the ledger active, a launch also starts the 0.4 scheduling hooks
+//! (docs/HOST_SCHEDULING.md): a supersede tag marks the earlier generations
+//! under `ledger.lock` and cancels the running ones, and `[presence]` may
+//! start the in-process presence ticker. Both are inert in this build.
 
 use crate::broker::Footprint;
 use crate::broker::tenant_quota::{TenantAdmission, TenantQuotaReservation};
@@ -24,13 +29,19 @@ pub(super) struct LaunchLockRequest<'a> {
     pub(super) device_index: Option<usize>,
     /// Who holds the lock (`blut-recipe:<job>`, ...).
     pub(super) holder: String,
+    /// The job the launch runs.
+    pub(super) job_id: &'a str,
     pub(super) launch: &'a LaunchOptions,
 }
 
-/// What a launch holds while it runs. Dropping it releases both.
+/// What a launch holds while it runs. Dropping it releases them.
 pub(super) struct LaunchGuards {
     pub(super) reservation: Option<TenantQuotaReservation>,
     pub(super) lock: Option<ExclusiveLock>,
+    /// The in-process presence ticker, while `[presence]` runs one.
+    pub(super) ticker: Option<crate::broker::presence_tick::TickerGuard>,
+    /// The task cancelling the jobs this launch supersedes.
+    pub(super) supersede: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Why a launch was not admitted. The text is the underlying error's.
@@ -51,6 +62,8 @@ pub(super) fn reserve_and_lock(
         return Ok(LaunchGuards {
             reservation: None,
             lock: None,
+            ticker: None,
+            supersede: None,
         });
     }
     let reservation = req
@@ -70,8 +83,56 @@ pub(super) fn reserve_and_lock(
             .map_err(|error| LaunchLockError::Lock(error.to_string()))?,
         )
     };
+    let (ticker, supersede) = if req.launch.gpu_via_ledger {
+        sched_hooks(req.job_id, req.launch)
+    } else {
+        (None, None)
+    };
     Ok(LaunchGuards {
         reservation: Some(reservation),
         lock,
+        ticker,
+        supersede,
     })
+}
+
+/// The 0.4 scheduling hooks of a launch on the ledger: mark what its
+/// supersede tag replaces (sync, under `ledger.lock`), cancel the running
+/// victims outside the lock on the current runtime (without one, the
+/// markers alone withdraw the waiting victims), and start the presence
+/// ticker. Never blocks on the runtime. Failures are logged: they never
+/// refuse the launch.
+fn sched_hooks(
+    job_id: &str,
+    launch: &LaunchOptions,
+) -> (
+    Option<crate::broker::presence_tick::TickerGuard>,
+    Option<tokio::task::JoinHandle<()>>,
+) {
+    let cfg = match crate::config::broker::load() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            tracing::warn!("scheduling hooks of {job_id}: {e}");
+            return (None, None);
+        }
+    };
+    let mut supersede = None;
+    if launch.ticket_meta.supersede.is_some() {
+        let marked = crate::broker::ledger::with_ledger_lock(|dir| {
+            crate::broker::supersede::mark(dir, &launch.ticket_meta, job_id, cfg.queue.supersede())
+        });
+        match marked {
+            Ok(victims) if !victims.is_empty() => {
+                supersede = tokio::runtime::Handle::try_current().ok().map(|runtime| {
+                    runtime.spawn(crate::broker::supersede::cancel_victims(
+                        victims,
+                        job_id.to_string(),
+                    ))
+                });
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("supersede marks of {job_id}: {e}"),
+        }
+    }
+    (crate::broker::presence_tick::ticker_guard(&cfg), supersede)
 }

@@ -418,6 +418,8 @@ where
         .with_host_admission(cfg.admission.clone());
     if let Some(broker) = &cfg.broker {
         ctx.node_slice = crate::config::broker::pools::slice_for(broker, request.class);
+        ctx.node_class_settings =
+            crate::config::broker::classes::class_settings_for(broker, request.class);
     }
     if stage.resources().contains(&Resource::Gpu) {
         let inventory = crate::broker::gpu::GpuInventory::probe();

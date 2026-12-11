@@ -751,6 +751,16 @@ pub fn resolve_job_id(query: &str) -> Result<String> {
 /// thawed before they are stopped ([`cancel_systemd_units`]), and its pause
 /// records are removed last.
 pub async fn cancel_job(job_id: &str, grace: std::time::Duration) -> Result<()> {
+    // Nested launches go with their parent, each told why first.
+    for child in crate::broker::nested::children_of(job_id) {
+        let origin = crate::cancel_origin::CancelOrigin::cascade(job_id);
+        if let Err(e) = crate::cancel_origin::record(&child, &origin) {
+            tracing::warn!("record why {child} is cancelled: {e}");
+        }
+        if let Err(e) = Box::pin(cancel_job(&child, grace)).await {
+            eprintln!("warning: could not cancel {child}, nested under {job_id}: {e}");
+        }
+    }
     let state = read_state(job_id).ok();
     let driver = read_driver(job_id)?
         .filter(|d| d.pid != std::process::id() && crate::python_kill::identity_alive(d));
@@ -1010,6 +1020,8 @@ pub struct NodeScope {
     pub slice: Option<String>,
     /// The node's declared host needs.
     pub needs: Option<blut_types::admission::ResourceNeeds>,
+    /// What `[queue.class.<class>]` sets for the node's units (0.4).
+    pub class_settings: Option<crate::config::broker::classes::ClassSettings>,
 }
 
 impl NodeScope {
@@ -1020,6 +1032,7 @@ impl NodeScope {
             class,
             slice: None,
             needs: None,
+            class_settings: None,
         }
     }
 
@@ -1032,6 +1045,15 @@ impl NodeScope {
     /// Set (or clear) the needs.
     pub fn with_needs(mut self, needs: Option<blut_types::admission::ResourceNeeds>) -> Self {
         self.needs = needs;
+        self
+    }
+
+    /// Set (or clear) the class settings.
+    pub fn with_class_settings(
+        mut self,
+        settings: Option<crate::config::broker::classes::ClassSettings>,
+    ) -> Self {
+        self.class_settings = settings;
         self
     }
 }

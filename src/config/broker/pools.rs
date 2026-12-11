@@ -26,12 +26,18 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use blut_types::admission::{QueueClass, ResourceNeeds};
 
 use super::BrokerConfig;
+use super::classes::{ClassSettings, ClassesConfig};
+use super::policy::{
+    BackfillMode, ClassWeights, ConfigDuration, DefaultNeedsConfig, FairShareConfig, HybridWeights,
+    MaxWaitConfig, QueuePolicyName, SupersedeConfig,
+};
 
 /// `[pools.<name>]`: named slot pools, one table per pool.
 #[non_exhaustive]
@@ -151,45 +157,109 @@ fn expand_vars(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<St
     Ok(out)
 }
 
-/// `[queue]`: queue settings, with `[queue.slices]` and `[queue.capacity]`.
+/// `[queue]`: queue settings, with `[queue.slices]`, `[queue.capacity]`,
+/// `[queue.class.<class>]` and the scheduling keys of
+/// [`super::policy`].
 ///
-/// The keys this module types are read through the accessors. Any other key
-/// of `[queue]` belongs to another unit (`freezer_selftest_slice`, #142) and
-/// is kept, untyped, in `.0` for that unit to read.
+/// The keys this module types are read through the accessors. The keys in
+/// [`UNTYPED_QUEUE_KEYS`] belong to another unit (`freezer_selftest_slice`,
+/// #142) and are kept, untyped, in `.0` for that unit to read. Any other key
+/// is refused, naming the closest typed key, so a typo such as `polcy` never
+/// silently runs the default.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueueConfig(pub(crate) toml::Table, QueueSettings);
 
-/// The `[queue]` keys this module types, as one TOML table.
+/// The `[queue]` keys this module types, as one TOML table. Every field
+/// serializes, at its default too (`Option` appears only inside
+/// sub-tables), so [`QUEUE_KEYS`] can be checked against it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct QueueSettings {
     age_step_secs: u64,
-    backfill: bool,
+    backfill: BackfillMode,
     legacy_gpu_lock: bool,
     capacity: CapacityConfig,
     slices: SlicesConfig,
+    class: ClassesConfig,
+    policy: QueuePolicyName,
+    unknown_estimate: ConfigDuration,
+    reserve_depth: u32,
+    max_wait: MaxWaitConfig,
+    weights: ClassWeights,
+    hybrid: HybridWeights,
+    fair_share: FairShareConfig,
+    default_needs: DefaultNeedsConfig,
+    supersede: SupersedeConfig,
 }
 
 /// The keys of [`QueueSettings`], split off `[queue]` before it is typed.
-const QUEUE_KEYS: [&str; 5] = [
+const QUEUE_KEYS: [&str; 15] = [
     "age_step_secs",
     "backfill",
     "legacy_gpu_lock",
     "capacity",
     "slices",
+    "class",
+    "policy",
+    "unknown_estimate",
+    "reserve_depth",
+    "max_wait",
+    "weights",
+    "hybrid",
+    "fair_share",
+    "default_needs",
+    "supersede",
 ];
+
+/// The `[queue]` keys another unit reads from [`QueueConfig`]'s untyped
+/// table. Every other unknown key is refused.
+pub const UNTYPED_QUEUE_KEYS: [&str; 1] = ["freezer_selftest_slice"];
 
 impl Default for QueueSettings {
     fn default() -> Self {
         Self {
             age_step_secs: 300,
-            backfill: true,
+            backfill: BackfillMode::Conservative,
             legacy_gpu_lock: true,
             capacity: CapacityConfig::default(),
             slices: SlicesConfig::default(),
+            class: ClassesConfig::default(),
+            policy: QueuePolicyName::Fifo,
+            unknown_estimate: ConfigDuration::from_secs(30 * 60),
+            reserve_depth: 1,
+            max_wait: MaxWaitConfig::default(),
+            weights: ClassWeights::default(),
+            hybrid: HybridWeights::default(),
+            fair_share: FairShareConfig::default(),
+            default_needs: DefaultNeedsConfig::default(),
+            supersede: SupersedeConfig::default(),
         }
     }
+}
+
+/// The edit distance between `a` and `b` (insert, delete, substitute).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != *cb);
+            cur.push((prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// The typed `[queue]` key closest to `key`.
+fn closest_queue_key(key: &str) -> &'static str {
+    QUEUE_KEYS
+        .iter()
+        .copied()
+        .min_by_key(|typed| edit_distance(key, typed))
+        .unwrap_or("policy")
 }
 
 impl Serialize for QueueConfig {
@@ -208,6 +278,14 @@ impl<'de> Deserialize<'de> for QueueConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error as _;
         let mut rest = toml::Table::deserialize(deserializer)?;
+        if let Some(unknown) = rest.keys().find(|key| {
+            !QUEUE_KEYS.contains(&key.as_str()) && !UNTYPED_QUEUE_KEYS.contains(&key.as_str())
+        }) {
+            return Err(D::Error::custom(format!(
+                "unknown [queue] key `{unknown}`; did you mean `{}`?",
+                closest_queue_key(unknown)
+            )));
+        }
         let typed: toml::Table = QUEUE_KEYS
             .iter()
             .filter_map(|key| rest.remove(*key).map(|value| (key.to_string(), value)))
@@ -220,8 +298,9 @@ impl<'de> Deserialize<'de> for QueueConfig {
 }
 
 impl QueueConfig {
-    /// The defaults: ageing every 300 s, backfill on, the shared GPU lock on,
-    /// probed capacity and no slices.
+    /// The defaults: ageing every 300 s, conservative backfill, the shared
+    /// GPU lock on, probed capacity, no slices, the fifo policy, and every
+    /// scheduling key at its default.
     pub fn new() -> Self {
         Self::default()
     }
@@ -233,9 +312,69 @@ impl QueueConfig {
     }
 
     /// Whether a lower ticket may start early when it fits without delaying
-    /// any higher one (conservative backfill).
+    /// any higher one (any backfill mode but `off`).
     pub fn backfill(&self) -> bool {
+        self.1.backfill.is_on()
+    }
+
+    /// The backfill mode.
+    pub fn backfill_mode(&self) -> BackfillMode {
         self.1.backfill
+    }
+
+    /// The ordering policy.
+    pub fn policy(&self) -> QueuePolicyName {
+        self.1.policy
+    }
+
+    /// The duration assumed for a node without history.
+    pub fn unknown_estimate(&self) -> Duration {
+        self.1.unknown_estimate.get()
+    }
+
+    /// How many tickets ahead a backfill reserves for.
+    pub fn reserve_depth(&self) -> u32 {
+        self.1.reserve_depth
+    }
+
+    /// After how long a waiting ticket of `class` starves; `None` never.
+    pub fn max_wait(&self, class: QueueClass) -> Option<Duration> {
+        self.1.max_wait.for_class(class)
+    }
+
+    /// The weight of `class`.
+    pub fn class_weight(&self, class: QueueClass) -> u32 {
+        self.1.weights.for_class(class)
+    }
+
+    /// The weights of the `hybrid` policy.
+    pub fn hybrid(&self) -> &HybridWeights {
+        &self.1.hybrid
+    }
+
+    /// `[queue.fair_share]`.
+    pub fn fair_share(&self) -> &FairShareConfig {
+        &self.1.fair_share
+    }
+
+    /// The default needs of `class`, when `[queue.default_needs]` sets them.
+    pub fn default_needs(&self, class: QueueClass) -> Option<&ResourceNeeds> {
+        self.1.default_needs.for_class(class)
+    }
+
+    /// `[queue.supersede]`.
+    pub fn supersede(&self) -> &SupersedeConfig {
+        &self.1.supersede
+    }
+
+    /// `[queue.class]`.
+    pub fn classes(&self) -> &ClassesConfig {
+        &self.1.class
+    }
+
+    /// The settings of `class`, when `[queue.class.<class>]` exists.
+    pub fn class_settings(&self, class: QueueClass) -> Option<&ClassSettings> {
+        self.1.class.for_class(class)
     }
 
     /// Whether the ledger's GPU leases share the box-wide `scheduler.lock`,
@@ -260,9 +399,33 @@ impl QueueConfig {
         self
     }
 
-    /// Turn backfill on or off.
+    /// Turn backfill on (conservative) or off.
     pub fn with_backfill(mut self, backfill: bool) -> Self {
-        self.1.backfill = backfill;
+        self.1.backfill = BackfillMode::from_bool(backfill);
+        self
+    }
+
+    /// Set the backfill mode.
+    pub fn with_backfill_mode(mut self, mode: BackfillMode) -> Self {
+        self.1.backfill = mode;
+        self
+    }
+
+    /// Set the ordering policy.
+    pub fn with_policy(mut self, policy: QueuePolicyName) -> Self {
+        self.1.policy = policy;
+        self
+    }
+
+    /// Set the starvation bounds.
+    pub fn with_max_wait(mut self, max_wait: MaxWaitConfig) -> Self {
+        self.1.max_wait = max_wait;
+        self
+    }
+
+    /// Set the class settings.
+    pub fn with_classes(mut self, classes: ClassesConfig) -> Self {
+        self.1.class = classes;
         self
     }
 
@@ -599,6 +762,86 @@ batch = "batch.slice"
         assert!(doc.queue.0.get("backfill").is_none(), "typed keys move out");
         let back: Doc = toml::from_str(&toml::to_string(&doc).unwrap()).unwrap();
         assert_eq!(back, doc);
+    }
+
+    #[test]
+    fn a_typo_key_is_refused_naming_the_closest_typed_key() {
+        for (typo, closest) in [
+            ("polcy", "policy"),
+            ("backfil", "backfill"),
+            ("max_wiat", "max_wait"),
+        ] {
+            let err = toml::from_str::<Doc>(&format!("[queue]\n{typo} = 1\n")).unwrap_err();
+            let err = err.to_string();
+            assert!(
+                err.contains(&format!("`{typo}`")) && err.contains(&format!("`{closest}`")),
+                "{err}"
+            );
+        }
+        for untyped in UNTYPED_QUEUE_KEYS {
+            let doc: Doc = toml::from_str(&format!("[queue]\n{untyped} = \"x\"\n")).unwrap();
+            assert!(doc.queue.0.contains_key(untyped));
+        }
+    }
+
+    #[test]
+    fn scheduling_keys_parse_and_round_trip() {
+        let text = r#"
+[queue]
+policy = "wspt"
+backfill = "easy"
+unknown_estimate = "45m"
+reserve_depth = 2
+
+[queue.max_wait]
+batch = "12h"
+
+[queue.class.batch]
+cpu_weight = "idle"
+cpu_quota_from_needs = false
+
+[queue.default_needs]
+batch = "cpu=1,ram=2G"
+
+[queue.supersede]
+mode = "report"
+"#;
+        let doc: Doc = toml::from_str(text).unwrap();
+        assert_eq!(doc.queue.policy(), QueuePolicyName::Wspt);
+        assert_eq!(doc.queue.backfill_mode(), BackfillMode::Easy);
+        assert!(doc.queue.backfill());
+        assert_eq!(doc.queue.unknown_estimate(), Duration::from_secs(45 * 60));
+        assert_eq!(doc.queue.reserve_depth(), 2);
+        assert_eq!(
+            doc.queue.max_wait(QueueClass::Batch),
+            Some(Duration::from_secs(12 * 3600))
+        );
+        assert_eq!(doc.queue.max_wait(QueueClass::Ci), None);
+        assert_eq!(doc.queue.class_weight(QueueClass::Ci), 2);
+        assert!(
+            !doc.queue
+                .class_settings(QueueClass::Batch)
+                .unwrap()
+                .cpu_quota_from_needs
+        );
+        assert_eq!(
+            doc.queue.default_needs(QueueClass::Batch),
+            Some(
+                &ResourceNeeds::new()
+                    .with_cpu_millis(1000)
+                    .with_ram_bytes(2 << 30)
+            )
+        );
+        let back: Doc = toml::from_str(&toml::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(back, doc);
+        for (text, mode) in [
+            ("backfill = true", BackfillMode::Conservative),
+            ("backfill = false", BackfillMode::Off),
+            ("backfill = \"off\"", BackfillMode::Off),
+        ] {
+            let doc: Doc = toml::from_str(&format!("[queue]\n{text}\n")).unwrap();
+            assert_eq!(doc.queue.backfill_mode(), mode, "{text}");
+        }
     }
 
     #[test]

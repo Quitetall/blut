@@ -24,7 +24,7 @@ use blut_types::admission::QueueClass;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 
-use crate::broker::rules::{Cmp, Credit, Limit, Metric, OnUnreadable, Rule};
+use crate::broker::rules::{Cmp, Credit, Limit, Metric, OnUnreadable, Rule, RuleNeeds};
 
 /// `[[rules]]`: the parsed rules, in file order.
 #[non_exhaustive]
@@ -73,6 +73,8 @@ struct RuleDraft {
     on_missing: OnUnreadable,
     #[serde(default)]
     on_error: OnUnreadable,
+    #[serde(default)]
+    needs: Option<RuleNeeds>,
 }
 
 impl<'de> Deserialize<'de> for RulesConfig {
@@ -116,7 +118,8 @@ impl<'de> Deserialize<'de> for RulesConfig {
             let mut rule = Rule::new(name, metric, cmp, limit)
                 .with_classes(draft.classes)
                 .with_on_missing(draft.on_missing)
-                .with_on_error(draft.on_error);
+                .with_on_error(draft.on_error)
+                .with_needs(draft.needs);
             rule.credits = draft.credits;
             rule.reason = draft.reason;
             rule.validate()
@@ -278,6 +281,63 @@ limit = 30.5
             err.contains("rule `load` is incomplete: missing `limit`"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn needs_and_the_scheduling_metrics_parse() {
+        use crate::broker::rules::{PsiKind, PsiResource, PsiWindow};
+        let cfg = parse(
+            r#"
+[[rules]]
+name = "idle"
+metric = "session_idle_secs"
+cmp = ">="
+limit = 300
+needs = "cpu-only"
+
+[[rules]]
+name = "pressure"
+metric = { psi = { resource = "cpu", kind = "full", window = "avg60" } }
+cmp = "<"
+limit = 20
+needs = "gpu"
+
+[[rules]]
+name = "remote"
+metric = "remote_sessions"
+cmp = "<="
+limit = 0
+
+[[rules]]
+name = "locked"
+metric = "session_locked_secs"
+cmp = ">"
+limit = 0
+"#,
+        )
+        .unwrap();
+        let rules = cfg.rules();
+        assert_eq!(rules[0].metric, Metric::SessionIdleSecs);
+        assert_eq!(rules[0].needs, Some(RuleNeeds::CpuOnly));
+        assert_eq!(
+            rules[1].metric,
+            Metric::psi("/", PsiResource::Cpu, PsiKind::Full, PsiWindow::Avg60)
+        );
+        assert_eq!(rules[1].needs, Some(RuleNeeds::Gpu));
+        assert_eq!(rules[2].metric, Metric::RemoteSessions);
+        assert_eq!(rules[2].needs, None);
+        assert_eq!(rules[3].metric, Metric::SessionLockedSecs);
+
+        let err = parse(
+            "[[rules]]\nname = \"g\"\nmetric = \"load1\"\ncmp = \"<\"\nlimit = 1\nneeds = \"tpu\"\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("rule `g`") && err.contains("tpu"), "{err}");
+        let err = parse(
+            "[[rules]]\nname = \"p\"\nmetric = { psi = { resource = \"disk\" } }\ncmp = \"<\"\nlimit = 1\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("rule `p`"), "{err}");
     }
 
     #[test]

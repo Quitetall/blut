@@ -409,7 +409,8 @@ pub(super) async fn run_cancel(id_query: &str, grace: Duration) -> Result<()> {
         return Ok(());
     }
     eprintln!("cancelling {id} (grace {grace:?})...");
-    jobs::cancel_job(&id, grace).await?;
+    // Says who cancelled before anything is stopped.
+    crate::cancel_origin::cancel_by_user(&id, grace).await?;
     eprintln!("cancelled.");
     Ok(())
 }

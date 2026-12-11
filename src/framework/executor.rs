@@ -293,6 +293,11 @@ pub struct ExecCtx {
     /// Variables every process of the run gets, last and so above whatever a
     /// node declares ([`with_run_env`](Self::with_run_env)).
     run_env: Arc<Vec<(String, String)>>,
+    /// What every node's host-queue ticket carries besides class and needs
+    /// (0.4 scheduling track): project, priority, supersede tag, ...
+    pub(crate) ticket_meta: blut_types::sched::TicketMeta,
+    /// What `[queue.class.<class>]` sets for the units of the job's nodes.
+    pub(crate) node_class_settings: Option<crate::config::broker::classes::ClassSettings>,
 }
 
 /// What a failed node does to the rest of the plan (general runner, #137).
@@ -382,6 +387,8 @@ impl ExecCtx {
             node_slice: None,
             remote: None,
             run_env: Arc::new(Vec::new()),
+            ticket_meta: blut_types::sched::TicketMeta::default(),
+            node_class_settings: None,
         }
     }
 
@@ -403,6 +410,12 @@ impl ExecCtx {
     /// Run in queue class `class`.
     pub fn with_class(mut self, class: blut_types::admission::QueueClass) -> Self {
         self.class = class;
+        self
+    }
+
+    /// Carry `meta` on every node's host-queue ticket.
+    pub(crate) fn with_ticket_meta(mut self, meta: blut_types::sched::TicketMeta) -> Self {
+        self.ticket_meta = meta;
         self
     }
 
@@ -700,9 +713,42 @@ struct NodeEnv {
     admission_notify: Arc<tokio::sync::Notify>,
     /// See [`ExecCtx::with_run_env`].
     run_env: Arc<Vec<(String, String)>>,
+    /// See [`ExecCtx::ticket_meta`].
+    ticket_meta: blut_types::sched::TicketMeta,
+    /// See [`ExecCtx::node_class_settings`].
+    node_class_settings: Option<crate::config::broker::classes::ClassSettings>,
+    /// Each node's estimate and remaining critical path, by node index
+    /// (`broker::sched::plan_facts`, once per plan).
+    plan_facts: Arc<Vec<(Option<blut_types::queue::Estimate>, Option<u64>)>>,
 }
 
 impl NodeEnv {
+    /// The host-admission query of node `idx`: its label, needs and class,
+    /// and the scheduling facts (ticket metadata, estimate, critical path,
+    /// hard timeout, parent lease).
+    fn host_query(
+        &self,
+        idx: u32,
+        stage_name: &str,
+        request: &AdmissionRequest,
+        hard_timeout: Option<std::time::Duration>,
+    ) -> crate::broker::host_admission::AdmissionQuery {
+        let (estimate, cp_ms) = self
+            .plan_facts
+            .get(idx as usize)
+            .cloned()
+            .unwrap_or((None, None));
+        crate::broker::host_admission::AdmissionQuery::new(self.job_id.clone(), idx, stage_name)
+            .with_label(request.host_label.clone())
+            .with_needs(request.host_needs.clone())
+            .with_class(self.class)
+            .with_meta(self.ticket_meta.clone())
+            .with_estimate(estimate)
+            .with_cp_ms(cp_ms)
+            .with_timeout_ms(hard_timeout.map(|t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX)))
+            .with_parent(crate::broker::nested::parent_lease().map(|p| p.parent))
+    }
+
     fn training_io_node(&self, node_id: NodeId) -> Option<ResolvedTrainingIoNode> {
         self.training_io_profiles
             .read()
@@ -2458,9 +2504,11 @@ impl FusionAdmission {
         env: &NodeEnv,
         idx: u32,
         stage_name: &str,
+        hard_timeout: Option<std::time::Duration>,
     ) -> Result<&AdmissionLease, NodeFailure> {
         if self.lease.is_none() {
-            self.lease = Some(acquire_admission(&self.request, env, idx, stage_name).await?);
+            self.lease =
+                Some(acquire_admission(&self.request, env, idx, stage_name, hard_timeout).await?);
         }
         Ok(self.lease.as_ref().expect("fusion admission initialized"))
     }
@@ -2506,11 +2554,12 @@ async fn acquire_admission(
     env: &NodeEnv,
     idx: u32,
     stage_name: &str,
+    hard_timeout: Option<std::time::Duration>,
 ) -> Result<AdmissionLease, NodeFailure> {
     let mut host = env
         .host_admission
         .clone()
-        .map(|layer| HostAsk::new(layer, request, env, idx, stage_name));
+        .map(|layer| HostAsk::new(layer, request, env, idx, stage_name, hard_timeout));
     let mut blocked: HashSet<Resource> = HashSet::new();
     let mut gpu_checked = false;
     let asked = Instant::now();
@@ -2688,12 +2737,9 @@ impl HostAsk {
         env: &NodeEnv,
         idx: u32,
         stage_name: &str,
+        hard_timeout: Option<std::time::Duration>,
     ) -> Self {
-        let base =
-            crate::broker::host_admission::AdmissionQuery::new(env.job_id.clone(), idx, stage_name)
-                .with_label(request.host_label.clone())
-                .with_needs(request.host_needs.clone())
-                .with_class(env.class);
+        let base = env.host_query(idx, stage_name, request, hard_timeout);
         Self {
             layer,
             base,
@@ -3261,14 +3307,7 @@ async fn run_node_with_admission(
                         env.host_admission
                             .clone()
                             .zip(request.as_ref().ok().map(|request| {
-                                crate::broker::host_admission::AdmissionQuery::new(
-                                    env.job_id.clone(),
-                                    idx,
-                                    &stage_name,
-                                )
-                                .with_label(request.host_label.clone())
-                                .with_needs(request.host_needs.clone())
-                                .with_class(env.class)
+                                env.host_query(idx, &stage_name, request, task.timeout.hard)
                             }));
                     let probe_env = env.clone();
                     crate::broker::placement::LocalAdmission::new(
@@ -3628,14 +3667,7 @@ async fn run_node_with_admission(
                 Some(host) => match AdmissionRequest::for_task(&task, &env) {
                     Ok(request) => Some((
                         host.clone(),
-                        crate::broker::host_admission::AdmissionQuery::new(
-                            env.job_id.clone(),
-                            idx,
-                            &stage_name,
-                        )
-                        .with_label(request.host_label.clone())
-                        .with_needs(request.host_needs.clone())
-                        .with_class(env.class),
+                        env.host_query(idx, &stage_name, &request, task.timeout.hard),
                     )),
                     Err(error) => {
                         let _ = std::fs::remove_dir_all(&tmp_stage_dir);
@@ -3677,7 +3709,7 @@ async fn run_node_with_admission(
             pre_acquired
         } else if let Some(shared) = shared_admission.as_deref_mut() {
             shared
-                .ensure_acquired(&env, idx, &stage_name)
+                .ensure_acquired(&env, idx, &stage_name, task.timeout.hard)
                 .await
                 .inspect_err(|_| {
                     let _ = std::fs::remove_dir_all(&tmp_stage_dir);
@@ -3689,6 +3721,7 @@ async fn run_node_with_admission(
                     &env,
                     idx,
                     &stage_name,
+                    task.timeout.hard,
                 )
                 .await
                 .inspect_err(|_| {
@@ -3944,7 +3977,8 @@ async fn run_node_with_admission(
                     env.job_dir.clone(),
                     crate::jobs::NodeScope::new(idx, env.class)
                         .with_slice(env.node_slice.clone())
-                        .with_needs(task.control.needs.clone()),
+                        .with_needs(task.control.needs.clone())
+                        .with_class_settings(env.node_class_settings.clone()),
                     run_fut,
                 );
                 let timed_fut = run_with_timeout(
@@ -4715,6 +4749,9 @@ async fn prepare_private(
         remote: canonical_env.remote.clone(),
         admission_notify: canonical_env.admission_notify.clone(),
         run_env: canonical_env.run_env.clone(),
+        ticket_meta: canonical_env.ticket_meta.clone(),
+        node_class_settings: canonical_env.node_class_settings.clone(),
+        plan_facts: canonical_env.plan_facts.clone(),
     });
     let started = Instant::now();
     // Keep the explicit scratch owner outside the unwind boundary. If plugin
@@ -6537,6 +6574,14 @@ fn prelude(mut ctx: ExecCtx, plan: &CompiledPlan) -> Result<Prelude, PlanError> 
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // Once per plan; only a host queue reads them, and without one no
+    // broker config is read.
+    let plan_facts = if ctx.host_admission.is_some() {
+        let cfg = crate::config::broker::load().unwrap_or_default();
+        crate::broker::sched::plan_facts(plan, &crate::broker::estimate::DiskHistory::new(), &cfg)
+    } else {
+        Vec::new()
+    };
     let env = Arc::new(NodeEnv {
         checkpoint_root,
         invocation: new_invocation_id(),
@@ -6574,6 +6619,9 @@ fn prelude(mut ctx: ExecCtx, plan: &CompiledPlan) -> Result<Prelude, PlanError> 
         remote: ctx.remote,
         admission_notify: Arc::new(tokio::sync::Notify::new()),
         run_env: ctx.run_env,
+        ticket_meta: ctx.ticket_meta,
+        node_class_settings: ctx.node_class_settings,
+        plan_facts: Arc::new(plan_facts),
     });
 
     Ok(Prelude {
@@ -9225,6 +9273,9 @@ mod executor_tests_gr143;
 #[cfg(test)]
 #[path = "executor_tests_gr144.rs"]
 mod executor_tests_gr144;
+#[cfg(test)]
+#[path = "executor_tests_sched.rs"]
+mod executor_tests_sched;
 #[cfg(test)]
 #[path = "executor_tests.rs"]
 mod tests;

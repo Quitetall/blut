@@ -292,6 +292,16 @@ fn command_env(spec: &CommandSpec, ctx: &StageContext, gpu: bool) -> Vec<(String
     for (name, value) in ctx.track.run_env() {
         set_var(&mut env, name, value.clone());
     }
+    // A launch the command starts finds its parent lease (0.4 scheduling
+    // track, nested launches).
+    if let (Some(job), Some(scope)) = (
+        crate::jobs::current_job_id(),
+        crate::jobs::current_node_scope(),
+    ) {
+        for (name, value) in crate::broker::nested::child_env(&job, scope.node_idx) {
+            set_var(&mut env, &name, value);
+        }
+    }
     if gpu {
         // The granted devices win over anything the spec set: two nodes must
         // never share a device by accident. No grant hides every device.
