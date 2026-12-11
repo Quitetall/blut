@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Brian Lam
+#
+# An example `command` metric (docs/HOST_SCHEDULING.md, S2a): the GPU memory,
+# MiB, of the largest process on an NVIDIA GPU that is not BLUT's own, such
+# as a game, a local LLM front end or a browser. 0 when there is none.
+# Per-process attribution is site policy, so it ships here and not in the
+# engine.
+#
+# A process is BLUT's own when its cgroup (/proc/<pid>/cgroup) names a
+# `blut-*` unit, or matches one of the shell patterns in $GPU_OWN_GLOBS
+# (space-separated, e.g. "*lamquant-ci* *ollama*").
+#
+#   [[rules]]
+#   name = "desktop_gpu_app"
+#   metric = { command = { argv = ["/path/to/gpu-foreign-mib"], timeout_secs = 10 } }
+#   cmp = "<="
+#   limit = 2048
+#   needs = "gpu"
+#
+# Reads `nvidia-smi pmon -c 1 -s m`, which lists compute and graphics
+# processes with their frame-buffer memory. $PROC_ROOT replaces /proc (for
+# tests). Exits non-zero (the rule's on_error) when nvidia-smi fails.
+set -euf
+proc="${PROC_ROOT:-/proc}"
+own="blut-* ${GPU_OWN_GLOBS:-}"
+samples=$(nvidia-smi pmon -c 1 -s m)
+largest=0
+# Columns: gpu pid type fb [ccpm] command; `#` lines are headers and `-`
+# means no value.
+echo "$samples" | {
+    while read -r _gpu pid _type fb _rest; do
+        case "$_gpu" in '#'* | '') continue ;; esac
+        case "$pid" in '' | *[!0-9]*) continue ;; esac
+        case "$fb" in '' | *[!0-9]*) continue ;; esac
+        cgroup=$(cat "$proc/$pid/cgroup" 2>/dev/null || true)
+        mine=no
+        for glob in $own; do
+            # shellcheck disable=SC2254
+            case "$cgroup" in *$glob*) mine=yes ;; esac
+        done
+        [ "$mine" = yes ] && continue
+        [ "$fb" -gt "$largest" ] && largest=$fb
+    done
+    echo "$largest"
+}

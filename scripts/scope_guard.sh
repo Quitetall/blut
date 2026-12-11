@@ -44,6 +44,10 @@ fi
 # do not trip it.
 PATTERNS=(
   "system/GPU monitoring|nvidia-smi|/proc/(meminfo|loadavg)|Command::new\\(\"df\"|\\bsysinfo\\b"
+  # S2a: pressure stall (PSI), cgroup and per-process /proc readers. The
+  # readers live in broker/probe.rs; the last pattern catches the formatted
+  # form, format!("/proc/{pid}/stat"), as well as a literal pid.
+  "host pressure/cgroup monitoring|/proc/pressure|\\.pressure\"|/proc/self/cgroup|/proc/(\\{|[0-9])"
   "metrics plotting/charts|\\b(plotters|ratatui::widgets::(Chart|BarChart|Sparkline)|charming|kuva|asciigraph)\\b"
   "log aggregation (reimpl)|\\b(slog|fern|flexi_logger)\\b"
   "process supervision|\\b(setsid|pre_exec|process_group|libc::kill)\\b|kill\\([^)]*,[[:space:]]*0[[:space:]]*\\)"
