@@ -1,0 +1,7 @@
+{"aborted":null,"end_unix_ms":1800000012000,"flips":[],"gate":true,"kind":"idle","phase":"A","schema":"blut.resp-phase/v1","start_unix_ms":1800000000000}
+{"aborted":null,"end_unix_ms":1800000022000,"flips":[],"gate":false,"kind":"present","phase":"B","schema":"blut.resp-phase/v1","start_unix_ms":1800000012000}
+{"aborted":null,"end_unix_ms":1800000034000,"flips":[],"gate":true,"kind":"present","phase":"C","schema":"blut.resp-phase/v1","start_unix_ms":1800000022000}
+{"aborted":null,"end_unix_ms":1800000049000,"flips":[],"gate":true,"kind":"away","phase":"D","schema":"blut.resp-phase/v1","start_unix_ms":1800000034000}
+{"aborted":null,"end_unix_ms":1800000061000,"flips":[{"to":"present","unix_ms":1800000050000}],"gate":true,"kind":"return","phase":"E","schema":"blut.resp-phase/v1","start_unix_ms":1800000049000}
+{"aborted":null,"end_unix_ms":1800000071000,"flips":[],"gate":true,"kind":"overhead","phase":"O","schema":"blut.resp-phase/v1","start_unix_ms":1800000061000}
+{"aborted":null,"end_unix_ms":1800000073000,"flips":[],"gate":false,"kind":"drain","phase":"F","schema":"blut.resp-phase/v1","start_unix_ms":1800000071000}
