@@ -1,0 +1,82 @@
+{
+  "compare": "none",
+  "data": {
+    "corpus": "run1-reasoning-2026-09-a",
+    "rows": 20000
+  },
+  "eval": {
+    "env": {
+      "KNIGHTLM_ADAPTER_DIR": "$R/{run}/adapter"
+    },
+    "predictor": "model.eval.playmode:from_env",
+    "suite": "play",
+    "suites": {
+      "play": {
+        "args": [
+          "--prompt-kind",
+          "{view.kind}",
+          "--rows",
+          "300",
+          "--oracles",
+          "lc0",
+          "maia"
+        ],
+        "note": "the move holdout as in the Run 1 play-mode evaluation: legality, CPL, claim truth, Leela and Maia axes"
+      },
+      "s0": {
+        "args": [
+          "--corpus",
+          "$C/{data.corpus}",
+          "--rows",
+          "1000",
+          "--no-stockfish",
+          "--no-tactics"
+        ],
+        "note": "the arm's own S0 holdout (1,000 rows); the S0 corpora share questions and answers (matched_sha256)"
+      }
+    }
+  },
+  "hypothesis": "The control: SmolVLM-500M + LoRA on 20,000 reasoning-v1 rows with the FEN packet prompt (Run 1 short); every play arm is read against it",
+  "model": {
+    "base": "smolvlm-500m"
+  },
+  "name": "main",
+  "owner": "KnightLM maintainers",
+  "results": {
+    "run": "expire/runs/run1-reasoning-short",
+    "scorecard": "keep/eval-run1short-playmode-300-20261120T221837Z",
+    "summary": "raw legality 0.99, human match 0.0433, CPL 409.7 (random floor 417); 295 of 300 reasonings contain a false board claim"
+  },
+  "run": "run1-reasoning-short",
+  "status": "main",
+  "train": {
+    "hp": {
+      "alpha": 16,
+      "batch_size": 4,
+      "grad_accum": 8,
+      "lr": 0.0002,
+      "max_steps": 625,
+      "rank": 8,
+      "seed": 42,
+      "seq_len": 2048
+    },
+    "steps": [
+      {
+        "args": [
+          "--corpus",
+          "$C/{data.corpus}",
+          "--run",
+          "{run}",
+          "--no-eval"
+        ],
+        "gpu": true,
+        "hp": true,
+        "module": "model.train.run",
+        "name": "recipe"
+      }
+    ]
+  },
+  "view": {
+    "kind": "play"
+  }
+}
