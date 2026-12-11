@@ -534,6 +534,52 @@ fn two_evaluators_with_one_metric_name_are_prefixed() {
     );
 }
 
+/// Lay job `job` out as a cache hit restores it: the report alone, under
+/// `.artifact-import/<content id>/`.
+fn as_cache_hit(sb: &Sandbox, job: &str) {
+    let stage = sb
+        .root()
+        .join("jobs")
+        .join(job)
+        .join("stages/0-eval_digits");
+    let content_id = sha("eval report output");
+    let restored = stage.join(".artifact-import").join(&content_id);
+    std::fs::create_dir_all(&restored).unwrap();
+    std::fs::rename(
+        stage.join("eval_report.json"),
+        restored.join("eval_report.json"),
+    )
+    .unwrap();
+    std::fs::remove_file(stage.join("items.jsonl")).unwrap();
+    std::fs::write(
+        stage.join("output.metadata.json"),
+        json!({"kind": "eval.report", "schema": 2, "content_id": content_id,
+               "identity_scheme": "abir-content-id-v1", "produced_by_stage": "eval_digits",
+               "produced_at_unix_secs": 1})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_cache_hit_finds_its_items_in_the_store() {
+    let sb = Sandbox::new();
+    eval_ledger(&sb);
+    // Never scored before: the items are nowhere.
+    let cold = "20261201-160000-000000501";
+    sb.copy_job(BLOCK_JOB, cold);
+    as_cache_hit(&sb, cold);
+    let err = format!("{:#}", scorecard::from_eval_job(cold).unwrap_err());
+    assert!(err.contains("items store"), "{err}");
+
+    // Scored once from a fresh run, then hit in the cache.
+    sb.copy_job(BLOCK_JOB, BLOCK_JOB);
+    let fresh = scorecard::from_eval_job(BLOCK_JOB).unwrap();
+    let hit = scorecard::from_eval_job(cold).unwrap();
+    assert_eq!(hit.metrics, fresh.metrics);
+    assert_eq!(ids::scorecard_id(&hit), ids::scorecard_id(&fresh));
+}
+
 #[test]
 fn without_a_block_the_final_metrics_are_opaque() {
     let sb = Sandbox::new();

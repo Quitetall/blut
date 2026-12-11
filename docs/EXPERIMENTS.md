@@ -1177,7 +1177,9 @@ refused. The evaluator of a report is the stage that wrote it.
   <= 1e-6 * max(1, |value|)`, which a sum in 32-bit floats meets. `null` scores do
   not count, and an item of a weighted mean needs a weight. An `opaque` metric
   with a column is refused. The file is then kept in the items store, and only
-  measured means with a column carry its reference.
+  measured means with a column carry its reference. A cache hit restores the
+  files its artifact names, which may be the report alone; then the items come
+  from the store, where an earlier scoring of the same output kept them.
 - A job with no block anywhere gives each final value of its status stream
   (`fold_metrics_at`, step -1) as one opaque number over one item. Two nodes
   with different finals of one metric are refused.

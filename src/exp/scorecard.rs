@@ -434,7 +434,21 @@ fn check_items(
         );
     }
     let file = report.dir.join(relative);
-    let bytes = std::fs::read(&file).with_context(|| format!("read {}", file.display()))?;
+    let bytes = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        // A cache hit restores the files its artifact names, which may be
+        // the report alone. An earlier scoring of the same output kept the
+        // items, and the store checks their digest.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            items_store::read(state_dir, tenant, &items.sha256).with_context(|| {
+                format!(
+                    "{} is missing, and the items store does not hold it either",
+                    file.display()
+                )
+            })?
+        }
+        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+    };
     let sha = items_store::sha256_hex(&bytes);
     if sha != items.sha256 {
         bail!(
