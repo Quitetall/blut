@@ -1,0 +1,5 @@
+{
+  "session_idle_secs": {"missing": "no graphical session"},
+  "session_locked_secs": {"missing": "no graphical session"},
+  "remote_sessions": 0
+}
