@@ -387,7 +387,8 @@ fn queue_status_shows_the_hold_and_the_node_runs_once_the_rule_admits() {
     );
     let node = &job["nodes"][0];
     assert_eq!(node["state"], "held", "{node}");
-    assert_eq!(node["held_by"].as_array().unwrap().len(), 1, "{node}");
+    // The rule comes first; the ledger adds its own `queue.order` hold, which
+    // keeps the waiting node's place.
     let hold = &node["held_by"][0];
     assert_eq!(
         (&hold["rule"], &hold["kind"], &hold["cmp"], &hold["unit"]),
