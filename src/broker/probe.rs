@@ -943,6 +943,10 @@ mod reading_tests {
 
     #[test]
     fn seams_are_none_without_a_variable() {
+        // The presence tests set seam variables while they hold this lock.
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if [CGROUP_ROOT_ENV, PROC_PRESSURE_ENV, LOGINCTL_ENV]
             .iter()
             .all(|name| std::env::var_os(name).is_none())

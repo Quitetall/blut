@@ -1260,6 +1260,18 @@ adds to its own block.
 | `blut queue rules --pool NAME --gpu` | Hidden: the node `--explain` and `--eval` check |
 <!-- S2a-readings-rules:end -->
 
+<!-- S2b-presence-state:begin -->
+### S2b-presence-state: presence and its admission envelope
+
+| Item | Role |
+|---|---|
+| `config::broker::presence::PresenceConfig` | The typed `[presence]`: `tick_secs`, `away_idle_secs`, `busy_idle_secs`, `lock_away_secs`, `confirm_ticks`, `no_session`, `remote_is_present`, `present_if`, `pressure`, `present`, `away`, `freeze`; `is_enabled` (any key), `profile(state)` (away, else present), `from_toml` |
+| `config::broker::presence::{PresenceProfile, PressureConfig, PressureSignal, PresentIf, GpuHold, FreezeConfig, NoSession}` | `[presence.profiles.present\|away]` (`classes`, `cpu`, `ram`, `gpu`, `gpu_hold`, per-class sub-caps), `[presence.pressure]` (session CPU PSI only), `[presence.freeze]` (`batch` only, no `on_overdue`) |
+| `QueueSnapshot.presence` | Filled from `presence.json` and `presence_override.json` when `[presence]` is configured, read-only |
+| `HoldKind::Presence` holds `presence.cpu`, `presence.ram`, `presence.gpu` | The ledger's envelope: classes over the profile's caps wait, keeping their place and reserving nothing |
+| `blut host presence show [--explain] [--json] [--readings FILE]`, `set present\|away --for DUR [--reason TEXT]`, `clear` | Hidden. `--explain --json` output replays as a readings file; `--for` is required and at most 24h |
+<!-- S2b-presence-state:end -->
+
 ## Dataset sources and licences (`dataset_sources`)
 
 A registered dataset declares the sources it was built from, each with the
