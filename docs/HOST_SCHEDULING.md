@@ -714,6 +714,95 @@ side, then report after unit. The medians are fetch 2 s, build 6 s and unit
 
 <!-- S3-wspt-cp:begin -->
 ### S3-wspt-cp
+
+`[queue] policy = "wspt"` ("time saved") and `policy = "critical_path"`
+("dependency order"). Each takes the place `fifo`'s priority has in the order
+key: after starvation, the aged class band and fair share, and before
+arrival. So they reorder tickets within a band, never across one. Both are
+integers only; nothing in their keys is a float.
+
+**wspt** is Smith's rule. A ticket's weight is `w = [queue.weights].<class> ×
+2^(priority + 8)` (class weights default to interactive 4, ci 2, batch 1;
+priority is -8..=8, so each step doubles the weight). Tickets run in
+ascending `est / w`, where `est` is the median of the ticket's estimate, and
+`[queue] unknown_estimate` when it has none, has no history yet or is blocked.
+Priority is folded into the weight, not a key of its own: a short
+low-priority ticket can go ahead of a long high-priority one. Two tickets
+compare exactly as `est_a × w_b` against `est_b × w_a`. The key that does it
+is `est × 2^(8 - priority) × L / class weight`, with `L` the least common
+multiple of the positive class weights; estimates are capped at 2^42 - 1 ms
+(about 139 years) so it fits a `u128`. A class weight of 0 is an infinite
+`est / w`: its tickets go after every other ticket in their band.
+
+**critical_path** is HLFET's upward rank, across every waiting ticket:
+the longest remaining critical path first. A ticket's path is its `cp_ms`,
+its own estimate plus the longest path of its successors in its plan
+(`broker::sched`, S3-sched); a ticket without one counts its own estimate.
+Equal paths go to the higher priority, then to the wspt order. The key packs
+42 bits of path (capped like estimates), 5 of priority and 81 of the wspt
+tie-break (`est × L / class weight`). The tie-break is exact whenever every
+class weight is at most 2^19; with larger weights two nearly equal ratios may
+tie and fall to arrival, but never swap. A GitHub CI ticket is a one-node
+plan, so its path is its estimate: across CI jobs critical_path runs the
+longest first.
+
+**What they promise.** On one resource with exact estimates, wspt minimises
+Σ w·C, the weighted sum of completion times. On unit-time in-forests (every
+node has at most one successor) on identical machines, critical_path is Hu's
+algorithm, which minimises the makespan. Beyond those cases both are
+heuristics: minimising the makespan of a DAG on several machines is NP-hard,
+and critical_path can lose to another order. With two cores, a chain A (1 ms)
+-> B (1 ms) and two independent 5 ms jobs, critical_path starts both 5 ms jobs
+first and finishes at 7 ms, where 6 ms is possible. Until a workload has
+history every estimate is `unknown_estimate`, and wspt orders by priority and
+class weight alone.
+
+**The starvation bound.** A ticket `k` whose class has a `[queue.max_wait]`
+starts to starve at `t_s = filed + max_wait` and from then on sorts ahead of
+every ticket that does not starve (`broker::starvation`). Starving tickets
+keep their band, fair-share and objective order among themselves. `k` starts
+at the latest at
+
+```
+t_s + R_max + Σ D_j   (j in S)
+```
+
+- `R_max`: the longest remaining run, at `t_s`, of the leases live at `t_s`;
+- `S`: the tickets started ahead of `k` while it starves. All of them starve,
+  and `S` includes tickets that start to starve after `k` and sort ahead of
+  it;
+- `D_j`: their run times.
+
+So the k-th starving ticket waits at most `max_wait` + the sum of `D_j` over
+the starving tickets ahead of it + `R_max`. Under `backfill = "easy"` add
+the time backfilled leases overrun their bound (`backfill_overrun` events).
+
+This holds with `backfill = "off"` on any resources, and with conservative
+backfill when the tickets compete for one resource: there nothing starts
+behind a ticket that does not fit. With conservative backfill over several
+resources, a ticket that starts to starve after `k` and sorts ahead of it can
+also wait for a lease that was backfilled behind `k` before it starved, which
+adds up to one more such lease run per ticket. `S` is finite unless the host
+is overloaded: if starving tickets that sort ahead of `k` keep arriving, `k`
+keeps waiting. `max_wait` puts starving tickets ahead of the rest; it does
+not make them first come, first served.
+
+**Tests.** In `src/broker/objective/` (the queue policy's types are
+crate-internal), over the real `queue_order` and `decide` through a
+list-scheduling simulator:
+- wspt's order and simulated schedule against the brute-force Σ w·C optimum,
+  n ≤ 7, priorities and class weights included;
+- critical_path against the brute-force best list schedule on unit-time
+  in-forests, n ≤ 7 on 1 to 3 machines, and a chain-plus-fan DAG whose chain
+  head starts first;
+- both keys against a cross-multiplication reference;
+- never over-committing, and permutation determinism of the order and of
+  whole schedules, for both objectives with backfill off and conservative;
+- the starvation bound against random streams of short high-priority
+  tickets, and a fixed stream that starves its victim until `max_wait`.
+
+`tests/queue_objectives.rs` loads both names through the ledger and checks
+the order `broker::ledger::queue_entries` gives filed tickets.
 <!-- S3-wspt-cp:end -->
 
 <!-- S3-pack:begin -->

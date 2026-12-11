@@ -442,7 +442,7 @@ configuration.
 - **S2b-presence-state** Presence and its admission envelope. Status: landed; nothing writes `presence.json` until S2c-tick-freeze, so presence reads as unknown (the present profile) unless overridden.
 - **S2c-tick-freeze** The presence tick: opt-in freezing. Status: planned
 - **S3-sched** Per-node estimates and critical paths, frozen on each ticket and lease. Status: landed; no policy orders by them yet.
-- **S3-wspt-cp** The `wspt` and `critical_path` policies. Status: planned
+- **S3-wspt-cp** The `wspt` and `critical_path` policies. Status: landed, hidden.
 - **S3-pack** The `pack` policy. Status: planned
 - **S3-fair** Fair share between projects. Status: planned
 - **S3-easy** EASY backfill. Status: planned

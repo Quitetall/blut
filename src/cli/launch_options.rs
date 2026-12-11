@@ -1097,13 +1097,13 @@ mod tests {
     #[test]
     fn an_unimplemented_policy_is_refused_at_launch_as_a_typed_refusal() {
         let err = LaunchOptions::default()
-            .resolve_with(&broker("[queue]\npolicy = \"wspt\"\n"), none(), false)
+            .resolve_with(&broker("[queue]\npolicy = \"hybrid\"\n"), none(), false)
             .unwrap_err();
         let refusal = err
             .chain()
             .find_map(|cause| cause.downcast_ref::<crate::broker::HostConfigRefusal>())
             .expect("a HostConfigRefusal in the chain");
-        assert!(refusal.reason.contains("S3-wspt-cp"), "{refusal}");
+        assert!(refusal.reason.contains("S3-hybrid"), "{refusal}");
         assert!(
             format!("{err:#}").contains("/etc/test/broker.toml"),
             "{err:#}"
