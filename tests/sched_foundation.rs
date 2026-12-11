@@ -373,8 +373,6 @@ mod cli {
     fn every_stub_command_says_it_is_not_implemented_and_who_implements_it() {
         let _sandbox = Sandbox::new(None);
         for (args, package) in [
-            (&["host", "show"][..], "S1b-host-show"),
-            (&["host", "show", "--json"][..], "S1b-host-show"),
             (&["host", "setup"][..], "S1c-host-setup"),
             (&["host", "setup", "--apply"][..], "S1c-host-setup"),
             (

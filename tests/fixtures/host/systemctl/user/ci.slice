@@ -1,0 +1,14 @@
+Id=ci.slice
+LoadState=loaded
+ActiveState=active
+FragmentPath=/home/owner/.config/systemd/user/ci.slice
+DropInPaths=/run/user/1000/systemd/generator/slice.d/10-oomd-per-slice-defaults.conf
+CPUWeight=20
+IOWeight=[not set]
+MemoryLow=0
+MemoryHigh=42949672960
+MemorySwapMax=infinity
+ManagedOOMSwap=kill
+ManagedOOMMemoryPressure=kill
+ManagedOOMMemoryPressureLimit=3435973836
+ManagedOOMPreference=none

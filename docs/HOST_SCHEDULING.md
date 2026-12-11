@@ -198,6 +198,122 @@ and the hidden `blut host` and `blut queue` stubs.
 
 <!-- S1b-host-show:begin -->
 ### S1b-host-show
+
+`blut host show [--json]` (hidden) reports what this host offers the queue
+and which of its controls act. It only reads: every `systemctl` call is a
+`show` through `$BLUT_SYSTEMCTL` (default `systemctl`), each bounded to 10
+seconds. It never writes, never runs `sudo`, reads nothing under `/proc`
+and queries no GPU. It exits 1 when any finding is an error, else 0.
+
+What it reads:
+
+- **Slices.** `systemctl --user show` of `session.slice`, `app.slice`,
+  `background.slice`, `ci.slice` and every `[queue.slices]` target:
+  `LoadState`, `ActiveState`, `CPUWeight`, `IOWeight`, `MemoryLow`,
+  `MemoryHigh`, `MemorySwapMax`, the four `ManagedOOM*` properties,
+  `FragmentPath` and `DropInPaths`. A mapped target that is not loaded, or
+  is loaded with neither a unit file nor a drop-in of its own, is the error
+  `slice.missing`. systemd loads any slice name (its generator's `slice.d`
+  drop-ins apply to all of them), so a typo such as `ci = "ci-typo.slice"`
+  shows `LoadState=loaded` with an empty `FragmentPath`; `systemd-run` would
+  create it empty.
+- **The user manager's ancestors.** The user manager's `ControlGroup`
+  (`systemctl --user show`) names them, so no uid is needed; then
+  unprivileged `systemctl show user.slice user-<uid>.slice
+  user@<uid>.service` for `MemoryLow` and `OOMScoreAdjust`. Any ancestor
+  with `MemoryLow=0` makes `MemoryLow` on user slices inert
+  (`memory_low.inert`). `user@<uid>.service`'s `OOMScoreAdjust` is the floor
+  S1a enforces (`oom.floor`); a `[queue.class.<class>] oom_score_adjust`
+  below it is the error `oom.below_floor`.
+- **systemd-oomd.** `systemctl show systemd-oomd.service`'s `ActiveState`.
+  Inactive while a slice sets `ManagedOOM*=kill` is `oomd.inactive` (warn).
+- **systemd's version**, from `systemd-run --version`.
+- **IO.** `/sys/block/<dev>/queue/scheduler` and `/sys/block/<dev>/dev` of
+  every drive (`loop`, `ram`, `zram`, `dm-`, `md`, `nbd`, `sr` and `fd`
+  devices are skipped) and `/sys/fs/cgroup/io.cost.qos`. `IOWeight` acts on
+  a drive with BFQ or with iocost enabled for its `MAJ:MIN`; with another
+  scheduler and iocost off it is inert (`io.weight_inert`). A file that
+  cannot be read makes the verdict `unknown` (`io.weight_unknown`), never
+  fine.
+- **Transient units.** `systemctl --user show '*.service' '*.scope'`, kept:
+  running units in `app.slice` with `Transient=yes` whose `Description`
+  starts with `[systemd-run]`, largest `MemoryCurrent` first
+  (`app_slice.transient`). They run outside every queue class.
+- **Deciders.** The live ledger entries (`broker::ledger::queue_entries`),
+  grouped by `engine` (`decider.census`). An entry without one was written
+  by a blut before 0.4: `pre-0.4 decider active (ignores
+  [queue.class|policy] and [presence])` (`decider.pre_0_4`, warn).
+- **Engine-linked binaries.** `blut`, `blut-tui` and `blut-web` in every
+  `PATH` directory and in `$CARGO_HOME/bin` (default `~/.cargo/bin`), each
+  with its sha256, compared with the install manifest. A binary whose
+  sha256 the manifest does not record is `<path>: unknown build (may be
+  pre-0.4)` (`binary.unknown_build`, warn).
+
+The deciders and the binaries together are H3's version-skew gate: it
+passes when `host show` has no `decider.pre_0_4` and no
+`binary.unknown_build` finding.
+
+**Test seam.** `$BLUT_SYSFS_ROOT` stands for `/sys`: the probe reads
+`$BLUT_SYSFS_ROOT/block/<dev>/queue/scheduler` and
+`$BLUT_SYSFS_ROOT/fs/cgroup/io.cost.qos`. Only `blut host show` reads it
+(`host_setup::probe::ProbeInputs::host()` has no seam). Paths in the report
+are always the `/sys` ones.
+
+**The install manifest** is `$XDG_STATE_HOME/blut/install-manifest.json`
+(default `~/.local/state/blut/install-manifest.json`), written by the H
+packages for every engine-linked binary they install:
+
+```json
+{
+  "schema": "blut.install-manifest/v1",
+  "binaries": [
+    {
+      "name": "blut",
+      "path": "/home/me/.local/bin/blut",
+      "sha256": "<64 hex digits>",
+      "commit": "<the blut commit it was built from>",
+      "installed_by": "H1-install",
+      "installed_unix_ms": 1765400000000
+    }
+  ]
+}
+```
+
+`host show` reads `binaries[].sha256` (any case) and `binaries[].path`, and
+ignores other fields. A binary is a recorded build when any entry has its
+sha256; when the entry for its path has another sha256 it was replaced. A
+missing manifest is a note (`manifest.missing`); an unreadable one, or one
+with another `schema`, is a warning.
+
+**`blut.host/v1`** (`--json`): `schema`, `systemd_version` (null when
+unknown), `broker_config` (`path`, `slices`, `oom_score_adjust`, `error`),
+`slices[]` (`unit`, `classes`, `standard`, `properties`, `error`),
+`user_manager` (`cgroup`, `units[]` of `unit` and `properties`, `error`),
+`oomd`, `io` (`cost_qos`: `empty`, `set` or `unknown`; `cost_qos_lines`;
+`devices[]` of `name`, `dev`, `scheduler`, `iocost`, `io_weight`;
+`devices_error`), `transient_units[]` (`unit`, `memory_current_bytes`,
+`active_state`, `description`), `deciders[]` (`engine`, `tickets`,
+`leases`, `entries`), `binaries[]` (`name`, `path`, `sha256`, `manifest`:
+`match`, `absent`, `differs` or `unknown`), `install_manifest` (`path`,
+`state`, `entries`, `error`) and `findings[]`. Each finding is `{id,
+severity, message, evidence}`: `severity` is `info`, `warn` or `error`, and
+`evidence` lists what was read as `<source>: <value>`. Finding ids:
+`config.none`, `config.unreadable`, `systemd.version`, `slice.missing`,
+`slice.absent`, `slice.unreadable`, `memory_low.inert`,
+`memory_low.unknown`, `memory_low.ancestors`, `oom.floor`,
+`oom.below_floor`, `oomd.active`, `oomd.inactive`, `oomd.unknown`,
+`io.weight_inert`, `io.weight_effective`, `io.weight_unknown`,
+`app_slice.transient`, `app_slice.unknown`, `decider.census`,
+`decider.pre_0_4`, `decider.unreadable`, `manifest.missing`,
+`manifest.unreadable`, `binary.none`, `binary.known`,
+`binary.unknown_build`, `binary.unreadable`.
+
+On the owner's desktop as measured on 2026-12-10 (the golden in
+tests/fixtures/host/measured.json) it reports systemd 262, `ci.slice`
+with `CPUWeight=20` and `MemoryHigh=40G`, `MemoryLow` inert under
+`user.slice`, `user-1000.slice` and `user@1000.service` (all 0), the floor
+100, `ManagedOOM*` inert with systemd-oomd inactive, and `IOWeight` inert on
+nvme0n1 and nvme1n1 (scheduler none, `io.cost.qos` empty).
 <!-- S1b-host-show:end -->
 
 <!-- S1c-host-setup:begin -->
