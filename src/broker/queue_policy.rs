@@ -1094,17 +1094,16 @@ mod tests {
     fn an_unimplemented_objective_is_a_refusal_naming_its_package() {
         use blut_types::sched::QueuePolicyName;
         let queue =
-            crate::config::broker::pools::QueueConfig::new().with_policy(QueuePolicyName::Wspt);
+            crate::config::broker::pools::QueueConfig::new().with_policy(QueuePolicyName::Hybrid);
         let refusal = Policy::from_config(&queue).unwrap_err();
-        assert!(refusal.reason.contains("S3-wspt-cp"), "{refusal}");
+        assert!(refusal.reason.contains("S3-hybrid"), "{refusal}");
         let err = anyhow::Error::new(refusal).context("host admission");
         let found = err
             .chain()
             .find_map(|cause| cause.downcast_ref::<crate::broker::HostConfigRefusal>())
             .expect("a HostConfigRefusal in the chain");
-        assert!(found.reason.contains("S3-wspt-cp"));
+        assert!(found.reason.contains("S3-hybrid"));
         for (name, package) in [
-            (QueuePolicyName::CriticalPath, "S3-wspt-cp"),
             (QueuePolicyName::Pack, "S3-pack"),
             (QueuePolicyName::Hybrid, "S3-hybrid"),
         ] {
