@@ -125,5 +125,57 @@ class EngineDepsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result)
 
 
+class HostReaderPatternsTest(unittest.TestCase):
+    """S2a: the PSI, cgroup and per-process /proc readers may live only in
+    allowlisted files (src/broker/probe.rs and the existing exemptions)."""
+
+    LABEL = "host pressure/cgroup monitoring"
+    guard = ScopeGuardTest.guard
+    assert_refused = ScopeGuardTest.assert_refused
+
+    def test_proc_pid_and_pressure_readers_are_refused(self) -> None:
+        for source in (
+            'fn f(pid: u32) { let _ = std::fs::read_to_string(format!("/proc/{pid}/status")); }\n',
+            'const P: &str = "/proc/pressure/cpu";\n',
+            'fn f() { let _ = std::fs::read_to_string("/proc/1/stat"); }\n',
+            'fn f() { let _ = std::fs::read_to_string("/proc/self/cgroup"); }\n',
+            'fn f(d: &std::path::Path) { let _ = d.join("cpu.pressure"); }\n',
+        ):
+            with self.subTest(source=source):
+                self.assert_refused(source, self.LABEL)
+
+    def test_the_same_lines_pass_under_an_allowlisted_path(self) -> None:
+        allow = "src/broker/probe.rs  # ADR 0046\n"
+        for source in (
+            'fn f(pid: u32) { let _ = std::fs::read_to_string(format!("/proc/{pid}/status")); }\n',
+            'const P: &str = "/proc/pressure/cpu";\n',
+        ):
+            with self.subTest(source=source):
+                listed = self.guard(source, "src/broker/probe.rs", allow)
+                self.assertEqual(listed.returncode, 0, listed)
+                sibling = self.guard(source, "src/broker/rules.rs", allow)
+                self.assertEqual(sibling.returncode, 1, sibling)
+
+    def test_other_proc_paths_and_comments_pass(self) -> None:
+        for source in (
+            "// reads /proc/pressure/cpu\nfn f() {}\n",
+            'const S: &str = "/proc/self/exe";\n',
+            'const T: &str = "pressure";\n',
+        ):
+            with self.subTest(source=source):
+                result = self.guard(source)
+                self.assertEqual(result.returncode, 0, result)
+
+    def test_the_real_tree_passes(self) -> None:
+        result = subprocess.run(
+            ["bash", "scripts/scope_guard.sh"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result)
+
+
 if __name__ == "__main__":
     unittest.main()

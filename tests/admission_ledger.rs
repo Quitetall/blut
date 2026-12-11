@@ -273,8 +273,10 @@ fn an_ambient_held_head_keeps_its_place_but_does_not_block_backfill() {
         .with_resource("load")
         .with_current(9.0)
         .with_limit("<=", 4.0);
+    // Held, with no ambient echo and nothing ahead: no `queue.order` hold
+    // either (S2a: no hold says "behind 0").
     let held = holds(&head_ledger, &head, std::slice::from_ref(&ambient));
-    assert_eq!(rules(&held), ["queue.order"], "no ambient echo: {held:?}");
+    assert!(held.is_empty(), "no ambient echo, no queue.order: {held:?}");
     let entries = blut::broker::ledger::queue_entries().unwrap();
     let head_entry = entries.iter().find(|e| e.job_id == "head").unwrap();
     assert_eq!(head_entry.state, QueueEntryState::Waiting);
