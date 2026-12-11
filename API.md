@@ -1134,6 +1134,18 @@ reading; docs/EXPERIMENTS.md §9 "EX-overlay" compares them.
 
 ### EX-spec
 
+| Item | Role |
+|---|---|
+| `exp::spec::{parse_experiment, load_experiment}` | Read `experiment.toml` strictly into an `ExperimentSpec`; the error, `SpecErrors {file, errors}`, lists every problem with its line |
+| `exp::spec::validate(spec, dir, registry)` | Check it against this binary's cookbooks: `Checked {errors, warnings}` |
+| `exp::spec::{parse_arm, load_arm, check_arm}` | Read an arm file strictly, and check it against its experiment |
+| `exp::spec::{arm_path, arm_paths, space_paths}` | `arms/<arm>.toml` or `arms/<arm>/arm.toml` (never both), and `spaces/*.yaml` |
+| `exp::spec::{find_spec_dir, SpecSearch, FoundSpec, SpecSource}` | Where a spec directory is: `--dir`, `$BLUT_EXP_DIR`, walking up to the git root, the last declaration, `~/.config/blut/experiments` |
+| `exp::spec::{suite_canonical, suite_canonical_with, suite_hash, policy_hash}` | The one suite hash: `dataset://` handles by manifest sha256 (or hashed `--offline`), stage schema versions, or a `score` suite's pins |
+| `exp::spec::{declared, declared_with, latest_declared}` | The `experiment_declared` record of a spec, and the latest one in a ledger |
+| `exp::spec::{project_root, recipe_stages, script_model_stage, tenant_key}` | A script's project folder, the stages `model_stage` may name, `exp-<exp>.train`, a tenant as records hold it |
+| `blut exp init` (hidden) | Write `experiment.toml` for a recipe, a script or a command, check it, and declare the experiment. It claims no model name |
+
 ### EX-track-wire
 
 ### EX-runrec

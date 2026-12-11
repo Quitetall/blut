@@ -1,0 +1,20 @@
+# KnightLM's layout: arms/<arm>/arm.toml.
+schema = "blut.arm/v1"
+name = "deep"
+hypothesis = "two hidden layers beat one"
+author = { kind = "user", id = "me" }
+control = true
+
+[parent]
+reference = "arm:wide"
+
+[seeds]
+count = 2
+
+[generator]
+algo = "grid"
+space_sha = "space-1"
+seed = 7
+index = 0
+batch_id = "b1"
+batch_size = 4
