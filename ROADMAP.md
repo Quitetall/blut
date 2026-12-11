@@ -302,7 +302,7 @@ Status: planned
 
 An Experiments view in `blut-tui`.
 
-Status: planned
+Status: landed (`E` from the console and the cockpit: list, board with seed glyphs and holds, an arm's verdicts and curve chart; read only); runs on real experiments come with EX-submit.
 
 ### EX-web
 
