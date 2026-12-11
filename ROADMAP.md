@@ -442,7 +442,7 @@ configuration.
 - **S2b-presence-state** Presence and its admission envelope. Status: planned
 - **S2c-tick-freeze** The presence tick: opt-in freezing. Status: planned
 - **S3-sched** Per-node estimates and critical paths. Status: planned
-- **S3-wspt-cp** The `wspt` and `critical_path` policies. Status: planned
+- **S3-wspt-cp** The `wspt` and `critical_path` policies. Status: landed, hidden.
 - **S3-pack** The `pack` policy. Status: planned
 - **S3-fair** Fair share between projects. Status: planned
 - **S3-easy** EASY backfill. Status: planned
