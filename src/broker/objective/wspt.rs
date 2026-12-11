@@ -758,8 +758,9 @@ mod tests {
     /// The documented starvation bound on `runs`: a job that started more
     /// than `max_wait` after it was filed waited at most `max_wait + R_max +
     /// Σ D_j`. `R_max` is the longest remaining run of the jobs running when
-    /// it began to starve, and the sum is over the jobs started ahead of it
-    /// while it starved.
+    /// it began to starve, and the sum is over the starving jobs started
+    /// ahead of it while it starved: a job that was not starving when it
+    /// started counts nothing, so a policy that let one pass would fail.
     fn assert_starvation_bound(jobs: &[Job], runs: &[Run], max_wait: u64) {
         for (k, run) in runs.iter().enumerate() {
             let starving_from = run.filed_ms + max_wait;
@@ -780,6 +781,7 @@ mod tests {
                         && r.start_ms >= starving_from
                         && r.start_ms < run.start_ms
                         && r.passed.contains(&k)
+                        && r.start_ms >= r.filed_ms + max_wait
                 })
                 .map(|(j, _)| jobs[j].duration_ms)
                 .sum();
