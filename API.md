@@ -1191,6 +1191,20 @@ arm's unverified checkpoint when the experiment's `use_policy` says so.
 
 ### EX-score
 
+| Item | Role |
+|---|---|
+| `artifacts::EvalReport::{new, scorecard_block}` | Build a report without a struct literal; read its `blut.scorecard` block (`None` without one, an error for a malformed one). No field or `SCHEMA` change |
+| `exp::scorecard::{from_eval_job, from_eval_job_at}` | The scorecard of an eval job: its subject from `trial.json`, its `eval.report` blocks merged, `blut.eval_code` added, item files checked and kept; without a block, the job's final metrics, each opaque over one item |
+| `exp::scorecard::{record, record_at, RecordResult, find_by_key}` | Append a scorecard unless its key holds one (D13): `Recorded {id}`, `Existing {id}` or `Conflict {existing_id}`; `scorecard_id()` is the one that counts |
+| `exp::scorecard::ITEM_TOLERANCE` | `1e-6`, relative above 1: how far a mean may be from the mean of its items |
+| `exp::items_store::{store, read, path, sha256_hex, ITEMS_DIR}` | Item files by digest under `<exp state dir>/items/<tenant>/`, written once, checked on every read |
+| `exp::verdict::{evaluate, missing, record_if_complete, recompute, latest_recorded}` | The verdict on an arm now; the checkpoints it lacks a scorecard of; append it once complete, never twice for the same evidence; compute a recorded one again from the lines before it |
+| `exp::verdict::{Sources, NotFound, Side, RescoreNeed, VerdictRecord, Recomputed}` | Where it reads (`Sources::from_env`); an experiment, arm or verdict that does not exist; what to rescore (side, seed, subject, location); what recording did; a recomputation with the paths that differ |
+| `blut exp verdict`, `blut exp score` (hidden) | The CLI: exit 3 when not comparable, 1 when a recomputation differs or `ALGO` changed, 2 for a usage error |
+
+`run_ledger::compare` returns `Indeterminate` for a value that is not finite;
+finite input gives what it gave before.
+
 ### EX-arms
 
 ### EX-track-store
