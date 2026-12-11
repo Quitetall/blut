@@ -693,8 +693,73 @@ fn apply_override(config: &mut ConfigDict, override_str: &str) {
     set_at_path(config, key, value, create);
 }
 
+/// What one override does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverrideOp {
+    /// `k=v`: replace a value.
+    Set,
+    /// `+k=v`: add a key that is not there.
+    Add,
+    /// `~k` or `~k=v`: remove a key.
+    Delete,
+}
+
+/// One override, split by the grammar alone: nothing is typed or checked
+/// against a config. [`apply_override`] keeps its own lenient reading; the
+/// strict arm overlay (`config::overlay`) reads overrides through this.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Override {
+    pub(crate) op: OverrideOp,
+    /// The dotted path, without its `+` or `~`.
+    pub(crate) path: String,
+    /// The text after the first `=`. `None` only for a bare `~k`.
+    pub(crate) raw_value: Option<String>,
+}
+
+/// Split `k=v`, `+k=v`, `~k` or `~k=v`. A path is one or more non-empty
+/// dot-separated keys. `++k=v` (Hydra's force add) is refused: it would hide
+/// whether the key was there.
+pub(crate) fn parse_override(text: &str) -> Result<Override, String> {
+    if text.starts_with("++") {
+        return Err(format!(
+            "`{text}`: `++k=v` (force add) is not supported; write `k=v` to change a key \
+             or `+k=v` to add one"
+        ));
+    }
+    let (op, rest) = if let Some(rest) = text.strip_prefix('+') {
+        (OverrideOp::Add, rest)
+    } else if let Some(rest) = text.strip_prefix('~') {
+        (OverrideOp::Delete, rest)
+    } else {
+        (OverrideOp::Set, text)
+    };
+    let (path, raw_value) = match rest.split_once('=') {
+        Some((path, value)) => (path.trim(), Some(value.to_string())),
+        None => (rest.trim(), None),
+    };
+    if raw_value.is_none() && op != OverrideOp::Delete {
+        return Err(format!("`{text}` has no `=`: write `k=v`, `+k=v` or `~k`"));
+    }
+    if path
+        .split('.')
+        .any(|key| key.is_empty() || key.contains(char::is_whitespace))
+    {
+        return Err(format!("`{text}`: `{path}` is not a dotted path"));
+    }
+    if path.contains(['+', '~']) {
+        return Err(format!(
+            "`{text}`: `+` and `~` go only before the path, once"
+        ));
+    }
+    Ok(Override {
+        op,
+        path: path.to_string(),
+        raw_value,
+    })
+}
+
 /// Parse a CLI override value string into a typed [`ConfigValue`].
-fn parse_override_value(value_str: &str) -> ConfigValue {
+pub(crate) fn parse_override_value(value_str: &str) -> ConfigValue {
     let trimmed = value_str.trim();
     match trimmed {
         "true" => return ConfigValue::Bool(true),

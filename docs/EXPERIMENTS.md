@@ -594,7 +594,75 @@ To be written by EX-stats.
 
 ### EX-overlay: overrides
 
-To be written by EX-overlay.
+An arm is its parent's arguments, a `[set]` table and a list of overrides.
+`config::overlay::apply_arm` turns them into the arm's arguments, checked
+against the recipe's argument schema at every depth. Its steps, in order:
+
+1. Remove the trial keys (`trial.seed_arg`, `trial.run_arg`) from the parent's
+   arguments.
+2. Merge `[set]`. A table onto a table merges key by key. Anything else,
+   including a list or a list of tables, replaces the value whole. This is
+   Hydra's merge and KnightLM's `arms/` inheritance; three KnightLM arms, with
+   their `scripts/arm.py` output, are the goldens
+   (tests/fixtures/overlay/knightlm).
+3. Apply the overrides in order:
+   - `k=v` changes a key that is in the arguments or that the schema declares.
+     Anything else is an error that names the closest declared key, at most two
+     edits away.
+   - `+k=v` adds a key that is not there and is an error when it is.
+   - `~k` removes a key and is an error when it is not there; `~k=v` removes it
+     only when its value is `v`.
+   - A missing table on the way to the key is an error for every kind.
+4. Refuse each touched trial, `trial.fixed` or `trial.locked` key, naming the
+   key and its list. A table that holds one counts as the key. When the caller
+   does not allow open paths, also refuse each path the schema cannot check.
+5. Apply `trial.fixed` last.
+
+Every error is collected, not only the first. The result holds the arguments,
+the paths the schema could not check (`unchecked`), the touched paths, and one
+delta per changed leaf. A delta comes from the run diff's own walk
+(`lineage_db::diff_args_json`) and carries its origin: fixed, then override,
+then set, else drift.
+
+**Typing follows the schema.** A string argument keeps the text: `run=42` is
+`"42"`, with one layer of matching quotes removed. An integer or a number must
+parse, and `nan` and `inf` do not. An integral value of a `number` argument is
+stored as a float, in the parent's arguments too, so `lr=1` and `lr=1.0` give
+the same canonical bytes and the same fingerprint. A list takes `[a,b]`, each
+item typed by the item type; a table takes a JSON object; an `Option` takes
+`null`. Where the schema cannot say, the value is typed the Hydra way and its
+path is listed as unchecked.
+
+**Schema paths.** `recipes::recipe::schema_path_status(schema, path)` says
+`Known` (with the type), `Unknown` (with the closest declared path and the keys
+declared there) or `Open`. It follows `$ref`s into `definitions` and reads the
+`allOf` that a documented or `#[serde(flatten)]` field produces, and the
+`anyOf`/`oneOf` of an `Option` or an enum, as a union. A map
+(`additionalProperties`) or an untyped value (`serde_json::Value`) is `Open`,
+and so is everything under it. An object without `additionalProperties` lists
+every key it takes, as the shallow check already assumes.
+`validate_args_deep(schema, args)` applies the shallow check's rules (required
+keys, declared types, no undeclared key in a closed object) at every depth and
+returns every problem by dotted path, such as `snapshots.split_ledger` or
+`band_weights[1]`.
+
+**Where an override can be added.** `+k=v` exists for keys the schema cannot
+vouch for: under a map or an untyped value. There `k=v` for a new key is an
+error that says to write `+k=v`. Where the schema refuses the key, `+k=v` is
+refused too, because serde would drop the key without a word.
+
+**The lenient readers stay.** `recipe run --set`, partitions and the cookbook
+prefill keep their own reading:
+
+| | Arms (`apply_arm`) | `recipe run --set` (Hydra) | Partitions | Prefill |
+|---|---|---|---|---|
+| Unknown key | error, with did-you-mean | set; a top-level one fails when the recipe compiles | set; fails when the recipe compiles | set; fails when the recipe compiles |
+| Missing table on the way | error | `k=v` skipped silently; `+k=v` creates it | top level only | top level only |
+| `+k=v` on an existing key | error | overwrites | n/a | n/a |
+| `~k` on a missing key | error | ignored | n/a | n/a |
+| `run=42` on a string field | `"42"` | `42` | `42` | as written |
+| Lists | replace | replace | scalars only | replace |
+| Schema check | each touched path, at any depth | top-level keys, when the recipe compiles | the same | the same |
 
 ### EX-spec: experiment and arm files
 
