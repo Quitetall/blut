@@ -191,13 +191,14 @@ dependencies = [
 
 [[package]]
 name = "blut"
-version = "0.3.0-alpha.2"
+version = "0.4.0-alpha.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "async-trait",
  "bincode",
  "blake3",
+ "blut-stats",
  "blut-types",
  "clap",
  "dirs",
@@ -246,8 +247,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "blut-stats"
+version = "0.4.0-alpha.1"
+dependencies = [
+ "blut-types",
+ "libm",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "blut-types"
-version = "0.3.0-alpha.2"
+version = "0.4.0-alpha.1"
 dependencies = [
  "faster-hex",
  "schemars",

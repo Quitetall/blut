@@ -16,7 +16,7 @@
 
 [package]
 name = "blut"
-version = "0.3.0-alpha.2"
+version = "0.4.0-alpha.1"
 edition = "2024"
 authors = ["Brian Lam"]
 license = "AGPL-3.0-or-later"
@@ -57,7 +57,9 @@ path = "src/lib.rs"
 [dependencies]
 # ADR 0083: the wasm32-safe keystone. The engine re-exports its types at their
 # old paths, so this is zero-churn downstream.
-blut-types = { path = "crates/blut-types", version = "=0.3.0-alpha.2" }
+blut-types = { path = "crates/blut-types", version = "=0.4.0-alpha.1" }
+# The statistics of experiment verdicts (docs/EXPERIMENTS.md).
+blut-stats = { path = "crates/blut-stats", version = "=0.4.0-alpha.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -188,7 +190,7 @@ raft = ["p2p"]
 
 [dev-dependencies]
 tempfile = "3"
-blut-notify = { path = "crates/blut-notify", version = "0.3.0-alpha.2" }
+blut-notify = { path = "crates/blut-notify", version = "0.4.0-alpha.1" }
 criterion = { version = "0.5", features = ["async_tokio"] }
 # Property-based testing (ADR 0072 A7) — monotonicity / soundness / never-panics
 # properties over random inputs, layered on top of the hand-written unit tests.
@@ -203,6 +205,10 @@ harness = false
 # build on a loaded host that ran past their hang timeout. Applies only to this
 # workspace's own dev/test builds, never to a crate that depends on blut.
 [profile.dev.package.sha2]
+opt-level = 3
+
+# Its tests simulate thousands of experiments to check the error rates.
+[profile.dev.package.blut-stats]
 opt-level = 3
 
 [profile.release]
