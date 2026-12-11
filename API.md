@@ -1225,6 +1225,16 @@ adds to its own block.
 | `blut host show / setup / presence`, `blut queue tick / install-tick / simulate / trace export / prune-jobs` | Hidden; each says `not implemented in this build (<package>)` |
 <!-- SCH-FND:end -->
 
+<!-- S1a-class-props:begin -->
+### S1a-class-props: per-class unit properties
+
+| Item | Role |
+|---|---|
+| `containment::CapSpec::{cpu_idle, oom_score_adjust, oom_policy}` and `with_cpu_idle`, `with_oom_score_adjust`, `with_oom_policy` | `CPUWeight=idle`, `OOMScoreAdjust=` (0..=1000), `OOMPolicy=`; rendered by the `systemd` backend only. A memory knob of `u64::MAX` is `infinity` |
+| `containment::node_caps::apply_node_scope` (now public) | The caps of a node: the launcher's, then `[queue.class.<class>]`, then the node's needs, per backend kind |
+| `containment::node_caps::IDLE_EXCEPT_WEIGHT` | 100: the weight of a node `idle_except` keeps off idle when the launcher gives it none |
+<!-- S1a-class-props:end -->
+
 <!-- S1b-host-show:begin -->
 ### S1b-host-show: `blut host show`
 
