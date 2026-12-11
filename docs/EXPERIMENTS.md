@@ -1138,7 +1138,144 @@ To be written by EX-stop.
 
 ### EX-score: scorecards and verdicts
 
-To be written by EX-score.
+An eval job becomes a scorecard (`exp::scorecard`), and an arm's scorecards
+become a verdict (`exp::verdict`). Both read and append `exp-ledger.jsonl` only;
+per-item scores are copied into a store of their own.
+
+**What works now**
+
+| Where | What |
+|---|---|
+| `exp::scorecard::from_eval_job(job)` | The scorecard of an eval job, with its item files checked and kept |
+| `exp::scorecard::record(ledger, card)` | `Recorded {id}`, `Existing {id}` or `Conflict {existing_id}` (D13); `scorecard_id()` is what the eval job's `TrialEnded.scorecard_id` names in every case |
+| `exp::items_store::{store, read, path}` | `<exp state dir>/items/<tenant>/<sha256>.jsonl`, written once, read-only, its digest checked on every read |
+| `exp::verdict::{evaluate, missing, record_if_complete, recompute, latest_recorded}` | The verdict on an arm now, the scorecards it still needs, appending it once complete, and computing a recorded one again |
+| `EvalReport::{new, scorecard_block}` | A report without a struct literal, and its `blut.scorecard` block |
+| `blut exp verdict`, `blut exp score` (hidden) | The CLI |
+
+**A scorecard.** `from_eval_job` reads the job's `trial.json`: it must be an
+`eval` or `champion_eval` job and name its subject (D4). The suite is that of
+the trial's newest `TrialQueued` before the job started, else the newest
+declaration's. Every `eval.report` output of the job (a stage directory whose
+`output.metadata.json` says so) is searched, in node order, for its report: a
+JSON file in the stage directory, or in `.artifact-import/<content id>/` after a
+cache hit, whose top level holds `blut.scorecard`. A node with two such files is
+refused. The evaluator of a report is the stage that wrote it.
+
+- Metric names two reports share are prefixed `<evaluator>.`; the others keep
+  their name. A name still taken after that is refused. The items file of a
+  renamed metric is written again with the new column name, one canonical line
+  per item, so a column always has the metric's name in the scorecard.
+- Comparability maps are joined; one key with two values is refused.
+  `blut.eval_code` is then set to the eval job's code identity (the digest of
+  `LaunchProvenance.code_identity` in `provenance.json`); a job without one is
+  refused, and so is a report that sets the key to anything else.
+- Items: the file must be `blut.items/v1`, inside the report's folder, have the
+  SHA-256, line count and id digest the block says, and pass
+  `blut_stats::ItemTable::parse_jsonl` (sorted unique ids, finite numbers). For a
+  measured `mean` or `weighted_mean` metric with a column, `|mean(items) - value|
+  <= 1e-6 * max(1, |value|)`, which a sum in 32-bit floats meets. `null` scores do
+  not count, and an item of a weighted mean needs a weight. An `opaque` metric
+  with a column is refused. The file is then kept in the items store, and only
+  measured means with a column carry its reference. A cache hit restores the
+  files its artifact names, which may be the report alone; then the items come
+  from the store, where an earlier scoring of the same output kept them.
+- A job with no block anywhere gives each final value of its status stream
+  (`fold_metrics_at`, step -1) as one opaque number over one item. Two nodes
+  with different finals of one metric are refused.
+
+`record` decides under the ledger's lock. The key is (experiment, tenant,
+suite, checkpoint, comparability digest): the first scorecard under it counts,
+the same measurement again changes nothing, and a different one is never stored.
+The items file of a measurement that conflicts stays in the store (it is named
+by its content), and no scorecard names it.
+
+**A verdict.** Everything comes from the ledger, read up to a point:
+
+- the metric policy and comparability list: the experiment's newest
+  declaration. The arm: its newest revision, and its trials with that
+  fingerprint (not `config_rescore` ones), by seed index;
+- the suite `S`: that of the arm's newest `TrialQueued`;
+- each seed's model: its newest train job that left one (completed, early
+  stopped or diverged). A `--rerun` replaces it, and its new scorecard changes
+  the evidence digest, so it costs a look (D14). The model id comes from a
+  scorecard whose subject names that train job;
+- the target digest `D`: the comparability digest of the newest scorecard on
+  `S` of one of those models. Every scorecard is looked up by key under `S` and
+  `D`, so one verdict never mixes suites or eval code;
+- the champion: the newest `champion_changed` of the model name. Its checkpoint's
+  evidence is the scorecard under that key, whichever subject recorded it: a
+  champion eval, or its own trial scorecard from when it was a challenger. A
+  champion pinned to a suite other than `S` is not comparable (`suite_hash`):
+  no test runs, no look is used, and nothing is listed as missing;
+- at level `config`, and at `auto` once the arm declares two seeds, one more
+  checkpoint per (pinned config fingerprint, seed): the first train job that
+  left a model among the champion's arm, the control arms and
+  `champion-r-<fp12>`, the arm being judged left out. The champion's own seed
+  is its checkpoint. A seed of that config that stopped early or diverged is
+  not counted;
+- the look: 1 + the verdicts before it that used one, for the same
+  (fingerprint, champion, suite), whatever arm recorded them.
+
+`blut_stats::evaluate` decides. The verdict then records the scorecard ids of
+both sides, the seed rows with their scorecards, `evidence_digest` (the
+scorecards of both sides and each seed's outcome), `looks_left` (`max_looks`
+less the looks used, this one included), `arms_tried` (configs with a
+look-using verdict against this champion and suite, this one included),
+`changed` and `cautions` from `exp::target` against the champion's arm, and the
+statistics' notes that `Needs` does not already say. `family_size` is
+`[arms].max_generated` for an arm a sweep made under `generated_family = "cap"`.
+`settle_seeds` is none with no look left or when the target ignores its seed;
+after a checkpoint-level verdict under `auto`, the length of `[seeds].list`;
+after an indeterminate config-level one, the larger of the seeds `Needs` asks for
+on either side.
+
+`[arms]` and `[seeds]` are not in the ledger, so they are read from
+`experiment.toml` in the declared spec directory, and only when needed. The file
+must have the declared SHA-256: a later edit is not declared yet, and the verdict
+is refused until `exp submit` declares it again. `recompute` takes the two
+values from the recorded verdict instead, and says so in its notes.
+
+**What is missing.** `missing` lists each checkpoint without a scorecard under
+`S` and `D`: arm seeds whose model completed, the champion's checkpoint and its
+config's seeds. With no arm scorecard yet there is no `D`, and only arm seeds are
+listed. Each `RescoreNeed` names the side, the seed, the subject for the eval
+job's `trial.json`, and the model's location from the registry's origins (a
+model no scorecard names is found through the trail of `@arm.<arm>.s<seed>`).
+
+**Recording.** `record_if_complete` appends under the ledger's lock when:
+
+- every arm seed's trial has ended: no job runs, something ended or refused it
+  after its newest `TrialQueued`, and a completed train job was followed by an
+  eval job;
+- `missing` is empty;
+- at level `auto` or `config`, no trial of the champion's config is queued or
+  running.
+
+It appends nothing when a verdict with the same evidence digest against the
+same champion exists, in any arm, so the same evidence never uses two looks.
+The action is `awaiting_approval` for a promote under `approve`, `auto` under
+`auto`, else `none`. `recompute` computes the arm's newest recorded verdict from
+the lines before it; it is the same when the verdict ids are equal, and
+otherwise lists the JSON paths that differ.
+
+**CLI.** `exp verdict <exp> <arm> [--tenant T] [--json|--md] [--recompute]
+[--changed-only]` prints the newest recorded verdict, or, when none is recorded,
+what the evidence says now (and says so on stderr). The text form is the
+headline, its `next` commands, a table of metrics and one of seeds, and a line
+with the level, look, family and digests. `--json` is the verdict with
+`headline`. `--recompute` prints whether the bytes are the same;
+`--changed-only`, which needs it, prints only the paths that differ. Exit 3 when
+not comparable, 1 when a recomputation differs or was recorded by another
+`ALGO`, 2 for a usage error or an experiment, arm or recorded verdict that does
+not exist. `exp score <exp> --job J [--json]` records an eval job's scorecard
+and says whether it was recorded, there already, or a conflict (exit 0 for all
+three: linking is not a failure).
+
+**`ledger compare`.** `run_ledger::compare` returns `Indeterminate` when a
+value is not finite. A NaN compared false with everything, so no permutation
+counted as extreme and the p-value came out 0. Finite input gives the same
+result as before (GOLD `ledger_compare_v1.json`).
 
 ### EX-arms: arms
 

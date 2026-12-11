@@ -266,7 +266,7 @@ Status: planned
 
 Scorecards from eval jobs, and verdicts: `blut exp verdict` and `score`.
 
-Status: planned
+Status: landed (`exp::scorecard`, `exp::items_store`, `exp::verdict`, hidden `exp verdict|score`); the driver that calls them after each eval job comes with EX-driver.
 
 ### EX-arms
 

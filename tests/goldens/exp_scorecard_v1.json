@@ -1,0 +1,83 @@
+{
+  "schema": "blut.scorecard/v2",
+  "experiment": "digits",
+  "tenant": "default",
+  "subject": {
+    "trial": {
+      "arm": "conv",
+      "trial_id": "digits.conv.s0",
+      "seed": 0,
+      "seed_index": 0,
+      "run_uid": "20261201-110000-000000100",
+      "model_id": "a4e0f6c9266d8964be8c1ceb4ec3db038492d3a2c4e75d126d9ab4570ab95e79",
+      "config_fingerprint": "sha256:6c5bcd1cc1e8ac3e07d4a86457638dc7f6ec9458681333e01cc7eed745692830"
+    }
+  },
+  "suite_hash": "sha256:5babc7cde378f85a551bc48404f740ae52817ab7eca5f6df13b6a4637c8bbe4b",
+  "comparability": {
+    "blut.eval_code": "59ba2470a7a7f1156b9041c59cfb4ccef6dc95b9ba8135079f93a8294ed2a8ce",
+    "task_version": "3"
+  },
+  "metrics": {
+    "accuracy": {
+      "value": 0.75,
+      "status": "measured",
+      "n": 4,
+      "aggregate": "mean",
+      "items": {
+        "sha256": "235b8fb954ad2613b20dc67b0060cf99aee7b1d3f0921b15372616f2706c5ec6",
+        "format": "blut.items/v1",
+        "n_items": 4,
+        "ids_sha256": "433014effb0822b9be4639722996887817ef825881cbefeed7a4b4058e74e333",
+        "cluster_field": "document"
+      }
+    },
+    "judge": {
+      "value": 0.75,
+      "status": "measured",
+      "n": 3,
+      "aggregate": "mean",
+      "items": {
+        "sha256": "235b8fb954ad2613b20dc67b0060cf99aee7b1d3f0921b15372616f2706c5ec6",
+        "format": "blut.items/v1",
+        "n_items": 4,
+        "ids_sha256": "433014effb0822b9be4639722996887817ef825881cbefeed7a4b4058e74e333",
+        "cluster_field": "document"
+      }
+    },
+    "nll": {
+      "value": 0.53125,
+      "status": "measured",
+      "n": 4,
+      "aggregate": "weighted_mean",
+      "items": {
+        "sha256": "235b8fb954ad2613b20dc67b0060cf99aee7b1d3f0921b15372616f2706c5ec6",
+        "format": "blut.items/v1",
+        "n_items": 4,
+        "ids_sha256": "433014effb0822b9be4639722996887817ef825881cbefeed7a4b4058e74e333",
+        "cluster_field": "document"
+      }
+    },
+    "perplexity": {
+      "value": 1.7010573018484008,
+      "status": "measured",
+      "n": 4,
+      "aggregate": "opaque"
+    },
+    "toxicity": {
+      "status": {
+        "skipped": {
+          "reason": "no judge is configured"
+        }
+      },
+      "n": 0,
+      "aggregate": "mean"
+    }
+  },
+  "provenance": {
+    "eval_job_id": "20261201-120000-000000101",
+    "eval_report_hashes": [
+      "f5a40cf39e104d0fcc07088c8c23295fe75fb3e8dc8f9baa5765267b5b93e9b3"
+    ]
+  }
+}
