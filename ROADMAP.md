@@ -206,7 +206,7 @@ Status: landed; the crate is complete and calibrated, and nothing calls it until
 
 Strict config overrides for arms, checked against the recipe's argument schema.
 
-Status: planned
+Status: landed as a library (`config::overlay`, `schema_path_status`, `validate_args_deep`); `exp arm` (EX-arms) is its first caller.
 
 ### EX-spec
 

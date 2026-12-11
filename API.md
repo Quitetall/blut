@@ -1120,6 +1120,18 @@ platform):
 
 ### EX-overlay
 
+| Item | Role |
+|---|---|
+| `config::overlay::apply_arm(base, set, overrides, trial, schema, allow_open_paths)` | An arm's arguments: trial keys removed, `[set]` merged, overrides applied in order, trial, fixed and locked keys refused, `trial.fixed` applied last. Returns `Applied {args, deltas, unchecked, touched}` or every `OverlayError` |
+| `config::overlay::{merge_tables, apply_overrides}` | The merge (tables merge, everything else replaces) and the strict overrides on their own; `apply_overrides` returns `Touched {paths, unchecked}` |
+| `config::overlay::{OverlayError, OverlayErrorKind}` | One problem: its kind, its dotted path and a message that says what to write instead |
+| `recipes::recipe::schema_path_status(schema, path)` | `PathStatus::{Known {ty}, Unknown {suggestion, accepted}, Open}` for a dotted path, through `$ref`, `allOf`, `anyOf` and `oneOf` |
+| `recipes::recipe::{ArgType, ArgKind}` | The type `Known` reports: its kind, whether `null` is allowed, and a list's item type |
+| `recipes::recipe::validate_args_deep(schema, args)` | The shallow check's rules at every depth; every problem, by dotted path |
+
+`recipe run --set`, partitions and the cookbook prefill keep their lenient
+reading; docs/EXPERIMENTS.md §9 "EX-overlay" compares them.
+
 ### EX-spec
 
 ### EX-track-wire
