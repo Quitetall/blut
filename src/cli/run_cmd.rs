@@ -12,6 +12,24 @@
 //!   directory, fail-fast, and exits with the command's own exit code when it
 //!   fails.
 //!
+//! Hidden options of the single-command form (0.4 scheduling track, S4-env):
+//!
+//! - `--env-pass NAME` and `--env-pass-prefix PREFIX` (both repeatable) pass
+//!   variables from the launching environment on top of the base ones. A
+//!   prefix is expanded here, against this environment, into the names it
+//!   matches, so only names reach `plan.json`; `plan resume` reads the values
+//!   again from its own environment. Credentials and BLUT's own variables
+//!   (`secret_names::is_secret_env_name`) and values holding a URL with a
+//!   password never pass: naming one with `--env-pass` exits 2, a prefix
+//!   skips it. A variable exported empty passes as set and empty.
+//! - `--label LABEL` names the node in graphs and queue views.
+//! - `--log-max-bytes N` (bytes, or a size such as `16M`) caps each of the
+//!   node's logs.
+//!
+//! `--attach` copies every command's output to this process's own stdout and
+//! stderr as it arrives, as well as to the logs; stdin stays closed. It works
+//! with a DAG file too.
+//!
 //! Exit codes: 0 ok; 1 a node failed (the single-command form: the command's
 //! code); 2 a usage or spec error; 75 a node not admitted within `--wait`;
 //! 130 cancelled.
@@ -24,7 +42,7 @@ use super::exit::{self, CliExit, EXIT_USAGE};
 use super::launch_options::{LaunchFlags, LaunchOptions};
 use crate::commands::dag_file;
 use crate::commands::spec::CommandSpec;
-use crate::commands::stage::{CommandStage, command_exit_code};
+use crate::commands::stage::{CommandStage, attach_output, command_exit_code};
 use crate::framework::PlanError;
 use crate::framework::plan_spec::{PLAN_SPEC_VERSION, PlanSpec, SpecNode};
 use crate::framework::stage::Stage;
@@ -44,6 +62,24 @@ pub(crate) struct RunArgs {
     /// Print the PlanSpec instead of running it.
     #[arg(long)]
     pub dry_run: bool,
+    /// Pass this variable from the launching environment to the command
+    /// (repeatable). Credentials and BLUT's own variables are refused.
+    #[arg(long = "env-pass", value_name = "NAME", hide = true)]
+    pub env_pass: Vec<String>,
+    /// Pass every variable whose name starts with this prefix (repeatable),
+    /// except credentials and BLUT's own variables.
+    #[arg(long = "env-pass-prefix", value_name = "PREFIX", hide = true)]
+    pub env_pass_prefix: Vec<String>,
+    /// Copy the commands' output to this terminal as well as to their logs.
+    #[arg(long, hide = true)]
+    pub attach: bool,
+    /// The node's label in graphs and queue views.
+    #[arg(long, value_name = "LABEL", hide = true)]
+    pub label: Option<String>,
+    /// The most bytes each of the command's logs keeps (bytes, or a size
+    /// such as 16M).
+    #[arg(long, value_name = "N", hide = true, value_parser = parse_log_max_bytes)]
+    pub log_max_bytes: Option<u64>,
     /// A command DAG file (TOML) to run.
     #[arg(value_name = "FILE")]
     pub file: Option<PathBuf>,
@@ -57,9 +93,20 @@ pub(crate) async fn run(reg: &crate::framework::Registry, args: RunArgs) -> Resu
     let RunArgs {
         launch: mut flags,
         dry_run,
+        env_pass,
+        env_pass_prefix,
+        attach,
+        label,
+        log_max_bytes,
         file,
         command,
     } = args;
+    let node_options = NodeOptions {
+        env_pass,
+        env_pass_prefix,
+        label,
+        log_max_bytes,
+    };
     let single = match (&file, command.is_empty()) {
         (Some(_), false) => {
             return Err(CliExit::new(
@@ -77,9 +124,24 @@ pub(crate) async fn run(reg: &crate::framework::Registry, args: RunArgs) -> Resu
         (Some(_), true) => false,
         (None, false) => true,
     };
+    if !single && node_options.given() {
+        return Err(CliExit::new(
+            EXIT_USAGE,
+            "--env-pass, --env-pass-prefix, --label and --log-max-bytes apply to \
+             `blut run -- COMMAND`; a DAG file sets them per node",
+        ));
+    }
     let mut spec = match &file {
         Some(path) => dag_file::lower_file(path),
-        None => single_command_plan(command),
+        None => {
+            let env_pass = passed_names(
+                &node_options.env_pass,
+                &node_options.env_pass_prefix,
+                std::env::vars_os(),
+            )
+            .map_err(|e| CliExit::new(EXIT_USAGE, e))?;
+            single_command_plan(command, env_pass, &node_options)
+        }
     }
     .map_err(|e| CliExit::wrap(EXIT_USAGE, e))?;
 
@@ -108,6 +170,7 @@ pub(crate) async fn run(reg: &crate::framework::Registry, args: RunArgs) -> Resu
     let node_ids = node_ids(&accepted.spec);
     let name = accepted.spec.name.clone();
     let launch = launch.with_resume_spec(accepted.spec.clone()).resolve()?;
+    let _attached = attach.then(attach_output);
     let result = super::recipe::launch_compiled_plan(
         reg,
         &name,
@@ -136,9 +199,137 @@ pub(crate) async fn run(reg: &crate::framework::Registry, args: RunArgs) -> Resu
     }
 }
 
+/// The single-command form's options for its one node.
+#[derive(Debug, Default)]
+struct NodeOptions {
+    env_pass: Vec<String>,
+    env_pass_prefix: Vec<String>,
+    label: Option<String>,
+    log_max_bytes: Option<u64>,
+}
+
+impl NodeOptions {
+    /// Whether any option was given.
+    fn given(&self) -> bool {
+        !self.env_pass.is_empty()
+            || !self.env_pass_prefix.is_empty()
+            || self.label.is_some()
+            || self.log_max_bytes.is_some()
+    }
+}
+
+/// `--log-max-bytes`: a byte count or a size (`16M`), above 0.
+fn parse_log_max_bytes(text: &str) -> Result<u64, String> {
+    match crate::containment::memsize::parse_memsize(text) {
+        Some(0) => Err("0 would keep no log; give the most bytes a log keeps".into()),
+        Some(bytes) => Ok(bytes),
+        None => Err(format!(
+            "'{text}' is not a size: give bytes, or a number with K, M or G"
+        )),
+    }
+}
+
+/// Whether a variable's value holds a URL with a password
+/// (`scheme://user:pass@host`).
+fn holds_url_password(value: &str) -> bool {
+    value.match_indices("://").any(|(at, _)| {
+        let authority = value[at + 3..]
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        authority
+            .split(char::is_whitespace)
+            .next()
+            .unwrap_or_default()
+            .rsplit_once('@')
+            .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+    })
+}
+
+/// The names `--env-pass` and `--env-pass-prefix` pass, from `vars` (the
+/// launching environment): the named ones in order, then those a prefix
+/// matches, sorted, each once.
+///
+/// The deny-list holds on top: `secret_names::is_secret_env_name` (credentials
+/// and `BLUT_*`) and any value holding a URL with a password. A named variable
+/// it catches is an error; a prefix skips one. A named variable that is unset
+/// is kept by name, so a resume that has it passes it.
+fn passed_names(
+    names: &[String],
+    prefixes: &[String],
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<Vec<String>, String> {
+    let vars: Vec<(String, String)> = vars
+        .into_iter()
+        .filter_map(|(name, value)| {
+            Some((
+                name.into_string().ok()?,
+                value.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect();
+    let value_of = |name: &str| {
+        vars.iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    };
+    let mut passed: Vec<String> = Vec::new();
+    for name in names {
+        if name.is_empty() || name.contains(['=', '\0']) {
+            return Err(format!("--env-pass '{name}' is not a variable name"));
+        }
+        if crate::secret_names::is_secret_env_name(name) {
+            return Err(format!(
+                "--env-pass {name}: BLUT never passes a credential or one of its own \
+                 variables (BLUT_*) to a command"
+            ));
+        }
+        if value_of(name).is_some_and(holds_url_password) {
+            return Err(format!(
+                "--env-pass {name}: its value holds a URL with a password, which BLUT never \
+                 passes to a command"
+            ));
+        }
+        if !passed.contains(name) {
+            passed.push(name.clone());
+        }
+    }
+    if prefixes.iter().any(String::is_empty) {
+        return Err("--env-pass-prefix needs a prefix: an empty one matches everything".into());
+    }
+    let mut matched: Vec<&str> = Vec::new();
+    for (name, value) in &vars {
+        if !prefixes
+            .iter()
+            .any(|prefix| name.starts_with(prefix.as_str()))
+        {
+            continue;
+        }
+        if crate::secret_names::is_secret_env_name(name) || holds_url_password(value) {
+            tracing::info!(
+                "blut run: --env-pass-prefix does not pass {name}: a credential, or BLUT's own"
+            );
+            continue;
+        }
+        matched.push(name);
+    }
+    matched.sort_unstable();
+    for name in matched {
+        if !passed.iter().any(|p| p == name) {
+            passed.push(name.to_string());
+        }
+    }
+    Ok(passed)
+}
+
 /// The one-node plan of `blut run -- PROGRAM [ARGS...]`, run in the current
-/// directory and named after the program.
-fn single_command_plan(command: Vec<String>) -> Result<PlanSpec> {
+/// directory and named after the program, passing `env_pass` (checked by
+/// [`passed_names`]).
+fn single_command_plan(
+    command: Vec<String>,
+    env_pass: Vec<String>,
+    options: &NodeOptions,
+) -> Result<PlanSpec> {
     let cwd = std::env::current_dir().context("resolve the current directory")?;
     let name = command
         .first()
@@ -146,7 +337,17 @@ fn single_command_plan(command: Vec<String>) -> Result<PlanSpec> {
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| SINGLE_NODE_ID.to_string());
-    let spec = CommandSpec::from_argv(SINGLE_NODE_ID, command, cwd);
+    if options
+        .label
+        .as_deref()
+        .is_some_and(|l| l.trim().is_empty())
+    {
+        return Err(anyhow!("--label is empty"));
+    }
+    let spec = CommandSpec::from_argv(SINGLE_NODE_ID, command, cwd)
+        .with_env_pass(env_pass)
+        .with_label(options.label.clone())
+        .with_log_max_bytes(options.log_max_bytes);
     spec.validate().map_err(|e| anyhow!("{e}"))?;
     Ok(PlanSpec {
         name,
@@ -275,15 +476,156 @@ mod tests {
         assert_eq!(exit::exit_code_of(&run_exit(held, true)), 75);
     }
 
+    fn plan_of(command: &[&str], env_pass: &[&str], options: &NodeOptions) -> Result<PlanSpec> {
+        single_command_plan(
+            command.iter().map(|s| s.to_string()).collect(),
+            env_pass.iter().map(|s| s.to_string()).collect(),
+            options,
+        )
+    }
+
     #[test]
     fn the_single_command_plan_runs_in_the_current_directory() {
-        let spec = single_command_plan(vec!["/usr/bin/env".into(), "true".into()]).unwrap();
+        let spec = plan_of(&["/usr/bin/env", "true"], &[], &NodeOptions::default()).unwrap();
         assert_eq!(spec.name, "env");
         assert_eq!(spec.nodes.len(), 1);
         assert_eq!(spec.nodes[0].stage, "command");
         let command: CommandSpec = serde_json::from_value(spec.nodes[0].args.clone()).unwrap();
         assert_eq!(command.cwd, std::env::current_dir().unwrap());
         assert_eq!(command.node_id, SINGLE_NODE_ID);
-        assert!(single_command_plan(vec![String::new()]).is_err());
+        assert!(plan_of(&[""], &[], &NodeOptions::default()).is_err());
+    }
+
+    #[test]
+    fn the_node_options_reach_the_node_and_only_names_are_recorded() {
+        let options = NodeOptions {
+            label: Some("build".into()),
+            log_max_bytes: Some(16 << 20),
+            ..NodeOptions::default()
+        };
+        let spec = plan_of(&["true"], &["CARGO_HOME", "RUSTC_WRAPPER"], &options).unwrap();
+        let args = &spec.nodes[0].args;
+        assert_eq!(args["label"], "build");
+        assert_eq!(args["log_max_bytes"], 16 << 20);
+        assert_eq!(
+            args["env_pass"],
+            serde_json::json!(["CARGO_HOME", "RUSTC_WRAPPER"])
+        );
+        assert!(args.get("env").is_none(), "no values: {args}");
+        let empty_label = NodeOptions {
+            label: Some(" ".into()),
+            ..NodeOptions::default()
+        };
+        assert!(plan_of(&["true"], &[], &empty_label).is_err());
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into()))
+            .collect()
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_prefix_expands_to_names_and_skips_the_deny_list() {
+        let env = vars(&[
+            ("CARGO_HOME", "/home/u/.cargo"),
+            ("CARGO_BUILD_JOBS", "8"),
+            ("CARGO_REGISTRY_TOKEN", "sentinel"),
+            ("CARGO_NET_DSN", "x"),
+            ("CARGO_PROXY", "http://user:pass@proxy:3128"),
+            ("CARGOX", "the prefix is CARGO_"),
+            ("RUSTC_WRAPPER", ""),
+            ("BLUT_GHA_APP_KEY_B64", "sentinel"),
+            ("BLUT_TRIAL_ID", "t"),
+            ("PATH", "/usr/bin"),
+        ]);
+        let passed = passed_names(&[], &names(&["CARGO_"]), env.clone()).unwrap();
+        assert_eq!(passed, ["CARGO_BUILD_JOBS", "CARGO_HOME"]);
+        // A prefix never expands to one of BLUT's own variables.
+        assert!(
+            passed_names(&[], &names(&["BLUT_"]), env.clone())
+                .unwrap()
+                .is_empty()
+        );
+        // Named ones first, in order; an empty value and an unset name pass by
+        // name; nothing twice.
+        let passed = passed_names(
+            &names(&["RUSTC_WRAPPER", "SURELY_UNSET", "CARGO_HOME"]),
+            &names(&["CARGO_", "RUSTC"]),
+            env.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            passed,
+            [
+                "RUSTC_WRAPPER",
+                "SURELY_UNSET",
+                "CARGO_HOME",
+                "CARGO_BUILD_JOBS"
+            ]
+        );
+        assert!(passed_names(&[], &names(&[""]), env).is_err());
+    }
+
+    #[test]
+    fn naming_a_denied_variable_is_refused() {
+        let env = vars(&[
+            ("DATABASE_URL", "postgres://app:hunter2@db/app"),
+            ("MIRROR", "https://mirror.example/x@y"),
+        ]);
+        for name in [
+            "BLUT_PARENT_LEASE",
+            "BLUT_RUN_UID",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "CARGO_REGISTRY_TOKEN",
+            "X_DSN",
+            "SSH_AUTH_SOCK",
+            "ACTIONS_RUNTIME_TOKEN",
+            "DATABASE_URL",
+            "A=B",
+            "",
+        ] {
+            let err = passed_names(&names(&[name]), &[], env.clone()).unwrap_err();
+            assert!(err.contains("--env-pass"), "{name}: {err}");
+            assert!(!err.contains("hunter2"), "a value in the error: {err}");
+        }
+        assert_eq!(
+            passed_names(&names(&["MIRROR"]), &[], env).unwrap(),
+            ["MIRROR"]
+        );
+    }
+
+    #[test]
+    fn a_url_password_is_found_in_a_value() {
+        for value in [
+            "postgres://app:hunter2@db/app",
+            "https://x-access-token:t@github.com/o/r.git",
+            "a b redis://:pw@cache:6379",
+        ] {
+            assert!(holds_url_password(value), "{value}");
+        }
+        for value in [
+            "https://example.com:8080/x@y",
+            "ssh://git@github.com/o/r",
+            "http://h/@x:y",
+            "/usr/bin:/bin",
+            "",
+        ] {
+            assert!(!holds_url_password(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn the_log_cap_takes_bytes_or_a_size() {
+        assert_eq!(parse_log_max_bytes("4096"), Ok(4096));
+        assert_eq!(parse_log_max_bytes("16M"), Ok(16 << 20));
+        assert!(parse_log_max_bytes("0").is_err());
+        assert!(parse_log_max_bytes("lots").is_err());
     }
 }

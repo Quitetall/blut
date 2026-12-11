@@ -27,13 +27,32 @@
 //!
 //! Its stdout, stderr and exit code are written under
 //! `<job_dir>/logs/<node_idx>-<stage>/attempt-<n>/` (`stdout.log`,
-//! `stderr.log`, `exit_code`, and `outputs.json` when outputs are declared).
-//! The executor removes a failed attempt's stage directory, so the logs live
-//! outside it.
+//! `stderr.log`, `exit_code`, `usage.json`, and `outputs.json` when outputs
+//! are declared). The executor removes a failed attempt's stage directory, so
+//! the logs live outside it.
+//!
+//! Both output streams are pumped
+//! ([`ContainedChild::pump_stdout`](crate::containment::ContainedChild::pump_stdout),
+//! [`pump_stderr_to`](crate::containment::ContainedChild::pump_stderr_to)):
+//! - each log gets the stream's bytes unchanged, a partial last line
+//!   included, up to the spec's `log_max_bytes`; past it the log gets one
+//!   `[blut: log truncated at N bytes]` line and stops growing;
+//! - each complete line, ended by `\n`, `\r\n` or a lone `\r` (a progress bar
+//!   redrawing itself), goes to the stage's
+//!   [`MetricSink`](crate::framework::track::MetricSink) once, while the
+//!   command runs;
+//! - under `blut run --attach` the bytes are copied to this process's own
+//!   stdout and stderr too, uncapped.
+//!
+//! `usage.json` is written once the command has exited, whatever its code:
+//! `{peak_ram_bytes, oom_kills, exit_code, wall_ms}`, the first two `null`
+//! when the containment backend cannot tell.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use blut_types::semantics::{Determinism, Partiality, StageSemantics};
@@ -42,6 +61,7 @@ use super::cache;
 use super::output::{CommandOutput, OutputFile};
 use super::spec::CommandSpec;
 use crate::config::launcher::{EnvMode, LocalSystemd, SpawnRequest};
+use crate::containment::ContainedChild;
 use crate::framework::artifact::{Artifact as _, ContentHash};
 use crate::framework::error::StageError;
 use crate::framework::invocation_identity::NodeCacheExtras;
@@ -368,6 +388,173 @@ fn dir_size(path: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
+/// Whether command output is copied to this process's own stdout and stderr
+/// ([`attach_output`]).
+static ATTACH: AtomicBool = AtomicBool::new(false);
+
+/// Copy the output of every command this process runs to its own stdout and
+/// stderr, as well as to the logs, until the guard drops (`blut run
+/// --attach`). Process-wide: the CLI process that sets it runs one plan. The
+/// command's stdin stays closed.
+pub(crate) fn attach_output() -> AttachGuard {
+    ATTACH.store(true, Ordering::SeqCst);
+    AttachGuard(())
+}
+
+/// Ends [`attach_output`] when dropped.
+#[must_use = "output is attached only while the guard lives"]
+pub(crate) struct AttachGuard(());
+
+impl Drop for AttachGuard {
+    fn drop(&mut self) {
+        ATTACH.store(false, Ordering::SeqCst);
+    }
+}
+
+/// One of a command's output streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// One stream's log: the stream's bytes unchanged, up to `cap` bytes. Past
+/// the cap it gets one truncation line, after a newline of its own when the
+/// last kept byte ended no line, and stops growing.
+struct StreamLog {
+    path: PathBuf,
+    file: std::fs::File,
+    cap: Option<u64>,
+    written: u64,
+    /// Whether the last byte written was a newline (true before any).
+    at_line_start: bool,
+    /// Capped, or a write failed: nothing more is written.
+    closed: bool,
+}
+
+impl StreamLog {
+    fn create(path: PathBuf, cap: Option<u64>) -> Result<Self, StageError> {
+        let file = std::fs::File::create(&path).map_err(|e| io_error(&path, e))?;
+        Ok(Self {
+            path,
+            file,
+            cap,
+            written: 0,
+            at_line_start: true,
+            closed: false,
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if self.closed || bytes.is_empty() {
+            return;
+        }
+        let room = self
+            .cap
+            .map_or(u64::MAX, |cap| cap.saturating_sub(self.written));
+        let keep = usize::try_from(room).map_or(bytes.len(), |room| room.min(bytes.len()));
+        if let Some(last) = bytes[..keep].last() {
+            if let Err(e) = self.file.write_all(&bytes[..keep]) {
+                self.fail(&e);
+                return;
+            }
+            self.written += keep as u64;
+            self.at_line_start = *last == b'\n';
+        }
+        if keep < bytes.len() {
+            // Only the cap keeps back bytes, so `written` is the cap now.
+            let newline = if self.at_line_start { "" } else { "\n" };
+            let cap = self.written;
+            if let Err(e) = writeln!(self.file, "{newline}[blut: log truncated at {cap} bytes]") {
+                self.fail(&e);
+            }
+            self.closed = true;
+        }
+    }
+
+    fn fail(&mut self, e: &std::io::Error) {
+        tracing::warn!(
+            "command log {}: {e}; nothing more is logged",
+            self.path.display()
+        );
+        self.closed = true;
+    }
+}
+
+/// Copy `bytes` to this process's own `stream` (`--attach`) while `copying`.
+/// A caller that stopped reading ends the copy, not the command.
+fn tee(stream: Stream, bytes: &[u8], copying: &mut bool) {
+    if !*copying {
+        return;
+    }
+    let written = match stream {
+        Stream::Stdout => {
+            let mut out = std::io::stdout().lock();
+            out.write_all(bytes).and_then(|()| out.flush())
+        }
+        Stream::Stderr => {
+            let mut err = std::io::stderr().lock();
+            err.write_all(bytes).and_then(|()| err.flush())
+        }
+    };
+    *copying = written.is_ok();
+}
+
+/// Where the bytes of one of the command's streams go: its log, and this
+/// process's own stream when attached.
+fn raw_sink(stream: Stream, mut log: StreamLog) -> impl FnMut(&[u8]) + Send + 'static {
+    let mut copying = ATTACH.load(Ordering::SeqCst);
+    move |bytes| {
+        log.write(bytes);
+        tee(stream, bytes, &mut copying);
+    }
+}
+
+/// Where the complete lines of one of the command's streams go: the stage's
+/// tracker, each once.
+fn line_sink(ctx: &StageContext, stream: Stream) -> impl FnMut(&str) + Send + 'static {
+    let track = ctx.track.clone();
+    #[cfg(test)]
+    let tap = (ctx.job_dir.clone(), stream);
+    #[cfg(not(test))]
+    let _ = stream;
+    move |line| {
+        let _ = track.feed_line(line);
+        #[cfg(test)]
+        tests::tap(&tap, line);
+    }
+}
+
+/// What one run of a command used, written to `usage.json` beside its logs.
+#[derive(serde::Serialize)]
+struct Usage {
+    /// The contained tree's peak memory; `null` when the backend measures none.
+    peak_ram_bytes: Option<u64>,
+    /// OOM kills in the contained tree; `null` when the backend cannot tell.
+    oom_kills: Option<u64>,
+    exit_code: i32,
+    /// From the spawn until the command and its containment were done.
+    wall_ms: u64,
+}
+
+/// Write `usage.json`. A failure is logged: the stage's result is the
+/// command's, not this file's.
+fn write_usage(log_dir: &Path, child: &ContainedChild, exit_code: i32, wall: Duration) {
+    let usage = Usage {
+        peak_ram_bytes: child.peak_bytes(),
+        oom_kills: child.oom_kills(),
+        exit_code,
+        wall_ms: u64::try_from(wall.as_millis()).unwrap_or(u64::MAX),
+    };
+    let path = log_dir.join("usage.json");
+    let written = serde_json::to_string(&usage)
+        .map_err(std::io::Error::other)
+        .and_then(|body| std::fs::write(&path, body + "\n"));
+    if let Err(e) = written {
+        tracing::warn!("command usage {}: {e}", path.display());
+    }
+}
+
 /// Run one attempt of a command node. The node stages
 /// ([`super::node`]) start their programs with it too, so there is one way to
 /// start a process, one environment and one log layout.
@@ -397,22 +584,20 @@ pub(super) async fn run_command(
     let log_rel = format!("logs/{}-{stage_name}/attempt-{}", ctx.node_idx, ctx.attempt);
     let log_dir = ctx.job_dir.join(&log_rel);
     std::fs::create_dir_all(&log_dir).map_err(|e| io_error(&log_dir, e))?;
-    let stdout_path = log_dir.join("stdout.log");
-    let stdout = std::fs::File::create(&stdout_path).map_err(|e| io_error(&stdout_path, e))?;
-    let stderr_path = log_dir.join("stderr.log");
-    let mut stderr_log =
-        std::fs::File::create(&stderr_path).map_err(|e| io_error(&stderr_path, e))?;
+    let stdout_log = StreamLog::create(log_dir.join("stdout.log"), spec.log_max_bytes)?;
+    let stderr_log = StreamLog::create(log_dir.join("stderr.log"), spec.log_max_bytes)?;
 
     let env = command_env(spec, ctx, gpu);
     let unit = format!("blut-cmd-{}", spec.node_id);
     let request = SpawnRequest::new(&unit, &argv, &spec.cwd)
         .with_env(&env)
         .with_env_mode(EnvMode::Clean);
+    let started = Instant::now();
     let mut child = LocalSystemd::default()
         .spawn_contained_with(request, move |command| {
             command
                 .stdin(Stdio::null())
-                .stdout(Stdio::from(stdout))
+                .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
         })
@@ -423,11 +608,17 @@ pub(super) async fn run_command(
                 spec.display_label()
             ))
         })?;
-    // Pumped rather than redirected so a backend that reports through stderr
-    // (systemd's peak and OOM lines) still sees it; every line lands in the log.
-    child.pump_stderr(move |line| {
-        let _ = writeln!(stderr_log, "{line}");
-    });
+    // Pumped rather than redirected: the lines reach the tracker, `--attach`
+    // copies the bytes, and a backend that reports through stderr (systemd's
+    // peak and OOM lines) still sees it. The logs get the bytes unchanged.
+    child.pump_stdout(
+        raw_sink(Stream::Stdout, stdout_log),
+        line_sink(ctx, Stream::Stdout),
+    );
+    child.pump_stderr_to(
+        raw_sink(Stream::Stderr, stderr_log),
+        line_sink(ctx, Stream::Stderr),
+    );
     let status = child.wait_or_cancel(&ctx.cancel).await.map_err(|e| {
         StageError::Backend(anyhow::anyhow!(
             "wait for command '{}': {e}",
@@ -438,6 +629,7 @@ pub(super) async fn run_command(
         return Err(StageError::Cancelled);
     };
     let code = exit_code(status);
+    write_usage(&log_dir, &child, code, started.elapsed());
     let code_path = log_dir.join("exit_code");
     std::fs::write(&code_path, format!("{code}\n")).map_err(|e| io_error(&code_path, e))?;
     if !spec.success_codes.contains(&code) {
@@ -495,6 +687,155 @@ pub(super) async fn run_command(
 mod tests {
     use super::*;
     use crate::framework::stage::StageDyn;
+    use std::sync::Mutex;
+
+    /// Every line a command fed its stage's tracker, with the job directory
+    /// and the stream, recorded beside `MetricSink::feed_line`.
+    static FED: Mutex<Vec<(PathBuf, Stream, String)>> = Mutex::new(Vec::new());
+
+    pub(super) fn tap((job_dir, stream): &(PathBuf, Stream), line: &str) {
+        FED.lock().unwrap_or_else(|p| p.into_inner()).push((
+            job_dir.clone(),
+            *stream,
+            line.to_string(),
+        ));
+    }
+
+    /// The lines the commands of `job_dir` fed the tracker from `stream`.
+    fn fed(job_dir: &Path, stream: Stream) -> Vec<String> {
+        FED.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(dir, s, _)| dir == job_dir && *s == stream)
+            .map(|(_, _, line)| line.clone())
+            .collect()
+    }
+
+    /// A job directory and a context for one command run in it, with the
+    /// for_test tracker.
+    fn job_ctx(td: &tempfile::TempDir) -> (PathBuf, StageContext) {
+        let job = td.path().join("job");
+        std::fs::create_dir_all(&job).unwrap();
+        let ctx = StageContext::for_test(job.clone(), td.path().join("stage"));
+        (job, ctx)
+    }
+
+    fn usage(job: &Path) -> serde_json::Value {
+        let path = job.join("logs/0-command/attempt-1/usage.json");
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_capped_log_keeps_the_first_bytes_then_one_truncation_line() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("at-a-line-end.log");
+        let mut log = StreamLog::create(path.clone(), Some(10)).unwrap();
+        for chunk in [&b"12345"[..], b"6789\nabc", b"more\n"] {
+            log.write(chunk);
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "123456789\n[blut: log truncated at 10 bytes]\n"
+        );
+
+        let path = td.path().join("mid-line.log");
+        let mut log = StreamLog::create(path.clone(), Some(7)).unwrap();
+        log.write(b"1234567");
+        log.write(b"8");
+        log.write(b"9");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "1234567\n[blut: log truncated at 7 bytes]\n"
+        );
+
+        // Exactly the cap is no truncation; no cap keeps everything.
+        let path = td.path().join("exact.log");
+        let mut log = StreamLog::create(path.clone(), Some(4)).unwrap();
+        log.write(b"abcd");
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcd");
+        let path = td.path().join("uncapped.log");
+        let mut log = StreamLog::create(path.clone(), None).unwrap();
+        log.write(b"a\rb");
+        log.write(b"");
+        log.write(b"\xffc");
+        assert_eq!(std::fs::read(&path).unwrap(), b"a\rb\xffc");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn each_complete_line_reaches_the_tracker_once_and_the_log_keeps_every_byte() {
+        let _env = NoContain::new();
+        let td = tempfile::tempdir().unwrap();
+        let (job, ctx) = job_ctx(&td);
+        let script = r"printf 'one\ntwo\r\nthree\rfour\n\n\377partial'";
+        let spec = CommandSpec::from_shell("lines", script, td.path());
+        run_command(&ctx, &spec, "command", false).await.unwrap();
+        let logs = job.join("logs/0-command/attempt-1");
+        assert_eq!(
+            std::fs::read(logs.join("stdout.log")).unwrap(),
+            b"one\ntwo\r\nthree\rfour\n\n\xffpartial"
+        );
+        assert_eq!(
+            fed(&job, Stream::Stdout),
+            ["one", "two", "three", "four", ""],
+            "each complete line once, never the partial last line"
+        );
+        assert!(fed(&job, Stream::Stderr).is_empty());
+        let usage = usage(&job);
+        assert_eq!(usage["exit_code"], 0);
+        assert!(usage["wall_ms"].is_u64(), "{usage}");
+        // The bare backend measures nothing.
+        assert!(usage["peak_ram_bytes"].is_null(), "{usage}");
+        assert!(usage["oom_kills"].is_null(), "{usage}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_bar_redrawn_with_cr_on_stderr_reaches_the_tracker_while_it_runs() {
+        let _env = NoContain::new();
+        let td = tempfile::tempdir().unwrap();
+        let (job, ctx) = job_ctx(&td);
+        // Two drawings, then wait for the test to see the first one.
+        let script = r#"printf '\r 10%%' >&2; printf '\r 20%%' >&2
+i=0; while [ ! -e go ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+[ -e go ] || exit 9
+printf '\r 30%%\n' >&2"#;
+        let spec = CommandSpec::from_shell("bar", script, td.path());
+        let run = tokio::spawn(async move { run_command(&ctx, &spec, "command", false).await });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !fed(&job, Stream::Stderr).iter().any(|line| line == " 10%") {
+            assert!(Instant::now() < deadline, "the first drawing never arrived");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::write(td.path().join("go"), b"").unwrap();
+        run.await.unwrap().expect("the bar arrived while it ran");
+        let logs = job.join("logs/0-command/attempt-1");
+        assert_eq!(
+            std::fs::read(logs.join("stderr.log")).unwrap(),
+            b"\r 10%\r 20%\r 30%\n"
+        );
+        assert_eq!(fed(&job, Stream::Stderr), [" 10%", " 20%", " 30%"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn usage_is_written_when_the_command_fails_and_the_error_is_unchanged() {
+        let _env = NoContain::new();
+        let td = tempfile::tempdir().unwrap();
+        let (job, ctx) = job_ctx(&td);
+        let spec = CommandSpec::from_shell("fails", "exit 3", td.path());
+        let err = run_command(&ctx, &spec, "command", false)
+            .await
+            .expect_err("exit 3 fails");
+        let StageError::Backend(err) = err else {
+            panic!("not a backend error: {err:?}");
+        };
+        assert_eq!(command_exit_code(&err), Some(3));
+        assert_eq!(usage(&job)["exit_code"], 3);
+    }
 
     #[test]
     fn both_stages_are_nondeterministic_and_never_pure() {
