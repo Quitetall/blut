@@ -48,9 +48,7 @@ use crate::ssh::protocol::{
     self, ClientMsg, NodeExecRequest, ProbeReply, ProbeRequest, ProbeVerdict, RequestLine,
     ServerMsg,
 };
-use crate::ssh::transport::{
-    self, ChildStdin, ProcessTransport, RemoteChild, SshTarget, Transport,
-};
+use crate::ssh::transport::{self, ChildStdin, RemoteChild, SshTarget, Transport};
 
 /// How long a probe may take, connection included, by default.
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -66,7 +64,6 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 const STDERR_TAIL: usize = 2048;
 
 /// Runs plan nodes on remote hosts over SSH.
-#[allow(dead_code)] // read by P144-route
 pub(crate) struct RemoteExecutor {
     transport: Arc<dyn Transport>,
     targets: Vec<SshTarget>,
@@ -91,19 +88,18 @@ impl std::fmt::Debug for RemoteExecutor {
 
 /// A node that ran remotely: its output and where it ran.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // read by P144-route
 pub(crate) struct NodeExecResult {
     /// The node's output, with every backing byte.
     pub output: StoredArtifact,
     /// The output's content id.
     pub content_id: ArtifactContentId,
     /// The target's host.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub host: String,
 }
 
 /// Why a remote node or probe did not succeed.
 #[derive(Debug, thiserror::Error)]
-#[allow(dead_code)] // read by P144-route
 pub(crate) enum RemoteExecError {
     /// The process could not be started or talked to, or it ended without
     /// an answer (ssh could not connect, `blut` is missing there, ...).
@@ -152,7 +148,6 @@ pub(crate) enum RemoteExecError {
     },
 }
 
-#[allow(dead_code)] // read by P144-route
 impl RemoteExecError {
     /// The failure the executor's retry and error paths understand. Only a
     /// transport failure is retryable: another build or a refusal there
@@ -177,7 +172,6 @@ impl RemoteExecError {
     }
 }
 
-#[allow(dead_code)] // read by P144-route
 impl RemoteExecutor {
     /// Run nodes on `targets` through `transport`, as this binary's installed
     /// code identity.
@@ -205,6 +199,7 @@ impl RemoteExecutor {
 
     /// The target configured as `name`; for unnamed targets, the one whose
     /// host is `name`.
+    #[cfg(test)]
     pub(crate) fn by_name(&self, name: &str) -> Option<&SshTarget> {
         if self.names.is_empty() {
             return self.target(name);
@@ -232,36 +227,29 @@ impl RemoteExecutor {
             .collect()
     }
 
-    /// Run nodes on `targets` over real `ssh` (`$BLUT_SSH_PROGRAM`).
-    pub(crate) fn over_ssh(targets: Vec<SshTarget>) -> Self {
-        Self::new(Arc::new(ProcessTransport::from_env()), targets)
-    }
-
     /// Present `code_identity` (a hex digest) instead of the installed one.
+    #[cfg(test)]
     pub(crate) fn with_code_identity(mut self, code_identity: impl Into<String>) -> Self {
         self.code_identity = code_identity.into();
         self
     }
 
-    /// Bound each probe by `timeout`.
-    pub(crate) fn with_probe_timeout(mut self, timeout: Duration) -> Self {
-        self.probe_timeout = timeout;
-        self
-    }
-
     /// Give a cancelled node's remote `grace` to stop on its own before it
     /// is killed ([`STOP_GRACE`] by default).
+    #[cfg(test)]
     pub(crate) fn with_stop_grace(mut self, grace: Duration) -> Self {
         self.stop_grace = grace;
         self
     }
 
     /// The configured targets.
+    #[cfg(test)]
     pub(crate) fn targets(&self) -> &[SshTarget] {
         &self.targets
     }
 
     /// The configured target for `host`.
+    #[cfg(test)]
     pub(crate) fn target(&self, host: &str) -> Option<&SshTarget> {
         self.targets.iter().find(|target| target.host == host)
     }

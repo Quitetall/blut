@@ -11,4 +11,10 @@ Options:
       --sync-io          Force async-I/O lanes onto their synchronous fallback
       --tenant <TENANT>  Tenant that owns the launched job (ADR 0096). Every verb defaults to `default`, the tenant the quota policy admits out of the box [default: default]
       --dry-run          Validate and compile without running anything: typecheck the spec, admit the tenant, confirm the plan compiles, then stop. Answers "would this launch?" without spending the machine on finding out
+      --needs <SPEC>     Default host needs of every node that declares none, e.g. `cpu=2,ram=4G,gpu=1,vram=10G,pool=licence`
+      --class <CLASS>    Queue class: interactive, ci or batch
+      --pool <NAME>      A named pool the job draws a slot from (repeatable)
+      --wait <DURATION>  How long a node may wait for host admission: `0` tries once, else a duration such as `90s` or `2h`
+      --keep-going       Keep running every node that does not depend on a failed one
+      --fail-fast        Stop the plan at the first failed node (the default, except for a `blut run` DAG file)
   -h, --help             Print help (see more with '--help')

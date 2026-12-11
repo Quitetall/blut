@@ -34,6 +34,10 @@ Commands:
   sensord     Trigger daemon (ADR 0094): poll file/spool/cron events, evaluate SLA rules, and dispatch bound plans through broker admission (never bypassed). `--once` runs a single poll and exits (for smoke/CI)
   tui         Open the canonical interactive training cockpit (ratatui). The single, complete cockpit: recipe launcher + live jobs/log/system panels + run history / leaderboard / compare / checkpoints / presets / live-metrics / reset views. Keys: ↑↓ select, Enter log, c cancel, R recipe picker, J/L/Y/H/B/K/P/M/X switch views, q quit
   update      Report whether the installed binary is behind what is published, and optionally perform the upgrade. Asks `cargo info` rather than a registry over HTTP: ADR 0034 keeps network clients out of the engine, and cargo already holds the user's registry configuration
+  run         Run a host command, or a command DAG file, as a plan (general runner, #137)
+  queue       The host queue (general runner, #138-#145)
+  pause       Pause a job, or one node of it (general runner, #142)
+  unpause     Resume a paused job or node (general runner, #142)
   help        Print this message or the help of the given subcommand(s)
 
 Options:

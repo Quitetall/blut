@@ -99,7 +99,6 @@ pub(crate) struct NodeExecRequest {
     pub timeout: Option<StageTimeout>,
 }
 
-#[allow(dead_code)] // read by P144-route
 impl NodeExecRequest {
     /// Node `node_idx` of `job_id`, running `stage` with `args` on the graph
     /// input, with derived needs, the default class and the stage's timeout.

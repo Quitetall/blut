@@ -30,14 +30,14 @@ Use it as a dependency:
 
 ```toml
 [dependencies]
-blut = "=0.3.0-alpha.1"
+blut = "=0.3.0-alpha.2"
 ```
 
 Two binaries do install directly, both published:
 
 ```bash
-cargo install blut-dsl --version =0.3.0-alpha.1   # .star → PlanSpec front-end
-cargo install blut-tui --version =0.3.0-alpha.1   # the terminal cockpit
+cargo install blut-dsl --version =0.3.0-alpha.2   # .star → PlanSpec front-end
+cargo install blut-tui --version =0.3.0-alpha.2   # the terminal cockpit
 ```
 
 ## Quickstart
@@ -52,6 +52,56 @@ cargo run --locked --example first_cookbook
 ```
 
 CI runs this same command on every push, so it is never allowed to rot.
+
+## Run any host command
+
+`blut run` runs commands as plan nodes, no cookbook code needed. Any binary that
+calls `blut::cli::run` has it, the shipped example included
+(`cargo run --locked --example blut_cli --`):
+
+```bash
+blut run -- cargo test                 # one command; exits with its exit code
+blut run ci.toml --class ci            # a file of commands and their dependencies
+```
+
+```toml
+# ci.toml
+version = 1
+
+[[node]]
+id = "build"
+run = ["cargo", "build", "--release"]
+needs = "cpu=4,ram=8G"
+inputs = ["Cargo.toml", "Cargo.lock", "src"]
+outputs = ["target/release/app"]       # cached: with BLUT_REMOTE_CACHE set, a rerun restores it
+
+[[node]]
+id = "test"
+run = ["cargo", "test"]
+after = ["build"]
+```
+
+With a `~/.config/blut/broker.toml`, every launch on the host shares one queue.
+Each node waits until its CPU, RAM, GPU and named pools are free and no rule
+holds it, with no daemon involved:
+
+```toml
+# broker.toml
+[pools.licence]
+slots = 2
+
+[[rules]]
+name = "gpu_trainer_resident"
+metric = "gpu_largest_proc_mib"
+cmp = "<="
+limit = 6144
+reason = "a training process holds the GPU"
+```
+
+`blut queue status` shows every job and node with the reason it waits, `blut
+queue estimate` when it should finish, and `blut pause` / `blut unpause` freeze
+and thaw a running job (Linux with systemd). Rules, slices, recovery after a reboot, remote hosts and
+every limit: [General runner](https://github.com/Quitetall/blut/blob/blut-v0.3.0-alpha.2/docs/GENERAL_RUNNER.md).
 
 ## What BLUT is
 
@@ -155,13 +205,14 @@ let result = ParallelExecutor::execute(plan.into_compiled(), ctx).await?;
 
 ## Key features
 
-### v0.3.0-alpha.1 — current development preview ([CHANGELOG](CHANGELOG.md))
+### v0.3.0-alpha.2 — current development preview ([CHANGELOG](CHANGELOG.md))
 
 | Feature | What |
 |---------|------|
 | **Semantic compiler** | per-node determinism / effect / partiality; kind-checked graph; fusion guarded by an identity property |
 | **Realm lowering** | one graph → `McuAot`, `HostStream`, or `BlutDurable` |
 | **Effect-directed runtime** | `Transactional` drives prepare/commit/abort; `ExplicitGaps` requires a structured gap receipt |
+| **General runner** | any host command as a plan node, under host-wide admission, a queue, pause and a cache ([below](#run-any-host-command)) |
 | **DAG orchestrator** | Stage → Plan → Recipe, typed wiring, content-addressed cache |
 | **Parallel executor** | Resource semaphores (GPU/CPU/Disk/Network), box-fit budget |
 | **Broker** | RAM admission gate, footprint estimation, OOM-aware calibration |
@@ -182,7 +233,7 @@ former default.
 
 Landed in the development tree, but not yet cut as a release. Validation status
 per capability is tracked in the
-[distributed-validation ledger](https://github.com/Quitetall/blut/blob/blut-v0.3.0-alpha.1/docs/DISTRIBUTED_VALIDATION.md):
+[distributed-validation ledger](https://github.com/Quitetall/blut/blob/blut-v0.3.0-alpha.2/docs/DISTRIBUTED_VALIDATION.md):
 
 | Feature | What |
 |---------|------|
@@ -291,7 +342,7 @@ as an optional fallback.
 
 ## Status
 
-**Source version: 0.3.0-alpha.1**, published on crates.io and tagged here. Each
+**Source version: 0.3.0-alpha.2.** Releases go to crates.io and are tagged here. Each
 published crate has a `<crate>-v<version>` tag and a GitHub release pointing at
 the exact commit it was built from, recovered from the published tarball's own
 `.cargo_vcs_info.json`.
@@ -302,7 +353,7 @@ records what they were.
 
 **Experimental:** P2P module, DDP launch wiring, and DAG optimizer remain under
 active validation; per-rung status lives in the
-[distributed-validation ledger](https://github.com/Quitetall/blut/blob/blut-v0.3.0-alpha.1/docs/DISTRIBUTED_VALIDATION.md).
+[distributed-validation ledger](https://github.com/Quitetall/blut/blob/blut-v0.3.0-alpha.2/docs/DISTRIBUTED_VALIDATION.md).
 
 Engine integration and property tests run in CI; exact counts live in CI, not
 this README. The standalone fuzz workspace is not yet CI-gated. The deprecated
@@ -341,7 +392,7 @@ A **commercial license** is available from the maintainer on request.
 
 - [API reference](API.md)
 - [Roadmap](ROADMAP.md) — what 1.0 needs, stated as missing evidence
-- [Validation status](https://github.com/Quitetall/blut/blob/blut-v0.3.0-alpha.1/docs/DISTRIBUTED_VALIDATION.md)
+- [Validation status](https://github.com/Quitetall/blut/blob/blut-v0.3.0-alpha.2/docs/DISTRIBUTED_VALIDATION.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
 - [Release procedure](RELEASING.md)

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! General-runner launch options (docs/GENERAL_RUNNER.md): the hidden
+//! General-runner launch options (docs/GENERAL_RUNNER.md): the
 //! `--needs`, `--class`, `--pool`, `--wait`, `--keep-going` and `--fail-fast`
 //! flags, what the host's `broker.toml` adds to them, and their record in the
 //! job directory (`launch.json`), which `plan resume` reads back.
@@ -25,28 +25,29 @@ pub(crate) const LAUNCH_SCHEMA: &str = "blut.launch/v1";
 /// The file name of the launch record in a job directory.
 pub(crate) const LAUNCH_FILE: &str = "launch.json";
 
-/// The general runner's launch flags. Hidden until the runner ships.
+/// The general runner's launch flags.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct LaunchFlags {
     /// Default host needs of every node that declares none, e.g.
     /// `cpu=2,ram=4G,gpu=1,vram=10G,pool=licence`.
-    #[arg(long, hide = true, value_name = "SPEC")]
+    #[arg(long, value_name = "SPEC")]
     pub needs: Option<String>,
     /// Queue class: interactive, ci or batch.
-    #[arg(long, hide = true, value_name = "CLASS")]
+    #[arg(long, value_name = "CLASS")]
     pub class: Option<String>,
     /// A named pool the job draws a slot from (repeatable).
-    #[arg(long = "pool", hide = true, value_name = "NAME")]
+    #[arg(long = "pool", value_name = "NAME")]
     pub pools: Vec<String>,
     /// How long a node may wait for host admission: `0` tries once, else a
     /// duration such as `90s` or `2h`.
-    #[arg(long, hide = true, value_name = "DURATION")]
+    #[arg(long, value_name = "DURATION")]
     pub wait: Option<String>,
     /// Keep running every node that does not depend on a failed one.
-    #[arg(long, hide = true, conflicts_with = "fail_fast")]
+    #[arg(long, conflicts_with = "fail_fast")]
     pub keep_going: bool,
-    /// Stop the plan at the first failed node (the default).
-    #[arg(long, hide = true)]
+    /// Stop the plan at the first failed node (the default, except for a
+    /// `blut run` DAG file).
+    #[arg(long)]
     pub fail_fast: bool,
 }
 

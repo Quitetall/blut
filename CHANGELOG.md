@@ -10,6 +10,156 @@ depend on this crate.
 
 ## [Unreleased]
 
+## [0.3.0-alpha.2] — 2026-12-10
+
+The general runner (epic #146): BLUT runs arbitrary commands and plan nodes
+under host-wide admission, a queue, pause, a node cache and placement on other
+hosts, with no daemon. Design and limits: `docs/GENERAL_RUNNER.md`.
+
+### Added
+- **Command nodes and `blut run`** (#137). `blut run -- PROGRAM [ARGS...]` runs
+  one command as a plan node, and `blut run FILE.toml` runs a command DAG
+  (`commands::dag_file::lower_toml`), both on the `command` and `command_gpu`
+  stages (`CommandSpec`, `CommandOutput`, `CommandExited`).
+  `FailurePolicy::ContinueIndependent` is honoured: a failed node stops only
+  its dependants, which report `stage_upstream_failed`, and the plan ends in
+  `PlanError::NodesFailed`. New launch flags on `blut run` and `plan run`:
+  `--needs`, `--class`, `--pool`, `--wait`, `--keep-going` and `--fail-fast`.
+- **Host admission ledger** (#138). With a `broker.toml`, every launch admits
+  each plan node through a file ledger under the admission state directory:
+  all-or-nothing over CPU, RAM, GPU and named pools, ordered by queue class
+  with ageing and conservative backfill. GPU leases lock their devices and
+  share the box-wide `scheduler.lock`; pools can mirror legacy `heavy` slot
+  files. New typed `[pools.<name>]` and `[queue]` sections (capacity
+  overrides, `age_step_secs`, `backfill`, `legacy_gpu_lock`, `[queue.slices]`),
+  and `blut queue pools [--json]` and `blut queue gc [--dry-run]`.
+- **Node slices** (#138). A node's declared needs and queue-class slice reach
+  its transient systemd unit as `--slice=`, `CPUQuota=` (CPU millicores / 10,
+  rounded up), `IOWeight=` and a lowered `MemoryMax=`. `cgroup2` and the
+  Windows Job Object apply the RAM need only; `rlimit` and `bare` apply none.
+  A node whose scope carries a slice is refused on every backend but systemd,
+  naming the node, class and slice. Invalid slice names and out-of-range
+  weights are refused before `systemd-run` runs.
+- **Ambient admission rules** (#139). `[[rules]]` in `broker.toml` holds nodes
+  while a host reading (free RAM, load or load per core, free disk, the
+  largest GPU compute process, device GPU memory, or a number a configured
+  command prints) is on the wrong side of its limit. Limits may be per core
+  and raised by credits; unreadable readings follow `on_missing`/`on_error`
+  (default hold). Holds name the rule, the reading and the limit.
+  `blut queue rules` lists, explains and evaluates them;
+  `BLUT_ADMISSION_READINGS` or `--readings FILE` replays readings from JSON.
+- **Duration history and estimates** (#141). Every finished node leaves a
+  `DurationSample` in `<admission_state_dir>/history/durations.jsonl`, folded
+  from its job's status log (`broker::history`; `blut queue history [--repo]
+  [--workload] [--json] [--rebuild]`). `blut queue estimate [--json]
+  [--job ID]` (schema `blut.queue-estimate/v1`) says when each live job and
+  its open nodes should start and finish, with 80th-percentile figures, sample
+  counts, lower bounds and the rules blocking them (`blut::broker::estimate`).
+  `provenance.json` records the launch's `repo`.
+- **Pause** (#142). `blut pause <job> [--node N] [--reason TEXT]` and
+  `blut unpause` freeze and thaw a job's systemd units through the cgroup
+  freezer, after a cached freezer self-test. A paused node that has not been
+  admitted keeps its queue ticket and reports `stage_held` (rule `paused`); a
+  running one reports `stage_paused`/`stage_resumed`, and paused time does not
+  count against its stage timeouts. `blut cancel` thaws before it stops.
+  Library: `blut::pause`, `blut::containment::freezer`.
+- **Recovery after a reboot** (#142). `blut queue recover [--dry-run] [--json]`
+  resumes interrupted jobs: waiting nodes keep their place, paused nodes stay
+  paused, running nodes run again, and a job whose at-most-once node had
+  started is marked failed. `blut queue install-recovery` writes the user
+  oneshot `blut-recover.service` (it enables nothing; running at boot needs
+  `loginctl enable-linger`). `blut plan resume` resumes `plan run` and
+  `blut run` jobs from their recorded PlanSpec and launch options, refusing
+  changed code and at-most-once nodes that already ran.
+- **Node cache** (#143). Pluggable remote cache stores
+  (`framework::store_backend`: `RemoteTier`, `StoreBackend`, `LocalDirBackend`
+  and an always-compiled conformance suite); `Registry::register_store_backend`
+  lets a binary serve a `BLUT_REMOTE_CACHE` scheme. A hit records its tier
+  (`CacheHit.tier`; `stage_skipped` reports `tier: "local" | "remote"`).
+  Command nodes that declare `outputs` are cached: the key also covers each
+  `env` and `env_pass` value's digest, each `toolchain` probe's stdout and each
+  declared input; outputs up to 256 MiB are captured (`CommandOutput` schema 2)
+  and written back atomically and checked on a hit. A glob pattern in `inputs`
+  or `outputs` fails the node. The new sidecar crate
+  `blut-store-s3` (not published) serves `s3://bucket[/prefix]` for
+  S3-compatible endpoints with create-only PUTs, configured only from `AWS_*`.
+- **Placement on other hosts** (#144). `blut node-exec [--probe]` (not listed in
+  help: ssh starts it) runs one plan node sent over SSH under that host's own
+  `broker.toml`, refusing a different code identity. A node with `launch = "ssh:h1,h2"` runs on the first
+  `[hosts.<name>]` (`ssh`, `port`, `identity`, `blut_bin`) whose admission
+  admits it, and is held here with `kind: "host"` reasons until one does;
+  `launch = "auto"` runs it here when this host admits it now, else on the
+  first host that does. `stage_placed` reports the target. Cancelling closes a
+  remote node's input; ssh is killed if it has not exited 10 s later.
+  `blut queue hosts [--probe]` lists the hosts and their verdicts. `p2p node`
+  mesh workers obey their own host's admission and send holds back to the
+  submitter, which tries its other peers (`MeshStageWorker::with_host_admission`,
+  `with_queue_class`, and the same on `SharedCacheRunner`).
+- **Queue views** (#145). `blut queue status [--json] [--all] [--job ID]` and
+  `blut queue view [--follow] [--interval 2s]`: one row per job and node with
+  its state, every hold, elapsed time, estimate, needs, granted GPUs, observed
+  usage and pool use, read-only (`blut::queue::snapshot_with`, `render`).
+  blut-tui gains a Queue view (`Q`) with pause, unpause and cancel behind a
+  confirm; blut-web gains `GET /api/queue` and a `/queue` page.
+- Foundation types in blut-types (admission, queue, semantics, history), a
+  host-admission hook in the executor with `stage_held` and `stage_admitted`
+  events, per-node `needs`, `launch` and `cache` on PlanSpec nodes (outside the
+  cache key), `any_upstream` fan-in, `cache_extras` and `restore_on_hit` stage
+  hooks, and typed CLI exit codes (`blut::cli::exit_code_of`: 2 for usage, 75
+  for not admitted).
+- **Per-source dataset licences** (PR #173): a dataset's metadata may declare
+  `sources: [{id, licence, sha256?, rows?}]`, checked at registration.
+  `blut dataset ingest add --source ID=LICENCE` writes it.
+- `blut dataset licences NAME|dataset://… [--allow LICENCE]...` shows a
+  dataset's sources and, with `--allow`, fails unless every licence is allowed
+  (undeclared sources always fail).
+- `blut dataset catalog show` prints a dataset's licences; `blut lineage card`
+  adds a licences section (upstream declarations plus undeclared inputs) with
+  its own `licences_hash`. `card_hash` is unchanged.
+
+### Changed
+- Launches settle `--class` (interactive at a terminal, else batch), `--wait`
+  (unlimited for interactive, 6 h for ci and batch) and `--pool`, and record
+  them in `launch.json`. Without a `broker.toml` a launch runs as before.
+- `plan run` exits 75 when a node is not admitted within `--wait`, and a plan
+  whose nodes declare `needs` or that has command nodes runs independent nodes
+  concurrently without `BLUT_EXECUTOR=parallel`.
+- In-process admission is all-or-nothing: a node takes every CPU, GPU and
+  memory permit it needs at once or none, so crossing needs can no longer
+  deadlock, and a node held by host admission returns its local permits while
+  it waits. A node's `needs` size its in-process admission; a need that can
+  never fit fails at once, naming both numbers.
+- Loading `broker.toml` rejects a `[[rules]]` entry missing `metric`, `cmp` or
+  `limit`, naming each missing key.
+- A node whose `launch` is `ssh:` or `p2p` fails, instead of running locally,
+  when it cannot go there.
+- A cache entry that fails its hash check is a miss: a local one is moved to
+  `<cache_root>/quarantine/`, a remote one is deleted.
+- Every status line carries `at_ms`; `blut jobs` can show `queued` and
+  `paused`; `plan run` jobs record `planspec.json` and `launch.json`; a job's
+  `driver` record ends in `boot=<boot id>` (older records still read).
+- `blut::cli::run_from` returns an error with exit code 2 on a usage error
+  instead of exiting the process. `blut run` is a built-in subcommand instead
+  of a fall-through to an external `blut-run`.
+- **Breaking** (pre-release API, listed in `scripts/semver_exemptions.tsv`):
+  `JobState`, `NodeStatus`, `PlanError`, `HostedEvent` and `CapSpec` are
+  `#[non_exhaustive]`; `CapSpec` is no longer `Copy` (build it with
+  `CapSpec::new().with_*`); `SpecNode`, `PlanGraphNode` and `GraphNode` gain
+  fields (use `SpecNode::new` or `..Default::default()`);
+  `StageEvent::StageSkipped` and `CacheHit` gain `tier`, and `CacheHandle`
+  gains `remote_tier`.
+
+### Fixed
+- A node waiting for in-process permits wakes as soon as a pre-acquired lease
+  releases them, instead of at the next 1 s retry.
+- Without a host admission layer, a node that reported `StageBlocked` emits
+  `StageAdmitted` when its wait ends, so status views show it running.
+- Reading pause or ledger state no longer creates the admission state
+  directory; only writes do.
+
+### Security
+- lettre 0.11.26 (RUSTSEC-2026-0665 to -0669, through blut-notify).
+
 ## [0.3.0-alpha.1] — 2026-12-07
 
 ### Changed

@@ -20,10 +20,9 @@ domain-agnostic), so nothing in the chain depends on it. Publish it on its own
 schedule once its surface settles; it is the newest and fastest-moving crate in
 the repo.
 
-`blut-tui` IS published (0.2.0-alpha.1 is on crates.io) and its manifest now
-says so. The standalone-workspace sidecar `blut-web` is `publish = false`.
-`blut-operator` is publishable (`publish = ["crates-io"]`, first version
-0.2.0-alpha.2) and has never been published. The `release.yml` `binaries` job
+`blut-tui` and `blut-operator` are published with every release. The
+standalone-workspace sidecars `blut-web` and `blut-store-s3` are
+`publish = false`. The `release.yml` `binaries` job
 attaches `blut-tui`, `blut-web`, `blut-operator` and the runnable `blut-notify`
 member binary to the GitHub Release. No container images are published: the
 operator and cookbook images are built from `docker/` by whoever deploys them. (`blut-worker` was deleted at ADR 0083 M3 — superseded by `src/cloud`
@@ -143,7 +142,7 @@ cargo publish --locked
 (cd crates/blut-dsl && cargo publish --locked)
 
 # Independent of the chain; publish only with the owner's go-ahead for this
-# release (its first publish reserves the name):
+# release:
 (cd crates/blut-operator && cargo publish --dry-run --locked)
 (cd crates/blut-operator && cargo publish --locked)
 
@@ -164,9 +163,9 @@ Then verify from an empty directory and clean Cargo home:
 ```bash
 cargo new --lib blut-consumer
 cd blut-consumer
-cargo add blut@=0.3.0-alpha.1
+cargo add blut@=0.3.0-alpha.2
 cargo check
-cargo install blut-dsl --version =0.3.0-alpha.1
+cargo install blut-dsl --version =0.3.0-alpha.2
 ```
 
 ## Tagging
@@ -174,8 +173,8 @@ cargo install blut-dsl --version =0.3.0-alpha.1
 Tag at the reviewed SHA, **after** publishing, one tag per crate published:
 
 ```bash
-git tag -a blut-types-v0.2.0-alpha.1 -F tagmsg.txt <sha>
-git push origin blut-types-v0.2.0-alpha.1
+git tag -a blut-types-v0.3.0-alpha.2 -F tagmsg.txt <sha>
+git push origin blut-types-v0.3.0-alpha.2
 ```
 
 **The `<crate>-v<version>` shape is load-bearing, not cosmetic.** A single
