@@ -1,0 +1,2 @@
+Version=262.2-1-arch
+ControlGroup=/user.slice/user-1000.slice/user@1000.service
