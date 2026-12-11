@@ -1,0 +1,240 @@
+{
+  "schema": "blut.exp-board/v1",
+  "generated_unix_ms": 1796122800000,
+  "experiment": {
+    "experiment": "digits",
+    "tenant": "default",
+    "model": "digits",
+    "recipe": "train_digits",
+    "declared_unix": 1796119200,
+    "promotion": "approve",
+    "level": "auto",
+    "arms": 3,
+    "live": 2,
+    "champion": {
+      "pointer": "sha256:a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+      "model_hash": "sha256:a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+      "arm": "conv",
+      "seed": 0,
+      "since_unix": 1796120300,
+      "suite_hash": "sha256:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "cause": "promote",
+      "consistent": true
+    },
+    "last_verdict": {
+      "verdict_id": "sha256:d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+      "arm": "conv",
+      "at_unix": 1796120210,
+      "level": "checkpoint",
+      "decision": "promote",
+      "action": "awaiting_approval",
+      "look": 1,
+      "word": "win",
+      "label": "WIN, 1 seed",
+      "seeds_needed": 5
+    }
+  },
+  "policy": [
+    {
+      "metric": "accuracy",
+      "role": "target",
+      "direction": "maximize",
+      "min_effect": 0.01
+    },
+    {
+      "metric": "latency",
+      "role": "guardrail",
+      "direction": "minimize",
+      "margin": 5.0,
+      "unit": "ms"
+    }
+  ],
+  "arms": [
+    {
+      "arm": "conv",
+      "revision": 1,
+      "hypothesis": "a convolution sees the strokes",
+      "parent": "@champion",
+      "config_fingerprint": "sha256:f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+      "state": "promoted",
+      "alias": "sha256:a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+      "trials": [
+        {
+          "trial_id": "digits.conv.s0",
+          "seed": 0,
+          "seed_index": 0,
+          "revision": 1,
+          "attempt": 1,
+          "role": "eval",
+          "job_id": "20261201-101100-000000002",
+          "state": "scored",
+          "elapsed_ms": 60000,
+          "host": "gpu-1",
+          "outcome": "completed",
+          "headline": {
+            "metric": "accuracy",
+            "value": 0.9375
+          },
+          "scored": "sha256:e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+          "tracker_links": [
+            {
+              "sink": "lab",
+              "sink_kind": "mlflow",
+              "external_id": "run-17",
+              "url": "https://mlflow.example.org/#/runs/run-17"
+            }
+          ]
+        },
+        {
+          "trial_id": "digits.conv.s1",
+          "seed": 1,
+          "seed_index": 1,
+          "revision": 1,
+          "attempt": 1,
+          "role": "train",
+          "job_id": "20261201-100400-000000006",
+          "state": "stopped",
+          "elapsed_ms": 300000,
+          "host": "gpu-1",
+          "outcome": "early_stopped"
+        },
+        {
+          "trial_id": "digits.conv.s2",
+          "seed": 2,
+          "seed_index": 2,
+          "revision": 1,
+          "attempt": 1,
+          "role": "train",
+          "job_id": "20261201-103000-000000007",
+          "state": "running",
+          "phase": "train",
+          "priority": 2,
+          "project": "vision",
+          "elapsed_ms": 1799000,
+          "estimate": {
+            "kind": "no_history",
+            "samples": 0,
+            "min_samples": 3
+          },
+          "host": "gpu-1"
+        }
+      ],
+      "verdict": {
+        "verdict_id": "sha256:d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+        "arm": "conv",
+        "at_unix": 1796120210,
+        "level": "checkpoint",
+        "decision": "promote",
+        "action": "awaiting_approval",
+        "look": 1,
+        "word": "win",
+        "label": "WIN, 1 seed",
+        "seeds_needed": 5
+      },
+      "headline": {
+        "word": "win",
+        "line": "WIN, 1 seed  this conv checkpoint beats the champion's: accuracy 0.9375 against 0.8750, +6.25 points, 1000 items\nOne seed does not settle the idea.",
+        "next": [
+          "blut exp submit digits conv --seeds 5"
+        ]
+      },
+      "preflight": "passed",
+      "code": "c0dec0dec0de",
+      "deltas": [
+        {
+          "path": "optimizer.lr",
+          "parent": 0.001,
+          "arm": 0.003,
+          "origin": "set"
+        }
+      ]
+    },
+    {
+      "arm": "ctrl",
+      "revision": 1,
+      "control": true,
+      "hypothesis": "the champion's config again",
+      "parent": "@champion",
+      "config_fingerprint": "sha256:f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+      "state": "scored",
+      "alias": "sha256:b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
+      "trials": [
+        {
+          "trial_id": "digits.ctrl.s0",
+          "seed": 0,
+          "seed_index": 0,
+          "revision": 1,
+          "attempt": 1,
+          "role": "eval",
+          "job_id": "20261201-101200-000000004",
+          "state": "scored",
+          "elapsed_ms": 60000,
+          "host": "gpu-1",
+          "outcome": "completed",
+          "headline": {
+            "metric": "accuracy",
+            "value": 0.8125
+          },
+          "scored": "sha256:e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2"
+        }
+      ],
+      "verdict": {
+        "verdict_id": "sha256:d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+        "arm": "ctrl",
+        "at_unix": 1796120200,
+        "level": "checkpoint",
+        "decision": "reported",
+        "action": "none",
+        "look": 1,
+        "word": "reported",
+        "label": "REPORTED",
+        "seeds_needed": 5,
+        "stale": true
+      },
+      "headline": {
+        "word": "reported",
+        "line": "REPORTED  ctrl is a control arm: accuracy 0.8125 against 0.8750, -6.25 points, 1000 items"
+      }
+    },
+    {
+      "arm": "wide",
+      "revision": 1,
+      "hypothesis": "twice the width",
+      "parent": "@champion",
+      "config_fingerprint": "sha256:f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+      "state": "killed",
+      "trials": [
+        {
+          "trial_id": "digits.wide.s0",
+          "seed": 0,
+          "seed_index": 0,
+          "revision": 1,
+          "attempt": 1,
+          "role": "train",
+          "job_id": "20261201-100300-000000005",
+          "state": "failed",
+          "elapsed_ms": 200000,
+          "host": "gpu-1",
+          "outcome": "diverged"
+        },
+        {
+          "trial_id": "digits.wide.s1",
+          "seed": 1,
+          "seed_index": 1,
+          "revision": 1,
+          "state": "awaiting_approval"
+        }
+      ],
+      "reason": "diverged at seed 0"
+    }
+  ],
+  "budget": {
+    "gpu_ms_limit": 36000000,
+    "gpu_ms_spent": 1760000,
+    "gpu_ms_reserved": 3600000,
+    "wall_ms_limit": 86400000,
+    "wall_ms_spent": 1760000
+  },
+  "ledger_malformed": 1,
+  "ledger_unknown": 1
+}
