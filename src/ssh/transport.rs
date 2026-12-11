@@ -212,6 +212,7 @@ impl ProcessTransport {
     }
 
     /// Run `program` as ssh.
+    #[cfg(test)]
     pub(crate) fn with_program(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
@@ -219,6 +220,7 @@ impl ProcessTransport {
     }
 
     /// The ssh program.
+    #[cfg(test)]
     pub(crate) fn program(&self) -> &Path {
         &self.program
     }
@@ -311,6 +313,8 @@ impl ProcessTransport {
     }
 
     /// Copy `paths` (files or directories) into `remote_dir` on `target`.
+    /// Nothing calls it yet: placement leaves files where they are.
+    #[allow(dead_code)]
     pub(crate) async fn sync_up(
         &self,
         target: &SshTarget,

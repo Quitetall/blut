@@ -799,8 +799,12 @@ fn a_worker_stops_the_stage_when_its_submitter_dies() {
                 .any(|l| l.starts_with("transform 1") && l.ends_with("cancelled"))
         },
     );
-    let log = w.node.log();
-    assert!(log.contains("stopped stage 'mesh_e2e.transform'"), "{log}");
+    // The worker logs the stop after the stage has written its trace line.
+    wait_until(
+        Duration::from_secs(30),
+        "the worker to log the stopped stage",
+        || w.node.log().contains("stopped stage 'mesh_e2e.transform'"),
+    );
 }
 
 /// The first JSON array in a child's captured output. Other text can come before it,

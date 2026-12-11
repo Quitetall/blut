@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Roadmap
 
-What stands between `0.2.0-alpha.2` and a 1.0, stated as evidence that does not
+What stands between `0.3.0-alpha.2` and a 1.0, stated as evidence that does not
 exist yet rather than as features.
 
 The rule this file follows: a capability is only listed as done when something
@@ -18,6 +18,7 @@ cache, memory admission, containment selection on Linux, durable resume, the
 PlanSpec IR, the Starlark front-end and the Python SDK. That is what
 `0.2.0-alpha.1` meant. `0.2.0-alpha.2` adds the distributed work below, each
 item with what it still lacks, which is why the version still says `alpha`.
+`0.3.0-alpha.2` adds the general runner.
 
 ## Before 1.0
 
@@ -99,55 +100,76 @@ evidence — still carries non-federated numbers verbatim.
 ## General runner (#146)
 
 Run, admit, queue and contain any host command; see docs/GENERAL_RUNNER.md.
-The foundation (shared types, seams and a hidden CLI surface) is in.
+Shipped in `0.3.0-alpha.2`; what is missing is under "Known gaps in 0.3".
 
 ### #137
 
 Generic command nodes: any host command as a plan node, `blut run`, `--keep-going`.
 
-Status: in (hidden until the general runner ships); command-node caching is P143-cmd
+Status: done. `blut run FILE.toml` and `blut run -- PROGRAM [ARGS...]`; command nodes that declare outputs are cached (#143).
 
 ### #138
 
 A resource broker that admits CPU, RAM, GPU, IO and named pools all-or-nothing and queues instead of refusing, across processes.
 
-Status: planned
+Status: done for CPU, RAM, GPU and named pools. IO is a systemd `IOWeight=`, not an admitted resource.
 
 ### #139
 
 Ambient admission rules (load, free RAM, a busy GPU, a free-disk floor), each with a limit and a reason.
 
-Status: planned
+Status: done. `[[rules]]` in `broker.toml`, `blut queue rules`.
 
 ### #141
 
 Duration estimates from run history, and queue finish estimates.
 
-Status: duration history landed (P141-history; `blut queue history` is hidden). Queue finish estimates are planned (P141-estimate).
+Status: done. `blut queue history` and `blut queue estimate`; a recorded queue of real builds is replayed in CI (`tests/queue_estimate_recorded.rs`).
 
 ### #142
 
 Pause and resume through the cgroup freezer; queued and paused work survives a reboot.
 
-Status: pause and unpause landed (P142-pause; `blut pause` and `blut unpause` are hidden). Recovery after a reboot is planned (P142-durable).
+Status: done. `blut pause`, `blut unpause`, `blut queue recover` and `blut queue install-recovery`. Recovery is tested with a changed boot id, not yet across a real reboot.
 
 ### #143
 
 A content-addressed node cache over inputs, toolchain and declared environment, with pluggable stores.
 
-Status: keys over cache extras, pluggable store backends with a conformance suite, the tier on each hit, and quarantine of corrupt entries landed (P143-cache). Caching of command nodes (P143-cmd) and the S3 backend sidecar (P143-s3) are planned.
+Status: done, for outputs up to 256 MiB per node and without glob patterns. Stores are registered in code; `crates/blut-store-s3` is the S3 one.
 
 ### #144
 
 Per-node placement: local, SSH or P2P, admitted under the same rules.
 
-Status: planned
+Status: component-tested. SSH placement ran only through a fake ssh on one host and through loopback tests; mesh workers obey their own host's `broker.toml`.
 
 ### #145
 
-A read-only queue snapshot (`blut queue --json`) and a dashboard in the sidecars.
+A read-only queue snapshot (`blut queue status --json`) and a dashboard in the sidecars.
 
-Status: planned
+Status: done. `blut queue status`, `blut queue view`, the cockpit's Queue view (`Q`) and `blut-web`'s `/queue`.
+
+### Known gaps in 0.3
+
+- **Not run on real infrastructure.** SSH placement between two hosts (the
+  procedure is in
+  [`docs/DISTRIBUTED_VALIDATION.md`](docs/DISTRIBUTED_VALIDATION.md)), and
+  `blut-store-s3` against a real bucket (the live test is in
+  [`crates/blut-store-s3/README.md`](crates/blut-store-s3/README.md)). A GPU
+  node on real devices through the ledger, and recovery across a real reboot,
+  have not run either.
+- **Queue class on the mesh.** The submitter's class does not travel with an
+  `ExecutionRequest`, so a mesh worker admits every stage in its own class
+  (`batch` by default).
+- **Command cache keys depend on the checkout path.** The absolute `cwd` is
+  part of the key, so the same repository at another path misses.
+- **`blut run` has no `--shared-cache`.** A second `blut run` hits only through
+  `BLUT_REMOTE_CACHE`; `blut plan run SPEC --shared-cache` uses the global cache.
+- **Cancel from the cockpit's Jobs view** starts `current_exe() cancel`, which
+  fails from the standalone `blut-tui` binary. The Queue view cancels in
+  process.
+- **`nix` is an unused dependency on Windows.**
 
 ## Explicitly not planned
 

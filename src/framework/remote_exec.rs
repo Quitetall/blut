@@ -48,9 +48,7 @@ use crate::ssh::protocol::{
     self, ClientMsg, NodeExecRequest, ProbeReply, ProbeRequest, ProbeVerdict, RequestLine,
     ServerMsg,
 };
-use crate::ssh::transport::{
-    self, ChildStdin, ProcessTransport, RemoteChild, SshTarget, Transport,
-};
+use crate::ssh::transport::{self, ChildStdin, RemoteChild, SshTarget, Transport};
 
 /// How long a probe may take, connection included, by default.
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -96,6 +94,7 @@ pub(crate) struct NodeExecResult {
     /// The output's content id.
     pub content_id: ArtifactContentId,
     /// The target's host.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub host: String,
 }
 
@@ -200,6 +199,7 @@ impl RemoteExecutor {
 
     /// The target configured as `name`; for unnamed targets, the one whose
     /// host is `name`.
+    #[cfg(test)]
     pub(crate) fn by_name(&self, name: &str) -> Option<&SshTarget> {
         if self.names.is_empty() {
             return self.target(name);
@@ -227,36 +227,29 @@ impl RemoteExecutor {
             .collect()
     }
 
-    /// Run nodes on `targets` over real `ssh` (`$BLUT_SSH_PROGRAM`).
-    pub(crate) fn over_ssh(targets: Vec<SshTarget>) -> Self {
-        Self::new(Arc::new(ProcessTransport::from_env()), targets)
-    }
-
     /// Present `code_identity` (a hex digest) instead of the installed one.
+    #[cfg(test)]
     pub(crate) fn with_code_identity(mut self, code_identity: impl Into<String>) -> Self {
         self.code_identity = code_identity.into();
         self
     }
 
-    /// Bound each probe by `timeout`.
-    pub(crate) fn with_probe_timeout(mut self, timeout: Duration) -> Self {
-        self.probe_timeout = timeout;
-        self
-    }
-
     /// Give a cancelled node's remote `grace` to stop on its own before it
     /// is killed ([`STOP_GRACE`] by default).
+    #[cfg(test)]
     pub(crate) fn with_stop_grace(mut self, grace: Duration) -> Self {
         self.stop_grace = grace;
         self
     }
 
     /// The configured targets.
+    #[cfg(test)]
     pub(crate) fn targets(&self) -> &[SshTarget] {
         &self.targets
     }
 
     /// The configured target for `host`.
+    #[cfg(test)]
     pub(crate) fn target(&self, host: &str) -> Option<&SshTarget> {
         self.targets.iter().find(|target| target.host == host)
     }

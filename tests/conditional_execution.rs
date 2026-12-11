@@ -973,12 +973,9 @@ async fn selected_speculation_runs_early_and_publishes_once_with_ordinary_identi
     ));
     take_signal(&signals.decision_started).await;
     take_signal(&signals.source_finished).await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        take_signal(&signals.target_started),
-    )
-    .await
-    .expect("speculative target starts before selector release");
+    tokio::time::timeout(WAIT_GUARD, take_signal(&signals.target_started))
+        .await
+        .expect("speculative target starts before selector release");
     take_signal(&signals.target_finished).await;
     assert_eq!(signals.target_runs.load(Ordering::SeqCst), 1);
     signals.decision_release.add_permits(1);
@@ -1025,12 +1022,9 @@ async fn unselected_speculation_discards_lifecycle_cache_and_scratch() {
     ));
     take_signal(&signals.decision_started).await;
     take_signal(&signals.source_finished).await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        take_signal(&signals.target_started),
-    )
-    .await
-    .expect("discarded target actually ran speculatively");
+    tokio::time::timeout(WAIT_GUARD, take_signal(&signals.target_started))
+        .await
+        .expect("discarded target actually ran speculatively");
     take_signal(&signals.target_finished).await;
     signals.decision_release.add_permits(1);
 
@@ -1334,7 +1328,7 @@ async fn selected_while_speculation_is_running_does_not_spawn_a_duplicate() {
     );
     signals.target_release.add_permits(2);
     take_signal(&signals.target_finished).await;
-    let result = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+    let result = tokio::time::timeout(WAIT_GUARD, handle)
         .await
         .expect("running selection completes")
         .expect("running selection executor task")
@@ -1366,7 +1360,7 @@ async fn rejecting_running_speculation_cancels_and_releases_its_envelope() {
     take_signal(&signals.source_finished).await;
     take_signal(&signals.target_started).await;
     signals.decision_release.add_permits(1);
-    let result = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+    let result = tokio::time::timeout(WAIT_GUARD, handle)
         .await
         .expect("running rejection drains")
         .expect("running rejection executor task")
@@ -1446,7 +1440,7 @@ async fn private_panic_is_hidden_and_selected_branch_falls_back_ordinarily() {
     take_signal(&signals.target_started).await;
     take_signal(&signals.target_finished).await;
     signals.decision_release.add_permits(1);
-    let result = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+    let result = tokio::time::timeout(WAIT_GUARD, handle)
         .await
         .expect("panic fallback completes")
         .expect("panic fallback executor task")
@@ -1711,18 +1705,15 @@ async fn ordinary_same_key_supersession_keeps_selected_target_accounted() {
     take_signal(&signals.decision_started).await;
     take_signal(&signals.source_finished).await;
     take_signal(&signals.identity_started).await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        take_signal(&signals.target_started),
-    )
-    .await
-    .expect("spare slot starts speculation after ordinary work is offered");
+    tokio::time::timeout(WAIT_GUARD, take_signal(&signals.target_started))
+        .await
+        .expect("spare slot starts speculation after ordinary work is offered");
     signals.decision_release.add_permits(1);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(signals.target_runs.load(Ordering::SeqCst), 1);
     signals.identity_release.add_permits(1);
 
-    let result = tokio::time::timeout(std::time::Duration::from_secs(3), handle)
+    let result = tokio::time::timeout(WAIT_GUARD, handle)
         .await
         .expect("same-key supersession plan terminates")
         .expect("same-key supersession executor task")

@@ -455,7 +455,7 @@ names resolved only at send time.
 (`blut::cli::run_from(registry, args)` takes the command line explicitly). A
 cookbook binary supplies its `Registry` and delegates the whole CLI to it
 (`recipe`, `jobs`, `log`, `cancel`, `plan`, `cache`, `footprint`, `partition`,
-`schedule`, `sensor`, `policy`, …). The cockpit lives in the `crates/blut-tui`
+`schedule`, `sensor`, `policy`, `run`, `queue`, `pause`, …). The cockpit lives in the `crates/blut-tui`
 SIDECAR (ADR 0083 M2 — the engine carries no terminal-UI deps): a cookbook
 binary that wants the in-process cockpit calls
 `blut::cli::run_with_tui(reg, Some(blut_tui::hook())).await` instead (bare
@@ -617,8 +617,9 @@ the CLI on an explicit argument list.
 
 ## General runner
 
-The general runner's public surface (docs/GENERAL_RUNNER.md). Hidden or
-unstable until the release that ships it.
+The general runner's public surface, new in `0.3.0-alpha.2`
+(docs/GENERAL_RUNNER.md). It is not part of the preview surface below and may
+change.
 
 ### Command nodes (#137)
 
@@ -659,11 +660,11 @@ layer, a `HostAdmission`, when `broker.toml` exists. `broker::ledger::{
 queue_entries, pool_usage}` read the ledger without changing it.
 `config::broker::pools` types `[pools.<name>]` (`PoolsConfig`, `PoolConfig`)
 and `[queue]` (`QueueConfig`, `CapacityConfig`, `SlicesConfig`) and maps a
-queue class to its slice (`slice_for`). Hidden commands: `blut queue pools
+queue class to its slice (`slice_for`). Commands: `blut queue pools
 [--json]` and `blut queue gc [--dry-run]`.
 
-Launch: the hidden `--class`, `--needs`, `--pool` and `--wait` flags settle
-as docs/GENERAL_RUNNER.md "Launch" describes. With a `broker.toml`, GPU
+Launch: the `--class`, `--needs`, `--pool` and `--wait` flags of `blut run` and
+`plan run` settle as docs/GENERAL_RUNNER.md "Launch" describes. With a `broker.toml`, GPU
 exclusivity comes from each node's ledger lease instead of the launch-wide
 scheduler lock.
 
@@ -690,7 +691,7 @@ that hold nodes back (docs/GENERAL_RUNNER.md, Rules).
   parser `parse_largest_mib`.
 - `config::broker::rules::RulesConfig`: `new`, `rules`, `is_empty`,
   `checked` (always `Ok`: loading rejects an incomplete rule).
-- CLI (hidden): `blut queue rules [--explain] [--eval] [--all] [--class C]
+- CLI: `blut queue rules [--explain] [--eval] [--all] [--class C]
   [--json] [--readings FILE]`; `--eval` exits 1 when a rule holds.
 
 ### Estimates (#141)
@@ -713,7 +714,7 @@ was placed), the repository from `provenance.json`. A cache hit, a node that
 never ran, a job still running and a job whose status lines carry no `at_ms`
 give no sample.
 
-`blut queue history [--repo R] [--workload W] [--json] [--rebuild]` (hidden)
+`blut queue history [--repo R] [--workload W] [--json] [--rebuild]`
 ingests, then prints one row per repository and workload: the done, failed
 and cancelled counts and the estimate the done runs give. `--json` prints
 `{"schema": "blut.queue-history/v1", "keys": [{repo, workload, done, failed,
@@ -824,7 +825,7 @@ non-exhaustive, with constructors):
 ### Pause and resume (#142)
 
 `blut pause <job> [--node N] [--reason TEXT]` and `blut unpause <job> [--node
-N]` (hidden). Pause runs the freezer self-test, writes the pause records and
+N]`. Pause runs the freezer self-test, writes the pause records and
 then freezes the job's (or the node's) live systemd units; unpause thaws them
 and then removes the records. Neither applies RBAC, like `blut cancel`.
 
@@ -857,8 +858,8 @@ stops them, `jobs::cancel_job` removes the job's pause records, and
 unpause <id>`).
 
 Recovery after a reboot (P142-durable; docs/GENERAL_RUNNER.md, "Recovery").
-`blut queue recover [--dry-run] [--json]` and `blut queue install-recovery`
-(hidden). `recover` finds jobs whose state reads `running` and whose driver
+`blut queue recover [--dry-run] [--json]` and `blut queue install-recovery`.
+`recover` finds jobs whose state reads `running` and whose driver
 ran in an earlier boot, and requeues, restores paused, relaunches (`<binary>
 plan resume <job>` in `systemd-run --user --unit=blut-recover-<job>`) or
 fails each one; `--json` prints schema `blut.queue-recover/v1` (`boot_id`,
@@ -911,6 +912,12 @@ dispatches by the location's scheme (the text before `://`; a plain path is
 matched case-insensitively), then `LocalDirBackend`, then the built-in `s3`
 support. The other error texts are unchanged.
 
+`s3://` without the engine's `s3` feature: the sidecar crate `blut-store-s3`
+(`crates/blut-store-s3`, not on crates.io). `S3Backend::default()` is a
+`StoreBackend` for the scheme `s3`, configured only from `AWS_*`; register it
+with `register_store_backend` and it takes precedence over the built-in support.
+Its README lists the endpoint requirements.
+
 Module `blut::framework::cache`:
 
 - `CacheHandle.remote_tier: Option<Arc<dyn RemoteTier>>` and
@@ -962,14 +969,13 @@ stored.
 
 ### Multi-host execution (#144)
 
-SSH transport (P144-ssh). `blut node-exec [--probe]` (hidden) runs one plan
-node sent from another host, admitted by that host's own `broker.toml`, in a
-job directory `<jobs_dir>/<job_id>.n<node_idx>` there. The submitter runs it
-as `ssh -o BatchMode=yes -o ControlMaster=no -o ControlPersist=no [-p PORT]
-[-i KEY] [user@]host -- '<blut>' 'node-exec'` (`$BLUT_SSH_PROGRAM` replaces
-`ssh`; copies use `rsync`, `$BLUT_RSYNC_PROGRAM`, or `scp`) and speaks
-newline-delimited JSON over its standard streams: `hello` with the code
-identity and `node_exec_request` in; `hello_ack`, `event`s and `result` (the
+SSH transport (P144-ssh). `blut node-exec [--probe]` (internal, not listed in
+`blut --help`) runs one plan node sent from another host, admitted by that
+host's own `broker.toml`, in a job directory `<jobs_dir>/<job_id>.n<node_idx>`
+there. The submitter runs it as `ssh -o BatchMode=yes -o ControlMaster=no
+-o ControlPersist=no [-p PORT] [-i KEY] [user@]host -- '<blut>' 'node-exec'`
+(`$BLUT_SSH_PROGRAM` replaces `ssh`) and speaks newline-delimited JSON over its
+standard streams: `hello` with the code identity and `node_exec_request` in; `hello_ack`, `event`s and `result` (the
 output as hex of the bincode of a `StoredArtifact`) or `error` out. A
 different code identity is refused, naming both digests; the end of standard
 input before the result cancels the node. `--probe` reads `{needs, class}` and
@@ -1035,7 +1041,7 @@ field is read is in docs/GENERAL_RUNNER.md "Queue view".
   the pools), `frame(&snapshot, every)` (what `blut queue view` draws),
   `FOOTER`, `node_state_name`, `job_state_name` and `elapsed(ms)`.
 
-CLI (hidden): `blut queue status [--json] [--all] [--job ID]` and `blut queue
+CLI: `blut queue status [--json] [--all] [--job ID]` and `blut queue
 view [--follow] [--interval 2s]`. `--json` prints the snapshot; the text is
 the `render::table`. `view` prints one frame, or with `--follow` clears the
 terminal with `ESC[2J ESC[H` and redraws every `--interval` (at least 200 ms)
@@ -1069,7 +1075,7 @@ The sidecars (P145-ui) show the same snapshot, through `snapshot_with` only:
 
 ## Preview surface (targeted for the 1.0 contract)
 
-The current `0.3.0-alpha.1` line is a development preview, not a semver-stable
+The current `0.3.0-alpha.2` line is a development preview, not a semver-stable
 1.0 release. The following surface is the intended 1.0 contract, but it may
 still change before the M6 release gate. Cookbooks should pin the exact preview
 version while the campaign is in progress.

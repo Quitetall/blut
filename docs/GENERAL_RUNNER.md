@@ -7,10 +7,9 @@ issues #137-#145, no #140). The federated ADR log is frozen
 (docs/adr/README.md), so the charter amendment lives here and no file under
 docs/adr/ is edited.
 
-Status: the foundation is merged. The seams, types and hidden CLI surface
-exist; the features behind them land package by package (section 6). Until
-then nothing changes for a host without a `broker.toml`, apart from the four
-documented items in section 18.
+Status: shipped in `0.3.0-alpha.2`. What has not been verified or is missing is
+listed in ROADMAP.md, "Known gaps in 0.3". A host without a `broker.toml` has
+no host queue and launches run as before, apart from the items in section 18.
 
 ## 1. Charter amendment
 
@@ -163,10 +162,10 @@ never holds argv or environment values.
 missing file means no host admission. Unknown keys are an error.
 
 ```toml
-[pools]      # named slot pools, e.g. licence = 2           (P138-ledger)
-[queue]      # class order, slices per class, legacy_gpu_lock (P138-*)
-[[rules]]    # ambient rules: metric, limit, reason          (P139-rules)
-[hosts]      # remote hosts for #144                         (P144-*)
+[pools.<name>]   # named slot pools: slots = 2           (section 17, Ledger)
+[queue]          # ageing, backfill, capacity, slices     (section 17, Ledger)
+[[rules]]        # ambient rules: metric, limit, reason   (section 17, Rules)
+[hosts.<name>]   # hosts nodes can be placed on over ssh  (section 17, Placement)
 ```
 
 ## 10. Events
@@ -211,7 +210,7 @@ Library callers read the code from the error: `blut::cli::run_from` never
 exits the process, and `blut::cli::exit_code_of(&err)` gives the code.
 
 `blut run` used to fall through to an external `blut-run` binary on PATH; it
-is now a built-in (hidden) subcommand.
+is now a built-in subcommand.
 
 ## 14. `any_upstream` fan-in
 
@@ -469,7 +468,7 @@ metric, a wrong type, a duplicate name, an empty `argv`, `timeout_secs = 0` and
 an incomplete rule: one without `metric`, `cmp` or `limit` fails to load with a
 message naming each missing key.
 
-`blut queue rules` (hidden until the release):
+`blut queue rules`:
 
 - no flags: list the rules;
 - `--explain`: read every rule and print the reading, the effective limit, the
@@ -640,8 +639,7 @@ reads `running` and whose driver ran in an earlier boot is recognised as one
 a reboot interrupted. A record without a boot id, written by an older blut,
 is not.
 
-`blut queue recover [--dry-run] [--json]` (hidden) decides, for every such
-job:
+`blut queue recover [--dry-run] [--json]` decides, for every such job:
 
 | decision | when | what happens |
 |---|---|---|
@@ -751,6 +749,14 @@ kind of tier served the hit, in `tier`: `local` or `remote`.
 - otherwise `s3://bucket/prefix` uses the engine's built-in S3 support (feature
   `s3`), with credentials from `AWS_*` only.
 
+Two ways serve `s3://bucket[/prefix]`: that engine feature, or the sidecar
+crate `blut-store-s3` (`crates/blut-store-s3`, not on crates.io), whose
+`S3Backend` a binary registers with `Registry::register_store_backend`. The
+sidecar keeps the network client out of the engine, takes precedence when both
+are present, and reads its endpoint and credentials from `AWS_*` only. Both
+write the same envelope and layout with create-only PUTs, so binaries built
+either way can share a bucket.
+
 The tier is probed once at launch, so an unreachable store fails the launch
 before any node runs. A backend is a `StoreBackend` that opens a
 `RemoteTier`, five calls over content-addressed keys.
@@ -809,8 +815,8 @@ the global cache.
 
 ### SSH
 
-`blut node-exec` (hidden) runs one plan node that another host sent. The
-submitter starts it with one `ssh` process per call and no resident master:
+`blut node-exec` runs one plan node that another host sent. It is an internal
+transport and not listed in `blut --help`. The submitter starts it with one `ssh` process per call and no resident master:
 
 ```text
 <ssh> -o BatchMode=yes -o ControlMaster=no -o ControlPersist=no [-p PORT] [-i KEY] [user@]host -- '<blut_bin>' 'node-exec'
@@ -872,10 +878,8 @@ there is not.
 `{"code_identity":..,"host":..,"verdict":"admit"|"hold"|"refuse",..}` with
 what that host's admission says now. It takes no lease and leaves no ticket.
 
-Files go to a remote directory with `rsync -a -e '<ssh> <options>'` when
-`$BLUT_RSYNC_PROGRAM` is set or `rsync` is on `PATH`, else with `scp -r -p -S
-<ssh>`. The remote directory is limited to letters, digits and `._-/~+@=,`, so
-neither tool needs to quote it.
+No files are copied: a node's typed input and output travel in the
+conversation, and nothing else does (see Placement).
 
 Tests stand in for ssh with `tests/fixtures/ssh/fake-ssh.sh`, which drops
 every option up to `--` and runs the rest through `sh` on the same host. A
@@ -1026,9 +1030,12 @@ Elapsed time runs from the node's `stage_admitted` (its `stage_begin` when it
 was never admitted, so a held node shows how long it has waited) to now, or
 to its end once it finished; status lines without `at_ms` fall back to the
 elapsed time `stage_end` records. A running node with a known estimate gets
-`remaining_ms` = median less elapsed. The reader sets no job finish estimate
-(`estimate_finish_unix_ms` stays empty): simulating the queue is `blut queue
-estimate` (#141, P141-estimate).
+`remaining_ms` = median less elapsed. A job's finish estimate
+(`estimate_finish_unix_ms`, `estimate_is_lower_bound`) comes from the same
+simulation of all live jobs as `blut queue estimate` (`blut::broker::estimate`,
+API.md "Estimates (#141)"). It is empty when an open node is blocked or
+refused, or when no open node has history. A node held by a rule or a pause
+shows `blocked by <rule>` in place of its duration once it has enough history.
 
 Reading creates no job directory, writes nothing into one and takes no ledger
 or job lock (the ledger's liveness probe only tries each entry's `.lock`).
@@ -1044,14 +1051,18 @@ next refresh. blut-web serves `GET /api/queue` (the JSON, or the view frame
 with `format=text`, without restricted tenants) and a `/queue` page that
 polls it. Both are read-only; web writes are deferred.
 
-## 18. Behaviour changes in the foundation
+## 18. Behaviour changes without a `broker.toml`
 
-With no `broker.toml`, no new flag and no new TOML field, four things change:
+With no `broker.toml`, no new flag and no new TOML field, these change from
+`0.3.0-alpha.1`:
 
-- status lines gain `at_ms`;
+- every status line carries `at_ms`, and `stage_skipped` names the cache tier;
 - `blut::cli::run_from` returns an error with exit code 2 on a usage error
   instead of exiting the process;
-- `plan run` exits 75 when a node is not admitted within `--wait` (nothing
-  can produce that yet);
-- `blut jobs` may show `queued` or `paused` for a live job (nothing produces
-  either yet).
+- a `plan run` job also records `planspec.json` and `launch.json`,
+  `provenance.json` records the launch's `repo`, and the `driver` record ends
+  in `boot=<boot id>`;
+- `blut jobs` shows `paused` for a job `blut pause` holds;
+- in-process admission takes every permit a node needs at once or none;
+- a corrupt cache entry is a miss and is quarantined or deleted;
+- `blut run` is a built-in subcommand.
