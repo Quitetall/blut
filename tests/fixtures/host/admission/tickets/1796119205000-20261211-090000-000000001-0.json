@@ -1,0 +1,14 @@
+{
+  "schema": "blut.ledger.ticket/v1",
+  "job_id": "20261211-090000-000000001",
+  "node_idx": 0,
+  "stage": "command",
+  "class": "ci",
+  "needs": {
+    "cpu_millis": 2000
+  },
+  "enqueued_ms": 1796119205000,
+  "pid": 4242,
+  "boot_id": "host-show-boot",
+  "host": "fixture-host"
+}

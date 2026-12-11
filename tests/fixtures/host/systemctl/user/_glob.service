@@ -1,0 +1,41 @@
+Id=lq-optimum-cmp.service
+Description=[systemd-run] /home/owner/scratch/optall.sh
+ActiveState=active
+Transient=yes
+Slice=app.slice
+MemoryCurrent=858841088
+
+Id=run-p1607548-i18320373.service
+Description=[systemd-run] /usr/bin/python3 scripts/check-goldens.py
+ActiveState=failed
+Transient=yes
+Slice=app.slice
+MemoryCurrent=[not set]
+
+Id=sccache.service
+Description=sccache compile cache server (shared by all cargo builds)
+ActiveState=active
+Transient=no
+Slice=ci.slice
+MemoryCurrent=2449801216
+
+Id=ci-ext-gate3.service
+Description=[systemd-run] /home/owner/.local/bin/ci-ext gate3
+ActiveState=active
+Transient=yes
+Slice=app.slice
+MemoryCurrent=3221225472
+
+Id=app-io.missioncenter.MissionCenter@a86bf80d9dd041c19c1d49b48bd41226.service
+Description=Mission Center
+ActiveState=active
+Transient=yes
+Slice=app.slice
+MemoryCurrent=322461696
+
+Id=hpr-quiet-confirm.service
+Description=[systemd-run] /usr/bin/python3 /tmp/hpr-yellow-gate/quiet_confirm.py
+ActiveState=active
+Transient=yes
+Slice=app.slice
+MemoryCurrent=6356992
