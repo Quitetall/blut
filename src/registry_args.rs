@@ -5,7 +5,13 @@
 //! Resolution is recursive across JSON objects/arrays and exact-scheme only:
 //! ordinary strings are byte-for-byte unchanged. Dataset handles become a
 //! hash-verified local path, model handles become their immutable checkpoint
-//! hash, and experiment handles become the tenant-scoped run id.
+//! hash, `model-path://` handles become the directory that checkpoint is in on
+//! this host, and experiment handles become the tenant-scoped run id.
+//!
+//! The reserved aliases of experiments (`champion`, `arm.<arm>[.s<seed>]`)
+//! also record how far the checkpoint had come, and an arm's checkpoint
+//! without a verdict is refused when its experiment sets
+//! `use_policy.allow_unverified = false`.
 //!
 //! # Why resolution is also REPORTED, not just applied
 //!
@@ -43,8 +49,7 @@ pub struct ResolvedHandles {
     /// Dataset bindings, each carrying the digest that was re-verified.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub datasets: Vec<DatasetResolution>,
-    /// Model bindings. No resolver fills them in yet (EX-alias-core does), so
-    /// an empty list does not mean the args name no model.
+    /// Model bindings: every `model://` and `model-path://` handle.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelResolution>,
 }
@@ -295,15 +300,22 @@ fn resolve_string(
         handles.push_dataset(resolved);
         return Ok(serde_json::Value::String(path));
     }
-    if value.starts_with("model://") {
+    let as_path = value.starts_with("model-path://");
+    if as_path || value.starts_with("model://") {
         let conn = models.ok_or_else(|| TrainError::other("model registry unavailable"))?;
         if tenant.is_restricted() && launch_target != LaunchTarget::Local {
             return Err(TrainError::other(format!(
                 "model resolve refused: Restricted model handle {value} must stay node-local"
             )));
         }
-        let (name, alias) = crate::model_registry::parse_model_uri(&value).ok_or_else(|| {
-            TrainError::other(format!("not a `model://<name>@<alias>` URI: {value}"))
+        let parsed = if as_path {
+            crate::model_registry::parse_model_path_uri(&value)
+        } else {
+            crate::model_registry::parse_model_uri(&value)
+        };
+        let (name, alias) = parsed.ok_or_else(|| {
+            let scheme = if as_path { "model-path" } else { "model" };
+            TrainError::other(format!("not a `{scheme}://<name>@<alias>` URI: {value}"))
         })?;
         let tenant_key = tenant.to_string();
         let hash = crate::model_registry::resolve_pointer(conn, &tenant_key, name, alias)?
@@ -312,7 +324,17 @@ fn resolve_string(
                     "unresolved model handle {value} for tenant '{tenant}'"
                 ))
             })?;
-        return Ok(serde_json::Value::String(hash));
+        let status = experiment_alias_status(conn, &tenant_key, name, alias, &hash, &value)?;
+        let resolved = if as_path {
+            checkpoint_location(conn, &hash, &value)?
+        } else {
+            hash.clone()
+        };
+        handles.push_model(
+            ModelResolution::new(tenant_key, name, alias, hash)
+                .with_status(status.map(|status| status.to_string())),
+        );
+        return Ok(serde_json::Value::String(resolved));
     }
     if value.starts_with("experiment://") {
         let db = lineage.ok_or_else(|| TrainError::other("lineage registry unavailable"))?;
@@ -320,6 +342,122 @@ fn resolve_string(
         return Ok(serde_json::Value::String(run.job_id));
     }
     Ok(serde_json::Value::String(value))
+}
+
+/// For a reserved alias of an experiment, how far checkpoint `hash` has come;
+/// `None` for any other alias. An arm's checkpoint without a verdict is
+/// refused when the experiment that owns the model name sets
+/// `use_policy.allow_unverified = false`.
+fn experiment_alias_status(
+    conn: &Connection,
+    tenant: &str,
+    name: &str,
+    alias: &str,
+    hash: &str,
+    value: &str,
+) -> Result<Option<crate::exp::aliases::ModelStatus>> {
+    use crate::model_registry::AliasClass;
+    // An alias under `arm.` that is not an arm alias was made by an older
+    // binary; it resolves as an open alias, as it always did.
+    let Ok(class) = crate::model_registry::classify_alias(alias, &[]) else {
+        return Ok(None);
+    };
+    if !class.is_reserved() {
+        return Ok(None);
+    }
+    let ledger =
+        crate::exp::ledger::ExpLedger::at(crate::exp::ledger::ExpLedger::default_path()?).read()?;
+    let status = crate::exp::aliases::model_status(conn, &ledger, hash)?;
+    if matches!(class, AliasClass::Arm { .. }) && !status.is_verified() {
+        let (experiment, policy) = use_policy(conn, &ledger, tenant, name)?;
+        if !policy.allow_unverified {
+            return Err(TrainError::other(format!(
+                "model resolve refused: {value} is {hash}, which has no verdict yet \
+                 ({status}), and experiment '{experiment}' sets \
+                 use_policy.allow_unverified = false"
+            )));
+        }
+    }
+    Ok(Some(status))
+}
+
+/// The use policy of the experiment that owns model `name`: the
+/// `[use_policy]` table of the `experiment.toml` its newest declaration was
+/// read from. The default (anything may be used) when no experiment owns the
+/// name or none was declared; an error, failing closed, when the file cannot
+/// be read.
+fn use_policy(
+    conn: &Connection,
+    ledger: &crate::exp::ledger::ExpLedgerRead,
+    tenant: &str,
+    name: &str,
+) -> Result<(String, blut_types::experiment::UsePolicy)> {
+    use blut_types::experiment::{ExpRecord, UsePolicy};
+    let Some(owner) = crate::model_registry::name_owner(conn, tenant, name)? else {
+        return Ok((String::new(), UsePolicy::default()));
+    };
+    let declared = ledger.records.iter().rev().find_map(|record| match record {
+        ExpRecord::ExperimentDeclared(d)
+            if d.tenant == tenant && d.experiment == owner && !d.spec_dir.is_empty() =>
+        {
+            Some(d)
+        }
+        _ => None,
+    });
+    let Some(declared) = declared else {
+        return Ok((owner, UsePolicy::default()));
+    };
+    /// Only the table this reads; the rest of the file is the spec loader's.
+    #[derive(Deserialize)]
+    struct UseTable {
+        #[serde(default)]
+        use_policy: UsePolicy,
+    }
+    let path = std::path::Path::new(&declared.spec_dir).join("experiment.toml");
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        TrainError::other(format!(
+            "model resolve refused: the use policy of experiment '{owner}' is in {}, which \
+             cannot be read: {e}",
+            path.display()
+        ))
+    })?;
+    let table: UseTable = toml::from_str(&text).map_err(|e| {
+        TrainError::other(format!(
+            "model resolve refused: the use policy in {} does not parse: {e}",
+            path.display()
+        ))
+    })?;
+    Ok((owner, table.use_policy))
+}
+
+/// Where checkpoint `hash` is on this host: the location of its first origin
+/// recorded on this host (or on no named host) that exists. Fails closed,
+/// naming the hosts it is on, when there is none.
+fn checkpoint_location(conn: &Connection, hash: &str, value: &str) -> Result<String> {
+    let here = crate::host_identity::hostname();
+    let mut elsewhere = Vec::new();
+    for origin in crate::model_registry::origins(conn, hash)? {
+        let Some(location) = origin.location else {
+            continue;
+        };
+        let host = origin.host.unwrap_or_else(|| here.clone());
+        if host == here && std::path::Path::new(&location).exists() {
+            return Ok(location);
+        }
+        let gone = if host == here { ", which is gone" } else { "" };
+        elsewhere.push(format!("{location} on {host}{gone}"));
+    }
+    if elsewhere.is_empty() {
+        return Err(TrainError::other(format!(
+            "model-path resolve refused: {value} is {hash}, which has no recorded location \
+             (a checkpoint registered by hash); use model:// instead"
+        )));
+    }
+    Err(TrainError::other(format!(
+        "model-path resolve refused: {value} is {hash}, which is not on this host ({here}); \
+         it was recorded at {}",
+        elsewhere.join(", ")
+    )))
 }
 
 /// True when `raw` names any registry handle (`dataset://`, a model
@@ -347,7 +485,7 @@ impl Needed {
         match value {
             serde_json::Value::String(value) => {
                 self.dataset |= value.starts_with("dataset://");
-                self.model |= value.starts_with("model://");
+                self.model |= value.starts_with("model://") || value.starts_with("model-path://");
                 self.experiment |= value.starts_with("experiment://");
             }
             serde_json::Value::Array(values) => {
