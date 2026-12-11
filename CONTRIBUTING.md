@@ -118,7 +118,8 @@ Linux+systemd answer matters — it changes which code path ran.
 
 ## License of contributions
 
-`blut` is licensed under **AGPL-3.0-or-later**. By submitting a contribution
+`blut` is licensed under **AGPL-3.0-or-later**, and the Python SDK in `sdk/`
+under **Apache-2.0**. By submitting a contribution
 you agree it is licensed under those same terms. Because the project also
 offers a commercial license, contributions require signing this repository's
 [`CLA.md`](CLA.md) before they can be merged.

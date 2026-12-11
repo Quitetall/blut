@@ -380,7 +380,9 @@ asserted.
 
 ## License
 
-[GNU AGPL-3.0-or-later](LICENSE). BLUT is free software.
+[GNU AGPL-3.0-or-later](LICENSE). BLUT is free software. The Python SDK in
+[`sdk/`](sdk/) is [Apache-2.0](sdk/LICENSE), because you import it into your own
+code.
 
 Note the AGPL's **network clause** (§13): if you run a modified version of BLUT
 as a network-accessible service, you must offer that service's users the

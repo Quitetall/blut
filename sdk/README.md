@@ -142,3 +142,9 @@ cargo build --release --manifest-path ../crates/blut-dsl/Cargo.toml
     src/blut_sdk/tests/fixtures/parity_graph.star --args '{"corpus":"tuh"}' \
     > src/blut_sdk/tests/fixtures/parity_graph.json
 ```
+
+## License
+
+Apache-2.0 ([LICENSE](LICENSE)), so importing the SDK puts no copyleft terms on
+your training code. The `blut` engine it talks to is a separate program under
+AGPL-3.0-or-later.
