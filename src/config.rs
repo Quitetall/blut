@@ -13,7 +13,7 @@ pub mod hydra;
 pub mod k8s;
 pub(crate) mod k8s_cluster;
 pub mod launcher;
-pub(crate) mod overlay;
+pub mod overlay;
 pub mod partition;
 pub mod sweep;
 pub mod sweep_index;
@@ -102,7 +102,7 @@ pub fn compose(
 /// interpolations. Deferred post-1.0: add a `hydra` interpolation resolve pass
 /// pre-freeze; note this affects fingerprint reproducibility for
 /// interpolation-heavy configs.
-fn config_to_json(v: &ConfigValue) -> serde_json::Value {
+pub(crate) fn config_to_json(v: &ConfigValue) -> serde_json::Value {
     use serde_json::Value;
     match v {
         ConfigValue::Null => Value::Null,
