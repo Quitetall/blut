@@ -1106,6 +1106,18 @@ verdict records, and nothing else yet.
 
 ### EX-stats
 
+The `blut-stats` crate (no I/O, no clock, no environment; the same bits on every
+platform):
+
+| Item | Role |
+|---|---|
+| `blut_stats::evaluate(set, champion, challenger, declared_comparability, look) -> Result<Evaluation, StatsError>` | The comparison. `Evaluation {metrics, seeds, decision, level, family_size, alpha_effective, rng_seed, resamples, consumes_look, notes}`; an error only when nothing can be compared (a bad policy, a seed or a champion config seed listed twice) |
+| `blut_stats::{SeedEvidence, SeedOutcome, ArmEvidence, ChampionEvidence}` | What it compares: each seed's outcome (`scored`, `early_stopped`, `diverged`, `missing`), scorecard and item tables; the arm's declared seeds, `control` and `family_size`; the champion's checkpoint and one seed per (config fingerprint, seed) |
+| `blut_stats::ItemTable::parse_jsonl` | An items file, checked: sorted unique ids, finite numbers, no negative weight |
+| `blut_stats::seed_permutation(a, b, Alternative, resamples, seed)` | The seed-level permutation test on its own, for `ledger compare` |
+| `blut_stats::{paired, seeds, holm, bootstrap, needs, normal, rng, special}` | The parts: the paired sign-flip test, the seed test, Holm, intervals, sample sizes, the normal distribution, the random streams and the `libm` wrappers |
+| `blut_stats::ALGO` | `blut.exp.stats/v1`. Any change to a number it returns bumps it (conflict rule 17) |
+
 ### EX-overlay
 
 | Item | Role |
@@ -1213,6 +1225,16 @@ adds to its own block.
 | `blut host show / setup / presence`, `blut queue tick / install-tick / simulate / trace export / prune-jobs` | Hidden; each says `not implemented in this build (<package>)` |
 <!-- SCH-FND:end -->
 
+<!-- S1a-class-props:begin -->
+### S1a-class-props: per-class unit properties
+
+| Item | Role |
+|---|---|
+| `containment::CapSpec::{cpu_idle, oom_score_adjust, oom_policy}` and `with_cpu_idle`, `with_oom_score_adjust`, `with_oom_policy` | `CPUWeight=idle`, `OOMScoreAdjust=` (0..=1000), `OOMPolicy=`; rendered by the `systemd` backend only. A memory knob of `u64::MAX` is `infinity` |
+| `containment::node_caps::apply_node_scope` (now public) | The caps of a node: the launcher's, then `[queue.class.<class>]`, then the node's needs, per backend kind |
+| `containment::node_caps::IDLE_EXCEPT_WEIGHT` | 100: the weight of a node `idle_except` keeps off idle when the launcher gives it none |
+<!-- S1a-class-props:end -->
+
 <!-- S1b-host-show:begin -->
 ### S1b-host-show: `blut host show`
 
@@ -1223,6 +1245,18 @@ adds to its own block.
 | `blut.install-manifest/v1` | `$XDG_STATE_HOME/blut/install-manifest.json`: `binaries[]` of `{name, path, sha256, …}`, written by the H packages, read by `host show` |
 | `$BLUT_SYSFS_ROOT` | Test seam: stands for `/sys`, in `blut host show` only |
 <!-- S1b-host-show:end -->
+
+<!-- S2b-presence-state:begin -->
+### S2b-presence-state: presence and its admission envelope
+
+| Item | Role |
+|---|---|
+| `config::broker::presence::PresenceConfig` | The typed `[presence]`: `tick_secs`, `away_idle_secs`, `busy_idle_secs`, `lock_away_secs`, `confirm_ticks`, `no_session`, `remote_is_present`, `present_if`, `pressure`, `present`, `away`, `freeze`; `is_enabled` (any key), `profile(state)` (away, else present), `from_toml` |
+| `config::broker::presence::{PresenceProfile, PressureConfig, PressureSignal, PresentIf, GpuHold, FreezeConfig, NoSession}` | `[presence.profiles.present\|away]` (`classes`, `cpu`, `ram`, `gpu`, `gpu_hold`, per-class sub-caps), `[presence.pressure]` (session CPU PSI only), `[presence.freeze]` (`batch` only, no `on_overdue`) |
+| `QueueSnapshot.presence` | Filled from `presence.json` and `presence_override.json` when `[presence]` is configured, read-only |
+| `HoldKind::Presence` holds `presence.cpu`, `presence.ram`, `presence.gpu` | The ledger's envelope: classes over the profile's caps wait, keeping their place and reserving nothing |
+| `blut host presence show [--explain] [--json] [--readings FILE]`, `set present\|away --for DUR [--reason TEXT]`, `clear` | Hidden. `--explain --json` output replays as a readings file; `--for` is required and at most 24h |
+<!-- S2b-presence-state:end -->
 
 ## Dataset sources and licences (`dataset_sources`)
 

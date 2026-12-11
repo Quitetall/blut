@@ -1,0 +1,985 @@
+{
+  "algo": "blut.exp.stats/v1",
+  "cases": [
+    {
+      "case": "checkpoint_exact_12_items",
+      "evaluation": {
+        "alpha_effective": 0.05,
+        "consumes_look": true,
+        "decision": {
+          "indeterminate": {
+            "needs": {
+              "items": 280
+            }
+          }
+        },
+        "family_size": 1,
+        "level": "checkpoint",
+        "metrics": [
+          {
+            "challenger": 0.6231958762886598,
+            "champion": 0.48195876288659784,
+            "ci": {
+              "hi": 0.1412371134020619,
+              "level": 0.9,
+              "lo": 0.1412371134020618
+            },
+            "delta": 0.14123711340206196,
+            "direction": "maximize",
+            "improvement": 0.14123711340206196,
+            "method": {
+              "paired_sign_flip": {
+                "clustered": false,
+                "exact": true,
+                "units": 12
+              }
+            },
+            "metric": "acc",
+            "min_achievable_p": 0.000244140625,
+            "min_effect": 0.02,
+            "n_units": 12,
+            "outcome": "win",
+            "p_better_adj": 0.000244140625,
+            "p_better_raw": 0.000244140625,
+            "p_within_lower": 0.000244140625,
+            "p_within_upper": 1.0,
+            "p_worse_adj": 1.0,
+            "role": "target",
+            "unit": "points"
+          },
+          {
+            "challenger": 0.8810996563573884,
+            "champion": 0.92319587628866,
+            "ci": {
+              "hi": 0.04123711340206187,
+              "level": 0.9,
+              "lo": -0.2087628865979382
+            },
+            "delta": -0.04209621993127155,
+            "direction": "maximize",
+            "improvement": -0.04209621993127155,
+            "method": {
+              "paired_sign_flip": {
+                "clustered": false,
+                "exact": true,
+                "units": 12
+              }
+            },
+            "metric": "safe",
+            "min_achievable_p": 0.000244140625,
+            "n_units": 12,
+            "outcome": "indeterminate",
+            "p_noninferior": 0.497314453125,
+            "p_worse_adj": 0.5029296875,
+            "role": "guardrail"
+          },
+          {
+            "challenger": 2.4390034364261166,
+            "champion": 2.9810996563573884,
+            "ci": {
+              "hi": 0.7087628865979382,
+              "level": 0.9,
+              "lo": 0.45876288659793807
+            },
+            "delta": -0.5420962199312718,
+            "direction": "minimize",
+            "improvement": 0.5420962199312718,
+            "method": {
+              "not_tested": {
+                "reason": "reported, not tested"
+              }
+            },
+            "metric": "time",
+            "n_units": 12,
+            "outcome": "reported",
+            "role": "cost"
+          }
+        ],
+        "resamples": 999,
+        "rng_seed": 4777287125162283057,
+        "seeds": [
+          {
+            "outcome": "completed",
+            "seed": 1,
+            "seed_index": 0
+          }
+        ]
+      }
+    },
+    {
+      "case": "checkpoint_monte_carlo_production_resamples",
+      "evaluation": {
+        "alpha_effective": 0.05,
+        "consumes_look": true,
+        "decision": {
+          "indeterminate": {
+            "needs": {
+              "items": 420
+            }
+          }
+        },
+        "family_size": 1,
+        "level": "checkpoint",
+        "metrics": [
+          {
+            "challenger": 0.6006185567010308,
+            "champion": 0.479381443298969,
+            "ci": {
+              "hi": 0.1412371134020619,
+              "level": 0.9,
+              "lo": 0.08123711340206181
+            },
+            "delta": 0.12123711340206184,
+            "direction": "maximize",
+            "improvement": 0.12123711340206184,
+            "method": {
+              "paired_sign_flip": {
+                "clustered": false,
+                "exact": false,
+                "units": 50
+              }
+            },
+            "metric": "acc",
+            "min_achievable_p": 0.0001,
+            "min_effect": 0.02,
+            "n_units": 50,
+            "outcome": "win",
+            "p_better_adj": 0.0001,
+            "p_better_raw": 0.0001,
+            "p_within_lower": 0.0001,
+            "p_within_upper": 1.0,
+            "p_worse_adj": 1.0,
+            "role": "target",
+            "unit": "points"
+          },
+          {
+            "challenger": 0.8918556701030927,
+            "champion": 0.900618556701031,
+            "ci": {
+              "hi": 0.03123711340206186,
+              "level": 0.9,
+              "lo": -0.048762886597938176
+            },
+            "delta": -0.008762886597938224,
+            "direction": "maximize",
+            "improvement": -0.008762886597938224,
+            "method": {
+              "paired_sign_flip": {
+                "clustered": false,
+                "exact": false,
+                "units": 50
+              }
+            },
+            "metric": "safe",
+            "min_achievable_p": 0.0001,
+            "n_units": 50,
+            "outcome": "indeterminate",
+            "p_noninferior": 0.0882,
+            "p_worse_adj": 0.9119,
+            "role": "guardrail"
+          },
+          {
+            "challenger": 3.4030927835051545,
+            "champion": 3.001855670103093,
+            "ci": {
+              "hi": -0.36123711340206155,
+              "level": 0.9,
+              "lo": -0.44123711340206156
+            },
+            "delta": 0.4012371134020616,
+            "direction": "minimize",
+            "improvement": -0.4012371134020616,
+            "method": {
+              "not_tested": {
+                "reason": "reported, not tested"
+              }
+            },
+            "metric": "time",
+            "n_units": 50,
+            "outcome": "reported",
+            "role": "cost"
+          }
+        ],
+        "resamples": 9999,
+        "rng_seed": 4777287125162283057,
+        "seeds": [
+          {
+            "outcome": "completed",
+            "seed": 1,
+            "seed_index": 0
+          }
+        ]
+      }
+    },
+    {
+      "case": "checkpoint_clustered",
+      "evaluation": {
+        "alpha_effective": 0.05,
+        "consumes_look": true,
+        "decision": "promote",
+        "family_size": 1,
+        "level": "checkpoint",
+        "metrics": [
+          {
+            "challenger": 0.5422680412371135,
+            "champion": 0.4885309278350515,
+            "ci": {
+              "hi": 0.07873711340206195,
+              "level": 0.9,
+              "lo": 0.01623711340206191
+            },
+            "delta": 0.053737113402062,
+            "direction": "maximize",
+            "improvement": 0.053737113402062,
+            "method": {
+              "paired_sign_flip": {
+                "clustered": true,
+                "exact": false,
+                "units": 40
+              }
+            },
+            "metric": "acc",
+            "min_achievable_p": 0.001,
+            "min_effect": 0.02,
+            "n_units": 80,
+            "outcome": "win",
+            "p_better_adj": 0.004,
+            "p_better_raw": 0.004,
+            "p_within_lower": 0.001,
+            "p_within_upper": 0.948,
+            "p_worse_adj": 0.997,
+            "role": "target",
+            "unit": "points"
+          },
+          {
+            "challenger": 0.8960051546391752,
+            "champion": 0.8922680412371132,
+            "ci": {
+              "hi": 0.028737113402061875,
+              "level": 0.9,
+              "lo": -0.03376288659793815
+            },
+            "delta": 0.0037371134020619534,
+            "direction": "maximize",
+            "improvement": 0.0037371134020619534,
+            "method": {
+              "paired_sign_flip": {
+                "clustered": true,
+                "exact": false,
+                "units": 40
+              }
+            },
+            "metric": "safe",
+            "min_achievable_p": 0.001,
+            "n_units": 80,
+            "outcome": "pass",
+            "p_noninferior": 0.009,
+            "p_worse_adj": 0.992,
+            "role": "guardrail"
+          },
+          {
+            "challenger": 2.987242268041237,
+            "champion": 2.9960051546391755,
+            "ci": {
+              "hi": 0.0462628865979382,
+              "level": 0.9,
+              "lo": -0.028737113402061865
+            },
+            "delta": -0.008762886597938557,
+            "direction": "minimize",
+            "improvement": 0.008762886597938557,
+            "method": {
+              "not_tested": {
+                "reason": "reported, not tested"
+              }
+            },
+            "metric": "time",
+            "n_units": 80,
+            "outcome": "reported",
+            "role": "cost"
+          }
+        ],
+        "resamples": 999,
+        "rng_seed": 4777287125162283057,
+        "seeds": [
+          {
+            "outcome": "completed",
+            "seed": 1,
+            "seed_index": 0
+          }
+        ]
+      }
+    },
+    {
+      "case": "checkpoint_weighted_mean",
+      "evaluation": {
+        "alpha_effective": 0.05,
+        "consumes_look": true,
+        "decision": "promote",
+        "family_size": 1,
+        "level": "checkpoint",
+        "metrics": [
+          {
+            "challenger": 1.8711340206185565,
+            "champion": 1.9711340206185566,
+            "ci": {
+              "hi": 0.1000000000000001,
+              "level": 0.9,
+              "lo": 0.09999999999999996
+            },
+            "delta": -0.10000000000000009,
+            "direction": "minimize",
+            "improvement": 0.10000000000000009,
+            "method": {
+              "paired_sign_flip": {
+                "clustered": false,
+                "exact": false,
+                "units": 24
+              }
+            },
+            "metric": "nll",
+            "min_achievable_p": 0.001,
+            "n_units": 24,
+            "outcome": "win",
+            "p_better_adj": 0.001,
+            "p_better_raw": 0.001,
+            "p_within_lower": 0.001,
+            "p_within_upper": 1.0,
+            "p_worse_adj": 1.0,
+            "role": "target"
+          }
+        ],
+        "resamples": 999,
+        "rng_seed": 4777287125162283057,
+        "seeds": [
+          {
+            "outcome": "completed",
+            "seed": 1,
+            "seed_index": 0
+          }
+        ]
+      }
+    },
+    {
+      "case": "checkpoint_indeterminate_needs_items",
+      "evaluation": {
+        "alpha_effective": 0.05,
+        "consumes_look": true,
+        "decision": {
+          "indeterminate": {
+            "needs": {
+              "items": 53
+            }
+          }
+        },
+        "family_size": 1,
+        "level": "checkpoint",
+        "metrics": [
+          {
+            "challenger": 0.49498281786941584,
+            "champion": 0.48659793814432983,
+            "ci": {
+              "hi": 0.020893470790378,
+              "level": 0.9,
+              "lo": -0.0032646048109965706
+            },
+            "delta": 0.008384879725086003,
+            "direction": "maximize",
+            "improvement": 0.008384879725086003,
+            "method": {
+              "paired_sign_flip": {
+                "clustered": false,
+                "exact": false,
+                "units": 60
+              }
+            },
+            "metric": "acc",
+            "min_achievable_p": 0.001,
+            "min_effect": 0.02,
+            "n_units": 60,
+            "outcome": "indeterminate",
+            "p_better_adj": 0.144,
+            "p_better_raw": 0.144,
+            "p_within_lower": 0.001,
+            "p_within_upper": 0.061,
+            "p_worse_adj": 0.857,
+            "role": "target"
+          }
+        ],
+        "resamples": 999,
+        "rng_seed": 4777287125162283057,
+        "seeds": [
+          {
+            "outcome": "completed",
+            "seed": 1,
+            "seed_index": 0
+          }
+        ]
+      }
+    },
+    {
+      "case": "checkpoint_each_seed_family_of_4",
+      "evaluation": {
+        "alpha_effective": 0.0125,
+        "consumes_look": true,
+        "decision": {
+          "indeterminate": {
+            "needs": {
+              "items": 1802
+            }
+          }
+        },
+        "family_size": 4,
+        "level": "checkpoint",
+        "metrics": [
+          {
+            "challenger": 0.58840206185567,
+            "champion": 0.4721649484536082,
+            "ci": {
+              "hi": 0.1412371134020619,
+              "level": 0.975,
+              "lo": 0.04123711340206182
+            },
+            "delta": 0.11623711340206183,
+            "direction": "maximize",
+            "improvement": 0.11623711340206183,
+            "method": {
+              "paired_sign_flip": {
+                "clustered": false,
+                "exact": false,
+                "units": 40
+              }
+            },
+            "metric": "acc",
+            "min_achievable_p": 0.001,
+            "min_effect": 0.02,
+            "n_units": 40,
+            "outcome": "win",
+            "p_better_adj": 0.001,
+            "p_better_raw": 0.001,
+            "p_within_lower": 0.001,
+            "p_within_upper": 1.0,
+            "p_worse_adj": 1.0,
+            "role": "target",
+            "unit": "points"
+          },
+          {
+            "challenger": 0.904639175257732,
+            "champion": 0.8884020618556703,
+            "ci": {
+              "hi": 0.04123711340206189,
+              "level": 0.975,
+              "lo": -0.05876288659793818
+            },
+            "delta": 0.016237113402061687,
+            "direction": "maximize",
+            "improvement": 0.016237113402061687,
+            "method": {
+              "paired_sign_flip": {
+                "clustered": false,
+                "exact": false,
+                "units": 40
+              }
+            },
+            "metric": "safe",
+            "min_achievable_p": 0.001,
+            "n_units": 40,
+            "outcome": "indeterminate",
+            "p_noninferior": 0.114,
+            "p_worse_adj": 0.887,
+            "role": "guardrail"
+          },
+          {
+            "challenger": 3.195876288659794,
+            "champion": 3.004639175257732,
+            "ci": {
+              "hi": -0.11623711340206193,
+              "level": 0.975,
+              "lo": -0.24123711340206216
+            },
+            "delta": 0.19123711340206206,
+            "direction": "minimize",
+            "improvement": -0.19123711340206206,
+            "method": {
+              "not_tested": {
+                "reason": "reported, not tested"
+              }
+            },
+            "metric": "time",
+            "n_units": 40,
+            "outcome": "reported",
+            "role": "cost"
+          }
+        ],
+        "notes": [
+          "each_seed: seed 2: acc win, safe indeterminate"
+        ],
+        "resamples": 999,
+        "rng_seed": 4777287125162283057,
+        "seeds": [
+          {
+            "outcome": "completed",
+            "seed": 1,
+            "seed_index": 0
+          },
+          {
+            "outcome": "completed",
+            "seed": 2,
+            "seed_index": 1
+          }
+        ]
+      }
+    },
+    {
+      "case": "config_exact_4_against_4",
+      "evaluation": {
+        "alpha_effective": 0.05,
+        "consumes_look": true,
+        "decision": "promote",
+        "family_size": 1,
+        "level": "config",
+        "metrics": [
+          {
+            "challenger": 0.680979381443299,
+            "champion": 0.48605670103092785,
+            "delta": 0.1949226804123711,
+            "direction": "maximize",
+            "improvement": 0.1949226804123711,
+            "method": {
+              "seed_permutation": {
+                "exact": true,
+                "n_challenger": 4,
+                "n_champion": 4
+              }
+            },
+            "metric": "acc",
+            "min_achievable_p": 0.014285714285714285,
+            "min_effect": 0.02,
+            "n_units": 10,
+            "outcome": "win",
+            "p_better_adj": 0.014285714285714285,
+            "p_better_raw": 0.014285714285714285,
+            "p_within_lower": 0.014285714285714285,
+            "p_within_upper": 1.0,
+            "p_worse_adj": 1.0,
+            "role": "target",
+            "unit": "points"
+          },
+          {
+            "challenger": 0.8972164948453609,
+            "champion": 0.9022938144329897,
+            "delta": -0.0050773195876288035,
+            "direction": "maximize",
+            "improvement": -0.0050773195876288035,
+            "method": {
+              "seed_permutation": {
+                "exact": true,
+                "n_challenger": 4,
+                "n_champion": 4
+              }
+            },
+            "metric": "safe",
+            "min_achievable_p": 0.014285714285714285,
+            "n_units": 10,
+            "outcome": "pass",
+            "p_noninferior": 0.02857142857142857,
+            "p_worse_adj": 0.9857142857142858,
+            "role": "guardrail"
+          },
+          {
+            "challenger": 3.013453608247423,
+            "champion": 2.9935309278350517,
+            "delta": 0.019922680412371108,
+            "direction": "minimize",
+            "improvement": -0.019922680412371108,
+            "method": {
+              "not_tested": {
+                "reason": "reported, not tested"
+              }
+            },
+            "metric": "time",
+            "n_units": 10,
+            "outcome": "reported",
+            "role": "cost"
+          }
+        ],
+        "notes": [
+          "no interval over fewer than 8 seeds a side: a bootstrap over so few seeds is far too narrow"
+        ],
+        "resamples": 999,
+        "rng_seed": 4777287125162283057,
+        "seeds": [
+          {
+            "outcome": "completed",
+            "seed": 100,
+            "seed_index": 0
+          },
+          {
+            "outcome": "completed",
+            "seed": 101,
+            "seed_index": 1
+          },
+          {
+            "outcome": "completed",
+            "seed": 102,
+            "seed_index": 2
+          },
+          {
+            "outcome": "completed",
+            "seed": 103,
+            "seed_index": 3
+          }
+        ]
+      }
+    },
+    {
+      "case": "config_monte_carlo_13_against_13_with_interval",
+      "evaluation": {
+        "alpha_effective": 0.05,
+        "consumes_look": true,
+        "decision": "promote",
+        "family_size": 1,
+        "level": "config",
+        "metrics": [
+          {
+            "challenger": 0.5476566217287867,
+            "champion": 0.505618556701031,
+            "ci": {
+              "hi": 0.07256145915939732,
+              "level": 0.9,
+              "lo": 0.012228390166534653
+            },
+            "delta": 0.042038065027755755,
+            "direction": "maximize",
+            "improvement": 0.042038065027755755,
+            "method": {
+              "seed_permutation": {
+                "exact": false,
+                "n_challenger": 13,
+                "n_champion": 13
+              }
+            },
+            "metric": "acc",
+            "min_achievable_p": 0.001,
+            "min_effect": 0.02,
+            "n_units": 10,
+            "outcome": "win",
+            "p_better_adj": 0.013,
+            "p_better_raw": 0.013,
+            "p_within_lower": 0.003,
+            "p_within_upper": 0.89,
+            "p_worse_adj": 0.988,
+            "role": "target",
+            "unit": "points"
+          },
+          {
+            "challenger": 0.90043219666931,
+            "champion": 0.9083941316415542,
+            "ci": {
+              "hi": 0.019730372720063394,
+              "level": 0.9,
+              "lo": -0.03635210150674062
+            },
+            "delta": -0.007961934972244289,
+            "direction": "maximize",
+            "improvement": -0.007961934972244289,
+            "method": {
+              "seed_permutation": {
+                "exact": false,
+                "n_challenger": 13,
+                "n_champion": 13
+              }
+            },
+            "metric": "safe",
+            "min_achievable_p": 0.001,
+            "n_units": 10,
+            "outcome": "pass",
+            "p_noninferior": 0.015,
+            "p_worse_adj": 0.986,
+            "role": "guardrail"
+          },
+          {
+            "challenger": 3.003207771609834,
+            "champion": 3.0034773988897707,
+            "ci": {
+              "hi": 0.026875495638383207,
+              "level": 0.9,
+              "lo": -0.026336241078508404
+            },
+            "delta": -0.00026962727993673496,
+            "direction": "minimize",
+            "improvement": 0.00026962727993673496,
+            "method": {
+              "not_tested": {
+                "reason": "reported, not tested"
+              }
+            },
+            "metric": "time",
+            "n_units": 10,
+            "outcome": "reported",
+            "role": "cost"
+          }
+        ],
+        "resamples": 999,
+        "rng_seed": 4777287125162283057,
+        "seeds": [
+          {
+            "outcome": "completed",
+            "seed": 100,
+            "seed_index": 0
+          },
+          {
+            "outcome": "completed",
+            "seed": 101,
+            "seed_index": 1
+          },
+          {
+            "outcome": "completed",
+            "seed": 102,
+            "seed_index": 2
+          },
+          {
+            "outcome": "completed",
+            "seed": 103,
+            "seed_index": 3
+          },
+          {
+            "outcome": "completed",
+            "seed": 104,
+            "seed_index": 4
+          },
+          {
+            "outcome": "completed",
+            "seed": 105,
+            "seed_index": 5
+          },
+          {
+            "outcome": "completed",
+            "seed": 106,
+            "seed_index": 6
+          },
+          {
+            "outcome": "completed",
+            "seed": 107,
+            "seed_index": 7
+          },
+          {
+            "outcome": "completed",
+            "seed": 108,
+            "seed_index": 8
+          },
+          {
+            "outcome": "completed",
+            "seed": 109,
+            "seed_index": 9
+          },
+          {
+            "outcome": "completed",
+            "seed": 110,
+            "seed_index": 10
+          },
+          {
+            "outcome": "completed",
+            "seed": 111,
+            "seed_index": 11
+          },
+          {
+            "outcome": "completed",
+            "seed": 112,
+            "seed_index": 12
+          }
+        ]
+      }
+    },
+    {
+      "case": "config_replicate_the_champion",
+      "evaluation": {
+        "alpha_effective": 0.05,
+        "consumes_look": true,
+        "decision": {
+          "indeterminate": {
+            "needs": {
+              "champion_seeds": 64,
+              "note": "acc: with 3 against 2 seeds the smallest p-value is 0.1, above the level 0.05; no result can be significant; safe: with 3 against 2 seeds the smallest p-value is 0.1, above the level 0.05; no result can be significant; replicate the champion: against 2 champion seeds no number of arm seeds is enough",
+              "seeds_per_arm": 64
+            }
+          }
+        },
+        "family_size": 1,
+        "level": "config",
+        "metrics": [
+          {
+            "challenger": 0.48630584192439863,
+            "champion": 0.4658762886597938,
+            "delta": 0.020429553264604827,
+            "direction": "maximize",
+            "improvement": 0.020429553264604827,
+            "method": {
+              "seed_permutation": {
+                "exact": true,
+                "n_challenger": 3,
+                "n_champion": 2
+              }
+            },
+            "metric": "acc",
+            "min_achievable_p": 0.1,
+            "min_effect": 0.02,
+            "n_units": 10,
+            "outcome": "indeterminate",
+            "p_better_adj": 0.4,
+            "p_better_raw": 0.4,
+            "p_within_lower": 0.2,
+            "p_within_upper": 0.6,
+            "p_worse_adj": 0.7,
+            "role": "target",
+            "unit": "points"
+          },
+          {
+            "challenger": 0.8842096219931274,
+            "champion": 0.9071134020618556,
+            "delta": -0.022903780068728286,
+            "direction": "maximize",
+            "improvement": -0.022903780068728286,
+            "method": {
+              "seed_permutation": {
+                "exact": true,
+                "n_challenger": 3,
+                "n_champion": 2
+              }
+            },
+            "metric": "safe",
+            "min_achievable_p": 0.1,
+            "n_units": 10,
+            "outcome": "indeterminate",
+            "p_noninferior": 0.2,
+            "p_worse_adj": 0.9,
+            "role": "guardrail"
+          },
+          {
+            "challenger": 2.9921134020618556,
+            "champion": 2.9983505154639176,
+            "delta": -0.006237113402062011,
+            "direction": "minimize",
+            "improvement": 0.006237113402062011,
+            "method": {
+              "not_tested": {
+                "reason": "reported, not tested"
+              }
+            },
+            "metric": "time",
+            "n_units": 10,
+            "outcome": "reported",
+            "role": "cost"
+          }
+        ],
+        "notes": [
+          "no interval over fewer than 8 seeds a side: a bootstrap over so few seeds is far too narrow",
+          "acc: with 3 against 2 seeds the smallest p-value is 0.1, above the level 0.05; no result can be significant",
+          "safe: with 3 against 2 seeds the smallest p-value is 0.1, above the level 0.05; no result can be significant",
+          "replicate the champion: against 2 champion seeds no number of arm seeds is enough"
+        ],
+        "resamples": 999,
+        "rng_seed": 4777287125162283057,
+        "seeds": [
+          {
+            "outcome": "completed",
+            "seed": 100,
+            "seed_index": 0
+          },
+          {
+            "outcome": "completed",
+            "seed": 101,
+            "seed_index": 1
+          },
+          {
+            "outcome": "completed",
+            "seed": 102,
+            "seed_index": 2
+          }
+        ]
+      }
+    },
+    {
+      "case": "not_comparable_suite_and_key",
+      "evaluation": {
+        "alpha_effective": 0.05,
+        "consumes_look": false,
+        "decision": {
+          "not_comparable": {
+            "reasons": [
+              {
+                "challenger": "suite-2",
+                "champion": "suite-1",
+                "key": "suite_hash"
+              },
+              {
+                "challenger": "j2",
+                "key": "judge"
+              }
+            ]
+          }
+        },
+        "family_size": 1,
+        "level": "checkpoint",
+        "metrics": [
+          {
+            "challenger": 0.6231958762886598,
+            "champion": 0.48195876288659784,
+            "delta": 0.14123711340206196,
+            "direction": "maximize",
+            "improvement": 0.14123711340206196,
+            "method": {
+              "not_tested": {
+                "reason": "the two sides are not comparable"
+              }
+            },
+            "metric": "acc",
+            "min_effect": 0.02,
+            "outcome": "indeterminate",
+            "role": "target",
+            "unit": "points"
+          },
+          {
+            "challenger": 0.8810996563573884,
+            "champion": 0.92319587628866,
+            "delta": -0.04209621993127155,
+            "direction": "maximize",
+            "improvement": -0.04209621993127155,
+            "method": {
+              "not_tested": {
+                "reason": "the two sides are not comparable"
+              }
+            },
+            "metric": "safe",
+            "outcome": "indeterminate",
+            "role": "guardrail"
+          },
+          {
+            "challenger": 2.9390034364261166,
+            "champion": 2.9810996563573884,
+            "delta": -0.04209621993127177,
+            "direction": "minimize",
+            "improvement": 0.04209621993127177,
+            "method": {
+              "not_tested": {
+                "reason": "the two sides are not comparable"
+              }
+            },
+            "metric": "time",
+            "outcome": "reported",
+            "role": "cost"
+          }
+        ],
+        "resamples": 999,
+        "rng_seed": 4777287125162283057,
+        "seeds": [
+          {
+            "outcome": "completed",
+            "seed": 1,
+            "seed_index": 0
+          }
+        ]
+      }
+    }
+  ]
+}
