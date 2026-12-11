@@ -149,17 +149,232 @@ A read-only queue snapshot (`blut queue --json`) and a dashboard in the sidecars
 
 Status: planned
 
+## Experiments: champion vs challenger (0.4)
+
+Make a challenger from the current champion in one command, train it under the
+general runner, score it on the champion's benchmark suite and get a
+statistical verdict. The design and the charter amendments are in
+[`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
+
+Everything in this section is planned for 0.4.0-alpha.1. None of it is in a 0.3
+release, including one cut from a tree that already contains this page.
+
+### GOLD
+
+Goldens of today's behaviour that 0.4 has to keep.
+
+Status: planned
+
+### EX-FND
+
+The foundation: experiment types, the experiment ledger, and the seams and hidden commands the other packages fill in.
+
+Status: planned
+
+### EX-stats
+
+The comparison engine: a paired per-item test for checkpoints, a seed permutation test for configs, guardrails, and corrections for repeated looks and for sweeps.
+
+Status: planned
+
+### EX-overlay
+
+Strict config overrides for arms, checked against the recipe's argument schema.
+
+Status: planned
+
+### EX-spec
+
+`experiment.toml` and arm files, and `blut exp init`.
+
+Status: planned
+
+### EX-track-wire
+
+The metric, parameter and summary lines a trainer prints for the built-in tracker.
+
+Status: planned
+
+### EX-runrec
+
+Run-ledger records written by the engine for every recipe, plan and trial training run.
+
+Status: planned
+
+### EX-alias-core
+
+Champion and arm aliases in the model registry, with evidence on every move.
+
+Status: planned
+
+### EX-view
+
+One reader behind the CLI, the TUI, the web pages and the SDK: `blut exp board`, `list` and `curves`.
+
+Status: planned
+
+### EX-launch
+
+Launch seams for trials, and the detached unit that drives one.
+
+Status: planned
+
+### EX-notify
+
+Verdict and champion events through `blut-notify`.
+
+Status: planned
+
+### EX-budget
+
+GPU budgets: projection, reservation and per-job ceilings.
+
+Status: planned
+
+### EX-stop
+
+Early stopping of a losing challenger against the champion's training curve.
+
+Status: planned
+
+### EX-score
+
+Scorecards from eval jobs, and verdicts: `blut exp verdict` and `score`.
+
+Status: planned
+
+### EX-arms
+
+`blut exp arm`: create, compare, check and retire challengers.
+
+Status: planned
+
+### EX-track-store
+
+The built-in tracker's store: metrics and parameters for every stage that prints them, command nodes included.
+
+Status: planned
+
+### EX-model-cli
+
+`blut model list` and `show`, and `--json` output.
+
+Status: planned
+
+### EX-champion-ops
+
+Promotion by policy or by approval, rollback, and protection of champion checkpoints from cache pruning.
+
+Status: planned
+
+### EX-trial
+
+The train and eval plans of a trial.
+
+Status: planned
+
+### EX-tui
+
+An Experiments view in `blut-tui`.
+
+Status: planned
+
+### EX-web
+
+Read-only experiment pages in `blut-web`.
+
+Status: planned
+
+### EX-sdk-track
+
+`blut_sdk.track`, a small wandb-style API that writes the built-in tracker's lines.
+
+Status: planned
+
+### EX-driver
+
+The trial driver: train, score, compare, and resume after a crash.
+
+Status: planned
+
+### EX-sweep
+
+HPO samplers as a generator of arms.
+
+Status: planned
+
+### EX-sinks-core
+
+The `blut-track` sidecar, with an MLflow mirror.
+
+Status: planned
+
+### EX-submit
+
+`blut exp submit`, approvals and `champion set`, with an end-to-end test on CPU.
+
+Status: planned
+
+### EX-sinks-py
+
+W&B and Trackio mirrors.
+
+Status: planned
+
+### EX-sdk-exp
+
+`blut_sdk.Experiment`, which drives `blut exp` from Python.
+
+Status: planned
+
+### REL
+
+Release 0.4.0-alpha.1, together with the scheduling track.
+
+Status: planned
+
+### Cookbook names and artifact kinds (#174, #175)
+
+A short track of its own, in the same release. It starts after the foundation.
+
+- **#174** Stage and recipe IDs qualified by cookbook, `<cookbook>.<name>`. An
+  ambiguous short name becomes an error instead of resolving to whichever
+  cookbook registered first. Status: planned
+- **#175** Artifact kinds owned and exported by the cookbook that produces them,
+  with a check that every kind a stage consumes has a producer. Status: planned
+
+## Scheduling track (0.4)
+
+<!-- Filled in by the scheduling track's foundation (SCH-FND). -->
+
+## The GUI (0.5)
+
+A visual plan editor in the `blut-web` sidecar, built on the read-only
+experiment pages of 0.4. It would open, check, save and run the same PlanSpec
+files as the CLI, and import, export or delegate ComfyUI workflows. The engine
+still gets no HTTP server.
+
+Status: not started
+
 ## Explicitly not planned
 
-These are charter decisions (ADR 0034), not gaps:
+These are charter decisions (ADR 0034, as amended by
+[`docs/GENERAL_RUNNER.md`](docs/GENERAL_RUNNER.md) §1 and
+[`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) §1), not gaps:
 
 - **No HTTP server in the engine.** The dashboard is the `blut-web` sidecar.
 - **No dynamic plugin loading.** Cookbooks are compiled in.
 - **No domain code.** No stages, recipes or model knowledge ship here; that is
   what a cookbook is for.
-- **No in-engine metrics UI or log aggregation.** Delegated.
+- **No plotting or log aggregation in the engine crate.** Curves belong to the
+  `blut-tui` and `blut-web` sidecars, logs to journald.
+- **No tracker server or tracker-as-record.** BLUT's own files are the record of
+  a run. W&B, MLflow and Trackio are mirrors.
+- **No resident experiment service.** Each trial is driven by a transient unit,
+  and nothing running in the background proposes arms.
 
-`scripts/scope_guard.sh` enforces part of this and will reject a PR that drifts.
+`scripts/scope_guard.sh` and `tools/check_engine_deps.py` enforce part of this
+and will reject a PR that drifts.
 
 ## How to influence it
 

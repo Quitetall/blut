@@ -13,5 +13,6 @@
 // must be named here to enter the engine's `crate::lineage_report` surface — so
 // the keystone can't silently widen the engine's public API.
 pub use blut_types::report::{
-    ArgDelta, CardContent, GraphNode, ModelCard, ProvenanceGraph, RunDiff,
+    ArgDelta, CardContent, CardLicence, CardLicences, GraphNode, LicensedModelCard, ModelCard,
+    ProvenanceGraph, RunDiff,
 };
