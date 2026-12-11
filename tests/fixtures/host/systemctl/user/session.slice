@@ -1,0 +1,14 @@
+Id=session.slice
+LoadState=loaded
+ActiveState=active
+FragmentPath=/usr/lib/systemd/user/session.slice
+DropInPaths=/usr/lib/systemd/user/session.slice.d/10-ignore-session-slice.conf /run/user/1000/systemd/generator/slice.d/10-oomd-per-slice-defaults.conf
+CPUWeight=100
+IOWeight=[not set]
+MemoryLow=0
+MemoryHigh=infinity
+MemorySwapMax=infinity
+ManagedOOMSwap=kill
+ManagedOOMMemoryPressure=kill
+ManagedOOMMemoryPressureLimit=3435973836
+ManagedOOMPreference=omit

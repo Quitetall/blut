@@ -1,0 +1,248 @@
+{
+  "schema": "blut.host/v1",
+  "systemd_version": 262,
+  "broker_config": {
+    "path": "$ROOT/broker.toml",
+    "slices": {
+      "batch": "ci.slice",
+      "ci": "ci.slice"
+    },
+    "oom_score_adjust": {
+      "batch": 700,
+      "ci": 400
+    }
+  },
+  "slices": [
+    {
+      "unit": "session.slice",
+      "classes": [],
+      "standard": true,
+      "properties": {
+        "ActiveState": "active",
+        "CPUWeight": "100",
+        "DropInPaths": "/usr/lib/systemd/user/session.slice.d/10-ignore-session-slice.conf /run/user/1000/systemd/generator/slice.d/10-oomd-per-slice-defaults.conf",
+        "FragmentPath": "/usr/lib/systemd/user/session.slice",
+        "IOWeight": "[not set]",
+        "LoadState": "loaded",
+        "ManagedOOMMemoryPressure": "kill",
+        "ManagedOOMMemoryPressureLimit": "3435973836",
+        "ManagedOOMPreference": "omit",
+        "ManagedOOMSwap": "kill",
+        "MemoryHigh": "infinity",
+        "MemoryLow": "0",
+        "MemorySwapMax": "infinity"
+      }
+    },
+    {
+      "unit": "app.slice",
+      "classes": [],
+      "standard": true,
+      "properties": {
+        "ActiveState": "active",
+        "CPUWeight": "100",
+        "DropInPaths": "/run/user/1000/systemd/generator/slice.d/10-oomd-per-slice-defaults.conf",
+        "FragmentPath": "/usr/lib/systemd/user/app.slice",
+        "IOWeight": "[not set]",
+        "LoadState": "loaded",
+        "ManagedOOMMemoryPressure": "kill",
+        "ManagedOOMMemoryPressureLimit": "3435973836",
+        "ManagedOOMPreference": "none",
+        "ManagedOOMSwap": "kill",
+        "MemoryHigh": "infinity",
+        "MemoryLow": "0",
+        "MemorySwapMax": "infinity"
+      }
+    },
+    {
+      "unit": "background.slice",
+      "classes": [],
+      "standard": true,
+      "properties": {
+        "ActiveState": "active",
+        "CPUWeight": "30",
+        "DropInPaths": "/run/user/1000/systemd/generator/slice.d/10-oomd-per-slice-defaults.conf",
+        "FragmentPath": "/usr/lib/systemd/user/background.slice",
+        "IOWeight": "[not set]",
+        "LoadState": "loaded",
+        "ManagedOOMMemoryPressure": "kill",
+        "ManagedOOMMemoryPressureLimit": "3435973836",
+        "ManagedOOMPreference": "none",
+        "ManagedOOMSwap": "kill",
+        "MemoryHigh": "infinity",
+        "MemoryLow": "0",
+        "MemorySwapMax": "infinity"
+      }
+    },
+    {
+      "unit": "ci.slice",
+      "classes": [
+        "batch",
+        "ci"
+      ],
+      "standard": true,
+      "properties": {
+        "ActiveState": "active",
+        "CPUWeight": "20",
+        "DropInPaths": "/run/user/1000/systemd/generator/slice.d/10-oomd-per-slice-defaults.conf",
+        "FragmentPath": "/home/owner/.config/systemd/user/ci.slice",
+        "IOWeight": "[not set]",
+        "LoadState": "loaded",
+        "ManagedOOMMemoryPressure": "kill",
+        "ManagedOOMMemoryPressureLimit": "3435973836",
+        "ManagedOOMPreference": "none",
+        "ManagedOOMSwap": "kill",
+        "MemoryHigh": "42949672960",
+        "MemoryLow": "0",
+        "MemorySwapMax": "infinity"
+      }
+    }
+  ],
+  "user_manager": {
+    "cgroup": "/user.slice/user-1000.slice/user@1000.service",
+    "units": [
+      {
+        "unit": "user.slice",
+        "properties": {
+          "MemoryLow": "0"
+        }
+      },
+      {
+        "unit": "user-1000.slice",
+        "properties": {
+          "MemoryLow": "0"
+        }
+      },
+      {
+        "unit": "user@1000.service",
+        "properties": {
+          "MemoryLow": "0",
+          "OOMScoreAdjust": "100"
+        }
+      }
+    ]
+  },
+  "oomd": "inactive",
+  "io": {
+    "cost_qos": "empty",
+    "cost_qos_lines": [],
+    "devices": [
+      {
+        "name": "nvme0n1",
+        "dev": "259:0",
+        "scheduler": "none",
+        "iocost": "off",
+        "io_weight": "inert"
+      },
+      {
+        "name": "nvme1n1",
+        "dev": "259:3",
+        "scheduler": "none",
+        "iocost": "off",
+        "io_weight": "inert"
+      }
+    ]
+  },
+  "transient_units": [
+    {
+      "unit": "ci-ext-gate3.service",
+      "memory_current_bytes": 3221225472,
+      "active_state": "active",
+      "description": "[systemd-run] /home/owner/.local/bin/ci-ext gate3"
+    },
+    {
+      "unit": "lq-optimum-cmp.service",
+      "memory_current_bytes": 858841088,
+      "active_state": "active",
+      "description": "[systemd-run] /home/owner/scratch/optall.sh"
+    },
+    {
+      "unit": "hpr-quiet-confirm.service",
+      "memory_current_bytes": 6356992,
+      "active_state": "active",
+      "description": "[systemd-run] /usr/bin/python3 /tmp/hpr-yellow-gate/quiet_confirm.py"
+    }
+  ],
+  "deciders": [],
+  "binaries": [],
+  "install_manifest": {
+    "path": "$ROOT/xdg-state/blut/install-manifest.json",
+    "state": "missing",
+    "entries": 0
+  },
+  "findings": [
+    {
+      "id": "systemd.version",
+      "severity": "info",
+      "message": "systemd 262",
+      "evidence": [
+        "systemd-run --version: systemd 262"
+      ]
+    },
+    {
+      "id": "memory_low.inert",
+      "severity": "info",
+      "message": "MemoryLow on user slices has no effect: user.slice, user-1000.slice and user@1000.service have MemoryLow=0",
+      "evidence": [
+        "systemctl show user.slice: MemoryLow=0",
+        "systemctl show user-1000.slice: MemoryLow=0",
+        "systemctl show user@1000.service: MemoryLow=0"
+      ]
+    },
+    {
+      "id": "oom.floor",
+      "severity": "info",
+      "message": "user@1000.service OOMScoreAdjust=100: no unit this user manager starts can go below it",
+      "evidence": [
+        "systemctl show user@1000.service: OOMScoreAdjust=100"
+      ]
+    },
+    {
+      "id": "oomd.inactive",
+      "severity": "warn",
+      "message": "ManagedOOM* on session.slice, app.slice, background.slice and ci.slice has no effect: systemd-oomd is inactive",
+      "evidence": [
+        "systemctl show systemd-oomd.service: ActiveState=inactive"
+      ]
+    },
+    {
+      "id": "io.weight_inert",
+      "severity": "warn",
+      "message": "IOWeight has no effect on nvme0n1 and nvme1n1: scheduler none and iocost off",
+      "evidence": [
+        "/sys/block/nvme0n1/queue/scheduler: none",
+        "/sys/block/nvme1n1/queue/scheduler: none",
+        "/sys/fs/cgroup/io.cost.qos: empty"
+      ]
+    },
+    {
+      "id": "app_slice.transient",
+      "severity": "info",
+      "message": "3 systemd-run units in app.slice, outside every queue class; the largest is ci-ext-gate3.service (3G)",
+      "evidence": [
+        "systemctl --user show ci-ext-gate3.service: MemoryCurrent=3221225472",
+        "systemctl --user show lq-optimum-cmp.service: MemoryCurrent=858841088",
+        "systemctl --user show hpr-quiet-confirm.service: MemoryCurrent=6356992"
+      ]
+    },
+    {
+      "id": "decider.census",
+      "severity": "info",
+      "message": "no live ledger entries",
+      "evidence": []
+    },
+    {
+      "id": "manifest.missing",
+      "severity": "info",
+      "message": "no install manifest: no engine-linked binary here is a recorded build",
+      "evidence": [
+        "$ROOT/xdg-state/blut/install-manifest.json: missing"
+      ]
+    },
+    {
+      "id": "binary.none",
+      "severity": "info",
+      "message": "no engine-linked binary (blut, blut-tui, blut-web) on PATH or in ~/.cargo/bin",
+      "evidence": []
+    }
+  ]
+}

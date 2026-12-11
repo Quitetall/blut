@@ -1,0 +1,11 @@
+# This host's queue classes as H1 and H2 plan them: ci and batch in ci.slice,
+# with OOMScoreAdjust above the user manager's floor of 100.
+[queue.slices]
+ci = "ci.slice"
+batch = "ci.slice"
+
+[queue.class.ci]
+oom_score_adjust = 400
+
+[queue.class.batch]
+oom_score_adjust = 700
