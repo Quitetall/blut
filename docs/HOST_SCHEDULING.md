@@ -774,6 +774,142 @@ side, then report after unit. The medians are fetch 2 s, build 6 s and unit
 
 <!-- S6-harness:begin -->
 ### S6-harness
+
+The responsiveness and utilisation harness in `scripts/responsiveness/`:
+stdlib Python 3.11+ and one bash orchestrator, outside `src/`, so the engine
+gains no monitoring and `scope_guard.sh` does not apply. It measures whether
+the desktop stays responsive while CI runs (present) and whether the machine
+stays busy while the owner is away. S6-record runs it and records the result;
+S6-bakeoff replays the same trace through today's wrappers and through blut.
+
+```sh
+scripts/responsiveness/run.sh --preflight           # read-only: exit 0 quiet, 3 not
+scripts/responsiveness/run.sh --dry-run --out DIR   # the plan and every command, nothing run
+scripts/responsiveness/run.sh --out DIR --yes [--owner-away] [--with-overhead]
+```
+
+| Phase | Kind | Gated | What runs |
+|---|---|---|---|
+| A | `idle` | yes | nothing, 180 s; must itself meet the present SLOs |
+| B | `present` | no | the trace through `heavy`, `oneoff` and `priority-build` (ci.slice as today), 600 s |
+| C | `present` | yes | the trace through `blut run`, with the classes, rules and presence configured, 600 s |
+| D | `away` | yes | presence override away (`blut host presence set away`), the trace through `blut run`, 600 s |
+| E | `return` | yes | under D's load, three flips to present 180 s apart, each after 60 s away |
+| O | `overhead` | yes | with `--with-overhead`: 50 waiting tickets (`--overhead-cmd`), nothing else |
+| F | `drain` | no | always, also on exit: stop the harness's units by name, `blut cancel` every live `blut-resp-*` job, clear the override, check nothing is left or frozen, delete scratch, copy the run to `--out`, run report.py |
+
+`--secs A=..,B=..,C=..,D=..,O=..`, `--flip-every` and `--flip-away` change
+the lengths; `--time-scale` scales the load.
+
+**Consent and safety.** The preflight (`sample.py --preflight`, read-only)
+refuses with exit 3 when load1 is above 2, ci.slice used more than a tenth of
+a core over 5 s (a CI unit is busy), non-desktop units in app.slice (anything
+but `app-*` and `dbus-*`) used more than 5% of the CPU, or SwapFree is below
+25% of swap. Nothing starts without `--yes`: arm B degrades the desktop on
+purpose. D and E run only while logind's `LockedHint` is `yes` or with
+`--owner-away`; while they run, the session is checked every 5 s, and an
+unlock clears the override and aborts the phase. The harness never fakes
+input, never calls KDE and never runs `set-property` on the owner's slices.
+Its units are `app-blut-resp-probe-<id>.service` (in app.slice),
+`blut-resp-sample-<id>.service` (in background.slice) and
+`blut-resp-load-<phase>-<id>.service` in its own `blut-resp-<id>.slice`, and
+it stops them by name, never with `pkill`. Samples stream to
+`/tmp/blut-resp-<id>` and are copied once to `--out`. Stress-ng scratch goes
+on the system disk; load.py refuses a scratch path under `/mnt/4tb` (or any
+`--forbid` root), symlinks resolved. A recorded run cites `summary.json` by
+path and sha256; it is not committed.
+
+**The pieces.**
+
+- `probe.py`, the stand-in for the owner's apps, in app.slice: a 250 Hz tick
+  (lateness and completion), a 50 ms CPU burst every 2 s (calibrated once;
+  `--burst-iters` pins it), a 1 GiB working set rewritten every 30 s (time and
+  major faults), and a 4 KiB write, `fdatasync`, page-cache drop and read
+  every 2 s under `~/.cache/blut-resp`. Each loop is its own process with gc
+  off. One `blut.resp-probe/v1` line a second: the tick histogram in log
+  buckets about 9% wide (`n`, `missed`, `p50_us`, `p99_us`, `p999_us`,
+  `max_us`, `over_7ms`, `over_17ms`, `done_max_us`, `hist`) and the burst,
+  mem and io events of that second. `--check FILE` validates a file.
+  Because the probe sits in app.slice, its P3 and P6 SLOs are app.slice's own
+  stalls and IO latency, which catches an `io.latency` target on
+  session.slice throttling the owner's apps.
+- `sample.py`, one `blut.resp-sample/v1` line a second: PSI `avg10` and
+  `total` (cpu, memory, io; system-wide also irq) for the system,
+  session.slice, app.slice (`contaminated`: it holds batch work too), the
+  probe unit, ci.slice, every `[queue.slices]` target and the harness's
+  drivers slice; their `cpu.stat` usage, `memory.events`, refault counters of
+  `memory.stat` and `io.stat`; `/proc/stat` busy time (iowait counts as idle),
+  load, `/proc/vmstat` swap, fault, refault, allocstall and `oom_kill`
+  counters, `MemAvailable` and `SwapFree`, each nvme disk's `io_ticks`; the
+  presence state and frozen count from `presence.json` and
+  `presence_override.json` (files only), the frozen cgroups under the watched
+  slices, the `at_ms` of the GPU readings in `readings.json`, `LockedHint`
+  every 5 s, and every 10 s `blut queue status --json` and `blut queue pools
+  --json` folded to counts (`held_capacity_only`: held nodes whose every hold
+  is `capacity.*` or `queue.order`).
+- `load.py emit` turns a trace into one job per line of `launch.jsonl`
+  (`blut.resp-launch/v1`): with `--arm blut` a command DAG file
+  `jobs/blut-resp-<job>.toml` started by `blut run --class <class> --project
+  <project> --wait 2h`, with `--arm wrappers` a bash script running the same
+  nodes, in the same dependency order (a failed node stops only its
+  dependants), each through the job's wrapper (`heavy`, `heavy:wd`,
+  `heavy:4tb`, `oneoff` or `priority-build`, from `$BLUT_RESP_WRAPPERS`,
+  default `~/.local/bin`) under `timeout -k 30`, blut's soft and hard limits.
+  A node is a stress-ng run of its duration with its `cpu`, 90% of its `ram`
+  and, for `test` and `gate`, an `--iomix` in the scratch directory; its
+  timeout is 1.5 times the duration plus 60 s unless the trace sets one. The
+  trace is `trace-ci13.jsonl` (`blut.resp-trace/v1`: compile, link, test and
+  container-gate shapes for 13 projects, and one trial-like batch job of four
+  900 s CPU nodes with 1200 s timeouts, never freezable, plus a
+  `command_gpu` stub that only `--gpu-stub` emits), a `durations.jsonl`
+  history (one job per `job_id`, nodes chained), or with `--manifest` a
+  projects manifest (`blut.resp-projects/v1`, `projects.example.toml`: real
+  mode, one job per project). Arrivals come from the trace, all at once
+  (`--arrival storm`) or Poisson (`--arrival poisson --rate N --seed S`);
+  the output is byte-identical for a seed. An unknown key is refused by name,
+  and so is a trial-like job that is not batch or is freezable. `load.py
+  replay --dir DIR` starts the jobs at their offsets, writes `results.jsonl`
+  and passes SIGTERM on; `--dry-run` prints the commands.
+- `report.py --run DIR [--phases C,D,E]` reads `phases.jsonl`
+  (`blut.resp-phase/v1`), the probe and sample files, `meta.json` and the
+  run's copy of `slo.toml`, and writes `summary.json`
+  (`blut.responsiveness/v1`) and `summary.md`, a table for
+  DISTRIBUTED_VALIDATION.md. Stall shares are deltas of PSI `total` over the
+  window, exact; a phase's tick percentiles merge its histograms.
+
+**SLOs** (`slo.toml`, a site file; the defaults await the owner's
+confirmation, and every summary records the file's sha256):
+
+| Id | Phase kind | Default |
+|---|---|---|
+| P1 | present | tick lateness p99 ≤ 4 ms, p99.9 ≤ 16 ms; seconds whose worst tick is over 33 ms ≤ 1% |
+| P2 | present | session.slice stall share: cpu some ≤ 2%, memory full ≤ 0.5%, io full ≤ 2% |
+| P3 | present | the probe unit: cpu some ≤ 5%, memory full ≤ 1%, io some ≤ 10% |
+| P4 | present | burst wall time p95 ≤ 1.3 × the idle phase's median |
+| P5 | present | mem-retouch p95 ≤ 2 × the idle median, and p95 major faults 0 |
+| P6 | present | io probe p99 ≤ 25 ms |
+| P7 | present, return | no OOM kill in app.slice or session.slice |
+| U1 | away | CPU busy ≥ 90%, from 60 s after the flip |
+| U2 | away | seconds with busy < 80% while work is held only by capacity or queue order ≤ 5% |
+| U3 | away | busy reaches 90% within 60 s |
+| U4 | away | no OOM kill host-wide; the swap-in rate is recorded |
+| R1 | return | after each flip to present, P1 holds from 15 s to 45 s |
+| O1 | overhead | the drivers slice uses ≤ 1% of a core; ≤ 1 GPU probe run per 5 s (readings refreshes, or `nvidia-smi` processes seen) |
+
+The idle phase is held to P1, P2, P3, P6 and P7; when it breaks one the host
+was not quiet. Exit codes of report.py and run.sh: 0 pass; 1 an SLO failed
+in a gated phase (or, for run.sh, a unit was left running or frozen); 2 an
+input is missing, unreadable, truncated (a phase with probe lines or samples
+for under 90% of its seconds, a last line without a newline) or of an
+unknown schema, a gated phase was aborted, or for run.sh a usage error or no
+`--yes`; 3 the host was not quiet.
+
+**CI and the host.** CI's release-gates job runs
+`tools/test_responsiveness_report.py` and `tools/test_responsiveness_load.py`
+(fixtures in `tools/fixtures/responsiveness/`; the good run is written by
+`gen_good_run.py` there) and a 2 s probe smoke that checks only the schema.
+No latency, PSI or utilisation number from a hosted runner is ever asserted:
+real runs happen on the host, on demand (S6-record).
 <!-- S6-harness:end -->
 
 <!-- S6-record:begin -->

@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Responsiveness and utilisation SLOs for report.py (docs/HOST_SCHEDULING.md,
+# section S6-harness). A site file, not engine constants: the defaults below
+# await the owner's confirmation, and every run records this file's sha256 in
+# summary.json. Shares are fractions (0.02 is 2%). An unknown key is refused.
+schema = "blut.resp-slo/v1"
+
+[coverage]
+# A phase with fewer probe lines or samples than this fraction of its seconds
+# is truncated input (exit 2), never a pass.
+min_fraction = 0.9
+
+# Present, under full load (phases of kind "present"). The idle phase (arm A)
+# is held to P1, P2, P3, P6 and P7 too: when it breaks one, the host was not
+# quiet and the run exits 3.
+[present]
+p1_tick_p99_ms = 4.0            # inside one frame at 144 Hz (6.9 ms)
+p1_tick_p999_ms = 16.0
+p1_janky_ms = 33.0              # a second whose worst tick is later than this is janky
+p1_janky_max_fraction = 0.01
+p2_session_cpu_some = 0.02      # session.slice (the compositor), from PSI totals
+p2_session_memory_full = 0.005
+p2_session_io_full = 0.02
+p3_probe_cpu_some = 0.05        # the probe's own unit in app.slice
+p3_probe_memory_full = 0.01
+p3_probe_io_some = 0.10
+p4_burst_p95_over_idle_median = 1.3
+p5_mem_p95_over_idle_median = 2.0
+p5_mem_majflt_p95 = 0
+p6_io_p99_ms = 25.0
+p7_oom_kills = 0
+p7_slices = ["app.slice", "session.slice"]
+
+# Away (phases of kind "away"), on the CPU-bound trace.
+[away]
+u1_busy_min = 0.90              # CPU busy, averaged from u1_settle_s after the flip
+u1_settle_s = 60
+u2_idle_busy_below = 0.80       # a second this idle while work waits only on capacity or queue order
+u2_max_fraction = 0.05
+u2_queue_max_age_s = 15         # the newest queue read must be at most this old
+u3_busy = 0.90                  # busy reaches this ...
+u3_within_s = 60                # ... within this many seconds of the flip
+u4_oom_kills = 0                # system-wide; the swap-in rate is recorded
+
+# Return (phases of kind "return"): after each flip to present, P1 holds from
+# r1_within_s to r1_within_s + r1_hold_s.
+[return]
+r1_within_s = 15
+r1_hold_s = 30
+
+# Overhead (phases of kind "overhead"): 50 waiting tickets, nothing running.
+[overhead]
+o1_blut_cpu_max_core_fraction = 0.01   # the drivers slice's CPU, as a share of one core
+o1_gpu_probes_per_interval = 1         # nvidia-smi runs per o1_interval_s, host-wide
+o1_interval_s = 5
