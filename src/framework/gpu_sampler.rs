@@ -145,7 +145,22 @@ pub fn spawn_gpu_sampler(
     node_idx: u32,
     stage_name: String,
 ) -> GpuSamplerHandle {
+    spawn_gpu_sampler_on(status, node_idx, stage_name, Vec::new())
+}
+
+/// [`spawn_gpu_sampler`] for a node that holds `devices`, by index. Empty means
+/// they are not known.
+///
+/// The samples are still those of the first device `nvidia-smi` lists, whatever
+/// `devices` says: package SA-diagnose makes the sampler read them.
+pub fn spawn_gpu_sampler_on(
+    status: Arc<StatusHub>,
+    node_idx: u32,
+    stage_name: String,
+    devices: Vec<usize>,
+) -> GpuSamplerHandle {
     let task = tokio::spawn(async move {
+        let _devices = devices;
         let mut low_streak: u32 = 0;
         let mut starved_fired = false;
         loop {

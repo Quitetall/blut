@@ -439,7 +439,7 @@ fn for_each_line(path: &Path, mut f: impl FnMut(&[u8])) -> Result<()> {
 }
 
 /// The samples in `path`, in file order, skipping lines that do not parse.
-fn read_samples_at(path: &Path) -> Result<Vec<DurationSample>> {
+pub(crate) fn read_samples_at(path: &Path) -> Result<Vec<DurationSample>> {
     let mut samples = Vec::new();
     let mut malformed = 0usize;
     for_each_line(path, |line| match serde_json::from_slice(line) {
@@ -799,7 +799,7 @@ fn git(dir: Option<&Path>, args: &[&str]) -> Option<String> {
 
 /// `scheme://user:secret@host/path` without `user:secret@`. Other forms
 /// (`git@host:path`, a path) are returned as they are.
-fn strip_credentials(url: &str) -> String {
+pub(crate) fn strip_credentials(url: &str) -> String {
     let url = url.trim();
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();

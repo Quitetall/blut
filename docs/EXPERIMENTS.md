@@ -98,6 +98,23 @@ Cargo.toml. Both run in CI.
 | 0083, 0093, 0112 | Stand. Tracker mirrors run in a sidecar that applies the custody rules. The experiment pages of `blut-web` are read-only. The `CookbookTui` trait stays frozen. |
 | 0156 | Stands. A trial that finished with an advisory warning gives an indeterminate verdict, never a promotion. |
 
+### ADR 0078 and cookbooks from a manifest
+
+The owner, 2026-12-10:
+
+> The idea is that cookbooks can be compiled rust, or python, or whatnot that can
+> serve as libraries without BLUT, or work inside BLUT's scheduling stuff.
+
+- ADR 0078 (lines 97-100 and 145-151) and ADR 0111 stand. A manifest node is data:
+  the engine lowers it to its own compiled stages `node` and `node_gpu`, which
+  start the program in a contained process as `command` does. No stage type is
+  added at run time, and no cookbook code is loaded into the engine process.
+- In scope: a user's script as an arm; a snapshot of its code; a check of it before
+  a trial. Out of scope: building environments or images for the user, downloading
+  cookbooks, and any sandbox claim.
+- ADR 0133 stands. Needs are declared. A short measured run may fill in a VRAM
+  number the user left out; nothing parses args to size a run.
+
 Unchanged everywhere: no daemon, no dynamic plugins, no HTTP server in the
 engine. A trial's driver is a transient systemd user unit, and the engine never
 enables linger.
@@ -116,6 +133,8 @@ enables linger.
 | Scorecard | A measurement of one checkpoint on one suite. |
 | Verdict | The comparison of an arm with the champion: promote, reject, indeterminate or not comparable. Control arms get a report only. |
 | Look | One statistical test of an arm against a champion. Repeated looks cost confidence, so they are counted (D14). |
+| Cookbook node | A program or Python function with declared arguments, inputs and outputs, named `<cookbook>.<node>`. |
+| Preflight | Checks and a short capped run of an arm before its first trial. Never a score or a look. |
 
 Rules that keep these words unambiguous:
 
@@ -203,6 +222,7 @@ Older binaries share these files, so every change is additive:
 |---|---|---|
 | Checkpoint | Paired, per item: the challenger's first-seed checkpoint against the champion's checkpoint | Is this checkpoint better? Promoting `@champion` needs this. |
 | Config | Seed permutation: the challenger's per-seed values against those of champion-config seeds | Is this config better? |
+| Auto | Config level when both sides have enough seeds for that test to reach a decision, else checkpoint level | The strongest of the two that the evidence allows |
 
 - A config-level test uses one value per (config fingerprint, seed), all scored
   under one comparability digest. Counting a pair twice would be
@@ -265,6 +285,55 @@ nothing else.
   `suite_hash`). Renaming an arm does not reset the count.
 - Recording a verdict is idempotent on its evidence digest: the same evidence
   never uses a second look.
+- `exp init --script` plans two looks, so each is tested at half of alpha.
+
+### D15. A script is a one-node cookbook
+
+Scripts, arms and cookbooks share one declaration, one validator and one stage.
+Otherwise the same rules would be written twice and drift apart.
+
+### D16. Nodes are data for two engine stages
+
+They are not plugins and not new stage types. Plans stay self-contained, and ADR
+0078 and 0111 stand. The cost is that graph views show the stage name `node` plus a
+label, and that cookbook nodes and compiled stages do not mix in one plan in v0.1.
+
+### D17. The arm loads, the suite scores
+
+Each side runs its own code, in one process per model. Rejected:
+
+- importing both models into one process, where the second `train.py` silently
+  becomes the first;
+- asking for a self-contained export, which many models cannot produce;
+- asking for a separate predict program, which is more than a few lines. `predict`
+  stays reserved for models whose environment cannot run the scorer.
+
+### D18. Copy the code; identify the environment and the data
+
+Code is small and changes hourly. An environment is gigabytes and changes rarely,
+and a disk that is nearly full cannot hold one per arm. Detecting a change and
+refusing is honest and cheap. Building an environment from the lock file can come
+later.
+
+### D19. The preflight measures, and never judges
+
+It uses the real queue, the real containment and the real suite, so it finds real
+problems. It records no score, so it cannot be used to peek at a result, and it
+costs no look. Running out of time is not a failure.
+
+### D20. Standalone is part of the format
+
+This is the owner's decision quoted in section 1. It is checked by running the
+program without BLUT, not by reading a promise in the file. A cookbook has no
+"trusted" flag, and BLUT does not call itself a sandbox: nodes run as you, contained
+in memory and process tree only.
+
+### D21. One seed is an answer about a checkpoint
+
+A plain WIN or LOSS needs several seeds on both sides. Short scripts get them by
+default. Long ones get one seed first, a line that says what it means, and one
+planned test to settle it. Two looks are paid for in advance, so following BLUT's
+own advice never uses up the error budget.
 
 ## 4. Files
 
@@ -313,14 +382,19 @@ change.
 
 ```text
 blut exp init <exp> --recipe R --model M (--suite NAME | --suite-recipe R --model-arg A)
+blut exp init <exp> (--script FILE | -- PROGRAM ARGS...) --score FILE:FUNC --metric NAME:higher|lower:MIN
+blut exp try FILE                     a script from file to verdict
 blut exp list
 blut exp board <exp> [--format text|md] [--follow]
+blut exp watch <exp> [<arm>...]
 
 blut exp champion set <exp> <model-ref | hash | job:ID> --reason WHY
+blut exp champion set <exp> --train --reason WHY [--seeds N]
 blut exp champion show|rescore <exp>
 blut exp champion replicate <exp> --seeds N
 
 blut exp arm new <exp> <arm> --hypothesis WHY [--from REF] [--set k=v]... [--dry-run]
+blut exp arm new <exp> <arm> --hypothesis WHY (--script FILE | -- PROGRAM ARGS...)
 blut exp arm list|show|diff|check|kill|park|revive|rebase
 blut exp arm sweep <exp> --hypothesis WHY (--sweep k=a,b | --space FILE --algo ALGO)
 blut exp arm import <exp> <arm> --hpo JOB[:TRIAL]
@@ -335,9 +409,15 @@ blut exp use <exp> <arm> [--seed N] [--path]
 blut exp promote|reject|rollback <exp> [<arm>] [--reason WHY]
 blut exp reconcile|card
 
+blut cookbook check|add|update|list|show|run
+
 blut model list|show
 blut track run|status|sync|doctor      (the blut-track sidecar)
 ```
+
+On a terminal, `exp submit` follows the trials as `exp watch` does; leaving it stops
+no trial. `--seeds N` means N seeds on each side: the champion's missing ones are
+trained too.
 
 `blut exp trial plan|run` and `blut exp link` are called by the driver unit and
 by `blut-track`, not by people.
@@ -411,9 +491,19 @@ Engine packages, in this repository:
 | EX-submit | `exp submit`, approvals, `champion set`; the CPU end-to-end test | EX-driver, EX-arms, EX-view |
 | EX-sinks-py | W&B and Trackio mirrors | EX-sinks-core |
 | EX-sdk-exp | `blut_sdk.Experiment` | EX-sdk-track, EX-submit |
+| CF-manifest | Parser, command-line rules and format document of `blut-cookbook.toml` | EX-FND |
+| SA-snapshot | Code, environment and data snapshots; reading a script's text | EX-FND |
+| SA-node | The stages `node` and `node_gpu`, their output, the recipe `node` | CF-manifest, SA-snapshot, S4-env |
+| SA-script | Scripts as targets and arms | CF-manifest, SA-snapshot, EX-overlay |
+| SA-score | The scoring helper and script suites | CF-manifest, SA-snapshot |
+| SA-diagnose | Measurements, findings, `exp watch` | EX-view, EX-track-wire |
+| SA-preflight | Checks, the smoke run, the record | SA-node, SA-script, SA-score, SA-diagnose, EX-arms, EX-trial, EX-launch, EX-track-store |
+| CF-catalog | `blut cookbook`: install, list, plans, the standalone check | CF-manifest, SA-snapshot, SA-node, NS-ids, NS-kinds, EX-runrec |
+| CF-examples | Example cookbooks, `exp try`, the script path from file to verdict as a test | CF-catalog, SA-preflight, EX-submit, EX-champion-ops, EX-driver, EX-score |
 | REL | Release 0.4.0-alpha.1, together with the scheduling track | all of the above |
 
-SCH-FND and S4-env belong to the scheduling track.
+SCH-FND and S4-env belong to the scheduling track, NS-ids and NS-kinds to the
+namespaces of cookbook names (issues #174 and #175).
 
 Packages in other repositories:
 
@@ -434,7 +524,70 @@ and have none; packages in other repositories document themselves there.
 
 ### EX-FND: foundation
 
-To be written by EX-FND.
+The types, files and seams every other package builds on. Nothing a user sees has
+changed: each new command is hidden and says it is not implemented, each new field
+is left out when empty, and no file that older binaries share has a new record kind.
+
+**What works now**
+
+| Where | What |
+|---|---|
+| `blut_types::experiment` | The wire types of experiments: what is declared (`spec`), scorecards and verdicts (`score`), the champion, trials, preflights, the ledger's records (`record`), and `headline()`, the one sentence that states a verdict |
+| `blut_types::cookbook` | The manifest of a cookbook, snapshots, and `NodeArgs`, the arguments of a pinned node |
+| `exp::ledger` | `exp-ledger.jsonl`. `append_checked` and `update` read, decide and append under one lock |
+| `exp::ids` | Content ids. Each has a versioned tag, and what an id covers never changes under the same tag |
+| `exp::fingerprint` | `arm_fingerprint`, the only config fingerprint. The seed and the run name are not in it |
+| `exp::marker` | `<job>/trial.json` |
+| `run_facts` | What a launch knows about its run, `run_uid_for`, and the variables below |
+| `cookbooks::install::read_installed`, `commands::node::output` | The list of installed cookbooks; where a node's output or a recipe's checkpoint holds the model |
+| `framework::cache::lru_prune_protected` | A prune that keeps what experiments need, and says when that keeps the cache over its limit |
+| `LineageDb::open_read_only_at`, `model_registry::open_read_only`, `SnapshotOptions::without_history_ingest` | Reads that create and change nothing |
+| a command node's `checkpoint = true` | `BLUT_CHECKPOINT_DIR` and `BLUT_RESUME`, so a retry continues (CONTRACT.md §8) |
+
+Everything else is a stub that names the package that writes it.
+
+**Two attempt numbers (D12).** `BLUT_RUN_UID` is the job id, and `<job>~a<n>` for the
+n-th attempt of a `plan resume`. A trial's attempt is a new job, so its number is in
+`trial.json` and in `TrialStarted` and never in a run id.
+
+**Variables.** Set last, so no plan can replace one:
+
+| Variable | Value |
+|---|---|
+| `BLUT_RUN_UID` | the run in the run ledger |
+| `BLUT_JOB_ID`, `BLUT_JOB_DIR` | the job; unchanged by a resume |
+| `BLUT_EXPERIMENT`, `BLUT_ARM`, `BLUT_SEED`, `BLUT_TRIAL` | when the run belongs to one |
+| `BLUT_TRIAL_DIR` | scratch that the trial's jobs share |
+| `BLUT_SMOKE` | `1` in a preflight's smoke run, which belongs to no trial |
+
+The launch sets them from EX-launch on.
+
+**Paths.** `$BLUT_EXP_STATE_DIR`, `$BLUT_CODE_DIR` and `$BLUT_COOKBOOKS_FILE` move
+`<data>/exp`, `<data>/code` and `<data>/cookbooks.json`. `$BLUT_ACTOR` names who acts
+(D9).
+
+**The trial ticket contract.** What a trial asks the host queue for. Both the
+experiment and the scheduling track rely on it; `launch_trial_plan` in
+src/cli/recipe.rs carries the same text.
+
+- The class is always explicit: the experiment's, else batch. It is never taken from
+  the terminal, because interactive work passes the limits that hold batch work back
+  while a person uses the machine.
+- Its project and priority are those of the experiment. It is never freezable, never
+  superseded and never waits for another ticket with `--after`.
+- It is always top-level. It never inherits the lease of a job it is started from: a
+  nested launch takes only pool slots, so a GPU trial would run with no GPU lease.
+- Its wait is unlimited, bounded by the trial's deadline. Time spent waiting costs no
+  budget.
+
+A preflight's smoke run differs in two ways: its class is the caller's or the usual
+default, since a run capped at a minute or two may take an interactive place; and it
+leaves nothing behind, no run record, no `trial.json` and no entry in the shared cache.
+
+**Changing any of it.** The types, the seams and `exp/mod.rs` are frozen. A package
+that needs another field or variant opens a small pull request of its own first. A
+field is optional and left out when unset; a variant is always possible, since every
+enum is `#[non_exhaustive]`.
 
 ### EX-stats: comparison engine
 
@@ -539,3 +692,39 @@ To be written by EX-sinks-py.
 ### EX-sdk-exp: SDK experiments
 
 To be written by EX-sdk-exp.
+
+### CF-manifest: the manifest
+
+To be written by CF-manifest.
+
+### SA-snapshot: snapshots
+
+To be written by SA-snapshot.
+
+### SA-node: node stages
+
+To be written by SA-node.
+
+### SA-script: script arms
+
+To be written by SA-script.
+
+### SA-score: script suites
+
+To be written by SA-score.
+
+### SA-diagnose: findings and watch
+
+To be written by SA-diagnose.
+
+### SA-preflight: preflight
+
+To be written by SA-preflight.
+
+### CF-catalog: installed cookbooks
+
+To be written by CF-catalog.
+
+### CF-examples: examples
+
+To be written by CF-examples.

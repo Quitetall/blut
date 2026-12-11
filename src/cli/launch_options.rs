@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::broker::host_admission::HostAdmission;
 use crate::framework::FailurePolicy;
+use crate::framework::control::ControlPolicy;
 use crate::framework::plan_spec::PlanSpec;
+use crate::run_facts::RunFacts;
 
 /// The schema tag of `launch.json`.
 pub(crate) const LAUNCH_SCHEMA: &str = "blut.launch/v1";
@@ -51,6 +53,18 @@ pub struct LaunchFlags {
     pub fail_fast: bool,
 }
 
+/// A control policy to launch with. `ControlPolicy` promises neither `Debug`
+/// nor `Clone`, and [`LaunchOptions`] has both.
+#[allow(dead_code)] // read by EX-launch
+#[derive(Clone)]
+pub(crate) struct ControlSlot(pub(crate) Arc<dyn ControlPolicy>);
+
+impl std::fmt::Debug for ControlSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ControlSlot(..)")
+    }
+}
+
 /// Launch options after parsing, and after [`resolve`](Self::resolve) the
 /// host's configured admission.
 #[derive(Debug, Clone, Default)]
@@ -66,6 +80,19 @@ pub(crate) struct LaunchOptions {
     pub(crate) resume_spec: Option<PlanSpec>,
     /// The SSH hosts of `[hosts]` nodes may be placed on (#144).
     remote: Option<Arc<crate::framework::remote_exec::RemoteExecutor>>,
+    /// The id the job gets, so it can be recorded before the job exists. `None`
+    /// makes a new one.
+    #[allow(dead_code)] // read by EX-launch
+    pub(crate) preset_job_id: Option<String>,
+    /// Watches the run and may stop a branch of it.
+    #[allow(dead_code)] // read by EX-launch
+    pub(crate) control: Option<ControlSlot>,
+    /// How long the whole plan may take, waiting included.
+    #[allow(dead_code)] // read by EX-launch
+    pub(crate) deadline: Option<Duration>,
+    /// Which experiment, trial and attempt the run is.
+    #[allow(dead_code)] // read by EX-launch, EX-runrec
+    pub(crate) run_facts: Option<RunFacts>,
 }
 
 /// `launch.json`: how a job was launched.
@@ -160,6 +187,45 @@ impl LaunchOptions {
     /// Record the PlanSpec the job runs, so it can be resumed from it.
     pub(crate) fn with_resume_spec(mut self, spec: PlanSpec) -> Self {
         self.resume_spec = Some(spec);
+        self
+    }
+
+    /// The queue class that was asked for.
+    pub(crate) fn class(&self) -> Option<QueueClass> {
+        self.class
+    }
+
+    /// Set the queue class.
+    pub(crate) fn with_class(mut self, class: QueueClass) -> Self {
+        self.class = Some(class);
+        self
+    }
+
+    /// Give the job this id.
+    #[allow(dead_code)] // read by EX-driver
+    pub(crate) fn with_preset_job_id(mut self, job_id: impl Into<String>) -> Self {
+        self.preset_job_id = Some(job_id.into());
+        self
+    }
+
+    /// Let `policy` watch the run and stop a branch of it.
+    #[allow(dead_code)] // read by EX-driver
+    pub(crate) fn with_control(mut self, policy: Arc<dyn ControlPolicy>) -> Self {
+        self.control = Some(ControlSlot(policy));
+        self
+    }
+
+    /// Bound the whole plan, waiting included.
+    #[allow(dead_code)] // read by EX-driver
+    pub(crate) fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Say which experiment, trial and attempt the run is.
+    #[allow(dead_code)] // read by EX-driver, EX-runrec
+    pub(crate) fn with_run_facts(mut self, facts: RunFacts) -> Self {
+        self.run_facts = Some(facts);
         self
     }
 
@@ -328,6 +394,34 @@ impl LaunchOptions {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn options_with_a_control_policy_still_clone_and_print() {
+        let options = LaunchOptions::default()
+            .with_control(Arc::new(crate::framework::control::KillOnNaN))
+            .with_preset_job_id("20261210-120000-1")
+            .with_deadline(Duration::from_secs(60))
+            .with_run_facts(RunFacts::default());
+        let copy = options.clone();
+        assert_eq!(copy.preset_job_id.as_deref(), Some("20261210-120000-1"));
+        assert_eq!(copy.deadline, Some(Duration::from_secs(60)));
+        assert_eq!(copy.run_facts, Some(RunFacts::default()));
+        let (a, b) = (options.control.as_ref(), copy.control.as_ref());
+        assert!(Arc::ptr_eq(&a.unwrap().0, &b.unwrap().0));
+        assert!(format!("{options:?}").contains("control: Some(ControlSlot(..))"));
+    }
+
+    /// The new options describe one launch. `launch.json` says how to launch
+    /// the job again, and is as it was.
+    #[test]
+    fn launch_json_does_not_hold_the_trial_options() {
+        let plain = LaunchOptions::default();
+        let trial = LaunchOptions::default()
+            .with_preset_job_id("20261210-120000-1")
+            .with_deadline(Duration::from_secs(60))
+            .with_run_facts(RunFacts::default());
+        assert_eq!(plain.to_persisted(), trial.to_persisted());
+    }
 
     #[derive(Parser, Debug)]
     struct Harness {

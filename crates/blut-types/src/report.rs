@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::experiment::CardExperiment;
+
 /// One artifact node in a provenance graph.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphNode {
@@ -124,9 +126,37 @@ pub struct CardContent {
     pub data_sources: Vec<String>,
     /// The run's headline metrics (sorted by name).
     pub metrics: Vec<(String, f64)>,
+    /// The experiment the model came from. Left out of the JSON, and so out of
+    /// the hash, when there is none: those cards keep the hash they had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment: Option<CardExperiment>,
 }
 
+builders!(CardContent {
+    with_job_id(job_id: Option<String>),
+    with_recipe(recipe: Option<String>),
+    with_config_fingerprint(config_fingerprint: Option<String>),
+    with_gate_outcome(gate_outcome: Option<String>),
+    with_data_sources(data_sources: Vec<String>),
+    with_metrics(metrics: Vec<(String, f64)>),
+    with_experiment(experiment: Option<CardExperiment>),
+});
+
 impl CardContent {
+    /// The card of `model_hash`, about which nothing is known yet.
+    pub fn new(model_hash: impl Into<String>) -> Self {
+        Self {
+            model_hash: model_hash.into(),
+            job_id: None,
+            recipe: None,
+            config_fingerprint: None,
+            gate_outcome: None,
+            data_sources: Vec::new(),
+            metrics: Vec::new(),
+            experiment: None,
+        }
+    }
+
     /// Deterministic content hash over the canonical JSON of this content —
     /// re-building a card from the same lineage rows yields a byte-identical
     /// `card_hash` (ADR 0099 determinism requirement). Field order is stable
@@ -154,12 +184,21 @@ pub struct ModelCard {
     /// [`CardContent::content_hash`] and compares; it must NOT re-hash the
     /// flattened JSON (which also carries this field). See [`ModelCard::verify`].
     pub card_hash: String,
+    /// The aliases that point at the model now, such as
+    /// `model://digits@champion`. They move without the model changing, so
+    /// `card_hash` does not cover them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pointers: Vec<String>,
 }
 
 impl ModelCard {
     pub fn new(content: CardContent) -> Self {
         let card_hash = content.content_hash();
-        Self { content, card_hash }
+        Self {
+            content,
+            card_hash,
+            pointers: Vec::new(),
+        }
     }
 
     /// Verify the card's content address: recompute the hash over `content` and

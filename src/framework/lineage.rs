@@ -198,20 +198,51 @@ pub(crate) fn reused_nodes(job_id: &str) -> Result<std::collections::BTreeSet<u3
     Ok(skipped.difference(&ended).copied().collect())
 }
 
+/// Keys of a step update that say where it is and not how it went. They are
+/// never metrics.
+const COORDINATES: &[&str] = &["step", "epoch", "total"];
+
+/// Where a step update belongs on the x axis: its `step`, else its `epoch`,
+/// else the next number of `counter`, which counts the node's updates that have
+/// neither.
+pub(crate) fn step_coordinate(
+    update: &serde_json::Map<String, serde_json::Value>,
+    counter: &mut i64,
+) -> i64 {
+    ["step", "epoch"]
+        .into_iter()
+        .find_map(|key| update.get(key)?.as_i64())
+        .unwrap_or_else(|| {
+            *counter += 1;
+            *counter
+        })
+}
+
 /// Fold a job's `status.jsonl` `StageStep` events into metric rows for the
 /// queryable metric store (E1) — the sibling of [`job_lineage`], NO new writer.
 /// Each finite numeric leaf of a step's `update` payload (`val_r`, `train_loss`,
 /// `lr`, `grad_norm`, …) becomes a [`crate::lineage_db::MetricRow`] at the step's coordinate
-/// (`step`/`epoch`, else a per-node counter); the coordinate keys themselves are
-/// not recorded as metrics. The LATEST value per (node, metric) is also emitted
-/// at `step = -1` (the run's headline, what `final_metric` reads).
+/// (`step`/`epoch`, else a per-node counter); the coordinate keys themselves,
+/// and `total`, are not recorded as metrics. The LATEST value per (node,
+/// metric) is also emitted at `step = -1` (the run's headline, what
+/// `final_metric` reads).
 pub fn fold_metrics(job_id: &str) -> Result<Vec<crate::lineage_db::MetricRow>> {
-    use crate::lineage_db::MetricRow;
     let id = jobs::resolve_job_id(job_id)?;
+    fold_metrics_at(&crate::paths::jobs_dir()?.join(id))
+}
+
+/// [`fold_metrics`] of the job directory `job_dir`, whose name is the job id.
+/// It never creates the directory; one that is not there has no metrics.
+pub fn fold_metrics_at(job_dir: &std::path::Path) -> Result<Vec<crate::lineage_db::MetricRow>> {
+    use crate::lineage_db::MetricRow;
+    let id = job_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let mut rows: Vec<MetricRow> = Vec::new();
     let mut last: BTreeMap<(u32, String), f64> = BTreeMap::new();
     let mut counter: BTreeMap<u32, i64> = BTreeMap::new();
-    for line in jobs::read_status_lines(&id)? {
+    for line in jobs::read_status_lines_at(job_dir)? {
         let Ok(StageEvent::StageStep {
             node_idx, update, ..
         }) = serde_json::from_str::<StageEvent>(&line)
@@ -230,18 +261,10 @@ pub fn fold_metrics(job_id: &str) -> Result<Vec<crate::lineage_db::MetricRow>> {
         {
             continue;
         }
-        let step = obj
-            .get("step")
-            .and_then(|v| v.as_i64())
-            .or_else(|| obj.get("epoch").and_then(|v| v.as_i64()))
-            .unwrap_or_else(|| {
-                let c = counter.entry(node_idx).or_insert(0);
-                *c += 1;
-                *c
-            });
+        let step = step_coordinate(obj, counter.entry(node_idx).or_insert(0));
         for (k, v) in obj {
-            if k == "step" || k == "epoch" {
-                continue; // a coordinate, not a metric
+            if COORDINATES.contains(&k.as_str()) {
+                continue;
             }
             if let Some(x) = v.as_f64()
                 && x.is_finite()

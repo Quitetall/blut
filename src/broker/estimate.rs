@@ -1345,12 +1345,12 @@ fn apply(snap: &mut QueueSnapshot, estimate: &QueueEstimate) {
 }
 
 /// Fill `snap` from a simulation of every live job at `now_ms` (whichever
-/// jobs the snapshot shows), so `blut queue status` and `blut queue
-/// estimate` agree. Best effort: on an error it logs and leaves the
-/// snapshot as it is.
-pub(crate) fn fill_snapshot(snap: &mut QueueSnapshot, now_ms: u64) {
+/// jobs the snapshot shows) with durations from `history`, so `blut queue
+/// status` and `blut queue estimate` agree. Best effort: on an error it logs
+/// and leaves the snapshot as it is.
+pub(crate) fn fill_snapshot(snap: &mut QueueSnapshot, history: &dyn HistorySource, now_ms: u64) {
     match AdmissionState::read(now_ms) {
-        Ok(state) => apply(snap, &estimate_queue(state, &DiskHistory::new(), now_ms)),
+        Ok(state) => apply(snap, &estimate_queue(state, history, now_ms)),
         Err(e) => tracing::warn!("queue estimate: {e}"),
     }
 }

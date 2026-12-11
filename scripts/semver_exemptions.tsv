@@ -22,3 +22,77 @@ blut	0.3.0-alpha.1	enum_marked_non_exhaustive	enum PlanError
 blut	0.3.0-alpha.1	enum_struct_variant_field_added	field tier of variant StageEvent::StageSkipped
 blut	0.3.0-alpha.1	struct_marked_non_exhaustive	struct CapSpec
 blut	0.3.0-alpha.1	struct_marked_non_exhaustive	struct HostedEvent
+
+# FND-0.4 (the experiments foundation, EX-FND)
+
+# EX-stats
+
+# EX-overlay
+
+# EX-spec
+
+# EX-track-wire
+
+# EX-runrec
+
+# EX-alias-core
+
+# EX-view
+
+# EX-launch
+
+# EX-notify
+
+# EX-budget
+
+# EX-stop
+
+# EX-score
+
+# EX-arms
+
+# EX-track-store
+
+# EX-model-cli
+
+# EX-champion-ops
+
+# EX-trial
+
+# EX-tui
+
+# EX-web
+
+# EX-sdk-track
+
+# EX-driver
+
+# EX-sweep
+
+# EX-sinks-core
+
+# EX-submit
+
+# EX-sinks-py
+
+# EX-sdk-exp
+
+# CF-manifest
+
+# SA-snapshot
+
+# SA-node
+
+# SA-script
+
+# SA-score
+
+# SA-diagnose
+
+# SA-preflight
+
+# CF-catalog
+
+# CF-examples
+
+# REL

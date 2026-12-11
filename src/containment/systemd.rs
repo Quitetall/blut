@@ -92,13 +92,13 @@ pub(crate) fn imports_env_by_name() -> bool {
 pub(crate) const EXPAND_ENVIRONMENT_SINCE: u32 = 254;
 
 /// Whether this systemd-run can pass a service's arguments unexpanded.
-fn expansion_can_be_disabled() -> bool {
+pub(crate) fn expansion_can_be_disabled() -> bool {
     systemd_run_version().is_some_and(|v| v >= EXPAND_ENVIRONMENT_SINCE)
 }
 
 /// An argument that survives `ExecStart=` expansion unchanged: every `$`
 /// doubled, which the expansion turns back into one.
-fn escape_dollars(arg: &str) -> String {
+pub(crate) fn escape_dollars(arg: &str) -> String {
     arg.replace('$', "$$")
 }
 

@@ -1699,6 +1699,145 @@ pub(super) async fn launch_compiled_plan(
     .await
 }
 
+/// Launch one job of a trial and wait for it. Returns its job id.
+///
+/// `launch` is settled against the host here, after the class is set, so pass it
+/// unresolved: resolving it first would take the class from the terminal.
+///
+/// # The trial ticket contract
+///
+/// Both the experiment and the scheduling track rely on this (docs/EXPERIMENTS.md
+/// §9, EX-FND). What a trial asks the host queue for:
+///
+/// - **The class is always explicit**: the trial's own, else batch. It is never
+///   taken from the terminal. [`LaunchOptions::resolve`] picks interactive when
+///   stdin is one, and interactive work is not held back while a person uses the
+///   machine, so `blut exp submit --foreground` would pass every limit that
+///   batch work obeys.
+/// - **Ticket metadata**: the project and priority of the experiment's spec.
+///   Never freezable, never superseded by a newer ticket, never `--after`
+///   another.
+/// - **Always top-level.** A trial never inherits the lease of a job it is
+///   started from. A nested launch takes only pool slots, so a GPU trial would
+///   run with no GPU lease.
+/// - **The wait is unlimited**, bounded by the trial's deadline.
+///
+/// This function enforces the first rule. Package EX-launch wires the others
+/// once the host queue can express them.
+///
+/// The outputs go to the global cache, so scoring the same checkpoint again, or
+/// a retry after a crash, is a cache hit.
+///
+/// [`LaunchOptions::resolve`]: super::launch_options::LaunchOptions::resolve
+#[allow(dead_code)] // read by EX-driver
+pub(crate) async fn launch_trial_plan(
+    reg: &crate::framework::Registry,
+    name: &str,
+    plan: crate::framework::plan::CompiledPlan,
+    tenant: crate::tenant::Tenant,
+    experiment: Option<String>,
+    launch: super::launch_options::LaunchOptions,
+) -> Result<String> {
+    let launch = with_trial_class(launch).resolve()?;
+    let (marker, sweep_fp, device_index) = (None, None, None);
+    let (shared_cache, no_cache, sync_io) = (true, false, false);
+    launch_compiled_plan(
+        reg,
+        name,
+        plan,
+        marker,
+        sweep_fp,
+        shared_cache,
+        crate::config::launcher::LaunchTarget::Local,
+        device_index,
+        no_cache,
+        sync_io,
+        tenant,
+        experiment,
+        launch,
+    )
+    .await
+}
+
+/// The class rule of the trial ticket contract: batch unless the trial says
+/// otherwise.
+fn with_trial_class(
+    launch: super::launch_options::LaunchOptions,
+) -> super::launch_options::LaunchOptions {
+    match launch.class() {
+        Some(_) => launch,
+        None => launch.with_class(blut_types::admission::QueueClass::Batch),
+    }
+}
+
+/// Why [`launch_preflight_plan`] did not run the plan to its end.
+#[non_exhaustive]
+#[allow(dead_code)] // read by SA-preflight
+#[derive(Debug)]
+pub(crate) enum PreflightLaunchError {
+    /// The host has no room yet: a lease is held or, on a host without
+    /// `broker.toml`, the scheduler lock is. Nothing ran.
+    Busy {
+        /// What holds it.
+        why: String,
+    },
+    /// Anything else, the plan's own failure included.
+    Failed(anyhow::Error),
+}
+
+/// Launch one job of a preflight's smoke run and wait for it. Returns its job
+/// id. Pass `launch` unresolved, as to [`launch_trial_plan`].
+///
+/// # The preflight ticket contract
+///
+/// - It goes through host admission like any launch, and takes its GPU lease
+///   there.
+/// - The class is the caller's, else the usual default: interactive on a
+///   terminal, else batch. A run capped at a minute or two may take an
+///   interactive place; a trial may not.
+/// - Always top-level. Never freezable, no supersede, no `--after`.
+/// - It is marked as a preflight, so it writes no run record and no
+///   `trial.json`, and the experiment ledger holds no `TrialStarted` for it.
+/// - Nothing it produces enters the shared cache, and nothing it needs is read
+///   from a cache.
+///
+/// This function enforces the last two. Package EX-launch wires the ticket and
+/// tells [`PreflightLaunchError::Busy`] from a failure; until then every error
+/// is [`PreflightLaunchError::Failed`].
+///
+/// With [`launch_trial_plan`] it is the only way the experiment code reaches
+/// this module.
+#[allow(dead_code)] // read by SA-preflight
+pub(crate) async fn launch_preflight_plan(
+    reg: &crate::framework::Registry,
+    name: &str,
+    plan: crate::framework::plan::CompiledPlan,
+    tenant: crate::tenant::Tenant,
+    launch: super::launch_options::LaunchOptions,
+) -> std::result::Result<String, PreflightLaunchError> {
+    let mut launch = launch.resolve().map_err(PreflightLaunchError::Failed)?;
+    launch.run_facts.get_or_insert_default().preflight = true;
+    let (marker, sweep_fp, device_index, experiment) = (None, None, None, None);
+    let (shared_cache, no_cache, sync_io) = (false, true, false);
+    launch_compiled_plan(
+        reg,
+        name,
+        plan,
+        marker,
+        sweep_fp,
+        shared_cache,
+        crate::config::launcher::LaunchTarget::Local,
+        device_index,
+        no_cache,
+        sync_io,
+        tenant,
+        experiment,
+        launch,
+    )
+    .await
+    .map_err(PreflightLaunchError::Failed)
+}
+
 /// Best-effort: record a finished sweep combo into the global sweep-completion
 /// index (fingerprint → final-stage output hash + sidecar), so a later sweep
 /// re-run skips it. The final stage is the last `output.metadata.json` sidecar
@@ -2848,5 +2987,21 @@ mod remote_cache_tests {
             "s3://bucket/…"
         );
         assert_eq!(redact_store_location("/var/cache"), "/var/cache");
+    }
+}
+
+#[cfg(test)]
+mod trial_launch_tests {
+    use super::super::launch_options::LaunchOptions;
+    use super::with_trial_class;
+    use blut_types::admission::QueueClass;
+
+    /// The class of a trial never comes from the terminal it was started on.
+    #[test]
+    fn a_trial_without_a_class_is_batch() {
+        let class = |launch| with_trial_class(launch).class();
+        assert_eq!(class(LaunchOptions::default()), Some(QueueClass::Batch));
+        let asked = LaunchOptions::default().with_class(QueueClass::Ci);
+        assert_eq!(class(asked), Some(QueueClass::Ci));
     }
 }

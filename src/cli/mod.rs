@@ -202,8 +202,11 @@ enum Command {
     #[command(name = "exp", visible_alias = "experiment")]
     Experiment {
         #[command(subcommand)]
-        cmd: ExperimentCommand,
+        cmd: exp::ExpCommand,
     },
+    /// Install and run cookbooks from a manifest.
+    #[command(hide = true)]
+    Cookbook(cookbook::CookbookArgs),
     /// Inspect / prune the BLUT cache.
     Cache {
         #[command(subcommand)]
@@ -814,26 +817,6 @@ enum DatasetCommand {
 }
 
 #[derive(Subcommand, Debug)]
-enum ExperimentCommand {
-    /// Compare the two newest runs of a recipe in one tenant.
-    Compare {
-        name: String,
-        #[arg(long, default_value = "default")]
-        tenant: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Resolve `experiment://<recipe>/<run>` to its tenant-scoped lineage row.
-    Resolve {
-        uri: String,
-        #[arg(long, default_value = "default")]
-        tenant: String,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand, Debug)]
 enum PolicyCommand {
     /// Print the current policy (TOML).
     Show,
@@ -1370,7 +1353,8 @@ async fn run_parsed(
         }
         Some(Command::Plan { cmd }) => run_plan_cmd(&reg, cmd).await,
         Some(Command::Model { cmd }) => run_model_cmd(cmd).await,
-        Some(Command::Experiment { cmd }) => run_experiment_cmd(cmd),
+        Some(Command::Experiment { cmd }) => exp::run(&reg, cmd).await,
+        Some(Command::Cookbook(args)) => cookbook::run(&reg, args).await,
         Some(Command::Cache { cmd }) => run_cache_cmd(cmd),
         Some(Command::Footprint { cmd }) => run_footprint_cmd(cmd),
         Some(Command::Sensor { cmd }) => run_sensor_cmd(cmd),
@@ -1907,8 +1891,8 @@ mod cache_prune_cap_tests {
 #[cfg(test)]
 mod registry_completion_cli_tests {
     use super::{
-        CatalogCommand, Cli, Command, DatasetCommand, DatasetIngestCommand, ExperimentCommand,
-        ModelCommand, PlanCommand, RecipeCommand, RecipeMarker, ensure_resume_registry_snapshot,
+        CatalogCommand, Cli, Command, DatasetCommand, DatasetIngestCommand, ModelCommand,
+        PlanCommand, RecipeCommand, RecipeMarker, ensure_resume_registry_snapshot,
         governed_aliases,
     };
     use clap::Parser;
@@ -2017,7 +2001,7 @@ mod registry_completion_cli_tests {
         assert!(matches!(
             experiment.command,
             Some(Command::Experiment {
-                cmd: ExperimentCommand::Compare { name, tenant, json: false }
+                cmd: super::exp::ExpCommand::Compare { name, tenant, json: false }
             }) if name == "codec-train" && tenant == "research/dev"
         ));
 
@@ -2208,6 +2192,7 @@ mod registry_completion_cli_tests {
             args: serde_json::json!({"data":"/verified/data.jsonl"}),
             source_args: Some(serde_json::json!({"data":"dataset://train@v1"})),
             resolved_handles: crate::registry_args::ResolvedHandles {
+                models: vec![],
                 datasets: vec![crate::dataset_registry::DatasetResolution {
                     tenant: "research/dev".into(),
                     name: "train".into(),
@@ -2935,6 +2920,7 @@ async fn run_model_cmd(cmd: ModelCommand) -> Result<()> {
             // aliases. The built-in `prod` boundary is never removable.
             let gov_env = std::env::var("BLUT_MODEL_GOVERNED_ALIASES").ok();
             let governed = governed_aliases(gov_env.as_deref());
+            let governed: Vec<&str> = governed.iter().map(String::as_str).collect();
             // For a governed alias, RUN the caller-supplied gate (flag or env) and
             // compute a verdict; otherwise the verdict is unused. Fail-closed: a
             // governed alias with no gate/change-id yields NotConfigured → refuse.
@@ -3165,65 +3151,6 @@ fn dataset_licences(
     }
 }
 
-fn run_experiment_cmd(cmd: ExperimentCommand) -> Result<()> {
-    let db = crate::lineage_db::LineageDb::open().map_err(|e| anyhow!("{e}"))?;
-    match cmd {
-        ExperimentCommand::Compare { name, tenant, json } => {
-            let tenant = crate::tenant::Tenant::parse(&tenant)
-                .ok_or_else(|| anyhow!("invalid --tenant '{tenant}'"))?;
-            let comparison = crate::experiment_registry::compare_latest(&db, &name, &tenant)
-                .map_err(|e| anyhow!("{e}"))?;
-            // An HPO search is compared through its best completed trial: say
-            // which, since the metrics are that trial's and not the job's.
-            let headline =
-                |run: &str| crate::hpo::results::job_headline_trial(run).map(|(trial, _)| trial);
-            let (trial_a, trial_b) = (headline(&comparison.run_a), headline(&comparison.run_b));
-            if json {
-                let mut value = serde_json::to_value(&comparison)?;
-                if let Some(obj) = value.as_object_mut()
-                    && (trial_a.is_some() || trial_b.is_some())
-                {
-                    obj.insert(
-                        "hpo_headline_trials".into(),
-                        serde_json::json!({ "run_a": trial_a, "run_b": trial_b }),
-                    );
-                }
-                emit_json(&value)?;
-            } else {
-                let note = |trial: Option<u32>| {
-                    trial
-                        .map(|t| format!("  (HPO: metrics of best completed trial {t})"))
-                        .unwrap_or_default()
-                };
-                println!(
-                    "experiment://{}  tenant={}",
-                    comparison.experiment, comparison.tenant
-                );
-                println!("baseline  : {}{}", comparison.run_a, note(trial_a));
-                println!("candidate : {}{}", comparison.run_b, note(trial_b));
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&comparison.diff)
-                        .unwrap_or_else(|e| format!("serialize error: {e}"))
-                );
-            }
-            Ok(())
-        }
-        ExperimentCommand::Resolve { uri, tenant, json } => {
-            let tenant = crate::tenant::Tenant::parse(&tenant)
-                .ok_or_else(|| anyhow!("invalid --tenant '{tenant}'"))?;
-            let run = crate::experiment_registry::resolve_uri(&db, &uri, &tenant)
-                .map_err(|e| anyhow!("{e}"))?;
-            if json {
-                emit_json(&run)?;
-            } else {
-                println!("{}", run.job_id);
-            }
-            Ok(())
-        }
-    }
-}
-
 /// A Unix time as `YYYY-MM-DDTHH:MM:SSZ`, or the raw number when it is out of
 /// range (a hand-edited row must still print).
 fn utc_timestamp(unix: i64) -> String {
@@ -3232,7 +3159,6 @@ fn utc_timestamp(unix: i64) -> String {
         .unwrap_or_else(|_| unix.to_string())
 }
 
-/// The acting user recorded as a deployment's publisher.
 /// A plan registry `--tenant`, parsed as every other tenant input is and
 /// returned in canonical form (the form `recipe declare` resolves pointers
 /// under). `plan publish --tenant` stored any string, so a deployment could be
@@ -3243,8 +3169,9 @@ fn parse_plan_tenant(raw: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("invalid --tenant '{raw}'"))
 }
 
+/// The acting user recorded as a deployment's publisher.
 fn acting_user() -> String {
-    std::env::var("USER").unwrap_or_else(|_| "unknown".to_string())
+    crate::exp::actor::acting_user()
 }
 
 /// Refuse a promotion whose candidate cannot succeed, before any gate runs:
@@ -3302,24 +3229,13 @@ fn governed_gate_preflight(alias: &str, gate: Option<&str>, change_id: Option<&s
     }
 }
 
-/// UNIX seconds now (CLI-side; the registry fns take the timestamp explicitly so
-/// they stay pure/deterministic for tests).
-fn governed_aliases(raw: Option<&str>) -> Vec<&str> {
-    let mut governed = crate::model_registry::DEFAULT_GOVERNED_ALIASES.to_vec();
-    if let Some(raw) = raw {
-        for alias in raw
-            .split(',')
-            .map(str::trim)
-            .filter(|alias| !alias.is_empty())
-        {
-            if !governed.contains(&alias) {
-                governed.push(alias);
-            }
-        }
-    }
-    governed
+/// The aliases that need a gate to move ([`crate::exp::actor`]).
+fn governed_aliases(raw: Option<&str>) -> Vec<String> {
+    crate::exp::actor::governed_aliases(raw)
 }
 
+/// UNIX seconds now (CLI-side; the registry fns take the timestamp explicitly so
+/// they stay pure/deterministic for tests).
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3496,6 +3412,9 @@ fn run_footprint_cmd(cmd: FootprintCommand) -> Result<()> {
     }
 }
 
+/// How long `blut cache prune` keeps a code snapshot that nothing uses.
+const CODE_SNAPSHOT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
 fn run_cache_cmd(cmd: CacheCommand) -> Result<()> {
     use crate::framework::CacheHandle;
     let global = CacheHandle::default_global_path()
@@ -3519,13 +3438,30 @@ fn run_cache_cmd(cmd: CacheCommand) -> Result<()> {
             // 50 GiB default. The default matches the plan's spec.
             let cap_gb = resolve_prune_cap_gb(max_gb, std::env::var_os("LAMU_CACHE_MAX_GB"))?;
             let cap_bytes = (cap_gb * 1024.0 * 1024.0 * 1024.0) as u64;
-            let freed = crate::framework::cache::lru_prune(&global, cap_bytes)
-                .with_context(|| format!("lru_prune {}", global.display()))?;
+            let protected = crate::exp::retention::protected_content_ids()
+                .context("find the checkpoints experiments still need")?;
+            let report =
+                crate::framework::cache::lru_prune_protected(&global, cap_bytes, &protected)
+                    .with_context(|| format!("lru_prune {}", global.display()))?;
             println!(
                 "pruned {} from {} (cap {cap_gb:.2} GiB)",
-                human_bytes(freed),
+                human_bytes(report.freed_bytes),
                 global.display(),
             );
+            if !report.cap_met && report.kept_protected > 0 {
+                println!(
+                    "kept {} protected checkpoints ({}); cap not met",
+                    report.kept_protected,
+                    human_bytes(report.kept_protected_bytes),
+                );
+            }
+            let snapshots = crate::exp::retention::protected_snapshot_ids()
+                .context("find the code snapshots experiments still need")?;
+            let freed =
+                crate::snapshot::code::prune_unprotected(&snapshots, CODE_SNAPSHOT_MAX_AGE)?;
+            if freed > 0 {
+                println!("removed {} of unused code snapshots", human_bytes(freed));
+            }
             let root =
                 crate::framework::stage_checkpoint::checkpoints_root_for_jobs(&paths::jobs_dir()?);
             let slots = crate::framework::stage_checkpoint::collect_slots(
@@ -4238,8 +4174,13 @@ mod registry_export;
 mod stale;
 mod study;
 use stale::*;
+mod cookbook;
 mod exit;
+mod exp;
+mod model;
 pub use exit::{CliExit, exit_code_of};
+#[allow(unused_imports)] // read by EX-driver, SA-preflight
+pub(crate) use recipe::{PreflightLaunchError, launch_preflight_plan, launch_trial_plan};
 mod launch_admission;
 pub(crate) mod launch_options;
 mod node_exec;

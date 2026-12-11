@@ -54,6 +54,7 @@
 //! When the object is the corrupt part, the invocation record that pointed at
 //! it is dropped as well.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1125,7 +1126,34 @@ fn artifact_store_io(
 ///
 /// `max_bytes`: cap, e.g. 50 GiB. Default driven by
 /// `$LAMU_CACHE_MAX_GB` (commit 8 wires the CLI knob).
+///
+/// Returns the bytes freed. [`lru_prune_protected`] can keep some artifacts.
 pub fn lru_prune(cache_root: &Path, max_bytes: u64) -> std::io::Result<u64> {
+    lru_prune_protected(cache_root, max_bytes, &HashSet::new()).map(|report| report.freed_bytes)
+}
+
+/// What [`lru_prune_protected`] did.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    /// Bytes removed.
+    pub freed_bytes: u64,
+    /// Protected artifacts the limit alone would have removed.
+    pub kept_protected: usize,
+    /// Their size.
+    pub kept_protected_bytes: u64,
+    /// Whether the cache is within the limit now.
+    pub cap_met: bool,
+}
+
+/// [`lru_prune`], except that no artifact in `protected` is removed, nor any
+/// invocation record that refers to one, even when the cache then stays over
+/// the limit. The report says when that happened.
+pub fn lru_prune_protected(
+    cache_root: &Path,
+    max_bytes: u64,
+    protected: &HashSet<ArtifactContentId>,
+) -> std::io::Result<PruneReport> {
     let store = BlockingObjectStore::filesystem(cache_root);
     let invocation_objects = store
         .list_namespace(ObjectNamespace::CacheInvocation)
@@ -1138,7 +1166,10 @@ pub fn lru_prune(cache_root: &Path, max_bytes: u64) -> std::io::Result<u64> {
         .chain(&artifact_objects)
         .fold(0_u64, |sum, object| sum.saturating_add(object.stored_size));
     if total <= max_bytes {
-        return Ok(0);
+        return Ok(PruneReport {
+            cap_met: true,
+            ..PruneReport::default()
+        });
     }
 
     let mut entries = Vec::new();
@@ -1168,6 +1199,8 @@ pub fn lru_prune(cache_root: &Path, max_bytes: u64) -> std::io::Result<u64> {
             _ => None,
         })
         .collect();
+    // Protected artifacts this run reached while still over the limit.
+    let mut kept: HashSet<ArtifactContentId> = HashSet::new();
     let mut orphans: Vec<_> = artifact_by_id
         .iter()
         .filter(|(content_id, _)| !references.contains_key(content_id))
@@ -1177,6 +1210,10 @@ pub fn lru_prune(cache_root: &Path, max_bytes: u64) -> std::io::Result<u64> {
     for (content_id, object) in orphans {
         if total <= max_bytes {
             break;
+        }
+        if protected.contains(&content_id) {
+            kept.insert(content_id);
+            continue;
         }
         match store.remove(object.key) {
             Ok(true) => {
@@ -1195,6 +1232,12 @@ pub fn lru_prune(cache_root: &Path, max_bytes: u64) -> std::io::Result<u64> {
     for (object, content_id) in entries {
         if total <= max_bytes {
             break;
+        }
+        if let Some(content_id) = content_id
+            && protected.contains(&content_id)
+        {
+            kept.insert(content_id);
+            continue;
         }
         match store.remove(object.key) {
             Ok(true) => {
@@ -1227,7 +1270,13 @@ pub fn lru_prune(cache_root: &Path, max_bytes: u64) -> std::io::Result<u64> {
             }
         }
     }
-    Ok(freed)
+    let kept_sizes = kept.iter().filter_map(|id| artifact_by_id.get(id));
+    Ok(PruneReport {
+        freed_bytes: freed,
+        kept_protected: kept_sizes.clone().count(),
+        kept_protected_bytes: kept_sizes.map(|object| object.stored_size).sum(),
+        cap_met: total <= max_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -2035,6 +2084,85 @@ mod tests {
         let freed = lru_prune(&root, before - 1).unwrap();
         assert!(freed > 0);
         assert!(dir_size(&root).unwrap() < before);
+    }
+
+    /// Three entries, oldest first; the content ids of their artifacts.
+    fn three_entries(root: &Path) -> Vec<ArtifactContentId> {
+        let cache = CacheHandle::job_local(root.join("cache"));
+        (0..3u8)
+            .map(|index| {
+                let producer = root.join(format!("producer-{index}"));
+                let (artifact, _) = file_artifact(&producer, &vec![index; 4096]);
+                let key = invocation(format!("entry-{index}").as_bytes());
+                cache.insert(key, &FileStage, &artifact, &producer).unwrap();
+                let hit = cache
+                    .lookup(key, &FileStage, &root.join(format!("consumer-{index}")))
+                    .expect("just inserted");
+                // `accessed` orders the prune; give each entry its own.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                hit.content_id
+            })
+            .collect()
+    }
+
+    /// Which of the three entries still hit.
+    fn surviving(root: &Path) -> Vec<bool> {
+        let cache = CacheHandle::job_local(root.join("cache"));
+        (0..3u8)
+            .map(|index| {
+                let key = invocation(format!("entry-{index}").as_bytes());
+                let into = root.join(format!("check-{index}"));
+                cache.lookup(key, &FileStage, &into).is_some()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_protected_artifact_stays_even_over_the_limit() {
+        let td = tempfile::tempdir().unwrap();
+        let ids = three_entries(td.path());
+        let root = td.path().join("cache");
+        let before = dir_size(&root).unwrap();
+
+        let protected = HashSet::from([ids[0]]);
+        let report = lru_prune_protected(&root, 0, &protected).unwrap();
+        assert!(!report.cap_met);
+        assert_eq!(report.kept_protected, 1);
+        assert!(report.kept_protected_bytes >= 4096, "{report:?}");
+        assert_eq!(report.freed_bytes, before - dir_size(&root).unwrap());
+        assert_eq!(surviving(td.path()), [true, false, false]);
+
+        let report = lru_prune_protected(&root, 0, &HashSet::new()).unwrap();
+        assert!(report.cap_met && report.freed_bytes > 0);
+        assert_eq!((report.kept_protected, report.kept_protected_bytes), (0, 0));
+        assert_eq!(surviving(td.path()), [false, false, false]);
+    }
+
+    /// The oldest entry is protected, so the limit is met by the next one.
+    #[test]
+    fn the_limit_is_met_around_a_protected_artifact() {
+        let td = tempfile::tempdir().unwrap();
+        let ids = three_entries(td.path());
+        let root = td.path().join("cache");
+        let limit = dir_size(&root).unwrap() - 1;
+        let report = lru_prune_protected(&root, limit, &HashSet::from([ids[0]])).unwrap();
+        assert!(report.cap_met);
+        assert_eq!(report.kept_protected, 1);
+        assert_eq!(surviving(td.path()), [true, false, true]);
+    }
+
+    #[test]
+    fn under_the_limit_nothing_is_kept_back() {
+        let td = tempfile::tempdir().unwrap();
+        let ids = three_entries(td.path());
+        let root = td.path().join("cache");
+        let limit = dir_size(&root).unwrap();
+        let report = lru_prune_protected(&root, limit, &HashSet::from([ids[0]])).unwrap();
+        let untouched = PruneReport {
+            cap_met: true,
+            ..PruneReport::default()
+        };
+        assert_eq!(report, untouched);
     }
 
     #[test]

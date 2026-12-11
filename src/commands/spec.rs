@@ -107,6 +107,11 @@ pub struct CommandSpec {
     /// Minimum VRAM per device in MiB (`command_gpu` only).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub gpu_vram_mib: u64,
+    /// Give the command a checkpoint directory that a retry and a `plan resume`
+    /// find again: `BLUT_CHECKPOINT_DIR` and `BLUT_RESUME` (CONTRACT.md §8).
+    /// Left out of the JSON when false, so it moves no other node's cache key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoint: bool,
 }
 
 /// The wire form of [`CommandSpec`], deserialized before validation.
@@ -139,6 +144,8 @@ struct RawCommandSpec {
     gpus: u32,
     #[serde(default)]
     gpu_vram_mib: u64,
+    #[serde(default)]
+    checkpoint: bool,
 }
 
 impl<'de> Deserialize<'de> for CommandSpec {
@@ -159,6 +166,7 @@ impl<'de> Deserialize<'de> for CommandSpec {
             effect: raw.effect,
             gpus: raw.gpus,
             gpu_vram_mib: raw.gpu_vram_mib,
+            checkpoint: raw.checkpoint,
         };
         spec.validate().map_err(serde::de::Error::custom)?;
         Ok(spec)
@@ -187,6 +195,7 @@ impl CommandSpec {
             effect: default_effect(),
             gpus: 0,
             gpu_vram_mib: 0,
+            checkpoint: false,
         }
     }
 
@@ -261,6 +270,12 @@ impl CommandSpec {
     pub fn with_gpus(mut self, count: u32, min_vram_mib: u64) -> Self {
         self.gpus = count;
         self.gpu_vram_mib = min_vram_mib;
+        self
+    }
+
+    /// Set whether the command gets a checkpoint directory.
+    pub fn with_checkpoint(mut self, checkpoint: bool) -> Self {
+        self.checkpoint = checkpoint;
         self
     }
 

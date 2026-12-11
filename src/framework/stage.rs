@@ -368,6 +368,9 @@ pub struct StageContext {
     pub needs: Option<blut_types::admission::ResourceNeeds>,
     /// The queue class the job was launched in (`--class`).
     pub class: blut_types::admission::QueueClass,
+    /// Where the lines of this stage's trainer go, and the variables the engine
+    /// sets for its processes. Inert unless the launch sets it.
+    pub track: crate::framework::track::MetricSink,
 }
 
 impl StageContext {
@@ -410,6 +413,7 @@ impl StageContext {
             checkpoint: None,
             needs: None,
             class: blut_types::admission::QueueClass::Interactive,
+            track: crate::framework::track::MetricSink::for_test(),
         }
     }
 
@@ -450,6 +454,7 @@ impl StageContext {
             checkpoint: None,
             needs: None,
             class: blut_types::admission::QueueClass::Interactive,
+            track: crate::framework::track::MetricSink::default(),
         }
     }
 
@@ -896,12 +901,15 @@ pub trait Stage: Send + Sync + 'static {
         args: &Self::Args,
     ) -> Result<Self::Output, StageError>;
 
-    /// Submit-time validation (BLUT-API Phase D / P6). The executor calls this
-    /// BEFORE any work runs (and before the resource/admission gate), so a
-    /// missing script / unsatisfiable arg fails fast with a precise message
-    /// instead of deep in a subprocess. Default `Ok(())` = no preflight; pure
-    /// stages keep it. A cookbook stage overrides to check script-exists, the
-    /// recipe↔script arg contract, free disk, etc.
+    /// Submit-time validation (BLUT-API Phase D / P6): a missing script or an
+    /// argument that cannot work fails here with a precise message instead of
+    /// deep in a subprocess. Default `Ok(())` = no preflight; pure stages keep
+    /// it. A cookbook stage overrides to check script-exists, the recipe↔script
+    /// arg contract, free disk, etc.
+    ///
+    /// Checked by `blut exp arm check` and before a trial is submitted
+    /// (`exp::preflight`). Other launches do not call it, so a stage must repeat
+    /// any check it depends on inside `run`.
     async fn preflight(&self, _args: &Self::Args) -> Result<(), StageError> {
         Ok(())
     }

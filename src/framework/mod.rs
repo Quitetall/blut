@@ -54,6 +54,7 @@ pub mod stage;
 pub mod stage_checkpoint;
 pub mod status;
 pub mod store_backend;
+pub mod track;
 pub mod upstream;
 
 pub use artifact::{
@@ -68,7 +69,7 @@ pub use async_io::{
     IoMode, TrainingIoAdmissionError, TrainingIoCandidate, TrainingIoDowngradeReason,
     TrainingIoHints, TrainingIoProfile, profile_is_declared, select_training_io_profile,
 };
-pub use cache::{CacheHandle, CacheHit, lru_prune};
+pub use cache::{CacheHandle, CacheHit, PruneReport, lru_prune, lru_prune_protected};
 pub use compat::Compatible;
 pub use cookbook::{
     ArtifactDescriptor, Cookbook, CookbookTui, Ingredient, Registry, StageDescriptor,

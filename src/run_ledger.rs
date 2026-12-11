@@ -30,22 +30,25 @@
 //! `PIPE_BUF` (4096 bytes). A run record with a long argv exceeds that. So every
 //! append here takes an advisory `flock(LOCK_EX)` for the duration of the write.
 //! On Windows the same exclusion is a `LockFileEx` lock on a byte past the end
-//! of the data (see `lock_exclusive`). On any other platform ordinary appends
+//! of the data (see `fslock`). On any other platform ordinary appends
 //! degrade to O_APPEND, but checked curation fails closed because its
-//! read-validate-append transaction requires a real cross-process lock.
+//! read-validate-append transaction requires a real cross-process lock. The
+//! file I/O is `jsonl_ledger`'s, shared with the experiment ledger.
 //!
 //! READS ARE LENIENT, AND SAY SO. A malformed line is skipped, but the count is
 //! returned in [`LedgerRead::malformed`] rather than swallowed. Silently
-//! skipping is how a truncated write becomes an invisible hole in the record.
+//! skipping is how a truncated write becomes an invisible hole in the record. A
+//! line of a kind a later version added is counted apart
+//! ([`LedgerRead::unknown`]).
 
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use blut_types::experiment::TrackHints;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, TrainError};
+use crate::error::Result;
+use crate::jsonl_ledger::{JsonlLedger, JsonlRead, LedgerRecord};
 
 /// Schema tag written on every record so a future reader can branch on it.
 pub const SCHEMA: &str = "blut.run-ledger/v1";
@@ -135,8 +138,42 @@ pub struct RunIdentity {
     pub ledger_rows: Vec<String>,
 }
 
+/// A pinned dataset a run read.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatasetPin {
+    /// The handle as it was given, `dataset://<name>@<version>`.
+    pub uri: String,
+    pub name: String,
+    pub version: String,
+    /// The digest that was verified when the handle was resolved.
+    pub manifest_sha256: String,
+}
+
+impl DatasetPin {
+    pub fn new(
+        uri: impl Into<String>,
+        name: impl Into<String>,
+        version: impl Into<String>,
+        manifest_sha256: impl Into<String>,
+    ) -> Self {
+        Self {
+            uri: uri.into(),
+            name: name.into(),
+            version: version.into(),
+            manifest_sha256: manifest_sha256.into(),
+        }
+    }
+}
+
 /// One line of the ledger. `kind` is the serde tag, matching `status.jsonl`'s
 /// existing `#[serde(tag = "kind")]` convention so the two streams read alike.
+///
+/// Binaries built on older engines share the file, and they refuse to promote
+/// or collect while it holds a kind they do not know. So a new kind goes into
+/// another ledger (`exp::ledger`), and a new field is optional and left out when
+/// empty (docs/EXPERIMENTS.md, D1 and D5).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Record {
@@ -177,6 +214,32 @@ pub enum Record {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seed: Option<i64>,
         identity: RunIdentity,
+        /// The arm of `experiment` this run trains.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arm: Option<String>,
+        /// The trial it is a job of.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trial: Option<String>,
+        /// The run it continues: the job id, for an attempt of `plan resume`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_run_uid: Option<String>,
+        /// Which attempt of `plan resume` this is, from 2. It is never the
+        /// attempt number of a trial, whose every attempt is a new job
+        /// (docs/EXPERIMENTS.md, D12).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u32>,
+        /// The pinned datasets it read.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        datasets: Vec<DatasetPin>,
+        /// The build of the engine and cookbooks that ran it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code_identity: Option<String>,
+        /// The host it ran on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        /// Where a tracker mirror files it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        track: Option<TrackHints>,
     },
     RunEnded {
         schema: String,
@@ -240,6 +303,38 @@ pub fn tenant_project(tenant: &str) -> &str {
 }
 
 impl Record {
+    /// The start of run `run_uid`, with every optional field unset. A variant
+    /// cannot be written with `..Default::default()`, so a literal breaks with
+    /// each field that is added.
+    pub fn run_started(
+        run_uid: impl Into<String>,
+        recipe: impl Into<String>,
+        intent: Intent,
+        started_unix: i64,
+        tenant: impl Into<String>,
+        identity: RunIdentity,
+    ) -> Self {
+        Record::RunStarted {
+            schema: SCHEMA.into(),
+            run_uid: run_uid.into(),
+            recipe: recipe.into(),
+            intent,
+            started_unix,
+            tenant: tenant.into(),
+            experiment: None,
+            seed: None,
+            identity,
+            arm: None,
+            trial: None,
+            parent_run_uid: None,
+            attempt: None,
+            datasets: Vec::new(),
+            code_identity: None,
+            host: None,
+            track: None,
+        }
+    }
+
     /// The `run_uid` this record concerns, for grouping a stream by run.
     pub fn run_uid(&self) -> &str {
         match self {
@@ -296,24 +391,46 @@ pub fn classify(
 }
 
 /// Result of reading the whole ledger.
+#[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct LedgerRead {
     pub records: Vec<Record>,
     /// Lines that failed to parse. Surfaced, never swallowed — a truncated
     /// write is a hole in the record and the reader must be able to say so.
     pub malformed: usize,
+    /// Lines of a kind this version does not know, written by a later one.
+    /// Nothing is missing from the record, so they do not stop a promotion or
+    /// a collection as a malformed line does.
+    pub unknown: usize,
+}
+
+impl From<JsonlRead<Record>> for LedgerRead {
+    fn from(read: JsonlRead<Record>) -> Self {
+        Self {
+            records: read.records,
+            malformed: read.malformed,
+            unknown: read.unknown,
+        }
+    }
+}
+
+impl LedgerRecord for Record {
+    const KNOWN_KINDS: &'static [&'static str] =
+        &["run_started", "run_ended", "promoted", "cleared"];
 }
 
 /// Append-only ledger over a JSONL file.
 #[derive(Debug, Clone)]
 pub struct RunLedger {
-    path: PathBuf,
+    inner: JsonlLedger<Record>,
 }
 
 impl RunLedger {
     /// Open (without creating) a ledger at an explicit path.
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            inner: JsonlLedger::at(path),
+        }
     }
 
     /// The canonical location: `paths::data_dir()/run-ledger.jsonl`, which
@@ -323,7 +440,7 @@ impl RunLedger {
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        self.inner.path()
     }
 
     /// Append one record. Creates the file and parent directory if absent.
@@ -332,7 +449,7 @@ impl RunLedger {
     /// appenders cannot interleave a partial line. See the module docs for why
     /// `O_APPEND` alone is not enough.
     pub fn append(&self, record: &Record) -> Result<()> {
-        self.append_inner(record, |_| Ok(()), false)
+        self.inner.append(record)
     }
 
     /// Atomically validate current ledger contents and append one record under
@@ -342,67 +459,16 @@ impl RunLedger {
     where
         F: FnOnce(&LedgerRead) -> Result<()>,
     {
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = (record, validate);
-            Err(TrainError::other(
-                "checked ledger append requires cross-process locking unavailable on this platform",
-            ))
-        }
-
-        #[cfg(any(unix, windows))]
-        self.append_inner(record, validate, true)
-    }
-
-    fn append_inner<F>(&self, record: &Record, validate: F, read_before_append: bool) -> Result<()>
-    where
-        F: FnOnce(&LedgerRead) -> Result<()>,
-    {
-        let mut line = serde_json::to_string(record)
-            .map_err(|e| TrainError::other(format!("serialize ledger record: {e}")))?;
-        line.push('\n');
-
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                TrainError::other(format!("create ledger dir {}: {e}", parent.display()))
-            })?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| TrainError::other(format!("open ledger {}: {e}", self.path.display())))?;
-
-        let mut file = lock_exclusive(file)?;
-        reject_unterminated_tail(&mut *file)?;
-        if read_before_append {
-            file.seek(SeekFrom::Start(0))
-                .map_err(|e| TrainError::other(format!("seek ledger: {e}")))?;
-            let read = read_records(BufReader::new(&mut *file))?;
-            validate(&read)?;
-        }
-        file.write_all(line.as_bytes())
-            .map_err(|e| TrainError::other(format!("append to ledger: {e}")))?;
-        file.flush()
-            .map_err(|e| TrainError::other(format!("flush ledger: {e}")))?;
-        Ok(())
+        self.inner.update(|read| {
+            validate(&read.into())?;
+            Ok((vec![record.clone()], ()))
+        })
     }
 
     /// Read every record. A missing file is an empty ledger, not an error —
     /// the normal state before the first run.
     pub fn read(&self) -> Result<LedgerRead> {
-        let file = match std::fs::File::open(&self.path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LedgerRead::default()),
-            Err(e) => {
-                return Err(TrainError::other(format!(
-                    "open ledger {}: {e}",
-                    self.path.display()
-                )));
-            }
-        };
-        read_records(BufReader::new(file))
+        self.inner.read().map(Into::into)
     }
 
     /// Effective tier per run: the highest ever reached, since promotion
@@ -429,57 +495,12 @@ impl RunLedger {
     }
 }
 
-fn reject_unterminated_tail(file: &mut (impl Read + Seek)) -> Result<()> {
-    let len = file
-        .seek(SeekFrom::End(0))
-        .map_err(|e| TrainError::other(format!("seek ledger end: {e}")))?;
-    if len == 0 {
-        return Ok(());
-    }
-
-    file.seek(SeekFrom::End(-1))
-        .map_err(|e| TrainError::other(format!("seek ledger tail: {e}")))?;
-    let mut tail = [0_u8; 1];
-    file.read_exact(&mut tail)
-        .map_err(|e| TrainError::other(format!("read ledger tail: {e}")))?;
-    if tail[0] != b'\n' {
-        return Err(TrainError::other(
-            "ledger has an unterminated final line; refusing append",
-        ));
-    }
-    Ok(())
-}
-
-fn read_records(reader: impl BufRead) -> Result<LedgerRead> {
-    let mut out = LedgerRead::default();
-    for line in reader.lines() {
-        let line = line.map_err(|e| TrainError::other(format!("read ledger line: {e}")))?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<Record>(&line) {
-            Ok(record) => out.records.push(record),
-            Err(_) => out.malformed += 1,
-        }
-    }
-    Ok(out)
-}
-
 fn rank(t: Tier) -> u8 {
     match t {
         Tier::Scratch => 0,
         Tier::Recorded => 1,
         Tier::Canonical => 2,
     }
-}
-
-/// Take the ledger's exclusive advisory lock (see [`crate::fslock`]): a guard
-/// that writes through to the file and unlocks on drop. On a platform with
-/// neither `flock` nor `LockFileEx`, ordinary appends degrade to `O_APPEND`
-/// and checked curation is rejected before reaching here.
-fn lock_exclusive(file: std::fs::File) -> Result<crate::fslock::Guard> {
-    crate::fslock::lock_exclusive(file)
-        .map_err(|error| TrainError::other(format!("lock ledger: {error}")))
 }
 
 #[cfg(test)]
@@ -509,20 +530,17 @@ mod tests {
     }
 
     fn started(uid: &str) -> Record {
-        Record::RunStarted {
-            schema: SCHEMA.into(),
-            run_uid: uid.into(),
-            recipe: "lamquant_joint_codec".into(),
-            intent: Intent::Campaign,
-            started_unix: 1_785_000_000,
-            experiment: None,
-            seed: None,
-            tenant: "lamquant".into(),
-            identity: RunIdentity {
+        Record::run_started(
+            uid,
+            "lamquant_joint_codec",
+            Intent::Campaign,
+            1_785_000_000,
+            "lamquant",
+            RunIdentity {
                 blut_job_id: uid.into(),
                 ..Default::default()
             },
-        }
+        )
     }
 
     fn ended(uid: &str, tier: Tier, outcome: Outcome) -> Record {
@@ -620,8 +638,11 @@ mod tests {
         let l = tmp_ledger("malformed");
         l.append(&started("a")).unwrap();
         {
-            let mut f = OpenOptions::new().append(true).open(l.path()).unwrap();
-            f.write_all(b"{not json\n").unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(l.path())
+                .unwrap();
+            std::io::Write::write_all(&mut f, b"{not json\n").unwrap();
         }
         let r = l.read().unwrap();
         assert_eq!(r.records.len(), 1);
@@ -757,17 +778,14 @@ mod tests {
         // project's runs, and a consumer filters to its own.
         let l = tmp_ledger("multiproject");
         for (uid, tenant) in [("a", "lamquant"), ("b", "tritium"), ("c", "lamquant/codec")] {
-            l.append(&Record::RunStarted {
-                schema: SCHEMA.into(),
-                run_uid: uid.into(),
-                recipe: "r".into(),
-                intent: Intent::Campaign,
-                started_unix: 0,
-                experiment: None,
-                seed: None,
-                tenant: tenant.into(),
-                identity: RunIdentity::default(),
-            })
+            l.append(&Record::run_started(
+                uid,
+                "r",
+                Intent::Campaign,
+                0,
+                tenant,
+                RunIdentity::default(),
+            ))
             .unwrap();
         }
         let mine: Vec<&str> = l
