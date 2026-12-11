@@ -1,1 +1,110 @@
-(not generated yet)
+# promote, config
+[WIN]
+WIN  conv beats the champion: accuracy 0.9868 against 0.9788, +0.80 points, 5 seeds each, 10000 items
+next: blut exp promote digits conv --reason "..."
+
+# promote, checkpoint, several seeds would settle the idea
+[WIN]
+WIN, 1 seed  this big checkpoint beats the champion's: accuracy 0.9871 against 0.9793, +0.78 points (95% interval +0.49 to +1.07), 10000 items
+One seed does not settle the idea.
+next: blut exp submit digits big --seeds 5
+
+# promote, checkpoint, no second test
+[WIN]
+WIN, 1 seed  this big checkpoint beats the champion's: accuracy 0.9871 against 0.9793, +0.78 points, 10000 items
+One seed does not settle the idea.
+next: blut exp promote digits big --reason "..."
+
+# promote, three metrics, the winner is named
+[WIN]
+WIN  conv beats the champion: accuracy 0.9868 against 0.9788, +0.80 points, 5 seeds each, 10000 items
+next: blut exp promote digits conv --reason "..."
+
+# reject, a target is worse, config
+[LOSS]
+LOSS  deeper is worse than the champion: accuracy 0.9741 against 0.9788, -0.47 points, 5 seeds each, 10000 items
+
+# reject, a target is worse, checkpoint, clusters
+[LOSS]
+LOSS, 1 seed  this deeper checkpoint is worse than the champion's: accuracy 0.9741 against 0.9788, -0.47 points, 10000 items in 120 clusters
+One seed does not settle the idea.
+next: blut exp submit digits deeper --seeds 5
+
+# reject, a guardrail and a target
+[LOSS]
+LOSS  slow breaks a guardrail: latency 12.5 ms against 10.0 ms, +2.5 ms (95% interval +1.0 to +4.0), 5 seeds each
+also: slow is worse than the champion: accuracy 0.9741 against 0.9788, -0.47 points, 5 seeds each
+
+# reject, no gain, config
+[NO GAIN]
+NO GAIN  wide is as good as the champion and not better: accuracy 0.9789 against 0.9788, +0.01 points; a gain of 0.20 points is ruled out; 5 seeds each
+
+# reject, no gain, checkpoint
+[NO GAIN]
+NO GAIN, 1 seed  this wide checkpoint is as good as the champion's and not better: accuracy 0.9789 against 0.9788, +0.01 points; a gain of 0.20 points is ruled out; 10000 items
+One seed does not settle the idea.
+
+# reject, the same model
+[NO GAIN]
+NO GAIN  copy against the champion: this is the same model
+
+# reject, stopped early
+[LOSS]
+LOSS  slow was stopped early at seed 3: it was behind the champion's curve
+
+# reject, diverged
+[LOSS]
+LOSS, 1 seed  hot diverged at seed 0: its loss stopped being a number
+One seed does not settle the idea.
+
+# indeterminate, config, more seeds would settle it
+[CAN'T TELL YET]
+CAN'T TELL YET  dropout against the champion: accuracy 0.9801 against 0.9788, +0.13 points, 5 seeds each
+to settle a 0.20-point difference: 17 seeds a side
+next: blut exp submit digits dropout --seeds 17
+
+# indeterminate, checkpoint, no smallest difference declared
+[CAN'T TELL YET]
+CAN'T TELL YET, 1 seed  this dropout checkpoint against the champion's: accuracy 0.9801 against 0.9788, +0.13 points, 10000 items
+to settle it: 5 seeds a side
+next: blut exp submit digits dropout --seeds 5
+
+# indeterminate, more items would settle it
+[CAN'T TELL YET]
+CAN'T TELL YET, 1 seed  this dropout checkpoint against the champion's: accuracy 0.9801 against 0.9788, +0.13 points, 10000 items
+to settle a 0.20-point difference: 37000 test items
+or compare configs over several seeds
+
+# indeterminate, no test left
+[CAN'T TELL YET]
+CAN'T TELL  dropout against the champion: accuracy 0.9797 against 0.9788, +0.09 points, 17 seeds each
+no test is left for this config against this champion ([stats] max_looks = 2)
+
+# indeterminate, every test was used before
+[CAN'T TELL YET]
+CAN'T TELL  dropout against the champion
+no test is left for this config against this champion
+
+# indeterminate, one number and one seed
+[CAN'T TELL YET]
+CAN'T TELL YET, 1 seed  this conv checkpoint against the champion's: accuracy 0.9801 against 0.9788, +0.13 points
+score() must give one result per test item, or use several seeds
+to settle a 0.20-point difference: 5 seeds a side
+next: blut exp submit digits conv --seeds 5
+
+# not comparable
+[CAN'T COMPARE]
+CAN'T COMPARE  conv against the champion: suite_hash is cdcdcdcdcdcd for conv and abababababab for the champion
+also: task_version is 3 for the champion and not known for conv
+also: weights_differ
+
+# control arm
+[REPORTED]
+REPORTED  champion-r-0a1b2c3d4e5f is a control arm: accuracy 0.9785 against 0.9788, -0.03 points, 3 seeds against the champion's 5
+
+# other inputs changed, a caution, and many arms
+[WIN]
+WIN  conv beats the champion: accuracy 0.9868 against 0.9788, +0.80 points, 5 seeds each, 10000 items (arm 14 against this champion)
+also changed: data/train.npz, torch 2.9.0 -> 2.10.0. The difference may come from that.
+careful: data/all.npz was given to training and to scoring.
+next: blut exp promote digits conv --reason "..."

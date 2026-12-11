@@ -24,6 +24,21 @@ blut	0.3.0-alpha.1	struct_marked_non_exhaustive	struct CapSpec
 blut	0.3.0-alpha.1	struct_marked_non_exhaustive	struct HostedEvent
 
 # FND-0.4 (the experiments foundation, EX-FND)
+blut	0.3.0-alpha.1	enum_marked_non_exhaustive	enum Record
+blut	0.3.0-alpha.1	enum_missing	enum blut::hpo::Direction
+blut	0.3.0-alpha.1	enum_missing	enum blut::hpo::pareto::Direction
+blut	0.3.0-alpha.1	enum_struct_variant_field_added	field arm of variant Record::RunStarted
+blut	0.3.0-alpha.1	enum_struct_variant_field_added	field attempt of variant Record::RunStarted
+blut	0.3.0-alpha.1	enum_struct_variant_field_added	field code_identity of variant Record::RunStarted
+blut	0.3.0-alpha.1	enum_struct_variant_field_added	field datasets of variant Record::RunStarted
+blut	0.3.0-alpha.1	enum_struct_variant_field_added	field host of variant Record::RunStarted
+blut	0.3.0-alpha.1	enum_struct_variant_field_added	field parent_run_uid of variant Record::RunStarted
+blut	0.3.0-alpha.1	enum_struct_variant_field_added	field track of variant Record::RunStarted
+blut	0.3.0-alpha.1	enum_struct_variant_field_added	field trial of variant Record::RunStarted
+blut	0.3.0-alpha.1	struct_marked_non_exhaustive	struct LedgerRead
+blut	0.3.0-alpha.1	struct_marked_non_exhaustive	struct ResolvedHandles
+blut-types	0.3.0-alpha.1	constructible_struct_adds_field	field CardContent.experiment
+blut-types	0.3.0-alpha.1	constructible_struct_adds_field	field ModelCard.pointers
 
 # EX-stats
 

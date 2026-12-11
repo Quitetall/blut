@@ -176,6 +176,8 @@ impl DatasetPin {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+// Records are read once and folded, and a box would show in every pattern.
+#[allow(clippy::large_enum_variant)]
 pub enum Record {
     RunStarted {
         schema: String,

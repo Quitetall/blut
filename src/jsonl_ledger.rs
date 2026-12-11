@@ -256,8 +256,7 @@ mod tests {
         text.push_str("{\"kind\":7}\n"); // not a string
         text.push_str("{\"n\":1}\n"); // no kind
         text.push_str("[1]\n"); // not an object
-        text.push_str("{\"kind\":\"from_the\n"); // cut off
-        text.push_str("\n"); // blank lines are nothing
+        text.push_str("{\"kind\":\"from_the\n\n"); // cut off; a blank line is nothing
         std::fs::write(ledger.path(), text).unwrap();
         let read = ledger.read().unwrap();
         assert_eq!(

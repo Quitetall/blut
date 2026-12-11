@@ -253,6 +253,7 @@ fn node_env(ctx: ExecCtx) -> NodeEnv {
         node_slice: None,
         remote: None,
         admission_notify: Arc::new(tokio::sync::Notify::new()),
+        run_env: Arc::new(Vec::new()),
     }
 }
 

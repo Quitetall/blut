@@ -153,6 +153,7 @@ pub fn headline(v: &ExpVerdict) -> Headline {
         _ => word.as_str(),
     };
     let one_seed = !about.config_level
+        && !is_same_model(v)
         && matches!(
             word,
             HeadlineWord::Win | HeadlineWord::Loss | HeadlineWord::NoGain | HeadlineWord::CantTell

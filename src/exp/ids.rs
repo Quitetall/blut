@@ -130,9 +130,13 @@ pub fn evidence_digest(
         ids.sort_unstable();
         ids
     };
+    let outcome_name = |outcome: &TrialOutcome| match to_value(outcome) {
+        Value::String(name) => name,
+        other => other.to_string(),
+    };
     let mut seeds: Vec<(u64, String)> = seed_outcomes
         .iter()
-        .map(|(seed, outcome)| (*seed, to_value(outcome).to_string()))
+        .map(|(seed, outcome)| (*seed, outcome_name(outcome)))
         .collect();
     seeds.sort_unstable();
     content_id(

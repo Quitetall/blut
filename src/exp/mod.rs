@@ -6,7 +6,7 @@
 //! `blut-stats`. This module keeps the records and runs the trials. What every
 //! part shares is here already:
 //!
-//! - [`ledger`]: `exp-ledger.jsonl`;
+//! - [`ledger`]: the file `exp-ledger.jsonl`;
 //! - [`ids`]: the content ids of scorecards, verdicts, suites and policies;
 //! - [`fingerprint`]: the fingerprint of a config;
 //! - [`marker`]: `trial.json` in a job directory.

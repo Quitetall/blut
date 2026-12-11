@@ -12,7 +12,7 @@
 //! No test here asserts what a stub returns: the package that writes it
 //! replaces it without touching this file.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
