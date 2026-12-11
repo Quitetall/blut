@@ -107,6 +107,15 @@ hosts, with no daemon. Design and limits: `docs/GENERAL_RUNNER.md`.
   cache key), `any_upstream` fan-in, `cache_extras` and `restore_on_hit` stage
   hooks, and typed CLI exit codes (`blut::cli::exit_code_of`: 2 for usage, 75
   for not admitted).
+- **Per-source dataset licences** (PR #173): a dataset's metadata may declare
+  `sources: [{id, licence, sha256?, rows?}]`, checked at registration.
+  `blut dataset ingest add --source ID=LICENCE` writes it.
+- `blut dataset licences NAME|dataset://… [--allow LICENCE]...` shows a
+  dataset's sources and, with `--allow`, fails unless every licence is allowed
+  (undeclared sources always fail).
+- `blut dataset catalog show` prints a dataset's licences; `blut lineage card`
+  adds a licences section (upstream declarations plus undeclared inputs) with
+  its own `licences_hash`. `card_hash` is unchanged.
 
 ### Changed
 - Launches settle `--class` (interactive at a terminal, else batch), `--wait`
