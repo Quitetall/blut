@@ -266,6 +266,9 @@ pub fn record_from_file(
                 )));
             }
         }
+        // A `sources` declaration is checked here too, for the same reason.
+        crate::dataset_sources::from_metadata(Some(raw))
+            .map_err(|e| TrainError::other(format!("dataset '{name}': {e}")))?;
     }
     Ok(DatasetRecord {
         id: uuid::Uuid::new_v4().to_string(),
@@ -355,6 +358,25 @@ pub fn get_by_sha256(conn: &Connection, sha256: &str) -> Result<Option<DatasetRe
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(TrainError::other(format!("get_by_sha256: {e}"))),
     }
+}
+
+/// Every record holding the bytes `sha256`, oldest first. Several names may
+/// hold the same bytes (see [`add`]); [`get_by_sha256`] returns one of them.
+pub fn list_by_sha256(conn: &Connection, sha256: &str) -> Result<Vec<DatasetRecord>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, kind, source_path, sha256, n_examples, n_tokens, created_at, metadata \
+             FROM datasets WHERE sha256 = ? ORDER BY created_at ASC, name ASC",
+        )
+        .map_err(|e| TrainError::other(format!("prepare list_by_sha256: {e}")))?;
+    let rows = stmt
+        .query_map(params![sha256], row_to_record)
+        .map_err(|e| TrainError::other(format!("query list_by_sha256: {e}")))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| TrainError::other(format!("row decode: {e}")))?);
+    }
+    Ok(out)
 }
 
 pub fn list(conn: &Connection) -> Result<Vec<DatasetRecord>> {

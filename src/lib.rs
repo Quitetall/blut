@@ -47,6 +47,7 @@ pub mod containment;
 pub mod cost;
 mod cron_schedule;
 pub mod dataset_registry;
+pub mod dataset_sources;
 pub mod datasets_db;
 pub mod error;
 pub mod experiment_registry;

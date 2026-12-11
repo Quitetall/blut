@@ -750,9 +750,15 @@ enum DatasetIngestCommand {
         n_examples: Option<i64>,
         /// JSON object stored on the record. `dataset_registry` reads
         /// `clinical` and `tenant` from it to classify the source, so a
-        /// clinical corpus CANNOT be pinned without this.
+        /// clinical corpus CANNOT be pinned without this. A `sources` list in
+        /// it declares the sources and their licences (see `--source`).
         #[arg(long)]
         metadata: Option<String>,
+        /// A source of the dataset and its licence, as ID=LICENCE (an SPDX
+        /// identifier where one exists). Repeat for each source. Stored in the
+        /// metadata's `sources` list; `blut dataset licences` reads it.
+        #[arg(long = "source", value_name = "ID=LICENCE")]
+        sources: Vec<String>,
     },
     /// Remove a registered dataset (deletes the registry row only,
     /// not the JSONL file on disk).
@@ -792,6 +798,22 @@ enum DatasetCommand {
     Catalog {
         #[command(subcommand)]
         cmd: CatalogCommand,
+    },
+    /// Show a dataset's declared sources and their licences. With --allow,
+    /// fail unless every source's licence is allowed; a dataset with no
+    /// declared sources always fails, since its licence is unknown.
+    #[command(alias = "licenses")]
+    Licences {
+        /// Registered name, or a pinned `dataset://<name>@<version>`.
+        dataset: String,
+        /// An allowed licence (exact match). Repeat for each.
+        #[arg(long = "allow", value_name = "LICENCE")]
+        allow: Vec<String>,
+        /// Tenant a `dataset://` handle resolves under.
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1098,8 +1120,15 @@ fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
             // Fail-closed consistency: a drifted schema is an error, not a serve.
             catalog::verify_consistency(&entry, &record).map_err(|e| anyhow!("{e}"))?;
             let entry_tags = catalog::tags_for(&tags, &entry.name).map_err(|e| anyhow!("{e}"))?;
+            let licences = crate::dataset_sources::from_metadata(record.metadata.as_deref())
+                .map_err(|e| anyhow!("{e}"))?
+                .map(|s| crate::dataset_sources::licences_of(&s));
             if json {
-                emit_json(&serde_json::json!({ "entry": entry, "tags": entry_tags }))?;
+                emit_json(&serde_json::json!({
+                    "entry": entry,
+                    "tags": entry_tags,
+                    "licences": licences,
+                }))?;
             } else {
                 println!(
                     "name       : {}{}",
@@ -1133,6 +1162,13 @@ fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
                         .unwrap_or_else(|| "-".into())
                 );
                 println!("clinical   : {}", entry.clinical);
+                println!(
+                    "licences   : {}",
+                    licences
+                        .as_ref()
+                        .map(|l| l.join(", "))
+                        .unwrap_or_else(|| "undeclared".into())
+                );
                 println!(
                     "produced_by: {}",
                     entry.produced_by.as_deref().unwrap_or("-")
@@ -1931,6 +1967,46 @@ mod registry_completion_cli_tests {
                     }
                 }
             }) if query == "modality:eeg"
+        ));
+
+        let licences = Cli::try_parse_from([
+            "blut", "dataset", "licences", "corpus", "--allow", "CC0-1.0", "--allow", "MIT",
+        ])
+        .unwrap();
+        assert!(matches!(
+            licences.command,
+            Some(Command::Dataset {
+                cmd: DatasetCommand::Licences { dataset, allow, tenant, json: false }
+            }) if dataset == "corpus" && allow == ["CC0-1.0", "MIT"] && tenant == "default"
+        ));
+        let spelled = Cli::try_parse_from(["blut", "dataset", "licenses", "corpus"]).unwrap();
+        assert!(matches!(
+            spelled.command,
+            Some(Command::Dataset {
+                cmd: DatasetCommand::Licences { .. }
+            })
+        ));
+
+        let added = Cli::try_parse_from([
+            "blut",
+            "dataset",
+            "ingest",
+            "add",
+            "corpus",
+            "corpus.jsonl",
+            "--source",
+            "lichess=CC0-1.0",
+            "--source",
+            "book=LicenseRef-pd",
+        ])
+        .unwrap();
+        assert!(matches!(
+            added.command,
+            Some(Command::Dataset {
+                cmd: DatasetCommand::Ingest {
+                    cmd: DatasetIngestCommand::Add { sources, .. }
+                }
+            }) if sources == ["lichess=CC0-1.0", "book=LicenseRef-pd"]
         ));
 
         let experiment = Cli::try_parse_from([
@@ -3006,6 +3082,90 @@ fn run_dataset_cmd(cmd: DatasetCommand) -> Result<()> {
             Ok(())
         }
         DatasetCommand::Catalog { cmd } => run_catalog_cmd(cmd),
+        DatasetCommand::Licences {
+            dataset,
+            allow,
+            tenant,
+            json,
+        } => run_dataset_licences(&dataset, &allow, &tenant, json),
+    }
+}
+
+/// `blut dataset licences`: print the declaration, then apply `--allow`.
+fn run_dataset_licences(dataset: &str, allow: &[String], tenant: &str, json: bool) -> Result<()> {
+    let conn = crate::datasets_db::open().map_err(|e| anyhow!("{e}"))?;
+    dataset_licences(&conn, dataset, allow, tenant, json)
+}
+
+fn dataset_licences(
+    conn: &rusqlite::Connection,
+    dataset: &str,
+    allow: &[String],
+    tenant: &str,
+    json: bool,
+) -> Result<()> {
+    use crate::dataset_sources;
+    let record = if dataset.starts_with("dataset://") {
+        let tenant = crate::tenant::Tenant::parse(tenant)
+            .ok_or_else(|| anyhow!("invalid --tenant '{tenant}'"))?;
+        let binding = crate::dataset_registry::resolve_uri(
+            conn,
+            dataset,
+            &tenant,
+            crate::config::launcher::LaunchTarget::Local,
+        )
+        .map_err(|e| anyhow!("{e}"))?;
+        crate::datasets_db::get_by_name(conn, &binding.source_name)?.ok_or_else(|| {
+            anyhow!(
+                "{dataset} resolves to '{}', which is not registered",
+                binding.source_name
+            )
+        })?
+    } else {
+        crate::datasets_db::get_by_name(conn, dataset)?
+            .ok_or_else(|| anyhow!("no dataset named '{dataset}'"))?
+    };
+    let sources =
+        dataset_sources::from_metadata(record.metadata.as_deref()).map_err(|e| anyhow!("{e}"))?;
+    let verdict = if allow.is_empty() {
+        None
+    } else {
+        Some(dataset_sources::check(dataset, sources.as_deref(), allow))
+    };
+    if json {
+        emit_json(&serde_json::json!({
+            "dataset": dataset,
+            "name": record.name,
+            "sha256": record.sha256,
+            "sources": sources,
+            "licences": sources.as_deref().map(dataset_sources::licences_of),
+            "allowed": verdict.as_ref().map(|v| v.is_ok()),
+        }))?;
+    } else {
+        match &sources {
+            None => println!("{}: no sources declared (licence unknown)", record.name),
+            Some(list) => {
+                println!("{:<32} {:<24} {:>10}", "source", "licence", "rows");
+                for s in list {
+                    println!(
+                        "{:<32} {:<24} {:>10}",
+                        truncate_for_col(&s.id, 32),
+                        truncate_for_col(&s.licence, 24),
+                        s.rows.map(|r| r.to_string()).unwrap_or_else(|| "-".into())
+                    );
+                }
+            }
+        }
+    }
+    match verdict {
+        Some(Err(e)) => Err(anyhow!("{e}")),
+        Some(Ok(())) => {
+            if !json {
+                println!("allowed: every source is under {}", allow.join(", "));
+            }
+            Ok(())
+        }
+        None => Ok(()),
     }
 }
 
@@ -3876,8 +4036,10 @@ fn run_dataset_ingest(cmd: DatasetIngestCommand) -> Result<()> {
             kind,
             n_examples,
             metadata,
+            sources,
         } => {
             let path = absolute_source_path(&path)?;
+            let metadata = crate::dataset_sources::with_cli_sources(metadata, &sources)?;
             let rec = match n_examples {
                 Some(count) => datasets_db::record_from_file(&name, &path, &kind, count, metadata)?,
                 None => datasets_db::record_from_jsonl(&name, &path, &kind, metadata)?,
@@ -4095,7 +4257,46 @@ mod launcher_refusal_tests;
 
 #[cfg(test)]
 mod dataset_cli_tests {
-    use super::{absolute_source_path, refuse_if_pinned, resolve_catalog_record};
+    use super::{absolute_source_path, dataset_licences, refuse_if_pinned, resolve_catalog_record};
+
+    #[test]
+    fn the_licence_gate_passes_allowed_sources_and_refuses_the_rest() {
+        let td = tempfile::tempdir().unwrap();
+        let conn = crate::datasets_db::open_at(&td.path().join("datasets.db")).unwrap();
+        let path = td.path().join("corpus.jsonl");
+        std::fs::write(&path, "{\"x\":1}\n").unwrap();
+        let metadata =
+            crate::dataset_sources::with_cli_sources(None, &["lichess=CC0-1.0".into()]).unwrap();
+        let rec =
+            crate::datasets_db::record_from_jsonl("corpus", &path, "jsonl", metadata).unwrap();
+        crate::datasets_db::add(&conn, &rec).unwrap();
+        let plain = td.path().join("plain.jsonl");
+        std::fs::write(&plain, "{\"y\":1}\n").unwrap();
+        let rec = crate::datasets_db::record_from_jsonl("plain", &plain, "jsonl", None).unwrap();
+        crate::datasets_db::add(&conn, &rec).unwrap();
+        crate::dataset_registry::pin(
+            &conn,
+            "corpus",
+            "dataset://corpus@v1",
+            &crate::tenant::Tenant::default(),
+            1,
+        )
+        .unwrap();
+
+        let cc0 = ["CC0-1.0".to_string()];
+        dataset_licences(&conn, "corpus", &[], "default", false).unwrap();
+        dataset_licences(&conn, "corpus", &cc0, "default", true).unwrap();
+        dataset_licences(&conn, "dataset://corpus@v1", &cc0, "default", false).unwrap();
+        let err = dataset_licences(&conn, "corpus", &["MIT".into()], "default", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("lichess (CC0-1.0)"), "{err}");
+        let err = dataset_licences(&conn, "plain", &cc0, "default", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("licence is unknown"), "{err}");
+        assert!(dataset_licences(&conn, "nope", &[], "default", false).is_err());
+    }
 
     #[test]
     fn a_relative_source_path_is_stored_absolute() {

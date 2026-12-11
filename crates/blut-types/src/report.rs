@@ -202,6 +202,100 @@ impl ModelCard {
     }
 }
 
+// ── licences of a model's data ─────────────────────────────────────
+
+/// One licence and the declared sources under it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CardLicence {
+    /// The licence, as declared (an SPDX identifier where one exists).
+    pub licence: String,
+    /// The sources under it, as `<dataset>/<source id>` (sorted).
+    pub sources: Vec<String>,
+}
+
+impl CardLicence {
+    pub fn new(licence: String, sources: Vec<String>) -> Self {
+        Self { licence, sources }
+    }
+}
+
+/// Every licence declared upstream of an artifact, and every upstream input
+/// nothing declares.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CardLicences {
+    /// One entry per licence, sorted by licence.
+    pub licences: Vec<CardLicence>,
+    /// Content hashes of upstream inputs reached without passing a
+    /// declaration (sorted): their licence is unknown.
+    pub undeclared: Vec<String>,
+}
+
+impl CardLicences {
+    pub fn new(licences: Vec<CardLicence>, undeclared: Vec<String>) -> Self {
+        Self {
+            licences,
+            undeclared,
+        }
+    }
+}
+
+/// A [`ModelCard`] with the licences of the data upstream of the model.
+///
+/// The card inside is unchanged, so its `card_hash` is the same with or
+/// without this section and does not cover it; `licences_hash` does.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LicensedModelCard {
+    #[serde(flatten)]
+    pub card: ModelCard,
+    pub licences: CardLicences,
+    /// Content address of `card_hash` and `licences` together.
+    pub licences_hash: String,
+}
+
+impl LicensedModelCard {
+    pub fn new(card: ModelCard, licences: CardLicences) -> Self {
+        let licences_hash = Self::hash(&card.card_hash, &licences);
+        Self {
+            card,
+            licences,
+            licences_hash,
+        }
+    }
+
+    fn hash(card_hash: &str, licences: &CardLicences) -> String {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(&(card_hash, licences)).expect("CardLicences serializes");
+        let mut h = Sha256::new();
+        h.update(b"blut.model-card-licences.v1");
+        h.update(&bytes);
+        faster_hex::hex_string(&h.finalize())
+    }
+
+    /// Whether both the card and its licence section match their hashes.
+    pub fn verify(&self) -> bool {
+        self.card.verify() && Self::hash(&self.card.card_hash, &self.licences) == self.licences_hash
+    }
+
+    /// The card's text ([`ModelCard::render`]) followed by the licences.
+    pub fn render(&self) -> String {
+        use std::fmt::Write as _;
+        let mut s = self.card.render();
+        let l = &self.licences;
+        let _ = writeln!(s, "licences ({}):", l.licences.len());
+        for entry in &l.licences {
+            let _ = writeln!(s, "  {}: {}", entry.licence, entry.sources.join(", "));
+        }
+        let _ = writeln!(s, "undeclared ({}):", l.undeclared.len());
+        for h in &l.undeclared {
+            let _ = writeln!(s, "  {}", h.get(..12).unwrap_or(h));
+        }
+        s
+    }
+}
+
 // ── run diff (ADR 0099 capability 3) ───────────────────────────────
 
 /// One differing recipe-argument leaf. `None` means the path is absent on that
