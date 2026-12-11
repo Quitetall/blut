@@ -56,3 +56,58 @@ fn plan_run_help_golden() {
         &actual,
     );
 }
+
+// ---- 0.4 experiments goldens (package GOLD) ------------------------------
+// The rendered help of `exp`, `model` and `ledger`, recorded from the 0.3
+// tree, so a 0.4 change to any of them shows up as a reviewed golden diff.
+
+fn subcommand_help(name: &str) -> String {
+    let mut cli = Cli::command();
+    cli.build();
+    let mut sub = cli
+        .find_subcommand(name)
+        .unwrap_or_else(|| panic!("`{name}` subcommand"))
+        .clone();
+    sub.render_help().to_string()
+}
+
+#[test]
+fn exp_help_golden() {
+    assert_golden(
+        "help_exp.txt",
+        include_str!("../../tests/goldens/help_exp.txt"),
+        &subcommand_help("exp"),
+    );
+}
+
+#[test]
+fn model_help_golden() {
+    assert_golden(
+        "help_model.txt",
+        include_str!("../../tests/goldens/help_model.txt"),
+        &subcommand_help("model"),
+    );
+}
+
+#[test]
+fn ledger_help_golden() {
+    assert_golden(
+        "help_ledger.txt",
+        include_str!("../../tests/goldens/help_ledger.txt"),
+        &subcommand_help("ledger"),
+    );
+}
+
+/// The comparator must fail on a reworded help line (a planted drift).
+#[test]
+#[should_panic(expected = "differs from the rendered help")]
+fn help_golden_comparator_rejects_a_reworded_line() {
+    let actual = subcommand_help("ledger");
+    let reworded = actual.replacen(
+        "Compare two configurations",
+        "Contrast two configurations",
+        1,
+    );
+    assert_ne!(reworded, actual, "the planted drift must change the text");
+    assert_golden("help_ledger.txt", &reworded, &actual);
+}

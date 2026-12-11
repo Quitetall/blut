@@ -1,0 +1,11 @@
+Experiment registry views over lineage (`experiment://<recipe>/<run>`)
+
+Usage: blut exp <COMMAND>
+
+Commands:
+  compare  Compare the two newest runs of a recipe in one tenant
+  resolve  Resolve `experiment://<recipe>/<run>` to its tenant-scoped lineage row
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
