@@ -1586,12 +1586,14 @@ mod tests {
 
     /// Points the admission dir, the broker config, the jobs dir and the
     /// boot id at a temp dir while held.
+    #[cfg(unix)]
     struct Sandbox {
         dir: tempfile::TempDir,
         saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
+    #[cfg(unix)]
     impl Sandbox {
         fn new(broker: &str) -> Self {
             let lock = crate::TEST_ENV_LOCK
@@ -1624,6 +1626,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for Sandbox {
         fn drop(&mut self) {
             for (key, value) in self.saved.drain(..).rev() {
@@ -1638,6 +1641,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     const LIC_HOST: &str = "[pools.lic]\nslots = 1\n\n[queue]\nlegacy_gpu_lock = false\n\n\
                             [queue.capacity]\ncpu = 4\nram = \"8G\"\ngpu = 0\n";
 
