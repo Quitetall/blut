@@ -448,9 +448,25 @@ class WrappersArm(unittest.TestCase):
         self.assertIn("+0s p09 (ci): bash jobs/blut-resp-p09.sh", out)
 
 
+def hermetic_run_env(tmp):
+    """systemd-run, systemctl, loginctl and blut replaced by a shim that logs and fails."""
+    shim = os.path.join(tmp, "refuse")
+    log = os.path.join(tmp, "host-calls.log")
+    with open(shim, "w", encoding="utf-8") as f:
+        f.write(f'#!/bin/sh\necho "$0 $*" >> "{log}"\nexit 97\n')
+    os.chmod(shim, 0o755)
+    env = dict(os.environ, BLUT_RESP_SHIM_LOG=log)
+    for var in ("BLUT_RESP_SYSTEMD_RUN", "BLUT_RESP_SYSTEMCTL", "BLUT_RESP_LOGINCTL", "BLUT_RESP_BLUT"):
+        env[var] = shim
+    return env
+
+
 class RunShDryRun(unittest.TestCase):
+    """run.sh with every host program replaced, so a broken --dry-run starts nothing."""
+
     def test_the_plan_names_every_phase_and_command(self):
         with tempfile.TemporaryDirectory() as tmp:
+            env = hermetic_run_env(tmp)
             done = subprocess.run(
                 [
                     "bash",
@@ -463,36 +479,43 @@ class RunShDryRun(unittest.TestCase):
                     "--scratch",
                     os.path.join(tmp, "s"),
                 ],
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=60,
                 check=False,
             )
+            self.assertFalse(os.path.exists(env["BLUT_RESP_SHIM_LOG"]), "--dry-run ran a host program")
         self.assertEqual(done.returncode, 0, done.stderr)
         out = done.stdout
+        shim = env["BLUT_RESP_SYSTEMD_RUN"]
         for needle in (
-            "--unit=app-blut-resp-probe-t1.service --slice=app.slice",
+            "--user --quiet --collect --unit=app-blut-resp-probe-t1.service --slice=app.slice",
             "--unit=blut-resp-sample-t1.service",
             "load.py emit --trace",
             "--arm wrappers",
             "--arm blut",
-            "blut host presence set away",
-            "blut host presence set present",
-            "blut host presence clear",
-            "systemctl --user stop blut-resp-sample-t1.service app-blut-resp-probe-t1.service blut-resp-t1.slice",
+            f"{shim} host presence set away",
+            f"{shim} host presence set present",
+            f"{shim} host presence clear",
+            f"{shim} --user stop blut-resp-sample-t1.service app-blut-resp-probe-t1.service blut-resp-t1.slice",
         ):
             self.assertIn(needle, out)
         self.assertNotIn("pkill", out)
         self.assertNotIn("set-property", out)
 
     def test_it_needs_yes_and_a_known_phase(self):
-        done = subprocess.run(
-            ["bash", os.path.join(SCRIPTS, "run.sh"), "--phases", "A,Z", "--out", "/nonexistent"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            env = hermetic_run_env(tmp)
+            done = subprocess.run(
+                ["bash", os.path.join(SCRIPTS, "run.sh"), "--phases", "A,Z", "--out", os.path.join(tmp, "o")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertFalse(os.path.exists(env["BLUT_RESP_SHIM_LOG"]))
         self.assertEqual(done.returncode, 2)
         self.assertIn("unknown phase 'Z'", done.stderr)
 

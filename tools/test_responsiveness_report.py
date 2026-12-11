@@ -58,6 +58,25 @@ def write_jsonl(path, records):
             f.write(json.dumps(rec, separators=(",", ":"), sort_keys=True) + "\n")
 
 
+def hermetic_run_env(tmp, **extra):
+    """An environment in which run.sh can start nothing on this machine.
+
+    systemd-run, systemctl, loginctl and blut are replaced by one shim that
+    records its argv in ``BLUT_RESP_SHIM_LOG`` and fails, so a test that
+    reaches them by mistake fails instead of starting units on the host.
+    """
+    shim = os.path.join(tmp, "refuse")
+    log = os.path.join(tmp, "host-calls.log")
+    with open(shim, "w", encoding="utf-8") as f:
+        f.write(f'#!/bin/sh\necho "$0 $*" >> "{log}"\nexit 97\n')
+    os.chmod(shim, 0o755)
+    env = dict(os.environ, BLUT_RESP_SHIM_LOG=log)
+    for var in ("BLUT_RESP_SYSTEMD_RUN", "BLUT_RESP_SYSTEMCTL", "BLUT_RESP_LOGINCTL", "BLUT_RESP_BLUT"):
+        env[var] = shim
+    env.update(extra)
+    return env
+
+
 def in_phase(t_ms, start_s, end_s):
     return T0 + start_s * 1000 <= t_ms <= T0 + end_s * 1000
 
@@ -502,9 +521,11 @@ class Preflight(unittest.TestCase):
                 f'--cgroup-root "{self.cg}" --user-cgroup user\n'
             )
         os.chmod(shim, 0o755)
-        env = dict(os.environ, BLUT_RESP_PYTHON=shim)
+        env = hermetic_run_env(self.tmp.name, BLUT_RESP_PYTHON=shim)
+        # No --yes: should the preflight ever wrongly pass, run.sh stops at the
+        # consent check (exit 2) instead of starting units on this machine.
         done = subprocess.run(
-            ["bash", os.path.join(SCRIPTS, "run.sh"), "--out", os.path.join(self.tmp.name, "out"), "--yes"],
+            ["bash", os.path.join(SCRIPTS, "run.sh"), "--out", os.path.join(self.tmp.name, "out")],
             env=env,
             capture_output=True,
             text=True,
@@ -514,6 +535,7 @@ class Preflight(unittest.TestCase):
         self.assertEqual(done.returncode, 3, done.stderr)
         self.assertIn("not quiet", done.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "out")))
+        self.assertFalse(os.path.exists(env["BLUT_RESP_SHIM_LOG"]), "run.sh ran a host program")
 
 
 if __name__ == "__main__":
