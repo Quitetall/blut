@@ -1,0 +1,14 @@
+Model registry (ADR 0090): bind a name + alias to a checkpoint hash and move that binding under audit — `model://<name>@<alias>`. Same verbs as `plan`
+
+Usage: blut model <COMMAND>
+
+Commands:
+  register  Register a checkpoint hash under a model name (immutable candidate row)
+  promote   Promote a registered hash onto `model://<name>@<alias>`, recording the move in the audit trail. Promotion to a GOVERNED alias (default `prod`, override `$BLUT_MODEL_GOVERNED_ALIASES`) fail-closes on a governance gate (`--gate-cmd` / `$BLUT_MODEL_GATE_CMD`) + `--change-id` (ADR 0090) — so `@prod` can never point at an unvetted checkpoint
+  rollback  Roll an alias back one step through its promotion history. Each rollback moves one promotion further back (promote A, B, C, then two rollbacks land on A); a promotion after a rollback continues from there. Refused at the alias's first promotion
+  resolve   Resolve `model://<name>@<alias>` to the checkpoint hash it points at
+  history   Print an alias's audit trail, oldest first: UTC time, checkpoint hash, whether the move was a promote or a rollback, and which row is current
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help

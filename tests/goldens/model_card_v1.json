@@ -1,0 +1,6 @@
+all_set
+{"model_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","job_id":"job-1","recipe":"toy_recipe","config_fingerprint":"cfg-aaaa","gate_outcome":"pass","data_sources":["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"],"metrics":[["best_val_r",0.5],["loss",1.25]]}
+11ffe4f9f56af9fd0b74ac7b1462f3358a613359b6a798b2102b8e44651a38d6
+all_none
+{"model_hash":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","job_id":null,"recipe":null,"config_fingerprint":null,"gate_outcome":null,"data_sources":[],"metrics":[]}
+dd8726f87ccb36fa69777846abcfa051ab0ac3897239589cb35ebfcabd8f091a

@@ -1,0 +1,1 @@
+{"baseline_n":3,"candidate_n":3,"delta":0.375,"metric":"best_val_r","min_achievable_p":0.1,"verdict":{"kind":"indeterminate","reason":"3 vs 3 runs: the smallest two-sided p this design can produce is 0.100, above alpha 0.050. No arrangement of these numbers could be significant.","seeds_per_arm_needed":4},"within_sd":0.125}

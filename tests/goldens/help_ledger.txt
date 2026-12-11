@@ -1,0 +1,15 @@
+The append-only run ledger (ADR 0154): list, promote, collect, verify
+
+Usage: blut ledger <COMMAND>
+
+Commands:
+  list     List runs and their effective tier
+  show     Show every record for one run, in write order
+  promote  Promote a run to `canonical`. Appends; never rewrites
+  gc       Collect `scratch` runs, leaving a tombstone per run so citations to a collected run still resolve. Refuses to touch any other tier
+  compare  Compare two configurations on a metric, and refuse to overclaim
+  verify   Structural checks over the ledger: every line parses, every run starts once and ends at most once, and curation records refer to real runs. Exit non-zero listing each problem
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
