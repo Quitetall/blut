@@ -43,7 +43,7 @@ pub mod cgroup2;
 mod contained;
 pub mod freezer;
 pub mod memsize;
-pub(crate) mod node_caps;
+pub mod node_caps;
 #[cfg(unix)]
 pub mod rlimit;
 #[cfg(target_os = "linux")]
@@ -81,7 +81,9 @@ pub enum Availability {
 ///
 /// The general runner (#138) adds the slice a unit runs in and CPU and IO
 /// weights, which only the systemd backend renders, as unit properties on
-/// `.service` units.
+/// `.service` units. The 0.4 per-class settings (`[queue.class.<class>]`,
+/// [`node_caps`]) add the idle CPU weight and the OOM properties, also
+/// systemd only. A memory knob of `u64::MAX` is systemd's `infinity`.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CapSpec {
@@ -99,6 +101,16 @@ pub struct CapSpec {
     pub cpu_quota_pct: Option<u32>,
     /// Relative IO weight (`IOWeight=`).
     pub io_weight: Option<u64>,
+    /// The idle CPU weight (`CPUWeight=idle`, the cgroup's `cpu.idle`): the
+    /// unit runs only on CPU time nothing else wants. Never together with
+    /// [`cpu_weight`](Self::cpu_weight).
+    pub cpu_idle: bool,
+    /// `OOMScoreAdjust=`, 0..=1000. A user manager cannot give a unit less
+    /// than its own value.
+    pub oom_score_adjust: Option<u16>,
+    /// `OOMPolicy=`: what systemd does with the unit when the kernel OOM
+    /// killer kills one of its processes.
+    pub oom_policy: Option<crate::config::broker::classes::OomPolicy>,
 }
 
 impl CapSpec {
@@ -146,6 +158,27 @@ impl CapSpec {
     /// Set (or clear) the IO weight.
     pub fn with_io_weight(mut self, weight: Option<u64>) -> Self {
         self.io_weight = weight;
+        self
+    }
+
+    /// Set (or clear) the idle CPU weight.
+    pub fn with_cpu_idle(mut self, idle: bool) -> Self {
+        self.cpu_idle = idle;
+        self
+    }
+
+    /// Set (or clear) the OOM score adjustment.
+    pub fn with_oom_score_adjust(mut self, adjust: Option<u16>) -> Self {
+        self.oom_score_adjust = adjust;
+        self
+    }
+
+    /// Set (or clear) the OOM policy.
+    pub fn with_oom_policy(
+        mut self,
+        policy: Option<crate::config::broker::classes::OomPolicy>,
+    ) -> Self {
+        self.oom_policy = policy;
         self
     }
 }
