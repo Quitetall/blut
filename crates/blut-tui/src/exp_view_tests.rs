@@ -602,6 +602,15 @@ fn l_g_and_m_act_on_the_selected_trial_job() {
         Some("20261201-100500-000000005")
     );
 
+    // The view L, G or M opened keeps that job on its refreshes.
+    app.exp.board_cursor = index_of(&app, "conv", Some("digits.conv.s1"));
+    app.view = View::Dag;
+    assert_eq!(app.current_job_id(), None, "not opened from here");
+    app.exp.jumped = Some(View::Dag);
+    assert_eq!(app.current_job_id().as_deref(), Some(LIVE));
+    app.view = View::Experiments;
+    app.exp.jumped = None;
+
     // On the list there is no trial: the keys say so and stay.
     app.exp.level = Level::List;
     assert_eq!(app.exp.selected_job(), None);

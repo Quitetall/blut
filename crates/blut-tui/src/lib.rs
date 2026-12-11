@@ -639,7 +639,9 @@ impl App {
         {
             return Some(job);
         }
-        if self.view == View::Experiments
+        // The Experiments view's trial, also in the per-job view its L/G/M
+        // opened, so a refresh there keeps that job.
+        if (self.view == View::Experiments || self.exp.jumped == Some(self.view))
             && let Some(job) = self.exp.selected_job()
         {
             return Some(job);
