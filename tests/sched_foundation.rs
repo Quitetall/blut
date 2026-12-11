@@ -111,7 +111,7 @@ fn config_refusals_name_what_is_wrong() {
         ),
         (
             "[presence]\nprofile = \"desk\"\n",
-            "[presence] is not implemented in this build (S2b)",
+            "[presence]: unknown field `profile`",
         ),
         (
             "[protect]\nunits = []\n",
@@ -377,12 +377,6 @@ mod cli {
             (&["host", "show", "--json"][..], "S1b-host-show"),
             (&["host", "setup"][..], "S1c-host-setup"),
             (&["host", "setup", "--apply"][..], "S1c-host-setup"),
-            (&["host", "presence", "show"][..], "S2b-presence-state"),
-            (
-                &["host", "presence", "set", "away", "--for", "1h"][..],
-                "S2b-presence-state",
-            ),
-            (&["host", "presence", "clear"][..], "S2b-presence-state"),
             (
                 &["queue", "tick", "--dry-run", "--json"][..],
                 "S2c-tick-freeze",
