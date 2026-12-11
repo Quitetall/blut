@@ -1273,6 +1273,20 @@ adds to its own block.
 | `$BLUT_SYSFS_ROOT` | Test seam: stands for `/sys`, in `blut host show` only |
 <!-- S1b-host-show:end -->
 
+<!-- S2a-readings-rules:begin -->
+### S2a: readings and rule filters
+
+| Item | Role |
+|---|---|
+| `broker::rules::LiveReadings::{shared, cache_file, seams}` | Live readings shared host-wide through `<admission_state_dir>/readings.json` (`READINGS_CACHE_FILE`), reused for one poll interval; `LiveReadings::new(ttl)` stays per process |
+| `broker::rules::{poll_interval, POLL_MS_ENV}` | `$BLUT_RULES_POLL_MS` over `POLL_INTERVAL` |
+| `broker::rules::{RuleTarget, explain_for, evaluate_for, RuleVerdict::NotForNode}` | Check the rules for one node (class and resolved needs); `explain` and `evaluate` ask for a node that needs nothing |
+| `broker::rules::Rule::{pools, with_pools, applies_to_node}`, `RuleNeeds::as_str`, `PsiResource::Irq`, `Report::node_needs` | `[[rules]] pools = [..]`; the `needs` filter applied; `irq` pressure |
+| `broker::probe::{seams, allow_seams, Seams, SeamScope}` and `{LOGINCTL_ENV, PROC_PRESSURE_ENV, CGROUP_ROOT_ENV}` | The one reader of the test seams; `None` outside a `SeamScope` |
+| `broker::probe::{psi, parse_psi, user_manager_cgroup, LOGINCTL_TIMEOUT}` | The PSI reader and its parts |
+| `blut queue rules --pool NAME --gpu` | Hidden: the node `--explain` and `--eval` check |
+<!-- S2a-readings-rules:end -->
+
 <!-- S2b-presence-state:begin -->
 ### S2b-presence-state: presence and its admission envelope
 
