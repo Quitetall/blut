@@ -4,7 +4,7 @@
 //!
 //! It is a file of its own, beside `run-ledger.jsonl`, because binaries built
 //! on older engines share that one and refuse to write to it while it holds a
-//! kind they do not know. The I/O is the same ([`crate::jsonl_ledger`]).
+//! kind they do not know. It shares the run ledger's locked I/O.
 
 use std::path::{Path, PathBuf};
 
