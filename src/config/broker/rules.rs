@@ -13,10 +13,14 @@
 //! on_missing = "admit"
 //! ```
 //!
+//! `classes`, `needs = "gpu" | "cpu-only"` and `pools = [..]` choose the
+//! nodes a rule applies to; each left out applies to every node.
+//!
 //! Loading rejects, naming the rule, an unknown key, an unknown metric, a
 //! value of the wrong type, a duplicate name, an empty command, a zero
-//! command timeout and an incomplete rule (one without `metric`, `cmp` or
-//! `limit`; the message names each missing key).
+//! command timeout, a `psi` cgroup that is absolute or climbs with `..`, a
+//! pool name that is not one, and an incomplete rule (one without `metric`,
+//! `cmp` or `limit`; the message names each missing key).
 
 use std::collections::BTreeSet;
 
@@ -75,6 +79,8 @@ struct RuleDraft {
     on_error: OnUnreadable,
     #[serde(default)]
     needs: Option<RuleNeeds>,
+    #[serde(default)]
+    pools: Vec<String>,
 }
 
 impl<'de> Deserialize<'de> for RulesConfig {
@@ -119,7 +125,8 @@ impl<'de> Deserialize<'de> for RulesConfig {
                 .with_classes(draft.classes)
                 .with_on_missing(draft.on_missing)
                 .with_on_error(draft.on_error)
-                .with_needs(draft.needs);
+                .with_needs(draft.needs)
+                .with_pools(draft.pools);
             rule.credits = draft.credits;
             rule.reason = draft.reason;
             rule.validate()
@@ -338,6 +345,50 @@ limit = 0
         )
         .unwrap_err();
         assert!(err.contains("rule `p`"), "{err}");
+    }
+
+    #[test]
+    fn pools_parse_and_bad_ones_are_rejected() {
+        let cfg = parse(
+            "[[rules]]\nname = \"ci\"\nmetric = \"load1\"\ncmp = \"<\"\nlimit = 8\n\
+             pools = [\"gha-lamquant\", \"4tb\"]\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.rules()[0].pools, ["gha-lamquant", "4tb"]);
+        let err = parse(
+            "[[rules]]\nname = \"p\"\nmetric = \"load1\"\ncmp = \"<\"\nlimit = 1\npools = [\"a b\"]\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("rule `p`") && err.contains("a b"), "{err}");
+        let err = parse(
+            "[[rules]]\nname = \"p\"\nmetric = \"load1\"\ncmp = \"<\"\nlimit = 1\npools = \"x\"\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("rule `p`"), "{err}");
+    }
+
+    #[test]
+    fn psi_cgroups_must_be_relative_without_parent_steps() {
+        for cgroup in ["/user.slice", "app.slice/../..", ""] {
+            let err = parse(&format!(
+                "[[rules]]\nname = \"p\"\nmetric = {{ psi = {{ cgroup = \"{cgroup}\", resource = \"cpu\" }} }}\n\
+                 cmp = \"<\"\nlimit = 1\n"
+            ))
+            .unwrap_err();
+            assert!(
+                err.contains("rule `p`") && err.contains("cgroup"),
+                "{cgroup}: {err}"
+            );
+        }
+        let cfg = parse(
+            "[[rules]]\nname = \"p\"\nmetric = { psi = { cgroup = \"app.slice/*.scope\", resource = \"irq\", kind = \"full\" } }\n\
+             cmp = \"<\"\nlimit = 1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.rules()[0].metric.key(),
+            "psi:app.slice/*.scope:irq:full:avg10"
+        );
     }
 
     #[test]
