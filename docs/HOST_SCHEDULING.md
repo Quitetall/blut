@@ -377,6 +377,139 @@ nvme0n1 and nvme1n1 (scheduler none, `io.cost.qos` empty).
 
 <!-- S2a-readings-rules:begin -->
 ### S2a-readings-rules
+
+Generic readers for `[[rules]]`, a host-wide readings cache, and two node
+filters. Site-specific probes stay `command` metrics (GENERAL_RUNNER.md,
+section 1); the readers live in `broker/probe.rs`, the one allowlisted file.
+
+**Metrics.**
+
+| Metric | Unit | Reading | Missing when |
+|---|---|---|---|
+| `{ psi = { cgroup = "/", resource, kind = "some", window = "avg10" } }` | % | The `kind` line's `window` average of a PSI file. `cgroup = "/"` reads `/proc/pressure/<resource>`; any other cgroup is relative to the user manager's cgroup (`user@<uid>.service`, found in `/proc/self/cgroup`; `.` is that cgroup) and reads `<cgroup>/<resource>.pressure`. `*` and `?` match directory names, and the reading is the maximum over the matches. `resource` is `cpu`, `memory`, `io` or `irq` (whose file has a `full` line only). | nothing matches; the file has no `kind` line (`full` of a 5.10 kernel's `cpu`, `some` of `irq`); PSI is off; the process is not under a user manager (any cgroup but `/`); not Linux |
+| `"session_idle_secs"` | s | The Display session's idle time: now minus `IdleSinceHint` while `IdleHint=yes`, else 0 | no Display session; no `loginctl`; not Linux |
+| `"session_locked_secs"` | s | How long the Display session has been locked (`LockedHint=yes`), timed from the first poll that saw it; 0 while unlocked. The start is kept in the readings cache, so it survives between processes | as `session_idle_secs` |
+| `"remote_sessions"` | | This user's sessions with `Remote=yes` and `State=active` (`Active=yes` where logind has no `State`); 0 when the user has no session | no `loginctl`; not Linux |
+
+The logind readings come from `loginctl show-user <uid> -p Display -p
+Sessions`, then `loginctl show-session <id> -p Remote -p State -p Active -p
+IdleHint -p IdleSinceHint -p LockedHint` for each session, each call bounded
+by 5 s. A failed call is an error (the rule's `on_error`); it keeps a lock's
+start, while an unlock or a missing Display session resets it. A `psi` cgroup
+that is absolute (other than `/`) or holds `..` is refused at load.
+
+**The readings cache.** Live readings are shared host-wide through
+`<admission_state_dir>/readings.json`:
+
+```json
+{"version": 1,
+ "readings": {"load1": {"at_ms": 1796126430300, "reading": 2.5},
+              "session_idle_secs": {"at_ms": 1796126430300, "reading": {"missing": "no Display session"}}},
+ "locked_since_ms": 1796126400000}
+```
+
+A reading is reused for one poll interval. A process that needs a stale or
+absent one takes `readings.lock` with a try-lock, reads the file again, probes,
+and replaces the file (write and rename). Others wait for its result (up to a
+bound: the command's timeout plus 2 s, 22 s for the GPU readings, 20 s for
+logind, 2 s for the rest), then probe on their own without writing. N waiting
+processes thus run each probe once per interval. A corrupt or foreign file is
+ignored and rewritten. The CPU count is never shared (it is per process).
+`$BLUT_ADMISSION_READINGS` and `--readings FILE` bypass the cache.
+`broker::rules::LiveReadings::shared` is the cached reader;
+`LiveReadings::new(ttl)` stays per process.
+
+**Poll interval.** `$BLUT_RULES_POLL_MS` (a positive whole number of
+milliseconds) replaces the 5 s poll interval of the rules layer, and with it
+the cache's time to live (`rules::poll_interval`). It changes only the rate,
+so every process honours it, launches included.
+
+**Seams.** `probe::seams()` is the one reader of `$BLUT_LOGINCTL` (the program
+run instead of `loginctl`), `$BLUT_PROC_PRESSURE` (read instead of
+`/proc/pressure`) and `$BLUT_CGROUP_ROOT` (read instead of `/sys/fs/cgroup`).
+It returns `None` unless a `probe::SeamScope` is alive in the process. Only
+the read-only entries take one (`probe::allow_seams()`): `blut queue rules`
+now, and `queue tick`, `host show` and `host presence show` when they land. A
+launch, its admission polls and its in-process ticker never do. Readings taken
+through seams go to `readings.seam.json` (which records the seams; a file
+written under other seams is not read), never to `readings.json`.
+
+**Which nodes a rule holds.** Besides `classes`, a rule takes:
+
+| Key | Applies to |
+|---|---|
+| `needs = "gpu"` | nodes whose resolved needs ask for a GPU device or VRAM |
+| `needs = "cpu-only"` | every other node |
+| `pools = ["NAME", ..]` | nodes that need a slot of one of these pools |
+
+Each left out applies to every node, as in 0.3. The filters are checked before
+the metric is read, so a CPU-only node never runs `nvidia-smi` for a GPU rule,
+and a job whose first node is CPU-only runs it at once while only its GPU node
+waits. `pools` lets the interlock thresholds guard GitHub-runner leases
+without holding every `ci` build (the S5 shims map `heavy` to `ci`).
+
+`blut queue rules` lists the filters (`nodes    needs gpu; pools
+gha-lamquant`). `--explain` and `--eval` check a node of `--class` that needs
+the hidden `--pool NAME` (repeatable) and `--gpu`; a rule whose filter does not
+match reads `n/a` (`not_for_node` in `--json`) with a note such as `only for
+nodes that need a GPU`, and the verdict line names the node's needs.
+
+An example, the interlock rules of GENERAL_RUNNER.md with the filters:
+
+```toml
+[pools.gha-lamquant]
+slots = 1
+
+[[rules]]
+name = "gpu_trainer_resident"
+metric = "gpu_largest_proc_mib"
+cmp = "<="
+limit = 6144
+reason = "a training process holds the GPU"
+on_missing = "admit"
+on_error = "hold"
+needs = "gpu"
+
+[[rules]]
+name = "runner_free_ram"
+metric = "ram_available_gib"
+cmp = ">="
+limit = 12
+pools = ["gha-lamquant"]
+
+[[rules]]
+name = "desktop_gpu_app"
+metric = { command = { argv = ["/opt/blut/contrib/metrics/gpu-foreign-mib"], timeout_secs = 10 } }
+cmp = "<="
+limit = 2048
+needs = "gpu"
+on_error = "admit"
+
+[[rules]]
+name = "session_pressure"
+metric = { psi = { cgroup = "session.slice", resource = "cpu", window = "avg60" } }
+cmp = "<"
+limit = 40
+classes = ["batch"]
+```
+
+**Examples in `contrib/metrics/`** (`command` metrics, not engine code):
+`kde-screensaver-active-secs` (KDE's `org.freedesktop.ScreenSaver.GetActiveTime`
+through `busctl`) and `gpu-foreign-mib` (the largest process on the GPU whose
+cgroup is not a `blut-*` unit or one of `$GPU_OWN_GLOBS`, from `nvidia-smi pmon`).
+`broker/gpu.rs` is unchanged, so its "one-shot inventory" allowlist entry keeps
+its meaning.
+
+**Holds.** A ticket that only its own holds keep waiting (a rule, a pause),
+with nothing ahead of it, gets no `queue.order` hold: no hold says `behind 0
+higher-priority node(s)` any more. The ledger then holds it with no reason of
+its own, and a composite layer holds whenever any layer holds, reasons or not.
+
+**Scope guard.** `scripts/scope_guard.sh` refuses `/proc/pressure`, a string
+literal ending in `.pressure`, `/proc/self/cgroup` and `/proc/{`/`/proc/<digit>`
+(the `format!("/proc/{pid}/stat")` form) outside the allowlist: `probe.rs`,
+`containment/cgroup2.rs` (its own cgroup) and `python_kill.rs` (ADR 0034 step
+6). `tools/test_scope_guard.py` plants each.
 <!-- S2a-readings-rules:end -->
 
 <!-- S2b-presence-state:begin -->

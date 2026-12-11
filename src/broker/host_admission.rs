@@ -291,16 +291,22 @@ impl HostAdmission for Composite {
     fn try_admit(&self, q: &AdmissionQuery, prior_holds: &[HoldReason]) -> HostVerdict {
         let mut holds: Vec<HoldReason> = Vec::new();
         let mut leases: Vec<HostLease> = Vec::new();
+        // A layer may hold with no reason of its own (the ledger keeping a
+        // ticket that only other holds keep waiting): still a hold.
+        let mut held = false;
         for layer in &self.layers {
             let seen: Vec<HoldReason> = prior_holds.iter().chain(&holds).cloned().collect();
             match layer.try_admit(q, &seen) {
                 HostVerdict::Admit(lease) => leases.push(lease),
-                HostVerdict::Hold(reasons) => holds.extend(reasons),
+                HostVerdict::Hold(reasons) => {
+                    held = true;
+                    holds.extend(reasons);
+                }
                 // Dropping `leases` here releases what earlier layers granted.
                 HostVerdict::Refuse(message) => return HostVerdict::Refuse(message),
             }
         }
-        if !holds.is_empty() {
+        if held {
             drop(leases);
             return HostVerdict::Hold(holds);
         }
@@ -414,6 +420,7 @@ mod tests {
                     HostVerdict::Hold(vec![HoldReason::new(self.name.clone(), HoldKind::Ambient)])
                 }
                 "refuse" => HostVerdict::Refuse(format!("{} refuses", self.name)),
+                "hold-silently" => HostVerdict::Hold(Vec::new()),
                 _ => HostVerdict::Admit(
                     HostLease::new(self.name.clone())
                         .with_grant(NodeResources::new().with_gpu_devices(vec![1]))
@@ -500,6 +507,24 @@ mod tests {
             other => panic!("expected hold, got {other:?}"),
         }
         assert_eq!(*second_seen.seen_prior.lock().unwrap(), [1]);
+    }
+
+    #[test]
+    fn a_hold_without_reasons_is_still_a_hold() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let first = Fake::new("rules", &[], &calls);
+        let second = Fake::new("ledger", &["hold-silently"], &calls);
+        let dropped = first.dropped.clone();
+        let c = compose(layers(vec![first, second])).unwrap();
+        match c.try_admit(&query(), &[]) {
+            HostVerdict::Hold(reasons) => assert!(reasons.is_empty(), "{reasons:?}"),
+            other => panic!("expected hold, got {other:?}"),
+        }
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "the rules lease was released"
+        );
     }
 
     #[test]

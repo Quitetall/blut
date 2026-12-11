@@ -6,14 +6,20 @@
 //! reads every rule's metric and prints the reading, the effective limit and
 //! the verdict; `--eval` exits 0 when a node of `--class` would be admitted
 //! now and 1 when a rule holds it, so a script can ask before starting work.
+//! The hidden `--pool NAME` and `--gpu` describe that node's needs, for the
+//! rules' `pools` and `needs` filters.
+//!
+//! Live readings go through the host-wide readings cache. This is one of the
+//! read-only entries that honour the test seams (`$BLUT_LOGINCTL`,
+//! `$BLUT_PROC_PRESSURE`, `$BLUT_CGROUP_ROOT`); readings taken through them
+//! never reach the shared `readings.json`.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::Context as _;
-use blut_types::admission::QueueClass;
+use blut_types::admission::{QueueClass, ResourceNeeds};
 
-use crate::broker::rules::{self, FixedReadings, LiveReadings, Readings, Rule};
+use crate::broker::rules::{self, FixedReadings, LiveReadings, Readings, Rule, RuleTarget};
 use crate::cli::exit::CliExit;
 
 /// Arguments of `blut queue rules`.
@@ -39,6 +45,27 @@ pub(crate) struct RulesArgs {
     /// `$BLUT_ADMISSION_READINGS` when set).
     #[arg(long, value_name = "FILE")]
     readings: Option<PathBuf>,
+    /// Check a node that needs a slot of this pool (repeatable), for the
+    /// rules' `pools` filter.
+    #[arg(long = "pool", value_name = "NAME", hide = true)]
+    pools: Vec<String>,
+    /// Check a node that needs a GPU, for the rules' `needs` filter.
+    #[arg(long, hide = true)]
+    gpu: bool,
+}
+
+impl RulesArgs {
+    /// The node `--class`, `--pool` and `--gpu` describe.
+    fn target(&self) -> RuleTarget {
+        let mut needs = ResourceNeeds::new();
+        for pool in &self.pools {
+            needs = needs.with_pool(pool.clone(), 1);
+        }
+        if self.gpu {
+            needs = needs.with_gpu(1, 0);
+        }
+        RuleTarget::new(self.class).with_needs(needs)
+    }
 }
 
 /// Run `blut queue rules`.
@@ -54,23 +81,31 @@ pub(crate) async fn run(_reg: &crate::framework::Registry, args: RulesArgs) -> a
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
     });
+    // A read-only entry: the test seams apply while it reads.
+    let _seams = crate::broker::probe::allow_seams();
     let readings: Box<dyn Readings> = match file {
         Some(path) => Box::new(FixedReadings::from_file(&path)?),
-        None => Box::new(LiveReadings::new(Duration::ZERO)),
+        None => Box::new(LiveReadings::shared()),
     };
-    let class = args.class;
+    let target = args.target();
     let report =
-        tokio::task::spawn_blocking(move || rules::explain(&rules, readings.as_ref(), class))
+        tokio::task::spawn_blocking(move || rules::explain_for(&rules, readings.as_ref(), &target))
             .await
             .context("reading the rules")?;
     if args.json {
-        let out = serde_json::json!({
+        let mut out = serde_json::json!({
             "class": report.class,
             "admitted": report.admitted(),
             "holds": report.holds(),
             "checks": report.checks,
             "readings": report.readings,
         });
+        if !args.pools.is_empty() {
+            out["pools"] = serde_json::json!(args.pools);
+        }
+        if args.gpu {
+            out["gpu"] = serde_json::Value::Bool(true);
+        }
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else if args.explain {
         print!("{}", report.render(args.all));
@@ -113,6 +148,9 @@ fn print_list(rules: &[Rule], source: Option<&std::path::Path>, json: bool) -> a
             println!("  credit   + {}", credit.describe());
         }
         println!("  classes  {classes}");
+        if let Some(filters) = rule.describe_filters() {
+            println!("  nodes    {filters}");
+        }
         println!("  policy   {}", rule.describe_policies());
         if let Some(reason) = &rule.reason {
             println!("  reason   {reason}");
