@@ -199,6 +199,475 @@ fn statvfs_free_gib(path: &std::path::Path) -> Reading {
     ))
 }
 
+// ── test seams ─────────────────────────────────────────────────────────
+
+/// Names the directory read instead of `/sys/fs/cgroup` (a test seam).
+pub const CGROUP_ROOT_ENV: &str = "BLUT_CGROUP_ROOT";
+/// Names the directory read instead of `/proc/pressure` (a test seam).
+pub const PROC_PRESSURE_ENV: &str = "BLUT_PROC_PRESSURE";
+/// Names the program run instead of `loginctl` (a test seam).
+pub const LOGINCTL_ENV: &str = "BLUT_LOGINCTL";
+
+/// The test seams in force: where the PSI and logind readers look instead
+/// of the host. Read only by [`seams`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Seams {
+    /// `$BLUT_CGROUP_ROOT`: read instead of `/sys/fs/cgroup`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_root: Option<std::path::PathBuf>,
+    /// `$BLUT_PROC_PRESSURE`: read instead of `/proc/pressure`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_pressure: Option<std::path::PathBuf>,
+    /// `$BLUT_LOGINCTL`: run instead of `loginctl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loginctl: Option<std::path::PathBuf>,
+}
+
+impl Seams {
+    fn from_env() -> Option<Self> {
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        };
+        let seams = Self {
+            cgroup_root: var(CGROUP_ROOT_ENV),
+            proc_pressure: var(PROC_PRESSURE_ENV),
+            loginctl: var(LOGINCTL_ENV),
+        };
+        (seams != Self::default()).then_some(seams)
+    }
+}
+
+/// How many [`SeamScope`]s are alive in this process.
+static SEAM_SCOPES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// While one lives, [`seams`] honours the seam variables. Only the read-only
+/// CLI entries take one (`blut queue rules`, `queue tick`, `host show`,
+/// `host presence show`); a launch, its admission polls and its in-process
+/// ticker never do.
+#[must_use = "the seams are honoured only while the scope lives"]
+#[derive(Debug)]
+pub struct SeamScope(());
+
+impl Drop for SeamScope {
+    fn drop(&mut self) {
+        SEAM_SCOPES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Honour the seam variables until the scope drops.
+pub fn allow_seams() -> SeamScope {
+    SEAM_SCOPES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    SeamScope(())
+}
+
+/// The one reader of `$BLUT_CGROUP_ROOT`, `$BLUT_PROC_PRESSURE` and
+/// `$BLUT_LOGINCTL`. `None` unless a [`SeamScope`] is alive (or in this
+/// crate's unit tests) and at least one of them is set, so inside a launch
+/// the readers always read the host.
+pub fn seams() -> Option<Seams> {
+    let allowed = cfg!(test) || SEAM_SCOPES.load(std::sync::atomic::Ordering::SeqCst) > 0;
+    if allowed { Seams::from_env() } else { None }
+}
+
+// ── pressure stall information (PSI) ───────────────────────────────────
+
+use super::rules::{PsiKind, PsiResource, PsiWindow};
+
+const PROC_PRESSURE: &str = "/proc/pressure";
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// The `window` average of the `kind` line of a PSI file, percent. A file
+/// without that line (`/proc/pressure/cpu` before Linux 5.13 has no `full`
+/// line; `irq` has only one) reads missing.
+pub fn parse_psi(text: &str, kind: PsiKind, window: PsiWindow) -> Reading {
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some(kind.as_str()) {
+            continue;
+        }
+        let value = fields
+            .filter_map(|field| field.split_once('='))
+            .find(|(name, _)| *name == window.as_str())
+            .map(|(_, value)| value);
+        return match value.map(str::parse::<f64>) {
+            Some(Ok(v)) if v.is_finite() => Reading::Value(v),
+            Some(_) => Reading::error(format!("the `{}` line reads `{}`", kind.as_str(), line)),
+            None => Reading::error(format!(
+                "the `{}` line has no {}",
+                kind.as_str(),
+                window.as_str()
+            )),
+        };
+    }
+    Reading::missing(format!("no `{}` line", kind.as_str()))
+}
+
+/// The user manager's cgroup (`/user.slice/user-1000.slice/user@1000.service`)
+/// from `/proc/self/cgroup` text; `None` when this process does not run under
+/// a systemd user manager.
+pub fn user_manager_cgroup(proc_self_cgroup: &str) -> Option<String> {
+    let path = proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?;
+    let mut prefix = String::new();
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        prefix.push('/');
+        prefix.push_str(part);
+        let is_manager = part
+            .strip_prefix("user@")
+            .and_then(|rest| rest.strip_suffix(".service"))
+            .is_some_and(|uid| !uid.is_empty() && uid.chars().all(|c| c.is_ascii_digit()));
+        if is_manager {
+            return Some(prefix);
+        }
+    }
+    None
+}
+
+/// A PSI reading: `cgroup` `/` is the whole host (`/proc/pressure`);
+/// anything else is relative to the user manager's cgroup (`.` is that
+/// cgroup itself), and may hold `*` and `?` wildcards, whose matches give
+/// their maximum. No match reads missing.
+pub fn psi(
+    cgroup: &str,
+    resource: PsiResource,
+    kind: PsiKind,
+    window: PsiWindow,
+    seams: Option<&Seams>,
+) -> Reading {
+    if !cfg!(target_os = "linux") {
+        return Reading::missing("pressure stall information is Linux only");
+    }
+    if cgroup == "/" {
+        let dir = seams
+            .and_then(|s| s.proc_pressure.clone())
+            .unwrap_or_else(|| PROC_PRESSURE.into());
+        return psi_file(&dir.join(resource.as_str()), kind, window);
+    }
+    let own = match std::fs::read_to_string("/proc/self/cgroup") {
+        Ok(text) => text,
+        Err(e) => return Reading::error(format!("/proc/self/cgroup: {e}")),
+    };
+    let Some(manager) = user_manager_cgroup(&own) else {
+        return Reading::missing("this process does not run under a systemd user manager");
+    };
+    let root = seams
+        .and_then(|s| s.cgroup_root.clone())
+        .unwrap_or_else(|| CGROUP_ROOT.into());
+    psi_under(
+        &root.join(manager.trim_start_matches('/')),
+        cgroup,
+        resource,
+        kind,
+        window,
+    )
+}
+
+/// [`psi`] of `cgroup` relative to the directory `base`.
+pub(crate) fn psi_under(
+    base: &std::path::Path,
+    cgroup: &str,
+    resource: PsiResource,
+    kind: PsiKind,
+    window: PsiWindow,
+) -> Reading {
+    let dirs = expand_cgroup(base, cgroup);
+    if dirs.is_empty() {
+        return Reading::missing(format!("no cgroup matches `{cgroup}`"));
+    }
+    let file = format!("{}.pressure", resource.as_str());
+    let mut best: Option<f64> = None;
+    let mut first_error = None;
+    let mut first_missing = None;
+    for dir in dirs {
+        match psi_file(&dir.join(&file), kind, window) {
+            Reading::Value(v) => best = Some(best.map_or(v, |b| b.max(v))),
+            Reading::Error(why) => {
+                first_error.get_or_insert(why);
+            }
+            Reading::Missing(why) => {
+                first_missing.get_or_insert(why);
+            }
+        }
+    }
+    match (best, first_error, first_missing) {
+        (Some(v), _, _) => Reading::Value(v),
+        (None, Some(why), _) => Reading::Error(why),
+        (None, None, Some(why)) => Reading::Missing(why),
+        (None, None, None) => Reading::missing(format!("no cgroup matches `{cgroup}`")),
+    }
+}
+
+/// One PSI file. Absent, or refused because PSI is off, reads missing.
+fn psi_file(path: &std::path::Path, kind: PsiKind, window: PsiWindow) -> Reading {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match parse_psi(&text, kind, window) {
+            Reading::Missing(why) => Reading::missing(format!("{}: {why}", path.display())),
+            Reading::Error(why) => Reading::error(format!("{}: {why}", path.display())),
+            value => value,
+        },
+        Err(e) if psi_is_absent(&e) => Reading::missing(format!("{}: {e}", path.display())),
+        Err(e) => Reading::error(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Whether a read error means "no PSI here": no such file, or PSI disabled
+/// (`EOPNOTSUPP`).
+fn psi_is_absent(e: &std::io::Error) -> bool {
+    const EOPNOTSUPP: i32 = 95;
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported
+    ) || (cfg!(target_os = "linux") && e.raw_os_error() == Some(EOPNOTSUPP))
+}
+
+/// The directories under `base` that `pattern` names: its `/`-separated parts,
+/// each a name or a pattern of `*` and `?`, matched against directories only.
+/// `.` and empty parts stay where they are. Sorted.
+fn expand_cgroup(base: &std::path::Path, pattern: &str) -> Vec<std::path::PathBuf> {
+    let mut current = vec![base.to_path_buf()];
+    for part in pattern.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        let mut next = Vec::new();
+        for dir in &current {
+            if part.contains(['*', '?']) {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+                    if is_dir && wildcard_match(part, &name.to_string_lossy()) {
+                        next.push(entry.path());
+                    }
+                }
+            } else {
+                let path = dir.join(part);
+                if path.is_dir() {
+                    next.push(path);
+                }
+            }
+        }
+        current = next;
+    }
+    current.retain(|path| path.is_dir());
+    current.sort();
+    current
+}
+
+/// Whether `name` matches `pattern`, where `*` is any run of characters and
+/// `?` any one.
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    let (mut pi, mut ni) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ni));
+            pi += 1;
+        } else if let Some((sp, sn)) = star {
+            pi = sp + 1;
+            ni = sn + 1;
+            star = Some((sp, sn + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
+// ── logind ─────────────────────────────────────────────────────────────
+
+/// How long one `loginctl` call may run.
+pub const LOGINCTL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What logind says about this user's sessions, from one round of
+/// `loginctl` calls.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Logind {
+    /// Seconds the Display session has been idle (0 while active).
+    pub idle_secs: Reading,
+    /// Whether the Display session is locked, or why that is unknown.
+    pub locked: std::result::Result<bool, Reading>,
+    /// Active remote sessions.
+    pub remote_sessions: Reading,
+}
+
+impl Logind {
+    fn all(reading: Reading) -> Self {
+        Self {
+            idle_secs: reading.clone(),
+            locked: Err(reading.clone()),
+            remote_sessions: reading,
+        }
+    }
+}
+
+/// The `KEY=value` lines of `loginctl show-*` output.
+pub(crate) fn parse_properties(text: &str) -> std::collections::BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect()
+}
+
+/// Ask logind about this user: `loginctl show-user <uid> -p Display -p
+/// Sessions`, then `show-session <id>` for each session. `now_ms` is the
+/// wall clock the idle time is measured against.
+pub(crate) fn logind(seams: Option<&Seams>, now_ms: u64) -> Logind {
+    if !cfg!(target_os = "linux") {
+        return Logind::all(Reading::missing("logind is Linux only"));
+    }
+    let program = seams
+        .and_then(|s| s.loginctl.clone())
+        .unwrap_or_else(|| "loginctl".into());
+    let uid = match own_uid() {
+        Ok(uid) => uid,
+        Err(reading) => return Logind::all(reading),
+    };
+    let run = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(args);
+        super::rules::run_for_stdout(&mut cmd, LOGINCTL_TIMEOUT)
+    };
+    let user = match run(&["show-user", &uid, "-p", "Display", "-p", "Sessions"]) {
+        Ok(out) => parse_properties(&out),
+        // logind knows no session of this user at all.
+        Err(Reading::Error(why)) if why.contains("not logged in") => {
+            return Logind {
+                idle_secs: Reading::missing("no Display session: the user is not logged in"),
+                locked: Err(Reading::missing(
+                    "no Display session: the user is not logged in",
+                )),
+                remote_sessions: Reading::Value(0.0),
+            };
+        }
+        Err(reading) => return Logind::all(reading),
+    };
+    let display = user.get("Display").cloned().unwrap_or_default();
+    let sessions: Vec<String> = user
+        .get("Sessions")
+        .map(|s| s.split_whitespace().map(String::from).collect())
+        .unwrap_or_default();
+    let show = |id: &str| {
+        run(&[
+            "show-session",
+            id,
+            "-p",
+            "Remote",
+            "-p",
+            "State",
+            "-p",
+            "Active",
+            "-p",
+            "IdleHint",
+            "-p",
+            "IdleSinceHint",
+            "-p",
+            "LockedHint",
+        ])
+        .map(|out| parse_properties(&out))
+    };
+    let mut ids: Vec<&String> = sessions.iter().collect();
+    if !display.is_empty() && !sessions.contains(&display) {
+        ids.push(&display);
+    }
+    let mut shown = std::collections::BTreeMap::new();
+    for id in ids {
+        shown.insert(id.as_str(), show(id.as_str()));
+    }
+    let mut remote = 0u32;
+    let mut remote_error = None;
+    for id in &sessions {
+        match &shown[id.as_str()] {
+            Ok(props) => {
+                if is_remote_and_active(props) {
+                    remote += 1;
+                }
+            }
+            // A session that ended between the two calls is not counted.
+            Err(Reading::Error(why)) if why.contains("No session") => {}
+            Err(reading) => {
+                remote_error.get_or_insert(reading.clone());
+            }
+        }
+    }
+    let remote_sessions = remote_error.unwrap_or(Reading::Value(f64::from(remote)));
+    let (idle_secs, locked) = match shown.get(display.as_str()) {
+        None => {
+            let none = Reading::missing("no Display session");
+            (none.clone(), Err(none))
+        }
+        Some(Ok(props)) => display_state(props, now_ms),
+        Some(Err(reading)) => (reading.clone(), Err(reading.clone())),
+    };
+    Logind {
+        idle_secs,
+        locked,
+        remote_sessions,
+    }
+}
+
+/// Whether a session's properties say it is remote and active.
+pub(crate) fn is_remote_and_active(props: &std::collections::BTreeMap<String, String>) -> bool {
+    let remote = props.get("Remote").is_some_and(|v| v == "yes");
+    let active = match props.get("State") {
+        Some(state) => state == "active",
+        None => props.get("Active").is_some_and(|v| v == "yes"),
+    };
+    remote && active
+}
+
+/// Idle seconds and the lock state of the Display session's properties.
+pub(crate) fn display_state(
+    props: &std::collections::BTreeMap<String, String>,
+    now_ms: u64,
+) -> (Reading, std::result::Result<bool, Reading>) {
+    let idle = match props.get("IdleHint").map(String::as_str) {
+        Some("no") => Reading::Value(0.0),
+        Some("yes") => match props
+            .get("IdleSinceHint")
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            Some(since_us) if since_us > 0 => {
+                let now_us = now_ms.saturating_mul(1000);
+                Reading::Value(now_us.saturating_sub(since_us) as f64 / 1e6)
+            }
+            _ => Reading::error("IdleHint=yes without an IdleSinceHint"),
+        },
+        Some(other) => Reading::error(format!("IdleHint={other}")),
+        None => Reading::missing("logind reports no IdleHint"),
+    };
+    let locked = match props.get("LockedHint").map(String::as_str) {
+        Some("yes") => Ok(true),
+        Some("no") => Ok(false),
+        Some(other) => Err(Reading::error(format!("LockedHint={other}"))),
+        None => Err(Reading::missing("logind reports no LockedHint")),
+    };
+    (idle, locked)
+}
+
+/// This process's user id, as the owner of `/proc/self`.
+fn own_uid() -> std::result::Result<String, Reading> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata("/proc/self")
+            .map(|m| m.uid().to_string())
+            .map_err(|e| Reading::error(format!("/proc/self: {e}")))
+    }
+    #[cfg(not(unix))]
+    {
+        Err(Reading::missing("logind is Linux only"))
+    }
+}
+
 #[cfg(test)]
 mod reading_tests {
     use super::*;
@@ -238,5 +707,252 @@ mod reading_tests {
     fn load_and_ram_are_missing_off_linux() {
         assert!(matches!(load1(), Reading::Missing(_)));
         assert!(matches!(mem_available_gib(), Reading::Missing(_)));
+    }
+
+    fn fixture(rel: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/readings")
+            .join(rel)
+    }
+
+    fn text(rel: &str) -> String {
+        std::fs::read_to_string(fixture(rel)).unwrap()
+    }
+
+    #[test]
+    fn psi_reads_every_kind_and_window_of_the_system_files() {
+        let cpu = text("proc-pressure/cpu");
+        for (kind, window, value) in [
+            (PsiKind::Some, PsiWindow::Avg10, 1.5),
+            (PsiKind::Some, PsiWindow::Avg60, 2.25),
+            (PsiKind::Some, PsiWindow::Avg300, 3.0),
+            (PsiKind::Full, PsiWindow::Avg10, 0.5),
+            (PsiKind::Full, PsiWindow::Avg60, 0.75),
+            (PsiKind::Full, PsiWindow::Avg300, 1.0),
+        ] {
+            assert_eq!(
+                parse_psi(&cpu, kind, window),
+                Reading::Value(value),
+                "{kind:?} {window:?}"
+            );
+        }
+        assert_eq!(
+            parse_psi(&text("proc-pressure/io"), PsiKind::Full, PsiWindow::Avg60),
+            Reading::Value(7.0)
+        );
+        // irq has a full line only; a 5.10 kernel's cpu file a some line only.
+        let irq = text("proc-pressure/irq");
+        assert_eq!(
+            parse_psi(&irq, PsiKind::Full, PsiWindow::Avg10),
+            Reading::Value(0.2)
+        );
+        assert!(matches!(
+            parse_psi(&irq, PsiKind::Some, PsiWindow::Avg10),
+            Reading::Missing(_)
+        ));
+        let old = text("proc-pressure-5.10/cpu");
+        assert_eq!(
+            parse_psi(&old, PsiKind::Some, PsiWindow::Avg300),
+            Reading::Value(2.0)
+        );
+        assert!(matches!(
+            parse_psi(&old, PsiKind::Full, PsiWindow::Avg10),
+            Reading::Missing(_)
+        ));
+        assert!(matches!(
+            parse_psi(
+                "some avg10=x avg60=1 avg300=1 total=1\n",
+                PsiKind::Some,
+                PsiWindow::Avg10
+            ),
+            Reading::Error(_)
+        ));
+        assert!(matches!(
+            parse_psi("some total=1\n", PsiKind::Some, PsiWindow::Avg60),
+            Reading::Error(_)
+        ));
+    }
+
+    #[test]
+    fn the_user_manager_cgroup_comes_from_proc_self_cgroup() {
+        assert_eq!(
+            user_manager_cgroup(&text("proc-self-cgroup-user.txt")).as_deref(),
+            Some("/user.slice/user-1000.slice/user@1000.service")
+        );
+        assert_eq!(
+            user_manager_cgroup(&text("proc-self-cgroup-system.txt")),
+            None
+        );
+        assert_eq!(
+            user_manager_cgroup("0::/user.slice/user@x.service/a\n"),
+            None
+        );
+        assert_eq!(user_manager_cgroup(""), None);
+    }
+
+    #[test]
+    fn psi_of_a_cgroup_reads_its_file_and_a_glob_takes_the_maximum() {
+        let manager = fixture("cgroup/user.slice/user-1000.slice/user@1000.service");
+        let read = |cgroup: &str, resource, kind, window| {
+            psi_under(&manager, cgroup, resource, kind, window)
+        };
+        assert_eq!(
+            read(".", PsiResource::Cpu, PsiKind::Some, PsiWindow::Avg60),
+            Reading::Value(6.0)
+        );
+        assert_eq!(
+            read(
+                "app.slice",
+                PsiResource::Cpu,
+                PsiKind::Full,
+                PsiWindow::Avg300
+            ),
+            Reading::Value(2.0)
+        );
+        assert_eq!(
+            read(
+                "app.slice/*.scope",
+                PsiResource::Cpu,
+                PsiKind::Some,
+                PsiWindow::Avg10
+            ),
+            Reading::Value(35.5),
+            "the larger of app-a and app-b"
+        );
+        assert_eq!(
+            read(
+                "app.slice/app-?.scope",
+                PsiResource::Cpu,
+                PsiKind::Some,
+                PsiWindow::Avg60
+            ),
+            Reading::Value(10.0)
+        );
+        assert_eq!(
+            read("*.slice", PsiResource::Cpu, PsiKind::Some, PsiWindow::Avg10),
+            Reading::Value(40.0)
+        );
+        // Only app-a has irq.pressure, and it has a full line only.
+        assert_eq!(
+            read(
+                "app.slice/*.scope",
+                PsiResource::Irq,
+                PsiKind::Full,
+                PsiWindow::Avg10
+            ),
+            Reading::Value(0.3)
+        );
+        assert!(matches!(
+            read(
+                "app.slice/*.scope",
+                PsiResource::Irq,
+                PsiKind::Some,
+                PsiWindow::Avg10
+            ),
+            Reading::Missing(_)
+        ));
+        match read(
+            "nothing.slice/*",
+            PsiResource::Cpu,
+            PsiKind::Some,
+            PsiWindow::Avg10,
+        ) {
+            Reading::Missing(why) => assert!(why.contains("no cgroup matches"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            read(
+                "app.slice",
+                PsiResource::Memory,
+                PsiKind::Some,
+                PsiWindow::Avg10
+            ),
+            Reading::Missing(_)
+        ));
+    }
+
+    #[test]
+    fn wildcards_match_runs_and_single_characters() {
+        assert!(wildcard_match("*.scope", "app-a.scope"));
+        assert!(wildcard_match("app-?.scope", "app-b.scope"));
+        assert!(!wildcard_match("app-?.scope", "app-bb.scope"));
+        assert!(wildcard_match("a*b*c", "aXXbYYc"));
+        assert!(!wildcard_match("a*b*c", "aXXbYY"));
+        assert!(wildcard_match("*", ""));
+        assert!(!wildcard_match("?", ""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn psi_of_the_host_reads_the_seamed_proc_pressure() {
+        let seams = Seams {
+            proc_pressure: Some(fixture("proc-pressure")),
+            ..Seams::default()
+        };
+        assert_eq!(
+            psi(
+                "/",
+                PsiResource::Io,
+                PsiKind::Some,
+                PsiWindow::Avg300,
+                Some(&seams)
+            ),
+            Reading::Value(4.25)
+        );
+        let empty = tempfile::tempdir().unwrap();
+        let seams = Seams {
+            proc_pressure: Some(empty.path().to_path_buf()),
+            ..Seams::default()
+        };
+        assert!(matches!(
+            psi(
+                "/",
+                PsiResource::Cpu,
+                PsiKind::Some,
+                PsiWindow::Avg10,
+                Some(&seams)
+            ),
+            Reading::Missing(_)
+        ));
+    }
+
+    #[test]
+    fn logind_properties_give_idle_lock_and_remote() {
+        let props = parse_properties(
+            "Remote=no\nState=active\nActive=yes\nIdleHint=yes\nIdleSinceHint=1000000000\nLockedHint=yes\n",
+        );
+        let (idle, locked) = display_state(&props, 1_600_000);
+        assert_eq!(idle, Reading::Value(600.0));
+        assert_eq!(locked, Ok(true));
+        assert!(!is_remote_and_active(&props));
+
+        let active = parse_properties("IdleHint=no\nIdleSinceHint=0\nLockedHint=no\n");
+        assert_eq!(display_state(&active, 1), (Reading::Value(0.0), Ok(false)));
+        let unknown = parse_properties("IdleHint=yes\nIdleSinceHint=0\n");
+        let (idle, locked) = display_state(&unknown, 1);
+        assert!(matches!(idle, Reading::Error(_)));
+        assert!(matches!(locked, Err(Reading::Missing(_))));
+
+        let ssh = parse_properties("Remote=yes\nState=active\n");
+        assert!(is_remote_and_active(&ssh));
+        let closing = parse_properties("Remote=yes\nState=closing\nActive=yes\n");
+        assert!(!is_remote_and_active(&closing));
+        let old = parse_properties("Remote=yes\nActive=yes\n");
+        assert!(is_remote_and_active(&old), "without State, Active decides");
+    }
+
+    #[test]
+    fn seams_are_none_without_a_variable() {
+        // The presence tests set seam variables while they hold this lock.
+        let _env = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if [CGROUP_ROOT_ENV, PROC_PRESSURE_ENV, LOGINCTL_ENV]
+            .iter()
+            .all(|name| std::env::var_os(name).is_none())
+        {
+            let _scope = allow_seams();
+            assert_eq!(seams(), None);
+        }
     }
 }

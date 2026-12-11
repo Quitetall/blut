@@ -7,14 +7,17 @@
 //! names the rule, the reading and the limit (docs/GENERAL_RUNNER.md, Rules).
 //!
 //! - [`Metric`] names a reading. [`Readings`] supplies them: [`LiveReadings`]
-//!   reads the host and reuses each value for a poll interval;
+//!   reads the host and reuses each value for a poll interval, host-wide
+//!   through `<admission_state_dir>/readings.json` ([`LiveReadings::shared`]);
 //!   [`FixedReadings`] reads a JSON file (`$BLUT_ADMISSION_READINGS`, or
 //!   `blut queue rules --readings FILE`).
 //! - A [`Rule`] compares one metric against a [`Limit`] (absolute, or per
 //!   CPU), raised by [`Credit`]s. Unreadable values follow the rule's
-//!   `on_missing` and `on_error` policies, both `hold` by default.
-//! - [`explain`] checks every rule; [`evaluate`] gives the holds for one queue
-//!   class.
+//!   `on_missing` and `on_error` policies, both `hold` by default. `classes`,
+//!   `needs` and `pools` choose the nodes it applies to ([`RuleTarget`]).
+//! - [`explain_for`] checks every rule; [`evaluate_for`] gives the holds for
+//!   one node. [`explain`] and [`evaluate`] ask for a node of a class that
+//!   needs nothing.
 //! - [`admission`] is the host-admission layer `rules` the executor polls.
 //!
 //! The engine ships generic metrics only. Site specifics (thresholds, which
@@ -28,7 +31,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use blut_types::admission::{HoldKind, HoldReason, QueueClass};
+use blut_types::admission::{HoldKind, HoldReason, QueueClass, ResourceNeeds};
 use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -42,8 +45,27 @@ use super::host_admission::{AdmissionQuery, HostAdmission, HostLease, HostVerdic
 pub const READINGS_ENV: &str = "BLUT_ADMISSION_READINGS";
 
 /// How often the executor re-checks a held node against the rules, and how
-/// long a live reading is reused.
+/// long a live reading is reused, unless `$BLUT_RULES_POLL_MS` says otherwise
+/// ([`poll_interval`]).
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The environment variable that overrides [`POLL_INTERVAL`], in
+/// milliseconds. It changes only the poll rate (and so how long a reading is
+/// reused), so every process honours it.
+pub const POLL_MS_ENV: &str = "BLUT_RULES_POLL_MS";
+
+/// The poll interval: `$BLUT_RULES_POLL_MS` when it is a positive whole
+/// number of milliseconds, else [`POLL_INTERVAL`].
+pub fn poll_interval() -> Duration {
+    std::env::var(POLL_MS_ENV)
+        .ok()
+        .and_then(|ms| ms.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map_or(POLL_INTERVAL, Duration::from_millis)
+}
+
+/// The host-wide readings cache, in the admission state directory.
+pub const READINGS_CACHE_FILE: &str = "readings.json";
 
 /// The reading key of the CPU count, which `per_core` limits multiply by.
 pub const CPU_COUNT_KEY: &str = "cpu_count";
@@ -148,22 +170,29 @@ pub enum Metric {
         #[serde(default = "default_command_timeout")]
         timeout_secs: u64,
     },
-    /// Seconds the owner's graphical session has been idle (logind's
-    /// `IdleSinceHint`), generic on systemd hosts. The live reader lands with
-    /// S2a; until then it reads missing.
+    /// Seconds this user's Display session (logind's graphical session) has
+    /// been idle: now minus `IdleSinceHint` while `IdleHint` is `yes`, else
+    /// 0. Read with `loginctl`. Missing without a Display session, without
+    /// `loginctl`, and off Linux.
     SessionIdleSecs,
-    /// Seconds the owner's session has been locked (logind's `LockedHint`).
-    /// The live reader lands with S2a.
+    /// Seconds the Display session has been locked (`LockedHint`), timed from
+    /// the first poll that saw the lock; 0 while unlocked. Missing as
+    /// `session_idle_secs`.
     SessionLockedSecs,
-    /// Remote (SSH, remote desktop) sessions logind reports. The live reader
-    /// lands with S2a.
+    /// This user's active sessions with `Remote=yes` (SSH, remote desktop),
+    /// from `loginctl`; 0 when the user has no session. Missing without
+    /// `loginctl` and off Linux.
     RemoteSessions,
-    /// A pressure stall reading of the kernel (PSI): `resource` (`cpu`,
-    /// `memory` or `io`), `kind` (`some` or `full`) and `window` (`avg10`,
-    /// `avg60` or `avg300`) of `cgroup` (`/` for the whole host), percent.
-    /// The live reader lands with S2a.
+    /// A pressure stall reading of the kernel (PSI), percent: `resource`
+    /// (`cpu`, `memory`, `io` or `irq`), `kind` (`some` or `full`) and
+    /// `window` (`avg10`, `avg60` or `avg300`) of `cgroup`. `/` is the whole
+    /// host (`/proc/pressure`); anything else is relative to the user
+    /// manager's cgroup (`.` is that cgroup), with `*` and `?` wildcards
+    /// whose matches give their maximum. Missing when nothing matches, when
+    /// the file has no `kind` line, and off Linux.
     Psi {
-        /// The cgroup, relative to the cgroup root; `/` is the whole host.
+        /// The cgroup: `/` is the whole host, else a path relative to the
+        /// user manager's cgroup.
         #[serde(default = "default_psi_cgroup")]
         cgroup: String,
         /// What stalls.
@@ -196,6 +225,8 @@ pub enum PsiResource {
     Memory,
     /// IO.
     Io,
+    /// Interrupts (Linux 6.1): its file has a `full` line only.
+    Irq,
 }
 
 impl PsiResource {
@@ -205,6 +236,7 @@ impl PsiResource {
             PsiResource::Cpu => "cpu",
             PsiResource::Memory => "memory",
             PsiResource::Io => "io",
+            PsiResource::Irq => "irq",
         }
     }
 }
@@ -257,7 +289,8 @@ impl PsiWindow {
 }
 
 /// Which nodes a rule applies to by what they need (`needs = "gpu"` or
-/// `"cpu-only"`); unset applies to every node. Package S2a evaluates it.
+/// `"cpu-only"`); unset applies to every node. A node needs a GPU when its
+/// resolved needs ask for a device or for VRAM.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -268,8 +301,15 @@ pub enum RuleNeeds {
     CpuOnly,
 }
 
-/// What a live reading of a metric this build cannot read yet says.
-const LIVE_READER_LATER: &str = "live reader lands with S2a";
+impl RuleNeeds {
+    /// The name as written in `broker.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuleNeeds::Gpu => "gpu",
+            RuleNeeds::CpuOnly => "cpu-only",
+        }
+    }
+}
 
 impl Metric {
     /// A `disk_free_gib` metric for `path`.
@@ -604,6 +644,66 @@ pub struct Rule {
     /// The nodes it applies to by what they need; `None` is every node.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs: Option<RuleNeeds>,
+    /// The pools whose nodes it applies to: a node that needs a slot of one
+    /// of them. Empty means every node.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<String>,
+}
+
+/// The node a rule is checked for: its queue class and resolved needs.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RuleTarget {
+    /// The node's queue class.
+    pub class: QueueClass,
+    /// What the node needs (its GPU ask and pool slots choose the rules).
+    pub needs: ResourceNeeds,
+}
+
+impl RuleTarget {
+    /// A node of `class` that needs nothing.
+    pub fn new(class: QueueClass) -> Self {
+        Self {
+            class,
+            needs: ResourceNeeds::new(),
+        }
+    }
+
+    /// Set the node's needs.
+    pub fn with_needs(mut self, needs: ResourceNeeds) -> Self {
+        self.needs = needs;
+        self
+    }
+
+    /// The node an admission query asks about.
+    pub fn of_query(q: &AdmissionQuery) -> Self {
+        Self::new(q.class).with_needs(q.needs.clone())
+    }
+
+    /// Whether the node asks for a GPU device or for VRAM.
+    pub fn needs_gpu(&self) -> bool {
+        self.needs.gpu.count > 0 || self.needs.gpu.min_vram_mib > 0
+    }
+
+    /// Whether the node needs a slot of pool `name`.
+    pub fn needs_pool(&self, name: &str) -> bool {
+        self.needs.pools.get(name).is_some_and(|&slots| slots > 0)
+    }
+
+    /// What the node needs that rules filter on, for listings: `a GPU`,
+    /// `pool NAME`; `None` when it needs neither.
+    pub(crate) fn describe_needs(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.needs_gpu() {
+            parts.push("a GPU".to_string());
+        }
+        for (name, &slots) in &self.needs.pools {
+            if slots > 0 {
+                parts.push(format!("pool {name}"));
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
 }
 
 impl Rule {
@@ -621,7 +721,15 @@ impl Rule {
             on_missing: OnUnreadable::default(),
             on_error: OnUnreadable::default(),
             needs: None,
+            pools: Vec::new(),
         }
+    }
+
+    /// Apply only to nodes that need a slot of one of these pools (empty:
+    /// every node).
+    pub fn with_pools(mut self, pools: Vec<String>) -> Self {
+        self.pools = pools;
+        self
     }
 
     /// Apply only to nodes that need (or do not need) a GPU.
@@ -665,6 +773,46 @@ impl Rule {
         self.classes.is_empty() || self.classes.contains(&class)
     }
 
+    /// Whether the rule applies to the node: its class, its GPU ask
+    /// (`needs`) and its pools all match.
+    pub fn applies_to_node(&self, target: &RuleTarget) -> bool {
+        self.applies_to(target.class) && self.node_filter_miss(target).is_none()
+    }
+
+    /// Why the rule does not apply to the node by its needs or pools, or
+    /// `None` when it does (the class is checked apart).
+    fn node_filter_miss(&self, target: &RuleTarget) -> Option<String> {
+        match self.needs {
+            Some(RuleNeeds::Gpu) if !target.needs_gpu() => {
+                return Some("only for nodes that need a GPU".into());
+            }
+            Some(RuleNeeds::CpuOnly) if target.needs_gpu() => {
+                return Some("only for nodes that need no GPU".into());
+            }
+            _ => {}
+        }
+        if !self.pools.is_empty() && !self.pools.iter().any(|p| target.needs_pool(p)) {
+            return Some(format!(
+                "only for nodes that need pool {}",
+                self.pools.join(", ")
+            ));
+        }
+        None
+    }
+
+    /// The node filters as listings print them: `gpu`, `pools a, b`; `None`
+    /// when the rule has none.
+    pub(crate) fn describe_filters(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(needs) = self.needs {
+            parts.push(format!("needs {}", needs.as_str()));
+        }
+        if !self.pools.is_empty() {
+            parts.push(format!("pools {}", self.pools.join(", ")));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
     /// Check what the TOML types cannot: finite numbers, a non-empty command
     /// and a timeout of at least a second.
     pub(crate) fn validate(&self) -> std::result::Result<(), String> {
@@ -673,6 +821,17 @@ impl Rule {
             return Err(format!("limit {base} is not a number"));
         }
         validate_metric(&self.metric)?;
+        for pool in &self.pools {
+            let valid = !pool.is_empty()
+                && pool
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            if !valid {
+                return Err(format!(
+                    "pools: `{pool}` is not a pool name (letters, digits, `_`, `-`, `.`)"
+                ));
+            }
+        }
         for credit in &self.credits {
             if !credit.scale.is_finite() {
                 return Err(format!("credit scale {} is not a number", credit.scale));
@@ -702,13 +861,27 @@ impl Rule {
 }
 
 fn validate_metric(metric: &Metric) -> std::result::Result<(), String> {
-    if let Metric::Command { argv, timeout_secs } = metric {
-        if argv.is_empty() {
-            return Err("command metric needs a non-empty argv".into());
+    match metric {
+        Metric::Command { argv, timeout_secs } => {
+            if argv.is_empty() {
+                return Err("command metric needs a non-empty argv".into());
+            }
+            if *timeout_secs == 0 {
+                return Err("command metric needs timeout_secs of at least 1".into());
+            }
         }
-        if *timeout_secs == 0 {
-            return Err("command metric needs timeout_secs of at least 1".into());
+        Metric::Psi { cgroup, .. } if cgroup != "/" => {
+            if cgroup.is_empty() || cgroup.starts_with('/') {
+                return Err(format!(
+                    "psi cgroup `{cgroup}` must be `/` (the whole host) or a path relative \
+                     to the user manager's cgroup"
+                ));
+            }
+            if cgroup.split('/').any(|part| part == "..") {
+                return Err(format!("psi cgroup `{cgroup}` may not hold `..`"));
+            }
         }
+        _ => {}
     }
     Ok(())
 }
@@ -735,61 +908,407 @@ fn per_core(load: Reading, cpus: Reading) -> Reading {
 
 /// Readings taken from the host, each reused for a time to live, so that a
 /// waiting node's poll does not run nvidia-smi or a site command every time.
+///
+/// [`LiveReadings::shared`] also shares them between processes through
+/// `<admission_state_dir>/readings.json`: a stale reading is refreshed by the
+/// one process that takes `readings.lock` (a try-lock; the others wait for
+/// its result), so N waiting processes run each probe once per interval.
+/// A corrupt or stale file is probed again. Readings taken through a test
+/// seam ([`super::probe::seams`]) go to `readings.seam.json` instead, never
+/// to `readings.json`.
 #[derive(Debug)]
 pub struct LiveReadings {
     ttl: Duration,
-    cache: Mutex<HashMap<String, (Instant, Reading)>>,
+    seams: Option<super::probe::Seams>,
+    shared: Option<SharedCache>,
+    memo: Mutex<Memo>,
 }
 
+/// The in-process half of [`LiveReadings`].
+#[derive(Debug, Default)]
+struct Memo {
+    readings: HashMap<String, (Instant, Reading)>,
+    /// When the Display session was first seen locked, without a shared
+    /// cache.
+    locked_since_ms: Option<u64>,
+}
+
+/// What a probe keeps from one poll to the next.
+#[derive(Debug, Default)]
+struct ProbeState {
+    /// When the Display session was first seen locked.
+    locked_since_ms: Option<u64>,
+}
+
+/// How long a reader waits for another process's refresh of a cheap reading
+/// before it probes on its own.
+const QUICK_PROBE_BOUND: Duration = Duration::from_secs(2);
+/// The same for the GPU readings (nvidia-smi may take 20 s).
+const GPU_PROBE_BOUND: Duration = Duration::from_secs(22);
+/// The same for the logind readings (one `loginctl` call per session).
+const LOGIND_PROBE_BOUND: Duration = Duration::from_secs(20);
+
 impl LiveReadings {
-    /// Live readings, each reused for `ttl` (zero reads every time).
+    /// Live readings for this process only, each reused for `ttl` (zero
+    /// reads every time). Test seams are honoured as [`super::probe::seams`]
+    /// says.
     pub fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            cache: Mutex::new(HashMap::new()),
+            seams: super::probe::seams(),
+            shared: None,
+            memo: Mutex::new(Memo::default()),
         }
     }
 
-    /// The cached reading for `key`, or a fresh one. The cache stays locked
-    /// while reading, so concurrent polls share one probe.
-    fn cached(&self, key: String, read: impl FnOnce() -> Reading) -> Reading {
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((at, reading)) = cache.get(&key)
+    /// Live readings shared host-wide through the admission state
+    /// directory's `readings.json`, each reused for the [`poll_interval`].
+    /// Without an admission state directory they are this process's only.
+    pub fn shared() -> Self {
+        let seams = super::probe::seams();
+        let shared = crate::paths::locate_admission_state_dir()
+            .ok()
+            .map(|dir| SharedCache::new(&dir, seams.clone()));
+        Self {
+            ttl: poll_interval(),
+            seams,
+            shared,
+            memo: Mutex::new(Memo::default()),
+        }
+    }
+
+    /// The file readings are shared through, if any.
+    pub fn cache_file(&self) -> Option<&Path> {
+        self.shared.as_ref().map(|shared| shared.file.as_path())
+    }
+
+    /// The test seams these readings honour.
+    pub fn seams(&self) -> Option<&super::probe::Seams> {
+        self.seams.as_ref()
+    }
+
+    /// The reading for `key`: from this process's memo, else from the shared
+    /// file (`bound` is how long to wait for another process's refresh;
+    /// `None` keeps the reading in this process), else from `probe`, which
+    /// returns every reading it took. The memo stays locked while reading,
+    /// so concurrent polls in one process share one probe.
+    fn cached(
+        &self,
+        key: &str,
+        bound: Option<Duration>,
+        probe: impl FnOnce(&mut ProbeState, u64) -> Vec<(String, Reading)>,
+    ) -> Reading {
+        let mut memo = self.memo.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, reading)) = memo.readings.get(key)
             && at.elapsed() < self.ttl
         {
             return reading.clone();
         }
-        let reading = read();
-        cache.insert(key, (Instant::now(), reading.clone()));
-        reading
+        let taken = match (&self.shared, bound) {
+            (Some(shared), Some(bound)) if !self.ttl.is_zero() => {
+                shared.read_through(key, self.ttl, bound, probe)
+            }
+            _ => {
+                let mut state = ProbeState {
+                    locked_since_ms: memo.locked_since_ms,
+                };
+                let taken = probe(&mut state, now_ms());
+                memo.locked_since_ms = state.locked_since_ms;
+                taken
+            }
+        };
+        let at = Instant::now();
+        let mut found = None;
+        for (taken_key, reading) in taken {
+            if taken_key == key {
+                found = Some(reading.clone());
+            }
+            memo.readings.insert(taken_key, (at, reading));
+        }
+        found.unwrap_or_else(|| Reading::error(format!("no `{key}` reading was taken")))
+    }
+
+    /// [`cached`](Self::cached) of one reading.
+    fn single(
+        &self,
+        key: String,
+        bound: Option<Duration>,
+        read: impl FnOnce() -> Reading,
+    ) -> Reading {
+        let probe_key = key.clone();
+        self.cached(&key, bound, move |_, _| vec![(probe_key, read())])
     }
 }
 
 impl Readings for LiveReadings {
     fn read(&self, metric: &Metric) -> Reading {
+        use super::probe;
+        let key = metric.key();
+        let quick = Some(QUICK_PROBE_BOUND);
         match metric {
-            Metric::RamAvailableGib => self.cached(metric.key(), super::probe::mem_available_gib),
-            Metric::Load1 => self.cached(metric.key(), super::probe::load1),
+            Metric::RamAvailableGib => self.single(key, quick, probe::mem_available_gib),
+            Metric::Load1 => self.single(key, quick, probe::load1),
             Metric::Load1PerCore => per_core(self.read(&Metric::Load1), self.cpu_count()),
-            Metric::DiskFreeGib { path } => {
-                self.cached(metric.key(), || super::probe::disk_free_gib(path))
+            Metric::DiskFreeGib { path } => self.single(key, quick, || probe::disk_free_gib(path)),
+            Metric::GpuLargestProcMib => self.single(
+                key,
+                Some(GPU_PROBE_BOUND),
+                super::gpu::largest_compute_app_mib,
+            ),
+            Metric::GpuUsedMib => self.single(key, Some(GPU_PROBE_BOUND), super::gpu::gpu_used_mib),
+            Metric::Command { argv, timeout_secs } => {
+                let timeout = Duration::from_secs(*timeout_secs);
+                self.single(key, Some(timeout + QUICK_PROBE_BOUND), || {
+                    read_command(argv, timeout)
+                })
             }
-            Metric::GpuLargestProcMib => {
-                self.cached(metric.key(), super::gpu::largest_compute_app_mib)
+            Metric::SessionIdleSecs | Metric::SessionLockedSecs | Metric::RemoteSessions => {
+                let seams = self.seams.as_ref();
+                self.cached(&key, Some(LOGIND_PROBE_BOUND), |state, now_ms| {
+                    logind_readings(seams, state, now_ms)
+                })
             }
-            Metric::GpuUsedMib => self.cached(metric.key(), super::gpu::gpu_used_mib),
-            Metric::Command { argv, timeout_secs } => self.cached(metric.key(), || {
-                read_command(argv, Duration::from_secs(*timeout_secs))
-            }),
-            Metric::SessionIdleSecs
-            | Metric::SessionLockedSecs
-            | Metric::RemoteSessions
-            | Metric::Psi { .. } => Reading::missing(LIVE_READER_LATER),
+            Metric::Psi {
+                cgroup,
+                resource,
+                kind,
+                window,
+            } => {
+                let seams = self.seams.as_ref();
+                self.single(key, quick, || {
+                    probe::psi(cgroup, *resource, *kind, *window, seams)
+                })
+            }
         }
     }
 
     fn cpu_count(&self) -> Reading {
-        self.cached(CPU_COUNT_KEY.to_string(), super::probe::cpu_count)
+        // The CPUs this process may use: never shared between processes.
+        self.single(CPU_COUNT_KEY.to_string(), None, super::probe::cpu_count)
+    }
+}
+
+/// The three logind readings from one round of `loginctl` calls. The lock
+/// is timed from the first poll that saw it (`state`); an unlock or a
+/// missing Display session resets that, a failed call does not.
+fn logind_readings(
+    seams: Option<&super::probe::Seams>,
+    state: &mut ProbeState,
+    now_ms: u64,
+) -> Vec<(String, Reading)> {
+    let found = super::probe::logind(seams, now_ms);
+    vec![
+        (Metric::SessionIdleSecs.key(), found.idle_secs),
+        (
+            Metric::SessionLockedSecs.key(),
+            time_lock(found.locked, state, now_ms),
+        ),
+        (Metric::RemoteSessions.key(), found.remote_sessions),
+    ]
+}
+
+/// Seconds locked, from whether the Display session is locked now and when
+/// a poll first saw it locked (`state`, updated).
+fn time_lock(
+    locked: std::result::Result<bool, Reading>,
+    state: &mut ProbeState,
+    now_ms: u64,
+) -> Reading {
+    match locked {
+        Ok(true) => {
+            let since = *state.locked_since_ms.get_or_insert(now_ms);
+            Reading::Value(now_ms.saturating_sub(since) as f64 / 1000.0)
+        }
+        Ok(false) => {
+            state.locked_since_ms = None;
+            Reading::Value(0.0)
+        }
+        Err(Reading::Missing(why)) => {
+            state.locked_since_ms = None;
+            Reading::Missing(why)
+        }
+        Err(other) => other,
+    }
+}
+
+/// The wall clock, in ms since the epoch (0 if it is before 1970).
+fn now_ms() -> u64 {
+    unix_ms().unwrap_or(0)
+}
+
+// ── the host-wide readings cache ───────────────────────────────────────
+
+/// The version of the readings cache document.
+const CACHE_VERSION: u32 = 1;
+
+/// A cached reading older than this is dropped when the file is rewritten.
+const CACHE_KEEP_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// `readings.json` (or, under test seams, `readings.seam.json`) and its
+/// lock file.
+#[derive(Debug)]
+struct SharedCache {
+    file: PathBuf,
+    lock: PathBuf,
+    seams: Option<super::probe::Seams>,
+}
+
+/// The cache file's document.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct CacheDoc {
+    #[serde(default)]
+    version: u32,
+    /// The seams its readings were taken through (only in
+    /// `readings.seam.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seams: Option<super::probe::Seams>,
+    #[serde(default)]
+    readings: BTreeMap<String, CachedReading>,
+    /// When the Display session was first seen locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locked_since_ms: Option<u64>,
+}
+
+/// One reading and when it was taken.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedReading {
+    at_ms: u64,
+    /// The readings-file form: a number, `{"missing": why}` or
+    /// `{"error": why}`.
+    reading: serde_json::Value,
+}
+
+impl SharedCache {
+    fn new(dir: &Path, seams: Option<super::probe::Seams>) -> Self {
+        let stem = if seams.is_some() {
+            "readings.seam"
+        } else {
+            "readings"
+        };
+        Self {
+            file: dir.join(format!("{stem}.json")),
+            lock: dir.join(format!("{stem}.lock")),
+            seams,
+        }
+    }
+
+    /// The document, when the file holds a readable one taken through the
+    /// same seams. A missing, corrupt or foreign file is `None`.
+    fn load(&self) -> Option<CacheDoc> {
+        let bytes = std::fs::read(&self.file).ok()?;
+        let doc: CacheDoc = serde_json::from_slice(&bytes).ok()?;
+        (doc.version == CACHE_VERSION && doc.seams == self.seams).then_some(doc)
+    }
+
+    /// `key`'s reading in `doc` when it is younger than `ttl`. One stamped in
+    /// the future (the clock went back) is stale.
+    fn fresh(doc: &CacheDoc, key: &str, now_ms: u64, ttl: Duration) -> Option<Reading> {
+        let entry = doc.readings.get(key)?;
+        let age = now_ms.checked_sub(entry.at_ms)?;
+        if u128::from(age) >= ttl.as_millis() {
+            return None;
+        }
+        reading_from_json(&entry.reading)
+    }
+
+    /// `key` from the file when fresh, else from `probe` under the lock,
+    /// written back for the other processes. While another process holds
+    /// the lock this waits up to `bound` for its result, then probes on its
+    /// own without writing.
+    fn read_through(
+        &self,
+        key: &str,
+        ttl: Duration,
+        bound: Duration,
+        probe: impl FnOnce(&mut ProbeState, u64) -> Vec<(String, Reading)>,
+    ) -> Vec<(String, Reading)> {
+        let fresh_now = || {
+            self.load()
+                .and_then(|doc| Self::fresh(&doc, key, now_ms(), ttl))
+                .map(|reading| vec![(key.to_string(), reading)])
+        };
+        if let Some(found) = fresh_now() {
+            return found;
+        }
+        let deadline = Instant::now() + bound;
+        let mut step = Duration::from_millis(5);
+        loop {
+            match self.try_lock() {
+                Ok(Some(_guard)) => {
+                    let mut doc = self.load().unwrap_or_default();
+                    let now = now_ms();
+                    if let Some(reading) = Self::fresh(&doc, key, now, ttl) {
+                        return vec![(key.to_string(), reading)];
+                    }
+                    let mut state = ProbeState {
+                        locked_since_ms: doc.locked_since_ms,
+                    };
+                    let taken = probe(&mut state, now);
+                    doc.version = CACHE_VERSION;
+                    doc.seams = self.seams.clone();
+                    doc.locked_since_ms = state.locked_since_ms;
+                    doc.readings
+                        .retain(|_, entry| now.saturating_sub(entry.at_ms) < CACHE_KEEP_MS);
+                    for (taken_key, reading) in &taken {
+                        let reading = serde_json::to_value(reading).unwrap_or_default();
+                        doc.readings.insert(
+                            taken_key.clone(),
+                            CachedReading {
+                                at_ms: now,
+                                reading,
+                            },
+                        );
+                    }
+                    if let Err(e) = self.write(&doc) {
+                        tracing::debug!("readings cache {}: {e}", self.file.display());
+                    }
+                    return taken;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(step);
+                    step = (step * 2).min(Duration::from_millis(50));
+                    if let Some(found) = fresh_now() {
+                        return found;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        let mut state = ProbeState {
+            locked_since_ms: self.load().and_then(|doc| doc.locked_since_ms),
+        };
+        probe(&mut state, now_ms())
+    }
+
+    /// Take the cache lock if it is free right now.
+    fn try_lock(&self) -> std::io::Result<Option<crate::fslock::Guard>> {
+        if let Some(dir) = self.lock.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&self.lock)?;
+        crate::fslock::try_lock_exclusive(file)
+    }
+
+    /// Replace the file atomically (the caller holds the lock).
+    fn write(&self, doc: &CacheDoc) -> std::io::Result<()> {
+        let body = serde_json::to_vec_pretty(doc).map_err(std::io::Error::other)?;
+        let name = self
+            .file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tmp = self
+            .file
+            .with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, body)?;
+        std::fs::rename(&tmp, &self.file).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
     }
 }
 
@@ -1039,6 +1558,9 @@ pub enum RuleVerdict {
     Hold,
     /// The rule does not apply to the class asked about.
     NotForClass,
+    /// The rule does not apply to the node by what it needs: its `needs`
+    /// or `pools` filter.
+    NotForNode,
 }
 
 impl RuleVerdict {
@@ -1046,7 +1568,7 @@ impl RuleVerdict {
         match self {
             RuleVerdict::Admit => "admit",
             RuleVerdict::Hold => "HOLD",
-            RuleVerdict::NotForClass => "n/a",
+            RuleVerdict::NotForClass | RuleVerdict::NotForNode => "n/a",
         }
     }
 }
@@ -1078,12 +1600,16 @@ pub struct RuleCheck {
     pub hold: Option<HoldReason>,
 }
 
-/// Every rule's check for one queue class, and the readings they used.
+/// Every rule's check for one node, and the readings they used.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Report {
     /// The class checked.
     pub class: QueueClass,
+    /// What the node checked needs, as the `needs` and `pools` filters see
+    /// it (`a GPU`, `pool NAME`); `None` when it needs neither.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_needs: Option<String>,
     /// One check per rule, in configuration order.
     pub checks: Vec<RuleCheck>,
     /// Every reading taken, by key, in the readings-file form: save this
@@ -1111,7 +1637,12 @@ impl Report {
         let mut rows: Vec<[String; 6]> =
             vec![["RULE", "METRIC", "READING", "LIMIT", "VERDICT", "NOTE"].map(String::from)];
         for check in &self.checks {
-            if !all && check.verdict == RuleVerdict::NotForClass {
+            if !all
+                && matches!(
+                    check.verdict,
+                    RuleVerdict::NotForClass | RuleVerdict::NotForNode
+                )
+            {
                 continue;
             }
             let reading = match &check.reading {
@@ -1132,9 +1663,13 @@ impl Report {
                 check.note.clone().unwrap_or_default(),
             ]);
         }
+        let target = match &self.node_needs {
+            Some(needs) => format!("class {}, needs {needs}", self.class),
+            None => format!("class {}", self.class),
+        };
         let mut out = String::new();
         if rows.len() == 1 {
-            out.push_str(&format!("no rules for class {}\n", self.class));
+            out.push_str(&format!("no rules for {target}\n"));
         } else {
             let mut widths = [0usize; 5];
             for row in &rows {
@@ -1154,9 +1689,9 @@ impl Report {
         }
         let holds = self.holds();
         if holds.is_empty() {
-            out.push_str(&format!("verdict: admitted (class {})\n", self.class));
+            out.push_str(&format!("verdict: admitted ({target})\n"));
         } else {
-            out.push_str(&format!("verdict: held (class {})\n", self.class));
+            out.push_str(&format!("verdict: held ({target})\n"));
             for hold in holds {
                 out.push_str(&format!("  {hold}\n"));
             }
@@ -1246,8 +1781,8 @@ fn join_notes(parts: impl IntoIterator<Item = Option<String>>) -> Option<String>
     }
 }
 
-/// Check one rule for `class`.
-fn check(rule: &Rule, readings: &dyn Readings, class: QueueClass) -> RuleCheck {
+/// Check one rule for the node.
+fn check(rule: &Rule, readings: &dyn Readings, target: &RuleTarget) -> RuleCheck {
     let reading = readings.read(&rule.metric).finite();
     let unit = rule.metric.unit();
     let limit = effective_limit(rule, readings);
@@ -1267,10 +1802,15 @@ fn check(rule: &Rule, readings: &dyn Readings, class: QueueClass) -> RuleCheck {
         note: limit_note.clone(),
         hold: None,
     };
-    if !rule.applies_to(class) {
+    if !rule.applies_to(target.class) {
         let classes: Vec<&str> = rule.classes.iter().map(|c| c.as_str()).collect();
         out.verdict = RuleVerdict::NotForClass;
         out.note = join_notes([Some(format!("only for {}", classes.join(", "))), limit_note]);
+        return out;
+    }
+    if let Some(miss) = rule.node_filter_miss(target) {
+        out.verdict = RuleVerdict::NotForNode;
+        out.note = join_notes([Some(miss), limit_note]);
         return out;
     }
     let hold = |current: Option<f64>, why: Option<String>| {
@@ -1325,19 +1865,27 @@ fn check(rule: &Rule, readings: &dyn Readings, class: QueueClass) -> RuleCheck {
     out
 }
 
-/// Check every rule against `readings` for `class`. Rules for other classes
-/// are read too, and reported as [`RuleVerdict::NotForClass`].
+/// Check every rule against `readings` for a node of `class` that needs
+/// nothing ([`explain_for`]).
 pub fn explain(rules: &[Rule], readings: &dyn Readings, class: QueueClass) -> Report {
+    explain_for(rules, readings, &RuleTarget::new(class))
+}
+
+/// Check every rule against `readings` for the node. Rules for other classes
+/// or other needs are read too, and reported as [`RuleVerdict::NotForClass`]
+/// or [`RuleVerdict::NotForNode`].
+pub fn explain_for(rules: &[Rule], readings: &dyn Readings, target: &RuleTarget) -> Report {
     let recorder = Recorder {
         inner: readings,
         seen: Mutex::new(BTreeMap::new()),
     };
     let checks = rules
         .iter()
-        .map(|rule| check(rule, &recorder, class))
+        .map(|rule| check(rule, &recorder, target))
         .collect();
     Report {
-        class,
+        class: target.class,
+        node_needs: target.describe_needs(),
         checks,
         readings: recorder
             .seen
@@ -1346,13 +1894,25 @@ pub fn explain(rules: &[Rule], readings: &dyn Readings, class: QueueClass) -> Re
     }
 }
 
-/// The holds the rules for `class` give; empty means admit. Rules for other
-/// classes are not read.
+/// The holds the rules give a node of `class` that needs nothing
+/// ([`evaluate_for`]).
 pub fn evaluate(rules: &[Rule], readings: &dyn Readings, class: QueueClass) -> Vec<HoldReason> {
+    evaluate_for(rules, readings, &RuleTarget::new(class))
+}
+
+/// The holds the rules that apply to the node give; empty means admit. A
+/// rule that does not apply (by class, `needs` or `pools`) is filtered out
+/// before its metric is read, so a CPU-only node never runs nvidia-smi for a
+/// GPU rule.
+pub fn evaluate_for(
+    rules: &[Rule],
+    readings: &dyn Readings,
+    target: &RuleTarget,
+) -> Vec<HoldReason> {
     rules
         .iter()
-        .filter(|rule| rule.applies_to(class))
-        .filter_map(|rule| check(rule, readings, class).hold)
+        .filter(|rule| rule.applies_to_node(target))
+        .filter_map(|rule| check(rule, readings, target).hold)
         .collect()
 }
 
@@ -1361,7 +1921,7 @@ pub fn evaluate(rules: &[Rule], readings: &dyn Readings, class: QueueClass) -> V
 /// Where the layer's readings come from.
 #[derive(Debug)]
 enum Source {
-    Live(LiveReadings),
+    Live(Box<LiveReadings>),
     /// A readings file, read again on every poll.
     File(PathBuf),
 }
@@ -1386,11 +1946,12 @@ impl HostAdmission for RulesLayer {
             Ok(rules) => rules,
             Err(message) => return HostVerdict::Refuse(message.clone()),
         };
+        let target = RuleTarget::of_query(q);
         let holds = match &self.source {
-            Source::Live(live) => evaluate(rules, live, q.class),
+            Source::Live(live) => evaluate_for(rules, live.as_ref(), &target),
             Source::File(path) => match FixedReadings::from_file(path) {
-                Ok(fixed) => evaluate(rules, &fixed, q.class),
-                Err(e) => evaluate(rules, &Unreadable(e.to_string()), q.class),
+                Ok(fixed) => evaluate_for(rules, &fixed, &target),
+                Err(e) => evaluate_for(rules, &Unreadable(e.to_string()), &target),
             },
         };
         if holds.is_empty() {
@@ -1409,7 +1970,7 @@ impl HostAdmission for RulesLayer {
     }
 
     fn poll_interval(&self) -> Duration {
-        POLL_INTERVAL
+        poll_interval()
     }
 }
 
@@ -1421,7 +1982,8 @@ fn unix_ms() -> Option<u64> {
 }
 
 /// The rules layer for this host, when `broker.toml` declares rules. It reads
-/// the file `$BLUT_ADMISSION_READINGS` names when that is set, else the host.
+/// the file `$BLUT_ADMISSION_READINGS` names when that is set, else the host
+/// through the shared readings cache ([`LiveReadings::shared`]).
 pub fn admission(cfg: &BrokerConfig) -> Option<Arc<dyn HostAdmission>> {
     if cfg.rules.is_empty() {
         return None;
@@ -1429,7 +1991,7 @@ pub fn admission(cfg: &BrokerConfig) -> Option<Arc<dyn HostAdmission>> {
     let rules = cfg.rules.checked().map(<[Rule]>::to_vec);
     let source = match std::env::var_os(READINGS_ENV) {
         Some(path) if !path.is_empty() => Source::File(PathBuf::from(path)),
-        _ => Source::Live(LiveReadings::new(POLL_INTERVAL)),
+        _ => Source::Live(Box::new(LiveReadings::shared())),
     };
     Some(Arc::new(RulesLayer { rules, source }))
 }
@@ -1749,7 +2311,7 @@ mod tests {
         assert!(ram.value().is_some_and(|v| v > 0.0), "{ram:?}");
     }
     #[test]
-    fn fixed_readings_serve_the_scheduling_metrics_and_live_ones_wait_for_s2a() {
+    fn fixed_readings_serve_the_scheduling_metrics() {
         let psi = Metric::psi("/", PsiResource::Cpu, PsiKind::Some, PsiWindow::Avg10);
         assert_eq!(psi.key(), "psi:/:cpu:some:avg10");
         assert_eq!(psi.unit(), "%");
@@ -1762,21 +2324,218 @@ mod tests {
             (Metric::SessionIdleSecs, 120.0),
             (Metric::SessionLockedSecs, 0.0),
             (Metric::RemoteSessions, 1.0),
-            (psi.clone(), 37.5),
+            (psi, 37.5),
         ] {
             assert_eq!(readings.read(&metric), Reading::Value(value), "{metric:?}");
         }
-        let live = LiveReadings::new(Duration::ZERO);
-        for metric in [
-            Metric::SessionIdleSecs,
-            Metric::SessionLockedSecs,
-            Metric::RemoteSessions,
-            psi,
-        ] {
-            match live.read(&metric) {
-                Reading::Missing(why) => assert!(why.contains("S2a"), "{why}"),
-                other => panic!("{metric:?}: {other:?}"),
-            }
+    }
+
+    fn node(class: QueueClass, needs: &str) -> RuleTarget {
+        RuleTarget::new(class).with_needs(needs.parse().unwrap())
+    }
+
+    #[test]
+    fn needs_and_pools_choose_the_nodes_a_rule_holds() {
+        let busy = fixed(&[("gpu_largest_proc_mib", Reading::Value(9800.0))]);
+        let gpu_only = gpu_rule().with_needs(Some(RuleNeeds::Gpu));
+        let cpu_only = gpu_rule().with_needs(Some(RuleNeeds::CpuOnly));
+        let pooled = gpu_rule().with_pools(vec!["gha-lamquant".into()]);
+        let held = |rule: &Rule, target: &RuleTarget| {
+            !evaluate_for(std::slice::from_ref(rule), &busy, target).is_empty()
+        };
+        let cpu_node = node(QueueClass::Ci, "cpu=1");
+        let gpu_node = node(QueueClass::Ci, "cpu=1,gpu=1");
+        let vram_node = node(QueueClass::Ci, "vram=4G");
+        assert!(!held(&gpu_only, &cpu_node));
+        assert!(held(&gpu_only, &gpu_node));
+        assert!(held(&gpu_only, &vram_node), "a VRAM ask is a GPU ask");
+        assert!(held(&cpu_only, &cpu_node));
+        assert!(!held(&cpu_only, &gpu_node));
+        assert!(held(&pooled, &node(QueueClass::Ci, "pool=gha-lamquant")));
+        assert!(!held(&pooled, &node(QueueClass::Ci, "pool=heavy-wd")));
+        assert!(!held(&pooled, &cpu_node));
+        // No filter: every node, as in 0.3.
+        assert!(held(&gpu_rule(), &cpu_node) && held(&gpu_rule(), &gpu_node));
+
+        let report = explain_for(&[gpu_only.clone(), pooled], &busy, &cpu_node);
+        assert_eq!(report.checks[0].verdict, RuleVerdict::NotForNode);
+        assert_eq!(
+            report.checks[0].note.as_deref(),
+            Some("only for nodes that need a GPU")
+        );
+        assert_eq!(
+            report.checks[1].note.as_deref(),
+            Some("only for nodes that need pool gha-lamquant")
+        );
+        assert!(report.admitted());
+        assert!(report.render(false).contains("no rules for class ci"));
+        let report = explain_for(&[gpu_only], &busy, &gpu_node);
+        assert!(
+            report.render(false).ends_with(
+                "verdict: held (class ci, needs a GPU)\n  held by gpu: 9800MiB (limit <= 6144MiB)\n"
+            ),
+            "{}",
+            report.render(false)
+        );
+    }
+
+    /// Readings that count every metric they are asked for.
+    struct Counting(Mutex<Vec<String>>);
+
+    impl Readings for Counting {
+        fn read(&self, metric: &Metric) -> Reading {
+            self.0.lock().unwrap().push(metric.key());
+            Reading::Value(9800.0)
         }
+        fn cpu_count(&self) -> Reading {
+            Reading::Value(1.0)
+        }
+    }
+
+    #[test]
+    fn a_filtered_rule_is_never_read() {
+        let counting = Counting(Mutex::new(Vec::new()));
+        let rule = gpu_rule().with_needs(Some(RuleNeeds::Gpu));
+        let holds = evaluate_for(&[rule], &counting, &node(QueueClass::Ci, "cpu=1"));
+        assert!(holds.is_empty());
+        assert!(
+            counting.0.lock().unwrap().is_empty(),
+            "the GPU metric was never read"
+        );
+    }
+
+    #[test]
+    fn filters_are_listed_only_when_set() {
+        assert_eq!(gpu_rule().describe_filters(), None);
+        let rule = gpu_rule()
+            .with_needs(Some(RuleNeeds::Gpu))
+            .with_pools(vec!["a".into(), "b".into()]);
+        assert_eq!(
+            rule.describe_filters().as_deref(),
+            Some("needs gpu; pools a, b")
+        );
+        let json = serde_json::to_value(gpu_rule()).unwrap();
+        assert!(
+            json.get("pools").is_none() && json.get("needs").is_none(),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn the_poll_interval_defaults_to_five_seconds() {
+        // The variable is unset in unit tests; a value is checked end to end.
+        if std::env::var_os(POLL_MS_ENV).is_none() {
+            assert_eq!(poll_interval(), POLL_INTERVAL);
+        }
+    }
+
+    fn counting_probe(
+        runs: &std::sync::atomic::AtomicUsize,
+        value: f64,
+    ) -> impl FnOnce(&mut ProbeState, u64) -> Vec<(String, Reading)> + '_ {
+        move |_, _| {
+            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            vec![("k".to_string(), Reading::Value(value))]
+        }
+    }
+
+    #[test]
+    fn the_shared_cache_reuses_a_reading_until_it_is_stale() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SharedCache::new(dir.path(), None);
+        let runs = AtomicUsize::new(0);
+        let hour = Duration::from_secs(3600);
+        let bound = Duration::from_secs(2);
+        let first = cache.read_through("k", hour, bound, counting_probe(&runs, 1.0));
+        assert_eq!(first, [("k".to_string(), Reading::Value(1.0))]);
+        let again = cache.read_through("k", hour, bound, counting_probe(&runs, 2.0));
+        assert_eq!(again, [("k".to_string(), Reading::Value(1.0))], "reused");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        let stale = cache.read_through("k", Duration::ZERO, bound, counting_probe(&runs, 3.0));
+        assert_eq!(stale, [("k".to_string(), Reading::Value(3.0))]);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        std::fs::write(&cache.file, b"{ not json").unwrap();
+        let repaired = cache.read_through("k", hour, bound, counting_probe(&runs, 4.0));
+        assert_eq!(
+            repaired,
+            [("k".to_string(), Reading::Value(4.0))],
+            "corrupt is ignored"
+        );
+        assert!(cache.load().is_some(), "and rewritten");
+    }
+
+    #[test]
+    fn a_held_cache_lock_is_waited_for_then_probed_alone() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SharedCache::new(dir.path(), None);
+        let guard = cache.try_lock().unwrap().expect("free");
+        let runs = AtomicUsize::new(0);
+        let started = Instant::now();
+        let got = cache.read_through(
+            "k",
+            Duration::from_secs(3600),
+            Duration::from_millis(200),
+            counting_probe(&runs, 5.0),
+        );
+        assert_eq!(got, [("k".to_string(), Reading::Value(5.0))]);
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(
+            cache.load().is_none(),
+            "a reader without the lock writes nothing"
+        );
+        drop(guard);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn seam_readings_never_reach_the_shared_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let seams = super::super::probe::Seams {
+            loginctl: Some("/fake/loginctl".into()),
+            ..Default::default()
+        };
+        let cache = SharedCache::new(dir.path(), Some(seams));
+        assert!(cache.file.ends_with("readings.seam.json"));
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        cache.read_through(
+            "k",
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+            counting_probe(&runs, 1.0),
+        );
+        assert!(!dir.path().join(READINGS_CACHE_FILE).exists());
+        // A file written under other seams is not read.
+        let other = SharedCache::new(
+            dir.path(),
+            Some(super::super::probe::Seams {
+                loginctl: Some("/other".into()),
+                ..Default::default()
+            }),
+        );
+        assert!(other.load().is_none());
+    }
+
+    #[test]
+    fn the_lock_is_timed_from_the_first_poll_that_saw_it() {
+        let mut state = ProbeState::default();
+        let mut at = |now: u64, locked| time_lock(locked, &mut state, now);
+        assert_eq!(at(10_000, Ok(true)), Reading::Value(0.0));
+        assert_eq!(at(25_000, Ok(true)), Reading::Value(15.0));
+        // A failed call keeps the timer; an unlock or no session resets it.
+        assert!(matches!(
+            at(26_000, Err(Reading::error("dbus"))),
+            Reading::Error(_)
+        ));
+        assert_eq!(at(27_000, Ok(true)), Reading::Value(17.0));
+        assert_eq!(at(28_000, Ok(false)), Reading::Value(0.0));
+        assert_eq!(at(30_000, Ok(true)), Reading::Value(0.0));
+        assert!(matches!(
+            at(31_000, Err(Reading::missing("none"))),
+            Reading::Missing(_)
+        ));
+        assert_eq!(at(40_000, Ok(true)), Reading::Value(0.0));
     }
 }
