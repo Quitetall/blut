@@ -200,7 +200,7 @@ Status: landed; every new command is hidden and not implemented yet.
 
 The comparison engine: a paired per-item test for checkpoints, a seed permutation test for configs, guardrails, and corrections for repeated looks and for sweeps.
 
-Status: planned
+Status: landed; the crate is complete and calibrated, and nothing calls it until EX-score.
 
 ### EX-overlay
 
@@ -230,7 +230,7 @@ Status: planned
 
 Champion and arm aliases in the model registry, with evidence on every move.
 
-Status: planned
+Status: landed as a library (`model_registry` champion and arm functions, `exp::aliases`, `model-path://`); the `exp` verbs that call it come with EX-champion-ops, EX-driver and EX-submit.
 
 ### EX-view
 
@@ -439,7 +439,7 @@ configuration.
 - **S1b-host-show** `blut host show`: the read-only slice, decider and inert-control report (`blut.host/v1`). Status: landed, hidden.
 - **S1c-host-setup** `blut host setup` and `[protect]`. Status: planned
 - **S2a-readings-rules** Session, logind and PSI readings; rules by needs. Status: planned
-- **S2b-presence-state** Presence and its admission envelope. Status: planned
+- **S2b-presence-state** Presence and its admission envelope. Status: landed; nothing writes `presence.json` until S2c-tick-freeze, so presence reads as unknown (the present profile) unless overridden.
 - **S2c-tick-freeze** The presence tick: opt-in freezing. Status: planned
 - **S3-sched** Per-node estimates and critical paths, frozen on each ticket and lease. Status: landed; no policy orders by them yet.
 - **S3-wspt-cp** The `wspt` and `critical_path` policies. Status: planned

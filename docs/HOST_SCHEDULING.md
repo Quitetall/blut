@@ -381,6 +381,148 @@ nvme0n1 and nvme1n1 (scheduler none, `io.cost.qos` empty).
 
 <!-- S2b-presence-state:begin -->
 ### S2b-presence-state
+
+Presence is whether the owner is at the machine. It decides which
+`[presence.profiles.*]` envelope admission uses (HTCondor's `START`); it
+freezes nothing (that is S2c). A non-empty `[presence]` is now parsed and
+typed, so the configuration rule above that refuses it no longer applies to
+`[presence]`. An empty `[presence]` table is the same as none: presence is
+off and nothing changes.
+
+```toml
+[presence]
+tick_secs = 10          # presence.json older than 3 ticks reads as unknown
+away_idle_secs = 900    # idle this long: away
+busy_idle_secs = 60     # idle below this, unlocked: activity
+lock_away_secs = 60     # locked this long: away
+confirm_ticks = 2       # activity ticks in a row before away turns present
+no_session = "unknown"  # or "away"; unknown admits as present, so SSH use never reads as away
+remote_is_present = true
+present_if = [{ metric = { command = { argv = ["/usr/local/bin/sunshine-clients"] } }, above = 0 }]
+
+[presence.pressure]     # read by S2c; resource = "cpu" only
+signals = [{ psi = { cgroup = "session.slice/*", resource = "cpu" }, above = 10 }]
+hot_ticks = 2
+calm_ticks = 6
+
+[presence.profiles.present]   # also used while unknown
+classes = ["ci", "batch"]
+cpu = 16
+ram = "24G"
+gpu = 1
+gpu_hold = { metric = "gpu_used_mib", above = 2048 }
+
+[presence.profiles.present.batch]   # a sub-cap of one class
+cpu = 8
+
+[presence.profiles.away]      # empty: nothing capped beyond [queue].capacity
+
+[presence.freeze]       # read by S2c; empty classes (the default) is off
+classes = ["batch"]
+max_frozen = 4
+cooldown_secs = 20
+min_run_secs = 90
+continue_idle_secs = 300
+max_freeze_secs = 1800
+```
+
+Every table refuses unknown keys, naming this section. Owner decision 1 is
+enforced at parse: `[presence.freeze] classes` takes only `batch`, a
+pressure signal with `resource = "memory"` or `"io"` is refused, and
+`on_overdue` is refused (thawing is the only overdue action). A profile with
+caps but no `classes`, a sub-cap for a class not in `classes`, `interactive`
+in a profile, and `gpu_hold` in the away profile are refused too.
+
+**The state machine** (`broker::presence::step`, pure). Each tick reads
+`session_idle_secs`, `session_locked_secs`, `remote_sessions`, the
+`present_if` metrics, the pressure signals and the `gpu_hold` metric, and
+decides in this order:
+
+1. present at once on an active remote session (`remote_is_present`) or any
+   `present_if` reading above its `above` (default 0);
+2. unknown on any reading error;
+3. `no_session` when idle and lock are both missing (no graphical session);
+4. away when locked for at least `lock_away_secs`, or idle for at least
+   `away_idle_secs`;
+5. present on unlocked activity (idle below `busy_idle_secs`): at once from
+   present or unknown; from away only after `confirm_ticks` ticks in a row
+   that each saw new input (idle shorter than the time since the previous
+   tick), so one bump of the mouse, which leaves idle short for a while, is
+   not a return;
+6. otherwise (the band between the thresholds) the previous state.
+
+It also counts pressure ticks: hot when any signal is above its threshold,
+calm when every signal is at or below it, neither when one is unreadable. It
+returns `want_freeze` (present and hot for `hot_ticks`) and `want_thaw`
+(away, or present with calm for `calm_ticks` ticks and `continue_idle_secs`).
+Unknown wants neither.
+
+**Files.** `presence.json` (schema `blut.presence/v1`) holds the state, since
+when, the tick time, the source, the rule that decided, the counters, the
+`gpu_hold` reading, the frozen count and the readings; S2c writes it every
+tick through `store_record`, atomically. A record written with any of
+`$BLUT_LOGINCTL`, `$BLUT_PROC_PRESSURE`, `$BLUT_CGROUP_ROOT` or
+`$BLUT_SYSFS_ROOT` set carries `source = "seam"` and their values, and reads
+as unknown in any process without exactly those values.
+`presence_override.json` (schema `blut.presence-override/v1`) holds `{state,
+set_unix_ms, until_unix_ms, by, reason, source = "override"}`; an expired,
+unreadable or malformed override, or one ending more than 24h ahead, is
+ignored.
+
+**The effective state** is a valid override, else a `presence.json` fresher
+than three ticks that this process believes, else unknown, which uses the
+present profile. Admission and `QueueSnapshot.presence` both read it.
+
+**The envelope** (`envelope_holds`, called by the ledger on every poll). For a
+ticket whose class the profile in force caps: when the live leases of the
+capped classes plus the ticket exceed `cpu`, `ram` or `gpu`, or the leases of
+the ticket's class plus the ticket exceed its sub-cap, the ticket is held with
+`presence.cpu`, `presence.ram` or `presence.gpu` (`HoldKind::Presence`). While
+the state is present (not unknown) and the last `gpu_hold` reading is above
+its threshold, GPU work of those classes is held with `presence.gpu` too.
+Presence holds are external: the ticket keeps its place and reserves nothing,
+and a change of state reaches it at its next poll. Interactive work is never
+capped, and a nested ticket is never held (its parent holds the lease). A
+node that declares no cpu, ram or GPU adds nothing to the caps; give batch
+work a `[queue.default_needs]` entry to cap it.
+
+**The CLI** (hidden). `blut host presence show [--explain] [--json]
+[--readings FILE]` prints the effective state and what the next tick would
+conclude from the readings, without writing anything; `--readings` (or
+`$BLUT_ADMISSION_READINGS`) replaces the host's readings, and the output of
+`--explain --json` is itself a readings file. `set present|away --for DUR
+[--reason TEXT]` writes the override: `--for` is required and at most 24h, and
+`set` refuses while `[presence]` is off. `clear` removes it.
+
+**HTCondor mapping.**
+
+| HTCondor | Here |
+|---|---|
+| `START` | the profile envelope: `presence.cpu`, `.ram`, `.gpu` holds |
+| `KeyboardBusy` (`KeyboardIdle < 60`) | `busy_idle_secs` |
+| `StartIdleTime` | `away_idle_secs`; a lock counts after `lock_away_secs` |
+| Owner state | present (or unknown) uses `profiles.present` |
+| `SUSPEND` | S2c freezes a `--freezable` batch node on `want_freeze` |
+| `CONTINUE`, `ContinueIdleTime` | `want_thaw`: away, or session CPU pressure calm for `calm_ticks` and `continue_idle_secs` (pressure, not the keyboard: the owner stays present) |
+| `MaxSuspendTime` | `max_freeze_secs`, after which the node is thawed |
+| `PREEMPT`, `KILL` | none: a frozen node is never stopped or re-filed (owner decision 1) |
+| `ActivationTimer` | `min_run_secs` |
+
+**The zero-code LockedHint rule.** Without `[presence]`, one `[[rules]]`
+entry gives `START` alone: batch work starts only while the screen is locked
+(Meta+L means "run at full speed"). There are no profiles or hysteresis, a
+batch node already running keeps running after unlock, and with no graphical
+session (SSH only) the command prints 0 and batch work is admitted.
+
+```toml
+[[rules]]
+name = "batch-while-locked"
+metric = { command = { argv = ["sh", "-c", "loginctl show-session \"$(loginctl show-user \"$(id -u)\" -p Display --value)\" -p LockedHint --value | grep -cx no || true"] } }
+cmp = "<="
+limit = 0
+classes = ["batch"]
+reason = "batch work runs only while the screen is locked"
+```
 <!-- S2b-presence-state:end -->
 
 <!-- S2c-tick-freeze:begin -->

@@ -1106,6 +1106,18 @@ verdict records, and nothing else yet.
 
 ### EX-stats
 
+The `blut-stats` crate (no I/O, no clock, no environment; the same bits on every
+platform):
+
+| Item | Role |
+|---|---|
+| `blut_stats::evaluate(set, champion, challenger, declared_comparability, look) -> Result<Evaluation, StatsError>` | The comparison. `Evaluation {metrics, seeds, decision, level, family_size, alpha_effective, rng_seed, resamples, consumes_look, notes}`; an error only when nothing can be compared (a bad policy, a seed or a champion config seed listed twice) |
+| `blut_stats::{SeedEvidence, SeedOutcome, ArmEvidence, ChampionEvidence}` | What it compares: each seed's outcome (`scored`, `early_stopped`, `diverged`, `missing`), scorecard and item tables; the arm's declared seeds, `control` and `family_size`; the champion's checkpoint and one seed per (config fingerprint, seed) |
+| `blut_stats::ItemTable::parse_jsonl` | An items file, checked: sorted unique ids, finite numbers, no negative weight |
+| `blut_stats::seed_permutation(a, b, Alternative, resamples, seed)` | The seed-level permutation test on its own, for `ledger compare` |
+| `blut_stats::{paired, seeds, holm, bootstrap, needs, normal, rng, special}` | The parts: the paired sign-flip test, the seed test, Holm, intervals, sample sizes, the normal distribution, the random streams and the `libm` wrappers |
+| `blut_stats::ALGO` | `blut.exp.stats/v1`. Any change to a number it returns bumps it (conflict rule 17) |
+
 ### EX-overlay
 
 | Item | Role |
@@ -1127,6 +1139,24 @@ reading; docs/EXPERIMENTS.md §9 "EX-overlay" compares them.
 ### EX-runrec
 
 ### EX-alias-core
+
+| Item | Role |
+|---|---|
+| `model_registry::{AliasClass, classify_alias}` | `Open`, `Governed`, `Champion` or `Arm {arm, seed}`. `promote`, `promote_governed` and `rollback` refuse the reserved two |
+| `model_registry::{claim_name, name_owner, claimed_name}` | The one-to-one claim of a model name by an experiment |
+| `model_registry::{ModelOrigin, record_origin, origins}` | Which job produced a hash, and where it is |
+| `model_registry::{register_arm_model, ArmRegistration}` | Register a trial's checkpoint and point `arm.<arm>.s<seed>` (and, for seed index 0, `arm.<arm>`) at it, in one transaction |
+| `model_registry::{list_pointers, PointerRow, history_records, MoveRecord}` | Every pointer; an alias's trail with actor, reason and evidence |
+| `model_registry::{champion_gate, ChampionEvidence}` | The pure decision whether evidence may move `@champion` under a policy |
+| `model_registry::{promote_champion, rollback_champion, ChampionExpectation, ChampionMove, ChampionMoveError}` | Champion moves as a compare-and-swap; `StaleVerdict` when the champion moved since the caller looked |
+| `model_registry::{current_champion, ChampionState, champion_stack_hashes}` | The champion with its pins, generation and `external` flag; every checkpoint on a champion stack |
+| `model_registry::parse_model_path_uri` | `model-path://<name>@<alias>` |
+| `exp::aliases::{on_train_end, on_train_end_in}` | Register the declared model node of a finished train job |
+| `exp::aliases::{model_status, ModelStatus}` | `Unverified`, `Scored`, `Verdict(decision)`, `Champion`, `Archived` or `External`, derived |
+
+`registry_args` records every `model://` and `model-path://` handle in
+`ResolvedHandles.models`, with a status for reserved aliases, and refuses an
+arm's unverified checkpoint when the experiment's `use_policy` says so.
 
 ### EX-view
 
@@ -1233,6 +1263,18 @@ adds to its own block.
 | `blut.install-manifest/v1` | `$XDG_STATE_HOME/blut/install-manifest.json`: `binaries[]` of `{name, path, sha256, …}`, written by the H packages, read by `host show` |
 | `$BLUT_SYSFS_ROOT` | Test seam: stands for `/sys`, in `blut host show` only |
 <!-- S1b-host-show:end -->
+
+<!-- S2b-presence-state:begin -->
+### S2b-presence-state: presence and its admission envelope
+
+| Item | Role |
+|---|---|
+| `config::broker::presence::PresenceConfig` | The typed `[presence]`: `tick_secs`, `away_idle_secs`, `busy_idle_secs`, `lock_away_secs`, `confirm_ticks`, `no_session`, `remote_is_present`, `present_if`, `pressure`, `present`, `away`, `freeze`; `is_enabled` (any key), `profile(state)` (away, else present), `from_toml` |
+| `config::broker::presence::{PresenceProfile, PressureConfig, PressureSignal, PresentIf, GpuHold, FreezeConfig, NoSession}` | `[presence.profiles.present\|away]` (`classes`, `cpu`, `ram`, `gpu`, `gpu_hold`, per-class sub-caps), `[presence.pressure]` (session CPU PSI only), `[presence.freeze]` (`batch` only, no `on_overdue`) |
+| `QueueSnapshot.presence` | Filled from `presence.json` and `presence_override.json` when `[presence]` is configured, read-only |
+| `HoldKind::Presence` holds `presence.cpu`, `presence.ram`, `presence.gpu` | The ledger's envelope: classes over the profile's caps wait, keeping their place and reserving nothing |
+| `blut host presence show [--explain] [--json] [--readings FILE]`, `set present\|away --for DUR [--reason TEXT]`, `clear` | Hidden. `--explain --json` output replays as a readings file; `--for` is required and at most 24h |
+<!-- S2b-presence-state:end -->
 
 ## Dataset sources and licences (`dataset_sources`)
 
