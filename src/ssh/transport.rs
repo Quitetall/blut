@@ -26,7 +26,7 @@
 //! `rsync -a` when `rsync` is on `PATH` (or `$BLUT_RSYNC_PROGRAM` names one),
 //! else with `scp -rp`, over the same ssh options.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -221,7 +221,7 @@ impl ProcessTransport {
 
     /// The ssh program.
     #[cfg(test)]
-    pub(crate) fn program(&self) -> &Path {
+    pub(crate) fn program(&self) -> &std::path::Path {
         &self.program
     }
 
@@ -610,6 +610,7 @@ pub(crate) mod loopback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn argv(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
