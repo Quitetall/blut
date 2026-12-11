@@ -990,6 +990,23 @@ blut exp curves <exp> <arm> [--metric M] [--tenant T] [--all-revisions]
 An experiment or arm that does not exist exits 2. `exp curves` without `--json`
 prints one line per curve: its first, last and lowest point.
 
+**Measured** on 2026-12-11 at commit 25052cd7, with `examples/blut_cli` built by
+`cargo build --release --example blut_cli` with LTO off and 16 codegen units, on
+this 32-thread host at load 32. The data was synthetic, because this host has no
+experiment ledger yet: the fixture ledger repeated for 3,000 experiments (114,000
+lines, 55 MB) and a live job whose `status.jsonl` is 64 MiB (410,000 steps).
+
+| Command | Wall time, 3 runs | Peak memory |
+|---|---|---|
+| `blut exp board digits` | 2.57 to 2.82 s | 374 MiB |
+| `blut exp curves digits conv --json` | 0.76 to 0.81 s | 436 MiB |
+| `blut exp list` | 0.31 s | 240 MiB |
+
+Most of the board's time is the host queue snapshot, which reads the live job's
+log three times (the job summary, its display state and the node fold). The
+ledger costs what `list` costs. Pull request #198 lists the generator, the
+commands and every run. A timing against a real ledger is still owed.
+
 ### EX-launch: launch and driver unit
 
 To be written by EX-launch.
