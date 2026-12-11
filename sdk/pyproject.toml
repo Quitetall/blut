@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Brian Lam
 #
 # `blut-sdk` — the pure-Python client from ADR 0111.
@@ -23,7 +23,7 @@ version = "0.2.0a1"
 description = "Author BLUT DAGs in Python: emit canonical PlanSpec v1 JSON and drive runs through the blut CLI"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "AGPL-3.0-or-later" }
+license = { text = "Apache-2.0" }
 authors = [{ name = "Brian Lam" }]
 keywords = ["blut", "dag", "orchestration", "ml", "planspec"]
 classifiers = [

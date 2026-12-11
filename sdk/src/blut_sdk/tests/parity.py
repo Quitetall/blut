@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Brian Lam
 """ADR 0111's parity gate: ``python -m blut_sdk.tests.parity``.
 
