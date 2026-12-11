@@ -1,0 +1,541 @@
+# Experiments: champion vs challenger (0.4)
+
+BLUT keeps a current best model (the champion) for an experiment, makes a
+variant of it (a challenger) in one command, trains and scores the challenger
+on the champion's benchmark suite, and returns a statistical verdict. This file
+is the decision record for that work. The federated ADR log is frozen
+(docs/adr/README.md), so the charter amendments live here and no file under
+docs/adr/ is edited.
+
+Status: planned for 0.4.0-alpha.1. Nothing described in sections 2 to 9 is in a
+0.3 release. Apart from what is marked "existing", the commands, files and types
+below do not exist yet; they land package by package (section 8). The charter
+amendments in section 1 are in force, and CI enforces the HTTP part.
+
+## 1. Charter amendments
+
+Owner decisions, 2026-12-09, verbatim:
+
+> | Question | Decision |
+> |---|---|
+> | Who moves `@champion` | A policy in each experiment: `auto` or `approve`, default `approve`. Governed aliases such as `@prod` keep their gate. Amends ADR 0154. |
+> | Trackers | W&B, MLflow and Trackio as mirrors, **plus a built-in tracker**. A clean-room copy is fine where needed. |
+> | Release order | 0.4 is experiments. The GUI moves to 0.5. |
+> | Location | The domain-neutral core lives in the engine (`blut exp …`), amending ADR 0034 as the general runner did. Cookbooks supply eval suites and metric definitions. |
+
+Line numbers below cite the frozen files under docs/adr/.
+
+### ADR 0034: the in-scope test (lines 227-233)
+
+GENERAL_RUNNER.md §1 already extends this test. It is extended again:
+
+- Clause (1) is also met by a feature that manipulates an experiment, arm,
+  trial, scorecard, verdict or champion alias.
+- Clause (2) is read as follows for experiments. Trackers own hosting and
+  browsing runs. BLUT owns recording trials against a pinned suite, reaching
+  verdicts and moving aliases. Per-step metrics stay in the existing lineage
+  store (`lineage.db`; ADR 0156, lines 141-142). There is never a new metrics
+  database.
+
+Worked cases, in scope:
+
+- statistics that decide a verdict;
+- a metric series for a command node;
+- an agent that loops over `blut exp arm new`.
+
+Worked cases, out of scope:
+
+- an HTTP server or client in `src/`;
+- charts in `blut exp board`;
+- a resident process that proposes arms (ADR 0109, lines 117-131);
+- sizing a trial by parsing its arguments (ADR 0133). Needs are declared by the
+  recipe or the experiment;
+- metric names, suites, artifact kinds or model families in engine code. The
+  node that produces the model is declared, by `model_stage` in
+  `experiment.toml` or by a cookbook hint. It is never guessed from an artifact
+  kind.
+
+One HTTP client reaches the engine, and only transitively: the `s3` feature
+turns on `object_store/aws` (Cargo.toml, `[features]`) for the cloud queue's
+blob store (ADR 0082). That stays the one sanctioned exception.
+
+`scripts/scope_guard.sh` refuses HTTP client and server code in `src/`, and
+`tools/check_engine_deps.py` refuses a direct HTTP dependency in the root
+Cargo.toml. Both run in CI.
+
+### ADR 0034: the OWN and DELEGATE tables
+
+| Row | Was | Now |
+|---|---|---|
+| OWN, experiment coordination (lines 83-85) | in cookbooks | split: the core is in the engine; suites, metric definitions and gate commands are in cookbooks |
+| DELEGATE, metrics visualization and run comparison (line 94) | wandb, offline | recording and comparison are in BLUT; curves are in the sidecars; W&B, MLflow and Trackio are mirrors |
+| Rejected alternative, a richer in-TUI metrics dashboard (lines 164-167) | rejected | rejected for `src/` only. `crates/blut-tui` and `crates/blut-web` may draw curves |
+
+### ADR 0154: the run ledger
+
+- Lines 134-136 rejected automatic promotion. Amended: an experiment whose
+  policy is `auto` may move its own champion alias. Promotion to the
+  `canonical` tier is still a person's decision, so no policy ever appends a
+  `Promoted` record to the run ledger (D11).
+- Lines 83-85 left metric curves and run comparison with wandb. Amended as in
+  the DELEGATE row above.
+
+### ADR 0090: registries
+
+- Lines 54-62 made experiments lineage-only views with no additional store.
+  Amended: an experiment also has a spec directory and records in
+  `exp-ledger.jsonl` (D1).
+- The rejection of MLflow as the backend (lines 83-87) stands. A tracker is a
+  mirror, never the record.
+- Governed aliases are unchanged: `@prod` still needs its gate.
+
+### Other records
+
+| ADR | Effect |
+|---|---|
+| 0109, 0110 | Stand. HPO samplers generate arms; nothing resident proposes them, and tuners still only propose. |
+| 0111 | Widened by `blut_sdk.track` and `blut_sdk.Experiment`. The SDK keeps `dependencies = []`, opens no socket to the engine and keeps its parity gate. |
+| 0083, 0093, 0112 | Stand. Tracker mirrors run in a sidecar that applies the custody rules. The experiment pages of `blut-web` are read-only. The `CookbookTui` trait stays frozen. |
+| 0156 | Stands. A trial that finished with an advisory warning gives an indeterminate verdict, never a promotion. |
+
+Unchanged everywhere: no daemon, no dynamic plugins, no HTTP server in the
+engine. A trial's driver is a transient systemd user unit, and the engine never
+enables linger.
+
+## 2. Vocabulary
+
+| Term | Meaning |
+|---|---|
+| Experiment | A recipe, a model name, a benchmark suite, a metric policy and a promotion policy, declared in `experiment.toml`. |
+| Suite | What every checkpoint is scored on: an eval recipe, its arguments and pinned `dataset://` inputs. |
+| Metric policy | For each metric: its direction, its role (`target`, `guardrail`, `cost` or `info`) and its minimum effect or margin. |
+| Champion | The model that `model://<name>@champion` points at, with its config and the suite it was scored on. |
+| Arm, or challenger | A changed config with a stated hypothesis. Its parent is the champion unless stated otherwise. |
+| Control arm | An arm that is scored and reported but never promoted. |
+| Trial | One arm trained with one seed, then scored. |
+| Scorecard | A measurement of one checkpoint on one suite. |
+| Verdict | The comparison of an arm with the champion: promote, reject, indeterminate or not comparable. Control arms get a report only. |
+| Look | One statistical test of an arm against a champion. Repeated looks cost confidence, so they are counted (D14). |
+
+Rules that keep these words unambiguous:
+
+- An experiment has one name. The lineage marker, the run ledger's
+  `experiment` field and the `experiment://` URI all use it.
+- An arm is identified by (experiment, config fingerprint). Its name is a label.
+- A verdict is checkpoint-level or config-level (D6). "This checkpoint is
+  better" and "this config is better" are different claims.
+- A scorecard is a measurement of one checkpoint, not a record of a job (D13).
+
+## 3. Decisions
+
+These were settled in the design, within the owner decisions of section 1. D1
+departs from the plan the owner approved, so it was reported to the owner on
+2026-12-10. A later entry in this file can change any of them.
+
+### D1. Experiment records live in `exp-ledger.jsonl`
+
+They go in a file beside `run-ledger.jsonl`, not into it as new record kinds.
+
+A reader of the run ledger counts a line whose `kind` it does not know as
+malformed (`read_records`, src/run_ledger.rs). `blut ledger promote` and `gc`
+refuse to write while any line is malformed (`append_promotion` and
+`append_clear`, src/cli/ledger.rs). Binaries built on older engines share the
+file with newer ones: on 2026-12-10 the LamQuant cookbook pinned 0.2.0-alpha.2
+and the KnightLM cookbook 0.3.0-alpha.1. One new kind in the shared file would
+stop both from promoting or collecting.
+
+This departs from the approved plan, which said there would be no second store.
+The alternative was a patch release of both older engines first.
+
+### D2. `registry.db` is the commit point for champion moves
+
+- A champion move is one compare-and-swap transaction in the model registry.
+  The evidence (verdict, pins, actor, reason) is stored on the history row.
+- `ChampionChanged` in `exp-ledger.jsonl` is a projection of that row, keyed by
+  `registry_seq`. `blut exp reconcile` adds any that are missing.
+- A champion row without evidence was written by an older binary. It is
+  recorded with cause `External`, and `blut exp submit` refuses until the
+  champion is rescored or rolled back.
+
+### D3. Reserved aliases
+
+- `champion` and `arm.<arm>[.s<seed>]` are reserved. Only `blut exp` moves them.
+- An experiment claims its model name, one to one, at the first
+  `blut exp champion set` or `blut exp submit`. `blut exp init` claims nothing.
+- A model hash belongs to exactly one model name (`register`,
+  src/model_registry.rs). One checkpoint therefore cannot be the champion of
+  two model names.
+- `arm.<arm>` points at the arm's first declared seed, the checkpoint that can
+  be promoted. It never points at the best seed.
+- Arm names starting with `champion-` are reserved for the engine. The replicate
+  arm is `champion-r-<fp12>`, where `<fp12>` is the first 12 hex digits of the
+  config fingerprint. There is one per champion config.
+
+### D4. Shape of a trial
+
+- A trial is a train job, then one eval job per subject. A detached driver unit
+  runs it.
+- The subjects are:
+  - the arm's checkpoint;
+  - the champion, when `rescore_champion = "per-trial"`. This is a global-cache
+    hit when nothing changed;
+  - for a config-level verdict, any champion-config or challenger seed that has
+    no scorecard under the verdict's comparability digest (purpose
+    `ConfigRescore`).
+- An experiment's model is identified by the lineage `ArtifactContentId` of the
+  node whose stage is `model_stage`.
+
+### D5. Format compatibility
+
+Older binaries share these files, so every change is additive:
+
+- no new run-ledger kinds;
+- no SQLite `SCHEMA_VERSION` or `user_version` bump;
+- no new registry history kinds. An older binary replays a kind it does not know
+  as a promotion (`MoveKind::from_column`, src/registry_db.rs);
+- every new field is omitted when empty (`skip_serializing_if`);
+- `RunEnded.metrics` omits non-finite values. JSON has no number for them, and a
+  reader that meets anything but a number there counts the line as malformed.
+
+### D6. Two levels of verdict
+
+| Level | Test | Question it answers |
+|---|---|---|
+| Checkpoint | Paired, per item: the challenger's first-seed checkpoint against the champion's checkpoint | Is this checkpoint better? Promoting `@champion` needs this. |
+| Config | Seed permutation: the challenger's per-seed values against those of champion-config seeds | Is this config better? |
+
+- A config-level test uses one value per (config fingerprint, seed), all scored
+  under one comparability digest. Counting a pair twice would be
+  pseudo-replication.
+- A claim about a config needs a config-level verdict. That covers blocking a
+  fingerprint and drawing conclusions from a sweep.
+- Arms generated by a sweep are tested at family size `[arms].max_generated`, so
+  splitting one sweep into many small ones does not gain confidence.
+- Families, looks and early stopping are specified in section 9, EX-stats.
+
+### D7. Exit codes
+
+0, 1, 2, 3, 75 and 130, as listed in section 6.
+
+### D8. Hidden until the release package
+
+Every new command, flag and help change is hidden until REL unhides them
+together. Until then the help text does not change.
+
+### D9. Actor and approval
+
+The actor is `$BLUT_ACTOR`, else `$USER`. An approval is an audit record of who
+said yes. It is not authentication.
+
+### D10. Who writes run-ledger records
+
+- `blut recipe run`, `blut plan run` and train-role trial jobs write
+  `RunStarted` and `RunEnded`.
+- Eval jobs, champion-eval jobs and command DAGs started by a bare `blut run` do
+  not. They would otherwise look like seed replicates.
+
+### D11. No policy promotes a run to canonical
+
+No policy appends `Record::Promoted`. A policy moves one alias, `champion`, and
+nothing else.
+
+### D12. Identifiers
+
+- A run's `run_uid` is its job id. `blut plan resume` attempt n adds `~a<n>`.
+- A trial attempt is a new job, so its `run_uid` is that job's id. The trial
+  attempt number is stored only in `trial.json` and `TrialStarted`.
+- `BLUT_JOB_ID` does not change across resume attempts. Trackers and the SDK key
+  on it.
+
+### D13. Scorecard identity
+
+- A scorecard measures one checkpoint (`model_id`) on one suite under one
+  comparability digest. Its id leaves out the eval job and the trial.
+- Its key is (experiment, tenant, `suite_hash`, `model_id`,
+  `comparability_digest`).
+- The first measurement for a key wins. An identical re-measurement changes
+  nothing. A different one is linked to the existing scorecard and is not
+  stored, so a noisy judge cannot be rerun until it gives a better score.
+
+### D14. Looks
+
+- A verdict uses a look only when a target or guardrail test ran on new
+  evidence, or when it rejects an arm for an early-stopped or diverged seed.
+- Looks are counted per (config fingerprint, champion `model_id`,
+  `suite_hash`). Renaming an arm does not reset the count.
+- Recording a verdict is idempotent on its evidence digest: the same evidence
+  never uses a second look.
+
+## 4. Files
+
+`<data>` is `$LAMU_TRAIN_DATA_DIR`, else `~/.local/share/lamu/train-data`.
+
+```text
+<spec dir>/
+  experiment.toml             the experiment (schema blut.experiment/v1)
+  arms/<arm>.toml             one arm (blut.arm/v1), or arms/<arm>/arm.toml
+  spaces/*.yaml               search spaces for `arm sweep`
+
+<data>/
+  run-ledger.jsonl            existing; only optional fields are added
+  exp-ledger.jsonl            experiment records (D1)
+  exp/                        $BLUT_EXP_STATE_DIR overrides it
+    <exp>/trials/<trial>.lock   held by the trial's driver
+    <exp>/trials/<trial>/       scratch for the trial, BLUT_TRIAL_DIR
+    items/<tenant>/<sha256>.jsonl   per-item scores, written once
+
+<job dir>/
+  trial.json                  the job's experiment, arm, seed, role and subject
+  track/metrics.jsonl         metric points, for jobs that print any
+  track/params.jsonl          parameters
+```
+
+| Store | Change |
+|---|---|
+| `registry.db` (`$BLUT_REGISTRY_DB`, else `registry.db` under `$LAMU_TRAIN_DATA_DIR` when that is set, else `~/.blut/registry.db`) | New tables for model origins and for the experiment that owns a model name; nullable actor, reason and evidence on history rows |
+| `lineage.db` | A new params table |
+| `track.toml` (`$BLUT_TRACK_CONFIG`, else the XDG config directory) | Tracker mirrors and their routes. Never part of `broker.toml` |
+
+A spec directory is found in this order:
+
+1. `--dir`;
+2. `$BLUT_EXP_DIR/<exp>`;
+3. `experiments/<exp>/experiment.toml`, walking up from the current directory to
+   the git root;
+4. the directory recorded when the experiment was last declared;
+5. `~/.config/blut/experiments/<exp>`.
+
+## 5. CLI
+
+Planned, and hidden until the release package (D8). Commands that print a result
+take `--json`. `blut exp compare` and `blut exp resolve` exist today and do not
+change.
+
+```text
+blut exp init <exp> --recipe R --model M (--suite NAME | --suite-recipe R --model-arg A)
+blut exp list
+blut exp board <exp> [--format text|md] [--follow]
+
+blut exp champion set <exp> <model-ref | hash | job:ID> --reason WHY
+blut exp champion show|rescore <exp>
+blut exp champion replicate <exp> --seeds N
+
+blut exp arm new <exp> <arm> --hypothesis WHY [--from REF] [--set k=v]... [--dry-run]
+blut exp arm list|show|diff|check|kill|park|revive|rebase
+blut exp arm sweep <exp> --hypothesis WHY (--sweep k=a,b | --space FILE --algo ALGO)
+blut exp arm import <exp> <arm> --hpo JOB[:TRIAL]
+
+blut exp submit <exp> <arm>... [--seeds N] [--foreground] [--rerun --reason WHY]
+blut exp approve|cancel|pause|unpause|resume
+
+blut exp verdict <exp> <arm> [--md] [--recompute]
+blut exp curves <exp> <arm> [--metric M]
+blut exp score <exp> --job JOB
+blut exp use <exp> <arm> [--seed N] [--path]
+blut exp promote|reject|rollback <exp> [<arm>] [--reason WHY]
+blut exp reconcile|card
+
+blut model list|show
+blut track run|status|sync|doctor      (the blut-track sidecar)
+```
+
+`blut exp trial plan|run` and `blut exp link` are called by the driver unit and
+by `blut-track`, not by people.
+
+`recipe run` and `plan run` gain `--intent smoke|probe|campaign` (default
+`probe`), which is recorded in the run ledger.
+
+## 6. Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | done |
+| 1 | a failure; for `exp verdict --recompute`, the recomputed verdict differs from the recorded one |
+| 2 | usage or spec error |
+| 3 | not comparable: the suite or a comparability key differs |
+| 75 | not admitted within `--wait`, as in the general runner |
+| 130 | cancelled |
+
+A trial's driver unit exits 0 once it has recorded any outcome, including a
+failed one. It exits non-zero only when it could record nothing, so systemd
+restarts it.
+
+## 7. Open questions and recorded deviations
+
+- **The Hugging Face trainer does not use `blut_sdk.track`.** The approved plan
+  had it report through the SDK. `blut_sdk` is AGPL-3.0-or-later, while
+  blut-core and the trainer's Python environment are Apache-2.0, so the trainer
+  prints the same CONTRACT wire lines itself (CB-eval-d).
+- **A second store.** `exp-ledger.jsonl` departs from the approved plan's "no
+  second store". D1 gives the reason.
+- **A champion set by bare hash cannot be replicated.** It has no origin job, so
+  its config is unknown. `blut exp champion replicate` and arms whose parent is
+  `@champion` refuse it and ask for `job:<id>`.
+- **A rebuild re-measures champion-config seeds.** The default comparability key
+  is `blut.eval_code`, the code identity of the eval job. After an engine or
+  cookbook rebuild, config-level verdicts measure those seeds again. It is a
+  cache hit when nothing the eval depends on changed.
+
+## 8. Packages
+
+Engine packages, in this repository:
+
+| Package | What | After |
+|---|---|---|
+| GOLD | Goldens of today's behaviour that 0.4 must keep | |
+| EX-ADR | This file, the ROADMAP sections, the HTTP guards | |
+| EX-FND | Foundation: types, ledger, seams, hidden commands, version 0.4.0-alpha.1 | GOLD, EX-ADR |
+| EX-stats | Comparison engine, crate `blut-stats` | EX-FND |
+| EX-overlay | Strict overrides and schema path checks for arms | EX-FND |
+| EX-spec | `experiment.toml` and arm files, `exp init` | EX-FND |
+| EX-track-wire | Metric, parameter and summary lines a trainer prints | EX-FND |
+| EX-runrec | Run-ledger records written by the engine | EX-FND, SCH-FND |
+| EX-alias-core | Champion and arm aliases in the model registry | EX-FND |
+| EX-view | One reader for the CLI, TUI, web pages and SDK; `exp board`, `list`, `curves` | EX-FND, SCH-FND |
+| EX-launch | Launch seams and the detached driver unit | EX-FND, SCH-FND |
+| EX-notify | Verdict and champion events in `blut-notify` | EX-FND |
+| EX-budget | Budget projection, reservation and ceilings | EX-FND |
+| EX-stop | Early stopping against the champion's curve | EX-FND |
+| EX-score | Scorecards and verdicts; `exp verdict`, `score` | EX-stats, EX-alias-core, EX-view |
+| EX-arms | `exp arm` and arm validation | EX-overlay, EX-spec, EX-alias-core |
+| EX-track-store | The built-in tracker's store | EX-track-wire, EX-launch, S4-env |
+| EX-model-cli | `model list`, `show`, `--json` | EX-alias-core |
+| EX-champion-ops | Promotion policy, rollback, reconcile, cache protection | EX-alias-core |
+| EX-trial | A trial's train and eval plans | EX-spec, EX-alias-core, SCH-FND |
+| EX-tui | Experiments view in `blut-tui` | EX-view |
+| EX-web | Read-only experiment pages in `blut-web` | EX-view |
+| EX-sdk-track | `blut_sdk.track` | EX-track-wire |
+| EX-driver | The trial driver | EX-trial, EX-score, EX-champion-ops, EX-budget, EX-stop, EX-launch, EX-runrec |
+| EX-sweep | HPO samplers as an arm generator | EX-arms, EX-score |
+| EX-sinks-core | The `blut-track` sidecar and its MLflow mirror | EX-track-store, EX-runrec |
+| EX-submit | `exp submit`, approvals, `champion set`; the CPU end-to-end test | EX-driver, EX-arms, EX-view |
+| EX-sinks-py | W&B and Trackio mirrors | EX-sinks-core |
+| EX-sdk-exp | `blut_sdk.Experiment` | EX-sdk-track, EX-submit |
+| REL | Release 0.4.0-alpha.1, together with the scheduling track | all of the above |
+
+SCH-FND and S4-env belong to the scheduling track.
+
+Packages in other repositories:
+
+| Package | Repository | What |
+|---|---|---|
+| CB-eval-a | blut-cookbooks | Evaluation with per-item scores |
+| CB-eval-b | blut-cookbooks | A working judge evaluation |
+| CB-eval-c | blut-cookbooks | Generic model registration, idempotent dataset registration |
+| CB-eval-d | blut-cookbooks | Trainer metrics on the wire |
+| CB-R4 | blut-cookbooks | Move to 0.4.0-alpha.1; suites, metric definitions and hints |
+| KL-exp | KnightLM | KnightLM's arms loop on `blut exp` |
+| LQ-R, LQ-exp | the LamQuant cookbook | Move to 0.4.0-alpha.1, then its campaign loop on `blut exp` |
+
+## 9. Sections the packages fill in
+
+Each package writes only its own section. GOLD, EX-ADR and REL add no behaviour
+and have none; packages in other repositories document themselves there.
+
+### EX-FND: foundation
+
+To be written by EX-FND.
+
+### EX-stats: comparison engine
+
+To be written by EX-stats.
+
+### EX-overlay: overrides
+
+To be written by EX-overlay.
+
+### EX-spec: experiment and arm files
+
+To be written by EX-spec.
+
+### EX-track-wire: trainer wire lines
+
+To be written by EX-track-wire.
+
+### EX-runrec: run records
+
+To be written by EX-runrec.
+
+### EX-alias-core: aliases
+
+To be written by EX-alias-core.
+
+### EX-view: board and views
+
+To be written by EX-view.
+
+### EX-launch: launch and driver unit
+
+To be written by EX-launch.
+
+### EX-notify: notifications
+
+To be written by EX-notify.
+
+### EX-budget: budget
+
+To be written by EX-budget.
+
+### EX-stop: early stopping
+
+To be written by EX-stop.
+
+### EX-score: scorecards and verdicts
+
+To be written by EX-score.
+
+### EX-arms: arms
+
+To be written by EX-arms.
+
+### EX-track-store: built-in tracker
+
+To be written by EX-track-store.
+
+### EX-model-cli: model commands
+
+To be written by EX-model-cli.
+
+### EX-champion-ops: champion policy
+
+To be written by EX-champion-ops.
+
+### EX-trial: trial plans
+
+To be written by EX-trial.
+
+### EX-tui: TUI
+
+To be written by EX-tui.
+
+### EX-web: web pages
+
+To be written by EX-web.
+
+### EX-sdk-track: SDK tracking
+
+To be written by EX-sdk-track.
+
+### EX-driver: trial driver
+
+To be written by EX-driver.
+
+### EX-sweep: sweeps
+
+To be written by EX-sweep.
+
+### EX-sinks-core: tracker sidecar
+
+To be written by EX-sinks-core.
+
+### EX-submit: submit
+
+To be written by EX-submit.
+
+### EX-sinks-py: W&B and Trackio
+
+To be written by EX-sinks-py.
+
+### EX-sdk-exp: SDK experiments
+
+To be written by EX-sdk-exp.

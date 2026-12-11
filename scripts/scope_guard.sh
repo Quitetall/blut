@@ -9,11 +9,15 @@
 # BLUT OWNS orchestration (recipes / artifacts / lineage / parity) and, by
 # owner decision 2026-11-12 ('Widen the charter: BLUT admits and contains any
 # host command'), the admission and containment of any host command, enforced
-# through systemd (see docs/GENERAL_RUNNER.md). It must NOT reimplement:
-# system/GPU monitoring, metrics plotting, log aggregation, process
-# supervision, or HTTP servers. Those are delegated to systemd-run / journald /
-# wandb-offline / sidecar crates (crates/* are OUTSIDE this guard's scope by
-# design — the ADR 0079/0083 sidecar boundary).
+# through systemd (see docs/GENERAL_RUNNER.md). By owner decision 2026-12-09 it
+# also owns the domain-neutral core of experiments: trials, scorecards,
+# verdicts and champion aliases (see docs/EXPERIMENTS.md §1). It must NOT
+# reimplement: system/GPU monitoring, metrics plotting, log aggregation,
+# process supervision, or HTTP servers and clients. Those are delegated to
+# systemd-run / journald / sidecar crates: curves in blut-tui and blut-web,
+# tracker mirrors (W&B, MLflow, Trackio) in a sidecar (crates/* are OUTSIDE
+# this guard's scope by design — the ADR 0079/0083 sidecar boundary).
+# tools/check_engine_deps.py checks the same HTTP rule in Cargo.toml.
 #
 # Mechanism: grep src/**.rs for the fingerprints the four scope audits
 # flagged as bloat_signals. Any match => non-zero exit => CI red.
@@ -44,6 +48,8 @@ PATTERNS=(
   "log aggregation (reimpl)|\\b(slog|fern|flexi_logger)\\b"
   "process supervision|\\b(setsid|pre_exec|process_group|libc::kill)\\b|kill\\([^)]*,[[:space:]]*0[[:space:]]*\\)"
   "HTTP/web server|[0-9]+:[[:space:]]*use[[:space:]]+(axum|hyper|warp|tower_http|actix_web|rocket|tiny_http)\\b"
+  # Needs the `::`, so log-filter strings ("reqwest=warn") do not trip it.
+  "HTTP client in engine (docs/EXPERIMENTS.md §1)|\\b(reqwest|ureq|isahc|attohttpc|surf)::"
   # ADR 0133 (frozen): admission derives from typed Stage declarations. Recipe-
   # JSON footprint parsing must never return to the engine — the formula lives
   # in the cookbook; the one blessed context read is cli/gate.rs warm_context.
@@ -82,9 +88,11 @@ done < <(find "$SRC" -name '*.rs' -type f -print0)
 if [[ "$fail" -ne 0 ]]; then
   echo "" >&2
   echo "scope_guard: FAIL — BLUT reimplements a delegated concern." >&2
-  echo "  Resolve: delegate to systemd-run/journald/wandb or a sidecar crate" >&2
-  echo "  (ADR 0034/0083), or add the file suffix to scripts/scope_guard.allow" >&2
-  echo "  citing the ADR that justifies it." >&2
+  echo "  Resolve: delegate to systemd-run or journald, or move the code to a" >&2
+  echo "  sidecar crate: charts in crates/blut-tui or crates/blut-web, HTTP in" >&2
+  echo "  crates/blut-notify or crates/blut-web (ADR 0034/0083," >&2
+  echo "  docs/EXPERIMENTS.md §1). Otherwise add the file suffix to" >&2
+  echo "  scripts/scope_guard.allow citing the ADR that justifies it." >&2
   exit 1
 fi
 echo "scope_guard: PASS — no delegated-concern reimplementation in $SRC"
