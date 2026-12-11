@@ -1,0 +1,5 @@
+{
+  "session_idle_secs": {"error": "loginctl: timed out after 2s"},
+  "session_locked_secs": 0,
+  "remote_sessions": 0
+}
