@@ -1111,10 +1111,13 @@ mod tests {
             let refusal = Policy::from_config(&queue).unwrap_err();
             assert!(refusal.reason.contains(package), "{refusal}");
         }
+        // S3-easy landed: easy backfill is accepted.
         let easy =
             crate::config::broker::pools::QueueConfig::new().with_backfill_mode(BackfillMode::Easy);
-        let refusal = Policy::from_config(&easy).unwrap_err();
-        assert!(refusal.reason.contains("S3-easy"), "{refusal}");
+        assert_eq!(
+            Policy::from_config(&easy).map(|p| p.backfill),
+            Ok(BackfillMode::Easy)
+        );
     }
 
     #[test]
