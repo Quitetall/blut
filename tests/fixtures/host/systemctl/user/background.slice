@@ -1,0 +1,14 @@
+Id=background.slice
+LoadState=loaded
+ActiveState=active
+FragmentPath=/usr/lib/systemd/user/background.slice
+DropInPaths=/run/user/1000/systemd/generator/slice.d/10-oomd-per-slice-defaults.conf
+CPUWeight=30
+IOWeight=[not set]
+MemoryLow=0
+MemoryHigh=infinity
+MemorySwapMax=infinity
+ManagedOOMSwap=kill
+ManagedOOMMemoryPressure=kill
+ManagedOOMMemoryPressureLimit=3435973836
+ManagedOOMPreference=none

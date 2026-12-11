@@ -1,0 +1,13 @@
+Id=run-p897231-i30239054.scope
+Description=[systemd-run] /usr/bin/cargo build
+ActiveState=active
+Transient=yes
+Slice=ci.slice
+MemoryCurrent=1073741824
+
+Id=app-org.chromium.Chromium-2377865.scope
+Description=app-org.chromium.Chromium-2377865.scope
+ActiveState=active
+Transient=yes
+Slice=app.slice
+MemoryCurrent=385163264

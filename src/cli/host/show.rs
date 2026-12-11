@@ -1,17 +1,299 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `blut host show`. Written by package S1b-host-show (S1c-host-setup takes
-//! it over in its wave).
+//! `blut host show [--json]`: what this host offers the queue, read-only
+//! (docs/HOST_SCHEDULING.md, S1b-host-show; S1c-host-setup takes it over in
+//! its wave). It prints the slices, the user manager's ancestors, systemd-oomd,
+//! the IO schedulers, the transient units in `app.slice`, the blut builds
+//! deciding in the host ledger and the engine-linked binaries, then the
+//! findings. It exits 1 when any finding is an error.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use crate::cli::exit::CliExit;
+use crate::host_setup::probe::{self, HostProbe, Report, Severity};
 
 /// Arguments of `blut host show`.
-#[allow(dead_code)] // read by S1b-host-show
 #[derive(clap::Args, Debug)]
 pub(crate) struct ShowArgs {
-    /// Print JSON.
+    /// Print JSON (schema `blut.host/v1`).
     #[arg(long)]
     json: bool,
 }
 
-pub(crate) async fn run(_reg: &crate::framework::Registry, _args: ShowArgs) -> anyhow::Result<()> {
-    anyhow::bail!("not implemented in this build (S1b-host-show)")
+pub(crate) async fn run(_reg: &crate::framework::Registry, args: ShowArgs) -> anyhow::Result<()> {
+    let mut inputs = probe::ProbeInputs::host();
+    // A test seam (docs/HOST_SCHEDULING.md, "Test seams"): `host show` is a
+    // read-only CLI entry, so it may read /sys from elsewhere.
+    if let Some(root) = std::env::var_os("BLUT_SYSFS_ROOT").filter(|v| !v.is_empty()) {
+        inputs = inputs.with_sysfs_root(PathBuf::from(root));
+    }
+    let report = Report::of(probe::collect(&inputs).await);
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", render(&report));
+    }
+    match report.count(Severity::Error) {
+        0 => Ok(()),
+        n => Err(CliExit::new(
+            1,
+            format!(
+                "blut host show: {n} error finding{}",
+                if n == 1 { "" } else { "s" }
+            ),
+        )),
+    }
+}
+
+/// `-` for a property that is unset or unread.
+fn value(raw: Option<&str>) -> String {
+    match raw {
+        None | Some("") | Some("[not set]") => "-".into(),
+        Some(v) => v.to_string(),
+    }
+}
+
+/// A memory property, in the units systemd takes (`40G`).
+fn memory(raw: Option<&str>) -> String {
+    match raw.and_then(|v| v.parse::<u64>().ok()) {
+        Some(bytes) => crate::containment::memsize::fmt_bytes_as_memsize(bytes),
+        None => value(raw),
+    }
+}
+
+/// Rows padded into columns, two spaces apart, each line indented by two.
+fn table(rows: &[Vec<String>]) -> String {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..columns)
+        .map(|c| {
+            rows.iter()
+                .filter_map(|r| r.get(c))
+                .map(|cell| cell.chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut out = String::new();
+    for row in rows {
+        let mut line = String::from("  ");
+        for (c, cell) in row.iter().enumerate() {
+            if c + 1 == row.len() {
+                line.push_str(cell);
+            } else {
+                let _ = write!(line, "{cell:<width$}  ", width = widths[c]);
+            }
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// `text` cut to `max` characters, marked with `…`.
+fn cut(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut short: String = text.chars().take(max.saturating_sub(1)).collect();
+        short.push('…');
+        short
+    }
+}
+
+/// The table form of `report`.
+pub(crate) fn render(report: &Report) -> String {
+    let p: &HostProbe = &report.probe;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "systemd {}",
+        p.systemd_version
+            .map_or_else(|| "unknown".into(), |v| v.to_string())
+    );
+    let _ = writeln!(
+        out,
+        "broker.toml: {}",
+        p.broker_config
+            .path
+            .as_ref()
+            .map_or_else(|| "none".into(), |path| path.display().to_string())
+    );
+
+    out.push_str("\nSlices (systemctl --user show)\n");
+    let mut rows = vec![
+        [
+            "UNIT",
+            "CLASSES",
+            "LOAD",
+            "CPUWeight",
+            "IOWeight",
+            "MemoryLow",
+            "MemoryHigh",
+            "MemorySwapMax",
+            "ManagedOOM swap/pressure",
+        ]
+        .map(String::from)
+        .to_vec(),
+    ];
+    for s in &p.slices {
+        let classes = if s.classes.is_empty() {
+            "-".to_string()
+        } else {
+            s.classes.join(",")
+        };
+        if s.error.is_some() {
+            rows.push(vec![s.unit.clone(), classes, "unknown".into()]);
+            continue;
+        }
+        rows.push(vec![
+            s.unit.clone(),
+            classes,
+            value(s.prop("LoadState")),
+            value(s.prop("CPUWeight")),
+            value(s.prop("IOWeight")),
+            memory(s.prop("MemoryLow")),
+            memory(s.prop("MemoryHigh")),
+            memory(s.prop("MemorySwapMax")),
+            format!(
+                "{}/{}",
+                value(s.prop("ManagedOOMSwap")),
+                value(s.prop("ManagedOOMMemoryPressure"))
+            ),
+        ]);
+    }
+    out.push_str(&table(&rows));
+
+    let manager = &p.user_manager;
+    let _ = writeln!(
+        out,
+        "\nUser manager: {}",
+        manager.cgroup.as_deref().unwrap_or("unknown")
+    );
+    let mut rows = Vec::new();
+    for unit in &manager.units {
+        let mut row = vec![
+            unit.unit.clone(),
+            format!(
+                "MemoryLow {}",
+                memory(unit.properties.get("MemoryLow").map(String::as_str))
+            ),
+        ];
+        if let Some(oom) = unit.properties.get("OOMScoreAdjust") {
+            row.push(format!("OOMScoreAdjust {oom}"));
+        }
+        rows.push(row);
+    }
+    out.push_str(&table(&rows));
+    let _ = writeln!(out, "systemd-oomd: {}", p.oomd);
+
+    let _ = writeln!(out, "\nIO (io.cost.qos: {})", p.io.cost_qos);
+    let rows: Vec<Vec<String>> =
+        p.io.devices
+            .iter()
+            .map(|d| {
+                vec![
+                    d.name.clone(),
+                    d.dev.clone().unwrap_or_else(|| "?".into()),
+                    format!("scheduler {}", d.scheduler),
+                    format!("iocost {}", d.iocost),
+                    format!("IOWeight {}", d.io_weight),
+                ]
+            })
+            .collect();
+    if rows.is_empty() {
+        out.push_str("  no drives read\n");
+    }
+    out.push_str(&table(&rows));
+
+    out.push_str("\nsystemd-run units in app.slice, by memory\n");
+    let rows: Vec<Vec<String>> = p
+        .transient_units
+        .iter()
+        .map(|u| {
+            vec![
+                u.memory_current_bytes
+                    .map_or_else(|| "?".into(), probe::approx_bytes),
+                u.unit.clone(),
+                cut(&u.description, 72),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        out.push_str(if p.transient_error.is_some() {
+            "  unknown\n"
+        } else {
+            "  none\n"
+        });
+    }
+    out.push_str(&table(&rows));
+
+    out.push_str("\nDeciders (live ledger entries by engine)\n");
+    let rows: Vec<Vec<String>> = p
+        .deciders
+        .iter()
+        .map(|g| {
+            vec![
+                g.engine
+                    .clone()
+                    .unwrap_or_else(|| "no engine (pre-0.4)".into()),
+                format!("tickets {}", g.tickets),
+                format!("leases {}", g.leases),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        out.push_str(if p.deciders_error.is_some() {
+            "  unknown\n"
+        } else {
+            "  none\n"
+        });
+    }
+    out.push_str(&table(&rows));
+
+    let manifest = &p.install_manifest;
+    let _ = writeln!(
+        out,
+        "\nEngine binaries (install manifest: {}, {})",
+        manifest.state,
+        manifest
+            .path
+            .as_ref()
+            .map_or_else(|| "?".into(), |path| path.display().to_string())
+    );
+    let rows: Vec<Vec<String>> = p
+        .binaries
+        .iter()
+        .map(|b| {
+            vec![
+                b.path.display().to_string(),
+                b.sha256
+                    .as_deref()
+                    .map_or_else(|| "unreadable".into(), |s| cut(s, 13)),
+                format!("manifest {}", b.manifest),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        out.push_str("  none\n");
+    }
+    out.push_str(&table(&rows));
+
+    out.push_str("\nFindings\n");
+    let mut findings: Vec<&probe::Finding> = report.findings.iter().collect();
+    findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
+    for f in findings {
+        let _ = writeln!(out, "  {:<5}  {}: {}", f.severity.as_str(), f.id, f.message);
+        for e in &f.evidence {
+            let _ = writeln!(out, "         {e}");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\n{} errors, {} warnings, {} notes",
+        report.count(Severity::Error),
+        report.count(Severity::Warn),
+        report.count(Severity::Info)
+    );
+    out
 }
