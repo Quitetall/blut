@@ -874,10 +874,11 @@ these hold:
 - no live ticket or lease in the host ledger names it.
 
 A job launched without `--retain` is never touched: only its `launch.json`
-(and a `.pruning` marker, below) is read, so 0.3 behaviour is unchanged. A check that cannot be
-made keeps the directory, with the reason `unchecked`: `systemctl` cannot be
-asked about a recorded unit, or a driver or pause record cannot be read. A
-host ledger that cannot be read fails the run before anything is removed.
+(and a `.pruning` marker, below) is read, so 0.3 behaviour is unchanged. A
+check that cannot be made keeps the directory, with the reason `unchecked`:
+`systemctl` cannot be asked about a recorded unit, or a driver or pause
+record cannot be read. A host ledger that cannot be read fails the run
+before anything is removed.
 
 **One run at a time.** A run that removes holds
 `<admission_state_dir>/prune-jobs.lock` (a try-flock). A second run that
