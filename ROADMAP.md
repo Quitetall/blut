@@ -230,7 +230,7 @@ Status: planned
 
 Champion and arm aliases in the model registry, with evidence on every move.
 
-Status: planned
+Status: landed as a library (`model_registry` champion and arm functions, `exp::aliases`, `model-path://`); the `exp` verbs that call it come with EX-champion-ops, EX-driver and EX-submit.
 
 ### EX-view
 

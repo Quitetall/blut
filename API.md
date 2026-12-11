@@ -1128,6 +1128,24 @@ reading; docs/EXPERIMENTS.md §9 "EX-overlay" compares them.
 
 ### EX-alias-core
 
+| Item | Role |
+|---|---|
+| `model_registry::{AliasClass, classify_alias}` | `Open`, `Governed`, `Champion` or `Arm {arm, seed}`. `promote`, `promote_governed` and `rollback` refuse the reserved two |
+| `model_registry::{claim_name, name_owner, claimed_name}` | The one-to-one claim of a model name by an experiment |
+| `model_registry::{ModelOrigin, record_origin, origins}` | Which job produced a hash, and where it is |
+| `model_registry::{register_arm_model, ArmRegistration}` | Register a trial's checkpoint and point `arm.<arm>.s<seed>` (and, for seed index 0, `arm.<arm>`) at it, in one transaction |
+| `model_registry::{list_pointers, PointerRow, history_records, MoveRecord}` | Every pointer; an alias's trail with actor, reason and evidence |
+| `model_registry::{champion_gate, ChampionEvidence}` | The pure decision whether evidence may move `@champion` under a policy |
+| `model_registry::{promote_champion, rollback_champion, ChampionExpectation, ChampionMove, ChampionMoveError}` | Champion moves as a compare-and-swap; `StaleVerdict` when the champion moved since the caller looked |
+| `model_registry::{current_champion, ChampionState, champion_stack_hashes}` | The champion with its pins, generation and `external` flag; every checkpoint on a champion stack |
+| `model_registry::parse_model_path_uri` | `model-path://<name>@<alias>` |
+| `exp::aliases::{on_train_end, on_train_end_in}` | Register the declared model node of a finished train job |
+| `exp::aliases::{model_status, ModelStatus}` | `Unverified`, `Scored`, `Verdict(decision)`, `Champion`, `Archived` or `External`, derived |
+
+`registry_args` records every `model://` and `model-path://` handle in
+`ResolvedHandles.models`, with a status for reserved aliases, and refuses an
+arm's unverified checkpoint when the experiment's `use_policy` says so.
+
 ### EX-view
 
 ### EX-launch

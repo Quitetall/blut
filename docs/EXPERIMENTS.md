@@ -678,7 +678,100 @@ To be written by EX-runrec.
 
 ### EX-alias-core: aliases
 
-To be written by EX-alias-core.
+The model registry (`model_registry`, in `registry.db`) holds the aliases of
+experiments. Every change to it is additive (D5): three nullable columns and
+two tables, no new history kind and no `user_version`. A 0.3.0-alpha.1 binary
+still reads and writes a registry this one has opened.
+
+**Alias classes.** `classify_alias(alias, governed)` gives `Open`, `Governed`,
+`Champion` or `Arm {arm, seed}`. `champion`, `arm.<arm>` and
+`arm.<arm>.s<seed>` are reserved: the arm name follows the arm grammar (the
+engine's `champion-…` arms included), and the seed is a plain decimal of at most
+`i64::MAX`. Any other alias under `arm.` is an error. `promote`,
+`promote_governed` and `rollback` refuse a reserved alias, and the error says
+that only `blut exp promote|rollback` moves it. Open aliases, `@candidate` among
+them, behave as before.
+
+**Tables.**
+
+| Table | Holds |
+|---|---|
+| `model_pointer_history` | Gains nullable `actor`, `reason` and `evidence` (JSON). A plain move leaves them `NULL` |
+| `model_origins` | Which job produced a hash: node, artifact kind, location, host, experiment, arm, seed, seed index, config fingerprint. Key `(model_hash, job_id)`: a deterministic retrain gives a second origin of one hash |
+| `model_experiments` | Which experiment owns a model name, one to one: key `(tenant, name)`, unique `(tenant, experiment)` |
+
+`add_column_if_missing` replaces the migration of the `kind` column. A registry
+opened read-only (`open_read_only`) is never migrated; every reader below
+treats a missing column as `NULL` and a missing table as empty.
+
+**Arm aliases.** `register_arm_model(origin)` runs in one IMMEDIATE
+transaction. It registers the hash under the experiment's model name (a hash of
+another name is refused, as `register` refuses it), records the origin, points
+`arm.<arm>.s<seed>` at the hash with the evidence
+`{"status":"unverified","job_id":…}`, and points `arm.<arm>` at it only for seed
+index 0. `arm.<arm>` is therefore always the checkpoint that can be promoted,
+whichever seed finishes first. The experiment must own the model name. A second
+call with the same origin changes nothing.
+
+`exp::aliases::on_train_end(job)` reads `trial.json` and, for a train job,
+registers the output of node `model_node`. A marker without `model_node` is an
+error, never a guess. The hash is that node's `ArtifactContentId`. The
+location is the node's stage directory, or the
+`.artifact-import/<id>` directory inside it when the output came from the cache,
+and the host is this one.
+
+**The champion.** `champion_gate(evidence, policy, pinned)` is pure:
+
+| Decider | Passes when |
+|---|---|
+| `Auto` | the policy is `auto`, the decision is `promote`, and the suite is the pinned one |
+| `Approved` | the policy is `approve`, the decision is `promote`, and the suite is the pinned one |
+| `Override` | the decision is `promote`, `reject` or `indeterminate`, never `not_comparable`, and the suite is the pinned one |
+| `Bootstrap` | there is no pinned champion, and a reason is given |
+| `Repin` | a reason is given; the checkpoint must be the champion |
+| `Rollback` | never: a rollback is `rollback_champion` |
+
+`policy_hash` is recorded and never compared, because scorecards carry no
+policy. A champion without pins (external) cannot be the base of a verdict.
+
+`promote_champion` moves `@champion` in one IMMEDIATE transaction. It checks, in
+order, that the model name belongs to the evidence's experiment; that the hash
+has an origin in the evidence's arm, so it is the checkpoint the verdict judged;
+that the champion is still the one the caller expected (hash and pins digest),
+else `ChampionMoveError::StaleVerdict`; that the gate passes, a bootstrap finds
+no champion and a repin keeps the checkpoint; and, when an operator put
+`champion` in `$BLUT_MODEL_GOVERNED_ALIASES`, that the operator's gate passed.
+The history row then stores the decider's actor and reason and the whole
+evidence. Of two moves made against one expectation, exactly one commits.
+
+`rollback_champion` replays the champion's trail as an undo stack, as
+`rollback` does. A same-hash repin is not a step, but the step takes the
+repin's pins. The rollback row copies the evidence of the restored step. A
+rollback at the first champion is refused.
+
+`current_champion` reads the pointer and the last history row: hash, pins,
+`generation` (that row's seq, which `ChampionChanged.registry_seq` cites),
+`since`, actor, and `external`. `external` is true when the last row has no
+evidence: an older binary or a plain promote moved it. `champion_stack_hashes`
+lists every checkpoint a champion stack holds, which is the current champion and
+every rollback target. Arm aliases are not in it.
+
+**Status.** `exp::aliases::model_status(registry, ledger, hash)` derives
+`Champion` (or `External` for an external champion), `Archived` (a former
+champion), `Verdict(decision)` (the newest verdict that counted one of its
+scorecards on the challenger's side), `Scored`, `Unverified` (an origin in an
+experiment) or `External`.
+
+**Resolution.** `registry_args` fills `ResolvedHandles.models` for every
+`model://` and `model-path://` handle. A reserved alias also records the
+status. An arm's checkpoint without a verdict is refused when the experiment
+that owns the name sets `use_policy.allow_unverified = false`. The policy is read
+from the `experiment.toml` of the experiment's newest declaration, and a file
+that cannot be read fails closed. `model-path://<name>@<alias>` resolves to the
+location of the pointed hash when that path exists on this host. Otherwise it
+fails and names the host the checkpoint is on. `plan resume` compares the
+re-resolved arguments with the recorded ones, as before, so it refuses once an
+alias moved.
 
 ### EX-view: board and views
 
