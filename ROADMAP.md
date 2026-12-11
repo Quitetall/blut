@@ -308,7 +308,7 @@ Status: planned
 
 Read-only experiment pages in `blut-web`.
 
-Status: planned
+Status: landed (`GET /api/exp…` as JSON or server-rendered HTML fragments, and the `/exp` page).
 
 ### EX-sdk-track
 
