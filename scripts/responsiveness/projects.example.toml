@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# A projects manifest for load.py's real mode (docs/HOST_SCHEDULING.md,
+# section S6-harness): one job per project, its CI command run in its own
+# worktree, through `blut run --class ci` (arm blut) or through the wrapper it
+# names (arm wrappers). Prepare the worktrees first, at fixed commits; the
+# manifest only says where they are. An unknown key is refused, by name.
+#
+#   python3 load.py emit --manifest projects.toml --arm blut --out DIR
+schema = "blut.resp-projects/v1"
+
+# Every key here may also be set per project.
+[defaults]
+class = "ci"                  # ci or batch
+needs = "cpu=8,ram=8G"        # blut's needs grammar
+timeout = "45m"               # units required; blut's hard limit is 30 s later
+wrapper = "oneoff"            # heavy, heavy:wd, heavy:4tb, oneoff or priority-build
+arrival_s = 0                 # seconds after the replay starts
+priority = 0                  # -8..=8
+env_pass = []                 # variables passed by name, never by value
+
+[[project]]
+name = "engine"
+worktree = "~/.local/build/blut-resp/engine"
+run = ["cargo", "test", "--locked", "--workspace"]
+needs = "cpu=12,ram=16G"
+timeout = "60m"
+
+[[project]]
+name = "website"
+worktree = "~/.local/build/blut-resp/website"
+sh = "npm ci && npm test"
+needs = "cpu=4,ram=4G"
+wrapper = "priority-build"
+arrival_s = 30
+env_pass = ["NPM_CONFIG_CACHE"]

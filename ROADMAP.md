@@ -457,7 +457,7 @@ configuration.
 - **S4-gha-live** `blut-gha`, live mode. Status: planned
 - **S5-retention** `--retain` and `blut queue prune-jobs`. Status: planned
 - **S5-shims** The `heavy`, `oneoff` and `priority-build` shims on the queue. Status: planned
-- **S6-harness** The responsiveness and utilisation harness. Status: planned
+- **S6-harness** The responsiveness and utilisation harness (`scripts/responsiveness/`). Status: landed; no recorded run yet (S6-record).
 - **S6-record** The recorded comparison of the arms. Status: planned
 
 ## The GUI (0.5)
