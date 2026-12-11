@@ -621,6 +621,98 @@ side, then report after unit. The medians are fetch 2 s, build 6 s and unit
 
 <!-- S4-nest:begin -->
 ### S4-nest
+
+A blut launch started by a node's command runs nested under that node's
+lease (`broker::nested`). The usual case is a `heavy` shim call inside a CI
+job: the job's lease holds the cpu and ram, and the build inside it asks only
+for a pool slot.
+
+**The marker.** While a node holds a live ledger lease, every command it
+starts gets three variables, set after the spec's own `env` and before
+`CUDA_VISIBLE_DEVICES`:
+
+| Variable | Value |
+|---|---|
+| `BLUT_PARENT_LEASE` | The absolute path of the node's lease file, `<admission dir>/leases/<lease id>.json` |
+| `BLUT_PARENT_JOB` | The node's job id |
+| `BLUT_PARENT_NODE` | The node's index |
+
+A node without a live lease (no `broker.toml`, or admitted by another layer)
+gets none of them from blut.
+
+**The check.** A launch that finds `BLUT_PARENT_LEASE` checks it once per
+process, before anything is filed:
+
+1. the path is absolute and names a `*.json` file directly in this host's
+   `leases/` directory (`BLUT_ADMISSION_DIR`, resolved through symlinks);
+2. the file parses as a ledger lease whose id is its file name;
+3. it is the lease of node `BLUT_PARENT_NODE` of job `BLUT_PARENT_JOB`;
+4. it was recorded in this boot;
+5. it is alive as the ledger counts it: its `.lock` is held, or a systemd
+   unit recorded for its node still runs (a driver killed with SIGKILL).
+
+A marker that fails a check is stale or forged. The launch prints one line on
+stderr and is admitted as a top-level launch, with its own class and needs:
+
+```
+warning: BLUT_PARENT_LEASE=/home/u/.local/state/blut/admission/leases/<id>.json: the lease is dead: its lock is free and no unit of its node runs; this launch is admitted as a top-level launch, not nested under it
+```
+
+The other reasons are `the lease has ended (its file is gone)`, `the lease is
+from an earlier boot (<boot id>)`, `the lease is node N of job J, not
+BLUT_PARENT_NODE=… of BLUT_PARENT_JOB=…`, `not a lease file of this host's
+ledger (<dir>)`, `not an absolute path`, `the file's lease id does not match
+its name` and `not a ledger lease`. A test suite run inside a node sees its
+node's marker; under its own `BLUT_ADMISSION_DIR` the marker is not that
+ledger's, so its launches are top-level and say so once each. EX trials
+(`LaunchOptions::top_level`) never look.
+
+**What a nested launch gets** (`LaunchOptions::resolve_sched`):
+
+- the parent's class, and the slice `[queue.slices]` maps it to;
+- its `--needs` and `--pool` reduced to their pools, and no
+  `[queue.default_needs]`;
+- `parent` (`LeaseParentRef`: lease id, job, node) on every ticket and lease
+  file, and on its `QueueEntry` (`broker::ledger::queue_entries`);
+- `--freezable` is refused (exit 2).
+
+The ledger counts a nested entry's pools only, so nothing is counted twice:
+the ledger's leases and the running nodes of `blut queue status` add up to
+the parent's needs plus the child's pool slots, and a nested lease adds
+nothing to the presence envelope (a nested ticket is never presence-held
+either). Pools are counted as usual, legacy slot files flocked outside the
+ledger included, so a nested launch waits for a `heavy` slot like any other.
+
+**The boundary.** The nested launch's units are siblings of the parent's in
+the same slice, not units inside the parent's cgroup. Only the nested blut
+process itself runs in the parent's unit. The parent's `CPUQuota` and
+`MemoryMax` do not cover the child's units; the slice's do.
+
+**Cascades.** `children_of(job)` lists the jobs with a live ticket or lease of
+this boot whose parent is a node of `job`, in the order they were filed.
+
+- `blut cancel` of the parent first cancels each child, after writing
+  `{"origin": "cascade", "parent_job": "<parent>"}` to the child's
+  `cancel_origin.json`; a child's own children go the same way. A child whose
+  driver was SIGKILLed but whose unit still runs is a child too, and its unit
+  is stopped.
+- Pausing a whole job through `pause::pause_job` (the TUI's pause) pauses
+  each child as well, one level down. `blut pause JOB` does not reach the
+  children yet: it calls `pause_job_report` (a foundation follow-up). Pausing
+  one node and unpausing never reach the children: unpause each nested job
+  itself.
+- S2c-tick-freeze reads `children_of` to never freeze a job with children,
+  and FND refuses `--freezable` under a parent lease.
+
+**Not covered.** A nested plan whose stage declares its own cpu or ram (not
+through `--needs`) keeps them on its ticket, and admission still checks them
+against the capacity, so it waits for its own parent. Nest `blut run --needs`
+and `--pool` launches, as the shims do.
+
+Tests: `tests/nested_admission.rs` (a real nested `blut run` under a parent
+holding the whole capacity, stale markers, the presence envelope, legacy slot
+files, and the cascades through a `systemctl` shim) and the unit tests of
+`broker::nested`.
 <!-- S4-nest:end -->
 
 <!-- S4-gha-core:begin -->
