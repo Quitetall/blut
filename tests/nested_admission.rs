@@ -616,8 +616,9 @@ fn the_presence_envelope_leaves_a_nested_lease_out() {
     );
     {
         let other = sb.ledger();
-        let holds = poll(&other, &query("big", "cpu=2", QueueClass::Batch)).unwrap_err();
-        assert!(!holds.is_empty());
+        // Held: the verdict carries only the ledger's own holds; the
+        // presence hold is on the ticket.
+        poll(&other, &query("big", "cpu=2", QueueClass::Batch)).unwrap_err();
         let ticket = live_entries()
             .into_iter()
             .find(|e| e.job_id == "big")
