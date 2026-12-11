@@ -1,0 +1,4 @@
+# Goldens of tests/exp_spec.rs: the policy hash and the suite hash of
+# valid/experiment.toml, with dataset://digits-test@v1 resolved to the manifest
+# sha256 "a" x 64, and offline. One `<name> <value>` per line.
+policy_hash pending
