@@ -5,9 +5,17 @@
 //!
 //! Where it lives: [`crate::paths::broker_config_path`]. With no file, host
 //! admission is off and every launch behaves as before. The top-level keys
-//! are fixed: `[pools.<name>]`, `[queue]` (with `[queue.slices]` and
-//! `[queue.capacity]`), `[[rules]]` and `[hosts.<name>]`; an unknown key is
-//! an error that names the file.
+//! are fixed: `[pools.<name>]`, `[queue]` (with `[queue.slices]`,
+//! `[queue.capacity]`, `[queue.class.<class>]` and the scheduling tables of
+//! [`policy`]), `[[rules]]`, `[hosts.<name>]`, `[presence]` and
+//! `[protect]`; an unknown key is an error that names the file.
+//!
+//! Version note (0.4 scheduling track): no published release parses
+//! `broker.toml`. Tags `blut-v0.2.0-alpha.2` and `blut-v0.3.0-alpha.1` have
+//! no `src/config/broker.rs`, and the LamQuant cookbook pins
+//! `=0.2.0-alpha.2`, so only builds of main after P138 (installed `blut-tui`
+//! and `blut-web` included) can trip on the new top-level tables.
+//! `$BLUT_BROKER_CONFIG` lets a candidate file be dry-run first.
 //!
 //! [`load`] reads the file on every call (no process-wide cache), so tests
 //! can point `$BLUT_BROKER_CONFIG` elsewhere between calls.
@@ -18,8 +26,12 @@ use serde::Deserialize;
 
 use crate::error::{Result, TrainError};
 
+pub mod classes;
 pub mod hosts;
+pub mod policy;
 pub mod pools;
+pub mod presence;
+pub mod protect;
 pub mod rules;
 
 /// The parsed `broker.toml`.
@@ -35,6 +47,12 @@ pub struct BrokerConfig {
     pub rules: rules::RulesConfig,
     /// `[hosts.<name>]`: remote hosts for placement.
     pub hosts: hosts::HostsConfig,
+    /// `[presence]`: not implemented in this build (S2b); must be absent or
+    /// empty.
+    pub presence: presence::PresenceConfig,
+    /// `[protect]`: not implemented in this build (S1c); must be absent or
+    /// empty.
+    pub protect: protect::ProtectConfig,
     /// The file this was read from; `None` when there is no file.
     #[serde(skip)]
     pub source: Option<PathBuf>,
@@ -121,5 +139,27 @@ address = "peer.example"
         std::fs::write(&path, "[nonsense]\nx = 1\n").unwrap();
         let err = load_with(&path).expect_err("unknown top-level key");
         assert!(err.to_string().contains("broker.toml"), "{err}");
+
+        // The 0.4 tables are known keys; empty they parse, with a key they
+        // name the package that implements them.
+        std::fs::write(&path, "[presence]\n\n[protect]\n").unwrap();
+        let cfg = load_with(&path).unwrap();
+        assert!(!cfg.presence.is_enabled() && !cfg.protect.is_enabled());
+        for (text, package) in [
+            ("[presence]\nprofile = \"desk\"\n", "S2b"),
+            ("[protect]\nunits = []\n", "S1c"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let err = load_with(&path).expect_err(text).to_string();
+            assert!(
+                err.contains("broker.toml") && err.contains(package),
+                "{err}"
+            );
+        }
+        std::fs::write(&path, "[presense]\n").unwrap();
+        assert!(
+            load_with(&path).is_err(),
+            "a misspelt table is still unknown"
+        );
     }
 }
