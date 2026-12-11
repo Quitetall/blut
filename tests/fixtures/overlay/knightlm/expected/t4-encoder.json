@@ -1,0 +1,132 @@
+{
+  "compare": "main",
+  "data": {
+    "corpus": "s0-rules-qa-pilot-2026-11b-t0",
+    "rows": 20000
+  },
+  "eval": {
+    "env": {
+      "KNIGHTLM_ADAPTER_DIR": "$R/{run}/adapter",
+      "KNIGHTLM_ENCODER_DIR": "$R/{run:p0-encoder}/encoder",
+      "KNIGHTLM_PROJECTOR_DIR": "$R/{run}/projector"
+    },
+    "predictor": "model.eval.playmode:from_env",
+    "suite": "play",
+    "suites": {
+      "play": {
+        "args": [
+          "--prompt-kind",
+          "{view.kind}",
+          "--rows",
+          "300",
+          "--oracles",
+          "lc0",
+          "maia"
+        ],
+        "note": "the move holdout as in the Run 1 play-mode evaluation: legality, CPL, claim truth, Leela and Maia axes"
+      },
+      "s0": {
+        "args": [
+          "--corpus",
+          "$C/{data.corpus}",
+          "--rows",
+          "1000",
+          "--no-stockfish",
+          "--no-tactics"
+        ],
+        "note": "the arm's own S0 holdout (1,000 rows); the S0 corpora share questions and answers (matched_sha256)"
+      }
+    }
+  },
+  "extends": "main",
+  "hypothesis": "Board-encoder soft tokens in place of the FEN text stop false piece claims (Run 1 short: 65% of piece-on-square claims wrong) without losing legality",
+  "model": {
+    "base": "smolvlm-500m",
+    "modules": [
+      "encoder (frozen, from p0-encoder)",
+      "projector"
+    ]
+  },
+  "name": "t4-encoder",
+  "results": {
+    "summary": "Dropped before training: KnightLM is one plain LLM, with no second network (docs/model/one-model.md)"
+  },
+  "run": "t4-a",
+  "status": "rejected",
+  "train": {
+    "hp": {
+      "alpha": 16,
+      "batch_size": 4,
+      "grad_accum": 8,
+      "lr": 0.0002,
+      "max_steps": 625,
+      "rank": 8,
+      "seed": 42,
+      "seq_len": 2048
+    },
+    "steps": [
+      {
+        "args": [
+          "--corpus",
+          "$C/{data.corpus}",
+          "--kind",
+          "{view.kind}",
+          "--limit",
+          "48000",
+          "--out",
+          "$R/{run}-p1-rows.jsonl"
+        ],
+        "module": "model.encoder.rows",
+        "name": "align-rows",
+        "note": "P1 warm start, CPU",
+        "optional": true
+      },
+      {
+        "args": [
+          "--host",
+          "$BASE",
+          "--encoder",
+          "$R/{run:p0-encoder}/encoder",
+          "--rows",
+          "$R/{run}-p1-rows.jsonl",
+          "--out",
+          "$R/{run}-projector",
+          "--steps",
+          "3000",
+          "--batch",
+          "16",
+          "--lr",
+          "1e-3",
+          "--device",
+          "cuda"
+        ],
+        "gpu": true,
+        "module": "model.encoder.align",
+        "name": "align",
+        "note": "P1 warm start; the task step trains the projector anyway (add --projector $R/{run}-projector to use it)",
+        "optional": true
+      },
+      {
+        "args": [
+          "--corpus",
+          "$C/{data.corpus}",
+          "--kind",
+          "{view.kind}",
+          "--encoder",
+          "$R/{run:p0-encoder}/encoder",
+          "--knightlm",
+          "$KNIGHTLM_BIN",
+          "--run",
+          "{run}"
+        ],
+        "gpu": true,
+        "hp": true,
+        "module": "model.encoder.task",
+        "name": "task"
+      }
+    ]
+  },
+  "view": {
+    "kind": "play-enc"
+  }
+}
