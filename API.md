@@ -1106,6 +1106,18 @@ verdict records, and nothing else yet.
 
 ### EX-stats
 
+The `blut-stats` crate (no I/O, no clock, no environment; the same bits on every
+platform):
+
+| Item | Role |
+|---|---|
+| `blut_stats::evaluate(set, champion, challenger, declared_comparability, look) -> Result<Evaluation, StatsError>` | The comparison. `Evaluation {metrics, seeds, decision, level, family_size, alpha_effective, rng_seed, resamples, consumes_look, notes}`; an error only when nothing can be compared (a bad policy, a seed or a champion config seed listed twice) |
+| `blut_stats::{SeedEvidence, SeedOutcome, ArmEvidence, ChampionEvidence}` | What it compares: each seed's outcome (`scored`, `early_stopped`, `diverged`, `missing`), scorecard and item tables; the arm's declared seeds, `control` and `family_size`; the champion's checkpoint and one seed per (config fingerprint, seed) |
+| `blut_stats::ItemTable::parse_jsonl` | An items file, checked: sorted unique ids, finite numbers, no negative weight |
+| `blut_stats::seed_permutation(a, b, Alternative, resamples, seed)` | The seed-level permutation test on its own, for `ledger compare` |
+| `blut_stats::{paired, seeds, holm, bootstrap, needs, normal, rng, special}` | The parts: the paired sign-flip test, the seed test, Holm, intervals, sample sizes, the normal distribution, the random streams and the `libm` wrappers |
+| `blut_stats::ALGO` | `blut.exp.stats/v1`. Any change to a number it returns bumps it (conflict rule 17) |
+
 ### EX-overlay
 
 ### EX-spec
