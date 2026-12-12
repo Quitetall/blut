@@ -497,7 +497,7 @@ fn an_input_edited_during_the_run_keeps_the_output_and_caches_nothing() {
         .collect();
     assert_eq!(lines.len(), 1, "one log line names the input:\n{log}");
     assert!(
-        lines[0].contains("input a.txt changed while it ran"),
+        lines[0].contains("WARN") && lines[0].contains("input a.txt changed while it ran"),
         "{}",
         lines[0]
     );

@@ -4541,8 +4541,15 @@ async fn run_node_with_admission(
         },
         None => None,
     };
-    if let Some(why) = &unkeyed {
-        tracing::warn!("{stage_name} (node {idx}): {why}; its output is kept but not cached");
+    match &unkeyed {
+        Some(why) if stored.is_some() && !cache_disabled => {
+            tracing::warn!("{stage_name} (node {idx}): {why}; its output is kept but not cached");
+        }
+        // Never cached anyway: only downstream identity changes (below).
+        Some(why) => tracing::info!(
+            "{stage_name} (node {idx}): {why}; downstream nodes key on its output's content"
+        ),
+        None => {}
     }
 
     // Cache insert — STRICTLY after the atomic promote (the load-bearing
