@@ -811,6 +811,116 @@ the order `broker::ledger::queue_entries` gives filed tickets.
 
 <!-- S3-fair:begin -->
 ### S3-fair
+
+`[queue.fair_share]` shares the host between projects by their recent use.
+It is off by default; with it off nothing is read or written and every
+ticket's fair-share rank is 0, which is the 0.3 order.
+
+```toml
+[queue.fair_share]
+enabled = true
+half_life = "6h"                    # default
+default_weight = 1                  # default
+weights = { "github.com/o/r" = 2 }  # any spelling of the repository
+cap_permille = 600                  # optional
+```
+
+**Accounts.** Use is kept per class and project. The project is the
+ticket's `meta.project` through `normalize_project`, so every spelling of
+one repository, and every worktree of a repository without a remote, is one
+account. A ticket without a project shares the account `""`. Because the
+class is part of the account, a project's batch work never pushes back its
+own CI tickets: after six hours of batch, its CI tickets rank exactly like a
+fresh project's.
+
+**Use.** A lease that held `needs` of the host's `capacity` for `t` ms costs
+`dominant_share_permille(needs, capacity) × t`: the largest share it took of
+cpu, ram, GPU count or any pool, in permille, rounded up so any use counts. A
+nested lease counts only its pools, because its parent's lease holds its cpu,
+ram and GPU. A lease with no needs costs nothing.
+
+**History.** When a lease ends, the ledger calls `fair_share::on_release`
+under `ledger.lock`. It decays `<admission dir>/fairshare.json` to the
+release time, adds the lease's use and writes the file back atomically:
+
+```json
+{
+  "schema": "blut.fairshare/v1",
+  "as_of_ms": 1765400000000,
+  "half_life_ms": 21600000,
+  "capacity": {"cpu_millis": 32000, "ram_bytes": 66571993088, "gpu": {"count": 1, "min_vram_mib": 24576}, "io": null, "pools": {"heavy": 2}},
+  "usage": {"batch": {"github.com/o/r": 1800000000}, "ci": {"local:/home/me/Projects/x/code": 4200000}}
+}
+```
+
+Values are permille × ms as of `as_of_ms`: 1 800 000 000 is half the host
+for an hour. Decay is integer only: `v × 2^(-t/half_life)`, with whole
+half-lives as shifts and the rest interpolated between sixteenths of a
+half-life (relative error below 3·10⁻⁴). An account that decays to 0 is
+dropped, so the file stays small. A missing, unreadable or corrupt file, or
+one of another schema, reads as empty, and the next release replaces it.
+
+A release does not carry the fair-share settings, so it decays with the
+`half_life` that the process holding the lease last decided with. Every
+lease is granted by a decision in the same process, and that decision reads
+the history first. A process whose last decision had fair share off records
+nothing. After `half_life` changes, each process uses the value it loaded.
+
+**Order.** `fair_share::usage` is the history decayed to now plus what each
+live lease has accrued so far: its dominant share × the time since
+admission, measured against the capacity the last release recorded. Before
+the first release on a host there is no recorded capacity, and live leases
+are charged nothing. A ticket's rank is its account's use in its own class
+divided by the project's weight, as `use × 2^32 / weight` in a `u128`. A
+weight of 2 halves the rank, and the ratio is never reversed. An account with
+no use ranks 0 whatever its weight. One with use and weight 0 ranks last. The
+rank sits in the order key after starvation and the aged class band and
+before the objective, so it reorders tickets within a band but never across
+bands. Equal ranks fall through to the objective, then arrival.
+
+So when one project floods the queue, the others take turns with it. In the
+flood fixture (one core; 50 tickets from A and 2 each from B and C, filed
+together; 60 s each), the admissions start a01, b1, c1, a02, b2, c2. With
+weights 1:1:1, 2:1:1 and 1:2:1 the test checks that the k-th ticket of B or
+C, with weight w, is among the first ⌈k × W / w⌉ admissions, where W is the
+sum of the three weights. Without fair share, B's first ticket is the 51st
+admission.
+
+**The cap.** With `cap_permille`, the ledger holds a ticket of project P
+with rule `fair.cap` (`HoldKind::Queue`) when all of these are true:
+
+- P's live leases of the ticket's class hold at least `cap_permille` of a
+  dimension of the host;
+- the ticket needs that dimension;
+- an unheld, non-nested ticket of the same class, from a project under the
+  cap in that dimension, also waits for it.
+
+The hold reads, for example, `held by fair.cap: 62.5% (limit < 60%) -
+project github.com/o/r holds its cap of cpu in class batch while
+github.com/o/s waits`. A capped ticket counts as held: it keeps its place and
+reserves nothing, so a ticket behind it may start, and the cap never idles
+what nobody else waits for. Nested tickets are never capped, so a capped
+parent cannot deadlock its own children. The cap is soft: P may pass it by
+one admission, since only use already held counts.
+
+**Tests.** `src/broker/fair_share.rs` has these unit tests, because the queue
+policy's types are crate-internal:
+
+- decay against a reference table at 0, 1, 2 and 10 half-lives, and against
+  `2^(-t/h)` in between;
+- a corrupt history falls back to the base order;
+- the flood fixture with equal and unequal weights, against the
+  weight-proportional bound;
+- weights read from `FairUsage`, with the policy unchanged;
+- the cap, with the backfill check;
+- never over-committing with fair share and a cap on;
+- six hours of batch use leave the project's CI rank at 0.
+
+`tests/queue_fair_share.rs` covers the same behaviour through the ledger's
+public API: a released lease writes `fairshare.json` under the normalized
+project, `queue_entries` and `try_admit` follow it, a corrupt file falls
+back to FIFO, `fair.cap` holds only while another project waits, and a capped
+ticket reserves nothing.
 <!-- S3-fair:end -->
 
 <!-- S3-easy:begin -->
