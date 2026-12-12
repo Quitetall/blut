@@ -1103,10 +1103,13 @@ mod tests {
             .find_map(|cause| cause.downcast_ref::<crate::broker::HostConfigRefusal>())
             .expect("a HostConfigRefusal in the chain");
         assert!(found.reason.contains("S3-hybrid"));
+        // S3-easy landed: easy backfill is accepted.
         let easy =
             crate::config::broker::pools::QueueConfig::new().with_backfill_mode(BackfillMode::Easy);
-        let refusal = Policy::from_config(&easy).unwrap_err();
-        assert!(refusal.reason.contains("S3-easy"), "{refusal}");
+        assert_eq!(
+            Policy::from_config(&easy).map(|p| p.backfill),
+            Ok(BackfillMode::Easy)
+        );
     }
 
     #[test]
