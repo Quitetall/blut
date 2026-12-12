@@ -463,6 +463,15 @@ enum PlanCommand {
         /// General-runner launch options.
         #[command(flatten)]
         launch: launch_options::LaunchFlags,
+        /// Why the run is launched, as the run ledger records it: `smoke`,
+        /// `probe` or `campaign`. Hidden until the release (D8).
+        #[arg(
+            long,
+            hide = true,
+            default_value = "probe",
+            value_parser = crate::run_record::parse_intent
+        )]
+        intent: crate::run_ledger::Intent,
     },
     /// Publish a `.json` PlanSpec to the deployment registry (ADR 0085):
     /// typecheck fail-closed, then store an immutable fingerprint-keyed row.
@@ -2620,6 +2629,11 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
                 launch_admission::LaunchLockError::Lock(e) => anyhow!("acquire_exclusive: {e}"),
             })?;
 
+            // This attempt is `<job>~a<n>` (D12): its processes see that run,
+            // and the ledger records it when the first launch was a run.
+            let run_env = crate::run_record::resume_run(&job_id, &job_dir)
+                .with_context(|| format!("record the resume of {job_id}"))?;
+            ctx = ctx.with_run_env(run_env);
             crate::jobs::write_state(&job_id, JobState::Running)
                 .with_context(|| format!("write Running state for {job_id}"))?;
             let _driver = crate::jobs::record_driver(&job_id);
@@ -2648,8 +2662,12 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
             crate::python_kill::unbind_current_job();
             match result {
                 Ok(r) => {
-                    crate::jobs::write_state(&job_id, JobState::Done)
-                        .with_context(|| format!("write Done state for {job_id}"))?;
+                    crate::run_record::finish_run(
+                        &job_id,
+                        JobState::Done,
+                        &crate::run_record::OutcomeSrc::State,
+                    )
+                    .with_context(|| format!("write Done state for {job_id}"))?;
                     eprintln!(
                         "done — {} ingredients, {} cache hits, {} misses, elapsed {:?}",
                         r.n_stages, r.n_cache_hits, r.n_cache_misses, r.elapsed
@@ -2661,7 +2679,11 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
                 }
                 Err(e) => {
                     let (state, outcome) = recipe::terminal_for_error(&e);
-                    if let Err(se) = crate::jobs::write_state(&job_id, state) {
+                    if let Err(se) = crate::run_record::finish_run(
+                        &job_id,
+                        state,
+                        &crate::run_record::OutcomeSrc::Plan(&e),
+                    ) {
                         tracing::warn!("write {outcome} state for {job_id}: {se}");
                     }
                     if let Err(ie) = crate::lineage_db::ingest_job(&job_id, &marker.name, outcome) {
@@ -2750,6 +2772,7 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
             tenant,
             dry_run,
             launch,
+            intent,
         } => {
             let launch = launch_options::LaunchOptions::from_flags(&launch)?;
             let text = std::fs::read_to_string(&spec)
@@ -2781,7 +2804,12 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
                 );
                 return Ok(());
             }
-            let launch = launch.with_resume_spec(accepted.spec.clone()).resolve()?;
+            // A `plan run` records its run (D10).
+            let run_facts = crate::run_record::surface_facts(reg, &accepted.spec.name, intent);
+            let launch = launch
+                .with_resume_spec(accepted.spec.clone())
+                .with_run_facts(run_facts)
+                .resolve()?;
             let job_id = recipe::launch_compiled_plan(
                 reg,
                 &accepted.spec.name,
