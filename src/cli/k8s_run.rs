@@ -68,15 +68,15 @@ const MAX_READ_FAILURES: u32 = 30;
 
 /// `recipe run <name> --launcher k8s`: submit the named recipe with
 /// `args_json` and follow it to a terminal phase. With `dry_run`, validate
-/// and print the manifest without touching a cluster. `run_facts` is what the
-/// run ledger records about the run.
+/// and print the manifest without touching a cluster. `intent` is why the
+/// run was launched, as the run ledger records it.
 pub(super) async fn run_recipe_on_k8s(
     reg: &crate::framework::Registry,
     name: &str,
     args_json: &str,
     dry_run: bool,
     unsupported: K8sUnsupported,
-    run_facts: crate::run_facts::RunFacts,
+    intent: crate::run_ledger::Intent,
 ) -> Result<()> {
     unsupported.refuse()?;
     let settings = ClusterSettings::from_env().map_err(|e| anyhow!("{e}"))?;
@@ -95,6 +95,8 @@ pub(super) async fn run_recipe_on_k8s(
         name: name.to_string(),
         args: raw,
     };
+    // Boxed: the follower's future holds it across every status read.
+    let run_facts = Box::new(crate::run_record::surface_facts(reg, name, intent));
     submit_and_follow(settings, name, source, dry_run, Some(run_facts)).await
 }
 
@@ -187,7 +189,7 @@ async fn submit_and_follow(
     label: &str,
     source: ClusterSource,
     dry_run: bool,
-    run_facts: Option<crate::run_facts::RunFacts>,
+    run_facts: Option<Box<crate::run_facts::RunFacts>>,
 ) -> Result<()> {
     let job_id = crate::jobs::new_job_id();
     let plan = plan_name(label, &job_id);
@@ -233,7 +235,7 @@ async fn submit_and_follow(
     let job_dir = crate::paths::job_dir(&job_id)?;
     crate::jobs::write_state(&job_id, JobState::Running)
         .with_context(|| format!("write Running state for {job_id}"))?;
-    start_cluster_run(&job_id, label, &source, run_facts.as_ref())?;
+    start_cluster_run(&job_id, label, &source, run_facts.as_deref())?;
     let _driver = crate::jobs::record_driver(&job_id);
     write_marker(
         &job_dir,

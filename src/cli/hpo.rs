@@ -938,30 +938,34 @@ pub(super) async fn run_hpo(
         .write_to(&job_dir)
         .with_context(|| format!("write hpo manifest for {job_id}"))?;
 
-    RecipeMarker {
-        name: name.to_string(),
-        args: base_args.clone(),
-        source_args: Some(source_args),
-        resolved_handles: resolved_handles.clone(),
-        launcher: Some(launch_target.as_str().to_string()),
+    // A block, so nothing here is held across the awaits below.
+    {
+        let marker = RecipeMarker {
+            name: name.to_string(),
+            args: base_args.clone(),
+            source_args: Some(source_args),
+            resolved_handles,
+            launcher: Some(launch_target.as_str().to_string()),
+        };
+        marker.write_to(&job_dir)?;
+        crate::jobs::write_state(&job_id, JobState::Running)
+            .with_context(|| format!("write Running state for {job_id}"))?;
+        // A search is a run of the recipe (D10): one RunStarted, one RunEnded.
+        let run_facts =
+            crate::run_record::surface_facts(reg, &name, crate::run_ledger::Intent::Probe);
+        crate::run_record::start_run(
+            &job_id,
+            &tenant,
+            &crate::run_record::LaunchFacts {
+                recipe: &name,
+                args: &base_args,
+                experiment: experiment.as_deref(),
+                run_facts: Some(&run_facts),
+                handles: Some(&marker.resolved_handles),
+            },
+        )
+        .with_context(|| format!("record the start of {job_id} in the run ledger"))?;
     }
-    .write_to(&job_dir)?;
-    crate::jobs::write_state(&job_id, JobState::Running)
-        .with_context(|| format!("write Running state for {job_id}"))?;
-    // A search is a run of the recipe (D10): one RunStarted, one RunEnded.
-    let run_facts = crate::run_record::surface_facts(reg, &name, crate::run_ledger::Intent::Probe);
-    crate::run_record::start_run(
-        &job_id,
-        &tenant,
-        &crate::run_record::LaunchFacts {
-            recipe: &name,
-            args: &base_args,
-            experiment: experiment.as_deref(),
-            run_facts: Some(&run_facts),
-            handles: Some(&resolved_handles),
-        },
-    )
-    .with_context(|| format!("record the start of {job_id} in the run ledger"))?;
     let _driver = crate::jobs::record_driver(&job_id);
     crate::python_kill::bind_current_job(job_id.clone());
     install_cancel_handler(ctx.cancel.clone());

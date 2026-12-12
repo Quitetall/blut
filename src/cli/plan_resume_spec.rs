@@ -171,7 +171,7 @@ pub(super) async fn resume(
     // ledger records it when the first launch was a run.
     let run_env = crate::run_record::resume_run(job_id, job_dir)
         .with_context(|| format!("record the resume of {job_id}"))?;
-    let ctx = ctx.with_run_env(run_env);
+    ctx = ctx.with_run_env(run_env);
     crate::jobs::write_state(job_id, JobState::Running)
         .with_context(|| format!("write Running state for {job_id}"))?;
     let _driver = crate::jobs::record_driver(job_id);
