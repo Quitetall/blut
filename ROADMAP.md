@@ -296,7 +296,7 @@ Status: planned
 
 The train and eval plans of a trial.
 
-Status: planned
+Status: landed as a library (`exp::trial`, hidden `exp trial plan`); EX-driver launches the plans, and the `score` suite path waits for SA-score and SA-node.
 
 ### EX-tui
 
