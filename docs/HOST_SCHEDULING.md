@@ -1540,9 +1540,13 @@ this boot whose parent is a node of `job`, in the order they were filed.
   `cancel_origin.json`; a child's own children go the same way. A child whose
   driver was SIGKILLed but whose unit still runs is a child too, and its unit
   is stopped.
-- Pausing a whole job through `pause::pause_job` (the TUI's pause) pauses
-  each child as well, one level down; pausing one node does not. The
-  `blut pause` and `blut unpause` CLI cascade comes with SCH-FND-3.
+- `blut pause JOB` (and the TUI's pause, `pause::pause_job`) pauses each
+  child as well, one level down, with pause origin
+  `{"kind": "cascade", "parent_job": "<parent>"}`; a child's node that is
+  paused already keeps its own record. `blut unpause JOB` resumes only the
+  cascade-paused nodes of each child, so a child its own user paused stays
+  paused. Neither cascades with `--node`. The CLI prints each child's report
+  and warns on a child's error (SCH-FND-3, `tests/sched_fnd3.rs`).
 - S2c-tick-freeze reads `children_of` to never freeze a job with children,
   and FND refuses `--freezable` under a parent lease.
 

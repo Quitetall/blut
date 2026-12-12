@@ -1263,6 +1263,15 @@ finite input gives what it gave before.
 
 ### EX-trial
 
+| Item | Role |
+|---|---|
+| `exp::trial::{trial_spec, trial_args, run_name}` | A trial's `TrialSpec` from its experiment, resolved arm and marker; its recipe args with `trial.fixed`, the seed and the run name `<arm>-s<seed>-<uid8>` set last |
+| `exp::trial::{build_train_plan, build_train_plan_with, TrainPlan, NodeWorkload}` | The train plan: the model node by stage name or `node` id, the trial's needs and hard timeout on it alone, each node's workload key, GPU count and timeout |
+| `exp::trial::{TrainInputs, filled_vram}` | What the host adds: `[queue.default_needs]`, the preflight's GPU memory, a default timeout (`TrainInputs::from_host`) |
+| `exp::trial::{build_eval_plan, registry_subject}` | The plan that scores one subject; the subject an alias points at, located by its oldest origin |
+| `exp::trial::{invocation_keys, plan_view, PlanView, NodeView}` | Each node's cache key, and a plan as `exp trial plan` prints it |
+| `blut exp trial plan` (hidden) | Print a trial's train, eval or champion-eval plan, `--json` too |
+
 ### EX-tui
 
 No public items: the Experiments view is internal to `blut-tui` and reads
