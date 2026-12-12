@@ -115,7 +115,7 @@ fn config_refusals_name_what_is_wrong() {
         ),
         (
             "[protect]\nunits = []\n",
-            "[protect] is not implemented in this build (S1c)",
+            "[protect] units: only user-manager *.slice units",
         ),
         (
             "[queue.class.batch]\noom_score_adjust = -1\n",
@@ -373,8 +373,6 @@ mod cli {
     fn every_stub_command_says_it_is_not_implemented_and_who_implements_it() {
         let _sandbox = Sandbox::new(None);
         for (args, package) in [
-            (&["host", "setup"][..], "S1c-host-setup"),
-            (&["host", "setup", "--apply"][..], "S1c-host-setup"),
             (
                 &["queue", "tick", "--dry-run", "--json"][..],
                 "S2c-tick-freeze",

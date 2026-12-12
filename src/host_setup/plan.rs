@@ -631,6 +631,8 @@ mod tests {
         }
     }
 
+    /// Linux only: the golden's paths are POSIX paths.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_measured_host_plan_matches_its_golden() {
         let cfg = protect(BROKER);
