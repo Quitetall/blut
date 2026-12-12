@@ -1,0 +1,24 @@
+{
+  "arm": "conv",
+  "config_fingerprint": "sha256:6c5bcd1cc1e8ac3e07d4a86457638dc7f6ec9458681333e01cc7eed745692830",
+  "exp": "digits",
+  "purpose": "challenger",
+  "role": "eval",
+  "schema": "blut.exp.trial/v1",
+  "seed": 0,
+  "seed_index": 0,
+  "subject": {
+    "trial": {
+      "arm": "conv",
+      "config_fingerprint": "sha256:6c5bcd1cc1e8ac3e07d4a86457638dc7f6ec9458681333e01cc7eed745692830",
+      "model_id": "a4e0f6c9266d8964be8c1ceb4ec3db038492d3a2c4e75d126d9ab4570ab95e79",
+      "run_uid": "20261201-110000-000000100",
+      "seed": 0,
+      "seed_index": 0,
+      "trial_id": "digits.conv.s0"
+    }
+  },
+  "tenant": "default",
+  "trial_attempt": 1,
+  "trial_id": "digits.conv.s0"
+}

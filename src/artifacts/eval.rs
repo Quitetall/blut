@@ -70,6 +70,48 @@ mod metrics_codec {
     }
 }
 
+impl EvalReport {
+    /// The report `evaluator` wrote to `path`, whose metric bag is `metrics`
+    /// and whose bytes hash to `content_hash`. Cookbooks build reports with
+    /// this rather than a struct literal, so a later field does not break
+    /// them.
+    pub fn new(
+        path: impl Into<PathBuf>,
+        evaluator: impl Into<String>,
+        metrics: serde_json::Value,
+        content_hash: ContentHash,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            evaluator: evaluator.into(),
+            metrics,
+            content_hash,
+        }
+    }
+
+    /// The scorecard block under
+    /// [`SCORECARD_BLOCK_KEY`](blut_types::experiment::SCORECARD_BLOCK_KEY)
+    /// (docs/SCORECARD.md). `None` when the report has none; an error when it
+    /// has one that does not read as a `blut.scorecard-block/v1`.
+    pub fn scorecard_block(
+        &self,
+    ) -> serde_json::Result<Option<blut_types::experiment::ScorecardBlock>> {
+        use blut_types::experiment::{SCORECARD_BLOCK_KEY, SCORECARD_BLOCK_SCHEMA};
+        use serde::de::Error as _;
+        let Some(raw) = self.metrics.get(SCORECARD_BLOCK_KEY) else {
+            return Ok(None);
+        };
+        let block: blut_types::experiment::ScorecardBlock = serde_json::from_value(raw.clone())?;
+        if block.schema != SCORECARD_BLOCK_SCHEMA {
+            return Err(serde_json::Error::custom(format!(
+                "scorecard block of schema '{}', not {SCORECARD_BLOCK_SCHEMA}",
+                block.schema
+            )));
+        }
+        Ok(Some(block))
+    }
+}
+
 impl Artifact for EvalReport {
     const KIND: &'static str = "eval.report";
     // 2: metrics travel as a JSON string in binary encodings. A v1 binary
@@ -138,6 +180,43 @@ mod tests {
         let bytes = bincode::serialize(&report()).unwrap();
         let back: EvalReport = bincode::deserialize(&bytes).unwrap();
         assert_eq!(back.metrics, report().metrics);
+    }
+
+    #[test]
+    fn new_builds_the_same_report_as_a_literal() {
+        let built = EvalReport::new(
+            "/tmp/eval.json",
+            "evaluate_held_out",
+            report().metrics,
+            ContentHash::of_bytes(b"x"),
+        );
+        assert_eq!(
+            serde_json::to_value(&built).unwrap(),
+            serde_json::to_value(report()).unwrap()
+        );
+    }
+
+    /// The block is read from `metrics["blut.scorecard"]`; a report without
+    /// one has none, and one of another schema or shape is an error.
+    #[test]
+    fn the_scorecard_block_is_read_from_the_metric_bag() {
+        assert_eq!(report().scorecard_block().unwrap(), None);
+        let example: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/contract/scorecard_block_v1.example.json"
+        ))
+        .unwrap();
+        let mut with_block = report();
+        with_block.metrics["blut.scorecard"] = example.clone();
+        let block = with_block.scorecard_block().unwrap().unwrap();
+        assert_eq!(block.metrics.len(), 5);
+        assert_eq!(serde_json::to_value(&block).unwrap(), example);
+
+        let mut other = example.clone();
+        other["schema"] = serde_json::json!("blut.scorecard-block/v9");
+        with_block.metrics["blut.scorecard"] = other;
+        assert!(with_block.scorecard_block().is_err());
+        with_block.metrics["blut.scorecard"] = serde_json::json!({"metrics": 3});
+        assert!(with_block.scorecard_block().is_err());
     }
 
     /// JSON consumers see the metrics as an object, exactly as before.

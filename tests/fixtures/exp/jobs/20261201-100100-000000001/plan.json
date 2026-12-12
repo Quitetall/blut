@@ -1,0 +1,23 @@
+{
+  "name": "train_digits",
+  "nodes": [
+    {
+      "idx": 0,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "train"
+    },
+    {
+      "idx": 1,
+      "stage_name": "command",
+      "args_summary": "",
+      "label": "eval"
+    }
+  ],
+  "edges": [
+    {
+      "from": 0,
+      "to": 1
+    }
+  ]
+}
