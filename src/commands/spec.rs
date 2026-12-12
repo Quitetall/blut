@@ -112,6 +112,13 @@ pub struct CommandSpec {
     /// Left out of the JSON when false, so it moves no other node's cache key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkpoint: bool,
+    /// The most bytes each of `stdout.log` and `stderr.log` keeps. Past it a
+    /// log gets one `[blut: log truncated at N bytes]` line and stops growing;
+    /// the command runs on, and `blut run --attach` still copies all of its
+    /// output. No cap when absent; never 0. Left out of the JSON when absent,
+    /// so it moves no other node's cache key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_max_bytes: Option<u64>,
 }
 
 /// The wire form of [`CommandSpec`], deserialized before validation.
@@ -146,6 +153,8 @@ struct RawCommandSpec {
     gpu_vram_mib: u64,
     #[serde(default)]
     checkpoint: bool,
+    #[serde(default)]
+    log_max_bytes: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for CommandSpec {
@@ -167,6 +176,7 @@ impl<'de> Deserialize<'de> for CommandSpec {
             gpus: raw.gpus,
             gpu_vram_mib: raw.gpu_vram_mib,
             checkpoint: raw.checkpoint,
+            log_max_bytes: raw.log_max_bytes,
         };
         spec.validate().map_err(serde::de::Error::custom)?;
         Ok(spec)
@@ -196,6 +206,7 @@ impl CommandSpec {
             gpus: 0,
             gpu_vram_mib: 0,
             checkpoint: false,
+            log_max_bytes: None,
         }
     }
 
@@ -279,6 +290,13 @@ impl CommandSpec {
         self
     }
 
+    /// Cap each of the command's logs at `bytes` (see
+    /// [`log_max_bytes`](Self::log_max_bytes)).
+    pub fn with_log_max_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.log_max_bytes = bytes;
+        self
+    }
+
     /// Check the spec. The error names what is wrong:
     /// - exactly one of `argv` and `shell`, neither empty;
     /// - an absolute `cwd`;
@@ -286,7 +304,8 @@ impl CommandSpec {
     /// - at least one success code;
     /// - an effect other than `pure`: a command writes files, and the plan
     ///   optimizer may drop a pure node nothing consumes;
-    /// - environment names that are non-empty and hold no `=`.
+    /// - environment names that are non-empty and hold no `=`;
+    /// - a `log_max_bytes` other than 0.
     pub fn validate(&self) -> Result<(), String> {
         if self.node_id.trim().is_empty() {
             return Err("node_id is empty".into());
@@ -343,6 +362,11 @@ impl CommandSpec {
             if name.is_empty() || name.contains('=') || name.contains('\0') {
                 return Err(format!("invalid environment variable name '{name}'"));
             }
+        }
+        if self.log_max_bytes == Some(0) {
+            return Err(
+                "log_max_bytes is 0: give the most bytes a log keeps, or leave it out".into(),
+            );
         }
         Ok(())
     }
@@ -436,8 +460,30 @@ mod tests {
         let no_codes = ok.clone().with_success_codes(vec![]);
         assert!(no_codes.validate().unwrap_err().contains("success_codes"));
 
+        let no_log = ok.clone().with_log_max_bytes(Some(0));
+        assert!(no_log.validate().unwrap_err().contains("log_max_bytes"));
+
         let bad_env = ok.with_env_pass(vec!["A=B".into()]);
         assert!(bad_env.validate().unwrap_err().contains("A=B"));
+    }
+
+    #[test]
+    fn a_log_cap_round_trips_and_is_left_out_when_absent() {
+        let spec = CommandSpec::from_argv("a", vec!["true".into()], root());
+        assert!(
+            serde_json::to_value(&spec)
+                .unwrap()
+                .get("log_max_bytes")
+                .is_none()
+        );
+        let capped = spec.with_log_max_bytes(Some(16 << 20));
+        let value = serde_json::to_value(&capped).unwrap();
+        assert_eq!(value["log_max_bytes"], 16 << 20);
+        let back: CommandSpec = serde_json::from_value(value).unwrap();
+        assert_eq!(back.log_max_bytes, Some(16 << 20));
+        let zero = serde_json::json!({"node_id": "a", "argv": ["true"], "cwd": root(), "log_max_bytes": 0});
+        let err = serde_json::from_value::<CommandSpec>(zero).unwrap_err();
+        assert!(err.to_string().contains("log_max_bytes"), "{err}");
     }
 
     #[test]
