@@ -3316,8 +3316,10 @@ async fn run_node_with_admission(
     // still uses the pre-extras key from build_task: that only serialises two
     // such nodes, never merges them, because each looks up its own
     // post-extras key here. They are resolved again after admission and once
-    // the program has ended (#179, `KeyedExtras`).
-    let mut keyed_extras = None;
+    // the program has ended (#179, `KeyedExtras`). Everything #179 adds is
+    // boxed or out of line: this future is held, and copied, by every frame
+    // above it, and the p2p test build runs close to a 2 MiB thread stack.
+    let mut keyed_extras: Option<Box<KeyedExtras>> = None;
     if task.stage.resolves_cache_extras() {
         task.prepared_cache_hit = None;
         let extras = Box::pin(resolve_cache_extras(&task))
@@ -3325,7 +3327,7 @@ async fn run_node_with_admission(
             .map_err(NodeFailure::Other)?;
         let mut keyed = KeyedExtras::new(&task);
         keyed.key(&mut task, extras);
-        keyed_extras = Some(keyed);
+        keyed_extras = Some(Box::new(keyed));
     }
     let mut cache_disabled = cache_disabled_for(&task);
     // Named after the first key; a key taken after admission keeps it.
@@ -3933,7 +3935,7 @@ async fn run_node_with_admission(
         // the extras again just before the program starts: on a change the
         // node takes the new key and looks the cache up again, and a hit
         // gives the lease back and skips the run.
-        if let Some(keyed) = keyed_extras.as_mut() {
+        if let Some(keyed) = keyed_extras.as_deref_mut() {
             match Box::pin(recheck_extras_after_admission(
                 &mut task,
                 keyed,
@@ -4592,19 +4594,23 @@ async fn run_node_with_admission(
     // ── Cache extras after the run (#179) ───────────────────────────
     // An input that changed while the program ran may or may not be what it
     // read, so neither key describes the output: it is kept, not cached.
-    let unkeyed = match keyed_extras.as_ref() {
+    let unkeyed = match keyed_extras.as_deref() {
         Some(keyed) => Box::pin(recheck_extras_after_run(&task, keyed)).await,
         None => None,
     };
-    if let Some(why) = &unkeyed {
-        log_unkeyed_output(&task, why, stored.is_some() && !cache_disabled);
-    }
+    let unkeyed = match unkeyed {
+        Some(why) => {
+            log_unkeyed_output(&task, &why, stored.is_some() && !cache_disabled);
+            true
+        }
+        None => false,
+    };
 
     // Cache insert — STRICTLY after the atomic promote (the load-bearing
     // FW-2 ordering: the resume oracle appears only once the output is
     // fully in place).
     let mut keep_slot: Option<String> = None;
-    if let Some(stored) = stored.filter(|_| !cache_disabled && unkeyed.is_none()) {
+    if let Some(stored) = stored.filter(|_| !cache_disabled && !unkeyed) {
         match env.cache.insert_stored(task.key, stored) {
             Ok(stored_id) => {
                 debug_assert_eq!(stored_id, content_id);
@@ -4644,7 +4650,7 @@ async fn run_node_with_admission(
     // extras included. When those no longer say what it read (#179), it
     // passes on its output's content hash instead, as a deterministic node
     // does, so a downstream entry is keyed by the bytes it consumed.
-    let logical = if task.stage.deterministic() || unkeyed.is_some() {
+    let logical = if task.stage.deterministic() || unkeyed {
         logical_hash
     } else {
         compute_logical_output_hash(
