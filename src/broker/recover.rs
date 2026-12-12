@@ -196,11 +196,16 @@ pub(crate) fn first_refusal(
 }
 
 /// Mark the job `job_id` (in `job_dir`) failed with `message`, and record
-/// why in its `recovery.json`.
+/// why in its `recovery.json`. Its run, when it has one that has not ended,
+/// ends `failed`.
 pub(crate) fn fail_job(job_id: &str, job_dir: &Path, message: &str) -> anyhow::Result<()> {
     write_record(job_dir, "fail", Some(message));
-    crate::jobs::write_state(job_id, JobState::Failed)
-        .with_context(|| format!("write Failed state for {job_id}"))
+    crate::run_record::finish_run(
+        job_id,
+        JobState::Failed,
+        &crate::run_record::OutcomeSrc::State,
+    )
+    .with_context(|| format!("write Failed state for {job_id}"))
 }
 
 /// Write `recovery.json` into `job_dir`. Best effort: a failure is logged.
@@ -1020,6 +1025,8 @@ mod tests {
             };
             let root = sandbox.dir.path().to_path_buf();
             sandbox.set("LAMU_TRAIN_JOBS_DIR", root.join("jobs").into_os_string());
+            // `fail_job` ends the job's run in the run ledger (EX-runrec).
+            sandbox.set("LAMU_TRAIN_DATA_DIR", root.join("data").into_os_string());
             sandbox.set(
                 "BLUT_ADMISSION_DIR",
                 root.join("admission").into_os_string(),

@@ -936,7 +936,67 @@ value that is neither a number nor one of the three strings.
 
 ### EX-runrec: run records
 
-To be written by EX-runrec.
+The engine writes `RunStarted` and `RunEnded` itself (D10), in `src/run_record.rs`.
+Nothing else in the run ledger changed: no new kind, and every new field is optional
+(D5). GOLD's `run_ledger_v1.jsonl` and `help_plan_run.txt` are unchanged.
+
+**Which launches write them**
+
+| Launch | `RunStarted`, `RunEnded` | `trial.json` |
+|---|---|---|
+| `recipe run` (any launcher, sweep combos included), `plan run`, `hpo run` | yes | no |
+| run facts with role `train` | yes | yes |
+| run facts with role `eval` or `champion_eval` | no | yes, with the role |
+| a preflight's smoke run (`run_facts.preflight`) | no | no |
+| a bare `blut run`, `recipe declare --run` | no | no |
+| `plan resume` | when the first launch wrote a `RunStarted` | kept |
+
+A launch is a run when its run facts carry an intent (`recipe run` and `plan run` set
+`--intent`, `probe` by default; `hpo run` sets `probe`) or the role `train`.
+`--intent smoke|probe|campaign` is hidden until REL (D8).
+
+**What a record holds**
+
+| Field | From |
+|---|---|
+| `run_uid` | the job id; `<job>~a<n>` for the `n`th attempt of `plan resume`, with `parent_run_uid = <job>` and `attempt = n` |
+| `experiment` | the run facts', else `--experiment`. A recipe's default label (its own name) is not recorded |
+| `identity.config_fingerprint` | the run facts', else `arm_fingerprint(recipe, resolved args, keys)`, where the keys are the recipe's `seed_arg` and `run_arg` (`Registry::experiment_hints`), else `seed`. Replicates of a plain run group in `ledger compare` |
+| `seed` | the run facts', else the integer at the first key in the args |
+| `identity.git_sha`, `code_identity`, `started_unix` | the job's launch provenance |
+| `datasets` | the `dataset://` handles the recipe's args resolved (its `RecipeMarker`) |
+| `host`, `arm`, `trial`, `track` | this host's name; the run facts |
+| `outcome` | done is `completed`, cancelled `killed`; a failure is `oom` (`StageError::OutOfMemory`, or a failure code with `OOM` as a word, such as `E_OOM`), `diverged` (`StageError::Diverged`) or `failed` |
+| `tier` | `run_ledger::classify(intent, duration, None)`: no recipe declares a bar yet |
+| `metrics` | `framework::track::summary_values` (empty until EX-track-store), else the final value of each metric the nodes reported (`step = -1`, the largest across nodes; for an HPO search, the best trial's nodes). Non-finite values are left out |
+
+**Ending a run once.** `run_record::finish_run(job, state, src)` is the only terminal
+state write in `cli/recipe.rs`, `cli/mod.rs`, `cli/plan_resume_spec.rs`,
+`cli/k8s_run.rs`, `cli/hpo.rs`, `jobs.rs` (`cancel_job`) and `broker/recover.rs`
+(`fail_job`). It appends `RunEnded` before it writes the state, under the ledger's lock
+and only when the run started and has not ended, so a launcher and a racing `blut
+cancel` record one end. A ledger that cannot be written is reported on stderr and
+never fails the job. The gate in `tests/run_record.rs` lexes those files (comments
+and literals blanked, `#[cfg(test)]` items removed) and fails on any other terminal
+`write_state`; its self-test plants drift on temp copies.
+
+**Resume.** Once a resume holds its admission and lock, `run_record::resume_run` ends
+the attempt before it if nothing did (its driver died with the machine: in the job's
+terminal state, else `failed`), counts the attempt in `<job>/run_attempt`, writes the
+attempt's `RunStarted` when the first launch was a run, and returns the variables
+installed with `ExecCtx::with_run_env`: `BLUT_RUN_UID=<job>~a<n>`, `BLUT_JOB_ID=<job>`,
+and the trial's from `trial.json`. Both resume paths do this, the recipe-marker one
+and `plan_resume_spec::resume`. Who ends a run reads the attempt from the same file.
+
+**Not yet.**
+
+- `trial.json` of an eval job has no `subject`: `RunFacts` has no field for it, and
+  `run_facts.rs` is frozen. An `FND-add` pull request that adds `subject` to
+  `RunFacts` and passes it in `RunFacts::marker` is needed before EX-driver; the
+  launch writes whatever `marker()` returns, so nothing here changes then.
+- `plan run` does not resolve registry handles (only `recipe declare` calls
+  `resolve_plan_spec_registry_args`), so a PlanSpec run records no datasets.
+- The variables of a first launch come with EX-launch.
 
 ### EX-alias-core: aliases
 

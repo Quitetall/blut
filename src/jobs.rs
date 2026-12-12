@@ -807,7 +807,12 @@ pub async fn cancel_job(job_id: &str, grace: std::time::Duration) -> Result<()> 
         crate::config::k8s_cluster::cancel_recorded(&dir)
             .map_err(|e| TrainError::other(format!("cancel {job_id}: delete its BlutPlan: {e}")))?;
     }
-    let _ = write_state(job_id, JobState::Cancelled);
+    // The run ends here unless its driver already ended it (EX-runrec).
+    let _ = crate::run_record::finish_run(
+        job_id,
+        JobState::Cancelled,
+        &crate::run_record::OutcomeSrc::State,
+    );
     let _ = clear_pid(job_id);
     let _ = clear_driver(job_id);
     // After everything is stopped, so no node waiting at its pause gate can

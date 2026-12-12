@@ -152,6 +152,16 @@ pub(super) enum RecipeCommand {
         /// Experiment/campaign name for lineage grouping. Defaults to the recipe.
         #[arg(long)]
         experiment: Option<String>,
+        /// Why the run is launched, as the run ledger records it: `smoke`,
+        /// `probe` or `campaign`. A campaign is kept by `ledger gc`. Hidden
+        /// until the release (D8).
+        #[arg(
+            long,
+            hide = true,
+            default_value = "probe",
+            value_parser = crate::run_record::parse_intent
+        )]
+        intent: crate::run_ledger::Intent,
         #[command(flatten)]
         mesh: super::mesh_launch::MeshArgs,
     },
@@ -434,6 +444,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Registry, cmd: RecipeComm
             launcher,
             tenant,
             experiment,
+            intent,
             mesh: mesh_args,
         } => {
             // #3 distributed: parse placement up front so a typo fails the run
@@ -481,6 +492,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Registry, cmd: RecipeComm
                         tenant_is_default: tenant.is_default(),
                         experiment: experiment.is_some(),
                     },
+                    intent,
                 )
                 .await;
             }
@@ -526,6 +538,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Registry, cmd: RecipeComm
                         sync_io,
                         tenant,
                         experiment,
+                        intent,
                     )
                     .await?;
                 } else {
@@ -564,6 +577,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Registry, cmd: RecipeComm
                         sync_io,
                         tenant,
                         experiment,
+                        intent,
                     )
                     .await?;
                 }
@@ -640,6 +654,8 @@ pub(super) async fn run_one_recipe(
     tenant: crate::tenant::Tenant,
     // ADR 0090: explicit experiment/campaign key; recipe name when absent.
     experiment: Option<String>,
+    // EX-runrec: why the run was launched, for the run ledger (`--intent`).
+    intent: crate::run_ledger::Intent,
 ) -> Result<String> {
     let source_args = args.clone();
     let (args, resolved_handles) =
@@ -660,6 +676,7 @@ pub(super) async fn run_one_recipe(
         tenant,
         experiment,
         None,
+        intent,
     )
     .await
     .map(|(job_id, _, _)| job_id)
@@ -814,6 +831,7 @@ async fn run_one_recipe_resolved(
     tenant: crate::tenant::Tenant,
     experiment: Option<String>,
     partition: Option<blut_types::partition::PartitionKey>,
+    intent: crate::run_ledger::Intent,
 ) -> Result<(String, serde_json::Value, String)> {
     let r = reg
         .find(name)
@@ -851,7 +869,10 @@ async fn run_one_recipe_resolved(
         sync_io,
         tenant,
         experiment,
-        super::launch_options::LaunchOptions::default().resolve()?,
+        // A `recipe run` records its run (D10).
+        super::launch_options::LaunchOptions::default()
+            .with_run_facts(crate::run_record::surface_facts(reg, name, intent))
+            .resolve()?,
     )
     .await
     .map(|job_id| (job_id, persisted_args, input_fingerprint))
@@ -1176,6 +1197,7 @@ impl PreparedRecipeLaunch {
         // URI, which is not a valid experiment name, and failed after the job
         // directory existed but before its state did: `blut jobs` then listed a
         // job that read as `running` forever.
+        let run_experiment = experiment.clone();
         let experiment = experiment.unwrap_or_else(|| experiment_label(&name));
         if !crate::experiment_registry::is_safe_experiment_name(&experiment) {
             return Err(anyhow!(
@@ -1185,8 +1207,19 @@ impl PreparedRecipeLaunch {
         let materialized_job_dir = crate::paths::job_dir(&job_id)?;
         debug_assert_eq!(materialized_job_dir, job_dir);
         let markerless = marker.is_none();
-        if let Err(error) = persist_launch_records(&job_id, &job_dir, &tenant, &experiment, marker)
-        {
+        let run = crate::run_record::LaunchFacts {
+            recipe: &name,
+            args: plan.recipe_args(),
+            experiment: run_experiment.as_deref(),
+            run_facts: launch.run_facts.as_ref(),
+            handles: None,
+        };
+        let persisted =
+            persist_launch_records(&job_id, &job_dir, &tenant, &experiment, marker, run);
+        // Not held across the awaits below: this future is moved through
+        // several frames of every launch.
+        drop(run_experiment);
+        if let Err(error) = persisted {
             // Nothing ran: remove the partial job rather than leave one behind.
             let _ = std::fs::remove_dir_all(&job_dir);
             return Err(error);
@@ -1196,7 +1229,11 @@ impl PreparedRecipeLaunch {
         if let Some(cloud) = &cloud
             && let Err(error) = cloud.record(&job_dir)
         {
-            let _ = crate::jobs::write_state(&job_id, JobState::Failed);
+            let _ = crate::run_record::finish_run(
+                &job_id,
+                JobState::Failed,
+                &crate::run_record::OutcomeSrc::State,
+            );
             return Err(error);
         }
 
@@ -1214,7 +1251,11 @@ impl PreparedRecipeLaunch {
         // child as seen even if the parent died before appending `.seen`.
         if let Err(error) = crate::trigger::acknowledge_admission_from_env(&job_id) {
             crate::python_kill::unbind_current_job();
-            if let Err(state_error) = crate::jobs::write_state(&job_id, JobState::Failed) {
+            if let Err(state_error) = crate::run_record::finish_run(
+                &job_id,
+                JobState::Failed,
+                &crate::run_record::OutcomeSrc::State,
+            ) {
                 tracing::warn!("write Failed state for {job_id}: {state_error}");
             }
             return Err(anyhow!(
@@ -1267,8 +1308,12 @@ impl PreparedRecipeLaunch {
         crate::python_kill::unbind_current_job();
         match result {
             Ok(result) => {
-                crate::jobs::write_state(&job_id, JobState::Done)
-                    .with_context(|| format!("write Done state for {job_id}"))?;
+                crate::run_record::finish_run(
+                    &job_id,
+                    JobState::Done,
+                    &crate::run_record::OutcomeSrc::State,
+                )
+                .with_context(|| format!("write Done state for {job_id}"))?;
                 eprintln!(
                     "done — {} ingredients, {} cache hits, {} misses, elapsed {:?}",
                     result.n_stages, result.n_cache_hits, result.n_cache_misses, result.elapsed
@@ -1308,7 +1353,11 @@ impl PreparedRecipeLaunch {
             }
             Err(error) => {
                 let (state, outcome) = terminal_for_error(&error);
-                if let Err(state_error) = crate::jobs::write_state(&job_id, state) {
+                if let Err(state_error) = crate::run_record::finish_run(
+                    &job_id,
+                    state,
+                    &crate::run_record::OutcomeSrc::Plan(&error),
+                ) {
                     tracing::warn!("write {outcome} state for {job_id}: {state_error}");
                 }
                 if let Err(index_error) = crate::lineage_db::ingest_job(&job_id, &name, outcome) {
@@ -1367,13 +1416,20 @@ fn experiment_label(name: &str) -> String {
 
 /// Write a starting job's records: tenant, experiment, launch provenance, the
 /// resume marker (registry recipes only — a declared plan has no recipe to
-/// re-compile on resume), and finally `state = running`.
+/// re-compile on resume), `trial.json` when the run facts name a trial (any
+/// role, never a preflight), `state = running`, and last the run ledger's
+/// `RunStarted` when the launch is a run ([`crate::run_record::start_run`]).
+///
+/// `run` says what the launch knows about its run. The arguments its config
+/// fingerprint is taken over, and its datasets, come from `marker` when there
+/// is one.
 fn persist_launch_records(
     job_id: &str,
     job_dir: &std::path::Path,
     tenant: &crate::tenant::Tenant,
     experiment: &str,
     marker: Option<RecipeMarker>,
+    run: crate::run_record::LaunchFacts<'_>,
 ) -> Result<()> {
     crate::jobs::write_tenant(job_id, tenant)
         .with_context(|| format!("persist tenant for {job_id}"))?;
@@ -1381,11 +1437,23 @@ fn persist_launch_records(
         .with_context(|| format!("persist experiment for {job_id}"))?;
     crate::jobs::write_provenance(job_id, crate::lineage_db::git_head_sha())
         .with_context(|| format!("persist provenance for {job_id}"))?;
-    if let Some(marker) = marker {
+    if let Some(marker) = &marker {
         marker.write_to(job_dir)?;
     }
+    if let Some(trial) = run.run_facts.and_then(|facts| facts.marker(tenant)) {
+        crate::exp::marker::write_trial_marker(job_dir, &trial)
+            .with_context(|| format!("write the trial marker of {job_id}"))?;
+    }
     crate::jobs::write_state(job_id, JobState::Running)
-        .with_context(|| format!("write Running state for {job_id}"))
+        .with_context(|| format!("write Running state for {job_id}"))?;
+    let run = crate::run_record::LaunchFacts {
+        args: marker.as_ref().map_or(run.args, |m| &m.args),
+        handles: marker.as_ref().map(|m| &m.resolved_handles),
+        ..run
+    };
+    crate::run_record::start_run(job_id, tenant, &run)
+        .with_context(|| format!("record the start of {job_id} in the run ledger"))?;
+    Ok(())
 }
 
 /// Backstop: every local launch passes through `prepare_compiled_plan_launch`.
@@ -2051,6 +2119,8 @@ pub(super) async fn run_recipe_sweep(
     tenant: crate::tenant::Tenant,
     // ADR 0090: one campaign key shared by every sweep combo.
     experiment: Option<String>,
+    // EX-runrec: why each combo's run was launched (`--intent`).
+    intent: crate::run_ledger::Intent,
 ) -> Result<()> {
     // Fail on a bad recipe name before composing anything.
     if reg.find(name).is_none() {
@@ -2154,6 +2224,7 @@ pub(super) async fn run_recipe_sweep(
             sync_io,
             tenant.clone(),
             experiment.clone(),
+            intent,
         )
         .await
         {
