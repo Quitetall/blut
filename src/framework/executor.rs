@@ -3106,6 +3106,79 @@ fn cache_disabled_for(task: &NodeTask) -> bool {
         || !task.stage.cacheable_erased(&task.args)
 }
 
+/// What resolving a node's extras again after admission found (#179).
+enum AdmittedExtras {
+    /// Nothing changed; the node keeps its key.
+    Same,
+    /// Something changed; the node has its new key and missed the cache.
+    Rekeyed,
+    /// Something changed and the new key is a cache hit, served.
+    Hit(Box<NodeOutcome>),
+}
+
+/// Resolve `task`'s extras again once it is admitted, just before its
+/// program starts. On a change `task` takes the new key and looks the cache
+/// up again. Kept out of `run_node_with_admission` so its temporaries are
+/// not part of that function's (large) frame.
+async fn recheck_extras_after_admission(
+    task: &mut NodeTask,
+    keyed: &mut KeyedExtras,
+    env: &NodeEnv,
+    final_stage_dir: &std::path::Path,
+) -> Result<AdmittedExtras, NodeFailure> {
+    let extras = Box::pin(resolve_cache_extras(task))
+        .await
+        .map_err(NodeFailure::Other)?;
+    if extras == keyed.extras {
+        return Ok(AdmittedExtras::Same);
+    }
+    tracing::info!(
+        "{} (node {}): {} changed while it waited; looking it up again under its new key",
+        task.stage.name(),
+        task.node_idx,
+        changed_extras(&keyed.extras, &extras)
+    );
+    keyed.key(task, extras);
+    if !(env.bypass_cache || cache_disabled_for(task))
+        && let Some(hit) = Box::pin(lookup_cache_hit(task, env, final_stage_dir)).await?
+        && let Some(outcome) = Box::pin(serve_cache_hit(task, env, hit, final_stage_dir)).await
+    {
+        return Ok(AdmittedExtras::Hit(Box::new(outcome)));
+    }
+    Ok(AdmittedExtras::Rekeyed)
+}
+
+/// Resolve `task`'s extras once its program has ended: why its output must
+/// not be cached under its key, or `None` when nothing changed. An input
+/// that changed while the program ran may or may not be what it read, so
+/// neither key describes the output.
+async fn recheck_extras_after_run(task: &NodeTask, keyed: &KeyedExtras) -> Option<String> {
+    match Box::pin(resolve_cache_extras(task)).await {
+        Ok(extras) if extras == keyed.extras => None,
+        Ok(extras) => Some(format!(
+            "{} changed while it ran",
+            changed_extras(&keyed.extras, &extras)
+        )),
+        Err(error) => Some(format!(
+            "its cache extras could not be resolved after the run ({error})"
+        )),
+    }
+}
+
+/// Say that `task`'s output is not cached because of `why`: a warning when
+/// it would otherwise have been, info when it never would have been (only
+/// downstream identity changes then).
+fn log_unkeyed_output(task: &NodeTask, why: &str, would_cache: bool) {
+    let (stage_name, idx) = (task.stage.name(), task.node_idx);
+    if would_cache {
+        tracing::warn!("{stage_name} (node {idx}): {why}; its output is kept but not cached");
+    } else {
+        tracing::info!(
+            "{stage_name} (node {idx}): {why}; downstream nodes key on its output's content"
+        );
+    }
+}
+
 /// Point an attempt's execution request at `task`'s current key.
 fn rekey_request(request: &mut ExecutionRequest, task: &NodeTask) {
     request.invocation_key = task.key;
@@ -3247,7 +3320,7 @@ async fn run_node_with_admission(
     let mut keyed_extras = None;
     if task.stage.resolves_cache_extras() {
         task.prepared_cache_hit = None;
-        let extras = resolve_cache_extras(&task)
+        let extras = Box::pin(resolve_cache_extras(&task))
             .await
             .map_err(NodeFailure::Other)?;
         let mut keyed = KeyedExtras::new(&task);
@@ -3267,10 +3340,10 @@ async fn run_node_with_admission(
     } else if let Some(hit) = task.prepared_cache_hit.take() {
         Some(hit)
     } else {
-        lookup_cache_hit(&task, &env, &final_stage_dir).await?
+        Box::pin(lookup_cache_hit(&task, &env, &final_stage_dir)).await?
     };
     if let Some(hit) = cache_hit
-        && let Some(outcome) = serve_cache_hit(&task, &env, hit, &final_stage_dir).await
+        && let Some(outcome) = Box::pin(serve_cache_hit(&task, &env, hit, &final_stage_dir)).await
     {
         return Ok(outcome);
     }
@@ -3861,59 +3934,50 @@ async fn run_node_with_admission(
         // node takes the new key and looks the cache up again, and a hit
         // gives the lease back and skips the run.
         if let Some(keyed) = keyed_extras.as_mut() {
-            let extras = match resolve_cache_extras(&task).await {
-                Ok(extras) => extras,
-                Err(error) => {
+            match Box::pin(recheck_extras_after_admission(
+                &mut task,
+                keyed,
+                &env,
+                &final_stage_dir,
+            ))
+            .await
+            {
+                Err(failure) => {
                     let _ = std::fs::remove_dir_all(&tmp_stage_dir);
-                    return Err(NodeFailure::Other(error));
+                    return Err(failure);
                 }
-            };
-            if extras != keyed.extras {
-                tracing::info!(
-                    "{stage_name} (node {idx}): {} changed while it waited; looking it up \
-                     again under its new key",
-                    changed_extras(&keyed.extras, &extras)
-                );
-                keyed.key(&mut task, extras);
-                cache_disabled = cache_disabled_for(&task);
-                if !(env.bypass_cache || cache_disabled) {
-                    let hit = lookup_cache_hit(&task, &env, &final_stage_dir)
-                        .await
-                        .inspect_err(|_| {
-                            let _ = std::fs::remove_dir_all(&tmp_stage_dir);
-                        })?;
-                    if let Some(hit) = hit
-                        && let Some(outcome) =
-                            serve_cache_hit(&task, &env, hit, &final_stage_dir).await
-                    {
-                        let _ = std::fs::remove_dir_all(&tmp_stage_dir);
-                        return Ok(outcome);
+                Ok(AdmittedExtras::Hit(outcome)) => {
+                    let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+                    return Ok(*outcome);
+                }
+                Ok(AdmittedExtras::Same) => {}
+                Ok(AdmittedExtras::Rekeyed) => {
+                    cache_disabled = cache_disabled_for(&task);
+                    stage_ctx.cache_key = task.key;
+                    if let Some(request) = local_request.as_mut() {
+                        rekey_request(request, &task);
                     }
-                }
-                stage_ctx.cache_key = task.key;
-                if let Some(request) = local_request.as_mut() {
-                    rekey_request(request, &task);
-                }
-                #[cfg(feature = "p2p")]
-                if let Some(request) = remote_request.as_mut() {
-                    rekey_request(request, &task);
-                }
-                // The slot is keyed too: checkpoints of the new content go
-                // under the new key.
-                if wants_slot && !is_remote {
-                    slot_lease = None;
-                    match prepare_checkpoint_slot(
-                        &env,
-                        &task,
-                        &stage_name,
-                        idx,
-                        attempt,
-                        &mut slot_lease,
-                    ) {
-                        Ok(slot) => stage_ctx.checkpoint = slot,
-                        Err(detail) => {
-                            let _ = std::fs::remove_dir_all(&tmp_stage_dir);
-                            return Err(checkpoint_busy(&env, idx, stage_name, detail));
+                    #[cfg(feature = "p2p")]
+                    if let Some(request) = remote_request.as_mut() {
+                        rekey_request(request, &task);
+                    }
+                    // The slot is keyed too: checkpoints of the new content go
+                    // under the new key.
+                    if wants_slot && !is_remote {
+                        slot_lease = None;
+                        match prepare_checkpoint_slot(
+                            &env,
+                            &task,
+                            &stage_name,
+                            idx,
+                            attempt,
+                            &mut slot_lease,
+                        ) {
+                            Ok(slot) => stage_ctx.checkpoint = slot,
+                            Err(detail) => {
+                                let _ = std::fs::remove_dir_all(&tmp_stage_dir);
+                                return Err(checkpoint_busy(&env, idx, stage_name, detail));
+                            }
                         }
                     }
                 }
@@ -4529,27 +4593,11 @@ async fn run_node_with_admission(
     // An input that changed while the program ran may or may not be what it
     // read, so neither key describes the output: it is kept, not cached.
     let unkeyed = match keyed_extras.as_ref() {
-        Some(keyed) => match resolve_cache_extras(&task).await {
-            Ok(extras) if extras == keyed.extras => None,
-            Ok(extras) => Some(format!(
-                "{} changed while it ran",
-                changed_extras(&keyed.extras, &extras)
-            )),
-            Err(error) => Some(format!(
-                "its cache extras could not be resolved after the run ({error})"
-            )),
-        },
+        Some(keyed) => Box::pin(recheck_extras_after_run(&task, keyed)).await,
         None => None,
     };
-    match &unkeyed {
-        Some(why) if stored.is_some() && !cache_disabled => {
-            tracing::warn!("{stage_name} (node {idx}): {why}; its output is kept but not cached");
-        }
-        // Never cached anyway: only downstream identity changes (below).
-        Some(why) => tracing::info!(
-            "{stage_name} (node {idx}): {why}; downstream nodes key on its output's content"
-        ),
-        None => {}
+    if let Some(why) = &unkeyed {
+        log_unkeyed_output(&task, why, stored.is_some() && !cache_disabled);
     }
 
     // Cache insert — STRICTLY after the atomic promote (the load-bearing
