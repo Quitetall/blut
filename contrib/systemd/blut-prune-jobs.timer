@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Brian Lam
+#
+# Runs blut-prune-jobs.service every 6 hours (docs/HOST_SCHEDULING.md,
+# S5-retention). Installing it enables nothing; the owner enables it:
+# systemctl --user enable --now blut-prune-jobs.timer
+
+[Unit]
+Description=blut: prune retained job directories every 6 hours
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+Unit=blut-prune-jobs.service
+
+[Install]
+WantedBy=timers.target
