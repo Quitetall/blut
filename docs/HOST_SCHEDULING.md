@@ -1027,10 +1027,165 @@ ticket reserves nothing.
 
 <!-- S3-easy:begin -->
 ### S3-easy
+
+`[queue] backfill = "easy"`: EASY backfill, with `reserve_depth`
+reservations (default 1). Conservative backfill stays the default. Under
+easy, a node behind unheld tickets may start now when it does not delay the
+tickets ahead that EASY protects, judged by how long each node may run.
+
+**Bounds.** A node's bound is its declared hard timeout (`task.timeout.hard`,
+which the executor files as `timeout_ms`), else the p80 of its estimate
+(S3-sched), else unknown. `[queue] unknown_estimate` is never a bound. EX
+trials declare a hard timeout (the trial contract above), so their timeout,
+not their p80, is what bounds them.
+
+**The decision** (`broker::backfill`; `decide` asks it only when the node
+fits now and unheld tickets are ahead of it):
+
+1. An availability profile from now on. Each live lease holds its needs
+   until `admitted + bound`. A lease with an unknown bound, with no
+   admission time (use outside the ledger, such as a legacy `heavy` slot) or
+   with its bound already passed holds them for good.
+2. The unheld tickets ahead, in queue order:
+   - one that can start now (it fits from now for its whole bound, beside
+     everything placed before it) is placed from now, since it starts at its
+     own next poll;
+   - one that cannot is reserved at its shadow time, the earliest time it
+     fits for its whole bound, when it starves (`broker::starvation`) or is
+     among the first `reserve_depth` that cannot start now. The others are
+     not protected;
+   - one with no shadow time, because an unknown end is in its way, is held
+     for from now on, for good, whatever the depth: conservative backfill
+     for that ticket.
+3. The node starts when it fits from now for its own bound beside all of
+   that. For each reservation at `S`: it ends by `S` (`now + bound ≤ S`), or
+   it fits in what is spare at `S`. A node with an unknown bound has only
+   the second way.
+
+A hold reads as conservative's: `held by queue.order - behind N
+higher-priority node(s)`. With every bound unknown nothing ever ends, every
+ticket ahead is placed or held for from now, and easy decides exactly as
+conservative does. `blut queue estimate` simulates tickets and leases
+without bounds until S3-sim gives them theirs, so its forecast under easy is
+the conservative one.
+
+**The weaker guarantee.** Conservative backfill never delays a ticket ahead,
+whatever the run times. Easy promises less:
+
+- It keeps only the protected tickets: the starving ones and the first
+  `reserve_depth` that cannot start now. A ticket beyond the depth can be
+  passed by backfilled nodes until it moves up into the depth.
+- A protected ticket starts by its shadow time only if every lease and
+  reservation ahead of it ends by its bound. A p80 is passed one run in five
+  by design. A hard timeout is passed by the time a node is paused or frozen
+  (its timeout does not count that time) and by the time it takes to stop.
+  Where an end is unknown, the ticket is held for conservatively instead.
+- With exact bounds (every node runs exactly its bound), every protected
+  ticket starts when the plan made before any backfill said, and the head of
+  the queue starts exactly when it would with backfill off.
+
+So under easy the starvation bound of S3-wspt-cp grows by the time
+backfilled leases overrun their bounds.
+
+**`backfill_overrun`.** When a backfilled lease (`LeaseRelease.backfilled`)
+is released after holding its needs longer than its bound (its timeout,
+else its p80), the release hook writes one record to `events.jsonl`:
+
+```json
+{"at_ms": 1765400002500, "event": "backfill_overrun", "job_id": "J", "node_idx": 0,
+ "lease_id": "L", "class": "batch", "held_ms": 2500, "bound": "timeout",
+ "bound_ms": 2000, "overrun_ms": 500}
+```
+
+`held_ms` is wall-clock time from admission to release, pauses included,
+because the reservations behind the lease count wall-clock time. A lease
+without a bound, or not backfilled, records nothing. Conservative backfill
+marks its leases backfilled too, and their overruns are recorded the same
+way; they delay nobody, since conservative relies on no bound.
+
+**Tests.** In `src/broker/backfill.rs`, because the queue policy's types are
+crate-internal:
+
+- with oracle bounds, a simulation over the real `queue_order` and `decide`:
+  every protected ticket starts exactly when the plan made before any
+  backfill said, and the head starts exactly as with backfill off. This
+  runs under fifo, wspt and critical_path, whose order holds still as time
+  passes; under `pack` the order itself moves as leases end;
+- never over-committing under easy for fifo, wspt, critical_path and pack,
+  with leases that end, overrun or never end;
+- with every bound unknown, easy and conservative give the same decision for
+  every ticket;
+- every starving ticket ahead is protected (checked against
+  `starvation::is_starving`), and at most `reserve_depth` others get a
+  shadow time;
+- table cases: a declared timeout bounds a node, not its p80; a lease ends
+  at its timeout; an unknown bound has only the spare path; unknown and
+  passed lease ends degrade to conservative; the depth; a starving ticket
+  beyond it; `backfill_overrun` only for a backfilled lease past its bound.
+
+`tests/queue_backfill.rs` runs it through the ledger: easy is accepted where
+the ledger loads it; a node with a 5 ms timeout starts ahead of a
+reservation that one with an hour's timeout (and a 5 ms p80) may not pass;
+conservative holds the same node; and the backfilled lease's release writes
+`backfill_overrun`.
 <!-- S3-easy:end -->
 
 <!-- S3-supersede:begin -->
 ### S3-supersede
+
+A launch tagged `--supersede KEY [--supersede-ref REF] [--generation N]`
+replaces the live work of earlier generations of the same key on the same
+ref. It is off by default:
+
+```toml
+[queue.supersede]
+mode = "enforce"              # off (default) | report | enforce
+classes = ["ci"]              # the classes it applies to (default ["ci"])
+cancel_running = true         # also cancel running victims (default true)
+protect = ["refs/heads/main"] # ref globs never superseded; required for enforce
+```
+
+**Victims.** A live job is a victim of a new launch when one of its
+tickets, leases or (for a job with neither) its `launch.json` carries a tag
+with an equal key, an equal `ref_name` and a smaller generation, it is in one
+of `classes`, it is not nested under a lease (a nested launch goes with its
+parent), and no `protect` glob (`*` any run, `?` any one character) matches
+its `ref_name`. Equal generations (reruns) never supersede each other.
+`protect` matches the ref, never the key. The ref is compared even though
+`supersede_key` puts it in the key: GitHub's `run_number` grows per workflow
+across all branches, so a caller-made key without the ref would otherwise
+let a push to one branch cancel another. Finished jobs and entries of an
+earlier boot are never victims. The engine never reads `GITHUB_*`, and EX
+trials never carry a tag.
+
+**When.** At launch, with the ledger active (`broker.toml` present), before
+anything is written for the new job:
+
+1. `broker::supersede::mark` runs under `ledger.lock`. `report` writes one
+   `supersede` event per victim to `events.jsonl` and nothing else.
+   `enforce` also writes `superseded/<job>.json` under the admission state
+   directory for each victim it cancels, and returns them. With
+   `cancel_running = false` a running victim (one holding a lease, or a job
+   that runs between nodes) is only reported (`cancelled: false`).
+2. `broker::supersede::cancel_victims` runs on the launch's runtime after the
+   lock is released. For each victim it records
+   `cancel_origin.json = {origin: "supersede", by_job}`, then calls
+   `jobs::cancel_job`, which SIGTERMs the driver and stops the systemd units,
+   cgroup leaves and Slurm jobs its stages left behind, including those of a
+   driver that was SIGKILLed. blut-gha reads the origin and never re-tickets
+   the job.
+3. Each poll of a waiting ticket calls `broker::supersede::check`: a ticket
+   whose job has a marker is withdrawn, and its node is refused with
+   `host ledger: superseded: ...`. A waiting victim therefore never starts,
+   even if its driver outlives the cancel.
+
+The event: `{at_ms, event: "supersede", mode, job_id, by_job, key, ref_name,
+generation, by_generation, running, cancelled}`. Markers older than 7 days
+are removed by the next `mark`. `broker::supersede::victims` is the same
+selection as a pure function over `QueueEntry`s (none when `mode = "off"`),
+for blut-gha's poller and the simulator.
+
+Failures are logged and never refuse the new launch.
 <!-- S3-supersede:end -->
 
 <!-- S3-after:begin -->
