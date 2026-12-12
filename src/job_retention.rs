@@ -857,9 +857,10 @@ mod tests {
         assert_eq!(pruned_record_in(dir, "b"), Some(record("b", 2)));
         assert_eq!(pruned_record_in(dir, "c"), None);
 
-        // A full log moves to `.1`, which is still searched.
+        // A full log moves to `.1`, which is still searched. (`write`, not
+        // `append`: Windows refuses set_len on an append-only handle.)
         std::fs::OpenOptions::new()
-            .append(true)
+            .write(true)
             .open(dir.join(LOG_FILE))
             .unwrap()
             .set_len(LOG_ROTATE_BYTES)
