@@ -1,0 +1,6 @@
+#!/bin/sh
+# One-off builds and tests (incremental off, fast system disk, 2 slots). Usage: oneoff CMD [ARGS...]
+# Rules: ~/.local/build/README.md. For active development use priority-build (incremental on).
+export CARGO_BUILD_BUILD_DIR="$HOME/.local/build/cargo/{workspace-path-hash}"
+export TMPDIR=/tmp
+HEAVY_POOL=oneoff HEAVY_INCREMENTAL=0 exec "$HOME/.local/bin/heavy" "$@"
