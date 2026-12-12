@@ -386,15 +386,24 @@ fn events_record_admit_hold_and_release() {
     assert_eq!(
         kinds,
         [
+            ("file", "a"),
             ("admit", "a"),
+            ("file", "b"),
             ("hold", "b"),
             ("release", "a"),
             ("admit", "b"),
             ("release", "b")
         ],
-        "one hold record per change of the hold set"
+        "one file record per ticket, one hold record per change of the hold set"
     );
-    assert_eq!(events[1]["holds"][0]["rule"], "capacity.cpu");
+    assert_eq!(events[3]["holds"][0]["rule"], "capacity.cpu");
+    assert!(
+        events[0]["ticket"]
+            .as_str()
+            .is_some_and(|t| t.ends_with("-a-0")),
+        "{events:?}"
+    );
+    assert_eq!(events[2]["class"], "batch");
 }
 
 /// Run the CLI in this process (its output goes to the test's stdout).
