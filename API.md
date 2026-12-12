@@ -1357,6 +1357,18 @@ adds to its own block.
 | `$BLUT_SYSFS_ROOT` | Test seam: stands for `/sys`, in `blut host show` only |
 <!-- S1b-host-show:end -->
 
+<!-- S1c-host-setup:begin -->
+### S1c-host-setup: `blut host setup`
+
+| Item | Role |
+|---|---|
+| `blut host setup [--apply\|--undo] [--json]` (hidden) | Dry run by default: the plan of user-manager drop-ins `<unit>.d/50-blut-host.conf` for `[protect]`, with diffs, inert-control warnings, the printed-only root layer and `plan sha256:`. `--apply` and `--undo` need `yes` typed at a terminal; off a terminal exit 2, nothing written |
+| `[protect."<unit>.slice"]` | `config::broker::protect::ProtectConfig`: user-manager slices only, properties from `protect::PROPERTIES`; `CPUQuota`, `AllowedCPUs` and non-slice units refused at parse |
+| `blut.host-setup-plan/v1` | The `--json` plan (docs/HOST_SCHEDULING.md, S1c-host-setup) |
+| `blut.host-setup/v1` | `$XDG_STATE_HOME/blut/host-setup.json`: what `--apply` wrote, read by `--undo` and by `host show` |
+| `setup.drift`, `setup.missing` (error), `setup.applied`, `setup.unreadable` | `blut host show` findings for the recorded drop-ins |
+<!-- S1c-host-setup:end -->
+
 <!-- S2a-readings-rules:begin -->
 ### S2a: readings and rule filters
 

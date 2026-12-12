@@ -1,0 +1,87 @@
+/home/owner/.config/systemd/user/app.slice.d/50-blut-host.conf (create)
+  PROPERTY              BEFORE  AFTER
+  MemoryLow             0       4G
+  IOWeight              -       200
+  ManagedOOMPreference  none    avoid
+  --- /dev/null
+  +++ b/home/owner/.config/systemd/user/app.slice.d/50-blut-host.conf
+  @@ -0,0 +1,9 @@
+  +# Written by `blut host setup` for app.slice (docs/HOST_SCHEDULING.md, S1c-host-setup).
+  +# The policy is README-ci.md beside the user units: CPU policy is CPUWeight,
+  +# never CPUQuota or AllowedCPUs. Change [protect] in broker.toml, not this file:
+  +# `blut host show` reports an edit here as drift.
+  +# Undo: blut host setup --undo
+  +[Slice]
+  +MemoryLow=4G
+  +IOWeight=200
+  +ManagedOOMPreference=avoid
+
+/home/owner/.config/systemd/user/background.slice.d/50-blut-host.conf (create)
+  PROPERTY   BEFORE  AFTER
+  CPUWeight  30      30
+  IOWeight   -       50
+  --- /dev/null
+  +++ b/home/owner/.config/systemd/user/background.slice.d/50-blut-host.conf
+  @@ -0,0 +1,8 @@
+  +# Written by `blut host setup` for background.slice (docs/HOST_SCHEDULING.md, S1c-host-setup).
+  +# The policy is README-ci.md beside the user units: CPU policy is CPUWeight,
+  +# never CPUQuota or AllowedCPUs. Change [protect] in broker.toml, not this file:
+  +# `blut host show` reports an edit here as drift.
+  +# Undo: blut host setup --undo
+  +[Slice]
+  +CPUWeight=30
+  +IOWeight=50
+
+/home/owner/.config/systemd/user/session.slice.d/50-blut-host.conf (create)
+  PROPERTY                  BEFORE  AFTER
+  MemoryLow                 0       8G
+  IOWeight                  -       200
+  IODeviceLatencyTargetSec  ?       /dev/nvme0n1 25ms
+  --- /dev/null
+  +++ b/home/owner/.config/systemd/user/session.slice.d/50-blut-host.conf
+  @@ -0,0 +1,9 @@
+  +# Written by `blut host setup` for session.slice (docs/HOST_SCHEDULING.md, S1c-host-setup).
+  +# The policy is README-ci.md beside the user units: CPU policy is CPUWeight,
+  +# never CPUQuota or AllowedCPUs. Change [protect] in broker.toml, not this file:
+  +# `blut host show` reports an edit here as drift.
+  +# Undo: blut host setup --undo
+  +[Slice]
+  +MemoryLow=8G
+  +IOWeight=200
+  +IODeviceLatencyTargetSec=/dev/nvme0n1 25ms
+
+Warnings
+  memory_low.inert: MemoryLow on user slices has no effect: user.slice, user-1000.slice and user@1000.service have MemoryLow=0
+  oomd.inactive: ManagedOOM* on session.slice, app.slice, background.slice and ci.slice has no effect: systemd-oomd is inactive
+  io.weight_inert: IOWeight has no effect on nvme0n1 and nvme1n1: scheduler none and iocost off
+
+Root layer (printed only: blut never runs sudo; run it yourself if you agree)
+  MemoryLow=12G on each ancestor of the user manager: the sum of the user slices' MemoryLow
+    sudo mkdir -p /etc/systemd/system/user.slice.d && sudo tee /etc/systemd/system/user.slice.d/50-blut-host.conf >/dev/null <<'EOF'
+    # From `blut host setup` (docs/HOST_SCHEDULING.md, S1c-host-setup): MemoryLow
+    # is the sum of the user slices' MemoryLow, so their protection can act.
+    [Slice]
+    MemoryLow=12G
+    EOF
+    sudo mkdir -p /etc/systemd/system/user-1000.slice.d && sudo tee /etc/systemd/system/user-1000.slice.d/50-blut-host.conf >/dev/null <<'EOF'
+    # From `blut host setup` (docs/HOST_SCHEDULING.md, S1c-host-setup): MemoryLow
+    # is the sum of the user slices' MemoryLow, so their protection can act.
+    [Slice]
+    MemoryLow=12G
+    EOF
+    sudo mkdir -p /etc/systemd/system/user@1000.service.d && sudo tee /etc/systemd/system/user@1000.service.d/50-blut-host.conf >/dev/null <<'EOF'
+    # From `blut host setup` (docs/HOST_SCHEDULING.md, S1c-host-setup): MemoryLow
+    # is the sum of the user slices' MemoryLow, so their protection can act.
+    [Service]
+    MemoryLow=12G
+    EOF
+    sudo systemctl daemon-reload
+  optional, oomd: start systemd-oomd (now inactive) so ManagedOOMPreference and ManagedOOMMemoryPressureLimit act
+    sudo systemctl enable --now systemd-oomd.service
+    risk: systemd-oomd then acts on session.slice, app.slice, background.slice, ci.slice: under swap or memory pressure it kills the whole cgroup, such as a browser, an editor or a build. ManagedOOMPreference only steers which one
+  optional, iocost: enable iocost on nvme0n1, nvme1n1 so IOWeight acts
+    echo '259:0 enable=1' | sudo tee /sys/fs/cgroup/io.cost.qos
+    echo '259:3 enable=1' | sudo tee /sys/fs/cgroup/io.cost.qos
+    risk: iocost's default cost model is not calibrated for these drives and can cap their throughput below what they do now; the setting is lost at reboot. Measure first (S6, P3) and persist it only then
+
+plan sha256:d109481a52e06a4e8149a2f78234509702efc666ecdd30c191debdc72eb341e7

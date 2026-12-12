@@ -1,0 +1,16 @@
+# The [protect] the S1c-host-setup golden plans (tests/fixtures/host_setup/plan.txt)
+# against the measured host (tests/fixtures/host/measured.json).
+
+[protect."session.slice"]
+MemoryLow = "8G"
+IOWeight = 200
+IODeviceLatencyTargetSec = "/dev/nvme0n1 25ms"
+
+[protect."app.slice"]
+MemoryLow = "4G"
+IOWeight = 200
+ManagedOOMPreference = "avoid"
+
+[protect."background.slice"]
+CPUWeight = 30
+IOWeight = 50
