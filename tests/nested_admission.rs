@@ -14,8 +14,8 @@
 //! - Through the ledger's public API: the presence envelope leaves a nested
 //!   lease out, and legacy slot files held outside the ledger still count for
 //!   a nested launch.
-//! - With a `systemctl` shim (`$BLUT_SYSTEMCTL`): pausing the parent
-//!   (`pause::pause_job`, what the TUI calls) freezes its children's units,
+//! - With a `systemctl` shim (`$BLUT_SYSTEMCTL`): `blut pause` of the parent
+//!   freezes its children's units,
 //!   and `blut cancel` stops them and records `origin = cascade` in each
 //!   child's job directory.
 //!
@@ -818,9 +818,7 @@ fn pausing_and_cancelling_the_parent_reaches_its_nested_jobs() {
             .collect()
     };
 
-    // `pause_job` is the cascade FND wired (the TUI's pause); the
-    // `blut pause` CLI cascade comes with SCH-FND-3.
-    blut::pause::pause_job(&parent, None, None).expect("pause");
+    blut(&["pause", &parent]).expect("pause");
     assert_eq!(flagged("frozen"), [true, true, true, false]);
     for job in [&parent, &child, &killed] {
         assert_eq!(job_state(job), JobState::Paused, "{job}");
