@@ -1,7 +1,9 @@
 # BLUT Trainer Contract v1
 
 Frozen 2026-08-08 (ADR 0037 Stage 0); revision 1.1 (2026-10-23) adds §8, mid-stage
-checkpoint slots. This is the wire contract between the orchestrator
+checkpoint slots; revision 1.2 (2026-12-11) adds §9 to §12: the tracking lines, the
+environment of a run, the standalone rule and the stored track records. This is the
+wire contract between the orchestrator
 (the Rust engine) and every trainer subprocess, across all cookbooks (LLM, LamQuant/EEG).
 The reference implementation will ship publicly as `tritium.torch.contract` (ADR 0037
 Stage 1); this document is
@@ -229,4 +231,198 @@ marker with this job's `run_id` is not taken as proof that its writer is gone.
 `decide_resume` assumes that, which holds for a retry but not for a `plan resume` started
 while a trainer orphaned by a killed engine is still running. `decide_slot` judges such a
 marker by process liveness, Slurm restart count and heartbeat instead.
+## 9. Tracking lines (revision 1.2)
 
+Revision 1.2 is additive under the versioning rule above: streams still announce
+`BLUT_CONTRACT 1`, and a reader of §1 and §2 alone still reads them. It amends §2 in
+three places, each marked below.
+
+### Line forms
+
+| line | what it carries |
+|---|---|
+| a JSON object whose `kind` is one of §1's six | a control line (§1) |
+| `BLUT_CONTRACT <n>` | the announcement (§1) |
+| `BLUT_STATUS <json>` | a control line, marked as one; the cookbook runners print these |
+| `BLUT_METRIC <json>` | metric values at one point of the run (§2) |
+| `BLUT_PARAMS <json>` | parameters of the run, such as its config |
+| `BLUT_SUMMARY <json>` | the run's headline values |
+| `BLUT_IDENTITY <json>` | the run's join keys |
+| `BLUT_ERROR <json>` | an unhandled exception (ADR 0072 B3). Never progress |
+
+Each prefix is followed by exactly one space, and `<json>` is one JSON object on the
+same line. A line with `<int>/<int>` followed by spaces and `[`, as in tqdm's
+`42/100 [00:05<00:07, 8.40it/s]`, is progress and never a metric. Every other line is
+plain output. A reader takes these in order: prefixes, control lines, progress, plain
+output. It reads stderr the same way, but a trainer prints its `BLUT_` lines on
+stdout, one per `print`, flushed.
+
+A reader:
+
+- treats a line that starts with any other `BLUT_` word as plain output, so a later
+  revision's lines pass through it. Emitters MUST NOT invent prefixes, and the lint
+  fails one;
+- treats a JSON object without a prefix whose `kind` is not one of §1's as plain
+  output: a program's own JSON logging is not a protocol error. Behind `BLUT_STATUS `
+  an unknown kind is still the protocol error §1 describes;
+- reports a line with a known prefix whose payload it cannot read, and treats it as
+  neither plain output nor progress.
+
+A stream need not hold control lines. A script may print only `BLUT_` lines, and its
+exit code ends it. When a stream holds control lines, §1's terminal rule applies.
+
+### Values that are not finite
+
+A value that is not a finite number is the string `"nan"`, `"inf"` or `"-inf"`
+(amends §2, which allowed numbers only). Readers also take, outside strings, the bare
+tokens `NaN`, `Infinity` and `-Infinity` that Python's `json.dumps` writes by
+default, and read each as its string; and they take the strings in any case, with
+`infinity` for `inf`. Emitters SHOULD write the three strings: a bare token is not
+JSON (RFC 8259), and the lint fails it. `RunEnded.metrics` in the run ledger never
+holds a value that is not finite.
+
+### Coordinates
+
+`step`, `epoch` and `total` say where a line is: the optimizer step, the epoch, and
+the number of steps the run takes. They are integers. They are coordinates in every
+line, control lines included, and are never folded as metrics. A reader takes a float
+with no fraction as an integer and ignores any other value of a coordinate (amends §2,
+where they were payload values like any other).
+
+In a `BLUT_METRIC` line `kind` is optional (amends §2, which required it), and so is
+`phase`. Both are strings and neither is a metric. Every other value is a number or
+one of the three strings; readers ignore booleans, other strings, lists and objects,
+and the lint fails them. A line with coordinates and no values is progress only:
+
+```
+BLUT_METRIC {"step":10,"total":3000}
+```
+
+### The other payloads
+
+- `BLUT_PARAMS`: any JSON object. Readers name a nested value by its dotted path, so
+  `{"model":{"depth":2}}` is `model.depth`. Lines add up, and a later value for a name
+  replaces an earlier one. Never a secret, and never the value of an environment
+  variable.
+- `BLUT_SUMMARY`: numbers or the three strings, by name: the values the run is
+  summed up with. A later value for a name replaces an earlier one. The engine copies
+  the finite ones into the run's `RunEnded.metrics`.
+- `BLUT_IDENTITY`: the run ledger's identity keys. `trainer_run_id`, `git_sha`,
+  `config_fingerprint`, `pccp_change_id` and `attestation_ref` are strings;
+  `checkpoint_sha256` and `ledger_rows` are lists of strings. `blut_job_id` is allowed
+  and ignored, since the engine knows the job. A later line's key replaces an
+  earlier one.
+- `BLUT_ERROR`: any JSON object. The `blut_error` logging ingredient writes
+  `exception_type`, `exception_message`, `traceback` and `stage`, then re-raises.
+
+## 10. The environment of a run (revision 1.2)
+
+These add to §8's table. Each is set when the engine knows its value, and a program
+treats every one as optional.
+
+| variable | meaning |
+|---|---|
+| `BLUT_RUN_UID` | the run in the run ledger: the job id, and `<job>~a<n>` for the n-th attempt of `plan resume` |
+| `BLUT_JOB_ID` | the job. A resume does not change it, so trackers key on it |
+| `BLUT_JOB_DIR` | the job's directory |
+| `BLUT_NODE_IDX` | the index of this node in its plan |
+| `BLUT_STAGE_NAME` | the node's stage |
+| `BLUT_RUN_DIR` | the stage's directory for this attempt |
+| `BLUT_EXPERIMENT`, `BLUT_ARM`, `BLUT_TRIAL` | the experiment, arm and trial the run belongs to |
+| `BLUT_SEED` | the seed, a decimal integer from 0 to 2^63 - 1 |
+| `BLUT_TRIAL_DIR` | scratch that the trial's jobs share |
+| `BLUT_TRACK` | `1`: the engine reads stdout and records the §9 lines. The trainer prints `BLUT_IDENTITY` and `BLUT_SUMMARY` lines and does not write the run ledger itself |
+
+### What a node or script receives
+
+A cookbook node or a script also gets these. Each is optional for the program:
+
+- `BLUT_OUT_DIR`: an existing, empty directory. Everything the program wants kept goes
+  there;
+- `BLUT_SEED`, as above;
+- `BLUT_SMOKE` = `1`: a short preflight run. The program may take fewer steps or less
+  data, but runs the same code;
+- §8's checkpoint variables, when the node asks for a slot.
+
+`BLUT_RUN_DIR` is the stage's attempt directory. What is left there is not an output.
+
+### The standalone rule
+
+A program MUST also run when no `BLUT_` variable is set: from a plain shell, with
+BLUT not installed, it does the same work and writes its outputs where its arguments
+say. Whether it then prints §9 lines is its choice. Inside BLUT the same program runs;
+there is no second implementation (docs/EXPERIMENTS.md, D20).
+
+## 11. Track records (revision 1.2)
+
+What the engine keeps of the §9 lines: one JSON object per line in `<job
+dir>/track/metrics.jsonl` and `track/params.jsonl`. `blut_sdk.track` writes the same
+records when it runs without BLUT. They are tagged by `kind`; the Rust types are in
+`blut_types::track`.
+
+| kind | fields (`?`: left out when unset) |
+|---|---|
+| `metric` | `v` (1), `seq`, `at_ms`, `attempt?`, `node_idx`, `stage`, `step?`, `epoch?`, `total?`, `event?`, `phase?`, `source`, `values` |
+| `params` | `at_ms`, `node_idx?`, `stage?`, `origin`, `params` |
+| `summary` | `at_ms`, `node_idx`, `stage`, `values` |
+| `identity` | `at_ms`, `node_idx`, `stage`, `identity` |
+| `gap` | `at_ms`, `dropped`, `reason` |
+
+- `at_ms` is when the engine read the line, in unix milliseconds.
+- `seq` numbers a job's metric points from 0 and continues across `plan resume`.
+  `attempt` is the resume attempt, from 2.
+- `event` holds the line's `kind`, such as `epoch`, or a control line's kind, since
+  `kind` tags the record.
+- `source` is `status` (a control line), `metric` (a `BLUT_METRIC` line), `sdk`
+  (written by the SDK) or `tqdm`.
+- `values` and summary values are numbers or the three strings. A control line gives a
+  metric point too, from its numbers: a `step` line's `loss`, `lr` and `vram_mb`. A
+  line with no values gives no point, and progress and `BLUT_ERROR` lines give none.
+- `params` are flat, by dotted name. `origin` is `engine` (what the engine launched),
+  `trainer` (a `BLUT_PARAMS` line) or `sdk`.
+- `gap` says that `dropped` lines were not recorded, and why.
+
+Readers ignore fields they do not know.
+
+## 12. The reference call script (revision 1.2)
+
+`tests/contract/track_stream_v1.golden.jsonl` is, byte for byte, what this script
+prints with `BLUT_TRACK=1`, and `blut_sdk.track` must print the same. Each line is a
+prefix and `json.dumps(payload, sort_keys=True, separators=(',', ':'))`.
+
+```python
+# CONTRACT.md §12 reference call script: prints track_stream_v1.golden.jsonl.
+import blut_sdk.track as track
+
+run = track.init(
+    project="demo",
+    config={"lr": 0.001, "seed": 7, "model": {"depth": 2, "name": "mlp"}},
+)
+track.log({"loss": 2.5, "acc": 0.1}, step=1)
+track.log({"loss": 1.25, "acc": 0.4, "debug": True}, step=2)
+track.log({"val": {"loss": 1.5, "acc": 0.35}, "epoch": 1}, step=3)
+track.log({"loss": float("nan")}, step=4)
+track.log({"grad_norm": float("inf"), "lr_scale": float("-inf")}, step=5)
+run.config.update({"batch_size": 32})
+track.identity(git_sha="0123abc", config_fingerprint="cfg-1")
+run.summary["best_acc"] = 0.4
+run.summary["final_loss"] = float("nan")
+track.finish(0)
+```
+
+What each of its calls prints:
+
+| call | prints |
+|---|---|
+| `init(project, config=c)` | `BLUT_CONTRACT 1`, then `BLUT_PARAMS` of `c` when `c` is not empty |
+| `log(d, step=n)` | `BLUT_METRIC` of `d` with `"step": n`. Nested objects are flattened with `/`, booleans are dropped, and a value that is not finite is its string |
+| `run.config.update(d)` | `BLUT_PARAMS` of `d` |
+| `identity(**f)` | `BLUT_IDENTITY` of `f` |
+| `run.summary[k] = v` | nothing yet |
+| `finish(exit_code)` | `BLUT_SUMMARY` of the summary, when it is not empty |
+
+`tests/contract/track_stream_v1.expected.jsonl` holds the §11 records the engine
+makes of that stream, read from node 0, stage `train`, attempt 2, the n-th line at
+`at_ms` 1765400000000 + 1000·n. `tests/contract_golden.rs` checks both golden streams
+through `blut_types::track::classify_line`, and `scripts/contract_lint.py --stream`
+passes both.
