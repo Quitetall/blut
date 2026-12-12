@@ -755,7 +755,14 @@ jobs:
         # arrived, and the suites it names never executed in CI at all.
         # `-m unittest` runs the same tests with nothing to install.
         working-directory: tools
-        run: python -m unittest -v test_scope_guard test_check_blut_release_state test_check_blut_i4_evidence test_bench_regression_gate
+        run: python -m unittest -v test_scope_guard test_check_blut_release_state test_check_blut_i4_evidence test_bench_regression_gate test_responsiveness_report test_responsiveness_load
+      - name: Responsiveness probe smoke
+        # S6-harness (docs/HOST_SCHEDULING.md): the probe runs 2 s and must
+        # print a JSONL line a second with every schema field. No threshold:
+        # latency measured on a hosted runner means nothing.
+        run: |
+          python3 scripts/responsiveness/probe.py --duration 2 --out - > "$RUNNER_TEMP/probe-smoke.jsonl"
+          python3 scripts/responsiveness/probe.py --check "$RUNNER_TEMP/probe-smoke.jsonl" --duration 2
       - name: The release-state checker still runs and still reports
         # NOT a pass/fail gate on the release itself -- see above. It asserts
         # that the command executes against the committed catalog and produces

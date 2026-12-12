@@ -1,0 +1,1 @@
+Not a search space: only spaces/*.yaml are.

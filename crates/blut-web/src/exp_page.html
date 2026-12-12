@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<title>BLUT experiments</title>
+<style>
+body { font-family: monospace; background: #101418; color: #cfd8dc; margin: 0; padding: 1.5em; }
+header { display: flex; gap: 1em; align-items: center; flex-wrap: wrap; }
+h1 { font-size: 1.2em; margin: 0; }
+h2, h3 { font-size: 1.05em; margin: 1.2em 0 0.4em; }
+a { color: #4fc3f7; }
+input[type=password] { background: #1b2228; color: #cfd8dc; border: 1px solid #37474f; padding: 0.3em; min-width: 22em; }
+#error { color: #ef9a9a; min-height: 1.2em; white-space: pre-line; }
+dl { display: grid; grid-template-columns: max-content auto; gap: 0.15em 1em; margin: 0.4em 0 1em; }
+dt { color: #90a4ae; }
+dd { margin: 0; }
+table { border-collapse: collapse; margin: 0.4em 0 1.2em; }
+th, td { text-align: left; padding: 0.15em 1em 0.15em 0; vertical-align: top; white-space: nowrap; }
+thead th { color: #90a4ae; font-weight: normal; border-bottom: 1px solid #37474f; }
+tr.group th { color: #90a4ae; font-weight: normal; padding-top: 0.5em; }
+tr.arm td { padding-top: 0.6em; font-weight: bold; }
+tr.trial td:first-child { padding-left: 1.5em; }
+td.note { white-space: pre-line; }
+td.held { color: #ffb74d; }
+.stale, tr.external, tr.rollback { color: #ffb74d; }
+.warn { color: #ef9a9a; }
+.banner { color: #ef9a9a; border: 1px solid #ef9a9a; padding: 0.5em 1em; margin: 0.5em 0; }
+tr.better td.delta { color: #81c784; }
+tr.worse td.delta { color: #e57373; }
+tr.same td.delta { color: #90a4ae; }
+.empty, .note { color: #90a4ae; }
+svg.curves { display: block; max-width: 960px; margin: 0.5em 0 1em; }
+</style>
+</head>
+<body>
+<header>
+  <h1><a data-nav href="/exp">blut experiments</a></h1>
+  <span>read-only; every 5 s</span>
+  <input id="token" type="password" placeholder="bearer token (optional on loopback)" autocomplete="off">
+</header>
+<p id="error"></p>
+<main id="view"></main>
+<script>
+"use strict";
+// The page holds no data: it reads which experiment and arm to show from its
+// address, fetches each server-rendered fragment with the bearer token typed
+// above (kept in memory only), and inserts it. The server escapes every
+// string in a fragment; the content security policy runs no other script.
+const view = document.getElementById("view");
+const error = document.getElementById("error");
+const token = document.getElementById("token");
+const NAME = /^[A-Za-z0-9_-]{1,64}$/;
+let timer = null;
+let generation = 0;
+
+function wanted() {
+  const q = new URLSearchParams(window.location.search);
+  return { e: q.get("e"), arm: q.get("arm"), tenant: q.get("tenant") };
+}
+
+// The fragments of the page `w` asks for: [container id, API path].
+function fragments(w) {
+  if (!w.e) return [["list", "/api/exp"]];
+  const base = "/api/exp/" + encodeURIComponent(w.e);
+  if (!w.arm) return [["board", base], ["verdicts", base + "/verdicts"]];
+  const arm = base + "/arms/" + encodeURIComponent(w.arm);
+  return [["board", base], ["curves", arm + "/curves"], ["scorecard", arm + "/scorecard"]];
+}
+
+async function fetchFragment(path, w) {
+  let url = path + "?format=html";
+  if (w.tenant !== null) url += "&tenant=" + encodeURIComponent(w.tenant);
+  const headers = {};
+  if (token.value) headers["Authorization"] = "Bearer " + token.value;
+  const res = await fetch(url, { headers: headers, cache: "no-store" });
+  const body = await res.text();
+  if (!res.ok) throw new Error(path + ": HTTP " + res.status + " " + body);
+  return body;
+}
+
+async function read(mine) {
+  const w = wanted();
+  if ((w.e !== null && !NAME.test(w.e)) || (w.arm !== null && !NAME.test(w.arm))) {
+    error.textContent = "not an experiment or arm name";
+    return;
+  }
+  const problems = [];
+  for (const [id, path] of fragments(w)) {
+    try {
+      const html = await fetchFragment(path, w);
+      if (mine !== generation) return;
+      document.getElementById("frag-" + id).innerHTML = html;
+    } catch (e) {
+      problems.push(e instanceof Error ? e.message : String(e));
+    }
+  }
+  if (mine === generation) error.textContent = problems.join("\n");
+}
+
+async function loop(mine) {
+  await read(mine);
+  if (mine === generation) timer = setTimeout(loop, 5000, mine);
+}
+
+// Show the page the address names: new containers, then read at once.
+function show() {
+  generation += 1;
+  if (timer !== null) clearTimeout(timer);
+  const boxes = fragments(wanted()).map(([id]) => {
+    const box = document.createElement("div");
+    box.id = "frag-" + id;
+    return box;
+  });
+  view.replaceChildren(...boxes);
+  loop(generation);
+}
+
+// Links between experiment pages change the address without a reload, so
+// the token stays in memory.
+document.addEventListener("click", (ev) => {
+  const link = ev.target instanceof Element ? ev.target.closest("a[data-nav]") : null;
+  if (!link || ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
+  ev.preventDefault();
+  history.pushState(null, "", link.getAttribute("href"));
+  show();
+});
+window.addEventListener("popstate", show);
+token.addEventListener("change", show);
+show();
+</script>
+</body>
+</html>

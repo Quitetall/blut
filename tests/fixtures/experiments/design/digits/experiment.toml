@@ -1,0 +1,44 @@
+schema = "blut.experiment/v1"
+name = "digits"
+
+[target]
+kind = "script"
+model = "digits"
+run = ["python", "train.py", "{args}", "--seed", "{seed}", "--out", "{out}"]
+python = ".venv/bin/python"
+lock = "uv.lock"
+data = ["data/train.npz"]
+exclude = ["out"]
+loader = "train.py:load_model"
+smoke = { steps = 50 }
+
+[target.args]
+lr = 0.001
+steps = 3000
+width = 128
+
+[trial]
+needs = "gpu=1"
+
+[seeds]
+list = [0, 1, 2, 3, 4]
+
+[suite]
+score = "score.py:score"
+data = ["data/test.npz"]
+
+[[metric]]
+metric = "accuracy"
+role = "target"
+direction = "maximize"
+min_effect = 0.002
+
+[stats]
+level = "auto"
+max_looks = 2
+
+[budget]
+gpu_hours = "unlimited"
+
+[policy]
+promotion = "approve"

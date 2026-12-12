@@ -1,0 +1,9 @@
+{"kind":"stage_begin","node_idx":0,"stage_name":"command","input_hash":"j7n0","at_ms":1796121000500}
+{"kind":"stage_placed","node_idx":0,"stage_name":"command","target":"local","host":"gpu-1","at_ms":1796121000600}
+{"kind":"stage_admitted","node_idx":0,"stage_name":"command","waited_ms":400,"grant":{"cpu_millis":4000,"gpu_devices":[0]},"at_ms":1796121001000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":0,"loss":2.1,"lr":0.003},"at_ms":1796121060000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":100,"loss":1.7,"lr":0.003},"at_ms":1796121120000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":200,"loss":1.4,"lr":0.003},"at_ms":1796121180000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":300,"loss":1.2,"lr":0.003},"at_ms":1796121240000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":400,"loss":1.05,"lr":0.003},"at_ms":1796121300000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":500,"loss":0.97,"lr":0.003},"at_ms":1796121360000}

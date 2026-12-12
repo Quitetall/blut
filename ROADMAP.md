@@ -212,7 +212,7 @@ Status: landed as a library (`config::overlay`, `schema_path_status`, `validate_
 
 `experiment.toml` and arm files, and `blut exp init`.
 
-Status: planned
+Status: landed (`exp::spec`, hidden `blut exp init` for recipes); script targets wait for CF-manifest and SA-script.
 
 ### EX-track-wire
 
@@ -236,7 +236,7 @@ Status: landed as a library (`model_registry` champion and arm functions, `exp::
 
 One reader behind the CLI, the TUI, the web pages and the SDK: `blut exp board`, `list` and `curves`.
 
-Status: planned
+Status: landed (`exp::view`, `exp::render`, `blut_types::experiment::view`, hidden `exp board|list|curves`); the TUI and web pages that read it come with EX-tui and EX-web.
 
 ### EX-launch
 
@@ -266,7 +266,7 @@ Status: planned
 
 Scorecards from eval jobs, and verdicts: `blut exp verdict` and `score`.
 
-Status: planned
+Status: landed (`exp::scorecard`, `exp::items_store`, `exp::verdict`, hidden `exp verdict|score`); the driver that calls them after each eval job comes with EX-driver.
 
 ### EX-arms
 
@@ -302,13 +302,13 @@ Status: planned
 
 An Experiments view in `blut-tui`.
 
-Status: planned
+Status: landed (`E` from the console and the cockpit: list, board with seed glyphs and holds, an arm's verdicts and curve chart; read only); runs on real experiments come with EX-submit.
 
 ### EX-web
 
 Read-only experiment pages in `blut-web`.
 
-Status: planned
+Status: landed (`GET /api/exp…` as JSON or server-rendered HTML fragments, and the `/exp` page).
 
 ### EX-sdk-track
 
@@ -457,7 +457,7 @@ configuration.
 - **S4-gha-live** `blut-gha`, live mode. Status: planned
 - **S5-retention** `--retain` and `blut queue prune-jobs`. Status: planned
 - **S5-shims** The `heavy`, `oneoff` and `priority-build` shims on the queue. Status: planned
-- **S6-harness** The responsiveness and utilisation harness. Status: planned
+- **S6-harness** The responsiveness and utilisation harness (`scripts/responsiveness/`). Status: landed; no recorded run yet (S6-record).
 - **S6-record** The recorded comparison of the arms. Status: planned
 
 ## The GUI (0.5)
