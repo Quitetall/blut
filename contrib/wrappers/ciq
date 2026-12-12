@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Brian Lam
+#
+# ciq: what is running or queued on this machine, and when the queue should clear.
+#   1. Local, from blut: `blut queue status` (running and waiting nodes, with what holds each),
+#      `blut queue pools` (the heavy-* slots, raw flocks included), `blut queue rules` (the
+#      interlock rules, for a gha-lamquant runner lease) and `blut-gha status` (the GitHub
+#      Actions sidecar's last snapshot, no API calls). Without blut, the old local view.
+#   2. GitHub: queued and running runs per repo (via gh).
+#   3. ETA: per repo, greedy schedule of queued runs over that repo's runners, using the
+#      median duration of recent successful runs of the same workflow. Runs older than
+#      7 days are counted separately, because they are often for deleted branches.
+#      (It stays here until blut's own estimate covers GitHub runs.)
+# Usage: ciq            Read-only. Needs gh authenticated and network access.
+set -u
+
+# repo=runners (LamQuant: 4 container + 1 host; HPR: 6; WMD: 1)
+REPOS="Quitetall/LamQuant=5 Quitetall/HeterogeneousPhysicsRuntime=6 Quitetall/WeaponsOfMageDestruction=1"
+
+if command -v blut >/dev/null 2>&1; then
+  echo "== local: blut queue status =="
+  timeout 30 blut queue status 2>&1 | head -n 60
+  echo
+  echo "== local: blut queue pools (heavy-* slots; raw flocks count as used) =="
+  timeout 30 blut queue pools 2>&1 | head -n 30
+  echo
+  echo "== local: interlock rules (a gha-lamquant runner lease, class ci) =="
+  timeout 60 blut queue rules --class ci --pool gha-lamquant --all --explain 2>&1 | head -n 40
+  if command -v blut-gha >/dev/null 2>&1; then
+    echo
+    echo "== local: blut-gha status =="
+    timeout 30 blut-gha status 2>&1 | head -n 40
+  fi
+else
+  echo "== local: ci.slice units (top level; scopes show the CPU work inside them) =="
+  timeout 10 systemd-cgls --user-unit ci.slice --no-pager 2>/dev/null | grep -E '^(├─|└─)' | cut -c1-120 | head -n 40
+
+  echo
+  echo "== local: interlock gates (LamQuant jobs wait while these are over limit) =="
+  echo "  load average: $(cut -d' ' -f1-3 /proc/loadavg)  (limit: 3.0 x cores = $(( $(nproc) * 3 )))"
+  echo "  free RAM: $(awk '/MemAvailable/ {printf "%.0f GB", $2/1048576}' /proc/meminfo)  (need >= 12 GB)"
+  if command -v nvidia-smi >/dev/null; then
+    gpu=$(timeout 10 nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -n 1)
+    echo "  GPU memory used: ${gpu:-unreadable} MB  (limit: 6144 MB; the largest GPU process holds it)"
+    timeout 10 nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader 2>/dev/null | while IFS=, read -r pid mem; do
+      echo "    pid $pid $(ps -o args= -p "$pid" 2>/dev/null | cut -c1-120) :$mem"
+    done
+  fi
+
+  echo
+  echo "== local: heavy jobs (running and waiting) =="
+  ps -eo etimes,args | grep -E '[h]eavy ' | grep -v 'grep' | cut -c1-160 | head -n 30
+
+  echo
+  echo "== local: heavy slots (held = lock busy) =="
+  D=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/heavy
+  for f in "$D"/*-slot*; do
+    [ -e "$f" ] || continue
+    if flock -n "$f" true 2>/dev/null; then state=free; else state=HELD; fi
+    printf '%-16s %s\n' "$(basename "$f")" "$state"
+  done
+fi
+
+for entry in $REPOS; do
+  repo=${entry%=*}; runners=${entry#*=}
+  echo
+  echo "== GitHub: $repo ($runners runners) =="
+  python3 - "$repo" "$runners" <<'PY'
+import json, subprocess, sys, statistics
+from datetime import datetime, timezone
+
+repo, runners = sys.argv[1], int(sys.argv[2])
+now = datetime.now(timezone.utc)
+
+def runs(status, per_page=50):
+    out = subprocess.run(
+        ["gh", "api", f"repos/{repo}/actions/runs?status={status}&per_page={per_page}"],
+        capture_output=True, text=True, timeout=60)
+    if out.returncode != 0:
+        print(f"  gh failed for {status}: {out.stderr.strip()[:200]}")
+        sys.exit(0)
+    return json.loads(out.stdout).get("workflow_runs", [])
+
+def ts(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None
+
+# Median duration per workflow from recent successful runs (run start to finish).
+durations = {}
+for r in runs("success", 30):
+    s, e = ts(r.get("run_started_at")), ts(r.get("updated_at"))
+    if s and e and e > s:
+        durations.setdefault(r["name"], []).append((e - s).total_seconds())
+median = {k: statistics.median(v) for k, v in durations.items()}
+DEFAULT = 30 * 60
+def est(name):
+    return median.get(name, DEFAULT), name not in median
+
+inprog = runs("in_progress")
+queued = runs("queued")
+
+def fmt(sec):
+    sec = max(0, int(sec))
+    h, m = divmod(sec // 60, 60)
+    return f"{h}h{m:02d}m" if h else f"{m}m"
+
+print(f"  running ({len(inprog)}):")
+workers = []
+for r in inprog:
+    start = ts(r.get("run_started_at")) or ts(r["created_at"])
+    dur, guessed = est(r["name"])
+    left = dur - (now - start).total_seconds()
+    workers.append(max(left, 0))
+    print(f"    {r['name'][:36]:36} {r['head_branch'][:28]:28} elapsed {fmt((now-start).total_seconds()):>7}  ~{fmt(left)} left"
+          + ("  (no history: 30m guess)" if guessed else ""))
+print(f"  queued ({len(queued)}):")
+stale = 0
+rows = []
+for r in queued:
+    created = ts(r["created_at"])
+    age = (now - created).total_seconds()
+    dur, guessed = est(r["name"])
+    is_stale = age > 7 * 86400
+    stale += is_stale
+    rows.append((created, r, dur, guessed, is_stale))
+    print(f"    {r['name'][:36]:36} {r['head_branch'][:28]:28} queued {fmt(age):>8} ago  est {fmt(dur)}"
+          + ("  STALE >7d" if is_stale else "") + ("  (no history)" if guessed else ""))
+
+def finish_time(include_stale):
+    # Free workers: busy ones free up when their run ends; the rest are idle now.
+    free = list(workers) + [0.0] * max(0, runners - len(workers))
+    free.sort()
+    end = 0.0
+    for created, r, dur, guessed, is_stale in sorted(rows, key=lambda x: x[0]):
+        if is_stale and not include_stale:
+            continue
+        i = min(range(len(free)), key=lambda k: free[k])
+        free[i] += dur
+        end = max(end, free[i])
+    return end
+
+if not queued and not inprog:
+    print("  nothing queued or running.")
+else:
+    print(f"  ETA, all queued runs:    {fmt(finish_time(True))}")
+    if stale:
+        print(f"  ETA, excluding {stale} stale: {fmt(finish_time(False))}")
+    print("  (greedy estimate: assumes the runners stay free and jobs take their median time)")
+PY
+done
