@@ -32,7 +32,9 @@ use sha2::{Digest, Sha256};
 
 use crate::containment::systemd::{EXPAND_ENVIRONMENT_SINCE, SETENV_BY_NAME_SINCE, escape_dollars};
 
-#[cfg(test)]
+// Unix only: the scheduler lock and stores are pinned through XDG variables,
+// which Windows does not read.
+#[cfg(all(test, unix))]
 mod launch_seam_tests;
 
 /// Replaces the `systemd-run` program, like `$BLUT_SYSTEMCTL` does
