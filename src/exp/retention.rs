@@ -78,7 +78,11 @@ pub fn protected_snapshot_ids_in(
         let f = Folded::of(&read, declared);
         ids.extend(suite_code(declared));
         for arm in f.open_arms() {
-            ids.extend(f.arm(arm).map(|a| code_ids(&a.resolved)).unwrap_or_default());
+            ids.extend(
+                f.arm(arm)
+                    .map(|a| code_ids(&a.resolved))
+                    .unwrap_or_default(),
+            );
         }
         for trial in f.live_trials() {
             let fp = Some(trial.config_fingerprint.as_str()).filter(|fp| !fp.is_empty());

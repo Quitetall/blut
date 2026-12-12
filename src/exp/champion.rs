@@ -30,8 +30,7 @@ use crate::exp::ids::pins_digest;
 use crate::exp::ledger::{ExpLedger, ExpLedgerRead};
 use crate::lineage_report::{CardContent, ModelCard};
 use crate::model_registry::{
-    self as mr, ChampionEvidence, ChampionExpectation, ChampionMove, ChampionMoveError,
-    GateVerdict,
+    self as mr, ChampionEvidence, ChampionExpectation, ChampionMove, ChampionMoveError, GateVerdict,
 };
 
 /// How long an operator's gate on `champion` may run, as long as
@@ -237,7 +236,9 @@ impl<'a> Folded<'a> {
 
     /// The arm's newest revision.
     pub(crate) fn arm(&self, arm: &str) -> Option<&'a ArmCreated> {
-        self.arms.get(arm).and_then(|revisions| revisions.last().copied())
+        self.arms
+            .get(arm)
+            .and_then(|revisions| revisions.last().copied())
     }
 
     /// The revision of `arm` with config `fingerprint`, else its newest.
@@ -476,9 +477,7 @@ fn verdict_plan(
 /// The aliases an operator governs (`$BLUT_MODEL_GOVERNED_ALIASES`).
 fn governed() -> Vec<String> {
     crate::exp::actor::governed_aliases(
-        std::env::var("BLUT_MODEL_GOVERNED_ALIASES")
-            .ok()
-            .as_deref(),
+        std::env::var("BLUT_MODEL_GOVERNED_ALIASES").ok().as_deref(),
     )
 }
 
@@ -886,7 +885,11 @@ pub async fn bootstrap(
                 .iter()
                 .any(|o| &o.job_id == job)
         {
-            mr::record_origin(&registry, &mr::ModelOrigin::new(&model.hash, t, name, job), now)?;
+            mr::record_origin(
+                &registry,
+                &mr::ModelOrigin::new(&model.hash, t, name, job),
+                now,
+            )?;
         }
         if mr::name_owner(&registry, t, name)?.is_none() {
             mr::claim_name(&registry, t, name, exp, now)?;
@@ -1057,9 +1060,7 @@ pub fn reject(
                 )));
             }
             let (_, verdict) = f.newest_verdict(arm).ok_or_else(|| {
-                refused(format!(
-                    "arm '{arm}' has no verdict to agree with: {kill}"
-                ))
+                refused(format!("arm '{arm}' has no verdict to agree with: {kill}"))
             })?;
             let verdict_id = verdict.verdict_id.clone();
             let same = f
@@ -1207,7 +1208,7 @@ fn card_experiment(f: &Folded<'_>, hash: &str, arm: &str, seed: u64) -> CardExpe
         .rev()
         .find(|s| s.scorecard.suite_hash == f.declared.suite_hash)
         .or_else(|| mine.last());
-    let verdicts = f
+    let verdicts: Vec<CardVerdict> = f
         .verdicts
         .iter()
         .filter(|(_, v)| v.verdict.arm == arm)

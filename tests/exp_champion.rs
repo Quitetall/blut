@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -211,11 +211,19 @@ impl Drop for Sandbox {
 // ── the experiment ──────────────────────────────────────────────────
 
 fn declared(policy: PromotionPolicy, suite: &str) -> ExperimentDeclared {
-    ExperimentDeclared::new(T, EXP, 1, "train", MODEL, "train", MetricSet::new(Vec::new()))
-        .with_suite_hash(suite.to_string())
-        .with_policy_hash(POLICY.to_string())
-        .with_promotion(policy)
-        .with_by("tester".to_string())
+    ExperimentDeclared::new(
+        T,
+        EXP,
+        1,
+        "train",
+        MODEL,
+        "train",
+        MetricSet::new(Vec::new()),
+    )
+    .with_suite_hash(suite.to_string())
+    .with_policy_hash(POLICY.to_string())
+    .with_promotion(policy)
+    .with_by("tester".to_string())
 }
 
 /// Arm `name` with the code snapshot `code`.
@@ -243,7 +251,9 @@ fn arm(sb: &Sandbox, name: &str, control: bool, code: Option<&str>) {
 }
 
 fn dispose(sb: &Sandbox, name: &str, state: ArmState) {
-    sb.append(ArmDisposition::new(T, EXP, 3, name, state, "test", "tester"));
+    sb.append(ArmDisposition::new(
+        T, EXP, 3, name, state, "test", "tester",
+    ));
 }
 
 fn metrics() -> BTreeMap<String, MetricScore> {
@@ -424,7 +434,10 @@ fn auto_promotes_once_and_never_on_a_stale_or_control_verdict() {
     let src = sb.src();
 
     let moved = promoted(run(champion::apply_policy(&src, &conv)).unwrap());
-    assert_eq!((moved.from.as_deref(), moved.to.as_str()), (Some(a.as_str()), b.as_str()));
+    assert_eq!(
+        (moved.from.as_deref(), moved.to.as_str()),
+        (Some(a.as_str()), b.as_str())
+    );
     assert_eq!(sb.champion(), Some(b.clone()), "seed 0, never another seed");
     let changes = sb.changes();
     assert_eq!(changes.len(), 2, "the bootstrap and this move");
@@ -446,7 +459,10 @@ fn auto_promotes_once_and_never_on_a_stale_or_control_verdict() {
 
     // The champion moved since wide was judged.
     let stale = run(champion::apply_policy(&src, &wide)).unwrap();
-    assert!(matches!(stale, PolicyOutcome::StaleVerdict(ref m) if m.contains("recompute")), "{stale:?}");
+    assert!(
+        matches!(stale, PolicyOutcome::StaleVerdict(ref m) if m.contains("recompute")),
+        "{stale:?}"
+    );
     assert_eq!(sb.champion(), Some(b.clone()));
 
     // A control arm never moves it.
@@ -465,7 +481,14 @@ fn auto_promotes_once_and_never_on_a_stale_or_control_verdict() {
         PolicyOutcome::NoAction
     );
     // Neither does a verdict that is not promote.
-    let lose = verdict(&sb, "wide", (&b, &b_card), &c_card, reject(), VerdictAction::None);
+    let lose = verdict(
+        &sb,
+        "wide",
+        (&b, &b_card),
+        &c_card,
+        reject(),
+        VerdictAction::None,
+    );
     assert_eq!(
         run(champion::apply_policy(&src, &lose)).unwrap(),
         PolicyOutcome::NoAction
@@ -499,10 +522,7 @@ fn approve_waits_for_a_person_and_override_never_passes_not_comparable() {
 
     let (code, out, err) = cli(&["exp", "promote", EXP, "conv", "--reason", "clear win"]);
     assert_eq!(code, 0, "{err}");
-    assert!(
-        out.contains("digits@champion: base.s0 -> conv.s7"),
-        "{out}"
-    );
+    assert!(out.contains("digits@champion: base.s0 -> conv.s7"), "{out}");
     assert_eq!(sb.champion(), Some(b.clone()));
     let approved = Decider::Approved {
         actor: "tester".into(),
@@ -518,13 +538,26 @@ fn approve_waits_for_a_person_and_override_never_passes_not_comparable() {
     // A reject verdict promotes only with --override.
     arm(&sb, "lose", false, None);
     let e_card = trained(&sb, "lose", 0, 0, &e);
-    verdict(&sb, "lose", (&b, &b_card), &e_card, reject(), VerdictAction::None);
+    verdict(
+        &sb,
+        "lose",
+        (&b, &b_card),
+        &e_card,
+        reject(),
+        VerdictAction::None,
+    );
     let (code, _, err) = cli(&["exp", "promote", EXP, "lose", "--reason", "hm"]);
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("--override"), "{err}");
     assert_eq!(sb.champion(), Some(b.clone()));
     let (code, _, err) = cli(&[
-        "exp", "promote", EXP, "lose", "--override", "--reason", "ship it anyway",
+        "exp",
+        "promote",
+        EXP,
+        "lose",
+        "--override",
+        "--reason",
+        "ship it anyway",
     ]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(sb.champion(), Some(e.clone()));
@@ -604,7 +637,9 @@ fn rolling_back_twice_restores_the_first_champion_and_its_pins() {
         "{:?}",
         done.warning
     );
-    let state = mr::current_champion(&sb.registry(), T, MODEL).unwrap().unwrap();
+    let state = mr::current_champion(&sb.registry(), T, MODEL)
+        .unwrap()
+        .unwrap();
     assert_eq!(state.pins, a_pins);
 
     let rollbacks: Vec<i64> = sb
@@ -618,7 +653,9 @@ fn rolling_back_twice_restores_the_first_champion_and_its_pins() {
     for seq in &rollbacks {
         let change = changes.iter().find(|c| c.registry_seq == *seq).unwrap();
         assert_eq!(change.cause, ChangeCause::Rollback);
-        assert!(matches!(&change.decider, Some(Decider::Rollback { actor, .. }) if actor == "tester"));
+        assert!(
+            matches!(&change.decider, Some(Decider::Rollback { actor, .. }) if actor == "tester")
+        );
     }
     let last = changes.last().unwrap();
     assert_eq!((last.registry_seq, &last.pins), (rollbacks[1], &a_pins));
@@ -650,7 +687,10 @@ fn reconcile_records_missing_and_outside_moves_once() {
     let text = std::fs::read_to_string(&path).unwrap();
     let kept: String = text
         .lines()
-        .filter(|line| !(line.contains("champion_changed") && line.contains(&format!("\"registry_seq\":{}", moved.seq))))
+        .filter(|line| {
+            !(line.contains("champion_changed")
+                && line.contains(&format!("\"registry_seq\":{}", moved.seq)))
+        })
         .map(|line| format!("{line}\n"))
         .collect();
     assert_ne!(kept, text);
@@ -679,9 +719,17 @@ fn reconcile_records_missing_and_outside_moves_once() {
     assert_eq!(outside.decider, None);
     assert_eq!(outside.pins, None);
     assert_eq!(outside.to.model_id, d);
-    assert_eq!(outside.from.as_ref().map(|f| f.model_id.as_str()), Some(b.as_str()));
+    assert_eq!(
+        outside.from.as_ref().map(|f| f.model_id.as_str()),
+        Some(b.as_str())
+    );
     let lines = sb.records().len();
-    assert!(reconcile::reconcile(&sb.src(), None, None).unwrap().recorded.is_empty());
+    assert!(
+        reconcile::reconcile(&sb.src(), None, None)
+            .unwrap()
+            .recorded
+            .is_empty()
+    );
     assert_eq!(sb.records().len(), lines);
 
     // `exp champion show` reconciles too, and says the champion is external.
@@ -705,9 +753,17 @@ fn reconcile_registers_a_finished_train_job_its_driver_lost() {
     ArtifactMetadata::new("test.checkpoint", 1, id)
         .write_to(&stage.join("output.metadata.json"))
         .unwrap();
-    let marker = TrialMarker::new(EXP, T, "x", 10, 0, TrialRole::Train, TrialPurpose::Challenger)
-        .with_model_node(Some(2u32))
-        .with_config_fingerprint(fp("x"));
+    let marker = TrialMarker::new(
+        EXP,
+        T,
+        "x",
+        10,
+        0,
+        TrialRole::Train,
+        TrialPurpose::Challenger,
+    )
+    .with_model_node(Some(2u32))
+    .with_config_fingerprint(fp("x"));
     blut::exp::marker::write_trial_marker(&dir, &marker).unwrap();
     let started = TrialStarted::new(T, EXP, 4, trial_id(EXP, "x", 10), TrialRole::Train, 1, job);
     sb.append(started.clone());
@@ -718,7 +774,10 @@ fn reconcile_registers_a_finished_train_job_its_driver_lost() {
     let pointer = mr::resolve_pointer(&sb.registry(), T, MODEL, "arm.x").unwrap();
     assert_eq!(pointer, Some(id.to_hex()));
     let again = reconcile::reconcile(&sb.src(), None, Some(EXP)).unwrap();
-    assert!(again.registered.is_empty() && again.problems.is_empty(), "{again:?}");
+    assert!(
+        again.registered.is_empty() && again.problems.is_empty(),
+        "{again:?}"
+    );
 }
 
 // ── 4. reject ───────────────────────────────────────────────────────
@@ -739,7 +798,14 @@ fn reject_needs_a_submitted_arm_and_keeps_its_aliases() {
 
     arm(&sb, "lose", false, None);
     let e_card = trained(&sb, "lose", 0, 0, &e);
-    let lose = verdict(&sb, "lose", (&a, &a_card), &e_card, reject(), VerdictAction::None);
+    let lose = verdict(
+        &sb,
+        "lose",
+        (&a, &a_card),
+        &e_card,
+        reject(),
+        VerdictAction::None,
+    );
     let (code, out, err) = cli(&["exp", "reject", EXP, "lose", "--reason", "agreed"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains(&lose.verdict_id), "{out}");
@@ -830,7 +896,15 @@ fn bootstrap_from_another_model_name_goes_through_its_origin_job() {
         },
         "sha256:card-o",
     );
-    let refused = run(champion::bootstrap(&src, None, EXP, "model://other@x", &card, "tester", "o"));
+    let refused = run(champion::bootstrap(
+        &src,
+        None,
+        EXP,
+        "model://other@x",
+        &card,
+        "tester",
+        "o",
+    ));
     assert!(refused.is_err());
     assert_eq!(sb.champion(), None);
 
@@ -845,7 +919,10 @@ fn bootstrap_from_another_model_name_goes_through_its_origin_job() {
     other_model(&sb, &o2, Some("job-p"), "y");
     lineage_artifact(&sb, "job-p", &p);
     let resolved = champion::resolve_model_ref(&src, None, EXP, "model://other@y").unwrap();
-    assert_eq!((resolved.hash.as_str(), resolved.job.as_deref()), (p.as_str(), Some("job-p")));
+    assert_eq!(
+        (resolved.hash.as_str(), resolved.job.as_deref()),
+        (p.as_str(), Some("job-p"))
+    );
     let card = scored(
         &sb,
         ScoredSubject::Champion {
@@ -868,7 +945,10 @@ fn bootstrap_from_another_model_name_goes_through_its_origin_job() {
     assert_eq!(sb.champion(), Some(p.clone()));
     let origins = mr::origins(&sb.registry(), &p).unwrap();
     assert!(origins.iter().any(|o| o.job_id == "job-p"), "{origins:?}");
-    assert_eq!(mr::get_model(&sb.registry(), &p).unwrap().unwrap().name, MODEL);
+    assert_eq!(
+        mr::get_model(&sb.registry(), &p).unwrap().unwrap().name,
+        MODEL
+    );
     assert_eq!(sb.changes().pop().unwrap().cause, ChangeCause::Set);
     let claims = sb
         .records()
@@ -899,7 +979,16 @@ fn a_champion_set_by_bare_hash_cannot_be_replicated() {
         },
         "sha256:card-a",
     );
-    run(champion::bootstrap(&sb.src(), None, EXP, &a, &card, "tester", "by hash")).unwrap();
+    run(champion::bootstrap(
+        &sb.src(),
+        None,
+        EXP,
+        &a,
+        &card,
+        "tester",
+        "by hash",
+    ))
+    .unwrap();
     assert_eq!(sb.champion(), Some(a));
     let (code, out, err) = cli(&["exp", "champion", "show", EXP]);
     assert_eq!(code, 0, "{err}");
@@ -956,7 +1045,12 @@ fn cached(sb: &Sandbox, n: u8) -> (InvocationKey, String) {
     let producer = sb.root().join(format!("producer-{n}"));
     std::fs::create_dir_all(&producer).unwrap();
     let id = cache
-        .insert(key, &Make, &ErasedArtifact::from_typed(&blob).unwrap(), &producer)
+        .insert(
+            key,
+            &Make,
+            &ErasedArtifact::from_typed(&blob).unwrap(),
+            &producer,
+        )
         .unwrap();
     // `accessed` orders the prune; give each entry its own.
     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -990,7 +1084,8 @@ fn cache_prune_keeps_champions_and_open_arms_first_seeds() {
     dispose(&sb, "k", ArmState::Killed);
 
     let protected = retention::protected_content_ids_in(&sb.src()).unwrap();
-    let hexes: std::collections::BTreeSet<String> = protected.iter().map(|id| id.to_hex()).collect();
+    let hexes: std::collections::BTreeSet<String> =
+        protected.iter().map(|id| id.to_hex()).collect();
     assert_eq!(hexes, [c.clone(), x0.clone()].into_iter().collect());
 
     let (code, out, err) = cli(&["cache", "prune", "--max-gb", "0"]);
@@ -1089,10 +1184,25 @@ fn the_experiment_section_changes_the_card_hash_and_pointers_do_not() {
     assert_ne!(without.content_hash(), card.card_hash);
     assert!(!card.pointers.iter().any(|p| p.ends_with("@champion")));
 
-    run(champion::promote_manual(&sb.src(), None, EXP, "conv", "win", "tester", false)).unwrap();
+    run(champion::promote_manual(
+        &sb.src(),
+        None,
+        EXP,
+        "conv",
+        "win",
+        "tester",
+        false,
+    ))
+    .unwrap();
     let after = champion::card(&sb.src(), None, EXP, "champion").unwrap();
     assert_eq!(after.card_hash, card.card_hash);
-    assert!(after.pointers.contains(&"model://digits@champion".to_string()), "{:?}", after.pointers);
+    assert!(
+        after
+            .pointers
+            .contains(&"model://digits@champion".to_string()),
+        "{:?}",
+        after.pointers
+    );
 
     let (code, out, err) = cli(&["exp", "card", EXP, "--json"]);
     assert_eq!(code, 0, "{err}");
@@ -1107,7 +1217,12 @@ fn exp_use_names_the_uris_status_and_location() {
     sb.append(declared(PromotionPolicy::Approve, SUITE));
     let a = h('a');
     mr::claim_name(&sb.registry(), T, MODEL, EXP, 1).unwrap();
-    let location = sb.root().join("jobs").join("job-x").join("stages").join("0-train");
+    let location = sb
+        .root()
+        .join("jobs")
+        .join("job-x")
+        .join("stages")
+        .join("0-train");
     std::fs::create_dir_all(&location).unwrap();
     let origin = ModelOrigin::new(&a, T, MODEL, "job-x")
         .with_trial(EXP, "x", 3, 0)
@@ -1131,5 +1246,8 @@ fn exp_use_names_the_uris_status_and_location() {
     // No arm is the champion, and there is none.
     let (code, _, err) = cli(&["exp", "use", EXP]);
     assert_eq!(code, 2, "{err}");
-    assert!(err.contains("model://digits@champion points at nothing"), "{err}");
+    assert!(
+        err.contains("model://digits@champion points at nothing"),
+        "{err}"
+    );
 }

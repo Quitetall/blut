@@ -51,7 +51,11 @@ pub struct ReconcileReport {
 
 /// Reconcile `exp`, or every experiment (of `tenant`, when given). Without a
 /// registry there is nothing to reconcile and nothing is created.
-pub fn reconcile(src: &Sources, tenant: Option<&str>, exp: Option<&str>) -> Result<ReconcileReport> {
+pub fn reconcile(
+    src: &Sources,
+    tenant: Option<&str>,
+    exp: Option<&str>,
+) -> Result<ReconcileReport> {
     let read = read_ledger(src)?;
     let wanted: Vec<&ExperimentDeclared> = match exp {
         Some(exp) => vec![find(&read, tenant, exp)?],
@@ -90,8 +94,7 @@ pub(crate) fn record_moves(
     declared: &ExperimentDeclared,
 ) -> Result<Vec<ChampionChanged>> {
     let (tenant, model) = (declared.tenant.as_str(), declared.model.as_str());
-    if mr::name_owner(registry, tenant, model)?.is_some_and(|owner| owner != declared.experiment)
-    {
+    if mr::name_owner(registry, tenant, model)?.is_some_and(|owner| owner != declared.experiment) {
         return Ok(Vec::new());
     }
     let rows = mr::history_records(registry, tenant, model, CHAMPION_ALIAS)?;
@@ -114,7 +117,11 @@ pub(crate) fn record_moves(
         let mut out = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             if !held.contains(&row.seq) {
-                out.push(projection(declared, row, i.checked_sub(1).map(|j| &rows[j]))?);
+                out.push(projection(
+                    declared,
+                    row,
+                    i.checked_sub(1).map(|j| &rows[j]),
+                )?);
             }
         }
         let records = out.iter().cloned().map(ExpRecord::from).collect();

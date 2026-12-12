@@ -13,7 +13,7 @@
 use std::path::Path;
 
 use anyhow::{Result, anyhow};
-use blut_types::experiment::{ChampionRef, ExpRecord, Decision};
+use blut_types::experiment::{ChampionRef, Decision, ExpRecord};
 use serde::Serialize;
 
 use crate::cli::CliExit;
@@ -53,7 +53,10 @@ fn label(champion: Option<&ChampionRef>, hash: Option<&str>) -> String {
             seed: Some(seed),
             ..
         }) => format!("{arm}.s{seed}"),
-        _ => hash.map_or_else(|| "(none)".to_string(), |h| h.get(..12).unwrap_or(h).to_string()),
+        _ => hash.map_or_else(
+            || "(none)".to_string(),
+            |h| h.get(..12).unwrap_or(h).to_string(),
+        ),
     }
 }
 
@@ -158,13 +161,20 @@ fn sh(text: &str) -> String {
 
 /// The shell line that loads the model at `path` with `loader`
 /// (`file.py:function`) from the code in `tree`, with `python`.
-fn load_line(tree: &str, python: &str, pythonpath: &[String], loader: &str, path: &Path) -> Option<String> {
+fn load_line(
+    tree: &str,
+    python: &str,
+    pythonpath: &[String],
+    loader: &str,
+    path: &Path,
+) -> Option<String> {
     let (file, function) = loader.split_once(':')?;
     let mut module = file.strip_suffix(".py")?;
-    if let Some(rest) = pythonpath
-        .iter()
-        .find_map(|root| module.strip_prefix(root.trim_end_matches('/')).and_then(|m| m.strip_prefix('/')))
-    {
+    if let Some(rest) = pythonpath.iter().find_map(|root| {
+        module
+            .strip_prefix(root.trim_end_matches('/'))
+            .and_then(|m| m.strip_prefix('/'))
+    }) {
         module = rest;
     }
     let module = module.replace('/', ".");
@@ -175,7 +185,12 @@ fn load_line(tree: &str, python: &str, pythonpath: &[String], loader: &str, path
     } else {
         format!("PYTHONPATH={} ", sh(&pythonpath.join(":")))
     };
-    Some(format!("cd {} && {env}{} -c {}", sh(tree), sh(python), sh(&code)))
+    Some(format!(
+        "cd {} && {env}{} -c {}",
+        sh(tree),
+        sh(python),
+        sh(&code)
+    ))
 }
 
 /// What a node's `blut-node.json` beside the model says about loading it.
@@ -231,13 +246,15 @@ fn model_use(src: &Sources, args: &UseArgs) -> Result<ModelUse> {
     let read = champion::read_ledger(src)?;
     let declared = champion::find(&read, tenant, &args.exp)?;
     let registry = mr::open_read_only(&src.registry_db)?.ok_or_else(|| {
-        OpError::NotFound(format!("there is no registry at {}", src.registry_db.display()))
+        OpError::NotFound(format!(
+            "there is no registry at {}",
+            src.registry_db.display()
+        ))
     })?;
     let (t, model) = (declared.tenant.as_str(), declared.model.as_str());
     let alias = champion::alias_of(args.arm.as_deref(), args.seed);
-    let hash = mr::resolve_pointer(&registry, t, model, &alias)?.ok_or_else(|| {
-        OpError::NotFound(format!("model://{model}@{alias} points at nothing"))
-    })?;
+    let hash = mr::resolve_pointer(&registry, t, model, &alias)?
+        .ok_or_else(|| OpError::NotFound(format!("model://{model}@{alias} points at nothing")))?;
     let status = crate::exp::aliases::model_status(&registry, &read, &hash)?;
     let here = crate::host_identity::hostname();
     let origins = mr::origins(&registry, &hash)?;
@@ -312,7 +329,11 @@ pub(crate) async fn run_use(_reg: &Registry, args: UseArgs) -> Result<()> {
         }
     }
     if let Some(script) = &used.script {
-        println!("{:<9}{}", "code", script.tree.as_deref().unwrap_or(&script.code));
+        println!(
+            "{:<9}{}",
+            "code",
+            script.tree.as_deref().unwrap_or(&script.code)
+        );
         if let Some(python) = &script.python {
             println!("{:<9}{python}", "python");
         }
@@ -489,8 +510,8 @@ pub(crate) struct ReconcileArgs {
 pub(crate) async fn run_reconcile(_reg: &Registry, args: ReconcileArgs) -> Result<()> {
     let tenant = tenant(args.tenant.as_deref())?;
     let src = Sources::from_env()?;
-    let report = crate::exp::reconcile::reconcile(&src, tenant, args.exp.as_deref())
-        .map_err(classified)?;
+    let report =
+        crate::exp::reconcile::reconcile(&src, tenant, args.exp.as_deref()).map_err(classified)?;
     for problem in &report.problems {
         eprintln!("warning: {problem}");
     }
