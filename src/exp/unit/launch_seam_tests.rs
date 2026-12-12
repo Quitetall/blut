@@ -203,9 +203,13 @@ impl Stage for AskToBeKilled {
             update: serde_json::json!({ "step": 3, "kill_me": true }),
         });
         ctx.cancel.cancelled().await;
+        KILLED.fetch_add(1, Ordering::SeqCst);
         Err(StageError::Cancelled)
     }
 }
+
+/// How many times [`AskToBeKilled`] saw its cancel fire.
+static KILLED: AtomicU32 = AtomicU32::new(0);
 
 /// Waits until cancelled.
 struct Park;
@@ -309,7 +313,10 @@ async fn a_preset_job_id_is_used_verbatim_and_an_existing_one_is_refused() {
         )
         .await
         .unwrap_err();
-        assert!(format!("{err:#}").contains("is not a job id"), "{bad}: {err:#}");
+        assert!(
+            format!("{err:#}").contains("is not a job id"),
+            "{bad}: {err:#}"
+        );
     }
     assert!(
         !sandbox.jobs().join("..").join("x").exists(),
@@ -354,18 +361,23 @@ async fn a_fresh_launch_and_a_trial_get_the_run_variables() {
 async fn a_control_policy_kills_a_branch_on_a_step() {
     let _sandbox = Sandbox::new(None);
     let policy = Arc::new(KillWhenAsked::default());
+    KILLED.store(0, Ordering::SeqCst);
     let started = std::time::Instant::now();
-    let err = trial(
+    // The node waits for its cancel, so the launch ends only if the policy's
+    // kill reached it. A kill on a healthy step prunes the branch; the plan
+    // itself does not fail (a non-finite step would make it a divergence).
+    let result = trial(
         plan_of(AskToBeKilled, 20),
         LaunchOptions::default().with_control(policy.clone()),
     )
-    .await
-    .expect_err("the killed branch fails the plan");
-    eprintln!("killed after {:?}: {err:#}", started.elapsed());
-    assert!(
-        policy.seen.load(Ordering::SeqCst) >= 1,
+    .await;
+    eprintln!("ended after {:?}: {result:?}", started.elapsed());
+    assert_eq!(
+        policy.seen.load(Ordering::SeqCst),
+        1,
         "the policy saw the step"
     );
+    assert_eq!(KILLED.load(Ordering::SeqCst), 1, "its branch was killed");
 }
 
 #[tokio::test]
@@ -436,7 +448,10 @@ fn launch_json_records_unlimited_and_is_unchanged_without_it() {
         std::fs::create_dir_all(&dir).unwrap();
         launch.persist(&dir).unwrap();
         let text = std::fs::read_to_string(dir.join("launch.json")).unwrap();
-        (dir, serde_json::from_str::<serde_json::Value>(&text).unwrap())
+        (
+            dir,
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+        )
     };
     let flags = |wait: &str| crate::cli::launch_options::LaunchFlags {
         wait: Some(wait.into()),
@@ -454,7 +469,11 @@ fn launch_json_records_unlimited_and_is_unchanged_without_it() {
     assert!(json.get("wait_secs").is_none(), "{json}");
     let back = LaunchOptions::from_persisted(&dir).unwrap().unwrap();
     let ctx = back.apply(crate::framework::ExecCtx::new(dir));
-    assert_eq!(ctx.admission_wait, Some(UNLIMITED_WAIT), "plan resume keeps it");
+    assert_eq!(
+        ctx.admission_wait,
+        Some(UNLIMITED_WAIT),
+        "plan resume keeps it"
+    );
 }
 
 // ── tickets ─────────────────────────────────────────────────────────
@@ -533,7 +552,10 @@ fn a_trial_under_a_parent_lease_files_a_top_level_batch_ticket() {
         assert!(lease["meta"].get(absent).is_none(), "{absent}: {lease}");
     }
     assert!(lease.get("parent").is_none(), "top-level: {lease}");
-    assert!(!lease["gpu_devices"].as_array().unwrap().is_empty(), "{lease}");
+    assert!(
+        !lease["gpu_devices"].as_array().unwrap().is_empty(),
+        "{lease}"
+    );
 }
 
 #[test]
@@ -631,8 +653,8 @@ async fn a_checkpointed_command_resumes_in_a_job_launched_with_a_preset_id() {
   sed -n 's/.*"step": *\([0-9]*\).*/\1/p' "$BLUT_CHECKPOINT_DIR/state.json" >> resumed.txt
   exit 0
 fi
-printf '{"status":"running","run_id":"%s","pid":%s,"heartbeat_unix":%s,"step":5}' \
-  "$BLUT_RUN_ID" "$$" "$(date +%s)" > "$BLUT_CHECKPOINT_DIR/state.json"
+printf '{"status":"running","run_id":"%s","pid":%s,"host":"%s","heartbeat_unix":%s,"step":5}' \
+  "$BLUT_RUN_ID" "$$" "$(uname -n)" "$(date +%s)" > "$BLUT_CHECKPOINT_DIR/state.json"
 exit 3
 "#,
     )
@@ -640,7 +662,8 @@ exit 3
     let dag = "version = 1\n\n[[node]]\nid = \"train\"\ncheckpoint = true\n\
                run = [\"sh\", \"train.sh\"]\n";
     let spec = crate::commands::dag_file::lower_toml(dag, &work).unwrap();
-    let reg = Registry::new();
+    let mut reg = Registry::new();
+    crate::commands::register(&mut reg);
 
     let first = trial(spec.compile(&reg).unwrap(), LaunchOptions::default()).await;
     assert!(first.is_err(), "the first attempt fails at step 5");

@@ -1516,11 +1516,7 @@ pub(super) fn prepare_compiled_plan_launch(
         ctx = ctx.with_deadline(deadline);
     }
     let run_facts = launch.run_facts.clone().unwrap_or_default();
-    ctx = ctx.with_run_env(run_facts.env(
-        &job_id,
-        &job_dir,
-        run_facts.resume_attempt.unwrap_or(1),
-    ));
+    ctx = ctx.with_run_env(run_facts.env(&job_id, &job_dir, run_facts.resume_attempt.unwrap_or(1)));
     if let Some(budget) = tenant_admission
         .executor_budget_gib(crate::broker::admission::DEFAULT_FLOOR_GIB)
         .map_err(|error| anyhow!("tenant admission: {error}"))?

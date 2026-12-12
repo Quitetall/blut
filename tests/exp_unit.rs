@@ -93,12 +93,18 @@ impl Sandbox {
             sandbox.set(key, Some(root.join(rel).as_os_str()));
         }
         sandbox.set("PATH", Some(OsStr::new("/usr/bin:/bin")));
-        sandbox.set("SHIM_SYSTEMD_VERSION", Some(OsStr::new(&version.to_string())));
+        sandbox.set(
+            "SHIM_SYSTEMD_VERSION",
+            Some(OsStr::new(&version.to_string())),
+        );
         sandbox.set("BLUT_SYSTEMD_RUN", Some(shim.as_os_str()));
         sandbox.set("BLUT_SYSTEMCTL", Some(shim.as_os_str()));
         // Never forwarded: the nested-lease markers and a credential.
         sandbox.set("BLUT_PARENT_LEASE", Some(OsStr::new("lease-of-the-caller")));
-        sandbox.set("BLUT_PARENT_JOB", Some(OsStr::new("20261212-000000-000000009")));
+        sandbox.set(
+            "BLUT_PARENT_JOB",
+            Some(OsStr::new("20261212-000000-000000009")),
+        );
         sandbox.set("HF_TOKEN", Some(OsStr::new("hf_not_a_real_token")));
         sandbox
     }
@@ -121,8 +127,8 @@ impl Sandbox {
     /// Every systemd-run call the shim recorded, one argument per line,
     /// with the sandbox and this binary's paths replaced.
     fn calls(&self) -> Vec<String> {
-        let text = std::fs::read_to_string(self.path().join("shim").join("calls"))
-            .unwrap_or_default();
+        let text =
+            std::fs::read_to_string(self.path().join("shim").join("calls")).unwrap_or_default();
         let exe = std::env::current_exe().unwrap();
         let text = text
             .replace(&exe.display().to_string(), "<exe>")
@@ -234,7 +240,13 @@ fn argv_goldens_by_systemd_release() {
         let calls = sandbox.calls();
         assert_eq!(calls.len(), 1, "systemd {version}: {calls:?}");
         assert_text(&format!("systemd {version}"), &expected, &calls[0]);
-        for never in ["BLUT_PARENT_LEASE", "BLUT_PARENT_JOB", "HF_TOKEN", "--pipe", "--wait"] {
+        for never in [
+            "BLUT_PARENT_LEASE",
+            "BLUT_PARENT_JOB",
+            "HF_TOKEN",
+            "--pipe",
+            "--wait",
+        ] {
             assert!(!calls[0].contains(never), "systemd {version}: {never}");
         }
     }
@@ -253,13 +265,21 @@ fn the_slice_is_given_only_when_the_class_has_one() {
         let sandbox = Sandbox::new(256, Some(SLICES));
         spawn_driver(EXP, "t-2", 1, QueueClass::Interactive).unwrap();
         let calls = sandbox.calls();
-        assert!(!calls[0].contains("--slice"), "no interactive slice: {}", calls[0]);
+        assert!(
+            !calls[0].contains("--slice"),
+            "no interactive slice: {}",
+            calls[0]
+        );
     }
     {
         let sandbox = Sandbox::new(256, Some(SLICES));
         spawn_driver(EXP, "t-3", 1, QueueClass::Batch).unwrap();
         let calls = sandbox.calls();
-        assert!(calls[0].contains("--slice=blut-batch.slice\n"), "{}", calls[0]);
+        assert!(
+            calls[0].contains("--slice=blut-batch.slice\n"),
+            "{}",
+            calls[0]
+        );
     }
 }
 
@@ -309,7 +329,10 @@ fn an_experiment_without_a_spec_starts_nothing() {
     assert!(format!("{err:#}").contains("no-such-exp"), "{err:#}");
     assert!(sandbox.calls().is_empty());
     for bad in ["", "-rf"] {
-        assert!(spawn_driver(EXP, bad, 1, QueueClass::Batch).is_err(), "{bad:?}");
+        assert!(
+            spawn_driver(EXP, bad, 1, QueueClass::Batch).is_err(),
+            "{bad:?}"
+        );
     }
     assert!(sandbox.calls().is_empty());
 }

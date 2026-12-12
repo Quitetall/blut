@@ -30,9 +30,7 @@ use anyhow::{Context, anyhow, bail};
 use blut_types::admission::QueueClass;
 use sha2::{Digest, Sha256};
 
-use crate::containment::systemd::{
-    EXPAND_ENVIRONMENT_SINCE, SETENV_BY_NAME_SINCE, escape_dollars,
-};
+use crate::containment::systemd::{EXPAND_ENVIRONMENT_SINCE, SETENV_BY_NAME_SINCE, escape_dollars};
 
 #[cfg(test)]
 mod launch_seam_tests;
@@ -223,9 +221,7 @@ struct DriverUnit<'a> {
 impl DriverUnit<'_> {
     fn argv(&self) -> Vec<OsString> {
         let by_name = self.version.is_some_and(|v| v >= SETENV_BY_NAME_SINCE);
-        let verbatim = self
-            .version
-            .is_some_and(|v| v >= EXPAND_ENVIRONMENT_SINCE);
+        let verbatim = self.version.is_some_and(|v| v >= EXPAND_ENVIRONMENT_SINCE);
         let mut argv: Vec<OsString> = vec![
             "--user".into(),
             "--collect".into(),

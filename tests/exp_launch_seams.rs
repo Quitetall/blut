@@ -208,7 +208,11 @@ async fn wait_unlimited_is_recorded_and_a_launch_without_it_is_as_before() {
     );
 
     let unlimited = sandbox.launch_json(&jobs[1]);
-    assert_eq!(unlimited["wait_unlimited"], serde_json::json!(true), "{unlimited}");
+    assert_eq!(
+        unlimited["wait_unlimited"],
+        serde_json::json!(true),
+        "{unlimited}"
+    );
     assert!(unlimited.get("wait_secs").is_none(), "{unlimited}");
 
     let bad = run(Some("forever")).await.unwrap_err();
