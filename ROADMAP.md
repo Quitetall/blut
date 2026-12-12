@@ -444,7 +444,7 @@ configuration.
 - **S3-sched** Per-node estimates and critical paths, frozen on each ticket and lease. Status: landed; no policy orders by them yet.
 - **S3-wspt-cp** The `wspt` and `critical_path` policies. Status: landed, hidden.
 - **S3-pack** The `pack` policy. Status: planned
-- **S3-fair** Fair share between projects. Status: planned
+- **S3-fair** Fair share between projects. Status: landed, hidden; off unless `[queue.fair_share] enabled = true`.
 - **S3-easy** EASY backfill (`[queue] backfill = "easy"`). Status: landed, hidden; conservative stays the default.
 - **S3-supersede** Supersede. Status: planned
 - **S3-after** `--after`. Status: planned
