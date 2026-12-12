@@ -1,0 +1,4 @@
+{"cluster":"a","id":"doc-00000","scores":{"accuracy":1.0,"judge":0.75,"nll":0.5},"weight":4.0}
+{"cluster":"a","id":"doc-00001","scores":{"accuracy":0.0,"judge":null,"nll":1.25},"weight":2.0}
+{"cluster":"b","id":"doc-00002","scores":{"accuracy":1.0,"judge":0.5,"nll":0.25},"weight":8.0}
+{"cluster":"b","id":"doc-00003","scores":{"accuracy":1.0,"judge":1.0,"nll":1.0},"weight":2.0}

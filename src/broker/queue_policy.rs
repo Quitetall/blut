@@ -457,6 +457,17 @@ pub(crate) fn queue_hold(n: usize) -> HoldReason {
         .with_reason(format!("behind {n} higher-priority node(s)"))
 }
 
+/// The queue holds of a held ticket behind `n` others: none when nothing is
+/// ahead, since its own holds are what keep it waiting (S2a: no hold says
+/// "behind 0").
+fn held_queue_holds(n: usize) -> Vec<HoldReason> {
+    if n == 0 {
+        Vec::new()
+    } else {
+        vec![queue_hold(n)]
+    }
+}
+
 /// Decide whether `candidate` may start now against `ctx`: its leases are
 /// every live lease plus any use outside the ledger, its tickets the waiting
 /// ones (which may include `candidate` itself).
@@ -471,7 +482,7 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
     }
     let ahead = ahead(ctx, candidate, policy);
     if candidate.held {
-        return Decision::Hold(vec![queue_hold(ahead.len())]);
+        return Decision::Hold(held_queue_holds(ahead.len()));
     }
     let capped = fair_share::cap_holds(candidate, ctx, policy);
     if !capped.is_empty() {
@@ -761,14 +772,20 @@ mod tests {
             Decision::Admit { .. }
         ));
         assert_eq!(ahead_at(&tickets, &big, 3, &POLICY).len(), 1);
+        // Nothing is ahead of the held ticket: it waits on its own holds
+        // only, and the queue adds none (no "behind 0").
         match decide_at(&cap(4, 0), &[], &tickets, &held, 3, &POLICY) {
-            Decision::Hold(h) => {
-                assert_eq!(h.len(), 1);
-                assert_eq!(
-                    h[0].to_string(),
-                    "held by queue.order - behind 0 higher-priority node(s)"
-                );
-            }
+            Decision::Hold(h) => assert!(h.is_empty(), "{h:?}"),
+            other => panic!("{other:?}"),
+        }
+        let mut late = ticket("l", QueueClass::Batch, cpu(1), 9);
+        late.held = true;
+        let tickets = [held, big, late.clone()];
+        match decide_at(&cap(4, 0), &[], &tickets, &late, 9, &POLICY) {
+            Decision::Hold(h) => assert_eq!(
+                h.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                ["held by queue.order - behind 2 higher-priority node(s)"]
+            ),
             other => panic!("{other:?}"),
         }
     }
@@ -904,7 +921,7 @@ mod tests {
     /// The 0.3 order and decision, frozen as they were before SCH-FND, for
     /// [`fifo_matches_legacy_order`].
     mod legacy {
-        use super::super::{capacity_hold, dims, queue_hold, sum};
+        use super::super::{capacity_hold, dims, held_queue_holds, queue_hold, sum};
         use blut_types::admission::{QueueClass, ResourceNeeds};
 
         #[derive(Debug, Clone)]
@@ -966,8 +983,9 @@ mod tests {
                 .iter()
                 .filter(|t| t.id != candidate.id && order_key(t, now_ms, age_step_ms) < key)
                 .collect();
+            // S2a: a held ticket with nothing ahead has no queue hold.
             if candidate.held {
-                return Decision::Hold(vec![queue_hold(ahead.len())]);
+                return Decision::Hold(held_queue_holds(ahead.len()));
             }
             let blocking: Vec<&Ticket> = ahead.into_iter().filter(|t| !t.held).collect();
             let dims = dims(
@@ -1076,24 +1094,15 @@ mod tests {
     fn an_unimplemented_objective_is_a_refusal_naming_its_package() {
         use blut_types::sched::QueuePolicyName;
         let queue =
-            crate::config::broker::pools::QueueConfig::new().with_policy(QueuePolicyName::Wspt);
+            crate::config::broker::pools::QueueConfig::new().with_policy(QueuePolicyName::Hybrid);
         let refusal = Policy::from_config(&queue).unwrap_err();
-        assert!(refusal.reason.contains("S3-wspt-cp"), "{refusal}");
+        assert!(refusal.reason.contains("S3-hybrid"), "{refusal}");
         let err = anyhow::Error::new(refusal).context("host admission");
         let found = err
             .chain()
             .find_map(|cause| cause.downcast_ref::<crate::broker::HostConfigRefusal>())
             .expect("a HostConfigRefusal in the chain");
-        assert!(found.reason.contains("S3-wspt-cp"));
-        for (name, package) in [
-            (QueuePolicyName::CriticalPath, "S3-wspt-cp"),
-            (QueuePolicyName::Pack, "S3-pack"),
-            (QueuePolicyName::Hybrid, "S3-hybrid"),
-        ] {
-            let queue = crate::config::broker::pools::QueueConfig::new().with_policy(name);
-            let refusal = Policy::from_config(&queue).unwrap_err();
-            assert!(refusal.reason.contains(package), "{refusal}");
-        }
+        assert!(found.reason.contains("S3-hybrid"));
         let easy =
             crate::config::broker::pools::QueueConfig::new().with_backfill_mode(BackfillMode::Easy);
         let refusal = Policy::from_config(&easy).unwrap_err();

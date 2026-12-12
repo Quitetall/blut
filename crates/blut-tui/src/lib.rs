@@ -25,6 +25,7 @@
 //!   * `Catalog`     — registered recipes by course + their args schema
 //!   * `Reset`       — generic maintenance (prune cache / clear job / forget footprints)
 //!   * `Queue`       — this host's queue (`blut queue status`) + pause / unpause / cancel
+//!   * `Experiments` — experiments, their arms and trials, verdicts and curves (read only)
 //!
 //! ## Keybindings (cockpit view)
 //!   ↑ / ↓ / j / k   move selection (jobs/list rows)
@@ -38,6 +39,7 @@
 //!                      leaderBoard / Compare / daG / lIneage / Artifacts /
 //!                      Metrics / catalog(P) / maintenance(X) views
 //!   Q               the Queue view (from the console and the cockpit)
+//!   E               the Experiments view (from the console and the cockpit)
 //!   Esc / b         back to cockpit view (or quit from cockpit)
 //!   q / Ctrl-C      quit
 //! (cockpit + output + file_browser). T1/T2 of the BLUT cockpit track;
@@ -254,6 +256,7 @@ fn isolate_datasets_db_for_tests() {
 
 mod builder;
 mod console;
+mod exp_view;
 mod queue_view;
 mod render;
 mod system;
@@ -287,6 +290,8 @@ enum View {
     Reset,
     /// This host's queue (#145): `blut queue status` with key actions.
     Queue,
+    /// Experiments (EX-tui): list, board and an arm's verdicts and curves.
+    Experiments,
 }
 
 impl View {
@@ -307,6 +312,7 @@ impl View {
             View::Catalog => "Recipe Catalog",
             View::Reset => "Maintenance",
             View::Queue => "Queue",
+            View::Experiments => "Experiments",
         }
     }
 }
@@ -460,6 +466,8 @@ struct App {
     reset_armed: Option<(usize, Instant)>,
     /// The Queue view: its snapshot rows, selection and pending actions.
     queue: queue_view::QueueView,
+    /// The Experiments view: its level, what it read and its selection.
+    exp: exp_view::ExpView,
     /// The cookbook registry this session was launched with (the binary
     /// composes it). Source of the recipe catalog + per-recipe default
     /// args — the TUI indexes the composed catalog, not any static slice,
@@ -529,6 +537,7 @@ impl App {
             reset_cursor: 0,
             reset_armed: None,
             queue: queue_view::QueueView::new(),
+            exp: exp_view::ExpView::new(),
             registry,
             catalog,
             pending_focus: false,
@@ -589,6 +598,7 @@ impl App {
             View::Lineage => self.lineage = job.map(views::lineage_for).unwrap_or_default(),
             View::Metrics => self.metrics = job.map(views::metrics_for).unwrap_or_default(),
             View::Queue => self.queue.reload(),
+            View::Experiments => self.exp.reload(),
             _ => {}
         }
         // A refresh may have SHRUNK the active list (a job disappeared, the DB
@@ -626,6 +636,13 @@ impl App {
         }
         if self.view == View::Queue
             && let Some(job) = self.queue.selected_job()
+        {
+            return Some(job);
+        }
+        // The Experiments view's trial, also in the per-job view its L/G/M
+        // opened, so a refresh there keeps that job.
+        if (self.view == View::Experiments || self.exp.jumped == Some(self.view))
+            && let Some(job) = self.exp.selected_job()
         {
             return Some(job);
         }
@@ -1510,6 +1527,7 @@ pub fn check(registry: impl Into<std::sync::Arc<blut::framework::Registry>>) -> 
         View::Catalog,
         View::Reset,
         View::Queue,
+        View::Experiments,
     ];
     let mut app = App::new(registry);
     app.refresh_jobs();
@@ -1596,6 +1614,17 @@ pub fn check(registry: impl Into<std::sync::Arc<blut::framework::Registry>>) -> 
     app.queue = queue_view::QueueView::sample();
     overlays_checked += render_overlay_check(&mut term, &mut app, "Queue(confirm)")?;
     app.queue = queue_view::QueueView::new();
+    // Every level of the Experiments view, from its built-in sample: the check
+    // never reads this host's experiment ledger.
+    app.view = View::Experiments;
+    app.exp = exp_view::ExpView::sample()
+        .map_err(|e| anyhow::anyhow!("tui --check: the Experiments sample: {e}"))?;
+    for level in exp_view::Level::ALL {
+        app.exp.level = level;
+        overlays_checked +=
+            render_overlay_check(&mut term, &mut app, &format!("Experiments({level:?})"))?;
+    }
+    app.exp = exp_view::ExpView::new();
 
     println!(
         "blut tui --check: OK ({} views + {tabs_checked} console tabs + {overlays_checked} overlays render)",
@@ -1849,6 +1878,10 @@ fn handle_key_main(app: &mut App, k: event::KeyEvent) {
     if app.view == View::Queue && queue_view::handle_key(app, k) {
         return;
     }
+    // So does the Experiments view, and Esc/b of a view its L/G/M opened.
+    if exp_view::handle_key(app, k) {
+        return;
+    }
     // ── View switching (works from any view) ───────────────────────
     // Capital letters jump straight to a detail view. Chosen so they
     // don't collide with the lowercase recipe-hotkey pool (1-9,a-z).
@@ -1897,6 +1930,8 @@ fn handle_key_main(app: &mut App, k: event::KeyEvent) {
         KeyCode::Char('X') if app.cookbook_mode => return app.set_view(View::Reset),
         // The queue, from the console and the cockpit alike.
         KeyCode::Char('Q') => return app.open_queue(),
+        // The experiments, likewise.
+        KeyCode::Char('E') => return exp_view::open(app),
         // Ctrl-C handled by caller; q always quits.
         KeyCode::Char('q') => {
             app.quit = true;

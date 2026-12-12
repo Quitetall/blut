@@ -298,7 +298,7 @@ impl Entry {
     }
 
     fn waiting(&self, path: &Path) -> Waiting {
-        Waiting::new(stem(path), self.class, self.needs.clone(), self.enqueued_ms)
+        Waiting::new(stem(path), self.class, self.held_needs(), self.enqueued_ms)
             .with_held(!self.holds.is_empty())
             .with_meta(self.meta.clone())
             .with_estimate(self.estimate.clone())
@@ -360,11 +360,12 @@ impl Entry {
     }
 
     fn grant(&self) -> NodeResources {
+        let held = self.held_needs();
         let mut grant = NodeResources::new()
-            .with_cpu_millis(self.needs.cpu_millis)
-            .with_ram_bytes(self.needs.ram_bytes)
+            .with_cpu_millis(held.cpu_millis)
+            .with_ram_bytes(held.ram_bytes)
             .with_gpu_devices(self.gpu_devices.clone());
-        for (pool, slots) in &self.needs.pools {
+        for (pool, slots) in &held.pools {
             grant = grant.with_pool(pool.clone(), *slots);
         }
         grant
