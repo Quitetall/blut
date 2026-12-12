@@ -28,6 +28,12 @@ pub(crate) struct ShowArgs {
 }
 
 pub(crate) async fn run(_reg: &crate::framework::Registry, args: ShowArgs) -> anyhow::Result<()> {
+    // Boxed, as `host setup` is: the probe's future would otherwise grow
+    // every CLI future that can reach this arm.
+    Box::pin(run_boxed(args)).await
+}
+
+async fn run_boxed(args: ShowArgs) -> anyhow::Result<()> {
     let mut inputs = probe::ProbeInputs::host();
     // A test seam (docs/HOST_SCHEDULING.md, "Test seams"): `host show` is a
     // read-only CLI entry, so it may read /sys from elsewhere.
