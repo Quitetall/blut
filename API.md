@@ -1394,6 +1394,17 @@ adds to its own block.
 | `blut host presence show [--explain] [--json] [--readings FILE]`, `set present\|away --for DUR [--reason TEXT]`, `clear` | Hidden. `--explain --json` output replays as a readings file; `--for` is required and at most 24h |
 <!-- S2b-presence-state:end -->
 
+<!-- S5-retention:begin -->
+### S5-retention: job directory retention
+
+| Item | Role |
+|---|---|
+| `blut queue prune-jobs [--dry-run] [--json]` (hidden) | Removes the directories of jobs launched with `--retain` once they have been finished that long, and nothing else (docs/HOST_SCHEDULING.md, S5-retention). One run at a time, at most 500 directories, one `prune` line each; exits 1 when a directory could not be removed |
+| `blut.queue-prune-jobs/v1` | The `--json` schema: `dry_run`, `jobs_dir`, `busy`, `pruned[]` (`job_id`, `state`, `ended_unix`, `retain_secs`, `bytes`, `resumed`), `bytes`, `kept[]` (`job_id`, `reason`, `detail`), `not_retained`, `deferred` |
+| `<admission_state_dir>/prune-jobs.jsonl` | One `{"event":"prune", ...}` record per removed directory; moves to `.1` at 4 MiB |
+| `contrib/systemd/blut-prune-jobs.{service,timer}` | Runs it every 6 h once the owner enables the timer; installing them enables nothing |
+<!-- S5-retention:end -->
+
 ## Dataset sources and licences (`dataset_sources`)
 
 A registered dataset declares the sources it was built from, each with the

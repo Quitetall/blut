@@ -1444,6 +1444,86 @@ files, and the cascades through a `systemctl` shim) and the unit tests of
 
 <!-- S5-retention:begin -->
 ### S5-retention
+
+Once H2 puts the shims on the queue, every `heavy` and `oneoff` call is a job
+with its logs under `~/.local/share/lamu/train-jobs`, on `/`. S4-env's
+`--log-max-bytes` caps each log; `blut queue prune-jobs [--dry-run] [--json]`
+(hidden) removes old directories. It removes a job directory only when all of
+these hold:
+
+- `launch.json` records `retain_secs`. Only `--retain DUR` sets it, and only
+  the S5 shims pass it (`--retain 2d`);
+- the job's on-disk state is `done`, `failed` or `cancelled`. A job that
+  crashed still reads `running` and is never removed;
+- its `state` file, rewritten when the job ended, is at least `retain_secs`
+  old;
+- no live driver (`jobs::live_driver`), systemd unit, cgroup leaf or Slurm job
+  is recorded for it;
+- it has no pause record;
+- no live ticket or lease in the host ledger names it.
+
+A job launched without `--retain` is never touched: only its `launch.json`
+(and a `.pruning` marker, below) is read, so 0.3 behaviour is unchanged. A
+check that cannot be made keeps the directory, with the reason `unchecked`:
+`systemctl` cannot be asked about a recorded unit, or a driver or pause
+record cannot be read. A host ledger that cannot be read fails the run
+before anything is removed.
+
+**One run at a time.** A run that removes holds
+`<admission_state_dir>/prune-jobs.lock` (a try-flock). A second run that
+finds it held looks at nothing, prints that another run is going, reports
+`busy` and exits 0. A run removes at most 500 directories, earliest expiry
+first; the rest are `deferred` to the next run. `--dry-run` takes no lock,
+writes nothing, and lists what a run would remove.
+
+**One `prune` line per directory.** The text output has a line per removed
+directory as it goes (`prune <job> <state> ended=<time> retain=<secs>s
+bytes=<n>`, or `would prune …` on a dry run). Then come `keep <job> <reason>`
+lines for expired directories that something kept, and a summary. Each
+removed directory also gets a record in
+`<admission_state_dir>/prune-jobs.jsonl`: `{"event":"prune", at_unix,
+jobs_dir, job_id, state, ended_unix, retain_secs, bytes}`. The file moves to
+`prune-jobs.jsonl.1` at 4 MiB. `--json` prints the whole report, schema
+`blut.queue-prune-jobs/v1`:
+
+| Field | Meaning |
+|---|---|
+| `dry_run`, `jobs_dir` | How the run was asked for |
+| `busy` | Another run held the lock; nothing was looked at |
+| `pruned[]` | `{job_id, state, ended_unix, retain_secs, bytes, resumed}` per directory removed (or, on a dry run, found) |
+| `bytes` | The bytes of the files in `pruned` |
+| `kept[]` | `{job_id, reason, detail}` per retained directory kept. Reasons: `not_terminal`, `young`, `live_driver`, `live_units`, `paused`, `ledger`, `unchecked`, `remove_failed` |
+| `not_retained` | Directories without `retain_secs`, not looked at |
+| `deferred` | Expired directories left for the next run |
+
+The command exits 1 when a directory could not be removed (`remove_failed`),
+after printing the report.
+
+**Removal resumes.** A directory is removed in this order: a `.pruning`
+marker holding its `prune` record is written into it; everything but `state`
+and the marker goes; then `state`, the marker and the directory itself. A
+run stopped part-way (the timer is stopped at shutdown, say) leaves the
+marker, and the next run finishes that directory first, reported with
+`resumed: true` and the marker's fields. Until then `blut jobs` still reads
+the job's state. A marker that is not the record of its own directory's job
+is ignored. The state and the driver are read
+once more right before a directory is removed. A symlink inside a job
+directory is removed, never followed.
+
+**The timer.** `contrib/systemd/blut-prune-jobs.service` is a oneshot of
+`%h/.local/bin/blut queue prune-jobs` at `Nice=19` and idle IO, with no
+`[Install]` section. `blut-prune-jobs.timer` starts it 15 minutes after boot,
+then 6 hours after each run (with up to 10 minutes of random delay). Its one
+install target is `timers.target`. H2 copies both into
+`~/.config/systemd/user/`, which enables nothing; the owner enables the
+timer with `systemctl --user enable --now blut-prune-jobs.timer`.
+
+**Lineage and `blut log`.** The lineage index may still name a pruned shim
+job. Shim jobs declare no outputs, so no artifact is lost. `blut log` of a
+pruned job reads `no job matches` for now: `blut log` lives in
+`src/cli/runs.rs`, frozen in this wave. `job_retention::pruned_record(job)`
+returns the job's `prune` record for it to report the directory as pruned,
+in a follow-up.
 <!-- S5-retention:end -->
 
 <!-- S5-shims:begin -->
