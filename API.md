@@ -1250,6 +1250,17 @@ finite input gives what it gave before.
 
 ### EX-champion-ops
 
+| Item | Role |
+|---|---|
+| `exp::champion::{apply_policy, PolicyOutcome}` | What the promotion policy does with a recorded verdict: `Promoted`, `AwaitingApproval`, `StaleVerdict`, `Refused` or `NoAction`. Idempotent per verdict |
+| `exp::champion::{promote_manual, rollback, RolledBack, reject, Rejected}` | A person's moves: promote on the arm's newest verdict (`Approved`, or `Override` against reject or indeterminate), roll back one step, close an arm on its verdict |
+| `exp::champion::{bootstrap, repin, resolve_model_ref, ModelRef}` | The first champion from a hash, `job:<id>` or `model://`; the champion pinned to a new suite |
+| `exp::champion::{card, alias_of}` | The model card of an alias's checkpoint, with its experiment section and pointers |
+| `exp::champion::{Sources, OpError}` | Where the records are (`Sources::from_env`); why an operation did not happen, which the CLI maps to exit 2, 3 or 1 |
+| `exp::reconcile::{reconcile, ReconcileReport}` | Record the champion moves the ledger lacks (outside moves as `External`) and register lost train jobs' checkpoints |
+| `exp::retention::{protected_content_ids_in, protected_snapshot_ids_in}` | What `blut cache prune` keeps for experiments, from explicit sources |
+| `blut exp use\|promote\|reject\|rollback\|reconcile\|card`, `blut exp champion show` (hidden) | The CLI, each with `--json` |
+
 ### EX-trial
 
 ### EX-tui
