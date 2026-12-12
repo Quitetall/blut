@@ -380,8 +380,6 @@ mod cli {
                 "S2c-tick-freeze",
             ),
             (&["queue", "install-tick"][..], "S2c-tick-freeze"),
-            (&["queue", "simulate", "--policy", "wspt"][..], "S3-sim"),
-            (&["queue", "trace", "export"][..], "S3-sim"),
         ] {
             let err = blut(args).expect_err("a stub fails");
             assert_eq!(

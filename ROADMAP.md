@@ -449,7 +449,7 @@ configuration.
 - **S3-supersede** Supersede. Status: landed, hidden; off unless `[queue.supersede] mode` is `report` or `enforce`.
 - **S3-after** `--after`. Status: planned
 - **S3-hybrid** The `hybrid` policy. Status: planned
-- **S3-sim** Queue traces and the simulator. Status: planned
+- **S3-sim** Queue traces and the simulator (`blut queue trace export`, `blut queue simulate`). Status: landed, hidden; no real trace replayed yet (host verification).
 - **S3-gates** Per-policy acceptance gates. Status: planned
 - **S4-env** `--env-pass`, `--attach`, `--log-max-bytes`. Status: planned
 - **S4-nest** Nested launches under a parent lease: pool slots only, cancelled and paused with the parent. Status: landed, hidden.
