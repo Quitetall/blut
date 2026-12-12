@@ -1664,7 +1664,63 @@ card is never exported. `blut lineage card` is unchanged.
 
 ### EX-trial: trial plans
 
-To be written by EX-trial.
+`exp::trial` builds the plans of a trial and launches nothing. Both builders are
+deterministic: the same `TrialSpec` gives byte-identical node args.
+
+**The trial.** `trial_spec(spec, arm, marker, pins)` takes the recipe, the model
+stage, the trial keys and the needs from the arm's own target when it has one,
+else from the experiment, and the timeout, class, project, priority, early stop
+and tracker hints from the experiment. The recipe args are the arm's, then
+`trial.fixed`, then the seed at `seed_arg` and the run name
+`<arm>-s<seed>-<uid8>` at `run_arg` (`trial_args`). The trial keys go last, so
+an arm cannot choose its seed, and a seed above `i64::MAX` is refused. The uid
+is the first 8 hex digits of a SHA-256 over the tenant, the trial id and the
+config fingerprint: a retry keeps the run name, another trial or a revised arm
+gets another. A `node` target has no `run_arg`, so an equal trial is a cache
+hit.
+
+**The train plan.** `build_train_plan(reg, spec)` resolves registry handles in
+the args as `recipe run` does, compiles the recipe and returns
+`TrainPlan {plan, model_node, workloads}`:
+
+- the model node is the one node whose stage is `model_stage`, or, for the
+  stages `node` and `node_gpu`, whose `id` is; none or several is an error that
+  lists the stages and ids. `model_node` is its topological index, the index
+  of its stage directory, which `trial.json` records;
+- that node alone gets the trial's needs, else its own. When nobody declared a
+  GPU memory, the newest `Passed` or `Partial` preflight of the config fills it
+  (`vram_mib_filled`); a stage that uses a GPU and declares no needs then gets
+  its own GPU count with that memory. RAM is never added: a RAM need lowers the
+  unit's MemoryMax. With `[queue.default_needs]` set and nothing declared, the
+  launch's defaults apply and nothing is filled;
+- its hard timeout is `[trial] timeout`, else the default the caller passes
+  (EX-budget's);
+- each workload is a node's label, else its stage name (the `broker::history`
+  key), with its GPU count after `[queue.default_needs]` for the trial's class
+  and its hard timeout.
+
+What the host says (`broker.toml`, the experiment ledger) is read by
+`TrainInputs::from_host`; `build_train_plan_with` takes it as an argument and
+reads nothing.
+
+**The eval plan.** `build_eval_plan(reg, spec, pins, subject, smoke)` scores
+ONE subject per job. A `score` suite is compiled through the recipe `node` with
+`script_suite::eval_args` and the frozen pins, never the files on disk. Any
+other suite, named or inline, gets `model_path(subject.location)` at its
+`model_arg`: the location itself for a recipe's checkpoint. When every stage of
+the plan is a named stage of the binary, the plan is typechecked as `blut plan
+check` does (`registry_db::typecheck`); any other plan was kind-checked by its
+recipe. A subject's location is its oldest recorded origin with a location, on
+this host when one is (`registry_subject`), so the champion scored beside two
+trials, and a ConfigRescore of a seed, have the keys of the first eval of that
+checkpoint (`invocation_keys`), and `launch_trial_plan`'s shared cache makes
+them hits.
+
+`blut exp trial plan <exp> <trial> [--role train|eval|champion-eval] [--json]`
+(hidden) prints a plan, reading the trial as a driver does: its newest
+`trial_queued` line, the `arm_created` line of its config fingerprint and the
+suite pins of the declaration of its suite hash. Exit 2 when the trial, the
+arm or the checkpoint is not there.
 
 ### EX-tui: TUI
 

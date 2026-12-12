@@ -97,6 +97,12 @@ pub enum PauseOrigin {
         /// The reading that tripped (a PSI key, a rule name).
         signal: String,
     },
+    /// Its parent's pause reached it: a nested launch under a node of
+    /// `parent_job`, paused by `blut pause <parent_job>` or the TUI.
+    Cascade {
+        /// The job whose pause cascaded.
+        parent_job: String,
+    },
 }
 
 impl PauseOrigin {
@@ -113,11 +119,23 @@ impl PauseOrigin {
         }
     }
 
+    /// A cascade pause from `parent_job`.
+    pub fn cascade(parent_job: impl Into<String>) -> Self {
+        PauseOrigin::Cascade {
+            parent_job: parent_job.into(),
+        }
+    }
+
     /// Whether `self` and `other` are the same kind of origin (any two
-    /// presence pauses are).
+    /// presence pauses are; two cascades only from the same parent job).
     #[allow(dead_code)] // read through unpause_origin
     fn same_kind(&self, other: &PauseOrigin) -> bool {
-        std::mem::discriminant(self) == std::mem::discriminant(other)
+        match (self, other) {
+            (PauseOrigin::Cascade { parent_job: a }, PauseOrigin::Cascade { parent_job: b }) => {
+                a == b
+            }
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
     }
 }
 
@@ -162,6 +180,11 @@ impl PauseRecord {
                 Some(reason) => format!("presence: {reason}"),
                 None => format!("presence: {resource} pressure ({signal})"),
             }),
+            PauseOrigin::Cascade { parent_job } => Some(
+                self.reason
+                    .clone()
+                    .unwrap_or_else(|| format!("paused with {parent_job}, its parent job")),
+            ),
             _ => self.reason.clone(),
         }
     }
@@ -675,13 +698,13 @@ pub(crate) struct UnpauseReport {
 /// Pause job `job_id`, or one node of it, with an optional reason. The
 /// freezer self-test runs first and a failure refuses; then the records are
 /// written, then the live systemd units are frozen. A failure rolls back
-/// what this call did.
+/// what this call did. A whole-job pause also pauses each nested child
+/// (`pause_children`), as `blut pause` does.
 pub fn pause_job(job_id: &str, node: Option<u32>, reason: Option<String>) -> anyhow::Result<()> {
     pause_job_report(job_id, node, reason.clone())?;
     if node.is_none() {
-        // A nested launch pauses with its parent.
-        for child in crate::broker::nested::children_of(job_id) {
-            if let Err(e) = pause_job_report(&child, None, reason.clone()) {
+        for (child, result) in pause_children(job_id, reason) {
+            if let Err(e) = result {
                 tracing::warn!("pause {child}, nested under {job_id}: {e:#}");
             }
         }
@@ -690,9 +713,62 @@ pub fn pause_job(job_id: &str, node: Option<u32>, reason: Option<String>) -> any
 }
 
 /// Resume job `job_id`, or one node of it: thaw its live systemd units, then
-/// remove the records.
+/// remove the records. A whole-job unpause also resumes what its pause
+/// cascaded to (`unpause_children`), as `blut unpause` does.
 pub fn unpause_job(job_id: &str, node: Option<u32>) -> anyhow::Result<()> {
-    unpause_job_report(job_id, node).map(|_| ())
+    unpause_job_report(job_id, node)?;
+    if node.is_none() {
+        for (child, result) in unpause_children(job_id) {
+            if let Err(e) = result {
+                tracing::warn!("unpause {child}, nested under {job_id}: {e:#}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pause each nested child of `job_id` (one level down,
+/// [`crate::broker::nested::children_of`]) as a whole job, with origin
+/// [`PauseOrigin::Cascade`]. A child's node that is paused already keeps
+/// its own record. Each child's result, in the order the children were
+/// filed.
+pub(crate) fn pause_children(
+    job_id: &str,
+    reason: Option<String>,
+) -> Vec<(String, anyhow::Result<PauseReport>)> {
+    crate::broker::nested::children_of(job_id)
+        .into_iter()
+        .map(|child| {
+            let record = PauseRecord::new(reason.clone()).with_origin(PauseOrigin::cascade(job_id));
+            let result = pause_job_as(&child, None, record);
+            (child, result)
+        })
+        .collect()
+}
+
+/// Resume the nodes of each nested child of `job_id` that its pause
+/// cascaded to ([`unpause_origin`] with [`PauseOrigin::Cascade`]). A node
+/// the child's own user paused stays paused. Each child's result, with
+/// empty `nodes` when nothing of it was cascade-paused.
+pub(crate) fn unpause_children(job_id: &str) -> Vec<(String, anyhow::Result<UnpauseReport>)> {
+    let origin = PauseOrigin::cascade(job_id);
+    crate::broker::nested::children_of(job_id)
+        .into_iter()
+        .map(|child| {
+            let result = paused_nodes(&child)
+                .map_err(anyhow::Error::from)
+                .and_then(|nodes| {
+                    let mut report = UnpauseReport::default();
+                    for n in nodes {
+                        let one = unpause_origin(&child, n, &origin)?;
+                        report.nodes.extend(one.nodes);
+                        report.thawed.extend(one.thawed);
+                    }
+                    Ok(report)
+                });
+            (child, result)
+        })
+        .collect()
 }
 
 /// The plan, when the job recorded one, with each node's folded status.
@@ -805,6 +881,16 @@ pub(crate) fn pause_job_report(
     node: Option<u32>,
     reason: Option<String>,
 ) -> anyhow::Result<PauseReport> {
+    pause_job_as(job_id, node, PauseRecord::new(reason))
+}
+
+/// [`pause_job_report`] with the record to write (its origin, its reason):
+/// the freezer self-test, the records, then the settled freeze.
+pub(crate) fn pause_job_as(
+    job_id: &str,
+    node: Option<u32>,
+    record: PauseRecord,
+) -> anyhow::Result<PauseReport> {
     if !valid_job_id(job_id) {
         bail!("not a job id: {job_id:?}");
     }
@@ -842,13 +928,7 @@ pub(crate) fn pause_job_report(
     }
     crate::containment::freezer::ensure_self_test()
         .map_err(|e| anyhow!("cannot pause {job_id}: {e}"))?;
-    pause_nodes(
-        job_id,
-        &nodes,
-        node,
-        &PauseRecord::new(reason),
-        FreezeMode::Settle,
-    )
+    pause_nodes(job_id, &nodes, node, &record, FreezeMode::Settle)
 }
 
 /// How a pause freezes the node's units.
