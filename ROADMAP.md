@@ -242,7 +242,7 @@ Status: landed (`exp::view`, `exp::render`, `blut_types::experiment::view`, hidd
 
 Launch seams for trials, and the detached unit that drives one.
 
-Status: planned
+Status: landed (`exp::unit::spawn_driver`, the trial and preflight tickets, `--wait unlimited`); a live run against the user's systemd is still owed.
 
 ### EX-notify
 
