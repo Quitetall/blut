@@ -1250,6 +1250,17 @@ finite input gives what it gave before.
 
 ### EX-champion-ops
 
+| Item | Role |
+|---|---|
+| `exp::champion::{apply_policy, PolicyOutcome}` | What the promotion policy does with a recorded verdict: `Promoted`, `AwaitingApproval`, `StaleVerdict`, `Refused` or `NoAction`. Idempotent per verdict |
+| `exp::champion::{promote_manual, rollback, RolledBack, reject, Rejected}` | A person's moves: promote on the arm's newest verdict (`Approved`, or `Override` against reject or indeterminate), roll back one step, close an arm on its verdict |
+| `exp::champion::{bootstrap, repin, resolve_model_ref, ModelRef}` | The first champion from a hash, `job:<id>` or `model://`; the champion pinned to a new suite |
+| `exp::champion::{card, alias_of}` | The model card of an alias's checkpoint, with its experiment section and pointers |
+| `exp::champion::{Sources, OpError}` | Where the records are (`Sources::from_env`); why an operation did not happen, which the CLI maps to exit 2, 3 or 1 |
+| `exp::reconcile::{reconcile, ReconcileReport}` | Record the champion moves the ledger lacks (outside moves as `External`) and register lost train jobs' checkpoints |
+| `exp::retention::{protected_content_ids_in, protected_snapshot_ids_in}` | What `blut cache prune` keeps for experiments, from explicit sources |
+| `blut exp use\|promote\|reject\|rollback\|reconcile\|card`, `blut exp champion show` (hidden) | The CLI, each with `--json` |
+
 ### EX-trial
 
 ### EX-tui
@@ -1382,6 +1393,17 @@ adds to its own block.
 | `HoldKind::Presence` holds `presence.cpu`, `presence.ram`, `presence.gpu` | The ledger's envelope: classes over the profile's caps wait, keeping their place and reserving nothing |
 | `blut host presence show [--explain] [--json] [--readings FILE]`, `set present\|away --for DUR [--reason TEXT]`, `clear` | Hidden. `--explain --json` output replays as a readings file; `--for` is required and at most 24h |
 <!-- S2b-presence-state:end -->
+
+<!-- S5-retention:begin -->
+### S5-retention: job directory retention
+
+| Item | Role |
+|---|---|
+| `blut queue prune-jobs [--dry-run] [--json]` (hidden) | Removes the directories of jobs launched with `--retain` once they have been finished that long, and nothing else (docs/HOST_SCHEDULING.md, S5-retention). One run at a time, at most 500 directories, one `prune` line each; exits 1 when a directory could not be removed |
+| `blut.queue-prune-jobs/v1` | The `--json` schema: `dry_run`, `jobs_dir`, `busy`, `pruned[]` (`job_id`, `state`, `ended_unix`, `retain_secs`, `bytes`, `resumed`), `bytes`, `kept[]` (`job_id`, `reason`, `detail`), `not_retained`, `deferred` |
+| `<admission_state_dir>/prune-jobs.jsonl` | One `{"event":"prune", ...}` record per removed directory; moves to `.1` at 4 MiB |
+| `contrib/systemd/blut-prune-jobs.{service,timer}` | Runs it every 6 h once the owner enables the timer; installing them enables nothing |
+<!-- S5-retention:end -->
 
 ## Dataset sources and licences (`dataset_sources`)
 

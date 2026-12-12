@@ -1,0 +1,42 @@
+# ~/.config/blut/gha.toml: which private repositories blut-gha serves with
+# just-in-time runners, and how. Unknown keys are refused.
+#
+# The GitHub App's id and private key never go here: `secrets run` provides
+# BLUT_GHA_APP_ID and BLUT_GHA_APP_KEY_B64. The App needs Actions (read and
+# write), Administration (write) and Metadata (read) on these repositories,
+# and its installation must list exactly them ("Only select repositories").
+
+[app]
+# Optional: without it, every repository is asked for its installation.
+installation_id = 12345
+
+[budget]
+# Requests kept back from polling for jitconfig mints and runner deletes.
+reserve = 1000
+
+[[repo]]
+name = "Quitetall/LamQuant"
+# A queued job is served only when its runs-on labels are a subset of these.
+labels = ["self-hosted", "linux", "x64", "lamquant-host"]
+# What the ticket's node needs, besides one slot of `pool`.
+needs = { ram = "16G" }
+pool = "gha-lamquant"                 # default gha-<repo>; declare it in broker.toml
+slots = 1                             # runners at once; slot N's agent is <work_root>/N
+max_waiting = 1                       # default = slots
+on_blut_cancel = "leave"              # or "cancel-run": `blut cancel` of a ticket cancels the run
+on_supersede = "cancel-run"           # or "leave": a newer run on the same ref replaces it
+mode = "shadow"                       # "live" files tickets and starts runners
+# Live mode:
+work_root = "/home/me/.local/share/lamquant-ci-work"   # <work_root>/N/run.sh, an actions-runner per slot
+runner_prefix = "lamquant-local"      # runners register as <prefix>-<slot>
+jitconfig_via = "env"                 # or "arg" (run.sh --jitconfig)
+max_job_secs = 900                    # a runner's longest life
+env = { CARGO_TERM_COLOR = "always" } # the runner's environment; never a credential
+
+[[repo]]
+name = "Quitetall/HPR"
+labels = ["self-hosted", "linux", "hpr"]
+slots = 6
+work_root = "/home/me/.local/share/hpr-ci-work"
+runner_prefix = "hpr-local"           # HPR's check_ci.sh expects RUNNER_NAME hpr-local-N
+mode = "shadow"

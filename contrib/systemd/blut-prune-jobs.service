@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Brian Lam
+#
+# Removes the job directories of jobs launched with --retain once they have
+# been finished that long (docs/HOST_SCHEDULING.md, S5-retention). Jobs
+# launched without --retain are never touched. Started by
+# blut-prune-jobs.timer; it has no [Install] section of its own.
+#
+# Install (H2): copy this file and blut-prune-jobs.timer into
+# ~/.config/systemd/user/. Installing enables nothing. The owner enables the
+# timer: systemctl --user daemon-reload && systemctl --user enable --now blut-prune-jobs.timer
+
+[Unit]
+Description=blut: prune retained job directories
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/blut queue prune-jobs
+Nice=19
+IOSchedulingClass=idle

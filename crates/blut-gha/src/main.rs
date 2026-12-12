@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
 //! `blut-gha` (#140): just-in-time GitHub Actions runners for private
-//! repositories, admitted through the local queue. This build is SHADOW MODE
-//! only: each tick decides which runner tickets the queue should hold and
-//! records the decisions in the snapshot, and starts nothing.
+//! repositories, admitted through the local queue. Each tick decides which
+//! runner tickets the queue should hold. A repository in `mode = "shadow"`
+//! only records the decisions in the snapshot; one in `mode = "live"` has
+//! them carried out (`ticket.rs`): tickets filed as `blut run` drivers in
+//! ci.slice, withdrawn with `blut cancel`, runs cancelled and dead runners
+//! reaped with narrow tokens, and admitted runners (`blut-gha runner`,
+//! `runner.rs`) handed a just-in-time config.
 //!
 //! `blut-gha poll --once` is one tick, run by a user timer (there is no
 //! daemon and no HTTP server):
@@ -16,9 +20,16 @@
 //! 4. per repository, the visibility allow-list, then the queued and
 //!    in-progress runs (conditional requests) and the jobs of runs that
 //!    changed or still have queued jobs;
-//! 5. reconcile, the shadow ledger, the snapshot.
+//! 5. live repositories: where each ticket's blut job is, and the reaper's
+//!    runner list when due (an `administration:write` token);
+//! 6. reconcile; shadow repositories record the decisions, live ones act
+//!    on them; jitconfigs for admitted runners.
+//!
+//! A runner's admission marker starts the poll unit early: such a tick
+//! skips the interval and only serves the markers.
 //!
 //! `blut-gha status` prints the snapshot and makes no API calls.
+//! `blut-gha runner` is a ticket's node (see `runner.rs`).
 //!
 //! Exit codes: 0 done (including a held or skipped tick), 2 usage, 70 an
 //! internal error, 75 a transient failure, 78 a configuration problem, a
@@ -29,7 +40,9 @@ mod budget;
 mod config;
 mod github;
 mod reconcile;
+mod runner;
 mod state;
+mod ticket;
 mod visibility;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +55,7 @@ use clap::{Parser, Subcommand};
 
 use crate::auth::{AppCredentials, CredError, Purpose, Secret};
 use crate::budget::{Gate, WaitReason};
-use crate::config::{GhaConfig, RepoConfig};
+use crate::config::{GhaConfig, Mode, RepoConfig};
 use crate::github::{ApiError, ErrorKind, Forge, GitHub, Listing, RunList, RunObs};
 use crate::reconcile::{
     Action, JobStatus, Observation, RepoObservation, RepoPolicy, TicketObs, TicketState,
@@ -78,7 +91,7 @@ pub const CHILD_ENV: [&str; 5] = [
 #[command(
     name = "blut-gha",
     version,
-    about = "Just-in-time GitHub Actions runners for private repositories, admitted through the BLUT queue (shadow mode)"
+    about = "Just-in-time GitHub Actions runners for private repositories, admitted through the BLUT queue"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -102,6 +115,32 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// A ticket's node, started by blut once admitted: take a slot, ask the
+    /// poller for a just-in-time config, run the agent. Holds no credential.
+    #[command(hide = true)]
+    Runner {
+        /// `owner/repo`.
+        #[arg(long)]
+        repo: String,
+        /// The ticket id.
+        #[arg(long)]
+        ticket: String,
+        /// The slot directories' parent: slot N's agent is `<work-root>/N`.
+        #[arg(long)]
+        work_root: PathBuf,
+        /// How many slots.
+        #[arg(long, default_value_t = 1)]
+        slots: u32,
+        /// Runners register as `<prefix>-<slot>`.
+        #[arg(long)]
+        runner_prefix: String,
+        /// `env` (ACTIONS_RUNNER_INPUT_JITCONFIG) or `arg` (run.sh --jitconfig).
+        #[arg(long, default_value = "env", value_parser = ["env", "arg"])]
+        jitconfig_via: String,
+        /// run.sh's longest life, in seconds.
+        #[arg(long, default_value_t = config::DEFAULT_MAX_JOB_SECS)]
+        max_job_secs: u64,
+    },
 }
 
 fn main() -> ExitCode {
@@ -112,6 +151,36 @@ fn main() -> ExitCode {
     let code = match cli.cmd {
         Cmd::Poll { once, config } => run_poll(once, config, &env, &mut log),
         Cmd::Status { json } => run_status(json, &env, &mut std::io::stdout().lock(), &mut log),
+        Cmd::Runner {
+            repo,
+            ticket,
+            work_root,
+            slots,
+            runner_prefix,
+            jitconfig_via,
+            max_job_secs,
+        } => {
+            let args = runner::RunnerArgs {
+                repo,
+                ticket,
+                work_root,
+                slots,
+                runner_prefix,
+                jitconfig_via: if jitconfig_via == "arg" {
+                    config::JitconfigVia::Arg
+                } else {
+                    config::JitconfigVia::Env
+                },
+                max_job_secs,
+            };
+            runner::run(
+                &args,
+                &env,
+                runner::Timing::default(),
+                state::now_unix(),
+                &mut log,
+            )
+        }
     };
     ExitCode::from(code)
 }
@@ -130,10 +199,6 @@ impl Log<'_> {
 type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
 /// A command whose environment holds only [`CHILD_ENV`], read through `env`.
-#[allow(
-    dead_code,
-    reason = "live mode (S4-gha-live) starts children through it; shadow mode starts none"
-)]
 pub(crate) fn child_command(program: &OsStr, env: Env<'_>) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear();
@@ -164,14 +229,6 @@ fn run_poll(once: bool, config: Option<PathBuf>, env: Env<'_>, log: &mut Log<'_>
             return EXIT_CONFIG;
         }
     };
-    if cfg.any_live() {
-        log.line(format!(
-            "{}: mode = \"live\" needs the live executor, which this build does not have; \
-             refusing to run (set mode = \"shadow\")",
-            path.display()
-        ));
-        return EXIT_CONFIG;
-    }
     let dir = match state::state_dir(env) {
         Ok(d) => d,
         Err(e) => {
@@ -204,8 +261,27 @@ fn run_poll(once: bool, config: Option<PathBuf>, env: Env<'_>, log: &mut Log<'_>
             return EXIT_SOFTWARE;
         }
     };
+    let host = if cfg.any_live() {
+        match ticket::Host::from_env(env, &dir) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                log.line(e);
+                return EXIT_CONFIG;
+            }
+        }
+    } else {
+        None
+    };
     let creds = || AppCredentials::from_env(env);
-    poll_once(&cfg, &dir, &creds, &mut forge, state::now_unix(), log)
+    poll_once(
+        &cfg,
+        &dir,
+        &creds,
+        &mut forge,
+        host.as_ref(),
+        state::now_unix(),
+        log,
+    )
 }
 
 /// What a tick did.
@@ -245,6 +321,7 @@ pub(crate) fn poll_once<F: Forge + ?Sized>(
     dir: &Path,
     creds: &dyn Fn() -> Result<AppCredentials, CredError>,
     forge: &mut F,
+    host: Option<&ticket::Host>,
     now: u64,
     log: &mut Log<'_>,
 ) -> u8 {
@@ -266,7 +343,27 @@ pub(crate) fn poll_once<F: Forge + ?Sized>(
         .filter(|r| refusals.get(&r.name).is_some())
         .map(|r| r.name.as_str())
         .collect();
-    let (mut report, requests, not_modified) = match snap.budget.gate(now, reserve) {
+    let gate = snap.budget.gate(now, reserve);
+    // An admitted runner waits for its jitconfig: between polls (or below
+    // the reserve, which mints may use) its marker is served on its own.
+    if let (Gate::Wait { why, .. }, Some(host)) = (gate, host)
+        && why != WaitReason::Backoff
+    {
+        let markers = ticket::pending_markers(cfg, host, &snap.repos);
+        if !markers.is_empty() {
+            let requests = marker_pass(cfg, &markers, creds, forge, host, now, &mut snap, log);
+            if requests > 0
+                && let Err(e) = snap.save(dir, now)
+            {
+                log.line(format!(
+                    "cannot write the snapshot in {}: {e}",
+                    dir.display()
+                ));
+                return EXIT_TEMPFAIL;
+            }
+        }
+    }
+    let (mut report, requests, not_modified) = match gate {
         // The timer fires every 30 s; the adaptive interval skips quietly.
         Gate::Wait {
             why: WaitReason::Interval,
@@ -303,7 +400,7 @@ pub(crate) fn poll_once<F: Forge + ?Sized>(
             log.line(&msg);
             (Report::new(EXIT_OK, Outcome::Held, msg), 0, 0)
         }
-        Gate::Go => tick(cfg, dir, creds, forge, now, &mut snap, log),
+        Gate::Go => tick(cfg, dir, creds, forge, host, now, &mut snap, log),
     };
     if report.code == EXIT_OK && !refused.is_empty() {
         report.code = EXIT_CONFIG;
@@ -335,12 +432,49 @@ pub(crate) fn poll_once<F: Forge + ?Sized>(
     report.code
 }
 
+/// Serve admission markers only, between polls. Returns the requests made.
+#[allow(clippy::too_many_arguments)]
+fn marker_pass<F: Forge + ?Sized>(
+    cfg: &GhaConfig,
+    markers: &[(RepoConfig, ticket::Admitted)],
+    creds: &dyn Fn() -> Result<AppCredentials, CredError>,
+    forge: &mut F,
+    host: &ticket::Host,
+    now: u64,
+    snap: &mut Snapshot,
+    log: &mut Log<'_>,
+) -> u32 {
+    let Some(inst) = cfg
+        .app
+        .installation_id
+        .or(snap.installation.as_ref().map(|i| i.id))
+    else {
+        // The next full tick discovers the installation and serves them.
+        return 0;
+    };
+    let jwt = match creds().and_then(|c| c.jwt(now)) {
+        Ok(j) => j,
+        Err(e) => {
+            log.line(&e.0);
+            return 0;
+        }
+    };
+    let mut gh = GitHub::new(forge, &mut snap.budget, cfg.budget.reserve, now);
+    let mut api = ticket::LiveApi::new(cfg, &jwt, inst);
+    if let Err(e) = ticket::serve_markers(markers, host, &mut api, &mut gh, log) {
+        log.line(format!("serving admitted runners: {e}"));
+    }
+    gh.requests
+}
+
 /// The requesting part of a tick. Returns the report and the request counts.
+#[allow(clippy::too_many_arguments)]
 fn tick<F: Forge + ?Sized>(
     cfg: &GhaConfig,
     dir: &Path,
     creds: &dyn Fn() -> Result<AppCredentials, CredError>,
     forge: &mut F,
+    host: Option<&ticket::Host>,
     now: u64,
     snap: &mut Snapshot,
     log: &mut Log<'_>,
@@ -374,6 +508,7 @@ fn tick<F: Forge + ?Sized>(
         &app_id,
         &jwt,
         &mut gh,
+        host,
         now,
         repos,
         installation,
@@ -391,6 +526,7 @@ fn tick_with<F: Forge + ?Sized>(
     app_id: &str,
     jwt: &Secret,
     gh: &mut GitHub<'_, F>,
+    host: Option<&ticket::Host>,
     now: u64,
     repos: &mut BTreeMap<String, RepoState>,
     installation: &mut Option<InstallationRecord>,
@@ -581,15 +717,50 @@ fn tick_with<F: Forge + ?Sized>(
     }
     drop(token);
 
-    // Decide, and keep the decisions (shadow mode acts on nothing).
+    // Live repositories: where their tickets are, and their runners when the
+    // reaper is due.
+    let mut live = host.map(|_| ticket::LiveState::load(dir, log));
+    let mut api = ticket::LiveApi::new(cfg, jwt, inst.id);
+    let mut runners: BTreeMap<String, Vec<reconcile::RunnerObs>> = BTreeMap::new();
+    if let (Some(host), Some(live)) = (host, live.as_mut()) {
+        for rc in observed.iter().filter(|rc| rc.mode == Mode::Live) {
+            let st = repos.get_mut(&rc.name).expect("observed repos have state");
+            ticket::refresh(rc, st, live, host, now, log);
+            if !ticket::reap_due(live, rc, now) {
+                continue;
+            }
+            let listed = api
+                .admin(gh)
+                .and_then(|token| gh.runners(token, &rc.name, None));
+            match listed {
+                Ok(list) => {
+                    runners.insert(rc.name.clone(), ticket::runner_obs(rc, list));
+                    let lr = live.repos.entry(rc.name.clone()).or_default();
+                    lr.last_reap_at = Some(now);
+                    lr.reap_due = false;
+                }
+                Err(e) => {
+                    log.line(format!("{}: listing runners for the reaper: {e}", rc.name));
+                    notes.push(format!("{} runners unread: {e}", rc.name));
+                    code = code.max(Report::from_api(&e, "").code);
+                }
+            }
+        }
+    } else if cfg.any_live() {
+        // poll_once's callers build a Host whenever a repository is live.
+        log.line("live repositories but no live host; treating them as shadow");
+    }
+
+    // Decide. Shadow repositories keep the decisions; live ones act on them.
     let obs = Observation {
         now,
         repos: observed
             .iter()
-            .map(|rc| observation_of(rc, &repos[&rc.name]))
+            .map(|rc| observation_of(rc, &repos[&rc.name], runners.remove(&rc.name)))
             .collect(),
     };
     let actions = reconcile::reconcile(&obs);
+    let mut pending = ticket::Pending::default();
     for rc in &observed {
         let st = repos.get_mut(&rc.name).expect("observed repos have state");
         let mine: Vec<Action> = actions
@@ -597,12 +768,49 @@ fn tick_with<F: Forge + ?Sized>(
             .filter(|a| action_repo(a) == rc.name)
             .cloned()
             .collect();
-        for a in &mine {
-            log.line(format!("shadow {}", describe_action(a)));
+        match (rc.mode, host, live.as_mut()) {
+            (Mode::Live, Some(host), Some(live)) => {
+                ticket::execute(rc, st, live, host, &mine, now, log, &mut pending);
+            }
+            _ => {
+                for a in &mine {
+                    log.line(format!("shadow {}", describe_action(a)));
+                }
+                apply_shadow(st, &mine, now);
+            }
         }
-        apply_shadow(st, &mine, now);
         st.recount(&rc.label_set());
     }
+    if pending.launch_failed {
+        notes.push("a ticket's driver did not start".into());
+        code = code.max(EXIT_TEMPFAIL);
+    }
+    if let (Some(host), Some(live)) = (host, live.as_ref()) {
+        let mut api_err = None;
+        if let Err(e) = ticket::cancel_runs(&pending.cancel_runs, &mut api, gh, repos, log) {
+            api_err = Some(e);
+        }
+        if let Err(e) = ticket::reap(&pending.reaps, &mut api, gh, log) {
+            api_err = Some(e);
+        }
+        let markers = ticket::pending_markers(cfg, host, repos);
+        if let Err(e) = ticket::serve_markers(&markers, host, &mut api, gh, log) {
+            api_err = Some(e);
+        }
+        if let Some(e) = api_err {
+            log.line(format!("live actions: {e}"));
+            notes.push(format!("live actions: {e}"));
+            code = code.max(Report::from_api(&e, "").code);
+        }
+        if let Err(e) = live.save(dir) {
+            log.line(format!(
+                "cannot write {}: {e}",
+                dir.join(ticket::LIVE_FILE).display()
+            ));
+            code = code.max(EXIT_TEMPFAIL);
+        }
+    }
+    drop(api);
 
     let message = if notes.is_empty() {
         format!("polled {} repositories", observed.len())
@@ -764,7 +972,11 @@ fn observe_repo<F: Forge + ?Sized>(
     Ok(Observed { active, changed })
 }
 
-fn observation_of(rc: &RepoConfig, st: &RepoState) -> RepoObservation {
+fn observation_of(
+    rc: &RepoConfig,
+    st: &RepoState,
+    runners: Option<Vec<reconcile::RunnerObs>>,
+) -> RepoObservation {
     RepoObservation {
         repo: rc.name.clone(),
         labels: rc.label_key(),
@@ -777,8 +989,9 @@ fn observation_of(rc: &RepoConfig, st: &RepoState) -> RepoObservation {
         active_runs: st.jobs.keys().copied().collect(),
         tickets: st.tickets.clone(),
         ended: st.ended.clone(),
-        // Listing runners needs administration access; a poll tick has none.
-        runners: None,
+        // Listed with administration access, for live repositories when the
+        // reaper is due.
+        runners,
     }
 }
 
@@ -959,6 +1172,20 @@ fn render_status(s: &Snapshot, dir: &Path) -> String {
             m.in_progress_jobs,
             m.waiting_tickets
         ));
+        if r.mode == config::Mode::Live {
+            for t in &r.tickets {
+                line(format!(
+                    "  ticket {} for job {}: {:?}{}",
+                    t.id,
+                    t.for_job,
+                    t.state,
+                    t.runner_name
+                        .as_deref()
+                        .map(|n| format!(" as {n}"))
+                        .unwrap_or_default()
+                ));
+            }
+        }
         for a in &r.last_actions {
             line(format!("  last: {}", describe_action(a)));
         }
@@ -1113,7 +1340,7 @@ mod tests {
         let mut buf = Vec::new();
         let code = {
             let mut log = Log { out: &mut buf };
-            poll_once(cfg, dir, &|| Ok(test_creds()), f, now, &mut log)
+            poll_once(cfg, dir, &|| Ok(test_creds()), f, None, now, &mut log)
         };
         Run {
             code,
@@ -1566,7 +1793,7 @@ mod tests {
     }
 
     #[test]
-    fn live_mode_is_refused_by_this_build() {
+    fn live_mode_needs_a_user_session() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gha.toml");
         std::fs::write(
@@ -1581,7 +1808,7 @@ mod tests {
         let mut buf = Vec::new();
         let code = run_poll(true, Some(path), &env, &mut Log { out: &mut buf });
         assert_eq!(code, EXIT_CONFIG);
-        assert!(String::from_utf8(buf).unwrap().contains("live executor"));
+        assert!(String::from_utf8(buf).unwrap().contains("XDG_RUNTIME_DIR"));
         let mut buf = Vec::new();
         assert_eq!(
             run_poll(false, None, &env, &mut Log { out: &mut buf }),
@@ -1599,6 +1826,7 @@ mod tests {
             dir.path(),
             &|| Err(CredError("BLUT_GHA_APP_ID is not set".into())),
             &mut f,
+            None,
             NOW,
             &mut Log { out: &mut buf },
         );
@@ -1664,5 +1892,545 @@ mod tests {
         let text = String::from_utf8(out.stdout).unwrap();
         let names: BTreeSet<&str> = text.lines().filter_map(|l| l.split('=').next()).collect();
         assert_eq!(names, BTreeSet::from(["PATH", "HOME"]), "{text}");
+    }
+
+    // ── live mode (S4-gha-live) ─────────────────────────────────────────
+
+    /// A fixture GitHub whose token mints grant exactly what was asked, with
+    /// a token per purpose (`tok-poll`, `tok-admin`, `tok-cancel`), and
+    /// whose generate-jitconfig answers `JIT-SECRET-<n>`.
+    struct Live {
+        f: FixtureForge,
+    }
+
+    impl Forge for Live {
+        fn send(
+            &mut self,
+            req: &github::Request<'_>,
+        ) -> Result<github::Response, github::TransportError> {
+            let resp = self.f.send(req);
+            if req.path.ends_with("/access_tokens") {
+                let body: serde_json::Value =
+                    serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+                let perms = body["permissions"].clone();
+                let name = if perms.get("administration").is_some() {
+                    "tok-admin"
+                } else if perms["actions"] == "write" {
+                    "tok-cancel"
+                } else {
+                    "tok-poll"
+                };
+                return Ok(json(
+                    201,
+                    j!({"token": name, "expires_at": "2027-01-15T09:00:00Z", "permissions": perms}),
+                ));
+            }
+            resp
+        }
+    }
+
+    const LIVE_CFG: &str = "[app]\ninstallation_id = 77\n\
+        [[repo]]\nname = \"o/alpha\"\nlabels = [\"self-hosted\", \"linux\"]\nslots = 2\nmode = \"live\"\n\
+        needs = { ram = \"16G\" }\non_blut_cancel = \"ON_USER\"\non_supersede = \"ON_SUP\"\n\
+        [[repo]]\nname = \"o/beta\"\nlabels = [\"self-hosted\"]\n";
+
+    fn live_cfg(on_user: &str, on_sup: &str) -> GhaConfig {
+        GhaConfig::parse(
+            &LIVE_CFG
+                .replace("ON_USER", on_user)
+                .replace("ON_SUP", on_sup),
+            Path::new("gha.toml"),
+        )
+        .unwrap()
+    }
+
+    fn live_github() -> Live {
+        let mut f = github("unused");
+        f.on(
+            Method::Get,
+            "/repos/o/alpha/actions/runners?per_page=100",
+            json(200, j!({"total_count": 0, "runners": []})),
+        );
+        f.on(
+            Method::Post,
+            "/repos/o/alpha/actions/runners/generate-jitconfig",
+            json(
+                201,
+                j!({"runner": {"id": 31}, "encoded_jit_config": "JIT-SECRET-1"}),
+            ),
+        );
+        f.on(
+            Method::Post,
+            "/repos/o/alpha/actions/runs/500/cancel",
+            json(202, j!({})),
+        );
+        Live { f }
+    }
+
+    struct LiveWorld {
+        _tmp: tempfile::TempDir,
+        root: PathBuf,
+        host: ticket::Host,
+    }
+
+    impl LiveWorld {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().to_path_buf();
+            let host = ticket::tests::test_host(&root);
+            Self {
+                _tmp: tmp,
+                root,
+                host,
+            }
+        }
+
+        fn dir(&self) -> PathBuf {
+            self.host.state_dir.clone()
+        }
+
+        fn tick(&self, cfg: &GhaConfig, f: &mut Live, now: u64) -> Run {
+            let mut buf = Vec::new();
+            let code = {
+                let mut log = Log { out: &mut buf };
+                poll_once(
+                    cfg,
+                    &self.dir(),
+                    &|| Ok(test_creds()),
+                    f,
+                    Some(&self.host),
+                    now,
+                    &mut log,
+                )
+            };
+            Run {
+                code,
+                log: String::from_utf8(buf).unwrap(),
+            }
+        }
+
+        fn tickets(&self) -> Vec<TicketObs> {
+            snap(&self.dir()).repos["o/alpha"].tickets.clone()
+        }
+
+        fn systemd_runs(&self) -> Vec<String> {
+            ticket::tests::calls(&self.root)
+                .lines()
+                .filter(|l| l.starts_with("argv: systemd-run"))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    fn posts(f: &Live, suffix: &str) -> Vec<github::fixture::Call> {
+        f.f.calls
+            .iter()
+            .filter(|c| c.path.ends_with(suffix))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_live_tick_files_the_ticket_as_a_ci_slice_driver() {
+        let w = LiveWorld::new();
+        let mut f = live_github();
+        let r = w.tick(&live_cfg("leave", "cancel-run"), &mut f, NOW);
+        assert_eq!(r.code, EXIT_OK, "{}", r.log);
+        let runs = w.systemd_runs();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let argv = &runs[0];
+        let t = &w.tickets()[0];
+        assert!(t.id.starts_with("blut-gha-alpha-9001-"), "{t:?}");
+        for want in [
+            "--user --collect --slice=ci.slice".to_string(),
+            format!("--unit={}", t.id),
+            "run --class ci --pool gha-alpha --wait 23h --project github.com/o/alpha".into(),
+            "--supersede github.com/o/alpha:CI@refs/heads/main --supersede-ref refs/heads/main --generation 12".into(),
+        ] {
+            assert!(argv.contains(&want), "{want} not in {argv}");
+        }
+        // The driver's environment: only the child variables.
+        let calls = ticket::tests::calls(&w.root);
+        assert!(!calls.contains("BLUT_GHA_"), "{calls}");
+        // The ticket file: private, no secret, the runner node.
+        let ticket_file = w
+            .dir()
+            .join(ticket::TICKETS_DIR)
+            .join(format!("{}.toml", t.id));
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&ticket_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(argv.ends_with(ticket_file.to_str().unwrap()));
+        // No jitconfig before admission; beta (shadow) started nothing.
+        assert!(posts(&f, "/generate-jitconfig").is_empty());
+        assert!(!calls.contains("beta"));
+        // The next tick, nothing admitted yet: still one ticket, no new driver.
+        let r = w.tick(&live_cfg("leave", "cancel-run"), &mut f, NOW + 30);
+        assert_eq!(r.code, EXIT_OK, "{}", r.log);
+        assert_eq!(w.systemd_runs().len(), 1);
+        assert_eq!(w.tickets().len(), 1);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_admitted_runner_gets_a_jitconfig_minted_with_an_admin_token() {
+        let w = LiveWorld::new();
+        let mut f = live_github();
+        let cfg = live_cfg("leave", "cancel-run");
+        w.tick(&cfg, &mut f, NOW);
+        let id = w.tickets()[0].id.clone();
+        ticket::tests::job_dir_at(&w.host, &id, "job-1", "running", Some(NOW));
+        ticket::tests::admit(&w.host, "o/alpha", &id, "alpha-local-1", 1, NOW + 2);
+        let before = f.f.calls.len();
+        // The marker's poll unit fires between polls: only the marker is served.
+        let r = w.tick(&cfg, &mut f, NOW + 3);
+        assert_eq!(r.code, EXIT_OK, "{}", r.log);
+        let new: Vec<_> = f.f.calls[before..].to_vec();
+        let mint = new
+            .iter()
+            .find(|c| c.path.ends_with("/access_tokens"))
+            .expect("an admin token was minted");
+        assert_eq!(
+            mint.body.as_ref().unwrap()["permissions"],
+            j!({"administration": "write"})
+        );
+        let jit = new
+            .iter()
+            .find(|c| c.path.ends_with("/generate-jitconfig"))
+            .expect("a jitconfig was minted");
+        assert_eq!(jit.bearer, "tok-admin");
+        assert_eq!(
+            jit.body.as_ref().unwrap(),
+            &j!({"name": "alpha-local-1", "runner_group_id": 1,
+                 "labels": ["self-hosted", "linux"], "work_folder": "_work"})
+        );
+        assert!(
+            !new.iter().any(|c| c.path.contains("/actions/runs")),
+            "the marker pass polled"
+        );
+        let cfg_file = w.host.marker_dir(&id).join(ticket::JITCONFIG_FILE);
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&cfg_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&cfg_file).unwrap(), "JIT-SECRET-1");
+        // Minted once: the runner took the file, and the next pass mints none.
+        std::fs::remove_file(&cfg_file).unwrap();
+        let n = posts(&f, "/generate-jitconfig").len();
+        w.tick(&cfg, &mut f, NOW + 30);
+        assert_eq!(posts(&f, "/generate-jitconfig").len(), n);
+        assert_eq!(w.tickets()[0].state, TicketState::Starting);
+        assert_eq!(w.tickets()[0].runner_name.as_deref(), Some("alpha-local-1"));
+        // No credential in any file, the log, or a child's argv and env.
+        let mut text = r.log.clone();
+        for (p, b) in walk(&w.root) {
+            if p == cfg_file {
+                continue;
+            }
+            text.push_str(&String::from_utf8_lossy(&b));
+        }
+        for secret in ["JIT-SECRET-1", "tok-admin", "tok-poll"] {
+            assert!(!text.contains(secret), "{secret} leaked");
+        }
+    }
+
+    fn walk(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else if let Ok(b) = std::fs::read(&p) {
+                out.push((p, b));
+            }
+        }
+        out
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_409_deletes_the_stale_registration_and_retries() {
+        let w = LiveWorld::new();
+        let mut f = live_github();
+        let path = "/repos/o/alpha/actions/runners/generate-jitconfig";
+        f.f.set(
+            Method::Post,
+            path,
+            json(409, j!({"message": "Already exists"})),
+        );
+        f.f.on(
+            Method::Post,
+            path,
+            json(
+                201,
+                j!({"runner": {"id": 32}, "encoded_jit_config": "JIT-SECRET-2"}),
+            ),
+        );
+        f.f.on(
+            Method::Get,
+            "/repos/o/alpha/actions/runners?per_page=100&name=alpha-local-1",
+            json(
+                200,
+                j!({"total_count": 1, "runners": [
+                {"id": 7, "name": "alpha-local-1", "status": "offline", "busy": false}]}),
+            ),
+        );
+        f.f.on(
+            Method::Delete,
+            "/repos/o/alpha/actions/runners/7",
+            github::Response {
+                status: 204,
+                ..Default::default()
+            },
+        );
+        let cfg = live_cfg("leave", "cancel-run");
+        w.tick(&cfg, &mut f, NOW);
+        let id = w.tickets()[0].id.clone();
+        ticket::tests::job_dir_at(&w.host, &id, "job-1", "running", Some(NOW));
+        ticket::tests::admit(&w.host, "o/alpha", &id, "alpha-local-1", 1, NOW + 2);
+        let r = w.tick(&cfg, &mut f, NOW + 3);
+        assert_eq!(r.code, EXIT_OK, "{}", r.log);
+        let order: Vec<String> =
+            f.f.calls
+                .iter()
+                .filter(|c| c.path.contains("/actions/runners"))
+                .map(|c| format!("{:?} {}", c.method, c.path))
+                .collect();
+        let tail: Vec<&str> = order
+            .iter()
+            .rev()
+            .take(4)
+            .rev()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            tail,
+            [
+                "Post /repos/o/alpha/actions/runners/generate-jitconfig",
+                "Get /repos/o/alpha/actions/runners?per_page=100&name=alpha-local-1",
+                "Delete /repos/o/alpha/actions/runners/7",
+                "Post /repos/o/alpha/actions/runners/generate-jitconfig",
+            ],
+            "{order:?}"
+        );
+        let cfg_file = w.host.marker_dir(&id).join(ticket::JITCONFIG_FILE);
+        assert_eq!(std::fs::read_to_string(cfg_file).unwrap(), "JIT-SECRET-2");
+    }
+
+    /// File a ticket, then end its blut job with `state` and `origin`.
+    fn end_ticket(
+        w: &LiveWorld,
+        f: &mut Live,
+        cfg: &GhaConfig,
+        state: &str,
+        origin: Option<&str>,
+    ) -> String {
+        let r = w.tick(cfg, f, NOW);
+        assert_eq!(r.code, EXIT_OK, "{}", r.log);
+        let id = w.tickets()[0].id.clone();
+        let d = ticket::tests::job_dir_at(&w.host, &id, "job-1", state, Some(NOW + 10));
+        if let Some(o) = origin {
+            std::fs::write(d.join(blut_types::sched::CANCEL_ORIGIN_FILE), o).unwrap();
+            // Keep the directory's mtime in the fixture's clock.
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW + 10);
+            std::fs::File::open(&d).unwrap().set_modified(t).unwrap();
+        }
+        id
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_driver_ended_by_sigterm_is_reticketed_and_the_run_is_never_cancelled() {
+        // Cancelled with no cancel_origin.json: a logout, a shutdown, a crash.
+        for on in ["cancel-run", "leave"] {
+            let w = LiveWorld::new();
+            let mut f = live_github();
+            let cfg = live_cfg(on, on);
+            let first = end_ticket(&w, &mut f, &cfg, "cancelled", None);
+            // A restart: a fresh process, the same state directory.
+            let r = w.tick(&cfg, &mut f, NOW + 30);
+            assert_eq!(r.code, EXIT_OK, "{}", r.log);
+            assert!(r.log.contains("ended: Signal"), "{}", r.log);
+            let runs = w.systemd_runs();
+            assert_eq!(runs.len(), 2, "not re-ticketed: {runs:?}");
+            let t = &w.tickets()[0];
+            assert_ne!(t.id, first);
+            assert_eq!(t.for_job, 9001);
+            assert!(posts(&f, "/cancel").is_empty(), "a run was cancelled");
+        }
+        // The same after a reboot: the job dir says running, from another boot.
+        let w = LiveWorld::new();
+        let mut f = live_github();
+        let cfg = live_cfg("cancel-run", "cancel-run");
+        let id = end_ticket(&w, &mut f, &cfg, "running", None);
+        std::fs::write(
+            w.host.jobs_dir.join("job-1/launch.json"),
+            "{\"boot_id\": \"boot-old\"}",
+        )
+        .unwrap();
+        let _ = id;
+        w.tick(&cfg, &mut f, NOW + 30);
+        assert_eq!(w.systemd_runs().len(), 2);
+        assert!(posts(&f, "/cancel").is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_users_cancel_is_never_reticketed_and_cancels_the_run_once_with_cancel_run() {
+        for (on, want_cancels) in [("cancel-run", 1), ("leave", 0)] {
+            let w = LiveWorld::new();
+            let mut f = live_github();
+            let cfg = live_cfg(on, "leave");
+            end_ticket(
+                &w,
+                &mut f,
+                &cfg,
+                "cancelled",
+                Some(r#"{"origin":"user","by":"me@host"}"#),
+            );
+            for k in 1..=3 {
+                let r = w.tick(&cfg, &mut f, NOW + 30 * k);
+                assert_eq!(r.code, EXIT_OK, "{}", r.log);
+            }
+            let cancels = posts(&f, "/actions/runs/500/cancel");
+            assert_eq!(cancels.len(), want_cancels, "{on}");
+            if let Some(c) = cancels.first() {
+                assert_eq!(c.bearer, "tok-cancel");
+            }
+            assert_eq!(w.systemd_runs().len(), 1, "{on}: re-ticketed");
+            assert!(w.tickets().is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_superseded_ticket_is_never_reticketed_and_cancels_once_only_with_cancel_run() {
+        for (on, want_cancels) in [("cancel-run", 1), ("leave", 0)] {
+            let w = LiveWorld::new();
+            let mut f = live_github();
+            let cfg = live_cfg("leave", on);
+            end_ticket(
+                &w,
+                &mut f,
+                &cfg,
+                "cancelled",
+                Some(r#"{"origin":"supersede","by_job":"job-2"}"#),
+            );
+            for k in 1..=3 {
+                w.tick(&cfg, &mut f, NOW + 30 * k);
+            }
+            assert_eq!(
+                posts(&f, "/actions/runs/500/cancel").len(),
+                want_cancels,
+                "{on}"
+            );
+            assert_eq!(w.systemd_runs().len(), 1, "{on}: re-ticketed");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_job_leaving_the_queue_withdraws_the_live_ticket() {
+        let w = LiveWorld::new();
+        let mut f = live_github();
+        let cfg = live_cfg("leave", "cancel-run");
+        w.tick(&cfg, &mut f, NOW);
+        let id = w.tickets()[0].id.clone();
+        ticket::tests::job_dir_at(&w.host, &id, "job-1", "queued", Some(NOW));
+        // Cancelled on GitHub: the run leaves both lists.
+        f.f.set(
+            Method::Get,
+            "/repos/o/alpha/actions/runs?status=queued&per_page=100",
+            json(200, j!({"total_count": 0, "workflow_runs": []})),
+        );
+        let r = w.tick(&cfg, &mut f, NOW + 30);
+        assert!(
+            r.log.contains(&format!("CancelTicket o/alpha {id}")),
+            "{}",
+            r.log
+        );
+        assert!(ticket::tests::calls(&w.root).contains("argv: blut cancel job-1"));
+        assert!(w.tickets().is_empty());
+        assert!(
+            !w.dir()
+                .join(ticket::TICKETS_DIR)
+                .join(format!("{id}.toml"))
+                .exists()
+        );
+        assert!(posts(&f, "/cancel").is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_reaper_deletes_only_offline_idle_runners_of_ours_without_a_ticket() {
+        let w = LiveWorld::new();
+        let mut f = live_github();
+        f.f.set(
+            Method::Get,
+            "/repos/o/alpha/actions/runners?per_page=100",
+            json(
+                200,
+                j!({"total_count": 6, "runners": [
+                {"id": 1, "name": "alpha-local-1", "status": "offline", "busy": false},
+                {"id": 2, "name": "alpha-local-2", "status": "online", "busy": false},
+                {"id": 3, "name": "alpha-local-3", "status": "offline", "busy": true},
+                {"id": 4, "name": "hpr-local-1", "status": "offline", "busy": false},
+                {"id": 5, "name": "alpha-local-x", "status": "offline", "busy": false},
+                {"id": 6, "name": "alpha-local-4", "status": "offline", "busy": false}]}),
+            ),
+        );
+        for id in [1, 6] {
+            f.f.on(
+                Method::Delete,
+                &format!("/repos/o/alpha/actions/runners/{id}"),
+                github::Response {
+                    status: 204,
+                    ..Default::default()
+                },
+            );
+        }
+        let cfg = live_cfg("leave", "cancel-run");
+        w.tick(&cfg, &mut f, NOW);
+        // A live ticket holds alpha-local-4.
+        let id = w.tickets()[0].id.clone();
+        ticket::tests::job_dir_at(&w.host, &id, "job-1", "running", Some(NOW));
+        ticket::tests::admit(&w.host, "o/alpha", &id, "alpha-local-4", 4, NOW + 1);
+        // First tick reaped 1 and 6 (no ticket held 6 yet).
+        let deleted: Vec<String> =
+            f.f.calls
+                .iter()
+                .filter(|c| c.method == Method::Delete)
+                .map(|c| c.path.clone())
+                .collect();
+        assert_eq!(
+            deleted,
+            [
+                "/repos/o/alpha/actions/runners/1",
+                "/repos/o/alpha/actions/runners/6"
+            ]
+        );
+        // Due again later: the held runner is left alone.
+        let n = f.f.calls.len();
+        w.tick(&cfg, &mut f, NOW + ticket::REAP_INTERVAL_SECS + 30);
+        let deleted: Vec<String> = f.f.calls[n..]
+            .iter()
+            .filter(|c| c.method == Method::Delete)
+            .map(|c| c.path.clone())
+            .collect();
+        assert_eq!(deleted, ["/repos/o/alpha/actions/runners/1"]);
+        // Shadow repositories are never listed.
+        assert!(
+            !f.f.paths()
+                .iter()
+                .any(|p| p.starts_with("/repos/o/beta/actions/runners"))
+        );
     }
 }
