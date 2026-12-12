@@ -1,0 +1,11 @@
+# Goldens of tests/exp_spec.rs: the policy hash and the suite hash of
+# valid/experiment.toml, with dataset://digits-test@v1 resolved to the manifest
+# sha256 "a" x 64, and offline. One `<name> <value>` per line. policy_hash,
+# suite_hash and the offline pin were also recomputed outside BLUT with Python:
+# sha256(<tag> 0x00 <JSON, sorted keys, no spaces>) with the tags
+# blut.exp.policy.v1 and blut.exp.suite.v1, and sha256 of the handle's text.
+policy_hash 236ca817d31f72c27d9fd38ab7ca6f5b89b1bdf3700ec1e19ed1640450827a40
+suite_canonical {"args":{"data":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","split":"test"},"datasets":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"model_arg":"model","recipe":"toy_eval","stages":{"command":1}}
+suite_canonical_offline {"args":{"data":"86b150195be8bec7f8d2c9cf1c6ee64695294ff77fb2070132390d8fe69a763c","split":"test"},"datasets":["86b150195be8bec7f8d2c9cf1c6ee64695294ff77fb2070132390d8fe69a763c"],"model_arg":"model","offline":true,"recipe":"toy_eval","stages":{"command":1}}
+suite_hash f7487bcc230f3a12b4710b63a70598d3254782a16acccf9b680ad75a83a92ec5
+suite_hash_offline 0db18ed3a490284e8d8fb7e3c6cf29e5aaddfaacdd1d14c8c7210cfa1232efb7

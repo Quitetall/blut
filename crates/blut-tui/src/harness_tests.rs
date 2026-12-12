@@ -21,6 +21,7 @@ const ALL_VIEWS: &[View] = &[
     View::Metrics,
     View::Catalog,
     View::Reset,
+    View::Experiments,
 ];
 
 fn job(id: &str, state: JobState) -> JobSummary {

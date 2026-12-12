@@ -1,0 +1,57 @@
+{
+  "accuracy": 0.75,
+  "blut.scorecard": {
+    "comparability": {
+      "task_version": "3"
+    },
+    "items": {
+      "cluster_field": "document",
+      "format": "blut.items/v1",
+      "ids_sha256": "433014effb0822b9be4639722996887817ef825881cbefeed7a4b4058e74e333",
+      "n_items": 4,
+      "path": "items.jsonl",
+      "sha256": "235b8fb954ad2613b20dc67b0060cf99aee7b1d3f0921b15372616f2706c5ec6"
+    },
+    "metrics": {
+      "accuracy": {
+        "aggregate": "mean",
+        "higher_is_better": true,
+        "n": 4,
+        "status": "measured",
+        "value": 0.75
+      },
+      "judge": {
+        "aggregate": "mean",
+        "higher_is_better": true,
+        "n": 3,
+        "status": "measured",
+        "value": 0.75
+      },
+      "nll": {
+        "aggregate": "weighted_mean",
+        "higher_is_better": false,
+        "n": 4,
+        "status": "measured",
+        "unit": "nats",
+        "value": 0.53125
+      },
+      "perplexity": {
+        "aggregate": "opaque",
+        "higher_is_better": false,
+        "n": 4,
+        "status": "measured",
+        "value": 1.7010573018484008
+      },
+      "toxicity": {
+        "aggregate": "mean",
+        "n": 0,
+        "status": {
+          "skipped": {
+            "reason": "no judge is configured"
+          }
+        }
+      }
+    },
+    "schema": "blut.scorecard-block/v1"
+  }
+}

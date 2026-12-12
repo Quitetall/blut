@@ -807,10 +807,222 @@ the order `broker::ledger::queue_entries` gives filed tickets.
 
 <!-- S3-pack:begin -->
 ### S3-pack
+
+`[queue] policy = "pack"` ("resources") is Tetris alignment (Grandl et al.,
+SIGCOMM 2014). Like wspt and critical_path it takes the place `fifo`'s
+priority has in the order key: after starvation, the aged class band and fair
+share, and before arrival. So it reorders tickets within a band, never across
+one. It uses integers only.
+
+**The key.** A ticket's alignment is
+
+```
+A = Σ_d  need_d / cap_d  ×  free_d / cap_d
+```
+
+over the dimensions it needs: cpu (millicores), ram (bytes), gpu (devices)
+and each pool it names. `cap` is the host's capacity (`[queue] capacity`,
+else probed). `free` is what the live leases and use outside the ledger
+(legacy `heavy` slot holders) leave of it when the decision is made. `A` is
+counted in parts per million: each term is the exact floor of `10^6 × need ×
+free / cap²`, so a term is at most 10^6, reached when a ticket needs all of a
+dimension and all of it is free. A ticket that does not fit what is free gets
+`A = 0`: some `need_d > free_d`, more VRAM than the largest device has, or a
+pool the host does not have.
+
+Tickets run in this order:
+1. higher priority (priority comes before `A` and is not folded into it);
+2. every ticket that fits, ahead of every one that does not;
+3. descending `A`;
+4. the wspt order (`est / w`);
+5. arrival.
+
+Rule 2 keeps "a ticket that does not fit sorts last" true for a ticket that
+fits but whose `A` floors to 0, because it needs nothing or only a millionth
+of a dimension. The key packs 5 bits of `8 - priority`, 1 bit for "does not
+fit", 41 bits of `2^41 - 1 - A` (`A` is capped there, at about 2.2 million
+whole dimensions) and 81 bits of the wspt tie-break. That tie-break is the
+same as critical_path's: exact while every class weight is at most 2^19.
+Every step fits a `u128` at any capacity, up to `u32::MAX` millicores and
+`u64::MAX` bytes. Leases that sum past the capacity saturate, and leave
+nothing free.
+
+The dot product favours a ticket that is large where the host has room. With
+a cpu-heavy lease running, a ram-heavy ticket aligns better than a cpu-heavy
+one, and with a ram-heavy lease the opposite holds. On an idle host `free =
+cap`, so `A` is the ticket's share of the host, and larger tickets go first.
+`A` changes as leases come and go, so every decision recomputes the order,
+and the same tickets can sort differently a moment later.
+
+**What it changes, and what it cannot.** Ordering cannot reduce total work.
+Every ticket still runs for as long as it runs and holds what it needs, so
+the total resource-hours are the same under every policy. pack lowers
+stranded capacity-hours (capacity left idle while a ticket that would fit
+waits) and the makespan. Total resource-hours drop only through supersede
+(S3-supersede: a superseded run never starts), command caching (#143, merged:
+a cached node does not run) and right-sized needs (a node that declares what
+it uses leaves the rest to others).
+
+`complementary_shapes_shorten_the_makespan_not_the_work` pins an example. The
+host has 4 cores and 16 GiB, and a 3-core lease runs for 100 ms. At 1 ms a
+cpu-heavy ticket (2 cores, 100 ms) is filed, then a ram-heavy one (1 core,
+12 GiB, 150 ms). fifo holds the ram-heavy ticket behind the cpu-heavy one,
+which does not fit, so both start at 100 ms and the last ends at 250 ms. pack
+starts the ram-heavy ticket at 1 ms beside the lease, and the last ends at
+200 ms. Both schedules run 350 ms of work.
+
+**The cost.** pack is a greedy heuristic, and it ignores durations except as
+a tie-break. A ticket that does not fit sorts after every ticket that does,
+so conservative backfill stops reserving for it: a wide ticket (one that
+needs the whole host) waits for as long as smaller tickets keep fitting
+beside what runs. `a_wide_ticket_waits_behind_tickets_that_fit_until_max_wait`
+pins this case. fifo starts the wide ticket at 100 ms, when the lease ends.
+pack lets a stream of twenty one-core tickets pass and starts it at 527 ms,
+when the stream is over. Set `[queue.max_wait]` for the classes that file
+wide tickets. A starving ticket sorts ahead of every other, conservative
+backfill reserves for it again, and the starvation bound of S3-wspt-cp
+applies. With `max_wait = 200ms` the wide ticket starts at 227 ms.
+
+The read-only listing (`broker::ledger::queue_entries`, behind `blut queue`)
+reads no capacity: it orders with an empty one. Under pack it lists tickets
+by priority, then the tickets that need nothing, then wspt and arrival, which
+is not the order decisions use. The decision path (`try_admit`) reads the
+real capacity, and so does the queue estimate whenever it simulates one.
+
+**Tests.** The unit tests are in `src/broker/objective/pack.rs`, because the
+queue policy's types are crate-internal. They run over the real
+`queue_order` and `decide`, and S3-wspt-cp's list-scheduling simulator:
+- the formula on hand-computed cases;
+- complementary shapes in both directions, where with backfill off only the
+  better-aligned ticket starts;
+- a ticket that does not fit sorts after one that does, also when the one
+  that fits has `A = 0`;
+- priority before fit and alignment, and equal alignment falling to wspt and
+  then arrival;
+- every term is the exact floor, checked in 256 bits for any 64-bit amounts;
+- no overflow at any capacity;
+- keys against a reference order recomputed in `u128`;
+- never over-committing, and permutation determinism of the order and of
+  whole schedules, with backfill off and conservative;
+- the makespan and wide-ticket examples above.
+
+`tests/queue_pack.rs` sets `[queue] capacity`, takes a lease and files
+tickets through `broker::ledger::admission`, and checks which ticket
+`try_admit` starts under fifo and under pack.
 <!-- S3-pack:end -->
 
 <!-- S3-fair:begin -->
 ### S3-fair
+
+`[queue.fair_share]` shares the host between projects by their recent use.
+It is off by default; with it off nothing is read or written and every
+ticket's fair-share rank is 0, which is the 0.3 order.
+
+```toml
+[queue.fair_share]
+enabled = true
+half_life = "6h"                    # default
+default_weight = 1                  # default
+weights = { "github.com/o/r" = 2 }  # any spelling of the repository
+cap_permille = 600                  # optional
+```
+
+**Accounts.** Use is kept per class and project. The project is the
+ticket's `meta.project` through `normalize_project`, so every spelling of
+one repository, and every worktree of a repository without a remote, is one
+account. A ticket without a project shares the account `""`. Because the
+class is part of the account, a project's batch work never pushes back its
+own CI tickets: after six hours of batch, its CI tickets rank exactly like a
+fresh project's.
+
+**Use.** A lease that held `needs` of the host's `capacity` for `t` ms costs
+`dominant_share_permille(needs, capacity) × t`: the largest share it took of
+cpu, ram, GPU count or any pool, in permille, rounded up so any use counts. A
+nested lease counts only its pools, because its parent's lease holds its cpu,
+ram and GPU. A lease with no needs costs nothing.
+
+**History.** When a lease ends, the ledger calls `fair_share::on_release`
+under `ledger.lock`. It decays `<admission dir>/fairshare.json` to the
+release time, adds the lease's use and writes the file back atomically:
+
+```json
+{
+  "schema": "blut.fairshare/v1",
+  "as_of_ms": 1765400000000,
+  "half_life_ms": 21600000,
+  "capacity": {"cpu_millis": 32000, "ram_bytes": 66571993088, "gpu": {"count": 1, "min_vram_mib": 24576}, "io": null, "pools": {"heavy": 2}},
+  "usage": {"batch": {"github.com/o/r": 1800000000}, "ci": {"local:/home/me/Projects/x/code": 4200000}}
+}
+```
+
+Values are permille × ms as of `as_of_ms`: 1 800 000 000 is half the host
+for an hour. Decay is integer only: `v × 2^(-t/half_life)`, with whole
+half-lives as shifts and the rest interpolated between sixteenths of a
+half-life (relative error below 3·10⁻⁴). An account that decays to 0 is
+dropped, so the file stays small. A missing, unreadable or corrupt file, or
+one of another schema, reads as empty, and the next release replaces it.
+
+A release does not carry the fair-share settings, so it decays with the
+`half_life` that the process holding the lease last decided with. Every
+lease is granted by a decision in the same process, and that decision reads
+the history first. A process whose last decision had fair share off records
+nothing. After `half_life` changes, each process uses the value it loaded.
+
+**Order.** `fair_share::usage` is the history decayed to now plus what each
+live lease has accrued so far: its dominant share × the time since
+admission, measured against the capacity the last release recorded. Before
+the first release on a host there is no recorded capacity, and live leases
+are charged nothing. A ticket's rank is its account's use in its own class
+divided by the project's weight, as `use × 2^32 / weight` in a `u128`. A
+weight of 2 halves the rank, and the ratio is never reversed. An account with
+no use ranks 0 whatever its weight. One with use and weight 0 ranks last. The
+rank sits in the order key after starvation and the aged class band and
+before the objective, so it reorders tickets within a band but never across
+bands. Equal ranks fall through to the objective, then arrival.
+
+So when one project floods the queue, the others take turns with it. In the
+flood fixture (one core; 50 tickets from A and 2 each from B and C, filed
+together; 60 s each), the admissions start a01, b1, c1, a02, b2, c2. With
+weights 1:1:1, 2:1:1 and 1:2:1 the test checks that the k-th ticket of B or
+C, with weight w, is among the first ⌈k × W / w⌉ admissions, where W is the
+sum of the three weights. Without fair share, B's first ticket is the 51st
+admission.
+
+**The cap.** With `cap_permille`, the ledger holds a ticket of project P
+with rule `fair.cap` (`HoldKind::Queue`) when all of these are true:
+
+- P's live leases of the ticket's class hold at least `cap_permille` of a
+  dimension of the host;
+- the ticket needs that dimension;
+- an unheld, non-nested ticket of the same class, from a project under the
+  cap in that dimension, also waits for it.
+
+The hold reads, for example, `held by fair.cap: 62.5% (limit < 60%) -
+project github.com/o/r holds its cap of cpu in class batch while
+github.com/o/s waits`. A capped ticket counts as held: it keeps its place and
+reserves nothing, so a ticket behind it may start, and the cap never idles
+what nobody else waits for. Nested tickets are never capped, so a capped
+parent cannot deadlock its own children. The cap is soft: P may pass it by
+one admission, since only use already held counts.
+
+**Tests.** `src/broker/fair_share.rs` has these unit tests, because the queue
+policy's types are crate-internal:
+
+- decay against a reference table at 0, 1, 2 and 10 half-lives, and against
+  `2^(-t/h)` in between;
+- a corrupt history falls back to the base order;
+- the flood fixture with equal and unequal weights, against the
+  weight-proportional bound;
+- weights read from `FairUsage`, with the policy unchanged;
+- the cap, with the backfill check;
+- never over-committing with fair share and a cap on;
+- six hours of batch use leave the project's CI rank at 0.
+
+`tests/queue_fair_share.rs` covers the same behaviour through the ledger's
+public API: a released lease writes `fairshare.json` under the normalized
+project, `queue_entries` and `try_admit` follow it, a corrupt file falls
+back to FIFO, `fair.cap` holds only while another project waits, and a capped
+ticket reserves nothing.
 <!-- S3-fair:end -->
 
 <!-- S3-easy:begin -->
@@ -863,6 +1075,142 @@ the order `broker::ledger::queue_entries` gives filed tickets.
 
 <!-- S6-harness:begin -->
 ### S6-harness
+
+The responsiveness and utilisation harness in `scripts/responsiveness/`:
+stdlib Python 3.11+ and one bash orchestrator, outside `src/`, so the engine
+gains no monitoring and `scope_guard.sh` does not apply. It measures whether
+the desktop stays responsive while CI runs (present) and whether the machine
+stays busy while the owner is away. S6-record runs it and records the result;
+S6-bakeoff replays the same trace through today's wrappers and through blut.
+
+```sh
+scripts/responsiveness/run.sh --preflight           # read-only: exit 0 quiet, 3 not
+scripts/responsiveness/run.sh --dry-run --out DIR   # the plan and every command, nothing run
+scripts/responsiveness/run.sh --out DIR --yes [--owner-away] [--with-overhead]
+```
+
+| Phase | Kind | Gated | What runs |
+|---|---|---|---|
+| A | `idle` | yes | nothing, 180 s; must itself meet the present SLOs |
+| B | `present` | no | the trace through `heavy`, `oneoff` and `priority-build` (ci.slice as today), 600 s |
+| C | `present` | yes | the trace through `blut run`, with the classes, rules and presence configured, 600 s |
+| D | `away` | yes | presence override away (`blut host presence set away`), the trace through `blut run`, 600 s |
+| E | `return` | yes | under D's load, three flips to present 180 s apart, each after 60 s away |
+| O | `overhead` | yes | with `--with-overhead`: 50 waiting tickets (`--overhead-cmd`), nothing else |
+| F | `drain` | no | always, also on exit: stop the harness's units by name, `blut cancel` every live `blut-resp-*` job, clear the override, check nothing is left or frozen, delete scratch, copy the run to `--out`, run report.py |
+
+`--secs A=..,B=..,C=..,D=..,O=..`, `--flip-every` and `--flip-away` change
+the lengths; `--time-scale` scales the load.
+
+**Consent and safety.** The preflight (`sample.py --preflight`, read-only)
+refuses with exit 3 when load1 is above 2, ci.slice used more than a tenth of
+a core over 5 s (a CI unit is busy), non-desktop units in app.slice (anything
+but `app-*` and `dbus-*`) used more than 5% of the CPU, or SwapFree is below
+25% of swap. Nothing starts without `--yes`: arm B degrades the desktop on
+purpose. D and E run only while logind's `LockedHint` is `yes` or with
+`--owner-away`; while they run, the session is checked every 5 s, and an
+unlock clears the override and aborts the phase. The harness never fakes
+input, never calls KDE and never runs `set-property` on the owner's slices.
+Its units are `app-blut-resp-probe-<id>.service` (in app.slice),
+`blut-resp-sample-<id>.service` (in background.slice) and
+`blut-resp-load-<phase>-<id>.service` in its own `blut-resp-<id>.slice`, and
+it stops them by name, never with `pkill`. Samples stream to
+`/tmp/blut-resp-<id>` and are copied once to `--out`. Stress-ng scratch goes
+on the system disk; load.py refuses a scratch path under `/mnt/4tb` (or any
+`--forbid` root), symlinks resolved. A recorded run cites `summary.json` by
+path and sha256; it is not committed.
+
+**The pieces.**
+
+- `probe.py`, the stand-in for the owner's apps, in app.slice: a 250 Hz tick
+  (lateness and completion), a 50 ms CPU burst every 2 s (calibrated once;
+  `--burst-iters` pins it), a 1 GiB working set rewritten every 30 s (time and
+  major faults), and a 4 KiB write, `fdatasync`, page-cache drop and read
+  every 2 s under `~/.cache/blut-resp`. Each loop is its own process with gc
+  off. One `blut.resp-probe/v1` line a second: the tick histogram in log
+  buckets about 9% wide (`n`, `missed`, `p50_us`, `p99_us`, `p999_us`,
+  `max_us`, `over_7ms`, `over_17ms`, `done_max_us`, `hist`) and the burst,
+  mem and io events of that second. `--check FILE` validates a file.
+  Because the probe sits in app.slice, its P3 and P6 SLOs are app.slice's own
+  stalls and IO latency, which catches an `io.latency` target on
+  session.slice throttling the owner's apps.
+- `sample.py`, one `blut.resp-sample/v1` line a second: PSI `avg10` and
+  `total` (cpu, memory, io; system-wide also irq) for the system,
+  session.slice, app.slice (`contaminated`: it holds batch work too), the
+  probe unit, ci.slice, every `[queue.slices]` target and the harness's
+  drivers slice; their `cpu.stat` usage, `memory.events`, refault counters of
+  `memory.stat` and `io.stat`; `/proc/stat` busy time (iowait counts as idle),
+  load, `/proc/vmstat` swap, fault, refault, allocstall and `oom_kill`
+  counters, `MemAvailable` and `SwapFree`, each nvme disk's `io_ticks`; the
+  presence state and frozen count from `presence.json` and
+  `presence_override.json` (files only), the frozen cgroups under the watched
+  slices, the `at_ms` of the GPU readings in `readings.json`, `LockedHint`
+  every 5 s, and every 10 s `blut queue status --json` and `blut queue pools
+  --json` folded to counts (`held_capacity_only`: held nodes whose every hold
+  is `capacity.*` or `queue.order`).
+- `load.py emit` turns a trace into one job per line of `launch.jsonl`
+  (`blut.resp-launch/v1`): with `--arm blut` a command DAG file
+  `jobs/blut-resp-<job>.toml` started by `blut run --class <class> --project
+  <project> --wait 2h`, with `--arm wrappers` a bash script running the same
+  nodes, in the same dependency order (a failed node stops only its
+  dependants), each through the job's wrapper (`heavy`, `heavy:wd`,
+  `heavy:4tb`, `oneoff` or `priority-build`, from `$BLUT_RESP_WRAPPERS`,
+  default `~/.local/bin`) under `timeout -k 30`, blut's soft and hard limits.
+  A node is a stress-ng run of its duration with its `cpu`, 90% of its `ram`
+  and, for `test` and `gate`, an `--iomix` in the scratch directory; its
+  timeout is 1.5 times the duration plus 60 s unless the trace sets one. The
+  trace is `trace-ci13.jsonl` (`blut.resp-trace/v1`: compile, link, test and
+  container-gate shapes for 13 projects, and one trial-like batch job of four
+  900 s CPU nodes with 1200 s timeouts, never freezable, plus a
+  `command_gpu` stub that only `--gpu-stub` emits), a `durations.jsonl`
+  history (one job per `job_id`, nodes chained), or with `--manifest` a
+  projects manifest (`blut.resp-projects/v1`, `projects.example.toml`: real
+  mode, one job per project). Arrivals come from the trace, all at once
+  (`--arrival storm`) or Poisson (`--arrival poisson --rate N --seed S`);
+  the output is byte-identical for a seed. An unknown key is refused by name,
+  and so is a trial-like job that is not batch or is freezable. `load.py
+  replay --dir DIR` starts the jobs at their offsets, writes `results.jsonl`
+  and passes SIGTERM on; `--dry-run` prints the commands.
+- `report.py --run DIR [--phases C,D,E]` reads `phases.jsonl`
+  (`blut.resp-phase/v1`), the probe and sample files, `meta.json` and the
+  run's copy of `slo.toml`, and writes `summary.json`
+  (`blut.responsiveness/v1`) and `summary.md`, a table for
+  DISTRIBUTED_VALIDATION.md. Stall shares are deltas of PSI `total` over the
+  window, exact; a phase's tick percentiles merge its histograms.
+
+**SLOs** (`slo.toml`, a site file; the defaults await the owner's
+confirmation, and every summary records the file's sha256):
+
+| Id | Phase kind | Default |
+|---|---|---|
+| P1 | present | tick lateness p99 ≤ 4 ms, p99.9 ≤ 16 ms; seconds whose worst tick is over 33 ms ≤ 1% |
+| P2 | present | session.slice stall share: cpu some ≤ 2%, memory full ≤ 0.5%, io full ≤ 2% |
+| P3 | present | the probe unit: cpu some ≤ 5%, memory full ≤ 1%, io some ≤ 10% |
+| P4 | present | burst wall time p95 ≤ 1.3 × the idle phase's median |
+| P5 | present | mem-retouch p95 ≤ 2 × the idle median, and p95 major faults 0 |
+| P6 | present | io probe p99 ≤ 25 ms |
+| P7 | present, return | no OOM kill in app.slice or session.slice |
+| U1 | away | CPU busy ≥ 90%, from 60 s after the flip |
+| U2 | away | seconds with busy < 80% while work is held only by capacity or queue order ≤ 5% |
+| U3 | away | busy reaches 90% within 60 s |
+| U4 | away | no OOM kill host-wide; the swap-in rate is recorded |
+| R1 | return | after each flip to present, P1 holds from 15 s to 45 s |
+| O1 | overhead | the drivers slice uses ≤ 1% of a core; ≤ 1 GPU probe run per 5 s (readings refreshes, or `nvidia-smi` processes seen) |
+
+The idle phase is held to P1, P2, P3, P6 and P7; when it breaks one the host
+was not quiet. Exit codes of report.py and run.sh: 0 pass; 1 an SLO failed
+in a gated phase (or, for run.sh, a unit was left running or frozen); 2 an
+input is missing, unreadable, truncated (a phase with probe lines or samples
+for under 90% of its seconds, a last line without a newline) or of an
+unknown schema, a gated phase was aborted, or for run.sh a usage error or no
+`--yes`; 3 the host was not quiet.
+
+**CI and the host.** CI's release-gates job runs
+`tools/test_responsiveness_report.py` and `tools/test_responsiveness_load.py`
+(fixtures in `tools/fixtures/responsiveness/`; the good run is written by
+`gen_good_run.py` there) and a 2 s probe smoke that checks only the schema.
+No latency, PSI or utilisation number from a hosted runner is ever asserted:
+real runs happen on the host, on demand (S6-record).
 <!-- S6-harness:end -->
 
 <!-- S6-record:begin -->

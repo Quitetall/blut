@@ -1,0 +1,12 @@
+{"kind":"stage_begin","node_idx":0,"stage_name":"command","input_hash":"j3n0","at_ms":1796119320000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":0,"loss":2.0,"lr":0.001},"at_ms":1796119321000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":100,"loss":1.7,"lr":0.001},"at_ms":1796119322000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":200,"loss":1.45,"lr":0.001},"at_ms":1796119323000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":300,"loss":1.25,"lr":0.001},"at_ms":1796119324000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":400,"loss":1.1,"lr":0.001},"at_ms":1796119325000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":500,"loss":1.0,"lr":0.001},"at_ms":1796119326000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":600,"loss":0.93,"lr":0.001},"at_ms":1796119327000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":700,"loss":0.88,"lr":0.001},"at_ms":1796119328000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":800,"loss":0.85,"lr":0.001},"at_ms":1796119329000}
+{"kind":"stage_step","node_idx":0,"stage_name":"command","update":{"step":900,"loss":0.83,"lr":0.001},"at_ms":1796119330000}
+{"kind":"stage_end","node_idx":0,"stage_name":"command","elapsed":{"secs":12,"nanos":0},"at_ms":1796119332000}

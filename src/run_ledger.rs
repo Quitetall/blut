@@ -1013,6 +1013,37 @@ pub fn compare(metric: &str, baseline: &Arm, candidate: &Arm, alpha: f64) -> Com
         };
     }
 
+    // A value that is not a number compares false with everything, so the
+    // count below would find no permutation as extreme and report p = 0: a
+    // "significant" result made of nothing.
+    let not_finite = baseline
+        .values
+        .iter()
+        .chain(&candidate.values)
+        .filter(|v| !v.is_finite())
+        .count();
+    if not_finite > 0 {
+        return Comparison {
+            metric: metric.into(),
+            baseline: baseline.label.clone(),
+            candidate: candidate.label.clone(),
+            baseline_n: n,
+            candidate_n: m,
+            delta,
+            within_sd,
+            effect_size,
+            min_achievable_p,
+            verdict: Verdict::Indeterminate {
+                reason: format!(
+                    "{not_finite} of the {} values of {metric} are not finite numbers, so no \
+                     test can use them",
+                    n + m
+                ),
+                seeds_per_arm_needed: seeds_needed,
+            },
+        };
+    }
+
     if min_achievable_p > alpha {
         return Comparison {
             metric: metric.into(),

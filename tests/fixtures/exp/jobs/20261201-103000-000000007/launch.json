@@ -1,0 +1,10 @@
+{
+  "schema": "blut.launch/v1",
+  "class": "batch",
+  "code_identity": "00",
+  "host": "gpu-1",
+  "ticket": {
+    "project": "vision",
+    "priority": 2
+  }
+}

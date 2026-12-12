@@ -1,0 +1,12 @@
+schema = "blut.arm/v1"
+name = "conv"
+hypothesis = "two conv layers beat one hidden layer"
+author = { kind = "user", id = "you" }
+created = "2026-12-10T20:31:07Z"
+
+[parent]
+reference = "@champion"
+
+[script]
+run = ["python", "train_v2.py", "{args}", "--seed", "{seed}", "--out", "{out}"]
+loader = "train_v2.py:load_model"

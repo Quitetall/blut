@@ -1134,6 +1134,18 @@ reading; docs/EXPERIMENTS.md §9 "EX-overlay" compares them.
 
 ### EX-spec
 
+| Item | Role |
+|---|---|
+| `exp::spec::{parse_experiment, load_experiment}` | Read `experiment.toml` strictly into an `ExperimentSpec`; the error, `SpecErrors {file, errors}`, lists every problem with its line |
+| `exp::spec::validate(spec, dir, registry)` | Check it against this binary's cookbooks: `Checked {errors, warnings}` |
+| `exp::spec::{parse_arm, load_arm, check_arm}` | Read an arm file strictly, and check it against its experiment |
+| `exp::spec::{arm_path, arm_paths, space_paths}` | `arms/<arm>.toml` or `arms/<arm>/arm.toml` (never both), and `spaces/*.yaml` |
+| `exp::spec::{find_spec_dir, SpecSearch, FoundSpec, SpecSource}` | Where a spec directory is: `--dir`, `$BLUT_EXP_DIR`, walking up to the git root, the last declaration, `~/.config/blut/experiments` |
+| `exp::spec::{suite_canonical, suite_canonical_with, suite_hash, policy_hash}` | The one suite hash: `dataset://` handles by manifest sha256 (or hashed `--offline`), stage schema versions, or a `score` suite's pins |
+| `exp::spec::{declared, declared_with, latest_declared}` | The `experiment_declared` record of a spec, and the latest one in a ledger |
+| `exp::spec::{project_root, recipe_stages, script_model_stage, tenant_key}` | A script's project folder, the stages `model_stage` may name, `exp-<exp>.train`, a tenant as records hold it |
+| `blut exp init` (hidden) | Write `experiment.toml` for a recipe, a script or a command, check it, and declare the experiment. It claims no model name |
+
 ### EX-track-wire
 
 ### EX-runrec
@@ -1160,6 +1172,15 @@ arm's unverified checkpoint when the experiment's `use_policy` says so.
 
 ### EX-view
 
+| Item | Role |
+|---|---|
+| `blut_types::experiment::view` | The views every front end shows: `ExpList`, `ExpSummary`, `ChampionView`, `VerdictBrief`, `ExpBoard`, `PolicyRow`, `BudgetView`, `ArmRow`, `ArmStatus`, `TrialRow`, `TrialState`, `HeadlineMetric`, `TrackerLink`, `CurveSet`, `CurveSeries`, `CurvePoint`, `ScorecardDiff`, `DiffRow`, `VerdictHistory`, `VerdictEntry`, `ChampionChangeRow`; their schema tags and `RECONCILE_HINT` |
+| `exp::view::{list, board, curves, scorecard_diff, verdicts}` | The one reader: each takes `Sources` and `ViewOptions` and returns a view, `None` for an experiment that is absent or withheld |
+| `exp::view::{Sources, ViewOptions}` | Where it reads (`Sources::from_env`), and for whom: `for_tenant`, `export` (fail closed), `at_unix_ms`, `without_queue`, `all_revisions` |
+| `exp::view::{hold_name, trial_state_from_queue, trial_state_from_outcome, downsample, CURVE_POINTS}` | The rules the views apply: hold names, trial states, curve downsampling |
+| `exp::render` | The text forms: `COLUMNS`, `rows`, `arm_row`, `trial_row`, `verdict_rows`, `list_row`, `table`, `markdown`, `frame`, `list_table`, `curves_table` |
+| `blut exp board\|list\|curves` (hidden) | The CLI, each with `--json` |
+
 ### EX-launch
 
 ### EX-notify
@@ -1169,6 +1190,20 @@ arm's unverified checkpoint when the experiment's `use_policy` says so.
 ### EX-stop
 
 ### EX-score
+
+| Item | Role |
+|---|---|
+| `artifacts::EvalReport::{new, scorecard_block}` | Build a report without a struct literal; read its `blut.scorecard` block (`None` without one, an error for a malformed one). No field or `SCHEMA` change |
+| `exp::scorecard::{from_eval_job, from_eval_job_at}` | The scorecard of an eval job: its subject from `trial.json`, its `eval.report` blocks merged, `blut.eval_code` added, item files checked and kept; without a block, the job's final metrics, each opaque over one item |
+| `exp::scorecard::{record, record_at, RecordResult, find_by_key}` | Append a scorecard unless its key holds one (D13): `Recorded {id}`, `Existing {id}` or `Conflict {existing_id}`; `scorecard_id()` is the one that counts |
+| `exp::scorecard::ITEM_TOLERANCE` | `1e-6`, relative above 1: how far a mean may be from the mean of its items |
+| `exp::items_store::{store, read, path, sha256_hex, ITEMS_DIR}` | Item files by digest under `<exp state dir>/items/<tenant>/`, written once, checked on every read |
+| `exp::verdict::{evaluate, missing, record_if_complete, recompute, latest_recorded}` | The verdict on an arm now; the checkpoints it lacks a scorecard of; append it once complete, never twice for the same evidence; compute a recorded one again from the lines before it |
+| `exp::verdict::{Sources, NotFound, Side, RescoreNeed, VerdictRecord, Recomputed}` | Where it reads (`Sources::from_env`); an experiment, arm or verdict that does not exist; what to rescore (side, seed, subject, location); what recording did; a recomputation with the paths that differ |
+| `blut exp verdict`, `blut exp score` (hidden) | The CLI: exit 3 when not comparable, 1 when a recomputation differs or `ALGO` changed, 2 for a usage error |
+
+`run_ledger::compare` returns `Indeterminate` for a value that is not finite;
+finite input gives what it gave before.
 
 ### EX-arms
 
@@ -1182,7 +1217,28 @@ arm's unverified checkpoint when the experiment's `use_policy` says so.
 
 ### EX-tui
 
+No public items: the Experiments view is internal to `blut-tui` and reads
+`exp::view` and `exp::render`. `blut_tui::check` (`blut tui --check`) now also
+draws its three levels from a built-in sample.
+
 ### EX-web
+
+Routes of the `blut-web` sidecar (preview, may change). Each is token-gated
+like every `/api` read, takes `format=json|html` and `tenant=T`, and serves the
+`blut_types::experiment::view` struct named or a server-rendered HTML fragment.
+
+| Item | Role |
+|---|---|
+| `GET /api/exp` | `ExpList` of the experiments the web shows |
+| `GET /api/exp/{exp}` | `ExpBoard` |
+| `GET /api/exp/{exp}/runs` | The board's arms (`[ArmRow]`); the HTML is the runs table |
+| `GET /api/exp/{exp}/arms/{arm}/curves[?metric=M]` | `CurveSet`; the HTML is one SVG per metric |
+| `GET /api/exp/{exp}/arms/{arm}/scorecard` | `ScorecardDiff` |
+| `GET /api/exp/{exp}/verdicts` | `VerdictHistory` |
+| `GET /exp?e=<exp>&arm=<arm>` | The page, without a token: static, polls the fragments every 5 s |
+
+An experiment of a restricted or unparseable tenant is the same 404 as an absent
+one; a bad name is 400; any method but `GET` is 405.
 
 ### EX-sdk-track
 
