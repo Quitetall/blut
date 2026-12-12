@@ -242,6 +242,7 @@ version = "0.0.0"
 dependencies = [
  "bincode",
  "blut",
+ "blut-types",
  "libfuzzer-sys",
  "serde_json",
 ]

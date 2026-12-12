@@ -43,6 +43,11 @@ bincode = "1"
 path = ".."
 features = ["p2p"]
 
+# The engine does not re-export `blut_types::track`, so `fuzz_classify_line`
+# reaches it directly. It is the same path crate the engine already pulls in.
+[dependencies.blut-types]
+path = "../crates/blut-types"
+
 [[bin]]
 name = "fuzz_train_spec"
 path = "fuzz_targets/fuzz_train_spec.rs"
@@ -88,6 +93,13 @@ bench = false
 [[bin]]
 name = "fuzz_failure_summary"
 path = "fuzz_targets/fuzz_failure_summary.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_classify_line"
+path = "fuzz_targets/fuzz_classify_line.rs"
 test = false
 doc = false
 bench = false
