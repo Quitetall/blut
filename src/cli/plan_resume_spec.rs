@@ -34,6 +34,7 @@ use super::launch_options::{LAUNCH_FILE, LaunchOptions};
 use crate::broker::recover::{self, Interruption};
 use crate::framework::ExecCtx;
 use crate::jobs::JobState;
+use crate::run_record::OutcomeSrc;
 
 /// Resume `job_id` (in `job_dir`) from its recorded PlanSpec. `marker_err`,
 /// the error reading the recipe marker gave, is not needed: the caller only
@@ -166,6 +167,11 @@ pub(super) async fn resume(
         super::launch_admission::LaunchLockError::Lock(e) => anyhow!("acquire_exclusive: {e}"),
     })?;
 
+    // This attempt is `<job>~a<n>` (D12): its processes see that run, and the
+    // ledger records it when the first launch was a run.
+    let run_env = crate::run_record::resume_run(job_id, job_dir)
+        .with_context(|| format!("record the resume of {job_id}"))?;
+    ctx = ctx.with_run_env(run_env);
     crate::jobs::write_state(job_id, JobState::Running)
         .with_context(|| format!("write Running state for {job_id}"))?;
     let _driver = crate::jobs::record_driver(job_id);
@@ -187,7 +193,7 @@ pub(super) async fn resume(
     crate::python_kill::unbind_current_job();
     match result {
         Ok(r) => {
-            crate::jobs::write_state(job_id, JobState::Done)
+            crate::run_record::finish_run(job_id, JobState::Done, &OutcomeSrc::State)
                 .with_context(|| format!("write Done state for {job_id}"))?;
             eprintln!(
                 "done — {} ingredients, {} cache hits, {} misses, elapsed {:?}",
@@ -200,7 +206,7 @@ pub(super) async fn resume(
         }
         Err(e) => {
             let (state, outcome) = super::recipe::terminal_for_error(&e);
-            if let Err(se) = crate::jobs::write_state(job_id, state) {
+            if let Err(se) = crate::run_record::finish_run(job_id, state, &OutcomeSrc::Plan(&e)) {
                 tracing::warn!("write {outcome} state for {job_id}: {se}");
             }
             if let Err(ie) = crate::lineage_db::ingest_job(job_id, &name, outcome) {

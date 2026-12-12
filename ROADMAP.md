@@ -224,7 +224,7 @@ Status: landed as a library and a contract (`blut_types::track`, CONTRACT.md rev
 
 Run-ledger records written by the engine for every recipe, plan and trial training run.
 
-Status: planned
+Status: landed (`run_record`, hidden `--intent` on `recipe run` and `plan run`); eval jobs' `trial.json` gets its subject once `RunFacts` can carry one.
 
 ### EX-alias-core
 
