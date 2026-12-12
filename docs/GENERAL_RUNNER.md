@@ -753,6 +753,17 @@ args. A deterministic node passes on the content hash of its output instead,
 so when it reruns and produces the same bytes its downstream nodes stay
 cached.
 
+The extras are resolved again once the node is admitted, just before its
+program starts, and once more when the program has ended (#179). An input
+edited while the node waited in the queue gives it the new content's key:
+the node looks the cache up again under that key, and a hit gives its
+admission lease back without running. If anything changed while the program
+ran, its output is kept but not cached, a warning names each changed input,
+`env` or `toolchain` entry, and downstream nodes get the output's content
+hash instead of the fingerprint. A node served at its first lookup resolves
+the extras once; a node that runs resolves them three times, plus once per
+retry. For a command node each resolution reads every declared input.
+
 Tiers, searched in order:
 
 1. the global cache, with `--shared-cache`;
