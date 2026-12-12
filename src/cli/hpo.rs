@@ -942,12 +942,26 @@ pub(super) async fn run_hpo(
         name: name.to_string(),
         args: base_args.clone(),
         source_args: Some(source_args),
-        resolved_handles,
+        resolved_handles: resolved_handles.clone(),
         launcher: Some(launch_target.as_str().to_string()),
     }
     .write_to(&job_dir)?;
     crate::jobs::write_state(&job_id, JobState::Running)
         .with_context(|| format!("write Running state for {job_id}"))?;
+    // A search is a run of the recipe (D10): one RunStarted, one RunEnded.
+    let run_facts = crate::run_record::surface_facts(reg, &name, crate::run_ledger::Intent::Probe);
+    crate::run_record::start_run(
+        &job_id,
+        &tenant,
+        &crate::run_record::LaunchFacts {
+            recipe: &name,
+            args: &base_args,
+            experiment: experiment.as_deref(),
+            run_facts: Some(&run_facts),
+            handles: Some(&resolved_handles),
+        },
+    )
+    .with_context(|| format!("record the start of {job_id} in the run ledger"))?;
     let _driver = crate::jobs::record_driver(&job_id);
     crate::python_kill::bind_current_job(job_id.clone());
     install_cancel_handler(ctx.cancel.clone());
@@ -974,7 +988,11 @@ pub(super) async fn run_hpo(
         Ok(guards) => guards,
         Err(error) => {
             crate::python_kill::unbind_current_job();
-            let _ = crate::jobs::write_state(&job_id, JobState::Failed);
+            let _ = crate::run_record::finish_run(
+                &job_id,
+                JobState::Failed,
+                &crate::run_record::OutcomeSrc::State,
+            );
             return Err(match error {
                 super::launch_admission::LaunchLockError::Admission(reason) => {
                     anyhow!("hpo '{name}' admission refused: {reason}")
@@ -1011,7 +1029,7 @@ pub(super) async fn run_hpo(
             } else {
                 JobState::Failed
             };
-            crate::jobs::write_state(&job_id, state)
+            crate::run_record::finish_run(&job_id, state, &crate::run_record::OutcomeSrc::State)
                 .with_context(|| format!("write final state for {job_id}"))?;
             let ledger_state = if outcome.is_ok() { "done" } else { "failed" };
             if let Err(e) = crate::lineage_db::ingest_job(&job_id, &name, ledger_state) {
@@ -1032,7 +1050,11 @@ pub(super) async fn run_hpo(
             Ok(Some(job_id))
         }
         Err(e) => {
-            let _ = crate::jobs::write_state(&job_id, JobState::Failed);
+            let _ = crate::run_record::finish_run(
+                &job_id,
+                JobState::Failed,
+                &crate::run_record::OutcomeSrc::Plan(&e),
+            );
             if let Err(ie) = crate::lineage_db::ingest_job(&job_id, &name, "failed") {
                 tracing::warn!("lineage index {job_id}: {ie}");
             }

@@ -1150,6 +1150,19 @@ reading; docs/EXPERIMENTS.md §9 "EX-overlay" compares them.
 
 ### EX-runrec
 
+| Item | Role |
+|---|---|
+| `run_record::{start_run, LaunchFacts}` (crate-private) | Write a launch's `RunStarted` when it is a run: `recipe run`, `plan run`, `hpo run`, or run facts with the role `train` |
+| `run_record::{finish_run, OutcomeSrc}` (crate-private) | The terminal state write: `RunEnded` once per run (outcome, tier, finite headline metrics), then the state |
+| `run_record::resume_run` (crate-private) | A `plan resume` attempt: `<job>~a<n>` with its parent, and its processes' variables |
+| `recipe run --intent`, `plan run --intent` (hidden) | `smoke`, `probe` (default) or `campaign`, as the run ledger records it |
+| `<job>/trial.json` | Written for every launch whose run facts name a whole trial, any role; never for a preflight |
+| `<job>/run_attempt` | The `plan resume` attempt in progress, from 2; absent before the first resume |
+
+`Record::RunStarted` lines now carry the optional `experiment`, `seed`, `arm`, `trial`,
+`parent_run_uid`, `attempt`, `datasets`, `code_identity`, `host` and `track` fields
+when known; a 0.3 reader ignores them.
+
 ### EX-alias-core
 
 | Item | Role |
