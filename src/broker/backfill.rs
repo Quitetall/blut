@@ -803,6 +803,18 @@ mod tests {
         prop_oneof![
             Just(QueuePolicyName::Fifo),
             Just(QueuePolicyName::Wspt),
+            Just(QueuePolicyName::CriticalPath),
+            Just(QueuePolicyName::Pack)
+        ]
+    }
+
+    /// The objectives whose order does not change as time passes and
+    /// leases end (with no ageing): every one but `pack`, whose alignment
+    /// reads what the live leases leave free.
+    fn arb_stable_objective() -> impl Strategy<Value = QueuePolicyName> {
+        prop_oneof![
+            Just(QueuePolicyName::Fifo),
+            Just(QueuePolicyName::Wspt),
             Just(QueuePolicyName::CriticalPath)
         ]
     }
@@ -1028,7 +1040,7 @@ mod tests {
     proptest! {
         /// Admitting every ticket EASY admits, in any order of asking, as
         /// leases end (some past their bound, some never), never puts more
-        /// in use than the capacity: for fifo, wspt and critical_path.
+        /// in use than the capacity: for fifo, wspt, critical_path and pack.
         #[test]
         fn never_over_commits(
             mut tickets in arb_tickets(),
@@ -1066,12 +1078,14 @@ mod tests {
         /// With oracle bounds, every ticket EASY protects starts exactly
         /// when the plan made before any backfill said, and the head (the
         /// first ticket that cannot start now) starts exactly when it does
-        /// with backfill off.
+        /// with backfill off. Only for objectives whose order holds still:
+        /// under `pack` the order itself moves as leases end, so a ticket
+        /// can be passed by the policy, not by backfill.
         #[test]
         fn oracle_bounds_keep_every_protected_start(
             tickets in arb_oracle_tickets(),
             leases in arb_oracle_leases(T0),
-            objective in arb_objective(),
+            objective in arb_stable_objective(),
             depth in 1u32..=3,
         ) {
             let cap = host();

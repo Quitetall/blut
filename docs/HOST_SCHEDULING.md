@@ -1108,9 +1108,11 @@ crate-internal:
 
 - with oracle bounds, a simulation over the real `queue_order` and `decide`:
   every protected ticket starts exactly when the plan made before any
-  backfill said, and the head starts exactly as with backfill off;
-- never over-committing under easy for fifo, wspt and critical_path, with
-  leases that end, overrun or never end;
+  backfill said, and the head starts exactly as with backfill off. This
+  runs under fifo, wspt and critical_path, whose order holds still as time
+  passes; under `pack` the order itself moves as leases end;
+- never over-committing under easy for fifo, wspt, critical_path and pack,
+  with leases that end, overrun or never end;
 - with every bound unknown, easy and conservative give the same decision for
   every ticket;
 - every starving ticket ahead is protected (checked against
