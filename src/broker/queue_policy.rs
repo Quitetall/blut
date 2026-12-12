@@ -1103,14 +1103,6 @@ mod tests {
             .find_map(|cause| cause.downcast_ref::<crate::broker::HostConfigRefusal>())
             .expect("a HostConfigRefusal in the chain");
         assert!(found.reason.contains("S3-hybrid"));
-        for (name, package) in [
-            (QueuePolicyName::Pack, "S3-pack"),
-            (QueuePolicyName::Hybrid, "S3-hybrid"),
-        ] {
-            let queue = crate::config::broker::pools::QueueConfig::new().with_policy(name);
-            let refusal = Policy::from_config(&queue).unwrap_err();
-            assert!(refusal.reason.contains(package), "{refusal}");
-        }
         let easy =
             crate::config::broker::pools::QueueConfig::new().with_backfill_mode(BackfillMode::Easy);
         let refusal = Policy::from_config(&easy).unwrap_err();

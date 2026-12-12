@@ -79,11 +79,14 @@ mod tests {
     }
 
     #[test]
-    fn fifo_wspt_and_critical_path_are_implemented_in_this_build() {
+    fn every_policy_but_hybrid_is_implemented_in_this_build() {
         for name in QueuePolicyName::ALL {
             let landed = matches!(
                 name,
-                QueuePolicyName::Fifo | QueuePolicyName::Wspt | QueuePolicyName::CriticalPath
+                QueuePolicyName::Fifo
+                    | QueuePolicyName::Wspt
+                    | QueuePolicyName::CriticalPath
+                    | QueuePolicyName::Pack
             );
             assert_eq!(implemented(name), landed, "{name}");
         }
