@@ -1027,6 +1027,107 @@ ticket reserves nothing.
 
 <!-- S3-easy:begin -->
 ### S3-easy
+
+`[queue] backfill = "easy"`: EASY backfill, with `reserve_depth`
+reservations (default 1). Conservative backfill stays the default. Under
+easy, a node behind unheld tickets may start now when it does not delay the
+tickets ahead that EASY protects, judged by how long each node may run.
+
+**Bounds.** A node's bound is its declared hard timeout (`task.timeout.hard`,
+which the executor files as `timeout_ms`), else the p80 of its estimate
+(S3-sched), else unknown. `[queue] unknown_estimate` is never a bound. EX
+trials declare a hard timeout (the trial contract above), so their timeout,
+not their p80, is what bounds them.
+
+**The decision** (`broker::backfill`; `decide` asks it only when the node
+fits now and unheld tickets are ahead of it):
+
+1. An availability profile from now on. Each live lease holds its needs
+   until `admitted + bound`. A lease with an unknown bound, with no
+   admission time (use outside the ledger, such as a legacy `heavy` slot) or
+   with its bound already passed holds them for good.
+2. The unheld tickets ahead, in queue order:
+   - one that can start now (it fits from now for its whole bound, beside
+     everything placed before it) is placed from now, since it starts at its
+     own next poll;
+   - one that cannot is reserved at its shadow time, the earliest time it
+     fits for its whole bound, when it starves (`broker::starvation`) or is
+     among the first `reserve_depth` that cannot start now. The others are
+     not protected;
+   - one with no shadow time, because an unknown end is in its way, is held
+     for from now on, for good, whatever the depth: conservative backfill
+     for that ticket.
+3. The node starts when it fits from now for its own bound beside all of
+   that. For each reservation at `S`: it ends by `S` (`now + bound ≤ S`), or
+   it fits in what is spare at `S`. A node with an unknown bound has only
+   the second way.
+
+A hold reads as conservative's: `held by queue.order - behind N
+higher-priority node(s)`. With every bound unknown nothing ever ends, every
+ticket ahead is placed or held for from now, and easy decides exactly as
+conservative does. `blut queue estimate` simulates tickets and leases
+without bounds until S3-sim gives them theirs, so its forecast under easy is
+the conservative one.
+
+**The weaker guarantee.** Conservative backfill never delays a ticket ahead,
+whatever the run times. Easy promises less:
+
+- It keeps only the protected tickets: the starving ones and the first
+  `reserve_depth` that cannot start now. A ticket beyond the depth can be
+  passed by backfilled nodes until it moves up into the depth.
+- A protected ticket starts by its shadow time only if every lease and
+  reservation ahead of it ends by its bound. A p80 is passed one run in five
+  by design. A hard timeout is passed by the time a node is paused or frozen
+  (its timeout does not count that time) and by the time it takes to stop.
+  Where an end is unknown, the ticket is held for conservatively instead.
+- With exact bounds (every node runs exactly its bound), every protected
+  ticket starts when the plan made before any backfill said, and the head of
+  the queue starts exactly when it would with backfill off.
+
+So under easy the starvation bound of S3-wspt-cp grows by the time
+backfilled leases overrun their bounds.
+
+**`backfill_overrun`.** When a backfilled lease (`LeaseRelease.backfilled`)
+is released after holding its needs longer than its bound (its timeout,
+else its p80), the release hook writes one record to `events.jsonl`:
+
+```json
+{"at_ms": 1765400002500, "event": "backfill_overrun", "job_id": "J", "node_idx": 0,
+ "lease_id": "L", "class": "batch", "held_ms": 2500, "bound": "timeout",
+ "bound_ms": 2000, "overrun_ms": 500}
+```
+
+`held_ms` is wall-clock time from admission to release, pauses included,
+because the reservations behind the lease count wall-clock time. A lease
+without a bound, or not backfilled, records nothing. Conservative backfill
+marks its leases backfilled too, and their overruns are recorded the same
+way; they delay nobody, since conservative relies on no bound.
+
+**Tests.** In `src/broker/backfill.rs`, because the queue policy's types are
+crate-internal:
+
+- with oracle bounds, a simulation over the real `queue_order` and `decide`:
+  every protected ticket starts exactly when the plan made before any
+  backfill said, and the head starts exactly as with backfill off. This
+  runs under fifo, wspt and critical_path, whose order holds still as time
+  passes; under `pack` the order itself moves as leases end;
+- never over-committing under easy for fifo, wspt, critical_path and pack,
+  with leases that end, overrun or never end;
+- with every bound unknown, easy and conservative give the same decision for
+  every ticket;
+- every starving ticket ahead is protected (checked against
+  `starvation::is_starving`), and at most `reserve_depth` others get a
+  shadow time;
+- table cases: a declared timeout bounds a node, not its p80; a lease ends
+  at its timeout; an unknown bound has only the spare path; unknown and
+  passed lease ends degrade to conservative; the depth; a starving ticket
+  beyond it; `backfill_overrun` only for a backfilled lease past its bound.
+
+`tests/queue_backfill.rs` runs it through the ledger: easy is accepted where
+the ledger loads it; a node with a 5 ms timeout starts ahead of a
+reservation that one with an hour's timeout (and a 5 ms p80) may not pass;
+conservative holds the same node; and the backfilled lease's release writes
+`backfill_overrun`.
 <!-- S3-easy:end -->
 
 <!-- S3-supersede:begin -->
@@ -1050,7 +1151,95 @@ ticket reserves nothing.
 <!-- S3-gates:end -->
 
 <!-- S4-env:begin -->
-### S4-env
+### S4-env: a command's environment and output
+
+Hidden `blut run` options. `--env-pass`, `--env-pass-prefix`, `--label` and
+`--log-max-bytes` belong to the single-command form (`blut run -- PROGRAM
+...`); with a DAG file they exit 2, since the file sets them per node.
+`--attach` works with both forms.
+
+| Option | Effect |
+|---|---|
+| `--env-pass NAME` (repeatable) | Pass `NAME` from the launching environment |
+| `--env-pass-prefix PREFIX` (repeatable) | Pass every variable whose name starts with `PREFIX` |
+| `--label LABEL` | The node's `label`, shown in graphs and queue views |
+| `--log-max-bytes N` | Cap each of `stdout.log` and `stderr.log` at N bytes (`4096`, `16M`) |
+| `--attach` | Copy the commands' stdout and stderr to the caller as they arrive |
+
+**The environment is an allowlist.** A command starts with `PATH`, `HOME`,
+`USER`, `LANG` and `TMPDIR` from the launching process, then the passed
+names, then what the engine sets. A prefix is expanded at launch, against the
+launching environment, into the names it matches. Those names are stored in
+the node's `env_pass` (sorted, after the names given with `--env-pass`).
+Only names reach `plan.json` and `planspec.json`. `blut plan resume` reads
+the values again from its own environment.
+
+**The deny-list holds on top**, shared with cookbook manifests
+(`secret_names::is_secret_env_name`):
+
+- names ending in `_TOKEN`, `_KEY`, `_SECRET`, `_PAT` or `_DSN`, or holding
+  `PASSWORD`;
+- `GITHUB_TOKEN`, `GH_TOKEN`, `SSH_AUTH_SOCK`, `ACTIONS_RUNTIME_*` and
+  `ACTIONS_ID_TOKEN_*`;
+- every `BLUT_*` name: the engine's own (`BLUT_RUN_UID`, `BLUT_JOB_ID`,
+  `BLUT_RUN_DIR`, `BLUT_OUT_DIR`, `BLUT_SMOKE`, `BLUT_SEED`, `BLUT_TRIAL*`,
+  `BLUT_PARENT_*`) and the CI bridge's credentials (`BLUT_GHA_*`);
+- any variable whose value holds a URL with a password
+  (`scheme://user:pass@host`).
+
+`--env-pass` naming one of them exits 2 and prints the name, never the value.
+A prefix skips them, so `--env-pass-prefix BLUT_` adds nothing and
+`--env-pass-prefix CARGO_` leaves `CARGO_REGISTRY_TOKEN` behind.
+
+A variable exported empty passes set and empty. `RUSTC_WRAPPER= blut run
+--env-pass RUSTC_WRAPPER -- cargo build` overrides a `rustc-wrapper` in
+`~/.cargo/config.toml`, as WMD's and LamQuant's CI runners rely on. A named
+variable that is unset is left unset.
+
+**The visibility boundary is the uid.** Under the `systemd` backend each
+variable reaches the unit as `--setenv=NAME`: `systemd-run` (250 or later)
+reads the value from its own environment, so no value is on a command line,
+where every user could read it. Once in the unit a value is the unit's
+`Environment=`:
+
+- the same uid can read it with `systemctl --user show <unit> -p
+  Environment`;
+- it is stored in `/run/user/<uid>/systemd/transient/<unit>.service`.
+
+Other users see neither. Any process of the same user does, which is why
+credentials never pass, whatever the allowlist names.
+
+**Output.** Both of a command's streams are piped and pumped:
+
+- `stdout.log` and `stderr.log` get the bytes unchanged, a partial last line
+  and every `\r` included.
+- Each complete line goes once to the stage's `MetricSink::feed_line`, which
+  the experiments track's tracker fills. A line ends at `\n`, `\r\n` or a lone
+  `\r`, so a tqdm bar (which redraws itself with `\r`, on stderr by default)
+  arrives while it runs. A lone `\r` with nothing before it ends no line. The
+  partial last line never arrives, nor does a line over 1 MiB.
+- systemd's `Memory peak:` and `Finished with result:` lines are still read
+  from stderr.
+- `--attach` copies both streams to the caller's own, byte for byte. stdin
+  stays closed, the logs are still written, and a caller that stops reading
+  stops the copy, not the command.
+- `--log-max-bytes N` (the node's `log_max_bytes`, left out of the JSON when
+  absent, never 0) keeps the first N bytes of each log. When more arrives the
+  log gets one `[blut: log truncated at N bytes]` line, after a newline of
+  its own when byte N ended no line, and stops growing. The command runs on,
+  and `--attach` still copies everything. The heavy shims pass `16M`.
+
+**`usage.json`.** Once the command has exited, whatever its code, its log
+directory (`<job>/logs/<node>-<stage>/attempt-<n>/`) gets
+`{"peak_ram_bytes", "oom_kills", "exit_code", "wall_ms"}`. The first two
+come from the containment backend: `null` when it cannot tell (bare, rlimit
+and Windows). The systemd backend reports `oom_kills` 1 when the unit's
+result was `oom-kill`, and 0 otherwise. A cancelled command gets none. A
+failure to write the file is logged and changes nothing else.
+
+**Exit codes** of the single-command form: 0; the command's own code when it
+fails; 2 for a usage error or a refused name; 75 when the node is not
+admitted within `--wait`; 130 when cancelled.
 <!-- S4-env:end -->
 
 <!-- S4-nest:begin -->

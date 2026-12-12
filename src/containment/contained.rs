@@ -28,7 +28,7 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt as _, BufReader};
 use tokio_util::sync::CancellationToken;
 
 use super::{Containment, PeakSource, TeardownHandle, WrappedRun, spawn_attached};
@@ -41,9 +41,101 @@ use crate::error::{Result, TrainError};
 /// for both.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long to wait, after the child exits, for its stderr pump to drain. A
-/// grandchild that keeps the pipe open would otherwise hold the wait forever.
+/// How long to wait, after the child exits, for its output pumps to drain. A
+/// grandchild that keeps a pipe open would otherwise hold the wait forever.
 const PUMP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The longest line handed to a pump's line sink (1 MiB). A longer line
+/// still reaches the raw sink whole; the line sink never sees it, so a child
+/// that writes without ever ending a line holds at most this much memory.
+const MAX_LINE_BYTES: usize = 1 << 20;
+
+/// How many bytes one read of a pumped stream takes at most.
+const PUMP_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Cuts a byte stream into the lines [`ContainedChild::pump_stdout`] describes.
+#[derive(Debug, Default)]
+struct LineSplitter {
+    /// The bytes of the line not ended yet.
+    line: Vec<u8>,
+    /// The last byte was a `\r`: `Some(true)` when it ended a line,
+    /// `Some(false)` when nothing came before it. A `\n` right after it
+    /// belongs to the same ending.
+    after_cr: Option<bool>,
+    /// The line not ended yet outgrew [`MAX_LINE_BYTES`]; its bytes are
+    /// dropped until it ends.
+    overlong: bool,
+}
+
+impl LineSplitter {
+    /// Take the next bytes of the stream and hand each line they complete to
+    /// `emit`.
+    fn feed(&mut self, mut bytes: &[u8], emit: &mut dyn FnMut(&str)) {
+        while let Some(&first) = bytes.first() {
+            if let Some(ended) = self.after_cr.take()
+                && first == b'\n'
+            {
+                // `\r\n` is one ending. After an empty `\r` it ends an empty
+                // line, as a lone `\n` would.
+                if !ended {
+                    emit("");
+                }
+                bytes = &bytes[1..];
+                continue;
+            }
+            let Some(at) = bytes.iter().position(|&b| b == b'\n' || b == b'\r') else {
+                self.push(bytes);
+                return;
+            };
+            self.push(&bytes[..at]);
+            let cr = bytes[at] == b'\r';
+            if cr && self.line.is_empty() && !self.overlong {
+                self.after_cr = Some(false);
+            } else {
+                if !self.overlong {
+                    emit(&String::from_utf8_lossy(&self.line));
+                }
+                self.line.clear();
+                self.overlong = false;
+                if cr {
+                    self.after_cr = Some(true);
+                }
+            }
+            bytes = &bytes[at + 1..];
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if self.overlong {
+            return;
+        }
+        if self.line.len() + bytes.len() > MAX_LINE_BYTES {
+            self.overlong = true;
+            self.line = Vec::new();
+            return;
+        }
+        self.line.extend_from_slice(bytes);
+    }
+}
+
+/// Read `stream` to its end, handing each chunk to `raw` and each complete
+/// line to `on_line`.
+async fn pump(
+    mut stream: impl AsyncRead + Unpin,
+    mut raw: impl FnMut(&[u8]),
+    mut on_line: impl FnMut(&str),
+) {
+    let mut splitter = LineSplitter::default();
+    let mut buf = vec![0u8; PUMP_CHUNK_BYTES];
+    loop {
+        let n = match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        raw(&buf[..n]);
+        splitter.feed(&buf[..n], &mut on_line);
+    }
+}
 
 /// A spawned child plus the containment it runs in. See the module docs for
 /// what dropping it does.
@@ -62,6 +154,7 @@ pub struct ContainedChild {
     /// for [`PeakSource::StderrLine`] backends.
     stderr_oom: Arc<Mutex<Option<bool>>>,
     stderr_pump: Option<tokio::task::JoinHandle<()>>,
+    stdout_pump: Option<tokio::task::JoinHandle<()>>,
     finished: bool,
 }
 
@@ -131,6 +224,7 @@ impl ContainedChild {
             oom_kills: None,
             stderr_oom: Arc::new(Mutex::new(None)),
             stderr_pump: None,
+            stdout_pump: None,
             finished: false,
         })
     }
@@ -185,14 +279,14 @@ impl ContainedChild {
     /// (systemd's `Memory peak:`) is recorded too, so [`Self::peak_bytes`]
     /// reports it; the line is still passed to `sink`. Returns `false`, doing
     /// nothing, when stderr was not piped or was already taken.
+    ///
+    /// Lines end at `\n` only, and the partial last line is passed too. For
+    /// the stream's bytes as written, use [`Self::pump_stderr_to`].
     pub fn pump_stderr(&mut self, mut sink: impl FnMut(String) + Send + 'static) -> bool {
         let Some(stderr) = self.child.stderr.take() else {
             return false;
         };
-        let scrape = self.peak_source == PeakSource::StderrLine;
-        let backend = Arc::clone(&self.backend);
-        let slot = Arc::clone(&self.stderr_peak);
-        let oom_slot = Arc::clone(&self.stderr_oom);
+        let mut scrape = self.stderr_scrape();
         self.stderr_pump = Some(tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::new();
@@ -205,22 +299,86 @@ impl ContainedChild {
                 let line = String::from_utf8_lossy(&buf)
                     .trim_end_matches(['\n', '\r'])
                     .to_string();
-                if scrape && let Some(bytes) = backend.parse_peak(&line) {
-                    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(bytes);
-                }
-                if scrape && let Some(oom) = backend.parse_oom_kill(&line) {
-                    *oom_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(oom);
-                }
+                scrape(&line);
                 sink(line);
             }
         }));
         true
     }
 
+    /// Read the child's piped stderr on a task, as [`Self::pump_stdout`]
+    /// reads stdout. For a [`PeakSource::StderrLine`] backend the peak and OOM
+    /// lines are scraped from the complete lines first, as
+    /// [`Self::pump_stderr`] does. Returns `false`, doing nothing, when stderr
+    /// was not piped or was already taken.
+    pub fn pump_stderr_to(
+        &mut self,
+        raw: impl FnMut(&[u8]) + Send + 'static,
+        mut lines: impl FnMut(&str) + Send + 'static,
+    ) -> bool {
+        let Some(stderr) = self.child.stderr.take() else {
+            return false;
+        };
+        let mut scrape = self.stderr_scrape();
+        let on_line = move |line: &str| {
+            scrape(line);
+            lines(line);
+        };
+        self.stderr_pump = Some(tokio::spawn(pump(stderr, raw, on_line)));
+        true
+    }
+
+    /// Read the child's piped stdout on a task. Returns `false`, doing
+    /// nothing, when stdout was not piped or was already taken. The pump is
+    /// drained once the child has exited, as the stderr pump is.
+    ///
+    /// - `raw` gets every byte, unchanged and in order, as soon as it is read:
+    ///   a log written from it is byte-identical to the stream, its partial
+    ///   last line included.
+    /// - `lines` gets each complete line once, without its ending and with
+    ///   invalid UTF-8 replaced. A line ends at `\n`, `\r\n` or a lone `\r`,
+    ///   so a progress bar that redraws itself with `\r` (tqdm) arrives while
+    ///   it runs. A lone `\r` with nothing before it ends no line. The partial
+    ///   last line, which no ending closed, never arrives, and neither does a
+    ///   line longer than 1 MiB.
+    ///
+    /// Both run on the pump's task.
+    pub fn pump_stdout(
+        &mut self,
+        raw: impl FnMut(&[u8]) + Send + 'static,
+        lines: impl FnMut(&str) + Send + 'static,
+    ) -> bool {
+        let Some(stdout) = self.child.stdout.take() else {
+            return false;
+        };
+        self.stdout_pump = Some(tokio::spawn(pump(stdout, raw, lines)));
+        true
+    }
+
+    /// What a stderr pump does with each line before its sink: for a
+    /// [`PeakSource::StderrLine`] backend, record the peak and OOM lines.
+    fn stderr_scrape(&self) -> impl FnMut(&str) + Send + 'static {
+        let scrape = self.peak_source == PeakSource::StderrLine;
+        let backend = Arc::clone(&self.backend);
+        let slot = Arc::clone(&self.stderr_peak);
+        let oom_slot = Arc::clone(&self.stderr_oom);
+        move |line: &str| {
+            if !scrape {
+                return;
+            }
+            if let Some(bytes) = backend.parse_peak(line) {
+                *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(bytes);
+            }
+            if let Some(oom) = backend.parse_oom_kill(line) {
+                *oom_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(oom);
+            }
+        }
+    }
+
     /// The peak memory of the contained tree, in bytes, once the child has
     /// exited. `None` before exit and for backends that measure no peak; for
     /// a [`PeakSource::StderrLine`] backend, also when stderr was not pumped
-    /// through [`Self::pump_stderr`].
+    /// through [`Self::pump_stderr`] or [`Self::pump_stderr_to`].
     pub fn peak_bytes(&self) -> Option<u64> {
         self.peak
     }
@@ -230,7 +388,8 @@ impl ContainedChild {
     /// reported none, so the exit was not an OOM whatever its status or peak.
     /// `None` before exit and when the backend cannot tell: the rlimit, bare
     /// and Windows backends, and a [`PeakSource::StderrLine`] backend whose
-    /// stderr was not pumped through [`Self::pump_stderr`] or was cut short.
+    /// stderr was not pumped through [`Self::pump_stderr`] or
+    /// [`Self::pump_stderr_to`], or was cut short.
     ///
     /// The cgroup-v2 backend reports the kernel's `oom_kill` counter. The
     /// systemd backend reports `1` when the unit's result was `oom-kill` and
@@ -318,7 +477,7 @@ impl ContainedChild {
 
     /// After the direct child has exited: tear down anything still running in
     /// the contained tree (the direct child exiting does not mean the
-    /// workload did: see the module docs), drain the stderr pump, read the
+    /// workload did: see the module docs), drain the output pumps, read the
     /// peak, log it, and release the per-run resource. Runs once.
     async fn finish(&mut self) {
         if self.finished {
@@ -326,13 +485,18 @@ impl ContainedChild {
         }
         self.finished = true;
         self.backend_teardown().await;
-        if let Some(pump) = self.stderr_pump.take()
-            && tokio::time::timeout(PUMP_DRAIN_TIMEOUT, pump)
+        let pumps: Vec<tokio::task::JoinHandle<()>> =
+            [self.stdout_pump.take(), self.stderr_pump.take()]
+                .into_iter()
+                .flatten()
+                .collect();
+        if !pumps.is_empty()
+            && tokio::time::timeout(PUMP_DRAIN_TIMEOUT, futures::future::join_all(pumps))
                 .await
                 .is_err()
         {
             tracing::warn!(
-                "containment: stderr of {} still open {PUMP_DRAIN_TIMEOUT:?} after it exited",
+                "containment: output of {} still open {PUMP_DRAIN_TIMEOUT:?} after it exited",
                 self.unit
             );
         }
@@ -408,5 +572,79 @@ impl Drop for ContainedChild {
             crate::python_kill::kill_group_now(pid);
         }
         self.backend.cleanup(&self.teardown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lines `chunks`, read in that order, complete.
+    fn lines_of(chunks: &[&[u8]]) -> Vec<String> {
+        let mut splitter = LineSplitter::default();
+        let mut lines = Vec::new();
+        for chunk in chunks {
+            splitter.feed(chunk, &mut |line| lines.push(line.to_string()));
+        }
+        lines
+    }
+
+    #[test]
+    fn lines_end_at_lf_crlf_or_a_lone_cr_and_the_partial_last_line_never_arrives() {
+        assert_eq!(
+            lines_of(&[b"a\nb\r\nc\rd\n\npartial"]),
+            ["a", "b", "c", "d", ""]
+        );
+        // A bar that redraws itself with a leading `\r`: each drawing arrives
+        // when the next one starts, and nothing before the first `\r`.
+        assert_eq!(
+            lines_of(&[b"\r 10%", b"\r 20%", b"\r 30%\n"]),
+            [" 10%", " 20%", " 30%"]
+        );
+        // A blank line ended by `\r\n` is a line; a lone `\r` with nothing
+        // before it is not.
+        assert_eq!(lines_of(&[b"\r\n\r\rx\n"]), ["", "x"]);
+    }
+
+    #[test]
+    fn an_ending_split_across_reads_is_one_ending() {
+        assert_eq!(lines_of(&[b"a\r", b"\nb\n"]), ["a", "b"]);
+        assert_eq!(lines_of(&[b"\r", b"\n"]), [""]);
+        assert_eq!(lines_of(&[b"hel", b"lo", b"\n"]), ["hello"]);
+        // Byte by byte, the same lines as in one read.
+        let text = b"one\r\ntwo\rthree\n\nfour";
+        let bytes: Vec<&[u8]> = text.chunks(1).collect();
+        assert_eq!(lines_of(&bytes), lines_of(&[text]));
+    }
+
+    #[test]
+    fn invalid_utf8_is_replaced_and_an_overlong_line_is_skipped() {
+        assert_eq!(lines_of(&[b"a\xffb\n"]), ["a\u{fffd}b"]);
+        let long = vec![b'x'; MAX_LINE_BYTES + 1];
+        assert_eq!(
+            lines_of(&[b"before\n", &long, b"\r\nafter\n"]),
+            ["before", "after"]
+        );
+        let exact = vec![b'y'; MAX_LINE_BYTES];
+        assert_eq!(lines_of(&[&exact, b"\n"]).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_raw_sink_gets_every_byte_and_the_line_sink_each_complete_line() {
+        let raw = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (raw_in, lines_in) = (raw.clone(), lines.clone());
+        let input: &[u8] = b"first\r\nsecond\rthird\n\xfe\npartial";
+        pump(
+            input,
+            move |bytes: &[u8]| raw_in.lock().unwrap().extend_from_slice(bytes),
+            move |line: &str| lines_in.lock().unwrap().push(line.to_string()),
+        )
+        .await;
+        assert_eq!(raw.lock().unwrap().as_slice(), input);
+        assert_eq!(
+            *lines.lock().unwrap(),
+            ["first", "second", "third", "\u{fffd}"]
+        );
     }
 }

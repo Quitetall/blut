@@ -68,13 +68,15 @@ const MAX_READ_FAILURES: u32 = 30;
 
 /// `recipe run <name> --launcher k8s`: submit the named recipe with
 /// `args_json` and follow it to a terminal phase. With `dry_run`, validate
-/// and print the manifest without touching a cluster.
+/// and print the manifest without touching a cluster. `intent` is why the
+/// run was launched, as the run ledger records it.
 pub(super) async fn run_recipe_on_k8s(
     reg: &crate::framework::Registry,
     name: &str,
     args_json: &str,
     dry_run: bool,
     unsupported: K8sUnsupported,
+    intent: crate::run_ledger::Intent,
 ) -> Result<()> {
     unsupported.refuse()?;
     let settings = ClusterSettings::from_env().map_err(|e| anyhow!("{e}"))?;
@@ -93,7 +95,9 @@ pub(super) async fn run_recipe_on_k8s(
         name: name.to_string(),
         args: raw,
     };
-    submit_and_follow(settings, name, source, dry_run).await
+    // Boxed: the follower's future holds it across every status read.
+    let run_facts = Box::new(crate::run_record::surface_facts(reg, name, intent));
+    submit_and_follow(settings, name, source, dry_run, Some(run_facts)).await
 }
 
 /// `recipe declare <file> --run --launcher k8s`: ship the recipe file inline
@@ -149,7 +153,8 @@ pub(super) async fn run_file_on_k8s(
         .rsplit_once('.')
         .map(|(stem, _)| stem.to_string())
         .unwrap_or(filename);
-    submit_and_follow(settings, &label, source, false).await
+    // `recipe declare --run` records no run (D10), here as on this machine.
+    submit_and_follow(settings, &label, source, false, None).await
 }
 
 /// Check a named recipe's args here, before anything reaches the cluster:
@@ -178,11 +183,13 @@ fn refuse_registry_handles(args: &serde_json::Value) -> Result<()> {
 }
 
 /// Preflight the cluster, record a local job, create the plan, follow it.
+/// The local job's run is recorded when `run_facts` says the launch is one.
 async fn submit_and_follow(
     settings: ClusterSettings,
     label: &str,
     source: ClusterSource,
     dry_run: bool,
+    run_facts: Option<Box<crate::run_facts::RunFacts>>,
 ) -> Result<()> {
     let job_id = crate::jobs::new_job_id();
     let plan = plan_name(label, &job_id);
@@ -228,6 +235,7 @@ async fn submit_and_follow(
     let job_dir = crate::paths::job_dir(&job_id)?;
     crate::jobs::write_state(&job_id, JobState::Running)
         .with_context(|| format!("write Running state for {job_id}"))?;
+    start_cluster_run(&job_id, label, &source, run_facts.as_deref())?;
     let _driver = crate::jobs::record_driver(&job_id);
     write_marker(
         &job_dir,
@@ -247,7 +255,7 @@ async fn submit_and_follow(
             .map_err(|e| anyhow!("{e}"))?
     };
     if let Err(e) = created {
-        let _ = crate::jobs::write_state(&job_id, JobState::Failed);
+        let _ = finish_cluster_run(&job_id, JobState::Failed);
         return Err(anyhow!("{e}"));
     }
     eprintln!("recipe {label}");
@@ -258,7 +266,7 @@ async fn submit_and_follow(
     let outcome = follow(&kubectl, &namespace, &plan, settings.pickup).await;
     match outcome {
         Followed::Finished(status) if status.phase.as_deref() == Some("Succeeded") => {
-            crate::jobs::write_state(&job_id, JobState::Done)
+            finish_cluster_run(&job_id, JobState::Done)
                 .with_context(|| format!("write Done state for {job_id}"))?;
             print_stages(&status);
             eprintln!(
@@ -268,7 +276,7 @@ async fn submit_and_follow(
             Ok(())
         }
         Followed::Finished(status) => {
-            let _ = crate::jobs::write_state(&job_id, JobState::Failed);
+            let _ = finish_cluster_run(&job_id, JobState::Failed);
             print_stages(&status);
             Err(anyhow!(
                 "BlutPlan {namespace}/{plan} failed: {}",
@@ -281,7 +289,7 @@ async fn submit_and_follow(
                 let (ns, p) = (namespace.clone(), plan.clone());
                 tokio::task::spawn_blocking(move || k.delete(&ns, &p)).await
             };
-            let _ = crate::jobs::write_state(&job_id, JobState::Cancelled);
+            let _ = finish_cluster_run(&job_id, JobState::Cancelled);
             match deleted {
                 Ok(Ok(())) => Err(anyhow!(
                     "cancelled: BlutPlan {namespace}/{plan} deleted (its Job and pods go with it)"
@@ -297,7 +305,7 @@ async fn submit_and_follow(
             let k = kubectl.clone();
             let (ns, p) = (namespace.clone(), plan.clone());
             let _ = tokio::task::spawn_blocking(move || k.delete(&ns, &p)).await;
-            let _ = crate::jobs::write_state(&job_id, JobState::Failed);
+            let _ = finish_cluster_run(&job_id, JobState::Failed);
             Err(anyhow!(
                 "no blut-operator reported on BlutPlan {namespace}/{plan} within {}s, so it \
                  was deleted. The CRD is installed but the operator is not running or \
@@ -307,13 +315,13 @@ async fn submit_and_follow(
             ))
         }
         Followed::Vanished => {
-            let _ = crate::jobs::write_state(&job_id, JobState::Cancelled);
+            let _ = finish_cluster_run(&job_id, JobState::Cancelled);
             Err(anyhow!(
                 "BlutPlan {namespace}/{plan} was deleted before it finished"
             ))
         }
         Followed::LostContact(e) => {
-            let _ = crate::jobs::write_state(&job_id, JobState::Failed);
+            let _ = finish_cluster_run(&job_id, JobState::Failed);
             Err(anyhow!(
                 "lost contact with the cluster ({e}); BlutPlan {namespace}/{plan} may still \
                  be running: `kubectl get blutplan {plan} -n {namespace}`; delete it with \
@@ -321,6 +329,40 @@ async fn submit_and_follow(
             ))
         }
     }
+}
+
+/// Record the start of cluster job `job_id`'s run in the run ledger, when
+/// `run_facts` says the launch is one. The config fingerprint is taken over a
+/// recipe's args; a recipe file's are its content and `--args`.
+fn start_cluster_run(
+    job_id: &str,
+    label: &str,
+    source: &ClusterSource,
+    run_facts: Option<&crate::run_facts::RunFacts>,
+) -> Result<()> {
+    let args = match source {
+        ClusterSource::Recipe { args, .. } => args.clone(),
+        ClusterSource::File { content, args, .. } => {
+            serde_json::json!({ "content": content, "args": args })
+        }
+    };
+    let facts = crate::run_record::LaunchFacts {
+        recipe: label,
+        args: &args,
+        experiment: None,
+        run_facts,
+        handles: None,
+    };
+    crate::run_record::start_run(job_id, &crate::tenant::Tenant::default(), &facts)
+        .with_context(|| format!("record the start of {job_id} in the run ledger"))?;
+    Ok(())
+}
+
+/// End cluster job `job_id` in `state`, and its run with it. The follower
+/// sees only the plan's phase, so the outcome is the state's.
+fn finish_cluster_run(job_id: &str, state: JobState) -> Result<()> {
+    crate::run_record::finish_run(job_id, state, &crate::run_record::OutcomeSrc::State)
+        .map_err(|e| anyhow!("{e}"))
 }
 
 enum Followed {
@@ -495,5 +537,57 @@ mod tests {
         ] {
             assert!(err.contains(needle), "{err:?} should name {needle:?}");
         }
+    }
+}
+
+/// The run record of a cluster launch, through the helpers its follower calls
+/// (EX-runrec). No cluster is needed: the follower only maps what it saw to a
+/// job state.
+#[cfg(test)]
+mod run_record_tests {
+    use super::{ClusterSource, JobState, finish_cluster_run, start_cluster_run};
+    use crate::run_record::test_support::Sandbox;
+
+    #[tokio::test]
+    async fn a_cluster_recipe_run_records_one_start_and_one_end() {
+        let sandbox = Sandbox::new();
+        let source = ClusterSource::Recipe {
+            name: "toy".into(),
+            args: serde_json::json!({"seed": 1, "lr": 0.1}),
+        };
+        let facts = crate::run_record::surface_facts(
+            &crate::framework::Registry::new(),
+            "toy",
+            crate::run_ledger::Intent::Probe,
+        );
+        for (job, state, outcome) in [
+            ("k-done", JobState::Done, "completed"),
+            ("k-failed", JobState::Failed, "failed"),
+            ("k-cancelled", JobState::Cancelled, "killed"),
+        ] {
+            crate::paths::job_dir(job).unwrap();
+            start_cluster_run(job, "toy", &source, Some(&facts)).unwrap();
+            finish_cluster_run(job, state).unwrap();
+            let started = sandbox.records("run_started", job);
+            let ended = sandbox.records("run_ended", job);
+            assert_eq!((started.len(), ended.len()), (1, 1), "{job}");
+            assert_eq!(started[0]["recipe"], "toy");
+            assert_eq!(started[0]["seed"], 1);
+            assert_eq!(ended[0]["outcome"], outcome);
+            assert_eq!(crate::jobs::read_state(job).unwrap(), state);
+        }
+
+        // `recipe declare --run --launcher k8s` records no run.
+        crate::paths::job_dir("k-file").unwrap();
+        let file = ClusterSource::File {
+            filename: "p.json".into(),
+            content: "{}".into(),
+            args: None,
+        };
+        start_cluster_run("k-file", "p", &file, None).unwrap();
+        finish_cluster_run("k-file", JobState::Done).unwrap();
+        assert!(sandbox.records("run_started", "k-file").is_empty());
+        assert_eq!(crate::jobs::read_state("k-file").unwrap(), JobState::Done);
+        sandbox.verify().await;
     }
 }
