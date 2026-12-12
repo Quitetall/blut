@@ -290,7 +290,7 @@ Status: planned
 
 Promotion by policy or by approval, rollback, and protection of champion checkpoints from cache pruning.
 
-Status: planned
+Status: landed (`exp::champion`, `exp::reconcile`, `exp::retention`, hidden `exp use|promote|reject|rollback|reconcile|card` and `exp champion show`); the driver that applies the policy after each verdict comes with EX-driver, and `champion set` with EX-submit.
 
 ### EX-trial
 
@@ -452,10 +452,10 @@ configuration.
 - **S3-sim** Queue traces and the simulator. Status: planned
 - **S3-gates** Per-policy acceptance gates. Status: planned
 - **S4-env** `--env-pass`, `--attach`, `--log-max-bytes`. Status: planned
-- **S4-nest** Nested launches under a parent lease. Status: planned
+- **S4-nest** Nested launches under a parent lease: pool slots only, cancelled and paused with the parent. Status: landed, hidden.
 - **S4-gha-core** `blut-gha`, shadow mode. Status: planned
 - **S4-gha-live** `blut-gha`, live mode. Status: planned
-- **S5-retention** `--retain` and `blut queue prune-jobs`. Status: planned
+- **S5-retention** `--retain` and `blut queue prune-jobs`. Status: landed, hidden; nothing is pruned until the S5 shims pass `--retain` and the owner enables the timer H2 installs.
 - **S5-shims** The `heavy`, `oneoff` and `priority-build` shims on the queue. Status: planned
 - **S6-harness** The responsiveness and utilisation harness (`scripts/responsiveness/`). Status: landed; no recorded run yet (S6-record).
 - **S6-record** The recorded comparison of the arms. Status: planned

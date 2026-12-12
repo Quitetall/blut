@@ -1,0 +1,15 @@
+# Fires blut-gha's poll tick 30 s after the last one finished. blut-gha's own
+# budget (budget.rs) widens the effective interval: 120 s while nothing
+# changed, and no requests below the rate-limit reserve or during a back-off.
+# Those quiet firings make no request and cost one process start.
+[Unit]
+Description=blut-gha: poll GitHub Actions every 30 s
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+Unit=blut-gha-poll.service
+
+[Install]
+WantedBy=timers.target
