@@ -1229,7 +1229,77 @@ commands and every run. A timing against a real ledger is still owed.
 
 ### EX-launch: launch and driver unit
 
-To be written by EX-launch.
+**Launch seams.** `prepare_compiled_plan_launch` (src/cli/recipe.rs) reads EX-FND's
+launch options:
+
+- a preset job id is used as it is. It must have the shape `jobs::new_job_id` makes
+  (`YYYYMMDD-HHMMSS-NNNNNNNNN`) and name no existing job;
+- a control policy runs under the NaN safety net (`KillOnNaN` first, as `hpo run`
+  layers it);
+- a deadline bounds the whole plan, waiting included;
+- every launch sets `BLUT_RUN_UID`, `BLUT_JOB_ID` and `BLUT_JOB_DIR` for its
+  processes. The trial variables come only with run facts that carry them, and a
+  trial's run uid is its job id.
+
+`launch_trial_plan` applies the trial ticket contract above. It keeps only the
+project and priority of the ticket metadata it is given, and marks the launch
+top-level and batch unless the trial names a class. Its wait is unlimited unless
+the caller gave one. `launch_preflight_plan` files a top-level ticket in the same
+way; its class and wait are what the caller gave, else the usual defaults.
+
+**Busy is not failed.** On a host without `broker.toml` a launch takes the scheduler
+lock and fails at once when another process holds it. The error still prints
+`acquire_exclusive: …`, and its type is kept: `launch_preflight_plan` returns
+`Busy` naming the holder, and `launch_trial_plan`'s error holds a
+`PlanError::NotAdmitted` of node 0, so the trial driver records the trial as not
+admitted. A node not admitted within its wait is `Busy` for a preflight too. Exit
+codes of `recipe run`, `plan run` and `blut run` do not change.
+
+**`--wait unlimited`** waits until the node is admitted, cancelled or the plan's
+deadline passes. An explicit `--wait` is never replaced by the class default.
+`launch.json` records it as `"wait_unlimited": true` without `wait_secs`; a launch
+without it writes the record as before, and `plan resume` keeps it. The `--wait`
+help text changes with REL.
+
+**The driver unit.** `exp::unit::spawn_driver(exp, trial, attempts, class)` starts
+`blut exp trial run <exp> <trial>` detached:
+
+```text
+systemd-run --user --collect --unit=blut-trial-<exp8>-<trial> --description=…
+  [--slice=<S>] -p Restart=on-failure -p RestartSec=30 -p StartLimitIntervalSec=1h
+  -p StartLimitBurst=<attempts+1> -p TimeoutStopSec=60 <env>
+  [--expand-environment=no] --working-directory=<spec dir> -- <blut> exp trial run <exp> <trial>
+```
+
+- `<exp8>` is the first 8 hex digits of the SHA-256 of the experiment name. The
+  trial id keeps letters, digits, `-` and `_` (anything else becomes `_`) and at most
+  64 characters; a changed id gets 8 hex digits of its own hash, so two ids never
+  share a unit. The name is deterministic: a second spawn of a live trial (active,
+  or activating between restarts) returns `AlreadyLive` and starts nothing.
+- `<S>` is the class's `[queue.slices]` entry (`pools::slice_for`). Without one the
+  driver would land in `app.slice`, which the scheduler reads as desktop load, while
+  it scores and bootstraps in-process.
+- `<env>` is `PATH`, `HOME` and, when set in the caller, `LAMU_TRAIN_DATA_DIR`,
+  `LAMU_TRAIN_JOBS_DIR`, `BLUT_REGISTRY_DB`, `BLUT_EXP_STATE_DIR`, `BLUT_EXP_DIR`,
+  `BLUT_ADMISSION_DIR`, `BLUT_BROKER_CONFIG`, the four `XDG_*_HOME`, `BLUT_ACTOR`,
+  `BLUT_MODEL_GOVERNED_ALIASES`, `BLUT_CODE_DIR`, `BLUT_COOKBOOKS_FILE` and every
+  `LAMU_CACHE_*`. They go by name from systemd 250 and by value before it.
+  `BLUT_PARENT_LEASE`, `BLUT_PARENT_JOB` and any name ending in `_TOKEN`, `_KEY` or
+  `_SECRET` are never passed.
+- From systemd 254 the command is passed with `--expand-environment=no`; before it
+  every `$` of the program and its arguments is doubled.
+- `<spec dir>` is the experiment's spec directory (the lookup `find_spec_dir`
+  documents); an experiment without one starts nothing.
+- `$BLUT_SYSTEMD_RUN` replaces `systemd-run`, as `$BLUT_SYSTEMCTL` does `systemctl`,
+  and the version probe asks it.
+
+`linger_enabled()` checks `/var/lib/systemd/linger/$USER`; `user_bus_available()`
+asks `systemctl --user show-environment`. Nothing enables lingering.
+
+**Tests**: `tests/exp_unit.rs` (argv goldens for systemd 256, 252 and 249 through
+the shim `tests/fixtures/exp/systemd-run-shim.sh`), `tests/exp_launch_seams.rs`
+(through `run_from`), and `src/exp/unit/launch_seam_tests.rs` for the `pub(crate)`
+seams. Starting a real unit is host verification, still owed.
 
 ### EX-notify: notifications
 

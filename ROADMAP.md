@@ -242,7 +242,7 @@ Status: landed (`exp::view`, `exp::render`, `blut_types::experiment::view`, hidd
 
 Launch seams for trials, and the detached unit that drives one.
 
-Status: planned
+Status: landed (`exp::unit::spawn_driver`, the trial and preflight tickets, `--wait unlimited`); a live run against the user's systemd is still owed.
 
 ### EX-notify
 
@@ -452,7 +452,7 @@ configuration.
 - **S3-sim** Queue traces and the simulator. Status: planned
 - **S3-gates** Per-policy acceptance gates. Status: planned
 - **S4-env** `--env-pass`, `--attach`, `--log-max-bytes`. Status: planned
-- **S4-nest** Nested launches under a parent lease. Status: planned
+- **S4-nest** Nested launches under a parent lease: pool slots only, cancelled and paused with the parent. Status: landed, hidden.
 - **S4-gha-core** `blut-gha`, shadow mode. Status: planned
 - **S4-gha-live** `blut-gha`, live mode. Status: planned
 - **S5-retention** `--retain` and `blut queue prune-jobs`. Status: planned
