@@ -464,6 +464,11 @@ mod cli {
         ));
         let readings = sandbox.path().join("readings.json");
         std::fs::write(&readings, r#"{"load1": 9}"#).unwrap();
+        // `--after J` needs a job J (S3-after refuses an unknown one); a
+        // finished one holds nothing.
+        let after = sandbox.path().join("jobs/J");
+        std::fs::create_dir_all(&after).unwrap();
+        std::fs::write(after.join("state"), "done").unwrap();
         let started = sandbox.path().join("work/started");
         let release = sandbox.path().join("work/release");
         let script = format!(
@@ -513,7 +518,9 @@ mod cli {
         assert_eq!(tickets[0]["meta"], want, "{tickets:?}");
         let snapshot = serde_json::to_value(blut::queue::snapshot().unwrap()).unwrap();
         assert_eq!(snapshot["jobs"][0]["nodes"][0]["meta"], want, "{snapshot}");
-        let launch = launch_json(&sandbox.job());
+        let jobs: Vec<PathBuf> = sandbox.jobs().into_iter().filter(|j| *j != after).collect();
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        let launch = launch_json(&jobs[0]);
         assert_eq!(launch["ticket"], want, "{launch}");
         assert_eq!(launch["retain_secs"], 2 * 86_400);
 

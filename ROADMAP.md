@@ -242,7 +242,7 @@ Status: landed (`exp::view`, `exp::render`, `blut_types::experiment::view`, hidd
 
 Launch seams for trials, and the detached unit that drives one.
 
-Status: planned
+Status: landed (`exp::unit::spawn_driver`, the trial and preflight tickets, `--wait unlimited`); a live run against the user's systemd is still owed.
 
 ### EX-notify
 
@@ -446,7 +446,7 @@ configuration.
 - **S3-pack** The `pack` policy. Status: landed, hidden.
 - **S3-fair** Fair share between projects. Status: landed, hidden; off unless `[queue.fair_share] enabled = true`.
 - **S3-easy** EASY backfill (`[queue] backfill = "easy"`). Status: landed, hidden; conservative stays the default.
-- **S3-supersede** Supersede. Status: planned
+- **S3-supersede** Supersede. Status: landed, hidden; off unless `[queue.supersede] mode` is `report` or `enforce`.
 - **S3-after** `--after`. Status: planned
 - **S3-hybrid** The `hybrid` policy. Status: planned
 - **S3-sim** Queue traces and the simulator. Status: planned
