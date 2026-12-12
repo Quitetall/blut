@@ -1148,6 +1148,22 @@ reading; docs/EXPERIMENTS.md §9 "EX-overlay" compares them.
 
 ### EX-track-wire
 
+The trainer-to-engine metric wire, CONTRACT.md revision 1.2 (§9 to §12). Wasm-safe;
+nothing in the engine calls it yet.
+
+| Item | Role |
+|---|---|
+| `blut_types::track::classify_line(&str) -> TrainerLine` | What one output line is: `Contract`, `Status` (a §1 control line, bare or behind `BLUT_STATUS`), `Metric`, `Params`, `Summary`, `Identity`, `Error` (never progress), `Tqdm {current, total}`, `Malformed {prefix, reason}` or `Plain`. Bare `NaN`, `Infinity` and `-Infinity` tokens are read as strings. Never panics |
+| `TrainerLine::{measurement, to_track}` | A control or metric line as coordinates and values (`Measurement`); the record the tracker keeps of a line, read at a given time from the node a `TrackStamp` names, numbering metric points |
+| `blut_types::track::{TrackLine, MetricPoint, ParamRecord, SummaryRecord, IdentityRecord, GapRecord}` | The lines of `<job>/track/*.jsonl`, tagged by `kind` (`metric`, `params`, `summary`, `identity`, `gap`) |
+| `blut_types::track::{MetricValue, NonFinite, MetricSource, ParamOrigin, TrackIdentity}` | A value: a number or `"nan"`, `"inf"`, `"-inf"`; where a point and a parameter came from; the run ledger's identity keys |
+| `blut_types::track::{PREFIXES, STATUS_KINDS, COORDINATES, TRACK_VERSION}`, `*_PREFIX` | The wire's names. `step`, `epoch` and `total` are coordinates and never metrics |
+| `blut_types::track::{ENV_TRACK, ENV_NODE_IDX, ENV_STAGE_NAME, ENV_RUN_DIR}` | The variables CONTRACT.md §10 adds beside EX-FND's |
+
+`scripts/contract_lint.py --stream` accepts every 1.2 prefix, string non-finite
+values and metric-only streams, and fails an invented `BLUT_` prefix or a bare
+`NaN`.
+
 ### EX-runrec
 
 | Item | Role |
