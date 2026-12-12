@@ -19,6 +19,12 @@
 //! on_blut_cancel = "leave"         # or "cancel-run"
 //! on_supersede = "cancel-run"      # or "leave"
 //! mode = "shadow"                  # or "live"
+//! # live mode only:
+//! work_root = "/home/me/.local/share/lamquant-ci-work"  # slot N is <work_root>/N
+//! runner_prefix = "lamquant-local" # runners are <prefix>-<slot>
+//! jitconfig_via = "env"            # or "arg" (run.sh --jitconfig)
+//! max_job_secs = 3600              # a runner's longest life
+//! env = { CARGO_TERM_COLOR = "always" }
 //! ```
 //!
 //! Unknown keys are refused, so a typo never silently means "the default".
@@ -125,6 +131,45 @@ pub struct RepoConfig {
     /// `shadow` records decisions only; `live` acts on them.
     #[serde(default)]
     pub mode: Mode,
+    /// Live mode: registered runners are `<runner_prefix>-<slot>`. Default
+    /// `<repo>-local`, lowercased.
+    #[serde(default)]
+    pub runner_prefix: Option<String>,
+    /// Live mode: how the runner hands its JIT config to `run.sh`.
+    #[serde(default)]
+    pub jitconfig_via: JitconfigVia,
+    /// Live mode: the longest a runner may live, in seconds.
+    #[serde(default = "default_max_job_secs")]
+    pub max_job_secs: u64,
+}
+
+/// The default [`RepoConfig::max_job_secs`]: one hour.
+pub const DEFAULT_MAX_JOB_SECS: u64 = 3600;
+
+fn default_max_job_secs() -> u64 {
+    DEFAULT_MAX_JOB_SECS
+}
+
+/// How `blut-gha runner` hands the JIT config to `run.sh`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JitconfigVia {
+    /// `ACTIONS_RUNNER_INPUT_JITCONFIG` in run.sh's environment.
+    #[default]
+    Env,
+    /// `run.sh --jitconfig <config>`.
+    Arg,
+}
+
+impl JitconfigVia {
+    /// The `--jitconfig-via` word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JitconfigVia::Env => "env",
+            JitconfigVia::Arg => "arg",
+        }
+    }
 }
 
 fn one() -> u32 {
@@ -198,6 +243,27 @@ impl RepoConfig {
         match &self.pool {
             Some(p) => p.clone(),
             None => format!("gha-{}", self.short_name().to_ascii_lowercase()),
+        }
+    }
+
+    /// Registered runners are `<this>-<slot>`.
+    pub fn runner_prefix(&self) -> String {
+        match &self.runner_prefix {
+            Some(p) => p.clone(),
+            None => format!("{}-local", self.short_name().to_ascii_lowercase()),
+        }
+    }
+
+    /// The slot directories' parent: `work_root`, else
+    /// `<data_home>/blut-gha/<owner>-<repo>`, lowercased.
+    pub fn work_root_or(&self, data_home: &Path) -> PathBuf {
+        match &self.work_root {
+            Some(w) => w.clone(),
+            None => data_home.join("blut-gha").join(format!(
+                "{}-{}",
+                self.owner().to_ascii_lowercase(),
+                self.short_name().to_ascii_lowercase()
+            )),
         }
     }
 
@@ -289,6 +355,33 @@ impl GhaConfig {
                     "{at}: max_waiting = 0 would never file a ticket; remove the repo instead"
                 ));
             }
+            if r.slots > MAX_SLOTS {
+                return Err(format!("{at}: slots must be at most {MAX_SLOTS}"));
+            }
+            if let Some(p) = &r.runner_prefix
+                && !valid_runner_prefix(p)
+            {
+                return Err(format!(
+                    "{at}: runner_prefix {p:?} must be 1-40 of a-z, 0-9 and '-'"
+                ));
+            }
+            if r.mode == Mode::Live && !valid_runner_prefix(&r.runner_prefix()) {
+                return Err(format!(
+                    "{at}: the default runner name prefix {:?} is not 1-40 of a-z, 0-9 and '-'; \
+                     set runner_prefix",
+                    r.runner_prefix()
+                ));
+            }
+            if let Some(w) = &r.work_root
+                && !w.is_absolute()
+            {
+                return Err(format!("{at}: work_root must be an absolute path"));
+            }
+            if !(60..=MAX_JOB_SECS_LIMIT).contains(&r.max_job_secs) {
+                return Err(format!(
+                    "{at}: max_job_secs must be 60..={MAX_JOB_SECS_LIMIT}"
+                ));
+            }
             if let Some(p) = &r.pool
                 && !valid_token(p)
             {
@@ -329,6 +422,21 @@ fn check_labels(labels: &[String]) -> Result<(), String> {
         return Err(format!("must include {SELF_HOSTED:?}"));
     }
     Ok(())
+}
+
+/// The most slots a repository may have.
+pub const MAX_SLOTS: u32 = 64;
+/// The longest `max_job_secs`: GitHub's own job limit on self-hosted runners
+/// is 5 days, but a ticket waits 23 h at most and a runner past a day is stuck.
+pub const MAX_JOB_SECS_LIMIT: u64 = 86_400;
+
+fn valid_runner_prefix(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 40
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn valid_token(s: &str) -> bool {

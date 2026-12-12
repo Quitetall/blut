@@ -1,0 +1,24 @@
+# blut-gha's poll tick (#140), a user oneshot. Install it in
+# ~/.config/systemd/user/ together with blut-gha-poll.timer; nothing enables
+# it for you (H4-gha does, with the owner's go).
+#
+# `secrets run` exports the GitHub App's BLUT_GHA_APP_ID and
+# BLUT_GHA_APP_KEY_B64 into blut-gha's environment only: every child blut-gha
+# starts (systemd-run, systemctl, blut) begins from an empty environment.
+#
+# An admitted runner (`blut-gha runner`) starts this unit itself
+# (`systemctl --user start --no-block blut-gha-poll.service`) to get its
+# just-in-time config without waiting for the timer.
+#
+# Exit 78 (a scope mismatch, a public repository, a bad gha.toml) stays
+# visible as a failed unit until someone fixes it; 75 is retried next tick.
+[Unit]
+Description=blut-gha: one GitHub Actions poll tick
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=secrets run -- blut-gha poll --once
+# A tick is small: a few requests and at most a few transient units.
+TimeoutStartSec=120
+Nice=5
