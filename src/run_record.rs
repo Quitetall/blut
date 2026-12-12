@@ -591,6 +591,8 @@ pub(crate) mod test_support {
             self.dir.path()
         }
 
+        /// A scratch directory for the commands of a test's plans.
+        #[cfg(unix)]
         pub(crate) fn work(&self) -> PathBuf {
             self.root().join("work")
         }
@@ -654,7 +656,7 @@ mod tests {
 
     use super::test_support::Sandbox;
     use super::*;
-    use blut_types::experiment::{ChampionRef, TrialPurpose};
+    use blut_types::experiment::TrialPurpose;
     use serde_json::json;
 
     fn plan_facts() -> RunFacts {
@@ -911,7 +913,7 @@ mod tests {
             purpose: Some(TrialPurpose::Challenger),
             trial_attempt: Some(2),
             config_fingerprint: Some("fp".into()),
-            champion: Some(ChampionRef::new("m0")),
+            champion: Some(blut_types::experiment::ChampionRef::new("m0")),
             ..RunFacts::default()
         };
         let launch = |facts: RunFacts| LaunchOptions::default().with_run_facts(facts);
