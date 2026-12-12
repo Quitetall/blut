@@ -218,7 +218,7 @@ Status: landed (`exp::spec`, hidden `blut exp init` for recipes); script targets
 
 The metric, parameter and summary lines a trainer prints for the built-in tracker.
 
-Status: planned
+Status: landed as a library and a contract (`blut_types::track`, CONTRACT.md revision 1.2); the engine reads the lines from EX-track-store on, and `blut_sdk.track` prints them from EX-sdk-track on.
 
 ### EX-runrec
 
