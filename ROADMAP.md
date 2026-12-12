@@ -452,7 +452,7 @@ configuration.
 - **S3-sim** Queue traces and the simulator. Status: planned
 - **S3-gates** Per-policy acceptance gates. Status: planned
 - **S4-env** `--env-pass`, `--attach`, `--log-max-bytes`. Status: planned
-- **S4-nest** Nested launches under a parent lease. Status: planned
+- **S4-nest** Nested launches under a parent lease: pool slots only, cancelled and paused with the parent. Status: landed, hidden.
 - **S4-gha-core** `blut-gha`, shadow mode. Status: planned
 - **S4-gha-live** `blut-gha`, live mode. Status: planned
 - **S5-retention** `--retain` and `blut queue prune-jobs`. Status: planned
