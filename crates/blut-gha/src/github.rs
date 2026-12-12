@@ -41,6 +41,8 @@ pub enum Method {
     Get,
     /// POST.
     Post,
+    /// DELETE.
+    Delete,
 }
 
 /// Which credential a request carries.
@@ -148,6 +150,7 @@ impl Forge for ReqwestForge {
         let mut rb = match req.method {
             Method::Get => self.client.get(&url),
             Method::Post => self.client.post(&url),
+            Method::Delete => self.client.delete(&url),
         }
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", API_VERSION)
@@ -194,6 +197,7 @@ fn method_str(m: Method) -> &'static str {
     match m {
         Method::Get => "GET",
         Method::Post => "POST",
+        Method::Delete => "DELETE",
     }
 }
 
@@ -788,6 +792,209 @@ impl<'a, F: Forge + ?Sized> GitHub<'a, F> {
             _ => Err(self.unexpected(&format!("{repo} run {} jobs", run.id), &resp)),
         }
     }
+
+    // ── live mode (S4-gha-live) ─────────────────────────────────────────
+
+    fn send_token(
+        &mut self,
+        method: Method,
+        path: String,
+        token: &Secret,
+        body: Option<serde_json::Value>,
+        purpose: Purpose,
+    ) -> Result<Response, ApiError> {
+        self.send(
+            Request {
+                method,
+                path,
+                kind: AuthKind::Token,
+                bearer: token,
+                if_none_match: None,
+                body: body.map(|b| b.to_string().into_bytes()),
+            },
+            purpose,
+        )
+    }
+
+    /// `GET /repos/{owner}/{repo}/actions/runners` (one page of 100), or only
+    /// the runners named `name`. Needs an administration token.
+    pub fn runners(
+        &mut self,
+        token: &Secret,
+        repo: &str,
+        name: Option<&str>,
+    ) -> Result<Vec<Runner>, ApiError> {
+        let mut path = format!("/repos/{repo}/actions/runners?per_page={PER_PAGE}");
+        if let Some(n) = name {
+            path.push_str(&format!("&name={n}"));
+        }
+        let resp = self.send_token(Method::Get, path, token, None, Purpose::Admin)?;
+        if resp.status != 200 {
+            return Err(self.unexpected(&format!("{repo} runners"), &resp));
+        }
+        let page: RawRunnerPage = serde_json::from_slice(&resp.body).map_err(|e| {
+            ApiError::new(
+                ErrorKind::Transient,
+                format!("{repo} runners: unreadable answer: {e}"),
+            )
+        })?;
+        Ok(page
+            .runners
+            .into_iter()
+            .filter(|r| name.is_none_or(|n| r.name == n))
+            .map(|r| Runner {
+                id: r.id,
+                online: r.status.as_deref() == Some("online"),
+                busy: r.busy,
+                name: r.name,
+            })
+            .collect())
+    }
+
+    /// `DELETE /repos/{owner}/{repo}/actions/runners/{id}`. A runner that is
+    /// gone already (404) counts as deleted.
+    pub fn delete_runner(&mut self, token: &Secret, repo: &str, id: u64) -> Result<(), ApiError> {
+        let resp = self.send_token(
+            Method::Delete,
+            format!("/repos/{repo}/actions/runners/{id}"),
+            token,
+            None,
+            Purpose::Admin,
+        )?;
+        match resp.status {
+            204 | 404 => Ok(()),
+            _ => Err(self.unexpected(&format!("deleting {repo} runner {id}"), &resp)),
+        }
+    }
+
+    /// `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig`. A
+    /// registration of the same name answers 409: [`Jit::Conflict`].
+    pub fn generate_jitconfig(
+        &mut self,
+        token: &Secret,
+        repo: &str,
+        req: &JitRequest<'_>,
+    ) -> Result<Jit, ApiError> {
+        let body = serde_json::json!({
+            "name": req.name,
+            "runner_group_id": req.runner_group_id,
+            "labels": req.labels,
+            "work_folder": req.work_folder,
+        });
+        let mut resp = self.send_token(
+            Method::Post,
+            format!("/repos/{repo}/actions/runners/generate-jitconfig"),
+            token,
+            Some(body),
+            Purpose::Admin,
+        )?;
+        match resp.status {
+            201 => {}
+            409 => return Ok(Jit::Conflict),
+            _ => {
+                let e = self.unexpected(&format!("{repo} generate-jitconfig"), &resp);
+                auth::wipe(&mut resp.body);
+                return Err(e);
+            }
+        }
+        let parsed = serde_json::from_slice::<RawJit>(&resp.body);
+        auth::wipe(&mut resp.body);
+        let raw = parsed.map_err(|_| {
+            ApiError::new(
+                ErrorKind::Transient,
+                format!("{repo} generate-jitconfig: the answer is not the expected JSON"),
+            )
+        })?;
+        Ok(Jit::Config {
+            runner_id: raw.runner.id,
+            config: Secret::new(raw.encoded_jit_config),
+        })
+    }
+
+    /// `POST /repos/{owner}/{repo}/actions/runs/{id}/cancel`. A run that can
+    /// no longer be cancelled (409: it finished) counts as done.
+    pub fn cancel_run(&mut self, token: &Secret, repo: &str, run_id: u64) -> Result<(), ApiError> {
+        let resp = self.send_token(
+            Method::Post,
+            format!("/repos/{repo}/actions/runs/{run_id}/cancel"),
+            token,
+            None,
+            Purpose::CancelRun,
+        )?;
+        match resp.status {
+            202 | 409 => Ok(()),
+            _ => Err(self.unexpected(&format!("cancelling {repo} run {run_id}"), &resp)),
+        }
+    }
+}
+
+/// A registered self-hosted runner.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Runner {
+    /// Its id.
+    pub id: u64,
+    /// Its name.
+    pub name: String,
+    /// `status == "online"`.
+    pub online: bool,
+    /// On a job.
+    pub busy: bool,
+}
+
+/// What a just-in-time runner is registered as.
+#[derive(Debug)]
+pub struct JitRequest<'a> {
+    /// The runner's name.
+    pub name: &'a str,
+    /// The runner group (1 is the default group).
+    pub runner_group_id: u64,
+    /// Its labels.
+    pub labels: &'a [String],
+    /// Its work folder, relative to the agent.
+    pub work_folder: &'a str,
+}
+
+/// A generate-jitconfig answer.
+#[derive(Debug)]
+pub enum Jit {
+    /// The runner is registered; `config` is its encoded JIT config.
+    Config {
+        /// The registration's id.
+        runner_id: u64,
+        /// `encoded_jit_config`: a credential.
+        config: Secret,
+    },
+    /// 409: a runner of that name is registered already.
+    Conflict,
+}
+
+#[derive(Deserialize)]
+struct RawRunnerPage {
+    #[serde(default)]
+    runners: Vec<RawRunner>,
+}
+
+#[derive(Deserialize)]
+struct RawRunner {
+    id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    busy: bool,
+}
+
+#[derive(Deserialize)]
+struct RawJit {
+    runner: RawJitRunner,
+    encoded_jit_config: String,
+}
+
+#[derive(Deserialize)]
+struct RawJitRunner {
+    id: u64,
 }
 
 /// A Forge that answers from a table and records every request.

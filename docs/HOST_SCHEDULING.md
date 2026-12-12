@@ -1440,6 +1440,60 @@ files, and the cascades through a `systemctl` shim) and the unit tests of
 
 <!-- S4-gha-live:begin -->
 ### S4-gha-live
+
+`mode = "live"` in `~/.config/blut/gha.toml` makes blut-gha act on
+reconcile's decisions for that repository (`crates/blut-gha/README.md` has
+the details; `contrib/gha.toml.example` and
+`contrib/systemd/blut-gha-poll.{service,timer}` are the files to install).
+
+**Tickets.** A FileTicket is a transient driver in ci.slice, started from an
+empty environment:
+
+```
+systemd-run --user --collect --slice=ci.slice --unit=<id> -- blut run --class ci \
+  --pool <pool> --wait 23h --project github.com/<o>/<r> \
+  --supersede github.com/<o>/<r>:<workflow>@refs/heads/<branch> \
+  --supersede-ref refs/heads/<branch> --generation <run_number> <state>/tickets/<id>.toml
+```
+
+`run_number` grows per workflow across branches, so the key carries the ref
+and supersede compares equal refs only (S3-supersede). The ticket file
+(mode 0600, no secrets) holds one `effect = "at_most_once"` node running
+`blut-gha runner`, with the repository's `needs`, `env`, the label
+`gha <o/r> <workflow>/<job>` (`--label` is refused with a DAG file) and
+`env_pass = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]`. The ticket id is
+the PlanSpec's name, which is how blut-gha finds the job directory again.
+
+**Admission to runner.** The admitted node takes a slot lock, writes
+`$XDG_RUNTIME_DIR/blut-gha/<id>/admitted.json` and starts
+`blut-gha-poll.service`. That tick (it skips the interval for a waiting
+marker) mints the jitconfig with an `administration:write` token and writes
+it mode 0600 beside the marker; the runner deletes it before `run.sh` starts.
+No config within 90 s exits 75 and releases the lease.
+
+**Reading a job's end** (`cancel_origin.json`, FND): origin `user` (and
+`cascade`) is never re-ticketed and, with `on_blut_cancel = "cancel-run"`,
+cancels the run once; origin `supersede` is never re-ticketed and, with
+`on_supersede = "cancel-run"` (the default), cancels the older run once. No
+record (SIGTERM from a logout or shutdown, a reboot, a crash, an OOM kill), a
+live job directory from an earlier boot, or a driver whose process is gone is
+re-ticketed and never cancels anything. A job that leaves GitHub's queue makes
+reconcile withdraw the newest waiting ticket with `blut cancel`.
+
+**Reaper.** Every 10 minutes, or after a ticket whose runner ran ends,
+blut-gha lists the repository's runners (admin token) and deletes offline,
+idle ones named `<runner_prefix>-<number>` that no live ticket holds.
+
+Ported from supervise.sh and host-runner.sh: exit codes (75 temporary, 78
+configuration), deregistration by name (409 on generate-jitconfig deletes the
+same-name registration and retries once), the bounded lifetime
+(`max_job_secs`, SIGTERM then SIGKILL, exit 124) and the fast-failure
+throttle (5 runners failing within 60 s of admission hold filing 10 minutes).
+
+Tests: `crates/blut-gha/tests/live_actions.rs` (the built binary against a
+loopback GitHub, recording shims, a real `blut-gha runner`, SIGTERM then
+restart, credential hygiene) and the unit tests of `ticket.rs`, `runner.rs`
+and `main.rs`.
 <!-- S4-gha-live:end -->
 
 <!-- S5-retention:begin -->
