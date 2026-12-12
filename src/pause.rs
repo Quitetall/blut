@@ -699,7 +699,7 @@ pub(crate) struct UnpauseReport {
 /// freezer self-test runs first and a failure refuses; then the records are
 /// written, then the live systemd units are frozen. A failure rolls back
 /// what this call did. A whole-job pause also pauses each nested child
-/// ([`pause_children`]), as `blut pause` does.
+/// (`pause_children`), as `blut pause` does.
 pub fn pause_job(job_id: &str, node: Option<u32>, reason: Option<String>) -> anyhow::Result<()> {
     pause_job_report(job_id, node, reason.clone())?;
     if node.is_none() {
@@ -714,7 +714,7 @@ pub fn pause_job(job_id: &str, node: Option<u32>, reason: Option<String>) -> any
 
 /// Resume job `job_id`, or one node of it: thaw its live systemd units, then
 /// remove the records. A whole-job unpause also resumes what its pause
-/// cascaded to ([`unpause_children`]), as `blut unpause` does.
+/// cascaded to (`unpause_children`), as `blut unpause` does.
 pub fn unpause_job(job_id: &str, node: Option<u32>) -> anyhow::Result<()> {
     unpause_job_report(job_id, node)?;
     if node.is_none() {
