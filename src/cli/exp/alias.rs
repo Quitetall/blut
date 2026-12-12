@@ -374,7 +374,9 @@ pub(crate) async fn run_promote(_reg: &Registry, args: PromoteArgs) -> Result<()
     let tenant = tenant(args.tenant.as_deref())?;
     let src = Sources::from_env()?;
     let actor = crate::exp::actor::acting_user();
-    let moved = async {
+    // Boxed: the promotion's future (with the operator's gate) is large, and
+    // every `blut` command's future would otherwise carry its size.
+    let moved = Box::pin(async {
         crate::exp::reconcile::reconcile(&src, tenant, Some(&args.exp))?;
         champion::promote_manual(
             &src,
@@ -386,7 +388,7 @@ pub(crate) async fn run_promote(_reg: &Registry, args: PromoteArgs) -> Result<()
             args.override_,
         )
         .await
-    }
+    })
     .await
     .map_err(classified)?;
     if args.json {
