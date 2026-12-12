@@ -9,7 +9,7 @@
 //! [`crate::model_registry::rollback_champion`] for [`rollback`]. After it, the
 //! move's `ChampionChanged` is appended to `exp-ledger.jsonl` under one lock,
 //! once per `(tenant, model, registry_seq)`
-//! ([`crate::exp::reconcile::record_moves`]). Nothing here appends
+//! (`exp::reconcile::record_moves`). Nothing here appends
 //! `Record::Promoted` to the run ledger (D11), and [`reject`] leaves the arm's
 //! aliases where they are (D5).
 

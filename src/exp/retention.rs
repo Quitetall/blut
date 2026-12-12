@@ -4,14 +4,14 @@
 //! champions, rollback targets and open arms, and the code they need.
 //! Written by package EX-champion-ops.
 //!
-//! Checkpoints ([`protected_content_ids`]): every hash on a champion's
+//! Checkpoints (`protected_content_ids`): every hash on a champion's
 //! promotion stack (`model_registry::champion_stack_hashes`), and the
 //! `arm.<arm>` checkpoint (the first seed) of every open arm. An arm is open
 //! when it has no Killed, Parked, Rejected or Withdrawn disposition after its
 //! last Revived, and no Reject verdict since. Other seeds stay prunable until
 //! `exp gc` (0.5), so protected arms cannot fill a disk.
 //!
-//! Code snapshots ([`protected_snapshot_ids`]): the code of every champion
+//! Code snapshots (`protected_snapshot_ids`): the code of every champion
 //! and rollback target (through the arm its checkpoint came from), of every
 //! open arm and of every queued or live trial; the suite's code, as the
 //! newest declaration and every queued or live trial pin it; and every
@@ -39,7 +39,7 @@ pub(crate) fn protected_snapshot_ids() -> anyhow::Result<HashSet<String>> {
     protected_snapshot_ids_in(&Sources::from_env()?, &installed)
 }
 
-/// [`protected_content_ids`], from the files `src` names. The registry is
+/// `protected_content_ids`, from the files `src` names. The registry is
 /// opened read-only; without one nothing is protected.
 pub fn protected_content_ids_in(src: &Sources) -> anyhow::Result<HashSet<ArtifactContentId>> {
     let Some(registry) = mr::open_read_only(&src.registry_db)? else {
@@ -65,7 +65,7 @@ pub fn protected_content_ids_in(src: &Sources) -> anyhow::Result<HashSet<Artifac
         .collect())
 }
 
-/// [`protected_snapshot_ids`], from the files `src` names and the cookbooks
+/// `protected_snapshot_ids`, from the files `src` names and the cookbooks
 /// `installed`.
 pub fn protected_snapshot_ids_in(
     src: &Sources,
