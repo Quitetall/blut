@@ -436,9 +436,9 @@ fn workload(node: &PlanNode) -> String {
 
 /// The plan that scores ONE subject on the suite of `spec`.
 ///
-/// - A `score` suite: the node args come from
-///   [`script_suite::eval_args`](super::script_suite::eval_args) with the
-///   frozen `pins`, never files on disk, compiled through the recipe `node`.
+/// - A `score` suite: the node args come from `script_suite::eval_args` with
+///   the frozen `pins`, never files on disk, compiled through the recipe
+///   `node`.
 /// - Otherwise the named suite (`Registry::suite`) or the inline one, with its
 ///   `model_arg` set to the model in the subject's location
 ///   ([`model_path`](crate::commands::node::output::model_path)).

@@ -190,6 +190,12 @@ impl Cookbook for Toy {
     fn name(&self) -> &'static str {
         "exp-trial-toy"
     }
+    fn identity(&self) -> Option<blut::framework::code_identity::BuildIdentity> {
+        Some(blut::framework::code_identity::BuildIdentity::new(
+            "exp-trial-toy",
+            "1",
+        ))
+    }
     fn recipes(&self) -> &'static [&'static RecipeDef] {
         static RECIPES: &[&RecipeDef] = &[&TOY_TRAIN, &TOY_TWICE, &TOY_NODES, &TOY_EVAL];
         RECIPES
