@@ -807,6 +807,108 @@ the order `broker::ledger::queue_entries` gives filed tickets.
 
 <!-- S3-pack:begin -->
 ### S3-pack
+
+`[queue] policy = "pack"` ("resources") is Tetris alignment (Grandl et al.,
+SIGCOMM 2014). Like wspt and critical_path it takes the place `fifo`'s
+priority has in the order key: after starvation, the aged class band and fair
+share, and before arrival. So it reorders tickets within a band, never across
+one. It uses integers only.
+
+**The key.** A ticket's alignment is
+
+```
+A = Σ_d  need_d / cap_d  ×  free_d / cap_d
+```
+
+over the dimensions it needs: cpu (millicores), ram (bytes), gpu (devices)
+and each pool it names. `cap` is the host's capacity (`[queue] capacity`,
+else probed). `free` is what the live leases and use outside the ledger
+(legacy `heavy` slot holders) leave of it when the decision is made. `A` is
+counted in parts per million: each term is the exact floor of `10^6 × need ×
+free / cap²`, so a term is at most 10^6, reached when a ticket needs all of a
+dimension and all of it is free. A ticket that does not fit what is free gets
+`A = 0`: some `need_d > free_d`, more VRAM than the largest device has, or a
+pool the host does not have.
+
+Tickets run in this order:
+1. higher priority (priority comes before `A` and is not folded into it);
+2. every ticket that fits, ahead of every one that does not;
+3. descending `A`;
+4. the wspt order (`est / w`);
+5. arrival.
+
+Rule 2 keeps "a ticket that does not fit sorts last" true for a ticket that
+fits but whose `A` floors to 0, because it needs nothing or only a millionth
+of a dimension. The key packs 5 bits of `8 - priority`, 1 bit for "does not
+fit", 41 bits of `2^41 - 1 - A` (`A` is capped there, at about 2.2 million
+whole dimensions) and 81 bits of the wspt tie-break. That tie-break is the
+same as critical_path's: exact while every class weight is at most 2^19.
+Every step fits a `u128` at any capacity, up to `u32::MAX` millicores and
+`u64::MAX` bytes. Leases that sum past the capacity saturate, and leave
+nothing free.
+
+The dot product favours a ticket that is large where the host has room. With
+a cpu-heavy lease running, a ram-heavy ticket aligns better than a cpu-heavy
+one, and with a ram-heavy lease the opposite holds. On an idle host `free =
+cap`, so `A` is the ticket's share of the host, and larger tickets go first.
+`A` changes as leases come and go, so every decision recomputes the order,
+and the same tickets can sort differently a moment later.
+
+**What it changes, and what it cannot.** Ordering cannot reduce total work.
+Every ticket still runs for as long as it runs and holds what it needs, so
+the total resource-hours are the same under every policy. pack lowers
+stranded capacity-hours (capacity left idle while a ticket that would fit
+waits) and the makespan. Total resource-hours drop only through supersede
+(S3-supersede: a superseded run never starts), command caching (#143, merged:
+a cached node does not run) and right-sized needs (a node that declares what
+it uses leaves the rest to others).
+
+`complementary_shapes_shorten_the_makespan_not_the_work` pins an example. The
+host has 4 cores and 16 GiB, and a 3-core lease runs for 100 ms. At 1 ms a
+cpu-heavy ticket (2 cores, 100 ms) is filed, then a ram-heavy one (1 core,
+12 GiB, 150 ms). fifo holds the ram-heavy ticket behind the cpu-heavy one,
+which does not fit, so both start at 100 ms and the last ends at 250 ms. pack
+starts the ram-heavy ticket at 1 ms beside the lease, and the last ends at
+200 ms. Both schedules run 350 ms of work.
+
+**The cost.** pack is a greedy heuristic, and it ignores durations except as
+a tie-break. A ticket that does not fit sorts after every ticket that does,
+so conservative backfill stops reserving for it: a wide ticket (one that
+needs the whole host) waits for as long as smaller tickets keep fitting
+beside what runs. `a_wide_ticket_waits_behind_tickets_that_fit_until_max_wait`
+pins this case. fifo starts the wide ticket at 100 ms, when the lease ends.
+pack lets a stream of twenty one-core tickets pass and starts it at 527 ms,
+when the stream is over. Set `[queue.max_wait]` for the classes that file
+wide tickets. A starving ticket sorts ahead of every other, conservative
+backfill reserves for it again, and the starvation bound of S3-wspt-cp
+applies. With `max_wait = 200ms` the wide ticket starts at 227 ms.
+
+The read-only listing (`broker::ledger::queue_entries`, behind `blut queue`)
+reads no capacity: it orders with an empty one. Under pack it lists tickets
+by priority, then the tickets that need nothing, then wspt and arrival, which
+is not the order decisions use. The decision path (`try_admit`) reads the
+real capacity, and so does the queue estimate whenever it simulates one.
+
+**Tests.** The unit tests are in `src/broker/objective/pack.rs`, because the
+queue policy's types are crate-internal. They run over the real
+`queue_order` and `decide`, and S3-wspt-cp's list-scheduling simulator:
+- the formula on hand-computed cases;
+- complementary shapes in both directions, where with backfill off only the
+  better-aligned ticket starts;
+- a ticket that does not fit sorts after one that does, also when the one
+  that fits has `A = 0`;
+- priority before fit and alignment, and equal alignment falling to wspt and
+  then arrival;
+- every term is the exact floor, checked in 256 bits for any 64-bit amounts;
+- no overflow at any capacity;
+- keys against a reference order recomputed in `u128`;
+- never over-committing, and permutation determinism of the order and of
+  whole schedules, with backfill off and conservative;
+- the makespan and wide-ticket examples above.
+
+`tests/queue_pack.rs` sets `[queue] capacity`, takes a lease and files
+tickets through `broker::ledger::admission`, and checks which ticket
+`try_admit` starts under fifo and under pack.
 <!-- S3-pack:end -->
 
 <!-- S3-fair:begin -->
