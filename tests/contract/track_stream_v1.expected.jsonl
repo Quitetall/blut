@@ -1,0 +1,9 @@
+{"kind":"params","at_ms":1765400002000,"node_idx":0,"stage":"train","origin":"trainer","params":{"lr":0.001,"model.depth":2,"model.name":"mlp","seed":7}}
+{"kind":"metric","v":1,"seq":0,"at_ms":1765400003000,"attempt":2,"node_idx":0,"stage":"train","step":1,"source":"metric","values":{"acc":0.1,"loss":2.5}}
+{"kind":"metric","v":1,"seq":1,"at_ms":1765400004000,"attempt":2,"node_idx":0,"stage":"train","step":2,"source":"metric","values":{"acc":0.4,"loss":1.25}}
+{"kind":"metric","v":1,"seq":2,"at_ms":1765400005000,"attempt":2,"node_idx":0,"stage":"train","step":3,"epoch":1,"source":"metric","values":{"val/acc":0.35,"val/loss":1.5}}
+{"kind":"metric","v":1,"seq":3,"at_ms":1765400006000,"attempt":2,"node_idx":0,"stage":"train","step":4,"source":"metric","values":{"loss":"nan"}}
+{"kind":"metric","v":1,"seq":4,"at_ms":1765400007000,"attempt":2,"node_idx":0,"stage":"train","step":5,"source":"metric","values":{"grad_norm":"inf","lr_scale":"-inf"}}
+{"kind":"params","at_ms":1765400008000,"node_idx":0,"stage":"train","origin":"trainer","params":{"batch_size":32}}
+{"kind":"identity","at_ms":1765400009000,"node_idx":0,"stage":"train","identity":{"git_sha":"0123abc","config_fingerprint":"cfg-1"}}
+{"kind":"summary","at_ms":1765400010000,"node_idx":0,"stage":"train","values":{"best_acc":0.4,"final_loss":"nan"}}

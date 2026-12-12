@@ -885,7 +885,54 @@ has no hash.
 
 ### EX-track-wire: trainer wire lines
 
-To be written by EX-track-wire.
+CONTRACT.md revision 1.2 (§9 to §12) and `blut_types::track`: what a trainer
+prints for the built-in tracker, and how the engine reads it. Before this only the
+LamQuant cookbook's runner read `BLUT_METRIC`, and the standard cookbook dropped it.
+Nothing in the engine calls it yet: EX-track-store feeds each output line through it,
+and EX-sdk-track prints the lines from Python.
+
+**Lines.** Besides §1's bare control lines, a trainer prints `BLUT_CONTRACT`,
+`BLUT_STATUS`, `BLUT_METRIC`, `BLUT_PARAMS`, `BLUT_SUMMARY`, `BLUT_IDENTITY` and
+`BLUT_ERROR`, each followed by one space and one JSON object. `classify_line` names
+each line, in this order: a prefix; a JSON object whose `kind` is one of §1's six; a
+tqdm bar (`<int>/<int>` then `[`); plain output. It never fails and never panics:
+
+| Line | Classified as |
+|---|---|
+| a known prefix whose payload does not read | `Malformed`, never plain output and never progress |
+| any other `BLUT_` word | `Plain`, so a later revision's lines pass an older reader |
+| a JSON object without a prefix and with another `kind` | `Plain`: a program's own JSON logging is not a protocol error |
+| `BLUT_ERROR`, whatever its text holds | `Error`, never progress |
+
+**Values.** A value that is not finite is the string `"nan"`, `"inf"` or `"-inf"`.
+Bare `NaN`, `Infinity` and `-Infinity` tokens, which Python's `json.dumps` writes by
+default, are read as those strings (the LamQuant runner's repair, with its tests).
+`step`, `epoch` and `total` are coordinates in every line and never metrics;
+`kind` and `phase` are labels. Every other number becomes a metric value; booleans
+and other strings do not.
+
+**Records.** `TrainerLine::to_track` makes the record the tracker keeps, a
+`TrackLine` tagged by `kind`: `metric` (numbered by `seq`, with the resume `attempt`),
+`params` (flattened to dotted names), `summary`, `identity` or `gap`. A metric
+point's own `kind` is stored as `event`, since `kind` tags the record. A control line
+gives a point from its numbers, as `fold_metrics` reads them today; a bar, an error
+report or a line with no values gives none. The function reads no clock: the caller
+passes `at_ms` and the next `seq`.
+
+**Environment.** §10 lists the variables a run gets (`BLUT_RUN_UID`, `BLUT_JOB_ID`,
+`BLUT_NODE_IDX`, `BLUT_STAGE_NAME`, `BLUT_RUN_DIR`, `BLUT_TRACK`, and the experiment's),
+what a cookbook node or script gets (`BLUT_OUT_DIR`, `BLUT_SEED`, `BLUT_SMOKE`) and
+the standalone rule: a program also runs when no `BLUT_` variable is set.
+`blut_types::track` names the four variables EX-FND did not.
+
+**Goldens.** `tests/contract/track_stream_v1.golden.jsonl` is what §12's reference
+call script prints, and `blut_sdk.track` must print the same bytes.
+`track_stream_v1.expected.jsonl` holds the records made of it, and
+tests/contract_golden.rs checks both golden streams, the repair, the prefixes,
+tqdm bars and, by property, that no input panics. `fuzz_classify_line` fuzzes the
+same function. `scripts/contract_lint.py --stream` accepts every 1.2 line and a
+stream with no control lines, and fails an invented prefix, a bare token and a
+value that is neither a number nor one of the three strings.
 
 ### EX-runrec: run records
 
