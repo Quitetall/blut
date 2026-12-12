@@ -26,6 +26,13 @@
 //! - `--log-max-bytes N` (bytes, or a size such as `16M`) caps each of the
 //!   node's logs.
 //!
+//! `--pool NAME` is the job's pool: every node takes one slot of it. With
+//! `--needs`, `--needs X --pool P` is `--needs X,pool=P`; in a DAG file a
+//! node with needs of its own (or from `[defaults]`) gets the slot added, and
+//! a node that already names pool P keeps its own slot count. Each node holds
+//! its slot while it runs, so a one-slot pool runs the job's nodes one at a
+//! time.
+//!
 //! `--attach` copies every command's output to this process's own stdout and
 //! stderr as it arrives, as well as to the logs; stdin stays closed. It works
 //! with a DAG file too.
@@ -158,6 +165,7 @@ pub(crate) async fn run(reg: &crate::framework::Registry, args: RunArgs) -> Resu
         dag_file::apply_default_needs(&mut spec, needs)
             .map_err(|e| CliExit::wrap(EXIT_USAGE, e))?;
     }
+    add_launch_pools(&mut spec, &flags.pools);
 
     // The gate `plan check`, `plan publish` and `plan run` use: what runs is
     // what typechecked.
@@ -195,6 +203,19 @@ pub(crate) async fn run(reg: &crate::framework::Registry, args: RunArgs) -> Resu
         Err(err) => {
             report_failed_nodes(&err, &node_ids);
             Err(run_exit(err, single))
+        }
+    }
+}
+
+/// `--pool` is the job's pool (#194): every node that declares needs, its
+/// own or `--needs`, gets one slot of each `--pool` it does not already name.
+/// A node that declares none takes the launch default, which
+/// [`LaunchOptions::resolve`] builds from `--needs` and the pools, so it
+/// needs nothing here. A node that names the pool keeps its own count.
+fn add_launch_pools(spec: &mut PlanSpec, pools: &[String]) {
+    for needs in spec.nodes.iter_mut().filter_map(|node| node.needs.as_mut()) {
+        for pool in pools {
+            needs.pools.entry(pool.clone()).or_insert(1);
         }
     }
 }

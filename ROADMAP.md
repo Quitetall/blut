@@ -224,7 +224,7 @@ Status: landed as a library and a contract (`blut_types::track`, CONTRACT.md rev
 
 Run-ledger records written by the engine for every recipe, plan and trial training run.
 
-Status: planned
+Status: landed (`run_record`, hidden `--intent` on `recipe run` and `plan run`); eval jobs' `trial.json` gets its subject once `RunFacts` can carry one.
 
 ### EX-alias-core
 
@@ -445,7 +445,7 @@ configuration.
 - **S3-wspt-cp** The `wspt` and `critical_path` policies. Status: landed, hidden.
 - **S3-pack** The `pack` policy. Status: landed, hidden.
 - **S3-fair** Fair share between projects. Status: landed, hidden; off unless `[queue.fair_share] enabled = true`.
-- **S3-easy** EASY backfill. Status: planned
+- **S3-easy** EASY backfill (`[queue] backfill = "easy"`). Status: landed, hidden; conservative stays the default.
 - **S3-supersede** Supersede. Status: planned
 - **S3-after** `--after`. Status: planned
 - **S3-hybrid** The `hybrid` policy. Status: planned
