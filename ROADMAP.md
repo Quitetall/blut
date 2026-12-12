@@ -254,7 +254,7 @@ Status: planned
 
 GPU budgets: projection, reservation and per-job ceilings.
 
-Status: planned
+Status: landed as a library (`exp::budget`, `cost::projected_micros`); the submit and the trial driver that call it come with EX-submit and EX-driver.
 
 ### EX-stop
 
