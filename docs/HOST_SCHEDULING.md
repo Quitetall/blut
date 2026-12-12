@@ -1190,6 +1190,54 @@ Failures are logged and never refuse the new launch.
 
 <!-- S3-after:begin -->
 ### S3-after
+
+`--after JOB` (repeatable) starts a launch only after the named jobs have
+finished, for example a downstream repository's local CI after an upstream
+repository's job. The ids are job directory names (`blut jobs`), matched
+exactly. Each poll of the ticket reads every named job's state from the jobs
+directory (`broker::after::holds`):
+
+| The job is | The ticket |
+|---|---|
+| running, queued or paused, or has no `state` file yet | held: rule `after:<job>`, kind `dependency` |
+| done | not held by it |
+| failed or cancelled | refused: `dependency <job> failed` (`... failed (cancelled)`), and `events.jsonl` gets an `after_failed` record `{dependency, state}` |
+| missing (or not a plain directory name) | refused: `--after <job>: no such job` |
+
+A live job whose recorded driver is gone (a crash or `kill -9`; without a
+driver record, a trainer pid that is gone) counts as failed, as in `blut
+jobs`. A dependency hold is external, like an ambient rule or a pause: the
+ticket keeps its place in the queue and reserves nothing, so a later ticket
+that fits starts. It is admitted at the first poll after the last named job
+is done. A refusal withdraws the ticket, and the launch fails with the
+message; a job launched `--after` a refused one is then refused in turn.
+
+A launch is also refused when the live jobs reachable through `--after`
+(each job's `launch.json`, plus the launch itself) wait for each other in a
+cycle: `--after: dependency cycle A -> B -> A`. A cycle through a finished
+job is no deadlock and is not refused. Since ids are created at launch and an
+unknown id is refused, a cycle needs a hand-edited or reused job directory;
+the check keeps such a queue from waiting forever.
+
+`--after` acts only through the host ledger, so a launch without a
+`broker.toml` ignores it. EX trials never use it (the trial contract). A
+critical path across `--after` edges (dependents-aware `cp_ms`) is deferred.
+
+**Tests.** `src/broker/after.rs` maps each state to a hold, no hold or a
+refusal, refuses unknown and unsafe ids, and refuses cycles (with and without
+the launch's own id, and a self-dependency) but not chains, diamonds or a
+cycle through a finished job. `tests/queue_after.rs` goes through the ledger:
+B `--after` A is held while A runs, admitted at the next poll after A is done,
+and refused (with one `after_failed` record) when A failed or was cancelled;
+a dependency hold keeps its place and reserves nothing; the cycle A -> B -> A
+and an unknown id are refused. Its launch case runs `plan run --after` after a
+finished job, and is refused after an unknown and a failed one, with one
+`after_failed` record.
+
+The record does not name the refused job: the ledger polls on a blocking
+thread, outside the job's task scope, and `holds` receives only the ticket's
+metadata. Naming it needs the ticket id passed to `holds` (a foundation
+follow-up).
 <!-- S3-after:end -->
 
 <!-- S3-hybrid:begin -->

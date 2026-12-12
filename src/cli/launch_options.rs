@@ -178,6 +178,10 @@ pub(crate) struct PersistedLaunch {
     /// `--retain`, in seconds (0.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retain_secs: Option<u64>,
+    /// `--wait unlimited` (0.4). `wait_secs` is then left out; without it the
+    /// record is as 0.3 wrote it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    wait_unlimited: bool,
 }
 
 fn parse_class(text: &str) -> Result<QueueClass> {
@@ -185,19 +189,41 @@ fn parse_class(text: &str) -> Result<QueueClass> {
         .map_err(|e| anyhow!("--class {text}: {e}"))
 }
 
+/// `--wait unlimited`: a node waits for host admission until it is
+/// admitted, cancelled or the plan's deadline passes. The executor's expiry
+/// rule (`wait - waited`, saturating) never reaches zero for it.
+pub(crate) const UNLIMITED_WAIT: Duration = Duration::MAX;
+
+/// The word `--wait` takes for [`UNLIMITED_WAIT`].
+const UNLIMITED_WORD: &str = "unlimited";
+
 fn parse_wait(text: &str) -> Result<Duration> {
-    if text.trim() == "0" {
-        return Ok(Duration::ZERO);
+    match text.trim() {
+        "0" => return Ok(Duration::ZERO),
+        UNLIMITED_WORD => return Ok(UNLIMITED_WAIT),
+        _ => {}
     }
     crate::human_duration::parse(text).map_err(|e| anyhow!("--wait {text}: {e}"))
 }
 
 /// How long a node of `class` waits for host admission when `--wait` is not
-/// given: unlimited for interactive work, 6 h for ci and batch.
+/// given: unlimited for interactive work, 6 h for ci and batch. An explicit
+/// `--wait`, `unlimited` included, is never replaced by it.
 fn default_wait(class: QueueClass) -> Option<Duration> {
     match class {
         QueueClass::Interactive => None,
         _ => Some(Duration::from_secs(6 * 3600)),
+    }
+}
+
+impl LaunchOptions {
+    /// Wait without limit for host admission unless a wait was given (EX
+    /// trials: the trial's deadline bounds the wait instead).
+    pub(crate) fn with_unlimited_wait_by_default(mut self) -> Self {
+        if self.wait.is_none() {
+            self.wait = Some(UNLIMITED_WAIT);
+        }
+        self
     }
 }
 
@@ -356,6 +382,8 @@ impl LaunchOptions {
             }
             self.default_needs = Some(needs);
         }
+        // An explicit `--wait` is kept, `unlimited` included: only a launch
+        // that gave none gets the class default.
         if self.wait.is_none() {
             self.wait = default_wait(class);
         }
@@ -411,7 +439,10 @@ impl LaunchOptions {
             class: self.class,
             default_needs: self.default_needs.clone(),
             pools: self.pools.clone(),
-            wait_secs: self.wait.map(|wait| wait.as_secs_f64()),
+            wait_secs: self
+                .wait
+                .filter(|wait| *wait != UNLIMITED_WAIT)
+                .map(|wait| wait.as_secs_f64()),
             failure_policy: self.failure_policy.map(|p| policy_str(p).to_string()),
             code_identity: crate::framework::code_identity::current_digest()
                 .iter()
@@ -424,6 +455,7 @@ impl LaunchOptions {
             host: crate::host_identity::hostname(),
             ticket: self.ticket_meta.clone(),
             retain_secs: self.retain.map(|retain| retain.as_secs()),
+            wait_unlimited: self.wait == Some(UNLIMITED_WAIT),
         }
     }
 
@@ -443,11 +475,14 @@ impl LaunchOptions {
             class: record.class,
             default_needs: record.default_needs,
             pools: record.pools,
-            wait: record
-                .wait_secs
-                .map(Duration::try_from_secs_f64)
-                .transpose()
-                .map_err(|e| anyhow!("launch record wait: {e}"))?,
+            wait: match record.wait_unlimited {
+                true => Some(UNLIMITED_WAIT),
+                false => record
+                    .wait_secs
+                    .map(Duration::try_from_secs_f64)
+                    .transpose()
+                    .map_err(|e| anyhow!("launch record wait: {e}"))?,
+            },
             ticket_meta: record.ticket,
             retain: record.retain_secs.map(Duration::from_secs),
             ..Self::default()

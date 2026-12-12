@@ -1212,6 +1212,14 @@ arm's unverified checkpoint when the experiment's `use_policy` says so.
 
 ### EX-launch
 
+| Item | Role |
+|---|---|
+| `exp::unit::{spawn_driver, SpawnResult}` | Start a trial's driver as a transient user unit in its class's slice: `Spawned {unit}` or, for a live one, `AlreadyLive {unit}` |
+| `exp::unit::driver_unit_name` | `blut-trial-<exp8>-<trial>`, sanitised and capped |
+| `exp::unit::{linger_enabled, user_bus_available}` | Whether lingering is on (a file check) and the user manager answers |
+| `exp::unit::{SYSTEMD_RUN_ENV, UNIT_PREFIX}` | `BLUT_SYSTEMD_RUN`; `blut-trial-` |
+| `blut plan run\|run --wait unlimited` | Wait for host admission without limit; recorded as `wait_unlimited` in `launch.json` |
+
 ### EX-notify
 
 ### EX-budget
