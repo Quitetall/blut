@@ -606,10 +606,13 @@ mod tests {
     /// The `[protect]` the golden plans.
     const BROKER: &str = include_str!("../../tests/fixtures/host_setup/broker.toml");
     /// `render(plan(..))` of the measured host.
+    #[cfg(target_os = "linux")]
     const GOLDEN: &str = include_str!("../../tests/fixtures/host_setup/plan.txt");
     /// The sha256 of [`GOLDEN`]: it cannot change unnoticed.
+    #[cfg(target_os = "linux")]
     const GOLDEN_SHA256: &str = "8439576d3905baef9b93e6b93a011cf42c2a494eed33522d004654a6cc98386f";
     /// The plan's own sha256 for the measured host.
+    #[cfg(target_os = "linux")]
     const PLAN_SHA256: &str = "d109481a52e06a4e8149a2f78234509702efc666ecdd30c191debdc72eb341e7";
 
     const UNIT_DIR: &str = "/home/owner/.config/systemd/user";
