@@ -12,7 +12,7 @@
 //!
 //! A live run against the user's systemd is not here: it is the package's
 //! host verification, and needs `BLUT_REQUIRE_SYSTEMD_LIVE=1`.
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};

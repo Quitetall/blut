@@ -21,15 +21,19 @@
 //! `--version` decides how variables are passed and whether `$` is escaped,
 //! as for node units. Nothing here enables lingering.
 
+#[cfg(target_os = "linux")]
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::bail;
+#[cfg(target_os = "linux")]
+use anyhow::{Context, anyhow};
 use blut_types::admission::QueueClass;
 use sha2::{Digest, Sha256};
 
+#[cfg(target_os = "linux")]
 use crate::containment::systemd::{EXPAND_ENVIRONMENT_SINCE, SETENV_BY_NAME_SINCE, escape_dollars};
 
 // Unix only: the scheduler lock and stores are pinned through XDG variables,
@@ -50,6 +54,7 @@ const TRIAL_PART_MAX: usize = 64;
 /// How long `systemd-run` and `systemctl` may take to answer.
 const COMMAND_WAIT: Duration = Duration::from_secs(30);
 
+#[cfg(target_os = "linux")]
 /// Variables a driver gets when its caller has them, in this order.
 const FORWARDED: &[&str] = &[
     "PATH",
@@ -71,13 +76,16 @@ const FORWARDED: &[&str] = &[
     "BLUT_COOKBOOKS_FILE",
 ];
 
+#[cfg(target_os = "linux")]
 /// Forwarded by prefix, after [`FORWARDED`]: every `LAMU_CACHE_*`, sorted.
 const FORWARDED_PREFIX: &str = "LAMU_CACHE_";
 
+#[cfg(target_os = "linux")]
 /// Never forwarded: a trial is always top-level, so it must not look nested
 /// under the lease of whatever started it (S4-nest's markers).
 const NEVER_FORWARDED: &[&str] = &["BLUT_PARENT_LEASE", "BLUT_PARENT_JOB"];
 
+#[cfg(target_os = "linux")]
 /// Names ending in one of these hold credentials and are never forwarded.
 const SECRET_ENDINGS: &[&str] = &["_TOKEN", "_KEY", "_SECRET"];
 
@@ -111,6 +119,28 @@ pub fn spawn_driver(
 ) -> anyhow::Result<SpawnResult> {
     check_id("experiment", exp)?;
     check_id("trial", trial_id)?;
+    spawn_unit(exp, trial_id, attempts, class)
+}
+
+/// [`spawn_driver`] off Linux: there is no user systemd to start it.
+#[cfg(not(target_os = "linux"))]
+fn spawn_unit(
+    _exp: &str,
+    trial_id: &str,
+    _attempts: u32,
+    _class: QueueClass,
+) -> anyhow::Result<SpawnResult> {
+    bail!("the driver of trial {trial_id} runs as a systemd user unit, which needs Linux")
+}
+
+/// [`spawn_driver`] past its checks.
+#[cfg(target_os = "linux")]
+fn spawn_unit(
+    exp: &str,
+    trial_id: &str,
+    attempts: u32,
+    class: QueueClass,
+) -> anyhow::Result<SpawnResult> {
     let unit = driver_unit_name(exp, trial_id);
     if unit_is_live(&unit)? {
         return Ok(SpawnResult::AlreadyLive { unit });
@@ -206,6 +236,7 @@ pub fn user_bus_available() -> bool {
     run_bounded(cmd).is_ok_and(|out| out.status.success())
 }
 
+#[cfg(target_os = "linux")]
 /// One driver unit's `systemd-run` arguments.
 struct DriverUnit<'a> {
     unit: &'a str,
@@ -220,6 +251,7 @@ struct DriverUnit<'a> {
     version: Option<u32>,
 }
 
+#[cfg(target_os = "linux")]
 impl DriverUnit<'_> {
     fn argv(&self) -> Vec<OsString> {
         let by_name = self.version.is_some_and(|v| v >= SETENV_BY_NAME_SINCE);
@@ -281,6 +313,7 @@ impl DriverUnit<'_> {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// The variables of `vars` a driver gets, in [`FORWARDED`] order and then the
 /// `LAMU_CACHE_*` names sorted.
 fn forwarded_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(String, OsString)> {
@@ -306,6 +339,7 @@ fn forwarded_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Strin
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 /// Whether `name` may reach a driver at all.
 fn may_forward(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -321,6 +355,7 @@ fn check_id(what: &str, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 /// Whether `unit` (without `.service`) is active, activating (between
 /// restarts too), reloading or deactivating.
 fn unit_is_live(unit: &str) -> anyhow::Result<bool> {
@@ -343,6 +378,7 @@ fn unit_is_live(unit: &str) -> anyhow::Result<bool> {
     ))
 }
 
+#[cfg(target_os = "linux")]
 /// `$BLUT_SYSTEMD_RUN` when set and not empty, else `systemd-run`.
 fn systemd_run_program() -> OsString {
     std::env::var_os(SYSTEMD_RUN_ENV)
@@ -350,6 +386,7 @@ fn systemd_run_program() -> OsString {
         .unwrap_or_else(|| "systemd-run".into())
 }
 
+#[cfg(target_os = "linux")]
 /// The release of `program` (`systemd 256 (256.1-1-arch)` → 256), `None`
 /// when it cannot be run or read. Not cached: the program may change.
 fn systemd_run_version_of(program: &OsStr) -> Option<u32> {
@@ -441,6 +478,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn credentials_and_parent_markers_are_never_forwarded() {
         let vars = [
