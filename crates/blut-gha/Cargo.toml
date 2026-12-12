@@ -2,8 +2,9 @@
 # blut-gha (#140) — the GitHub Actions SIDECAR. A timer oneshot
 # (`blut-gha poll --once`) that watches the served repositories' queued jobs
 # through a GitHub App installation token and decides which runner tickets the
-# local queue should hold. This package is SHADOW MODE only: it records the
-# decisions and starts nothing. No HTTP server, no daemon.
+# local queue should hold. A repository in shadow mode only records the
+# decisions; one in live mode gets tickets filed as `blut run` drivers and
+# just-in-time runners (S4-gha-live). No HTTP server, no daemon.
 # Standalone workspace: the engine never links it, and it links only the
 # blut-types keystone. Its Cargo.lock is audited by scripts/dependency_policy.sh
 # like every other committed lockfile.
@@ -16,7 +17,7 @@ edition = "2024"
 rust-version = "1.100"
 authors = ["Brian Lam"]
 license = "AGPL-3.0-or-later"
-description = "BLUT GitHub Actions sidecar — just-in-time runner tickets for private repositories, shadow mode."
+description = "BLUT GitHub Actions sidecar — just-in-time runners for private repositories, admitted through the BLUT queue."
 repository = "https://github.com/Quitetall/blut"
 publish = false
 
