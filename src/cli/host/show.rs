@@ -6,12 +6,18 @@
 //! the IO schedulers, the transient units in `app.slice`, the blut builds
 //! deciding in the host ledger and the engine-linked binaries, then the
 //! findings. It exits 1 when any finding is an error.
+//!
+//! When `blut host setup --apply` has written drop-ins, each is compared
+//! with the sha256 its manifest recorded: a file edited or deleted since is
+//! an error (`setup.drift`, `setup.missing`), so a gate on `host show` fails
+//! until it is re-applied or undone (S1c-host-setup).
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cli::exit::CliExit;
-use crate::host_setup::probe::{self, HostProbe, Report, Severity};
+use crate::host_setup::apply;
+use crate::host_setup::probe::{self, Finding, HostProbe, Report, Severity};
 
 /// Arguments of `blut host show`.
 #[derive(clap::Args, Debug)]
@@ -22,13 +28,30 @@ pub(crate) struct ShowArgs {
 }
 
 pub(crate) async fn run(_reg: &crate::framework::Registry, args: ShowArgs) -> anyhow::Result<()> {
+    // Boxed, as `host setup` is: the probe's future would otherwise grow
+    // every CLI future that can reach this arm.
+    Box::pin(run_boxed(args)).await
+}
+
+async fn run_boxed(args: ShowArgs) -> anyhow::Result<()> {
     let mut inputs = probe::ProbeInputs::host();
     // A test seam (docs/HOST_SCHEDULING.md, "Test seams"): `host show` is a
     // read-only CLI entry, so it may read /sys from elsewhere.
     if let Some(root) = std::env::var_os("BLUT_SYSFS_ROOT").filter(|v| !v.is_empty()) {
         inputs = inputs.with_sysfs_root(PathBuf::from(root));
     }
-    let report = Report::of(probe::collect(&inputs).await);
+    let mut report = Report::of(probe::collect(&inputs).await);
+    match super::setup::host_paths() {
+        Ok(host) => report
+            .findings
+            .extend(setup_findings(&host.manifest_path())),
+        Err(e) => report.findings.push(Finding {
+            id: "setup.unreadable".into(),
+            severity: Severity::Warn,
+            message: "whether `blut host setup` drop-ins drifted is unknown".into(),
+            evidence: vec![e.to_string()],
+        }),
+    }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -44,6 +67,92 @@ pub(crate) async fn run(_reg: &crate::framework::Registry, args: ShowArgs) -> an
             ),
         )),
     }
+}
+
+/// The drop-ins `blut host setup` recorded in `manifest`, against the disk:
+/// nothing without a manifest, an error for each file edited or deleted
+/// since it was written.
+pub(crate) fn setup_findings(manifest: &Path) -> Vec<Finding> {
+    let read = format!("{}", manifest.display());
+    let m = match apply::read_manifest(manifest) {
+        Ok(None) => return Vec::new(),
+        Ok(Some(m)) => m,
+        Err(e) => {
+            return vec![Finding {
+                id: "setup.unreadable".into(),
+                severity: Severity::Warn,
+                message: "the host-setup manifest cannot be read: whether its drop-ins drifted is unknown".into(),
+                evidence: vec![format!("{e:#}")],
+            }];
+        }
+    };
+    let mut out = Vec::new();
+    let mut unchanged = Vec::new();
+    for d in apply::drift(&m) {
+        let recorded = format!("{read}: {} sha256 {}", d.path.display(), d.recorded);
+        let (id, severity, message) = match d.state {
+            "match" => {
+                unchanged.push(d.path.display().to_string());
+                continue;
+            }
+            "edited" => (
+                "setup.drift",
+                Severity::Error,
+                format!(
+                    "{} ({}) was edited after `blut host setup` wrote it: [protect] no longer describes this host. `blut host setup` shows the diff; --apply restores it, --undo keeps the edit",
+                    d.path.display(),
+                    d.unit
+                ),
+            ),
+            "missing" => (
+                "setup.missing",
+                Severity::Error,
+                format!(
+                    "{} ({}) was deleted after `blut host setup` wrote it: `blut host setup --apply` writes it again",
+                    d.path.display(),
+                    d.unit
+                ),
+            ),
+            _ => (
+                "setup.unreadable",
+                Severity::Warn,
+                format!(
+                    "{} ({}) cannot be read: whether it drifted is unknown",
+                    d.path.display(),
+                    d.unit
+                ),
+            ),
+        };
+        let mut evidence = vec![recorded];
+        evidence.push(match &d.found {
+            Some(found) if d.state == "edited" => format!("{}: sha256 {found}", d.path.display()),
+            Some(why) => format!("{}: {why}", d.path.display()),
+            None => format!("{}: no such file", d.path.display()),
+        });
+        out.push(Finding {
+            id: id.into(),
+            severity,
+            message,
+            evidence,
+        });
+    }
+    if !unchanged.is_empty() {
+        out.push(Finding {
+            id: "setup.applied".into(),
+            severity: Severity::Info,
+            message: format!(
+                "{} drop-in{} written by `blut host setup` (plan sha256:{}) unchanged",
+                unchanged.len(),
+                if unchanged.len() == 1 { "" } else { "s" },
+                m.plan_sha256
+            ),
+            evidence: unchanged
+                .iter()
+                .map(|p| format!("{p}: sha256 as recorded"))
+                .collect(),
+        });
+    }
+    out
 }
 
 /// `-` for a property that is unset or unread.
