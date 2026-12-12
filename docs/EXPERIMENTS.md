@@ -1338,7 +1338,111 @@ To be written by EX-model-cli.
 
 ### EX-champion-ops: champion policy
 
-To be written by EX-champion-ops.
+Who moves `@champion`, and when. Every move goes through the registry
+(`promote_champion` or `rollback_champion`, EX-alias-core), which is the record
+of truth (D2). Right after it, `exp::reconcile::record_moves` appends the
+move's `ChampionChanged` under the ledger's lock, once per
+`(tenant, model, registry_seq)`, together with any earlier row the ledger lacks,
+so the ledger lists the moves in registry order. No path appends
+`Record::Promoted` (D11).
+
+**Moves** (`exp::champion`):
+
+| Function | Decider | When |
+|---|---|---|
+| `apply_policy(verdict)` | `Auto` | policy `auto` and a promote verdict; `approve` gives `AwaitingApproval`; a control arm, or any other verdict, `NoAction` |
+| `promote_manual(exp, arm, reason, actor, override)` | `Approved`, or `Override` | a promote verdict; `--override` for a reject or indeterminate one; never a verdict that is not comparable (exit 3), never a control arm |
+| `bootstrap(exp, ref, scorecard, actor, reason)` | `Bootstrap` | no champion yet |
+| `repin(exp, scorecard, actor, reason)` | `Repin` | the champion's own checkpoint, scored on the suite as it is now |
+| `rollback(exp, actor, reason)` | `Rollback` | one step back; warns when the restored pins are on another suite than the one declared now |
+| `reject(exp, arm, reason, actor)` | | appends `ArmDisposition{Rejected}` with the verdict as `reference`; the arm's aliases stay (D5) |
+
+- A verdict promotes the arm's first declared seed (D3): the challenger
+  scorecard whose subject has seed index 0, else `arm.<arm>`.
+- The expectation is the champion the verdict was judged against: its
+  `champion_model_id`, and the pins of the newest `ChampionChanged` to it
+  before the verdict's line. A champion that moved since gives `StaleVerdict`,
+  and `exp promote` says to recompute (`blut exp verdict <exp> <arm>
+  --recompute`).
+- `apply_policy` is idempotent: when the registry trail already holds a
+  promotion with the verdict's id, it returns that move and writes nothing.
+  `promote_manual` of the checkpoint that is champion already changes nothing.
+- When an operator puts `champion` in `$BLUT_MODEL_GOVERNED_ALIASES`, every
+  promotion runs `$BLUT_MODEL_GATE_CMD` first, for at most 300 s and before the
+  registry is opened. Its change id is the verdict id, or the scorecard id for
+  a bootstrap or repin.
+- `reject` needs an `ArmCreated`; an arm that was never submitted, or one
+  without a verdict, is refused with `use blut exp arm kill <exp> <arm>`.
+
+**The first champion.** `resolve_model_ref` takes a bare hash, `job:<id>` (the
+lineage output of the experiment's `model_stage`, else the job's last output)
+or `model://<name>@<alias>`. A checkpoint belongs to one model name, so a
+`model://other@x` of another name resolves through its origin job to that job's
+lineage `ArtifactContentId`. When that is the same hash as `other`'s, it is
+refused with `register under <model> by passing job:<id>`; without an origin
+job it is refused too. `bootstrap` registers an unregistered hash under the
+experiment's model name, records the job's origin, and claims the name when
+the experiment has not (with its `ModelClaimed`). A champion set by bare hash
+has no origin job, so `exp champion show` says it cannot be replicated.
+
+**Reconcile** (`exp::reconcile::reconcile(exp | all)`), safe to run again:
+
+- (a) a `ChampionChanged` for each champion trail row without one. The cause
+  follows the evidence's decider (`Bootstrap` → `Set`, `Auto` and `Approved` →
+  `Promote`, `Override`, `Repin`); a `rollback` row with an actor is `Rollback`;
+  a row with no evidence otherwise was written by an older binary or a plain
+  promote, and is `External` with decider `None` (D2). Evidence this binary
+  cannot read is an error, never `External`.
+- (b) the newest train job of each trial that ended `completed` and whose
+  checkpoint has no origin is registered, as `exp::aliases::on_train_end`
+  would have done. An older job never takes an alias back.
+
+`exp reconcile` runs it; `exp promote`, `exp rollback` and `exp champion show`
+run it first; EX-driver runs it at start. `exp board` does not: it only reads.
+Without a `registry.db` it does nothing and creates nothing.
+
+**Cache protection** (`exp::retention`). `blut cache prune` keeps:
+
+- checkpoints: `champion_stack_hashes` and the `arm.<arm>` checkpoint of every
+  open arm (no Killed, Parked, Rejected or Withdrawn disposition after its last
+  Revived, and no Reject verdict since). Other seeds stay prunable until 0.5's
+  `exp gc`, so a disk is not filled by protected arms;
+- code snapshots: the arm code (`target.code`, the node's `code` and its
+  model's `code`) behind every hash on a champion stack (through its origin's
+  arm and config), of every open arm and of every queued or live trial; the
+  suite's `suite_pins.code` of the newest declaration and of the declaration
+  each queued or live trial was queued on; and every installed cookbook. A
+  `cookbooks.json` that cannot be read stops the prune before anything is
+  deleted.
+
+The registry is opened read-only for this; without one nothing is protected.
+
+**CLI** (hidden, D8; each takes `--json` and `--tenant`):
+
+```text
+blut exp use <exp> [<arm>] [--seed N] [--path]
+blut exp promote <exp> <arm> --reason WHY [--override]
+blut exp reject <exp> <arm> --reason WHY
+blut exp rollback <exp> --reason WHY
+blut exp reconcile [<exp>]
+blut exp card <exp> [<arm>] [--seed N]
+blut exp champion show <exp>
+```
+
+`exp use` prints the `model://` and `model-path://` URIs, the hash, the status
+(`exp::aliases::model_status`), the location and host of the checkpoint, and,
+when it is on this host, its path (`commands::node::output::model_path`). For a
+script's model, whose folder holds `blut-node.json`, it also prints the code
+snapshot's tree, the interpreter and one shell line that loads the model with
+its recorded loader and no BLUT. Until SA-snapshot lands, the tree and the
+interpreter are reported as unavailable and the line holds `<code>`.
+
+`exp card` is `LineageDb::model_card` of the checkpoint, through the job of its
+origin (`model_origins.job_id`), with `CardExperiment`: arm, seed, its
+scorecard on the declared suite and the verdicts on its arm. The section
+changes `card_hash`; `pointers` (every alias on the checkpoint) does not. A
+checkpoint with no arm and seed gets no section, and a restricted tenant's
+card is never exported. `blut lineage card` is unchanged.
 
 ### EX-trial: trial plans
 

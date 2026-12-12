@@ -290,7 +290,7 @@ Status: planned
 
 Promotion by policy or by approval, rollback, and protection of champion checkpoints from cache pruning.
 
-Status: planned
+Status: landed (`exp::champion`, `exp::reconcile`, `exp::retention`, hidden `exp use|promote|reject|rollback|reconcile|card` and `exp champion show`); the driver that applies the policy after each verdict comes with EX-driver, and `champion set` with EX-submit.
 
 ### EX-trial
 
