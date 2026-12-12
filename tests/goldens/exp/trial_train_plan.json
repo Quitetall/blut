@@ -1,0 +1,50 @@
+{
+  "model_node": 1,
+  "plan": {
+    "edges": [
+      [
+        0,
+        1
+      ]
+    ],
+    "name": "toy_train",
+    "nodes": [
+      {
+        "args": {
+          "data": "digits"
+        },
+        "idx": 0,
+        "stage": "toy_prep"
+      },
+      {
+        "args": {
+          "data": "digits",
+          "opt": {
+            "lr": 0.001
+          },
+          "run": "conv-s3-749aa435",
+          "seed": 3,
+          "width": 32
+        },
+        "idx": 1,
+        "needs": "cpu=0,ram=0,gpu=1",
+        "stage": "toy_fit",
+        "timeout_secs": 7200
+      }
+    ]
+  },
+  "workloads": [
+    {
+      "gpu_count": 0,
+      "node_idx": 0,
+      "timeout_secs": null,
+      "workload": "toy_prep"
+    },
+    {
+      "gpu_count": 1,
+      "node_idx": 1,
+      "timeout_secs": 7200,
+      "workload": "toy_fit"
+    }
+  ]
+}
