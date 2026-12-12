@@ -1799,7 +1799,140 @@ To be written by CF-manifest.
 
 ### SA-snapshot: snapshots
 
-To be written by SA-snapshot.
+`snapshot::*` is the one path that reads a project folder into the store
+(`paths::code_store_dir()`, `$BLUT_CODE_DIR`, else `<data dir>/code`, mode
+0700). The store is never under a cache folder, so a cache insert that writes
+through to `BLUT_REMOTE_CACHE` can never carry source code off the machine.
+Environments are recorded and checked, not frozen.
+
+**Code.** `code::take(root, rules)` copies what git would show: tracked files,
+uncommitted edits and new files, nothing ignored. Git runs as
+`git -c core.fsmonitor=false -c core.hooksPath=/dev/null ls-files -z`, once with
+`--cached` and once with `--others --exclude-standard`, with
+`GIT_OPTIONAL_LOCKS=0`, no `GIT_*` variable of the caller, stdin closed and a
+30 s limit, so a repository's fsmonitor program never runs and the index is
+not written. Deleted files are skipped; a submodule is listed the same way
+inside it; another repository inside the project is refused by name. Outside
+git the folder is walked, skipping `.git`, `.venv`, `venv`, `node_modules`,
+`__pycache__` and `*.pyc`.
+
+- Left out by default: a folder holding `experiment.toml`, `*.md`, `*.ipynb`.
+  Declared data is pinned, not copied: the caller passes its paths in
+  `exclude`.
+- `include` adds ignored files and exempts them from the excludes, the secret
+  rule and the 16 MiB limit (up to 1 GiB). `only` takes exactly the matching
+  files. Patterns: a name without `/` matches at any depth, `*` and `?` stay in
+  one name, `**` crosses folders, a matched folder covers everything in it.
+- Compiled modules (`*.so`, `*.pyd`, `*.dylib`) that Python can import from an
+  `import_roots` folder are copied although git ignores them: those in the
+  folder itself and in packages below it (folders with an `__init__.py`), so
+  build outputs and environments are not.
+- Limits: 16 MiB a file, 256 MiB in total; the error names the five largest
+  files and the `exclude = [...]` line to add.
+- Secrets: an untracked `.env*`, `*.pem`, `*.key`, `id_*` without an extension,
+  `.netrc`, `credentials*.json`, or a file whose head has a PEM private-key line
+  is refused; a tracked one is a warning.
+- A link inside the root is stored as a link; one that leaves it is refused,
+  with the hint to list the path in `data`.
+
+Each file is hashed while it is copied into a temporary folder beside the
+store, then its size and modification time are compared with the source: a
+change is retried once, then refused, naming the file. The id is
+`CodeSnapshot::content_id` of the files; modes are 0644 or 0755. The store holds
+`<hex>/manifest.json` and a read-only `<hex>/tree/`; equal content reuses the
+folder. `CodeSnapshot.origin` holds the commit, branch and dirty flag, for
+display. `code::remote(root)` gives the `origin` remote without credentials,
+for display; CodeOrigin has no field for it.
+
+`open(id)` checks the manifest against the id. `materialize(id, dest)` writes
+into an empty folder with `std::fs::copy` (which shares blocks where the
+filesystem can), then reads each file back against its SHA-256. `diff(a, b)`
+gives added, removed and changed files; a changed text file counts lines added
+and removed, and for a file that is not UTF-8 text `plus` and `minus` are its
+new and old sizes in bytes. `prune_unprotected(keep, older_than)` removes
+snapshots outside `keep` whose manifest was not used (taken, opened or
+materialized) for `older_than`, and leftovers of interrupted copies.
+
+**Environment.** `env::probe(python, root, allow_editable)` runs
+`python -I -c <probe_env.py>` once, with a clean environment, from an empty
+folder, for at most 30 s. The probe uses only `importlib.metadata`, `sys`,
+`sysconfig`, `json`, `re` and `ast`; it imports no package and does not call
+pip. It reports the Python version, the platform tag, and each distribution's
+name (PEP 503 form), version, `direct_url.json`, whether it is editable, and an
+editable package's import folders, from its `.pth` lines or from the `MAPPING`
+in setuptools' `__editable___*_finder.py` (read with `ast.literal_eval`).
+
+- An editable package whose folders lie outside the project is refused unless
+  `allow_editable` names it; then a digest of its files is its
+  `PackageRef.source`.
+- A package installed from a local path as a copy (`file://` and not editable,
+  or editable without a `.pth` or finder) gets as `source` a digest of the
+  sizes and SHA-256 values of its RECORD files, recomputed from the files, so a
+  rebuild at the same version is another environment.
+- Records go to `<store>/env/<hex>.json`. `python_paths` lists every interpreter
+  probed with this id, as given (a venv's `bin/python` is not resolved through
+  its link); `interpreter(id)` returns one that still exists. `lock_sha256` is
+  the first of `uv.lock`, `pylock.toml`, `poetry.lock`, `pdm.lock` and
+  `Pipfile.lock` in the root.
+
+`import_roots(env, root)` is `.`, `src` when it exists, then the editable
+folders inside the root, relative to it, in package order. They go on
+PYTHONPATH in that order; with `.` and `src` alone, a nested editable package
+still comes from the live tree.
+
+`verify(id)` probes again. `changed` holds a package that has another version
+(`torch 2.9.0 -> 2.10.0`), other files at the same version
+(`eps 0.1.0 -> 0.1.0 (its files changed)`) or is gone
+(`gamma 0.3.0 -> (removed)`), and a changed Python or platform; `added` holds new
+packages. Callers refuse only for `changed`.
+
+`lock_differences(env, lock)` reads `uv.lock` as TOML and lists installed
+packages whose version is none of the locked versions of that name. Packages
+missing from either side are ignored; other lock files give nothing. No `uv`
+process runs. It is information, never an error.
+
+The probe runs with BLUT's process limits (30 s, a clean environment) but not
+inside the host's containment backend: it is one short interpreter start that
+imports nothing.
+
+**Data.** `data::pin(root, path)` takes a path relative to the root, absolute,
+or starting with `~/` (kept expanded). A file's digest is its SHA-256; a
+folder's is the SHA-256 of `<path>\t<sha256>\n` per file, sorted by path, links
+to folders not followed. Digests are cached in `<store>/data.json` by path,
+size, modification time in nanoseconds and inode, so an unchanged file is not
+read again; hashing more than 1 GiB prints progress. `locate(root, pin)`
+rehashes when the stat changed and fails as
+`data/train.npz changed since this arm was submitted`.
+
+**Reading a script.** `script::read(python, file)` runs `read_script.py` as
+`python -I -c`, from an empty folder; it parses with `ast` and never imports or
+runs the file.
+
+- `args`: literal `add_argument` calls with name, type, default, choices and
+  help. `store_true`, `store_false` and `BooleanOptionalAction` are `bool` (the
+  last two with `off`); `nargs` `*`, `+` or a number is `list`. `--seed`, the
+  output folder (`out`, `output`, `out_dir`, `output_dir`, `outdir`,
+  `save_dir`) and arguments whose default names an existing path are not in
+  `args`: the last are in `path_args`, and all are in `flags`, which lists every
+  option as written.
+- `unreadable`: positionals, `append`, `count` and other actions, computed
+  defaults, a non-text default without `type=`, with the line.
+- `functions` (top level), `main_guard`, `mentions_seed`, `path_literals`
+  (other strings naming an existing path, docstrings aside) and `fetches`
+  (`load_dataset`, `from_pretrained`, `hf_hub_download`, `snapshot_download`,
+  `urlretrieve`, and any call with `download=True`). Relative paths are taken
+  from the script's folder.
+
+`script::import_closure(python, root, file, roots)` follows absolute and
+relative imports at any depth of a file, through the import folders, to files
+inside the project: each module, the `__init__.py` of its parent packages and
+compiled modules. Imports under a top-level `__main__` guard are left out, so
+the closure of DESIGN.md's `score.py` is `score.py` alone. `importlib` calls
+are not followed.
+
+The tests are unit tests beside the module (`src/snapshot/*/tests.rs`), since
+`snapshot` is crate-private, and `tools/test_read_script.py`. The embedded
+Python is Apache-2.0, stdlib-only, and runs on Python 3.10 or newer.
 
 ### SA-node: node stages
 
