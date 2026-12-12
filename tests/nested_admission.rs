@@ -818,8 +818,8 @@ fn pausing_and_cancelling_the_parent_reaches_its_nested_jobs() {
             .collect()
     };
 
-    // `blut pause` calls `pause_job_report`, which does not cascade yet;
-    // `pause_job` is the cascade FND wired.
+    // `pause_job` is the cascade FND wired (the TUI's pause); the
+    // `blut pause` CLI cascade comes with SCH-FND-3.
     blut::pause::pause_job(&parent, None, None).expect("pause");
     assert_eq!(flagged("frozen"), [true, true, true, false]);
     for job in [&parent, &child, &killed] {

@@ -1110,12 +1110,13 @@ ledger's, so its launches are top-level and say so once each. EX trials
   file, and on its `QueueEntry` (`broker::ledger::queue_entries`);
 - `--freezable` is refused (exit 2).
 
-The ledger counts a nested entry's pools only, so nothing is counted twice:
-the ledger's leases and the running nodes of `blut queue status` add up to
-the parent's needs plus the child's pool slots, and a nested lease adds
-nothing to the presence envelope (a nested ticket is never presence-held
-either). Pools are counted as usual, legacy slot files flocked outside the
-ledger included, so a nested launch waits for a `heavy` slot like any other.
+The ledger counts a nested entry's pools only, even when its stage declares
+its own cpu or ram (SCH-FND-2), so nothing is counted twice: the ledger's
+leases and the running nodes of `blut queue status` add up to the parent's
+needs plus the child's pool slots, and a nested lease adds nothing to the
+presence envelope (a nested ticket is never presence-held either). Pools are
+counted as usual, legacy slot files flocked outside the ledger included, so a
+nested launch waits for a `heavy` slot like any other.
 
 **The boundary.** The nested launch's units are siblings of the parent's in
 the same slice, not units inside the parent's cgroup. Only the nested blut
@@ -1131,17 +1132,10 @@ this boot whose parent is a node of `job`, in the order they were filed.
   driver was SIGKILLed but whose unit still runs is a child too, and its unit
   is stopped.
 - Pausing a whole job through `pause::pause_job` (the TUI's pause) pauses
-  each child as well, one level down. `blut pause JOB` does not reach the
-  children yet: it calls `pause_job_report` (a foundation follow-up). Pausing
-  one node and unpausing never reach the children: unpause each nested job
-  itself.
+  each child as well, one level down; pausing one node does not. The
+  `blut pause` and `blut unpause` CLI cascade comes with SCH-FND-3.
 - S2c-tick-freeze reads `children_of` to never freeze a job with children,
   and FND refuses `--freezable` under a parent lease.
-
-**Not covered.** A nested plan whose stage declares its own cpu or ram (not
-through `--needs`) keeps them on its ticket, and admission still checks them
-against the capacity, so it waits for its own parent. Nest `blut run --needs`
-and `--pool` launches, as the shims do.
 
 Tests: `tests/nested_admission.rs` (a real nested `blut run` under a parent
 holding the whole capacity, stale markers, the presence envelope, legacy slot
