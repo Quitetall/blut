@@ -440,7 +440,7 @@ configuration.
 - **S1c-host-setup** `blut host setup` and `[protect]`. Status: planned
 - **S2a-readings-rules** Session, logind and PSI readings; rules by needs. Status: landed, hidden.
 - **S2b-presence-state** Presence and its admission envelope. Status: landed; nothing writes `presence.json` until S2c-tick-freeze, so presence reads as unknown (the present profile) unless overridden.
-- **S2c-tick-freeze** The presence tick: opt-in freezing. Status: planned
+- **S2c-tick-freeze** The presence tick: opt-in freezing. Status: landed, hidden; nothing is frozen unless `[presence.freeze] classes = ["batch"]` and the node was launched with `--freezable`.
 - **S3-sched** Per-node estimates and critical paths, frozen on each ticket and lease. Status: landed; no policy orders by them yet.
 - **S3-wspt-cp** The `wspt` and `critical_path` policies. Status: landed, hidden.
 - **S3-pack** The `pack` policy. Status: landed, hidden.

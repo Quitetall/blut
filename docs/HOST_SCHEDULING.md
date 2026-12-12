@@ -660,6 +660,109 @@ reason = "batch work runs only while the screen is locked"
 
 <!-- S2c-tick-freeze:begin -->
 ### S2c-tick-freeze
+
+The presence tick: HTCondor's `SUSPEND` and `CONTINUE`, limited to what owner
+decision 1 allows. Each tick reads the readings, runs S2b's `step`, writes
+`presence.json`, thaws, and then freezes at most one node. Nothing is ever
+stopped, killed or re-filed (no `PREEMPT`), and a person's pause is never
+thawed. With `[presence.freeze] classes` empty (the default) nothing is
+frozen; with no `[presence]` the tick does nothing, except thaw presence
+freezes left from before it was turned off.
+
+**Tick sources.** There is no daemon.
+
+- Each launch on the ledger runs an in-process ticker (`ticker_guard`) while
+  `[presence]` is configured: it ticks at once and then every `tick_secs`, on
+  live readings only (never on a test seam, even when one is set).
+- `blut queue tick [--dry-run] [--json]` (hidden) runs one tick, from the
+  backstop timer. It is the only tick that honours the test seams; a state
+  read through one is written with `source = "seam"`. `--json` prints
+  `blut.queue-tick/v1`: `skipped`, `state`, `want_freeze`, `want_thaw`,
+  `frozen[]`, `thawed[]`, `would_freeze` (dry run), `no_victim`, `errors`.
+- `blut queue install-tick` (hidden) prints `blut-presence.service` and
+  `blut-presence.timer` (every 10 s, the default `tick_secs`;
+  `contrib/systemd/` holds the same files); `--apply` writes them into
+  `$XDG_CONFIG_HOME/systemd/user/`. It never enables them and never runs
+  `systemctl`; the owner runs
+  `systemctl --user daemon-reload && systemctl --user enable --now blut-presence.timer`.
+
+A tick is single-flight: `presence.lock` is a try-lock (a second tick does
+nothing), and a tick less than half of `tick_secs` after the last one does
+nothing. The whole tick is synchronous, on a blocking thread.
+
+**Victims.** A node is frozen only when all of these hold:
+
+- its lease is class `batch`, and `batch` is in `[presence.freeze] classes`;
+  ci and interactive never are;
+- it was launched with `--freezable` (the lease's metadata);
+- neither its lease nor its `launch.json` needs a pool or a GPU (checked
+  again here, whatever the launch refused);
+- it is not nested under another lease, and no launch runs nested under its
+  job (`nested::children_of`);
+- no live legacy-slot marker: a `<legacy_dir>/held/<job>.<node>.<pid>` file
+  in a configured pool's `legacy_flock_dir` or `$XDG_RUNTIME_DIR/heavy`
+  names a slot file that is locked (tried as `LegacyPool::take` does; a
+  marker that cannot be read counts as live);
+- it runs as systemd units (not inside the BLUT process), on this host, with
+  a live unit, is not paused already, has held its lease for `min_run_secs`,
+  and was not thawed after `max_freeze_secs` within the last
+  `max_freeze_secs`.
+
+Among those, the node whose units used the most CPU since the last sample
+(`systemctl show -p CPUUsageNSec`; the whole count on a first sample) is the
+victim, while fewer than `max_frozen` nodes are frozen for presence and the
+last freeze is `cooldown_secs` old. Only `[presence.pressure]` session CPU
+signals make a freeze wanted; memory and IO pressure never freeze, never
+block a thaw and stop nothing (they only hold new admission, through the
+profiles and the RAM floor). When a freeze is wanted and nothing can be
+frozen, `presence_no_victim` is written once per hot spell (the futility
+guard), with the reason (`none_eligible`, `max_frozen`, `cooldown`,
+`selftest`) and why each node was skipped.
+
+**The freeze** is bounded:
+
+1. pick the victim outside `ledger.lock`;
+2. a freezer self-test must have passed in this boot
+   (`freezer_selftest.json`); otherwise `presence_no_victim` with
+   `reason = "selftest"` (`blut pause` runs one; a tick never does);
+3. `try_lock_ledger(dir, 2 s)`; when it stays held, nothing is frozen this
+   tick;
+4. re-check the victim (still leased, not paused, no nested child, no
+   legacy slot);
+5. `pause_node_with` with origin `presence {resource = "cpu", signal}`, an
+   expiry of now plus `max_freeze_secs`, and `FreezeMode::Once` with 3 s per
+   `systemctl` call;
+6. let the lock go.
+
+One unit per tick, and `ledger.lock` is held for the re-check plus at most
+3 s per call; no process of the victim can be inside it when it freezes. A
+failure (a timeout included) thaws, removes the record, writes
+`presence_freeze` with `rolled_back`, and backs off for a minute (or
+`cooldown_secs`, if longer). The pause record is the one `blut pause`
+writes, so the node's executor reports `StagePaused` and `StageResumed` and
+keeps the frozen time out of its timeouts.
+
+**Thaw** never takes `ledger.lock`, and only touches presence records:
+
+- any record past its expiry (`max_freeze_secs`) is thawed (`overdue`) and
+  that node is not frozen again for another `max_freeze_secs`;
+- away: every presence record, newest first;
+- present with calm session CPU pressure for `calm_ticks` and
+  `continue_idle_secs`: the newest one per tick;
+- `[presence.freeze] classes` empty, or `[presence]` gone: every presence
+  record.
+
+A tick that thawed freezes nothing. Each thaw writes `presence_thaw` with
+its reason; a change of state writes `presence_state`.
+
+**Files** (admission state directory): `presence.lock` (the single-flight
+lock); `presence_tick.json` (`blut.presence-tick/v1`: the last CPU sample per
+unit, the failed-freeze back-off, the refreeze back-offs and the futility
+flag). `presence.json` carries `frozen` and `last_freeze_unix_ms`.
+
+**Recovery.** `blut queue recover` drops presence pause records whose node
+has no live unit (after a reboot, none has) and `presence_tick.json`; a
+person's pause is kept.
 <!-- S2c-tick-freeze:end -->
 
 <!-- S3-sched:begin -->

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Brian Lam
+#
+# Runs blut-presence.service every 10 seconds, the default [presence]
+# tick_secs (docs/HOST_SCHEDULING.md, S2c-tick-freeze). With a larger
+# tick_secs, set OnUnitActiveSec to it. Installing it enables nothing; the
+# owner enables it: systemctl --user enable --now blut-presence.timer
+
+[Unit]
+Description=blut: presence tick every 10 seconds
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=10s
+AccuracySec=2s
+Unit=blut-presence.service
+
+[Install]
+WantedBy=timers.target

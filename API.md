@@ -1394,6 +1394,20 @@ adds to its own block.
 | `blut host presence show [--explain] [--json] [--readings FILE]`, `set present\|away --for DUR [--reason TEXT]`, `clear` | Hidden. `--explain --json` output replays as a readings file; `--for` is required and at most 24h |
 <!-- S2b-presence-state:end -->
 
+<!-- S2c-tick-freeze:begin -->
+### S2c-tick-freeze: the presence tick and opt-in freezing
+
+| Item | Role |
+|---|---|
+| `blut queue tick [--dry-run] [--json]` (hidden) | One presence tick: writes `presence.json`, thaws presence freezes (away, calm, overdue), freezes at most one `--freezable` batch node under hot session CPU pressure (docs/HOST_SCHEDULING.md, S2c-tick-freeze). The only tick that honours the test seams |
+| `blut.queue-tick/v1` | The `--json` schema: `dry_run`, `skipped`, `state`, `why`, `want_freeze`, `want_thaw`, `frozen[]` and `thawed[]` (`job_id`, `node_idx`, `reason`, `units`), `would_freeze`, `no_victim`, `errors` |
+| `blut queue install-tick [--apply]` (hidden) | Prints `blut-presence.service` and `blut-presence.timer`, or writes them into `$XDG_CONFIG_HOME/systemd/user/`; never enables them |
+| `contrib/systemd/blut-presence.{service,timer}` | The same units: a tick every 10 s once the owner enables the timer |
+| `<admission_state_dir>/presence.lock`, `presence_tick.json` (`blut.presence-tick/v1`) | The tick's single-flight lock; its CPU samples and back-offs |
+| `events.jsonl`: `presence_state`, `presence_freeze` (`rolled_back` on failure), `presence_thaw` (`reason`: `away`, `calm`, `overdue`, `off`), `presence_no_victim` (`reason`, `detail`) | What the tick did |
+| Launches on the ledger | Tick in-process every `tick_secs` while `[presence]` is configured, on live readings only |
+<!-- S2c-tick-freeze:end -->
+
 <!-- S5-retention:begin -->
 ### S5-retention: job directory retention
 
