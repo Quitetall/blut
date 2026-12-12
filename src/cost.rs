@@ -136,6 +136,16 @@ pub fn budget_guard(
     }
 }
 
+/// What `gpu_ms` of GPU time costs at `gpu_hour_usd_micros` per GPU-hour,
+/// rounded up to a whole micro-dollar. It saturates at `i64::MAX` micros
+/// rather than wrapping, so a huge projection always reads as over any cap.
+pub fn projected_micros(gpu_ms: u64, gpu_hour_usd_micros: u64) -> Micros {
+    const MS_PER_HOUR: u128 = 3_600_000;
+    let product = u128::from(gpu_ms) * u128::from(gpu_hour_usd_micros);
+    let micros = product.div_ceil(MS_PER_HOUR);
+    Micros(i64::try_from(micros).unwrap_or(i64::MAX))
+}
+
 /// Rows that may be reported to a REMOTE provider surface. Clinical/restricted
 /// tenants are filtered out here, once, so no caller has to remember to do it
 /// (ADR 0061/0096 fail-closed).
