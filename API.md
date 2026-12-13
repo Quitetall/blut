@@ -1322,6 +1322,17 @@ one; a bad name is 400; any method but `GET` is 405.
 
 ### CF-manifest
 
+The cookbook format v0.1 (docs/COOKBOOK_FORMAT.md). Pure functions over files: nothing here starts a process.
+
+| Item | Role |
+|---|---|
+| `cookbooks::manifest::{load, load_checked, parse}` | Read `blut-cookbook.toml` into a `CookbookManifest`; `Loaded {manifest, warnings}`, or `ManifestErrors {file, errors}` listing every problem with its line. `READS` lists the schemas this binary reads |
+| `cookbooks::manifest::{validate_node, DeclSite}` | Every finding about one node declaration; `DeclSite::Experiment` also accepts absolute and `~/` data paths |
+| `cookbooks::manifest::parse_args_table` | An `args` table, full or short form, or every error in it |
+| `cookbooks::argv::{render, Bindings, CALL_STUB}` | The command line of a node declared with `run` or `call` |
+| `cookbooks::argv::shell_line` | That line quoted for a POSIX shell, for display |
+| `cookbooks::schema::args_schema` | The declared arguments as an args schema that `validate_args_against_schema` checks |
+
 ### SA-snapshot
 
 ### SA-node

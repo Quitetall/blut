@@ -1,0 +1,6 @@
+schema = "blut.cookbook/v0.1"
+name = "demo"
+
+[[node]]
+id = "train"
+run = "python train.py --lr 0.1"
