@@ -1,20 +1,86 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
 //! `blut queue tick`: one presence tick now (read presence, freeze or thaw
-//! the `--freezable` nodes). Written by package S2c-tick-freeze.
+//! the `--freezable` nodes; docs/HOST_SCHEDULING.md, S2c-tick-freeze). The
+//! backstop timer (`blut queue install-tick`) runs it. Hidden until release.
+//!
+//! It is the only tick that honours the test seams (`$BLUT_LOGINCTL`,
+//! `$BLUT_PROC_PRESSURE`, `$BLUT_CGROUP_ROOT`): a state it reads through one
+//! is written with `source = "seam"`, which no process without the same
+//! seams believes. The tick itself runs on a blocking thread.
+
+use anyhow::Context as _;
+
+use crate::broker::presence_tick::{self, TickOptions, TickReport};
+use crate::broker::rules::LiveReadings;
 
 /// Arguments of `blut queue tick`.
-#[allow(dead_code)] // read by S2c-tick-freeze
 #[derive(clap::Args, Debug)]
 pub(crate) struct TickArgs {
     /// Say what the tick would do, and do nothing.
     #[arg(long)]
     dry_run: bool,
-    /// Print JSON.
+    /// Print JSON (`blut.queue-tick/v1`).
     #[arg(long)]
     json: bool,
 }
 
-pub(crate) async fn run(_reg: &crate::framework::Registry, _args: TickArgs) -> anyhow::Result<()> {
-    anyhow::bail!("not implemented in this build (S2c-tick-freeze)")
+pub(crate) async fn run(_reg: &crate::framework::Registry, args: TickArgs) -> anyhow::Result<()> {
+    let cfg = crate::config::broker::load()?;
+    let dry_run = args.dry_run;
+    let report = tokio::task::spawn_blocking(move || {
+        let _seams = crate::broker::probe::allow_seams();
+        let readings = LiveReadings::shared();
+        let seams = if readings.seams().is_some() {
+            crate::broker::presence::current_seams()
+        } else {
+            Default::default()
+        };
+        presence_tick::tick(&cfg, &readings, &TickOptions { dry_run, seams })
+    })
+    .await
+    .context("presence tick")??;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", text(&report));
+    }
+    Ok(())
+}
+
+fn text(r: &TickReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let prefix = if r.dry_run { "dry run: " } else { "" };
+    if let Some(why) = &r.skipped {
+        let _ = writeln!(out, "{prefix}tick skipped: {why}");
+    }
+    if let Some(state) = r.state {
+        let _ = writeln!(
+            out,
+            "{prefix}presence {state} ({})",
+            r.why.as_deref().unwrap_or("")
+        );
+        let _ = writeln!(
+            out,
+            "{prefix}want freeze: {}, want thaw: {}",
+            r.want_freeze, r.want_thaw
+        );
+    }
+    for a in &r.thawed {
+        let _ = writeln!(out, "thawed {}/{} ({})", a.job_id, a.node_idx, a.reason);
+    }
+    for a in &r.frozen {
+        let _ = writeln!(out, "froze {}/{} ({})", a.job_id, a.node_idx, a.reason);
+    }
+    if let Some(node) = &r.would_freeze {
+        let _ = writeln!(out, "{prefix}would freeze {node}");
+    }
+    if let Some(why) = &r.no_victim {
+        let _ = writeln!(out, "{prefix}no freeze: {why}");
+    }
+    for e in &r.errors {
+        let _ = writeln!(out, "error: {e}");
+    }
+    out
 }
