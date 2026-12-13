@@ -272,7 +272,7 @@ Status: landed (`exp::scorecard`, `exp::items_store`, `exp::verdict`, hidden `ex
 
 `blut exp arm`: create, compare, check and retire challengers.
 
-Status: planned
+Status: landed (`exp::arms`, `exp::parent`, `exp::diff`, hidden `exp arm new|list|show|diff|check|kill|park|revive|rebase`); script arms wait for SA-script's resolver and scaffold.
 
 ### EX-track-store
 
