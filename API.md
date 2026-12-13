@@ -1224,6 +1224,15 @@ arm's unverified checkpoint when the experiment's `use_policy` says so.
 
 ### EX-budget
 
+| Item | Role |
+|---|---|
+| `exp::budget::{project, NodeEstimateInput, ProjectionRequest, Projection, ProjectionSource}` | A job's expected GPU time: arm p80, preflight estimate × 1.2 (train), champion p80, node history, declared timeouts; `Unknown` only under an unlimited budget |
+| `exp::budget::{BudgetState, check, reserve}` | Spent, live reservations and queued projections of one experiment; the refusal; a `TrialStarted` checked and appended under the ledger lock |
+| `exp::budget::{node_ceiling, Ceiling, CeilingSource, outcome_for_timeout, script_timeout_ms}` | Per-node reservation and hard ceiling in wall-ms; `budget_exhausted` or `timed_out`; a script's default timeout |
+| `exp::budget::{check_usd, UsdContext, BudgetRefusal}` | The money check through `cost::budget_guard`, only with `usd` set; a refusal with its hint |
+| `exp::budget::{gpu_ms_of_job, preflight_estimate_ms, host_history, gpu_ms_limit, gpu_ms_of_wall, wall_ms_ceil, wall_ms_floor, p80}` | GPU time a job used, net of pauses; the unit conversions |
+| `cost::projected_micros` | The price of GPU-ms at a GPU-hour rate, rounded up |
+
 ### EX-stop
 
 ### EX-score
@@ -1402,6 +1411,18 @@ adds to its own block.
 | `HoldKind::Presence` holds `presence.cpu`, `presence.ram`, `presence.gpu` | The ledger's envelope: classes over the profile's caps wait, keeping their place and reserving nothing |
 | `blut host presence show [--explain] [--json] [--readings FILE]`, `set present\|away --for DUR [--reason TEXT]`, `clear` | Hidden. `--explain --json` output replays as a readings file; `--for` is required and at most 24h |
 <!-- S2b-presence-state:end -->
+
+<!-- S3-sim:begin -->
+### S3-sim: queue traces and the simulator
+
+| Item | Role |
+|---|---|
+| `blut_types::trace::{Trace, TraceHeader, CapacityStep, TraceWindow, TraceJob, TraceNode, TraceOutcome, OnFailure}` | A `blut.trace/v1` trace: a header (host, capacity, `capacity_profile`, window, the `[queue]` table as JSON, `history_seed`), then one job per line sorted by `(submit_ms, job_id)`; `Trace::to_jsonl`, `Trace::from_jsonl` |
+| `blut_types::trace::{SimReport, SimRun, TimeStats, WaitGroup, DimUse, SupersedeUse, BackfillUse, StarvationCheck, SimOps}` | The `blut.queue-sim/v1` report: one run per policy, with waits per class and project, flow, makespan, resource-hours, utilisation (overall and during backlog), stranded capacity, supersede, backfill and overruns, Jain's index, the starvation check, the error against recorded admissions, the simulator's counts and a sha256 schedule digest |
+| `blut queue simulate --trace FILE [--policy P \| --compare P,Q \| --config broker.toml] [--estimates causal\|oracle\|none] [--poll-ms MS] [--json] [--out FILE] [--schedule FILE]` (hidden) | Replays a trace through the ledger's own `queue_policy::decide`; `--schedule` writes every node's filing, admission and end |
+| `blut queue trace export [--since T] [--until T] [--capacity SPEC] [--out FILE]` (hidden) | The jobs directory, `events.jsonl` and `durations.jsonl` as one trace; times are unix ms or RFC 3339. Read-only |
+| `events.jsonl` `file` and `withdraw` records | On (`broker::trace::RECORD_FILE_EVENTS`): one `file` record per ticket filed (with its class and ticket metadata), one `withdraw` per ticket withdrawn unadmitted |
+<!-- S3-sim:end -->
 
 <!-- S5-retention:begin -->
 ### S5-retention: job directory retention

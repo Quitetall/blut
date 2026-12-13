@@ -767,7 +767,7 @@ jobs:
         # arrived, and the suites it names never executed in CI at all.
         # `-m unittest` runs the same tests with nothing to install.
         working-directory: tools
-        run: python -m unittest -v test_scope_guard test_check_blut_release_state test_check_blut_i4_evidence test_bench_regression_gate test_responsiveness_report test_responsiveness_load
+        run: python -m unittest -v test_scope_guard test_check_blut_release_state test_check_blut_i4_evidence test_bench_regression_gate test_responsiveness_report test_responsiveness_load test_read_script
       - name: Responsiveness probe smoke
         # S6-harness (docs/HOST_SCHEDULING.md): the probe runs 2 s and must
         # print a JSONL line a second with every schema field. No threshold:

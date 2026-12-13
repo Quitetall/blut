@@ -1246,6 +1246,88 @@ follow-up).
 
 <!-- S3-sim:begin -->
 ### S3-sim
+
+A trace-replay simulator, the acceptance harness for every objective. Both
+commands are hidden and read-only.
+
+**Traces.** `blut queue trace export [--since T] [--until T] [--capacity
+SPEC] [--out FILE]` writes `blut.trace/v1` (`blut_types::trace`): a header
+(host, capacity, `capacity_profile` steps, window, the `[queue]` table as
+JSON, and a `history_seed` of the `durations.jsonl` samples that ended before
+the window), then one job per line sorted by `(submit_ms, job_id)`. A job
+carries its class, ticket metadata, repository, failure policy and nodes; a
+node its workload, needs, predecessors, duration (from admission, else
+begin, to end, less paused time), timeout, outcome, and the recorded
+admission, wait and paused time. A job arrives at its first `file` record in
+`events.jsonl`, else its first `stage_begin`, else the time its id encodes;
+the `file` record's class and metadata win over `launch.json`. The ledger
+now writes `file` and `withdraw` records
+(`broker::trace::RECORD_FILE_EVENTS`). A trace does not yet record a node's
+timeout: the plan and the ledger's records do not carry it.
+
+**Replay.** `blut queue simulate --trace FILE [--policy P | --compare P,Q,...
+| --config broker.toml] [--estimates causal|oracle|none] [--poll-ms MS]
+[--json] [--out FILE] [--schedule FILE]` replays the trace under the trace's
+`[queue]` table, another objective, or a broker.toml's table
+(`broker::sim`). Events are arrivals (root nodes file), ends (the lease is
+released through `fair_share::on_release` and `backfill::on_release`, then
+successors file), capacity steps, ageing steps and
+starvation bounds, and poll ticks when `--poll-ms` is set. At each event the
+waiting tickets go to the real `queue_policy::decide` in `queue_order`, with
+an `OrderCtx` built from the simulated leases, tickets and fair-share usage,
+until a pass admits nothing. A ticket whose needs do not fit what the leases
+leave free is skipped without asking: `decide` holds every such ticket.
+Durations come from the record; a cache hit costs nothing and files no
+ticket. A failure stops a fail-fast job (tickets withdrawn, running nodes
+cancelled) or only the failed node's dependants under keep-going.
+`supersede::victims` runs on each arrival. `--after` holds a ticket until the
+named jobs end and refuses it when one failed; a job missing from the trace
+counts as ended. Estimates are frozen per job at its arrival, as the
+executor freezes them: `causal` asks `history::estimate_from` over the seed
+and the samples of nodes the replay has ended by then, `oracle` gives the
+recorded duration, `none` nothing.
+
+**Report** (`blut.queue-sim/v1`, one run per policy): wait p50, p95, max and
+mean per class and per project; flow time and makespan; resource-hours,
+utilisation, utilisation during backlog (an unheld ticket waiting) and
+stranded capacity-hours per dimension (cpu, ram, gpu, each pool); superseded
+jobs with the run time saved and wasted; backfill admissions and
+`backfill_overrun` records; Jain's index over the projects' mean slowdowns
+(flow over the job's critical path of recorded durations); each class's
+longest wait against `[queue.max_wait]`; the admission error against the
+record, when the trace has one; the simulator's counts (events, passes,
+`decide` calls, causal reads and reads of samples from after the decision);
+and a sha256 digest of every node's filing, admission, end and outcome.
+`--schedule` writes the per-node schedule as JSON lines.
+
+**Cost.** Each `decide` scans the waiting set, so a replay costs about
+events × W × log W. At a sustained load the host drains, the counted cost
+(events plus `decide` calls) stays within 2·N·log2 N
+(`tests/queue_sim_core.rs`, N = 1,000). Under a backlog that keeps growing,
+every ticket that fits what is free but waits behind the queue is asked
+again at each event, so `decide` calls grow with the backlog.
+
+**Tests.** `src/broker/sim.rs` covers FIFO on free slots, DAG filing, cache
+hits, fail-fast against keep-going, refusal and a capacity step, class
+order, causal and oracle estimates, `wspt`, `--after`, enforced supersede,
+EASY backfill with an overrun from the release hook, the figures and the
+digest. `src/broker/trace.rs` exports a recorded job and a window.
+`tests/queue_sim_core.rs` (support: `tests/support/trace_synth.rs`, seeded
+splitmix64) checks that the six fixtures in `tests/fixtures/queue_sim`
+(`ci13-burst`, `dag-heavy`, `mixed-shape` with a batch trial set of long CPU
+nodes with hard timeouts, `flood`, `supersede-pushes` on two branches,
+`adversarial-starve`) are what the generator makes, and replay under fifo to
+the digests in `goldens.json` across three permutations of their lines and
+nodes and on a second run (`BLUT_UPDATE_QUEUE_SIM=1` rewrites both); that a
+trace whose admissions an independent FIFO model fixed replays to them
+exactly; that causal mode reads no sample from after a decision; the cost
+bound; `--json`, `--compare`, `--config` and `--schedule`; and `queue trace
+export` over `tests/fixtures/queue`. The host check `cargo test --release
+--test queue_sim_core -- --ignored sim_10k` replays 10,000 nodes.
+
+**Owed (host verification).** After a week of S4(a) CI, export a real trace
+and replay it under the live policy; proposed target: median admission error
+at most one poll interval plus 5% of the node's duration.
 <!-- S3-sim:end -->
 
 <!-- S3-gates:begin -->
