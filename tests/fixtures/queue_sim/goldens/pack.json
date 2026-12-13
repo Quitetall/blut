@@ -1,0 +1,6 @@
+{
+  "mixed-shape/fifo/causal": "6cdfa357b88415ceac811f79d3a8bf554d09f82d86477df5929fb0502d707bd6",
+  "mixed-shape/fifo/oracle": "dc64471b7f10e927492096473091beb62001411c7ff9a6867d17630670ed0d2c",
+  "mixed-shape/pack/causal": "77b3a57eb731d380c79ba8ff1cbd22a68a24190ba4c41eea8db4707d9dab7fa9",
+  "mixed-shape/pack/oracle": "27c9fe697e8eb5d107696dd751182561d7ca35e624665215d854d0a3533a4388"
+}

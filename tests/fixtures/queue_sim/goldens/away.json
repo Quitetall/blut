@@ -1,0 +1,7 @@
+{
+  "ci13-burst/away/critical_path": "3aca50bad7fb15b7fd4a0ac50660a6b7ec50e4243246b024d46a00322982d154",
+  "ci13-burst/away/fifo": "20c162adb03c93f6c29958269c1b8f75cf4fe0566eedb04439afa6e7bd8b7fb6",
+  "ci13-burst/away/hybrid": "b6c42f31394dd0bf4a2a9c1c324a5089385a1abfbe01a4b8dcad26a1a2f91f5b",
+  "ci13-burst/away/pack": "87fe99c90043f90bd9072d40466730ed487d3659e6a24930820f0ea015df18a1",
+  "ci13-burst/away/wspt": "fa5ea9e1fb0ba4e23c97d4f0b1df846427508178c9a4991384d2114fbf56a799"
+}

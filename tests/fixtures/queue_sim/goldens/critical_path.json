@@ -1,0 +1,6 @@
+{
+  "dag-heavy/critical_path/causal": "f2aa5cd5f6a0cd9cb9fbb8838dd122cf1d64e71d41afbaa921dfb0580c1b449d",
+  "dag-heavy/critical_path/oracle": "3f3e9225d459c0c8764523029cedc07669224ea6776e91d57b230ffdc8f147d7",
+  "dag-heavy/fifo/causal": "f62562db19a09e858798054753e147b8ee1e03aa5a45ada95c073e2fe1e8ace0",
+  "dag-heavy/fifo/oracle": "a10a4ec1b501873912f2516e821ed2860213231a0434eee33d6efaf3bd97774c"
+}

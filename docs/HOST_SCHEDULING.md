@@ -1530,6 +1530,114 @@ at most one poll interval plus 5% of the node's duration.
 
 <!-- S3-gates:begin -->
 ### S3-gates
+
+Per-policy acceptance gates, `tests/queue_policy_sim.rs`: each policy against
+fifo on the committed fixtures of S3-sim, replayed through `blut queue
+simulate` (debug, in process, every state directory in a temp dir). Each
+gate prints what it measured (`--nocapture`), and every report it reads is
+pinned by the sha256 of its JSON in `tests/fixtures/queue_sim/goldens/`
+(`BLUT_UPDATE_QUEUE_SIM=1` rewrites them). A missed target stays as stated:
+`missed_targets` (ignored) asserts it exactly and fails, listing each miss.
+
+**Measured** at e88cc91e with `cargo test --test queue_policy_sim --
+--nocapture` (toolchain 1.100.1, debug). Times are ms; estimates are named
+per row.
+
+| Gate | Fixture, estimates | Target | Measured | |
+|---|---|---|---|---|
+| wspt | ci13-burst, oracle | mean flow ≤ 0.8 × fifo | 1,855,928 vs 2,382,785 (0.779) | met |
+| wspt | ci13-burst, causal | mean flow ≤ 0.8 × fifo | 2,437,714 vs 2,382,785 (1.023) | **missed** |
+| critical_path | dag-heavy, causal / oracle | makespan ≤ 1.25 × LB | 10,452,000 / 10,243,000; LB 9,411,625 (1.111 / 1.088) | met |
+| critical_path | dag-heavy, causal / oracle | makespan ≤ 0.9 × fifo | 0.996 / 0.976 × fifo's 10,498,000 | **missed** |
+| pack | mixed-shape, causal (oracle) | gpu backlog utilisation ≥ fifo + 0.05 | 0.8378 (0.8323) vs 0.7026 | met |
+| pack | mixed-shape, causal (oracle) | gpu stranded hours ≤ 0.8 × fifo | 0.329 vs 0.719 | met |
+| pack | mixed-shape, causal (oracle) | makespan ≤ fifo | 8,790,000 vs 10,195,000 | met |
+| easy | mixed-shape, oracle, fifo / wspt | mean wait ≤ conservative | 947,080 vs 1,712,670 / 571,977 vs 658,205 | met |
+| easy | mixed-shape, oracle | no backfill overrun | 0 of 70 (fifo), 0 of 39 (wspt) | met |
+| easy | reservation trace, oracle | reserved ticket on time; a hard timeout past it waits | starts at its shadow time (+3,600,000); the 90-min-timeout node waits for it | met |
+| fair | flood, ageing off | small p95 ≤ 1.5 × no-flood | 0 vs 0 (fifo without fair share: 3,240,000 / 3,180,000) | met |
+| fair | flood, default ageing (300 s) | small p95 ≤ 1.5 × no-flood | 600,000 vs 0 for both | **missed** |
+| fair | contended flood, either ageing | share within ±10% of weight | 0.4962 / 0.2474 / 0.2564 for weights 2 / 1 / 1 | met |
+| supersede | supersede-pushes, causal | wasted ≤ running when the newer generation arrived | 1,922,000 ≤ 1,922,000 (waiting-only: 0) | met |
+| supersede | supersede-pushes, shared key | nothing on the other branch superseded | same schedule digest as per-ref keys; 17 stopped, each by its own ref | met |
+| hybrid | mixed-shape, causal | beats fifo on ≥ 3 of 4 | 4 of 4: mean flow 2,360,181 vs 3,768,727; makespan 9,024,000 vs 10,195,000; gpu stranded hours 0.394 vs 0.719; 1 − Jain 0.455 vs 0.582 | met |
+| hybrid | mixed-shape, causal | none worse than the worst single + 5% | every metric at or below the worst single policy's | met |
+| all | adversarial-starve | starving wait ≤ starvation bound | each starving node starts exactly at its bound (waits 1,823,000 to 1,979,000; 6 of the 10 runs have one) | met |
+| all | every fixture | digest stable across permutations | 2 permutations × 5 policies × 6 fixtures | met |
+| all | ci13-burst, away profile | idle-with-work ≤ 5% | 0.0000 under every policy | met |
+
+**What each gate measures.**
+
+- critical_path: LB = max over jobs of (submit − first submit + longest chain
+  of recorded durations, cache hits free), and max over dimensions of Σ work
+  / capacity. Also guarded: makespan ≤ fifo's.
+- pack: the binding dimension is the one with the largest Σ work / capacity
+  (on mixed-shape the GPU).
+- easy: `[queue] backfill = "easy"` against `"conservative"`. The
+  reservation trace is built in the test: a 12-core lease of 60 min, a
+  16-core ticket behind it (reserved at +60 min), a 30-min node that ends
+  before the reservation (backfilled), a 10-min node with a 90-min hard
+  timeout and a 50-min node (both held until after the reserved ticket).
+- fair: `fair_share = {enabled = true, weights = {"big/flood" = 2, "small/a"
+  = 1, "small/b" = 1}}`. The no-flood value replays flood without
+  `big/flood`'s jobs. The share is each project's cpu share while every
+  project still has a ticket waiting, on a contended flood built in the
+  test (each small project files 75 jobs at T0 beside the flood).
+- supersede: a job is stopped by supersede when a node of it is withdrawn or
+  cancelled. Its stopper must be a newer generation with the same key and
+  the same ref, which arrived after the stopped nodes filed (and exactly at
+  the cancellation, when a node was cancelled). None of its nodes may start
+  after that. The work running then bounds the report's `wasted_ms`. The
+  shared-key variant gives both branches one key, as a caller-made key
+  would, so only the ref check keeps them apart.
+- hybrid: the four metrics are mean flow, makespan, stranded hours of the
+  binding dimension and 1 − Jain's index. The single policies are fifo,
+  wspt, critical_path and pack.
+- starvation: for each node waiting past its class's `max_wait`, the bound
+  of S3-wspt-cp, `max_wait + R_max + Σ D_j`, taken from the schedule. It
+  runs under the trace's own table (conservative, ageing on) and under easy
+  with `reserve_depth = 0`, ageing off and oracle estimates (no overrun),
+  where only the starving reservation protects the wide ticket.
+- away: ci13-burst with `capacity_profile` present (half the cpu and RAM)
+  until T0 + 2 min, then away (the whole host). Idle-with-work is S6's U2
+  in the simulator: the share of the away window (from 60 s after the flip
+  to the last end) in which cpu is under 80% busy while a ticket waits and
+  every pool it needs has a free slot.
+
+**Missed targets** (`cargo test --test queue_policy_sim -- --ignored
+missed_targets --nocapture`):
+
+- wspt with causal estimates. Causal estimates are one per repository and
+  workload, so on ci13-burst all thirteen pipelines get the same build
+  estimate, and wspt has nothing to order them by. With oracle estimates
+  the target is met (0.779).
+- critical_path at 0.9 × fifo on dag-heavy. fifo's makespan is already
+  1.115 × LB, and LB is dominated by Σ work / capacity. 0.9 × fifo is
+  1.004 × LB, which no list schedule of this fixture reaches.
+- fair with the default ageing. After two ageing steps (10 min) the flood's
+  tickets rank in a higher band than a small project's fresh ticket, and the
+  band sorts before fair share (`order_key`), so small tickets wait for the
+  aged flood: p95 600,000 against 0 without the flood. With ageing off they
+  wait 0. The no-flood value is 0 either way, so the 1.5 × target admits no
+  wait at all.
+
+**Planted regressions** (applied by hand, measured, reverted; each gate fails
+on its own target):
+
+| Plant | Fails |
+|---|---|
+| wspt key reversed (`u128::MAX - key`) | wspt: mean flow 2,406,071 > 0.8 × 2,382,785 |
+| backfill drops the starving reservation (`if !within`) | starvation: job-00000 waits 3,791,000 > its bound 1,979,000 (fifo, easy depth 0) |
+| supersede ignores `ref_name` | supersede (shared key): job-00001 on `topic` stopped by no push on its own ref |
+| backfill always admits | easy: the reserved ticket starts at +5,520,000, not +3,600,000 |
+| fair-share rank always 0 | fair: small/a p95 3,240,000 > 1.5 × 0 |
+| the simulator ignores capacity steps after the first | away: idle-with-work 0.9871 |
+| pack alignment reversed | pack: backlog utilisation 0.5814 < 0.7026 + 0.05 |
+| hybrid score reversed | hybrid: beats fifo on 1 of 4 |
+| critical_path order reversed | critical_path: makespan 10,861,000 / 11,128,000 > fifo's (the guard). It stays within 1.25 × LB (1.154 / 1.182), so the LB target alone cannot catch it on this fixture |
+
+**CI.** The gates run under `cargo test --workspace` on ubuntu-latest and
+Windows. They are portable: no shims, temp dirs from `tempfile`.
 <!-- S3-gates:end -->
 
 <!-- S4-env:begin -->
