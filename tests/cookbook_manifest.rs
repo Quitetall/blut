@@ -98,12 +98,15 @@ fn manifest_blocks(markdown: &str) -> Vec<String> {
 
 #[test]
 fn the_format_document_shows_the_fixture_files_byte_for_byte() {
-    let doc = std::fs::read_to_string(root().join("docs/COOKBOOK_FORMAT.md")).unwrap();
+    // A Windows checkout may turn every line ending into CRLF; the repository
+    // holds LF, and that is what is compared.
+    let lf = |text: String| text.replace("\r\n", "\n");
+    let doc = lf(std::fs::read_to_string(root().join("docs/COOKBOOK_FORMAT.md")).unwrap());
     let blocks = manifest_blocks(&doc);
     let files: Vec<String> = ["tinyclf", "spikes"]
         .iter()
         .map(|name| {
-            std::fs::read_to_string(fixtures().join(name).join("blut-cookbook.toml")).unwrap()
+            lf(std::fs::read_to_string(fixtures().join(name).join("blut-cookbook.toml")).unwrap())
         })
         .collect();
     assert_eq!(blocks, files);

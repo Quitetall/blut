@@ -777,6 +777,14 @@ fn check_cookbook_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `path` is absolute on any system: `/x`, `\\x` or `C:...`. The
+/// same file reads the same on every host.
+fn is_absolute_text(path: &str) -> bool {
+    let drive =
+        path.len() >= 2 && path.as_bytes()[1] == b':' && path.as_bytes()[0].is_ascii_alphabetic();
+    path.starts_with('/') || path.starts_with('\\') || drive
+}
+
 /// Why `path` is not a relative path that stays inside its folder.
 fn check_inside(path: &str) -> Result<(), String> {
     if path.is_empty() {
@@ -785,8 +793,7 @@ fn check_inside(path: &str) -> Result<(), String> {
     if path.starts_with('~') {
         return Err("a path here is relative to the folder; `~` is not expanded".to_string());
     }
-    let windows_drive = path.len() >= 2 && path.as_bytes()[1] == b':';
-    if path.starts_with('/') || path.starts_with('\\') || windows_drive {
+    if is_absolute_text(path) {
         return Err("must be relative to the folder, not absolute".to_string());
     }
     if path.split(['/', '\\']).any(|part| part == "..") {
@@ -1306,8 +1313,8 @@ fn check_node(node: &NodeDecl, site: DeclSite, run_refused: bool) -> Vec<(Loc, F
         }
     }
     for path in &node.data {
-        let anywhere = site == DeclSite::Experiment
-            && (Path::new(path).is_absolute() || path.starts_with("~/"));
+        let anywhere =
+            site == DeclSite::Experiment && (is_absolute_text(path) || path.starts_with("~/"));
         if !anywhere && let Err(why) = check_inside(path) {
             let fix = match site {
                 DeclSite::Cookbook => "a cookbook's data is a file in its folder",
