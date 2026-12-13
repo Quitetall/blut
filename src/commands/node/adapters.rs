@@ -508,7 +508,9 @@ mod tests {
     /// raw lines, come back byte for byte, with the example's values.
     #[test]
     fn the_scorecard_example_round_trips() {
-        let mut lines: Vec<&str> = EXAMPLE_ITEMS.lines().collect();
+        // A Windows checkout may write the example with CRLF line ends.
+        let example_items = EXAMPLE_ITEMS.replace("\r\n", "\n");
+        let mut lines: Vec<&str> = example_items.lines().collect();
         lines.reverse();
         let mut raw = lines.join("\n");
         raw.push_str(
@@ -518,7 +520,7 @@ mod tests {
         let built = build(raw.as_bytes()).unwrap();
         assert_eq!(
             String::from_utf8(built.items_bytes.unwrap()).unwrap(),
-            EXAMPLE_ITEMS
+            example_items
         );
         let example: ScorecardBlock = serde_json::from_str(EXAMPLE_BLOCK).unwrap();
         assert_eq!(built.block.items, example.items);
