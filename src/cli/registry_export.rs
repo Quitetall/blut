@@ -291,7 +291,7 @@ mod tests {
     /// its short name, recipes by theirs. Kept here to prove the engine's own
     /// cookbooks export the same bytes now that the palette lists every entry
     /// and a shared name is qualified (#174).
-    fn manifest_as_in_0_3(reg: &crate::framework::Registry) -> serde_json::Value {
+    fn manifest_as_in_0_3(reg: &crate::framework::Registry) -> RegistryManifest {
         let mut stages: Vec<(&str, crate::framework::stage::ErasedStageCtor)> = Vec::new();
         for cookbook in [
             &crate::checks::ChecksCookbook as &dyn crate::framework::Cookbook,
@@ -329,14 +329,13 @@ mod tests {
             })
             .collect();
         recipes.sort_by(|a, b| a.name.cmp(&b.name));
-        serde_json::to_value(RegistryManifest {
+        RegistryManifest {
             manifest_version: MANIFEST_VERSION,
             engine_version: env!("CARGO_PKG_VERSION").to_string(),
             plan_spec_version: crate::framework::plan_spec::PLAN_SPEC_VERSION,
             stages,
             recipes,
-        })
-        .unwrap()
+        }
     }
 
     #[test]
