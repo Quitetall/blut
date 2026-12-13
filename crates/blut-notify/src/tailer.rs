@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! Durable `status.jsonl` / `sla.jsonl` tailer and rule router (ADR 0094).
+//! Durable `status.jsonl` / `sla.jsonl` / `exp-ledger.jsonl` tailer and rule
+//! router (ADR 0094).
 
 use std::io::{Read as _, Seek as _};
 
@@ -51,6 +52,7 @@ pub struct Notifier {
     cursors: CursorFile,
     cursor_path: std::path::PathBuf,
     include_error_text: bool,
+    ledger: Option<std::path::PathBuf>,
     _lock: LockGuard,
 }
 
@@ -63,11 +65,22 @@ impl Notifier {
         Self::with_sinks(config.rule, sinks, cursor_path)
     }
 
-    /// Put an event's error text in status summaries. Off by default: it is
-    /// free-form, can hold paths or credentials, and a summary can reach an
-    /// off-box sink. Restricted data never carries it, whatever this says.
+    /// Put an event's error text in status summaries, and a verdict's reason
+    /// text (why it rejected or could not decide, its cautions) in ledger
+    /// summaries. Off by default: both are free-form, can hold paths, names or
+    /// credentials, and a summary can reach an off-box sink. Restricted data
+    /// never carries either, whatever this says.
     pub fn include_error_text(mut self, include: bool) -> Self {
         self.include_error_text = include;
+        self
+    }
+
+    /// Also tail the experiment ledger at `path` (`exp-ledger.jsonl`), for
+    /// rules with `source = "ledger"`. `None`, the default, reads no ledger.
+    /// It shares the cursor file and the delivery guarantee of the other
+    /// sources: at least once.
+    pub fn ledger(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.ledger = path;
         self
     }
 
@@ -122,6 +135,7 @@ impl Notifier {
             cursors,
             cursor_path,
             include_error_text: false,
+            ledger: None,
             _lock: LockGuard { _file: lock_file },
         })
     }
@@ -235,6 +249,34 @@ impl Notifier {
                 &breach.summary,
                 &mut report,
             )?;
+        }
+
+        if let Some(ledger) = self.ledger.clone() {
+            for line in self.read_new_lines(&ledger)? {
+                report.lines_read += 1;
+                let value = match serde_json::from_str::<serde_json::Value>(&line) {
+                    Ok(value) if value.is_object() => value,
+                    _ => {
+                        report.malformed += 1;
+                        continue;
+                    }
+                };
+                let (tenant, class) = crate::ledger::ledger_custody(&value);
+                let summary =
+                    crate::ledger::ledger_summary(&value, &tenant, class, self.include_error_text);
+                let envelope = NotificationEnvelope {
+                    tenant,
+                    data_class: class,
+                    summary: String::new(),
+                };
+                self.route(
+                    NotifySource::Ledger,
+                    &value,
+                    envelope,
+                    &summary,
+                    &mut report,
+                )?;
+            }
         }
 
         self.save_cursors()?;
@@ -397,7 +439,7 @@ fn status_summary(
 
 /// `text` with control characters replaced by spaces, cut to `max` characters
 /// (an ellipsis marks a cut).
-fn excerpt(text: &str, max: usize) -> String {
+pub(crate) fn excerpt(text: &str, max: usize) -> String {
     let clean: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -489,6 +531,7 @@ mod tests {
             field: "kind".into(),
             equals: "failed".into(),
             sinks: vec!["capture".into()],
+            also: Vec::new(),
         }
     }
 

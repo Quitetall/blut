@@ -8,6 +8,7 @@
 //! emitted off the owning box.
 
 pub mod config;
+pub mod ledger;
 pub mod sinks;
 pub mod tailer;
 
