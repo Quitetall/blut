@@ -237,7 +237,7 @@ pub fn fold_metrics(job_id: &str) -> Result<Vec<crate::lineage_db::MetricRow>> {
 /// A node with points in the job's track file (`track/metrics.jsonl`,
 /// EX-track-store) is folded from there, and its `StageStep`s in
 /// `status.jsonl` are not read; every other node is folded from
-/// `status.jsonl` as before. See [`fold_track_points`] for the track file's
+/// `status.jsonl` as before. See `fold_track_points` for the track file's
 /// axis.
 pub fn fold_metrics_at(job_dir: &std::path::Path) -> Result<Vec<crate::lineage_db::MetricRow>> {
     use crate::lineage_db::MetricRow;

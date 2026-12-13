@@ -7,7 +7,7 @@
 //! # The store
 //!
 //! One writer per job, started beside the status writer and finished with it
-//! ([`start_job`], [`finish_job`]). It owns `<job dir>/track/metrics.jsonl`
+//! (`start_job`, `finish_job`). It owns `<job dir>/track/metrics.jsonl`
 //! (metric points, summaries and the gap line) and `<job dir>/track/params.jsonl`
 //! (parameters and identity). Both are append-only.
 //!
