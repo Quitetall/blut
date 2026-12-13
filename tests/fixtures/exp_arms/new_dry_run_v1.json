@@ -1,0 +1,36 @@
+{
+  "arm": "wide",
+  "experiment": "digits",
+  "file": "arms/wide.toml",
+  "resolved": {
+    "args": {
+      "data": "/d",
+      "lr": 0.01,
+      "width": 8
+    },
+    "arm": "wide",
+    "deltas": [
+      {
+        "arm": 8,
+        "origin": "set",
+        "parent": 4,
+        "path": "width"
+      }
+    ],
+    "exp": "digits",
+    "fingerprint": "1e5b0f75e4cc0997ba923a4b7d4a2ea5a1b9139ec0ae44feaf1a914e8c19621c",
+    "parent": {
+      "champion_seq": 1,
+      "fingerprint": "e8b81f5e9a323cb3883b509a5e7b2488bbf9aa31045ad3643e57ad79e7d5e4c5",
+      "job": "job-champ",
+      "model": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reference": "@champion"
+    },
+    "recipe_schema_sha": "e6a568523d8a4b646810cbce2c5bfbc18914ddafb120b839043ded0ecaefd485",
+    "schema": "blut.arm-resolved/v1",
+    "target_id": "toy_train"
+  },
+  "schema": "blut.arm-new/v1",
+  "text": "created = \"2025-12-06T05:46:40Z\"\nhypothesis = \"a wider layer learns more\"\nname = \"wide\"\nschema = \"blut.arm/v1\"\ntags = [\"capacity\"]\n\n[author]\nid = \"ana\"\nkind = \"user\"\n\n[parent]\nchampion_seq = 1\nfingerprint = \"e8b81f5e9a323cb3883b509a5e7b2488bbf9aa31045ad3643e57ad79e7d5e4c5\"\njob = \"job-champ\"\nmodel = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nreference = \"@champion\"\n\n[set]\nwidth = 8\n",
+  "written": false
+}

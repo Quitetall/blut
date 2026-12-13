@@ -874,9 +874,9 @@ async fn check_exit_codes() {
     assert_eq!(code, 2, "{error}");
     let (code, _) = exp(&["arm", "check", EXP, "absent"]).await;
     assert_eq!(code, 2);
-    for verb in [["list", EXP], ["show", EXP]] {
+    for verb in [["arm", "list", EXP], ["arm", "show", EXP]] {
         let mut args = verb.to_vec();
-        if verb[0] == "show" {
+        if verb[1] == "show" {
             args.push("good");
         }
         assert_eq!(exp(&args).await.0, 0, "{args:?}");
@@ -959,7 +959,8 @@ async fn a_changed_arm_is_a_new_revision_until_a_trial_counts() {
         let ctx = sandbox.ctx();
         let (spec, resolved) =
             arms::resolve_named(&registry(), &ctx, "a", &ResolveOptions::new()).unwrap();
-        arms::created_record(&ctx, &spec, &resolved, "sha-2", 22)
+        let text = std::fs::read(sandbox.spec_dir().join("arms/a.toml")).unwrap();
+        arms::created_record(&ctx, &spec, &resolved, &arms::sha256_hex(&text), 22)
     };
     let error = changed(&sandbox).unwrap_err();
     assert!(error.contains("blut exp arm rebase digits a"), "{error}");
