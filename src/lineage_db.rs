@@ -140,6 +140,26 @@ CREATE TABLE IF NOT EXISTS partition_status (
     PRIMARY KEY (tenant, recipe, partition_set, partition_key)
 );
 CREATE INDEX IF NOT EXISTS idx_partition_status_job ON partition_status(job_id);
+-- Additive (EX-track-store), no version bump: the parameters a job's track
+-- file records, one row per (node, key, origin); a job-wide record has node
+-- -1. `value` is the JSON of the value. Folded from track/params.jsonl.
+CREATE TABLE IF NOT EXISTS params (
+    job_id    TEXT NOT NULL,
+    node_idx  INTEGER NOT NULL,
+    key       TEXT NOT NULL,
+    origin    TEXT NOT NULL,
+    stage     TEXT,
+    value     TEXT NOT NULL,
+    PRIMARY KEY (job_id, node_idx, key, origin)
+);
+-- Additive (EX-track-store): the stage of each node of a job, for the
+-- stage-filtered metric queries.
+CREATE TABLE IF NOT EXISTS node_stages (
+    job_id    TEXT NOT NULL,
+    node_idx  INTEGER NOT NULL,
+    stage     TEXT NOT NULL,
+    PRIMARY KEY (job_id, node_idx)
+);
 ";
 
 fn table_has_column(conn: &Connection, table: &str, expected: &str) -> Result<bool> {
@@ -279,6 +299,50 @@ pub struct MetricRow {
     pub metric: String,
     pub value: f64,
     pub wall_unix: Option<i64>,
+}
+
+/// One parameter of a job (EX-track-store), from its track file.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParamRow {
+    pub job_id: String,
+    /// The node; `-1` for the whole job.
+    pub node_idx: i64,
+    /// Its dotted name.
+    pub key: String,
+    /// Its value, as JSON.
+    pub value: String,
+    /// Who recorded it: `engine`, `trainer` or `sdk`.
+    pub origin: String,
+    /// The node's stage, when the record names it.
+    pub stage: Option<String>,
+}
+
+impl ParamRow {
+    /// Parameter `key` = `value` (JSON) of node `node_idx` of `job_id`,
+    /// recorded by `origin`.
+    pub fn new(
+        job_id: impl Into<String>,
+        node_idx: i64,
+        key: impl Into<String>,
+        value: impl Into<String>,
+        origin: impl Into<String>,
+    ) -> Self {
+        Self {
+            job_id: job_id.into(),
+            node_idx,
+            key: key.into(),
+            value: value.into(),
+            origin: origin.into(),
+            stage: None,
+        }
+    }
+
+    /// The node's stage.
+    pub fn with_stage(mut self, stage: Option<String>) -> Self {
+        self.stage = stage;
+        self
+    }
 }
 
 /// One system/GPU gauge sample (E2). `gpu_util` is the first-class saturation
@@ -993,6 +1057,152 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("metric_series_node query: {e}")))?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| TrainError::other(format!("metric_series_node collect: {e}")))
+    }
+
+    /// Idempotent bulk upsert of a job's parameters (EX-track-store) in one
+    /// transaction. A later row for the same node, key and origin replaces an
+    /// earlier one.
+    pub fn record_params(&self, rows: &[ParamRow]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| TrainError::other(format!("params tx: {e}")))?;
+        for p in rows {
+            tx.execute(
+                "INSERT OR REPLACE INTO params (job_id, node_idx, key, origin, stage, value)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![p.job_id, p.node_idx, p.key, p.origin, p.stage, p.value],
+            )
+            .map_err(|e| TrainError::other(format!("record param {}: {e}", p.key)))?;
+        }
+        tx.commit()
+            .map_err(|e| TrainError::other(format!("params commit: {e}")))?;
+        Ok(())
+    }
+
+    /// A job's parameters, by node, key and origin. Empty for a job that
+    /// recorded none, and for an index written before the params table.
+    pub fn params(&self, job_id: &str) -> Result<Vec<ParamRow>> {
+        if !self.has_table("params")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT job_id, node_idx, key, value, origin, stage FROM params
+                 WHERE job_id=?1 ORDER BY node_idx, key, origin",
+            )
+            .map_err(|e| TrainError::other(format!("params prepare: {e}")))?;
+        let rows = stmt
+            .query_map(params![job_id], |r| {
+                Ok(ParamRow {
+                    job_id: r.get(0)?,
+                    node_idx: r.get(1)?,
+                    key: r.get(2)?,
+                    value: r.get(3)?,
+                    origin: r.get(4)?,
+                    stage: r.get(5)?,
+                })
+            })
+            .map_err(|e| TrainError::other(format!("params query: {e}")))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| TrainError::other(format!("params collect: {e}")))
+    }
+
+    /// Record the stage of each of a job's nodes, `(node_idx, stage)`.
+    pub fn record_node_stages(&self, job_id: &str, stages: &[(i64, String)]) -> Result<()> {
+        if stages.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| TrainError::other(format!("node_stages tx: {e}")))?;
+        for (node_idx, stage) in stages {
+            tx.execute(
+                "INSERT OR REPLACE INTO node_stages (job_id, node_idx, stage) VALUES (?1,?2,?3)",
+                params![job_id, node_idx, stage],
+            )
+            .map_err(|e| TrainError::other(format!("record node stage {node_idx}: {e}")))?;
+        }
+        tx.commit()
+            .map_err(|e| TrainError::other(format!("node_stages commit: {e}")))?;
+        Ok(())
+    }
+
+    /// [`metric_series`](Self::metric_series) of the nodes of stage `stage`:
+    /// `(node_idx, step, value)`, by node then step. Empty for an index
+    /// written before the stage table.
+    pub fn metric_series_stage(
+        &self,
+        job_id: &str,
+        stage: &str,
+        metric: &str,
+    ) -> Result<Vec<(i64, i64, f64)>> {
+        if !self.has_table("node_stages")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT m.node_idx, m.step, m.value FROM metrics m
+                 JOIN node_stages s ON s.job_id = m.job_id AND s.node_idx = m.node_idx
+                 WHERE m.job_id=?1 AND s.stage=?2 AND m.metric=?3 AND m.step>=0
+                 ORDER BY m.node_idx, m.step",
+            )
+            .map_err(|e| TrainError::other(format!("metric_series_stage prepare: {e}")))?;
+        let rows = stmt
+            .query_map(params![job_id, stage, metric], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
+            })
+            .map_err(|e| TrainError::other(format!("metric_series_stage query: {e}")))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| TrainError::other(format!("metric_series_stage collect: {e}")))
+    }
+
+    /// [`final_metrics`](Self::final_metrics) of the nodes of stage `stage`
+    /// (MAX per metric across them).
+    pub fn final_metrics_stage(&self, job_id: &str, stage: &str) -> Result<Vec<(String, f64)>> {
+        if !self.has_table("node_stages")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT m.metric, MAX(m.value) FROM metrics m
+                 JOIN node_stages s ON s.job_id = m.job_id AND s.node_idx = m.node_idx
+                 WHERE m.job_id=?1 AND s.stage=?2 AND m.step=-1
+                 GROUP BY m.metric ORDER BY m.metric",
+            )
+            .map_err(|e| TrainError::other(format!("final_metrics_stage prepare: {e}")))?;
+        let rows = stmt
+            .query_map(params![job_id, stage], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+            })
+            .map_err(|e| TrainError::other(format!("final_metrics_stage query: {e}")))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| TrainError::other(format!("final_metrics_stage collect: {e}")))
+    }
+
+    /// Whether the index has table `name` (a read-only open of an older index
+    /// may not).
+    fn has_table(&self, name: &str) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+                params![name],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|found| found.is_some())
+            .map_err(|e| TrainError::other(format!("find table {name}: {e}")))
     }
 
     /// The BEST (peak) value of `metric` over the real trajectory (`step >= 0`) —
@@ -1728,7 +1938,9 @@ pub fn ingest_job(job_id: &str, recipe: &str, outcome: &str) -> Result<()> {
         })?;
         db.mark_artifact_reused(job_id, stage_idx as i64, reused.contains(&stage_idx))?;
     }
+    let mut stages: std::collections::BTreeMap<i64, String> = std::collections::BTreeMap::new();
     for node in crate::framework::lineage::job_lineage(job_id)?.into_iter() {
+        stages.insert(i64::from(node.node_idx), node.stage.clone());
         let Some(output) = node.output_content_id else {
             continue;
         };
@@ -1751,6 +1963,14 @@ pub fn ingest_job(job_id: &str, recipe: &str, outcome: &str) -> Result<()> {
     // table so `gpu_saturation` / `gpu_wasted` are queryable — the
     // first-class "GPU not wasted" number (owner directive).
     db.record_gauges(&crate::framework::lineage::fold_gauges(job_id)?)?;
+    // EX-track-store: the parameters of the track file, and each node's stage
+    // for the stage-filtered queries.
+    let job_dir = crate::paths::job_dir(job_id)?;
+    db.record_params(&crate::framework::lineage::fold_params_at(&job_dir))?;
+    for (node_idx, stage) in crate::framework::lineage::track_node_stages(&job_dir) {
+        stages.entry(i64::from(node_idx)).or_insert(stage);
+    }
+    db.record_node_stages(job_id, &stages.into_iter().collect::<Vec<_>>())?;
     Ok(())
 }
 
