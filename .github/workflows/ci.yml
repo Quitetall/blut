@@ -94,6 +94,14 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
 
+      # S7-blender (docs/BLENDER.md): the ci-tier robustness scenarios against
+      # the engine CLI this job just built (target/debug/examples/blut_cli),
+      # containment off, scratch state only. The release-gates job runs the
+      # same suite's planted-defect tests, without a binary.
+      - name: Blender (ci-tier scenarios)
+        working-directory: tools
+        run: python3 -m unittest -v test_blender
+
       # P2P distributed compute is off-by-default; without an explicit gate
       # the entire src/p2p tree (and the executor's #[cfg(feature = "p2p")]
       # dispatch path) never compiles in CI and rots silently.
@@ -767,7 +775,7 @@ jobs:
         # arrived, and the suites it names never executed in CI at all.
         # `-m unittest` runs the same tests with nothing to install.
         working-directory: tools
-        run: python -m unittest -v test_scope_guard test_check_blut_release_state test_check_blut_i4_evidence test_bench_regression_gate test_responsiveness_report test_responsiveness_load test_read_script test_bakeoff test_watch_opens
+        run: python -m unittest -v test_scope_guard test_check_blut_release_state test_check_blut_i4_evidence test_bench_regression_gate test_responsiveness_report test_responsiveness_load test_read_script test_bakeoff test_blender test_watch_opens
       - name: Responsiveness probe smoke
         # S6-harness (docs/HOST_SCHEDULING.md): the probe runs 2 s and must
         # print a JSONL line a second with every schema field. No threshold:
