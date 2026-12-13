@@ -218,37 +218,10 @@ pub(crate) struct NewFlags {
     /// Why it should beat what it starts from.
     #[arg(long)]
     hypothesis: String,
-    /// What it starts from: @champion, @<alias>, job:<id>[:<trial>],
-    /// arm:<name> or defaults.
-    #[arg(long, value_name = "REF")]
-    from: Option<String>,
-    /// k=v sets an argument; +k=v adds one, ~k removes one. Repeat it.
-    #[arg(long = "set", value_name = "K=V")]
-    set: Vec<String>,
-    /// An override, +k=v or ~k. Repeat it.
-    #[arg(long = "override", value_name = "OVERRIDE")]
-    overrides: Vec<String>,
-    /// How many of the experiment's seeds it uses.
-    #[arg(long, value_name = "N", conflicts_with = "seed_list")]
-    seeds: Option<u32>,
-    /// Its own seeds, comma-separated.
-    #[arg(long, value_name = "A,B,…", value_delimiter = ',')]
-    seed_list: Vec<u64>,
-    /// A free label. Repeat it.
-    #[arg(long = "tag", value_name = "TAG")]
-    tags: Vec<String>,
-    /// Who makes it. Default: $USER.
-    #[arg(long, value_name = "ID", conflicts_with = "agent")]
-    author: Option<String>,
-    /// An agent makes it, for the user. Default: $BLUT_AGENT_ID.
-    #[arg(long, value_name = "ID")]
-    agent: Option<String>,
-    /// A control: it may train its parent's config, to measure noise.
-    #[arg(long)]
-    control: bool,
-    /// Try a config that was killed or rejected again, and say why.
-    #[arg(long, value_name = "WHY")]
-    revive: Option<String>,
+    #[command(flatten)]
+    change: ChangeFlags,
+    #[command(flatten)]
+    who: WhoFlags,
     /// A script in the project; it is read, not run.
     #[arg(long, value_name = "FILE")]
     script: Option<String>,
@@ -268,6 +241,49 @@ pub(crate) struct NewFlags {
     command: Vec<String>,
 }
 
+/// What a new arm changes, and its seeds and tags. A group of its own, so no
+/// one clap builder frame holds every flag of `arm new` (debug builds parse on
+/// test threads with a 2 MiB stack).
+#[derive(clap::Args, Debug)]
+pub(crate) struct ChangeFlags {
+    /// What it starts from: @champion, @<alias>, job:<id>[:<trial>],
+    /// arm:<name> or defaults.
+    #[arg(long, value_name = "REF")]
+    from: Option<String>,
+    /// k=v sets an argument; +k=v adds one, ~k removes one. Repeat it.
+    #[arg(long = "set", value_name = "K=V")]
+    set: Vec<String>,
+    /// An override, +k=v or ~k. Repeat it.
+    #[arg(long = "override", value_name = "OVERRIDE")]
+    overrides: Vec<String>,
+    /// How many of the experiment's seeds it uses.
+    #[arg(long, value_name = "N", conflicts_with = "seed_list")]
+    seeds: Option<u32>,
+    /// Its own seeds, comma-separated.
+    #[arg(long, value_name = "A,B,…", value_delimiter = ',')]
+    seed_list: Vec<u64>,
+    /// A free label. Repeat it.
+    #[arg(long = "tag", value_name = "TAG")]
+    tags: Vec<String>,
+}
+
+/// Who makes a new arm, and whether it may repeat a config.
+#[derive(clap::Args, Debug)]
+pub(crate) struct WhoFlags {
+    /// Who makes it. Default: $USER.
+    #[arg(long, value_name = "ID", conflicts_with = "agent")]
+    author: Option<String>,
+    /// An agent makes it, for the user. Default: $BLUT_AGENT_ID.
+    #[arg(long, value_name = "ID")]
+    agent: Option<String>,
+    /// A control: it may train its parent's config, to measure noise.
+    #[arg(long)]
+    control: bool,
+    /// Try a config that was killed or rejected again, and say why.
+    #[arg(long, value_name = "WHY")]
+    revive: Option<String>,
+}
+
 impl NewFlags {
     fn request(&self) -> Result<NewRequest> {
         let script = match (&self.script, self.command.as_slice()) {
@@ -278,16 +294,16 @@ impl NewFlags {
             (None, [_, ..]) => Some(ScriptSource::Command(self.command.clone())),
             (None, []) => None,
         };
-        if let Some(bad) = self.seed_list.iter().find(|s| !is_valid_seed(**s)) {
+        if let Some(bad) = self.change.seed_list.iter().find(|s| !is_valid_seed(**s)) {
             return Err(usage(format!("seed {bad} is above {}", i64::MAX)));
         }
-        let seeds = match (self.seeds, self.seed_list.is_empty()) {
+        let seeds = match (self.change.seeds, self.change.seed_list.is_empty()) {
             (Some(0), _) => return Err(usage("--seeds 0 trains nothing")),
             (Some(n), _) => Some(SeedSpec::Count(n)),
-            (None, false) => Some(SeedSpec::List(self.seed_list.clone())),
+            (None, false) => Some(SeedSpec::List(self.change.seed_list.clone())),
             (None, true) => None,
         };
-        for o in &self.overrides {
+        for o in &self.change.overrides {
             if !(o.starts_with('+') || o.starts_with('~')) {
                 return Err(usage(format!(
                     "--override {o}: an override is +k=v or ~k; set a value with --set k=v"
@@ -295,7 +311,7 @@ impl NewFlags {
             }
         }
         let user = crate::exp::actor::acting_user();
-        let author = match (&self.author, &self.agent) {
+        let author = match (&self.who.author, &self.who.agent) {
             (_, Some(agent)) => {
                 Some(Author::new(AuthorKind::Agent, agent.clone()).with_on_behalf_of(Some(user)))
             }
@@ -303,14 +319,14 @@ impl NewFlags {
             (None, None) => None,
         };
         Ok(NewRequest::new(&self.arm, &self.hypothesis)
-            .with_from(self.from.clone())
-            .with_set(self.set.clone())
-            .with_overrides(self.overrides.clone())
+            .with_from(self.change.from.clone())
+            .with_set(self.change.set.clone())
+            .with_overrides(self.change.overrides.clone())
             .with_seeds(seeds)
-            .with_tags(self.tags.clone())
+            .with_tags(self.change.tags.clone())
             .with_author(author)
-            .with_control(self.control)
-            .with_revive(self.revive.clone())
+            .with_control(self.who.control)
+            .with_revive(self.who.revive.clone())
             .with_script(script)
             .with_resolve_uris(self.resolve))
     }
