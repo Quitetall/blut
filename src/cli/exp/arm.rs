@@ -199,9 +199,16 @@ fn print_preflight(record: &PreflightRecord) -> bool {
 
 // ── new ─────────────────────────────────────────────────────────────
 
-/// Arguments of `exp arm new`.
+/// Arguments of `exp arm new`. Boxed, so the frozen `ArmCommand` stays small.
 #[derive(clap::Args, Debug)]
 pub(crate) struct NewArgs {
+    #[command(flatten)]
+    flags: Box<NewFlags>,
+}
+
+/// The flags of `exp arm new`.
+#[derive(clap::Args, Debug)]
+pub(crate) struct NewFlags {
     #[command(flatten)]
     target: ExpRef,
     /// The arm's name.
@@ -259,7 +266,7 @@ pub(crate) struct NewArgs {
     command: Vec<String>,
 }
 
-impl NewArgs {
+impl NewFlags {
     fn request(&self) -> Result<NewRequest> {
         let script = match (&self.script, self.command.as_slice()) {
             (Some(_), [_, ..]) => {
@@ -308,11 +315,11 @@ impl NewArgs {
 }
 
 pub(crate) async fn run_new(reg: &Registry, args: NewArgs) -> Result<()> {
-    let ctx = context(&args.target)?;
+    let ctx = context(&args.flags.target)?;
     new_with(
         reg,
         &ctx,
-        &args,
+        &args.flags,
         &mut RealPreflight,
         crate::exp::target::resolve,
     )
@@ -325,7 +332,7 @@ pub(crate) async fn run_new(reg: &Registry, args: NewArgs) -> Result<()> {
 pub(crate) async fn new_with(
     reg: &Registry,
     ctx: &ArmContext,
-    args: &NewArgs,
+    args: &NewFlags,
     preflighter: &mut dyn Preflighter,
     target_fn: arms::TargetFn,
 ) -> Result<()> {
@@ -937,7 +944,7 @@ mod tests {
         cmd: ArmCommand,
     }
 
-    fn new_args(extra: &[&str]) -> NewArgs {
+    fn new_args(extra: &[&str]) -> NewFlags {
         let argv = [
             "arm",
             "new",
@@ -950,7 +957,7 @@ mod tests {
         .chain(["--from", "defaults", "--set", "width=4"])
         .chain(extra.iter().copied());
         match Cli::parse_from(argv).cmd {
-            ArmCommand::New(args) => args,
+            ArmCommand::New(args) => *args.flags,
             other => panic!("{other:?}"),
         }
     }
