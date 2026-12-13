@@ -1,0 +1,27 @@
+# The experiment of tests/exp_arms.rs. Its recipes and the suite `quick`
+# belong to the test's toy cookbook.
+schema = "blut.experiment/v1"
+name = "digits"
+
+[target]
+kind = "recipe"
+recipe = "toy_train"
+model = "digits"
+model_stage = "command_gpu"
+
+[trial]
+seed_arg = "seed"
+run_arg = "run"
+locked = ["data"]
+
+[seeds]
+list = [0, 1, 2]
+
+[suite]
+name = "quick"
+
+[[metric]]
+metric = "accuracy"
+direction = "maximize"
+role = "target"
+min_effect = 0.0

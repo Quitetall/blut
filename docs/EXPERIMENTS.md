@@ -1544,7 +1544,103 @@ result as before (GOLD `ledger_compare_v1.json`).
 
 ### EX-arms: arms
 
-To be written by EX-arms.
+`exp::arms` resolves an arm, `exp::parent` finds what it starts from and
+`exp::diff` says what differs. `blut exp arm new|list|show|diff|check|kill|park|
+revive|rebase` (hidden) are their verbs.
+
+**Parents.** `[parent] reference` is one of:
+
+| Reference | Arguments |
+|---|---|
+| `@champion`, `@<alias>` | The checkpoint's origin job (`model_registry::origins`): its `recipe.json` (`source_args`, else `args`). When the origin names an arm of this experiment, that arm's `ArmCreated.resolved`, which also holds a script's declaration and code. A script job without an arm record falls back to `[target]`, with a warning |
+| `job:<id>` | The job's `recipe.json`. An HPO job (`hpo.json`) needs `job:<id>:<trial>`: the record holds the base arguments, and the trial's overlay is laid over them. `:<trial>` on a plain job is an error |
+| `arm:<name>` | The arm's newest registration, else its file, resolved the same way. A loop is an error that names it (`x -> y -> x`) |
+| `defaults` | The recipe's default arguments (`Registry::prefill_args`), or the script target |
+
+The trial keys are removed first. `champion_seq` records the champion's trail row
+then. Resolution fails closed: no champion names `exp champion set <exp>
+job:<id>`; a champion with no origin, set by bare hash, says `set the champion by
+job:<id> so its config is known`; a champion moved outside `blut exp` (D2) names
+`exp champion rescore` and `exp rollback`.
+
+**Checks** (`arms::resolve`, shared by `arm new`, `arm check` and `exp submit`),
+all collected:
+
+1. a valid arm name that is not the engine's (`champion`, `champion-*`), and a
+   hypothesis;
+2. the parent resolves. When the file recorded a champion generation or a parent
+   fingerprint that differs now, that is a warning naming `arm rebase`;
+3. to 5. `config::overlay::apply_arm` with `allow_open_paths`: overrides parse,
+   no trial, fixed or locked key is touched, unknown paths are errors with a
+   did-you-mean, open paths are listed in `unchecked`. A script arm, or an arm of
+   a script, goes through `target::resolve` instead (SA-script), with target id
+   `node` and trial key `seed`;
+6. the arguments a trial would get (the first seed, a run name) pass
+   `validate_args_deep`, then `validate_args_against_schema`;
+7. the recipe compiles with them; `--resolve` resolves `dataset://` and
+   `model://` handles first;
+8. identity, by config fingerprint:
+   - the parent's own config is refused unless `--control` (or `control = true`).
+     A parent without an arm record is fingerprinted as an arm that changes
+     nothing, so `lr=0.01` on a champion trained with `lr=0.01` is its config;
+   - the config of another open or parked arm is refused, naming it: looks are
+     counted per config (D14), so a copy would not reset them;
+   - a config whose arm was killed by hand, or rejected by a config-level verdict
+     (the disposition's `reference`), is refused unless `--revive WHY`. A reject
+     on one checkpoint only warns (D6). A parked config warns;
+9. the experiment's recipe is in this binary, else a named error.
+
+**The engine's arms.** `arms::resolve_replicate` builds `champion-r-<fp12>`
+(`replicate_arm_name` of the champion's config fingerprint): parent `@champion`,
+no changes, control. A script champion is resolved with `Freeze::Parent`. It
+skips the identity checks, so it is never refused as the champion's own config
+or as a copy of itself; a new champion config gets a new name. A champion without
+an origin cannot be replicated. `arms::resolve_bootstrap` builds `champion-0`
+(parent `defaults`, control) for `exp champion set --train`. Both return the arm
+file they would have (`EngineArm {spec, resolved}`). No person can create a
+`champion` name: `arm new`, `rebase --as` and the arm file reader refuse it.
+
+**`arm new`** writes `arms/<arm>.toml` with `create_new`, so of two writers of
+one name exactly one succeeds. `--set k=v` goes to `[set]`, typed by the
+recipe's schema (a string argument keeps the text); `--set +k=v`, `--set ~k` and
+`--override` go to `overrides`. `--seeds N` or `--seed-list A,B`, `--tag`,
+`--control`, `--revive WHY`, `--from REF` (default `@champion`), `--resolve`,
+`--dry-run` and `--json`. The author is `$BLUT_ACTOR`, else `$USER`; `--author
+ID` names another person; `--agent ID` or `$BLUT_AGENT_ID` makes it an agent's,
+on behalf of the user. The file records the parent as resolved (model, job,
+fingerprint, champion generation), which is how staleness is noticed later, and
+it is read back with `spec::parse_arm` before it is written. `--script FILE` or
+`-- PROGRAM ARGS` add a `[script]` table from `scaffold::from_script` or
+`from_command`; under a script parent only what differs is written. After
+writing a script arm, `arm new` runs `preflight::run` (a GPU wait of 60 s;
+`--no-gpu`, `--run-secs N`, `--no-preflight`). A failed preflight leaves the
+file, ends with `then: blut exp arm check <exp> <arm>` and exits 1. `--dry-run
+--json` prints `blut.arm-new/v1`: the file's path and text and the resolved arm.
+
+**Lifecycle.** `arms::created_record` is what `exp submit` appends at the first
+enqueue. A file is editable until one of its trials is queued or live, or has a
+scorecard: before that a changed file is the next revision (`ArmCreated.revision`),
+so a crashed script can be fixed under its name; after that it is refused with
+`blut exp arm rebase <exp> <arm>`, which writes `<arm>-r2` (then `-r3`, …, or
+`--as NAME`) from the same changes against the parent as it is now. `kill`, `park`
+and `revive` need `--reason`; on an arm that has only a file they append its
+`ArmCreated` first and then the `ArmDisposition`, under one ledger lock.
+Reviving an open arm is refused.
+
+**Views.** `arm list` shows every arm with a file or a registration: state
+(`draft`, `open`, `killed`, `parked`, `rejected`, `withdrawn`), revision,
+parent, config, and a `*` when the champion moved since the arm was written.
+`arm show` adds the deltas, the rows that differ from `@champion` (drift where
+nobody asked for them) and, for a submitted script arm whose script changed
+since, `<file> changed since <arm> was submitted` with the command for a new arm.
+`arm diff` lists the deltas, the champion rows, the code delta
+(`snapshot::code::diff`) and the data and package changes (`target::changed`).
+`arm check` exits 0 when the arm passes, 2 when a check refuses it and 1 when its
+preflight fails.
+
+**Not yet.** Until SA-script lands, `target::resolve` and the scaffold are stubs,
+so every script arm and `--script` stop with their "not implemented" error; the
+preflight call is tested with a resolver and a preflight of the test's own.
 
 ### EX-track-store: built-in tracker
 
