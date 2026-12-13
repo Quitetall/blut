@@ -1306,6 +1306,20 @@ finite input gives what it gave before.
 
 ### EX-track-store
 
+The engine's store of the CONTRACT.md §9 lines (docs/EXPERIMENTS.md §9).
+
+| Item | Role |
+|---|---|
+| `framework::track::MetricSink::feed_line` | Classifies one output line: a control or `BLUT_METRIC` line goes out as a `StageStep` and is recorded; a progress bar goes out as `StageStep {step, total}` at most once a second; `BLUT_PARAMS`, `BLUT_SUMMARY` and `BLUT_IDENTITY` are recorded; `BLUT_ERROR` is returned. Blocks while the job's writer is 8192 records behind |
+| `framework::track::{TRACK_DIR, METRICS_FILE, PARAMS_FILE}` | `<job>/track/metrics.jsonl` (metric points, summaries, the gap line) and `track/params.jsonl` (params, identity), created on the first record |
+| `framework::track::{ENV_TRACK_MAX_MB, DEFAULT_TRACK_MAX_MB}` | `BLUT_TRACK_MAX_MB`, default 2048: the cap of both files; past it one `gap` line says how many records were left out |
+| `framework::track::{CHANNEL_CAPACITY, FLUSH_INTERVAL, FLUSH_LINES, BAR_INTERVAL}` | 8192 records, 250 ms, 256 records, 1 s |
+| Per-node variables | `BLUT_TRACK=1`, `BLUT_NODE_IDX`, `BLUT_STAGE_NAME`, `BLUT_RUN_DIR`, after the launch's `BLUT_RUN_UID`, `BLUT_JOB_ID`, ... (engine keys win) |
+| `framework::lineage::fold_metrics_at` | Reads a node's points from the track file when it has any, else from `status.jsonl`; `wall_unix` = `at_ms / 1000`; a point without `step` goes at the node's latest step, and its epoch under the metric `epoch` (`lineage::EPOCH_METRIC`) |
+| `framework::lineage::fold_params_at` | The track file's params as `lineage_db::ParamRow`s |
+| `lineage_db::{ParamRow, LineageDb::record_params, LineageDb::params}` | The additive `params` table: `(job_id, node_idx, key, origin)` with the value as JSON and the stage; node `-1` is job-wide |
+| `lineage_db::LineageDb::{record_node_stages, metric_series_stage, final_metrics_stage}` | The additive `node_stages` table, and series and finals of one stage's nodes. `SCHEMA_VERSION` stays 5 |
+
 ### EX-model-cli
 
 ### EX-champion-ops
