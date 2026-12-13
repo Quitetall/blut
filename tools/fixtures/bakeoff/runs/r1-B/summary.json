@@ -1,0 +1,101 @@
+{
+  "exit_code": 0,
+  "phases": [
+    {
+      "checks": [],
+      "gate": true,
+      "kind": "idle",
+      "phase": "A",
+      "verdict": "pass"
+    },
+    {
+      "checks": [
+        {
+          "id": "P1",
+          "limit": {},
+          "pass": true,
+          "value": {
+            "janky_fraction": 0.0,
+            "p999_ms": 5.0,
+            "p99_ms": 1.2
+          }
+        },
+        {
+          "id": "P2",
+          "limit": {},
+          "pass": true,
+          "value": {
+            "cpu_some": 0.004,
+            "io_full": 0.003,
+            "memory_full": 0.0005
+          }
+        },
+        {
+          "id": "P3",
+          "limit": {},
+          "pass": true,
+          "value": {
+            "cpu_some": 0.01,
+            "io_some": 0.02,
+            "memory_full": 0.001
+          }
+        },
+        {
+          "id": "P4",
+          "limit": {},
+          "pass": true,
+          "value": {
+            "p95_ms": 53.0,
+            "p95_over_idle_median": 1.06
+          }
+        },
+        {
+          "id": "P5",
+          "limit": {},
+          "pass": true,
+          "value": {
+            "majflt_p95": 0.0,
+            "p95_over_idle_median": 1.3
+          }
+        },
+        {
+          "id": "P6",
+          "limit": {},
+          "pass": true,
+          "value": {
+            "p99_ms": 9.0
+          }
+        },
+        {
+          "id": "P7",
+          "limit": {},
+          "pass": true,
+          "value": {
+            "app.slice": 0,
+            "session.slice": 0
+          }
+        }
+      ],
+      "gate": true,
+      "kind": "present",
+      "phase": "L",
+      "verdict": "pass"
+    }
+  ],
+  "run": {
+    "bakeoff": {
+      "arm": "B",
+      "jobs_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "order": "ABBA",
+      "rep": 1,
+      "schedule": "schedule-ci4.toml",
+      "schedule_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "smoke": false
+    },
+    "id": "fixture1B",
+    "phases": "A L",
+    "schema": "blut.resp-meta/v1"
+  },
+  "schema": "blut.responsiveness/v1",
+  "verdict": "pass"
+}

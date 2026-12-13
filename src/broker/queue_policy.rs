@@ -1091,18 +1091,25 @@ mod tests {
     }
 
     #[test]
-    fn an_unimplemented_objective_is_a_refusal_naming_its_package() {
+    fn every_objective_and_backfill_mode_is_accepted_and_a_refusal_is_typed() {
         use blut_types::sched::QueuePolicyName;
-        let queue =
-            crate::config::broker::pools::QueueConfig::new().with_policy(QueuePolicyName::Hybrid);
-        let refusal = Policy::from_config(&queue).unwrap_err();
-        assert!(refusal.reason.contains("S3-hybrid"), "{refusal}");
+        // S3-hybrid landed last: every objective is accepted.
+        for name in QueuePolicyName::ALL {
+            let queue = crate::config::broker::pools::QueueConfig::new().with_policy(name);
+            assert_eq!(
+                Policy::from_config(&queue).map(|p| p.objective),
+                Ok(name),
+                "{name}"
+            );
+        }
+        // A refusal is still found by type, never by its text.
+        let refusal = HostConfigRefusal::new("not implemented in this build (X)");
         let err = anyhow::Error::new(refusal).context("host admission");
         let found = err
             .chain()
             .find_map(|cause| cause.downcast_ref::<crate::broker::HostConfigRefusal>())
             .expect("a HostConfigRefusal in the chain");
-        assert!(found.reason.contains("S3-hybrid"));
+        assert!(found.reason.contains("(X)"));
         // S3-easy landed: easy backfill is accepted.
         let easy =
             crate::config::broker::pools::QueueConfig::new().with_backfill_mode(BackfillMode::Easy);

@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The H2 bake-off (docs/BAKEOFF.md): replay one committed schedule through
+# today's wrappers (arm W) and through blut with the S5 shims of this tree
+# (arm B), repetition by repetition, with the S6-harness probe and sampler
+# watching, then judge the runs with verdict.py against criteria.toml.
+#
+# Each run (one arm, one repetition) is: phase A, idle, the probe's
+# baseline; phase L, the schedule's load, until every job ends. Arms
+# alternate ABBA (default) or ABAB. Arm B's blut state is scratch under the
+# run's directory (BLUT_BROKER_CONFIG, BLUT_ADMISSION_DIR, XDG_*), with
+# broker.candidate.toml as its broker.toml; nothing under ~/.config,
+# ~/.local/state or the user's systemd configuration is written. The only
+# units it starts are its own transient ones (blut-bakeoff-*), and the jobs'.
+#
+# Exit codes: 0 the verdict is BETTER; 1 WORSE or NO DIFFERENCE; 2 usage,
+# missing --yes, or an incomplete run; 3 the host is not quiet or short of
+# disk. A --smoke run exits 0 when the plumbing worked; it is never a verdict.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+resp=$(cd "$here/../responsiveness" && pwd)
+SYSTEMD_RUN=${BLUT_BAKEOFF_SYSTEMD_RUN:-systemd-run}
+SYSTEMCTL=${BLUT_BAKEOFF_SYSTEMCTL:-systemctl}
+PY=${BLUT_BAKEOFF_PYTHON:-python3}
+
+usage() {
+  sed -n '3,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  cat <<'EOF'
+
+Usage: run.sh --schedule FILE --out DIR --blut PATH --yes [options]
+       run.sh --schedule FILE --dry-run     print both arms' commands, run nothing
+
+Options:
+  --schedule FILE   a committed schedule-*.toml (required)
+  --jobs FILE       the jobs file (default jobs.toml beside this script)
+  --out DIR         where the runs and verdict.json go; it must not exist
+                    (recorded runs: /mnt/4tb/artifacts/BLUT/keep/bakeoff/<date>/)
+  --blut PATH       arm B's blut, built from this tree (the shims call it)
+  --reps N          repetitions per arm (default 2)
+  --order ABBA|ABAB arm order across repetitions (default ABBA)
+  --idle-secs N     phase A's length (default 120; smoke 30)
+  --id ID           run id, letters and digits (default UTC time)
+  --no-warm         skip the unrecorded warm-up pass through arm W
+  --smoke           one repetition, no quiet-host preflight, no warm-up;
+                    results are marked SMOKE and never cited as the verdict
+  --yes             consent: the load degrades the desktop on purpose
+Environment: BLUT_BAKEOFF_SYSTEMD_RUN, BLUT_BAKEOFF_SYSTEMCTL and
+BLUT_BAKEOFF_PYTHON replace the programs it runs.
+EOF
+}
+
+schedule="" jobs="$here/jobs.toml" out="" blut="" reps=2 order=ABBA idle_secs="" id=""
+warm=1 smoke=0 yes=0 dry_run=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --schedule) schedule=$2; shift ;;
+    --jobs) jobs=$2; shift ;;
+    --out) out=$2; shift ;;
+    --blut) blut=$2; shift ;;
+    --reps) reps=$2; shift ;;
+    --order) order=$2; shift ;;
+    --idle-secs) idle_secs=$2; shift ;;
+    --id) id=$2; shift ;;
+    --no-warm) warm=0 ;;
+    --smoke) smoke=1 ;;
+    --yes) yes=1 ;;
+    --dry-run) dry_run=1 ;;
+    -h | --help) usage; exit 0 ;;
+    *) echo "run.sh: unknown argument '$1' (try --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+say() { echo "run.sh: $*" >&2; }
+[ -n "$schedule" ] || { say "--schedule is required"; exit 2; }
+[ -f "$schedule" ] || { say "$schedule does not exist"; exit 2; }
+[[ "$reps" =~ ^[1-9][0-9]*$ ]] || { say "--reps must be a whole number >= 1"; exit 2; }
+case "$order" in ABBA | ABAB) ;; *) say "--order must be ABBA or ABAB"; exit 2 ;; esac
+if [ "$smoke" = 1 ]; then
+  reps=1 warm=0 idle_secs=${idle_secs:-30}
+fi
+idle_secs=${idle_secs:-120}
+[[ "$idle_secs" =~ ^[0-9]+$ ]] || { say "--idle-secs must be whole seconds"; exit 2; }
+id=${id:-$(date -u +%Y%m%dT%H%M%SZ)}
+[[ "$id" =~ ^[A-Za-z0-9]+$ ]] || { say "--id must be letters and digits (it names units)"; exit 2; }
+work=/tmp/blut-bakeoff-$id
+
+# arms ORDER REP: the two arms of one repetition, in order.
+arms() {
+  if [ "$1" = ABAB ] || [ $(($2 % 2)) = 1 ]; then echo "W B"; else echo "B W"; fi
+}
+
+if [ "$dry_run" = 1 ]; then
+  echo "Bake-off $id: schedule $schedule, $reps repetition(s), order $order$([ "$smoke" = 1 ] && echo ', SMOKE')"
+  for r in $(seq 1 "$reps"); do echo "  repetition $r: arms $(arms "$order" "$r")"; done
+  echo "  each run: phase A idle ${idle_secs}s, phase L the schedule; probe, sampler and /mnt/4tb write-latency units"
+  [ "$warm" = 1 ] && echo "  warm-up: one unrecorded pass through arm W first"
+  "$PY" "$here/bakeoff.py" plan --jobs "$jobs" --schedule "$schedule" --work "$work"
+  exit $?
+fi
+
+# ---------------------------------------------------------------- guards
+
+[ -n "$out" ] || { say "--out is required"; exit 2; }
+[ ! -e "$out" ] || { say "$out exists; pick another --out"; exit 2; }
+[ -n "$blut" ] && [ -x "$blut" ] || { say "--blut must name an executable blut built from this tree"; exit 2; }
+blut=$(cd "$(dirname "$blut")" && pwd)/$(basename "$blut")
+if [ "$yes" = 0 ]; then
+  say "the load degrades the desktop on purpose; re-run with --yes to start"
+  exit 2
+fi
+free_gb() { df -P -BG "$1" 2>/dev/null | awk 'NR == 2 { sub("G", "", $4); print $4 }'; }
+g4=$(free_gb /mnt/4tb) groot=$(free_gb /)
+if ! [[ "$g4" =~ ^[0-9]+$ && "$groot" =~ ^[0-9]+$ ]] || [ "$g4" -lt 200 ] || [ "$groot" -lt 80 ]; then
+  say "refused: /mnt/4tb needs 200 GB free and / 80 GB (have ${g4:-?} and ${groot:-?})"
+  exit 3
+fi
+if [ "$smoke" = 0 ] && ! "$PY" "$resp/sample.py" --preflight >/dev/null; then
+  say "the host is not quiet; refusing (exit 3). Details: python3 $resp/sample.py --preflight"
+  say "for a plumbing check only, --smoke skips this and marks the results SMOKE"
+  exit 3
+fi
+[ ! -e "$work" ] || { say "$work exists; pick another --id"; exit 2; }
+
+sched_sha=$(sha256sum "$schedule" | cut -d' ' -f1)
+jobs_sha=$(sha256sum "$jobs" | cut -d' ' -f1)
+crit_sha=$(sha256sum "$here/criteria.toml" | cut -d' ' -f1)
+wlat_dir=/mnt/4tb/tmp/blut-bakeoff/wlat-$id
+mkdir -p "$work" "$out"
+
+units=()
+stop_units() {
+  [ "${#units[@]}" -gt 0 ] || return 0
+  "$SYSTEMCTL" --user stop "${units[@]}" 2>/dev/null || true
+  units=()
+}
+cleanup() {
+  local rc=$?
+  stop_units
+  rm -rf "$wlat_dir"
+  exit $rc
+}
+trap cleanup EXIT INT TERM
+
+"$PY" "$here/bakeoff.py" prepare --jobs "$jobs" --schedule "$schedule"
+
+now_ms() { date +%s%3N; }
+phase() { # NAME KIND START END
+  printf '{"schema":"blut.resp-phase/v1","phase":"%s","kind":"%s","gate":true,"start_unix_ms":%s,"end_unix_ms":%s,"flips":[],"aborted":null}\n' \
+    "$1" "$2" "$3" "$4" >>"$rd/phases.jsonl"
+}
+
+# one_run REP ARM: one recorded run into $out/r<REP>-<ARM>.
+one_run() {
+  local rep=$1 arm=$2 tag="r$1$2"
+  rd=$work/r$rep-$arm
+  local state=$rd/state unit_tag=$id$tag
+  mkdir -p "$rd" "$state"
+  cp "$resp/slo.toml" "$rd/slo.toml"
+  local envs=() replay_args=() sample_extra=(--queue-every 0)
+  if [ "$arm" = B ]; then
+    cp "$here/broker.candidate.toml" "$state/broker.toml"
+    cp "$here/broker.candidate.toml" "$rd/broker.toml"
+    envs=("--setenv=BLUT_BROKER_CONFIG=$state/broker.toml" "--setenv=BLUT_ADMISSION_DIR=$state/admission"
+      "--setenv=XDG_STATE_HOME=$state/xdg/state" "--setenv=XDG_CONFIG_HOME=$state/xdg/config")
+    replay_args=(--blut "$blut")
+    sample_extra=(--broker-config "$state/broker.toml" --admission-dir "$state/admission" --blut "$state/bin/blut")
+  fi
+  {
+    printf '{"schema":"blut.resp-meta/v1","id":"%s","started_unix_ms":%s,' "$unit_tag" "$(now_ms)"
+    printf '"kernel":"%s","host_cpus":%s,' "$(uname -r)" "$(nproc)"
+    printf '"commit":"%s",' "$(git -C "$here" rev-parse HEAD 2>/dev/null || echo unknown)"
+    printf '"blut":"%s",' "$("$blut" --version 2>/dev/null | head -1 || echo unknown)"
+    printf '"phases":"A L","trace":"%s",' "$(basename "$schedule")"
+    printf '"bakeoff":{"arm":"%s","rep":%s,"order":"%s","smoke":%s,' "$arm" "$rep" "$order" "$([ "$smoke" = 1 ] && echo true || echo false)"
+    printf '"schedule":"%s","schedule_sha256":"%s","jobs_sha256":"%s","criteria_sha256":"%s"}}\n' \
+      "$(basename "$schedule")" "$sched_sha" "$jobs_sha" "$crit_sha"
+  } >"$rd/meta.json"
+  local probe_unit=app-blut-bakeoff-probe-$unit_tag.service
+  local sample_unit=blut-bakeoff-sample-$unit_tag.service
+  local wlat_unit=blut-bakeoff-wlat-$unit_tag.service
+  "$SYSTEMD_RUN" --user --quiet --collect --unit="$sample_unit" --slice=background.slice "--setenv=PATH=$PATH" "${envs[@]}" \
+    -- "$PY" "$resp/sample.py" --out "$rd/samples.jsonl" --probe-unit "$probe_unit" "${sample_extra[@]}"
+  units+=("$sample_unit")
+  "$SYSTEMD_RUN" --user --quiet --collect --unit="$probe_unit" --slice=app.slice "--setenv=PATH=$PATH" \
+    -- "$PY" "$resp/probe.py" --id "$unit_tag" --out "$rd/probe.jsonl"
+  units+=("$probe_unit")
+  "$SYSTEMD_RUN" --user --quiet --collect --unit="$wlat_unit" --slice=background.slice "--setenv=PATH=$PATH" \
+    -- "$PY" "$here/bakeoff.py" wlat --dir "$wlat_dir" --out "$rd/wlat.jsonl"
+  units+=("$wlat_unit")
+  for _ in $(seq 1 120); do [ -s "$rd/probe.jsonl" ] && break; sleep 0.5; done
+  [ -s "$rd/probe.jsonl" ] || { say "the probe printed nothing in 60s"; exit 2; }
+
+  say "$tag: phase A (idle, ${idle_secs}s)"
+  local a0 a1 l0 l1 rc=0
+  a0=$(now_ms)
+  sleep "$idle_secs"
+  a1=$(now_ms)
+  phase A idle "$a0" "$a1"
+  say "$tag: phase L (arm $arm, $(basename "$schedule"))"
+  l0=$(now_ms)
+  "$PY" "$here/bakeoff.py" replay --jobs "$jobs" --schedule "$schedule" --arm "$arm" --run-dir "$rd" \
+    --state "$state" "${replay_args[@]}" || rc=$?
+  l1=$(now_ms)
+  phase L present "$l0" "$l1"
+  sleep 3
+  stop_units
+  if [ "$rc" = 2 ]; then say "$tag: the replay did not finish; the bake-off is incomplete"; exit 2; fi
+  set +e
+  "$PY" "$resp/report.py" --run "$rd" >/dev/null
+  local rrc=$?
+  set -e
+  if [ "$rrc" = 2 ] || [ ! -f "$rd/summary.json" ]; then say "$tag: report.py found the run incomplete"; exit 2; fi
+  "$PY" "$here/bakeoff.py" metrics --run "$rd" --phase L
+  rm -rf "$state/bin" "$state/scratch"
+  cp -a "$rd" "$out/r$rep-$arm"
+  rm -rf "$rd"
+  say "$tag: done (jobs exit $rc, report exit $rrc)"
+}
+
+if [ "$warm" = 1 ]; then
+  say "warm-up: one unrecorded pass through arm W (build caches for both arms)"
+  rd=$work/warm
+  mkdir -p "$rd"
+  "$PY" "$here/bakeoff.py" replay --jobs "$jobs" --schedule "$schedule" --arm W --run-dir "$rd" --state "$rd/state" || true
+  rm -rf "$rd"
+fi
+
+wdirs=() bdirs=()
+for r in $(seq 1 "$reps"); do
+  for arm in $(arms "$order" "$r"); do
+    one_run "$r" "$arm"
+    if [ "$arm" = W ]; then wdirs+=("$out/r$r-W"); else bdirs+=("$out/r$r-B"); fi
+  done
+done
+rm -rf "$work"
+
+smoke_flag=()
+[ "$smoke" = 1 ] && smoke_flag=(--smoke)
+set +e
+"$PY" "$here/verdict.py" --criteria "$here/criteria.toml" --wrappers "${wdirs[@]}" --blut "${bdirs[@]}" \
+  --out "$out/verdict.json" "${smoke_flag[@]}" | tee "$out/verdict.md"
+vrc=${PIPESTATUS[0]}
+set -e
+[ -f "$out/verdict.json" ] && sha256sum "$out/verdict.json" | tee "$out/verdict.json.sha256" >&2
+exit "$vrc"

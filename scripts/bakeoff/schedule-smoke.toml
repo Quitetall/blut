@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The smoke schedule: one short job per arm. A smoke run checks the plumbing
+# (the unit, its slice and limits, the records) and is never cited as the
+# verdict (docs/BAKEOFF.md).
+schema = "blut.bakeoff-schedule/v1"
+name = "smoke"
+description = "one cargo fmt check"
+kind = "jobs"
+window = "15m"
+
+[[submit]]
+id = "s1"
+at = 0
+agent = "agent-a"
+job = "smoke-fmt"
