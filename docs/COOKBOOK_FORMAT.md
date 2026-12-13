@@ -156,9 +156,9 @@ The program, the first element, is resolved once:
 
 - `python` becomes the environment's interpreter;
 - a name with a slash is a file in the copy of the project, and is made
-  absolute. `systemd-run` looks a relative program up in the folder it was
-  started from, not in the unit's working directory, so `target/release/spikes`
-  would otherwise run the wrong build or nothing;
+  absolute, so the line names that one file whatever folder it is started
+  from. (`systemd-run` looks a relative program up in its own folder, not the
+  unit's working directory; the systemd backend corrects for that too, #180.);
 - any other name is looked up on PATH.
 
 ## What a program gets and gives

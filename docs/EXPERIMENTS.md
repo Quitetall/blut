@@ -1896,8 +1896,9 @@ the only implementation of its rules:
 - `cookbooks::argv` makes a node's command line. A value is always one argument
   and nothing passes through a shell. A bool that is false, defaults to true and
   has no `off` flag is an error naming the argument, never dropped. A program
-  with a slash is made absolute inside the copy, because `systemd-run` resolves
-  a relative program against the folder it was started from.
+  with a slash is made absolute inside the copy, so the line names one file
+  whatever folder starts it (`systemd-run` resolves a relative program against
+  its own folder, #180).
 - `cookbooks::schema::args_schema` gives the declared arguments as an args
   schema in the `$ref` and `definitions` shape, so `--set`, `registry export` and
   the args editor check them as they check a compiled recipe's.
