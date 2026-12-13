@@ -1224,6 +1224,15 @@ arm's unverified checkpoint when the experiment's `use_policy` says so.
 
 ### EX-budget
 
+| Item | Role |
+|---|---|
+| `exp::budget::{project, NodeEstimateInput, ProjectionRequest, Projection, ProjectionSource}` | A job's expected GPU time: arm p80, preflight estimate × 1.2 (train), champion p80, node history, declared timeouts; `Unknown` only under an unlimited budget |
+| `exp::budget::{BudgetState, check, reserve}` | Spent, live reservations and queued projections of one experiment; the refusal; a `TrialStarted` checked and appended under the ledger lock |
+| `exp::budget::{node_ceiling, Ceiling, CeilingSource, outcome_for_timeout, script_timeout_ms}` | Per-node reservation and hard ceiling in wall-ms; `budget_exhausted` or `timed_out`; a script's default timeout |
+| `exp::budget::{check_usd, UsdContext, BudgetRefusal}` | The money check through `cost::budget_guard`, only with `usd` set; a refusal with its hint |
+| `exp::budget::{gpu_ms_of_job, preflight_estimate_ms, host_history, gpu_ms_limit, gpu_ms_of_wall, wall_ms_ceil, wall_ms_floor, p80}` | GPU time a job used, net of pauses; the unit conversions |
+| `cost::projected_micros` | The price of GPU-ms at a GPU-hour rate, rounded up |
+
 ### EX-stop
 
 ### EX-score
@@ -1262,6 +1271,15 @@ finite input gives what it gave before.
 | `blut exp use\|promote\|reject\|rollback\|reconcile\|card`, `blut exp champion show` (hidden) | The CLI, each with `--json` |
 
 ### EX-trial
+
+| Item | Role |
+|---|---|
+| `exp::trial::{trial_spec, trial_args, run_name}` | A trial's `TrialSpec` from its experiment, resolved arm and marker; its recipe args with `trial.fixed`, the seed and the run name `<arm>-s<seed>-<uid8>` set last |
+| `exp::trial::{build_train_plan, build_train_plan_with, TrainPlan, NodeWorkload}` | The train plan: the model node by stage name or `node` id, the trial's needs and hard timeout on it alone, each node's workload key, GPU count and timeout |
+| `exp::trial::{TrainInputs, filled_vram}` | What the host adds: `[queue.default_needs]`, the preflight's GPU memory, a default timeout (`TrainInputs::from_host`) |
+| `exp::trial::{build_eval_plan, registry_subject}` | The plan that scores one subject; the subject an alias points at, located by its oldest origin |
+| `exp::trial::{invocation_keys, plan_view, PlanView, NodeView}` | Each node's cache key, and a plan as `exp trial plan` prints it |
+| `blut exp trial plan` (hidden) | Print a trial's train, eval or champion-eval plan, `--json` too |
 
 ### EX-tui
 

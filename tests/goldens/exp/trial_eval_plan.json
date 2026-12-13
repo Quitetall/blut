@@ -1,0 +1,16 @@
+{
+  "plan": {
+    "edges": [],
+    "name": "toy_eval",
+    "nodes": [
+      {
+        "args": {
+          "model": "/nowhere/jobs/job-2/stages/1-toy_fit",
+          "split": "test"
+        },
+        "idx": 0,
+        "stage": "toy_score"
+      }
+    ]
+  }
+}

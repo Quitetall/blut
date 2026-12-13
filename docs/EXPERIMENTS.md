@@ -1307,7 +1307,95 @@ To be written by EX-notify.
 
 ### EX-budget: budget
 
-To be written by EX-budget.
+`exp::budget` projects, reserves and caps the GPU time of every job of a trial,
+train and eval alike. Its functions are pure: they read an `ExpLedgerRead`, a job
+directory or numbers the caller gives, so EX-submit and EX-driver call them inside
+`ExpLedger::append_checked` or `update`.
+
+**Units.** Budgets, reservations and `TrialEnded.gpu_ms` are GPU-milliseconds.
+Duration estimates (`broker::history::estimate_node`) and node timeouts are
+wall-clock. Every boundary converts: `gpu_ms = wall_ms × gpu_count` and
+`wall_ms = gpu_ms / gpu_count`, rounded up for a reservation and down for a
+ceiling. `gpu_count` is the node's GPU need after `[queue.default_needs]` for the
+trial's class (EX-trial supplies it). Resource needs come from recipe declarations
+(ADR 0133) and the experiment's `[trial]` needs, never from estimates.
+`gpu_hours = "unlimited"` (or infinite) is no limit; a negative or NaN value allows
+nothing.
+
+**Projection.** `project(nodes, read, request, history)` takes, for the job's role,
+the first that exists:
+
+1. the p80 of this arm's completed jobs of the role (`TrialEnded.gpu_ms`);
+2. for a train job, the newest preflight estimate of the arm's config fingerprint
+   × 1.2 × the GPU count. It comes before the champion's time, because a changed
+   script's own measurement is the better guess;
+3. the p80 of the champion arm's completed jobs of the role;
+4. per GPU node, `estimate_node`'s p80 × its GPU count, else its declared timeout
+   × its GPU count, summed.
+
+A plan with no GPU node projects 0 GPU-ms. With none of these, an unlimited budget
+gives 0 GPU-ms from source `unknown`, so a script that prints no step line can still
+become the first champion; a limited budget refuses with `TrialRefusal::Budget`
+(`projected_gpu_ms` = `u64::MAX`) and a hint naming `blut exp arm check <exp>
+<arm>`, which measures one. The workload key is the node's label, else its stage
+name, as in `broker::history`.
+
+**State.** `BudgetState::from_ledger` folds one experiment:
+
+- spent = Σ `TrialEnded.gpu_ms` + Σ `PreflightRecorded.gpu_ms`;
+- reserved = every `TrialStarted` of any role with no `TrialEnded` for its job. A
+  `TrialEnded{not_admitted}` releases its reservation at 0 GPU-ms;
+- queued = the projection of each queued trial until it starts, is refused or is
+  cancelled (the experiment or its arm).
+
+`check(spec, state, projection)` refuses once spent ≥ budget, and when the
+projection is more than budget − spent − reserved − queued. `reserve(ledger,
+started, spec)` checks and appends a `TrialStarted` under the ledger's one lock,
+without the trial's own queued projection, so of two drivers racing for the last
+of a budget exactly one wins.
+
+**Ceilings** (GPU nodes only). The reservation is the node's p80 × its GPU count and
+is used only for accounting. `node_ceiling` gives the hard ceiling in wall-ms:
+
+- unlimited budget: the node's declared timeout;
+- limited budget: `min(timeout_factor × p80_wall, (budget − spent − other live
+  reservations) / gpu_count)`. A 4-GPU node therefore gets a quarter of the wall
+  time a 1-GPU node gets from the same remainder. Without a p80 the declared timeout
+  stands in for the first term;
+- CPU-only nodes, such as CPU eval stages, get no budget ceiling, only their
+  declared timeout: a host may run batch work at idle CPU weight, so a CPU node can
+  legitimately run past `timeout_factor × p80`.
+
+A script node has no declared timeout unless `[trial] timeout` sets one;
+`script_timeout_ms` then gives the larger of 1 h and `timeout_factor` × the
+preflight estimate, else 24 h (14 s estimated gives 1 h, 4 h gives 12 h). EX-submit
+prints the value. So every trial has a hard timeout and a hung script cannot hold a
+GPU for ever. `outcome_for_timeout` maps a job stopped at its ceiling to
+`budget_exhausted` when the budget term bound it, else `timed_out`. The budget can
+be overrun by at most the concurrent ceilings minus their reservations; `exp board`
+shows the overrun, and no new job starts once spent ≥ budget.
+
+**Clocks.**
+
+- Node timeouts are pause-aware (`PauseClock`).
+- The plan deadline (`wall_secs`) is an absolute instant. It keeps running while the
+  trial is held by presence, fair-share or dependency holds.
+- GPU time is charged from `StageAdmitted`, net of pauses. Queue holds cost no
+  budget, but they do use up the deadline.
+
+`gpu_ms_of_job(job_dir)` reads `status.jsonl`: for each node, `StageAdmitted` to its
+end, less its paused intervals, × the GPU devices granted (the plan's declared GPU
+count when the admission carried no grant). Every admitted attempt counts; a node
+still open is charged up to the last line.
+
+**Money.** Only when `[budget] usd` is set, `check_usd` prices GPU time at the
+caller's GPU-hour rate (`cost::projected_micros`): committed plus projected must fit
+the experiment's `usd`, and the projection must pass `cost::budget_guard` for the
+tenant. `read_cap` fails closed, so a missing `budget.toml` refuses then, and only
+then.
+
+**Tests**: `tests/exp_budget.rs`, and the fold of status lines in
+`src/exp/budget.rs`.
 
 ### EX-stop: early stopping
 
@@ -1576,7 +1664,63 @@ card is never exported. `blut lineage card` is unchanged.
 
 ### EX-trial: trial plans
 
-To be written by EX-trial.
+`exp::trial` builds the plans of a trial and launches nothing. Both builders are
+deterministic: the same `TrialSpec` gives byte-identical node args.
+
+**The trial.** `trial_spec(spec, arm, marker, pins)` takes the recipe, the model
+stage, the trial keys and the needs from the arm's own target when it has one,
+else from the experiment, and the timeout, class, project, priority, early stop
+and tracker hints from the experiment. The recipe args are the arm's, then
+`trial.fixed`, then the seed at `seed_arg` and the run name
+`<arm>-s<seed>-<uid8>` at `run_arg` (`trial_args`). The trial keys go last, so
+an arm cannot choose its seed, and a seed above `i64::MAX` is refused. The uid
+is the first 8 hex digits of a SHA-256 over the tenant, the trial id and the
+config fingerprint: a retry keeps the run name, another trial or a revised arm
+gets another. A `node` target has no `run_arg`, so an equal trial is a cache
+hit.
+
+**The train plan.** `build_train_plan(reg, spec)` resolves registry handles in
+the args as `recipe run` does, compiles the recipe and returns
+`TrainPlan {plan, model_node, workloads}`:
+
+- the model node is the one node whose stage is `model_stage`, or, for the
+  stages `node` and `node_gpu`, whose `id` is; none or several is an error that
+  lists the stages and ids. `model_node` is its topological index, the index
+  of its stage directory, which `trial.json` records;
+- that node alone gets the trial's needs, else its own. When nobody declared a
+  GPU memory, the newest `Passed` or `Partial` preflight of the config fills it
+  (`vram_mib_filled`); a stage that uses a GPU and declares no needs then gets
+  its own GPU count with that memory. RAM is never added: a RAM need lowers the
+  unit's MemoryMax. With `[queue.default_needs]` set and nothing declared, the
+  launch's defaults apply and nothing is filled;
+- its hard timeout is `[trial] timeout`, else the default the caller passes
+  (EX-budget's);
+- each workload is a node's label, else its stage name (the `broker::history`
+  key), with its GPU count after `[queue.default_needs]` for the trial's class
+  and its hard timeout.
+
+What the host says (`broker.toml`, the experiment ledger) is read by
+`TrainInputs::from_host`; `build_train_plan_with` takes it as an argument and
+reads nothing.
+
+**The eval plan.** `build_eval_plan(reg, spec, pins, subject, smoke)` scores
+ONE subject per job. A `score` suite is compiled through the recipe `node` with
+`script_suite::eval_args` and the frozen pins, never the files on disk. Any
+other suite, named or inline, gets `model_path(subject.location)` at its
+`model_arg`: the location itself for a recipe's checkpoint. When every stage of
+the plan is a named stage of the binary, the plan is typechecked as `blut plan
+check` does (`registry_db::typecheck`); any other plan was kind-checked by its
+recipe. A subject's location is its oldest recorded origin with a location, on
+this host when one is (`registry_subject`), so the champion scored beside two
+trials, and a ConfigRescore of a seed, have the keys of the first eval of that
+checkpoint (`invocation_keys`), and `launch_trial_plan`'s shared cache makes
+them hits.
+
+`blut exp trial plan <exp> <trial> [--role train|eval|champion-eval] [--json]`
+(hidden) prints a plan, reading the trial as a driver does: its newest
+`trial_queued` line, the `arm_created` line of its config fingerprint and the
+suite pins of the declaration of its suite hash. Exit 2 when the trial, the
+arm or the checkpoint is not there.
 
 ### EX-tui: TUI
 
