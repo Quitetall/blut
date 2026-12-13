@@ -660,6 +660,109 @@ reason = "batch work runs only while the screen is locked"
 
 <!-- S2c-tick-freeze:begin -->
 ### S2c-tick-freeze
+
+The presence tick: HTCondor's `SUSPEND` and `CONTINUE`, limited to what owner
+decision 1 allows. Each tick reads the readings, runs S2b's `step`, writes
+`presence.json`, thaws, and then freezes at most one node. Nothing is ever
+stopped, killed or re-filed (no `PREEMPT`), and a person's pause is never
+thawed. With `[presence.freeze] classes` empty (the default) nothing is
+frozen; with no `[presence]` the tick does nothing, except thaw presence
+freezes left from before it was turned off.
+
+**Tick sources.** There is no daemon.
+
+- Each launch on the ledger runs an in-process ticker (`ticker_guard`) while
+  `[presence]` is configured: it ticks at once and then every `tick_secs`, on
+  live readings only (never on a test seam, even when one is set).
+- `blut queue tick [--dry-run] [--json]` (hidden) runs one tick, from the
+  backstop timer. It is the only tick that honours the test seams; a state
+  read through one is written with `source = "seam"`. `--json` prints
+  `blut.queue-tick/v1`: `skipped`, `state`, `want_freeze`, `want_thaw`,
+  `frozen[]`, `thawed[]`, `would_freeze` (dry run), `no_victim`, `errors`.
+- `blut queue install-tick` (hidden) prints `blut-presence.service` and
+  `blut-presence.timer` (every 10 s, the default `tick_secs`;
+  `contrib/systemd/` holds the same files); `--apply` writes them into
+  `$XDG_CONFIG_HOME/systemd/user/`. It never enables them and never runs
+  `systemctl`; the owner runs
+  `systemctl --user daemon-reload && systemctl --user enable --now blut-presence.timer`.
+
+A tick is single-flight: `presence.lock` is a try-lock (a second tick does
+nothing), and a tick less than half of `tick_secs` after the last one does
+nothing. The whole tick is synchronous, on a blocking thread.
+
+**Victims.** A node is frozen only when all of these hold:
+
+- its lease is class `batch`, and `batch` is in `[presence.freeze] classes`;
+  ci and interactive never are;
+- it was launched with `--freezable` (the lease's metadata);
+- neither its lease nor its `launch.json` needs a pool or a GPU (checked
+  again here, whatever the launch refused);
+- it is not nested under another lease, and no launch runs nested under its
+  job (`nested::children_of`);
+- no live legacy-slot marker: a `<legacy_dir>/held/<job>.<node>.<pid>` file
+  in a configured pool's `legacy_flock_dir` or `$XDG_RUNTIME_DIR/heavy`
+  names a slot file that is locked (tried as `LegacyPool::take` does; a
+  marker that cannot be read counts as live);
+- it runs as systemd units (not inside the BLUT process), on this host, with
+  a live unit, is not paused already, has held its lease for `min_run_secs`,
+  and was not thawed after `max_freeze_secs` within the last
+  `max_freeze_secs`.
+
+Among those, the node whose units used the most CPU since the last sample
+(`systemctl show -p CPUUsageNSec`; the whole count on a first sample) is the
+victim, while fewer than `max_frozen` nodes are frozen for presence and the
+last freeze is `cooldown_secs` old. Only `[presence.pressure]` session CPU
+signals make a freeze wanted; memory and IO pressure never freeze, never
+block a thaw and stop nothing (they only hold new admission, through the
+profiles and the RAM floor). When a freeze is wanted and nothing can be
+frozen, `presence_no_victim` is written once per hot spell (the futility
+guard), with the reason (`none_eligible`, `max_frozen`, `cooldown`,
+`selftest`) and why each node was skipped.
+
+**The freeze** is bounded:
+
+1. pick the victim outside `ledger.lock`;
+2. a freezer self-test must have passed in this boot
+   (`freezer_selftest.json`); otherwise `presence_no_victim` with
+   `reason = "selftest"` (`blut pause` runs one; a tick never does);
+3. `try_lock_ledger(dir, 2 s)`; when it stays held, nothing is frozen this
+   tick;
+4. re-check the victim (still leased, not paused, no nested child, no
+   legacy slot);
+5. `pause_node_with` with origin `presence {resource = "cpu", signal}`, an
+   expiry of now plus `max_freeze_secs`, and `FreezeMode::Once` with 3 s per
+   `systemctl` call;
+6. let the lock go.
+
+One unit per tick, and `ledger.lock` is held for the re-check plus at most
+3 s per call; no process of the victim can be inside it when it freezes. A
+failure (a timeout included) thaws, removes the record, writes
+`presence_freeze` with `rolled_back`, and backs off for a minute (or
+`cooldown_secs`, if longer). The pause record is the one `blut pause`
+writes, so the node's executor reports `StagePaused` and `StageResumed` and
+keeps the frozen time out of its timeouts.
+
+**Thaw** never takes `ledger.lock`, and only touches presence records:
+
+- any record past its expiry (`max_freeze_secs`) is thawed (`overdue`) and
+  that node is not frozen again for another `max_freeze_secs`;
+- away: every presence record, newest first;
+- present with calm session CPU pressure for `calm_ticks` and
+  `continue_idle_secs`: the newest one per tick;
+- `[presence.freeze] classes` empty, or `[presence]` gone: every presence
+  record.
+
+A tick that thawed freezes nothing. Each thaw writes `presence_thaw` with
+its reason; a change of state writes `presence_state`.
+
+**Files** (admission state directory): `presence.lock` (the single-flight
+lock); `presence_tick.json` (`blut.presence-tick/v1`: the last CPU sample per
+unit, the failed-freeze back-off, the refreeze back-offs and the futility
+flag). `presence.json` carries `frozen` and `last_freeze_unix_ms`.
+
+**Recovery.** `blut queue recover` drops presence pause records whose node
+has no live unit (after a reboot, none has) and `presence_tick.json`; a
+person's pause is kept.
 <!-- S2c-tick-freeze:end -->
 
 <!-- S3-sched:begin -->
@@ -1668,6 +1771,117 @@ in a follow-up.
 
 <!-- S5-shims:begin -->
 ### S5-shims
+
+Templates for the host's slot wrappers, in `contrib/wrappers/`, with an
+example `broker.toml` in `contrib/broker.toml.example`. They are installed on
+a host by hand (package H2), not by the engine.
+
+| File | What it does |
+|---|---|
+| `heavy` | Runs a command in a slot of `heavy-$HEAVY_POOL` through `blut run`, or in the old flock body |
+| `oneoff` | Unchanged: `TMPDIR=/tmp`, `HEAVY_POOL=oneoff`, `HEAVY_INCREMENTAL=0`, then `heavy` |
+| `priority-build` | Unchanged: `HEAVY_POOL=wd`, `HEAVY_INCREMENTAL=profile`; it gets the `ci` default like every caller |
+| `interlock.sh` | `blut queue rules --eval --class ci --pool gha-lamquant`; `--explain` adds `--all --explain` |
+| `ciq` | `blut queue status`, `queue pools`, `queue rules` and `blut-gha status`, then the GitHub ETA, which stays in Python until blut's estimate covers GitHub runs |
+
+**`heavy`'s paths**, checked in this order. Its lines 9-23 (pool check,
+`HEAVY_WAIT`, the `CARGO_INCREMENTAL` rules) are the old script's, unchanged.
+
+1. `HEAVY_LEGACY=1`, no `blut` on PATH, no `broker.toml` (`$BLUT_BROKER_CONFIG`,
+   else `$XDG_CONFIG_HOME/blut/broker.toml`, else `~/.config/blut/broker.toml`),
+   or a `broker.toml` without `[pools.heavy-<pool>]`: the legacy body.
+2. `HEAVY_SLOTS_NEEDED=N`: N slots of `heavy-<pool>` through blut, whatever
+   `HEAVY_SLOTS` says. This comes before 3 because HPR passes `HEAVY_SLOTS=1`
+   on its oneoff-exclusive path.
+3. `HEAVY_SLOTS` below the pool's default (2, or 8 for `wd`) without
+   `HEAVY_SLOTS_NEEDED`: the legacy body. Old HPR branches pair
+   `oneoff-exclusive 1` with a raw flock of `oneoff-slot2`, and a ledger pool
+   cannot express slot indices. The ledger still counts those flocks: a lease
+   try-locks the legacy files.
+4. Otherwise one slot of `heavy-<pool>`, plus one of `heavy-4tb-default` when
+   the pool is `4tb` and `HEAVY_SLOTS` is unset or 2 (the legacy body runs
+   instead when that pool is not configured).
+
+The blut path is
+
+```text
+exec blut run --class ${HEAVY_CLASS:-ci} --needs pool=heavy-<pool>:<n>[,pool=heavy-4tb-default:1]
+     --wait ${HEAVY_WAIT}s --attach --retain 2d --log-max-bytes 16M <env flags> -- CMD...
+```
+
+with `HEAVY_BACKEND=blut` exported, so a caller's script can skip raw flocks
+of its own. Exit codes are blut's: the command's own, or 75 when no slot came
+within `HEAVY_WAIT`, as before. The shim never passes `--freezable`, and the
+node declares no outputs, so the command cache never skips a build. Plain
+`heavy` and `oneoff` calls (HPR's and WMD's CI) stay in `ci`; only a caller
+that sets `HEAVY_CLASS=batch` is batch.
+
+**Pools** (`contrib/broker.toml.example`):
+
+| Pool | Slots | Legacy files | Who takes it |
+|---|---|---|---|
+| `heavy-4tb` | 4 | `4tb-slot1..4` | every 4tb call |
+| `heavy-4tb-default` | 2 | none | 4tb calls with `HEAVY_SLOTS` unset or 2, so they stay at 2 while HPR (`HEAVY_SLOTS=4`) may use 4 (owner decision 2026-11-13) |
+| `heavy-wd` | 8 | `wd-slot1..8` | `HEAVY_POOL=wd` (priority-build) |
+| `heavy-oneoff` | 2 | `oneoff-slot1..2` | `oneoff` |
+
+The legacy files live in `${XDG_RUNTIME_DIR:-/tmp}/heavy`, the old script's
+directory. An old `heavy` that is still running counts in `heavy-4tb`, not in
+`heavy-4tb-default`, so while both versions run, up to two old and two new
+default 4tb calls can overlap.
+
+**Environment.** blut passes a command only the base variables and these:
+
+- names: `CC CXX HOST_CC HOST_CXX AR CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
+  RUSTDOCFLAGS LD_LIBRARY_PATH LIBRARY_PATH LIBCLANG_PATH PROTOC CI TMPDIR
+  XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS` (each passed when set);
+- prefixes: `CARGO_ RUST CC_ CXX_ AR_ CFLAGS_ CXXFLAGS_ PKG_CONFIG HEAVY_
+  NEXTEST_ SCCACHE_ CUDA_ ROCM_ HIP_ HPR_ WMD_ LAMQUANT_ TRITIUM_ GITHUB_
+  RUNNER_` (`RUST` covers `RUSTC*`, `RUSTDOC*`, `RUSTUP_*` and `RUST_*`);
+- `HEAVY_ENV_PASS` (names) and `HEAVY_ENV_PASS_PREFIX` (prefixes), space
+  separated.
+
+S4-env's deny-list holds on top: a credential name (`GITHUB_TOKEN`,
+`*_TOKEN`, `*_KEY`, `*PASSWORD*`, ...), `BLUT_*`, or a value holding a URL
+with a password never passes. The shim drops such a name from
+`HEAVY_ENV_PASS` with a warning that names it (never its value), because
+blut refuses a launch that names one; blut skips one a prefix matches. An
+exported empty variable passes set and empty (WMD's `RUSTC_WRAPPER=`).
+
+**The held marker.** The legacy body, run inside a blut node
+(`BLUT_PARENT_JOB` and `BLUT_PARENT_NODE` set), writes
+`<legacy dir>/held/<job>.<node>.<pid>` holding the slot file's path, and
+removes it on exit. In that case the command runs in the background and a
+trap forwards SIGTERM and SIGHUP to it (SIGINT as SIGTERM, which a background
+command does not ignore), so the marker goes as soon as the command has
+exited, and a node holding a raw slot is never frozen.
+
+**interlock.sh.** The thresholds of the shell interlock are `[[rules]]` in
+the example, each with `pools = ["gha-lamquant"]`, so they hold runner
+leases and never a plain `heavy` build. Differences from the shell version:
+
+- Disk: `df -BG` rounded up, so 29.5 GiB free passed as 30; `disk_free_gib`
+  compares the exact value, so it holds.
+- No `blut` on PATH, or no `broker.toml`: it refuses (exit 1); `--explain`
+  says which. The shell version read the host itself.
+- The `CI_*` environment overrides are gone: the limits are edited in
+  `broker.toml`, and `CI_MAX_LOAD_RATIO=off` is deleting the `runner_load`
+  rule. The disk rules' paths are written out (no `$HOME`).
+- `--explain` prints blut's table and a `verdict: admitted|held (...)` line,
+  followed by one line per hold; the last line is the reason the runner logs.
+  The exit code follows the verdict, as before.
+
+The rest matches, and `tests/wrappers_shim.rs` checks it on synthetic
+readings: RAM below 12 GiB, unreadable RAM, the largest GPU process over
+6144 MiB and a failing nvidia-smi hold; no nvidia-smi, an unreadable load
+and a missing disk path admit; load over 3 per core holds.
+
+**Tests.** `tests/wrappers_shim.rs` has `harness = false`. Its `main` acts as
+`blut` when `BLUT_TRAMPOLINE=1` (through `blut::cli::run_from`), so a `blut`
+script on the sandbox PATH runs the real engine; a stub `blut`
+(`tests/wrappers/stub-blut`) records argv and environment instead. The
+concurrency cases run `tests/wrappers/conc.sh` through the shims. Everything
+runs in a temp dir with containment off; the cases are Linux only.
 <!-- S5-shims:end -->
 
 <!-- S6-harness:begin -->

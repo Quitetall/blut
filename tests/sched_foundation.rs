@@ -375,11 +375,6 @@ mod cli {
         for (args, package) in [
             (&["host", "setup"][..], "S1c-host-setup"),
             (&["host", "setup", "--apply"][..], "S1c-host-setup"),
-            (
-                &["queue", "tick", "--dry-run", "--json"][..],
-                "S2c-tick-freeze",
-            ),
-            (&["queue", "install-tick"][..], "S2c-tick-freeze"),
         ] {
             let err = blut(args).expect_err("a stub fails");
             assert_eq!(

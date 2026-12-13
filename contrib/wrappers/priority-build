@@ -1,0 +1,24 @@
+#!/bin/sh
+# Run a command with Cargo intermediates on the fast system disk. Rules: ~/.local/build/README.md
+# Runs through the 1 TB pool of heavy (8 slots). Incremental stays on, since these are dev builds.
+export CARGO_BUILD_BUILD_DIR="$HOME/.local/build/cargo/{workspace-path-hash}"
+# Temp files go to /tmp (tmpfs), which skips the disks entirely.
+export TMPDIR=/tmp
+"$HOME/.local/bin/build-cap" --maybe >/dev/null 2>&1 &
+# A WMD checkout gets its own build folder, cloned from the seed on first use by wmd-build-dir
+# (however the worktree was made), leaves incremental to the profile so dependencies skip it,
+# and caches dependencies through sccache.
+if wmd_dir=$("$HOME/.local/bin/wmd-build-dir" 2>/dev/null) && [ -n "$wmd_dir" ]; then
+    CARGO_BUILD_BUILD_DIR=$wmd_dir
+    export RUSTC_WRAPPER="$HOME/.local/bin/rustc-cached"
+    # Cache the bundled SQLite C compile on this host. Preserve explicit compiler choices and
+    # leave cross-target compilers to Cargo/cc. The value must never vary between builds: build
+    # scripts rerun when it changes (19 crates rebuilt per flip, 2026-12-05), so it is one fixed
+    # path, the same one `just quick` and the yellow gate set, and never depends on a live probe.
+    if [ "$(uname -sm)" = "Linux x86_64" ] &&
+       [ -z "${CC+x}${HOST_CC+x}${CC_x86_64_unknown_linux_gnu+x}" ]; then
+        export CC_x86_64_unknown_linux_gnu="$HOME/.local/bin/cc-cached"
+    fi
+    HEAVY_POOL=wd HEAVY_INCREMENTAL=profile exec "$HOME/.local/bin/heavy" "$@"
+fi
+HEAVY_POOL=wd HEAVY_INCREMENTAL=profile exec "$HOME/.local/bin/heavy" "$@"

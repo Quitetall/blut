@@ -13,8 +13,9 @@ printf '%s' '{"tenant":"research/dev","data_class":"Internal","summary":"run com
 ```
 
 With `--config`, the sidecar durably tails every job's `status.jsonl` (including
-the rotated `.1` generation) plus `sla.jsonl`, matches declarative rules, and
-routes them to Slack, Discord, ntfy, SMTP, or `exec`. Cursors are crash-safe and
+the rotated `.1` generation), `sla.jsonl` and the experiment ledger, matches
+declarative rules, and routes them to Slack, Discord, ntfy, SMTP, or `exec`.
+Cursors are crash-safe and
 single-writer locked; delivery is at-least-once. Network credentials are
 `SecretRef` names resolved only at send time, never plaintext config fields.
 
@@ -56,6 +57,65 @@ for example `rule 'stage-failed': status event for job 20261030-…: stage_faile
 in stage 'train' — CUDA out of memory`. For a restricted tenant or a
 `restricted` line it stays out whatever the setting: the summary ends `(error
 withheld: restricted data)` on every sink, local ones included.
+
+## Experiment notifications
+
+The daemon also tails the experiment ledger, `exp-ledger.jsonl`, for rules
+with `source = "ledger"`. A rule's `field`/`equals` matches one ledger line as
+JSON; `also` adds conditions, every one of which must hold as well (leave it
+out rather than writing `also = []`, which is refused). Three presets:
+
+```toml
+# Every verdict, whatever it decided.
+[[rule]]
+name = "exp-verdict"
+source = "ledger"
+field = "kind"
+equals = "verdict_recorded"
+sinks = ["ops"]
+
+# `@champion` moved: a promotion, a rollback, a re-pin or a move outside `blut exp`.
+[[rule]]
+name = "champion-moved"
+source = "ledger"
+field = "kind"
+equals = "champion_changed"
+sinks = ["ops"]
+
+# A promote verdict that waits for a person to approve it.
+[[rule]]
+name = "awaiting-approval"
+source = "ledger"
+field = "kind"
+equals = "verdict_recorded"
+also = [
+  { field = "verdict.decision", equals = "promote" },
+  { field = "action", equals = "awaiting_approval" },
+]
+sinks = ["ops"]
+```
+
+A verdict's summary names the experiment, the arm, the decision and what the
+promotion policy does with it, e.g. `rule 'awaiting-approval': verdict on
+experiment 'lr-sweep' arm 'warmup': promote, awaiting approval`. A champion
+move names the model, the cause, both checkpoints and the verdict behind it.
+Other kinds, including kinds from a later BLUT, say `ledger event <kind> for
+experiment '<name>'`. Why a verdict rejected or could not decide, and its
+cautions, are reason text: withheld unless `--include-error-text`, and always
+withheld for restricted data.
+
+The tenant is the line's own `tenant`. A `clinical`/`restricted` tenant, or a
+line whose tenant is missing or does not parse, is restricted data: it reaches
+local sinks and is refused before any off-box sink.
+
+Without `--ledger` the daemon reads the ledger where the engine writes it
+(`blut::paths::exp_ledger_path`): `$LAMU_TRAIN_DATA_DIR/exp-ledger.jsonl`,
+else `$XDG_DATA_HOME/lamu/train-data/exp-ledger.jsonl`
+(`~/.local/share/lamu/train-data/exp-ledger.jsonl`). Its cursor sits in the
+same cursor file as the others, so delivery is at least once: the cursor is
+written after each poll's deliveries, a crash before that write replays what
+that poll delivered, and a half-written last line waits until its newline
+arrives.
 
 Every sink implements `NotifySink` and therefore passes through the same
 `deliver` chokepoint. Restricted summaries may reach local sinks; they are
