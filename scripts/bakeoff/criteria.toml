@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# What "blut does the job better" means for H2 (owner, 2026-12-11), fixed
+# before any recorded run so the goalposts cannot move (docs/BAKEOFF.md).
+# verdict.py reads this file and refuses an unknown key. Changing a value
+# after a recorded run means a new run, cited with this file's new sha256.
+schema = "blut.bakeoff-criteria/v1"
+
+# A recorded verdict needs at least this many repetitions per arm. The
+# run-to-run spread of a metric is the larger of the two arms' ranges
+# (max - min over repetitions); a difference inside it is NO DIFFERENCE.
+min_reps = 2
+
+# BETTER overall needs correctness, no criterion WORSE, and a strict win
+# (BETTER) on at least one of these.
+strict_win = ["throughput", "responsiveness"]
+
+# Every submission that is neither a supersede victim nor a planted job
+# ends with the same exit status and the same test counts in every
+# repetition of both arms. One job that passes under the wrappers and fails
+# under blut makes the verdict WORSE, whatever else improves. A job that
+# differs between repetitions of arm W alone is flaky: the verdict is then
+# at most NO DIFFERENCE.
+[correctness]
+same_exit = true
+same_tests = true
+
+# Arm B: a superseded commit's job is cancelled (ends non-zero) or never
+# starts. Not exercised by a schedule without a superseding push.
+[supersede]
+required = true
+
+# Arm B: each job's unit is in its class's slice with the class's
+# MemoryMax, MemorySwapMax, CPUWeight and IOWeight (systemctl --user show,
+# read by stamp.sh), and the planted memory hog dies (ends non-zero).
+# "Dies alone" is correctness (every other job ends as under the wrappers)
+# plus resource safety's oom_outside_jobs.
+[limits]
+check_units = true
+planted_must_die = true
+
+# Arm B: blut's own CPU per admitted job (the driver's rusage: the shim and
+# `blut run`, not the job), and its wall time to admit the first submission
+# of a repetition beyond what arm W took.
+[overhead]
+blut_cpu_s_p95_max = 2.0
+first_admit_extra_s_max = 5.0
+
+# Compared metrics. source: "derived" (from jobs.jsonl and metrics.json),
+# "summary" (summary.json of the load phase: PHASE.CHECK.KEY) or "metrics"
+# (metrics.json). direction: which way is better. tolerance: a regression
+# up to this fraction of arm W's median is tolerated (not WORSE). floor: a
+# difference below this absolute amount is NO DIFFERENCE. max (optional): a
+# ceiling no repetition of arm B may exceed, whatever the spread (WORSE).
+
+# Throughput: the same job set, submitted on the same schedule.
+[[metric]]
+id = "makespan_s"
+criterion = "throughput"
+source = "derived"
+direction = "lower"
+tolerance = 0.05
+floor = 10.0
+
+[[metric]]
+id = "completion_p50_s"
+criterion = "throughput"
+source = "derived"
+direction = "lower"
+tolerance = 0.10
+floor = 10.0
+
+[[metric]]
+id = "completion_p95_s"
+criterion = "throughput"
+source = "derived"
+direction = "lower"
+tolerance = 0.10
+floor = 10.0
+
+# Responsiveness: the S6 probe SLOs on app.slice and session.slice during
+# the load phase (L).
+[[metric]]
+id = "L.P1.p99_ms"
+criterion = "responsiveness"
+source = "summary"
+direction = "lower"
+tolerance = 0.10
+floor = 0.5
+
+[[metric]]
+id = "L.P1.p999_ms"
+criterion = "responsiveness"
+source = "summary"
+direction = "lower"
+tolerance = 0.10
+floor = 2.0
+
+[[metric]]
+id = "L.P1.janky_fraction"
+criterion = "responsiveness"
+source = "summary"
+direction = "lower"
+tolerance = 0.0
+floor = 0.005
+
+[[metric]]
+id = "L.P2.cpu_some"
+criterion = "responsiveness"
+source = "summary"
+direction = "lower"
+tolerance = 0.10
+floor = 0.005
+
+[[metric]]
+id = "L.P2.memory_full"
+criterion = "responsiveness"
+source = "summary"
+direction = "lower"
+tolerance = 0.10
+floor = 0.002
+
+[[metric]]
+id = "L.P2.io_full"
+criterion = "responsiveness"
+source = "summary"
+direction = "lower"
+tolerance = 0.10
+floor = 0.005
+
+[[metric]]
+id = "L.P3.cpu_some"
+criterion = "responsiveness"
+source = "summary"
+direction = "lower"
+tolerance = 0.10
+floor = 0.01
+
+[[metric]]
+id = "L.P3.io_some"
+criterion = "responsiveness"
+source = "summary"
+direction = "lower"
+tolerance = 0.10
+floor = 0.02
+
+[[metric]]
+id = "L.P4.p95_over_idle_median"
+criterion = "responsiveness"
+source = "summary"
+direction = "lower"
+tolerance = 0.05
+floor = 0.05
+
+[[metric]]
+id = "L.P5.p95_over_idle_median"
+criterion = "responsiveness"
+source = "summary"
+direction = "lower"
+tolerance = 0.05
+floor = 0.1
+
+[[metric]]
+id = "L.P6.p99_ms"
+criterion = "responsiveness"
+source = "summary"
+direction = "lower"
+tolerance = 0.10
+floor = 2.0
+
+# Resource safety.
+[[metric]]
+id = "oom_outside_jobs"
+criterion = "resource_safety"
+source = "derived"
+direction = "lower"
+tolerance = 0.0
+floor = 0.0
+max = 0
+
+[[metric]]
+id = "session_memory_full_avg10_peak"
+criterion = "resource_safety"
+source = "metrics"
+direction = "lower"
+tolerance = 0.10
+floor = 0.5
+
+[[metric]]
+id = "probe_memory_full_avg10_peak"
+criterion = "resource_safety"
+source = "metrics"
+direction = "lower"
+tolerance = 0.10
+floor = 0.5
+
+[[metric]]
+id = "swap_used_peak_kb"
+criterion = "resource_safety"
+source = "metrics"
+direction = "lower"
+tolerance = 0.10
+floor = 262144.0
+
+[[metric]]
+id = "wlat_p99_ms"
+criterion = "resource_safety"
+source = "metrics"
+direction = "lower"
+tolerance = 0.10
+floor = 5.0
+
+# Fairness: the largest share of all queue wait one project bore, beyond
+# its equal share, while projects submitted together.
+[[metric]]
+id = "wait_share_excess"
+criterion = "fairness"
+source = "derived"
+direction = "lower"
+tolerance = 0.0
+floor = 0.05

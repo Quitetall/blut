@@ -1,0 +1,919 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The bake-off's job side: one schedule, replayed through either arm.
+
+Subcommands (docs/BAKEOFF.md):
+
+- ``plan``: print each submission of a schedule and the exact command it
+  starts in arm W (today's wrappers) or arm B (blut through the S5 shims).
+  Both arms get the same submissions in the same order; only the wrapper
+  differs.
+- ``prepare``: make one shared clone per (project, commit) under the jobs
+  file's ``work_root``, detached at the commit. The owner's checkouts gain no
+  worktree entries.
+- ``replay``: start the submissions at their offsets, wait for all of them,
+  and write ``jobs.jsonl`` (``blut.bakeoff-job/v1``), one record each: submit,
+  start (from ``stamp.sh``) and end times, exit status, test counts, the unit
+  the command ran in with its limits, and the driver's own CPU time.
+- ``wlat``: a 4 KiB write + fdatasync every 2 s in a directory (the
+  /mnt/4tb write latency of the resource-safety criterion).
+- ``metrics``: fold a run directory's samples and write latencies over its
+  load phase into ``metrics.json`` (``blut.bakeoff-metrics/v1``).
+
+Exit codes: 0 done; 1 a replayed job failed; 2 bad input, a refused path or
+an incomplete run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python < 3.11
+    tomllib = None
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TREE = os.path.dirname(os.path.dirname(HERE))
+LOAD_PY = os.path.join(TREE, "scripts", "responsiveness", "load.py")
+SHIMS = os.path.join(TREE, "contrib", "wrappers")
+STAMP = os.path.join(HERE, "stamp.sh")
+
+JOBS_SCHEMA = "blut.bakeoff-jobs/v1"
+SCHEDULE_SCHEMA = "blut.bakeoff-schedule/v1"
+JOB_RECORD_SCHEMA = "blut.bakeoff-job/v1"
+WLAT_SCHEMA = "blut.bakeoff-wlat/v1"
+METRICS_SCHEMA = "blut.bakeoff-metrics/v1"
+ARMS = ("W", "B")
+CLASSES = ("ci", "batch")
+# wrapper name -> (extra env, program). The same table as load.py's.
+WRAPPERS = {
+    "heavy": ({}, "heavy"),
+    "heavy:4tb": ({"HEAVY_POOL": "4tb"}, "heavy"),
+    "heavy:wd": ({"HEAVY_POOL": "wd"}, "heavy"),
+    "oneoff": ({}, "oneoff"),
+    "priority-build": ({}, "priority-build"),
+}
+JOBS_TOP = {"schema", "work_root", "job"}
+JOB_KEYS = {"project", "source", "commit", "wrapper", "class", "timeout", "run", "sh", "env", "needs_extra", "expect"}
+EXPECTS = ("same", "oom_under_blut")
+SCHEDULE_TOP = {"schema", "name", "description", "kind", "window", "submit", "trace", "time_scale"}
+SUBMIT_KEYS = {"id", "at", "agent", "job", "commit", "ref", "generation"}
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# The B arm's blut state lives under the run's state directory, never the
+# owner's ~/.config, ~/.local/state or ~/.local/share.
+STATE_ENV = {
+    "BLUT_BROKER_CONFIG": "broker.toml",
+    "BLUT_ADMISSION_DIR": "admission",
+    "BLUT_EXP_STATE_DIR": "exp",
+    "BLUT_REGISTRY_DB": "registry.db",
+    "LAMU_TRAIN_DATA_DIR": "lamu/data",
+    "LAMU_TRAIN_JOBS_DIR": "lamu/jobs",
+    "XDG_CONFIG_HOME": "xdg/config",
+    "XDG_DATA_HOME": "xdg/data",
+    "XDG_STATE_HOME": "xdg/state",
+    "XDG_CACHE_HOME": "xdg/cache",
+}
+LIMIT_PROPS = ("Slice", "MemoryMax", "MemoryHigh", "MemorySwapMax", "CPUWeight", "IOWeight")
+
+
+class BakeoffError(Exception):
+    """Bad input, a refused path or an incomplete run: exit 2."""
+
+
+# ---------------------------------------------------------------- input
+
+
+def parse_duration(text) -> int:
+    m = re.fullmatch(r"\s*(\d+)\s*([smh])\s*", str(text))
+    if not m:
+        raise BakeoffError(f"not a duration (units required: s, m or h): {text!r}")
+    return int(m.group(1)) * {"s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
+def read_toml(path: str) -> dict:
+    if tomllib is None:
+        raise BakeoffError("needs Python 3.11+ (tomllib)")
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except OSError as e:
+        raise BakeoffError(f"{path}: unreadable: {e}") from None
+    except ValueError as e:
+        raise BakeoffError(f"{path}: not TOML: {e}") from None
+
+
+def unknown(where: str, table: dict, allowed: set) -> None:
+    extra = sorted(set(table) - allowed)
+    if extra:
+        raise BakeoffError(f"{where}: unknown key(s) {extra}")
+
+
+def load_jobs(path: str) -> dict:
+    data = read_toml(path)
+    unknown(path, data, JOBS_TOP)
+    if data.get("schema") != JOBS_SCHEMA:
+        raise BakeoffError(f"{path}: schema {data.get('schema')!r}, expected {JOBS_SCHEMA}")
+    work_root = data.get("work_root")
+    if not isinstance(work_root, str) or not os.path.isabs(work_root):
+        raise BakeoffError(f"{path}: work_root must be an absolute path")
+    jobs = {}
+    for jid, job in (data.get("job") or {}).items():
+        where = f"{path}: [job.{jid}]"
+        if not ID_RE.match(jid):
+            raise BakeoffError(f"{where}: id must match {ID_RE.pattern}")
+        unknown(where, job, JOB_KEYS)
+        if ("run" in job) == ("sh" in job):
+            raise BakeoffError(f"{where}: give exactly one of 'run' and 'sh'")
+        if "run" in job and (not isinstance(job["run"], list) or not all(isinstance(a, str) for a in job["run"])):
+            raise BakeoffError(f"{where}: 'run' must be a list of strings")
+        if not ID_RE.match(str(job.get("project", ""))):
+            raise BakeoffError(f"{where}: 'project' must match {ID_RE.pattern}")
+        wrapper = job.get("wrapper", "heavy")
+        if wrapper not in WRAPPERS:
+            raise BakeoffError(f"{where}: wrapper {wrapper!r} is not one of {sorted(WRAPPERS)}")
+        cls = job.get("class", "ci")
+        if cls not in CLASSES:
+            raise BakeoffError(f"{where}: class {cls!r} is not one of {CLASSES}")
+        expect = job.get("expect", "same")
+        if expect not in EXPECTS:
+            raise BakeoffError(f"{where}: expect {expect!r} is not one of {EXPECTS}")
+        if ("source" in job) != ("commit" in job):
+            raise BakeoffError(f"{where}: 'source' and 'commit' go together")
+        if "commit" in job and not SHA_RE.match(job["commit"]):
+            raise BakeoffError(f"{where}: commit must be a full 40-hex sha")
+        env = job.get("env", {})
+        for name, value in env.items():
+            if not ENV_RE.match(name) or not isinstance(value, str):
+                raise BakeoffError(f"{where}: env {name!r} must be a variable name with a string value")
+        jobs[jid] = {
+            "id": jid,
+            "project": job["project"],
+            "source": job.get("source"),
+            "commit": job.get("commit"),
+            "wrapper": wrapper,
+            "class": cls,
+            "timeout_s": parse_duration(job.get("timeout", "60m")),
+            "argv": job["run"] if "run" in job else ["/bin/sh", "-c", job["sh"]],
+            "env": dict(env),
+            "needs_extra": str(job.get("needs_extra", "")),
+            "expect": expect,
+        }
+    if not jobs:
+        raise BakeoffError(f"{path}: no [job.<id>]")
+    return {"work_root": work_root, "jobs": jobs}
+
+
+def load_schedule(path: str, jobs: dict) -> dict:
+    data = read_toml(path)
+    unknown(path, data, SCHEDULE_TOP)
+    if data.get("schema") != SCHEDULE_SCHEMA:
+        raise BakeoffError(f"{path}: schema {data.get('schema')!r}, expected {SCHEDULE_SCHEMA}")
+    kind = data.get("kind")
+    sched = {
+        "name": str(data.get("name") or ""),
+        "kind": kind,
+        "window_s": parse_duration(data.get("window", "90m")),
+        "path": os.path.abspath(path),
+    }
+    if not ID_RE.match(sched["name"]):
+        raise BakeoffError(f"{path}: name must match {ID_RE.pattern}")
+    if kind == "trace":
+        if "submit" in data:
+            raise BakeoffError(f"{path}: a trace schedule has no [[submit]]")
+        trace = data.get("trace")
+        if not isinstance(trace, str):
+            raise BakeoffError(f"{path}: a trace schedule names its trace")
+        sched["trace"] = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(path)), trace))
+        sched["time_scale"] = float(data.get("time_scale", 1.0))
+        if not os.path.isfile(sched["trace"]):
+            raise BakeoffError(f"{path}: trace {sched['trace']} does not exist")
+        return sched
+    if kind != "jobs":
+        raise BakeoffError(f"{path}: kind {kind!r} is not 'jobs' or 'trace'")
+    if "trace" in data or "time_scale" in data:
+        raise BakeoffError(f"{path}: 'trace' and 'time_scale' belong to a trace schedule")
+    subs = []
+    seen = set()
+    for n, sub in enumerate(data.get("submit") or [], 1):
+        where = f"{path}: [[submit]] #{n}"
+        unknown(where, sub, SUBMIT_KEYS)
+        sid = str(sub.get("id", ""))
+        if not ID_RE.match(sid) or sid in seen:
+            raise BakeoffError(f"{where}: bad or duplicate id {sid!r}")
+        seen.add(sid)
+        jid = sub.get("job")
+        if jid not in jobs:
+            raise BakeoffError(f"{where}: job {jid!r} is not in the jobs file")
+        job = jobs[jid]
+        at = sub.get("at", 0)
+        if not isinstance(at, (int, float)) or at < 0:
+            raise BakeoffError(f"{where}: 'at' must be seconds >= 0")
+        commit = sub.get("commit", job["commit"])
+        if commit is not None and not SHA_RE.match(commit):
+            raise BakeoffError(f"{where}: commit must be a full 40-hex sha")
+        if commit is not None and job["source"] is None:
+            raise BakeoffError(f"{where}: job {jid} has no source to check a commit out of")
+        if ("ref" in sub) != ("generation" in sub):
+            raise BakeoffError(f"{where}: 'ref' and 'generation' go together")
+        gen = sub.get("generation")
+        if gen is not None and (not isinstance(gen, int) or gen < 1):
+            raise BakeoffError(f"{where}: generation must be a whole number >= 1")
+        if gen is not None and job["class"] != "ci":
+            raise BakeoffError(f"{where}: only class ci work is superseded")
+        subs.append(
+            {
+                "id": sid,
+                "at": float(at),
+                "agent": str(sub.get("agent", "")),
+                "job": jid,
+                "commit": commit,
+                "ref": sub.get("ref"),
+                "generation": gen,
+            }
+        )
+    if not subs:
+        raise BakeoffError(f"{path}: no [[submit]]")
+    subs.sort(key=lambda s: (s["at"], s["id"]))
+    # A submission is a supersede victim when a later one of the same job and
+    # ref carries a higher generation (docs/HOST_SCHEDULING.md, S3-supersede).
+    for s in subs:
+        s["victim_of"] = None
+        if s["generation"] is None:
+            continue
+        for later in subs:
+            if (
+                later["job"] == s["job"]
+                and later["ref"] == s["ref"]
+                and (later["generation"] or 0) > s["generation"]
+                and later["at"] >= s["at"]
+            ):
+                s["victim_of"] = later["id"]
+                break
+    sched["submits"] = subs
+    return sched
+
+
+# ---------------------------------------------------------------- commands
+
+
+def clone_dir(work_root: str, project: str, commit: str) -> str:
+    return os.path.join(work_root, f"{project}-{commit[:12]}")
+
+
+def env_pass(job: dict) -> str:
+    """The job's own variables, named for the shim's HEAVY_ENV_PASS so blut passes them."""
+    return " ".join(sorted(job["env"]))
+
+
+def command(arm: str, sub: dict, job: dict, paths: dict) -> tuple:
+    """(cwd, env assignments, argv) of one submission in one arm."""
+    wrap_env, prog = WRAPPERS[job["wrapper"]]
+    env = {}
+    if job["env"]:
+        env["HEAVY_ENV_PASS"] = env_pass(job)
+    env.update(wrap_env)
+    env.update(job["env"])
+    if arm == "W":
+        program = os.path.join(paths["wrappers_dir"], prog)
+    else:
+        state = paths["state"]
+        env["PATH"] = f"{paths['bindir']}:{paths['path']}"
+        env["HEAVY_CLASS"] = job["class"]
+        for name, rel in STATE_ENV.items():
+            env[name] = os.path.join(state, rel)
+        if sub["generation"] is not None:
+            env["BAKEOFF_SUPERSEDE_KEY"] = f"{job['project']}/{job['id']}"
+            env["BAKEOFF_SUPERSEDE_REF"] = sub["ref"]
+            env["BAKEOFF_GENERATION"] = str(sub["generation"])
+        if job["needs_extra"]:
+            env["BAKEOFF_NEEDS_EXTRA"] = job["needs_extra"]
+        program = os.path.join(paths["bindir"], prog)
+    if sub["commit"]:
+        cwd = clone_dir(paths["work_root"], job["project"], sub["commit"])
+    else:
+        cwd = os.path.join(paths["scratch"], sub["id"])
+    stamp = os.path.join(paths["records"], sub["id"] + ".stamp")
+    argv = [program, STAMP, stamp, "--", "timeout", "-k", "30", f"{job['timeout_s']}s", *job["argv"]]
+    return cwd, env, argv
+
+
+def run_paths(state: str, run_dir: str, wrappers_dir: str) -> dict:
+    state = os.path.abspath(state)
+    run_dir = os.path.abspath(run_dir)
+    return {
+        "state": state,
+        "bindir": os.path.join(state, "bin"),
+        "records": os.path.join(run_dir, "records"),
+        "scratch": os.path.join(run_dir, "scratch"),
+        "wrappers_dir": os.path.abspath(os.path.expanduser(wrappers_dir)),
+        "path": "$PATH",
+    }
+
+
+def plan(args) -> int:
+    jobs = load_jobs(args.jobs)
+    sched = load_schedule(args.schedule, jobs["jobs"])
+    arms = ARMS if args.arm == "both" else (args.arm,)
+    print(f"# schedule {sched['name']} ({sched['kind']}), window {sched['window_s']}s")
+    for arm in arms:
+        run_dir = os.path.join(args.work, f"rN-{arm}")
+        paths = run_paths(os.path.join(run_dir, "state"), run_dir, args.wrappers_dir)
+        paths["work_root"] = jobs["work_root"]
+        print(f"## arm {arm}")
+        if sched["kind"] == "trace":
+            for line in trace_plan(arm, sched, paths, args):
+                print(line)
+            continue
+        for sub in sched["submits"]:
+            job = jobs["jobs"][sub["job"]]
+            cwd, env, argv = command(arm, sub, job, paths)
+            tag = f"gen {sub['generation']} of {sub['ref']}" if sub["generation"] else "-"
+            victim = f", superseded by {sub['victim_of']}" if sub["victim_of"] else ""
+            commit = sub["commit"][:12] if sub["commit"] else "-"
+            print(f"+{sub['at']:g}s {sub['id']} {sub['job']}@{commit} [{job['class']}; {tag}{victim}]")
+            envs = "".join(f"{k}={shlex.quote(v) if k != 'PATH' else v} " for k, v in env.items())
+            print(f"  (cd {shlex.quote(cwd)} && env {envs}{shlex.join(argv)})")
+    return 0
+
+
+def trace_plan(arm: str, sched: dict, paths: dict, args) -> list:
+    """Emit the trace into a temporary directory and list its launches."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="blut-bakeoff-plan-") as tmp:
+        out = os.path.join(tmp, "load")
+        emit = trace_emit_argv(arm, sched, paths, out, os.path.join(tmp, "scratch"))
+        r = subprocess.run([sys.executable, *emit], capture_output=True, text=True, timeout=120, check=False)
+        if r.returncode != 0:
+            raise BakeoffError(f"load.py emit failed: {r.stderr.strip()}")
+        lines = [f"  {shlex.join(['python3', *emit])}"]
+        with open(os.path.join(out, "launch.jsonl"), encoding="utf-8") as f:
+            for line in f:
+                rec = json.loads(line)
+                lines.append(f"+{rec['arrival_s']:g}s {rec['job']} [{rec['class']}]: {shlex.join(rec['argv'])}")
+        return lines
+
+
+def trace_emit_argv(arm: str, sched: dict, paths: dict, out: str, scratch: str) -> list:
+    argv = [
+        LOAD_PY,
+        "emit",
+        "--trace",
+        sched["trace"],
+        "--arm",
+        "wrappers" if arm == "W" else "blut",
+        "--out",
+        out,
+        "--scratch",
+        scratch,
+        "--time-scale",
+        f"{sched['time_scale']:g}",
+    ]
+    if arm == "B":
+        argv += ["--blut", os.path.join(paths["bindir"], "blut")]
+    return argv
+
+
+# ---------------------------------------------------------------- prepare
+
+
+def git(*argv, timeout=600) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *argv], capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def prepare(args) -> int:
+    jobs = load_jobs(args.jobs)
+    sched = load_schedule(args.schedule, jobs["jobs"])
+    if sched["kind"] != "jobs":
+        return 0
+    os.makedirs(jobs["work_root"], exist_ok=True)
+    done = set()
+    for sub in sched["submits"]:
+        job = jobs["jobs"][sub["job"]]
+        if not sub["commit"]:
+            continue
+        key = (job["project"], sub["commit"])
+        if key in done:
+            continue
+        done.add(key)
+        dest = clone_dir(jobs["work_root"], job["project"], sub["commit"])
+        if os.path.isdir(dest):
+            head = git("-C", dest, "rev-parse", "HEAD").stdout.strip()
+            dirty = git("-C", dest, "status", "--porcelain", "--untracked-files=no").stdout.strip()
+            if head != sub["commit"] or dirty:
+                raise BakeoffError(f"{dest}: not a clean checkout of {sub['commit']}; remove it and re-run")
+            print(f"prepare: {dest} ok", file=sys.stderr)
+            continue
+        if args.dry_run:
+            print(f"+ git clone --quiet --shared --no-checkout {job['source']} {dest}")
+            print(f"+ git -C {dest} checkout --quiet --detach {sub['commit']}")
+            continue
+        for argv in (
+            ("clone", "--quiet", "--shared", "--no-checkout", job["source"], dest),
+            ("-C", dest, "checkout", "--quiet", "--detach", sub["commit"]),
+        ):
+            r = git(*argv)
+            if r.returncode != 0:
+                raise BakeoffError(f"git {' '.join(argv)}: {r.stderr.strip()}")
+        print(f"prepare: {dest} at {sub['commit'][:12]}", file=sys.stderr)
+    return 0
+
+
+# ---------------------------------------------------------------- replay
+
+
+BLUT_SHIM = """#!/usr/bin/env bash
+# Generated by scripts/bakeoff/bakeoff.py for the bake-off's arm B; do not edit.
+# The S5 heavy shim has no supersede or extra-needs flags, so this adds the
+# submission's own (BAKEOFF_*) to `blut run` and runs the blut under test.
+real={real}
+if [ "${{1:-}}" = run ]; then
+  shift
+  extra=()
+  if [ -n "${{BAKEOFF_SUPERSEDE_KEY:-}}" ]; then
+    extra+=(--supersede "$BAKEOFF_SUPERSEDE_KEY" --supersede-ref "$BAKEOFF_SUPERSEDE_REF" --generation "$BAKEOFF_GENERATION")
+  fi
+  args=()
+  while [ $# -gt 0 ]; do
+    if [ "$1" = --needs ] && [ -n "${{BAKEOFF_NEEDS_EXTRA:-}}" ]; then
+      args+=(--needs "$2,$BAKEOFF_NEEDS_EXTRA"); shift 2; continue
+    fi
+    if [ "$1" = -- ]; then break; fi
+    args+=("$1"); shift
+  done
+  exec "$real" run "${{extra[@]}}" "${{args[@]}}" "$@"
+fi
+exec "$real" "$@"
+"""
+
+
+def install_bin(paths: dict, blut: str) -> None:
+    """The B arm's PATH head: the S5 shims of this tree and the blut under test."""
+    bindir = paths["bindir"]
+    os.makedirs(bindir, exist_ok=True)
+    heavy = os.path.join(SHIMS, "heavy")
+    for prog in ("oneoff", "priority-build"):
+        with open(os.path.join(SHIMS, prog), encoding="utf-8") as f:
+            text = f.read()
+        # The templates call the installed heavy by path; arm B calls the shim.
+        text = text.replace('"$HOME/.local/bin/heavy"', shlex.quote(heavy))
+        dest = os.path.join(bindir, prog)
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(dest, 0o755)
+    link = os.path.join(bindir, "heavy")
+    if os.path.lexists(link):
+        os.unlink(link)
+    os.symlink(heavy, link)
+    dest = os.path.join(bindir, "blut")
+    with open(dest, "w", encoding="utf-8") as f:
+        f.write(BLUT_SHIM.format(real=shlex.quote(os.path.abspath(blut))))
+    os.chmod(dest, 0o755)
+
+
+def read_stamp(path: str) -> dict:
+    """stamp.sh's file: start ms, the cgroup, the unit and its limits."""
+    out = {"start_unix_ms": None, "cgroup": None, "unit": None, "limits": None}
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return out
+    if not lines or not lines[0].strip().isdigit():
+        return out
+    out["start_unix_ms"] = int(lines[0].strip())
+    limits = {}
+    for line in lines[1:]:
+        if line.startswith("cgroup="):
+            out["cgroup"] = line[len("cgroup=") :]
+        elif line.startswith("unit="):
+            out["unit"] = line[len("unit=") :] or None
+        elif "=" in line:
+            k, v = line.split("=", 1)
+            if k in LIMIT_PROPS:
+                limits[k] = v
+    out["limits"] = limits or None
+    return out
+
+
+CARGO_RE = re.compile(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored")
+NEXTEST_RE = re.compile(r"Summary \[[^\]]*\]\s+(\d+) tests? run: (\d+) passed(.*)")
+PYTEST_RE = re.compile(r"\b(\d+) (passed|failed|skipped)\b")
+
+
+def test_counts(text: str):
+    """Sums of passed, failed and ignored tests over cargo, nextest and pytest summaries; None if none."""
+    counts = {"passed": 0, "failed": 0, "ignored": 0}
+    found = False
+    for m in CARGO_RE.finditer(text):
+        found = True
+        counts["passed"] += int(m.group(1))
+        counts["failed"] += int(m.group(2))
+        counts["ignored"] += int(m.group(3))
+    for m in NEXTEST_RE.finditer(text):
+        found = True
+        counts["passed"] += int(m.group(2))
+        rest = m.group(3)
+        f = re.search(r"(\d+) failed", rest)
+        s = re.search(r"(\d+) skipped", rest)
+        counts["failed"] += int(f.group(1)) if f else 0
+        counts["ignored"] += int(s.group(1)) if s else 0
+    for line in text.splitlines():
+        # pytest's last line: "3 passed, 1 skipped in 0.12s", with or without ===.
+        if re.search(r"\bin \d+(\.\d+)?s\b", line) and PYTEST_RE.search(line) and "test result" not in line:
+            found = True
+            for n, what in PYTEST_RE.findall(line):
+                counts[{"passed": "passed", "failed": "failed", "skipped": "ignored"}[what]] += int(n)
+    return counts if found else None
+
+
+def replay(args) -> int:
+    jobs = load_jobs(args.jobs)
+    sched = load_schedule(args.schedule, jobs["jobs"])
+    run_dir = os.path.abspath(args.run_dir)
+    paths = run_paths(args.state or os.path.join(run_dir, "state"), run_dir, args.wrappers_dir)
+    paths["work_root"] = jobs["work_root"]
+    paths["path"] = os.environ.get("PATH", "/usr/bin:/bin")
+    if args.arm == "B":
+        if not args.blut:
+            raise BakeoffError("arm B needs --blut, the blut binary under test")
+        install_bin(paths, args.blut)
+        for name, rel in STATE_ENV.items():
+            target = os.path.join(paths["state"], rel)
+            is_file = name in ("BLUT_BROKER_CONFIG", "BLUT_REGISTRY_DB")
+            os.makedirs(os.path.dirname(target) if is_file else target, exist_ok=True)
+        if not os.path.isfile(os.path.join(paths["state"], "broker.toml")):
+            raise BakeoffError(f"{paths['state']}/broker.toml is missing: arm B would fall back to the flock body")
+    if sched["kind"] == "trace":
+        return replay_trace(args, sched, paths, run_dir)
+    os.makedirs(paths["records"], exist_ok=True)
+    os.makedirs(os.path.join(run_dir, "logs"), exist_ok=True)
+    for sub in sched["submits"]:
+        if sub["commit"]:
+            cwd = clone_dir(jobs["work_root"], jobs["jobs"][sub["job"]]["project"], sub["commit"])
+            if not os.path.isdir(cwd):
+                raise BakeoffError(f"{cwd} is missing: run prepare first")
+    stop = {"now": False}
+
+    def on_term(_sig, _frame):
+        stop["now"] = True
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    pending = list(sched["submits"])
+    running = {}
+    records = []
+    t0 = time.monotonic()
+    deadline = t0 + sched["window_s"]
+    out = open(os.path.join(run_dir, "jobs.jsonl"), "w", encoding="utf-8")
+
+    def finish(sub, proc, started_ms, status, usage, timed_out=False):
+        job = jobs["jobs"][sub["job"]]
+        log_path = os.path.join(run_dir, "logs", sub["id"] + ".log")
+        try:
+            with open(log_path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            text = ""
+        stamp = read_stamp(os.path.join(paths["records"], sub["id"] + ".stamp"))
+        rec = {
+            "schema": JOB_RECORD_SCHEMA,
+            "kind": "jobs",
+            "arm": args.arm,
+            "sub": sub["id"],
+            "job": sub["job"],
+            "project": job["project"],
+            "class": job["class"],
+            "commit": sub["commit"],
+            "generation": sub["generation"],
+            "victim_of": sub["victim_of"],
+            "expect": job["expect"],
+            "submit_unix_ms": started_ms,
+            "start_unix_ms": stamp["start_unix_ms"],
+            "end_unix_ms": int(time.time() * 1000),
+            "exit": os.waitstatus_to_exitcode(status) if status is not None else None,
+            "timed_out": timed_out,
+            "tests": test_counts(text),
+            "unit": stamp["unit"],
+            "cgroup": stamp["cgroup"],
+            "limits": stamp["limits"],
+            "driver_cpu_s": round(usage.ru_utime + usage.ru_stime, 3) if usage is not None else None,
+        }
+        records.append(rec)
+        out.write(json.dumps(rec, sort_keys=True) + "\n")
+        out.flush()
+
+    try:
+        while (pending or running) and not stop["now"] and time.monotonic() < deadline:
+            now = time.monotonic() - t0
+            while pending and pending[0]["at"] <= now:
+                sub = pending.pop(0)
+                job = jobs["jobs"][sub["job"]]
+                cwd, env, argv = command(args.arm, sub, job, paths)
+                os.makedirs(cwd, exist_ok=True)
+                full_env = dict(os.environ)
+                full_env.update(env)
+                log = open(os.path.join(run_dir, "logs", sub["id"] + ".log"), "w", encoding="utf-8")
+                proc = subprocess.Popen(argv, cwd=cwd, env=full_env, stdout=log, stderr=subprocess.STDOUT)
+                log.close()
+                running[sub["id"]] = (sub, proc, int(time.time() * 1000))
+                print(f"replay: +{now:.0f}s {sub['id']} ({sub['job']}) started", file=sys.stderr)
+            for sid, (sub, proc, started) in list(running.items()):
+                pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
+                if pid:
+                    proc.returncode = os.waitstatus_to_exitcode(status)
+                    finish(sub, proc, started, status, usage)
+                    del running[sid]
+            time.sleep(0.2)
+        timed_out = bool(pending or running) and not stop["now"]
+        if running:
+            for _sub, proc, _ in running.values():
+                proc.send_signal(signal.SIGTERM)
+            grace = time.monotonic() + args.grace
+            for sid, (sub, proc, started) in list(running.items()):
+                status = usage = None
+                while time.monotonic() < grace:
+                    pid, st, us = os.wait4(proc.pid, os.WNOHANG)
+                    if pid:
+                        status, usage = st, us
+                        break
+                    time.sleep(0.2)
+                if status is None:
+                    proc.kill()
+                    _, status, usage = os.wait4(proc.pid, 0)
+                finish(sub, proc, started, status, usage, timed_out=True)
+        for sub in pending:
+            job = jobs["jobs"][sub["job"]]
+            records.append(None)
+            out.write(
+                json.dumps(
+                    {
+                        "schema": JOB_RECORD_SCHEMA,
+                        "arm": args.arm,
+                        "sub": sub["id"],
+                        "job": sub["job"],
+                        "project": job["project"],
+                        "never_submitted": True,
+                        "timed_out": True,
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+    finally:
+        out.close()
+    if stop["now"] or timed_out:
+        print("replay: stopped before every job ended; the run is incomplete", file=sys.stderr)
+        return 2
+    return 0 if all(r and r["exit"] == 0 for r in records) else 1
+
+
+def replay_trace(args, sched: dict, paths: dict, run_dir: str) -> int:
+    """The synthetic trace through load.py; its results become job records."""
+    load_dir = os.path.join(run_dir, "load")
+    env = dict(os.environ)
+    if args.arm == "B":
+        env["PATH"] = f"{paths['bindir']}:{env.get('PATH', '')}"
+        for name, rel in STATE_ENV.items():
+            env[name] = os.path.join(paths["state"], rel)
+    else:
+        env["BLUT_RESP_WRAPPERS"] = paths["wrappers_dir"]
+    emit = trace_emit_argv(args.arm, sched, paths, load_dir, os.path.join(paths["scratch"], "trace"))
+    r = subprocess.run([sys.executable, *emit], env=env, timeout=300, check=False)
+    if r.returncode != 0:
+        raise BakeoffError("load.py emit failed")
+    try:
+        rc = subprocess.run(
+            [sys.executable, LOAD_PY, "replay", "--dir", load_dir], env=env, timeout=sched["window_s"], check=False
+        ).returncode
+    except subprocess.TimeoutExpired:
+        rc = 2
+    launches = {}
+    with open(os.path.join(load_dir, "launch.jsonl"), encoding="utf-8") as f:
+        for line in f:
+            rec = json.loads(line)
+            launches[rec["job"]] = rec
+    results = {}
+    path = os.path.join(load_dir, "results.jsonl")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                rec = json.loads(line)
+                results[rec["job"]] = rec
+    with open(os.path.join(run_dir, "jobs.jsonl"), "w", encoding="utf-8") as out:
+        for job, launch in sorted(launches.items()):
+            res = results.get(job)
+            out.write(
+                json.dumps(
+                    {
+                        "schema": JOB_RECORD_SCHEMA,
+                        "kind": "trace",
+                        "arm": args.arm,
+                        "sub": job,
+                        "job": job,
+                        "project": launch["project"],
+                        "class": launch["class"],
+                        "commit": None,
+                        "generation": None,
+                        "victim_of": None,
+                        "expect": "same",
+                        "submit_unix_ms": res["submit_unix_ms"] if res else None,
+                        "start_unix_ms": None,
+                        "end_unix_ms": res["end_unix_ms"] if res else None,
+                        "exit": res["exit"] if res else None,
+                        "timed_out": res is None,
+                        "tests": None,
+                        "unit": None,
+                        "cgroup": None,
+                        "limits": None,
+                        "driver_cpu_s": None,
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+    if rc == 130 or rc == 2 or len(results) < len(launches):
+        return 2
+    return rc
+
+
+# ---------------------------------------------------------------- wlat
+
+
+def wlat(args) -> int:
+    os.makedirs(args.dir, exist_ok=True)
+    stop = {"now": False}
+
+    def on_term(_sig, _frame):
+        stop["now"] = True
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    path = os.path.join(args.dir, f"wlat-{os.getpid()}")
+    block = os.urandom(4096)
+    out = open(args.out, "a", encoding="utf-8")
+    try:
+        while not stop["now"]:
+            t = time.time()
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, block)
+                os.fdatasync(fd)
+            finally:
+                os.close(fd)
+            ms = (time.time() - t) * 1000
+            out.write(json.dumps({"schema": WLAT_SCHEMA, "t_unix_ms": int(t * 1000), "ms": round(ms, 3)}) + "\n")
+            out.flush()
+            end = time.monotonic() + args.every
+            while not stop["now"] and time.monotonic() < end:
+                time.sleep(0.1)
+    finally:
+        out.close()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return 0
+
+
+# ---------------------------------------------------------------- metrics
+
+
+def jsonl(path: str, schema: str) -> list:
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for i, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    raise BakeoffError(f"{path}:{i}: not JSON (truncated?)") from None
+                if rec.get("schema") != schema:
+                    raise BakeoffError(f"{path}:{i}: schema {rec.get('schema')!r}, expected {schema}")
+                out.append(rec)
+    except OSError as e:
+        raise BakeoffError(f"{path}: unreadable: {e}") from None
+    return out
+
+
+def pct(values: list, q: float):
+    if not values:
+        return None
+    s = sorted(values)
+    return s[min(len(s) - 1, max(0, int(round(q * (len(s) - 1)))))]
+
+
+def metrics(args) -> int:
+    run = os.path.abspath(args.run)
+    phase = None
+    for rec in jsonl(os.path.join(run, "phases.jsonl"), "blut.resp-phase/v1"):
+        if rec["phase"] == args.phase:
+            phase = rec
+    if phase is None:
+        raise BakeoffError(f"{run}: no phase {args.phase} in phases.jsonl")
+    lo, hi = phase["start_unix_ms"], phase["end_unix_ms"]
+    samples = [s for s in jsonl(os.path.join(run, "samples.jsonl"), "blut.resp-sample/v1") if lo <= s["t_unix_ms"] <= hi]
+    if len(samples) < 2:
+        raise BakeoffError(f"{run}: fewer than 2 samples in phase {args.phase}")
+
+    def vm(s, key):
+        return (s.get("vmstat") or {}).get(key)
+
+    def delta(key):
+        a, b = vm(samples[0], key), vm(samples[-1], key)
+        return None if a is None or b is None else b - a
+
+    def peak(cg, res, kind):
+        vals = []
+        for s in samples:
+            psi = ((s.get("cgroups") or {}).get(cg) or {}).get("psi") or {}
+            v = ((psi.get(res) or {}).get(kind) or {}).get("avg10")
+            if v is not None:
+                vals.append(v)
+        return max(vals) if vals else None
+
+    def swap_used_peak_kb():
+        vals = []
+        for s in samples:
+            mi = s.get("meminfo") or {}
+            if "SwapTotal" in mi and "SwapFree" in mi:
+                vals.append(mi["SwapTotal"] - mi["SwapFree"])
+        return max(vals) if vals else None
+
+    wl = []
+    wpath = os.path.join(run, "wlat.jsonl")
+    if os.path.exists(wpath):
+        wl = [w["ms"] for w in jsonl(wpath, WLAT_SCHEMA) if lo <= w["t_unix_ms"] <= hi]
+    out = {
+        "schema": METRICS_SCHEMA,
+        "phase": args.phase,
+        "samples": len(samples),
+        "oom_kill_delta": delta("oom_kill"),
+        "pswpout_delta": delta("pswpout"),
+        "swap_used_peak_kb": swap_used_peak_kb(),
+        "session_memory_full_avg10_peak": peak("session.slice", "memory", "full"),
+        "probe_memory_full_avg10_peak": peak("probe", "memory", "full"),
+        "wlat_probes": len(wl),
+        "wlat_p99_ms": pct(wl, 0.99),
+    }
+    with open(os.path.join(run, "metrics.json"), "w", encoding="utf-8") as f:
+        json.dump(out, f, indent=2, sort_keys=True)
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(q):
+        q.add_argument("--jobs", default=os.path.join(HERE, "jobs.toml"))
+        q.add_argument("--schedule", required=True)
+        q.add_argument("--wrappers-dir", default="~/.local/bin", help="arm W's installed wrappers")
+
+    q = sub.add_parser("plan", help="print both arms' commands")
+    common(q)
+    q.add_argument("--arm", choices=("W", "B", "both"), default="both")
+    q.add_argument("--work", default="/tmp/blut-bakeoff", help="where run.sh puts a run's directory (rN-<arm>)")
+    q = sub.add_parser("prepare", help="make the shared clones")
+    common(q)
+    q.add_argument("--dry-run", action="store_true")
+    q = sub.add_parser("replay", help="replay a schedule through one arm")
+    common(q)
+    q.add_argument("--arm", choices=ARMS, required=True)
+    q.add_argument("--run-dir", required=True)
+    q.add_argument("--state", help="arm B's blut state and bin directory (default RUN_DIR/state)")
+    q.add_argument("--blut", help="arm B: the blut binary under test")
+    q.add_argument("--grace", type=float, default=60.0)
+    q = sub.add_parser("wlat", help="write-latency probe")
+    q.add_argument("--dir", required=True)
+    q.add_argument("--out", required=True)
+    q.add_argument("--every", type=float, default=2.0)
+    q = sub.add_parser("metrics", help="fold a run's samples into metrics.json")
+    q.add_argument("--run", required=True)
+    q.add_argument("--phase", default="L")
+    args = p.parse_args(argv)
+    try:
+        return {"plan": plan, "prepare": prepare, "replay": replay, "wlat": wlat, "metrics": metrics}[args.cmd](args)
+    except BakeoffError as err:
+        print(f"bakeoff: {err}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

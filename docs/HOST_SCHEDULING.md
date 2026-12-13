@@ -2028,6 +2028,20 @@ real runs happen on the host, on demand (S6-record).
 ### S6-record
 <!-- S6-record:end -->
 
+<!-- S6-bakeoff:begin -->
+### S6-bakeoff: the H2 proof
+
+The owner approved H2 (2026-12-11) once it is proven that blut does the
+job better than today's wrappers. `scripts/bakeoff/` replays one committed
+schedule of real CI jobs (and the synthetic trace) through both, in
+alternating repetitions under the S6 probe, and `verdict.py` judges the runs
+against `criteria.toml`, which is fixed before any recorded run: BETTER only
+when every job ends the same, nothing regresses beyond its threshold, and
+throughput or responsiveness wins beyond the run-to-run spread. How to run
+it, what each criterion means and where results go: [BAKEOFF.md](BAKEOFF.md).
+H2 cites a recorded verdict by path and sha256; a SMOKE run never counts.
+<!-- S6-bakeoff:end -->
+
 <!-- H1-install:begin -->
 ### H1-install
 <!-- H1-install:end -->
