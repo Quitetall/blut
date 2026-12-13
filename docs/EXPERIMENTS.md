@@ -1548,7 +1548,58 @@ To be written by EX-arms.
 
 ### EX-track-store: built-in tracker
 
-To be written by EX-track-store.
+The engine reads every line a command or node stage prints, on stdout and on
+stderr, through `MetricSink::feed_line` (S4-env's pump calls it once per complete
+line) and keeps what CONTRACT.md §9 says to keep.
+
+**Where a line goes.** A control line or a `BLUT_METRIC` line still goes out as a
+`StageStep`, as written, so `status.jsonl`, `blut log`, the HPO reader, KillOnNaN
+and the TUI see what they saw; it is also recorded as a metric point when it has
+values. A progress bar (`42/100 [..`) goes out as `StageStep {step, total}`, at
+most once a second per node, and is not recorded: it is progress, so a script
+whose only output is a tqdm bar has progress and a time estimate and no track
+file. `BLUT_PARAMS`, `BLUT_SUMMARY` and `BLUT_IDENTITY` lines are recorded;
+`BLUT_ERROR` is returned to the stage; anything else is output.
+
+**The store.** One writer per job, on a thread of its own, started beside the
+status writer and joined with it before the launcher reads the job.
+`track/metrics.jsonl` holds metric points, summaries and the gap line;
+`track/params.jsonl` holds params and identity. Nothing exists until the first
+record, so the shims' bare `blut run` builds get no `track/` directory. Lines
+reach the thread through a bounded channel of 8192 records; a full channel
+blocks the stage's output pump and so the trainer's stdout, and nothing is
+dropped, while the status broadcast stays lossy. `seq` is assigned in file
+order, continues from the file's last point on `plan resume`, and points carry
+`attempt` from 2. A torn last line from a crash is ended before appending.
+`BLUT_TRACK_MAX_MB` (2048) caps both files; the records past it are counted, and
+one `gap` line with the count is written when the job ends.
+
+**Variables.** Each node's processes get the launch's variables (EX-FND,
+EX-runrec), then `BLUT_TRACK=1`, `BLUT_NODE_IDX`, `BLUT_STAGE_NAME` and
+`BLUT_RUN_DIR` (the attempt directory). The engine's keys win over the node's
+`env` and `env_pass`.
+
+**Parameters.** When the store is created, the engine first writes one
+`origin: engine` record per plan node, but only for a run: a job with a
+`trial.json`, or whose `BLUT_RUN_UID` has a `RunStarted` (`recipe run`, `plan
+run`, `hpo run`, a trial's train job). A bare `blut run` and a preflight
+(`BLUT_SMOKE=1`) get none. Keys are `<stage>.<dotted>` plus `blut.recipe` and
+`blut.class`. For `node` and `node_gpu` they are `node.args.*` (the program's own
+arguments), `node.code` and `node.env` (the snapshot ids). Every other stage's
+arguments are recorded without `env` and `env_pass`, so no variable's value is
+ever stored.
+
+**Index.** `fold_metrics_at` reads a node's points from the track file when it
+has any, and only the other nodes from `status.jsonl`, whose early steps a long
+run rotates away. `wall_unix` is `at_ms / 1000`. The x axis is `step`; a point
+without one (an epoch's validation) goes at the node's latest step, else at its
+epoch, else at a per-node counter, so epoch 3 is never plotted at step 3, and a
+point's epoch is stored under its own metric, `epoch`, which is never a
+headline. `ingest_job` adds the track file's params to the additive `params`
+table and each node's stage to `node_stages`; `metric_series_stage` and
+`final_metrics_stage` filter by stage. `SCHEMA_VERSION` and `user_version`
+stay 5. `summary_values` (the last finite value per summary key) feeds
+EX-runrec's `RunEnded.metrics`.
 
 ### EX-model-cli: model commands
 

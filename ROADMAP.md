@@ -278,7 +278,7 @@ Status: planned
 
 The built-in tracker's store: metrics and parameters for every stage that prints them, command nodes included.
 
-Status: planned
+Status: landed (`framework::track`, `<job>/track/{metrics,params}.jsonl`, lineage `params` and `node_stages` tables); cookbook stages feed it from CB-R4 on, and `blut-track` mirrors it from EX-sinks-core on.
 
 ### EX-model-cli
 
