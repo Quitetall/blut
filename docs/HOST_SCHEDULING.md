@@ -1539,7 +1539,7 @@ pinned by the sha256 of its JSON in `tests/fixtures/queue_sim/goldens/`
 (`BLUT_UPDATE_QUEUE_SIM=1` rewrites them). A missed target stays as stated:
 `missed_targets` (ignored) asserts it exactly and fails, listing each miss.
 
-**Measured** at 88e10c47 with `cargo test --test queue_policy_sim --
+**Measured** at e88cc91e with `cargo test --test queue_policy_sim --
 --nocapture` (toolchain 1.100.1, debug). Times are ms; estimates are named
 per row.
 
