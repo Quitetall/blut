@@ -53,16 +53,18 @@ pub(crate) enum ArmCommand {
 }
 
 pub(crate) async fn run(reg: &Registry, cmd: ArmCommand) -> Result<()> {
+    // Each verb's future is boxed: inline, they would all sit in the future of
+    // `cli::run_from`, which tests poll on a 2 MiB thread stack.
     match cmd {
-        ArmCommand::New(args) => run_new(reg, args).await,
-        ArmCommand::List(args) => run_list(reg, args).await,
-        ArmCommand::Show(args) => run_show(reg, args).await,
-        ArmCommand::Diff(args) => run_diff(reg, args).await,
-        ArmCommand::Check(args) => run_check(reg, args).await,
-        ArmCommand::Kill(args) => run_kill(reg, args).await,
-        ArmCommand::Park(args) => run_park(reg, args).await,
-        ArmCommand::Revive(args) => run_revive(reg, args).await,
-        ArmCommand::Rebase(args) => run_rebase(reg, args).await,
+        ArmCommand::New(args) => Box::pin(run_new(reg, args)).await,
+        ArmCommand::List(args) => Box::pin(run_list(reg, args)).await,
+        ArmCommand::Show(args) => Box::pin(run_show(reg, args)).await,
+        ArmCommand::Diff(args) => Box::pin(run_diff(reg, args)).await,
+        ArmCommand::Check(args) => Box::pin(run_check(reg, args)).await,
+        ArmCommand::Kill(args) => Box::pin(run_kill(reg, args)).await,
+        ArmCommand::Park(args) => Box::pin(run_park(reg, args)).await,
+        ArmCommand::Revive(args) => Box::pin(run_revive(reg, args)).await,
+        ArmCommand::Rebase(args) => Box::pin(run_rebase(reg, args)).await,
         ArmCommand::Sweep(args) => arm_sweep::run_sweep(reg, args).await,
         ArmCommand::Import(args) => arm_sweep::run_import(reg, args).await,
     }
