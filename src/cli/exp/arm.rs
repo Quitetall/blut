@@ -53,21 +53,105 @@ pub(crate) enum ArmCommand {
 }
 
 pub(crate) async fn run(reg: &Registry, cmd: ArmCommand) -> Result<()> {
-    // Each verb's future is boxed: inline, they would all sit in the future of
-    // `cli::run_from`, which tests poll on a 2 MiB thread stack.
+    /// Parse a verb's flags, then run it; `--help` only prints. Each verb's
+    /// future is boxed: inline, they would all sit in the future of
+    /// `cli::run_from`, which tests poll on a 2 MiB thread stack.
+    macro_rules! verb {
+        ($args:expr, $run:ident) => {
+            match $args.flags()? {
+                Some(flags) => Box::pin($run(reg, flags)).await,
+                None => Ok(()),
+            }
+        };
+    }
     match cmd {
-        ArmCommand::New(args) => Box::pin(run_new(reg, args)).await,
-        ArmCommand::List(args) => Box::pin(run_list(reg, args)).await,
-        ArmCommand::Show(args) => Box::pin(run_show(reg, args)).await,
-        ArmCommand::Diff(args) => Box::pin(run_diff(reg, args)).await,
-        ArmCommand::Check(args) => Box::pin(run_check(reg, args)).await,
-        ArmCommand::Kill(args) => Box::pin(run_kill(reg, args)).await,
-        ArmCommand::Park(args) => Box::pin(run_park(reg, args)).await,
-        ArmCommand::Revive(args) => Box::pin(run_revive(reg, args)).await,
-        ArmCommand::Rebase(args) => Box::pin(run_rebase(reg, args)).await,
+        ArmCommand::New(args) => verb!(args, run_new),
+        ArmCommand::List(args) => verb!(args, run_list),
+        ArmCommand::Show(args) => verb!(args, run_show),
+        ArmCommand::Diff(args) => verb!(args, run_diff),
+        ArmCommand::Check(args) => verb!(args, run_check),
+        ArmCommand::Kill(args) => verb!(args, run_kill),
+        ArmCommand::Park(args) => verb!(args, run_park),
+        ArmCommand::Revive(args) => verb!(args, run_revive),
+        ArmCommand::Rebase(args) => verb!(args, run_rebase),
         ArmCommand::Sweep(args) => arm_sweep::run_sweep(reg, args).await,
         ArmCommand::Import(args) => arm_sweep::run_import(reg, args).await,
     }
+}
+
+/// Defines the argument type of an arm verb in `ArmCommand`: the raw words
+/// after the verb, parsed into `$flags` only when the verb runs.
+///
+/// clap's derive builds every subcommand's arguments whenever any `blut`
+/// command line is parsed, and a debug build gives each argument its own
+/// stack slots: the twenty-odd flags of `arm new` alone overflowed a 2 MiB
+/// test thread parsing `blut plan run`. Deferred, they cost nothing until
+/// `blut exp arm <verb>` runs.
+macro_rules! deferred_args {
+    ($($args:ident => $flags:ident, $verb:literal;)*) => {$(
+        #[doc = concat!("The words after `blut exp arm ", $verb, "`, parsed as [`", stringify!($flags), "`] when it runs.")]
+        #[derive(clap::Args, Debug)]
+        #[command(disable_help_flag = true)]
+        pub(crate) struct $args {
+            /// The verb's arguments; `--help` lists them.
+            #[arg(
+                num_args = 0..,
+                trailing_var_arg = true,
+                allow_hyphen_values = true,
+                value_name = "ARGS"
+            )]
+            raw: Vec<std::ffi::OsString>,
+        }
+
+        impl $args {
+            /// The flags, or `None` when `--help` was printed.
+            fn flags(self) -> Result<Option<$flags>> {
+                parse_flags($verb, self.raw)
+            }
+        }
+    )*};
+}
+
+deferred_args! {
+    NewArgs => NewFlags, "new";
+    ListArgs => ListFlags, "list";
+    ShowArgs => ShowFlags, "show";
+    DiffArgs => DiffFlags, "diff";
+    CheckArgs => CheckFlags, "check";
+    KillArgs => KillFlags, "kill";
+    ParkArgs => ParkFlags, "park";
+    ReviveArgs => ReviveFlags, "revive";
+    RebaseArgs => RebaseFlags, "rebase";
+}
+
+/// Parse `raw` as the flags of `blut exp arm <verb>`. Help is printed and
+/// gives `None`; any other clap error is a usage error (exit 2).
+fn parse_flags<T: clap::Args + clap::FromArgMatches>(
+    verb: &'static str,
+    raw: Vec<std::ffi::OsString>,
+) -> Result<Option<T>> {
+    use clap::error::ErrorKind;
+    let command = T::augment_args(
+        clap::Command::new(verb)
+            .bin_name(format!("blut exp arm {verb}"))
+            .no_binary_name(true),
+    );
+    let matches = match command.try_get_matches_from(raw) {
+        Ok(matches) => matches,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
+            error.print().ok();
+            return Ok(None);
+        }
+        Err(error) => return Err(CliExit::new(EXIT_USAGE, error.render())),
+    };
+    T::from_arg_matches(&matches)
+        .map(Some)
+        .map_err(|error| CliExit::new(EXIT_USAGE, error.render()))
 }
 
 // ── shared ──────────────────────────────────────────────────────────
@@ -201,13 +285,6 @@ fn print_preflight(record: &PreflightRecord) -> bool {
 
 // ── new ─────────────────────────────────────────────────────────────
 
-/// Arguments of `exp arm new`. Boxed, so the frozen `ArmCommand` stays small.
-#[derive(clap::Args, Debug)]
-pub(crate) struct NewArgs {
-    #[command(flatten)]
-    flags: Box<NewFlags>,
-}
-
 /// The flags of `exp arm new`.
 #[derive(clap::Args, Debug)]
 pub(crate) struct NewFlags {
@@ -332,12 +409,12 @@ impl NewFlags {
     }
 }
 
-pub(crate) async fn run_new(reg: &Registry, args: NewArgs) -> Result<()> {
-    let ctx = context(&args.flags.target)?;
+pub(crate) async fn run_new(reg: &Registry, args: NewFlags) -> Result<()> {
+    let ctx = context(&args.target)?;
     new_with(
         reg,
         &ctx,
-        &args.flags,
+        &args,
         &mut RealPreflight,
         crate::exp::target::resolve,
     )
@@ -412,7 +489,7 @@ pub(crate) async fn new_with(
 
 /// Arguments of `exp arm list`.
 #[derive(clap::Args, Debug)]
-pub(crate) struct ListArgs {
+pub(crate) struct ListFlags {
     #[command(flatten)]
     target: ExpRef,
     /// Print JSON.
@@ -420,7 +497,7 @@ pub(crate) struct ListArgs {
     json: bool,
 }
 
-pub(crate) async fn run_list(_reg: &Registry, args: ListArgs) -> Result<()> {
+pub(crate) async fn run_list(_reg: &Registry, args: ListFlags) -> Result<()> {
     let ctx = context(&args.target)?;
     let files = crate::exp::spec::arm_paths(&ctx.dir)?;
     let registered = arms::registered(&ctx);
@@ -501,7 +578,7 @@ pub(crate) async fn run_list(_reg: &Registry, args: ListArgs) -> Result<()> {
 
 /// Arguments of `exp arm show`.
 #[derive(clap::Args, Debug)]
-pub(crate) struct ShowArgs {
+pub(crate) struct ShowFlags {
     #[command(flatten)]
     target: ExpRef,
     /// The arm.
@@ -511,7 +588,7 @@ pub(crate) struct ShowArgs {
     json: bool,
 }
 
-pub(crate) async fn run_show(reg: &Registry, args: ShowArgs) -> Result<()> {
+pub(crate) async fn run_show(reg: &Registry, args: ShowFlags) -> Result<()> {
     let ctx = context(&args.target)?;
     let arm = args.arm.as_str();
     let record = arms::revision(&ctx, arm, None);
@@ -622,7 +699,7 @@ fn script_changed(
 
 /// Arguments of `exp arm diff`.
 #[derive(clap::Args, Debug)]
-pub(crate) struct DiffArgs {
+pub(crate) struct DiffFlags {
     #[command(flatten)]
     target: ExpRef,
     /// The arm.
@@ -632,7 +709,7 @@ pub(crate) struct DiffArgs {
     json: bool,
 }
 
-pub(crate) async fn run_diff(reg: &Registry, args: DiffArgs) -> Result<()> {
+pub(crate) async fn run_diff(reg: &Registry, args: DiffFlags) -> Result<()> {
     let ctx = context(&args.target)?;
     let resolved = match arms::revision(&ctx, &args.arm, None) {
         Some(record) => record.resolved.clone(),
@@ -679,7 +756,7 @@ pub(crate) async fn run_diff(reg: &Registry, args: DiffArgs) -> Result<()> {
 
 /// Arguments of `exp arm check`.
 #[derive(clap::Args, Debug)]
-pub(crate) struct CheckArgs {
+pub(crate) struct CheckFlags {
     #[command(flatten)]
     target: ExpRef,
     /// The arm.
@@ -702,7 +779,7 @@ pub(crate) struct CheckArgs {
 
 /// `exp arm check`: exit 0 when the arm passes, 2 when a check refuses it,
 /// 1 when its preflight fails.
-pub(crate) async fn run_check(reg: &Registry, args: CheckArgs) -> Result<()> {
+pub(crate) async fn run_check(reg: &Registry, args: CheckFlags) -> Result<()> {
     let ctx = context(&args.target)?;
     check_with(reg, &ctx, &args, &mut RealPreflight).await
 }
@@ -710,7 +787,7 @@ pub(crate) async fn run_check(reg: &Registry, args: CheckArgs) -> Result<()> {
 pub(crate) async fn check_with(
     reg: &Registry,
     ctx: &ArmContext,
-    args: &CheckArgs,
+    args: &CheckFlags,
     preflighter: &mut dyn Preflighter,
 ) -> Result<()> {
     let opts = ResolveOptions::new()
@@ -767,19 +844,19 @@ macro_rules! disposition_verb {
 }
 
 disposition_verb!(
-    KillArgs,
+    KillFlags,
     run_kill,
     ArmState::Killed,
     "Arguments of `exp arm kill`."
 );
 disposition_verb!(
-    ParkArgs,
+    ParkFlags,
     run_park,
     ArmState::Parked,
     "Arguments of `exp arm park`."
 );
 disposition_verb!(
-    ReviveArgs,
+    ReviveFlags,
     run_revive,
     ArmState::Revived,
     "Arguments of `exp arm revive`."
@@ -813,7 +890,7 @@ fn set_state(
 
 /// Arguments of `exp arm rebase`.
 #[derive(clap::Args, Debug)]
-pub(crate) struct RebaseArgs {
+pub(crate) struct RebaseFlags {
     #[command(flatten)]
     target: ExpRef,
     /// The arm.
@@ -829,7 +906,7 @@ pub(crate) struct RebaseArgs {
     json: bool,
 }
 
-pub(crate) async fn run_rebase(reg: &Registry, args: RebaseArgs) -> Result<()> {
+pub(crate) async fn run_rebase(reg: &Registry, args: RebaseFlags) -> Result<()> {
     let ctx = context(&args.target)?;
     let draft = arms::rebase(
         reg,
@@ -975,7 +1052,7 @@ mod tests {
         .chain(["--from", "defaults", "--set", "width=4"])
         .chain(extra.iter().copied());
         match Cli::parse_from(argv).cmd {
-            ArmCommand::New(args) => *args.flags,
+            ArmCommand::New(args) => args.flags().unwrap().unwrap(),
             other => panic!("{other:?}"),
         }
     }
