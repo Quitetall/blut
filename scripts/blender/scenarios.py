@@ -966,6 +966,8 @@ def check_reboot(obs: dict) -> list:
         check("an earlier boot's lease does not block admission", obs["new_boot_admitted"]),
         check("recover --dry-run decides every interrupted job", not obs["undecided"],
               f"undecided: {obs['undecided']}"),
+        check("the running job is relaunched and the waiting one requeued",
+              obs["decisions"] == {"held": "relaunch", "waiting": "requeue"}, f"{obs['decisions']}"),
         check("no interrupted job is shown running after recovery", not obs["live_after"],
               f"{obs['live_after']}"),
         check("events.jsonl parses line by line", not obs["ledger"]["bad_event_lines"]),
@@ -986,15 +988,16 @@ def drive_reboot(sb: Sandbox) -> dict:
     r = sb.blut_run("run", "--class", "batch", "--needs", "cpu=4", "--wait", "5s", "--", "true")
     obs["new_boot_admitted"] = r.returncode == 0
     rec = sb.blut_run("queue", "recover", "--dry-run", "--json")
-    decided = set()
+    decided: dict = {}
     try:
-        doc = json.loads(rec.stdout)
-        items = doc if isinstance(doc, list) else doc.get("jobs", doc.get("decisions", []))
-        for it in items:
-            decided.add(it.get("job_id") or it.get("job"))
+        for it in json.loads(rec.stdout).get("jobs", []):
+            decided[it.get("job_id")] = it.get("decision")
     except (ValueError, AttributeError):
         pass
     obs["undecided"] = [j for j in jobs if j and j not in decided]
+    # the running node may run again (a command is at-least-once); the
+    # waiting one never started
+    obs["decisions"] = {"held": decided.get(jobs[0]), "waiting": decided.get(jobs[1])}
     obs["recover_out"] = rec.stdout[-500:]
     obs["live_after"] = [j for j in live_jobs(sb.queue_status()) if j in jobs]
     obs["ledger"] = ledger_obs(sb)

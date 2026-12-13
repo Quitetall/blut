@@ -103,7 +103,8 @@ GOOD = {
         "pause_exit": 0, "pause_msg": "", "frozen_still": True, "others_progress": True, "resumed": True,
         "all_done": True, "ledger": GOOD_LEDGER,
     },
-    "reboot": {"new_boot_admitted": True, "undecided": [], "live_after": [], "ledger": GOOD_LEDGER},
+    "reboot": {"new_boot_admitted": True, "undecided": [], "live_after": [], "ledger": GOOD_LEDGER,
+               "decisions": {"held": "relaunch", "waiting": "requeue"}},
     "clock": {
         "status_ok": True, "status_err": "", "bad_elapsed": [], "reused_reaped": True, "reused_job_live": [],
         "admitted": True, "ledger": GOOD_LEDGER,
@@ -196,6 +197,8 @@ PLANTS = {
     "reboot": [
         (setter(new_boot_admitted=False), "an earlier boot's lease does not block admission"),
         (setter(undecided=["job-a"]), "recover --dry-run decides every interrupted job"),
+        (setter(decisions={"held": "fail", "waiting": "requeue"}),
+         "the running job is relaunched and the waiting one requeued"),
         (setter(live_after=["job-a"]), "no interrupted job is shown running after recovery"),
         (lambda o: o["ledger"].update(bad_event_lines=["{"]), "events.jsonl parses line by line"),
     ],
