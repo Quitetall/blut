@@ -2138,7 +2138,67 @@ Python is Apache-2.0, stdlib-only, and runs on Python 3.10 or newer.
 
 ### SA-node: node stages
 
-To be written by SA-node.
+A node of a cookbook or a script runs as one of two stages, `node` (CPU) and
+`node_gpu` (`gpus.max(1)` GPUs), whose args are the node's `NodeArgs` (D16).
+Both call `commands::stage::run_command`, the function that starts a command
+node's process: one way to start a process, one clean environment, one log
+layout (`logs/<n>-<stage>/attempt-<k>/`). The module docs of
+`commands::node::stage` list the steps of an attempt; in short:
+
+- **Refused before anything runs.** A placeholder id (`unfrozen:`, from
+  `plan check`), a code snapshot that is not on this machine, a data file whose
+  digest changed (naming the file), an unknown scoring helper (naming its
+  digest: "built by another build"), and, for a training node, an environment
+  whose packages changed since it was recorded. For a scoring node a changed
+  package is a warning; a new package is a warning for both.
+- **The copy.** `work/` is a fresh copy of the code snapshot, so an edit after
+  lowering changes nothing. Relative data is linked in at its own path from the
+  project the node came from (the installed cookbook's source, or the
+  experiment's folder); absolute data is only checked. A scoring node gets the
+  helper at `work/.blut/blut_score.py` (`{helper}`) and the model's code in
+  `model_code/` (`{model_code}`).
+- **The command line** is `cookbooks::argv::render` with the node's declared
+  arguments: those of `blut-cookbook.toml` in the copy, else those the
+  experiment ledger recorded for the arm's script, else ones derived from the
+  values (where a false bool under `{args}` is refused, because it has no
+  `off` flag).
+- **The environment** is a command node's, plus the interpreter's `bin` first
+  on `PATH`, `VIRTUAL_ENV`, `PYTHONPATH` = the node's import folders inside the
+  copy, `PYTHONDONTWRITEBYTECODE=1` and `PYTHONUNBUFFERED=1`, `BLUT_OUT_DIR`,
+  `BLUT_SEED` and, in a smoke run, `BLUT_SMOKE=1`. These win over `env_pass`.
+  The CPU stage sets `CUDA_VISIBLE_DEVICES=""`. A training node (no `smoke`,
+  no `model`) gets the checkpoint slot, so a retry resumes.
+- **A smoke run** of a Python node also gets `watch_opens.py` as the
+  `sitecustomize` of a folder first on `PYTHONPATH`, with `BLUT_OPENS` =
+  `<stage dir>/opens`: every file opened for reading, in any process, NUL
+  separated. It then imports the next `sitecustomize` on the path. A real run
+  never gets it, and a smoke run is never cached.
+- **Outputs.** `from` outputs are moved into `out/`. Every declared output must
+  exist and not be empty; a missing one is an input error (never retried)
+  that lists up to five files the program wrote elsewhere. A link out of
+  `out/` is refused. A process the kernel killed for memory is
+  `OutOfMemory`; any other exit code is the command's, as `exit_code` reads it.
+
+The output is a `NodeOutput` (kind `node.output`): the directory `out/`, its
+outputs by name and `ContentHash::hash_dir(out)`. `out/blut-node.json`
+(`NodeOutputFile`) says what made it. It names no job, attempt or log, so equal
+bytes give one `ArtifactContentId` whichever job or attempt wrote them, and the
+artifact store captures and restores it like any directory artifact. Its
+placement is `Restricted`: a node never runs on another host, and an `ssh:`
+launch is refused. The cache key covers the whole `NodeArgs`
+(`tests/goldens/node_cache_keys_v1.txt`: seed, code, environment, data,
+import folders and each argument move it) and the `env_pass` variables.
+
+`node_to_eval_report` turns a node's `blut.items` output into an `eval.report`
+with a scorecard block, and is the only place that does. Each line is
+`{"id", "scores", "cluster"?, "weight"?}`; a line without `id` holds whole-set
+numbers (`opaque` metrics) and may name the weighted metrics (`"weighted"`) and
+the cluster field (`"cluster_field"`). Items are sorted by id and written as
+canonical `blut.items/v1` lines; a duplicate id fails. Python's `NaN` is
+`null` (attempted, not scorable); an infinite item score is refused. A metric's
+value is the mean of its items, or the weighted mean when the items carry
+weights. The recipe `node` runs one node, followed by `node_to_eval_report`
+when its only output is of kind `blut.items`.
 
 ### SA-script: script arms
 
