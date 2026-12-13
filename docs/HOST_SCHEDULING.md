@@ -1345,6 +1345,101 @@ follow-up).
 
 <!-- S3-hybrid:begin -->
 ### S3-hybrid
+
+`[queue] policy = "hybrid"` orders tickets by a weighted score over the
+other objectives' measures, with the weights of `[queue.hybrid]`:
+
+```toml
+[queue.hybrid]   # each a whole number, default 1
+time = 1         # shortest est/w first, as wspt
+dependency = 1   # longest remaining path first, as critical_path
+pack = 1         # best Tetris alignment first, as pack
+age = 1          # longest wait first
+fair = 1         # least fair-share use first
+```
+
+Like the other objectives it takes the place of `fifo`'s priority in the
+order key: after starvation, the aged class band and fair share, and before
+arrival. It uses integers only.
+
+**The score.** `S = Σ w_i × term_i`. Each term is a whole number from 0 to
+10^6 (one), measured against the tickets waiting with it:
+
+| Term | Value | Where the measure comes from |
+|---|---|---|
+| time | `min(est/w) / (est/w)` | wspt's exact ratio; `w` is the class weight × 2^(priority+8). A class that weighs 0 scores 0. |
+| dependency | `cp / max cp` | critical_path's path: `cp_ms`, else the ticket's own estimate |
+| pack | `A / max A` | pack's alignment against the free capacity; 0 for a ticket that does not fit |
+| age | `min(1, waited / max_wait)` | `[queue.max_wait]` of the ticket's class; without one, the longest wait among the waiting tickets |
+| fair | `1 − rank / max rank` | the fair-share rank (decayed use in the class per weight, from `FairUsage`) |
+
+Each ratio is the exact floor of `10^6 × n / d`, computed by long
+multiplication in `u128`, so any estimate, path, alignment or rank works.
+With weights up to `u32::MAX`, `S` stays below 2^55.
+
+A higher score runs first. Equal scores go to the higher priority, then to
+arrival and id. With every weight 0 the score is 0 for everyone, so the
+order is `fifo`'s, priority included. The brief named only arrival as the
+tie-break. Priority comes before arrival so that zero weights give exactly
+`fifo`'s order on any set, which the brief also asks for.
+
+**What the differential test can promise.** wspt compares its ratios exactly
+in `u128`, while hybrid's terms are quantized to millionths. critical_path
+and pack also carry a priority and a wspt tie-break that a single term does
+not. So a weight vector with one term at 1 (and the rest at 0) orders like
+wspt, critical_path or pack only on sets where every ticket has priority 0
+and the term's measures are pairwise separated by more than one part in 10^6
+of their maximum. For dependency and pack the measures are `cp` and `A`. For
+time the separated measure is `w/est`, the reciprocal of wspt's ratio,
+because the term is `min(est/w) / (est/w)`: separation of `est/w` itself is
+not enough, since a ticket with a far smaller ratio pushes every other time
+term towards 0. The generator draws only such sets.
+
+`nearly_equal_ratios_are_outside_the_differential` pins a counter-example.
+Beside a 1 ms ticket, two priority-0 tickets of 3,000,001 ms and 3,000,000 ms
+both get a time term of 0, so hybrid starts them by arrival, while wspt starts
+the shorter one first. The test asserts nothing about the two orders.
+
+**Two terms overlap other layers.**
+- fair: fair share already sorts the whole order by the same rank, ahead of
+  the objective, whenever `[queue.fair_share] enabled = true`. Tickets that
+  reach the objective with different fair terms have already been ordered by
+  fair share, so the fair term changes nothing then. With fair share off
+  every rank is 0, so the term is one for everyone. The term matters only if
+  a later change lets the objective see fair use without the fair-share
+  layer.
+- age: a ticket past its class's `max_wait` is starving and sorts ahead of
+  everything else anyway. Below that, the age term moves older tickets up
+  smoothly, before the class band's `age_step` would.
+
+**Cost.** Each term reads the whole waiting set, so one key costs `O(n)` and
+one queue order `O(n²)`, with `n` the tickets waiting on the host. Terms
+whose weight is 0 are not computed.
+
+**The read-only listing** (`broker::ledger::queue_entries`, behind
+`blut queue`) orders with an empty capacity, as described for pack. With a
+pack weight above 0 it can therefore list tickets in an order the decisions
+do not use. The decision path (`try_admit`) reads the real capacity.
+
+**Tests.** The unit tests are in `src/broker/objective/hybrid.rs`, over the
+real `queue_order` and `decide`:
+- each term on a hand-computed case, age capped at `max_wait`, the fair term
+  from `FairUsage`, a class that weighs 0, and equal scores falling to
+  priority and then arrival;
+- the differential: over 200 random separated sets each, unit time, dependency
+  and pack weights give wspt's, critical_path's and pack's order; all-zero
+  weights give fifo's order on any random set (priorities, classes, ageing
+  and fair share on or off);
+- the counter-example above;
+- `fraction` is the exact floor, checked in 256 bits for any `u128`;
+- no term leaves `0..=10^6` and no score overflows, with weights up to
+  `u32::MAX` and capacities, estimates and use up to their type's maximum;
+- never over-committing, and permutation determinism of the order and of
+  whole schedules, with backfill off and conservative.
+
+`tests/queue_hybrid.rs` files tickets through `broker::ledger::admission`
+and checks which ticket `try_admit` starts under zero weights (fifo, with
+priority), each single term, and two competing terms.
 <!-- S3-hybrid:end -->
 
 <!-- S3-sim:begin -->
