@@ -287,9 +287,9 @@ impl NewArgs {
         }
         let user = crate::exp::actor::acting_user();
         let author = match (&self.author, &self.agent) {
-            (_, Some(agent)) => Some(
-                Author::new(AuthorKind::Agent, agent.clone()).with_on_behalf_of(Some(user)),
-            ),
+            (_, Some(agent)) => {
+                Some(Author::new(AuthorKind::Agent, agent.clone()).with_on_behalf_of(Some(user)))
+            }
             (Some(id), None) => Some(Author::new(AuthorKind::User, id.clone())),
             (None, None) => None,
         };
@@ -309,7 +309,14 @@ impl NewArgs {
 
 pub(crate) async fn run_new(reg: &Registry, args: NewArgs) -> Result<()> {
     let ctx = context(&args.target)?;
-    new_with(reg, &ctx, &args, &mut RealPreflight, crate::exp::target::resolve).await
+    new_with(
+        reg,
+        &ctx,
+        &args,
+        &mut RealPreflight,
+        crate::exp::target::resolve,
+    )
+    .await
 }
 
 /// `exp arm new` against `ctx`, with the preflight and the script resolver
@@ -323,8 +330,8 @@ pub(crate) async fn new_with(
     target_fn: arms::TargetFn,
 ) -> Result<()> {
     let req = args.request()?;
-    let draft = arms::draft_with(reg, ctx, &req, now_unix(), args.dry_run, target_fn)
-        .map_err(refused)?;
+    let draft =
+        arms::draft_with(reg, ctx, &req, now_unix(), args.dry_run, target_fn).map_err(refused)?;
     if args.dry_run {
         if args.json {
             println!(
@@ -334,7 +341,10 @@ pub(crate) async fn new_with(
         } else {
             print_warnings(&draft.resolved.warnings);
             println!("would write {}:\n{}", draft.file.display(), draft.text);
-            print!("{}", crate::exp::diff::render_deltas(&draft.resolved.deltas));
+            print!(
+                "{}",
+                crate::exp::diff::render_deltas(&draft.resolved.deltas)
+            );
         }
         return Ok(());
     }
@@ -351,7 +361,10 @@ pub(crate) async fn new_with(
             file.display(),
             crate::exp::parent::short(&draft.resolved.fingerprint)
         );
-        print!("{}", crate::exp::diff::render_deltas(&draft.resolved.deltas));
+        print!(
+            "{}",
+            crate::exp::diff::render_deltas(&draft.resolved.deltas)
+        );
     }
     let script = draft.resolved.target.is_some();
     if script && !args.preflight.no_preflight {
@@ -489,7 +502,10 @@ pub(crate) async fn run_show(reg: &Registry, args: ShowArgs) -> Result<()> {
             }
             let opts = ResolveOptions::new().with_offline(true);
             let (_, resolved) = arms::resolve_named(reg, &ctx, arm, &opts).map_err(refused)?;
-            (resolved, vec!["not submitted yet: resolved from its file".to_string()])
+            (
+                resolved,
+                vec!["not submitted yet: resolved from its file".to_string()],
+            )
         }
     };
     if let Some(note) = script_changed(reg, &ctx, arm, &resolved) {
@@ -513,7 +529,12 @@ pub(crate) async fn run_show(reg: &Registry, args: ShowArgs) -> Result<()> {
         );
         return Ok(());
     }
-    println!("arm {} of {}: {}", arm, ctx.spec.name, arms::state_name(&ctx, arm));
+    println!(
+        "arm {} of {}: {}",
+        arm,
+        ctx.spec.name,
+        arms::state_name(&ctx, arm)
+    );
     if let Some(file) = &file {
         println!("  file: {}", file.display());
     }
@@ -538,7 +559,10 @@ pub(crate) async fn run_show(reg: &Registry, args: ShowArgs) -> Result<()> {
     print!("{}", crate::exp::diff::render_deltas(&resolved.deltas));
     if !diff.against_champion.is_empty() {
         println!("against @champion:");
-        print!("{}", crate::exp::diff::render_deltas(&diff.against_champion));
+        print!(
+            "{}",
+            crate::exp::diff::render_deltas(&diff.against_champion)
+        );
     }
     for note in notes.iter().chain(&diff.notes).chain(&resolved.warnings) {
         println!("note: {note}");
@@ -556,8 +580,8 @@ fn script_changed(
 ) -> Option<String> {
     let code = submitted.target.as_ref()?.code.as_deref()?;
     let decl = submitted.target.as_ref()?.decl.as_ref()?;
-    let (_, now) = arms::resolve_named(reg, ctx, arm, &ResolveOptions::new().with_control(true))
-        .ok()?;
+    let (_, now) =
+        arms::resolve_named(reg, ctx, arm, &ResolveOptions::new().with_control(true)).ok()?;
     let now_code = now.target.as_ref()?.code.as_deref()?;
     (now_code != code).then(|| {
         let file = arms::script_file(decl).unwrap_or_else(|| "the script".to_string());
@@ -570,7 +594,6 @@ fn script_changed(
         )
     })
 }
-
 
 /// Arguments of `exp arm diff`.
 #[derive(clap::Args, Debug)]
@@ -607,7 +630,10 @@ pub(crate) async fn run_diff(reg: &Registry, args: DiffArgs) -> Result<()> {
             "against @champion ({}):",
             crate::exp::parent::short(champion)
         );
-        print!("{}", crate::exp::diff::render_deltas(&diff.against_champion));
+        print!(
+            "{}",
+            crate::exp::diff::render_deltas(&diff.against_champion)
+        );
     }
     if !diff.code.is_empty() {
         println!("code:");
@@ -715,8 +741,18 @@ macro_rules! disposition_verb {
     };
 }
 
-disposition_verb!(KillArgs, run_kill, ArmState::Killed, "Arguments of `exp arm kill`.");
-disposition_verb!(ParkArgs, run_park, ArmState::Parked, "Arguments of `exp arm park`.");
+disposition_verb!(
+    KillArgs,
+    run_kill,
+    ArmState::Killed,
+    "Arguments of `exp arm kill`."
+);
+disposition_verb!(
+    ParkArgs,
+    run_park,
+    ArmState::Parked,
+    "Arguments of `exp arm park`."
+);
 disposition_verb!(
     ReviveArgs,
     run_revive,
@@ -798,7 +834,10 @@ pub(crate) async fn run_rebase(reg: &Registry, args: RebaseArgs) -> Result<()> {
             draft.file.display(),
             args.arm
         );
-        print!("{}", crate::exp::diff::render_deltas(&draft.resolved.deltas));
+        print!(
+            "{}",
+            crate::exp::diff::render_deltas(&draft.resolved.deltas)
+        );
     }
     Ok(())
 }
@@ -899,10 +938,17 @@ mod tests {
     }
 
     fn new_args(extra: &[&str]) -> NewArgs {
-        let argv = ["arm", "new", "toy", "wide", "--hypothesis", "wider is better"]
-            .into_iter()
-            .chain(["--from", "defaults", "--set", "width=4"])
-            .chain(extra.iter().copied());
+        let argv = [
+            "arm",
+            "new",
+            "toy",
+            "wide",
+            "--hypothesis",
+            "wider is better",
+        ]
+        .into_iter()
+        .chain(["--from", "defaults", "--set", "width=4"])
+        .chain(extra.iter().copied());
         match Cli::parse_from(argv).cmd {
             ArmCommand::New(args) => args,
             other => panic!("{other:?}"),
@@ -941,7 +987,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(crate::cli::exit_code_of(&error), 1);
         assert!(
-            error.to_string().contains("then: blut exp arm check toy wide"),
+            error
+                .to_string()
+                .contains("then: blut exp arm check toy wide"),
             "{error}"
         );
         assert!(ctx.dir.join("arms/wide.toml").is_file());

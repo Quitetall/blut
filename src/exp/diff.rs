@@ -111,8 +111,8 @@ pub fn diff(reg: &Registry, ctx: &ArmContext, resolved: &ResolvedArm) -> ArmDiff
     };
     match parent::resolve(reg, ctx, "@champion", &mut vec![resolved.arm.clone()]) {
         Ok(champion) if champion.target_id == resolved.target_id => {
-            let args = arms::normalised_args(reg, ctx, &champion)
-                .unwrap_or_else(|| champion.args.clone());
+            let args =
+                arms::normalised_args(reg, ctx, &champion).unwrap_or_else(|| champion.args.clone());
             out.champion = champion.reference.model.clone();
             out.against_champion = leaf_deltas(&args, &resolved.args, &resolved.deltas);
         }

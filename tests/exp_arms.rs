@@ -268,7 +268,10 @@ impl Sandbox {
     /// The champion is the checkpoint of job `job-champ`, which ran with
     /// `lr = 0.01`.
     fn champion_by_job(&self) -> String {
-        self.job("job-champ", json!({"lr": 0.01, "width": 4, "data": "/d", "seed": 3, "run": "r"}));
+        self.job(
+            "job-champ",
+            json!({"lr": 0.01, "width": 4, "data": "/d", "seed": 3, "run": "r"}),
+        );
         let hash = h('a');
         self.champion(&hash, Some("job-champ"));
         hash
@@ -356,14 +359,37 @@ fn register(sandbox: &Sandbox, name: &str) -> ArmCreated {
 #[tokio::test]
 async fn the_champion_parent_fails_closed() {
     let sandbox = Sandbox::new();
-    let (code, error) = exp(&["arm", "new", EXP, "wide", "--hypothesis", "w", "--set", "width=8"]).await;
+    let (code, error) = exp(&[
+        "arm",
+        "new",
+        EXP,
+        "wide",
+        "--hypothesis",
+        "w",
+        "--set",
+        "width=8",
+    ])
+    .await;
     assert_eq!(code, 2, "{error}");
     assert!(error.contains("has no champion yet"), "{error}");
-    assert!(error.contains("blut exp champion set digits job:<id>"), "{error}");
+    assert!(
+        error.contains("blut exp champion set digits job:<id>"),
+        "{error}"
+    );
 
     // A champion set by bare hash: its config is unknown.
     sandbox.champion(&h('b'), None);
-    let (code, error) = exp(&["arm", "new", EXP, "wide", "--hypothesis", "w", "--set", "width=8"]).await;
+    let (code, error) = exp(&[
+        "arm",
+        "new",
+        EXP,
+        "wide",
+        "--hypothesis",
+        "w",
+        "--set",
+        "width=8",
+    ])
+    .await;
     assert_eq!(code, 2, "{error}");
     assert!(
         error.contains("set the champion by job:<id> so its config is known"),
@@ -383,9 +409,22 @@ async fn the_champion_parent_fails_closed() {
         t = tenant()
     ))
     .unwrap();
-    let (code, error) = exp(&["arm", "new", EXP, "wide", "--hypothesis", "w", "--set", "width=8"]).await;
+    let (code, error) = exp(&[
+        "arm",
+        "new",
+        EXP,
+        "wide",
+        "--hypothesis",
+        "w",
+        "--set",
+        "width=8",
+    ])
+    .await;
     assert_eq!(code, 2, "{error}");
-    assert!(error.contains("blut exp champion rescore digits"), "{error}");
+    assert!(
+        error.contains("blut exp champion rescore digits"),
+        "{error}"
+    );
     assert!(error.contains("blut exp rollback digits"), "{error}");
 }
 
@@ -393,7 +432,17 @@ async fn the_champion_parent_fails_closed() {
 async fn the_champion_parent_gives_its_jobs_arguments() {
     let sandbox = Sandbox::new();
     let hash = sandbox.champion_by_job();
-    let (code, error) = exp(&["arm", "new", EXP, "wide", "--hypothesis", "w", "--set", "width=8"]).await;
+    let (code, error) = exp(&[
+        "arm",
+        "new",
+        EXP,
+        "wide",
+        "--hypothesis",
+        "w",
+        "--set",
+        "width=8",
+    ])
+    .await;
     assert_eq!(code, 0, "{error}");
     let resolved = resolve(&sandbox, "wide", &ResolveOptions::new()).unwrap();
     assert_eq!(resolved.parent.model.as_deref(), Some(hash.as_str()));
@@ -466,7 +515,9 @@ async fn arm_parents_chain_and_cycles_are_refused() {
     assert_eq!(next.args["width"], json!(8));
     assert_eq!(next.args["lr"], json!(0.5));
     assert!(
-        next.warnings.iter().any(|w| w.contains("not registered yet")),
+        next.warnings
+            .iter()
+            .any(|w| w.contains("not registered yet")),
         "{:?}",
         next.warnings
     );
@@ -506,18 +557,49 @@ async fn equal_configs_are_refused_unless_a_control() {
     sandbox.champion_by_job();
     let (code, error) = exp(&["arm", "new", EXP, "same", "--hypothesis", "noise"]).await;
     assert_eq!(code, 2, "{error}");
-    assert!(error.contains("same config as its parent @champion"), "{error}");
+    assert!(
+        error.contains("same config as its parent @champion"),
+        "{error}"
+    );
     assert!(error.contains("--control"), "{error}");
-    let (code, error) =
-        exp(&["arm", "new", EXP, "same", "--hypothesis", "noise", "--control"]).await;
+    let (code, error) = exp(&[
+        "arm",
+        "new",
+        EXP,
+        "same",
+        "--hypothesis",
+        "noise",
+        "--control",
+    ])
+    .await;
     assert_eq!(code, 0, "{error}");
     // `lr=0.01` is the champion's own value, so that arm is the champion too.
-    let (code, error) = exp(&["arm", "new", EXP, "same2", "--hypothesis", "x", "--set", "lr=0.01"]).await;
+    let (code, error) = exp(&[
+        "arm",
+        "new",
+        EXP,
+        "same2",
+        "--hypothesis",
+        "x",
+        "--set",
+        "lr=0.01",
+    ])
+    .await;
     assert_eq!(code, 2, "{error}");
 
     sandbox.arm_file("a", &arm("a", "@champion", "width = 8"));
     register(&sandbox, "a");
-    let (code, error) = exp(&["arm", "new", EXP, "b", "--hypothesis", "w", "--set", "width=8"]).await;
+    let (code, error) = exp(&[
+        "arm",
+        "new",
+        EXP,
+        "b",
+        "--hypothesis",
+        "w",
+        "--set",
+        "width=8",
+    ])
+    .await;
     assert_eq!(code, 2, "{error}");
     assert!(error.contains("same config as arm `a`"), "{error}");
 }
@@ -533,12 +615,33 @@ async fn closed_configs_need_revive_unless_judged_on_one_checkpoint() {
     let (code, error) = exp(&["arm", "kill", EXP, "a", "--reason", "diverges"]).await;
     assert_eq!(code, 0, "{error}");
     assert_eq!(sandbox.kinds(), ["arm_created", "arm_disposition"]);
-    let (code, error) = exp(&["arm", "new", EXP, "b", "--hypothesis", "w", "--set", "width=8"]).await;
+    let (code, error) = exp(&[
+        "arm",
+        "new",
+        EXP,
+        "b",
+        "--hypothesis",
+        "w",
+        "--set",
+        "width=8",
+    ])
+    .await;
     assert_eq!(code, 2, "{error}");
-    assert!(error.contains("arm `a` with this config was killed"), "{error}");
+    assert!(
+        error.contains("arm `a` with this config was killed"),
+        "{error}"
+    );
     assert!(error.contains("--revive"), "{error}");
     let (code, error) = exp(&[
-        "arm", "new", EXP, "b", "--hypothesis", "w", "--set", "width=8", "--revive",
+        "arm",
+        "new",
+        EXP,
+        "b",
+        "--hypothesis",
+        "w",
+        "--set",
+        "width=8",
+        "--revive",
         "the data was fixed",
     ])
     .await;
@@ -561,13 +664,24 @@ async fn closed_configs_need_revive_unless_judged_on_one_checkpoint() {
     };
     sandbox.append(reject(StatsLevel::Checkpoint, "verdict-c1"));
     sandbox.append(
-        ArmDisposition::new(tenant(), EXP, 12, "c", ArmState::Rejected, "worse", "tester")
-            .with_reference("verdict-c1".to_string()),
+        ArmDisposition::new(
+            tenant(),
+            EXP,
+            12,
+            "c",
+            ArmState::Rejected,
+            "worse",
+            "tester",
+        )
+        .with_reference("verdict-c1".to_string()),
     );
     sandbox.arm_file("d", &arm("d", "@champion", "width = 16"));
     let resolved = resolve(&sandbox, "d", &ResolveOptions::new()).unwrap();
     assert!(
-        resolved.warnings.iter().any(|w| w.contains("one checkpoint")),
+        resolved
+            .warnings
+            .iter()
+            .any(|w| w.contains("one checkpoint")),
         "{:?}",
         resolved.warnings
     );
@@ -583,8 +697,16 @@ async fn closed_configs_need_revive_unless_judged_on_one_checkpoint() {
     ));
     sandbox.append(reject(StatsLevel::Config, "verdict-c2"));
     sandbox.append(
-        ArmDisposition::new(tenant(), EXP, 14, "c", ArmState::Rejected, "worse", "tester")
-            .with_reference("verdict-c2".to_string()),
+        ArmDisposition::new(
+            tenant(),
+            EXP,
+            14,
+            "c",
+            ArmState::Rejected,
+            "worse",
+            "tester",
+        )
+        .with_reference("verdict-c2".to_string()),
     );
     let error = resolve(&sandbox, "d", &ResolveOptions::new()).unwrap_err();
     assert!(error.contains("was rejected"), "{error}");
@@ -603,7 +725,9 @@ async fn the_replicate_arm_is_the_champions_config() {
     sandbox.champion(&h('b'), None);
     let error = arms::resolve_replicate(&registry(), &sandbox.ctx()).unwrap_err();
     assert!(
-        error.to_string().contains("set the champion by job:<id> so its config is known"),
+        error
+            .to_string()
+            .contains("set the champion by job:<id> so its config is known"),
         "{error}"
     );
 
@@ -614,7 +738,10 @@ async fn the_replicate_arm_is_the_champions_config() {
     sandbox.champion_by_job();
     let first = arms::resolve_replicate(&registry(), &sandbox.ctx()).unwrap();
     let fp = first.resolved.fingerprint.clone();
-    assert_eq!(first.resolved.parent.fingerprint.as_deref(), Some(fp.as_str()));
+    assert_eq!(
+        first.resolved.parent.fingerprint.as_deref(),
+        Some(fp.as_str())
+    );
     assert_eq!(first.resolved.arm, replicate_arm_name(&fp));
     assert!(first.spec.control);
     // Registered, it is still not a duplicate of itself; resolving again
@@ -647,7 +774,14 @@ async fn the_bootstrap_arm_is_the_engines() {
     assert_eq!(boot.resolved.parent.reference, "defaults");
     assert_eq!(boot.resolved.args["width"], json!(4));
     let (code, error) = exp(&[
-        "arm", "new", EXP, "champion-0", "--hypothesis", "mine", "--from", "defaults",
+        "arm",
+        "new",
+        EXP,
+        "champion-0",
+        "--hypothesis",
+        "mine",
+        "--from",
+        "defaults",
     ])
     .await;
     assert_eq!(code, 2, "{error}");
@@ -662,14 +796,44 @@ async fn the_bootstrap_arm_is_the_engines() {
 async fn compile_failures_and_missing_recipes_are_refused() {
     let sandbox = Sandbox::new();
     sandbox.champion_by_job();
-    let (code, error) = exp(&["arm", "new", EXP, "huge", "--hypothesis", "w", "--set", "width=1000"]).await;
+    let (code, error) = exp(&[
+        "arm",
+        "new",
+        EXP,
+        "huge",
+        "--hypothesis",
+        "w",
+        "--set",
+        "width=1000",
+    ])
+    .await;
     assert_eq!(code, 2, "{error}");
     assert!(error.contains("does not compile"), "{error}");
     assert!(error.contains("toy GPU"), "{error}");
-    let (code, error) = exp(&["arm", "new", EXP, "typo", "--hypothesis", "w", "--set", "widht=8"]).await;
+    let (code, error) = exp(&[
+        "arm",
+        "new",
+        EXP,
+        "typo",
+        "--hypothesis",
+        "w",
+        "--set",
+        "widht=8",
+    ])
+    .await;
     assert_eq!(code, 2, "{error}");
     assert!(error.contains("width"), "a did-you-mean: {error}");
-    let (code, error) = exp(&["arm", "new", EXP, "lock", "--hypothesis", "w", "--set", "data=/x"]).await;
+    let (code, error) = exp(&[
+        "arm",
+        "new",
+        EXP,
+        "lock",
+        "--hypothesis",
+        "w",
+        "--set",
+        "data=/x",
+    ])
+    .await;
     assert_eq!(code, 2, "{error}");
     assert!(error.contains("data"), "{error}");
 
@@ -684,7 +848,9 @@ async fn compile_failures_and_missing_recipes_are_refused() {
     )
     .unwrap_err();
     assert!(
-        error.to_string().contains("recipe `toy_missing` is not in this binary"),
+        error
+            .to_string()
+            .contains("recipe `toy_missing` is not in this binary"),
         "{error}"
     );
 }
@@ -698,7 +864,12 @@ async fn check_exit_codes() {
     sandbox.arm_file("good", &arm("good", "@champion", "width = 8"));
     sandbox.arm_file("bad", &arm("bad", "@champion", "widht = 8"));
     assert_eq!(exp(&["arm", "check", EXP, "good"]).await.0, 0);
-    assert_eq!(exp(&["arm", "check", EXP, "good", "--no-preflight"]).await.0, 0);
+    assert_eq!(
+        exp(&["arm", "check", EXP, "good", "--no-preflight"])
+            .await
+            .0,
+        0
+    );
     let (code, error) = exp(&["arm", "check", EXP, "bad"]).await;
     assert_eq!(code, 2, "{error}");
     let (code, _) = exp(&["arm", "check", EXP, "absent"]).await;
@@ -746,7 +917,17 @@ async fn concurrent_new_arms_of_one_name_give_one_file() {
             .count()
     });
     assert_eq!(wins, 1);
-    let (code, error) = exp(&["arm", "new", EXP, "wide", "--hypothesis", "w", "--set", "width=9"]).await;
+    let (code, error) = exp(&[
+        "arm",
+        "new",
+        EXP,
+        "wide",
+        "--hypothesis",
+        "w",
+        "--set",
+        "width=9",
+    ])
+    .await;
     assert_eq!(code, 2, "{error}");
     assert!(error.contains("has a file already"), "{error}");
 }
@@ -825,8 +1006,10 @@ async fn rebase_writes_the_next_revision_name() {
     sandbox.champion_by_job();
     sandbox.arm_file(
         "a",
-        &arm("a", "@champion", "width = 8")
-            .replace("reference = \"@champion\"", "reference = \"@champion\"\nchampion_seq = 999"),
+        &arm("a", "@champion", "width = 8").replace(
+            "reference = \"@champion\"",
+            "reference = \"@champion\"\nchampion_seq = 999",
+        ),
     );
     let (code, error) = exp(&["arm", "rebase", EXP, "a"]).await;
     assert_eq!(code, 0, "{error}");
@@ -853,8 +1036,14 @@ async fn park_and_revive() {
     assert_eq!(code, 2, "{error}");
     assert!(error.contains("nothing to revive"), "{error}");
     assert!(sandbox.kinds().is_empty());
-    assert_eq!(exp(&["arm", "park", EXP, "a", "--reason", "later"]).await.0, 0);
-    assert_eq!(exp(&["arm", "revive", EXP, "a", "--reason", "now"]).await.0, 0);
+    assert_eq!(
+        exp(&["arm", "park", EXP, "a", "--reason", "later"]).await.0,
+        0
+    );
+    assert_eq!(
+        exp(&["arm", "revive", EXP, "a", "--reason", "now"]).await.0,
+        0
+    );
     assert_eq!(
         sandbox.kinds(),
         ["arm_created", "arm_disposition", "arm_disposition"]
@@ -893,7 +1082,16 @@ async fn the_dry_run_report_matches_its_golden() {
     assert!(!sandbox.spec_dir().join("arms/wide.toml").exists());
     // The CLI's dry run writes nothing either.
     let (code, error) = exp(&[
-        "arm", "new", EXP, "wide", "--hypothesis", "w", "--set", "width=8", "--dry-run", "--json",
+        "arm",
+        "new",
+        EXP,
+        "wide",
+        "--hypothesis",
+        "w",
+        "--set",
+        "width=8",
+        "--dry-run",
+        "--json",
     ])
     .await;
     assert_eq!(code, 0, "{error}");

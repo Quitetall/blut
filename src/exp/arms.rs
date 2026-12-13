@@ -29,13 +29,13 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
+use blut_types::cookbook::NodeDecl;
 use blut_types::experiment::{
     ARM_SCHEMA, ArmCreated, ArmDisposition, ArmScript, ArmSpec, ArmState, Author, AuthorKind,
     BOOTSTRAP_ARM, ExpRecord, ExperimentSpec, ParentRef, ResolvedArm, ScoredSubject, SeedSpec,
     StatsLevel, TrialOutcome, TrialRole, is_reserved_arm_name, is_valid_arm_name,
     replicate_arm_name,
 };
-use blut_types::cookbook::NodeDecl;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -227,8 +227,7 @@ pub fn trial_status(ctx: &ArmContext, arm: &str) -> (bool, bool) {
                 ended.insert(e.job_id.as_str(), e.outcome);
             }
             ExpRecord::ScorecardRecorded(s) => {
-                if matches!(&s.scorecard.subject, ScoredSubject::Trial { arm: a, .. } if a == arm)
-                {
+                if matches!(&s.scorecard.subject, ScoredSubject::Trial { arm: a, .. } if a == arm) {
                     scored = true;
                 }
             }
@@ -870,9 +869,7 @@ fn is_config_level(ctx: &ArmContext, closed: &ArmDisposition) -> bool {
         return true;
     }
     let level = ctx.records().find_map(|(_, r)| match r {
-        ExpRecord::VerdictRecorded(v) if v.verdict_id == closed.reference => {
-            Some(v.verdict.level)
-        }
+        ExpRecord::VerdictRecorded(v) if v.verdict_id == closed.reference => Some(v.verdict.level),
         _ => None,
     });
     level != Some(StatsLevel::Checkpoint)
@@ -1004,7 +1001,14 @@ pub fn created_record(
             newest.revision + 1
         }
     };
-    Ok(Some(created(ctx, arm, resolved, revision, spec_sha256, now_unix)))
+    Ok(Some(created(
+        ctx,
+        arm,
+        resolved,
+        revision,
+        spec_sha256,
+        now_unix,
+    )))
 }
 
 fn created(
@@ -1066,7 +1070,14 @@ pub fn set_state(
         let opts = ResolveOptions::new().with_offline(true);
         let resolved = resolve_inner(reg, ctx, &spec, &opts, &mut Vec::new(), Identity::Parent)
             .map_err(|e| anyhow::anyhow!("arm `{arm}` does not resolve: {e}"))?;
-        Some(created(ctx, &spec, &resolved, 1, &sha256_hex(&bytes), now_unix))
+        Some(created(
+            ctx,
+            &spec,
+            &resolved,
+            1,
+            &sha256_hex(&bytes),
+            now_unix,
+        ))
     } else {
         None
     };
@@ -1573,13 +1584,18 @@ pub fn arm_text(arm: &ArmSpec) -> Result<String, String> {
     let p = &arm.parent;
     let mut parent = toml::Table::new();
     parent.insert("reference".into(), text(&p.reference));
-    for (key, value) in [("model", &p.model), ("job", &p.job), ("fingerprint", &p.fingerprint)] {
+    for (key, value) in [
+        ("model", &p.model),
+        ("job", &p.job),
+        ("fingerprint", &p.fingerprint),
+    ] {
         if let Some(value) = value {
             parent.insert(key.into(), text(value));
         }
     }
     if let Some(seq) = p.champion_seq {
-        let seq = i64::try_from(seq).map_err(|_| format!("champion generation {seq} is too large"))?;
+        let seq =
+            i64::try_from(seq).map_err(|_| format!("champion generation {seq} is too large"))?;
         parent.insert("champion_seq".into(), toml::Value::Integer(seq));
     }
     doc.insert("parent".into(), toml::Value::Table(parent));
