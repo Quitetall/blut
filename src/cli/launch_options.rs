@@ -1130,19 +1130,13 @@ mod tests {
     }
 
     #[test]
-    fn an_unimplemented_policy_is_refused_at_launch_as_a_typed_refusal() {
-        let err = LaunchOptions::default()
-            .resolve_with(&broker("[queue]\npolicy = \"hybrid\"\n"), none(), false)
-            .unwrap_err();
-        let refusal = err
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<crate::broker::HostConfigRefusal>())
-            .expect("a HostConfigRefusal in the chain");
-        assert!(refusal.reason.contains("S3-hybrid"), "{refusal}");
-        assert!(
-            format!("{err:#}").contains("/etc/test/broker.toml"),
-            "{err:#}"
-        );
+    fn every_policy_resolves_at_launch() {
+        for name in blut_types::sched::QueuePolicyName::ALL {
+            let cfg = broker(&format!("[queue]\npolicy = \"{name}\"\n"));
+            LaunchOptions::default()
+                .resolve_with(&cfg, none(), false)
+                .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        }
     }
 
     #[test]
