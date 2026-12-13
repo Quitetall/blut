@@ -3,9 +3,9 @@
 //! Writes the first declaration of a script from its text, without running it.
 //! Written by package SA-script.
 //!
-//! `exp init --script` and `exp arm new --script` write what [`from_script`]
+//! `exp init --script` and `exp arm new --script` write what `from_script`
 //! finds for the person to check. The script is read by
-//! [`snapshot::script::read`](crate::snapshot::script::read), which parses it
+//! `snapshot::script::read`, which parses it
 //! and never imports or runs it:
 //!
 //! - `--seed` and `--out` become `--seed {seed}` and `--out {out}` in `run`;

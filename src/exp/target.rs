@@ -3,12 +3,12 @@
 //! A script as an experiment's target or as an arm: freezes its code, its
 //! environment and its data. Written by package SA-script.
 //!
-//! [`resolve`] turns a target and an arm into the [`NodeArgs`] of the engine
+//! `resolve` turns a target and an arm into the [`NodeArgs`] of the engine
 //! stage that trains it (docs/EXPERIMENTS.md, D15 to D18):
 //!
 //! 0. The project is `[target] root`, else the folder that holds
 //!    `experiments/`.
-//! 1. The declaration and the code. A replicate ([`Freeze::Parent`]) is its
+//! 1. The declaration and the code. A replicate (`Freeze::Parent`) is its
 //!    parent's arguments with another seed, and nothing is read. An arm with
 //!    `[script]` lays it over its parent's declaration (or `[target]`) and
 //!    its code is copied now. An arm without `[script]` keeps its parent's
