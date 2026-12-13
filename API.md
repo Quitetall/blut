@@ -1253,6 +1253,18 @@ finite input gives what it gave before.
 
 ### EX-arms
 
+| Item | Role |
+|---|---|
+| `exp::arms::{ArmContext, ResolveOptions, ArmErrors}` | An experiment with its spec directory, ledger and stores; how to resolve (`control`, `revive`, `resolve_uris`, `offline`); every problem and warning |
+| `exp::arms::{resolve, resolve_named}` | The checks every arm passes (docs/EXPERIMENTS.md §9 "EX-arms"); `Ok(ResolvedArm)` or every problem |
+| `exp::arms::{resolve_replicate, resolve_bootstrap, EngineArm}` | The engine's `champion-r-<fp12>` and `champion-0`, with the file they would have |
+| `exp::arms::{created_record, sha256_hex}` | The `ArmCreated` that `exp submit` appends at the first enqueue: `None` when registered, the next revision while no trial counts, else a refusal naming `arm rebase` |
+| `exp::arms::{draft, write, rebase, next_name, arm_text, NewRequest, ScriptSource, Draft}` | `arm new` and `arm rebase` as a library: the checked file, written with `create_new`; `Draft::report` is the `--json` output (`blut.arm-new/v1`) |
+| `exp::arms::{set_state, StateChange, revisions, revision, registered, disposition, state_name, trial_status, default_author}` | Kill, park and revive (registering a file-only arm first), and the arm's records |
+| `exp::parent::Parent` | What an arm starts from: the filled `ParentRef`, the target, the arguments without trial keys, the parent arm's record |
+| `exp::diff::{diff, leaf_deltas, render_deltas, ArmDiff, CodeChange}` | What differs from the parent and from `@champion` (drift rows), and a script arm's code, data and packages |
+| `blut exp arm new|list|show|diff|check|kill|park|revive|rebase` (hidden) | The verbs. `check` exits 0, 1 (preflight failed) or 2 (refused) |
+
 ### EX-track-store
 
 ### EX-model-cli
