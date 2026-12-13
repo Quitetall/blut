@@ -440,7 +440,7 @@ configuration.
 - **S1c-host-setup** `blut host setup` and `[protect]`. Status: planned
 - **S2a-readings-rules** Session, logind and PSI readings; rules by needs. Status: landed, hidden.
 - **S2b-presence-state** Presence and its admission envelope. Status: landed; nothing writes `presence.json` until S2c-tick-freeze, so presence reads as unknown (the present profile) unless overridden.
-- **S2c-tick-freeze** The presence tick: opt-in freezing. Status: planned
+- **S2c-tick-freeze** The presence tick: opt-in freezing. Status: landed, hidden; nothing is frozen unless `[presence.freeze] classes = ["batch"]` and the node was launched with `--freezable`.
 - **S3-sched** Per-node estimates and critical paths, frozen on each ticket and lease. Status: landed; no policy orders by them yet.
 - **S3-wspt-cp** The `wspt` and `critical_path` policies. Status: landed, hidden.
 - **S3-pack** The `pack` policy. Status: landed, hidden.
@@ -448,7 +448,7 @@ configuration.
 - **S3-easy** EASY backfill (`[queue] backfill = "easy"`). Status: landed, hidden; conservative stays the default.
 - **S3-supersede** Supersede. Status: landed, hidden; off unless `[queue.supersede] mode` is `report` or `enforce`.
 - **S3-after** `--after`. Status: planned
-- **S3-hybrid** The `hybrid` policy. Status: planned
+- **S3-hybrid** The `hybrid` policy. Status: landed, hidden.
 - **S3-sim** Queue traces and the simulator (`blut queue trace export`, `blut queue simulate`). Status: landed, hidden; no real trace replayed yet (host verification).
 - **S3-gates** Per-policy acceptance gates. Status: planned
 - **S4-env** `--env-pass`, `--attach`, `--log-max-bytes`. Status: planned

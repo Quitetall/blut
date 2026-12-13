@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Brian Lam
+#
+# One presence tick (docs/HOST_SCHEDULING.md, S2c-tick-freeze): reads
+# whether the owner is at the machine, writes presence.json, and freezes or
+# thaws `--freezable` batch nodes as [presence.freeze] allows. Launch
+# processes tick on their own while they run; this is the backstop for the
+# time between launches. Without [presence] in broker.toml it does nothing.
+# Started by blut-presence.timer; it has no [Install] section of its own.
+#
+# Install: `blut queue install-tick --apply` writes this file and
+# blut-presence.timer into ~/.config/systemd/user/. Installing enables
+# nothing. The owner enables the timer:
+# systemctl --user daemon-reload && systemctl --user enable --now blut-presence.timer
+
+[Unit]
+Description=blut: presence tick
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/blut queue tick
+TimeoutStartSec=60
+Nice=5
