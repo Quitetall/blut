@@ -907,7 +907,10 @@ mod tests {
         let resolve = |program: &str, cwd: &str| {
             program_for_unit(Path::new(program), Path::new(cwd)).unwrap()
         };
-        assert_eq!(resolve("bin/p", "/tmp/job"), PathBuf::from("/tmp/job/bin/p"));
+        assert_eq!(
+            resolve("bin/p", "/tmp/job"),
+            PathBuf::from("/tmp/job/bin/p")
+        );
         assert_eq!(resolve("./p", "/tmp/job"), PathBuf::from("/tmp/job/p"));
         // `..` is kept and symlinks are not resolved.
         assert_eq!(
@@ -916,7 +919,10 @@ mod tests {
         );
         // A bare name goes through PATH; an absolute path is used as given.
         assert_eq!(resolve("python3", "/tmp/job"), PathBuf::from("python3"));
-        assert_eq!(resolve("/usr/bin/env", "/tmp/job"), PathBuf::from("/usr/bin/env"));
+        assert_eq!(
+            resolve("/usr/bin/env", "/tmp/job"),
+            PathBuf::from("/usr/bin/env")
+        );
         // A relative cwd is absolute against this process's folder, as
         // `systemd-run` makes `--working-directory=` absolute.
         let here = std::env::current_dir().unwrap();

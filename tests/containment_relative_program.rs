@@ -82,7 +82,14 @@ fn the_systemd_argv_holds_the_absolute_program_and_a_bare_name_untouched() {
     for backend in backends {
         for program in ["bin/p", "python3"] {
             let run = backend
-                .wrap_command(Path::new(program), &[], job, &[], "blut-relative-program", &caps)
+                .wrap_command(
+                    Path::new(program),
+                    &[],
+                    job,
+                    &[],
+                    "blut-relative-program",
+                    &caps,
+                )
                 .expect("wrap");
             assert_eq!(
                 run.command.as_std().get_program(),
