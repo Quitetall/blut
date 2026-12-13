@@ -538,6 +538,13 @@ def test_counts(text: str):
     return counts if found else None
 
 
+def signal_group(proc, sig) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        pass
+
+
 def replay(args) -> int:
     jobs = load_jobs(args.jobs)
     sched = load_schedule(args.schedule, jobs["jobs"])
@@ -625,7 +632,11 @@ def replay(args) -> int:
                 full_env = dict(os.environ)
                 full_env.update(env)
                 log = open(os.path.join(run_dir, "logs", sub["id"] + ".log"), "w", encoding="utf-8")
-                proc = subprocess.Popen(argv, cwd=cwd, env=full_env, stdout=log, stderr=subprocess.STDOUT)
+                # Its own process group, so a stop reaches the wrapper and what it started
+                # in its scope (heavy's legacy body does not exec the command).
+                proc = subprocess.Popen(
+                    argv, cwd=cwd, env=full_env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+                )
                 log.close()
                 running[sub["id"]] = (sub, proc, int(time.time() * 1000))
                 print(f"replay: +{now:.0f}s {sub['id']} ({sub['job']}) started", file=sys.stderr)
@@ -639,7 +650,7 @@ def replay(args) -> int:
         timed_out = bool(pending or running) and not stop["now"]
         if running:
             for _sub, proc, _ in running.values():
-                proc.send_signal(signal.SIGTERM)
+                signal_group(proc, signal.SIGTERM)
             grace = time.monotonic() + args.grace
             for sid, (sub, proc, started) in list(running.items()):
                 status = usage = None
@@ -650,7 +661,7 @@ def replay(args) -> int:
                         break
                     time.sleep(0.2)
                 if status is None:
-                    proc.kill()
+                    signal_group(proc, signal.SIGKILL)
                     _, status, usage = os.wait4(proc.pid, 0)
                 finish(sub, proc, started, status, usage, timed_out=True)
         for sub in pending:

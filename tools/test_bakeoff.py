@@ -389,6 +389,63 @@ class JobsAndSchedules(unittest.TestCase):
 
 
 @unittest.skipIf(tomllib is None, "needs Python 3.11+")
+class Replay(unittest.TestCase):
+    """bakeoff.py replay through a stub wrapper: records, stamps and test counts."""
+
+    def test_arm_w_replay_writes_job_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            os.makedirs(bindir)
+            stubs = {
+                # The installed wrapper's place: run the command as given.
+                "heavy": '#!/bin/sh\nexec "$@"\n',
+                # stamp.sh reads the unit's limits; nothing reaches the user manager.
+                "systemctl": '#!/bin/sh\nprintf "Slice=ci.slice\\nMemoryMax=infinity\\nCPUWeight=20\\n"\n',
+            }
+            for name, text in stubs.items():
+                path = os.path.join(bindir, name)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                os.chmod(path, 0o755)
+            jobs = os.path.join(tmp, "jobs.toml")
+            with open(jobs, "w", encoding="utf-8") as f:
+                f.write(
+                    'schema = "blut.bakeoff-jobs/v1"\n'
+                    f'work_root = "{tmp}/clones"\n'
+                    '[job.ok]\nproject = "p1"\nrun = ["sh", "-c", '
+                    '"echo \'test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured\'"]\n'
+                    '[job.bad]\nproject = "p2"\nrun = ["sh", "-c", "exit 4"]\n'
+                )
+            sched = os.path.join(tmp, "s.toml")
+            with open(sched, "w", encoding="utf-8") as f:
+                f.write(
+                    'schema = "blut.bakeoff-schedule/v1"\nname = "t"\nkind = "jobs"\nwindow = "60s"\n'
+                    '[[submit]]\nid = "s1"\njob = "ok"\n[[submit]]\nid = "s2"\nat = 0.5\njob = "bad"\n'
+                )
+            run_dir = os.path.join(tmp, "run")
+            env = dict(os.environ, PATH=f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+            r = subprocess.run(
+                [sys.executable, os.path.join(BAKEOFF, "bakeoff.py"), "replay", "--jobs", jobs, "--schedule", sched,
+                 "--arm", "W", "--run-dir", run_dir, "--wrappers-dir", bindir],
+                capture_output=True, text=True, timeout=120, env=env, check=False,
+            )
+            self.assertEqual(r.returncode, 1, r.stderr)  # s2 exits 4
+            with open(os.path.join(run_dir, "jobs.jsonl"), encoding="utf-8") as f:
+                recs = {rec["sub"]: rec for rec in map(json.loads, f)}
+            self.assertEqual(sorted(recs), ["s1", "s2"])
+            ok, bad = recs["s1"], recs["s2"]
+            self.assertEqual((ok["exit"], bad["exit"]), (0, 4))
+            self.assertEqual(ok["tests"], {"passed": 3, "failed": 0, "ignored": 1})
+            self.assertIsNone(bad["tests"])
+            self.assertLessEqual(ok["submit_unix_ms"], ok["start_unix_ms"])
+            self.assertLessEqual(ok["start_unix_ms"], ok["end_unix_ms"])
+            self.assertEqual(ok["kind"], "jobs")
+            if ok["unit"]:
+                self.assertEqual(ok["limits"]["Slice"], "ci.slice")
+            self.assertIsNotNone(ok["driver_cpu_s"])
+
+
+@unittest.skipIf(tomllib is None, "needs Python 3.11+")
 class DryRun(unittest.TestCase):
     """run.sh --dry-run prints both arms' commands and runs nothing."""
 
