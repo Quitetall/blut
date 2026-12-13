@@ -1,0 +1,8 @@
+schema = "blut.cookbook/v0.1"
+name = "demo"
+abuot = "a typo of about"
+
+[[node]]
+id = "train"
+run = ["prog", "{args}"]
+neds = "cpu=1"

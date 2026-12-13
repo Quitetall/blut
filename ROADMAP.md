@@ -356,7 +356,7 @@ Status: planned
 
 The cookbook format `blut-cookbook.toml` v0.1: its parser, its command-line rules and its reference document.
 
-Status: planned
+Status: landed as a library (`cookbooks::{manifest, argv, schema}`, docs/COOKBOOK_FORMAT.md); `blut cookbook` waits for CF-catalog.
 
 ### SA-snapshot
 
@@ -448,7 +448,7 @@ configuration.
 - **S3-easy** EASY backfill (`[queue] backfill = "easy"`). Status: landed, hidden; conservative stays the default.
 - **S3-supersede** Supersede. Status: landed, hidden; off unless `[queue.supersede] mode` is `report` or `enforce`.
 - **S3-after** `--after`. Status: planned
-- **S3-hybrid** The `hybrid` policy. Status: planned
+- **S3-hybrid** The `hybrid` policy. Status: landed, hidden.
 - **S3-sim** Queue traces and the simulator (`blut queue trace export`, `blut queue simulate`). Status: landed, hidden; no real trace replayed yet (host verification).
 - **S3-gates** Per-policy acceptance gates. Status: planned
 - **S4-env** `--env-pass`, `--attach`, `--log-max-bytes`. Status: planned

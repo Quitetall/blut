@@ -1,0 +1,6 @@
+schema = "blut.cookbook/v0.1"
+name = "demo"
+
+[[node]]
+id = "train"
+run = ["prog", "--data", "{input.data}"]

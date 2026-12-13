@@ -1,0 +1,21 @@
+schema = "blut.cookbook/v0.2"
+name = "exp-demo"
+image = "python:3.12"
+
+[[node]]
+id = "train"
+run = "python train.py"
+call = "demo:train"
+
+[node.args]
+in = 1
+flag = { type = "bool", default = true }
+
+[[node]]
+id = "train"
+run = ["prog", "a{args}", "{in.missing}"]
+env_pass = ["GITHUB_TOKEN"]
+data = ["../up.npz"]
+
+[node.args]
+steps = { type = "int", default = 0, min = 1 }
