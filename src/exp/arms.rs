@@ -11,7 +11,7 @@
 //!    arm was written is a warning;
 //! 3. and 4. `[set]` and the overrides go through the strict overlay
 //!    ([`crate::config::overlay::apply_arm`]); a script arm, or an arm of a
-//!    script, goes through [`super::target::resolve`] instead;
+//!    script, goes through `exp::target::resolve` (SA-script) instead;
 //! 5. paths the schema cannot check are listed;
 //! 6. the arguments are validated against the recipe's schema, shallow and
 //!    deep;
