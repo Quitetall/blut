@@ -52,14 +52,20 @@ pub(crate) struct ScriptFacts {
     pub(crate) path_literals: Vec<String>,
     /// Calls that download data or weights by name.
     pub(crate) fetches: Vec<String>,
+    /// The output argument's flag and its literal default, such as `--out`
+    /// and `out`.
+    pub(crate) out_default: Option<(String, Option<String>)>,
+    /// Literal paths given to calls that save a model, such as
+    /// `torch.save(..., "runs/last.pt")`.
+    pub(crate) saves: Vec<String>,
 }
 
 /// Read `file` with the parser of the interpreter `python`.
 ///
 /// `args` holds every argument it could read except `--seed`, the output
-/// folder (`--out` and its usual spellings) and those whose default names an
-/// existing path, which are in `path_args`. Relative paths are taken from the
-/// script's folder. `flags` lists every option as written.
+/// folder (`--out` and its usual spellings, in `out_default`) and those whose
+/// default names an existing path, which are in `path_args`. Relative paths
+/// are taken from the script's folder. `flags` lists every option as written.
 #[allow(dead_code)] // read by SA-script, SA-preflight
 pub(crate) fn read(python: &Path, file: &Path) -> anyhow::Result<ScriptFacts> {
     let file = file
@@ -76,14 +82,22 @@ pub(crate) fn read(python: &Path, file: &Path) -> anyhow::Result<ScriptFacts> {
         mentions_seed: raw.mentions_seed,
         path_literals: raw.path_literals,
         fetches: raw.fetches,
+        saves: raw.saves,
         ..ScriptFacts::default()
     };
     for arg in raw.args {
+        if OUTPUT_ARGS.contains(&arg.name.as_str()) {
+            if facts.out_default.is_none() {
+                let default = arg.default.as_ref().and_then(Value::as_str);
+                facts.out_default = Some((arg.flag, default.map(str::to_string)));
+            }
+            continue;
+        }
         if let Some(path) = arg.path {
             facts.path_args.insert(arg.name, path);
             continue;
         }
-        if arg.name == "seed" || OUTPUT_ARGS.contains(&arg.name.as_str()) {
+        if arg.name == "seed" {
             continue;
         }
         let ty = match arg.ty.as_str() {
@@ -153,6 +167,8 @@ struct RawFacts {
     path_literals: Vec<String>,
     #[serde(default)]
     fetches: Vec<String>,
+    #[serde(default)]
+    saves: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

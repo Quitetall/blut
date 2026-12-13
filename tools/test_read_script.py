@@ -142,6 +142,17 @@ class ReadArgumentKinds(unittest.TestCase):
         self.assertFalse(facts["main_guard"])
         self.assertFalse(facts["mentions_seed"])
 
+    def test_save_calls_name_their_paths(self):
+        path = write(self.root, "saves.py", """\
+            import torch
+            torch.save(net.state_dict(), "runs/last.pt")
+            model.save_pretrained(save_directory="hf/out")
+            torch.save(net, out / "model.pt")
+            torch.save(net, "runs/last.pt")
+            """)
+        facts = run_reader("read", path)
+        self.assertEqual(facts["saves"], ["runs/last.pt", "hf/out"])
+
     def test_reading_runs_nothing(self):
         marker = os.path.join(self.root, "marker")
         write(self.root, "sidefx.py", "x")

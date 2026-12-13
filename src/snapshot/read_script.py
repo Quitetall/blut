@@ -9,8 +9,9 @@ Only the standard library is used, and Python 3.10 is enough.
     read FILE
         What the script says about itself: its argparse arguments, the string
         defaults and literals that name existing paths, its top-level
-        functions, its `__main__` guard, whether it mentions a seed, and the
-        calls that fetch data or weights by name.
+        functions, its `__main__` guard, whether it mentions a seed, the
+        calls that fetch data or weights by name, and the literal paths given
+        to calls that save a model (torch.save, save_pretrained and the like).
 
     closure ROOT FILE [IMPORT_ROOT ...]
         FILE and every file of the project ROOT it imports, through the import
@@ -30,6 +31,14 @@ FETCH_CALLS = {
     "hf_hub_download",
     "snapshot_download",
     "urlretrieve",
+}
+SAVE_CALLS = {
+    "save",
+    "save_pretrained",
+    "save_model",
+    "save_weights",
+    "save_file",
+    "dump",
 }
 BOOL_ACTIONS = {"store_true", "store_false", "BooleanOptionalAction"}
 IGNORED_ACTIONS = {"help", "version"}
@@ -231,6 +240,7 @@ def read(path):
         "mentions_seed": re.search(rb"seed", source, re.IGNORECASE) is not None,
         "path_literals": [],
         "fetches": [],
+        "saves": [],
     }
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -266,6 +276,12 @@ def read(path):
                           and isinstance(a.value, str)), None)
             shown = "%s(%r)" % (name or "call", first) if first is not None else "%s(...)" % (name or "call")
             facts["fetches"].append("line %d: %s" % (call.lineno, shown))
+        if name in SAVE_CALLS:
+            values = list(call.args) + [kw.value for kw in call.keywords]
+            for value in values:
+                if isinstance(value, ast.Constant) and isinstance(value.value, str) \
+                        and value.value and value.value not in facts["saves"]:
+                    facts["saves"].append(value.value)
     docstrings = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
