@@ -1,0 +1,6 @@
+schema = "blut.cookbook/v0.1"
+name = "exp-digits"
+
+[[node]]
+id = "train"
+run = ["prog"]

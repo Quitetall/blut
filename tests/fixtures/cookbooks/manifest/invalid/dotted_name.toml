@@ -1,0 +1,6 @@
+schema = "blut.cookbook/v0.1"
+name = "my.demo"
+
+[[node]]
+id = "train"
+run = ["prog"]

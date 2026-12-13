@@ -1,0 +1,9 @@
+schema = "blut.cookbook/v0.1"
+name = "demo"
+
+[[node]]
+id = "train"
+run = ["prog", "{args}"]
+
+[node.args]
+in = "data.csv"

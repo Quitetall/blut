@@ -1883,7 +1883,24 @@ To be written by EX-sdk-exp.
 
 ### CF-manifest: the manifest
 
-To be written by CF-manifest.
+`blut-cookbook.toml` v0.1 is specified in [COOKBOOK_FORMAT.md](COOKBOOK_FORMAT.md):
+its keys, the placeholders, what a program gets and gives, the standalone rule,
+the known limits and the versioning rule. Three modules implement it, and each is
+the only implementation of its rules:
+
+- `cookbooks::manifest` reads the file and checks a node's declaration, for a
+  cookbook, a `[target]` and a `[script]` alike (`validate_node` with
+  `DeclSite::Cookbook` or `DeclSite::Experiment`; only the second accepts an
+  absolute or `~/` data path). Every problem is reported at once, with its line.
+  Reading runs nothing: no git, no interpreter, nothing from the folder.
+- `cookbooks::argv` makes a node's command line. A value is always one argument
+  and nothing passes through a shell. A bool that is false, defaults to true and
+  has no `off` flag is an error naming the argument, never dropped. A program
+  with a slash is made absolute inside the copy, because `systemd-run` resolves
+  a relative program against the folder it was started from.
+- `cookbooks::schema::args_schema` gives the declared arguments as an args
+  schema in the `$ref` and `definitions` shape, so `--set`, `registry export` and
+  the args editor check them as they check a compiled recipe's.
 
 ### SA-snapshot: snapshots
 

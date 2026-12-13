@@ -1,0 +1,11 @@
+schema = "blut.cookbook/v0.1"
+name = "demo"
+service = true
+
+[[node]]
+id = "train"
+run = ["prog", "{in.data}"]
+predict = "demo:predict"
+
+[node.in]
+data = { kind = "demo.table", optional = true }
