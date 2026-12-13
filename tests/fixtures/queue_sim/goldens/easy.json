@@ -1,0 +1,7 @@
+{
+  "mixed-shape/fifo/conservative": "dc64471b7f10e927492096473091beb62001411c7ff9a6867d17630670ed0d2c",
+  "mixed-shape/fifo/easy": "c52fbbc361cb085044efdc843b1339c2b641783e81e03d54bdd481898309987a",
+  "mixed-shape/wspt/conservative": "ae3b3ce1792c2d448f0167ce3de299e700c4aaec7d263699af3dd3be07bfb30b",
+  "mixed-shape/wspt/easy": "e3096e536e303c87cb54419fc2f261b47ba3ea2d9035f481e7e68205ff881e3c",
+  "reservation/fifo/easy": "be21ffb35b4f76ed4687f3993fdcec17cfe616f65caa566389c41d147ebe97e5"
+}
