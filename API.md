@@ -1349,6 +1349,17 @@ The cookbook format v0.1 (docs/COOKBOOK_FORMAT.md). Pure functions over files: n
 
 ### SA-node
 
+The stages that run one node (docs/EXPERIMENTS.md §9, SA-node).
+
+| Item | Role |
+|---|---|
+| `commands::node::stage::{NodeStage, NodeGpuStage}` | The stages `node` and `node_gpu`: args `NodeArgs`, input `Upstream`, output `NodeOutput`. Placement `Restricted`; a smoke run is not cached |
+| `commands::node::stage::exit_code` | The exit code of a node's failed process, if it exited |
+| `commands::node::stage::{WATCH_OPENS, ENV_OPENS, OPENS_FILE}` | The smoke run's `sitecustomize`, its log variable and file |
+| `commands::node::output::NodeOutput` | Kind `node.output`: the output directory, its outputs by name, `hash_dir` of it; `primary()`, `port_path(port)` |
+| `commands::node::adapters::{NodeToEvalReport, ItemsReportArgs}` | The stage `node_to_eval_report`: a `blut.items` output becomes an `eval.report` with a scorecard block and `items.jsonl` |
+| `commands::node::recipe::{NODE_RECIPE_DEF, compile, scores_items}` | The recipe `node`: one node, and its report stage when it scores items |
+
 ### SA-script
 
 ### SA-score
