@@ -58,7 +58,8 @@ type ResolvedNodes = Vec<(
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpecNode {
-    /// Stage name — must resolve via [`Registry::find_erased_stage`].
+    /// Stage name, short or `<cookbook>.<stage>` — must resolve via
+    /// [`Registry::resolve_stage`] to exactly one registered stage.
     pub stage: String,
     /// Per-stage args (validated against the stage's schema at run time).
     #[serde(default)]
@@ -247,13 +248,23 @@ impl PlanSpec {
     fn resolve_nodes(&self, reg: &Registry) -> Result<ResolvedNodes, PlanSpecError> {
         let mut nodes = Vec::with_capacity(self.nodes.len());
         for sn in &self.nodes {
-            let ctor =
-                reg.find_erased_stage(&sn.stage)
-                    .ok_or_else(|| PlanSpecError::UnknownStage {
+            // `stage` is a short name or `<cookbook>.<stage>`; an ambiguous
+            // name names its candidates instead of picking one (#174).
+            let stage = reg
+                .resolve_stage(&sn.stage)
+                .and_then(|resolved| resolved.instantiate())
+                .map_err(|error| match error {
+                    crate::framework::cookbook::NameError::Unknown { .. } => {
+                        PlanSpecError::UnknownStage {
+                            name: self.name.clone(),
+                            stage: sn.stage.clone(),
+                        }
+                    }
+                    other => PlanSpecError::Plan {
                         name: self.name.clone(),
-                        stage: sn.stage.clone(),
-                    })?;
-            let stage = ctor();
+                        source: PlanError::Other(format!("stage {other}")),
+                    },
+                })?;
             // Checked at compile, so `plan check` and a `.json`/`.star`
             // launch refuse bad args before any node runs.
             stage

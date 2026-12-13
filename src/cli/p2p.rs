@@ -618,10 +618,13 @@ pub(super) async fn run_p2p_smoke_serve(
     // would otherwise hang on accept_peer and then fail cryptically on the worker.
     // (smoke_dispatch_once ships a text SmokeText input, so the built-in `p2p-echo`
     // is the dispatchable target here; a real-workload dispatch CLI is future work.)
-    if reg.find_erased_stage(&stage).is_none() {
+    if let Err(e) = reg.resolve_stage(&stage) {
         return Err(anyhow!(
-            "unknown stage '{stage}': not registered. Use `--smoke-stage p2p-echo` \
-             for the built-in connectivity probe."
+            "{}",
+            e.describe("stage", || format!(
+                "unknown stage '{stage}': not registered. Use `--smoke-stage p2p-echo` \
+                 for the built-in connectivity probe."
+            ))
         ));
     }
 

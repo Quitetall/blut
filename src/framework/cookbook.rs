@@ -18,9 +18,18 @@
 
 use blut_types::experiment::{ExperimentHints, MetricDef, SuiteDef};
 
+use crate::framework::artifact::ContentHash;
+use crate::framework::async_io::TrainingIoHints;
+use crate::framework::error::StageError;
 use crate::framework::error_domain::ErrorDomainDef;
+use crate::framework::resource::Resource;
+use crate::framework::stage::{
+    ErasedArtifact, InProcessArtifact, PipelineManifest, StageContext, StageExecutionBoundary,
+    StagePlacement,
+};
 use crate::recipes::recipe::{RecipeCategory, RecipeDef};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 /// A cookbook's optional bespoke TUI, launched from inside the BLUT console.
@@ -75,9 +84,12 @@ pub struct ArtifactDescriptor {
 /// resolved artifact kinds. `input_kind == "()"` marks a graph-input (seed)
 /// stage that can start a plan; `element_kind` is `Some` for a list-producing
 /// stage (a `map_output` parent). Produced by [`Registry::ingredient_palette`].
+/// `stage` is the short name; `cookbook` is the cookbook that registered it, so
+/// two cookbooks' stages of one name stay apart ([`Registry::stage_id`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ingredient {
     pub stage: String,
+    pub cookbook: String,
     pub input_kind: String,
     pub output_kind: String,
     pub element_kind: Option<String>,
@@ -260,8 +272,178 @@ impl Registry {
             .flat_map(|c| c.recipes().iter().copied())
     }
 
+    /// The recipe `name` names: a short name or `<cookbook>.<recipe>`. `None`
+    /// when no recipe matches or when several do; [`Registry::resolve_recipe`]
+    /// says which.
     pub fn find(&self, name: &str) -> Option<&'static RecipeDef> {
-        self.all().find(|r| r.name == name)
+        self.resolve_recipe(name).ok().map(|r| r.def)
+    }
+
+    /// Every registered recipe with the cookbook that registered it, in
+    /// registration order.
+    pub fn recipes_by_cookbook(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, &'static RecipeDef)> + '_ {
+        self.cookbooks
+            .iter()
+            .flat_map(|c| c.recipes().iter().map(move |r| (c.name(), *r)))
+    }
+
+    /// Every registered erased stage with the cookbook that registered it, in
+    /// registration order.
+    fn stages_by_cookbook(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &'static str,
+            &'static str,
+            crate::framework::stage::ErasedStageCtor,
+        ),
+    > + '_ {
+        self.cookbooks.iter().flat_map(|c| {
+            let cookbook = c.name();
+            c.stages_erased()
+                .iter()
+                .map(move |(name, ctor)| (cookbook, *name, *ctor))
+        })
+    }
+
+    /// Resolve a recipe name: a short name, or `<cookbook>.<recipe>`. Every
+    /// recipe whose short name or qualified ID equals `name` is a candidate;
+    /// exactly one resolves, more than one is [`NameError::Ambiguous`]. A short
+    /// name that itself contains a dot therefore keeps working while unique.
+    pub fn resolve_recipe(&self, name: &str) -> Result<ResolvedRecipe, NameError> {
+        let candidates: Vec<(&'static str, &'static RecipeDef)> = self
+            .recipes_by_cookbook()
+            .filter(|(cookbook, r)| names(name, cookbook, r.name))
+            .collect();
+        match candidates.as_slice() {
+            [] => Err(NameError::Unknown {
+                name: name.to_string(),
+            }),
+            [(cookbook, def)] => Ok(ResolvedRecipe { cookbook, def }),
+            many => Err(NameError::ambiguous(
+                name,
+                many.iter().map(|(c, r)| qualified(c, r.name)),
+            )),
+        }
+    }
+
+    /// Resolve a stage name: a short name, or `<cookbook>.<stage>`, by the
+    /// rule of [`Registry::resolve_recipe`].
+    ///
+    /// A stage whose short name another registered cookbook also uses is
+    /// built behind a wrapper that adds `cookbook = <name>` to its cache
+    /// extras ([`ResolvedStage::instantiate`]), so `a.verify` and `b.verify`
+    /// never share a cache entry. A unique short name gets no wrapper and its
+    /// cache key is the one it always had. Rust recipes that build a typed
+    /// stage directly do not resolve by name and so never get the wrapper:
+    /// such a recipe must not rely on a short name another cookbook shares.
+    pub fn resolve_stage(&self, name: &str) -> Result<ResolvedStage, NameError> {
+        let candidates: Vec<_> = self
+            .stages_by_cookbook()
+            .filter(|(cookbook, short, _)| names(name, cookbook, short))
+            .collect();
+        match candidates.as_slice() {
+            [] => Err(NameError::Unknown {
+                name: name.to_string(),
+            }),
+            [(cookbook, short, ctor)] => {
+                let shared = self
+                    .stages_by_cookbook()
+                    .filter(|(_, other, _)| other == short)
+                    .nth(1)
+                    .is_some();
+                Ok(ResolvedStage::Compiled {
+                    cookbook,
+                    name: short,
+                    ctor: *ctor,
+                    shared,
+                })
+            }
+            many => Err(NameError::ambiguous(
+                name,
+                many.iter().map(|(c, s, _)| qualified(c, s)),
+            )),
+        }
+    }
+
+    /// The ID a palette or an export shows for stage `stage` of `cookbook`:
+    /// the short name when no other cookbook registers that name, else
+    /// `<cookbook>.<stage>`. Existing exports therefore do not change.
+    pub fn stage_id(&self, cookbook: &str, stage: &str) -> String {
+        let shared = self
+            .stages_by_cookbook()
+            .filter(|(_, other, _)| *other == stage)
+            .nth(1)
+            .is_some();
+        if shared {
+            qualified(cookbook, stage)
+        } else {
+            stage.to_string()
+        }
+    }
+
+    /// The ID `blut recipe list` shows for recipe `recipe` of `cookbook`: the
+    /// short name unless another cookbook registers that name too.
+    pub fn recipe_id(&self, cookbook: &str, recipe: &str) -> String {
+        let shared = self
+            .recipes_by_cookbook()
+            .filter(|(_, r)| r.name == recipe)
+            .nth(1)
+            .is_some();
+        if shared {
+            qualified(cookbook, recipe)
+        } else {
+            recipe.to_string()
+        }
+    }
+
+    /// Check the registered cookbooks name things unambiguously: no two
+    /// cookbooks share a name, no cookbook registers a stage or a recipe
+    /// twice, and every cookbook name is non-empty and free of `.` (the
+    /// separator of a qualified ID). [`crate::cli::run`] calls this once
+    /// before dispatch and exits with the usage-error code when it fails.
+    pub fn validate(&self) -> Result<(), RegistryError> {
+        for (i, c) in self.cookbooks.iter().enumerate() {
+            let name = c.name();
+            if name.is_empty() || name.contains('.') {
+                return Err(RegistryError::BadCookbookName {
+                    name: name.to_string(),
+                    registration: i + 1,
+                });
+            }
+            if let Some(j) = self.cookbooks[..i].iter().position(|o| o.name() == name) {
+                return Err(RegistryError::DuplicateCookbook {
+                    name: name.to_string(),
+                    first: j + 1,
+                    second: i + 1,
+                });
+            }
+            let stages = c.stages_erased();
+            for (k, (stage, _)) in stages.iter().enumerate() {
+                if let Some(j) = stages[..k].iter().position(|(o, _)| o == stage) {
+                    return Err(RegistryError::DuplicateStage {
+                        cookbook: name.to_string(),
+                        stage: stage.to_string(),
+                        first: j + 1,
+                        second: k + 1,
+                    });
+                }
+            }
+            let recipes = c.recipes();
+            for (k, recipe) in recipes.iter().enumerate() {
+                if let Some(j) = recipes[..k].iter().position(|o| o.name == recipe.name) {
+                    return Err(RegistryError::DuplicateRecipe {
+                        cookbook: name.to_string(),
+                        recipe: recipe.name.to_string(),
+                        first: j + 1,
+                        second: k + 1,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn by_category(
@@ -283,27 +465,31 @@ impl Registry {
     }
 
     /// The ingredient palette: every registered stage (across all cookbooks),
-    /// with its resolved input/output kinds, sorted + de-duplicated by name —
-    /// the building blocks the console DAG builder composes into a `PlanSpec`.
-    /// Each stage is constructed once to read its kinds (ctors are trivial
-    /// `Arc::new`); nothing runs.
+    /// with its cookbook and resolved input/output kinds, sorted by name and
+    /// then cookbook — the building blocks the console DAG builder composes
+    /// into a `PlanSpec`. Two cookbooks' stages of one name are both listed;
+    /// [`Registry::stage_id`] gives the ID that names each. Each stage is
+    /// constructed once to read its kinds (ctors are trivial `Arc::new`);
+    /// nothing runs.
     pub fn ingredient_palette(&self) -> Vec<Ingredient> {
         let mut out: Vec<Ingredient> = self
-            .cookbooks
-            .iter()
-            .flat_map(|c| c.stages_erased().iter().copied())
-            .map(|(name, ctor)| {
+            .stages_by_cookbook()
+            .map(|(cookbook, name, ctor)| {
                 let s = ctor();
                 Ingredient {
                     stage: name.to_string(),
+                    cookbook: cookbook.to_string(),
                     input_kind: s.input_kind().to_string(),
                     output_kind: s.output_kind().to_string(),
                     element_kind: s.output_element_kind().map(str::to_string),
                 }
             })
             .collect();
-        out.sort_by(|a, b| a.stage.cmp(&b.stage));
-        out.dedup_by(|a, b| a.stage == b.stage);
+        out.sort_by(|a, b| {
+            a.stage
+                .cmp(&b.stage)
+                .then_with(|| a.cookbook.cmp(&b.cookbook))
+        });
         out
     }
 
@@ -315,11 +501,22 @@ impl Registry {
         self.cookbooks.iter().filter_map(|c| c.tui()).collect()
     }
 
-    /// Pre-baked args JSON for a recipe, from whichever registered
-    /// cookbook owns it (first match wins). `None` if no cookbook
-    /// supplies defaults — the caller falls back to the schema template.
+    /// Pre-baked args JSON for a recipe (a short name or
+    /// `<cookbook>.<recipe>`), from the cookbook that registers it. `None` if
+    /// that cookbook supplies no defaults — the caller falls back to the
+    /// schema template — and `None` when the name is ambiguous. A name no
+    /// cookbook registers as a recipe is offered to every cookbook in turn
+    /// (first answer wins), as before.
     pub fn default_args(&self, recipe: &str) -> Option<String> {
-        self.cookbooks.iter().find_map(|c| c.default_args(recipe))
+        match self.resolve_recipe(recipe) {
+            Ok(r) => self
+                .cookbooks
+                .iter()
+                .filter(|c| c.name() == r.cookbook)
+                .find_map(|c| c.default_args(r.def.name)),
+            Err(NameError::Ambiguous { .. }) => None,
+            Err(_) => self.cookbooks.iter().find_map(|c| c.default_args(recipe)),
+        }
     }
 
     /// Every suite the registered cookbooks offer, in registration order.
@@ -360,18 +557,55 @@ impl Registry {
             .find_map(|c| c.experiment_hints(recipe))
     }
 
-    /// Resolve an erased stage CONSTRUCTOR by name across all registered
-    /// cookbooks (C3 / declarative recipes; first match wins). `None` if no
-    /// cookbook exposes a stage with that name in [`Cookbook::stages_erased`].
+    /// Resolve an erased stage CONSTRUCTOR by name (a short name or
+    /// `<cookbook>.<stage>`) across all registered cookbooks. `None` if no
+    /// cookbook exposes the stage in [`Cookbook::stages_erased`], and `None`
+    /// when the name is ambiguous: it never picks one.
+    ///
+    /// The ctor builds the bare stage. To run a stage whose short name another
+    /// cookbook shares, build it with [`ResolvedStage::instantiate`] instead,
+    /// which keeps the two stages' cache entries apart.
     pub fn find_erased_stage(
         &self,
         name: &str,
     ) -> Option<crate::framework::stage::ErasedStageCtor> {
-        self.cookbooks
-            .iter()
-            .flat_map(|c| c.stages_erased().iter().copied())
-            .find(|(n, _)| *n == name)
-            .map(|(_, ctor)| ctor)
+        match self.resolve_stage(name).ok()? {
+            ResolvedStage::Compiled { ctor, .. } => Some(ctor),
+        }
+    }
+
+    /// Resolve `name` with [`Registry::resolve_stage`] and build a fresh
+    /// instance of it ([`ResolvedStage::instantiate`]).
+    pub fn instantiate_stage(
+        &self,
+        name: &str,
+    ) -> Result<std::sync::Arc<dyn crate::framework::stage::StageDyn>, NameError> {
+        self.resolve_stage(name)?.instantiate()
+    }
+
+    /// [`Registry::instantiate_stage`] for a stage that is about to be sent to
+    /// another machine. Remote dispatch names the stage by its short name
+    /// (the wire carries no cookbook), so a stage whose short name another
+    /// registered cookbook shares is refused here, naming the candidates,
+    /// rather than sent for the receiver to guess.
+    pub fn instantiate_remote_stage(
+        &self,
+        name: &str,
+    ) -> Result<std::sync::Arc<dyn crate::framework::stage::StageDyn>, NameError> {
+        let resolved = self.resolve_stage(name)?;
+        match resolved {
+            ResolvedStage::Compiled {
+                name: short,
+                shared: true,
+                ..
+            } => Err(self
+                .resolve_stage(short)
+                .err()
+                .unwrap_or_else(|| NameError::Unknown {
+                    name: short.to_string(),
+                })),
+            _ => resolved.instantiate(),
+        }
     }
 
     /// The best starting-point args JSON for a recipe (E2): the schema-derived
@@ -403,6 +637,465 @@ impl Registry {
             }
         }
         serde_json::to_string_pretty(&Value::Object(merged)).unwrap_or_else(|_| "{}".into())
+    }
+}
+
+/// `name` names an entry `short` of `cookbook`: it is the short name or the
+/// qualified ID.
+fn names(name: &str, cookbook: &str, short: &str) -> bool {
+    name == short
+        || name
+            .strip_prefix(cookbook)
+            .and_then(|rest| rest.strip_prefix('.'))
+            == Some(short)
+}
+
+/// The qualified ID `<cookbook>.<short>`.
+fn qualified(cookbook: &str, short: &str) -> String {
+    format!("{cookbook}.{short}")
+}
+
+/// A recipe name resolved to one registered recipe ([`Registry::resolve_recipe`]).
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct ResolvedRecipe {
+    /// The cookbook that registers it.
+    pub cookbook: &'static str,
+    /// The recipe.
+    pub def: &'static RecipeDef,
+}
+
+impl std::fmt::Debug for ResolvedRecipe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedRecipe")
+            .field("cookbook", &self.cookbook)
+            .field("recipe", &self.def.name)
+            .finish()
+    }
+}
+
+impl ResolvedRecipe {
+    /// `<cookbook>.<recipe>`.
+    pub fn qualified_id(&self) -> String {
+        qualified(self.cookbook, self.def.name)
+    }
+}
+
+/// A stage name resolved to one registered stage ([`Registry::resolve_stage`]).
+/// Match it with a wildcard arm: other kinds of stage may be added, and a call
+/// site that cannot use one reports that the stage cannot be used there.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum ResolvedStage {
+    /// A stage compiled into this binary ([`Cookbook::stages_erased`]).
+    #[non_exhaustive]
+    Compiled {
+        /// The cookbook that registers it.
+        cookbook: &'static str,
+        /// Its short name (what [`StageDyn::name`](crate::framework::stage::StageDyn::name) returns).
+        name: &'static str,
+        /// Its constructor; builds the bare stage.
+        ctor: crate::framework::stage::ErasedStageCtor,
+        /// Another registered cookbook has a stage of the same short name.
+        shared: bool,
+    },
+}
+
+impl ResolvedStage {
+    /// The cookbook that registers the stage.
+    pub fn cookbook(&self) -> &'static str {
+        match self {
+            ResolvedStage::Compiled { cookbook, .. } => cookbook,
+        }
+    }
+
+    /// The stage's short name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            ResolvedStage::Compiled { name, .. } => name,
+        }
+    }
+
+    /// `<cookbook>.<stage>`.
+    pub fn qualified_id(&self) -> String {
+        qualified(self.cookbook(), self.name())
+    }
+
+    /// Build a fresh instance. A stage whose short name another cookbook
+    /// shares comes behind a wrapper that adds `cookbook = <name>` to its
+    /// cache extras, so same-named stages of two cookbooks never read each
+    /// other's cache entries; any other stage is returned bare, with the
+    /// cache key it always had.
+    pub fn instantiate(
+        &self,
+    ) -> Result<std::sync::Arc<dyn crate::framework::stage::StageDyn>, NameError> {
+        match *self {
+            ResolvedStage::Compiled {
+                cookbook,
+                ctor,
+                shared,
+                ..
+            } => {
+                let stage = ctor();
+                Ok(if shared {
+                    std::sync::Arc::new(CookbookScoped {
+                        inner: stage,
+                        cookbook,
+                    })
+                } else {
+                    stage
+                })
+            }
+        }
+    }
+}
+
+/// Why a stage or recipe name did not resolve to exactly one entry.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum NameError {
+    /// No registered entry has this short name or qualified ID.
+    #[error("'{name}' is not registered")]
+    Unknown { name: String },
+    /// Several entries match; `candidates` are their qualified IDs, sorted.
+    #[error(
+        "'{name}' is ambiguous: it could be any of {}; name one of them",
+        candidates.join(", ")
+    )]
+    Ambiguous {
+        name: String,
+        candidates: Vec<String>,
+    },
+}
+
+impl NameError {
+    /// The message a call site prints: `unknown()` for an unknown name (each
+    /// call site keeps its own wording), else this error prefixed by `what`
+    /// (`stage` or `recipe`), which names the candidates.
+    pub(crate) fn describe(&self, what: &str, unknown: impl FnOnce() -> String) -> String {
+        match self {
+            NameError::Unknown { .. } => unknown(),
+            other => format!("{what} {other}"),
+        }
+    }
+
+    fn ambiguous(name: &str, candidates: impl Iterator<Item = String>) -> Self {
+        let mut candidates: Vec<String> = candidates.collect();
+        candidates.sort();
+        NameError::Ambiguous {
+            name: name.to_string(),
+            candidates,
+        }
+    }
+}
+
+/// A registry whose cookbooks do not name things unambiguously
+/// ([`Registry::validate`]). Registrations and entries count from 1.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RegistryError {
+    /// Two registered cookbooks have the same name.
+    #[error(
+        "cookbook '{name}' is registered twice (registrations {first} and {second}); \
+         every cookbook needs its own name"
+    )]
+    DuplicateCookbook {
+        name: String,
+        first: usize,
+        second: usize,
+    },
+    /// One cookbook lists a stage name twice in `stages_erased`.
+    #[error(
+        "cookbook '{cookbook}' registers stage '{stage}' twice (stage entries {first} and {second})"
+    )]
+    DuplicateStage {
+        cookbook: String,
+        stage: String,
+        first: usize,
+        second: usize,
+    },
+    /// One cookbook lists a recipe name twice in `recipes`.
+    #[error(
+        "cookbook '{cookbook}' registers recipe '{recipe}' twice (recipe entries {first} and {second})"
+    )]
+    DuplicateRecipe {
+        cookbook: String,
+        recipe: String,
+        first: usize,
+        second: usize,
+    },
+    /// A cookbook name is empty or contains `.`, the separator of a qualified ID.
+    #[error(
+        "cookbook name '{name}' (registration {registration}) is empty or contains '.'; \
+         '.' separates a cookbook from a stage or recipe name"
+    )]
+    BadCookbookName { name: String, registration: usize },
+}
+
+/// A stage whose short name two cookbooks share, built by
+/// [`ResolvedStage::instantiate`]. Delegates everything to the cookbook's
+/// stage and adds `cookbook = <name>` to its cache extras, so the cache key of
+/// `a.verify` differs from that of `b.verify` with equal args and input.
+struct CookbookScoped {
+    inner: std::sync::Arc<dyn crate::framework::stage::StageDyn>,
+    cookbook: &'static str,
+}
+
+/// The cache-extras entry naming the cookbook of a shared stage name.
+const COOKBOOK_EXTRA: &str = "cookbook";
+
+#[async_trait::async_trait]
+impl crate::framework::stage::StageDyn for CookbookScoped {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn schema(&self) -> u32 {
+        self.inner.schema()
+    }
+    fn deterministic(&self) -> bool {
+        self.inner.deterministic()
+    }
+    fn execution_boundary(&self) -> StageExecutionBoundary {
+        self.inner.execution_boundary()
+    }
+    fn speculation_safe(&self) -> bool {
+        self.inner.speculation_safe()
+    }
+    fn pipeline_output_safe(&self) -> bool {
+        self.inner.pipeline_output_safe()
+    }
+    fn pipeline_input_safe(&self) -> bool {
+        self.inner.pipeline_input_safe()
+    }
+    fn pipeline_manifest_erased(
+        &self,
+        input: &ErasedArtifact,
+        args: &serde_json::Value,
+    ) -> Result<Option<PipelineManifest>, StageError> {
+        self.inner.pipeline_manifest_erased(input, args)
+    }
+    fn resources(&self) -> &'static [Resource] {
+        self.inner.resources()
+    }
+    fn memory_gib(&self) -> u32 {
+        self.inner.memory_gib()
+    }
+    fn memory_gib_for(&self, args: &serde_json::Value) -> u32 {
+        self.inner.memory_gib_for(args)
+    }
+    fn training_io_sync_base_bytes(&self, args: &serde_json::Value, hints: TrainingIoHints) -> u64 {
+        self.inner.training_io_sync_base_bytes(args, hints)
+    }
+    fn training_io_candidates(
+        &self,
+        args: &serde_json::Value,
+        hints: TrainingIoHints,
+    ) -> Vec<crate::framework::async_io::TrainingIoCandidate> {
+        self.inner.training_io_candidates(args, hints)
+    }
+    fn cpu_cores(&self) -> u32 {
+        self.inner.cpu_cores()
+    }
+    fn is_advisory(&self) -> bool {
+        self.inner.is_advisory()
+    }
+    fn gpu_permits(&self, args: &serde_json::Value) -> u32 {
+        self.inner.gpu_permits(args)
+    }
+    fn gpu_request(&self, args: &serde_json::Value) -> crate::broker::gpu::GpuRequest {
+        self.inner.gpu_request(args)
+    }
+    fn resource_envelope(
+        &self,
+        args: &serde_json::Value,
+    ) -> blut_types::envelope::ResourceEnvelope {
+        self.inner.resource_envelope(args)
+    }
+    fn input_kind(&self) -> &'static str {
+        self.inner.input_kind()
+    }
+    fn output_kind(&self) -> &'static str {
+        self.inner.output_kind()
+    }
+    fn input_schema(&self) -> u32 {
+        self.inner.input_schema()
+    }
+    fn output_schema(&self) -> u32 {
+        self.inner.output_schema()
+    }
+    fn output_element_kind(&self) -> Option<&'static str> {
+        self.inner.output_element_kind()
+    }
+    fn input_inline(&self) -> bool {
+        self.inner.input_inline()
+    }
+    fn output_inline(&self) -> bool {
+        self.inner.output_inline()
+    }
+    fn input_allows_external_paths(&self) -> bool {
+        self.inner.input_allows_external_paths()
+    }
+    fn output_allows_external_paths(&self) -> bool {
+        self.inner.output_allows_external_paths()
+    }
+    fn input_hashes_contents(&self) -> bool {
+        self.inner.input_hashes_contents()
+    }
+    fn output_hashes_contents(&self) -> bool {
+        self.inner.output_hashes_contents()
+    }
+    fn input_portable_identity(&self, art: &ErasedArtifact) -> Option<Vec<u8>> {
+        self.inner.input_portable_identity(art)
+    }
+    fn output_portable_identity(&self, art: &ErasedArtifact) -> Option<Vec<u8>> {
+        self.inner.output_portable_identity(art)
+    }
+    fn args_schema(&self) -> serde_json::Value {
+        self.inner.args_schema()
+    }
+    fn check_args(&self, args: &serde_json::Value) -> Result<(), StageError> {
+        self.inner.check_args(args)
+    }
+    fn retry(&self) -> crate::framework::retry::RetryPolicy {
+        self.inner.retry()
+    }
+    fn timeout(&self) -> crate::framework::retry::StageTimeout {
+        self.inner.timeout()
+    }
+    fn output_content_hash(&self, art: &ErasedArtifact) -> Option<ContentHash> {
+        self.inner.output_content_hash(art)
+    }
+    fn input_content_hash(&self, art: &ErasedArtifact) -> Option<ContentHash> {
+        self.inner.input_content_hash(art)
+    }
+    fn rebase_output_paths(&self, art: ErasedArtifact, from: &Path, to: &Path) -> ErasedArtifact {
+        self.inner.rebase_output_paths(art, from, to)
+    }
+    async fn run_erased(
+        &self,
+        ctx: &StageContext,
+        input: ErasedArtifact,
+        args: serde_json::Value,
+    ) -> Result<ErasedArtifact, StageError> {
+        self.inner.run_erased(ctx, input, args).await
+    }
+    fn supports_in_process_handoff(&self) -> bool {
+        self.inner.supports_in_process_handoff()
+    }
+    async fn run_in_process(
+        &self,
+        ctx: &StageContext,
+        erased_input: ErasedArtifact,
+        in_process_input: Option<InProcessArtifact>,
+        args: serde_json::Value,
+    ) -> Result<(ErasedArtifact, InProcessArtifact), StageError> {
+        self.inner
+            .run_in_process(ctx, erased_input, in_process_input, args)
+            .await
+    }
+    fn promote_in_process_output(
+        &self,
+        in_process: InProcessArtifact,
+        from: &Path,
+        to: &Path,
+    ) -> Option<(ErasedArtifact, InProcessArtifact, ContentHash)> {
+        self.inner.promote_in_process_output(in_process, from, to)
+    }
+    async fn preflight_erased(&self, args: &serde_json::Value) -> Result<(), StageError> {
+        self.inner.preflight_erased(args).await
+    }
+    fn resume_handle_erased(
+        &self,
+        ctx: &StageContext,
+        args: &serde_json::Value,
+    ) -> Option<crate::framework::resume::ResumeToken> {
+        self.inner.resume_handle_erased(ctx, args)
+    }
+    fn checkpoint_slot_erased(&self, args: &serde_json::Value) -> bool {
+        self.inner.checkpoint_slot_erased(args)
+    }
+    fn semantics_erased(&self, args: &serde_json::Value) -> blut_types::semantics::StageSemantics {
+        self.inner.semantics_erased(args)
+    }
+    fn node_label_erased(&self, args: &serde_json::Value) -> Option<String> {
+        self.inner.node_label_erased(args)
+    }
+    fn resolves_cache_extras(&self) -> bool {
+        true
+    }
+    fn cache_extras_erased(
+        &self,
+        args: &serde_json::Value,
+    ) -> crate::framework::invocation_identity::NodeCacheExtras {
+        let extras = if self.inner.resolves_cache_extras() {
+            self.inner.cache_extras_erased(args)
+        } else {
+            Default::default()
+        };
+        extras.with_toolchain(COOKBOOK_EXTRA, self.cookbook)
+    }
+    fn cacheable_erased(&self, args: &serde_json::Value) -> bool {
+        self.inner.cacheable_erased(args)
+    }
+    fn restore_on_hit_erased(
+        &self,
+        args: &serde_json::Value,
+        artifact: &ErasedArtifact,
+        stage_dir: &Path,
+    ) -> Result<(), StageError> {
+        self.inner.restore_on_hit_erased(args, artifact, stage_dir)
+    }
+    /// Always [`StagePlacement::LocalOnly`]: remote dispatch names a stage by
+    /// its short name, which here another cookbook shares, so a receiver
+    /// could run the wrong cookbook's stage. Such a stage runs on this host.
+    fn placement_erased(&self, _args: &serde_json::Value) -> StagePlacement {
+        StagePlacement::LocalOnly
+    }
+    fn divergence_check(&self, step: &serde_json::Value) -> bool {
+        self.inner.divergence_check(step)
+    }
+    fn code_fingerprint(&self) -> Option<Vec<u8>> {
+        self.inner.code_fingerprint()
+    }
+    fn input_backing_under(&self, art: &ErasedArtifact, root: &Path) -> Option<Vec<PathBuf>> {
+        self.inner.input_backing_under(art, root)
+    }
+    fn output_backing_under(&self, art: &ErasedArtifact, root: &Path) -> Option<Vec<PathBuf>> {
+        self.inner.output_backing_under(art, root)
+    }
+    fn input_contains_absolute_paths(&self, art: &ErasedArtifact) -> Option<bool> {
+        self.inner.input_contains_absolute_paths(art)
+    }
+    fn output_contains_absolute_paths(&self, art: &ErasedArtifact) -> Option<bool> {
+        self.inner.output_contains_absolute_paths(art)
+    }
+    fn input_primary_path(&self, art: &ErasedArtifact) -> Option<PathBuf> {
+        self.inner.input_primary_path(art)
+    }
+    fn output_primary_path(&self, art: &ErasedArtifact) -> Option<PathBuf> {
+        self.inner.output_primary_path(art)
+    }
+    fn rebase_input_paths(
+        &self,
+        art: ErasedArtifact,
+        from: &Path,
+        to: &Path,
+    ) -> Option<ErasedArtifact> {
+        self.inner.rebase_input_paths(art, from, to)
+    }
+    fn rebase_output_paths_checked(
+        &self,
+        art: ErasedArtifact,
+        from: &Path,
+        to: &Path,
+    ) -> Option<ErasedArtifact> {
+        self.inner.rebase_output_paths_checked(art, from, to)
+    }
+    fn recompute_input_hash(&self, art: &ErasedArtifact) -> Option<std::io::Result<ContentHash>> {
+        self.inner.recompute_input_hash(art)
+    }
+    fn recompute_output_hash(&self, art: &ErasedArtifact) -> Option<std::io::Result<ContentHash>> {
+        self.inner.recompute_output_hash(art)
     }
 }
 

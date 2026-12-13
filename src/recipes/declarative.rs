@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::framework::Registry;
+use crate::framework::cookbook::NameError;
 use crate::framework::plan::CompiledPlan;
 
 /// A declarative recipe parsed from a `.toml` file.
@@ -53,7 +54,8 @@ pub struct DeclarativeRecipe {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeclStage {
-    /// Stage name — must exist in a registered cookbook's `stages_erased()`.
+    /// Stage name, short or `<cookbook>.<stage>` — must name exactly one
+    /// entry of a registered cookbook's `stages_erased()`.
     pub stage: String,
     /// Per-stage args (validated against the stage's schema at run time).
     #[serde(default)]
@@ -118,13 +120,22 @@ impl DeclarativeRecipe {
             serde_json::Value,
         )> = Vec::with_capacity(self.stages.len());
         for s in &self.stages {
-            let ctor =
-                reg.find_erased_stage(&s.stage)
-                    .ok_or_else(|| DeclarativeError::UnknownStage {
+            // `stage` is a short name or `<cookbook>.<stage>`; an ambiguous
+            // name names its candidates instead of picking one (#174).
+            let stage = reg
+                .resolve_stage(&s.stage)
+                .and_then(|resolved| resolved.instantiate())
+                .map_err(|error| match error {
+                    NameError::Unknown { .. } => DeclarativeError::UnknownStage {
                         recipe: self.name.clone(),
                         stage: s.stage.clone(),
-                    })?;
-            chain.push((ctor(), s.args.clone()));
+                    },
+                    other => DeclarativeError::Plan {
+                        recipe: self.name.clone(),
+                        detail: format!("stage {other}"),
+                    },
+                })?;
+            chain.push((stage, s.args.clone()));
         }
         // recipe_args = a per-stage provenance summary (audit only; the
         // executor uses each node's own args).

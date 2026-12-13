@@ -167,27 +167,47 @@ pub(super) enum RecipeCommand {
     },
 }
 
+/// The recipe `name` names, a short name or `<cookbook>.<recipe>`. An unknown
+/// name points at `blut recipe list`; an ambiguous one names its candidates
+/// (#174).
+pub(super) fn lookup_recipe(
+    reg: &crate::framework::Registry,
+    name: &str,
+) -> Result<&'static crate::recipes::recipe::RecipeDef> {
+    reg.resolve_recipe(name).map(|r| r.def).map_err(|e| {
+        anyhow!(
+            "{}",
+            e.describe("recipe", || format!(
+                "recipe '{name}' not in catalog (see `blut recipe list`)"
+            ))
+        )
+    })
+}
+
 pub(super) async fn run_recipe(reg: &crate::framework::Registry, cmd: RecipeCommand) -> Result<()> {
-    // The recipe catalog comes from the caller-supplied cookbook registry.
-    let find_recipe = |name: &str| reg.find(name);
     match cmd {
         RecipeCommand::List { json } => {
             // Sort by (category label, name) so the catalog reads
             // top-down like the BLUT Training Cockpit menu (DATA →
             // TRAINING → EVAL → EXPORT → PIPELINE → USER).
-            let mut sorted: Vec<&'static crate::recipes::recipe::RecipeDef> = reg.all().collect();
-            sorted.sort_by(|a, b| {
+            // A name two cookbooks register prints as `<cookbook>.<recipe>`
+            // (#174); every other name prints as it always did.
+            let mut sorted: Vec<(String, &'static crate::recipes::recipe::RecipeDef)> = reg
+                .recipes_by_cookbook()
+                .map(|(cookbook, r)| (reg.recipe_id(cookbook, r.name), r))
+                .collect();
+            sorted.sort_by(|(a_id, a), (b_id, b)| {
                 a.category
                     .label()
                     .cmp(b.category.label())
-                    .then_with(|| a.name.cmp(b.name))
+                    .then_with(|| a_id.cmp(b_id))
             });
             if json {
                 let arr: Vec<_> = sorted
                     .iter()
-                    .map(|r| {
+                    .map(|(id, r)| {
                         serde_json::json!({
-                            "name": r.name,
+                            "name": id,
                             "category": r.category.label(),
                             "backend": r.backend_id,
                             "input_kinds": r.input_kinds,
@@ -207,7 +227,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Registry, cmd: RecipeComm
                 "{:<32} {:<16} {:<12} {:<24} → output",
                 "name", "category", "backend", "inputs"
             );
-            for r in sorted {
+            for (id, r) in sorted {
                 let inputs = if r.input_kinds.is_empty() {
                     "(graph-input)".to_string()
                 } else {
@@ -215,7 +235,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Registry, cmd: RecipeComm
                 };
                 println!(
                     "{:<32} {:<16} {:<12} {:<24} → {}",
-                    r.name,
+                    id,
                     r.category.label(),
                     r.backend_id,
                     inputs,
@@ -224,9 +244,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Registry, cmd: RecipeComm
             }
         }
         RecipeCommand::Show { name } => {
-            let r = find_recipe(&name).ok_or_else(|| {
-                anyhow!("recipe '{name}' not in catalog (see `blut recipe list`)")
-            })?;
+            let r = lookup_recipe(reg, &name)?;
             println!("name        : {}", r.name);
             println!("category    : {}", r.category.label());
             println!("backend     : {}", r.backend_id);
@@ -558,9 +576,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Registry, cmd: RecipeComm
                         // dry-run can't report "OK" on invalid args — B/P5), then report
                         // the resolved RAM footprint and return WITHOUT executing or
                         // touching any resource (compile builds the plan; it never runs).
-                        let def = reg.find(&name).ok_or_else(|| {
-                            anyhow!("recipe '{name}' not in catalog (see `blut recipe list`)")
-                        })?;
+                        let def = lookup_recipe(reg, &name)?;
                         let plan = (def.compile_fn)(raw.clone()).map_err(|e| anyhow!("{e}"))?;
                         println!("{}", dry_run_footprint(&name, &plan)?.1);
                         return Ok(());
@@ -833,9 +849,7 @@ async fn run_one_recipe_resolved(
     partition: Option<blut_types::partition::PartitionKey>,
     intent: crate::run_ledger::Intent,
 ) -> Result<(String, serde_json::Value, String)> {
-    let r = reg
-        .find(name)
-        .ok_or_else(|| anyhow!("recipe '{name}' not in catalog (see `blut recipe list`)"))?;
+    let r = lookup_recipe(reg, name)?;
     let mut plan =
         (r.compile_fn)(args.clone()).map_err(|e| anyhow!("recipe compile failed: {e}"))?;
     if let Some(partition) = partition {
@@ -2123,11 +2137,7 @@ pub(super) async fn run_recipe_sweep(
     intent: crate::run_ledger::Intent,
 ) -> Result<()> {
     // Fail on a bad recipe name before composing anything.
-    if reg.find(name).is_none() {
-        return Err(anyhow!(
-            "recipe '{name}' not in catalog (see `blut recipe list`)"
-        ));
-    }
+    lookup_recipe(reg, name)?;
     let dir = config_dir.ok_or_else(|| anyhow!("--config-dir is required in config/sweep mode"))?;
     let cfg_name =
         config_name.ok_or_else(|| anyhow!("--config-name is required in config/sweep mode"))?;

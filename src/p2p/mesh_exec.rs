@@ -774,19 +774,21 @@ impl MeshStageWorker {
         if manifest.deadline.hard_remaining().is_zero() {
             return Err(bad("the stage's deadline has already passed".into()));
         }
-        let ctor = self
+        // A short name two cookbooks share is refused, never guessed (#174).
+        let stage = self
             .registry
-            .find_erased_stage(&manifest.stage_name)
-            .ok_or_else(|| {
+            .instantiate_stage(&manifest.stage_name)
+            .map_err(|e| {
                 StageRefusal::new(
                     RefusalCode::UnknownStage,
-                    format!(
-                        "no stage named '{}' is registered on this worker",
-                        manifest.stage_name
-                    ),
+                    e.describe("stage", || {
+                        format!(
+                            "no stage named '{}' is registered on this worker",
+                            manifest.stage_name
+                        )
+                    }),
                 )
             })?;
-        let stage = ctor();
         if stage.schema() != manifest.stage_schema {
             return Err(StageRefusal::new(
                 RefusalCode::CodeIdentityMismatch,
