@@ -356,7 +356,7 @@ Status: planned
 
 The cookbook format `blut-cookbook.toml` v0.1: its parser, its command-line rules and its reference document.
 
-Status: planned
+Status: landed as a library (`cookbooks::{manifest, argv, schema}`, docs/COOKBOOK_FORMAT.md); `blut cookbook` waits for CF-catalog.
 
 ### SA-snapshot
 
