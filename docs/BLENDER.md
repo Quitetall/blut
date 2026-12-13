@@ -103,6 +103,7 @@ end in the build job, against the `target/debug/examples/blut_cli` it just built
 | #193: a job directory without a state file shows as running forever | `corrupt` | fixed in `jobs::summarize`: once older than 60 s with no driver and no pid record it reads `failed` (agent/s7-fix-1) |
 | #230: an event appended after a partial `events.jsonl` line is glued to it and lost | `corrupt` | filed (`ledger.rs` is frozen); `known` until fixed |
 | #231: a ticket or lease write that fails (a full disk) leaves its `.tmp` file behind for good | `disk-full` | filed (`ledger.rs` is frozen); `known` until fixed |
+| #233: a waiting supersede victim whose own poll sees the marker before the superseder's cancel ends `failed`, not `cancelled` | `contention` | filed; a race, so not a check: `contention` counts it as refused with a reason (`metrics.outcomes.superseded_refused`) |
 
 A filed defect is listed in `blender.KNOWN_DEFECTS` with its issue. Its check
 reports `known` instead of failing the run; once the fix lands the check
