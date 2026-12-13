@@ -1,0 +1,17 @@
+# The candidate arm B ran with in repetition 1.
+[queue.slices]
+ci = "ci.slice"
+batch = "ci.slice"
+
+[queue.class.ci]
+cpu_weight = 20
+io_weight = 20
+mem_max = "12G"
+cpu_quota_from_needs = false
+
+[queue.class.batch]
+cpu_weight = "idle"
+io_weight = 10
+mem_max = "16G"
+swap_max = "1G"
+cpu_quota_from_needs = false
