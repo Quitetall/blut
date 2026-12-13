@@ -1224,6 +1224,15 @@ arm's unverified checkpoint when the experiment's `use_policy` says so.
 
 ### EX-budget
 
+| Item | Role |
+|---|---|
+| `exp::budget::{project, NodeEstimateInput, ProjectionRequest, Projection, ProjectionSource}` | A job's expected GPU time: arm p80, preflight estimate × 1.2 (train), champion p80, node history, declared timeouts; `Unknown` only under an unlimited budget |
+| `exp::budget::{BudgetState, check, reserve}` | Spent, live reservations and queued projections of one experiment; the refusal; a `TrialStarted` checked and appended under the ledger lock |
+| `exp::budget::{node_ceiling, Ceiling, CeilingSource, outcome_for_timeout, script_timeout_ms}` | Per-node reservation and hard ceiling in wall-ms; `budget_exhausted` or `timed_out`; a script's default timeout |
+| `exp::budget::{check_usd, UsdContext, BudgetRefusal}` | The money check through `cost::budget_guard`, only with `usd` set; a refusal with its hint |
+| `exp::budget::{gpu_ms_of_job, preflight_estimate_ms, host_history, gpu_ms_limit, gpu_ms_of_wall, wall_ms_ceil, wall_ms_floor, p80}` | GPU time a job used, net of pauses; the unit conversions |
+| `cost::projected_micros` | The price of GPU-ms at a GPU-hour rate, rounded up |
+
 ### EX-stop
 
 ### EX-score
