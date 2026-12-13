@@ -449,14 +449,14 @@ configuration.
 - **S3-supersede** Supersede. Status: landed, hidden; off unless `[queue.supersede] mode` is `report` or `enforce`.
 - **S3-after** `--after`. Status: planned
 - **S3-hybrid** The `hybrid` policy. Status: planned
-- **S3-sim** Queue traces and the simulator. Status: planned
+- **S3-sim** Queue traces and the simulator (`blut queue trace export`, `blut queue simulate`). Status: landed, hidden; no real trace replayed yet (host verification).
 - **S3-gates** Per-policy acceptance gates. Status: planned
 - **S4-env** `--env-pass`, `--attach`, `--log-max-bytes`. Status: planned
 - **S4-nest** Nested launches under a parent lease: pool slots only, cancelled and paused with the parent. Status: landed, hidden.
 - **S4-gha-core** `blut-gha`, shadow mode. Status: planned
 - **S4-gha-live** `blut-gha`, live mode. Status: planned
 - **S5-retention** `--retain` and `blut queue prune-jobs`. Status: landed, hidden; nothing is pruned until the S5 shims pass `--retain` and the owner enables the timer H2 installs.
-- **S5-shims** The `heavy`, `oneoff` and `priority-build` shims on the queue. Status: planned
+- **S5-shims** The `heavy`, `oneoff` and `priority-build` shims on the queue, `interlock.sh` over `blut queue rules`, `ciq` over the queue views, and an example `broker.toml` (`contrib/`). Status: landed as templates; H2 installs them on the host.
 - **S6-harness** The responsiveness and utilisation harness (`scripts/responsiveness/`). Status: landed; no recorded run yet (S6-record).
 - **S6-record** The recorded comparison of the arms. Status: planned
 

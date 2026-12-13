@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Brian Lam
+#
+# A stand-in `blut` for tests/wrappers_shim.rs: records its arguments (one
+# per line) in $STUB_ARGV and its environment in $STUB_ENV, then exits
+# ${STUB_EXIT:-0}. It runs nothing.
+printf '%s\n' "$@" >"$STUB_ARGV"
+env >"$STUB_ENV"
+exit "${STUB_EXIT:-0}"

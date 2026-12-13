@@ -1246,6 +1246,88 @@ follow-up).
 
 <!-- S3-sim:begin -->
 ### S3-sim
+
+A trace-replay simulator, the acceptance harness for every objective. Both
+commands are hidden and read-only.
+
+**Traces.** `blut queue trace export [--since T] [--until T] [--capacity
+SPEC] [--out FILE]` writes `blut.trace/v1` (`blut_types::trace`): a header
+(host, capacity, `capacity_profile` steps, window, the `[queue]` table as
+JSON, and a `history_seed` of the `durations.jsonl` samples that ended before
+the window), then one job per line sorted by `(submit_ms, job_id)`. A job
+carries its class, ticket metadata, repository, failure policy and nodes; a
+node its workload, needs, predecessors, duration (from admission, else
+begin, to end, less paused time), timeout, outcome, and the recorded
+admission, wait and paused time. A job arrives at its first `file` record in
+`events.jsonl`, else its first `stage_begin`, else the time its id encodes;
+the `file` record's class and metadata win over `launch.json`. The ledger
+now writes `file` and `withdraw` records
+(`broker::trace::RECORD_FILE_EVENTS`). A trace does not yet record a node's
+timeout: the plan and the ledger's records do not carry it.
+
+**Replay.** `blut queue simulate --trace FILE [--policy P | --compare P,Q,...
+| --config broker.toml] [--estimates causal|oracle|none] [--poll-ms MS]
+[--json] [--out FILE] [--schedule FILE]` replays the trace under the trace's
+`[queue]` table, another objective, or a broker.toml's table
+(`broker::sim`). Events are arrivals (root nodes file), ends (the lease is
+released through `fair_share::on_release` and `backfill::on_release`, then
+successors file), capacity steps, ageing steps and
+starvation bounds, and poll ticks when `--poll-ms` is set. At each event the
+waiting tickets go to the real `queue_policy::decide` in `queue_order`, with
+an `OrderCtx` built from the simulated leases, tickets and fair-share usage,
+until a pass admits nothing. A ticket whose needs do not fit what the leases
+leave free is skipped without asking: `decide` holds every such ticket.
+Durations come from the record; a cache hit costs nothing and files no
+ticket. A failure stops a fail-fast job (tickets withdrawn, running nodes
+cancelled) or only the failed node's dependants under keep-going.
+`supersede::victims` runs on each arrival. `--after` holds a ticket until the
+named jobs end and refuses it when one failed; a job missing from the trace
+counts as ended. Estimates are frozen per job at its arrival, as the
+executor freezes them: `causal` asks `history::estimate_from` over the seed
+and the samples of nodes the replay has ended by then, `oracle` gives the
+recorded duration, `none` nothing.
+
+**Report** (`blut.queue-sim/v1`, one run per policy): wait p50, p95, max and
+mean per class and per project; flow time and makespan; resource-hours,
+utilisation, utilisation during backlog (an unheld ticket waiting) and
+stranded capacity-hours per dimension (cpu, ram, gpu, each pool); superseded
+jobs with the run time saved and wasted; backfill admissions and
+`backfill_overrun` records; Jain's index over the projects' mean slowdowns
+(flow over the job's critical path of recorded durations); each class's
+longest wait against `[queue.max_wait]`; the admission error against the
+record, when the trace has one; the simulator's counts (events, passes,
+`decide` calls, causal reads and reads of samples from after the decision);
+and a sha256 digest of every node's filing, admission, end and outcome.
+`--schedule` writes the per-node schedule as JSON lines.
+
+**Cost.** Each `decide` scans the waiting set, so a replay costs about
+events × W × log W. At a sustained load the host drains, the counted cost
+(events plus `decide` calls) stays within 2·N·log2 N
+(`tests/queue_sim_core.rs`, N = 1,000). Under a backlog that keeps growing,
+every ticket that fits what is free but waits behind the queue is asked
+again at each event, so `decide` calls grow with the backlog.
+
+**Tests.** `src/broker/sim.rs` covers FIFO on free slots, DAG filing, cache
+hits, fail-fast against keep-going, refusal and a capacity step, class
+order, causal and oracle estimates, `wspt`, `--after`, enforced supersede,
+EASY backfill with an overrun from the release hook, the figures and the
+digest. `src/broker/trace.rs` exports a recorded job and a window.
+`tests/queue_sim_core.rs` (support: `tests/support/trace_synth.rs`, seeded
+splitmix64) checks that the six fixtures in `tests/fixtures/queue_sim`
+(`ci13-burst`, `dag-heavy`, `mixed-shape` with a batch trial set of long CPU
+nodes with hard timeouts, `flood`, `supersede-pushes` on two branches,
+`adversarial-starve`) are what the generator makes, and replay under fifo to
+the digests in `goldens.json` across three permutations of their lines and
+nodes and on a second run (`BLUT_UPDATE_QUEUE_SIM=1` rewrites both); that a
+trace whose admissions an independent FIFO model fixed replays to them
+exactly; that causal mode reads no sample from after a decision; the cost
+bound; `--json`, `--compare`, `--config` and `--schedule`; and `queue trace
+export` over `tests/fixtures/queue`. The host check `cargo test --release
+--test queue_sim_core -- --ignored sim_10k` replays 10,000 nodes.
+
+**Owed (host verification).** After a week of S4(a) CI, export a real trace
+and replay it under the live policy; proposed target: median admission error
+at most one poll interval plus 5% of the node's duration.
 <!-- S3-sim:end -->
 
 <!-- S3-gates:begin -->
@@ -1586,6 +1668,117 @@ in a follow-up.
 
 <!-- S5-shims:begin -->
 ### S5-shims
+
+Templates for the host's slot wrappers, in `contrib/wrappers/`, with an
+example `broker.toml` in `contrib/broker.toml.example`. They are installed on
+a host by hand (package H2), not by the engine.
+
+| File | What it does |
+|---|---|
+| `heavy` | Runs a command in a slot of `heavy-$HEAVY_POOL` through `blut run`, or in the old flock body |
+| `oneoff` | Unchanged: `TMPDIR=/tmp`, `HEAVY_POOL=oneoff`, `HEAVY_INCREMENTAL=0`, then `heavy` |
+| `priority-build` | Unchanged: `HEAVY_POOL=wd`, `HEAVY_INCREMENTAL=profile`; it gets the `ci` default like every caller |
+| `interlock.sh` | `blut queue rules --eval --class ci --pool gha-lamquant`; `--explain` adds `--all --explain` |
+| `ciq` | `blut queue status`, `queue pools`, `queue rules` and `blut-gha status`, then the GitHub ETA, which stays in Python until blut's estimate covers GitHub runs |
+
+**`heavy`'s paths**, checked in this order. Its lines 9-23 (pool check,
+`HEAVY_WAIT`, the `CARGO_INCREMENTAL` rules) are the old script's, unchanged.
+
+1. `HEAVY_LEGACY=1`, no `blut` on PATH, no `broker.toml` (`$BLUT_BROKER_CONFIG`,
+   else `$XDG_CONFIG_HOME/blut/broker.toml`, else `~/.config/blut/broker.toml`),
+   or a `broker.toml` without `[pools.heavy-<pool>]`: the legacy body.
+2. `HEAVY_SLOTS_NEEDED=N`: N slots of `heavy-<pool>` through blut, whatever
+   `HEAVY_SLOTS` says. This comes before 3 because HPR passes `HEAVY_SLOTS=1`
+   on its oneoff-exclusive path.
+3. `HEAVY_SLOTS` below the pool's default (2, or 8 for `wd`) without
+   `HEAVY_SLOTS_NEEDED`: the legacy body. Old HPR branches pair
+   `oneoff-exclusive 1` with a raw flock of `oneoff-slot2`, and a ledger pool
+   cannot express slot indices. The ledger still counts those flocks: a lease
+   try-locks the legacy files.
+4. Otherwise one slot of `heavy-<pool>`, plus one of `heavy-4tb-default` when
+   the pool is `4tb` and `HEAVY_SLOTS` is unset or 2 (the legacy body runs
+   instead when that pool is not configured).
+
+The blut path is
+
+```text
+exec blut run --class ${HEAVY_CLASS:-ci} --needs pool=heavy-<pool>:<n>[,pool=heavy-4tb-default:1]
+     --wait ${HEAVY_WAIT}s --attach --retain 2d --log-max-bytes 16M <env flags> -- CMD...
+```
+
+with `HEAVY_BACKEND=blut` exported, so a caller's script can skip raw flocks
+of its own. Exit codes are blut's: the command's own, or 75 when no slot came
+within `HEAVY_WAIT`, as before. The shim never passes `--freezable`, and the
+node declares no outputs, so the command cache never skips a build. Plain
+`heavy` and `oneoff` calls (HPR's and WMD's CI) stay in `ci`; only a caller
+that sets `HEAVY_CLASS=batch` is batch.
+
+**Pools** (`contrib/broker.toml.example`):
+
+| Pool | Slots | Legacy files | Who takes it |
+|---|---|---|---|
+| `heavy-4tb` | 4 | `4tb-slot1..4` | every 4tb call |
+| `heavy-4tb-default` | 2 | none | 4tb calls with `HEAVY_SLOTS` unset or 2, so they stay at 2 while HPR (`HEAVY_SLOTS=4`) may use 4 (owner decision 2026-11-13) |
+| `heavy-wd` | 8 | `wd-slot1..8` | `HEAVY_POOL=wd` (priority-build) |
+| `heavy-oneoff` | 2 | `oneoff-slot1..2` | `oneoff` |
+
+The legacy files live in `${XDG_RUNTIME_DIR:-/tmp}/heavy`, the old script's
+directory. An old `heavy` that is still running counts in `heavy-4tb`, not in
+`heavy-4tb-default`, so while both versions run, up to two old and two new
+default 4tb calls can overlap.
+
+**Environment.** blut passes a command only the base variables and these:
+
+- names: `CC CXX HOST_CC HOST_CXX AR CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
+  RUSTDOCFLAGS LD_LIBRARY_PATH LIBRARY_PATH LIBCLANG_PATH PROTOC CI TMPDIR
+  XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS` (each passed when set);
+- prefixes: `CARGO_ RUST CC_ CXX_ AR_ CFLAGS_ CXXFLAGS_ PKG_CONFIG HEAVY_
+  NEXTEST_ SCCACHE_ CUDA_ ROCM_ HIP_ HPR_ WMD_ LAMQUANT_ TRITIUM_ GITHUB_
+  RUNNER_` (`RUST` covers `RUSTC*`, `RUSTDOC*`, `RUSTUP_*` and `RUST_*`);
+- `HEAVY_ENV_PASS` (names) and `HEAVY_ENV_PASS_PREFIX` (prefixes), space
+  separated.
+
+S4-env's deny-list holds on top: a credential name (`GITHUB_TOKEN`,
+`*_TOKEN`, `*_KEY`, `*PASSWORD*`, ...), `BLUT_*`, or a value holding a URL
+with a password never passes. The shim drops such a name from
+`HEAVY_ENV_PASS` with a warning that names it (never its value), because
+blut refuses a launch that names one; blut skips one a prefix matches. An
+exported empty variable passes set and empty (WMD's `RUSTC_WRAPPER=`).
+
+**The held marker.** The legacy body, run inside a blut node
+(`BLUT_PARENT_JOB` and `BLUT_PARENT_NODE` set), writes
+`<legacy dir>/held/<job>.<node>.<pid>` holding the slot file's path, and
+removes it on exit. In that case the command runs in the background and a
+trap forwards SIGTERM and SIGHUP to it (SIGINT as SIGTERM, which a background
+command does not ignore), so the marker goes as soon as the command has
+exited, and a node holding a raw slot is never frozen.
+
+**interlock.sh.** The thresholds of the shell interlock are `[[rules]]` in
+the example, each with `pools = ["gha-lamquant"]`, so they hold runner
+leases and never a plain `heavy` build. Differences from the shell version:
+
+- Disk: `df -BG` rounded up, so 29.5 GiB free passed as 30; `disk_free_gib`
+  compares the exact value, so it holds.
+- No `blut` on PATH, or no `broker.toml`: it refuses (exit 1); `--explain`
+  says which. The shell version read the host itself.
+- The `CI_*` environment overrides are gone: the limits are edited in
+  `broker.toml`, and `CI_MAX_LOAD_RATIO=off` is deleting the `runner_load`
+  rule. The disk rules' paths are written out (no `$HOME`).
+- `--explain` prints blut's table and a `verdict: admitted|held (...)` line,
+  followed by one line per hold; the last line is the reason the runner logs.
+  The exit code follows the verdict, as before.
+
+The rest matches, and `tests/wrappers_shim.rs` checks it on synthetic
+readings: RAM below 12 GiB, unreadable RAM, the largest GPU process over
+6144 MiB and a failing nvidia-smi hold; no nvidia-smi, an unreadable load
+and a missing disk path admit; load over 3 per core holds.
+
+**Tests.** `tests/wrappers_shim.rs` has `harness = false`. Its `main` acts as
+`blut` when `BLUT_TRAMPOLINE=1` (through `blut::cli::run_from`), so a `blut`
+script on the sandbox PATH runs the real engine; a stub `blut`
+(`tests/wrappers/stub-blut`) records argv and environment instead. The
+concurrency cases run `tests/wrappers/conc.sh` through the shims. Everything
+runs in a temp dir with containment off; the cases are Linux only.
 <!-- S5-shims:end -->
 
 <!-- S6-harness:begin -->

@@ -866,7 +866,14 @@ fn a_worker_obeys_the_rules_and_ledger_of_its_hosts_broker_toml() {
             .filter_map(|e| e["event"].as_str())
             .filter(|k| *k != "hold")
             .collect();
-        assert_eq!(kinds, ["admit", "release"], "{events:?}");
+        // Each held ask filed a ticket and withdrew it; the admitted one
+        // filed, was admitted and released.
+        let (held, admitted) = kinds.split_at(kinds.len().saturating_sub(3));
+        assert_eq!(admitted, ["file", "admit", "release"], "{events:?}");
+        assert!(
+            !held.is_empty() && held.chunks(2).all(|pair| pair == ["file", "withdraw"]),
+            "{events:?}"
+        );
         assert!(
             events[events.len() - 2]["job_id"]
                 .as_str()
