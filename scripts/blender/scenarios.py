@@ -68,6 +68,16 @@ def lock_free(path: Path, within: float) -> bool:
                 time.sleep(0.02)
 
 
+STATELESS_GRACE_S = 60  # jobs::STATELESS_GRACE
+
+
+def job_files(sb: Sandbox, job: str) -> str:
+    """What a job directory holds, for a failure's detail."""
+    d = sb.jobs_dir / job
+    names = sorted(p.name for p in d.iterdir()) if d.is_dir() else []
+    return f"state={sb.job_state(job)} files={','.join(names)}"
+
+
 def live_jobs(status: dict | None) -> list[str]:
     if not status:
         return []
@@ -172,6 +182,8 @@ def check_kill9(obs: dict) -> list:
               f"{obs['next_admit_s']} s (bound {obs['poll_bound_s']} s)"),
         check("killing blut mid-admission leaves the queue working", obs["after_storm_admitted"]),
         check("killed jobs do not show as live", not obs["live_after"], f"live: {obs['live_after']}"),
+        check("no killed job reads running for good with no driver on record (#243)",
+              not obs.get("running_without_driver"), f"{obs.get('running_without_driver')}"),
     ]
     if "units_seen" in obs:
         out.append(check("the admitted job runs in its own blut-cmd-blender-* unit",
@@ -223,12 +235,29 @@ def drive_kill9(sb: Sandbox) -> dict:
     z = sb.launch("z", *wait, "--needs", "cpu=4", script="true")
     obs["after_storm_admitted"] = sb.wait_exit(z, 60) == 0
     sb.blut_run("queue", "gc")
-    obs["live_after"] = live_jobs(sb.queue_status())
+    live = live_jobs(sb.queue_status())
+    # A launch killed after it made its job directory but before it wrote
+    # the state file reads running for jobs::STATELESS_GRACE (60 s, #193):
+    # by design, since a live launch is inside that window too. Wait the
+    # grace out for those, and only those, then look again.
+    stateless = [j for j in live if sb.job_state(j) is None]
+    obs["live_within_grace"] = stateless
+    if stateless:
+        newest = max((sb.jobs_dir / j).stat().st_mtime for j in stateless)
+        time.sleep(max(0.0, newest + STATELESS_GRACE_S + 2 - time.time()))
+        live = live_jobs(sb.queue_status())
+    # #243: state written, driver not yet recorded when the kill landed
+    obs["running_without_driver"] = [f"{j} ({job_files(sb, j)})" for j in live
+                                     if sb.job_state(j) == "running"
+                                     and not (sb.jobs_dir / j / "driver").exists()
+                                     and not (sb.jobs_dir / j / "pid").exists()]
+    obs["live_after"] = [f"{j} ({job_files(sb, j)})" for j in live
+                         if f"{j} ({job_files(sb, j)})" not in obs["running_without_driver"]]
     if sb.tier == "host":
         sb.wait_for(lambda: not blender_units(), 20)
         obs["units_left"] = blender_units()
     obs["ledger"] = ledger_obs(sb)
-    obs["metrics"] = {"next_admit_s": obs["next_admit_s"]}
+    obs["metrics"] = {"next_admit_s": obs["next_admit_s"], "live_within_grace": len(obs["live_within_grace"])}
     return obs
 
 

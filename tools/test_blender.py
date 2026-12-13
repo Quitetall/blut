@@ -64,7 +64,7 @@ def storm(name, **kw):
 GOOD = {
     "kill9": {
         "poll_bound_s": 6.0, "waiter_ticket_reaped": True, "lease_freed": True, "next_admit_s": 2.0,
-        "after_storm_admitted": True, "live_after": [], "units_left": [],
+        "after_storm_admitted": True, "live_after": [], "running_without_driver": [], "units_left": [],
         "units_seen": ["blut-cmd-blender-a-1-1.service"], "ledger": GOOD_LEDGER,
     },
     "contention": {
@@ -126,6 +126,8 @@ PLANTS = {
         (setter(next_admit_s=None), "the next job is admitted within one poll of the kill"),
         (setter(after_storm_admitted=False), "killing blut mid-admission leaves the queue working"),
         (setter(live_after=["job-a"]), "killed jobs do not show as live"),
+        (setter(running_without_driver=["job-a (state=running files=state)"]),
+         "no killed job reads running for good with no driver on record (#243)"),
         (setter(units_left=["blut-cmd-blender-1"]), "no blender unit is left behind"),
         (setter(units_seen=[]), "the admitted job runs in its own blut-cmd-blender-* unit"),
     ] + LEDGER_PLANTS,
@@ -360,7 +362,7 @@ class Harness(unittest.TestCase):
         self.assertTrue(blender.summarize(recs[:1], "blut")["ok"])
 
     def test_known_defects_name_real_checks(self):
-        for (name, check_name), issue in blender.KNOWN_DEFECTS.items():
+        for (name, check_name), issue in {**blender.KNOWN_DEFECTS, **blender.RACY_DEFECTS}.items():
             with self.subTest(scenario=name, check=check_name):
                 self.assertIn(name, blender.SCENARIOS)
                 checks = blender.SCENARIOS[name].check(copy.deepcopy(GOOD[name]))
@@ -384,7 +386,8 @@ class CiSubset(unittest.TestCase):
         failed = [c for c in rec["checks"] if not c["ok"]]
         self.assertIn(rec["status"], ("pass", "known"), json.dumps(rec, indent=1)[:4000])
         known = {c for (n, c) in blender.KNOWN_DEFECTS if n == name}
-        # A filed defect that no longer reproduces: drop its KNOWN_DEFECTS entry.
+        # A filed defect that no longer reproduces: drop its KNOWN_DEFECTS
+        # entry. RACY_DEFECTS reproduce only when their race is hit.
         self.assertEqual(known - {c["name"] for c in failed}, set(), "a known defect no longer reproduces")
 
     def test_corrupt(self):

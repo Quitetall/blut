@@ -132,10 +132,19 @@ def record(sc: Scenario, status: str, checks: list, metrics: dict, secs: float, 
     return out
 
 
+# Filed defects that are races: their check fails only when the race is
+# hit, so a pass does not mean the defect is gone. A failure reads `known`.
+RACY_DEFECTS: dict[tuple[str, str], str] = {
+    ("kill9", "no killed job reads running for good with no driver on record (#243)"): "#243",
+    ("kill9-units", "no killed job reads running for good with no driver on record (#243)"): "#243",
+}
+
+
 def mark_known(scenario_name: str, checks: list) -> list:
     for c in checks:
         if not c.ok:
-            c.known = KNOWN_DEFECTS.get((scenario_name, c.name), "")
+            key = (scenario_name, c.name)
+            c.known = KNOWN_DEFECTS.get(key) or RACY_DEFECTS.get(key, "")
     return checks
 
 

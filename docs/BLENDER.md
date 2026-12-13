@@ -61,7 +61,7 @@ fixtures (`$BLUT_ADMISSION_READINGS`).
 
 | Name | Tier | Invariant |
 |---|---|---|
-| `kill9` | ci | kill -9 of a waiting submitter, of an admitted job's driver, and of blut at random points of its first 0.4 s (many inside `ledger.lock`): the ticket and lease are reaped, `ledger.lock` is free, `events.jsonl` parses, the next job is admitted within one poll (2 s, bound 6 s), and no killed job shows live after `queue gc` |
+| `kill9` | ci | kill -9 of a waiting submitter, of an admitted job's driver, and of blut at random points of its first 0.4 s (many inside `ledger.lock`): the ticket and lease are reaped, `ledger.lock` is free, `events.jsonl` parses, the next job is admitted within one poll (2 s, bound 6 s), and no killed job shows live after `queue gc` (a launch killed before it wrote its state file reads running for the 60 s grace of #193, which the scenario waits out) |
 | `kill9-units` | host | the same with real units; also no unit is left behind |
 | `contention` | ci | 100 concurrent submitters (interactive, ci and batch; a quarter with a pool slot; a fifth on one supersede key in rising generations, `mode = "enforce"`): every submitter exits (no deadlock), each got one job id (none lost or duplicated), no node is admitted twice and no command runs twice, every job ends admitted, superseded (with a cancel origin) or refused with a message, `ledger.lock` waits stay bounded (p99 < 2 s, max < 15 s, both reported), and admission order follows the policy |
 | `storms` | ci | 40 launches, half on one supersede key, a third cancelled with `blut cancel` at random moments while others are admitted and released: every launch exits, no command runs without an `admit` record, every job ends in a terminal state, a cancelled job does not finish its command, the newest generation is never superseded, and the ledger is clean |
@@ -103,8 +103,10 @@ end in the build job, against the `target/debug/examples/blut_cli` it just built
 | #193: a job directory without a state file shows as running forever | `corrupt` | fixed in `jobs::summarize`: once older than 60 s with no driver and no pid record it reads `failed` (agent/s7-fix-1) |
 | #230: an event appended after a partial `events.jsonl` line is glued to it and lost | `corrupt` | filed (`ledger.rs` is frozen); `known` until fixed |
 | #231: a ticket or lease write that fails (a full disk) leaves its `.tmp` file behind for good | `disk-full` | filed (`ledger.rs` is frozen); `known` until fixed |
+| #243: a launch killed between writing `state = running` and recording its driver reads running for good | `kill9` (seen in CI) | filed; a race, listed in `blender.RACY_DEFECTS`, so its check reads `known` when the race is hit |
 | #233: a waiting supersede victim whose own poll sees the marker before the superseder's cancel ends `failed`, not `cancelled` | `contention` | filed; a race, so not a check: `contention` counts it as refused with a reason (`metrics.outcomes.superseded_refused`) |
 
-A filed defect is listed in `blender.KNOWN_DEFECTS` with its issue. Its check
+A filed defect is listed in `blender.KNOWN_DEFECTS` with its issue (a race
+that only sometimes reproduces, in `blender.RACY_DEFECTS`). Its check
 reports `known` instead of failing the run; once the fix lands the check
 passes, and `tools/test_blender.py` fails until the entry is removed.
