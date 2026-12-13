@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# The blender's `systemctl` for the ci tier (installed through
+# $BLUT_SYSTEMCTL): containment is off there, so no unit ever runs. `show`
+# answers every unit inactive, `--version` answers, everything else succeeds
+# and is logged to $BLUT_SHIM_DIR/calls.log.
+set -u
+[ -n "${BLUT_SHIM_DIR:-}" ] && printf '%s\n' "$*" >> "$BLUT_SHIM_DIR/calls.log"
+verb="" units=""
+for arg in "$@"; do
+  case "$arg" in
+    --version) echo "systemd 999 (blut blender shim)"; exit 0 ;;
+    --*|-p) ;;
+    *) if [ -z "$verb" ]; then verb="$arg"; else units="$units $arg"; fi ;;
+  esac
+done
+if [ "$verb" = "show" ]; then
+  for unit in $units; do
+    case "$unit" in *=*) continue ;; esac
+    printf 'Id=%s\nActiveState=inactive\nSubState=dead\nFreezerState=running\nDescription=\n\n' "$unit"
+  done
+fi
+exit 0
