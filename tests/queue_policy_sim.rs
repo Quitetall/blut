@@ -498,8 +498,9 @@ fn critical_path_makespan(sb: &Sandbox, estimates: &str) -> (Sim, Sim, u64) {
     (fifo, cp, lb)
 }
 
-/// critical_path on dag-heavy: makespan ≤ 1.25 × LB, where LB = max(submit
-/// + longest chain, Σ work_d / cap_d). (≤ 0.9 × fifo is missed: see
+/// critical_path on dag-heavy: makespan ≤ 1.25 × LB and no longer than
+/// fifo's, where LB is the larger of the latest submission plus longest
+/// chain and the largest Σ work_d / cap_d. (≤ 0.9 × fifo is missed: see
 /// `missed_targets`.)
 #[test]
 fn critical_path_makespan_is_near_the_lower_bound_on_dag_heavy() {
@@ -507,10 +508,16 @@ fn critical_path_makespan_is_near_the_lower_bound_on_dag_heavy() {
     let mut goldens = Goldens::new("critical_path");
     for estimates in ["causal", "oracle"] {
         let (fifo, cp, lb) = critical_path_makespan(&sb, estimates);
-        let c = cp.run.makespan_ms;
+        let (f, c) = (fifo.run.makespan_ms, cp.run.makespan_ms);
         assert!(
             (c as f64) <= 1.25 * lb as f64,
             "{estimates}: critical_path makespan {c} ms > 1.25 × LB {lb} ms"
+        );
+        // A guard, not the target: on this work-bound fixture a reversed
+        // critical path still lands within 1.25 × LB, but not within fifo.
+        assert!(
+            c <= f,
+            "{estimates}: critical_path makespan {c} ms > fifo's {f} ms"
         );
         goldens.pin(format!("dag-heavy/fifo/{estimates}"), &fifo);
         goldens.pin(format!("dag-heavy/critical_path/{estimates}"), &cp);
@@ -782,15 +789,17 @@ fn contended_shares(trace: &Trace, sim: &Sim) -> BTreeMap<String, f64> {
         .collect()
 }
 
-/// The fair gate on flood with `[queue] age_step_secs = age`: each small
-/// project's p95 wait with the flood and without it, and each project's cpu
-/// share on the contended flood. Returns the reports, by label.
+/// What the fair gate measured.
 struct FairRun {
+    /// Per small project: its p95 wait with the flood and without it.
     p95: Vec<(&'static str, u64, u64)>,
+    /// Per project: its cpu share on the contended flood and its weight's.
     shares: Vec<(&'static str, f64, f64)>,
+    /// The reports, by label.
     sims: Vec<(String, Sim)>,
 }
 
+/// The fair gate on flood with `[queue] age_step_secs = age`.
 fn fair_run(sb: &Sandbox, age: u64) -> FairRun {
     let queue = |mut q: serde_json::Value| {
         q["age_step_secs"] = age.into();
@@ -1072,10 +1081,9 @@ fn hybrid_beats_fifo_on_most_objectives() {
 // ── All policies: starvation and digests ────────────────────────────────
 
 /// Each starving node's wait against the starvation bound of S3-wspt-cp:
-/// `max_wait + R_max + Σ D_j` (docs/HOST_SCHEDULING.md). Returns the
-/// largest wait and its bound.
+/// `max_wait + R_max + Σ D_j` (docs/HOST_SCHEDULING.md).
 fn check_starvation(label: &str, trace: &Trace, sim: &Sim, max_wait: BTreeMap<QueueClass, u64>) {
-    let class = |job: &str| job_of(trace, job).class;
+    let class = |id: &str| job(trace, id).class;
     let bound_of = |s: &Slot| max_wait.get(&class(&s.job_id)).copied();
     let mut worst: Option<(u64, u64, String)> = None;
     let mut starving = 0;
@@ -1124,10 +1132,6 @@ fn check_starvation(label: &str, trace: &Trace, sim: &Sim, max_wait: BTreeMap<Qu
     );
 }
 
-fn job_of<'a>(trace: &'a Trace, id: &str) -> &'a TraceJob {
-    job(trace, id)
-}
-
 /// Every policy keeps each starving node within the starvation bound on
 /// adversarial-starve: with the trace's own table (conservative backfill,
 /// ageing on), and with ageing off under easy backfill with reserve_depth
@@ -1144,7 +1148,7 @@ fn every_policy_keeps_the_starvation_bound_on_adversarial_starve() {
     );
     for policy in ALL {
         let sim = simulate(&sb, &trace, policy, "causal");
-        check_starvation(&format!("{policy}"), &trace, &sim, max_wait.clone());
+        check_starvation(policy, &trace, &sim, max_wait.clone());
         goldens.pin(format!("adversarial-starve/{policy}"), &sim);
         let sim = simulate(&sb, &strict, policy, "oracle");
         assert_eq!(sim.run.backfill_use.overruns, 0, "{policy}");
