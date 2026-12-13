@@ -83,6 +83,14 @@ impl NotifyConfig {
             if rule.field.trim().is_empty() || rule.equals.trim().is_empty() {
                 return Err(format!("rule {:?} needs non-empty field/equals", rule.name));
             }
+            for condition in &rule.also {
+                if condition.field.trim().is_empty() || condition.equals.trim().is_empty() {
+                    return Err(format!(
+                        "rule {:?} has an `also` entry without a field or value",
+                        rule.name
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -157,12 +165,31 @@ const fn local_boundary() -> SinkBoundary {
     SinkBoundary::Local
 }
 
+/// Which stream a rule reads. More sources may follow, so a `match` on it
+/// needs a wildcard arm.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotifySource {
+    /// Every job's `status.jsonl` (and its rotated `.1`).
     #[default]
     Status,
+    /// `sla.jsonl`.
     Sla,
+    /// The experiment ledger, `exp-ledger.jsonl`: verdicts, champion moves
+    /// and the rest of the experiment lifecycle.
+    Ledger,
+}
+
+/// One more condition of a rule: the value at the dotted path `field` equals
+/// `equals`, compared as [`NotifyRule::equals`] is.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldMatch {
+    /// Dotted JSON field path, e.g. `verdict.decision`.
+    pub field: String,
+    /// String/number/bool wire representation to match exactly.
+    pub equals: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -176,26 +203,51 @@ pub struct NotifyRule {
     /// String/number/bool wire representation to match exactly.
     pub equals: String,
     pub sinks: Vec<String>,
+    /// Further conditions, every one of which must hold as well. Absent means
+    /// none; a written `also = []` is refused as a likely mistake.
+    #[serde(default, deserialize_with = "non_empty_conditions")]
+    pub also: Vec<FieldMatch>,
+}
+
+fn non_empty_conditions<'de, D>(deserializer: D) -> Result<Vec<FieldMatch>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let conditions = Vec::<FieldMatch>::deserialize(deserializer)?;
+    if conditions.is_empty() {
+        return Err(serde::de::Error::custom(
+            "`also` is empty; leave it out for a rule with one condition",
+        ));
+    }
+    Ok(conditions)
 }
 
 impl NotifyRule {
     pub fn matches(&self, source: NotifySource, value: &serde_json::Value) -> bool {
-        if self.source != source {
+        self.source == source
+            && field_equals(value, &self.field, &self.equals)
+            && self
+                .also
+                .iter()
+                .all(|condition| field_equals(value, &condition.field, &condition.equals))
+    }
+}
+
+/// Whether the scalar at the dotted path `field` of `value` is `equals` on
+/// the wire. A missing field, an object, an array or null never matches.
+fn field_equals(value: &serde_json::Value, field: &str, equals: &str) -> bool {
+    let mut current = value;
+    for component in field.split('.') {
+        let Some(next) = current.get(component) else {
             return false;
-        }
-        let mut current = value;
-        for component in self.field.split('.') {
-            let Some(next) = current.get(component) else {
-                return false;
-            };
-            current = next;
-        }
-        match current {
-            serde_json::Value::String(value) => value == &self.equals,
-            serde_json::Value::Number(value) => value.to_string() == self.equals,
-            serde_json::Value::Bool(value) => value.to_string() == self.equals,
-            _ => false,
-        }
+        };
+        current = next;
+    }
+    match current {
+        serde_json::Value::String(value) => value == equals,
+        serde_json::Value::Number(value) => value.to_string() == equals,
+        serde_json::Value::Bool(value) => value.to_string() == equals,
+        _ => false,
     }
 }
 
@@ -267,9 +319,122 @@ sinks = ["missing"]
             field: "event.state".into(),
             equals: "done".into(),
             sinks: vec!["local".into()],
+            also: Vec::new(),
         };
         let value = serde_json::json!({"event": {"state": "done"}});
         assert!(rule.matches(NotifySource::Status, &value));
         assert!(!rule.matches(NotifySource::Sla, &value));
+    }
+
+    const LOCAL_SINK: &str = r#"
+[[sink]]
+name = "local"
+kind = "exec"
+program = "/usr/bin/logger"
+"#;
+
+    #[test]
+    fn ledger_source_and_also_parse() {
+        let config = NotifyConfig::parse(&format!(
+            r#"{LOCAL_SINK}
+[[rule]]
+name = "awaiting-approval"
+source = "ledger"
+field = "kind"
+equals = "verdict_recorded"
+also = [
+  {{ field = "verdict.decision", equals = "promote" }},
+  {{ field = "action", equals = "awaiting_approval" }},
+]
+sinks = ["local"]
+"#
+        ))
+        .unwrap();
+        let rule = &config.rule[0];
+        assert_eq!(rule.source, NotifySource::Ledger);
+        assert_eq!(
+            rule.also,
+            vec![
+                FieldMatch {
+                    field: "verdict.decision".into(),
+                    equals: "promote".into()
+                },
+                FieldMatch {
+                    field: "action".into(),
+                    equals: "awaiting_approval".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_also_is_refused() {
+        for also in [
+            "also = []",
+            r#"also = [{ field = "", equals = "promote" }]"#,
+            r#"also = [{ field = "action", equals = " " }]"#,
+            r#"also = [{ field = "action" }]"#,
+            r#"also = [{ field = "action", equals = "auto", extra = "x" }]"#,
+        ] {
+            let text = format!(
+                "{LOCAL_SINK}\n[[rule]]\nname = \"r\"\nsource = \"ledger\"\n\
+                 field = \"kind\"\nequals = \"verdict_recorded\"\n{also}\nsinks = [\"local\"]\n"
+            );
+            assert!(
+                NotifyConfig::parse(&text).is_err(),
+                "{also} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_without_also_or_ledger_still_parses() {
+        let config = NotifyConfig::parse(&format!(
+            "{LOCAL_SINK}\n[[rule]]\nname = \"r\"\nfield = \"kind\"\n\
+             equals = \"stage_failed\"\nsinks = [\"local\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(config.rule[0].source, NotifySource::Status);
+        assert!(config.rule[0].also.is_empty());
+    }
+
+    #[test]
+    fn every_also_entry_must_hold() {
+        let rule = NotifyRule {
+            name: "awaiting".into(),
+            source: NotifySource::Ledger,
+            field: "kind".into(),
+            equals: "verdict_recorded".into(),
+            sinks: vec!["local".into()],
+            also: vec![
+                FieldMatch {
+                    field: "verdict.decision".into(),
+                    equals: "promote".into(),
+                },
+                FieldMatch {
+                    field: "action".into(),
+                    equals: "awaiting_approval".into(),
+                },
+            ],
+        };
+        let full = serde_json::json!({
+            "kind": "verdict_recorded",
+            "verdict": {"decision": "promote"},
+            "action": "awaiting_approval",
+        });
+        assert!(rule.matches(NotifySource::Ledger, &full));
+        assert!(!rule.matches(NotifySource::Status, &full));
+        let auto = serde_json::json!({
+            "kind": "verdict_recorded",
+            "verdict": {"decision": "promote"},
+            "action": "auto",
+        });
+        assert!(!rule.matches(NotifySource::Ledger, &auto));
+        let reject = serde_json::json!({
+            "kind": "verdict_recorded",
+            "verdict": {"decision": {"reject": {"reasons": []}}},
+            "action": "awaiting_approval",
+        });
+        assert!(!rule.matches(NotifySource::Ledger, &reject));
     }
 }

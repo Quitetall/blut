@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later. Copyright (C) 2026 Brian Lam.
+# heavy: run a heavy job (cargo build/test, bulk copy, corpus pass) in a slot, so only a few run at once.
+# With blut on PATH and a broker.toml defining the heavy-* pools, the slot is a blut ledger lease
+# (`blut run --class ${HEAVY_CLASS:-ci}`); otherwise, or with HEAVY_LEGACY=1, the flock body runs.
+# Pools: 4tb (default) HEAVY_SLOTS (2); wd HEAVY_SLOTS (8); oneoff HEAVY_SLOTS (2), via `oneoff`.
+# HEAVY_SLOTS_NEEDED=N takes N slots through blut. Details: blut's docs/HOST_SCHEDULING.md, S5-shims.
+# Usage: [HEAVY_POOL=wd] heavy CMD [ARGS...]     HEAVY_WAIT seconds to wait for a slot (default 3600)
+POOL=${HEAVY_POOL:-4tb}
+case "$POOL" in
+  wd|oneoff|4tb) N=${HEAVY_SLOTS:-2} ;;
+  *) echo "heavy: unknown HEAVY_POOL '$POOL' (use 4tb, wd or oneoff)" >&2; exit 2 ;;
+esac
+[ "$POOL" = wd ] && N=${HEAVY_SLOTS:-8}
+W=${HEAVY_WAIT:-3600}
+DIR=${XDG_RUNTIME_DIR:-/tmp}/heavy
+mkdir -p "$DIR" || exit 1
+# One-shot builds do not benefit from the incremental cache, and sccache cannot share it.
+# HEAVY_INCREMENTAL=profile leaves cargo's own dev-profile default in place (workspace crates incremental).
+case "${HEAVY_INCREMENTAL:-0}" in
+  profile) unset CARGO_INCREMENTAL ;;
+  *) export CARGO_INCREMENTAL=${HEAVY_INCREMENTAL:-0} ;;
+esac
+
+# ── The legacy body: flock one of N slot files in $DIR ─────────────────────
+# Inside a blut node (BLUT_PARENT_JOB and BLUT_PARENT_NODE set), it also writes
+# $DIR/held/<job>.<node>.<pid>, naming the slot file it holds, and removes it
+# on exit, so the scheduler never freezes a node that holds a raw slot.
+legacy() {
+  deadline=$((SECONDS + W))
+  while :; do
+    for i in $(seq 1 "$N"); do
+      exec 9>"$DIR/$POOL-slot$i"
+      if flock -n 9; then
+        echo "heavy: $POOL slot $i of $N" >&2
+        if [ -n "${BLUT_PARENT_JOB:-}" ] && [ -n "${BLUT_PARENT_NODE:-}" ]; then
+          held_run "$DIR/$POOL-slot$i" "$@"
+          exit $?
+        fi
+        # fd 9 stays open in the child, so the slot is held until it exits.
+        if [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]; then
+          systemd-run --user --scope --quiet --slice=ci.slice -- "$@"
+        else
+          "$@"
+        fi
+        exit $?
+      fi
+      exec 9>&-
+    done
+    if [ "$SECONDS" -ge "$deadline" ]; then echo "heavy: no free $POOL slot after ${W}s" >&2; exit 75; fi
+    sleep 2
+  done
+}
+
+# Run "$@" holding slot file $1, with the held marker. The command runs in the
+# background so a signal to this shell runs the trap at once: it is forwarded
+# to the command (SIGTERM for SIGINT, which a background command ignores), and
+# the marker goes when the command has exited.
+held_run() {
+  slot=$1
+  shift
+  mkdir -p "$DIR/held" || exit 1
+  marker="$DIR/held/${BLUT_PARENT_JOB}.${BLUT_PARENT_NODE}.$$"
+  printf '%s\n' "$slot" >"$marker" || exit 1
+  child=
+  trap 'command rm -f -- "$marker"' EXIT
+  trap 'forward TERM; trap - TERM; finish 143' TERM
+  trap 'forward TERM; trap - INT; finish 130' INT
+  trap 'forward HUP; trap - HUP; finish 129' HUP
+  if [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]; then
+    systemd-run --user --scope --quiet --slice=ci.slice -- "$@" &
+  else
+    "$@" &
+  fi
+  child=$!
+  wait "$child"
+  return $?
+}
+
+forward() {
+  [ -n "$child" ] && kill -s "$1" "$child" 2>/dev/null
+  return 0
+}
+
+# Wait for the command after a signal, then exit with `code` (its own exit
+# status when it exited on its own terms).
+finish() {
+  [ -n "$child" ] && wait "$child" 2>/dev/null
+  exit "$1"
+}
+
+# ── Which path ─────────────────────────────────────────────────────────────
+# The pool's own default slot count.
+case "$POOL" in
+  wd) DEFAULT_SLOTS=8 ;;
+  *) DEFAULT_SLOTS=2 ;;
+esac
+
+if [ -n "${BLUT_BROKER_CONFIG:-}" ]; then
+  BROKER=$BLUT_BROKER_CONFIG
+elif [ "${XDG_CONFIG_HOME#/}" != "${XDG_CONFIG_HOME:-}" ]; then
+  BROKER=$XDG_CONFIG_HOME/blut/broker.toml
+else
+  BROKER=$HOME/.config/blut/broker.toml
+fi
+
+# Whether broker.toml defines pool $1.
+has_pool() {
+  grep -Eq "^[[:space:]]*\[pools\.\"?$1\"?\][[:space:]]*(#.*)?$" "$BROKER" 2>/dev/null
+}
+
+is_count() {
+  case "$1" in '' | *[!0-9]* | 0*) return 1 ;; esac
+  return 0
+}
+
+# (a) Forced, no blut, no broker.toml, or no ledger pool for this pool.
+if [ "${HEAVY_LEGACY:-0}" = 1 ] || ! command -v blut >/dev/null 2>&1 ||
+   [ ! -f "$BROKER" ] || ! has_pool "heavy-$POOL"; then
+  legacy "$@"
+fi
+
+if [ -n "${HEAVY_SLOTS_NEEDED:-}" ]; then
+  # (b) N slots of the pool through blut, whatever HEAVY_SLOTS says.
+  if ! is_count "$HEAVY_SLOTS_NEEDED"; then
+    echo "heavy: HEAVY_SLOTS_NEEDED '$HEAVY_SLOTS_NEEDED' is not a positive whole number" >&2
+    exit 2
+  fi
+  NEEDS="pool=heavy-$POOL:$HEAVY_SLOTS_NEEDED"
+elif [ -n "${HEAVY_SLOTS:-}" ] && is_count "$HEAVY_SLOTS" && [ "$HEAVY_SLOTS" -lt "$DEFAULT_SLOTS" ]; then
+  # (c) Fewer slots than the pool's default: the caller pairs this with raw
+  # flocks of its own slot files, which a ledger pool cannot express.
+  legacy "$@"
+else
+  # (d) One slot of the pool. On 4tb, a caller that keeps the default of 2
+  # also takes a slot of heavy-4tb-default, so only HEAVY_SLOTS=4 callers
+  # (HPR) use all 4 slots of heavy-4tb.
+  NEEDS="pool=heavy-$POOL:1"
+  if [ "$POOL" = 4tb ] && { [ -z "${HEAVY_SLOTS:-}" ] || [ "$HEAVY_SLOTS" = 2 ]; }; then
+    has_pool heavy-4tb-default || legacy "$@"
+    NEEDS="$NEEDS,pool=heavy-4tb-default:1"
+  fi
+fi
+
+# ── The environment the command gets ──────────────────────────────────────
+# blut passes only allowlisted variables to a command, and never a credential
+# or one of its own (BLUT_*). An exported empty variable passes set and empty.
+ENV_NAMES="CC CXX HOST_CC HOST_CXX AR CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS RUSTDOCFLAGS
+  LD_LIBRARY_PATH LIBRARY_PATH LIBCLANG_PATH PROTOC CI TMPDIR XDG_RUNTIME_DIR
+  DBUS_SESSION_BUS_ADDRESS"
+ENV_PREFIXES="CARGO_ RUST CC_ CXX_ AR_ CFLAGS_ CXXFLAGS_ PKG_CONFIG HEAVY_ NEXTEST_ SCCACHE_
+  CUDA_ ROCM_ HIP_ HPR_ WMD_ LAMQUANT_ TRITIUM_ GITHUB_ RUNNER_"
+
+# The deny-list of blut's secret_names::is_secret_env_name, so a name given in
+# HEAVY_ENV_PASS never makes blut refuse the launch.
+denied() {
+  local n=${1^^}
+  case "$n" in
+    GITHUB_TOKEN | GH_TOKEN | SSH_AUTH_SOCK | *PASSWORD* | *_TOKEN | *_KEY | *_SECRET | *_PAT | *_DSN | \
+      BLUT_* | ACTIONS_RUNTIME_* | ACTIONS_ID_TOKEN_*) return 0 ;;
+  esac
+  # A value holding a URL with a password (scheme://user:pass@host).
+  [[ ${!1-} =~ ://[^/?#[:space:]@]*:[^/?#[:space:]]*@ ]]
+}
+
+ENV_FLAGS=()
+for name in $ENV_NAMES ${HEAVY_ENV_PASS:-}; do
+  if ! [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    echo "heavy: HEAVY_ENV_PASS: '$name' is not a variable name; not passed" >&2
+    continue
+  fi
+  if denied "$name"; then
+    echo "heavy: $name is a credential or BLUT's own; not passed" >&2
+    continue
+  fi
+  [ -n "${!name+x}" ] && ENV_FLAGS+=(--env-pass "$name")
+done
+for prefix in $ENV_PREFIXES ${HEAVY_ENV_PASS_PREFIX:-}; do
+  ENV_FLAGS+=(--env-pass-prefix "$prefix")
+done
+
+# The command sees HEAVY_BACKEND=blut (passed by the HEAVY_ prefix), so a
+# caller that took raw slot flocks of its own skips them.
+export HEAVY_BACKEND=blut
+exec blut run --class "${HEAVY_CLASS:-ci}" --needs "$NEEDS" --wait "${W}s" --attach \
+  --retain 2d --log-max-bytes 16M "${ENV_FLAGS[@]}" -- "$@"

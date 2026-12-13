@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Brian Lam
+#
+# An example ~/.config/blut/broker.toml for the contrib wrappers
+# (contrib/wrappers: heavy, oneoff, priority-build, interlock.sh, ciq).
+# See docs/HOST_SCHEDULING.md, section S5-shims. Edit the paths marked EDIT.
+#
+# `heavy` takes the blut path only when this file defines `[pools.heavy-<pool>]`
+# for its HEAVY_POOL (and, on the 4tb pool's default path, heavy-4tb-default);
+# otherwise it keeps its flock body.
+
+# ── heavy pools ────────────────────────────────────────────────────────────
+# Each mirrors the flock files of the legacy `heavy` body: a lease also flocks
+# one free `<legacy_prefix><i>` file, and a file flocked by anyone else (an old
+# `heavy`, a raw `flock` in a CI script) counts as a used slot.
+
+# The 4 TB drive. 4 slots, so a caller that sets HEAVY_SLOTS=4 (HPR's CI) can
+# use all four.
+[pools.heavy-4tb]
+slots = 4
+legacy_flock_dir = "${XDG_RUNTIME_DIR:-/tmp}/heavy"
+legacy_prefix = "4tb-slot"
+
+# Every other 4tb caller (HEAVY_SLOTS unset or 2) also takes one of these, so
+# they stay at 2 at once while HPR may use 4 (owner decision 2026-11-13).
+# No legacy files: the legacy body's 4tb-slot1..2 are counted in heavy-4tb.
+[pools.heavy-4tb-default]
+slots = 2
+
+# The system disk (priority-build).
+[pools.heavy-wd]
+slots = 8
+legacy_flock_dir = "${XDG_RUNTIME_DIR:-/tmp}/heavy"
+legacy_prefix = "wd-slot"
+
+# One-shot builds (oneoff). HPR's oneoff-exclusive takes both slots with
+# HEAVY_SLOTS_NEEDED=2.
+[pools.heavy-oneoff]
+slots = 2
+legacy_flock_dir = "${XDG_RUNTIME_DIR:-/tmp}/heavy"
+legacy_prefix = "oneoff-slot"
+
+# ── The LamQuant runner interlock ──────────────────────────────────────────
+# interlock.sh asks `blut queue rules --eval --class ci --pool gha-lamquant`.
+# These rules carry the thresholds of the shell interlock they replace; each
+# applies only to nodes that need a gha-lamquant slot, so plain `heavy` builds
+# (class ci, heavy-* pools) are never held by them.
+[pools.gha-lamquant]
+slots = 1
+
+# Free system RAM (CI_MIN_FREE_RAM_GB). Unreadable refuses.
+[[rules]]
+name = "runner_free_ram"
+metric = "ram_available_gib"
+cmp = ">="
+limit = 12
+reason = "too little free RAM for a CI job beside a training run"
+pools = ["gha-lamquant"]
+
+# The largest single GPU process (CI_MAX_GPU_USED_MB): a trainer is resident.
+# No nvidia-smi reads as idle; nvidia-smi failing refuses.
+[[rules]]
+name = "runner_gpu_trainer"
+metric = "gpu_largest_proc_mib"
+cmp = "<="
+limit = 6144
+reason = "a training process holds the GPU"
+on_missing = "admit"
+on_error = "hold"
+pools = ["gha-lamquant"]
+
+# Load average per core (CI_MAX_LOAD_RATIO). A backstop for a box that is
+# already thrashing; delete the rule to switch it off. An unreadable load
+# skipped the check in the shell interlock, so it admits here too.
+[[rules]]
+name = "runner_load"
+metric = "load1_per_core"
+cmp = "<="
+limit = 3.0
+reason = "the box is thrashing"
+on_missing = "admit"
+on_error = "admit"
+pools = ["gha-lamquant"]
+
+# Free disk where the runner writes (CI_MIN_FREE_DISK_GB, CI_DISK_PATHS). A
+# path that does not exist is skipped; an unreadable one refuses. EDIT both.
+[[rules]]
+name = "runner_disk_work"
+metric = { disk_free_gib = { path = "/home/you/.local/share/lamquant-ci-host-runner" } }
+cmp = ">="
+limit = 30
+reason = "too little disk for a CI job's work tree"
+on_missing = "admit"
+on_error = "hold"
+pools = ["gha-lamquant"]
+
+[[rules]]
+name = "runner_disk_build"
+metric = { disk_free_gib = { path = "/home/you/.local/build" } }
+cmp = ">="
+limit = 30
+reason = "too little disk for a CI job's build"
+on_missing = "admit"
+on_error = "hold"
+pools = ["gha-lamquant"]
+
+# ── Slices ─────────────────────────────────────────────────────────────────
+# heavy runs as class ci, in ci.slice as before. A class mapped here runs
+# only under the systemd containment backend.
+[queue.slices]
+ci = "ci.slice"
