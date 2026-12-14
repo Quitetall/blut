@@ -24,6 +24,7 @@
 //! a program with randomness gives two different outputs, so that would prove
 //! little. Rule 3 holds by construction: the stage starts the same line.
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -31,9 +32,12 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use blut_types::cookbook::{COOKBOOK_FILE, CookbookManifest, NodeDecl};
 use serde::Serialize;
+#[cfg(unix)]
 use serde_json::{Map, Value};
 
-use crate::cookbooks::argv::{Bindings, PYTHON};
+#[cfg(unix)]
+use crate::cookbooks::argv::Bindings;
+use crate::cookbooks::argv::PYTHON;
 
 /// The packages a cookbook's library must not depend on.
 pub const FORBIDDEN_DEPENDENCIES: &[&str] = &["blut", "blut-types", "blut-sdk"];
@@ -371,6 +375,7 @@ fn call_problem(dir: &Path, call: &str) -> anyhow::Result<()> {
 
 // ── rule 2: runs without BLUT ───────────────────────────────────────
 
+#[cfg(unix)]
 /// Folders of PATH that hold no `blut` program.
 fn path_without_blut() -> String {
     let dirs: Vec<PathBuf> = std::env::var_os("PATH")
@@ -385,6 +390,7 @@ fn path_without_blut() -> String {
         .unwrap_or_default()
 }
 
+#[cfg(unix)]
 /// The values `--run` gives: the node's `smoke` arguments.
 fn smoke_args(node: &NodeDecl) -> Map<String, Value> {
     node.smoke
@@ -549,6 +555,7 @@ async fn run_standalone(
     bail!("`blut cookbook check --run` needs a Unix host in 0.4")
 }
 
+#[cfg(unix)]
 /// The interpreter a node of the folder `dir` runs with, when it needs one.
 fn python_path(
     dir: &Path,
