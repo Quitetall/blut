@@ -2525,7 +2525,74 @@ To be written by SA-preflight.
 
 ### CF-catalog: installed cookbooks
 
-To be written by CF-catalog.
+`blut cookbook` (hidden until the release) installs cookbooks, shows them beside
+the compiled ones, checks that they work without BLUT, and runs their nodes.
+
+- **Installing pins a copy.** `blut cookbook add <dir> [--python P]` reads the
+  manifest, copies the folder into the snapshot store (`snapshot::code::take`:
+  git lists the files, with hooks and fsmonitor off) and writes an entry to
+  `cookbooks.json` (`blut.cookbooks-installed/v1`: name, source folder, code id,
+  manifest SHA-256, `--python`, time). The file is written whole and renamed
+  into place while `cookbooks.json.lock` is held. Nothing from the folder runs,
+  not even its `.venv` interpreter: the environment is probed at the first
+  launch. A name that a compiled cookbook or another entry has is refused.
+  `update <name>` pins the folder again and prints which nodes, arguments and
+  kinds changed; `remove <name>` drops the entry and keeps the copy, which the
+  jobs that ran it need.
+- **Loading.** At startup every entry is read from its pinned copy, never from
+  the folder, so editing the folder changes nothing until `update`. A broken
+  entry is named in a warning and skipped; a plan that names it fails with the
+  reason. Installed cookbooks add nothing to the code identity: a node's own
+  args carry its code id, so installing one moves no other cache key.
+- **Names.** A node is `<cookbook>.<node>`, or its short name when only one
+  installed cookbook has it. A compiled stage's name always wins, so installing
+  a cookbook never makes a compiled name ambiguous. `recipes/*.json` in the copy
+  are PlanSpecs named `<cookbook>.<file stem>`; their relative paths are inside
+  the copy, and they take no arguments in 0.4.
+- **Lowering** (`cookbooks::lower`). A cookbook node's `args` hold its declared
+  arguments and `in`, which binds each input to `{"node": INDEX, "port": NAME?}`
+  or `{"path": P}`. The plan's edges are made from `in`; an ordinary edge into or
+  out of a cookbook node is refused with the `in` line to write. Kinds compare by
+  equality, and cookbook nodes connect only to cookbook nodes. Each node becomes
+  `node`, or `node_gpu` when its needs ask for a GPU, with `NodeArgs` holding
+  every declared argument (defaults filled in). `PlanSpec::compile` (and so
+  `plan check` and the TUI) lowers for a check: the pinned code id and
+  `unfrozen:` placeholders for the environment and data, nothing started. A
+  launch probes the environment and pins every input by its digest. A node
+  `launch` of `ssh:` or `p2p` is refused before anything is probed or submitted;
+  `auto` becomes `local`.
+- **One launch path.** `blut plan run`, `blut recipe run <cookbook>.<recipe>`
+  and `blut cookbook run <cookbook>.<node> [--in port=path]… [--set k=v]…` all
+  lower for the launch, check the result with `plan check`'s gate and launch it
+  with it as the resume spec. The job's `planspec.json` therefore holds only
+  `node` stages, and `plan resume` needs neither `cookbooks.json` nor the
+  folder. `recipe declare --run`, `.star` files and deploy pointers do not take
+  this path: a cookbook node there stops in the stage with "launch this with
+  `blut plan run`".
+- **`blut cookbook check <dir> [--run] [--json]`** exits 1 on any error. It reads
+  the manifest, copies the folder by the snapshot rules, refuses a
+  `pyproject.toml`, `requirements*.txt` or `Cargo.toml` that makes the library
+  depend on `blut`, `blut-types` or `blut-sdk`, and checks that each `run`
+  program exists and each `call` names a module file with a top-level function
+  of that name (parsed by `python3 -I` with `ast`, never imported). `--run` runs
+  each node whose inputs all have samples in a fresh copy, as a plain command
+  under `env -i` with its `smoke` arguments, a new HOME and a PATH without
+  `blut`, contained and stopped after 60 s, and requires every declared output.
+  A node without samples is reported "standalone not proven".
+- **`blut cookbook list|show`** include the compiled cookbooks, marked
+  `compiled in`. `show <cookbook>.<node> --shell` prints the plain shell command:
+  `cd <folder> &&`, `PYTHONPATH=src` for a Python project with a `src` folder,
+  then the command line (required arguments without a default take their smoke
+  value).
+- **`blut registry export`** lists each installed node as `<cookbook>.<node>`
+  with its args schema and the optional fields `source`, `inputs` and `outputs`;
+  without installed cookbooks the export is as before.
+
+Tests: tests/cookbook_catalog.rs, with the cookbooks in
+tests/fixtures/cookbooks/catalog and the lowering golden `lowered.json` there.
+A shim PATH logs every program started: `add`, `list`, `show`, `update` and
+`remove` start only git, and neither a planted `.venv/bin/python` nor a git
+fsmonitor hook runs.
 
 ### CF-examples: examples
 

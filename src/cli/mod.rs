@@ -1285,7 +1285,15 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    run_parsed(reg, None, Some(args.into_iter().map(Into::into).collect())).await
+    // Boxed: the CLI's future is several hundred KiB in a debug build, and a
+    // caller that polls it on a thread's stack (a test's `block_on`) would
+    // hold all of it there.
+    Box::pin(run_parsed(
+        reg,
+        None,
+        Some(args.into_iter().map(Into::into).collect()),
+    ))
+    .await
 }
 
 async fn run_parsed(
@@ -1305,6 +1313,10 @@ async fn run_parsed(
     // (`blut recipe declare s3_roundtrip.json`) resolves + kind-checks.
     crate::connectors::register(&mut reg);
     crate::commands::register(&mut reg);
+    // Installed cookbooks, from their pinned copies. A broken entry is a
+    // warning here and an error only where a plan names it. They add nothing
+    // to the code identity below: each node's args carry its code id.
+    crate::cookbooks::install::load_into(&mut reg);
     // A stage or recipe name must never resolve to the wrong cookbook (#174):
     // refuse a registry whose cookbooks name things ambiguously.
     if let Err(error) = reg.validate() {
@@ -2775,69 +2787,24 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
             launch,
             intent,
         } => {
-            let launch = launch_options::LaunchOptions::from_flags(&launch)?;
             let text = std::fs::read_to_string(&spec)
                 .with_context(|| format!("read PlanSpec {}", spec.display()))?;
-            // The SAME gate `check` and `publish` use. A plan that typechecks
-            // for review and then fails a different check at launch would make
-            // the pre-flight verb worthless.
-            let accepted = plan_check::check(reg, &text).map_err(|e| anyhow!("{e}"))?;
-            // Parse the tenant before any job directory exists — the same
-            // fail-fast ADR 0096 discipline `recipe run` applies.
-            let tenant = crate::tenant::Tenant::parse(&tenant)
-                .ok_or_else(|| anyhow!("invalid --tenant '{tenant}'"))?;
-            // M2.1, as `recipe run` does it: fail on a tenant the active quota
-            // policy does not know BEFORE compiling. Admission fails inside the
-            // launcher anyway, but by then the caller has waited for a
-            // compilation whose result is about to be discarded.
-            crate::config::tenants::TenantQuotaPolicy::load()?
-                .fraction_for(&tenant)
-                .map_err(|e| anyhow!("{e}"))?;
-            if dry_run {
-                // `--dry-run` means nothing runs. `recipe run` records that its
-                // own dry-run once fell through and executed every stage before
-                // producing a value; this returns before the launcher exists.
-                println!(
-                    "would launch {}  ({} node(s), fingerprint {})  — nothing was run",
-                    accepted.spec.name,
-                    accepted.spec.nodes.len(),
-                    accepted.fingerprint
-                );
-                return Ok(());
-            }
-            // A `plan run` records its run (D10).
-            let run_facts = crate::run_record::surface_facts(reg, &accepted.spec.name, intent);
-            let launch = launch
-                .with_resume_spec(accepted.spec.clone())
-                .with_run_facts(run_facts)
-                .resolve()?;
-            let job_id = recipe::launch_compiled_plan(
+            // Cookbook nodes are lowered for the launch first, so the lowered
+            // plan is what is checked, launched and kept for `plan resume`.
+            cookbook::launch_plan_text(
                 reg,
-                &accepted.spec.name,
-                // The plan the typecheck produced — not a second compilation of
-                // the same spec. What was checked is what runs.
-                accepted.plan,
-                // No RecipeMarker: nothing here came from a registry recipe, so
-                // `plan resume` has no oracle to re-compile from. Claiming one
-                // would make resume re-run a DIFFERENT graph.
-                None,
-                None,
-                shared_cache,
-                crate::config::launcher::LaunchTarget::Local,
-                None,
-                no_cache,
-                sync_io,
-                tenant,
-                None,
-                launch,
+                text,
+                cookbook::SpecLaunch {
+                    shared_cache,
+                    no_cache,
+                    sync_io,
+                    tenant,
+                    dry_run,
+                    launch,
+                    intent,
+                },
             )
             .await
-            .map_err(exit::plan_exit)?;
-            println!(
-                "launched {job_id}  (plan {}, fingerprint {})",
-                accepted.spec.name, accepted.fingerprint
-            );
-            Ok(())
         }
         PlanCommand::Publish { spec, tenant } => {
             let tenant = parse_plan_tenant(&tenant)?;

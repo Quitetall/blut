@@ -10,8 +10,10 @@
 //! a command node does. Cookbooks that are compiled in use the
 //! [`Cookbook`](crate::framework::cookbook::Cookbook) trait instead.
 //!
-//! [`install::read_installed`] works; the rest is written by the packages
-//! CF-manifest and CF-catalog.
+//! - [`manifest`], [`argv`], [`schema`]: the format (package CF-manifest);
+//! - [`install`]: installed cookbooks, pinned copies of their folders;
+//! - [`lower`]: a plan's cookbook nodes become engine stages;
+//! - [`check`]: whether a cookbook works without BLUT.
 
 pub mod argv;
 pub mod check;
