@@ -632,13 +632,15 @@ def replay(args) -> int:
                 full_env = dict(os.environ)
                 full_env.update(env)
                 log = open(os.path.join(run_dir, "logs", sub["id"] + ".log"), "w", encoding="utf-8")
+                # Submitted before the child exists, so its stamp can never precede it.
+                submitted_ms = int(time.time() * 1000)
                 # Its own process group, so a stop reaches the wrapper and what it started
                 # in its scope (heavy's legacy body does not exec the command).
                 proc = subprocess.Popen(
                     argv, cwd=cwd, env=full_env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
                 )
                 log.close()
-                running[sub["id"]] = (sub, proc, int(time.time() * 1000))
+                running[sub["id"]] = (sub, proc, submitted_ms)
                 print(f"replay: +{now:.0f}s {sub['id']} ({sub['job']}) started", file=sys.stderr)
             for sid, (sub, proc, started) in list(running.items()):
                 pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
