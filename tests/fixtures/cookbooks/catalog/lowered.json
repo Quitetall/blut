@@ -1,0 +1,96 @@
+{
+  "name": "tinyclf.fit_and_score",
+  "nodes": [
+    {
+      "stage": "node",
+      "args": {
+        "args": {
+          "shrink": 0.1
+        },
+        "call": "tinyclf:train",
+        "code": "sha256:d922db14408b22c0e9eddb37516ef031ae585dafccd96baa19205c0935783dce",
+        "env": "unfrozen:env",
+        "id": "tinyclf.train",
+        "inputs": {
+          "data": {
+            "from": "path",
+            "kind": "tinyclf.table",
+            "path": "<copy>/samples/train.csv",
+            "sha256": "unfrozen:data"
+          }
+        },
+        "outputs": {
+          "model": {
+            "kind": "tinyclf.model"
+          }
+        },
+        "pythonpath": [
+          ".",
+          "src"
+        ],
+        "v": 1
+      },
+      "needs": {
+        "cpu_millis": 1000,
+        "ram_bytes": 268435456,
+        "gpu": {
+          "count": 0,
+          "min_vram_mib": 0
+        },
+        "io": null,
+        "pools": {}
+      }
+    },
+    {
+      "stage": "node",
+      "args": {
+        "call": "tinyclf:score",
+        "code": "sha256:d922db14408b22c0e9eddb37516ef031ae585dafccd96baa19205c0935783dce",
+        "env": "unfrozen:env",
+        "id": "tinyclf.score",
+        "inputs": {
+          "data": {
+            "from": "path",
+            "kind": "tinyclf.table",
+            "path": "<copy>/samples/test.csv",
+            "sha256": "unfrozen:data"
+          },
+          "model": {
+            "from": "member",
+            "index": 0,
+            "kind": "tinyclf.model",
+            "port": "model"
+          }
+        },
+        "outputs": {
+          "items": {
+            "kind": "blut.items"
+          }
+        },
+        "pythonpath": [
+          ".",
+          "src"
+        ],
+        "v": 1
+      },
+      "needs": {
+        "cpu_millis": 1000,
+        "ram_bytes": 268435456,
+        "gpu": {
+          "count": 0,
+          "min_vram_mib": 0
+        },
+        "io": null,
+        "pools": {}
+      }
+    }
+  ],
+  "edges": [
+    [
+      0,
+      1
+    ]
+  ],
+  "expansions": [],
+  "version": 1
+}

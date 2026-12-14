@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The candidate broker.toml arm B runs with (docs/BAKEOFF.md). run.sh copies
+# it into the run's scratch state (BLUT_BROKER_CONFIG); it is never installed.
+# H2 installs a broker.toml only after the owner has seen the verdict, and
+# may change any value here; the verdict holds for these values only.
+#
+# Pools and slices: contrib/broker.toml.example (S5-shims). The heavy pools
+# share the legacy flock files with the installed wrappers, so blut and any
+# other session's `heavy` count each other's slots.
+
+[pools.heavy-4tb]
+slots = 4
+legacy_flock_dir = "${XDG_RUNTIME_DIR:-/tmp}/heavy"
+legacy_prefix = "4tb-slot"
+
+[pools.heavy-4tb-default]
+slots = 2
+
+[pools.heavy-wd]
+slots = 8
+legacy_flock_dir = "${XDG_RUNTIME_DIR:-/tmp}/heavy"
+legacy_prefix = "wd-slot"
+
+[pools.heavy-oneoff]
+slots = 2
+legacy_flock_dir = "${XDG_RUNTIME_DIR:-/tmp}/heavy"
+legacy_prefix = "oneoff-slot"
+
+[queue.slices]
+ci = "ci.slice"
+batch = "ci.slice"
+
+# Class limits (S1a-class-props). ci keeps ci.slice's CPU weight (20) and the
+# 12 GB cap the host runner's rule names; cpu= needs are admission-only, so a
+# build may use idle cores (README-ci.md:25). batch runs at idle weight unless
+# it holds a pool slot, and may swap at most 1 GiB: the planted memory hog
+# (ram=1G, touches 3 GiB) must die in its own unit, not swap the desktop out.
+[queue.class.ci]
+cpu_weight = 20
+io_weight = 20
+mem_max = "12G"
+cpu_quota_from_needs = false
+
+[queue.class.batch]
+cpu_weight = "idle"
+io_weight = 10
+mem_max = "16G"
+swap_max = "1G"
+cpu_quota_from_needs = false
+
+# Fairness between projects (S3-fair) and supersede (S3-supersede): the two
+# behaviours the wrappers do not have.
+[queue.fair_share]
+enabled = true
+
+[queue.supersede]
+mode = "enforce"
+classes = ["ci"]
+cancel_running = true
+protect = ["refs/heads/main"]

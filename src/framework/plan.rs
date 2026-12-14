@@ -39,6 +39,37 @@ use crate::framework::cache::CacheHandle;
 use crate::framework::compat::Compatible;
 use crate::framework::stage::{ErasedArtifact, Stage, StageDyn};
 
+/// The input kind of a fan-in (merge) stage with `k` predecessors:
+/// `tuple<k>`. The graph compilers accept a merge node exactly when its input
+/// kind is this for its predecessor count; element kinds are checked when the
+/// tuple is decoded.
+pub(crate) fn fan_in_kind(k: usize) -> String {
+    format!("tuple<{k}>")
+}
+
+/// The predecessor count a fan-in input kind asks for (`tuple<k>` → `k`), or
+/// `None` when `kind` is not one. The inverse of [`fan_in_kind`]: exactly the
+/// strings `fan_in_kind` writes are accepted.
+pub(crate) fn fan_in_arity(kind: &str) -> Option<usize> {
+    let k: usize = kind
+        .strip_prefix("tuple<")?
+        .strip_suffix('>')?
+        .parse()
+        .ok()?;
+    (fan_in_kind(k) == kind).then_some(k)
+}
+
+/// Whether a stage that consumes `kind` needs no registered producer of that
+/// kind: the unit graph input `()`, an `any_upstream` stage, or a fan-in
+/// `tuple<k>` (whose elements may be any kinds). These are the cases the graph
+/// compilers accept without comparing the kind to a producer's output (a
+/// merge has at least two predecessors).
+pub(crate) fn kind_needs_no_producer(kind: &str) -> bool {
+    kind == <() as Artifact>::KIND
+        || kind == crate::framework::upstream::ANY_UPSTREAM_KIND
+        || fan_in_arity(kind).is_some_and(|k| k >= 2)
+}
+
 /// 0-indexed identifier for nodes inside one plan.
 pub type NodeId = u32;
 
@@ -1404,7 +1435,7 @@ impl CompiledPlan {
                 }
                 many => {
                     let k = many.len();
-                    if in_kind != format!("tuple<{k}>") {
+                    if in_kind != fan_in_kind(k) {
                         return Err(PlanError::BadMergeArity {
                             stage: stage.name().to_string(),
                             expected_kind: in_kind.to_string(),
@@ -1567,7 +1598,7 @@ impl CompiledPlan {
                 }
                 many => {
                     let k = many.len();
-                    if in_kind != format!("tuple<{k}>") {
+                    if in_kind != fan_in_kind(k) {
                         return Err(PlanError::BadMergeArity {
                             stage: stage.name().to_string(),
                             expected_kind: in_kind.to_string(),

@@ -8,8 +8,8 @@ use clap::{Parser, ValueEnum};
 #[derive(Parser)]
 #[command(name = "blut-notify", about = "BLUT notification custody boundary")]
 struct Cli {
-    /// Notification rules + sink definitions. When present, tail status/SLA
-    /// sources as a daemon; without it, retain the one-envelope stdin mode.
+    /// Notification rules + sink definitions. When present, tail the status,
+    /// SLA and experiment-ledger sources as a daemon; without it, retain the one-envelope stdin mode.
     #[arg(long)]
     config: Option<std::path::PathBuf>,
     /// Process available lines once and exit (daemon/config mode).
@@ -22,11 +22,17 @@ struct Cli {
     jobs_dir: Option<std::path::PathBuf>,
     #[arg(long)]
     sla: Option<std::path::PathBuf>,
+    /// The experiment ledger to tail for `source = "ledger"` rules. Default:
+    /// where the engine writes it, `$LAMU_TRAIN_DATA_DIR/exp-ledger.jsonl`,
+    /// else `<data_local_dir>/lamu/train-data/exp-ledger.jsonl`.
+    #[arg(long)]
+    ledger: Option<std::path::PathBuf>,
     #[arg(long)]
     cursor: Option<std::path::PathBuf>,
-    /// Put events' error text in status summaries (daemon/config mode). It is
-    /// free-form and can hold paths or credentials; restricted data never
-    /// carries it.
+    /// Put events' error text in status summaries, and a verdict's reason
+    /// text (why it rejected or could not decide, its cautions) in ledger
+    /// summaries (daemon/config mode). Both are free-form and can hold paths,
+    /// names or credentials; restricted data never carries them.
     #[arg(long, default_value_t = false)]
     include_error_text: bool,
     /// Custody declaration for one-envelope stdin mode.
@@ -70,12 +76,14 @@ fn main() -> Result<()> {
             .map_err(|error| anyhow!("load {}: {error}", config_path.display()))?;
         let jobs_dir = cli.jobs_dir.unwrap_or_else(default_jobs_dir);
         let sla = cli.sla.unwrap_or_else(default_sla_path);
+        let ledger = cli.ledger.unwrap_or_else(default_ledger_path);
         let cursor = cli
             .cursor
             .unwrap_or_else(|| dot_blut().join("notify-cursors.json"));
         let mut notifier = blut_notify::tailer::Notifier::open(config, cursor)
             .map_err(|error| anyhow!(error))?
-            .include_error_text(cli.include_error_text);
+            .include_error_text(cli.include_error_text)
+            .ledger(Some(ledger));
         loop {
             let report = notifier
                 .run_once(&jobs_dir, &sla)
@@ -137,6 +145,27 @@ fn default_sla_path() -> std::path::PathBuf {
     std::env::var_os("BLUT_SLA_PATH")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| dot_blut().join("sla.jsonl"))
+}
+
+fn default_ledger_path() -> std::path::PathBuf {
+    ledger_path_from(&|name| std::env::var_os(name), dirs::data_local_dir())
+}
+
+/// The engine's `blut::paths::exp_ledger_path` rule: `exp-ledger.jsonl` in
+/// the data dir, which is `$LAMU_TRAIN_DATA_DIR` when it is set, else
+/// `<data_local>/lamu/train-data`. Unlike the jobs dir, the engine's data dir
+/// takes a set-but-empty `$LAMU_TRAIN_DATA_DIR` as given (a relative
+/// `exp-ledger.jsonl`), and so does this.
+fn ledger_path_from(env: &Env<'_>, data_local: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    env("LAMU_TRAIN_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            data_local
+                .unwrap_or_else(|| std::path::PathBuf::from(".local/share"))
+                .join("lamu")
+                .join("train-data")
+        })
+        .join("exp-ledger.jsonl")
 }
 
 fn default_jobs_dir() -> std::path::PathBuf {
@@ -203,6 +232,29 @@ mod tests {
                 xdg
             ),
             PathBuf::from("/jobs")
+        );
+    }
+
+    #[test]
+    fn ledger_path_follows_the_engine_rule() {
+        let xdg = Some(PathBuf::from("/xdg/data"));
+        assert_eq!(
+            ledger_path_from(&env(&[]), xdg.clone()),
+            PathBuf::from("/xdg/data/lamu/train-data/exp-ledger.jsonl")
+        );
+        assert_eq!(
+            ledger_path_from(&env(&[("LAMU_TRAIN_DATA_DIR", "/root")]), xdg.clone()),
+            PathBuf::from("/root/exp-ledger.jsonl")
+        );
+        assert_eq!(
+            ledger_path_from(&env(&[("LAMU_TRAIN_JOBS_DIR", "/jobs")]), xdg),
+            PathBuf::from("/xdg/data/lamu/train-data/exp-ledger.jsonl"),
+            "the jobs dir does not move the ledger"
+        );
+        assert_eq!(
+            ledger_path_from(&env(&[("LAMU_TRAIN_DATA_DIR", "")]), None),
+            PathBuf::from("exp-ledger.jsonl"),
+            "the engine takes an empty data dir as given"
         );
     }
 }

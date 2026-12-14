@@ -21,6 +21,8 @@ either way; only the "fixture vs. today's blut-dsl" question needs the binary.
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +37,34 @@ PARITY_STAR = FIXTURES / "parity_graph.star"
 PARITY_JSON = FIXTURES / "parity_graph.json"
 FLOAT_TABLE = FIXTURES / "serde_float_repr.json"
 MANIFEST_JSON = FIXTURES / "registry_manifest.json"
+TRACK_STREAM = FIXTURES / "track_stream_v1.jsonl"
+#: The repository root, when this runs from a source checkout (else absent).
+REPO_ROOT = Path(__file__).resolve().parents[4]
+ENGINE_TRACK_STREAM = REPO_ROOT / "tests" / "contract" / "track_stream_v1.golden.jsonl"
+CONTRACT_MD = REPO_ROOT / "CONTRACT.md"
+
+#: CONTRACT.md §12's reference call script, verbatim. It ships with the package
+#: so an installed copy can run the check; from a checkout it is also compared
+#: with the one in CONTRACT.md.
+TRACK_REFERENCE_SCRIPT = """\
+# CONTRACT.md §12 reference call script: prints track_stream_v1.golden.jsonl.
+import blut_sdk.track as track
+
+run = track.init(
+    project="demo",
+    config={"lr": 0.001, "seed": 7, "model": {"depth": 2, "name": "mlp"}},
+)
+track.log({"loss": 2.5, "acc": 0.1}, step=1)
+track.log({"loss": 1.25, "acc": 0.4, "debug": True}, step=2)
+track.log({"val": {"loss": 1.5, "acc": 0.35}, "epoch": 1}, step=3)
+track.log({"loss": float("nan")}, step=4)
+track.log({"grad_norm": float("inf"), "lr_scale": float("-inf")}, step=5)
+run.config.update({"batch_size": 32})
+track.identity(git_sha="0123abc", config_fingerprint="cfg-1")
+run.summary["best_acc"] = 0.4
+run.summary["final_loss"] = float("nan")
+track.finish(0)
+"""
 
 _failures: list[str] = []
 _checks = 0
@@ -310,6 +340,65 @@ def check_resolve_schema_is_conservative() -> None:
     )
 
 
+def contract_reference_script(contract_md: Path = CONTRACT_MD) -> str | None:
+    """The first python block of CONTRACT.md §12, or None without the file."""
+    if not contract_md.is_file():
+        return None
+    text = contract_md.read_text(encoding="utf-8")
+    section = text.split("## 12. ", 1)
+    if len(section) != 2:
+        return ""
+    match = re.search(r"```python\n(.*?)```", section[1], re.S)
+    return match.group(1) if match else ""
+
+
+def run_track_reference(script: str = TRACK_REFERENCE_SCRIPT) -> bytes:
+    """Stdout of ``script`` under BLUT (``BLUT_TRACK=1``), with no other BLUT_
+    or rank variable, importing this copy of the SDK."""
+    package_parent = str(Path(__file__).resolve().parents[2])
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("BLUT_") and k not in ("RANK", "PYTHONPATH")
+    }
+    env["BLUT_TRACK"] = "1"
+    env["PYTHONPATH"] = package_parent
+    out = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        check=True,
+        timeout=60,
+    ).stdout
+    return out.replace(b"\r\n", b"\n")
+
+
+def check_track_stream() -> None:
+    """``blut_sdk.track`` prints CONTRACT.md §12's golden stream, byte for byte,
+    and the SDK's copy of that golden is the engine's."""
+    fixture = TRACK_STREAM.read_bytes()
+    if CONTRACT_MD.is_file():
+        check(
+            ENGINE_TRACK_STREAM.is_file() and ENGINE_TRACK_STREAM.read_bytes() == fixture,
+            "track fixture equals the engine's track_stream_v1.golden.jsonl",
+            f"compare {TRACK_STREAM} with {ENGINE_TRACK_STREAM}",
+        )
+        check(
+            contract_reference_script() == TRACK_REFERENCE_SCRIPT,
+            "the embedded reference script is CONTRACT.md §12's",
+        )
+    else:
+        print("  SKIP  track fixture vs the engine's golden (not a source checkout)")
+    actual = run_track_reference()
+    check(
+        actual == fixture,
+        "the §12 reference script prints the track fixture byte for byte",
+        "got:\n" + actual.decode("utf-8", "replace"),
+    )
+    planted = run_track_reference(TRACK_REFERENCE_SCRIPT.replace("step=4", "step=3"))
+    check(planted != fixture, "the track check detects a planted non-monotonic step")
+
+
 def main() -> int:
     print("blut-sdk parity gate (ADR 0111)")
     print(f"fixture: {PARITY_JSON}")
@@ -319,6 +408,7 @@ def main() -> int:
     check_float_encoding()
     check_manifest_ref_resolution()
     check_resolve_schema_is_conservative()
+    check_track_stream()
     print()
     if _failures:
         print(f"FAIL — {len(_failures)}/{_checks} checks failed: {', '.join(_failures)}")

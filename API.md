@@ -57,6 +57,8 @@ BLUT-owned widgets.
 | `framework::retry::{RetryPolicy, Backoff, RetryOn, StageTimeout, RetryHook}` | per-stage retry / timeout / backoff |
 | `framework::status::{StatusHub, StageEvent, make_broadcast, spawn_status_writer, spawn_status_writer_checked}` | the `status.jsonl` event stream; the checked writer surfaces flush failures |
 | `framework::cookbook::{Cookbook, Registry, StageDescriptor, ArtifactDescriptor}` | the domain-pack seam |
+| `framework::cookbook::{ResolvedStage, ResolvedRecipe, NameError, RegistryError}` | name resolution and registry validation (below) |
+| `framework::cookbook::{KindTable, KindRow, KindFinding}` | the artifact-kind check (below) |
 | `framework::graph::{PlanGraph, GraphSnapshot, NodeStatus, graph_snapshot}` | DAG inspection |
 
 ### Cache identity
@@ -157,6 +159,80 @@ and lifecycle records do not force source changes in cookbook implementations.
 The original `spawn_status_writer` signature remains available; executor code
 uses `spawn_status_writer_checked` so persistence failure is part of the plan
 result, including when it must be aggregated with an existing stage failure.
+
+### Stage and recipe names (#174)
+
+A stage or recipe is named by its short name or by `<cookbook>.<name>`.
+`Registry::resolve_stage(name)` and `Registry::resolve_recipe(name)` collect
+every entry whose short name or qualified ID equals `name`: one resolves, more
+than one is `NameError::Ambiguous { name, candidates }` (qualified IDs, sorted),
+none is `NameError::Unknown`. A short name that contains a dot keeps working
+while it is unique. `find`, `find_erased_stage` and `default_args` keep their
+signatures, delegate to this, and return `None` for an ambiguous name; they
+never pick one. `ResolvedStage` is `#[non_exhaustive]`: match it with a
+wildcard arm.
+
+`ResolvedStage::instantiate` (or `Registry::instantiate_stage(name)`) builds
+the stage. A stage whose short name another registered cookbook shares is
+wrapped so its cache extras carry `cookbook = <name>`: `a.verify` and
+`b.verify` with equal args and input never share a cache entry. A unique short
+name is not wrapped, so its cache key does not change and `a.only` hits the
+entry `only` wrote. Rust recipes that build a typed stage directly do not
+resolve by name and get no wrapper; such a recipe must not rely on a short
+name another cookbook shares.
+
+Remote dispatch (p2p, mesh, cloud, ssh) names a stage by its short name, so
+`Registry::instantiate_remote_stage` refuses a shared short name before
+sending, naming the candidates, and a worker that finds the name ambiguous
+refuses it too.
+
+`Registry::validate()` refuses two cookbooks of one name, a cookbook that
+registers a stage or a recipe twice, and a cookbook name that is empty or
+contains `.`; the `RegistryError` names both sides. `cli::run` and
+`cli::run_from` call it once before dispatch and exit with the usage code (2).
+
+`Registry::ingredient_palette()` lists every stage, each `Ingredient` with its
+`cookbook`; `Registry::stage_id` and `Registry::recipe_id` give the short name,
+or the qualified ID where the short name is shared. The console builder,
+`blut registry export` and `blut recipe list` use them, so an export with no
+shared name is unchanged. `.toml` recipes, `PlanSpec` nodes and `blut recipe
+show|run <cookbook>.<recipe>` accept qualified IDs.
+
+### Artifact kinds (#175)
+
+`Cookbook::artifacts()` declares the kinds a cookbook OWNS. A producer exports
+its artifact types (or a `pub const` of each kind), and a consumer names a kind
+as `<T as Artifact>::KIND` or that constant, never a retyped string literal.
+`Cookbook::graph_inputs()` (default empty) lists the kinds its stages accept
+from outside any registered producer: files on disk, uploads. Both are
+defaulted, so a cookbook that declares nothing keeps working.
+
+`Registry::validate()` also refuses two cookbooks that declare the same kind
+in `artifacts()` (`RegistryError::DuplicateKind`, naming both).
+
+`Registry::check_kinds()` returns a `KindFinding` for every kind a registered
+stage consumes without a source. A kind has a source when a registered stage
+produces it (its output kind, or its element kind for a `list`), a cookbook
+lists it in `graph_inputs()`, or it needs no producer under the graph
+compilers' own rules: `()`, `any_upstream`, or a fan-in `tuple<k>`. A finding
+names the cookbook, the stage and the kind, and a registered kind within two
+edits as `suggestion`. The check runs over a `KindTable` of `KindRow`s
+(`Registry::kind_table()`), so a caller can add rows (manifest nodes, whose
+inputs are also graph inputs) before `KindTable::check()`.
+
+Naming rule for new kinds: `<cookbook>.<kind>`; the engine's own new kinds
+use `blut.` or `node.`. Existing kinds are never renamed (a kind is part of
+cache identity). `check_kinds` adds a note (`KindFinding::is_note()`, never a
+failure) for a declared kind whose prefix is another registered cookbook's
+name.
+
+`blut registry check [--json]` runs `validate` and `check_kinds` and exits 1
+on any finding that is not a note: run it in a cookbook's own CI. A normal
+run does not check kinds, so it never fails on a finding. A plan-compile kind
+break whose expected kind has no source and is close to a registered one says
+`did you mean '<kind>'?`: a `.toml` recipe in its message, a `PlanSpec` as
+`PlanError::KindBreakSuggestion` wrapping the `KindBreak`
+(`Registry::suggest_for_kind_break`).
 
 ## Recipes (`recipes/`) — the named catalog
 
@@ -1253,7 +1329,33 @@ finite input gives what it gave before.
 
 ### EX-arms
 
+| Item | Role |
+|---|---|
+| `exp::arms::{ArmContext, ResolveOptions, ArmErrors}` | An experiment with its spec directory, ledger and stores; how to resolve (`control`, `revive`, `resolve_uris`, `offline`); every problem and warning |
+| `exp::arms::{resolve, resolve_named}` | The checks every arm passes (docs/EXPERIMENTS.md §9 "EX-arms"); `Ok(ResolvedArm)` or every problem |
+| `exp::arms::{resolve_replicate, resolve_bootstrap, EngineArm}` | The engine's `champion-r-<fp12>` and `champion-0`, with the file they would have |
+| `exp::arms::{created_record, sha256_hex}` | The `ArmCreated` that `exp submit` appends at the first enqueue: `None` when registered, the next revision while no trial counts, else a refusal naming `arm rebase` |
+| `exp::arms::{draft, write, rebase, next_name, arm_text, NewRequest, ScriptSource, Draft}` | `arm new` and `arm rebase` as a library: the checked file, written with `create_new`; `Draft::report` is the `--json` output (`blut.arm-new/v1`) |
+| `exp::arms::{set_state, StateChange, revisions, revision, registered, disposition, state_name, trial_status, default_author}` | Kill, park and revive (registering a file-only arm first), and the arm's records |
+| `exp::parent::Parent` | What an arm starts from: the filled `ParentRef`, the target, the arguments without trial keys, the parent arm's record |
+| `exp::diff::{diff, leaf_deltas, render_deltas, ArmDiff, CodeChange}` | What differs from the parent and from `@champion` (drift rows), and a script arm's code, data and packages |
+| `blut exp arm new|list|show|diff|check|kill|park|revive|rebase` (hidden) | The verbs. `check` exits 0, 1 (preflight failed) or 2 (refused) |
+
 ### EX-track-store
+
+The engine's store of the CONTRACT.md §9 lines (docs/EXPERIMENTS.md §9).
+
+| Item | Role |
+|---|---|
+| `framework::track::MetricSink::feed_line` | Classifies one output line: a control or `BLUT_METRIC` line goes out as a `StageStep` and is recorded; a progress bar goes out as `StageStep {step, total}` at most once a second; `BLUT_PARAMS`, `BLUT_SUMMARY` and `BLUT_IDENTITY` are recorded; `BLUT_ERROR` is returned. Blocks while the job's writer is 8192 records behind |
+| `framework::track::{TRACK_DIR, METRICS_FILE, PARAMS_FILE}` | `<job>/track/metrics.jsonl` (metric points, summaries, the gap line) and `track/params.jsonl` (params, identity), created on the first record |
+| `framework::track::{ENV_TRACK_MAX_MB, DEFAULT_TRACK_MAX_MB}` | `BLUT_TRACK_MAX_MB`, default 2048: the cap of both files; past it one `gap` line says how many records were left out |
+| `framework::track::{CHANNEL_CAPACITY, FLUSH_INTERVAL, FLUSH_LINES, BAR_INTERVAL}` | 8192 records, 250 ms, 256 records, 1 s |
+| Per-node variables | `BLUT_TRACK=1`, `BLUT_NODE_IDX`, `BLUT_STAGE_NAME`, `BLUT_RUN_DIR`, after the launch's `BLUT_RUN_UID`, `BLUT_JOB_ID`, ... (engine keys win) |
+| `framework::lineage::fold_metrics_at` | Reads a node's points from the track file when it has any, else from `status.jsonl`; `wall_unix` = `at_ms / 1000`; a point without `step` goes at the node's latest step, and its epoch under the metric `epoch` (`lineage::EPOCH_METRIC`) |
+| `framework::lineage::fold_params_at` | The track file's params as `lineage_db::ParamRow`s |
+| `lineage_db::{ParamRow, LineageDb::record_params, LineageDb::params}` | The additive `params` table: `(job_id, node_idx, key, origin)` with the value as JSON and the stage; node `-1` is job-wide |
+| `lineage_db::LineageDb::{record_node_stages, metric_series_stage, final_metrics_stage}` | The additive `node_stages` table, and series and finals of one stage's nodes. `SCHEMA_VERSION` stays 5 |
 
 ### EX-model-cli
 
@@ -1308,23 +1410,85 @@ one; a bad name is 400; any method but `GET` is 405.
 
 ### EX-sdk-track
 
+`blut_sdk.track` (Python, stdlib only, preview): a wandb-style subset that prints
+CONTRACT.md §9 lines under BLUT and writes the §11 records standalone
+(docs/EXPERIMENTS.md §9).
+
+| Item | Role |
+|---|---|
+| `init(project=None, config=None, *, name, group, job_type, tags, notes, id, resume, dir, mode) -> Run` | Start a run and make it `track.run`. Under BLUT (`BLUT_TRACK=1`) prints `BLUT_CONTRACT 1` and the config as `BLUT_PARAMS`; `Run.id` is `BLUT_JOB_ID`, `Run.dir` is `BLUT_RUN_DIR`. Standalone writes `<dir or ./blut-runs>/<uid>/track/{metrics,params}.jsonl`. `mode="disabled"` and `RANK` other than 0 record nothing |
+| `log(data, step=None, commit=True)` | One `BLUT_METRIC` line per committed step. `/`-flattened, booleans dropped, non-finite values as `"nan"`/`"inf"`/`"-inf"`, non-numbers skipped with one warning per key; `step`, `epoch`, `total` are coordinates, `kind` and `phase` labels; a step not above the last committed one is warned about and dropped |
+| `define_metric(name, step_metric=None, *, summary=None, goal=None) -> MetricDefinition` | `summary` (`min`, `max`, `mean`, `last`, `first`, `none`) fills the summary at `finish` for the metrics `name` (a glob) matches, unless the program set the key |
+| `Run.config` (`track.config`) | `Config`: a mapping whose `update`, `[k] = v` and `.k = v` print `BLUT_PARAMS` of what changed |
+| `Run.summary` (`track.summary`) | `Summary`: a mapping printed once, as `BLUT_SUMMARY`, at `finish` |
+| `identity(**fields)` | `BLUT_IDENTITY` of the run ledger's identity keys; other keys and wrong types are warned about and dropped |
+| `finish(exit_code=None, quiet=None)` | Commit held values, print the summary, close the run; also run at exit |
+| `TrackWarning` | The warning category of everything the module drops |
+
 ### EX-driver
 
 ### EX-sweep
 
 ### EX-sinks-core
 
+The tracker sidecar `crates/blut-track` (standalone, not published) and the
+engine's hidden `blut exp link` (docs/TRACKING.md, docs/EXPERIMENTS.md §9).
+
+| Item | Role |
+|---|---|
+| `blut exp link --run-uid R [--root-run-uid ROOT] --sink S --sink-kind K --external-id ID [--url U] [--experiment E] [--tenant T] [--json]` | Hidden. Appends one `tracker_linked` record under the ledger lock; the same (tenant, root run, sink, external id) is a no-op, another external id for the same (tenant, root run, sink) is refused (exit 1); bad names exit 2 |
+| `blut track run [--once]`, `sync [--run JOB] [--all]`, `status [--json]`, `doctor` | The sidecar's commands; exit 0, 1 (a poll had errors) or 2 (config or flag) |
+| `blut_track::config::TrackConfig` | `track.toml` (`--config`, `$BLUT_TRACK_CONFIG`, `$XDG_CONFIG_HOME/blut/track.toml`): `[track]`, `[[track.sink]]` (`kind = "mlflow"`), `[[track.route]]`; `deny_unknown_fields` throughout; tokens are `SecretRef`s |
+| `blut_track::Poller::poll_once(&PollOptions) -> PollReport` | One poll: route, open, link, send, close |
+| `blut_track::sinks::{Sink, deliver, Cleared, Custody, Boundary}` | Every sink call needs a `Cleared` that only `deliver` makes, after the custody check |
+| `blut_track::sinks::mlflow::MlflowSink` | MLflow over REST: `experiments/get-by-name\|create`, `runs/search\|create\|get\|log-batch\|update` |
+| `blut_track::state::State` | `track-state.json` (0600, atomic), keyed by (root run, sink) |
+
 ### EX-submit
 
 ### EX-sinks-py
+
+W&B and Trackio sinks for `blut-track`, through an embedded Python bridge
+(docs/TRACKING.md, docs/EXPERIMENTS.md §9).
+
+| Item | Role |
+|---|---|
+| `[[track.sink]] kind = "wandb"` | `name`, `python`, `project`, `entity`, `dir`, `sync = "never" \| "on-finish"`, `api_key` (a `SecretRef`, given as `WANDB_API_KEY`), `timeout_secs`. Offline; local unless `sync = "on-finish"` |
+| `[[track.sink]] kind = "trackio"` | `name`, `python`, `project`, `dir` (`TRACKIO_DIR`), `server_url`, `space_id`, `token` (`HF_TOKEN`), `write_token`, `timeout_secs`. Local unless `server_url` or `space_id` is set |
+| `blut_track::sinks::from_spec(&SinkSpec, state_dir)` | The sink a spec describes |
+| `blut_track::sinks::bridge::{BridgeSink, BridgeSpec, BridgeKind, BRIDGE_PY, LIMITS}` | One child per sink, JSON lines over stdin/stdout, restarted once per request after a crash; `BridgeSink::probe` imports the library with no credentials |
+| `blut_track::sinks::MetricOut::{seq, epoch}` | The line's `seq` (`None` for a summary value) and epoch |
+| `blut track doctor` | Also checks each bridge sink's interpreter and that it imports `wandb` or `trackio` |
 
 ### EX-sdk-exp
 
 ### CF-manifest
 
+The cookbook format v0.1 (docs/COOKBOOK_FORMAT.md). Pure functions over files: nothing here starts a process.
+
+| Item | Role |
+|---|---|
+| `cookbooks::manifest::{load, load_checked, parse}` | Read `blut-cookbook.toml` into a `CookbookManifest`; `Loaded {manifest, warnings}`, or `ManifestErrors {file, errors}` listing every problem with its line. `READS` lists the schemas this binary reads |
+| `cookbooks::manifest::{validate_node, DeclSite}` | Every finding about one node declaration; `DeclSite::Experiment` also accepts absolute and `~/` data paths |
+| `cookbooks::manifest::parse_args_table` | An `args` table, full or short form, or every error in it |
+| `cookbooks::argv::{render, Bindings, CALL_STUB}` | The command line of a node declared with `run` or `call` |
+| `cookbooks::argv::shell_line` | That line quoted for a POSIX shell, for display |
+| `cookbooks::schema::args_schema` | The declared arguments as an args schema that `validate_args_against_schema` checks |
+
 ### SA-snapshot
 
 ### SA-node
+
+The stages that run one node (docs/EXPERIMENTS.md §9, SA-node).
+
+| Item | Role |
+|---|---|
+| `commands::node::stage::{NodeStage, NodeGpuStage}` | The stages `node` and `node_gpu`: args `NodeArgs`, input `Upstream`, output `NodeOutput`. Placement `Restricted`; a smoke run is not cached |
+| `commands::node::stage::exit_code` | The exit code of a node's failed process, if it exited |
+| `commands::node::stage::{WATCH_OPENS, ENV_OPENS, OPENS_FILE}` | The smoke run's `sitecustomize`, its log variable and file |
+| `commands::node::output::NodeOutput` | Kind `node.output`: the output directory, its outputs by name, `hash_dir` of it; `primary()`, `port_path(port)` |
+| `commands::node::adapters::{NodeToEvalReport, ItemsReportArgs}` | The stage `node_to_eval_report`: a `blut.items` output becomes an `eval.report` with a scorecard block and `items.jsonl` |
+| `commands::node::recipe::{NODE_RECIPE_DEF, compile, scores_items}` | The recipe `node`: one node, and its report stage when it scores items |
 
 ### SA-script
 
@@ -1335,6 +1499,19 @@ one; a bad name is 400; any method but `GET` is 405.
 ### SA-preflight
 
 ### CF-catalog
+
+Installed cookbooks and the lowering of their nodes (docs/EXPERIMENTS.md §9, CF-catalog).
+
+| Item | Role |
+|---|---|
+| `cookbooks::install::{add, update, remove, Added, Updated}` | Pin a folder and change `cookbooks.json` (written whole, under a lock). Nothing from the folder runs |
+| `cookbooks::install::{ManifestCookbook, load_into, read_installed}` | An installed cookbook read from its pinned copy (`node`, `recipe`, `python_for`); load every entry into a `Registry`, warning about broken ones |
+| `cookbooks::install::{manifest_changes, manifest_sha256, short_id, RECIPES_DIR}` | What `update` prints; the manifest digest an entry records |
+| `cookbooks::lower::{lower_for_check, lower_for_launch, has_cookbook_nodes, one_node_plan}` | A PlanSpec whose cookbook nodes are the stages `node`/`node_gpu` with `NodeArgs`: placeholders for a check, a probed environment and pinned inputs for a launch |
+| `cookbooks::check::{check, Report, Finding, FORBIDDEN_DEPENDENCIES, RUN_LIMIT}` | `blut cookbook check`: the static checks, and with `run` the standalone run |
+| `Registry::{register_manifest, register_broken_manifest, manifests, manifest, broken_manifests, compiled_cookbook_names, compiled_stage_names}` | Installed cookbooks in the registry, beside the compiled ones |
+| `ResolvedStage::Manifest { cookbook, node }` | A name that resolves to a node of an installed cookbook. `ResolvedStage` now has a lifetime; `instantiate` refuses it with `NameError::CookbookNode` |
+| `NameError::{Broken, CookbookNode}` | A name of an installed cookbook that could not be loaded; a cookbook node built by name |
 
 ### CF-examples
 
@@ -1423,6 +1600,32 @@ adds to its own block.
 | `HoldKind::Presence` holds `presence.cpu`, `presence.ram`, `presence.gpu` | The ledger's envelope: classes over the profile's caps wait, keeping their place and reserving nothing |
 | `blut host presence show [--explain] [--json] [--readings FILE]`, `set present\|away --for DUR [--reason TEXT]`, `clear` | Hidden. `--explain --json` output replays as a readings file; `--for` is required and at most 24h |
 <!-- S2b-presence-state:end -->
+
+<!-- S2c-tick-freeze:begin -->
+### S2c-tick-freeze: the presence tick and opt-in freezing
+
+| Item | Role |
+|---|---|
+| `blut queue tick [--dry-run] [--json]` (hidden) | One presence tick: writes `presence.json`, thaws presence freezes (away, calm, overdue), freezes at most one `--freezable` batch node under hot session CPU pressure (docs/HOST_SCHEDULING.md, S2c-tick-freeze). The only tick that honours the test seams |
+| `blut.queue-tick/v1` | The `--json` schema: `dry_run`, `skipped`, `state`, `why`, `want_freeze`, `want_thaw`, `frozen[]` and `thawed[]` (`job_id`, `node_idx`, `reason`, `units`), `would_freeze`, `no_victim`, `errors` |
+| `blut queue install-tick [--apply]` (hidden) | Prints `blut-presence.service` and `blut-presence.timer`, or writes them into `$XDG_CONFIG_HOME/systemd/user/`; never enables them |
+| `contrib/systemd/blut-presence.{service,timer}` | The same units: a tick every 10 s once the owner enables the timer |
+| `<admission_state_dir>/presence.lock`, `presence_tick.json` (`blut.presence-tick/v1`) | The tick's single-flight lock; its CPU samples and back-offs |
+| `events.jsonl`: `presence_state`, `presence_freeze` (`rolled_back` on failure), `presence_thaw` (`reason`: `away`, `calm`, `overdue`, `off`), `presence_no_victim` (`reason`, `detail`) | What the tick did |
+| Launches on the ledger | Tick in-process every `tick_secs` while `[presence]` is configured, on live readings only |
+<!-- S2c-tick-freeze:end -->
+
+<!-- S3-sim:begin -->
+### S3-sim: queue traces and the simulator
+
+| Item | Role |
+|---|---|
+| `blut_types::trace::{Trace, TraceHeader, CapacityStep, TraceWindow, TraceJob, TraceNode, TraceOutcome, OnFailure}` | A `blut.trace/v1` trace: a header (host, capacity, `capacity_profile`, window, the `[queue]` table as JSON, `history_seed`), then one job per line sorted by `(submit_ms, job_id)`; `Trace::to_jsonl`, `Trace::from_jsonl` |
+| `blut_types::trace::{SimReport, SimRun, TimeStats, WaitGroup, DimUse, SupersedeUse, BackfillUse, StarvationCheck, SimOps}` | The `blut.queue-sim/v1` report: one run per policy, with waits per class and project, flow, makespan, resource-hours, utilisation (overall and during backlog), stranded capacity, supersede, backfill and overruns, Jain's index, the starvation check, the error against recorded admissions, the simulator's counts and a sha256 schedule digest |
+| `blut queue simulate --trace FILE [--policy P \| --compare P,Q \| --config broker.toml] [--estimates causal\|oracle\|none] [--poll-ms MS] [--json] [--out FILE] [--schedule FILE]` (hidden) | Replays a trace through the ledger's own `queue_policy::decide`; `--schedule` writes every node's filing, admission and end |
+| `blut queue trace export [--since T] [--until T] [--capacity SPEC] [--out FILE]` (hidden) | The jobs directory, `events.jsonl` and `durations.jsonl` as one trace; times are unix ms or RFC 3339. Read-only |
+| `events.jsonl` `file` and `withdraw` records | On (`broker::trace::RECORD_FILE_EVENTS`): one `file` record per ticket filed (with its class and ticket metadata), one `withdraw` per ticket withdrawn unadmitted |
+<!-- S3-sim:end -->
 
 <!-- S5-retention:begin -->
 ### S5-retention: job directory retention

@@ -3729,7 +3729,16 @@ async fn run_node_with_admission(
             checkpoint: None,
             needs: task.control.needs.clone(),
             class: env.class,
-            track: crate::framework::track::MetricSink::with_env(env.run_env.clone()),
+            // EX-track-store: the node's variables, and its lines to the
+            // job's track writer.
+            track: crate::framework::track::node_sink(
+                &env.job_dir,
+                &env.run_env,
+                idx,
+                &stage_name,
+                &tmp_stage_dir,
+                env.status.broadcast_sender(),
+            ),
         };
 
         // ── Auto-resume on retry (S3 / P7) ──────────────────────────
@@ -6823,6 +6832,9 @@ fn prelude(mut ctx: ExecCtx, plan: &CompiledPlan) -> Result<Prelude, PlanError> 
     };
     #[cfg(not(test))]
     let writer_handle = spawn_status_writer_checked(&ctx.status, lifecycle_rx, &ctx.job_dir)?;
+    // EX-track-store: the job's track writer, beside the status writer and
+    // finished with it. It creates nothing until a node prints a track line.
+    start_track_writer(&ctx, plan);
 
     // MOVE ctx's fields into env — the hub Arc lives only here now.
     let checkpoint_root = Some(
@@ -6902,8 +6914,25 @@ async fn finish_writer(
     env: Arc<NodeEnv>,
     writer_handle: tokio::task::JoinHandle<std::io::Result<()>>,
 ) -> Result<(), PlanError> {
+    let job_dir = env.job_dir.clone();
     drop(env);
+    // EX-track-store: flush the job's track files before anyone reads them.
+    let _ =
+        tokio::task::spawn_blocking(move || crate::framework::track::finish_job(&job_dir)).await;
     await_status_writer(writer_handle).await
+}
+
+/// Start the track writer of the job `ctx` runs (EX-track-store), with one
+/// `engine` params record per node of `plan`, by topo position.
+fn start_track_writer(ctx: &ExecCtx, plan: &CompiledPlan) {
+    let view = plan.exec_view();
+    let order = plan.topo_order().unwrap_or_default();
+    let nodes = order.iter().enumerate().filter_map(|(idx, id)| {
+        let node = view.nodes.iter().find(|node| node.id == *id)?;
+        Some((u32::try_from(idx).ok()?, node.stage.name(), &node.args))
+    });
+    let params = crate::framework::track::engine_params(plan.name(), ctx.class.as_str(), nodes);
+    crate::framework::track::start_job(&ctx.job_dir, &ctx.run_env, params);
 }
 
 async fn finish_writer_after_error(

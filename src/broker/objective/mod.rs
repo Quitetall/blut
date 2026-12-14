@@ -24,6 +24,7 @@ pub(crate) struct ObjectiveKey(pub(crate) u128);
 impl ObjectiveKey {
     /// The key of a policy that does not order tickets (yet): equal for
     /// every ticket, so arrival decides.
+    #[allow(dead_code)] // no objective is a stub since S3-hybrid
     pub(crate) const NEUTRAL: ObjectiveKey = ObjectiveKey(0);
 
     /// `fifo`'s key: higher priority first (`Reverse(priority)`). Every
@@ -79,16 +80,9 @@ mod tests {
     }
 
     #[test]
-    fn every_policy_but_hybrid_is_implemented_in_this_build() {
+    fn every_policy_is_implemented_in_this_build() {
         for name in QueuePolicyName::ALL {
-            let landed = matches!(
-                name,
-                QueuePolicyName::Fifo
-                    | QueuePolicyName::Wspt
-                    | QueuePolicyName::CriticalPath
-                    | QueuePolicyName::Pack
-            );
-            assert_eq!(implemented(name), landed, "{name}");
+            assert!(implemented(name), "{name}");
         }
     }
 }

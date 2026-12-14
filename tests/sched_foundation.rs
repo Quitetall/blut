@@ -370,28 +370,6 @@ mod cli {
     }
 
     #[test]
-    fn every_stub_command_says_it_is_not_implemented_and_who_implements_it() {
-        let _sandbox = Sandbox::new(None);
-        for (args, package) in [
-            (
-                &["queue", "tick", "--dry-run", "--json"][..],
-                "S2c-tick-freeze",
-            ),
-            (&["queue", "install-tick"][..], "S2c-tick-freeze"),
-            (&["queue", "simulate", "--policy", "wspt"][..], "S3-sim"),
-            (&["queue", "trace", "export"][..], "S3-sim"),
-        ] {
-            let err = blut(args).expect_err("a stub fails");
-            assert_eq!(
-                err.to_string(),
-                format!("not implemented in this build ({package})"),
-                "{args:?}"
-            );
-            assert_ne!(blut::cli::exit_code_of(&err), 0);
-        }
-    }
-
-    #[test]
     fn freezable_is_refused_outside_plain_batch_work() {
         let _sandbox = Sandbox::new(None);
         for (args, why) in [

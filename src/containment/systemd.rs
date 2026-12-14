@@ -27,7 +27,7 @@
 //! unit gets every CPU nothing else wants.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::memsize::{parse_memory_peak_line, parse_unit_result_oom, resolve_mem_knob};
@@ -238,6 +238,8 @@ impl SystemdCgroup {
         if program.as_os_str().is_empty() {
             return Err(TrainError::other("systemd wrap: empty program"));
         }
+        let program = program_for_unit(program, cwd)?;
+        let program = program.as_path();
         let version = systemd_run_version();
         for note in unit_preflight(caps, version, user_manager_oom_score_adjust)? {
             tracing::warn!("{unit}: {note}");
@@ -290,6 +292,31 @@ impl SystemdCgroup {
             teardown: TeardownHandle::default(),
         })
     }
+}
+
+/// The program a unit with working directory `cwd` runs, as `systemd-run`
+/// must be given it (#180).
+///
+/// `systemd-run` resolves a relative program against its own folder, not the
+/// unit's `--working-directory=`, while the other backends start the program
+/// after changing to `cwd`. So a relative program that contains a slash
+/// (`bin/p`, `./p`) is joined to `cwd` and made absolute, with `cwd` itself
+/// made absolute against this process's folder as `systemd-run` does with
+/// `--working-directory=`. Symlinks are not resolved. A bare name (`python3`)
+/// and an absolute path are returned unchanged; a bare name is still found
+/// through `PATH`.
+pub(crate) fn program_for_unit(program: &Path, cwd: &Path) -> Result<PathBuf> {
+    let has_slash = program.as_os_str().as_encoded_bytes().contains(&b'/');
+    if program.is_absolute() || !has_slash {
+        return Ok(program.to_path_buf());
+    }
+    std::path::absolute(cwd.join(program)).map_err(|e| {
+        TrainError::other(format!(
+            "systemd wrap: resolve {} against {}: {e}",
+            program.display(),
+            cwd.display()
+        ))
+    })
 }
 
 /// [`resolve_mem_knob`], with `u64::MAX` bytes as systemd's `infinity`.
@@ -873,6 +900,33 @@ mod tests {
         ] {
             assert!(wrap(caps.clone()).is_ok(), "{caps:?} refused");
         }
+    }
+
+    #[test]
+    fn a_relative_program_with_a_slash_resolves_against_cwd() {
+        let resolve = |program: &str, cwd: &str| {
+            program_for_unit(Path::new(program), Path::new(cwd)).unwrap()
+        };
+        assert_eq!(
+            resolve("bin/p", "/tmp/job"),
+            PathBuf::from("/tmp/job/bin/p")
+        );
+        assert_eq!(resolve("./p", "/tmp/job"), PathBuf::from("/tmp/job/p"));
+        // `..` is kept and symlinks are not resolved.
+        assert_eq!(
+            resolve("../bin/p", "/tmp/job"),
+            PathBuf::from("/tmp/job/../bin/p")
+        );
+        // A bare name goes through PATH; an absolute path is used as given.
+        assert_eq!(resolve("python3", "/tmp/job"), PathBuf::from("python3"));
+        assert_eq!(
+            resolve("/usr/bin/env", "/tmp/job"),
+            PathBuf::from("/usr/bin/env")
+        );
+        // A relative cwd is absolute against this process's folder, as
+        // `systemd-run` makes `--working-directory=` absolute.
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(resolve("bin/p", "job"), here.join("job/bin/p"));
     }
 
     #[test]

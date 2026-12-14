@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# blut-track (EX-sinks-core) — the tracker SIDECAR. It reads what the engine
+# already writes (run-ledger.jsonl, exp-ledger.jsonl and each job's
+# track/{metrics,params}.jsonl) and mirrors runs to configured trackers
+# (MLflow first), through one custody check. Reached as `blut track` via the
+# ADR 0083 external-subcommand dispatch. No HTTP server, no daemon of its own:
+# `blut-track run` is a foreground poller a user unit may keep.
+#
+# Standalone workspace: the engine never links it, and it links only the
+# blut-types keystone. Its dependencies are blut-notify's set. Its Cargo.lock
+# is audited by scripts/dependency_policy.sh like every other committed one.
+[workspace]
+
+[package]
+name = "blut-track"
+version = "0.4.0-alpha.1"
+edition = "2024"
+rust-version = "1.100"
+authors = ["Brian Lam"]
+license = "AGPL-3.0-or-later"
+description = "BLUT tracker sidecar — mirrors runs to MLflow and other trackers, with fail-closed custody."
+repository = "https://github.com/Quitetall/blut"
+publish = false
+
+[lib]
+name = "blut_track"
+path = "src/lib.rs"
+
+[[bin]]
+name = "blut-track"
+path = "src/main.rs"
+
+[dependencies]
+blut-types = { path = "../blut-types", version = "=0.4.0-alpha.1" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+dirs = "5"
+# The same client blut-notify uses: blocking, rustls, no OpenSSL.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -183,6 +183,16 @@ pub enum PlanError {
         to_stage: String,
         in_kind: String,
     },
+    /// A [`PlanError::KindBreak`] whose expected kind no registered stage
+    /// produces, with the registered kind closest to it (a likely
+    /// misspelling). The graph compilers never return it; a caller with the
+    /// registry wraps the break
+    /// ([`crate::framework::cookbook::Registry::suggest_for_kind_break`]).
+    #[error("{kind_break}; did you mean '{suggestion}'?")]
+    KindBreakSuggestion {
+        kind_break: Box<PlanError>,
+        suggestion: String,
+    },
     /// A merge node has N predecessors but its stage's input kind is not
     /// `tuple<N>` (element kinds are re-verified at decode time, exactly as
     /// the typed `merge` path relies on — this checks arity only).

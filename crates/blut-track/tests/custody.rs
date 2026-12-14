@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! Custody: a clinical, restricted or unparseable tenant never reaches a
+//! remote sink, and is not even linked to one; a loopback sink is allowed.
+#![cfg(unix)]
+
+mod support;
+
+use blut_track::sinks::{Boundary, Custody, DeliverError, deliver};
+use serde_json::json;
+use support::{Fixture, Stub};
+
+/// An off-box URL. TEST-NET-1: nothing is ever there, and custody refuses
+/// before any connection is tried.
+const REMOTE: &str = "http://192.0.2.1:9";
+
+fn config(fx: &Fixture, stub: &Stub) -> blut_track::TrackConfig {
+    fx.config(
+        &[("remote", REMOTE), ("local", &stub.url)],
+        "\n[[track.route]]\nname = \"all\"\nsinks = [\"remote\", \"local\"]\n",
+    )
+}
+
+#[test]
+fn restricted_and_unparseable_tenants_never_reach_a_remote_sink() {
+    let stub = Stub::start();
+    let fx = Fixture::new();
+    for (job, tenant) in [
+        ("J-clinical", "clinical/prod"),
+        ("J-restricted", "Restricted"),
+        ("J-unparseable", "a/b/c"),
+        ("J-spaced", " research"),
+    ] {
+        fx.ledger(&fx.started(job, tenant, json!({})));
+        fx.point(job, 1, 1, json!({"loss": 1.0}));
+    }
+    let mut poller = fx.poller(config(&fx, &stub));
+    let started = std::time::Instant::now();
+    let report = fx.poll(&mut poller);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.refused, 4, "every remote pair refused");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "no connection to the remote sink was tried"
+    );
+    // Loopback is allowed: each run reached the local stub.
+    assert_eq!(stub.lock().runs.len(), 4);
+    // Links name only the local sink.
+    let links = fx.links();
+    assert_eq!(links.len(), 4);
+    assert!(
+        links.iter().all(|l| l.contains("--sink local ")),
+        "{links:?}"
+    );
+    // The refusal is remembered, and polls again stay refused.
+    let report = fx.poll(&mut poller);
+    assert_eq!(report.refused, 4);
+    let state = blut_track::state::State::load(&fx.state).unwrap().unwrap();
+    let refused: Vec<_> = state
+        .entries
+        .values()
+        .filter(|e| e.refused.is_some())
+        .map(|e| (e.sink.as_str(), e.external_id.is_none()))
+        .collect();
+    assert_eq!(refused, vec![("remote", true); 4]);
+}
+
+#[test]
+fn a_research_tenant_passes_custody_for_a_remote_sink() {
+    let fx = Fixture::new();
+    fx.ledger(&fx.started("J", "research", json!({})));
+    let mut poller = fx.poller(fx.config(
+        &[("remote", "http://blut-track-test.invalid")],
+        "\n[[track.route]]\nname = \"all\"\nsinks = [\"remote\"]\n",
+    ));
+    let report = fx.poll(&mut poller);
+    assert_eq!(report.refused, 0);
+    assert_eq!(
+        report.errors.len(),
+        1,
+        "it tried, and the host does not exist"
+    );
+    assert!(!report.errors[0].contains("custody"), "{:?}", report.errors);
+}
+
+/// The chokepoint itself: a refused call never runs.
+#[test]
+fn deliver_refuses_before_the_sink_is_called() {
+    let mut sink =
+        blut_track::sinks::mlflow::MlflowSink::new("remote", REMOTE, None, "blut").unwrap();
+    assert_eq!(blut_track::sinks::Sink::boundary(&sink), Boundary::OffBox);
+    let mut called = false;
+    let result: Result<(), DeliverError> =
+        deliver(&mut sink, &Custody::of_tenant("clinical"), |_, _| {
+            called = true;
+            Ok(())
+        });
+    assert_eq!(result, Err(DeliverError::Refused));
+    assert!(!called);
+    let mut local =
+        blut_track::sinks::mlflow::MlflowSink::new("local", "http://127.0.0.1:1", None, "blut")
+            .unwrap();
+    let result: Result<(), DeliverError> =
+        deliver(&mut local, &Custody::of_tenant("clinical"), |_, _| {
+            called = true;
+            Ok(())
+        });
+    assert_eq!(result, Ok(()));
+    assert!(called, "loopback is allowed");
+}

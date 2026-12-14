@@ -1544,11 +1544,158 @@ result as before (GOLD `ledger_compare_v1.json`).
 
 ### EX-arms: arms
 
-To be written by EX-arms.
+`exp::arms` resolves an arm, `exp::parent` finds what it starts from and
+`exp::diff` says what differs. `blut exp arm new|list|show|diff|check|kill|park|
+revive|rebase` (hidden) are their verbs.
+
+**Parents.** `[parent] reference` is one of:
+
+| Reference | Arguments |
+|---|---|
+| `@champion`, `@<alias>` | The checkpoint's origin job (`model_registry::origins`): its `recipe.json` (`source_args`, else `args`). When the origin names an arm of this experiment, that arm's `ArmCreated.resolved`, which also holds a script's declaration and code. A script job without an arm record falls back to `[target]`, with a warning |
+| `job:<id>` | The job's `recipe.json`. An HPO job (`hpo.json`) needs `job:<id>:<trial>`: the record holds the base arguments, and the trial's overlay is laid over them. `:<trial>` on a plain job is an error |
+| `arm:<name>` | The arm's newest registration, else its file, resolved the same way. A loop is an error that names it (`x -> y -> x`) |
+| `defaults` | The recipe's default arguments (`Registry::prefill_args`), or the script target |
+
+The trial keys are removed first. `champion_seq` records the champion's trail row
+then. Resolution fails closed: no champion names `exp champion set <exp>
+job:<id>`; a champion with no origin, set by bare hash, says `set the champion by
+job:<id> so its config is known`; a champion moved outside `blut exp` (D2) names
+`exp champion rescore` and `exp rollback`.
+
+**Checks** (`arms::resolve`, shared by `arm new`, `arm check` and `exp submit`),
+all collected:
+
+1. a valid arm name that is not the engine's (`champion`, `champion-*`), and a
+   hypothesis;
+2. the parent resolves. When the file recorded a champion generation or a parent
+   fingerprint that differs now, that is a warning naming `arm rebase`;
+3. to 5. `config::overlay::apply_arm` with `allow_open_paths`: overrides parse,
+   no trial, fixed or locked key is touched, unknown paths are errors with a
+   did-you-mean, open paths are listed in `unchecked`. A script arm, or an arm of
+   a script, goes through `target::resolve` instead (SA-script), with target id
+   `node` and trial key `seed`;
+6. the arguments a trial would get (the first seed, a run name) pass
+   `validate_args_deep`, then `validate_args_against_schema`;
+7. the recipe compiles with them; `--resolve` resolves `dataset://` and
+   `model://` handles first;
+8. identity, by config fingerprint:
+   - the parent's own config is refused unless `--control` (or `control = true`).
+     A parent without an arm record is fingerprinted as an arm that changes
+     nothing, so `lr=0.01` on a champion trained with `lr=0.01` is its config;
+   - the config of another open or parked arm is refused, naming it: looks are
+     counted per config (D14), so a copy would not reset them;
+   - a config whose arm was killed by hand, or rejected by a config-level verdict
+     (the disposition's `reference`), is refused unless `--revive WHY`. A reject
+     on one checkpoint only warns (D6). A parked config warns;
+9. the experiment's recipe is in this binary, else a named error.
+
+**The engine's arms.** `arms::resolve_replicate` builds `champion-r-<fp12>`
+(`replicate_arm_name` of the champion's config fingerprint): parent `@champion`,
+no changes, control. A script champion is resolved with `Freeze::Parent`. It
+skips the identity checks, so it is never refused as the champion's own config
+or as a copy of itself; a new champion config gets a new name. A champion without
+an origin cannot be replicated. `arms::resolve_bootstrap` builds `champion-0`
+(parent `defaults`, control) for `exp champion set --train`. Both return the arm
+file they would have (`EngineArm {spec, resolved}`). No person can create a
+`champion` name: `arm new`, `rebase --as` and the arm file reader refuse it.
+
+**`arm new`** writes `arms/<arm>.toml` with `create_new`, so of two writers of
+one name exactly one succeeds. `--set k=v` goes to `[set]`, typed by the
+recipe's schema (a string argument keeps the text); `--set +k=v`, `--set ~k` and
+`--override` go to `overrides`. `--seeds N` or `--seed-list A,B`, `--tag`,
+`--control`, `--revive WHY`, `--from REF` (default `@champion`), `--resolve`,
+`--dry-run` and `--json`. The author is `$BLUT_ACTOR`, else `$USER`; `--author
+ID` names another person; `--agent ID` or `$BLUT_AGENT_ID` makes it an agent's,
+on behalf of the user. The file records the parent as resolved (model, job,
+fingerprint, champion generation), which is how staleness is noticed later, and
+it is read back with `spec::parse_arm` before it is written. `--script FILE` or
+`-- PROGRAM ARGS` add a `[script]` table from `scaffold::from_script` or
+`from_command`; under a script parent only what differs is written. After
+writing a script arm, `arm new` runs `preflight::run` (a GPU wait of 60 s;
+`--no-gpu`, `--run-secs N`, `--no-preflight`). A failed preflight leaves the
+file, ends with `then: blut exp arm check <exp> <arm>` and exits 1. `--dry-run
+--json` prints `blut.arm-new/v1`: the file's path and text and the resolved arm.
+
+**Lifecycle.** `arms::created_record` is what `exp submit` appends at the first
+enqueue. A file is editable until one of its trials is queued or live, or has a
+scorecard: before that a changed file is the next revision (`ArmCreated.revision`),
+so a crashed script can be fixed under its name; after that it is refused with
+`blut exp arm rebase <exp> <arm>`, which writes `<arm>-r2` (then `-r3`, …, or
+`--as NAME`) from the same changes against the parent as it is now. `kill`, `park`
+and `revive` need `--reason`; on an arm that has only a file they append its
+`ArmCreated` first and then the `ArmDisposition`, under one ledger lock.
+Reviving an open arm is refused.
+
+**Views.** `arm list` shows every arm with a file or a registration: state
+(`draft`, `open`, `killed`, `parked`, `rejected`, `withdrawn`), revision,
+parent, config, and a `*` when the champion moved since the arm was written.
+`arm show` adds the deltas, the rows that differ from `@champion` (drift where
+nobody asked for them) and, for a submitted script arm whose script changed
+since, `<file> changed since <arm> was submitted` with the command for a new arm.
+`arm diff` lists the deltas, the champion rows, the code delta
+(`snapshot::code::diff`) and the data and package changes (`target::changed`).
+`arm check` exits 0 when the arm passes, 2 when a check refuses it and 1 when its
+preflight fails.
+
+**Not yet.** Until SA-script lands, `target::resolve` and the scaffold are stubs,
+so every script arm and `--script` stop with their "not implemented" error; the
+preflight call is tested with a resolver and a preflight of the test's own.
 
 ### EX-track-store: built-in tracker
 
-To be written by EX-track-store.
+The engine reads every line a command or node stage prints, on stdout and on
+stderr, through `MetricSink::feed_line` (S4-env's pump calls it once per complete
+line) and keeps what CONTRACT.md §9 says to keep.
+
+**Where a line goes.** A control line or a `BLUT_METRIC` line still goes out as a
+`StageStep`, as written, so `status.jsonl`, `blut log`, the HPO reader, KillOnNaN
+and the TUI see what they saw; it is also recorded as a metric point when it has
+values. A progress bar (`42/100 [..`) goes out as `StageStep {step, total}`, at
+most once a second per node, and is not recorded: it is progress, so a script
+whose only output is a tqdm bar has progress and a time estimate and no track
+file. `BLUT_PARAMS`, `BLUT_SUMMARY` and `BLUT_IDENTITY` lines are recorded;
+`BLUT_ERROR` is returned to the stage; anything else is output.
+
+**The store.** One writer per job, on a thread of its own, started beside the
+status writer and joined with it before the launcher reads the job.
+`track/metrics.jsonl` holds metric points, summaries and the gap line;
+`track/params.jsonl` holds params and identity. Nothing exists until the first
+record, so the shims' bare `blut run` builds get no `track/` directory. Lines
+reach the thread through a bounded channel of 8192 records; a full channel
+blocks the stage's output pump and so the trainer's stdout, and nothing is
+dropped, while the status broadcast stays lossy. `seq` is assigned in file
+order, continues from the file's last point on `plan resume`, and points carry
+`attempt` from 2. A torn last line from a crash is ended before appending.
+`BLUT_TRACK_MAX_MB` (2048) caps both files; the records past it are counted, and
+one `gap` line with the count is written when the job ends.
+
+**Variables.** Each node's processes get the launch's variables (EX-FND,
+EX-runrec), then `BLUT_TRACK=1`, `BLUT_NODE_IDX`, `BLUT_STAGE_NAME` and
+`BLUT_RUN_DIR` (the attempt directory). The engine's keys win over the node's
+`env` and `env_pass`.
+
+**Parameters.** When the store is created, the engine first writes one
+`origin: engine` record per plan node, but only for a run: a job with a
+`trial.json`, or whose `BLUT_RUN_UID` has a `RunStarted` (`recipe run`, `plan
+run`, `hpo run`, a trial's train job). A bare `blut run` and a preflight
+(`BLUT_SMOKE=1`) get none. Keys are `<stage>.<dotted>` plus `blut.recipe` and
+`blut.class`. For `node` and `node_gpu` they are `node.args.*` (the program's own
+arguments), `node.code` and `node.env` (the snapshot ids). Every other stage's
+arguments are recorded without `env` and `env_pass`, so no variable's value is
+ever stored.
+
+**Index.** `fold_metrics_at` reads a node's points from the track file when it
+has any, and only the other nodes from `status.jsonl`, whose early steps a long
+run rotates away. `wall_unix` is `at_ms / 1000`. The x axis is `step`; a point
+without one (an epoch's validation) goes at the node's latest step, else at its
+epoch, else at a per-node counter, so epoch 3 is never plotted at step 3, and a
+point's epoch is stored under its own metric, `epoch`, which is never a
+headline. `ingest_job` adds the track file's params to the additive `params`
+table and each node's stage to `node_stages`; `metric_series_stage` and
+`final_metrics_stage` filter by stage. `SCHEMA_VERSION` and `user_version`
+stay 5. `summary_values` (the last finite value per summary key) feeds
+EX-runrec's `RunEnded.metrics`.
 
 ### EX-model-cli: model commands
 
@@ -1855,7 +2002,51 @@ fetches to the same origin.
 
 ### EX-sdk-track: SDK tracking
 
-To be written by EX-sdk-track.
+`blut_sdk.track` is a clean-room subset of the wandb calls a training script
+makes, standard library only (`dependencies = []`), so a script switches with
+`import blut_sdk.track as wandb`. It opens no socket and starts no thread.
+
+**Under BLUT** (`BLUT_TRACK=1`) each call prints one CONTRACT.md §9 line on the
+process's real stdout (`sys.__stdout__`), in one write, flushed, and the engine
+records it (EX-track-store). `init` prints `BLUT_CONTRACT 1` and the config as
+`BLUT_PARAMS`; `Run.id` is `BLUT_JOB_ID`, which a resume does not change (D12), and
+`Run.dir` is `BLUT_RUN_DIR`. What each call of §12's reference script prints is
+pinned by that golden.
+
+**Standalone** (D20) the SDK writes the records the engine would have made of
+those lines (§11) to `<dir or ./blut-runs>/<uid>/track/metrics.jsonl` and
+`params.jsonl`, with `source` and `origin` `sdk`, node 0 and stage `job_type`
+(else `main`). `uid` is the nanosecond clock in hex and 8 random hex digits, so
+two runs started in the same second differ. With `id` the run is `<dir>/<id>`
+and continues its `seq` and step; `resume="must"` needs it to exist and
+`"never"` needs it not to. A torn last line is ended before appending.
+
+**Values.** Nested dicts are flattened with `/`. Booleans and `None` are dropped;
+a value that is not finite becomes `"nan"`, `"inf"` or `"-inf"`; anything else
+that is not a number (an image, a table, a string) is skipped with one
+`TrackWarning` per key. `step`, `epoch` and `total` are integer coordinates,
+`kind` and `phase` string labels. `log` without `step` goes at the run's next
+step (from 0); `commit=False` holds values until the step is committed; an
+explicit step at or below the last committed one is warned about and dropped.
+Only rank 0 (`RANK` unset or `0`) records, and `mode="disabled"` records
+nothing; both return a working run whose config and summary still hold values.
+
+**Summary and identity.** `run.summary` is printed once, as `BLUT_SUMMARY`, at
+`finish` or at exit. It holds what the program set, plus, for a `define_metric`
+with `summary`, that aggregate of the matching metrics' finite values; the
+program's own value wins. `identity(**f)` prints the run ledger's keys and drops
+any other with a warning. `define_metric`'s `step_metric` and `goal` are kept on
+the definition and change nothing recorded.
+
+**Parity.** `sdk/src/blut_sdk/tests/fixtures/track_stream_v1.jsonl` is a verbatim
+copy of `tests/contract/track_stream_v1.golden.jsonl`. `python -m
+blut_sdk.tests.parity` (the sdk-parity job) checks, from a checkout, that the copy
+equals the engine file and that its embedded reference script is §12's, then
+runs the script under `BLUT_TRACK=1` and compares stdout byte for byte, and
+checks that a planted non-monotonic step changes it. `sdk/tests/test_track.py`
+also checks that a standalone run of the script writes
+`track_stream_v1.expected.jsonl`'s records, field order included, with the
+§11 SDK differences.
 
 ### EX-driver: trial driver
 
@@ -1867,7 +2058,60 @@ To be written by EX-sweep.
 
 ### EX-sinks-core: tracker sidecar
 
-To be written by EX-sinks-core.
+`crates/blut-track` mirrors runs to trackers; user documentation is
+docs/TRACKING.md. It is a standalone workspace like `blut-gha`: it links only
+`blut-types`, its dependencies are `blut-notify`'s set, it is not published,
+and the engine never links it. It is reached as `blut track` through the ADR
+0083 dispatch.
+
+**Sources.** `run-ledger.jsonl` (`run_started`, `run_ended`) through private
+serde structs that ignore unknown fields; the `tracker_linked` lines of
+`exp-ledger.jsonl`; each job's `track/params.jsonl` and `track/metrics.jsonl`,
+read in whole lines from a byte cursor. Attempts fold under their root run:
+`parent_run_uid`, else `run_uid`, which is the job id (D12).
+
+**State.** `track-state.json` under `$XDG_STATE_HOME/blut-track`, mode 0600,
+written atomically after every accepted batch, keyed by (root run, sink): the
+tracker run id, whether the link is recorded, a byte cursor per track file, the
+last `seq` delivered, the param keys sent, the attempt whose end closed it, and
+a custody refusal. A new state mirrors only runs that start after it
+(`since_unix`); `sync --run` and `sync --all` reach older ones. One poller at a
+time (`track.lock`).
+
+**A poll**, per (root run, sink):
+
+1. route: `RunStarted.track.mirror` when it names sinks, else every matching
+   `[[track.route]]`;
+2. open idempotently: the state's id, else the `tracker_linked` record, else
+   `runs/search` on the tag `blut.run_uid`, else `runs/create` with the run's
+   tags. The first time a process touches an entry it reads the run back
+   (`runs/get`): the latest step per key, the params set and the `blut.seq` tag;
+3. record the link: `blut exp link --run-uid … --root-run-uid … --sink …
+   --sink-kind … --external-id … --tenant … [--url …] [--experiment …] --json`.
+   Nothing is sent until it succeeds;
+4. a later attempt of a closed run sets it `RUNNING` again and tags
+   `blut.attempt_run_uid`;
+5. send params (each key once), then identity tags and metric values, in
+   batches within the sink's limits (MLflow: 1000 metrics, 100 params, 100
+   tags, 1000 in all). Each metric batch carries `blut.seq`, the last whole
+   line in it. A line at or below the tracker's `blut.seq` is skipped, and so
+   is a value at or below the tracker's latest step for its key;
+6. move the cursor only after the sink accepted the batch;
+7. once the latest attempt has `run_ended` and both files are read to the end,
+   set the final status (`completed` is `FINISHED`, `killed` is `KILLED`,
+   anything else `FAILED`).
+
+**Custody.** `sinks::deliver` is the one chokepoint: every `Sink` method takes a
+`Cleared` token that only `deliver` makes, after `custody_allows_off_box` for an
+off-box sink. A sink is local only for a loopback address. A tenant that does
+not parse, or is not in canonical form, is restricted. A refused (run, sink) is
+neither opened nor linked, and is not tried again.
+
+**`blut exp link`** (engine, hidden): appends `TrackerLinked` under the ledger
+lock (`ExpLedger::update`). The same (tenant, root run, sink, external id) is a
+no-op, so a resumed attempt does not add a line; another external id for the
+same (tenant, root run, sink) is refused (exit 1). Bad names are usage errors
+(exit 2). `--json` prints `{"appended": bool, "link": {...}}`.
 
 ### EX-submit: submit
 
@@ -1875,7 +2119,59 @@ To be written by EX-submit.
 
 ### EX-sinks-py: W&B and Trackio
 
-To be written by EX-sinks-py.
+Both trackers are Python libraries, so `blut-track` drives them through a
+Python bridge (`crates/blut-track/src/bridge/blut_track_bridge.py`, embedded
+with `include_str!` and run as `python -u -c`). User documentation is
+docs/TRACKING.md.
+
+**One child per sink**, started at the sink's first request with the
+interpreter the sink names (`python`, default `python3`). They speak JSON lines
+over the child's stdin and a private copy of its stdout (library output goes to
+`<state>/bridge/<sink>/bridge.log`): `hello` (kind, settings; imports the
+library), `open`, `floor`, `send`, `status`. A child that exits, breaks the
+pipe or does not answer within `timeout_secs` is killed and started again, and
+the request is tried once more. An error reply names the operation and an
+exception's class, never a request value or an exception message.
+
+**Records.** The bridge keeps one record per run in `<state>/bridge/<sink>/`:
+how it was opened, the `blut.seq` of the last whole line sent, the latest step
+per key, the last `seq` logged per key and the param keys. It is rewritten
+after each library `log` call and before each reply. `floor` answers from it,
+so the sidecar's crash recovery (§EX-sinks-core) works as for MLflow, and a
+child that dies in the middle of a `send` skips, when it gets the send again,
+every (key, `seq`) it already logged.
+
+**Credentials** reach the child only in its environment, resolved from the
+sink's `SecretRef`s when it starts: `api_key` as `WANDB_API_KEY`, `token` as
+`HF_TOKEN`, `write_token` as `BLUT_TRACKIO_WRITE_TOKEN` (the bridge appends it
+to `server_url` itself). The child never inherits `TRACKIO_SPACE_ID`,
+`TRACKIO_SERVER_URL` or `WANDB_MODE`, which would send a local sink off-box;
+`WANDB_MODE` is always `offline`.
+
+**W&B.** The run id is `blut-<root run uid>` (the job id), so a resumed attempt
+continues the same run. `wandb.init(project, entity, id, name = root run uid,
+group = experiment (else [track] group), job_type = arm, tags = [track] tags,
+config = the blut.* tags, mode = "offline", dir, resume = "allow", reinit =
+"create_new")`. Each metric line is one `log(values + {blut/step,
+blut/epoch}, step = seq)`; `seq` is the engine's per-run line counter, so the
+W&B step always increases. Params, and later tags, go to `config`; summary
+values go to `run.summary`. Closing sets `summary["blut/outcome"]` and calls
+`finish(exit_code = 0 or 1)`. The sink is local; with `sync = "on-finish"` the
+bridge runs `python -m wandb sync <run folders>` after each `finish`, and the
+sink is off-box. Each process that opens a run writes its own
+`offline-run-<time>-<id>` folder, so `on-finish` syncs every folder of that
+run (and only those).
+
+**Trackio.** `trackio.init(project, name = root run uid, group, config,
+resume = "allow")`, deferred to the first metric value so that params are in
+`config`; `log(values + {blut/step, blut/epoch}, step = seq)` when the installed
+Trackio's `log` takes `step` (the bridge checks the signature), else without
+it; `finish` on close. `dir` is `TRACKIO_DIR`. A `server_url` or a `space_id`
+makes the sink off-box.
+
+**Custody** is the same `deliver` check as every sink: a clinical, restricted
+or unparseable tenant never opens a run in an off-box W&B or Trackio sink, and
+is not linked to one.
 
 ### EX-sdk-exp: SDK experiments
 
@@ -1883,15 +2179,226 @@ To be written by EX-sdk-exp.
 
 ### CF-manifest: the manifest
 
-To be written by CF-manifest.
+`blut-cookbook.toml` v0.1 is specified in [COOKBOOK_FORMAT.md](COOKBOOK_FORMAT.md):
+its keys, the placeholders, what a program gets and gives, the standalone rule,
+the known limits and the versioning rule. Three modules implement it, and each is
+the only implementation of its rules:
+
+- `cookbooks::manifest` reads the file and checks a node's declaration, for a
+  cookbook, a `[target]` and a `[script]` alike (`validate_node` with
+  `DeclSite::Cookbook` or `DeclSite::Experiment`; only the second accepts an
+  absolute or `~/` data path). Every problem is reported at once, with its line.
+  Reading runs nothing: no git, no interpreter, nothing from the folder.
+- `cookbooks::argv` makes a node's command line. A value is always one argument
+  and nothing passes through a shell. A bool that is false, defaults to true and
+  has no `off` flag is an error naming the argument, never dropped. A program
+  with a slash is made absolute inside the copy, so the line names one file
+  whatever folder starts it (`systemd-run` resolves a relative program against
+  its own folder, #180).
+- `cookbooks::schema::args_schema` gives the declared arguments as an args
+  schema in the `$ref` and `definitions` shape, so `--set`, `registry export` and
+  the args editor check them as they check a compiled recipe's.
 
 ### SA-snapshot: snapshots
 
-To be written by SA-snapshot.
+`snapshot::*` is the one path that reads a project folder into the store
+(`paths::code_store_dir()`, `$BLUT_CODE_DIR`, else `<data dir>/code`, mode
+0700). The store is never under a cache folder, so a cache insert that writes
+through to `BLUT_REMOTE_CACHE` can never carry source code off the machine.
+Environments are recorded and checked, not frozen.
+
+**Code.** `code::take(root, rules)` copies what git would show: tracked files,
+uncommitted edits and new files, nothing ignored. Git runs as
+`git -c core.fsmonitor=false -c core.hooksPath=/dev/null ls-files -z`, once with
+`--cached` and once with `--others --exclude-standard`, with
+`GIT_OPTIONAL_LOCKS=0`, no `GIT_*` variable of the caller, stdin closed and a
+30 s limit, so a repository's fsmonitor program never runs and the index is
+not written. Deleted files are skipped; a submodule is listed the same way
+inside it; another repository inside the project is refused by name. Outside
+git the folder is walked, skipping `.git`, `.venv`, `venv`, `node_modules`,
+`__pycache__` and `*.pyc`.
+
+- Left out by default: a folder holding `experiment.toml`, `*.md`, `*.ipynb`.
+  Declared data is pinned, not copied: the caller passes its paths in
+  `exclude`.
+- `include` adds ignored files and exempts them from the excludes, the secret
+  rule and the 16 MiB limit (up to 1 GiB). `only` takes exactly the matching
+  files. Patterns: a name without `/` matches at any depth, `*` and `?` stay in
+  one name, `**` crosses folders, a matched folder covers everything in it.
+- Compiled modules (`*.so`, `*.pyd`, `*.dylib`) that Python can import from an
+  `import_roots` folder are copied although git ignores them: those in the
+  folder itself and in packages below it (folders with an `__init__.py`), so
+  build outputs and environments are not.
+- Limits: 16 MiB a file, 256 MiB in total; the error names the five largest
+  files and the `exclude = [...]` line to add.
+- Secrets: an untracked `.env*`, `*.pem`, `*.key`, `id_*` without an extension,
+  `.netrc`, `credentials*.json`, or a file whose head has a PEM private-key line
+  is refused; a tracked one is a warning.
+- A link inside the root is stored as a link; one that leaves it is refused,
+  with the hint to list the path in `data`.
+
+Each file is hashed while it is copied into a temporary folder beside the
+store, then its size and modification time are compared with the source: a
+change is retried once, then refused, naming the file. The id is
+`CodeSnapshot::content_id` of the files; modes are 0644 or 0755. The store holds
+`<hex>/manifest.json` and a read-only `<hex>/tree/`; equal content reuses the
+folder. `CodeSnapshot.origin` holds the commit, branch and dirty flag, for
+display. `code::remote(root)` gives the `origin` remote without credentials,
+for display; CodeOrigin has no field for it.
+
+`open(id)` checks the manifest against the id. `materialize(id, dest)` writes
+into an empty folder with `std::fs::copy` (which shares blocks where the
+filesystem can), then reads each file back against its SHA-256. `diff(a, b)`
+gives added, removed and changed files; a changed text file counts lines added
+and removed, and for a file that is not UTF-8 text `plus` and `minus` are its
+new and old sizes in bytes. `prune_unprotected(keep, older_than)` removes
+snapshots outside `keep` whose manifest was not used (taken, opened or
+materialized) for `older_than`, and leftovers of interrupted copies.
+
+**Environment.** `env::probe(python, root, allow_editable)` runs
+`python -I -c <probe_env.py>` once, with a clean environment, from an empty
+folder, for at most 30 s. The probe uses only `importlib.metadata`, `sys`,
+`sysconfig`, `json`, `re` and `ast`; it imports no package and does not call
+pip. It reports the Python version, the platform tag, and each distribution's
+name (PEP 503 form), version, `direct_url.json`, whether it is editable, and an
+editable package's import folders, from its `.pth` lines or from the `MAPPING`
+in setuptools' `__editable___*_finder.py` (read with `ast.literal_eval`).
+
+- An editable package whose folders lie outside the project is refused unless
+  `allow_editable` names it; then a digest of its files is its
+  `PackageRef.source`.
+- A package installed from a local path as a copy (`file://` and not editable,
+  or editable without a `.pth` or finder) gets as `source` a digest of the
+  sizes and SHA-256 values of its RECORD files, recomputed from the files, so a
+  rebuild at the same version is another environment.
+- Records go to `<store>/env/<hex>.json`. `python_paths` lists every interpreter
+  probed with this id, as given (a venv's `bin/python` is not resolved through
+  its link); `interpreter(id)` returns one that still exists. `lock_sha256` is
+  the first of `uv.lock`, `pylock.toml`, `poetry.lock`, `pdm.lock` and
+  `Pipfile.lock` in the root.
+
+`import_roots(env, root)` is `.`, `src` when it exists, then the editable
+folders inside the root, relative to it, in package order. They go on
+PYTHONPATH in that order; with `.` and `src` alone, a nested editable package
+still comes from the live tree.
+
+`verify(id)` probes again. `changed` holds a package that has another version
+(`torch 2.9.0 -> 2.10.0`), other files at the same version
+(`eps 0.1.0 -> 0.1.0 (its files changed)`) or is gone
+(`gamma 0.3.0 -> (removed)`), and a changed Python or platform; `added` holds new
+packages. Callers refuse only for `changed`.
+
+`lock_differences(env, lock)` reads `uv.lock` as TOML and lists installed
+packages whose version is none of the locked versions of that name. Packages
+missing from either side are ignored; other lock files give nothing. No `uv`
+process runs. It is information, never an error.
+
+The probe runs with BLUT's process limits (30 s, a clean environment) but not
+inside the host's containment backend: it is one short interpreter start that
+imports nothing.
+
+**Data.** `data::pin(root, path)` takes a path relative to the root, absolute,
+or starting with `~/` (kept expanded). A file's digest is its SHA-256; a
+folder's is the SHA-256 of `<path>\t<sha256>\n` per file, sorted by path, links
+to folders not followed. Digests are cached in `<store>/data.json` by path,
+size, modification time in nanoseconds and inode, so an unchanged file is not
+read again; hashing more than 1 GiB prints progress. `locate(root, pin)`
+rehashes when the stat changed and fails as
+`data/train.npz changed since this arm was submitted`.
+
+**Reading a script.** `script::read(python, file)` runs `read_script.py` as
+`python -I -c`, from an empty folder; it parses with `ast` and never imports or
+runs the file.
+
+- `args`: literal `add_argument` calls with name, type, default, choices and
+  help. `store_true`, `store_false` and `BooleanOptionalAction` are `bool` (the
+  last two with `off`); `nargs` `*`, `+` or a number is `list`. `--seed`, the
+  output folder (`out`, `output`, `out_dir`, `output_dir`, `outdir`,
+  `save_dir`) and arguments whose default names an existing path are not in
+  `args`: the last are in `path_args`, and all are in `flags`, which lists every
+  option as written.
+- `unreadable`: positionals, `append`, `count` and other actions, computed
+  defaults, a non-text default without `type=`, with the line.
+- `functions` (top level), `main_guard`, `mentions_seed`, `path_literals`
+  (other strings naming an existing path, docstrings aside) and `fetches`
+  (`load_dataset`, `from_pretrained`, `hf_hub_download`, `snapshot_download`,
+  `urlretrieve`, and any call with `download=True`). Relative paths are taken
+  from the script's folder.
+
+`script::import_closure(python, root, file, roots)` follows absolute and
+relative imports at any depth of a file, through the import folders, to files
+inside the project: each module, the `__init__.py` of its parent packages and
+compiled modules. Imports under a top-level `__main__` guard are left out, so
+the closure of DESIGN.md's `score.py` is `score.py` alone. `importlib` calls
+are not followed.
+
+The tests are unit tests beside the module (`src/snapshot/*/tests.rs`), since
+`snapshot` is crate-private, and `tools/test_read_script.py`. The embedded
+Python is Apache-2.0, stdlib-only, and runs on Python 3.10 or newer.
 
 ### SA-node: node stages
 
-To be written by SA-node.
+A node of a cookbook or a script runs as one of two stages, `node` (CPU) and
+`node_gpu` (`gpus.max(1)` GPUs), whose args are the node's `NodeArgs` (D16).
+Both call `commands::stage::run_command`, the function that starts a command
+node's process: one way to start a process, one clean environment, one log
+layout (`logs/<n>-<stage>/attempt-<k>/`). The module docs of
+`commands::node::stage` list the steps of an attempt; in short:
+
+- **Refused before anything runs.** A placeholder id (`unfrozen:`, from
+  `plan check`), a code snapshot that is not on this machine, a data file whose
+  digest changed (naming the file), an unknown scoring helper (naming its
+  digest: "built by another build"), and, for a training node, an environment
+  whose packages changed since it was recorded. For a scoring node a changed
+  package is a warning; a new package is a warning for both.
+- **The copy.** `work/` is a fresh copy of the code snapshot, so an edit after
+  lowering changes nothing. Relative data is linked in at its own path from the
+  project the node came from (the installed cookbook's source, or the
+  experiment's folder); absolute data is only checked. A scoring node gets the
+  helper at `work/.blut/blut_score.py` (`{helper}`) and the model's code in
+  `model_code/` (`{model_code}`).
+- **The command line** is `cookbooks::argv::render` with the node's declared
+  arguments: those of `blut-cookbook.toml` in the copy, else those the
+  experiment ledger recorded for the arm's script, else ones derived from the
+  values (where a false bool under `{args}` is refused, because it has no
+  `off` flag).
+- **The environment** is a command node's, plus the interpreter's `bin` first
+  on `PATH`, `VIRTUAL_ENV`, `PYTHONPATH` = the node's import folders inside the
+  copy, `PYTHONDONTWRITEBYTECODE=1` and `PYTHONUNBUFFERED=1`, `BLUT_OUT_DIR`,
+  `BLUT_SEED` and, in a smoke run, `BLUT_SMOKE=1`. These win over `env_pass`.
+  The CPU stage sets `CUDA_VISIBLE_DEVICES=""`. A training node (no `smoke`,
+  no `model`) gets the checkpoint slot, so a retry resumes.
+- **A smoke run** of a Python node also gets `watch_opens.py` as the
+  `sitecustomize` of a folder first on `PYTHONPATH`, with `BLUT_OPENS` =
+  `<stage dir>/opens`: every file opened for reading, in any process, NUL
+  separated. It then imports the next `sitecustomize` on the path. A real run
+  never gets it, and a smoke run is never cached.
+- **Outputs.** `from` outputs are moved into `out/`. Every declared output must
+  exist and not be empty; a missing one is an input error (never retried)
+  that lists up to five files the program wrote elsewhere. A link out of
+  `out/` is refused. A process the kernel killed for memory is
+  `OutOfMemory`; any other exit code is the command's, as `exit_code` reads it.
+
+The output is a `NodeOutput` (kind `node.output`): the directory `out/`, its
+outputs by name and `ContentHash::hash_dir(out)`. `out/blut-node.json`
+(`NodeOutputFile`) says what made it. It names no job, attempt or log, so equal
+bytes give one `ArtifactContentId` whichever job or attempt wrote them, and the
+artifact store captures and restores it like any directory artifact. Its
+placement is `Restricted`: a node never runs on another host, and an `ssh:`
+launch is refused. The cache key covers the whole `NodeArgs`
+(`tests/goldens/node_cache_keys_v1.txt`: seed, code, environment, data,
+import folders and each argument move it) and the `env_pass` variables.
+
+`node_to_eval_report` turns a node's `blut.items` output into an `eval.report`
+with a scorecard block, and is the only place that does. Each line is
+`{"id", "scores", "cluster"?, "weight"?}`; a line without `id` holds whole-set
+numbers (`opaque` metrics) and may name the weighted metrics (`"weighted"`) and
+the cluster field (`"cluster_field"`). Items are sorted by id and written as
+canonical `blut.items/v1` lines; a duplicate id fails. Python's `NaN` is
+`null` (attempted, not scorable); an infinite item score is refused. A metric's
+value is the mean of its items, or the weighted mean when the items carry
+weights. The recipe `node` runs one node, followed by `node_to_eval_report`
+when its only output is of kind `blut.items`.
 
 ### SA-script: script arms
 
@@ -1899,11 +2406,170 @@ To be written by SA-script.
 
 ### SA-score: script suites
 
-To be written by SA-score.
+`[suite] score = "score.py:score"` makes a function in the project the suite.
+The arm supplies the loader and the suite supplies the scoring, so one suite
+compares a script arm with a recipe champion (`exp::script_suite`).
+
+**What is frozen (`pins`).** The code snapshot holds exactly `score.py`, every
+project file it imports (at any depth of the file, inside functions too, but
+not under the `__main__` guard: the line that lets you run `score.py` alone
+must not make `train.py` part of the suite), the files of `[suite] files`, and
+the file of `[suite] loader` with what it imports. Not the whole project: an
+edit of a train script would otherwise change the suite hash and make the
+champion's score stale. The imports are read by `snapshot::script` with the
+suite's interpreter (`[suite] python`, else `[target] python`, else the
+project's `.venv`, else `python3`) under `-I`; nothing runs. The import folders
+are `.` and, when it exists, `src`; `pythonpath` is those that hold the frozen
+files. `[suite] data` is pinned by digest, absolute paths included. `helper` is
+the SHA-256 of the scoring helper. `script_suite::files_of` lists the frozen
+files for the preflight to print. The suite hash covers exactly these pins and
+`[suite] args`, never an arm's loader, code or environment, or no two models
+could be compared.
+
+**The node that scores a checkpoint (`eval_args`).** Id
+`exp-<experiment>.score`, code = the suite's snapshot, the checkpoint the input
+`model` pinned by digest (`model_path` of its location), one output `items`
+(`items.jsonl`, kind `blut.items`), the suite's data, and `model` = the code
+that rebuilds it:
+
+- the loader of the checkpoint's own `blut-node.json` with that node's code
+  and import folders, else `[suite] loader` with the suite's. Neither is one
+  error that names both fixes;
+- the environment the checkpoint's `blut-node.json` records. A checkpoint
+  without one, as a recipe writes, is scored with `[suite] python`, else
+  `[target] python`, whose environment is recorded when the plan is made;
+  neither is an error that names the key;
+- GPUs from `[suite] needs`, else the experiment's or the target's needs;
+- with a smoke run, its `max_items` as `--max-items`.
+
+Cookbook and recipe suites (`name`, `recipe`) are unchanged.
+
+**The scoring helper** (`src/exp/blut_score.py`, stdlib only, Python 3.10 or
+newer, Apache-2.0) is embedded in the binary and written into the node's copy
+as `.blut/blut_score.py`; it is never installed, and the person's code never
+imports it. `helper_source(sha)` gives it only for this binary's own digest; a
+plan made by another build is refused before it runs. It runs in the model's
+interpreter:
+
+```text
+python .blut/blut_score.py --score score.py:score --suite . --suite-path . \
+    --loader train_v2.py:load_model --code {model_code} --code-path . \
+    --model {in.model} --out {out.items} [--max-items N] [--args JSON]
+```
+
+1. The suite's folders go first on `sys.path`, and `score.py` is loaded by its
+   path under a private module name. The arm's folders go next, and the
+   loader's file is loaded by its path under another, so two arms that both
+   have a `train.py` never meet.
+2. `builtins.__import__` and `importlib.import_module` are wrapped before
+   anything is loaded. An import made by a suite file that resolves into the
+   arm's code stops the run, whenever it happens (inside `score()` too):
+   `score.py imports metrics, which is not part of the suite. Add it: [suite]
+   files = ["metrics.py"]`. An import made by an arm file that gets a suite
+   file of the same relative path as one of the arm's own, with other bytes,
+   stops it too: `the suite and the arm both have util.py with different
+   contents; rename one`. The arm may import its own files at any time,
+   `forward()` included. A crossing is recorded, so a `try`/`except` in user
+   code cannot hide it.
+3. `model = load_model(path)`. When torch is loaded and sees a CUDA device the
+   model is moved there; then `score(model, device)`, or
+   `score(model, device, **args)` with `[suite] args`. `load_model` returns
+   something that accepts the suite's inputs as they are, so scaling belongs
+   inside the model.
+4. `score()` yields `(item id, {metric: number})`, one raw `blut.items` line
+   each, or returns a dictionary of whole-set numbers, one line without an id.
+   `--max-items` stops the iteration; `BLUT_SMOKE=1` tells a `score()` that
+   computes everything first that it may stop early. Means, digests and sorting
+   are `node_to_eval_report`'s.
+5. At the end every module loaded while scoring must come from the suite's
+   copy, the arm's copy, the interpreter's own folders or a folder `--allow`
+   names; anything else is a live file nobody hashed, and the run fails naming
+   it. Modules loaded before the helper started (such as a smoke run's
+   `sitecustomize`) are the interpreter's.
+
+Failures name the side, with that file's traceback frames: `your load_model()
+in train_v2.py failed` (exit 3), `score() in score.py failed` (exit 4), scores
+that cannot be used, such as a duplicate id, a value that is not a number or an
+infinite one (exit 5), an import across the boundary or a live file (exit 6).
+Exit 2 is a command line the helper cannot read.
 
 ### SA-diagnose: findings and watch
 
-To be written by SA-diagnose.
+`exp::diagnose` explains a run from the files its job already has, and
+`blut exp watch` (hidden until REL) prints it while the run goes on. Nothing here
+changes a run: `KillOnNaN`, the early-stopping rules and retries stay where they
+are, and the watch only reads.
+
+**The sampler** (`framework::gpu_sampler`). A node granted devices is sampled on
+those (`nvidia-smi -i 0,2`), not on the first row `nvidia-smi` prints; the
+`gpu_util`, `gpu_mem_mib`, `gpu_temp_c` and `gpu_power_w` of a `gpu_gauge` are the
+first granted device's, as they were the first listed device's. A new field,
+`run_mem_mib`, is the GPU memory of the run itself: at the start the sampler reads
+the processes on its devices (`--query-compute-apps=pid,used_memory`), and a later
+sample adds up the memory of the processes that were not there. When one of them
+reports `[N/A]`, or the list cannot be read, it is the devices' memory now minus
+at the start. The first 30 s are sampled every 500 ms, then every 2 s, so a short
+preflight shows its peak. The `gpu_starved` sentinel still needs five low samples
+spanning 10 s. The `gauges` columns do not change.
+
+**Reading a job** (pure functions over `status.jsonl`, the newest attempt's
+`usage.json` and `stderr.log`, `blut-node.json` and `trial.json`):
+
+| Function | Gives |
+|---|---|
+| `progress(job_dir, node)` | step, total, `epoch_bar` and epoch, `step_ms_p50`, `first_step_ms`, `eta_ms`, the last `loss` |
+| `measured(job_dir, node)` | `Measured`: peak run VRAM (`run_mem_mib`), peak RAM (`usage.json`), first step, median step time, steps seen, mean GPU use, wall time |
+| `findings(job_dir)`, `findings_with(job_dir, limits)` | the §7 `run.*` findings, each with one sentence and one fix |
+
+Steps are the `StageStep` updates with a `step`: CONTRACT §1 `step` lines,
+`BLUT_METRIC` lines and tqdm counts (an update of exactly `step` and `total`).
+Lines of kind `eval`, `saved`, `done`, `failed` and `heartbeat` are not steps; a
+repeated step counts once. A line that gives `step` and `total` itself wins over a
+bar. When a bar's count goes back it starts an epoch: `epoch 3, 120/469`, with no
+time left. `step_ms_p50` is the median of time over steps between consecutive
+reports, over the newest 50, leaving out the first two reports; `eta_ms` is
+`(total - step) x step_ms_p50`. A `stage_begin` starts a node's reading again, so a
+retry is read from its own start.
+
+The findings, by node (a failure first, then those of the node that trains:
+`trial.json`'s `model_node`, else a node with steps or samples):
+
+| Code | When | Fix |
+|---|---|---|
+| `run.nan` | a step update with a non-finite value (`StepMetrics::has_non_finite`, `KillOnNaN`'s own test) | the learning rate and the data before that step |
+| `run.ram_oom` | `usage.json` `oom_kills > 0`, or `MemoryError` / `std::bad_alloc` in stderr | a larger `ram` need |
+| `run.no_output` | the node's error says it exited 0 without an output, or it exited 0, failed and left no `blut-node.json` | write to `--out`, or `from` |
+| `run.cuda_oom` | a CUDA, cuBLAS, JAX or HIP out-of-memory line in stderr; says the peak run VRAM and the GPU's size | a smaller batch, or a larger `vram` need |
+| `run.exception` | any other failure: the last exception line and the last frame outside `site-packages`, `dist-packages` and Python's own `lib`, shown relative to the code snapshot's `tree/`; without a traceback the last stderr line | `fix train_v2.py` |
+| `run.no_steps` | the node that trains ended, or ran 5 min, without a step | print a `BLUT_METRIC` line |
+| `run.gpu_idle` | the `gpu_starved` sentinel, or a mean below 25% over 5 or more samples | the data loader |
+| `run.stalled` | live, and no step for 20 times the median step time and at least 30 s | read stderr.log |
+| `run.slow` | live, and the time left passes the trial's `ceiling_ms` or the budget's wall time left | fewer steps, or more time |
+
+The stderr patterns are one table, `STDERR_PATTERNS`. `env.changed`, `env.added`,
+`data.changed`, `data.undeclared`, `code.live` and `seed.unused` come from what a
+job's files do not hold (snapshots, the smoke run's opens, the script's text):
+SA-snapshot and SA-preflight record them with the arm's preflight.
+
+**Watching** (`exp::diagnose::Watch`, drawn by `cli::exp::watch`). Each look reads
+`exp::view::board`, the jobs of the watched trials, and once per arm the champion's
+`loss` curve (`exp::view::curves`). With no arm named it watches the arms with a
+trial or a verdict to come. It prints one line per live trial (redrawn every
+`--interval` on a terminal, every 30 s otherwise), a finished seed once with its
+score beside the champion's seed at the same place, each finding once per job and
+code with `then: blut exp submit <exp> <arm>` after the fix of a failure, and the
+headline (`blut_types::experiment::headline`, through `ArmRow.headline`) when the
+verdict lands. An arm that already had a verdict while a trial ran waits for a new
+one. It exits 0 once every watched arm has its verdict, 1 when a trial failed
+(`failed`, `diverged`, `oom`, `lost`, `timed_out`), and 2 for an experiment or arm
+that does not exist. Ctrl-C stops watching; the trials go on. `follow(reg, exp,
+arms)` is the same loop for `exp submit`.
+
+Tests: tests/exp_diagnose.rs over tests/fixtures/exp_diagnose (one job per code,
+a clean one, four progress logs, and a watch job that grows in three steps, each
+look checked to leave every file's bytes and modification time as they were); the
+sampler against an `nvidia-smi` shim. The run-VRAM figure is not yet compared with
+`torch.cuda.max_memory_reserved` on a GPU.
 
 ### SA-preflight: preflight
 
@@ -1911,7 +2577,74 @@ To be written by SA-preflight.
 
 ### CF-catalog: installed cookbooks
 
-To be written by CF-catalog.
+`blut cookbook` (hidden until the release) installs cookbooks, shows them beside
+the compiled ones, checks that they work without BLUT, and runs their nodes.
+
+- **Installing pins a copy.** `blut cookbook add <dir> [--python P]` reads the
+  manifest, copies the folder into the snapshot store (`snapshot::code::take`:
+  git lists the files, with hooks and fsmonitor off) and writes an entry to
+  `cookbooks.json` (`blut.cookbooks-installed/v1`: name, source folder, code id,
+  manifest SHA-256, `--python`, time). The file is written whole and renamed
+  into place while `cookbooks.json.lock` is held. Nothing from the folder runs,
+  not even its `.venv` interpreter: the environment is probed at the first
+  launch. A name that a compiled cookbook or another entry has is refused.
+  `update <name>` pins the folder again and prints which nodes, arguments and
+  kinds changed; `remove <name>` drops the entry and keeps the copy, which the
+  jobs that ran it need.
+- **Loading.** At startup every entry is read from its pinned copy, never from
+  the folder, so editing the folder changes nothing until `update`. A broken
+  entry is named in a warning and skipped; a plan that names it fails with the
+  reason. Installed cookbooks add nothing to the code identity: a node's own
+  args carry its code id, so installing one moves no other cache key.
+- **Names.** A node is `<cookbook>.<node>`, or its short name when only one
+  installed cookbook has it. A compiled stage's name always wins, so installing
+  a cookbook never makes a compiled name ambiguous. `recipes/*.json` in the copy
+  are PlanSpecs named `<cookbook>.<file stem>`; their relative paths are inside
+  the copy, and they take no arguments in 0.4.
+- **Lowering** (`cookbooks::lower`). A cookbook node's `args` hold its declared
+  arguments and `in`, which binds each input to `{"node": INDEX, "port": NAME?}`
+  or `{"path": P}`. The plan's edges are made from `in`; an ordinary edge into or
+  out of a cookbook node is refused with the `in` line to write. Kinds compare by
+  equality, and cookbook nodes connect only to cookbook nodes. Each node becomes
+  `node`, or `node_gpu` when its needs ask for a GPU, with `NodeArgs` holding
+  every declared argument (defaults filled in). `PlanSpec::compile` (and so
+  `plan check` and the TUI) lowers for a check: the pinned code id and
+  `unfrozen:` placeholders for the environment and data, nothing started. A
+  launch probes the environment and pins every input by its digest. A node
+  `launch` of `ssh:` or `p2p` is refused before anything is probed or submitted;
+  `auto` becomes `local`.
+- **One launch path.** `blut plan run`, `blut recipe run <cookbook>.<recipe>`
+  and `blut cookbook run <cookbook>.<node> [--in port=path]… [--set k=v]…` all
+  lower for the launch, check the result with `plan check`'s gate and launch it
+  with it as the resume spec. The job's `planspec.json` therefore holds only
+  `node` stages, and `plan resume` needs neither `cookbooks.json` nor the
+  folder. `recipe declare --run`, `.star` files and deploy pointers do not take
+  this path: a cookbook node there stops in the stage with "launch this with
+  `blut plan run`".
+- **`blut cookbook check <dir> [--run] [--json]`** exits 1 on any error. It reads
+  the manifest, copies the folder by the snapshot rules, refuses a
+  `pyproject.toml`, `requirements*.txt` or `Cargo.toml` that makes the library
+  depend on `blut`, `blut-types` or `blut-sdk`, and checks that each `run`
+  program exists and each `call` names a module file with a top-level function
+  of that name (parsed by `python3 -I` with `ast`, never imported). `--run` runs
+  each node whose inputs all have samples in a fresh copy, as a plain command
+  under `env -i` with its `smoke` arguments, a new HOME and a PATH without
+  `blut`, contained and stopped after 60 s, and requires every declared output.
+  A node without samples is reported "standalone not proven".
+- **`blut cookbook list|show`** include the compiled cookbooks, marked
+  `compiled in`. `show <cookbook>.<node> --shell` prints the plain shell command:
+  `cd <folder> &&`, `PYTHONPATH=src` for a Python project with a `src` folder,
+  then the command line (required arguments without a default take their smoke
+  value).
+- **`blut registry export`** lists each installed node as `<cookbook>.<node>`
+  with its args schema and the optional fields `source`, `inputs` and `outputs`;
+  without installed cookbooks the export is as before.
+
+Tests: tests/cookbook_catalog.rs, with the cookbooks in
+tests/fixtures/cookbooks/catalog and the lowering golden `lowered.json` there.
+A shim PATH logs every program started: `add`, `list`, `show`, `update` and
+`remove` start only git, and neither a planted `.venv/bin/python` nor a git
+fsmonitor hook runs.
 
 ### CF-examples: examples
 
