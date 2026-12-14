@@ -1410,6 +1410,21 @@ one; a bad name is 400; any method but `GET` is 405.
 
 ### EX-sdk-track
 
+`blut_sdk.track` (Python, stdlib only, preview): a wandb-style subset that prints
+CONTRACT.md §9 lines under BLUT and writes the §11 records standalone
+(docs/EXPERIMENTS.md §9).
+
+| Item | Role |
+|---|---|
+| `init(project=None, config=None, *, name, group, job_type, tags, notes, id, resume, dir, mode) -> Run` | Start a run and make it `track.run`. Under BLUT (`BLUT_TRACK=1`) prints `BLUT_CONTRACT 1` and the config as `BLUT_PARAMS`; `Run.id` is `BLUT_JOB_ID`, `Run.dir` is `BLUT_RUN_DIR`. Standalone writes `<dir or ./blut-runs>/<uid>/track/{metrics,params}.jsonl`. `mode="disabled"` and `RANK` other than 0 record nothing |
+| `log(data, step=None, commit=True)` | One `BLUT_METRIC` line per committed step. `/`-flattened, booleans dropped, non-finite values as `"nan"`/`"inf"`/`"-inf"`, non-numbers skipped with one warning per key; `step`, `epoch`, `total` are coordinates, `kind` and `phase` labels; a step not above the last committed one is warned about and dropped |
+| `define_metric(name, step_metric=None, *, summary=None, goal=None) -> MetricDefinition` | `summary` (`min`, `max`, `mean`, `last`, `first`, `none`) fills the summary at `finish` for the metrics `name` (a glob) matches, unless the program set the key |
+| `Run.config` (`track.config`) | `Config`: a mapping whose `update`, `[k] = v` and `.k = v` print `BLUT_PARAMS` of what changed |
+| `Run.summary` (`track.summary`) | `Summary`: a mapping printed once, as `BLUT_SUMMARY`, at `finish` |
+| `identity(**fields)` | `BLUT_IDENTITY` of the run ledger's identity keys; other keys and wrong types are warned about and dropped |
+| `finish(exit_code=None, quiet=None)` | Commit held values, print the summary, close the run; also run at exit |
+| `TrackWarning` | The warning category of everything the module drops |
+
 ### EX-driver
 
 ### EX-sweep

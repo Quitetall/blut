@@ -2002,7 +2002,51 @@ fetches to the same origin.
 
 ### EX-sdk-track: SDK tracking
 
-To be written by EX-sdk-track.
+`blut_sdk.track` is a clean-room subset of the wandb calls a training script
+makes, standard library only (`dependencies = []`), so a script switches with
+`import blut_sdk.track as wandb`. It opens no socket and starts no thread.
+
+**Under BLUT** (`BLUT_TRACK=1`) each call prints one CONTRACT.md §9 line on the
+process's real stdout (`sys.__stdout__`), in one write, flushed, and the engine
+records it (EX-track-store). `init` prints `BLUT_CONTRACT 1` and the config as
+`BLUT_PARAMS`; `Run.id` is `BLUT_JOB_ID`, which a resume does not change (D12), and
+`Run.dir` is `BLUT_RUN_DIR`. What each call of §12's reference script prints is
+pinned by that golden.
+
+**Standalone** (D20) the SDK writes the records the engine would have made of
+those lines (§11) to `<dir or ./blut-runs>/<uid>/track/metrics.jsonl` and
+`params.jsonl`, with `source` and `origin` `sdk`, node 0 and stage `job_type`
+(else `main`). `uid` is the nanosecond clock in hex and 8 random hex digits, so
+two runs started in the same second differ. With `id` the run is `<dir>/<id>`
+and continues its `seq` and step; `resume="must"` needs it to exist and
+`"never"` needs it not to. A torn last line is ended before appending.
+
+**Values.** Nested dicts are flattened with `/`. Booleans and `None` are dropped;
+a value that is not finite becomes `"nan"`, `"inf"` or `"-inf"`; anything else
+that is not a number (an image, a table, a string) is skipped with one
+`TrackWarning` per key. `step`, `epoch` and `total` are integer coordinates,
+`kind` and `phase` string labels. `log` without `step` goes at the run's next
+step (from 0); `commit=False` holds values until the step is committed; an
+explicit step at or below the last committed one is warned about and dropped.
+Only rank 0 (`RANK` unset or `0`) records, and `mode="disabled"` records
+nothing; both return a working run whose config and summary still hold values.
+
+**Summary and identity.** `run.summary` is printed once, as `BLUT_SUMMARY`, at
+`finish` or at exit. It holds what the program set, plus, for a `define_metric`
+with `summary`, that aggregate of the matching metrics' finite values; the
+program's own value wins. `identity(**f)` prints the run ledger's keys and drops
+any other with a warning. `define_metric`'s `step_metric` and `goal` are kept on
+the definition and change nothing recorded.
+
+**Parity.** `sdk/src/blut_sdk/tests/fixtures/track_stream_v1.jsonl` is a verbatim
+copy of `tests/contract/track_stream_v1.golden.jsonl`. `python -m
+blut_sdk.tests.parity` (the sdk-parity job) checks, from a checkout, that the copy
+equals the engine file and that its embedded reference script is §12's, then
+runs the script under `BLUT_TRACK=1` and compares stdout byte for byte, and
+checks that a planted non-monotonic step changes it. `sdk/tests/test_track.py`
+also checks that a standalone run of the script writes
+`track_stream_v1.expected.jsonl`'s records, field order included, with the
+§11 SDK differences.
 
 ### EX-driver: trial driver
 
