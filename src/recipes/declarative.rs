@@ -146,10 +146,30 @@ impl DeclarativeRecipe {
                 .map(|s| serde_json::json!({ "stage": s.stage, "args": s.args }))
                 .collect::<Vec<_>>(),
         });
+        // A chain break whose expected kind the registry has no source for
+        // names its likely spelling, as a PlanSpec kind break does.
+        let kinds: Vec<(&'static str, &'static str)> = chain
+            .iter()
+            .map(|(stage, _)| (stage.output_kind(), stage.input_kind()))
+            .collect();
+        let first_in = kinds[0].1;
+        let root_ok = first_in == <() as crate::framework::artifact::Artifact>::KIND
+            || first_in == crate::framework::upstream::ANY_UPSTREAM_KIND;
         CompiledPlan::from_erased_chain(self.name.clone(), recipe_args, chain).map_err(|e| {
+            // The compiler reports a root problem before any chain break.
+            let hint = kinds
+                .windows(2)
+                .filter(|_| root_ok)
+                .map(|pair| (pair[0].0, pair[1].1))
+                .find(|(out, inp)| {
+                    out != inp && *inp != crate::framework::upstream::ANY_UPSTREAM_KIND
+                })
+                .and_then(|(_, inp)| reg.kind_table().suggest(inp))
+                .map(|near| format!("; did you mean '{near}'?"))
+                .unwrap_or_default();
             DeclarativeError::Plan {
                 recipe: self.name.clone(),
-                detail: e.to_string(),
+                detail: format!("{e}{hint}"),
             }
         })
     }

@@ -111,3 +111,21 @@ fn help_golden_comparator_rejects_a_reworded_line() {
     assert_ne!(reworded, actual, "the planted drift must change the text");
     assert_golden("help_ledger.txt", &reworded, &actual);
 }
+
+/// `registry check` (#175), the one command NS-kinds adds.
+#[test]
+fn registry_check_help_golden() {
+    let mut cli = Cli::command();
+    cli.build();
+    let mut check = cli
+        .find_subcommand("registry")
+        .expect("`registry` subcommand")
+        .find_subcommand("check")
+        .expect("`registry check` subcommand")
+        .clone();
+    assert_golden(
+        "help_registry_check.txt",
+        include_str!("../../tests/goldens/help_registry_check.txt"),
+        &check.render_help().to_string(),
+    );
+}

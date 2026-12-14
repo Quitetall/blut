@@ -108,8 +108,25 @@ pub trait Cookbook: Send + Sync + 'static {
     fn stages(&self) -> &'static [StageDescriptor] {
         &[]
     }
-    /// Descriptors only (deferred). Default empty.
+    /// The artifact kinds this cookbook OWNS: the kinds its stages are the
+    /// producers of, and that no other registered cookbook may declare
+    /// ([`Registry::validate`] refuses two owners of one kind). Default empty,
+    /// so a cookbook that declares nothing keeps working.
+    ///
+    /// A producer exports its artifact types (or a `pub const` of each kind),
+    /// and a consumer names a kind as `<T as Artifact>::KIND` or that constant,
+    /// never a retyped string literal: a retyped literal is how a misspelled
+    /// kind gets in. A NEW kind is named `<cookbook>.<kind>` (the engine's own
+    /// use `blut.` or `node.`); existing kinds are never renamed, because a
+    /// kind is part of every cache key that involves it.
     fn artifacts(&self) -> &'static [ArtifactDescriptor] {
+        &[]
+    }
+    /// The kinds this cookbook's stages accept from outside any registered
+    /// producer: files a person names on disk, uploads, a manifest input.
+    /// [`Registry::check_kinds`] accepts a consumed kind listed here without
+    /// a producer. Default empty.
+    fn graph_inputs(&self) -> &'static [&'static str] {
         &[]
     }
     /// EXECUTABLE erased stage constructors keyed by name (Phase G / C3) —
@@ -442,8 +459,88 @@ impl Registry {
                     });
                 }
             }
+            for artifact in c.artifacts() {
+                if let Some(owner) = self.cookbooks[..i]
+                    .iter()
+                    .find(|o| o.artifacts().iter().any(|a| a.kind == artifact.kind))
+                {
+                    return Err(RegistryError::DuplicateKind {
+                        kind: artifact.kind.to_string(),
+                        first: owner.name().to_string(),
+                        second: name.to_string(),
+                    });
+                }
+            }
         }
         Ok(())
+    }
+
+    /// The kind table of every registered stage: one [`KindRow`] per stage
+    /// (its input kind consumed; its output kind, and its element kind for a
+    /// list, produced), every cookbook's [`Cookbook::graph_inputs`] and
+    /// [`Cookbook::artifacts`]. [`KindTable::check`] reads it; a caller may add
+    /// rows first (the nodes of manifest cookbooks). Each stage is constructed
+    /// once to read its kinds, as [`Registry::ingredient_palette`] does.
+    pub fn kind_table(&self) -> KindTable {
+        let mut table = KindTable::default();
+        for c in &self.cookbooks {
+            let cookbook = c.name();
+            table.cookbooks.push(cookbook.to_string());
+            for (stage, ctor) in c.stages_erased() {
+                let s = ctor();
+                let mut produces = vec![s.output_kind().to_string()];
+                produces.extend(s.output_element_kind().map(str::to_string));
+                table.rows.push(KindRow::new(
+                    cookbook,
+                    *stage,
+                    vec![s.input_kind().to_string()],
+                    produces,
+                ));
+            }
+            for kind in c.graph_inputs() {
+                table
+                    .graph_inputs
+                    .push((cookbook.to_string(), kind.to_string()));
+            }
+            for artifact in c.artifacts() {
+                table
+                    .owned
+                    .push((cookbook.to_string(), artifact.kind.to_string()));
+            }
+        }
+        table
+    }
+
+    /// Check that every kind a registered stage consumes has a source
+    /// ([`KindTable::check`] over [`Registry::kind_table`]). `blut registry
+    /// check` reports these; a normal run does not fail on them.
+    pub fn check_kinds(&self) -> Vec<KindFinding> {
+        self.kind_table().check()
+    }
+
+    /// Wrap a [`PlanError::KindBreak`] in a [`PlanError::KindBreakSuggestion`]
+    /// when the kind the consumer expects has no source in this registry and
+    /// a registered kind is within two edits of it. Any other error is
+    /// returned unchanged.
+    ///
+    /// [`PlanError::KindBreak`]: crate::framework::error::PlanError::KindBreak
+    /// [`PlanError::KindBreakSuggestion`]: crate::framework::error::PlanError::KindBreakSuggestion
+    pub fn suggest_for_kind_break(
+        &self,
+        error: crate::framework::error::PlanError,
+    ) -> crate::framework::error::PlanError {
+        use crate::framework::error::PlanError;
+        let suggestion = match &error {
+            PlanError::KindBreak { in_kind, .. } => self.kind_table().suggest(in_kind),
+            _ => None,
+        };
+        match suggestion {
+            Some(suggestion) => PlanError::KindBreakSuggestion {
+                kind_break: Box::new(error),
+                suggestion,
+            },
+            None => error,
+        }
     }
 
     pub fn by_category(
@@ -830,6 +927,176 @@ pub enum RegistryError {
          '.' separates a cookbook from a stage or recipe name"
     )]
     BadCookbookName { name: String, registration: usize },
+    /// Two cookbooks declare the same artifact kind in
+    /// [`Cookbook::artifacts`]; a kind has one owner.
+    #[error(
+        "artifact kind '{kind}' is declared by cookbook '{first}' and by cookbook '{second}'; \
+         a kind has one owning cookbook, and the other names it as a consumer"
+    )]
+    DuplicateKind {
+        kind: String,
+        first: String,
+        second: String,
+    },
+}
+
+/// One node of the kind check: the kinds a stage (or a manifest node)
+/// consumes and produces. `cookbook` and `stage` name it in a finding.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct KindRow {
+    pub cookbook: String,
+    pub stage: String,
+    pub consumes: Vec<String>,
+    pub produces: Vec<String>,
+}
+
+impl KindRow {
+    pub fn new(
+        cookbook: impl Into<String>,
+        stage: impl Into<String>,
+        consumes: Vec<String>,
+        produces: Vec<String>,
+    ) -> Self {
+        Self {
+            cookbook: cookbook.into(),
+            stage: stage.into(),
+            consumes,
+            produces,
+        }
+    }
+}
+
+/// Everything the kind check reads ([`Registry::kind_table`]). Pairs are
+/// `(cookbook, kind)`. A caller may add rows and graph inputs before
+/// [`KindTable::check`]; a manifest node's input is always also a graph
+/// input, because a person can give it a path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KindTable {
+    /// Registered cookbook names, for the naming note.
+    pub cookbooks: Vec<String>,
+    pub rows: Vec<KindRow>,
+    /// [`Cookbook::graph_inputs`].
+    pub graph_inputs: Vec<(String, String)>,
+    /// [`Cookbook::artifacts`]: the kinds each cookbook owns.
+    pub owned: Vec<(String, String)>,
+}
+
+impl KindTable {
+    /// The kinds a consumer may name and be satisfied: every produced kind
+    /// and every graph input.
+    fn sourced(&self) -> std::collections::BTreeSet<&str> {
+        self.rows
+            .iter()
+            .flat_map(|r| r.produces.iter())
+            .chain(self.graph_inputs.iter().map(|(_, k)| k))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// The closest registered kind (produced, a graph input, or owned) to
+    /// `kind`, at most two edits away, when `kind` itself has no source.
+    /// Structural kinds (`()`, `any_upstream`, `tuple<k>`) are never offered.
+    pub fn suggest(&self, kind: &str) -> Option<String> {
+        let sourced = self.sourced();
+        if sourced.contains(kind) || crate::framework::plan::kind_needs_no_producer(kind) {
+            return None;
+        }
+        let known = sourced
+            .into_iter()
+            .chain(self.owned.iter().map(|(_, k)| k.as_str()))
+            .filter(|k| !crate::framework::plan::kind_needs_no_producer(k));
+        crate::recipes::recipe::closest_name(kind, known).map(str::to_string)
+    }
+
+    /// Every consumed kind without a source, then the naming notes. A
+    /// consumed kind is satisfied when some row produces it (as its output,
+    /// or its element kind for a list), a cookbook lists it in
+    /// `graph_inputs`, or it needs no producer: the unit graph input `()`, an
+    /// `any_upstream` stage, or a fan-in `tuple<k>` (the graph compilers'
+    /// own rules). A note marks an owned kind whose `<prefix>.` names another
+    /// registered cookbook. Findings come in row order, notes in declaration
+    /// order.
+    pub fn check(&self) -> Vec<KindFinding> {
+        let sourced = self.sourced();
+        let mut out = Vec::new();
+        for row in &self.rows {
+            for kind in &row.consumes {
+                if sourced.contains(kind.as_str())
+                    || crate::framework::plan::kind_needs_no_producer(kind)
+                {
+                    continue;
+                }
+                let finding = KindFinding::Unsourced {
+                    cookbook: row.cookbook.clone(),
+                    stage: row.stage.clone(),
+                    kind: kind.clone(),
+                    suggestion: self.suggest(kind),
+                };
+                if !out.contains(&finding) {
+                    out.push(finding);
+                }
+            }
+        }
+        for (cookbook, kind) in &self.owned {
+            let Some((prefix, _)) = kind.split_once('.') else {
+                continue;
+            };
+            if prefix != cookbook && self.cookbooks.iter().any(|c| c == prefix) {
+                let note = KindFinding::ForeignPrefix {
+                    cookbook: cookbook.clone(),
+                    kind: kind.clone(),
+                    prefix_cookbook: prefix.to_string(),
+                };
+                if !out.contains(&note) {
+                    out.push(note);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A result of [`Registry::check_kinds`]. [`KindFinding::is_note`] tells a
+/// note (reported, never a failure) from a finding.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, thiserror::Error)]
+#[serde(tag = "finding", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum KindFinding {
+    /// A stage consumes a kind that no registered stage produces and no
+    /// cookbook lists in `graph_inputs`. `suggestion` is a registered kind
+    /// within two edits, when there is one.
+    #[error(
+        "cookbook '{cookbook}' stage '{stage}' consumes kind '{kind}', which no registered \
+         stage produces and no cookbook lists in graph_inputs(){}",
+        suggestion.as_deref().map(|s| format!("; did you mean '{s}'?")).unwrap_or_default()
+    )]
+    Unsourced {
+        cookbook: String,
+        stage: String,
+        kind: String,
+        suggestion: Option<String>,
+    },
+    /// Note: a cookbook declares a kind whose `<prefix>.` is another
+    /// registered cookbook's name. A new kind is named `<cookbook>.<kind>`.
+    #[error(
+        "note: cookbook '{cookbook}' declares kind '{kind}', whose prefix names cookbook \
+         '{prefix_cookbook}'; a new kind is named '<cookbook>.<kind>'"
+    )]
+    ForeignPrefix {
+        cookbook: String,
+        kind: String,
+        prefix_cookbook: String,
+    },
+}
+
+impl KindFinding {
+    /// Whether this is a note: reported, but `blut registry check` does not
+    /// fail on it.
+    pub fn is_note(&self) -> bool {
+        matches!(self, KindFinding::ForeignPrefix { .. })
+    }
 }
 
 /// A stage whose short name two cookbooks share, built by
