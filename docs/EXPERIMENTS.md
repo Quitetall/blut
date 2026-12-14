@@ -2261,7 +2261,81 @@ To be written by SA-score.
 
 ### SA-diagnose: findings and watch
 
-To be written by SA-diagnose.
+`exp::diagnose` explains a run from the files its job already has, and
+`blut exp watch` (hidden until REL) prints it while the run goes on. Nothing here
+changes a run: `KillOnNaN`, the early-stopping rules and retries stay where they
+are, and the watch only reads.
+
+**The sampler** (`framework::gpu_sampler`). A node granted devices is sampled on
+those (`nvidia-smi -i 0,2`), not on the first row `nvidia-smi` prints; the
+`gpu_util`, `gpu_mem_mib`, `gpu_temp_c` and `gpu_power_w` of a `gpu_gauge` are the
+first granted device's, as they were the first listed device's. A new field,
+`run_mem_mib`, is the GPU memory of the run itself: at the start the sampler reads
+the processes on its devices (`--query-compute-apps=pid,used_memory`), and a later
+sample adds up the memory of the processes that were not there. When one of them
+reports `[N/A]`, or the list cannot be read, it is the devices' memory now minus
+at the start. The first 30 s are sampled every 500 ms, then every 2 s, so a short
+preflight shows its peak. The `gpu_starved` sentinel still needs five low samples
+spanning 10 s. The `gauges` columns do not change.
+
+**Reading a job** (pure functions over `status.jsonl`, the newest attempt's
+`usage.json` and `stderr.log`, `blut-node.json` and `trial.json`):
+
+| Function | Gives |
+|---|---|
+| `progress(job_dir, node)` | step, total, `epoch_bar` and epoch, `step_ms_p50`, `first_step_ms`, `eta_ms`, the last `loss` |
+| `measured(job_dir, node)` | `Measured`: peak run VRAM (`run_mem_mib`), peak RAM (`usage.json`), first step, median step time, steps seen, mean GPU use, wall time |
+| `findings(job_dir)`, `findings_with(job_dir, limits)` | the §7 `run.*` findings, each with one sentence and one fix |
+
+Steps are the `StageStep` updates with a `step`: CONTRACT §1 `step` lines,
+`BLUT_METRIC` lines and tqdm counts (an update of exactly `step` and `total`).
+Lines of kind `eval`, `saved`, `done`, `failed` and `heartbeat` are not steps; a
+repeated step counts once. A line that gives `step` and `total` itself wins over a
+bar. When a bar's count goes back it starts an epoch: `epoch 3, 120/469`, with no
+time left. `step_ms_p50` is the median of time over steps between consecutive
+reports, over the newest 50, leaving out the first two reports; `eta_ms` is
+`(total - step) x step_ms_p50`. A `stage_begin` starts a node's reading again, so a
+retry is read from its own start.
+
+The findings, by node (a failure first, then those of the node that trains:
+`trial.json`'s `model_node`, else a node with steps or samples):
+
+| Code | When | Fix |
+|---|---|---|
+| `run.nan` | a step update with a non-finite value (`StepMetrics::has_non_finite`, `KillOnNaN`'s own test) | the learning rate and the data before that step |
+| `run.ram_oom` | `usage.json` `oom_kills > 0`, or `MemoryError` / `std::bad_alloc` in stderr | a larger `ram` need |
+| `run.no_output` | the node's error says it exited 0 without an output, or it exited 0, failed and left no `blut-node.json` | write to `--out`, or `from` |
+| `run.cuda_oom` | a CUDA, cuBLAS, JAX or HIP out-of-memory line in stderr; says the peak run VRAM and the GPU's size | a smaller batch, or a larger `vram` need |
+| `run.exception` | any other failure: the last exception line and the last frame outside `site-packages`, `dist-packages` and Python's own `lib`, shown relative to the code snapshot's `tree/`; without a traceback the last stderr line | `fix train_v2.py` |
+| `run.no_steps` | the node that trains ended, or ran 5 min, without a step | print a `BLUT_METRIC` line |
+| `run.gpu_idle` | the `gpu_starved` sentinel, or a mean below 25% over 5 or more samples | the data loader |
+| `run.stalled` | live, and no step for 20 times the median step time and at least 30 s | read stderr.log |
+| `run.slow` | live, and the time left passes the trial's `ceiling_ms` or the budget's wall time left | fewer steps, or more time |
+
+The stderr patterns are one table, `STDERR_PATTERNS`. `env.changed`, `env.added`,
+`data.changed`, `data.undeclared`, `code.live` and `seed.unused` come from what a
+job's files do not hold (snapshots, the smoke run's opens, the script's text):
+SA-snapshot and SA-preflight record them with the arm's preflight.
+
+**Watching** (`exp::diagnose::Watch`, drawn by `cli::exp::watch`). Each look reads
+`exp::view::board`, the jobs of the watched trials, and once per arm the champion's
+`loss` curve (`exp::view::curves`). With no arm named it watches the arms with a
+trial or a verdict to come. It prints one line per live trial (redrawn every
+`--interval` on a terminal, every 30 s otherwise), a finished seed once with its
+score beside the champion's seed at the same place, each finding once per job and
+code with `then: blut exp submit <exp> <arm>` after the fix of a failure, and the
+headline (`blut_types::experiment::headline`, through `ArmRow.headline`) when the
+verdict lands. An arm that already had a verdict while a trial ran waits for a new
+one. It exits 0 once every watched arm has its verdict, 1 when a trial failed
+(`failed`, `diverged`, `oom`, `lost`, `timed_out`), and 2 for an experiment or arm
+that does not exist. Ctrl-C stops watching; the trials go on. `follow(reg, exp,
+arms)` is the same loop for `exp submit`.
+
+Tests: tests/exp_diagnose.rs over tests/fixtures/exp_diagnose (one job per code,
+a clean one, four progress logs, and a watch job that grows in three steps, each
+look checked to leave every file's bytes and modification time as they were); the
+sampler against an `nvidia-smi` shim. The run-VRAM figure is not yet compared with
+`torch.cuda.max_memory_reserved` on a GPU.
 
 ### SA-preflight: preflight
 
