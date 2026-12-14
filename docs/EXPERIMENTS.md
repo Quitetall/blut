@@ -1699,7 +1699,47 @@ EX-runrec's `RunEnded.metrics`.
 
 ### EX-model-cli: model commands
 
-To be written by EX-model-cli.
+`blut model` lives in `cli/model.rs`. It reads the registry through
+EX-alias-core's API (`list_pointers`, `history_records`, `origins`,
+`name_owner`, `classify_alias`) and the experiment ledger through
+`exp::aliases::model_status`; it writes nothing new. Every verb and flag below
+is hidden until the release.
+
+| Command | Prints |
+|---|---|
+| `model list [--tenant T] [--name N] [--experiment E] [--json]` | One row per pointer: name, alias, short hash, when it moved (UTC), class, status, origin. `--experiment` keeps the model name the experiment owns |
+| `model show <hash\|model://…> [--tenant T] [--json]` | The registration, status, every origin, the pointers at the hash, the model card's `card_hash` (when the lineage index can build a card) and the verdicts that cite it |
+| `model resolve … --json` | `{tenant, name, alias, model_hash, class, status}` |
+| `model history … --json` | `{tenant, name, alias, moves: [{seq, at, at_unix, model_hash, kind, current, actor?, reason?, evidence?}]}` |
+
+**Class** is `governed`, `champion`, `arm` or `open` (`classify_alias` with
+`$BLUT_MODEL_GOVERNED_ALIASES`). An alias under `arm.` that is not a valid arm
+alias still reads `arm`. **Status** is `model_status`: `unverified`,
+`scored`, `verdict:<decision>`, `champion`, `archived` or `external`. A
+champion whose last move has no evidence (a 0.3 binary, or a pointer its trail
+does not explain) is `external`, under every alias that points at it.
+**Origin** is the newest `model_origins` row: `<experiment>:<arm>.s<seed>`,
+else `job:<id>`.
+
+**Verdicts citing a hash**: every `VerdictRecorded` of the model's tenant whose
+`champion_model_id` is the hash (role `champion`), or whose
+`challenger_scorecards` include a scorecard of the hash (role `challenger`),
+in ledger order.
+
+**History evidence** is summarized: `experiment`, `arm`, `seed`, `verdict_id`,
+`status` and `job_id` as stored, `decision` and `decided_by` as their variant
+name, and `pins.suite_hash` as `suite_hash`. Evidence of any other shape is
+printed whole. `actor` is the name the move recorded (`$BLUT_ACTOR` for a
+`blut exp` move); a plain `blut model` move records none.
+
+**Text is unchanged.** `resolve` and `history` print exactly what 0.3 printed
+(GOLD's `model_resolve_history_v1.txt`); only resolving an arm alias at a
+checkpoint no verdict has judged adds a warning on stderr.
+
+**Reserved aliases.** `model promote` refuses `champion` and `arm.*` before
+it checks the candidate or runs any governance gate, naming
+`blut exp promote|rollback`; `model rollback` refuses them in the registry
+with the same words.
 
 ### EX-champion-ops: champion policy
 

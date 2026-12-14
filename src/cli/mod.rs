@@ -574,6 +574,9 @@ enum ModelCommand {
         pointer: String,
         #[arg(long, default_value = "default")]
         tenant: String,
+        /// Print the hash, the alias class and the checkpoint's status as JSON.
+        #[arg(long, hide = true)]
+        json: bool,
     },
     /// Print an alias's audit trail, oldest first: UTC time, checkpoint hash,
     /// whether the move was a promote or a rollback, and which row is current.
@@ -582,6 +585,41 @@ enum ModelCommand {
         pointer: String,
         #[arg(long, default_value = "default")]
         tenant: String,
+        /// Print the trail as JSON, with each move's actor, reason and a
+        /// summary of its evidence.
+        #[arg(long, hide = true)]
+        json: bool,
+    },
+    /// List every pointer: model name, alias, checkpoint, when it moved, the
+    /// alias class (governed, champion, arm or open), the checkpoint's status
+    /// and where it came from.
+    #[command(hide = true)]
+    List {
+        /// Only this tenant's pointers.
+        #[arg(long)]
+        tenant: Option<String>,
+        /// Only this model name's pointers.
+        #[arg(long)]
+        name: Option<String>,
+        /// Only the pointers of the model name this experiment owns.
+        #[arg(long)]
+        experiment: Option<String>,
+        /// Print the rows as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one checkpoint: its registration, status, origins, the pointers
+    /// at it, its model card's hash and the verdicts that cite it.
+    #[command(hide = true)]
+    Show {
+        /// A checkpoint hash, or a pointer such as `model://encoder-v1@champion`.
+        model: String,
+        /// The pointer's tenant.
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        /// Print it as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
