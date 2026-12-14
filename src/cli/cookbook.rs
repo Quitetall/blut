@@ -260,7 +260,14 @@ pub(crate) struct SpecLaunch {
 /// `plan check` uses, and launch what was checked with it as the resume spec.
 /// `blut plan run`, `blut recipe run <cookbook>.<recipe>` and `blut cookbook
 /// run` all come here.
+///
+/// The launch future is large; it is boxed so the callers' futures (and the
+/// stack of a `block_on` that polls them) stay as small as before.
 pub(crate) async fn launch_plan_text(reg: &Registry, text: String, o: SpecLaunch) -> Result<()> {
+    Box::pin(launch_plan_text_inner(reg, text, o)).await
+}
+
+async fn launch_plan_text_inner(reg: &Registry, text: String, o: SpecLaunch) -> Result<()> {
     let launch = LaunchOptions::from_flags(&o.launch)?;
     let text = match serde_json::from_str::<PlanSpec>(&text) {
         Ok(spec) if crate::cookbooks::lower::has_cookbook_nodes(&spec, reg) => {
