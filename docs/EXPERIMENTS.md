@@ -1699,7 +1699,47 @@ EX-runrec's `RunEnded.metrics`.
 
 ### EX-model-cli: model commands
 
-To be written by EX-model-cli.
+`blut model` lives in `cli/model.rs`. It reads the registry through
+EX-alias-core's API (`list_pointers`, `history_records`, `origins`,
+`name_owner`, `classify_alias`) and the experiment ledger through
+`exp::aliases::model_status`; it writes nothing new. Every verb and flag below
+is hidden until the release.
+
+| Command | Prints |
+|---|---|
+| `model list [--tenant T] [--name N] [--experiment E] [--json]` | One row per pointer: name, alias, short hash, when it moved (UTC), class, status, origin. `--experiment` keeps the model name the experiment owns |
+| `model show <hash\|model://…> [--tenant T] [--json]` | The registration, status, every origin, the pointers at the hash, the model card's `card_hash` (when the lineage index can build a card) and the verdicts that cite it |
+| `model resolve … --json` | `{tenant, name, alias, model_hash, class, status}` |
+| `model history … --json` | `{tenant, name, alias, moves: [{seq, at, at_unix, model_hash, kind, current, actor?, reason?, evidence?}]}` |
+
+**Class** is `governed`, `champion`, `arm` or `open` (`classify_alias` with
+`$BLUT_MODEL_GOVERNED_ALIASES`). An alias under `arm.` that is not a valid arm
+alias still reads `arm`. **Status** is `model_status`: `unverified`,
+`scored`, `verdict:<decision>`, `champion`, `archived` or `external`. A
+champion whose last move has no evidence (a 0.3 binary, or a pointer its trail
+does not explain) is `external`, under every alias that points at it.
+**Origin** is the newest `model_origins` row: `<experiment>:<arm>.s<seed>`,
+else `job:<id>`.
+
+**Verdicts citing a hash**: every `VerdictRecorded` of the model's tenant whose
+`champion_model_id` is the hash (role `champion`), or whose
+`challenger_scorecards` include a scorecard of the hash (role `challenger`),
+in ledger order.
+
+**History evidence** is summarized: `experiment`, `arm`, `seed`, `verdict_id`,
+`status` and `job_id` as stored, `decision` and `decided_by` as their variant
+name, and `pins.suite_hash` as `suite_hash`. Evidence of any other shape is
+printed whole. `actor` is the name the move recorded (`$BLUT_ACTOR` for a
+`blut exp` move); a plain `blut model` move records none.
+
+**Text is unchanged.** `resolve` and `history` print exactly what 0.3 printed
+(GOLD's `model_resolve_history_v1.txt`); only resolving an arm alias at a
+checkpoint no verdict has judged adds a warning on stderr.
+
+**Reserved aliases.** `model promote` refuses `champion` and `arm.*` before
+it checks the candidate or runs any governance gate, naming
+`blut exp promote|rollback`; `model rollback` refuses them in the registry
+with the same words.
 
 ### EX-champion-ops: champion policy
 
@@ -2475,7 +2515,97 @@ when its only output is of kind `blut.items`.
 
 ### SA-script: script arms
 
-To be written by SA-script.
+A script is the target of an experiment (`[target] kind = "script"`) and an
+arm (`[script]`) through one declaration, the cookbook's `NodeDecl` (D15), and
+one function, `exp::target::resolve`, which `exp arm new`, `arm check` and
+`submit` reach through EX-arms.
+
+**Scaffold.** `exp init --script F` and `exp arm new --script F` read the
+script with `snapshot::script::read` (it is parsed, never imported or run) and
+write what they found for the person to check:
+
+- `--seed` and `--out` (or its usual spellings) become `--seed {seed}` and
+  `--out {out}` in `run`; every other literal argument is declared with its
+  default in `[target.args]`;
+- an argument whose default names an existing path becomes a `data` entry,
+  absolute paths included;
+- `steps`, `max_steps` or `epochs` gives `smoke = { steps = 50 }`,
+  `{ max_steps = 50 }` or `{ epochs = 1 }`;
+- a `load_model` function gives `loader = "F:load_model"`;
+- a relative literal default of `--out` goes into `exclude`, so the folder a
+  plain `python train.py` run wrote is never copied;
+- without `--out`, the one literal path given to a save call (`torch.save`,
+  `save_pretrained`, `save_model`, `save_weights`, `save_file`, `dump`) is
+  proposed as `saves`; with none or several it asks for it;
+- the project's `.venv/bin/python` and `uv.lock`, when they are there, give
+  `python` and `lock`.
+
+It prints what it found and, with line numbers, what it could not read. For
+DESIGN.md's `train.py` and `score.py` the result is §1.2's `[target]` and
+`[suite] data`. `-- PROGRAM ARGS…` takes the words as `run` unchanged and
+reads nothing. `suite_data` lists the path literals of the scoring file that
+exist in the project, relative to it.
+
+**Resolve.** The project is `[target] root`, else the folder that holds
+`experiments/`.
+
+1. *Declaration and code.* A replicate (`Freeze::Parent`) is its parent's
+   `NodeArgs` with another seed; nothing is read, so its fingerprint is the
+   parent's whatever changed on disk. An arm with `[script]` lays it over its
+   parent's declaration (or `[target]` for `champion-0` and for a recipe
+   parent): `run`, `call`, `loader`, `saves`, `python`, `needs` and `smoke`
+   replace, `args` merges by name, `data`, `include` and `exclude` add. Its code
+   is copied now. An arm without `[script]` keeps its parent's declaration and
+   code snapshot: after `train_v2.py` is promoted, `--set width=256` trains
+   `train_v2.py` again. When that file changed on disk since, the arm says
+   `train_v2.py changed since conv; … To try the edit: --script train_v2.py`.
+   The declaration is checked by `cookbooks::manifest::validate_node` as an
+   experiment's.
+2. *Arguments before `[set]`.* The parent's values, restricted to the declared
+   names (each dropped name is a warning), plus declared defaults for new
+   names. Then every argument whose literal default in the arm's script differs
+   from its literal default in the parent's script, read from the parent's own
+   copy, takes the new default, with a warning `lr 0.001 -> 0.0003 (the default
+   in train_lr.py)` and a delta row; editing it again before submit changes it
+   again. A recipe parent's arguments do not apply: the script's own defaults
+   are used, with the note `parent @champion is a recipe; its arguments do not
+   apply to a script`. For `champion-0`, `[target.args]` is used, and a script
+   default that differs from it is a warning naming both values.
+3. *The overlay* (`config::overlay::apply_arm`) with the declared arguments as
+   the schema: `--set widht=64` fails with a suggestion and `--set seed=3` is
+   refused as the trial key. A bool whose default is true and that has no `off`
+   flag cannot be set to false: that is an error naming the flag to add.
+4. *Freeze.* `Freeze::Snapshot` probes the environment (`snapshot::env`), copies
+   the code (`snapshot::code`, declared data excluded, the environment's import
+   folders as `pythonpath`) and pins the data, so a difference from the parent
+   shows even when the code is the parent's. `Freeze::Offline` runs nothing: it
+   keeps the parent's ids, writes `unfrozen:` placeholders where there are none
+   (the node stage refuses them), and leaves `ResolvedTarget.code` and `env`
+   unset, which marks the arm unfrozen; a trial must never be queued from it.
+5. *Node.* `NodeArgs` with id `exp-<experiment>.train`, `gpus` from the needs
+   and the model output's `saves` as its `from`. The fingerprint is the hash of
+   `node` and these arguments without the seed: equal across seeds and `needs`
+   other than the GPU count, different for one byte of code, a package, a data
+   file or an argument. `uses_seed` is true when `{seed}` is in `run`, an
+   argument named `seed` is declared (it takes the trial's seed), or the script
+   mentions a seed without taking `--seed`.
+
+**Deltas.** Rows from the overlay and from step 2 (a `[set]` over an edited
+default starts from the parent's value); against a script parent, one row
+`code` listing the files added, removed and changed, one row per data file
+whose digest differs, and one row `env` listing the packages that changed.
+
+**Against the champion.** `changed(arm, champion)` lists the data files whose
+path or digest differs and the packages that changed (`torch 2.9.0 ->
+2.10.0`); arguments and code are the point of an arm and are not listed.
+`cautions(arm, suite)` gives `data/test.npz was given to training and to
+scoring` for a suite file whose digest is also in the arm's training data.
+
+The reader (`snapshot::script`) reports, for this, the output argument's
+literal default and the literal paths of save calls. The tests are unit tests
+beside `exp::target` and `exp::scaffold`, which are crate-private, and
+`tests/exp_target.rs`, which runs `exp init` and `exp::arms::draft` on
+DESIGN.md's project (`tests/fixtures/exp_target/`).
 
 ### SA-score: script suites
 

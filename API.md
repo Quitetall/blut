@@ -1359,6 +1359,15 @@ The engine's store of the CONTRACT.md §9 lines (docs/EXPERIMENTS.md §9).
 
 ### EX-model-cli
 
+The CLI only; no new library items.
+
+| Item | Role |
+|---|---|
+| `blut model list [--tenant] [--name] [--experiment] [--json]` (hidden) | Every pointer with its class, status and origin |
+| `blut model show <hash\|model://…> [--json]` (hidden) | One checkpoint: origins, pointers, `card_hash`, the verdicts citing it |
+| `blut model resolve\|history --json` (hidden flag) | The hash with class and status; the trail with actor, reason and an evidence summary. The text output is unchanged |
+| `blut model promote` | Refuses `champion` and `arm.*` before any gate runs, naming `blut exp promote\|rollback` |
+
 ### EX-champion-ops
 
 | Item | Role |
