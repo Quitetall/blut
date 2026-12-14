@@ -2047,6 +2047,8 @@ mod tests {
         assert!(stop.fired.load(Ordering::SeqCst));
     }
 
+    // Runs python3, and Windows runners may have only the store stub of it.
+    #[cfg(unix)]
     #[test]
     fn the_module_check_lists_project_modules_and_where_they_resolve() {
         let Ok(python) = which::which("python3") else {
