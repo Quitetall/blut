@@ -398,7 +398,7 @@ Status: planned
 
 `blut cookbook`: install, list, show, check and run cookbooks, and a check that they work without BLUT.
 
-Status: planned
+Status: landed, hidden until the release (`cookbooks::{install, lower, check}`, `blut cookbook`, manifest recipes in `recipe list|show|run`).
 
 ### CF-examples
 

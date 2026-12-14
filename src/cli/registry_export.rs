@@ -148,6 +148,16 @@ pub struct StageManifest {
     /// the plan submits, and the run fails later against a schema the client
     /// could have checked up front.
     pub args_schema: serde_json::Value,
+    /// For a node of an installed cookbook only: the folder it was added from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// For a node of an installed cookbook only: its inputs, by name, with
+    /// their kinds. A plan binds them in the node's `args.in`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<std::collections::BTreeMap<String, String>>,
+    /// For a node of an installed cookbook only: its outputs and their kinds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outputs: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// The exported catalog.
@@ -211,7 +221,36 @@ pub fn build_manifest(reg: &crate::framework::Registry) -> RegistryManifest {
         .into_iter()
         .map(|i| {
             let name = reg.stage_id(&i.cookbook, &i.stage);
+            if let Some(node) = reg
+                .manifest(&i.cookbook)
+                .and_then(|m| m.node(&i.stage).map(|node| (m.entry.source.clone(), node)))
+            {
+                let (source, node) = node;
+                return StageManifest {
+                    args_schema: crate::cookbooks::schema::args_schema(&node.args),
+                    name,
+                    input_kind: i.input_kind,
+                    output_kind: i.output_kind,
+                    element_kind: i.element_kind,
+                    source: Some(source),
+                    inputs: Some(
+                        node.inputs
+                            .iter()
+                            .map(|(port, d)| (port.clone(), d.kind.clone()))
+                            .collect(),
+                    ),
+                    outputs: Some(
+                        node.outputs
+                            .iter()
+                            .map(|(port, d)| (port.clone(), d.kind.clone()))
+                            .collect(),
+                    ),
+                };
+            }
             StageManifest {
+                source: None,
+                inputs: None,
+                outputs: None,
                 args_schema: reg
                     .instantiate_stage(&name)
                     .map(|stage| stage.args_schema())
@@ -358,6 +397,9 @@ mod tests {
             output_kind: "list<thing>".into(),
             element_kind: Some("thing".into()),
             args_schema: serde_json::json!({}),
+            source: None,
+            inputs: None,
+            outputs: None,
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["input_kind"], "unit");
@@ -371,6 +413,9 @@ mod tests {
             output_kind: "b".into(),
             element_kind: None,
             args_schema: serde_json::json!({}),
+            source: None,
+            inputs: None,
+            outputs: None,
         };
         let v = serde_json::to_value(&plain).unwrap();
         assert!(v.as_object().unwrap().get("element_kind").is_none());
@@ -401,6 +446,9 @@ mod tests {
                     output_kind: s.output_kind().to_string(),
                     element_kind: s.output_element_kind().map(str::to_string),
                     args_schema: s.args_schema(),
+                    source: None,
+                    inputs: None,
+                    outputs: None,
                 }
             })
             .collect();
