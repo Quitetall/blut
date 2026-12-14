@@ -12,8 +12,9 @@
 //!   fail-closed verification gates.
 //! - [`crate::p2p::transport`] — `recv_task` / `send_result` / the blob
 //!   side-stream (`recv_blob` / `send_blob`).
-//! - [`crate::framework::cookbook::Registry::find_erased_stage`] — resolve a
-//!   stage constructor by name; the peer hosts the cookbook.
+//! - [`crate::framework::cookbook::Registry::instantiate_stage`] — resolve a
+//!   stage by name; the peer hosts the cookbook, and refuses a short name two
+//!   of its cookbooks share.
 //! - [`crate::framework::stage::StageContext::for_peer`] — an isolated context
 //!   for running ONE stage outside an executor.
 //!
@@ -274,12 +275,12 @@ async fn execute_one(
     }
 
     // 3. Resolve the stage constructor (the peer hosts the cookbook).
-    let ctor = registry
-        .find_erased_stage(&task.stage_name)
-        .ok_or_else(|| {
-            ExecutionFailure::protocol(format!("unknown stage '{}'", task.stage_name))
-        })?;
-    let stage = ctor();
+    //    A short name two cookbooks share is refused, never guessed (#174).
+    let stage = registry.instantiate_stage(&task.stage_name).map_err(|e| {
+        ExecutionFailure::protocol(
+            e.describe("stage", || format!("unknown stage '{}'", task.stage_name)),
+        )
+    })?;
 
     // 4. Decode the input BundleManifest from the encrypted_input slot. Public
     //    data may ride in the clear (bincode in the ciphertext field with an
@@ -771,17 +772,18 @@ pub async fn dispatch_to_peer(
     if !is_safe_task_id(task_id) {
         return Err(TrainError::other(format!("unsafe task_id '{task_id}'")));
     }
-    let ctor = registry
-        .find_erased_stage(stage_name)
-        .ok_or_else(|| TrainError::other(format!("unknown stage '{stage_name}'")))?;
-    let stage = ctor();
+    // The request names the stage by its short name: refuse one the peer could
+    // not tell from another cookbook's (#174).
+    let stage = registry.instantiate_remote_stage(stage_name).map_err(|e| {
+        TrainError::other(e.describe("stage", || format!("unknown stage '{stage_name}'")))
+    })?;
     let (manifest, pack) = bundle::bundle(&*stage, input, src_root, BlobDir::Input, None)
         .map_err(|e| TrainError::other(format!("bundle input: {e}")))?;
     let request = ExecutionRequest {
         protocol_version: crate::framework::execution::EXECUTION_PROTOCOL_VERSION,
         execution_id: task_id.to_string(),
         tenant,
-        stage_name: stage_name.to_string(),
+        stage_name: stage.name().to_string(),
         stage_schema: stage.schema(),
         invocation_key,
         args_hash: ContentHash::of_bytes(

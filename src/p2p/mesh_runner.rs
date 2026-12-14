@@ -140,10 +140,12 @@ impl SharedCacheRunner {
         input: ErasedArtifact,
         src_root: &std::path::Path,
     ) -> Result<ArtifactContentId, TrainError> {
-        let ctor = registry.find_erased_stage(stage_name).ok_or_else(|| {
-            TrainError::other(format!("publish_input: unknown stage '{stage_name}'"))
+        let stage = registry.instantiate_stage(stage_name).map_err(|e| {
+            TrainError::other(format!(
+                "publish_input: {}",
+                e.describe("stage", || format!("unknown stage '{stage_name}'"))
+            ))
         })?;
-        let stage = ctor();
         let (manifest, pack) = bundle::bundle(&*stage, input, src_root, BlobDir::Input, None)
             .map_err(|e| TrainError::other(format!("bundle input: {e}")))?;
         let input_content_id = manifest.content_id;
@@ -164,10 +166,12 @@ impl SharedCacheRunner {
         content_id: ArtifactContentId,
         into_dir: &std::path::Path,
     ) -> Result<ErasedArtifact, TrainError> {
-        let ctor = self.registry.find_erased_stage(stage_name).ok_or_else(|| {
-            TrainError::other(format!("fetch_output: unknown stage '{stage_name}'"))
+        let stage = self.registry.instantiate_stage(stage_name).map_err(|e| {
+            TrainError::other(format!(
+                "fetch_output: {}",
+                e.describe("stage", || format!("unknown stage '{stage_name}'"))
+            ))
         })?;
-        let stage = ctor();
         let shared = self.read_bundle(content_id).await?;
         bundle::unbundle(
             &*stage,
@@ -222,11 +226,15 @@ impl SharedCacheRunner {
         }
 
         // 2. Resolve the stage (the worker hosts the cookbook).
-        let ctor = self
+        //    A short name two cookbooks share is refused, never guessed (#174).
+        let stage = self
             .registry
-            .find_erased_stage(&task.stage_name)
-            .ok_or_else(|| TrainError::other(format!("unknown stage '{}'", task.stage_name)))?;
-        let stage = ctor();
+            .instantiate_stage(&task.stage_name)
+            .map_err(|e| {
+                TrainError::other(
+                    e.describe("stage", || format!("unknown stage '{}'", task.stage_name)),
+                )
+            })?;
 
         // 3. Placement gate: the stage itself must declare that it may leave
         //    the machine that dispatched it (training never leaves home, etc.).
@@ -449,10 +457,11 @@ pub async fn dispatch_stage(
     use crate::p2p::dispatch::{DefaultDispatchPolicy, DispatchPolicy};
     use crate::p2p::trust::DispatchMatrix;
 
-    let ctor = registry
-        .find_erased_stage(stage_name)
-        .ok_or_else(|| TrainError::other(format!("unknown stage '{stage_name}'")))?;
-    let stage = ctor();
+    // The task names the stage by its short name: refuse one the worker could
+    // not tell from another cookbook's (#174).
+    let stage = registry.instantiate_remote_stage(stage_name).map_err(|e| {
+        TrainError::other(e.describe("stage", || format!("unknown stage '{stage_name}'")))
+    })?;
     // The dispatcher applies the same policy the worker will: a stage that
     // must not leave this host never has its input published for a peer.
     let policy = DefaultDispatchPolicy::new(DispatchMatrix::default());
@@ -480,11 +489,11 @@ pub async fn dispatch_stage(
         protocol_version: crate::p2p::task::TASK_PROTOCOL_VERSION,
         task_id: task_id.clone(),
         coordinator_id: PeerId::from_pubkey(&keypair.verifying),
-        stage_name: stage_name.to_string(),
+        stage_name: stage.name().to_string(),
         stage_schema: stage.schema(),
         input_content_id,
         invocation_key: CacheHandle::key_for(
-            stage_name,
+            stage.name(),
             stage.schema(),
             input_content_id.digest(),
             &args,

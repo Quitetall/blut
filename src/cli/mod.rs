@@ -1305,6 +1305,14 @@ async fn run_parsed(
     // (`blut recipe declare s3_roundtrip.json`) resolves + kind-checks.
     crate::connectors::register(&mut reg);
     crate::commands::register(&mut reg);
+    // A stage or recipe name must never resolve to the wrong cookbook (#174):
+    // refuse a registry whose cookbooks name things ambiguously.
+    if let Err(error) = reg.validate() {
+        return Err(CliExit::new(
+            exit::EXIT_USAGE,
+            format!("invalid cookbook registry: {error}"),
+        ));
+    }
     install_code_identity(&reg);
     let cli = match args {
         Some(args) => match Cli::try_parse_from(args) {
@@ -2508,12 +2516,7 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
                 crate::registry_args::resolve_recipe_args(source_args, &tenant, launch_target)
                     .map_err(|e| anyhow!("registry arg revalidation: {e}"))?;
             ensure_resume_registry_snapshot(&marker, &args)?;
-            let r = reg.find(&marker.name).ok_or_else(|| {
-                anyhow!(
-                    "recipe '{}' not in catalog (see `blut recipe list`)",
-                    marker.name
-                )
-            })?;
+            let r = recipe::lookup_recipe(reg, &marker.name)?;
             let plan = (r.compile_fn)(args.clone()).map_err(|e| anyhow!("recipe compile: {e}"))?;
             let tenant_admission =
                 crate::broker::tenant_quota::TenantAdmission::prepare(tenant.clone())
@@ -2698,9 +2701,7 @@ async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Res
             }
         }
         PlanCommand::Inspect { name, args } => {
-            let r = reg.find(&name).ok_or_else(|| {
-                anyhow!("recipe '{name}' not in catalog (see `blut recipe list`)")
-            })?;
+            let r = recipe::lookup_recipe(reg, &name)?;
             let raw: serde_json::Value = serde_json::from_str(&args)
                 .with_context(|| format!("parse --args as JSON: {args}"))?;
             let plan = (r.compile_fn)(raw).map_err(|e| anyhow!("recipe compile: {e}"))?;
@@ -3702,9 +3703,7 @@ fn run_schedule_cmd(reg: &crate::framework::Registry, cmd: ScheduleCommand) -> R
         } => {
             // Validate the recipe exists + the args parse before touching
             // systemd, so a typo doesn't leave a broken unit behind.
-            let def = reg.find(&recipe).ok_or_else(|| {
-                anyhow!("recipe '{recipe}' not in catalog (see `blut recipe list`)")
-            })?;
+            let def = recipe::lookup_recipe(reg, &recipe)?;
             // `--calendar` wins; otherwise fall back to the recipe's built-in
             // SCHEDULE (E1↔E5). Neither present → hard error (no silent default).
             let calendar = calendar
