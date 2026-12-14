@@ -592,8 +592,10 @@ fn a_script_experiment_is_refused() {
     let text = spec_text(16).replace(
         "[target]\nkind = \"recipe\"\nrecipe = \"toy_train\"\nmodel = \"digits\"\n\
          model_stage = \"command_gpu\"",
-        "[target]\nkind = \"script\"\nrun = [\"python\", \"train.py\"]\nmodel = \"digits\"",
-    );
+        "[target]\nkind = \"script\"\nrun = [\"python\", \"train.py\", \"--seed\", \"{seed}\"]\n\
+         model = \"digits\"",
+    )
+    .replace("seed_arg = \"seed\"\nrun_arg = \"run\"\n", "");
     std::fs::write(sb.spec_file(), text).unwrap();
     let search = SpecSearch::from_env(None).unwrap();
     let ctx = ArmContext::load(Sources::from_env().unwrap(), EXP, "default", &search).unwrap();
