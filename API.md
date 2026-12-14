@@ -1416,6 +1416,19 @@ one; a bad name is 400; any method but `GET` is 405.
 
 ### EX-sinks-core
 
+The tracker sidecar `crates/blut-track` (standalone, not published) and the
+engine's hidden `blut exp link` (docs/TRACKING.md, docs/EXPERIMENTS.md §9).
+
+| Item | Role |
+|---|---|
+| `blut exp link --run-uid R [--root-run-uid ROOT] --sink S --sink-kind K --external-id ID [--url U] [--experiment E] [--tenant T] [--json]` | Hidden. Appends one `tracker_linked` record under the ledger lock; the same (tenant, root run, sink, external id) is a no-op, another external id for the same (tenant, root run, sink) is refused (exit 1); bad names exit 2 |
+| `blut track run [--once]`, `sync [--run JOB] [--all]`, `status [--json]`, `doctor` | The sidecar's commands; exit 0, 1 (a poll had errors) or 2 (config or flag) |
+| `blut_track::config::TrackConfig` | `track.toml` (`--config`, `$BLUT_TRACK_CONFIG`, `$XDG_CONFIG_HOME/blut/track.toml`): `[track]`, `[[track.sink]]` (`kind = "mlflow"`), `[[track.route]]`; `deny_unknown_fields` throughout; tokens are `SecretRef`s |
+| `blut_track::Poller::poll_once(&PollOptions) -> PollReport` | One poll: route, open, link, send, close |
+| `blut_track::sinks::{Sink, deliver, Cleared, Custody, Boundary}` | Every sink call needs a `Cleared` that only `deliver` makes, after the custody check |
+| `blut_track::sinks::mlflow::MlflowSink` | MLflow over REST: `experiments/get-by-name\|create`, `runs/search\|create\|get\|log-batch\|update` |
+| `blut_track::state::State` | `track-state.json` (0600, atomic), keyed by (root run, sink) |
+
 ### EX-submit
 
 ### EX-sinks-py

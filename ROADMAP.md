@@ -332,7 +332,7 @@ Status: planned
 
 The `blut-track` sidecar, with an MLflow mirror.
 
-Status: planned
+Status: landed (`crates/blut-track`: `blut track run|sync|status|doctor`, MLflow over REST, one custody chokepoint; hidden `exp link`); W&B and Trackio follow in EX-sinks-py.
 
 ### EX-submit
 

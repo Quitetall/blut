@@ -2014,7 +2014,60 @@ To be written by EX-sweep.
 
 ### EX-sinks-core: tracker sidecar
 
-To be written by EX-sinks-core.
+`crates/blut-track` mirrors runs to trackers; user documentation is
+docs/TRACKING.md. It is a standalone workspace like `blut-gha`: it links only
+`blut-types`, its dependencies are `blut-notify`'s set, it is not published,
+and the engine never links it. It is reached as `blut track` through the ADR
+0083 dispatch.
+
+**Sources.** `run-ledger.jsonl` (`run_started`, `run_ended`) through private
+serde structs that ignore unknown fields; the `tracker_linked` lines of
+`exp-ledger.jsonl`; each job's `track/params.jsonl` and `track/metrics.jsonl`,
+read in whole lines from a byte cursor. Attempts fold under their root run:
+`parent_run_uid`, else `run_uid`, which is the job id (D12).
+
+**State.** `track-state.json` under `$XDG_STATE_HOME/blut-track`, mode 0600,
+written atomically after every accepted batch, keyed by (root run, sink): the
+tracker run id, whether the link is recorded, a byte cursor per track file, the
+last `seq` delivered, the param keys sent, the attempt whose end closed it, and
+a custody refusal. A new state mirrors only runs that start after it
+(`since_unix`); `sync --run` and `sync --all` reach older ones. One poller at a
+time (`track.lock`).
+
+**A poll**, per (root run, sink):
+
+1. route: `RunStarted.track.mirror` when it names sinks, else every matching
+   `[[track.route]]`;
+2. open idempotently: the state's id, else the `tracker_linked` record, else
+   `runs/search` on the tag `blut.run_uid`, else `runs/create` with the run's
+   tags. The first time a process touches an entry it reads the run back
+   (`runs/get`): the latest step per key, the params set and the `blut.seq` tag;
+3. record the link: `blut exp link --run-uid … --root-run-uid … --sink …
+   --sink-kind … --external-id … --tenant … [--url …] [--experiment …] --json`.
+   Nothing is sent until it succeeds;
+4. a later attempt of a closed run sets it `RUNNING` again and tags
+   `blut.attempt_run_uid`;
+5. send params (each key once), then identity tags and metric values, in
+   batches within the sink's limits (MLflow: 1000 metrics, 100 params, 100
+   tags, 1000 in all). Each metric batch carries `blut.seq`, the last whole
+   line in it. A line at or below the tracker's `blut.seq` is skipped, and so
+   is a value at or below the tracker's latest step for its key;
+6. move the cursor only after the sink accepted the batch;
+7. once the latest attempt has `run_ended` and both files are read to the end,
+   set the final status (`completed` is `FINISHED`, `killed` is `KILLED`,
+   anything else `FAILED`).
+
+**Custody.** `sinks::deliver` is the one chokepoint: every `Sink` method takes a
+`Cleared` token that only `deliver` makes, after `custody_allows_off_box` for an
+off-box sink. A sink is local only for a loopback address. A tenant that does
+not parse, or is not in canonical form, is restricted. A refused (run, sink) is
+neither opened nor linked, and is not tried again.
+
+**`blut exp link`** (engine, hidden): appends `TrackerLinked` under the ledger
+lock (`ExpLedger::update`). The same (tenant, root run, sink, external id) is a
+no-op, so a resumed attempt does not add a line; another external id for the
+same (tenant, root run, sink) is refused (exit 1). Bad names are usage errors
+(exit 2). `--json` prints `{"appended": bool, "link": {...}}`.
 
 ### EX-submit: submit
 
