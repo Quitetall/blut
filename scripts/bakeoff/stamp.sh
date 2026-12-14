@@ -14,7 +14,10 @@ f=$1
 shift
 [ "${1:-}" = -- ] && shift
 {
-  date +%s%3N
+  # Bash's own clock, not `date +%s%3N`: uutils date (Ubuntu 26.04's) prints
+  # %3N without its leading zeros, so 12:00:00.024 read as .240.
+  now=${EPOCHREALTIME/[.,]/}
+  echo "${now%???}"
   cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null | head -1)
   echo "cgroup=$cg"
   unit=""

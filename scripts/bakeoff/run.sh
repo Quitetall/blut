@@ -146,7 +146,8 @@ trap cleanup EXIT INT TERM
 
 "$PY" "$here/bakeoff.py" prepare --jobs "$jobs" --schedule "$schedule"
 
-now_ms() { date +%s%3N; }
+# Not `date +%s%3N`: uutils date drops %3N's leading zeros (see stamp.sh).
+now_ms() { local t=${EPOCHREALTIME/[.,]/}; echo "${t%???}"; }
 phase() { # NAME KIND START END
   printf '{"schema":"blut.resp-phase/v1","phase":"%s","kind":"%s","gate":true,"start_unix_ms":%s,"end_unix_ms":%s,"flips":[],"aborted":null}\n' \
     "$1" "$2" "$3" "$4" >>"$rd/phases.jsonl"
