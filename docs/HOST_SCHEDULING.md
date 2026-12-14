@@ -373,6 +373,124 @@ nvme0n1 and nvme1n1 (scheduler none, `io.cost.qos` empty).
 
 <!-- S1c-host-setup:begin -->
 ### S1c-host-setup
+
+`blut host setup [--apply|--undo] [--json]` (hidden) writes the user-manager
+drop-ins `[protect]` asks for. Without a flag it is a dry run: it prints the
+plan and writes nothing.
+
+**`[protect]`** in `broker.toml` names user-manager slices and what protects
+them:
+
+```toml
+[protect."session.slice"]
+MemoryLow = "8G"
+IOWeight = 200
+IODeviceLatencyTargetSec = "/dev/nvme0n1 25ms"
+```
+
+- Properties come from an allowlist: `MemoryLow`, `MemoryMin`, `MemoryHigh`,
+  `MemorySwapMax`, `CPUWeight`, `IOWeight`, `IODeviceLatencyTargetSec`,
+  `ManagedOOMPreference` and `ManagedOOMMemoryPressureLimit`. Values are
+  strings or non-negative integers. `MemoryLow` and `MemoryMin` must be
+  exact sizes (bytes, or an integer with `K`, `M`, `G` or `T`), because the
+  root layer sums `MemoryLow`.
+- Only user-manager `*.slice` units with plain names. `user.slice`,
+  `user-<uid>.slice`, `system.slice`, `machine.slice` and `-.slice` belong to
+  the system manager and are refused; so are services and scopes.
+- `CPUQuota`, `AllowedCPUs`, `StartupAllowedCPUs` and `CPUQuotaPeriodSec` are
+  refused by name, in line with `README-ci.md:25`: CPU policy is
+  `CPUWeight`.
+- Every refusal happens when `broker.toml` is parsed, so every engine
+  binary refuses the same file.
+
+**The plan** (`host_setup::plan::plan`, pure) has, for each protected slice,
+`<unit dir>/<unit>.d/50-blut-host.conf` (`<unit dir>` is
+`$XDG_CONFIG_HOME/systemd/user`, default `~/.config/systemd/user`):
+
+- the rendered text, whose header names `blut host setup`, `README-ci.md` and
+  the undo command;
+- `create`, `replace` or `unchanged`, the unified diff against the file on
+  disk, and a property table: the value `systemctl --user show` read (`-`
+  for not set, `?` for not read) and the value planned;
+- the `blut host show` findings about controls the plan sets that would not
+  act (`memory_low.*` for `MemoryLow`/`MemoryMin`, `io.weight_*` for
+  `IOWeight`, `oomd.*` for `ManagedOOM*`, `slice.*` for a protected slice),
+  plus its own: `protect.unread` (a slice `host show` did not read),
+  `protect.memory_min` and `protect.io_latency_device` (a device that is not
+  a drive under `/sys/block`);
+- the root layer;
+- `plan sha256:<hash>`: the sha256 of the plan's JSON, including the sha256
+  of each file on disk now.
+
+`--json` prints the plan as `blut.host-setup-plan/v1`: `schema`, `files[]`
+(`unit`, `path`, `change`, `text`, `sha256`, `current_sha256`, `diff`,
+`properties[]` of `property`, `before`, `after`), `warnings[]` (`id`,
+`message`), `root_layer` and `sha256`.
+
+**The root layer** is printed, never run: blut never runs sudo. `MemoryLow`
+on a user slice acts only when every ancestor of the user manager has
+`MemoryLow` too; on the measured host `user.slice`, `user-1000.slice` and
+`user@1000.service` all have 0. So the plan prints a drop-in
+`/etc/systemd/system/<unit>.d/50-blut-host.conf` for each ancestor `host
+show` read, with `MemoryLow` exactly the sum of the user-level `MemoryLow`
+values (`[Slice]`, or `[Service]` for `user@<uid>.service`), then `sudo
+systemctl daemon-reload`. Two optional items come with their risks:
+
+- `oomd`, when `ManagedOOMPreference` or `ManagedOOMMemoryPressureLimit` is
+  set and systemd-oomd is not active: `sudo systemctl enable --now
+  systemd-oomd.service`. Risk: oomd then acts on every slice with
+  `ManagedOOM*=kill` (on this host the generator's
+  `10-oomd-per-slice-defaults.conf` sets it on session, app, background and
+  ci): under swap or memory pressure it kills a whole cgroup, such as a
+  browser, an editor or a build.
+- `iocost`, when `IOWeight` is set and a drive's `IOWeight` is inert:
+  `echo '<MAJ:MIN> enable=1' | sudo tee /sys/fs/cgroup/io.cost.qos`. Risk:
+  the default cost model is not calibrated for the drive and can cap its
+  throughput; it is lost at reboot. Measure first (S6, P3).
+
+**`--apply`** writes the plan.
+
+- Consent: the plan is shown again and `yes` must be typed at a terminal
+  (`host_setup::apply::TtyConsent`, the only consent reachable at runtime).
+  Off a terminal (stdin or stderr not a TTY) it is refused with exit 2 and
+  nothing is written. No flag or environment variable skips it.
+- With every file already as planned it prints `nothing to do`, asks
+  nothing and does not reload. A file that changed between the plan and the
+  write is refused.
+- Each file is written to a temp file in its own directory, synced and
+  renamed. A file there that blut did not write is first kept as
+  `<file>.blut-prev`; an existing `.blut-prev` refuses the apply.
+- The manifest `$XDG_STATE_HOME/blut/host-setup.json` (default
+  `~/.local/state/blut/host-setup.json`), `blut.host-setup/v1`, records
+  `blut_version`, `systemd_version`, `written_unix_ms`, `plan_sha256` and,
+  per file, `unit`, `path`, `sha256`, `previous_sha256`, `backup` and
+  `created_dir`. Entries of slices since dropped from `[protect]` stay, so
+  `--undo` still removes them.
+- Then exactly one `systemctl --user daemon-reload` (`$BLUT_SYSTEMCTL` in
+  tests). If it fails, every file, backup, directory and the manifest is put
+  back as it was and the manager is reloaded once more, as `schedule.rs`'s
+  `write_and_enable` does.
+
+**`--undo`** deletes each recorded file whose sha256 still matches the
+manifest and restores its `.blut-prev`, keeps and reports files edited since
+(and their backups), asks for the same typed consent, and reloads once.
+Kept files stay in the manifest.
+
+**Drift.** `blut host show` compares each recorded file with its sha256: a
+file edited since is the error `setup.drift`, a deleted one `setup.missing`,
+so a gate on `host show` fails; unchanged files are one `setup.applied`
+note, and an unreadable manifest or file is `setup.unreadable` (warn).
+Without a manifest it adds nothing.
+
+It never writes `/sys/fs/cgroup` or `/etc`, never runs sudo, never calls
+`systemctl revert`, and never edits `ci.slice` itself, only
+`ci.slice.d/50-blut-host.conf` when `[protect]` names `ci.slice`; so
+LamQuant's mirror `tools/ci-runner/ci.slice` stays exact.
+
+**Host verification (owner, pending).** That `daemon-reload` applies new
+`memory.low` and `io.latency` to the running slices without a restart, and
+that `IODeviceLatencyTargetSec` on nvme0n1 (scheduler none, btrfs) works
+without slowing `app.slice` too much (S6's P3).
 <!-- S1c-host-setup:end -->
 
 <!-- S2a-readings-rules:begin -->
@@ -660,6 +778,109 @@ reason = "batch work runs only while the screen is locked"
 
 <!-- S2c-tick-freeze:begin -->
 ### S2c-tick-freeze
+
+The presence tick: HTCondor's `SUSPEND` and `CONTINUE`, limited to what owner
+decision 1 allows. Each tick reads the readings, runs S2b's `step`, writes
+`presence.json`, thaws, and then freezes at most one node. Nothing is ever
+stopped, killed or re-filed (no `PREEMPT`), and a person's pause is never
+thawed. With `[presence.freeze] classes` empty (the default) nothing is
+frozen; with no `[presence]` the tick does nothing, except thaw presence
+freezes left from before it was turned off.
+
+**Tick sources.** There is no daemon.
+
+- Each launch on the ledger runs an in-process ticker (`ticker_guard`) while
+  `[presence]` is configured: it ticks at once and then every `tick_secs`, on
+  live readings only (never on a test seam, even when one is set).
+- `blut queue tick [--dry-run] [--json]` (hidden) runs one tick, from the
+  backstop timer. It is the only tick that honours the test seams; a state
+  read through one is written with `source = "seam"`. `--json` prints
+  `blut.queue-tick/v1`: `skipped`, `state`, `want_freeze`, `want_thaw`,
+  `frozen[]`, `thawed[]`, `would_freeze` (dry run), `no_victim`, `errors`.
+- `blut queue install-tick` (hidden) prints `blut-presence.service` and
+  `blut-presence.timer` (every 10 s, the default `tick_secs`;
+  `contrib/systemd/` holds the same files); `--apply` writes them into
+  `$XDG_CONFIG_HOME/systemd/user/`. It never enables them and never runs
+  `systemctl`; the owner runs
+  `systemctl --user daemon-reload && systemctl --user enable --now blut-presence.timer`.
+
+A tick is single-flight: `presence.lock` is a try-lock (a second tick does
+nothing), and a tick less than half of `tick_secs` after the last one does
+nothing. The whole tick is synchronous, on a blocking thread.
+
+**Victims.** A node is frozen only when all of these hold:
+
+- its lease is class `batch`, and `batch` is in `[presence.freeze] classes`;
+  ci and interactive never are;
+- it was launched with `--freezable` (the lease's metadata);
+- neither its lease nor its `launch.json` needs a pool or a GPU (checked
+  again here, whatever the launch refused);
+- it is not nested under another lease, and no launch runs nested under its
+  job (`nested::children_of`);
+- no live legacy-slot marker: a `<legacy_dir>/held/<job>.<node>.<pid>` file
+  in a configured pool's `legacy_flock_dir` or `$XDG_RUNTIME_DIR/heavy`
+  names a slot file that is locked (tried as `LegacyPool::take` does; a
+  marker that cannot be read counts as live);
+- it runs as systemd units (not inside the BLUT process), on this host, with
+  a live unit, is not paused already, has held its lease for `min_run_secs`,
+  and was not thawed after `max_freeze_secs` within the last
+  `max_freeze_secs`.
+
+Among those, the node whose units used the most CPU since the last sample
+(`systemctl show -p CPUUsageNSec`; the whole count on a first sample) is the
+victim, while fewer than `max_frozen` nodes are frozen for presence and the
+last freeze is `cooldown_secs` old. Only `[presence.pressure]` session CPU
+signals make a freeze wanted; memory and IO pressure never freeze, never
+block a thaw and stop nothing (they only hold new admission, through the
+profiles and the RAM floor). When a freeze is wanted and nothing can be
+frozen, `presence_no_victim` is written once per hot spell (the futility
+guard), with the reason (`none_eligible`, `max_frozen`, `cooldown`,
+`selftest`) and why each node was skipped.
+
+**The freeze** is bounded:
+
+1. pick the victim outside `ledger.lock`;
+2. a freezer self-test must have passed in this boot
+   (`freezer_selftest.json`); otherwise `presence_no_victim` with
+   `reason = "selftest"` (`blut pause` runs one; a tick never does);
+3. `try_lock_ledger(dir, 2 s)`; when it stays held, nothing is frozen this
+   tick;
+4. re-check the victim (still leased, not paused, no nested child, no
+   legacy slot);
+5. `pause_node_with` with origin `presence {resource = "cpu", signal}`, an
+   expiry of now plus `max_freeze_secs`, and `FreezeMode::Once` with 3 s per
+   `systemctl` call;
+6. let the lock go.
+
+One unit per tick, and `ledger.lock` is held for the re-check plus at most
+3 s per call; no process of the victim can be inside it when it freezes. A
+failure (a timeout included) thaws, removes the record, writes
+`presence_freeze` with `rolled_back`, and backs off for a minute (or
+`cooldown_secs`, if longer). The pause record is the one `blut pause`
+writes, so the node's executor reports `StagePaused` and `StageResumed` and
+keeps the frozen time out of its timeouts.
+
+**Thaw** never takes `ledger.lock`, and only touches presence records:
+
+- any record past its expiry (`max_freeze_secs`) is thawed (`overdue`) and
+  that node is not frozen again for another `max_freeze_secs`;
+- away: every presence record, newest first;
+- present with calm session CPU pressure for `calm_ticks` and
+  `continue_idle_secs`: the newest one per tick;
+- `[presence.freeze] classes` empty, or `[presence]` gone: every presence
+  record.
+
+A tick that thawed freezes nothing. Each thaw writes `presence_thaw` with
+its reason; a change of state writes `presence_state`.
+
+**Files** (admission state directory): `presence.lock` (the single-flight
+lock); `presence_tick.json` (`blut.presence-tick/v1`: the last CPU sample per
+unit, the failed-freeze back-off, the refreeze back-offs and the futility
+flag). `presence.json` carries `frozen` and `last_freeze_unix_ms`.
+
+**Recovery.** `blut queue recover` drops presence pause records whose node
+has no live unit (after a reboot, none has) and `presence_tick.json`; a
+person's pause is kept.
 <!-- S2c-tick-freeze:end -->
 
 <!-- S3-sched:begin -->
@@ -1242,6 +1463,101 @@ follow-up).
 
 <!-- S3-hybrid:begin -->
 ### S3-hybrid
+
+`[queue] policy = "hybrid"` orders tickets by a weighted score over the
+other objectives' measures, with the weights of `[queue.hybrid]`:
+
+```toml
+[queue.hybrid]   # each a whole number, default 1
+time = 1         # shortest est/w first, as wspt
+dependency = 1   # longest remaining path first, as critical_path
+pack = 1         # best Tetris alignment first, as pack
+age = 1          # longest wait first
+fair = 1         # least fair-share use first
+```
+
+Like the other objectives it takes the place of `fifo`'s priority in the
+order key: after starvation, the aged class band and fair share, and before
+arrival. It uses integers only.
+
+**The score.** `S = Σ w_i × term_i`. Each term is a whole number from 0 to
+10^6 (one), measured against the tickets waiting with it:
+
+| Term | Value | Where the measure comes from |
+|---|---|---|
+| time | `min(est/w) / (est/w)` | wspt's exact ratio; `w` is the class weight × 2^(priority+8). A class that weighs 0 scores 0. |
+| dependency | `cp / max cp` | critical_path's path: `cp_ms`, else the ticket's own estimate |
+| pack | `A / max A` | pack's alignment against the free capacity; 0 for a ticket that does not fit |
+| age | `min(1, waited / max_wait)` | `[queue.max_wait]` of the ticket's class; without one, the longest wait among the waiting tickets |
+| fair | `1 − rank / max rank` | the fair-share rank (decayed use in the class per weight, from `FairUsage`) |
+
+Each ratio is the exact floor of `10^6 × n / d`, computed by long
+multiplication in `u128`, so any estimate, path, alignment or rank works.
+With weights up to `u32::MAX`, `S` stays below 2^55.
+
+A higher score runs first. Equal scores go to the higher priority, then to
+arrival and id. With every weight 0 the score is 0 for everyone, so the
+order is `fifo`'s, priority included. The brief named only arrival as the
+tie-break. Priority comes before arrival so that zero weights give exactly
+`fifo`'s order on any set, which the brief also asks for.
+
+**What the differential test can promise.** wspt compares its ratios exactly
+in `u128`, while hybrid's terms are quantized to millionths. critical_path
+and pack also carry a priority and a wspt tie-break that a single term does
+not. So a weight vector with one term at 1 (and the rest at 0) orders like
+wspt, critical_path or pack only on sets where every ticket has priority 0
+and the term's measures are pairwise separated by more than one part in 10^6
+of their maximum. For dependency and pack the measures are `cp` and `A`. For
+time the separated measure is `w/est`, the reciprocal of wspt's ratio,
+because the term is `min(est/w) / (est/w)`: separation of `est/w` itself is
+not enough, since a ticket with a far smaller ratio pushes every other time
+term towards 0. The generator draws only such sets.
+
+`nearly_equal_ratios_are_outside_the_differential` pins a counter-example.
+Beside a 1 ms ticket, two priority-0 tickets of 3,000,001 ms and 3,000,000 ms
+both get a time term of 0, so hybrid starts them by arrival, while wspt starts
+the shorter one first. The test asserts nothing about the two orders.
+
+**Two terms overlap other layers.**
+- fair: fair share already sorts the whole order by the same rank, ahead of
+  the objective, whenever `[queue.fair_share] enabled = true`. Tickets that
+  reach the objective with different fair terms have already been ordered by
+  fair share, so the fair term changes nothing then. With fair share off
+  every rank is 0, so the term is one for everyone. The term matters only if
+  a later change lets the objective see fair use without the fair-share
+  layer.
+- age: a ticket past its class's `max_wait` is starving and sorts ahead of
+  everything else anyway. Below that, the age term moves older tickets up
+  smoothly, before the class band's `age_step` would.
+
+**Cost.** Each term reads the whole waiting set, so one key costs `O(n)` and
+one queue order `O(n²)`, with `n` the tickets waiting on the host. Terms
+whose weight is 0 are not computed.
+
+**The read-only listing** (`broker::ledger::queue_entries`, behind
+`blut queue`) orders with an empty capacity, as described for pack. With a
+pack weight above 0 it can therefore list tickets in an order the decisions
+do not use. The decision path (`try_admit`) reads the real capacity.
+
+**Tests.** The unit tests are in `src/broker/objective/hybrid.rs`, over the
+real `queue_order` and `decide`:
+- each term on a hand-computed case, age capped at `max_wait`, the fair term
+  from `FairUsage`, a class that weighs 0, and equal scores falling to
+  priority and then arrival;
+- the differential: over 200 random separated sets each, unit time, dependency
+  and pack weights give wspt's, critical_path's and pack's order; all-zero
+  weights give fifo's order on any random set (priorities, classes, ageing
+  and fair share on or off);
+- the counter-example above;
+- `fraction` is the exact floor, checked in 256 bits for any `u128`;
+- no term leaves `0..=10^6` and no score overflows, with weights up to
+  `u32::MAX` and capacities, estimates and use up to their type's maximum;
+- never over-committing, and permutation determinism of the order and of
+  whole schedules, with backfill off and conservative.
+
+`tests/queue_hybrid.rs` files tickets through `broker::ledger::admission`
+and checks which ticket `try_admit` starts under zero weights (fifo, with
+priority), each single term, and two competing terms.
 <!-- S3-hybrid:end -->
 
 <!-- S3-sim:begin -->
@@ -1332,6 +1648,114 @@ at most one poll interval plus 5% of the node's duration.
 
 <!-- S3-gates:begin -->
 ### S3-gates
+
+Per-policy acceptance gates, `tests/queue_policy_sim.rs`: each policy against
+fifo on the committed fixtures of S3-sim, replayed through `blut queue
+simulate` (debug, in process, every state directory in a temp dir). Each
+gate prints what it measured (`--nocapture`), and every report it reads is
+pinned by the sha256 of its JSON in `tests/fixtures/queue_sim/goldens/`
+(`BLUT_UPDATE_QUEUE_SIM=1` rewrites them). A missed target stays as stated:
+`missed_targets` (ignored) asserts it exactly and fails, listing each miss.
+
+**Measured** at e88cc91e with `cargo test --test queue_policy_sim --
+--nocapture` (toolchain 1.100.1, debug). Times are ms; estimates are named
+per row.
+
+| Gate | Fixture, estimates | Target | Measured | |
+|---|---|---|---|---|
+| wspt | ci13-burst, oracle | mean flow ≤ 0.8 × fifo | 1,855,928 vs 2,382,785 (0.779) | met |
+| wspt | ci13-burst, causal | mean flow ≤ 0.8 × fifo | 2,437,714 vs 2,382,785 (1.023) | **missed** |
+| critical_path | dag-heavy, causal / oracle | makespan ≤ 1.25 × LB | 10,452,000 / 10,243,000; LB 9,411,625 (1.111 / 1.088) | met |
+| critical_path | dag-heavy, causal / oracle | makespan ≤ 0.9 × fifo | 0.996 / 0.976 × fifo's 10,498,000 | **missed** |
+| pack | mixed-shape, causal (oracle) | gpu backlog utilisation ≥ fifo + 0.05 | 0.8378 (0.8323) vs 0.7026 | met |
+| pack | mixed-shape, causal (oracle) | gpu stranded hours ≤ 0.8 × fifo | 0.329 vs 0.719 | met |
+| pack | mixed-shape, causal (oracle) | makespan ≤ fifo | 8,790,000 vs 10,195,000 | met |
+| easy | mixed-shape, oracle, fifo / wspt | mean wait ≤ conservative | 947,080 vs 1,712,670 / 571,977 vs 658,205 | met |
+| easy | mixed-shape, oracle | no backfill overrun | 0 of 70 (fifo), 0 of 39 (wspt) | met |
+| easy | reservation trace, oracle | reserved ticket on time; a hard timeout past it waits | starts at its shadow time (+3,600,000); the 90-min-timeout node waits for it | met |
+| fair | flood, ageing off | small p95 ≤ 1.5 × no-flood | 0 vs 0 (fifo without fair share: 3,240,000 / 3,180,000) | met |
+| fair | flood, default ageing (300 s) | small p95 ≤ 1.5 × no-flood | 600,000 vs 0 for both | **missed** |
+| fair | contended flood, either ageing | share within ±10% of weight | 0.4962 / 0.2474 / 0.2564 for weights 2 / 1 / 1 | met |
+| supersede | supersede-pushes, causal | wasted ≤ running when the newer generation arrived | 1,922,000 ≤ 1,922,000 (waiting-only: 0) | met |
+| supersede | supersede-pushes, shared key | nothing on the other branch superseded | same schedule digest as per-ref keys; 17 stopped, each by its own ref | met |
+| hybrid | mixed-shape, causal | beats fifo on ≥ 3 of 4 | 4 of 4: mean flow 2,360,181 vs 3,768,727; makespan 9,024,000 vs 10,195,000; gpu stranded hours 0.394 vs 0.719; 1 − Jain 0.455 vs 0.582 | met |
+| hybrid | mixed-shape, causal | none worse than the worst single + 5% | every metric at or below the worst single policy's | met |
+| all | adversarial-starve | starving wait ≤ starvation bound | each starving node starts exactly at its bound (waits 1,823,000 to 1,979,000; 6 of the 10 runs have one) | met |
+| all | every fixture | digest stable across permutations | 2 permutations × 5 policies × 6 fixtures | met |
+| all | ci13-burst, away profile | idle-with-work ≤ 5% | 0.0000 under every policy | met |
+
+**What each gate measures.**
+
+- critical_path: LB = max over jobs of (submit − first submit + longest chain
+  of recorded durations, cache hits free), and max over dimensions of Σ work
+  / capacity. Also guarded: makespan ≤ fifo's.
+- pack: the binding dimension is the one with the largest Σ work / capacity
+  (on mixed-shape the GPU).
+- easy: `[queue] backfill = "easy"` against `"conservative"`. The
+  reservation trace is built in the test: a 12-core lease of 60 min, a
+  16-core ticket behind it (reserved at +60 min), a 30-min node that ends
+  before the reservation (backfilled), a 10-min node with a 90-min hard
+  timeout and a 50-min node (both held until after the reserved ticket).
+- fair: `fair_share = {enabled = true, weights = {"big/flood" = 2, "small/a"
+  = 1, "small/b" = 1}}`. The no-flood value replays flood without
+  `big/flood`'s jobs. The share is each project's cpu share while every
+  project still has a ticket waiting, on a contended flood built in the
+  test (each small project files 75 jobs at T0 beside the flood).
+- supersede: a job is stopped by supersede when a node of it is withdrawn or
+  cancelled. Its stopper must be a newer generation with the same key and
+  the same ref, which arrived after the stopped nodes filed (and exactly at
+  the cancellation, when a node was cancelled). None of its nodes may start
+  after that. The work running then bounds the report's `wasted_ms`. The
+  shared-key variant gives both branches one key, as a caller-made key
+  would, so only the ref check keeps them apart.
+- hybrid: the four metrics are mean flow, makespan, stranded hours of the
+  binding dimension and 1 − Jain's index. The single policies are fifo,
+  wspt, critical_path and pack.
+- starvation: for each node waiting past its class's `max_wait`, the bound
+  of S3-wspt-cp, `max_wait + R_max + Σ D_j`, taken from the schedule. It
+  runs under the trace's own table (conservative, ageing on) and under easy
+  with `reserve_depth = 0`, ageing off and oracle estimates (no overrun),
+  where only the starving reservation protects the wide ticket.
+- away: ci13-burst with `capacity_profile` present (half the cpu and RAM)
+  until T0 + 2 min, then away (the whole host). Idle-with-work is S6's U2
+  in the simulator: the share of the away window (from 60 s after the flip
+  to the last end) in which cpu is under 80% busy while a ticket waits and
+  every pool it needs has a free slot.
+
+**Missed targets** (`cargo test --test queue_policy_sim -- --ignored
+missed_targets --nocapture`):
+
+- wspt with causal estimates. Causal estimates are one per repository and
+  workload, so on ci13-burst all thirteen pipelines get the same build
+  estimate, and wspt has nothing to order them by. With oracle estimates
+  the target is met (0.779).
+- critical_path at 0.9 × fifo on dag-heavy. fifo's makespan is already
+  1.115 × LB, and LB is dominated by Σ work / capacity. 0.9 × fifo is
+  1.004 × LB, which no list schedule of this fixture reaches.
+- fair with the default ageing. After two ageing steps (10 min) the flood's
+  tickets rank in a higher band than a small project's fresh ticket, and the
+  band sorts before fair share (`order_key`), so small tickets wait for the
+  aged flood: p95 600,000 against 0 without the flood. With ageing off they
+  wait 0. The no-flood value is 0 either way, so the 1.5 × target admits no
+  wait at all.
+
+**Planted regressions** (applied by hand, measured, reverted; each gate fails
+on its own target):
+
+| Plant | Fails |
+|---|---|
+| wspt key reversed (`u128::MAX - key`) | wspt: mean flow 2,406,071 > 0.8 × 2,382,785 |
+| backfill drops the starving reservation (`if !within`) | starvation: job-00000 waits 3,791,000 > its bound 1,979,000 (fifo, easy depth 0) |
+| supersede ignores `ref_name` | supersede (shared key): job-00001 on `topic` stopped by no push on its own ref |
+| backfill always admits | easy: the reserved ticket starts at +5,520,000, not +3,600,000 |
+| fair-share rank always 0 | fair: small/a p95 3,240,000 > 1.5 × 0 |
+| the simulator ignores capacity steps after the first | away: idle-with-work 0.9871 |
+| pack alignment reversed | pack: backlog utilisation 0.5814 < 0.7026 + 0.05 |
+| hybrid score reversed | hybrid: beats fifo on 1 of 4 |
+| critical_path order reversed | critical_path: makespan 10,861,000 / 11,128,000 > fifo's (the guard). It stays within 1.25 × LB (1.154 / 1.182), so the LB target alone cannot catch it on this fixture |
+
+**CI.** The gates run under `cargo test --workspace` on ubuntu-latest and
+Windows. They are portable: no shims, temp dirs from `tempfile`.
 <!-- S3-gates:end -->
 
 <!-- S4-env:begin -->
@@ -1924,6 +2348,20 @@ real runs happen on the host, on demand (S6-record).
 <!-- S6-record:begin -->
 ### S6-record
 <!-- S6-record:end -->
+
+<!-- S6-bakeoff:begin -->
+### S6-bakeoff: the H2 proof
+
+The owner approved H2 (2026-12-11) once it is proven that blut does the
+job better than today's wrappers. `scripts/bakeoff/` replays one committed
+schedule of real CI jobs (and the synthetic trace) through both, in
+alternating repetitions under the S6 probe, and `verdict.py` judges the runs
+against `criteria.toml`, which is fixed before any recorded run: BETTER only
+when every job ends the same, nothing regresses beyond its threshold, and
+throughput or responsiveness wins beyond the run-to-run spread. How to run
+it, what each criterion means and where results go: [BAKEOFF.md](BAKEOFF.md).
+H2 cites a recorded verdict by path and sha256; a SMOKE run never counts.
+<!-- S6-bakeoff:end -->
 
 <!-- H1-install:begin -->
 ### H1-install

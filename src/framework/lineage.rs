@@ -233,6 +233,12 @@ pub fn fold_metrics(job_id: &str) -> Result<Vec<crate::lineage_db::MetricRow>> {
 
 /// [`fold_metrics`] of the job directory `job_dir`, whose name is the job id.
 /// It never creates the directory; one that is not there has no metrics.
+///
+/// A node with points in the job's track file (`track/metrics.jsonl`,
+/// EX-track-store) is folded from there, and its `StageStep`s in
+/// `status.jsonl` are not read; every other node is folded from
+/// `status.jsonl` as before. See `fold_track_points` for the track file's
+/// axis.
 pub fn fold_metrics_at(job_dir: &std::path::Path) -> Result<Vec<crate::lineage_db::MetricRow>> {
     use crate::lineage_db::MetricRow;
     let id = job_dir
@@ -241,6 +247,7 @@ pub fn fold_metrics_at(job_dir: &std::path::Path) -> Result<Vec<crate::lineage_d
         .unwrap_or_default();
     let mut rows: Vec<MetricRow> = Vec::new();
     let mut last: BTreeMap<(u32, String), f64> = BTreeMap::new();
+    let tracked = fold_track_points(job_dir, &id, &mut rows, &mut last);
     let mut counter: BTreeMap<u32, i64> = BTreeMap::new();
     for line in jobs::read_status_lines_at(job_dir)? {
         let Ok(StageEvent::StageStep {
@@ -249,6 +256,9 @@ pub fn fold_metrics_at(job_dir: &std::path::Path) -> Result<Vec<crate::lineage_d
         else {
             continue;
         };
+        if tracked.contains(&node_idx) {
+            continue;
+        }
         let Some(obj) = update.as_object() else {
             continue;
         };
@@ -292,6 +302,130 @@ pub fn fold_metrics_at(job_dir: &std::path::Path) -> Result<Vec<crate::lineage_d
         });
     }
     Ok(rows)
+}
+
+/// The metric name an epoch is kept under in the metric store.
+pub const EPOCH_METRIC: &str = "epoch";
+
+/// Fold the metric points of `job_dir`'s track file into `rows`, and the last
+/// finite value of each (node, metric) into `last`. Returns the nodes that had
+/// points.
+///
+/// The x axis is the point's `step`. A point without one (an epoch's
+/// validation, or a value with no coordinate) goes at the node's latest step,
+/// so epoch 3 never lands on step 3 of the step axis; before any step it goes
+/// at its epoch, else at the next number of a per-node counter. A point's
+/// `epoch` is kept under its own key, [`EPOCH_METRIC`]. `wall_unix` is the
+/// point's `at_ms / 1000`. Values that are not finite are left out.
+fn fold_track_points(
+    job_dir: &std::path::Path,
+    id: &str,
+    rows: &mut Vec<crate::lineage_db::MetricRow>,
+    last: &mut BTreeMap<(u32, String), f64>,
+) -> std::collections::BTreeSet<u32> {
+    use crate::lineage_db::MetricRow;
+    use blut_types::track::TrackLine;
+    let mut tracked = std::collections::BTreeSet::new();
+    let mut latest_step: BTreeMap<u32, i64> = BTreeMap::new();
+    let mut counter: BTreeMap<u32, i64> = BTreeMap::new();
+    for record in crate::framework::track::read_records(job_dir) {
+        let TrackLine::Metric(point) = record else {
+            continue;
+        };
+        let node = point.node_idx;
+        tracked.insert(node);
+        let step = match point.step {
+            Some(step) => {
+                latest_step.insert(node, step);
+                step
+            }
+            None => match (latest_step.get(&node), point.epoch) {
+                (Some(step), _) => *step,
+                (None, Some(epoch)) => epoch,
+                (None, None) => {
+                    let n = counter.entry(node).or_insert(0);
+                    *n += 1;
+                    *n
+                }
+            },
+        };
+        let wall_unix = i64::try_from(point.at_ms / 1000).ok();
+        let mut push = |metric: &str, value: f64| {
+            rows.push(MetricRow {
+                job_id: id.to_string(),
+                node_idx: i64::from(node),
+                step,
+                metric: metric.to_string(),
+                value,
+                wall_unix,
+            });
+        };
+        if let Some(epoch) = point.epoch {
+            push(EPOCH_METRIC, epoch as f64);
+        }
+        for (metric, value) in point.values {
+            if COORDINATES.contains(&metric.as_str()) {
+                continue;
+            }
+            if let Some(x) = value.finite() {
+                push(&metric, x);
+                last.insert((node, metric), x);
+            }
+        }
+    }
+    tracked
+}
+
+/// The parameters recorded in `job_dir`'s track file, as rows of the lineage
+/// index's params table, in file order (a later row for the same node, key
+/// and origin replaces an earlier one). A job-wide record has node `-1`.
+pub fn fold_params_at(job_dir: &std::path::Path) -> Vec<crate::lineage_db::ParamRow> {
+    use blut_types::track::{ParamOrigin, TrackLine};
+    let id = job_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut rows = Vec::new();
+    for record in crate::framework::track::read_records(job_dir) {
+        let TrackLine::Params(record) = record else {
+            continue;
+        };
+        let origin = match record.origin {
+            ParamOrigin::Engine => "engine",
+            ParamOrigin::Trainer => "trainer",
+            ParamOrigin::Sdk => "sdk",
+            _ => "other",
+        };
+        let node_idx = record.node_idx.map_or(-1, i64::from);
+        for (key, value) in record.params {
+            rows.push(
+                crate::lineage_db::ParamRow::new(&id, node_idx, key, value.to_string(), origin)
+                    .with_stage(record.stage.clone()),
+            );
+        }
+    }
+    rows
+}
+
+/// The stage of each node of `job_dir`'s track file that printed a metric or
+/// a parameter.
+pub(crate) fn track_node_stages(job_dir: &std::path::Path) -> BTreeMap<u32, String> {
+    use blut_types::track::TrackLine;
+    let mut stages = BTreeMap::new();
+    for record in crate::framework::track::read_records(job_dir) {
+        match record {
+            TrackLine::Metric(p) => {
+                stages.insert(p.node_idx, p.stage);
+            }
+            TrackLine::Params(p) => {
+                if let (Some(node), Some(stage)) = (p.node_idx, p.stage) {
+                    stages.insert(node, stage);
+                }
+            }
+            _ => {}
+        }
+    }
+    stages
 }
 
 /// Fold a job's `gpu_gauge` StageStep samples (E2) out of `status.jsonl`

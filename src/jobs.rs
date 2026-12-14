@@ -517,9 +517,34 @@ pub fn list_jobs() -> Result<Vec<JobSummary>> {
     Ok(out)
 }
 
+/// How long a job directory may go without a readable state file before
+/// [`list_jobs`] calls it orphaned. A launch writes its state right after it
+/// creates the directory (admission comes first), so only a process that died
+/// in between, or a directory made by hand, stays without one this long.
+const STATELESS_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The state of a job directory whose state file is missing or unreadable
+/// (#193): `Failed` once it is older than [`STATELESS_GRACE`] and records no
+/// driver and no pid, so it never reads as running forever; otherwise
+/// `Running`, as before, which the driver and pid checks then refine.
+fn stateless_state(id: &str, pid: Option<u32>) -> JobState {
+    let recorded = pid.is_some() || read_driver(id).ok().flatten().is_some();
+    let old = paths::jobs_dir()
+        .ok()
+        .and_then(|dir| std::fs::metadata(dir.join(id)).ok())
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age >= STATELESS_GRACE);
+    if old && !recorded {
+        JobState::Failed
+    } else {
+        JobState::Running
+    }
+}
+
 fn summarize(id: &str) -> JobSummary {
-    let on_disk_state = read_state(id).unwrap_or(JobState::Running);
     let pid = read_pid(id).unwrap_or(None);
+    let on_disk_state = read_state(id).unwrap_or_else(|_| stateless_state(id, pid));
     let spec = read_spec(id).ok();
     let updates = read_status(id).unwrap_or_default();
     let mut last_loss = None;
@@ -2222,6 +2247,61 @@ mod tests {
             assert!(read_pid(id).unwrap().is_none());
             write_pid(id, 12345).unwrap();
             assert_eq!(read_pid(id).unwrap(), Some(12345));
+        });
+    }
+
+    /// Sets `dir`'s modification time `age` into the past.
+    #[cfg(unix)]
+    fn age_dir(dir: &Path, age: std::time::Duration) {
+        let when = std::time::SystemTime::now() - age;
+        std::fs::File::open(dir)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    /// #193: a job directory without a state file (empty, or holding only a
+    /// lock file) is not a running job once it is older than the grace.
+    #[cfg(unix)]
+    #[test]
+    fn an_old_job_dir_without_a_state_file_is_failed() {
+        with_jobs_dir(|| {
+            let dir = paths::jobs_dir().unwrap();
+            for (id, files) in [
+                ("20260618-070000-000000001", &[][..]),
+                ("20260618-070000-000000002", &[".state.lock"][..]),
+            ] {
+                std::fs::create_dir_all(dir.join(id)).unwrap();
+                for file in files {
+                    std::fs::write(dir.join(id).join(file), "").unwrap();
+                }
+                age_dir(&dir.join(id), STATELESS_GRACE * 2);
+            }
+            let states: Vec<_> = list_jobs().unwrap().iter().map(|j| j.state).collect();
+            assert_eq!(states, [JobState::Failed, JobState::Failed]);
+        });
+    }
+
+    /// A launch writes its state right after it makes the directory: within
+    /// the grace a directory without one still reads as running.
+    #[test]
+    fn a_fresh_job_dir_without_a_state_file_is_running() {
+        with_jobs_dir(|| {
+            std::fs::create_dir_all(paths::jobs_dir().unwrap().join("fresh")).unwrap();
+            assert_eq!(list_jobs().unwrap()[0].state, JobState::Running);
+        });
+    }
+
+    /// An old directory without a state file whose recorded driver still
+    /// lives is not orphaned.
+    #[cfg(unix)]
+    #[test]
+    fn an_old_stateless_job_dir_with_a_live_driver_is_running() {
+        with_jobs_dir(|| {
+            let id = "stateless-driver";
+            let _driver = record_driver(id);
+            age_dir(&paths::jobs_dir().unwrap().join(id), STATELESS_GRACE * 2);
+            assert_eq!(list_jobs().unwrap()[0].state, JobState::Running);
         });
     }
 

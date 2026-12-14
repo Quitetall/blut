@@ -272,13 +272,13 @@ Status: landed (`exp::scorecard`, `exp::items_store`, `exp::verdict`, hidden `ex
 
 `blut exp arm`: create, compare, check and retire challengers.
 
-Status: planned
+Status: landed (`exp::arms`, `exp::parent`, `exp::diff`, hidden `exp arm new|list|show|diff|check|kill|park|revive|rebase`); script arms wait for SA-script's resolver and scaffold.
 
 ### EX-track-store
 
 The built-in tracker's store: metrics and parameters for every stage that prints them, command nodes included.
 
-Status: planned
+Status: landed (`framework::track`, `<job>/track/{metrics,params}.jsonl`, lineage `params` and `node_stages` tables); cookbook stages feed it from CB-R4 on, and `blut-track` mirrors it from EX-sinks-core on.
 
 ### EX-model-cli
 
@@ -314,7 +314,7 @@ Status: landed (`GET /api/exp…` as JSON or server-rendered HTML fragments, and
 
 `blut_sdk.track`, a small wandb-style API that writes the built-in tracker's lines.
 
-Status: planned
+Status: landed (`import blut_sdk.track as wandb`: prints CONTRACT 1.2 lines under BLUT, writes the same track records standalone; the parity gate checks the §12 golden)
 
 ### EX-driver
 
@@ -332,7 +332,7 @@ Status: planned
 
 The `blut-track` sidecar, with an MLflow mirror.
 
-Status: planned
+Status: landed (`crates/blut-track`: `blut track run|sync|status|doctor`, MLflow over REST, one custody chokepoint; hidden `exp link`); W&B and Trackio follow in EX-sinks-py.
 
 ### EX-submit
 
@@ -344,7 +344,7 @@ Status: planned
 
 W&B and Trackio mirrors.
 
-Status: planned
+Status: landed (`kind = "wandb"` offline, `sync = "on-finish"` off-box; `kind = "trackio"`; both through an embedded Python bridge, one child per sink, restarted after a crash); host runs against real `wandb` and `trackio` pending
 
 ### EX-sdk-exp
 
@@ -356,7 +356,7 @@ Status: planned
 
 The cookbook format `blut-cookbook.toml` v0.1: its parser, its command-line rules and its reference document.
 
-Status: planned
+Status: landed as a library (`cookbooks::{manifest, argv, schema}`, docs/COOKBOOK_FORMAT.md); `blut cookbook` waits for CF-catalog.
 
 ### SA-snapshot
 
@@ -398,7 +398,7 @@ Status: planned
 
 `blut cookbook`: install, list, show, check and run cookbooks, and a check that they work without BLUT.
 
-Status: planned
+Status: landed, hidden until the release (`cookbooks::{install, lower, check}`, `blut cookbook`, manifest recipes in `recipe list|show|run`).
 
 ### CF-examples
 
@@ -440,7 +440,7 @@ configuration.
 - **S1c-host-setup** `blut host setup` and `[protect]`. Status: planned
 - **S2a-readings-rules** Session, logind and PSI readings; rules by needs. Status: landed, hidden.
 - **S2b-presence-state** Presence and its admission envelope. Status: landed; nothing writes `presence.json` until S2c-tick-freeze, so presence reads as unknown (the present profile) unless overridden.
-- **S2c-tick-freeze** The presence tick: opt-in freezing. Status: planned
+- **S2c-tick-freeze** The presence tick: opt-in freezing. Status: landed, hidden; nothing is frozen unless `[presence.freeze] classes = ["batch"]` and the node was launched with `--freezable`.
 - **S3-sched** Per-node estimates and critical paths, frozen on each ticket and lease. Status: landed; no policy orders by them yet.
 - **S3-wspt-cp** The `wspt` and `critical_path` policies. Status: landed, hidden.
 - **S3-pack** The `pack` policy. Status: landed, hidden.
@@ -448,7 +448,7 @@ configuration.
 - **S3-easy** EASY backfill (`[queue] backfill = "easy"`). Status: landed, hidden; conservative stays the default.
 - **S3-supersede** Supersede. Status: landed, hidden; off unless `[queue.supersede] mode` is `report` or `enforce`.
 - **S3-after** `--after`. Status: planned
-- **S3-hybrid** The `hybrid` policy. Status: planned
+- **S3-hybrid** The `hybrid` policy. Status: landed, hidden.
 - **S3-sim** Queue traces and the simulator (`blut queue trace export`, `blut queue simulate`). Status: landed, hidden; no real trace replayed yet (host verification).
 - **S3-gates** Per-policy acceptance gates. Status: planned
 - **S4-env** `--env-pass`, `--attach`, `--log-max-bytes`. Status: planned

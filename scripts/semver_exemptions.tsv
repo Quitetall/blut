@@ -115,3 +115,6 @@ blut-notify	0.3.0-alpha.1	enum_marked_non_exhaustive	enum NotifySource
 # REL
 
 # SCH-FND (the scheduling foundation)
+
+# NS-ids (stage and recipe names never resolve to the wrong cookbook, #174)
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field Ingredient.cookbook

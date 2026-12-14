@@ -14,7 +14,8 @@
 //! - [`dag_file::lower_toml`] turns a command DAG file into a PlanSpec, which
 //!   `blut run FILE.toml` launches as `plan run` launches a PlanSpec;
 //! - [`node`] is the node of a cookbook or a script, which runs through the same
-//!   function as a command.
+//!   function as a command: the stages `node` and `node_gpu`,
+//!   `node_to_eval_report`, and the recipe `node`.
 //!
 //! [`register`] adds the built-in `commands` cookbook to every CLI registry.
 //! It is part of the engine build, so it leaves the registry's code identity
@@ -40,7 +41,8 @@ impl Cookbook for CommandsCookbook {
     }
 
     fn recipes(&self) -> &'static [&'static RecipeDef] {
-        &[]
+        static RECIPES: &[&RecipeDef] = &[&node::recipe::NODE_RECIPE_DEF];
+        RECIPES
     }
 
     fn identity(&self) -> Option<crate::framework::code_identity::BuildIdentity> {
@@ -54,6 +56,15 @@ impl Cookbook for CommandsCookbook {
             }),
             (stage::CommandGpuStage::NAME, || {
                 std::sync::Arc::new(stage::CommandGpuStage)
+            }),
+            (node::stage::NodeStage::NAME, || {
+                std::sync::Arc::new(node::stage::NodeStage)
+            }),
+            (node::stage::NodeGpuStage::NAME, || {
+                std::sync::Arc::new(node::stage::NodeGpuStage)
+            }),
+            (node::adapters::NodeToEvalReport::NAME, || {
+                std::sync::Arc::new(node::adapters::NodeToEvalReport)
             }),
         ];
         STAGES
@@ -82,12 +93,26 @@ mod tests {
     }
 
     #[test]
-    fn both_stages_resolve_by_name() {
+    fn every_stage_resolves_by_name() {
         let mut reg = Registry::new();
         register(&mut reg);
-        for name in ["command", "command_gpu"] {
+        for name in [
+            "command",
+            "command_gpu",
+            "node",
+            "node_gpu",
+            "node_to_eval_report",
+        ] {
             let ctor = reg.find_erased_stage(name).expect(name);
             assert_eq!(ctor().name(), name);
         }
+    }
+
+    #[test]
+    fn the_node_recipe_is_in_the_catalogue() {
+        let mut reg = Registry::new();
+        register(&mut reg);
+        let recipe = reg.find("node").expect("recipe node");
+        assert_eq!(recipe.name, "node");
     }
 }

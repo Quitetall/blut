@@ -349,13 +349,14 @@ where
     use crate::framework::resource::Resource;
 
     check_job_id(&request.job_id)?;
-    let ctor = reg.find_erased_stage(&request.stage).ok_or_else(|| {
-        format!(
-            "no stage named '{}' is registered on {}",
-            request.stage, cfg.host
-        )
+    let stage = reg.instantiate_stage(&request.stage).map_err(|e| {
+        e.describe("stage", || {
+            format!(
+                "no stage named '{}' is registered on {}",
+                request.stage, cfg.host
+            )
+        })
     })?;
-    let stage = ctor();
     stage
         .check_args(&request.args)
         .map_err(|e| format!("stage '{}': {e}", request.stage))?;

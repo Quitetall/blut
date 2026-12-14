@@ -1,0 +1,12 @@
+{
+  "oom_kill_delta": 1,
+  "phase": "L",
+  "probe_memory_full_avg10_peak": 0.206,
+  "pswpout_delta": 900,
+  "samples": 900,
+  "schema": "blut.bakeoff-metrics/v1",
+  "session_memory_full_avg10_peak": 0.103,
+  "swap_used_peak_kb": 380000,
+  "wlat_p99_ms": 11.33,
+  "wlat_probes": 450
+}

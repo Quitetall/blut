@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
 //! `blut registry export` — the read-only registry manifest ADR 0111's Python
-//! SDK validates against.
+//! SDK validates against — and `blut registry check`, the kind and naming
+//! check a cookbook's CI runs (#175).
 //!
 //! This is the ONLY engine surface that ADR exposes for the SDK, and it is
 //! deliberately read-only: the SDK is a client of the CLI, like a `kubectl`
@@ -17,7 +18,7 @@
 //! caught anyway.
 //!
 //! **Two namespaces, both exported, not interchangeable.** A `PlanSpec` node
-//! names a STAGE (resolved via `find_erased_stage` over `stages_erased`); a
+//! names a STAGE (resolved via `resolve_stage` over `stages_erased`); a
 //! recipe is a named pre-composed chain (resolved via `find` over `recipes`).
 //! They are separate registries with barely-overlapping contents, so a client
 //! handed only one of them would either reject every valid plan or fail to
@@ -47,6 +48,62 @@ pub(super) enum RegistryCommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Check the registered cookbooks for kind and naming problems: two
+    /// cookbooks of one name or one artifact kind, and a stage that consumes
+    /// a kind no registered stage produces and no cookbook lists in
+    /// graph_inputs(). Exits 1 on any finding; notes do not fail. For a
+    /// cookbook's own CI; a normal run does not fail on these.
+    Check {
+        /// Print the result as JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+/// The `registry check` result.
+#[derive(Debug, Serialize)]
+pub struct CheckReport {
+    /// `Registry::validate`'s refusal, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registry_error: Option<String>,
+    pub findings: Vec<CheckLine>,
+}
+
+/// One finding of `registry check`, as JSON.
+#[derive(Debug, Serialize)]
+pub struct CheckLine {
+    /// `error` or `note`.
+    pub level: &'static str,
+    pub message: String,
+    #[serde(flatten)]
+    pub finding: crate::framework::cookbook::KindFinding,
+}
+
+impl CheckReport {
+    /// Whether `registry check` fails: a validation error or any finding that
+    /// is not a note.
+    pub fn failed(&self) -> bool {
+        self.registry_error.is_some() || self.findings.iter().any(|f| f.level == "error")
+    }
+}
+
+/// Run [`Registry::validate`] and [`Registry::check_kinds`].
+///
+/// [`Registry::validate`]: crate::framework::Registry::validate
+/// [`Registry::check_kinds`]: crate::framework::Registry::check_kinds
+pub fn check_registry(reg: &crate::framework::Registry) -> CheckReport {
+    CheckReport {
+        registry_error: reg.validate().err().map(|e| e.to_string()),
+        findings: reg
+            .check_kinds()
+            .into_iter()
+            .map(|finding| CheckLine {
+                level: if finding.is_note() { "note" } else { "error" },
+                message: finding.to_string(),
+                finding,
+            })
+            .collect(),
+    }
 }
 
 /// One recipe, as the SDK sees it.
@@ -69,7 +126,7 @@ pub struct RecipeManifest {
 /// One STAGE, as the SDK sees it — the vocabulary a `PlanSpec` node names.
 ///
 /// Distinct from a recipe and not interchangeable with one: `SpecNode::stage`
-/// resolves through [`Registry::find_erased_stage`], which reads
+/// resolves through [`Registry::resolve_stage`], which reads
 /// `Cookbook::stages_erased`, while a recipe is a named, pre-composed chain
 /// resolved through `Registry::find`. A client that validated plan nodes
 /// against the recipe list would reject every legitimate plan, because the two
@@ -91,6 +148,16 @@ pub struct StageManifest {
     /// the plan submits, and the run fails later against a schema the client
     /// could have checked up front.
     pub args_schema: serde_json::Value,
+    /// For a node of an installed cookbook only: the folder it was added from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// For a node of an installed cookbook only: its inputs, by name, with
+    /// their kinds. A plan binds them in the node's `args.in`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<std::collections::BTreeMap<String, String>>,
+    /// For a node of an installed cookbook only: its outputs and their kinds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outputs: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// The exported catalog.
@@ -121,10 +188,12 @@ pub const MANIFEST_VERSION: u32 = 1;
 
 /// Build the manifest from the live registry.
 pub fn build_manifest(reg: &crate::framework::Registry) -> RegistryManifest {
+    // `name` is the short name, or `<cookbook>.<recipe>` where two cookbooks
+    // register the same name (#174).
     let mut recipes: Vec<RecipeManifest> = reg
-        .all()
-        .map(|d| RecipeManifest {
-            name: d.name.to_string(),
+        .recipes_by_cookbook()
+        .map(|(cookbook, d)| RecipeManifest {
+            name: reg.recipe_id(cookbook, d.name),
             description: d.description.to_string(),
             backend_id: d.backend_id.to_string(),
             category: d.category,
@@ -138,29 +207,64 @@ pub fn build_manifest(reg: &crate::framework::Registry) -> RegistryManifest {
     // reordered itself would show a spurious diff every time it was regenerated,
     // and any consumer checksumming it would thrash.
     recipes.sort_by(|a, b| a.name.cmp(&b.name));
-    // `ingredient_palette` already sorts by name and de-duplicates across
-    // cookbooks, which is the ordering guarantee this export needs. It does
-    // not carry the args schema, so the stage is re-resolved to read it rather
-    // than widening `Ingredient` — that struct is the console DAG builder's
-    // contract, and a field only this command wants does not belong in it.
-    // Constructing a stage is a trivial `Arc::new` and nothing runs, which is
-    // the same assumption the palette itself makes.
+    // `ingredient_palette` already sorts by name (then cookbook), which is the
+    // ordering guarantee this export needs. It lists every stage; `name` is the
+    // short name, or `<cookbook>.<stage>` where two cookbooks register the same
+    // name (#174), so an export with no shared name is unchanged. The palette
+    // does not carry the args schema, so the stage is re-resolved to read it
+    // rather than widening `Ingredient` — that struct is the console DAG
+    // builder's contract, and a field only this command wants does not belong
+    // in it. Constructing a stage is a trivial `Arc::new` and nothing runs,
+    // which is the same assumption the palette itself makes.
     let stages = reg
         .ingredient_palette()
         .into_iter()
-        .map(|i| StageManifest {
-            args_schema: reg
-                .find_erased_stage(&i.stage)
-                .map(|ctor| ctor().args_schema())
-                // Unreachable: the name came from the palette, which is built
-                // from the same `stages_erased` list this resolves against.
-                // Emitting an empty schema rather than panicking keeps a
-                // corrupt registry from taking down a read-only command.
-                .unwrap_or(serde_json::Value::Null),
-            name: i.stage,
-            input_kind: i.input_kind,
-            output_kind: i.output_kind,
-            element_kind: i.element_kind,
+        .map(|i| {
+            let name = reg.stage_id(&i.cookbook, &i.stage);
+            if let Some(node) = reg
+                .manifest(&i.cookbook)
+                .and_then(|m| m.node(&i.stage).map(|node| (m.entry.source.clone(), node)))
+            {
+                let (source, node) = node;
+                return StageManifest {
+                    args_schema: crate::cookbooks::schema::args_schema(&node.args),
+                    name,
+                    input_kind: i.input_kind,
+                    output_kind: i.output_kind,
+                    element_kind: i.element_kind,
+                    source: Some(source),
+                    inputs: Some(
+                        node.inputs
+                            .iter()
+                            .map(|(port, d)| (port.clone(), d.kind.clone()))
+                            .collect(),
+                    ),
+                    outputs: Some(
+                        node.outputs
+                            .iter()
+                            .map(|(port, d)| (port.clone(), d.kind.clone()))
+                            .collect(),
+                    ),
+                };
+            }
+            StageManifest {
+                source: None,
+                inputs: None,
+                outputs: None,
+                args_schema: reg
+                    .instantiate_stage(&name)
+                    .map(|stage| stage.args_schema())
+                    // Unreachable: the name came from the palette, which is
+                    // built from the same `stages_erased` list this resolves
+                    // against. Emitting an empty schema rather than panicking
+                    // keeps a corrupt registry from taking down a read-only
+                    // command.
+                    .unwrap_or(serde_json::Value::Null),
+                name,
+                input_kind: i.input_kind,
+                output_kind: i.output_kind,
+                element_kind: i.element_kind,
+            }
         })
         .collect();
     RegistryManifest {
@@ -182,6 +286,38 @@ pub(super) fn run_registry(reg: &crate::framework::Registry, cmd: RegistryComman
                 serde_json::to_string(&manifest)?
             };
             println!("{body}");
+            Ok(())
+        }
+        RegistryCommand::Check { json } => {
+            let report = check_registry(reg);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                if let Some(error) = &report.registry_error {
+                    println!("error: {error}");
+                }
+                for line in &report.findings {
+                    match line.level {
+                        "note" => println!("{}", line.message),
+                        _ => println!("error: {}", line.message),
+                    }
+                }
+                if !report.failed() {
+                    println!("registry check: no findings");
+                }
+            }
+            if report.failed() {
+                let errors = report
+                    .findings
+                    .iter()
+                    .filter(|f| f.level == "error")
+                    .count()
+                    + usize::from(report.registry_error.is_some());
+                return Err(super::exit::CliExit::new(
+                    1,
+                    format!("registry check: {errors} finding(s)"),
+                ));
+            }
             Ok(())
         }
     }
@@ -261,6 +397,9 @@ mod tests {
             output_kind: "list<thing>".into(),
             element_kind: Some("thing".into()),
             args_schema: serde_json::json!({}),
+            source: None,
+            inputs: None,
+            outputs: None,
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["input_kind"], "unit");
@@ -274,9 +413,78 @@ mod tests {
             output_kind: "b".into(),
             element_kind: None,
             args_schema: serde_json::json!({}),
+            source: None,
+            inputs: None,
+            outputs: None,
         };
         let v = serde_json::to_value(&plain).unwrap();
         assert!(v.as_object().unwrap().get("element_kind").is_none());
+    }
+
+    /// The 0.3 export: stages sorted and de-duplicated by name, each named by
+    /// its short name, recipes by theirs. Kept here to prove the engine's own
+    /// cookbooks export the same bytes now that the palette lists every entry
+    /// and a shared name is qualified (#174).
+    fn manifest_as_in_0_3(reg: &crate::framework::Registry) -> RegistryManifest {
+        let mut stages: Vec<(&str, crate::framework::stage::ErasedStageCtor)> = Vec::new();
+        for cookbook in [
+            &crate::checks::ChecksCookbook as &dyn crate::framework::Cookbook,
+            &crate::connectors::ConnectorsCookbook,
+            &crate::commands::CommandsCookbook,
+        ] {
+            stages.extend(cookbook.stages_erased().iter().copied());
+        }
+        stages.sort_by(|a, b| a.0.cmp(b.0));
+        stages.dedup_by(|a, b| a.0 == b.0);
+        let stages: Vec<StageManifest> = stages
+            .into_iter()
+            .map(|(name, ctor)| {
+                let s = ctor();
+                StageManifest {
+                    name: name.to_string(),
+                    input_kind: s.input_kind().to_string(),
+                    output_kind: s.output_kind().to_string(),
+                    element_kind: s.output_element_kind().map(str::to_string),
+                    args_schema: s.args_schema(),
+                    source: None,
+                    inputs: None,
+                    outputs: None,
+                }
+            })
+            .collect();
+        let mut recipes: Vec<RecipeManifest> = reg
+            .all()
+            .map(|d| RecipeManifest {
+                name: d.name.to_string(),
+                description: d.description.to_string(),
+                backend_id: d.backend_id.to_string(),
+                category: d.category,
+                input_kinds: d.input_kinds.iter().map(|k| k.to_string()).collect(),
+                output_kind: d.output_kind.to_string(),
+                schedule: d.schedule.map(|s| s.to_string()),
+                args_schema: (d.args_schema_fn)(),
+            })
+            .collect();
+        recipes.sort_by(|a, b| a.name.cmp(&b.name));
+        RegistryManifest {
+            manifest_version: MANIFEST_VERSION,
+            engine_version: env!("CARGO_PKG_VERSION").to_string(),
+            plan_spec_version: crate::framework::plan_spec::PLAN_SPEC_VERSION,
+            stages,
+            recipes,
+        }
+    }
+
+    #[test]
+    fn the_engine_cookbooks_export_the_same_bytes_as_before() {
+        let mut reg = crate::framework::Registry::new();
+        crate::checks::register(&mut reg);
+        crate::connectors::register(&mut reg);
+        crate::commands::register(&mut reg);
+        let now = serde_json::to_string(&build_manifest(&reg)).unwrap();
+        let before = serde_json::to_string(&manifest_as_in_0_3(&reg)).unwrap();
+        assert!(!build_manifest(&reg).stages.is_empty());
+        assert_eq!(now, before);
     }
 
     #[test]

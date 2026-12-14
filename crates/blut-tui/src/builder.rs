@@ -101,19 +101,25 @@ impl DagBuilder {
         let Some(ing) = palette.get(self.palette_cursor) else {
             return;
         };
+        // The node names the stage by its short name, or `<cookbook>.<stage>`
+        // when another cookbook registers the same name (#174).
+        let id = reg.stage_id(&ing.cookbook, &ing.stage);
         let args = reg
-            .find_erased_stage(&ing.stage)
-            .map(|ctor| blut::recipes::recipe::args_template_from_schema(&ctor().args_schema()))
-            .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+            .instantiate_stage(&id)
+            .map(|stage| blut::recipes::recipe::args_template_from_schema(&stage.args_schema()))
+            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
         self.nodes.push(BuilderNode {
-            stage: ing.stage.clone(),
+            stage: id,
             input_kind: ing.input_kind.clone(),
             output_kind: ing.output_kind.clone(),
             args,
         });
         self.node_cursor = self.nodes.len() - 1;
         self.set(
-            format!("added '{}' (i to edit args)", ing.stage),
+            format!(
+                "added '{}' (i to edit args)",
+                self.nodes[self.node_cursor].stage
+            ),
             StatusKind::Info,
         );
     }
@@ -594,12 +600,14 @@ mod tests {
         vec![
             Ingredient {
                 stage: "seed".into(),
+                cookbook: "test".into(),
                 input_kind: "()".into(),
                 output_kind: "lma".into(),
                 element_kind: None,
             },
             Ingredient {
                 stage: "train".into(),
+                cookbook: "test".into(),
                 input_kind: "lma".into(),
                 output_kind: "ckpt".into(),
                 element_kind: None,

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The S6-harness synthetic trace (13 projects plus a trial-like batch job),
+# through load.py in both arms: wrappers as installed, or blut run DAG files.
+# A repeatable shape with no repositories (docs/BAKEOFF.md).
+schema = "blut.bakeoff-schedule/v1"
+name = "trace13"
+description = "trace-ci13.jsonl at half time scale"
+kind = "trace"
+trace = "../responsiveness/trace-ci13.jsonl"
+time_scale = 0.5
+window = "60m"

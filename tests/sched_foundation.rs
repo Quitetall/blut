@@ -115,7 +115,7 @@ fn config_refusals_name_what_is_wrong() {
         ),
         (
             "[protect]\nunits = []\n",
-            "[protect] is not implemented in this build (S1c)",
+            "[protect] units: only user-manager *.slice units",
         ),
         (
             "[queue.class.batch]\noom_score_adjust = -1\n",
@@ -367,28 +367,6 @@ mod cli {
 
     fn launch_json(job: &Path) -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(job.join("launch.json")).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn every_stub_command_says_it_is_not_implemented_and_who_implements_it() {
-        let _sandbox = Sandbox::new(None);
-        for (args, package) in [
-            (&["host", "setup"][..], "S1c-host-setup"),
-            (&["host", "setup", "--apply"][..], "S1c-host-setup"),
-            (
-                &["queue", "tick", "--dry-run", "--json"][..],
-                "S2c-tick-freeze",
-            ),
-            (&["queue", "install-tick"][..], "S2c-tick-freeze"),
-        ] {
-            let err = blut(args).expect_err("a stub fails");
-            assert_eq!(
-                err.to_string(),
-                format!("not implemented in this build ({package})"),
-                "{args:?}"
-            );
-            assert_ne!(blut::cli::exit_code_of(&err), 0);
-        }
     }
 
     #[test]

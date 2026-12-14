@@ -58,7 +58,8 @@ type ResolvedNodes = Vec<(
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpecNode {
-    /// Stage name — must resolve via [`Registry::find_erased_stage`].
+    /// Stage name, short or `<cookbook>.<stage>` — must resolve via
+    /// [`Registry::resolve_stage`] to exactly one registered stage.
     pub stage: String,
     /// Per-stage args (validated against the stage's schema at run time).
     #[serde(default)]
@@ -247,13 +248,23 @@ impl PlanSpec {
     fn resolve_nodes(&self, reg: &Registry) -> Result<ResolvedNodes, PlanSpecError> {
         let mut nodes = Vec::with_capacity(self.nodes.len());
         for sn in &self.nodes {
-            let ctor =
-                reg.find_erased_stage(&sn.stage)
-                    .ok_or_else(|| PlanSpecError::UnknownStage {
+            // `stage` is a short name or `<cookbook>.<stage>`; an ambiguous
+            // name names its candidates instead of picking one (#174).
+            let stage = reg
+                .resolve_stage(&sn.stage)
+                .and_then(|resolved| resolved.instantiate())
+                .map_err(|error| match error {
+                    crate::framework::cookbook::NameError::Unknown { .. } => {
+                        PlanSpecError::UnknownStage {
+                            name: self.name.clone(),
+                            stage: sn.stage.clone(),
+                        }
+                    }
+                    other => PlanSpecError::Plan {
                         name: self.name.clone(),
-                        stage: sn.stage.clone(),
-                    })?;
-            let stage = ctor();
+                        source: PlanError::Other(format!("stage {other}")),
+                    },
+                })?;
             // Checked at compile, so `plan check` and a `.json`/`.star`
             // launch refuse bad args before any node runs.
             stage
@@ -398,7 +409,22 @@ impl PlanSpec {
     /// expansions (ADR 0078). An unknown stage, a wiring break, or a malformed
     /// map is a precise [`PlanSpecError`]; nothing executes until this returns
     /// `Ok`.
+    ///
+    /// A node of an installed cookbook is first lowered for a check
+    /// ([`crate::cookbooks::lower::lower_for_check`]): it compiles, but its
+    /// environment and data are placeholders that only `blut plan run`
+    /// replaces, so a plan compiled here alone never runs one.
     pub fn compile(&self, reg: &Registry) -> Result<CompiledPlan, PlanSpecError> {
+        crate::cookbooks::lower::lower_for_check(self, reg)
+            .map_err(|e| PlanSpecError::Plan {
+                name: self.name.clone(),
+                source: PlanError::Other(format!("{e:#}")),
+            })?
+            .compile_lowered(reg)
+    }
+
+    /// [`PlanSpec::compile`] once no node names an installed cookbook.
+    fn compile_lowered(&self, reg: &Registry) -> Result<CompiledPlan, PlanSpecError> {
         let nodes = self.resolve_nodes(reg)?;
         let condition_gates = self.compile_condition_gates(&nodes)?;
 
@@ -485,7 +511,8 @@ impl PlanSpec {
         )
         .map_err(|source| PlanSpecError::Plan {
             name: self.name.clone(),
-            source,
+            // A kind the registry has no source for names its likely spelling.
+            source: reg.suggest_for_kind_break(source),
         })?;
         // PlanSpec v1.1 (ADR 0088): thread per-node retry/timeout onto the
         // compiled nodes. Execution-control only — node cache keys unaffected.

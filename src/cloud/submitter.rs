@@ -165,11 +165,16 @@ impl CloudSubmitter {
                 spec.tenant, spec.data_class
             )));
         }
-        let factory = self
+        // The job names the stage by its short name: refuse one the worker
+        // could not tell from another cookbook's (#174).
+        let stage = self
             .registry
-            .find_erased_stage(&spec.stage_name)
-            .ok_or_else(|| CloudError::Dispatch(format!("unknown stage '{}'", spec.stage_name)))?;
-        let stage = factory();
+            .instantiate_remote_stage(&spec.stage_name)
+            .map_err(|e| {
+                CloudError::Dispatch(
+                    e.describe("stage", || format!("unknown stage '{}'", spec.stage_name)),
+                )
+            })?;
 
         // Bundle the input rooted at its producing dir (reuses the p2p data plane).
         let (manifest, pack) = bundle(&*stage, spec.input, &spec.src_root, BlobDir::Input, None)
@@ -186,7 +191,7 @@ impl CloudSubmitter {
             protocol_version: super::job::CLOUD_JOB_PROTOCOL_VERSION,
             id: spec.job_id.clone(),
             tenant: spec.tenant,
-            stage_name: spec.stage_name.clone(),
+            stage_name: stage.name().to_string(),
             stage_schema: stage.schema(),
             invocation_key: spec.invocation_key,
             args_hash,
@@ -561,10 +566,12 @@ impl ExecutionAdapter for CloudSubmitter {
         }
         let stage = self
             .registry
-            .find_erased_stage(&request.stage_name)
-            .ok_or_else(|| {
-                ExecutionFailure::protocol(format!("unknown stage '{}'", request.stage_name))
-            })?();
+            .instantiate_remote_stage(&request.stage_name)
+            .map_err(|e| {
+                ExecutionFailure::protocol(e.describe("stage", || {
+                    format!("unknown stage '{}'", request.stage_name)
+                }))
+            })?;
         if stage.schema() != request.stage_schema {
             return Err(ExecutionFailure::protocol(format!(
                 "stage '{}' schema {} does not match request {}",
@@ -916,13 +923,14 @@ impl CloudJobHandle {
                                     blob_key.to_hex()
                                 ))
                             })?;
-                        let factory = self
-                            .registry
-                            .find_erased_stage(&self.stage_name)
-                            .ok_or_else(|| {
-                                CloudError::Dispatch(format!("unknown stage '{}'", self.stage_name))
-                            })?;
-                        let stage = factory();
+                        let stage =
+                            self.registry
+                                .instantiate_stage(&self.stage_name)
+                                .map_err(|e| {
+                                    CloudError::Dispatch(e.describe("stage", || {
+                                        format!("unknown stage '{}'", self.stage_name)
+                                    }))
+                                })?;
                         let output = unbundle(
                             &*stage,
                             &manifest,

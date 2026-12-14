@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The bake-off's jobs (docs/BAKEOFF.md): real CI jobs of the owner's local
+# repositories at fixed commits, plus one planted memory hog. Each command is
+# what that repository's CI runs, cut to a fixed subset. No secrets, no GPU,
+# no network beyond crates.io and PyPI, no GitHub runner or App.
+#
+# `bakeoff.py prepare` makes one shared clone per (project, commit) under
+# work_root, detached at the commit; edit `source` if a clone moves. Cargo
+# build folders follow the global cargo config (/mnt/4tb/build).
+#
+# Keys: project, source + commit (a local clone and a full sha), wrapper
+# (heavy, heavy:4tb, heavy:wd, oneoff, priority-build), class (ci, batch),
+# timeout, run (argv) or sh, env (passed in both arms; arm B names them in
+# HEAVY_ENV_PASS), needs_extra (arm B only: appended to the shim's --needs),
+# expect ("same": identical in both arms; "oom_under_blut": the limits
+# criterion's planted job). An unknown key is refused.
+schema = "blut.bakeoff-jobs/v1"
+work_root = "/mnt/4tb/tmp/blut-bakeoff"
+
+# blut's fast tier (.github/workflows/ci.yml, build-test-lint): fmt, then
+# clippy and the tests of one crate, the fixed cargo test subset.
+[job.blut-fast]
+project = "blut"
+source = "/mnt/4tb/blut"
+commit = "b53e97fe39c355ce18dab7ea75c71650781e4b49"
+wrapper = "heavy"
+class = "ci"
+timeout = "40m"
+sh = "cargo fmt --all -- --check && cargo clippy --locked -p blut-types --all-targets -- -D warnings && cargo test --locked -p blut-types"
+
+# LamQuant's local gate (tools/fast_gate.sh) on a fixed change: the diff of
+# yellow's merge a2fec900 against its first parent (manifests, Rust and
+# tests change, so the licence boundary, fmt and clippy all run). Its build
+# folder is the global one, not the gate's default on the system disk.
+[job.lamquant-gate]
+project = "lamquant"
+source = "/mnt/4tb/LamQuant"
+commit = "a2fec900d61d49fb348f5e59485981c78bfad4a0"
+wrapper = "heavy"
+class = "ci"
+timeout = "40m"
+sh = "tools/fast_gate.sh"
+env = { GATE_BASE = "da4ff2f912c2a83b06424e9218c8acec98556271", LAMQUANT_GATE_BUILD_DIR = "/mnt/4tb/build/cargo/{workspace-path-hash}" }
+
+# HeterogeneousPhysicsRuntime's local CI script, lint part (static audit,
+# fmt, both clippy steps). HPR's CI takes 4 slots of the 4tb pool
+# (HEAVY_SLOTS=4); without RUNNER_* set, check_ci.sh does not wrap itself.
+[job.hpr-lint]
+project = "hpr"
+source = "/home/brianklam/Projects/HeterogeneousPhysicsRuntime/code/HeterogeneousPhysicsRuntime"
+commit = "ba30de0c9de5783b3854e87a5197f51d9bee9d15"
+wrapper = "heavy:4tb"
+class = "ci"
+timeout = "60m"
+run = ["scripts/check_ci.sh", "lint"]
+env = { HEAVY_SLOTS = "4" }
+
+# blut-cookbooks' Rust tests (its ci.yml: cargo test --locked --workspace).
+[job.cookbooks-test]
+project = "cookbooks"
+source = "/mnt/4tb/tmp/blut-worktrees/cookbooks"
+commit = "1c70065417055828775ef082605ad5b81cad4a19"
+wrapper = "heavy"
+class = "ci"
+timeout = "40m"
+run = ["cargo", "test", "--locked", "--workspace", "--no-fail-fast"]
+
+# The limits criterion's planted job: it declares ram=1G (arm B) and touches
+# 3 GiB for 20 s. Under the wrappers it has no cap and exits 0; under blut it
+# must die in its own unit and nothing else may.
+[job.mem-hog]
+project = "bakeoff"
+wrapper = "heavy:wd"
+class = "batch"
+timeout = "5m"
+run = ["stress-ng", "--quiet", "--vm", "1", "--vm-bytes", "3G", "--vm-keep", "--timeout", "20s"]
+needs_extra = "ram=1G"
+expect = "oom_under_blut"
+
+# The smoke job: seconds, no build.
+[job.smoke-fmt]
+project = "blut"
+source = "/mnt/4tb/blut"
+commit = "b53e97fe39c355ce18dab7ea75c71650781e4b49"
+wrapper = "heavy"
+class = "ci"
+timeout = "10m"
+run = ["cargo", "fmt", "--all", "--", "--check"]
