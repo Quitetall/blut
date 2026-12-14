@@ -1285,7 +1285,15 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    run_parsed(reg, None, Some(args.into_iter().map(Into::into).collect())).await
+    // Boxed: the CLI's future is several hundred KiB in a debug build, and a
+    // caller that polls it on a thread's stack (a test's `block_on`) would
+    // hold all of it there.
+    Box::pin(run_parsed(
+        reg,
+        None,
+        Some(args.into_iter().map(Into::into).collect()),
+    ))
+    .await
 }
 
 async fn run_parsed(
