@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
 //! `blut registry export` — the read-only registry manifest ADR 0111's Python
-//! SDK validates against.
+//! SDK validates against — and `blut registry check`, the kind and naming
+//! check a cookbook's CI runs (#175).
 //!
 //! This is the ONLY engine surface that ADR exposes for the SDK, and it is
 //! deliberately read-only: the SDK is a client of the CLI, like a `kubectl`
@@ -47,6 +48,62 @@ pub(super) enum RegistryCommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Check the registered cookbooks for kind and naming problems: two
+    /// cookbooks of one name or one artifact kind, and a stage that consumes
+    /// a kind no registered stage produces and no cookbook lists in
+    /// graph_inputs(). Exits 1 on any finding; notes do not fail. For a
+    /// cookbook's own CI; a normal run does not fail on these.
+    Check {
+        /// Print the result as JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+}
+
+/// The `registry check` result.
+#[derive(Debug, Serialize)]
+pub struct CheckReport {
+    /// `Registry::validate`'s refusal, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registry_error: Option<String>,
+    pub findings: Vec<CheckLine>,
+}
+
+/// One finding of `registry check`, as JSON.
+#[derive(Debug, Serialize)]
+pub struct CheckLine {
+    /// `error` or `note`.
+    pub level: &'static str,
+    pub message: String,
+    #[serde(flatten)]
+    pub finding: crate::framework::cookbook::KindFinding,
+}
+
+impl CheckReport {
+    /// Whether `registry check` fails: a validation error or any finding that
+    /// is not a note.
+    pub fn failed(&self) -> bool {
+        self.registry_error.is_some() || self.findings.iter().any(|f| f.level == "error")
+    }
+}
+
+/// Run [`Registry::validate`] and [`Registry::check_kinds`].
+///
+/// [`Registry::validate`]: crate::framework::Registry::validate
+/// [`Registry::check_kinds`]: crate::framework::Registry::check_kinds
+pub fn check_registry(reg: &crate::framework::Registry) -> CheckReport {
+    CheckReport {
+        registry_error: reg.validate().err().map(|e| e.to_string()),
+        findings: reg
+            .check_kinds()
+            .into_iter()
+            .map(|finding| CheckLine {
+                level: if finding.is_note() { "note" } else { "error" },
+                message: finding.to_string(),
+                finding,
+            })
+            .collect(),
+    }
 }
 
 /// One recipe, as the SDK sees it.
@@ -190,6 +247,38 @@ pub(super) fn run_registry(reg: &crate::framework::Registry, cmd: RegistryComman
                 serde_json::to_string(&manifest)?
             };
             println!("{body}");
+            Ok(())
+        }
+        RegistryCommand::Check { json } => {
+            let report = check_registry(reg);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                if let Some(error) = &report.registry_error {
+                    println!("error: {error}");
+                }
+                for line in &report.findings {
+                    match line.level {
+                        "note" => println!("{}", line.message),
+                        _ => println!("error: {}", line.message),
+                    }
+                }
+                if !report.failed() {
+                    println!("registry check: no findings");
+                }
+            }
+            if report.failed() {
+                let errors = report
+                    .findings
+                    .iter()
+                    .filter(|f| f.level == "error")
+                    .count()
+                    + usize::from(report.registry_error.is_some());
+                return Err(super::exit::CliExit::new(
+                    1,
+                    format!("registry check: {errors} finding(s)"),
+                ));
+            }
             Ok(())
         }
     }

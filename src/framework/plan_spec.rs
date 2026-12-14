@@ -496,7 +496,8 @@ impl PlanSpec {
         )
         .map_err(|source| PlanSpecError::Plan {
             name: self.name.clone(),
-            source,
+            // A kind the registry has no source for names its likely spelling.
+            source: reg.suggest_for_kind_break(source),
         })?;
         // PlanSpec v1.1 (ADR 0088): thread per-node retry/timeout onto the
         // compiled nodes. Execution-control only — node cache keys unaffected.

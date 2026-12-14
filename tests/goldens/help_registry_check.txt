@@ -1,0 +1,7 @@
+Check the registered cookbooks for kind and naming problems: two cookbooks of one name or one artifact kind, and a stage that consumes a kind no registered stage produces and no cookbook lists in graph_inputs(). Exits 1 on any finding; notes do not fail. For a cookbook's own CI; a normal run does not fail on these
+
+Usage: blut registry check [OPTIONS]
+
+Options:
+      --json  Print the result as JSON
+  -h, --help  Print help
