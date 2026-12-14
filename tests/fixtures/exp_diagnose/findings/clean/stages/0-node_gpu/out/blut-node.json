@@ -1,0 +1,12 @@
+{
+  "schema": "blut.node-output/v1",
+  "node": "clean",
+  "code": "sha256:b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7",
+  "primary": "model",
+  "outputs": {
+    "model": {
+      "kind": "checkpoint",
+      "path": "model"
+    }
+  }
+}

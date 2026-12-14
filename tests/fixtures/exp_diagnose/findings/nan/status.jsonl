@@ -1,0 +1,15 @@
+{"kind":"stage_begin","node_idx":0,"stage_name":"node_gpu","input_hash":"h","at_ms":1796119260000}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":10,"total":3000,"loss":0.3},"at_ms":1796119266010}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":20,"total":3000,"loss":0.3},"at_ms":1796119266020}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":30,"total":3000,"loss":0.3},"at_ms":1796119266030}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":40,"total":3000,"loss":0.3},"at_ms":1796119266040}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":50,"total":3000,"loss":0.3},"at_ms":1796119266050}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":60,"total":3000,"loss":0.3},"at_ms":1796119266060}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":70,"total":3000,"loss":0.3},"at_ms":1796119266070}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":80,"total":3000,"loss":0.3},"at_ms":1796119266080}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":90,"total":3000,"loss":0.3},"at_ms":1796119266090}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":100,"total":3000,"loss":0.3},"at_ms":1796119266100}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":110,"total":3000,"loss":0.3},"at_ms":1796119266110}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":120,"total":3000,"loss":"nan"},"at_ms":1796119266200}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":130,"total":3000,"loss":"nan"},"at_ms":1796119266210}
+{"kind":"stage_failed","node_idx":0,"stage_name":"node_gpu","error":"stopped by policy: a non-finite metric","at_ms":1796119266300}

@@ -1,0 +1,1 @@
+{"kind":"trial_ended","schema":"blut.exp-ledger/v1","tenant":"default","experiment":"digits","at_unix":1796119800,"trial_id":"digits.conv.s0","attempt":1,"job_id":"20261201-100100-000000001","role":"train","outcome":"failed","gpu_ms":540000,"wall_ms":540000}
