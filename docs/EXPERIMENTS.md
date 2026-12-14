@@ -2119,7 +2119,59 @@ To be written by EX-submit.
 
 ### EX-sinks-py: W&B and Trackio
 
-To be written by EX-sinks-py.
+Both trackers are Python libraries, so `blut-track` drives them through a
+Python bridge (`crates/blut-track/src/bridge/blut_track_bridge.py`, embedded
+with `include_str!` and run as `python -u -c`). User documentation is
+docs/TRACKING.md.
+
+**One child per sink**, started at the sink's first request with the
+interpreter the sink names (`python`, default `python3`). They speak JSON lines
+over the child's stdin and a private copy of its stdout (library output goes to
+`<state>/bridge/<sink>/bridge.log`): `hello` (kind, settings; imports the
+library), `open`, `floor`, `send`, `status`. A child that exits, breaks the
+pipe or does not answer within `timeout_secs` is killed and started again, and
+the request is tried once more. An error reply names the operation and an
+exception's class, never a request value or an exception message.
+
+**Records.** The bridge keeps one record per run in `<state>/bridge/<sink>/`:
+how it was opened, the `blut.seq` of the last whole line sent, the latest step
+per key, the last `seq` logged per key and the param keys. It is rewritten
+after each library `log` call and before each reply. `floor` answers from it,
+so the sidecar's crash recovery (§EX-sinks-core) works as for MLflow, and a
+child that dies in the middle of a `send` skips, when it gets the send again,
+every (key, `seq`) it already logged.
+
+**Credentials** reach the child only in its environment, resolved from the
+sink's `SecretRef`s when it starts: `api_key` as `WANDB_API_KEY`, `token` as
+`HF_TOKEN`, `write_token` as `BLUT_TRACKIO_WRITE_TOKEN` (the bridge appends it
+to `server_url` itself). The child never inherits `TRACKIO_SPACE_ID`,
+`TRACKIO_SERVER_URL` or `WANDB_MODE`, which would send a local sink off-box;
+`WANDB_MODE` is always `offline`.
+
+**W&B.** The run id is `blut-<root run uid>` (the job id), so a resumed attempt
+continues the same run. `wandb.init(project, entity, id, name = root run uid,
+group = experiment (else [track] group), job_type = arm, tags = [track] tags,
+config = the blut.* tags, mode = "offline", dir, resume = "allow", reinit =
+"create_new")`. Each metric line is one `log(values + {blut/step,
+blut/epoch}, step = seq)`; `seq` is the engine's per-run line counter, so the
+W&B step always increases. Params, and later tags, go to `config`; summary
+values go to `run.summary`. Closing sets `summary["blut/outcome"]` and calls
+`finish(exit_code = 0 or 1)`. The sink is local; with `sync = "on-finish"` the
+bridge runs `python -m wandb sync <run folders>` after each `finish`, and the
+sink is off-box. Each process that opens a run writes its own
+`offline-run-<time>-<id>` folder, so `on-finish` syncs every folder of that
+run (and only those).
+
+**Trackio.** `trackio.init(project, name = root run uid, group, config,
+resume = "allow")`, deferred to the first metric value so that params are in
+`config`; `log(values + {blut/step, blut/epoch}, step = seq)` when the installed
+Trackio's `log` takes `step` (the bridge checks the signature), else without
+it; `finish` on close. `dir` is `TRACKIO_DIR`. A `server_url` or a `space_id`
+makes the sink off-box.
+
+**Custody** is the same `deliver` check as every sink: a clinical, restricted
+or unparseable tenant never opens a run in an off-box W&B or Trackio sink, and
+is not linked to one.
 
 ### EX-sdk-exp: SDK experiments
 

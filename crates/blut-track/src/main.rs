@@ -17,6 +17,7 @@ use std::process::ExitCode;
 
 use anyhow::{Result, anyhow};
 use blut_track::config::{SinkSpec, TrackConfig, config_path};
+use blut_track::sinks::bridge::{BridgeSink, BridgeSpec};
 use blut_track::sinks::{Boundary, boundary_of};
 use blut_track::source::Paths;
 use blut_track::state::{State, state_dir};
@@ -27,7 +28,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "blut-track",
     version,
-    about = "Mirror BLUT runs to trackers (MLflow)."
+    about = "Mirror BLUT runs to trackers (MLflow, W&B, Trackio)."
 )]
 struct Cli {
     /// track.toml. Default: $BLUT_TRACK_CONFIG, else
@@ -242,6 +243,9 @@ fn doctor(explicit: Option<&Path>) -> Result<ExitCode> {
                 };
                 println!("sink {name} (mlflow) {url}: {boundary}; {token}");
             }
+            SinkSpec::Wandb { .. } | SinkSpec::Trackio { .. } => {
+                ok &= doctor_bridge(sink, &state_root()?);
+            }
             _ => println!("sink {}: unknown kind", sink.name()),
         }
     }
@@ -260,6 +264,57 @@ fn doctor(explicit: Option<&Path>) -> Result<ExitCode> {
     } else {
         ExitCode::from(1)
     })
+}
+
+/// A bridge sink: where it sends, its credentials, and whether its Python
+/// imports the library. No network.
+fn doctor_bridge(sink: &SinkSpec, state_dir: &Path) -> bool {
+    let spec = match BridgeSpec::of(sink, state_dir) {
+        Ok(spec) => spec,
+        Err(e) => {
+            println!("sink {}: {e}", sink.name());
+            return false;
+        }
+    };
+    let mut ok = true;
+    let boundary = match spec.boundary {
+        Boundary::Local => "on this machine",
+        Boundary::OffBox => "off-box: restricted tenants never reach it",
+    };
+    let mut creds = Vec::new();
+    for (var, secret) in &spec.secrets {
+        if env(&secret.name).is_some() {
+            creds.push(format!("${} set (as {var})", secret.name));
+        } else {
+            ok = false;
+            creds.push(format!("${} NOT set", secret.name));
+        }
+    }
+    let creds = if creds.is_empty() {
+        "no credentials".to_string()
+    } else {
+        creds.join(", ")
+    };
+    let python = &spec.python;
+    let import = match find_program(python) {
+        None => {
+            ok = false;
+            format!("python {python} NOT found")
+        }
+        Some(_) => match BridgeSink::probe(&spec) {
+            Ok(versions) => versions,
+            Err(e) => {
+                ok = false;
+                format!("{python}: {e}")
+            }
+        },
+    };
+    println!(
+        "sink {} ({}): {boundary}; {creds}; {import}",
+        spec.name,
+        spec.kind.as_str()
+    );
+    ok
 }
 
 fn find_program(name: &str) -> Option<PathBuf> {

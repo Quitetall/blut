@@ -9,12 +9,40 @@
 //! was written, is treated as restricted: it may reach a loopback sink, never
 //! a remote one.
 
+pub mod bridge;
 pub mod mlflow;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use blut_types::tenant::Tenant;
 use blut_types::trust::{DataClass, custody_allows_off_box};
+
+use crate::config::SinkSpec;
+
+/// The sink `spec` describes. `state_dir` is the sidecar's state directory;
+/// a bridge sink keeps its run records and log under `<state_dir>/bridge/<name>`.
+pub fn from_spec(spec: &SinkSpec, state_dir: &Path) -> Result<Box<dyn Sink>, String> {
+    Ok(match spec {
+        SinkSpec::Mlflow {
+            name,
+            url,
+            token,
+            experiment,
+        } => Box::new(mlflow::MlflowSink::new(
+            name.clone(),
+            url,
+            token.clone(),
+            experiment.clone(),
+        )?),
+        SinkSpec::Wandb { .. } => Box::new(bridge::BridgeSink::new(bridge::BridgeSpec::of(
+            spec, state_dir,
+        )?)),
+        SinkSpec::Trackio { .. } => Box::new(bridge::BridgeSink::new(bridge::BridgeSpec::of(
+            spec, state_dir,
+        )?)),
+    })
+}
 
 /// Where a sink's bytes go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +219,10 @@ pub struct MetricOut {
     pub timestamp_ms: i64,
     /// The step.
     pub step: i64,
+    /// The `seq` of the line it came from; `None` for a summary value.
+    pub seq: Option<u64>,
+    /// The line's epoch, when it has one.
+    pub epoch: Option<i64>,
 }
 
 /// One request's worth of data.
