@@ -264,16 +264,15 @@ async fn execute_claimed(
         .into());
     }
 
-    let factory = execution
+    // A short name two cookbooks share is refused, never guessed (#174).
+    let stage = execution
         .registry
-        .find_erased_stage(&job.stage_name)
-        .ok_or_else(|| {
-            WorkerFailure::from(ExecutionFailure::protocol(format!(
-                "unknown stage '{}'",
-                job.stage_name
-            )))
+        .instantiate_stage(&job.stage_name)
+        .map_err(|e| {
+            WorkerFailure::from(ExecutionFailure::protocol(
+                e.describe("stage", || format!("unknown stage '{}'", job.stage_name)),
+            ))
         })?;
-    let stage = factory();
     if stage.schema() != job.stage_schema {
         return Err(ExecutionFailure::protocol(format!(
             "stage '{}' schema {} does not match cloud job {}",

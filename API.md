@@ -57,6 +57,7 @@ BLUT-owned widgets.
 | `framework::retry::{RetryPolicy, Backoff, RetryOn, StageTimeout, RetryHook}` | per-stage retry / timeout / backoff |
 | `framework::status::{StatusHub, StageEvent, make_broadcast, spawn_status_writer, spawn_status_writer_checked}` | the `status.jsonl` event stream; the checked writer surfaces flush failures |
 | `framework::cookbook::{Cookbook, Registry, StageDescriptor, ArtifactDescriptor}` | the domain-pack seam |
+| `framework::cookbook::{ResolvedStage, ResolvedRecipe, NameError, RegistryError}` | name resolution and registry validation (below) |
 | `framework::graph::{PlanGraph, GraphSnapshot, NodeStatus, graph_snapshot}` | DAG inspection |
 
 ### Cache identity
@@ -157,6 +158,44 @@ and lifecycle records do not force source changes in cookbook implementations.
 The original `spawn_status_writer` signature remains available; executor code
 uses `spawn_status_writer_checked` so persistence failure is part of the plan
 result, including when it must be aggregated with an existing stage failure.
+
+### Stage and recipe names (#174)
+
+A stage or recipe is named by its short name or by `<cookbook>.<name>`.
+`Registry::resolve_stage(name)` and `Registry::resolve_recipe(name)` collect
+every entry whose short name or qualified ID equals `name`: one resolves, more
+than one is `NameError::Ambiguous { name, candidates }` (qualified IDs, sorted),
+none is `NameError::Unknown`. A short name that contains a dot keeps working
+while it is unique. `find`, `find_erased_stage` and `default_args` keep their
+signatures, delegate to this, and return `None` for an ambiguous name; they
+never pick one. `ResolvedStage` is `#[non_exhaustive]`: match it with a
+wildcard arm.
+
+`ResolvedStage::instantiate` (or `Registry::instantiate_stage(name)`) builds
+the stage. A stage whose short name another registered cookbook shares is
+wrapped so its cache extras carry `cookbook = <name>`: `a.verify` and
+`b.verify` with equal args and input never share a cache entry. A unique short
+name is not wrapped, so its cache key does not change and `a.only` hits the
+entry `only` wrote. Rust recipes that build a typed stage directly do not
+resolve by name and get no wrapper; such a recipe must not rely on a short
+name another cookbook shares.
+
+Remote dispatch (p2p, mesh, cloud, ssh) names a stage by its short name, so
+`Registry::instantiate_remote_stage` refuses a shared short name before
+sending, naming the candidates, and a worker that finds the name ambiguous
+refuses it too.
+
+`Registry::validate()` refuses two cookbooks of one name, a cookbook that
+registers a stage or a recipe twice, and a cookbook name that is empty or
+contains `.`; the `RegistryError` names both sides. `cli::run` and
+`cli::run_from` call it once before dispatch and exit with the usage code (2).
+
+`Registry::ingredient_palette()` lists every stage, each `Ingredient` with its
+`cookbook`; `Registry::stage_id` and `Registry::recipe_id` give the short name,
+or the qualified ID where the short name is shared. The console builder,
+`blut registry export` and `blut recipe list` use them, so an export with no
+shared name is unchanged. `.toml` recipes, `PlanSpec` nodes and `blut recipe
+show|run <cookbook>.<recipe>` accept qualified IDs.
 
 ## Recipes (`recipes/`) — the named catalog
 
