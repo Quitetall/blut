@@ -17,6 +17,11 @@
 //! url = "http://127.0.0.1:5000"
 //! token = { name = "MLFLOW_TRACKING_TOKEN" }   # optional, resolved at send time
 //!
+//! [[track.sink]]
+//! name = "wb"
+//! kind = "wandb"             # or "trackio": through the Python bridge
+//! python = "/opt/venv/bin/python"
+//!
 //! [[track.route]]
 //! name = "research"
 //! sinks = ["lab"]
@@ -108,6 +113,83 @@ pub enum SinkSpec {
         #[serde(default = "default_experiment")]
         experiment: String,
     },
+    /// Weights & Biases, offline, through the Python bridge.
+    Wandb {
+        /// The sink's name.
+        name: String,
+        /// The interpreter that has `wandb`.
+        #[serde(default = "default_python")]
+        python: String,
+        /// The W&B project of a run whose `[track] project` is unset.
+        #[serde(default = "default_experiment")]
+        project: String,
+        /// The W&B entity (team or user), when set.
+        #[serde(default)]
+        entity: Option<String>,
+        /// Where the offline runs are written. Default: the sink's folder
+        /// under the state directory.
+        #[serde(default)]
+        dir: Option<PathBuf>,
+        /// Whether a finished run is uploaded. `on-finish` is off-box.
+        #[serde(default)]
+        sync: WandbSync,
+        /// The API key, by reference; given to the bridge as `WANDB_API_KEY`.
+        #[serde(default)]
+        api_key: Option<SecretRef>,
+        /// The longest one bridge request may take, in seconds.
+        #[serde(default = "default_timeout_secs")]
+        timeout_secs: u64,
+    },
+    /// Trackio, through the Python bridge.
+    Trackio {
+        /// The sink's name.
+        name: String,
+        /// The interpreter that has `trackio`.
+        #[serde(default = "default_python")]
+        python: String,
+        /// The Trackio project of a run whose `[track] project` is unset.
+        #[serde(default = "default_experiment")]
+        project: String,
+        /// `TRACKIO_DIR`, when set; else Trackio's default.
+        #[serde(default)]
+        dir: Option<PathBuf>,
+        /// A Trackio server. Off-box.
+        #[serde(default)]
+        server_url: Option<String>,
+        /// A Hugging Face Space (`user/space`). Off-box.
+        #[serde(default)]
+        space_id: Option<String>,
+        /// A Hugging Face token, by reference; given as `HF_TOKEN`.
+        #[serde(default)]
+        token: Option<SecretRef>,
+        /// The server's write token, by reference; the bridge adds it to
+        /// `server_url` itself, so it is never written in the config.
+        #[serde(default)]
+        write_token: Option<SecretRef>,
+        /// The longest one bridge request may take, in seconds.
+        #[serde(default = "default_timeout_secs")]
+        timeout_secs: u64,
+    },
+}
+
+/// Whether a W&B sink uploads its offline runs.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WandbSync {
+    /// Never: the runs stay on this machine.
+    #[default]
+    Never,
+    /// `wandb sync` each run when it is closed: off-box.
+    OnFinish,
+}
+
+fn default_python() -> String {
+    "python3".into()
+}
+
+fn default_timeout_secs() -> u64 {
+    120
 }
 
 fn default_experiment() -> String {
@@ -118,7 +200,9 @@ impl SinkSpec {
     /// Its name.
     pub fn name(&self) -> &str {
         match self {
-            Self::Mlflow { name, .. } => name,
+            Self::Mlflow { name, .. } | Self::Wandb { name, .. } | Self::Trackio { name, .. } => {
+                name
+            }
         }
     }
 
@@ -126,6 +210,8 @@ impl SinkSpec {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Mlflow { .. } => "mlflow",
+            Self::Wandb { .. } => "wandb",
+            Self::Trackio { .. } => "trackio",
         }
     }
 }
@@ -233,6 +319,59 @@ impl TrackConfig {
                         ));
                     }
                 }
+                SinkSpec::Wandb {
+                    python,
+                    project,
+                    entity,
+                    api_key,
+                    timeout_secs,
+                    ..
+                } => {
+                    check_bridge(name, python, project, *timeout_secs)?;
+                    if let Some(entity) = entity
+                        && !safe_name(entity)
+                    {
+                        return Err(format!("sink {name:?}: invalid entity {entity:?}"));
+                    }
+                    if let Some(key) = api_key {
+                        check_secret(name, key)?;
+                    }
+                }
+                SinkSpec::Trackio {
+                    python,
+                    project,
+                    server_url,
+                    space_id,
+                    token,
+                    write_token,
+                    timeout_secs,
+                    ..
+                } => {
+                    check_bridge(name, python, project, *timeout_secs)?;
+                    if let Some(url) = server_url {
+                        check_url(name, url)?;
+                        if url.contains(['?', '#']) {
+                            return Err(format!(
+                                "sink {name:?}: server_url takes no query; put the write token in write_token"
+                            ));
+                        }
+                    }
+                    if let Some(space) = space_id
+                        && !space
+                            .split_once('/')
+                            .is_some_and(|(user, repo)| safe_name(user) && safe_name(repo))
+                    {
+                        return Err(format!(
+                            "sink {name:?}: space_id must be user/space, got {space:?}"
+                        ));
+                    }
+                    for secret in [token, write_token].into_iter().flatten() {
+                        check_secret(name, secret)?;
+                    }
+                    if write_token.is_some() && server_url.is_none() {
+                        return Err(format!("sink {name:?}: write_token needs server_url"));
+                    }
+                }
             }
         }
         let mut routes = std::collections::HashSet::new();
@@ -278,6 +417,19 @@ fn check_url(sink: &str, url: &str) -> Result<(), String> {
         return Err(format!(
             "sink {sink:?}: url needs a host and no credentials or spaces"
         ));
+    }
+    Ok(())
+}
+
+fn check_bridge(sink: &str, python: &str, project: &str, timeout_secs: u64) -> Result<(), String> {
+    if python.trim().is_empty() || python.chars().any(char::is_control) {
+        return Err(format!("sink {sink:?}: python must name an interpreter"));
+    }
+    if project.trim().is_empty() || project.chars().any(char::is_control) {
+        return Err(format!("sink {sink:?}: project must be one line of text"));
+    }
+    if timeout_secs == 0 {
+        return Err(format!("sink {sink:?}: timeout_secs must be at least 1"));
     }
     Ok(())
 }

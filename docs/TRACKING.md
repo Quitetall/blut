@@ -10,8 +10,8 @@ The mirror is a separate program, `blut-track`, reached as `blut track` (ADR
 0083). The engine opens no socket; the sidecar owns every byte of network I/O,
 and every request it makes passes one custody check.
 
-Status: preview (0.4). MLflow is the first sink; W&B and Trackio follow
-(EX-sinks-py).
+Status: preview (0.4). Sinks: MLflow (REST), W&B and Trackio (through a
+Python bridge, below).
 
 ## Commands
 
@@ -135,6 +135,75 @@ The sidecar reads the engine's files where the engine writes them:
 ledgers, and `$LAMU_TRAIN_JOBS_DIR` (else `$LAMU_TRAIN_DATA_DIR/train-jobs`,
 else `~/.local/share/lamu/train-jobs`) for job directories. Run it with the
 same environment as the engine.
+
+## W&B and Trackio
+
+Both are Python libraries, so `blut-track` runs them in a child process: the
+interpreter the sink names, running a bridge script built into `blut-track`.
+Install the library in that interpreter's environment yourself; BLUT never
+installs it, and `blut_sdk` never depends on it. `blut track doctor` checks
+that the interpreter is there and imports the library.
+
+```toml
+[[track.sink]]
+name = "wb"
+kind = "wandb"
+python = "/opt/wandb-venv/bin/python"   # default: python3
+project = "blut"            # when a run's [track] project is unset
+entity = "my-team"          # optional
+dir = "/data/wandb"         # optional; default: the sink's folder in the state dir
+sync = "never"              # or "on-finish": upload each run when it closes
+api_key = { name = "WANDB_API_KEY" }    # optional; needed only to sync
+
+[[track.sink]]
+name = "tio"
+kind = "trackio"
+python = "/opt/trackio-venv/bin/python"
+project = "blut"
+dir = "/data/trackio"       # optional: TRACKIO_DIR
+# server_url = "https://trackio.example.org"   # off-box
+# write_token = { name = "TRACKIO_WRITE_TOKEN" } # with server_url
+# space_id = "me/my-space"                      # off-box
+# token = { name = "HF_TOKEN" }                 # for a Space
+```
+
+**W&B** runs are written offline. The run id is `blut-<job id>`, so a resumed
+attempt continues the same W&B run; its name is the job id, its group the
+experiment, its job type the arm, its tags the run's `[track] tags`, and its
+config the `blut.*` tags and the params. Each metric line is logged once at
+W&B step = the line's `seq` (the engine's line counter, always increasing),
+with `blut/step` and `blut/epoch` beside the values; summary values go to the
+run's summary, and closing sets `blut/outcome` and finishes the run (exit code
+0 for a completed run, 1 otherwise). Each process that opens the run (a
+restarted bridge, a new `blut-track`, a resumed attempt) writes its own
+`<dir>/wandb/offline-run-<time>-blut-<job id>` folder; upload them all with
+`wandb sync <dir>/wandb/offline-run-*-blut-<job id>*`, or set
+`sync = "on-finish"` to have `blut-track` run `wandb sync` over every folder of
+the run when it closes it. With `on-finish` the sink counts as off this
+machine.
+
+**Trackio** runs are named by the job id and opened with `resume = "allow"`,
+so a resumed attempt continues the same run. Each metric line is logged at
+`step = seq` when the installed Trackio's `log` takes a step. `trackio show`
+lists them. A `server_url` or a `space_id` makes the sink off-box; a write
+token is given by reference and added to the URL by the bridge, never written
+in `track.toml`.
+
+**Credentials** are `SecretRef`s, resolved when the child starts and passed
+only in its environment (`WANDB_API_KEY`, `HF_TOKEN`), never in its arguments,
+the state or a log. The child never inherits `TRACKIO_SPACE_ID`,
+`TRACKIO_SERVER_URL` or `WANDB_MODE` from `blut-track`'s environment, so a
+local sink stays local.
+
+**Crashes.** A child that exits or stops answering (`timeout_secs`, default
+120) is started again and the request retried once. The bridge records, per
+run, what it has logged (`<state>/bridge/<sink>/<run id>.json`) before it
+answers, so neither a new child nor a new `blut-track` logs a value twice.
+The libraries' own output goes to `<state>/bridge/<sink>/bridge.log`.
+
+**Custody** is as for MLflow: a clinical, restricted or unparseable tenant
+never reaches a W&B sink with `sync = "on-finish"` or a Trackio sink with a
+server or a Space.
 
 ## A local MLflow
 
