@@ -1,0 +1,10 @@
+BLUT_CONTRACT 1
+BLUT_PARAMS {"lr":0.001,"model":{"depth":2,"name":"mlp"},"seed":7}
+BLUT_METRIC {"acc":0.1,"loss":2.5,"step":1}
+BLUT_METRIC {"acc":0.4,"loss":1.25,"step":2}
+BLUT_METRIC {"epoch":1,"step":3,"val/acc":0.35,"val/loss":1.5}
+BLUT_METRIC {"loss":"nan","step":4}
+BLUT_METRIC {"grad_norm":"inf","lr_scale":"-inf","step":5}
+BLUT_PARAMS {"batch_size":32}
+BLUT_IDENTITY {"config_fingerprint":"cfg-1","git_sha":"0123abc"}
+BLUT_SUMMARY {"best_acc":0.4,"final_loss":"nan"}

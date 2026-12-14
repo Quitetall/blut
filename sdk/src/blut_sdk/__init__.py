@@ -41,6 +41,7 @@ from .registry import (
     ValidationError,
     resolve_schema,
 )
+from . import track
 from .run import JobState, Run, RunError, submit
 
 __version__ = "0.2.0a1"
@@ -73,5 +74,6 @@ __all__ = [
     "spec_from_json",
     "stage_ref",
     "submit",
+    "track",
     "workflow",
 ]

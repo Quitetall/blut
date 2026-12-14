@@ -53,7 +53,7 @@ where = ["src"]
 # The parity gate ships WITH the package: `python -m blut_sdk.tests.parity` is
 # ADR 0111's acceptance gate, so its fixtures must survive installation. A gate
 # that only runs from a source checkout is a gate nobody runs.
-blut_sdk = ["tests/fixtures/*.json", "tests/fixtures/*.star"]
+blut_sdk = ["tests/fixtures/*.json", "tests/fixtures/*.jsonl", "tests/fixtures/*.star"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

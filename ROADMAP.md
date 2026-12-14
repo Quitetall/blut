@@ -314,7 +314,7 @@ Status: landed (`GET /api/exp…` as JSON or server-rendered HTML fragments, and
 
 `blut_sdk.track`, a small wandb-style API that writes the built-in tracker's lines.
 
-Status: planned
+Status: landed (`import blut_sdk.track as wandb`: prints CONTRACT 1.2 lines under BLUT, writes the same track records standalone; the parity gate checks the §12 golden)
 
 ### EX-driver
 
@@ -332,7 +332,7 @@ Status: planned
 
 The `blut-track` sidecar, with an MLflow mirror.
 
-Status: planned
+Status: landed (`crates/blut-track`: `blut track run|sync|status|doctor`, MLflow over REST, one custody chokepoint; hidden `exp link`); W&B and Trackio follow in EX-sinks-py.
 
 ### EX-submit
 

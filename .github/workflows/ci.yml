@@ -223,6 +223,18 @@ jobs:
           cargo test
           ./target/debug/blut-tui --check
 
+      # EX-sinks-core: the tracker SIDECAR (standalone workspace) owns every
+      # byte a tracker mirror sends; the engine links no HTTP client. Its tests
+      # run against an in-test loopback MLflow stub and a stub `blut`, with no
+      # network and no tracker.
+      - name: Build + lint + test blut-track (standalone workspace)
+        working-directory: crates/blut-track
+        run: |
+          cargo fmt --all -- --check
+          cargo build --locked --all-targets
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
       # General runner (#143, P143-s3): the S3 cache store is a SIDECAR crate
       # (the engine links no network client). A no-op until the crate exists.
       - name: Build + lint + test blut-store-s3 (sidecar, when present)
