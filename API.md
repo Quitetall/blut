@@ -58,6 +58,7 @@ BLUT-owned widgets.
 | `framework::status::{StatusHub, StageEvent, make_broadcast, spawn_status_writer, spawn_status_writer_checked}` | the `status.jsonl` event stream; the checked writer surfaces flush failures |
 | `framework::cookbook::{Cookbook, Registry, StageDescriptor, ArtifactDescriptor}` | the domain-pack seam |
 | `framework::cookbook::{ResolvedStage, ResolvedRecipe, NameError, RegistryError}` | name resolution and registry validation (below) |
+| `framework::cookbook::{KindTable, KindRow, KindFinding}` | the artifact-kind check (below) |
 | `framework::graph::{PlanGraph, GraphSnapshot, NodeStatus, graph_snapshot}` | DAG inspection |
 
 ### Cache identity
@@ -196,6 +197,42 @@ or the qualified ID where the short name is shared. The console builder,
 `blut registry export` and `blut recipe list` use them, so an export with no
 shared name is unchanged. `.toml` recipes, `PlanSpec` nodes and `blut recipe
 show|run <cookbook>.<recipe>` accept qualified IDs.
+
+### Artifact kinds (#175)
+
+`Cookbook::artifacts()` declares the kinds a cookbook OWNS. A producer exports
+its artifact types (or a `pub const` of each kind), and a consumer names a kind
+as `<T as Artifact>::KIND` or that constant, never a retyped string literal.
+`Cookbook::graph_inputs()` (default empty) lists the kinds its stages accept
+from outside any registered producer: files on disk, uploads. Both are
+defaulted, so a cookbook that declares nothing keeps working.
+
+`Registry::validate()` also refuses two cookbooks that declare the same kind
+in `artifacts()` (`RegistryError::DuplicateKind`, naming both).
+
+`Registry::check_kinds()` returns a `KindFinding` for every kind a registered
+stage consumes without a source. A kind has a source when a registered stage
+produces it (its output kind, or its element kind for a `list`), a cookbook
+lists it in `graph_inputs()`, or it needs no producer under the graph
+compilers' own rules: `()`, `any_upstream`, or a fan-in `tuple<k>`. A finding
+names the cookbook, the stage and the kind, and a registered kind within two
+edits as `suggestion`. The check runs over a `KindTable` of `KindRow`s
+(`Registry::kind_table()`), so a caller can add rows (manifest nodes, whose
+inputs are also graph inputs) before `KindTable::check()`.
+
+Naming rule for new kinds: `<cookbook>.<kind>`; the engine's own new kinds
+use `blut.` or `node.`. Existing kinds are never renamed (a kind is part of
+cache identity). `check_kinds` adds a note (`KindFinding::is_note()`, never a
+failure) for a declared kind whose prefix is another registered cookbook's
+name.
+
+`blut registry check [--json]` runs `validate` and `check_kinds` and exits 1
+on any finding that is not a note: run it in a cookbook's own CI. A normal
+run does not check kinds, so it never fails on a finding. A plan-compile kind
+break whose expected kind has no source and is close to a registered one says
+`did you mean '<kind>'?`: a `.toml` recipe in its message, a `PlanSpec` as
+`PlanError::KindBreakSuggestion` wrapping the `KindBreak`
+(`Registry::suggest_for_kind_break`).
 
 ## Recipes (`recipes/`) — the named catalog
 

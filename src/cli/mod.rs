@@ -4209,6 +4209,7 @@ mod runs;
 use runs::*;
 
 mod registry_export;
+pub use registry_export::{CheckLine, CheckReport, check_registry};
 mod stale;
 mod study;
 use stale::*;
