@@ -21,7 +21,7 @@
 //!    the strict overlay like any arm. A config already tried (an arm, a file,
 //!    the parent, this batch) is skipped, and so is a killed or rejected one.
 //!
-//! Nothing is written until every candidate is resolved; [`write`] writes
+//! Nothing is written until every candidate is resolved; [`write()`] writes
 //! the files.
 
 use std::collections::{BTreeMap, BTreeSet};
