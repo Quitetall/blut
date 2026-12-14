@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 try:
@@ -386,6 +387,34 @@ class JobsAndSchedules(unittest.TestCase):
         self.assertEqual(st["unit"], "blut-x.service")
         self.assertEqual(st["limits"]["MemoryMax"], "12884901888")
         self.assertIsNone(bakeoff.read_stamp(path + ".missing")["start_unix_ms"])
+
+
+class Stamp(unittest.TestCase):
+    """stamp.sh's start is the wall clock in ms, whatever `date` prints."""
+
+    def test_the_start_is_the_wall_clock_without_date(self):
+        # uutils date (Ubuntu 26.04) prints %3N without its leading zeros, so
+        # x.024 s read as x.240 and a job "started" after it ended. A `date`
+        # that lies proves stamp.sh no longer asks it.
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            os.makedirs(bindir)
+            for name, text in {"date": "#!/bin/sh\necho 1\n", "systemctl": "#!/bin/sh\n"}.items():
+                path = os.path.join(bindir, name)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                os.chmod(path, 0o755)
+            env = dict(os.environ, PATH=f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+            stamp = os.path.join(tmp, "s.stamp")
+            for _ in range(20):
+                before = int(time.time() * 1000)
+                subprocess.run(
+                    [os.path.join(BAKEOFF, "stamp.sh"), stamp, "--", "true"],
+                    env=env, timeout=30, check=True,
+                )
+                after = int(time.time() * 1000)
+                start = bakeoff.read_stamp(stamp)["start_unix_ms"]
+                self.assertTrue(before <= start <= after, (before, start, after))
 
 
 @unittest.skipIf(tomllib is None, "needs Python 3.11+")

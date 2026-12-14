@@ -604,9 +604,37 @@ mod tests {
         }
     }
 
+    /// How far `decay` may be from `value · 2^(-t/h)`: 3·10⁻⁴ of it for the
+    /// table's linear interpolation, plus 2 for the two truncations to an
+    /// integer (`value >> whole` and the final Q32 product, each under 1).
+    fn decay_is_close(value: u64, elapsed: u64, half_life: u64) -> Result<(), String> {
+        let got = decay(value, elapsed, half_life) as f64;
+        let want = value as f64 * 2f64.powf(-(elapsed as f64) / half_life as f64);
+        if (got - want).abs() < 3e-4 * want + 2.0 {
+            Ok(())
+        } else {
+            Err(format!("{got} vs {want}"))
+        }
+    }
+
+    #[test]
+    fn decay_near_the_integer_floor_is_off_by_truncation_only() {
+        // proptest's minimal failing inputs from CI (issue #244): a few
+        // thousand left after many half-lives, where truncating to an
+        // integer alone is a relative error above 3·10⁻⁴.
+        for (value, elapsed, half_life, got) in [
+            (627_591_121_033_285, 42_422_856, 1_082_464, 999),
+            (135_512_691_580_970, 33_683_211, 910_859, 999),
+            (190_272_439_246_883, 62_687_605, 1_673_060, 1000),
+        ] {
+            assert_eq!(decay(value, elapsed, half_life), got);
+            decay_is_close(value, elapsed, half_life).unwrap();
+        }
+    }
+
     proptest! {
-        /// Between whole half-lives the decay is within 3·10⁻⁴ of
-        /// `2^(-t/h)`, and it never grows with time.
+        /// Between whole half-lives the decay is within 3·10⁻⁴ (plus the
+        /// integer truncation) of `2^(-t/h)`, and it never grows with time.
         #[test]
         fn decay_is_close_and_monotone(
             value in 1_000_000u64..1_000_000_000_000_000,
@@ -614,11 +642,7 @@ mod tests {
             more in 0u64..HOUR,
             half_life in 1_000u64..(48 * HOUR),
         ) {
-            let got = decay(value, elapsed, half_life) as f64;
-            let want = value as f64 * 2f64.powf(-(elapsed as f64) / half_life as f64);
-            if want >= 1_000.0 {
-                prop_assert!(((got - want) / want).abs() < 3e-4, "{got} vs {want}");
-            }
+            decay_is_close(value, elapsed, half_life).map_err(TestCaseError::fail)?;
             prop_assert!(decay(value, elapsed + more, half_life) <= decay(value, elapsed, half_life));
         }
     }
