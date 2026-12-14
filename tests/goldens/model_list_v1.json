@@ -1,0 +1,118 @@
+{
+  "pointers": [
+    {
+      "alias": "arm.base",
+      "class": "arm",
+      "experiment": "digits",
+      "model_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "digits",
+      "origin": "digits:base.s0",
+      "status": "champion",
+      "tenant": "default",
+      "updated": "<TIME>",
+      "updated_at": 0
+    },
+    {
+      "alias": "arm.base.s0",
+      "class": "arm",
+      "experiment": "digits",
+      "model_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "digits",
+      "origin": "digits:base.s0",
+      "status": "champion",
+      "tenant": "default",
+      "updated": "<TIME>",
+      "updated_at": 0
+    },
+    {
+      "alias": "arm.conv",
+      "class": "arm",
+      "experiment": "digits",
+      "model_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "name": "digits",
+      "origin": "digits:conv.s7",
+      "status": "verdict:promote",
+      "tenant": "default",
+      "updated": "<TIME>",
+      "updated_at": 0
+    },
+    {
+      "alias": "arm.conv.s7",
+      "class": "arm",
+      "experiment": "digits",
+      "model_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "name": "digits",
+      "origin": "digits:conv.s7",
+      "status": "verdict:promote",
+      "tenant": "default",
+      "updated": "<TIME>",
+      "updated_at": 0
+    },
+    {
+      "alias": "arm.wide",
+      "class": "arm",
+      "experiment": "digits",
+      "model_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "name": "digits",
+      "origin": "digits:wide.s0",
+      "status": "unverified",
+      "tenant": "default",
+      "updated": "<TIME>",
+      "updated_at": 0
+    },
+    {
+      "alias": "arm.wide.s0",
+      "class": "arm",
+      "experiment": "digits",
+      "model_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "name": "digits",
+      "origin": "digits:wide.s0",
+      "status": "unverified",
+      "tenant": "default",
+      "updated": "<TIME>",
+      "updated_at": 0
+    },
+    {
+      "alias": "champion",
+      "class": "champion",
+      "experiment": "digits",
+      "model_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "digits",
+      "origin": "digits:base.s0",
+      "status": "champion",
+      "tenant": "default",
+      "updated": "<TIME>",
+      "updated_at": 0
+    },
+    {
+      "alias": "candidate",
+      "class": "open",
+      "model_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "name": "legacy",
+      "status": "external",
+      "tenant": "default",
+      "updated": "<TIME>",
+      "updated_at": 0
+    },
+    {
+      "alias": "champion",
+      "class": "champion",
+      "model_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "name": "legacy",
+      "status": "external",
+      "tenant": "default",
+      "updated": "<TIME>",
+      "updated_at": 0
+    },
+    {
+      "alias": "prod",
+      "class": "governed",
+      "model_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "name": "legacy",
+      "status": "external",
+      "tenant": "default",
+      "updated": "<TIME>",
+      "updated_at": 0
+    }
+  ]
+}
