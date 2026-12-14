@@ -1,0 +1,7 @@
+{"kind":"stage_begin","node_idx":0,"stage_name":"node_gpu","input_hash":"h","at_ms":1796119260000}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":10,"total":3000,"loss":0.3},"at_ms":1796119266010}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":20,"total":3000,"loss":0.3},"at_ms":1796119266020}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":30,"total":3000,"loss":0.3},"at_ms":1796119266030}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":40,"total":3000,"loss":0.3},"at_ms":1796119266040}
+{"kind":"stage_step","node_idx":0,"stage_name":"node_gpu","update":{"step":50,"total":3000,"loss":0.3},"at_ms":1796119266050}
+{"kind":"stage_failed","node_idx":0,"stage_name":"node_gpu","error":"command exited with code 137","at_ms":1796119269000}

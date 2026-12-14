@@ -373,6 +373,124 @@ nvme0n1 and nvme1n1 (scheduler none, `io.cost.qos` empty).
 
 <!-- S1c-host-setup:begin -->
 ### S1c-host-setup
+
+`blut host setup [--apply|--undo] [--json]` (hidden) writes the user-manager
+drop-ins `[protect]` asks for. Without a flag it is a dry run: it prints the
+plan and writes nothing.
+
+**`[protect]`** in `broker.toml` names user-manager slices and what protects
+them:
+
+```toml
+[protect."session.slice"]
+MemoryLow = "8G"
+IOWeight = 200
+IODeviceLatencyTargetSec = "/dev/nvme0n1 25ms"
+```
+
+- Properties come from an allowlist: `MemoryLow`, `MemoryMin`, `MemoryHigh`,
+  `MemorySwapMax`, `CPUWeight`, `IOWeight`, `IODeviceLatencyTargetSec`,
+  `ManagedOOMPreference` and `ManagedOOMMemoryPressureLimit`. Values are
+  strings or non-negative integers. `MemoryLow` and `MemoryMin` must be
+  exact sizes (bytes, or an integer with `K`, `M`, `G` or `T`), because the
+  root layer sums `MemoryLow`.
+- Only user-manager `*.slice` units with plain names. `user.slice`,
+  `user-<uid>.slice`, `system.slice`, `machine.slice` and `-.slice` belong to
+  the system manager and are refused; so are services and scopes.
+- `CPUQuota`, `AllowedCPUs`, `StartupAllowedCPUs` and `CPUQuotaPeriodSec` are
+  refused by name, in line with `README-ci.md:25`: CPU policy is
+  `CPUWeight`.
+- Every refusal happens when `broker.toml` is parsed, so every engine
+  binary refuses the same file.
+
+**The plan** (`host_setup::plan::plan`, pure) has, for each protected slice,
+`<unit dir>/<unit>.d/50-blut-host.conf` (`<unit dir>` is
+`$XDG_CONFIG_HOME/systemd/user`, default `~/.config/systemd/user`):
+
+- the rendered text, whose header names `blut host setup`, `README-ci.md` and
+  the undo command;
+- `create`, `replace` or `unchanged`, the unified diff against the file on
+  disk, and a property table: the value `systemctl --user show` read (`-`
+  for not set, `?` for not read) and the value planned;
+- the `blut host show` findings about controls the plan sets that would not
+  act (`memory_low.*` for `MemoryLow`/`MemoryMin`, `io.weight_*` for
+  `IOWeight`, `oomd.*` for `ManagedOOM*`, `slice.*` for a protected slice),
+  plus its own: `protect.unread` (a slice `host show` did not read),
+  `protect.memory_min` and `protect.io_latency_device` (a device that is not
+  a drive under `/sys/block`);
+- the root layer;
+- `plan sha256:<hash>`: the sha256 of the plan's JSON, including the sha256
+  of each file on disk now.
+
+`--json` prints the plan as `blut.host-setup-plan/v1`: `schema`, `files[]`
+(`unit`, `path`, `change`, `text`, `sha256`, `current_sha256`, `diff`,
+`properties[]` of `property`, `before`, `after`), `warnings[]` (`id`,
+`message`), `root_layer` and `sha256`.
+
+**The root layer** is printed, never run: blut never runs sudo. `MemoryLow`
+on a user slice acts only when every ancestor of the user manager has
+`MemoryLow` too; on the measured host `user.slice`, `user-1000.slice` and
+`user@1000.service` all have 0. So the plan prints a drop-in
+`/etc/systemd/system/<unit>.d/50-blut-host.conf` for each ancestor `host
+show` read, with `MemoryLow` exactly the sum of the user-level `MemoryLow`
+values (`[Slice]`, or `[Service]` for `user@<uid>.service`), then `sudo
+systemctl daemon-reload`. Two optional items come with their risks:
+
+- `oomd`, when `ManagedOOMPreference` or `ManagedOOMMemoryPressureLimit` is
+  set and systemd-oomd is not active: `sudo systemctl enable --now
+  systemd-oomd.service`. Risk: oomd then acts on every slice with
+  `ManagedOOM*=kill` (on this host the generator's
+  `10-oomd-per-slice-defaults.conf` sets it on session, app, background and
+  ci): under swap or memory pressure it kills a whole cgroup, such as a
+  browser, an editor or a build.
+- `iocost`, when `IOWeight` is set and a drive's `IOWeight` is inert:
+  `echo '<MAJ:MIN> enable=1' | sudo tee /sys/fs/cgroup/io.cost.qos`. Risk:
+  the default cost model is not calibrated for the drive and can cap its
+  throughput; it is lost at reboot. Measure first (S6, P3).
+
+**`--apply`** writes the plan.
+
+- Consent: the plan is shown again and `yes` must be typed at a terminal
+  (`host_setup::apply::TtyConsent`, the only consent reachable at runtime).
+  Off a terminal (stdin or stderr not a TTY) it is refused with exit 2 and
+  nothing is written. No flag or environment variable skips it.
+- With every file already as planned it prints `nothing to do`, asks
+  nothing and does not reload. A file that changed between the plan and the
+  write is refused.
+- Each file is written to a temp file in its own directory, synced and
+  renamed. A file there that blut did not write is first kept as
+  `<file>.blut-prev`; an existing `.blut-prev` refuses the apply.
+- The manifest `$XDG_STATE_HOME/blut/host-setup.json` (default
+  `~/.local/state/blut/host-setup.json`), `blut.host-setup/v1`, records
+  `blut_version`, `systemd_version`, `written_unix_ms`, `plan_sha256` and,
+  per file, `unit`, `path`, `sha256`, `previous_sha256`, `backup` and
+  `created_dir`. Entries of slices since dropped from `[protect]` stay, so
+  `--undo` still removes them.
+- Then exactly one `systemctl --user daemon-reload` (`$BLUT_SYSTEMCTL` in
+  tests). If it fails, every file, backup, directory and the manifest is put
+  back as it was and the manager is reloaded once more, as `schedule.rs`'s
+  `write_and_enable` does.
+
+**`--undo`** deletes each recorded file whose sha256 still matches the
+manifest and restores its `.blut-prev`, keeps and reports files edited since
+(and their backups), asks for the same typed consent, and reloads once.
+Kept files stay in the manifest.
+
+**Drift.** `blut host show` compares each recorded file with its sha256: a
+file edited since is the error `setup.drift`, a deleted one `setup.missing`,
+so a gate on `host show` fails; unchanged files are one `setup.applied`
+note, and an unreadable manifest or file is `setup.unreadable` (warn).
+Without a manifest it adds nothing.
+
+It never writes `/sys/fs/cgroup` or `/etc`, never runs sudo, never calls
+`systemctl revert`, and never edits `ci.slice` itself, only
+`ci.slice.d/50-blut-host.conf` when `[protect]` names `ci.slice`; so
+LamQuant's mirror `tools/ci-runner/ci.slice` stays exact.
+
+**Host verification (owner, pending).** That `daemon-reload` applies new
+`memory.low` and `io.latency` to the running slices without a restart, and
+that `IODeviceLatencyTargetSec` on nvme0n1 (scheduler none, btrfs) works
+without slowing `app.slice` too much (S6's P3).
 <!-- S1c-host-setup:end -->
 
 <!-- S2a-readings-rules:begin -->

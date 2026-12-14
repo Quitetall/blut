@@ -1,0 +1,12 @@
+schema = "blut.cookbook/v0.1"
+name = "other"
+version = "0.1.0"
+about = "A second cookbook with a node named train"
+
+[[node]]
+id = "train"
+about = "Write a constant model"
+run = ["python3", "train.py", "--out", "{out.model}"]
+
+[node.out]
+model = "other.model"

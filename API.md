@@ -58,6 +58,7 @@ BLUT-owned widgets.
 | `framework::status::{StatusHub, StageEvent, make_broadcast, spawn_status_writer, spawn_status_writer_checked}` | the `status.jsonl` event stream; the checked writer surfaces flush failures |
 | `framework::cookbook::{Cookbook, Registry, StageDescriptor, ArtifactDescriptor}` | the domain-pack seam |
 | `framework::cookbook::{ResolvedStage, ResolvedRecipe, NameError, RegistryError}` | name resolution and registry validation (below) |
+| `framework::cookbook::{KindTable, KindRow, KindFinding}` | the artifact-kind check (below) |
 | `framework::graph::{PlanGraph, GraphSnapshot, NodeStatus, graph_snapshot}` | DAG inspection |
 
 ### Cache identity
@@ -196,6 +197,42 @@ or the qualified ID where the short name is shared. The console builder,
 `blut registry export` and `blut recipe list` use them, so an export with no
 shared name is unchanged. `.toml` recipes, `PlanSpec` nodes and `blut recipe
 show|run <cookbook>.<recipe>` accept qualified IDs.
+
+### Artifact kinds (#175)
+
+`Cookbook::artifacts()` declares the kinds a cookbook OWNS. A producer exports
+its artifact types (or a `pub const` of each kind), and a consumer names a kind
+as `<T as Artifact>::KIND` or that constant, never a retyped string literal.
+`Cookbook::graph_inputs()` (default empty) lists the kinds its stages accept
+from outside any registered producer: files on disk, uploads. Both are
+defaulted, so a cookbook that declares nothing keeps working.
+
+`Registry::validate()` also refuses two cookbooks that declare the same kind
+in `artifacts()` (`RegistryError::DuplicateKind`, naming both).
+
+`Registry::check_kinds()` returns a `KindFinding` for every kind a registered
+stage consumes without a source. A kind has a source when a registered stage
+produces it (its output kind, or its element kind for a `list`), a cookbook
+lists it in `graph_inputs()`, or it needs no producer under the graph
+compilers' own rules: `()`, `any_upstream`, or a fan-in `tuple<k>`. A finding
+names the cookbook, the stage and the kind, and a registered kind within two
+edits as `suggestion`. The check runs over a `KindTable` of `KindRow`s
+(`Registry::kind_table()`), so a caller can add rows (manifest nodes, whose
+inputs are also graph inputs) before `KindTable::check()`.
+
+Naming rule for new kinds: `<cookbook>.<kind>`; the engine's own new kinds
+use `blut.` or `node.`. Existing kinds are never renamed (a kind is part of
+cache identity). `check_kinds` adds a note (`KindFinding::is_note()`, never a
+failure) for a declared kind whose prefix is another registered cookbook's
+name.
+
+`blut registry check [--json]` runs `validate` and `check_kinds` and exits 1
+on any finding that is not a note: run it in a cookbook's own CI. A normal
+run does not check kinds, so it never fails on a finding. A plan-compile kind
+break whose expected kind has no source and is close to a registered one says
+`did you mean '<kind>'?`: a `.toml` recipe in its message, a `PlanSpec` as
+`PlanError::KindBreakSuggestion` wrapping the `KindBreak`
+(`Registry::suggest_for_kind_break`).
 
 ## Recipes (`recipes/`) — the named catalog
 
@@ -1373,15 +1410,55 @@ one; a bad name is 400; any method but `GET` is 405.
 
 ### EX-sdk-track
 
+`blut_sdk.track` (Python, stdlib only, preview): a wandb-style subset that prints
+CONTRACT.md §9 lines under BLUT and writes the §11 records standalone
+(docs/EXPERIMENTS.md §9).
+
+| Item | Role |
+|---|---|
+| `init(project=None, config=None, *, name, group, job_type, tags, notes, id, resume, dir, mode) -> Run` | Start a run and make it `track.run`. Under BLUT (`BLUT_TRACK=1`) prints `BLUT_CONTRACT 1` and the config as `BLUT_PARAMS`; `Run.id` is `BLUT_JOB_ID`, `Run.dir` is `BLUT_RUN_DIR`. Standalone writes `<dir or ./blut-runs>/<uid>/track/{metrics,params}.jsonl`. `mode="disabled"` and `RANK` other than 0 record nothing |
+| `log(data, step=None, commit=True)` | One `BLUT_METRIC` line per committed step. `/`-flattened, booleans dropped, non-finite values as `"nan"`/`"inf"`/`"-inf"`, non-numbers skipped with one warning per key; `step`, `epoch`, `total` are coordinates, `kind` and `phase` labels; a step not above the last committed one is warned about and dropped |
+| `define_metric(name, step_metric=None, *, summary=None, goal=None) -> MetricDefinition` | `summary` (`min`, `max`, `mean`, `last`, `first`, `none`) fills the summary at `finish` for the metrics `name` (a glob) matches, unless the program set the key |
+| `Run.config` (`track.config`) | `Config`: a mapping whose `update`, `[k] = v` and `.k = v` print `BLUT_PARAMS` of what changed |
+| `Run.summary` (`track.summary`) | `Summary`: a mapping printed once, as `BLUT_SUMMARY`, at `finish` |
+| `identity(**fields)` | `BLUT_IDENTITY` of the run ledger's identity keys; other keys and wrong types are warned about and dropped |
+| `finish(exit_code=None, quiet=None)` | Commit held values, print the summary, close the run; also run at exit |
+| `TrackWarning` | The warning category of everything the module drops |
+
 ### EX-driver
 
 ### EX-sweep
 
 ### EX-sinks-core
 
+The tracker sidecar `crates/blut-track` (standalone, not published) and the
+engine's hidden `blut exp link` (docs/TRACKING.md, docs/EXPERIMENTS.md §9).
+
+| Item | Role |
+|---|---|
+| `blut exp link --run-uid R [--root-run-uid ROOT] --sink S --sink-kind K --external-id ID [--url U] [--experiment E] [--tenant T] [--json]` | Hidden. Appends one `tracker_linked` record under the ledger lock; the same (tenant, root run, sink, external id) is a no-op, another external id for the same (tenant, root run, sink) is refused (exit 1); bad names exit 2 |
+| `blut track run [--once]`, `sync [--run JOB] [--all]`, `status [--json]`, `doctor` | The sidecar's commands; exit 0, 1 (a poll had errors) or 2 (config or flag) |
+| `blut_track::config::TrackConfig` | `track.toml` (`--config`, `$BLUT_TRACK_CONFIG`, `$XDG_CONFIG_HOME/blut/track.toml`): `[track]`, `[[track.sink]]` (`kind = "mlflow"`), `[[track.route]]`; `deny_unknown_fields` throughout; tokens are `SecretRef`s |
+| `blut_track::Poller::poll_once(&PollOptions) -> PollReport` | One poll: route, open, link, send, close |
+| `blut_track::sinks::{Sink, deliver, Cleared, Custody, Boundary}` | Every sink call needs a `Cleared` that only `deliver` makes, after the custody check |
+| `blut_track::sinks::mlflow::MlflowSink` | MLflow over REST: `experiments/get-by-name\|create`, `runs/search\|create\|get\|log-batch\|update` |
+| `blut_track::state::State` | `track-state.json` (0600, atomic), keyed by (root run, sink) |
+
 ### EX-submit
 
 ### EX-sinks-py
+
+W&B and Trackio sinks for `blut-track`, through an embedded Python bridge
+(docs/TRACKING.md, docs/EXPERIMENTS.md §9).
+
+| Item | Role |
+|---|---|
+| `[[track.sink]] kind = "wandb"` | `name`, `python`, `project`, `entity`, `dir`, `sync = "never" \| "on-finish"`, `api_key` (a `SecretRef`, given as `WANDB_API_KEY`), `timeout_secs`. Offline; local unless `sync = "on-finish"` |
+| `[[track.sink]] kind = "trackio"` | `name`, `python`, `project`, `dir` (`TRACKIO_DIR`), `server_url`, `space_id`, `token` (`HF_TOKEN`), `write_token`, `timeout_secs`. Local unless `server_url` or `space_id` is set |
+| `blut_track::sinks::from_spec(&SinkSpec, state_dir)` | The sink a spec describes |
+| `blut_track::sinks::bridge::{BridgeSink, BridgeSpec, BridgeKind, BRIDGE_PY, LIMITS}` | One child per sink, JSON lines over stdin/stdout, restarted once per request after a crash; `BridgeSink::probe` imports the library with no credentials |
+| `blut_track::sinks::MetricOut::{seq, epoch}` | The line's `seq` (`None` for a summary value) and epoch |
+| `blut track doctor` | Also checks each bridge sink's interpreter and that it imports `wandb` or `trackio` |
 
 ### EX-sdk-exp
 
@@ -1422,6 +1499,19 @@ The stages that run one node (docs/EXPERIMENTS.md §9, SA-node).
 ### SA-preflight
 
 ### CF-catalog
+
+Installed cookbooks and the lowering of their nodes (docs/EXPERIMENTS.md §9, CF-catalog).
+
+| Item | Role |
+|---|---|
+| `cookbooks::install::{add, update, remove, Added, Updated}` | Pin a folder and change `cookbooks.json` (written whole, under a lock). Nothing from the folder runs |
+| `cookbooks::install::{ManifestCookbook, load_into, read_installed}` | An installed cookbook read from its pinned copy (`node`, `recipe`, `python_for`); load every entry into a `Registry`, warning about broken ones |
+| `cookbooks::install::{manifest_changes, manifest_sha256, short_id, RECIPES_DIR}` | What `update` prints; the manifest digest an entry records |
+| `cookbooks::lower::{lower_for_check, lower_for_launch, has_cookbook_nodes, one_node_plan}` | A PlanSpec whose cookbook nodes are the stages `node`/`node_gpu` with `NodeArgs`: placeholders for a check, a probed environment and pinned inputs for a launch |
+| `cookbooks::check::{check, Report, Finding, FORBIDDEN_DEPENDENCIES, RUN_LIMIT}` | `blut cookbook check`: the static checks, and with `run` the standalone run |
+| `Registry::{register_manifest, register_broken_manifest, manifests, manifest, broken_manifests, compiled_cookbook_names, compiled_stage_names}` | Installed cookbooks in the registry, beside the compiled ones |
+| `ResolvedStage::Manifest { cookbook, node }` | A name that resolves to a node of an installed cookbook. `ResolvedStage` now has a lifetime; `instantiate` refuses it with `NameError::CookbookNode` |
+| `NameError::{Broken, CookbookNode}` | A name of an installed cookbook that could not be loaded; a cookbook node built by name |
 
 ### CF-examples
 
@@ -1472,6 +1562,18 @@ adds to its own block.
 | `blut.install-manifest/v1` | `$XDG_STATE_HOME/blut/install-manifest.json`: `binaries[]` of `{name, path, sha256, …}`, written by the H packages, read by `host show` |
 | `$BLUT_SYSFS_ROOT` | Test seam: stands for `/sys`, in `blut host show` only |
 <!-- S1b-host-show:end -->
+
+<!-- S1c-host-setup:begin -->
+### S1c-host-setup: `blut host setup`
+
+| Item | Role |
+|---|---|
+| `blut host setup [--apply\|--undo] [--json]` (hidden) | Dry run by default: the plan of user-manager drop-ins `<unit>.d/50-blut-host.conf` for `[protect]`, with diffs, inert-control warnings, the printed-only root layer and `plan sha256:`. `--apply` and `--undo` need `yes` typed at a terminal; off a terminal exit 2, nothing written |
+| `[protect."<unit>.slice"]` | `config::broker::protect::ProtectConfig`: user-manager slices only, properties from `protect::PROPERTIES`; `CPUQuota`, `AllowedCPUs` and non-slice units refused at parse |
+| `blut.host-setup-plan/v1` | The `--json` plan (docs/HOST_SCHEDULING.md, S1c-host-setup) |
+| `blut.host-setup/v1` | `$XDG_STATE_HOME/blut/host-setup.json`: what `--apply` wrote, read by `--undo` and by `host show` |
+| `setup.drift`, `setup.missing` (error), `setup.applied`, `setup.unreadable` | `blut host show` findings for the recorded drop-ins |
+<!-- S1c-host-setup:end -->
 
 <!-- S2a-readings-rules:begin -->
 ### S2a: readings and rule filters

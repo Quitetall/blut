@@ -1,0 +1,6 @@
+Traceback (most recent call last):
+  File "/home/ana/.local/share/lamu/train-data/code/b7d2e5510c9e/tree/train_v2.py", line 54, in main
+    loss = nn.functional.cross_entropy(net(x[batch]), y[batch])
+  File "/home/ana/work/digits/.venv/lib/python3.12/site-packages/torch/nn/modules/conv.py", line 554, in forward
+    return self._conv_forward(input, self.weight, self.bias)
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB. GPU 0 has a total capacity of 7.66 GiB of which 1.10 GiB is free.

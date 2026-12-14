@@ -409,7 +409,22 @@ impl PlanSpec {
     /// expansions (ADR 0078). An unknown stage, a wiring break, or a malformed
     /// map is a precise [`PlanSpecError`]; nothing executes until this returns
     /// `Ok`.
+    ///
+    /// A node of an installed cookbook is first lowered for a check
+    /// ([`crate::cookbooks::lower::lower_for_check`]): it compiles, but its
+    /// environment and data are placeholders that only `blut plan run`
+    /// replaces, so a plan compiled here alone never runs one.
     pub fn compile(&self, reg: &Registry) -> Result<CompiledPlan, PlanSpecError> {
+        crate::cookbooks::lower::lower_for_check(self, reg)
+            .map_err(|e| PlanSpecError::Plan {
+                name: self.name.clone(),
+                source: PlanError::Other(format!("{e:#}")),
+            })?
+            .compile_lowered(reg)
+    }
+
+    /// [`PlanSpec::compile`] once no node names an installed cookbook.
+    fn compile_lowered(&self, reg: &Registry) -> Result<CompiledPlan, PlanSpecError> {
         let nodes = self.resolve_nodes(reg)?;
         let condition_gates = self.compile_condition_gates(&nodes)?;
 
@@ -496,7 +511,8 @@ impl PlanSpec {
         )
         .map_err(|source| PlanSpecError::Plan {
             name: self.name.clone(),
-            source,
+            // A kind the registry has no source for names its likely spelling.
+            source: reg.suggest_for_kind_break(source),
         })?;
         // PlanSpec v1.1 (ADR 0088): thread per-node retry/timeout onto the
         // compiled nodes. Execution-control only — node cache keys unaffected.
