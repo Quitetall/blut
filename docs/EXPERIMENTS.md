@@ -2257,7 +2257,92 @@ To be written by SA-script.
 
 ### SA-score: script suites
 
-To be written by SA-score.
+`[suite] score = "score.py:score"` makes a function in the project the suite.
+The arm supplies the loader and the suite supplies the scoring, so one suite
+compares a script arm with a recipe champion (`exp::script_suite`).
+
+**What is frozen (`pins`).** The code snapshot holds exactly `score.py`, every
+project file it imports (at any depth of the file, inside functions too, but
+not under the `__main__` guard: the line that lets you run `score.py` alone
+must not make `train.py` part of the suite), the files of `[suite] files`, and
+the file of `[suite] loader` with what it imports. Not the whole project: an
+edit of a train script would otherwise change the suite hash and make the
+champion's score stale. The imports are read by `snapshot::script` with the
+suite's interpreter (`[suite] python`, else `[target] python`, else the
+project's `.venv`, else `python3`) under `-I`; nothing runs. The import folders
+are `.` and, when it exists, `src`; `pythonpath` is those that hold the frozen
+files. `[suite] data` is pinned by digest, absolute paths included. `helper` is
+the SHA-256 of the scoring helper. `script_suite::files_of` lists the frozen
+files for the preflight to print. The suite hash covers exactly these pins and
+`[suite] args`, never an arm's loader, code or environment, or no two models
+could be compared.
+
+**The node that scores a checkpoint (`eval_args`).** Id
+`exp-<experiment>.score`, code = the suite's snapshot, the checkpoint the input
+`model` pinned by digest (`model_path` of its location), one output `items`
+(`items.jsonl`, kind `blut.items`), the suite's data, and `model` = the code
+that rebuilds it:
+
+- the loader of the checkpoint's own `blut-node.json` with that node's code
+  and import folders, else `[suite] loader` with the suite's. Neither is one
+  error that names both fixes;
+- the environment the checkpoint's `blut-node.json` records. A checkpoint
+  without one, as a recipe writes, is scored with `[suite] python`, else
+  `[target] python`, whose environment is recorded when the plan is made;
+  neither is an error that names the key;
+- GPUs from `[suite] needs`, else the experiment's or the target's needs;
+- with a smoke run, its `max_items` as `--max-items`.
+
+Cookbook and recipe suites (`name`, `recipe`) are unchanged.
+
+**The scoring helper** (`src/exp/blut_score.py`, stdlib only, Python 3.10 or
+newer, Apache-2.0) is embedded in the binary and written into the node's copy
+as `.blut/blut_score.py`; it is never installed, and the person's code never
+imports it. `helper_source(sha)` gives it only for this binary's own digest; a
+plan made by another build is refused before it runs. It runs in the model's
+interpreter:
+
+```text
+python .blut/blut_score.py --score score.py:score --suite . --suite-path . \
+    --loader train_v2.py:load_model --code {model_code} --code-path . \
+    --model {in.model} --out {out.items} [--max-items N] [--args JSON]
+```
+
+1. The suite's folders go first on `sys.path`, and `score.py` is loaded by its
+   path under a private module name. The arm's folders go next, and the
+   loader's file is loaded by its path under another, so two arms that both
+   have a `train.py` never meet.
+2. `builtins.__import__` and `importlib.import_module` are wrapped before
+   anything is loaded. An import made by a suite file that resolves into the
+   arm's code stops the run, whenever it happens (inside `score()` too):
+   `score.py imports metrics, which is not part of the suite. Add it: [suite]
+   files = ["metrics.py"]`. An import made by an arm file that gets a suite
+   file of the same relative path as one of the arm's own, with other bytes,
+   stops it too: `the suite and the arm both have util.py with different
+   contents; rename one`. The arm may import its own files at any time,
+   `forward()` included. A crossing is recorded, so a `try`/`except` in user
+   code cannot hide it.
+3. `model = load_model(path)`. When torch is loaded and sees a CUDA device the
+   model is moved there; then `score(model, device)`, or
+   `score(model, device, **args)` with `[suite] args`. `load_model` returns
+   something that accepts the suite's inputs as they are, so scaling belongs
+   inside the model.
+4. `score()` yields `(item id, {metric: number})`, one raw `blut.items` line
+   each, or returns a dictionary of whole-set numbers, one line without an id.
+   `--max-items` stops the iteration; `BLUT_SMOKE=1` tells a `score()` that
+   computes everything first that it may stop early. Means, digests and sorting
+   are `node_to_eval_report`'s.
+5. At the end every module loaded while scoring must come from the suite's
+   copy, the arm's copy, the interpreter's own folders or a folder `--allow`
+   names; anything else is a live file nobody hashed, and the run fails naming
+   it. Modules loaded before the helper started (such as a smoke run's
+   `sitecustomize`) are the interpreter's.
+
+Failures name the side, with that file's traceback frames: `your load_model()
+in train_v2.py failed` (exit 3), `score() in score.py failed` (exit 4), scores
+that cannot be used, such as a duplicate id, a value that is not a number or an
+infinite one (exit 5), an import across the boundary or a live file (exit 6).
+Exit 2 is a command line the helper cannot read.
 
 ### SA-diagnose: findings and watch
 
