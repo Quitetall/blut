@@ -180,11 +180,12 @@ fn a_traceback_through_site_packages_reports_the_projects_own_frame() {
          conv2d, but got input of size: [64, 784] (train_v2.py, line 54, in main)"
     );
     assert_eq!(f.fix.as_deref(), Some("fix train_v2.py"));
+    // By component, so that a Windows separator compares equal.
+    let detail = Path::new(f.detail.as_deref().unwrap());
     assert!(
-        f.detail
-            .as_deref()
-            .unwrap()
-            .ends_with("logs/0-node_gpu/attempt-1/stderr.log")
+        detail.ends_with(Path::new("logs/0-node_gpu/attempt-1/stderr.log")),
+        "{}",
+        detail.display()
     );
 }
 
