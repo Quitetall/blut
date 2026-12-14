@@ -196,6 +196,11 @@ pub trait Cookbook: Send + Sync + 'static {
 pub struct Registry {
     cookbooks: Vec<Box<dyn Cookbook>>,
     store_backends: Vec<Box<dyn crate::framework::store_backend::StoreBackend>>,
+    /// Installed cookbooks, read from their pinned copies
+    /// ([`crate::cookbooks::install::load_into`]).
+    manifests: Vec<crate::cookbooks::install::ManifestCookbook>,
+    /// Installed cookbooks that could not be loaded, with the reason.
+    broken_manifests: Vec<(String, String)>,
 }
 
 impl Registry {
@@ -203,11 +208,58 @@ impl Registry {
         Self {
             cookbooks: Vec::new(),
             store_backends: Vec::new(),
+            manifests: Vec::new(),
+            broken_manifests: Vec::new(),
         }
     }
 
     pub fn register(&mut self, c: Box<dyn Cookbook>) {
         self.cookbooks.push(c);
+    }
+
+    /// Add an installed cookbook. Its nodes resolve as stages
+    /// ([`ResolvedStage::Manifest`]) and its recipes are listed beside the
+    /// compiled ones. It adds nothing to [`Registry::code_identity`]: each
+    /// node's arguments carry its code id.
+    pub fn register_manifest(&mut self, cookbook: crate::cookbooks::install::ManifestCookbook) {
+        self.manifests.push(cookbook);
+    }
+
+    /// Record that installed cookbook `name` could not be loaded, so a plan
+    /// that names it is told why instead of "unknown stage".
+    pub fn register_broken_manifest(&mut self, name: &str, reason: impl Into<String>) {
+        self.broken_manifests
+            .push((name.to_string(), reason.into()));
+    }
+
+    /// The installed cookbooks, in registration order.
+    pub fn manifests(&self) -> &[crate::cookbooks::install::ManifestCookbook] {
+        &self.manifests
+    }
+
+    /// The installed cookbook `name`.
+    pub fn manifest(&self, name: &str) -> Option<&crate::cookbooks::install::ManifestCookbook> {
+        self.manifests.iter().find(|m| m.name() == name)
+    }
+
+    /// Installed cookbooks that could not be loaded: `(name, reason)`.
+    pub fn broken_manifests(&self) -> &[(String, String)] {
+        &self.broken_manifests
+    }
+
+    /// The names of the cookbooks compiled into this binary, in registration
+    /// order.
+    pub fn compiled_cookbook_names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.cookbooks.iter().map(|c| c.name())
+    }
+
+    /// The short names of the stages compiled cookbook `name` registers.
+    pub fn compiled_stage_names(&self, name: &str) -> Vec<&'static str> {
+        self.cookbooks
+            .iter()
+            .filter(|c| c.name() == name)
+            .flat_map(|c| c.stages_erased().iter().map(|(stage, _)| *stage))
+            .collect()
     }
 
     /// Register a remote cache store backend (#143). `BLUT_REMOTE_CACHE`
@@ -356,15 +408,17 @@ impl Registry {
     /// cache key is the one it always had. Rust recipes that build a typed
     /// stage directly do not resolve by name and so never get the wrapper:
     /// such a recipe must not rely on a short name another cookbook shares.
-    pub fn resolve_stage(&self, name: &str) -> Result<ResolvedStage, NameError> {
+    ///
+    /// The nodes of installed cookbooks resolve too, as
+    /// [`ResolvedStage::Manifest`], but only where no compiled stage matches:
+    /// installing a cookbook never makes a compiled stage's name ambiguous.
+    pub fn resolve_stage(&self, name: &str) -> Result<ResolvedStage<'_>, NameError> {
         let candidates: Vec<_> = self
             .stages_by_cookbook()
             .filter(|(cookbook, short, _)| names(name, cookbook, short))
             .collect();
         match candidates.as_slice() {
-            [] => Err(NameError::Unknown {
-                name: name.to_string(),
-            }),
+            [] => self.resolve_manifest_node(name),
             [(cookbook, short, ctor)] => {
                 let shared = self
                     .stages_by_cookbook()
@@ -385,10 +439,45 @@ impl Registry {
         }
     }
 
+    /// A node of an installed cookbook that `name` names, by the rule of
+    /// [`Registry::resolve_recipe`] among installed cookbooks only.
+    fn resolve_manifest_node(&self, name: &str) -> Result<ResolvedStage<'_>, NameError> {
+        let candidates: Vec<_> = self
+            .manifests
+            .iter()
+            .flat_map(|m| m.manifest.nodes.iter().map(move |node| (m, node)))
+            .filter(|(m, node)| names(name, m.name(), &node.id))
+            .collect();
+        match candidates.as_slice() {
+            [(cookbook, node)] => Ok(ResolvedStage::Manifest { cookbook, node }),
+            [] => match name
+                .rsplit_once('.')
+                .and_then(|(cookbook, _)| self.broken_manifests.iter().find(|(b, _)| b == cookbook))
+            {
+                Some((cookbook, reason)) => Err(NameError::Broken {
+                    name: name.to_string(),
+                    cookbook: cookbook.clone(),
+                    reason: reason.clone(),
+                }),
+                None => Err(NameError::Unknown {
+                    name: name.to_string(),
+                }),
+            },
+            many => Err(NameError::ambiguous(
+                name,
+                many.iter().map(|(m, node)| qualified(m.name(), &node.id)),
+            )),
+        }
+    }
+
     /// The ID a palette or an export shows for stage `stage` of `cookbook`:
     /// the short name when no other cookbook registers that name, else
-    /// `<cookbook>.<stage>`. Existing exports therefore do not change.
+    /// `<cookbook>.<stage>`. Existing exports therefore do not change. A node
+    /// of an installed cookbook is always `<cookbook>.<node>`.
     pub fn stage_id(&self, cookbook: &str, stage: &str) -> String {
+        if self.manifest(cookbook).is_some() {
+            return qualified(cookbook, stage);
+        }
         let shared = self
             .stages_by_cookbook()
             .filter(|(_, other, _)| *other == stage)
@@ -472,6 +561,29 @@ impl Registry {
                 }
             }
         }
+        // Installed cookbooks count after the compiled ones. Loading skips
+        // one whose name is taken, so this holds for any registry the CLI
+        // builds; it guards one built by hand.
+        let compiled = self.cookbooks.len();
+        for (k, m) in self.manifests.iter().enumerate() {
+            let taken = self
+                .cookbooks
+                .iter()
+                .position(|c| c.name() == m.name())
+                .or_else(|| {
+                    self.manifests[..k]
+                        .iter()
+                        .position(|o| o.name() == m.name())
+                        .map(|j| compiled + j)
+                });
+            if let Some(first) = taken {
+                return Err(RegistryError::DuplicateCookbook {
+                    name: m.name().to_string(),
+                    first: first + 1,
+                    second: compiled + k + 1,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -506,6 +618,26 @@ impl Registry {
                 table
                     .owned
                     .push((cookbook.to_string(), artifact.kind.to_string()));
+            }
+        }
+        // Installed cookbooks: a node consumes its input kinds and produces
+        // its output kinds, and each input is also a graph input, because a
+        // plan may bind it to a path.
+        for m in &self.manifests {
+            table.cookbooks.push(m.name().to_string());
+            for node in &m.manifest.nodes {
+                let consumes: Vec<String> = node.inputs.values().map(|i| i.kind.clone()).collect();
+                for kind in &consumes {
+                    table
+                        .graph_inputs
+                        .push((m.name().to_string(), kind.clone()));
+                }
+                table.rows.push(KindRow::new(
+                    m.name(),
+                    &node.id,
+                    consumes,
+                    node.outputs.values().map(|o| o.kind.clone()).collect(),
+                ));
             }
         }
         table
@@ -582,6 +714,19 @@ impl Registry {
                 }
             })
             .collect();
+        // The nodes of installed cookbooks: they take any upstream set and
+        // give a node's output directory; their ports are in the manifest.
+        for m in &self.manifests {
+            for node in &m.manifest.nodes {
+                out.push(Ingredient {
+                    stage: node.id.clone(),
+                    cookbook: m.name().to_string(),
+                    input_kind: crate::framework::upstream::ANY_UPSTREAM_KIND.to_string(),
+                    output_kind: crate::commands::node::output::NODE_OUTPUT_KIND.to_string(),
+                    element_kind: None,
+                });
+            }
+        }
         out.sort_by(|a, b| {
             a.stage
                 .cmp(&b.stage)
@@ -668,6 +813,7 @@ impl Registry {
     ) -> Option<crate::framework::stage::ErasedStageCtor> {
         match self.resolve_stage(name).ok()? {
             ResolvedStage::Compiled { ctor, .. } => Some(ctor),
+            _ => None,
         }
     }
 
@@ -783,7 +929,7 @@ impl ResolvedRecipe {
 /// site that cannot use one reports that the stage cannot be used there.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
-pub enum ResolvedStage {
+pub enum ResolvedStage<'a> {
     /// A stage compiled into this binary ([`Cookbook::stages_erased`]).
     #[non_exhaustive]
     Compiled {
@@ -796,20 +942,32 @@ pub enum ResolvedStage {
         /// Another registered cookbook has a stage of the same short name.
         shared: bool,
     },
+    /// A node of an installed cookbook. A plan that names one is lowered to
+    /// the engine's stage `node` or `node_gpu` before it compiles
+    /// ([`crate::cookbooks::lower`]); it is never instantiated by name.
+    #[non_exhaustive]
+    Manifest {
+        /// The installed cookbook.
+        cookbook: &'a crate::cookbooks::install::ManifestCookbook,
+        /// Its node.
+        node: &'a blut_types::cookbook::NodeDecl,
+    },
 }
 
-impl ResolvedStage {
+impl<'a> ResolvedStage<'a> {
     /// The cookbook that registers the stage.
-    pub fn cookbook(&self) -> &'static str {
+    pub fn cookbook(&self) -> &'a str {
         match self {
             ResolvedStage::Compiled { cookbook, .. } => cookbook,
+            ResolvedStage::Manifest { cookbook, .. } => cookbook.name(),
         }
     }
 
     /// The stage's short name.
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self) -> &'a str {
         match self {
             ResolvedStage::Compiled { name, .. } => name,
+            ResolvedStage::Manifest { node, .. } => &node.id,
         }
     }
 
@@ -843,6 +1001,9 @@ impl ResolvedStage {
                     stage
                 })
             }
+            ResolvedStage::Manifest { .. } => Err(NameError::CookbookNode {
+                name: self.qualified_id(),
+            }),
         }
     }
 }
@@ -863,6 +1024,20 @@ pub enum NameError {
         name: String,
         candidates: Vec<String>,
     },
+    /// `name` names an installed cookbook that could not be loaded.
+    #[error(
+        "'{name}' names installed cookbook {cookbook}, which could not be loaded: {reason}. Run \
+         `blut cookbook update {cookbook}` or `blut cookbook remove {cookbook}`"
+    )]
+    Broken {
+        name: String,
+        cookbook: String,
+        reason: String,
+    },
+    /// `name` is a node of an installed cookbook, which runs only as part of
+    /// a plan: it has no stage to build by name.
+    #[error("'{name}' is a cookbook node; it runs in a plan, so launch this with `blut plan run`")]
+    CookbookNode { name: String },
 }
 
 impl NameError {

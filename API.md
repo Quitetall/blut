@@ -1500,6 +1500,19 @@ The stages that run one node (docs/EXPERIMENTS.md §9, SA-node).
 
 ### CF-catalog
 
+Installed cookbooks and the lowering of their nodes (docs/EXPERIMENTS.md §9, CF-catalog).
+
+| Item | Role |
+|---|---|
+| `cookbooks::install::{add, update, remove, Added, Updated}` | Pin a folder and change `cookbooks.json` (written whole, under a lock). Nothing from the folder runs |
+| `cookbooks::install::{ManifestCookbook, load_into, read_installed}` | An installed cookbook read from its pinned copy (`node`, `recipe`, `python_for`); load every entry into a `Registry`, warning about broken ones |
+| `cookbooks::install::{manifest_changes, manifest_sha256, short_id, RECIPES_DIR}` | What `update` prints; the manifest digest an entry records |
+| `cookbooks::lower::{lower_for_check, lower_for_launch, has_cookbook_nodes, one_node_plan}` | A PlanSpec whose cookbook nodes are the stages `node`/`node_gpu` with `NodeArgs`: placeholders for a check, a probed environment and pinned inputs for a launch |
+| `cookbooks::check::{check, Report, Finding, FORBIDDEN_DEPENDENCIES, RUN_LIMIT}` | `blut cookbook check`: the static checks, and with `run` the standalone run |
+| `Registry::{register_manifest, register_broken_manifest, manifests, manifest, broken_manifests, compiled_cookbook_names, compiled_stage_names}` | Installed cookbooks in the registry, beside the compiled ones |
+| `ResolvedStage::Manifest { cookbook, node }` | A name that resolves to a node of an installed cookbook. `ResolvedStage` now has a lifetime; `instantiate` refuses it with `NameError::CookbookNode` |
+| `NameError::{Broken, CookbookNode}` | A name of an installed cookbook that could not be loaded; a cookbook node built by name |
+
 ### CF-examples
 
 ## Scheduling track (0.4)
