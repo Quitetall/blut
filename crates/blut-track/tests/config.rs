@@ -42,7 +42,7 @@ fn unknown_keys_are_refused_everywhere() {
         "unknown field",
     );
     refused(
-        "[[track.sink]]\nname = \"w\"\nkind = \"wandb\"\nurl = \"http://127.0.0.1:1\"\n",
+        "[[track.sink]]\nname = \"w\"\nkind = \"neptune\"\nurl = \"http://127.0.0.1:1\"\n",
         "unknown variant",
     );
 }

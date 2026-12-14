@@ -344,7 +344,7 @@ Status: planned
 
 W&B and Trackio mirrors.
 
-Status: planned
+Status: landed (`kind = "wandb"` offline, `sync = "on-finish"` off-box; `kind = "trackio"`; both through an embedded Python bridge, one child per sink, restarted after a crash); host runs against real `wandb` and `trackio` pending
 
 ### EX-sdk-exp
 

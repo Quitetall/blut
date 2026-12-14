@@ -1457,6 +1457,18 @@ engine's hidden `blut exp link` (docs/TRACKING.md, docs/EXPERIMENTS.md §9).
 
 ### EX-sinks-py
 
+W&B and Trackio sinks for `blut-track`, through an embedded Python bridge
+(docs/TRACKING.md, docs/EXPERIMENTS.md §9).
+
+| Item | Role |
+|---|---|
+| `[[track.sink]] kind = "wandb"` | `name`, `python`, `project`, `entity`, `dir`, `sync = "never" \| "on-finish"`, `api_key` (a `SecretRef`, given as `WANDB_API_KEY`), `timeout_secs`. Offline; local unless `sync = "on-finish"` |
+| `[[track.sink]] kind = "trackio"` | `name`, `python`, `project`, `dir` (`TRACKIO_DIR`), `server_url`, `space_id`, `token` (`HF_TOKEN`), `write_token`, `timeout_secs`. Local unless `server_url` or `space_id` is set |
+| `blut_track::sinks::from_spec(&SinkSpec, state_dir)` | The sink a spec describes |
+| `blut_track::sinks::bridge::{BridgeSink, BridgeSpec, BridgeKind, BRIDGE_PY, LIMITS}` | One child per sink, JSON lines over stdin/stdout, restarted once per request after a crash; `BridgeSink::probe` imports the library with no credentials |
+| `blut_track::sinks::MetricOut::{seq, epoch}` | The line's `seq` (`None` for a summary value) and epoch |
+| `blut track doctor` | Also checks each bridge sink's interpreter and that it imports `wandb` or `trackio` |
+
 ### EX-sdk-exp
 
 ### CF-manifest

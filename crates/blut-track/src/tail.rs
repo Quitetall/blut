@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 use blut_types::track::TrackLine;
 use serde_json::Value;
 
-use crate::config::{SinkSpec, TrackConfig};
-use crate::sinks::mlflow::{MlflowSink, SEQ_TAG, sanitize_key};
+use crate::config::TrackConfig;
+use crate::sinks::mlflow::{SEQ_TAG, sanitize_key};
 use crate::sinks::{
     Batch, Custody, DeliverError, Floor, Limits, MetricOut, OpenRequest, RunStatus, Sink, deliver,
 };
@@ -128,20 +128,10 @@ impl Poller {
     pub fn new(config: TrackConfig, paths: Paths, state_dir: PathBuf) -> Result<Self, String> {
         let mut sinks: BTreeMap<String, Box<dyn Sink>> = BTreeMap::new();
         for spec in &config.track.sink {
-            let sink: Box<dyn Sink> = match spec {
-                SinkSpec::Mlflow {
-                    name,
-                    url,
-                    token,
-                    experiment,
-                } => Box::new(MlflowSink::new(
-                    name.clone(),
-                    url,
-                    token.clone(),
-                    experiment.clone(),
-                )?),
-            };
-            sinks.insert(spec.name().to_string(), sink);
+            sinks.insert(
+                spec.name().to_string(),
+                crate::sinks::from_spec(spec, &state_dir)?,
+            );
         }
         Ok(Self {
             config,
@@ -637,6 +627,8 @@ fn units_of(
                     value,
                     timestamp_ms: i64::try_from(p.at_ms).unwrap_or(i64::MAX),
                     step,
+                    seq: Some(p.seq),
+                    epoch: p.epoch,
                 }));
             }
             (out, Some(p.seq))
@@ -657,6 +649,8 @@ fn units_of(
                     value,
                     timestamp_ms: i64::try_from(s.at_ms).unwrap_or(i64::MAX),
                     step,
+                    seq: None,
+                    epoch: None,
                 }));
             }
             (out, None)
@@ -839,6 +833,8 @@ mod tests {
             value: 1.0,
             timestamp_ms: 0,
             step: 0,
+            seq: None,
+            epoch: None,
         })
     }
 
