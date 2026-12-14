@@ -326,7 +326,7 @@ Status: planned
 
 HPO samplers as a generator of arms.
 
-Status: planned
+Status: landed (`exp::generate`, hidden `exp arm sweep` and `exp arm import`: grids and random, tpe, gp and mvtpe draws as arm files, the `max_generated` cap across sweeps, killed and duplicate configs skipped)
 
 ### EX-sinks-core
 
