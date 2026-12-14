@@ -1,0 +1,37 @@
+{
+  "args": {
+    "lr": 0.001,
+    "steps": 3000,
+    "width": 128
+  },
+  "code": "sha256:8c66007de197ed24802c9a12d9f5f1a5c1afcf2be543729b9b4001c54477dd1a",
+  "data": [
+    {
+      "bytes": 43,
+      "path": "data/train.npz",
+      "sha256": "c04a9305206cd0f5c4682c6a204128d7089d13d4d332145a91fe2860254902cc"
+    }
+  ],
+  "env": "<env>",
+  "id": "exp-digits.train",
+  "outputs": {
+    "model": {
+      "kind": "exp-digits.model",
+      "loader": "train.py:load_model",
+      "path": "."
+    }
+  },
+  "pythonpath": [
+    "."
+  ],
+  "run": [
+    "python",
+    "train.py",
+    "{args}",
+    "--seed",
+    "{seed}",
+    "--out",
+    "{out}"
+  ],
+  "v": 1
+}
