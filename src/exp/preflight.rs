@@ -21,7 +21,7 @@
 //! finite and that the ids are unique. Their values are never printed, stored
 //! or returned.
 //!
-//! With [`PreflightRequest::frozen`] (the trial driver) the submitted arm and
+//! With `PreflightRequest::frozen` set (the trial driver) the submitted arm and
 //! suite pins are checked and nothing is read from the project's files: a
 //! file edited while the trial waited must neither be checked in place of the
 //! submitted one nor refuse it.
