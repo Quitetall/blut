@@ -2776,7 +2776,95 @@ sampler against an `nvidia-smi` shim. The run-VRAM figure is not yet compared wi
 
 ### SA-preflight: preflight
 
-To be written by SA-preflight.
+`exp::preflight::run` checks an arm before it can waste a trial (D19). `exp arm
+new` (for a script arm) and `exp arm check` call it; EX-submit and EX-driver call
+it with the submitted arm. It measures and never judges: no trial record, no
+scorecard, no verdict, no run record, no cache entry, and no score anywhere.
+
+**What is checked.** The commands resolve the arm from its file, with snapshots
+(`Freeze::Snapshot`), and use the suite pins of the newest `experiment_declared`.
+The driver passes `PreflightRequest.frozen`: that arm and those pins, and nothing
+read from the project's files, so a file edited while the trial waited is neither
+checked in its place nor a reason to refuse it.
+
+**Step 1**, seconds on the CPU. No user code runs: files are read by
+`snapshot::script` from a copy of the arm's snapshot, never from the live tree.
+
+| Code | Level | When |
+|---|---|---|
+| `script.parse`, `suite.parse` | error | the script, its loader's file or `score.py` does not parse |
+| `script.main_guard`, `suite.main_guard` | error | no `if __name__ == "__main__":`; the fix shows the two lines |
+| `script.no_loader` | error | the loader's function is not in its file, or nothing loads the model |
+| `suite.no_scorer` | error | the scorer's function is not in `score.py` |
+| `script.no_output` | error | neither `{out}` in `run` nor `saves` |
+| `data.missing` | error | a data pin of the arm or the suite no longer matches its file |
+| `data.undeclared` | warn | a path default or literal of the script names an existing file that is neither data nor in the copy (from the live file; not for a frozen arm) |
+| `script.fetches` | warn | one warning for the calls that download by name |
+| `env.lock`, `env.changed` | warn | the environment differs from the lock file; for a frozen arm, from its snapshot |
+| `import.live_tree` | error | `importlib.util.find_spec`, in the run's interpreter with the copy's import folders first, finds a top-level module of the copy or of the project outside the copy (an editable install) |
+| `seed.unused` | error | more than one seed for a script that does not use its seed |
+| `suite.changed` | error | the suite hash is not the current champion's pin; the fix is `blut exp champion rescore` |
+| `champion.no_loader` | error | a `score` suite and nothing loads the champion's model |
+| `disk.full` | error | under 1 GiB free where jobs write |
+| `stage.preflight` | error | a stage's own `preflight` hook refuses its arguments; called for every node of the train plan, recipes included |
+| `suite.files` | note | the suite's files |
+
+**Step 2**, the smoke run, for a script arm with no error in step 1. It is the
+trial's two jobs in small, built by `exp::trial`: `build_train_plan_with` with the
+`smoke` arguments and `NodeArgs.smoke`, then `build_eval_plan` of that model with
+`max_items` 64. Each is one `launch_preflight_plan`, so it waits in the normal
+queue and takes its own GPU lease. The needs are the declared ones and nothing
+else, so a declared RAM need gives the unit the same `MemoryMax` as a trial.
+
+- The cap is `--run-secs`, else `[preflight] run_secs` (default 120, held to 10
+  to 600), split 3:1 into hard stage timeouts. Waiting is not counted, and nothing
+  extends it. Reaching it is `Partial`, never a failure: `unchecked` names
+  `saving, loading and scoring` or `the rest of scoring`, and a note gives the
+  remedy (a steps argument in `smoke`, stopping early when `BLUT_SMOKE` is set,
+  or `--run-secs`).
+- Without `smoke` arguments the real ones run and a control policy ends training
+  after `[preflight] smoke_steps` reported steps: `Partial` too.
+- A suite given by `name` or `recipe` has no short form: scoring is `unchecked`.
+- The wait for a host is `GpuWait`: `exp arm new` and `arm check` give 60 s
+  (`--no-gpu` skips step 2), the driver `Unlimited`. A busy host (a held lease,
+  or on a host without `broker.toml` a held `scheduler.lock`) is asked again every
+  2 s; when the wait is over the outcome is `Skipped` with `gpu_busy:` and what
+  holds it. With `approval = "each_launch"` the commands do step 1 only; the
+  driver runs step 2 after the approval.
+- A failed run gives `run.no_output` (exit 0 and no model), else `run.failed`
+  with SA-diagnose's findings of the job. `<stage dir>/opens` of the training
+  job is read: a `.py` or `.pyc` outside the copy, the interpreter's folders and
+  the system's is `code.live` (error); any other file outside declared data is
+  one `data.undeclared` warning per folder, with the `data` line to add.
+- The items are read only to check that the target metric is present and finite
+  (`score.no_target_metric`, `score.non_finite`, `score.no_items`) and that ids
+  are unique (`score.duplicate_ids`). The values are not printed, stored or
+  returned.
+- Afterwards the jobs' `stages/` folders are removed; their logs stay.
+
+**What it measures** (`PreflightRecord.measured`, from `exp::diagnose`). With no
+declared `vram`, `vram_mib_filled` is the peak × 1.15 rounded up to 256 MiB, which
+EX-trial adds to the train node's needs; a declared one is never changed, and a
+peak above it is `needs.vram` (error). The RAM peak is a note with the `ram=` line
+to add; it is never filled in. The estimate is first step + steps × median step
+time, with steps the reported total, scaled by real / smoke when `smoke` changes
+exactly one number (`basis` says so); two changes or an epoch bar give none. None
+of these numbers enters the fingerprint or a cache key.
+
+**Outcome.** An error gives `Failed`, else anything unchecked gives `Partial`,
+else `Passed`; a busy host gives `Skipped`. Only `Failed` blocks. A failed report
+ends with `then: blut exp arm check <exp> <arm>`. Each run appends one
+`preflight_recorded`. `latest(read, exp, fingerprint, suite_hash, host)` finds
+the newest record; `run` returns a `Passed` or `Partial` one again instead of
+running, unless `force` (a skipped or failed one always runs again). An arm that
+does not resolve gives a `Failed` record that is not written.
+
+Tests: unit tests in `src/exp/preflight.rs` (the cap split, the VRAM fill, the
+estimate, the items, the opens, `latest`, the step policy, the module check);
+tests/exp_script_arm.rs (from `exp init --script` to a pass, the leak checks, the
+pinned scorer, a `saves` script) and tests/exp_preflight.rs (one case per failing
+check and the three caps) over tests/fixtures/exp_preflight, stdlib scripts in an
+empty virtual environment, run for real on the CPU without containment.
 
 ### CF-catalog: installed cookbooks
 
