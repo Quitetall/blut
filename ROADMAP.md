@@ -284,7 +284,7 @@ Status: landed (`framework::track`, `<job>/track/{metrics,params}.jsonl`, lineag
 
 `blut model list` and `show`, and `--json` output.
 
-Status: planned
+Status: landed (hidden `model list|show`, `--json` on `model resolve|history`, reserved aliases refused before any gate); unhidden at the release.
 
 ### EX-champion-ops
 
