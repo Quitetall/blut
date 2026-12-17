@@ -66,8 +66,11 @@ fn default_width() -> u32 {
     4
 }
 
+/// A command node that every platform accepts: an argv, not a shell string
+/// (Windows has no POSIX shell), in a folder that is absolute there too.
 fn command(id: &str) -> Value {
-    serde_json::to_value(CommandSpec::from_shell(id, "true", "/w")).unwrap()
+    let cwd = if cfg!(windows) { r"C:\w" } else { "/w" };
+    serde_json::to_value(CommandSpec::from_argv(id, vec!["true".into()], cwd)).unwrap()
 }
 
 /// Prepares, then trains. A width above 100 does not compile.
