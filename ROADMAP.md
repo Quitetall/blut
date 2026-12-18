@@ -338,7 +338,7 @@ Status: landed (`crates/blut-track`: `blut track run|sync|status|doctor`, MLflow
 
 `blut exp submit`, approvals and `champion set`, with an end-to-end test on CPU.
 
-Status: planned
+Status: landed (`exp::submit`, `exp submit|approve|cancel|pause|unpause|resume`, `exp champion set|rescore|replicate`, `tests/exp_e2e.rs`); the detached loop on a host with real user systemd and lingering is a host check still owed.
 
 ### EX-sinks-py
 

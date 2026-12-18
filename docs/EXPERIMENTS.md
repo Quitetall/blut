@@ -2397,7 +2397,88 @@ same (tenant, root run, sink) is refused (exit 1). Bad names are usage errors
 
 ### EX-submit: submit
 
-To be written by EX-submit.
+`blut exp submit <exp> <arm>...` queues trials and starts their drivers
+(`exp::submit::submit`). A refusal of the whole submit exits 2 and writes
+nothing; a trial the budget refuses is recorded and the command exits 1.
+
+**Steps**, in order:
+
+1. Read the experiment as its files are now (`spec::declared`) and refuse
+   `class = "interactive"` or `"ci"`. The suite must be the one the champion
+   was scored on: a changed score file or suite refuses with `blut exp
+   champion rescore <exp>, then submit again`. A champion moved outside
+   `blut exp` refuses too, and so does an experiment with no champion (the
+   message names `champion set job:<id>` and `champion set --train`).
+2. Resolve each arm. Names starting with `champion` are the engine's; a closed
+   arm is refused with the `arm revive` hint. An arm with a trial queued,
+   running or scored keeps its newest `arm_created` revision: its files are
+   not read again, and a changed file only prints a note naming `arm rebase`.
+   Otherwise the arm is resolved strictly (`arms::resolve_named`) and gets an
+   `arm_created` line at its first enqueue, or a new revision for a new config.
+3. Count seeds per side: `--seeds N`, else the arm's `[seeds]`, else the
+   experiment's `per_arm`, else every listed seed when the preflight estimate
+   × that count is at most an hour, else one (one too with no estimate). A
+   program that does not use its seed refuses more than one. Seed `i` is the
+   `i`-th listed seed, then on from the largest listed seed + 1. Under
+   `level = "config"` or `"auto"` with more than one seed, the champion's
+   config gets the seeds it lacks on its replicate arm (below).
+4. Skip a trial that is live (`skipped_live`) or done (`skipped_done`: its
+   newest queue line has this config and a scorecard of that config exists);
+   `--rerun --reason WHY` queues a done one again with `rerun_reason`.
+5. Gate a script arm on its newest preflight of this config, suite and host:
+   a failed one refuses the arm's trials (`--no-preflight` queues them anyway
+   with `preflight_skipped`).
+6. Build each side's train plan dry (`trial::build_train_plan_with`, the
+   first seed's) and project one train job (`budget::project`). A plan that
+   does not build refuses the submit.
+7. Append, under the ledger's one lock: the declaration when the spec or
+   suite changed, `model_claimed` on first use (the name is claimed in the
+   registry first), each new `arm_created`, then per trial `trial_queued`,
+   followed by `trial_refused` when the budget (checked under the lock against
+   what is spent, reserved and queued) refuses it.
+8. Start drivers. Detached (the default): one `exp::unit::spawn_driver` unit
+   per ready trial while fewer than `max_parallel` (default 4) run,
+   round-robin across arms (each arm's lowest seed index first, arms in the
+   order they were first queued), then a warning when lingering is off. With
+   `--foreground`: `driver::run_trial` in this process, one trial at a time,
+   printing the hold reasons of its job every few seconds. A trial waiting
+   for an approval starts with neither.
+9. On a terminal, follow the trials (`exp watch`); `--no-follow` returns.
+
+Detached with no user systemd manager is refused with the `--foreground`
+hint, and `--foreground` under a parent lease (inside a running node) is
+refused with "submit detached": a nested launch would run with that node's
+pools only. Both are checked before anything is written.
+
+**The other verbs.** `exp approve <exp> <trial>...|--all` appends
+`trial_approved` and starts only those trials. `exp cancel <exp> [arm]`
+records the cancel, stops the trials' driver units (`systemctl --user stop`)
+and cancels the jobs of foreground drivers. `exp pause` records the pause and
+pauses the trials' running jobs; `exp unpause` records the resume and lets
+them go on. `exp resume [<exp>|--all]` starts a driver for every live trial
+without one, including one whose driver was lost mid-job.
+
+**Champion.** `exp champion set <exp> <ref> --reason WHY` sets the first
+champion; a second is refused (`promote` and `rollback` move it). With a
+scorecard of the checkpoint on the current suite it is set at once. Else, for
+`job:<id>` or a `model://` reference with an origin job, a bootstrap trial of
+`champion-0` (purpose `champion_bootstrap`, config of the job, parent
+`job:<id>`) adopts that job as its train job: its checkpoint is registered as
+the arm's, the job is recorded started and completed, and the driver only
+scores it and sets the champion. A bare hash with neither is refused.
+`--train` trains `champion-0` from the target's defaults instead: its
+preflight runs first, its first seed is the bootstrap trial and the others are
+control seeds that wait for it. A failed `champion-0` with no scored trial can
+be trained again after an edit, as revision 2. `exp champion rescore <exp>`
+declares the new suite and queues a `champion_rescore` trial of the
+champion's arm and seed; its driver repins the champion. `exp champion
+replicate <exp> --seeds N` trains N more seeds of the champion's config on
+`champion-r-<fp12>` (one arm per fingerprint), with seeds no trial of that
+config used: unused listed seeds first, then up from the largest used + 1.
+A champion set by bare hash has no config and cannot be replicated.
+
+The test `tests/exp_e2e.rs` runs this loop on the CPU through the CLI and
+prints its wall time.
 
 ### EX-sinks-py: W&B and Trackio
 
