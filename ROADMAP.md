@@ -350,7 +350,7 @@ Status: landed (`kind = "wandb"` offline, `sync = "on-finish"` off-box; `kind = 
 
 `blut_sdk.Experiment`, which drives `blut exp` from Python.
 
-Status: planned
+Status: landed (`arm_new`, `submit`, `board`, `wait`, `verdict`, `use` over `blut exp … --json`; the parity gate checks the fake binary's answers against the engine goldens); a run against a real experiment with a cookbook binary is a host check still owed.
 
 ### CF-manifest
 

@@ -42,6 +42,16 @@ TRACK_STREAM = FIXTURES / "track_stream_v1.jsonl"
 REPO_ROOT = Path(__file__).resolve().parents[4]
 ENGINE_TRACK_STREAM = REPO_ROOT / "tests" / "contract" / "track_stream_v1.golden.jsonl"
 CONTRACT_MD = REPO_ROOT / "CONTRACT.md"
+#: The fake `blut` of sdk/tests/test_experiment.py, whose answers are copies of
+#: engine goldens (EX-sdk-exp). Only in a source checkout.
+FAKE_BLUT = REPO_ROOT / "sdk" / "tests" / "fixtures" / "fake_blut"
+#: Each fake answer and the engine golden it must equal, byte for byte.
+EXPERIMENT_GOLDENS = (
+    ("arm_new.json", "tests/fixtures/exp_arms/new_dry_run_v1.json"),
+    ("submit_report.json", "tests/goldens/exp_submit_report_v1.json"),
+    ("exp_verdict_v1.json", "tests/goldens/exp_verdict_v1.json"),
+    ("board.json", "tests/fixtures/exp/board.json"),
+)
 
 #: CONTRACT.md §12's reference call script, verbatim. It ships with the package
 #: so an installed copy can run the check; from a checkout it is also compared
@@ -399,6 +409,36 @@ def check_track_stream() -> None:
     check(planted != fixture, "the track check detects a planted non-monotonic step")
 
 
+def experiment_golden_mismatches(
+    fake_dir: Path = FAKE_BLUT, repo_root: Path = REPO_ROOT
+) -> list[str]:
+    """Each fake ``blut`` answer that is not its engine golden, byte for byte
+    (a missing file counts). Empty when all four match."""
+    bad = []
+    for fake, engine in EXPERIMENT_GOLDENS:
+        left, right = fake_dir / fake, repo_root / engine
+        if not left.is_file() or not right.is_file():
+            bad.append(f"{fake} or {engine} is missing")
+        elif left.read_bytes() != right.read_bytes():
+            bad.append(f"{fake} differs from {engine}")
+    return bad
+
+
+def check_experiment_goldens() -> None:
+    """``blut_sdk.Experiment`` is tested against a fake ``blut`` that answers
+    with the engine's goldens; this fails when the engine's output moves and
+    the copies do not."""
+    if not CONTRACT_MD.is_file():
+        print("  SKIP  experiment goldens vs the engine (not a source checkout)")
+        return
+    bad = experiment_golden_mismatches()
+    check(
+        not bad,
+        f"the fake blut's {len(EXPERIMENT_GOLDENS)} answers are the engine's goldens",
+        "\n".join(bad) + "\ncopy the engine golden over the fake's answer",
+    )
+
+
 def main() -> int:
     print("blut-sdk parity gate (ADR 0111)")
     print(f"fixture: {PARITY_JSON}")
@@ -409,6 +449,7 @@ def main() -> int:
     check_manifest_ref_resolution()
     check_resolve_schema_is_conservative()
     check_track_stream()
+    check_experiment_goldens()
     print()
     if _failures:
         print(f"FAIL — {len(_failures)}/{_checks} checks failed: {', '.join(_failures)}")

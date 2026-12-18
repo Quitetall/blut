@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Brian Lam
+"""A fake `blut` for sdk/tests/test_experiment.py.
+
+It answers `blut exp …` with the engine's goldens, copied verbatim beside it
+(the sdk-parity job checks the copies):
+
+    arm_new.json          tests/fixtures/exp_arms/new_dry_run_v1.json
+    submit_report.json    tests/goldens/exp_submit_report_v1.json
+    exp_verdict_v1.json   tests/goldens/exp_verdict_v1.json
+    board.json            tests/fixtures/exp/board.json
+
+Each call appends {"argv": [...], "env": {...}} to $FAKE_BLUT_LOG.
+
+Knobs, all environment variables:
+    FAKE_BLUT_SUBMIT=refused   print the whole golden (it refuses trials) and
+                               exit 1, as the engine does; otherwise the golden
+                               without `refused`, exit 0
+    FAKE_BLUT_LIVE_BOARDS=N    the first N `board` calls print the golden
+                               (trials still running); later ones mark every
+                               unfinished trial `scored`. Counted in
+                               $FAKE_BLUT_LOG. Unset: always the golden
+    FAKE_BLUT_PREFLIGHT=1      `arm new` prints a preflight line after its JSON
+    FAKE_BLUT_SLEEP=S          sleep S seconds before answering
+"""
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+UNFINISHED = {"awaiting_approval", "queued", "held", "paused", "running", "scoring"}
+
+
+def golden(name):
+    return (HERE / name).read_text(encoding="utf-8")
+
+
+def log(argv):
+    path = os.environ.get("FAKE_BLUT_LOG")
+    if not path:
+        return 0
+    env = {k: os.environ[k] for k in ("BLUT_EXP_DIR",) if k in os.environ}
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"argv": argv, "env": env}) + "\n")
+    with open(path, encoding="utf-8") as fh:
+        return sum(1 for line in fh if json.loads(line)["argv"][1:2] == ["board"])
+
+
+def fail(code, message):
+    sys.stderr.write(message + "\n")
+    sys.exit(code)
+
+
+def main(argv):
+    boards = log(argv)
+    if os.environ.get("FAKE_BLUT_SLEEP"):
+        time.sleep(float(os.environ["FAKE_BLUT_SLEEP"]))
+    if argv[:1] != ["exp"] or len(argv) < 2:
+        fail(2, f"fake blut: unexpected arguments {argv}")
+    verb = argv[1]
+    if verb == "arm" and argv[2:3] == ["new"]:
+        sys.stdout.write(golden("arm_new.json"))
+        if os.environ.get("FAKE_BLUT_PREFLIGHT"):
+            sys.stdout.write("preflight of wide: passed\n")
+        return 0
+    if verb == "submit":
+        text = golden("submit_report.json")
+        if os.environ.get("FAKE_BLUT_SUBMIT") == "refused":
+            sys.stdout.write(text)
+            fail(1, "3 trial(s) of digits were refused")
+        report = json.loads(text)
+        report.pop("refused", None)
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+        return 0
+    if verb == "verdict":
+        sys.stdout.write(golden("exp_verdict_v1.json"))
+        if argv[3:4] == ["apart"]:
+            fail(3, "arm apart is not comparable with the champion: suite")
+        return 0
+    if verb == "board":
+        live = os.environ.get("FAKE_BLUT_LIVE_BOARDS")
+        if live is None or boards <= int(live):
+            sys.stdout.write(golden("board.json"))
+            return 0
+        board = json.loads(golden("board.json"))
+        for arm in board["arms"]:
+            for trial in arm["trials"]:
+                if trial["state"] in UNFINISHED:
+                    trial["state"] = "scored"
+        sys.stdout.write(json.dumps(board, indent=2) + "\n")
+        return 0
+    if verb == "use":
+        arm = argv[3] if len(argv) > 3 and not argv[3].startswith("--") else None
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "experiment": argv[2],
+                    "alias": f"{argv[2]}@{arm}" if arm else f"{argv[2]}@champion",
+                    "model_uri": "model://digits@champion",
+                    "path_uri": "path://digits/model.safetensors",
+                    "hash": "sha256:a0a0",
+                    "status": "promoted",
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        return 0
+    fail(2, f"fake blut: no answer for {argv}")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
