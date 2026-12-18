@@ -13,6 +13,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use blut_types::cookbook::NODE_OUTPUT_FILE;
 use blut_types::experiment::{CHAMPION_ALIAS, Decision, ExpRecord, TrialRole};
 use rusqlite::Connection;
 
@@ -103,7 +104,7 @@ struct NodeOutput {
     /// Its artifact kind.
     kind: String,
     /// The directory that holds it: the stage directory, or the directory a
-    /// cache hit restored it to inside that.
+    /// cache hit restored it to inside that; its `out/` for a script node.
     location: PathBuf,
 }
 
@@ -165,10 +166,19 @@ fn node_output(job_dir: &Path, node: u32) -> Result<NodeOutput> {
         })?
         .to_hex();
     let restored = stage_dir.join(IMPORT_DIR).join(&content_id);
-    let location = if restored.is_dir() {
+    let base = if restored.is_dir() {
         restored
     } else {
         stage_dir
+    };
+    // A script node writes its outputs, and the `blut-node.json` that
+    // describes them, into `out/`; that folder is the model's location.
+    let out = base.join("out");
+    let location = if !base.join(NODE_OUTPUT_FILE).is_file() && out.join(NODE_OUTPUT_FILE).is_file()
+    {
+        out
+    } else {
+        base
     };
     Ok(NodeOutput {
         content_id,

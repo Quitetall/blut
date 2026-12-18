@@ -2167,7 +2167,8 @@ role carries a scorecard id. Which checkpoint an eval job scored is written to
 it ends, so a lost driver's eval job is scored by the next one. Attempts are
 counted per role, and per subject for eval, up to `retry.attempts`; a job that
 was not admitted, refused by the host's configuration, or lost before any node
-was admitted (no `stage_admitted` line) is not an attempt.
+was admitted (no `stage_admitted` or `stage_begin` line: without a host layer a
+node that was not held reports only its begin) is not an attempt.
 
 **Gates**, in order, before each launch; a refusal appends `trial_refused` and
 exits 0:

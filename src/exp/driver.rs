@@ -444,7 +444,8 @@ pub(crate) fn counts(end: Option<&TrialEnded>, admitted: impl Fn(&str) -> bool) 
 }
 
 /// Whether job `job_id` had a node admitted: a `stage_admitted` line in its
-/// `status.jsonl`.
+/// `status.jsonl`, or a `stage_begin` one, since without a host layer a node
+/// that never waited reports no admission and only begins.
 fn was_admitted(job_id: &str) -> bool {
     let Ok(dir) = crate::paths::job_dir(job_id) else {
         return false;
@@ -452,7 +453,7 @@ fn was_admitted(job_id: &str) -> bool {
     crate::jobs::read_status_lines_at(&dir)
         .unwrap_or_default()
         .iter()
-        .any(|line| line.contains("\"stage_admitted\""))
+        .any(|line| line.contains("\"stage_admitted\"") || line.contains("\"stage_begin\""))
 }
 
 /// Whether a job that ended `outcome` is tried again by a later driver.
@@ -2055,25 +2056,7 @@ fn registry_subject(trial: &Trial, alias: &str, label: &str) -> Result<Option<Ev
     let name = crate::model_registry::claimed_name(&conn, &tenant, trial.exp())
         .map_err(|e| anyhow!("{e}"))?
         .unwrap_or_else(|| trial.declared.model.clone());
-    let subject = super::trial::registry_subject(&conn, &trial.tenant, &name, alias, label)?;
-    Ok(subject.map(|mut s| {
-        s.location = described_location(&s.location);
-        s
-    }))
-}
-
-/// Where the scorer finds a checkpoint registered at `location`. A script
-/// node's model is in the `out/` folder of its stage directory, beside its
-/// `blut-node.json`, while the registry records the stage directory.
-fn described_location(location: &str) -> String {
-    use blut_types::cookbook::NODE_OUTPUT_FILE;
-    let path = Path::new(location);
-    let out = path.join("out");
-    if !path.join(NODE_OUTPUT_FILE).is_file() && out.join(NODE_OUTPUT_FILE).is_file() {
-        out.display().to_string()
-    } else {
-        location.to_string()
-    }
+    super::trial::registry_subject(&conn, &trial.tenant, &name, alias, label)
 }
 
 /// The jobs of `subject`'s role that scored its checkpoint.
@@ -2123,8 +2106,7 @@ fn rescore_subject(need: &RescoreNeed) -> Option<Subject> {
         },
         purpose: TrialPurpose::ConfigRescore,
         scored: need.subject.clone(),
-        location: EvalSubject::new(label, &need.model_id, described_location(&location))
-            .with_host(need.host.clone()),
+        location: EvalSubject::new(label, &need.model_id, location).with_host(need.host.clone()),
     })
 }
 
@@ -2703,28 +2685,6 @@ mod tests {
         ] {
             assert_eq!(preflight_refusal(&record(outcome)), None);
         }
-    }
-
-    /// A script node's checkpoint is scored from `out/`, where its
-    /// `blut-node.json` is.
-    #[test]
-    fn a_script_checkpoint_is_scored_from_its_out_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let stage = dir.path().join("0-node");
-        std::fs::create_dir_all(stage.join("out")).unwrap();
-        let text = stage.display().to_string();
-        assert_eq!(described_location(&text), text, "nothing described");
-        std::fs::write(
-            stage
-                .join("out")
-                .join(blut_types::cookbook::NODE_OUTPUT_FILE),
-            "{}",
-        )
-        .unwrap();
-        assert_eq!(
-            described_location(&text),
-            stage.join("out").display().to_string()
-        );
     }
 
     /// Fifty percent more RAM per own-limit OOM.
