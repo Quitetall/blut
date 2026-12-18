@@ -1084,3 +1084,228 @@ async fn the_first_experiment_guide_shows_a_real_run() {
         started.elapsed().as_secs_f64()
     );
 }
+
+// ── 10: a script against a champion a compiled recipe trained ──────
+
+/// The weights a toy recipe wrote: inline, hashed by value.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct ToyWeights(String);
+
+impl blut::framework::artifact::Artifact for ToyWeights {
+    const KIND: &'static str = "toyrec.weights";
+    const SCHEMA: u32 = 1;
+    const INLINE: bool = true;
+    fn content_hash(&self) -> blut::framework::artifact::ContentHash {
+        blut::framework::artifact::ContentHash::of_bytes(self.0.as_bytes())
+    }
+    fn primary_path(&self) -> &Path {
+        Path::new("")
+    }
+    fn recompute_content_hash(&self) -> std::io::Result<blut::framework::artifact::ContentHash> {
+        Ok(self.content_hash())
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct ToyArgs {
+    /// The accuracy the toy model gets.
+    #[serde(default = "toy_quality")]
+    quality: f64,
+    /// The trial's seed; the toy model ignores it.
+    #[serde(default)]
+    seed: u64,
+}
+
+fn toy_quality() -> f64 {
+    0.7
+}
+
+/// Writes `weights.json` in its stage directory, in a layout no script uses:
+/// only the suite's loader reads it.
+struct ToyTrain;
+
+#[async_trait::async_trait]
+impl blut::framework::stage::Stage for ToyTrain {
+    const NAME: &'static str = "toyrec_train";
+    const SCHEMA: u32 = 1;
+    const RESOURCES: &'static [blut::framework::resource::Resource] = &[];
+    type Input = ();
+    type Output = ToyWeights;
+    type Args = ToyArgs;
+    async fn run(
+        &self,
+        ctx: &blut::framework::stage::StageContext,
+        _: (),
+        args: &ToyArgs,
+    ) -> Result<ToyWeights, blut::framework::error::StageError> {
+        let body = serde_json::json!({ "q": args.quality }).to_string();
+        std::fs::write(ctx.stage_dir.join("weights.json"), &body)
+            .map_err(|e| blut::framework::error::StageError::BadInput(e.to_string()))?;
+        Ok(ToyWeights(body))
+    }
+}
+
+fn compile_toy(args: Value) -> Result<blut::framework::CompiledPlan, blut::framework::RecipeError> {
+    let stage: std::sync::Arc<dyn blut::framework::stage::StageDyn> = std::sync::Arc::new(ToyTrain);
+    blut::framework::CompiledPlan::from_erased_graph(
+        "toyrec_train",
+        args.clone(),
+        vec![(stage, args)],
+        Vec::new(),
+    )
+    .map_err(|e| blut::framework::RecipeError::CompileFailed(e.to_string()))
+}
+
+fn toy_schema() -> Value {
+    blut::recipes::recipe::schema_of::<ToyArgs>()
+}
+
+static TOY_RECIPE: blut::recipes::recipe::RecipeDef = blut::recipes::recipe::RecipeDef {
+    name: "toyrec_train",
+    description: "a toy recipe of tests/exp_script_e2e.rs",
+    backend_id: "toyrec",
+    category: blut::recipes::recipe::Course::Train,
+    input_kinds: &[],
+    output_kind: "toyrec.weights",
+    schedule: None,
+    args_schema_fn: toy_schema,
+    compile_fn: compile_toy,
+};
+
+struct ToyCookbook;
+
+impl blut::framework::Cookbook for ToyCookbook {
+    fn name(&self) -> &'static str {
+        "toyrec"
+    }
+    fn recipes(&self) -> &'static [&'static blut::recipes::recipe::RecipeDef] {
+        static RECIPES: &[&blut::recipes::recipe::RecipeDef] = &[&TOY_RECIPE];
+        RECIPES
+    }
+    fn stages_erased(&self) -> &'static [(&'static str, blut::framework::stage::ErasedStageCtor)] {
+        static STAGES: &[(&str, blut::framework::stage::ErasedStageCtor)] =
+            &[("toyrec_train", || std::sync::Arc::new(ToyTrain))];
+        STAGES
+    }
+}
+
+/// `blut ARGS…` in this process, with the toy recipe compiled in.
+async fn blut_with_toy(args: &[&str]) -> (i32, String) {
+    let mut reg = blut::framework::Registry::new();
+    reg.register(Box::new(ToyCookbook));
+    let argv: Vec<std::ffi::OsString> = std::iter::once("blut")
+        .chain(args.iter().copied())
+        .map(std::ffi::OsString::from)
+        .collect();
+    match blut::cli::run_from(reg, argv).await {
+        Ok(()) => (0, String::new()),
+        Err(error) => (blut::cli::exit_code_of(&error), format!("{error:#}")),
+    }
+}
+
+#[tokio::test]
+async fn a_script_arm_against_a_champion_a_compiled_recipe_trained() {
+    let started = Instant::now();
+    let sb = project();
+    let score = sb.project().join("score.py");
+    let mut text = std::fs::read_to_string(&score).unwrap();
+    text.push_str(
+        "\n\ndef load_checkpoint(path):\n    \"\"\"Load what the toyrec recipe saved.\"\"\"\n    \
+         import json\n\n    return {\"quality\": json.loads((Path(path) / \"weights.json\").read_text())[\"q\"]}\n",
+    );
+    std::fs::write(&score, text).unwrap();
+    let dir = sb.project().join("experiments/toy");
+    let dir_text = dir.display().to_string();
+    ok(
+        "exp init --recipe",
+        blut_with_toy(&[
+            "exp",
+            "init",
+            "toy",
+            "--dir",
+            &dir_text,
+            "--recipe",
+            "toyrec_train",
+            "--model",
+            "toy",
+            "--model-stage",
+            "toyrec_train",
+            "--score",
+            "score.py:score",
+            "--metric",
+            "accuracy:higher:0.002",
+        ])
+        .await,
+    );
+    let spec = dir.join("experiment.toml");
+    let text = std::fs::read_to_string(&spec).unwrap();
+    assert!(text.contains("[suite]\n"), "{text}");
+    std::fs::write(
+        &spec,
+        text.replace(
+            "[suite]\n",
+            "[suite]\nloader = \"score.py:load_checkpoint\"\npython = \".venv/bin/python\"\n",
+        ),
+    )
+    .unwrap();
+    ok(
+        "champion set --train (the recipe)",
+        blut_with_toy(&[
+            "exp",
+            "champion",
+            "set",
+            "toy",
+            "--train",
+            "--seeds",
+            "1",
+            "--foreground",
+            "--reason",
+            "the recipe's model",
+        ])
+        .await,
+    );
+    assert_eq!(
+        train_outcomes(&sb, "toy.champion-0.s0"),
+        [TrialOutcome::Completed]
+    );
+
+    variant(&sb, "train_script.py", &[gain("0.05")]);
+    ok(
+        "arm new --script against the recipe",
+        blut_with_toy(&[
+            "exp",
+            "arm",
+            "new",
+            "toy",
+            "script",
+            "--hypothesis",
+            "a script beats the recipe",
+            "--script",
+            "train_script.py",
+            "--seeds",
+            "1",
+        ])
+        .await,
+    );
+    ok(
+        "submit the script arm",
+        blut_with_toy(&[
+            "exp",
+            "submit",
+            "toy",
+            "script",
+            "--foreground",
+            "--no-follow",
+        ])
+        .await,
+    );
+    let v = verdict_of(&sb, "script");
+    let h = headline(&v);
+    assert_eq!(h.word, HeadlineWord::Win, "{}", h.line);
+    // Both checkpoints went through the same suite, item by item.
+    assert!(h.line.contains("2000 items"), "{}", h.line);
+    println!(
+        "exp script e2e, a script against a recipe champion (CPU, foreground): {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+}

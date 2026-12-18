@@ -3243,8 +3243,10 @@ time:
   promote, both on the champion's code although the project's files were
   edited; a script edited while its trial is queued; a package added while a
   trial waits (it runs with the warning); `exp try` against `arm new` plus
-  `submit`; and a late crash fixed under the same name, for `champion-0` and
-  for an arm through `exp try`. The command blocks of FIRST_EXPERIMENT.md are
+  `submit`; a late crash fixed under the same name, for `champion-0` and for
+  an arm through `exp try`; and a script arm against a champion that a
+  compiled toy recipe trained, the champion scored through `[suite] loader`
+  and `[suite] python`. The command blocks of FIRST_EXPERIMENT.md are
   the output of a run of the same twin, and the test fails when a new run
   differs (job ids, hex ids and durations aside). `BLUT_EXP_E2E_REGENERATE=1`
   rewrites both goldens.
