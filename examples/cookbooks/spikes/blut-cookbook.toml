@@ -1,0 +1,21 @@
+schema = "blut.cookbook/v0.1"
+name = "spikes"
+version = "0.1.0"
+about = "Threshold-crossing detector for one-channel signals"
+include = ["target/release/spikes"]
+
+[[node]]
+id = "detect"
+about = "Sample index of each event"
+run = ["target/release/spikes", "detect", "--signal", "{in.signal}", "--out", "{out.events}", "{args}"]
+needs = "cpu=1,ram=128M"
+
+[node.args]
+threshold = { type = "float", default = 4.0 }
+refractory = { type = "int", default = 30, min = 1 }
+
+[node.in]
+signal = { kind = "spikes.f32le", sample = "samples/tiny.f32" }
+
+[node.out]
+events = { kind = "spikes.events" }

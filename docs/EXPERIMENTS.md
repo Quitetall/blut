@@ -3189,4 +3189,62 @@ fsmonitor hook runs.
 
 ### CF-examples: examples
 
-To be written by CF-examples.
+Two example cookbooks, one command for a challenger, and the guide
+[FIRST_EXPERIMENT.md](FIRST_EXPERIMENT.md).
+
+- **`examples/cookbooks/tinyclf`**: a Python library with no dependencies
+  (`src/tinyclf`, `pyproject.toml`, `samples/`, `recipes/fit_and_score.json`).
+  Its two nodes, `train` and `score`, are two of its functions. It is the
+  template of [COOKBOOK_FORMAT.md](COOKBOOK_FORMAT.md).
+- **`examples/cookbooks/spikes`**: a Rust library and binary with no
+  dependencies, its own `Cargo.lock` and an empty `[workspace]` table, so the
+  engine's workspace leaves it out. `cargo-deny` checks its lock file like every
+  other; its licence is in `Cargo.toml`. BLUT never builds it: `include` pins
+  the binary you built.
+- **`examples/script-arm`**: `train.py`, `train_v2.py` and `score.py` of the
+  guide, in PyTorch, and `make_data.py`, which writes made-up images. The
+  examples are Apache-2.0, each with its own `LICENSE`.
+- **`blut exp try FILE [--exp E] [--name N] [--why TEXT] [--set k=v]…
+  [--seeds N] [--foreground] [--no-follow] [--run-secs N]`**
+  (src/cli/exp/try_arm.rs) is `exp arm new E N --script FILE`, then `exp
+  submit E N` when the preflight did not fail; it parses those two command
+  lines and runs them, with no logic of its own. The experiment is the only
+  one in the nearest `experiments/` (walking up to the git root), then in
+  `$BLUT_EXP_DIR`; with several, `--exp` is needed. The arm's name comes from
+  the file: its stem in lower case, each other character `-` (`train_v2.py`
+  gives `train-v2`). An arm of that name with a scorecard makes the first free
+  `-2`, `-3`, …; one with no scorecard keeps its file and is checked again
+  (`exp arm check`) and submitted, so `submit` registers the edited script as
+  its next revision; one with a trial queued or running is refused, since the
+  change would not reach that trial. `--set` and `--why` on an arm that is
+  revised are refused, naming its file. `--why` is the hypothesis, else
+  `tried FILE`; `--seeds` goes to `submit`.
+
+Tests, all on the CPU with no network, GPU or torch, each printing its wall
+time:
+
+- tests/cookbook_examples.rs: `cookbook check --run` passes for both examples;
+  the line `cookbook show <node> --shell` prints, run under `env -i
+  PATH=/usr/bin:/bin HOME=… sh -c`, writes the declared outputs; the recipe and
+  `cookbook run` give the same bytes as that line; spikes runs its pinned binary
+  while the caller's folder and the source folder hold another build; a planted
+  node that reads `BLUT_OUT_DIR` fails both standalone checks; and each example
+  file equals the block of COOKBOOK_FORMAT.md that shows it.
+- tests/exp_script_e2e.rs, in this process with `--foreground` and the
+  standard-library twin in tests/fixtures/script_arm (its accuracy is `GAIN`
+  plus `SPREAD` of seed noise, so arms are made by editing those lines): `exp
+  init --script`, a five-seed champion, arms that end in WIN, LOSS, NO GAIN and
+  CAN'T TELL YET at five seeds and WIN at one, with the headlines as the golden
+  tests/goldens/exp/script_e2e_headlines.txt; the printed command after CAN'T
+  TELL YET; an edited argparse default in the delta row and the program's argv;
+  an identical copy over three seed sets fixed in the test, never WIN or LOSS;
+  arm, submit, a config-level verdict, promote and `exp use`, whose load line
+  runs in a plain shell; an arm with only `--set` and a replicate after the
+  promote, both on the champion's code although the project's files were
+  edited; a script edited while its trial is queued; a package added while a
+  trial waits (it runs with the warning); `exp try` against `arm new` plus
+  `submit`; and a late crash fixed under the same name, for `champion-0` and
+  for an arm through `exp try`. The command blocks of FIRST_EXPERIMENT.md are
+  the output of a run of the same twin, and the test fails when a new run
+  differs (job ids, hex ids and durations aside). `BLUT_EXP_E2E_REGENERATE=1`
+  rewrites both goldens.

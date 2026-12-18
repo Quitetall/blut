@@ -1,0 +1,7 @@
+{
+  "name": "fit_and_score",
+  "nodes": [
+    {"stage": "tinyclf.train", "args": {"shrink": 0.1, "in": {"data": {"path": "samples/train.csv"}}}},
+    {"stage": "tinyclf.score", "args": {"in": {"model": {"node": 0}, "data": {"path": "samples/test.csv"}}}}
+  ]
+}

@@ -1,0 +1,35 @@
+schema = "blut.cookbook/v0.1"
+name = "tinyclf"
+version = "0.1.0"
+about = "Nearest-centroid classifier for small tables"
+
+[env]
+python = "python3"
+
+[[node]]
+id = "train"
+about = "Fit a model to a CSV of id,label,x..."
+call = "tinyclf:train"
+needs = "cpu=1,ram=256M"
+
+[node.args]
+shrink = { type = "float", default = 0.0, min = 0.0, max = 1.0, about = "pull each centroid towards the mean" }
+
+[node.in]
+data = { kind = "tinyclf.table", sample = "samples/train.csv" }
+
+[node.out]
+model = "tinyclf.model"
+
+[[node]]
+id = "score"
+about = "One result per test row"
+call = "tinyclf:score"
+needs = "cpu=1,ram=256M"
+
+[node.in]
+model = { kind = "tinyclf.model", sample = "samples/model.json" }
+data = { kind = "tinyclf.table", sample = "samples/test.csv" }
+
+[node.out]
+items = "blut.items"

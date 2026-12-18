@@ -1,0 +1,19 @@
+WIN  train-win beats the champion: accuracy 0.7378 against 0.7201, +1.77 points, 5 seeds each, 2000 items
+careful: no interval over fewer than 8 seeds a side: a bootstrap over so few seeds is far too narrow
+next: blut exp promote digits train-win --reason "..."
+
+LOSS  train-loss is worse than the champion: accuracy 0.7051 against 0.7201, -1.50 points, 5 seeds each, 2000 items
+careful: no interval over fewer than 8 seeds a side: a bootstrap over so few seeds is far too narrow
+
+NO GAIN  train-same is as good as the champion and not better: accuracy 0.7201 against 0.7201, +0.00 points; a gain of 0.20 points is ruled out; 5 seeds each; 2000 items
+careful: no interval over fewer than 8 seeds a side: a bootstrap over so few seeds is far too narrow
+
+CAN'T TELL YET  train-unsure against the champion: accuracy 0.7218 against 0.7201, +0.17 points, 5 seeds each, 2000 items
+to settle a 0.20-point difference: 10 seeds a side
+careful: no interval over fewer than 8 seeds a side: a bootstrap over so few seeds is far too narrow
+next: blut exp submit digits train-unsure --seeds 10
+
+WIN, 1 seed  this train-one checkpoint beats the champion's: accuracy 0.7640 against 0.7205, +4.35 points (95% interval +3.45 to +5.30), 2000 items
+One seed does not settle the idea.
+next: blut exp submit digits train-one --seeds 5
+
