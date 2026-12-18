@@ -89,6 +89,14 @@ BLUT_COOKBOOK_DIR=<blut-cookbooks checkout> bash scripts/k8s_kind_e2e.sh
 Required GitHub checks must be green at this exact SHA. Do not infer release
 readiness from an older successful run.
 
+Pull requests run only CI's fast tier. Windows, the operator kind end to end and
+published API compatibility run nightly, on `v*` tags and on demand. Before
+tagging, run the full tier on the candidate SHA and require all three green:
+
+```bash
+gh workflow run ci.yml --ref main   # main must be at the candidate SHA
+```
+
 Every commit in the candidate range must have been reviewed, and the review
 recorded. This used to name `mcp__local-llm__review_commit` as the only
 acceptable reviewer and call an unavailable one a release blocker. That cannot
