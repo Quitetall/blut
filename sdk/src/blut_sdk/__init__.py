@@ -42,6 +42,13 @@ from .registry import (
     resolve_schema,
 )
 from . import track
+from .experiment import (
+    Experiment,
+    ExperimentError,
+    NotComparable,
+    SubmitRefused,
+    WaitTimeout,
+)
 from .run import JobState, Run, RunError, submit
 
 __version__ = "0.2.0a1"
@@ -56,8 +63,11 @@ __all__ = [
     "PLAN_SPEC_VERSION",
     "SUPPORTED_MANIFEST_VERSION",
     "VERIFIED_AGAINST_ENGINE",
+    "Experiment",
+    "ExperimentError",
     "JobState",
     "MapSpec",
+    "NotComparable",
     "PlanBuilder",
     "PlanSpec",
     "RecipeManifest",
@@ -66,7 +76,9 @@ __all__ = [
     "RunError",
     "SpecNode",
     "StageManifest",
+    "SubmitRefused",
     "ValidationError",
+    "WaitTimeout",
     "__version__",
     "canonical_json",
     "canonical_json_bytes",
