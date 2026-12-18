@@ -1399,7 +1399,59 @@ then.
 
 ### EX-stop: early stopping
 
-To be written by EX-stop.
+`exp::stop` stops a challenger's training when it is behind the champion's curve.
+It is a pure `ControlPolicy` that the trial driver installs through
+`LaunchOptions.control`, under the `KillOnNaN` safety net, so a NaN is a
+divergence and never an early stop.
+
+**Reference curve.** `ReferenceCurve::from_jobs(db, jobs, metric, budget_key)`
+reads `metric` with `LineageDb::metric_series_node` for each train node of the
+champion's config: the champion arm's seeds, control arms and replicate arms. The
+store's x axis is a step's `step`, else its `epoch`, else a count of the node's
+updates. For a `budget_key` that is neither `step` nor `epoch`, each point's budget
+is the value of `budget_key` at the same step, which the store keeps as a metric.
+At budget `b`, each seed's value is its last point at or before `b`. A seed with no
+point there, or whose last point is more than one reporting interval behind `b`
+(the median gap between its points), has no value. With no seed value there is
+no decision.
+
+**The policy.** `ChampionStop::new(spec, direction, curve, train_nodes)` judges
+only the trial's train nodes. For each `StageStep` it reads the budget with
+`budget_key` (a dotted path, `hpo::scheduler::dotted_u64`), else the store's step
+coordinate. It reads the metric with `dotted_f64`. Gauge steps are skipped, as the
+store skips them. It decides nothing before `grace`, on a missing or non-finite
+value, or where the curve has no value. When `budget_key` is `epoch` and the
+update also carries `step`, the store's axis is `step`, so the update is not
+judged. "Worse" follows `direction`. `EarlyStopSpec` has no direction, so the
+driver passes the direction the experiment or the cookbook declares for the
+metric.
+
+| Rule | Stops when |
+|---|---|
+| `margin` | worse than every champion seed at `b` by more than `margin`, for `patience` observations in a row (0 counts as 1); an observation with no reference neither extends nor breaks the run |
+| `percentile` | worse than percentile `p` of the champion seeds at `b` (`hpo::median::MedianStop`); needs three seeds with a value at `b` |
+| `asha` | at the first observation at or past an unjudged rung `min · eta^k ≤ max`, not in the top `1/eta` of the champion seeds there. Every rung up to `b` is judged at once. A rung with no reference is judged at the next point that has one. `StageStep` is lossy, so a rung need not be hit exactly |
+
+A stopped node stays stopped. The policy writes nothing but its `DecisionCell`, a
+`StopDecision {metric, step, score, reference, rule}` set once. The driver reads
+it to classify the pruned job as `EarlyStopped` and puts it in `TrialEnded.stop`.
+
+**Disabled.** `disabled_reason(trial_spec, arm_deltas, curve)` is `None` when the
+trial asked for no early stopping or may use it. Otherwise it gives the reason the
+driver records in `TrialStarted.early_stop_disabled`:
+
+- the champion has no curve of the metric;
+- the arm changes an `invariant_keys` path, or a path above or below one;
+- the model stage is `command`, `command_gpu`, `node` or `node_gpu`. These report
+  no `StageStep` until the built-in tracker (EX-track-store) reads their output
+  lines, and that package removes the rule.
+
+**Statistics.** A stopped declared seed makes the arm `Reject` (EX-stats precedence
+rule 5), and that verdict consumes a look (D14). Stopping can only cause rejections,
+never promotions, and verdicts are never computed over survivors.
+
+**Tests**: `tests/exp_stop.rs`, and the curve and rung helpers in
+`src/exp/stop.rs`.
 
 ### EX-score: scorecards and verdicts
 

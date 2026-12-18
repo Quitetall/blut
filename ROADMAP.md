@@ -260,7 +260,7 @@ Status: landed as a library (`exp::budget`, `cost::projected_micros`); the submi
 
 Early stopping of a losing challenger against the champion's training curve.
 
-Status: planned
+Status: landed as a library (`exp::stop`); the trial driver that installs it comes with EX-driver.
 
 ### EX-score
 
