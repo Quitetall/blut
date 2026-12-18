@@ -11,7 +11,7 @@
 //! `trial_queued` per trial (and its `trial_refused` when the budget refuses
 //! it). Then it starts drivers: detached units ([`super::unit::spawn_driver`])
 //! up to `max_parallel`, round-robin across arms, or, with
-//! [`Start::Foreground`], [`super::driver::run_trial`] in this process, one
+//! [`Start::Foreground`], `driver::run_trial` in this process, one
 //! trial at a time.
 //!
 //! The other verbs are here too: [`approve`], [`cancel`], [`pause`],
@@ -1317,7 +1317,7 @@ async fn run_foreground(
     Ok(driven)
 }
 
-/// [`super::driver::run_trial`], printing the hold reasons of the trial's
+/// `driver::run_trial`, printing the hold reasons of the trial's
 /// running job from the host queue while it waits.
 async fn drive_watching_holds(reg: &Registry, exp: &str, trial: &str) -> Result<TrialOutcome> {
     let run = super::driver::run_trial(reg, exp, trial);
