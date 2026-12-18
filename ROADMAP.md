@@ -320,7 +320,7 @@ Status: landed (`import blut_sdk.track as wandb`: prints CONTRACT 1.2 lines unde
 
 The trial driver: train, score, compare, and resume after a crash.
 
-Status: planned
+Status: landed (`exp::driver`, hidden `exp trial run`, trial jobs relaunched by `queue recover`); `exp submit` that queues and starts it comes with EX-submit, and a script suite's eval job yields a scorecard once the SA-node and EX-score report layouts agree.
 
 ### EX-sweep
 

@@ -462,6 +462,9 @@ fn plan_job(reg: &Registry, job_id: &str, job_dir: &Path, env: &[(String, String
         nodes: Vec::new(),
         relaunch: None,
     };
+    if let Some(recovery) = plan_trial_job(job_id, job_dir) {
+        return recovery;
+    }
     let kind = if job_dir.join("planspec.json").is_file() {
         JobKind::PlanSpec
     } else if job_dir.join("recipe.json").is_file() {
@@ -526,6 +529,36 @@ fn plan_job(reg: &Registry, job_id: &str, job_dir: &Path, env: &[(String, String
         nodes,
         relaunch,
     }
+}
+
+/// The recovery of a job of a trial (its directory holds `trial.json`, EX-driver):
+/// its driver starts again, as `<binary> exp trial run <exp> <trial>` in the
+/// trial's own unit ([`crate::exp::unit::spawn_driver`]). The driver, not `plan
+/// resume`, decides: it stops what is left of the job, records it lost, and
+/// starts the next attempt. `None` for any other job.
+fn plan_trial_job(job_id: &str, job_dir: &Path) -> Option<JobRecovery> {
+    let marker = crate::exp::marker::read_trial_marker(job_dir)
+        .ok()
+        .flatten()?;
+    let nodes = PlanGraph::read_from(job_dir)
+        .map(|graph| {
+            let lines = crate::jobs::read_status_lines_at(job_dir).unwrap_or_default();
+            let observed = crate::framework::graph::fold_job(&graph, &lines);
+            classify(&graph, &observed, None, &BTreeSet::new())
+        })
+        .unwrap_or_default();
+    Some(JobRecovery {
+        job_id: job_id.to_string(),
+        job_dir: job_dir.to_path_buf(),
+        decision: Decision::Relaunch,
+        nodes,
+        relaunch: Some(RelaunchRequest::trial(
+            job_id,
+            &launch_binary(job_dir),
+            &marker.exp,
+            &marker.trial_id,
+        )),
+    })
 }
 
 /// Compile the plan a job recorded against `reg`.
@@ -594,6 +627,9 @@ pub(crate) struct RelaunchRequest {
     pub(crate) unit: String,
     pub(crate) argv: Vec<String>,
     pub(crate) env: Vec<(String, String)>,
+    /// `(experiment, trial)` when the job belongs to a trial: its driver is
+    /// started instead ([`crate::exp::unit::spawn_driver`]).
+    pub(crate) trial: Option<(String, String)>,
 }
 
 impl RelaunchRequest {
@@ -608,6 +644,27 @@ impl RelaunchRequest {
                 job_id.to_string(),
             ],
             env: env.to_vec(),
+            trial: None,
+        }
+    }
+
+    /// The driver of trial `trial` of `exp`, which job `job_id` belongs to:
+    /// `<binary> exp trial run <exp> <trial>` in the trial's unit. The driver
+    /// unit forwards its own environment, so `env` is empty.
+    fn trial(job_id: &str, binary: &Path, exp: &str, trial: &str) -> Self {
+        Self {
+            job_id: job_id.to_string(),
+            unit: crate::exp::unit::driver_unit_name(exp, trial),
+            argv: vec![
+                binary.display().to_string(),
+                "exp".into(),
+                "trial".into(),
+                "run".into(),
+                exp.to_string(),
+                trial.to_string(),
+            ],
+            env: Vec::new(),
+            trial: Some((exp.to_string(), trial.to_string())),
         }
     }
 }
@@ -667,6 +724,13 @@ pub(crate) fn systemd_run_argv(request: &RelaunchRequest) -> Vec<String> {
 impl Relauncher for SystemdRun {
     #[cfg(target_os = "linux")]
     fn relaunch(&self, request: &RelaunchRequest) -> Result<(), RelaunchError> {
+        if let Some((exp, trial)) = &request.trial {
+            let attempts = blut_types::experiment::RetrySpec::default().attempts;
+            let class = blut_types::admission::QueueClass::Batch;
+            return crate::exp::unit::spawn_driver(exp, trial, attempts, class)
+                .map(|_| ())
+                .map_err(|e| RelaunchError::Failed(format!("{e:#}")));
+        }
         let mut cmd = std::process::Command::new("systemd-run");
         cmd.args(systemd_run_argv(request))
             .stdin(std::process::Stdio::null())
@@ -1439,5 +1503,54 @@ mod tests {
             decide(&classify(&graph, &frozen_and_running, None, &paused)),
             Decision::Relaunch
         );
+    }
+
+    /// A job of a trial (its `trial.json`, EX-driver) is not resumed: its
+    /// trial's driver starts again in the trial's unit, and it decides.
+    #[test]
+    fn a_trial_job_relaunches_its_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = dir.path().join("20261218-000000-1");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(
+            job.join(crate::cli::launch_options::LAUNCH_FILE),
+            r#"{"binary": "/opt/blut"}"#,
+        )
+        .unwrap();
+        assert_eq!(plan_trial_job("20261218-000000-1", &job), None);
+
+        let marker = blut_types::experiment::TrialMarker::new(
+            "digits",
+            "default",
+            "conv",
+            7,
+            0,
+            blut_types::experiment::TrialRole::Train,
+            blut_types::experiment::TrialPurpose::Challenger,
+        );
+        crate::exp::marker::write_trial_marker(&job, &marker).unwrap();
+        let recovery = plan_trial_job("20261218-000000-1", &job).expect("a trial job");
+        assert_eq!(recovery.decision, Decision::Relaunch);
+        let request = recovery.relaunch.expect("a relaunch");
+        assert_eq!(
+            request.argv,
+            [
+                "/opt/blut",
+                "exp",
+                "trial",
+                "run",
+                "digits",
+                &marker.trial_id
+            ]
+        );
+        assert_eq!(
+            request.unit,
+            crate::exp::unit::driver_unit_name("digits", &marker.trial_id)
+        );
+        assert_eq!(
+            request.trial,
+            Some(("digits".to_string(), marker.trial_id.clone()))
+        );
+        assert!(request.env.is_empty());
     }
 }

@@ -1443,6 +1443,15 @@ CONTRACT.md §9 lines under BLUT and writes the §11 records standalone
 
 ### EX-driver
 
+| Item | Role |
+|---|---|
+| `exp::driver::{drive, DriveOptions, Driven}` | Run one trial to its end under `<exp state>/<exp>/trials/<trial>.lock`: startup recovery, the gates, train and eval jobs, the classifier, scorecards, verdicts and the promotion policy; detached, the chain of next drivers. `Busy`, `Waiting` (paused, cancelled, awaiting approval or the first champion) and `Refused` record nothing more |
+| `exp::driver::run_trial` | The same in this process with no chain, for `exp submit --foreground` (EX-submit) |
+| `exp::driver::{classify, JobFact, Classified, Next, ClassifyCtx, error_fact, usage_fact, Usage}` | The classifier table of docs/EXPERIMENTS.md §9 "EX-driver" as a pure function, and what a launch error or a node's `usage.json` says |
+| `exp::driver::{Preflighter, HostPreflight, preflight_refusal}` | The preflight gate's seam and the refusal a failed record gives |
+| `blut exp trial run EXP TRIAL [--tenant T] [--foreground]` (hidden) | The body of a trial's unit (`exp::unit::spawn_driver`). Exit 0 once something was recorded, when another driver holds the trial, or when it waits; non-zero only when nothing could be recorded |
+| `broker::recover` | A job of an earlier boot whose directory has `trial.json` relaunches its trial's driver in the trial's unit, not `plan resume` |
+
 ### EX-sweep
 
 ### EX-sinks-core
