@@ -2,31 +2,177 @@
 // Copyright (C) 2026 Brian Lam
 //! `blut exp champion set`, `rescore` and `replicate`. Written by package
 //! EX-submit.
+//!
+//! The work is in [`crate::exp::submit`]; this file reads flags and prints.
+//! Each verb queues trials and starts them as `exp submit` does: detached,
+//! followed on a terminal, unless `--foreground` or `--no-wait`.
 
-use anyhow::{Result, bail};
+use std::io::IsTerminal as _;
 
+use anyhow::Result;
+
+use crate::cli::CliExit;
+use crate::cli::exit::EXIT_USAGE;
+use crate::exp::submit::{self, Start};
 use crate::framework::Registry;
 
-/// Arguments of `exp champion set`.
-#[derive(clap::Args, Debug)]
-pub(crate) struct SetArgs {}
+/// How a champion verb starts its trials.
+#[derive(clap::Args, Debug, Clone, Copy)]
+struct StartFlags {
+    /// Drive the trials in this process and start no unit.
+    #[arg(long, conflicts_with = "no_wait")]
+    foreground: bool,
+    /// Start the drivers and return without following them.
+    #[arg(long)]
+    no_wait: bool,
+}
 
-pub(crate) async fn run_set(_reg: &Registry, _args: SetArgs) -> Result<()> {
-    bail!("not implemented (EX-submit)")
+impl StartFlags {
+    fn start(self) -> Start {
+        if self.foreground {
+            Start::Foreground
+        } else {
+            Start::Detached
+        }
+    }
+
+    /// Follow the trials when they run detached, on a terminal.
+    async fn follow(self, reg: &Registry, exp: &str, queued: &[String]) -> Result<()> {
+        if !self.foreground
+            && !self.no_wait
+            && !queued.is_empty()
+            && std::io::stdout().is_terminal()
+        {
+            crate::cli::exp::watch::follow(reg, exp, &[]).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Arguments of `exp champion set`. Boxed, so the frozen enum stays small.
+#[derive(clap::Args, Debug)]
+pub(crate) struct SetArgs {
+    #[command(flatten)]
+    flags: Box<SetFlags>,
+}
+
+/// The flags of `exp champion set`.
+#[derive(clap::Args, Debug)]
+struct SetFlags {
+    /// The experiment.
+    exp: String,
+    /// The checkpoint: `model://<name>@<alias>`, a hash, or `job:<id>`.
+    #[arg(required_unless_present = "train", conflicts_with = "train")]
+    reference: Option<String>,
+    /// Train the first champion from the target's defaults (arm champion-0).
+    #[arg(long)]
+    train: bool,
+    /// Why.
+    #[arg(long, required = true)]
+    reason: String,
+    /// With --train: seeds of champion-0 (the first sets the champion).
+    #[arg(long, value_name = "N", requires = "train")]
+    seeds: Option<u32>,
+    /// With --train: skip champion-0's preflight.
+    #[arg(long, requires = "train")]
+    no_preflight: bool,
+    #[command(flatten)]
+    start: StartFlags,
+    /// The experiment's tenant, when its name is in several.
+    #[arg(long)]
+    tenant: Option<String>,
+}
+
+pub(crate) async fn run_set(reg: &Registry, args: SetArgs) -> Result<()> {
+    let f = *args.flags;
+    if f.reason.trim().is_empty() {
+        return Err(CliExit::new(EXIT_USAGE, "--reason must say why"));
+    }
+    let tenant = f.tenant.as_deref();
+    let queued = match (&f.reference, f.train) {
+        (_, true) => {
+            Box::pin(submit::champion_train(
+                reg,
+                &f.exp,
+                tenant,
+                f.seeds,
+                f.no_preflight,
+                f.start.start(),
+            ))
+            .await?
+        }
+        (Some(reference), false) => {
+            Box::pin(submit::champion_set(
+                reg,
+                &f.exp,
+                tenant,
+                reference,
+                &f.reason,
+                f.start.start(),
+            ))
+            .await?
+        }
+        (None, false) => {
+            return Err(CliExit::new(
+                EXIT_USAGE,
+                "name the checkpoint (model://…, a hash or job:<id>), or pass --train",
+            ));
+        }
+    };
+    if !queued.is_empty() {
+        println!("queued: {}", queued.join(" "));
+    }
+    f.start.follow(reg, &f.exp, &queued).await
 }
 
 /// Arguments of `exp champion rescore`.
 #[derive(clap::Args, Debug)]
-pub(crate) struct RescoreArgs {}
+pub(crate) struct RescoreArgs {
+    /// The experiment.
+    exp: String,
+    #[command(flatten)]
+    start: StartFlags,
+    /// The experiment's tenant, when its name is in several.
+    #[arg(long)]
+    tenant: Option<String>,
+}
 
-pub(crate) async fn run_rescore(_reg: &Registry, _args: RescoreArgs) -> Result<()> {
-    bail!("not implemented (EX-submit)")
+pub(crate) async fn run_rescore(reg: &Registry, args: RescoreArgs) -> Result<()> {
+    let queued = Box::pin(submit::champion_rescore(
+        reg,
+        &args.exp,
+        args.tenant.as_deref(),
+        args.start.start(),
+    ))
+    .await?;
+    println!("queued: {}", queued.join(" "));
+    args.start.follow(reg, &args.exp, &queued).await
 }
 
 /// Arguments of `exp champion replicate`.
 #[derive(clap::Args, Debug)]
-pub(crate) struct ReplicateArgs {}
+pub(crate) struct ReplicateArgs {
+    /// The experiment.
+    exp: String,
+    /// How many more seeds of the champion's config to train.
+    #[arg(long, value_name = "N", required = true)]
+    seeds: u32,
+    #[command(flatten)]
+    start: StartFlags,
+    /// The experiment's tenant, when its name is in several.
+    #[arg(long)]
+    tenant: Option<String>,
+}
 
-pub(crate) async fn run_replicate(_reg: &Registry, _args: ReplicateArgs) -> Result<()> {
-    bail!("not implemented (EX-submit)")
+pub(crate) async fn run_replicate(reg: &Registry, args: ReplicateArgs) -> Result<()> {
+    let queued = Box::pin(submit::champion_replicate(
+        reg,
+        &args.exp,
+        args.tenant.as_deref(),
+        args.seeds,
+        args.start.start(),
+    ))
+    .await?;
+    println!("queued: {}", queued.join(" "));
+    args.start.follow(reg, &args.exp, &queued).await
 }

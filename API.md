@@ -1480,6 +1480,15 @@ engine's hidden `blut exp link` (docs/TRACKING.md, docs/EXPERIMENTS.md §9).
 
 ### EX-submit
 
+| Item | Role |
+|---|---|
+| `exp::submit::{submit, SubmitRequest, Start}` | `exp submit` as a library: resolve the arms, check the suite against the champion's pins, count seeds, build each train plan dry, project the budget and append everything under one lock; then start drivers detached (up to `max_parallel`, default `DEFAULT_MAX_PARALLEL` = 4, round-robin), in the foreground, or not at all (`Start::Queued`). Returns `blut_types::experiment::SubmitReport` |
+| `exp::submit::{approve, cancel, pause, unpause, resume}` | `exp approve\|cancel\|pause\|unpause\|resume` |
+| `exp::submit::{champion_set, champion_train, champion_rescore, champion_replicate}` | `exp champion set <ref>` (a scorecard sets it now; `job:<id>` adopts the job as `champion-0`'s train job), `champion set --train`, `champion rescore`, `champion replicate --seeds N` |
+| `blut exp submit EXP ARM... [--seeds N] [--foreground] [--rerun --reason WHY] [--no-preflight] [--no-follow\|--follow] [--json]` | Exit 0, 1 when a trial was refused, 2 for a usage or spec error (nothing written) |
+| `blut exp approve EXP TRIAL...\|--all [--foreground]`, `exp cancel\|pause\|unpause EXP [ARM]`, `exp resume [EXP\|--all] [--foreground]` | The queue verbs |
+| `blut exp champion set EXP REF\|--train --reason WHY [--seeds N] [--no-preflight] [--foreground\|--no-wait]`, `champion rescore EXP`, `champion replicate EXP --seeds N` | The champion verbs; detached and followed on a terminal unless `--foreground` or `--no-wait` |
+
 ### EX-sinks-py
 
 W&B and Trackio sinks for `blut-track`, through an embedded Python bridge
