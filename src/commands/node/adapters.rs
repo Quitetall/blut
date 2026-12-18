@@ -132,9 +132,9 @@ fn report(input: &NodeOutput, args: &ItemsReportArgs, dir: &Path) -> anyhow::Res
     );
     let metrics = Value::Object(metrics);
     let path = dir.join(REPORT_FILE);
-    let mut body = serde_json::to_vec_pretty(
-        &serde_json::json!({"evaluator": evaluator, "metrics": metrics}),
-    )?;
+    // The file is the metric bag itself, so `blut.scorecard` is at its top
+    // level, where the scorer reads it (docs/EXPERIMENTS.md, "A scorecard").
+    let mut body = serde_json::to_vec_pretty(&metrics)?;
     body.push(b'\n');
     std::fs::write(&path, &body).with_context(|| format!("write {}", path.display()))?;
     Ok(EvalReport::new(

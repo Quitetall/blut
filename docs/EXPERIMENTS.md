@@ -2142,7 +2142,124 @@ also checks that a standalone run of the script writes
 
 ### EX-driver: trial driver
 
-To be written by EX-driver.
+`blut exp trial run <exp> <trial>` is the body of a trial's systemd unit
+(`exp::unit::spawn_driver`); `exp submit --foreground` calls the same code in
+the terminal's process (`exp::driver::run_trial`) and starts no other driver.
+There is no daemon: the driver reads the ledger, runs the next job the trial
+needs, records how it ended and exits.
+
+**Lock and startup.** A non-blocking `flock` on
+`<exp state>/<exp>/trials/<trial>.lock`; a second driver of the same trial
+exits 0 having done nothing. Then `exp::reconcile`, and every job of the trial
+that was started and has no end: a job whose state is done is recorded from
+its directory (a train job registers its checkpoint, an eval job is scored),
+any other is stopped (`jobs::cancel_job`, which also stops its node units) and
+recorded `lost`.
+
+**Phases.** The driver resumes by phase from the ledger. The train phase is
+done when a train job ended `completed`, `early_stopped` or `diverged`; only a
+completed one is scored. The eval phase runs one job per subject: the trial's
+own checkpoint (`arm.<arm>.s<seed>`), then `@champion` when the suite rescores
+the champion per trial, and for a `config_rescore` trial what the arm's
+verdict lacks (`verdict::missing`). A subject is done when an eval end of its
+role carries a scorecard id. Which checkpoint an eval job scored is written to
+`trials/<trial>.jobs.jsonl` before it launches and into its `trial.json` after
+it ends, so a lost driver's eval job is scored by the next one. Attempts are
+counted per role, and per subject for eval, up to `retry.attempts`; a job that
+was not admitted, refused by the host's configuration, or lost before any node
+was admitted (no `stage_admitted` or `stage_begin` line: without a host layer a
+node that was not held reports only its begin) is not an attempt.
+
+**Gates**, in order, before each launch; a refusal appends `trial_refused` and
+exits 0:
+
+1. paused or cancelled (the experiment or the arm): the driver exits 0 and
+   records nothing, so a resume starts it again;
+2. approval: `approval = "each_launch"` or a queued `pending` trial needs a
+   `trial_approved` line before its first launch only; retries are not gated
+   again. Waiting records nothing;
+3. attempts: `attempts_exhausted`;
+4. preflight, for a script arm's train job: the newest record of the arm's
+   fingerprint, suite and host, else a preflight run here with an unlimited
+   GPU wait on the arm as it was submitted (its `ResolvedArm` and the trial's
+   suite pins). `failed` refuses `preflight` with its error codes, so every
+   seed of the arm is refused with no train job and no attempt; `passed`,
+   `partial` and `skipped` launch. Off with `[preflight] enabled = false` or a
+   queued `preflight_skipped`;
+5. champion-0: a `control` seed waits while the bootstrap trial is live, and
+   is refused `champion_missing` when there is still no champion;
+6. the wall budget: `deadline`;
+7. a champion moved outside `blut exp`: `champion_external`;
+8. the budget: the projection (`budget::project`), then the `trial_started`
+   line appended under the ledger lock with `budget::reserve`; each GPU node's
+   hard timeout is lowered to its ceiling (`budget::node_ceiling`).
+
+**The ticket.** Every job is launched through `launch_trial_plan` with the
+spec's class (else `batch`, never the terminal's), its project and priority,
+an unlimited admission wait bounded by the deadline, not freezable, no
+supersede, no `after`, top-level, and run facts: intent `campaign`, the
+experiment, arm, trial, seed, seed index, role, purpose, attempt, config
+fingerprint, model node and track. A challenger's train job carries the
+early-stopping policy (`exp::stop::ChampionStop`) when the experiment declares
+the metric's direction and the champion has a curve; otherwise its
+`trial_started` says why it is off.
+
+**The classifier.** How a job ended, first match wins:
+
+| What | Outcome | Next |
+|---|---|---|
+| finished | `completed` | the eval phase; a train job registers its checkpoint (`aliases::on_train_end`) |
+| exit 75, `NotAdmitted`, a held `scheduler.lock` | `not_admitted`, no GPU time | not an attempt; ask again, after 30 s when the launch did not wait |
+| `HostConfigRefusal` | `trial_refused host_config` | exit 0 |
+| cancelled | `cancelled` | none |
+| the early-stopping decision is set | `early_stopped`, with the decision | none; its verdict is `reject (early_stopped)` |
+| non-finite loss | `diverged` | none |
+| an OOM of its own unit | `oom` | with `oom` in `retry.on` and a declared RAM need, again with RAM ×1.5; with no need, `failed` |
+| killed (137) with no OOM of its own | `preempted` | with `preempted` listed, again with the same needs |
+| checkpoint slot busy | `failed` | with `checkpoint_busy` listed, again |
+| transport | `lost` | with `host_lost` listed, again |
+| a node's hard timeout | `budget_exhausted` or `timed_out` (`budget::outcome_for_timeout`) | none |
+| a listed exit code | `failed` | again |
+| anything else | `failed` | none |
+
+A later driver retries a `lost`, `not_admitted`, `oom` or `preempted` end by
+the same rules; an exit-code or busy-checkpoint retry is decided by the driver
+that saw the job end.
+
+**Bookkeeping.** Each `trial_ended` carries GPU and wall time, the stop
+decision, the scorecard id (`recorded`, `existing`, or the earlier
+measurement a different one conflicts with), the findings of
+`diagnose::findings` and what `diagnose::measured` read. When the trial's
+phases are done:
+
+- a `champion_bootstrap` trial sets the first champion from its train job and
+  scorecard (`champion::bootstrap`); champion-0 gets no verdict. Before it
+  trains the experiment claims its model name, so the checkpoint can be
+  registered;
+- a `champion_rescore` trial repins the champion (`champion::repin`);
+- any other trial records its arm's verdict when the evidence is complete
+  (`verdict::record_if_complete`). The arm's last trial scores what a
+  config-level verdict lacks with `config_rescore` jobs, at most 2 rounds, and
+  then records `indeterminate` needing a stable eval code. A recorded verdict
+  goes to `champion::apply_policy`; a `StaleVerdict` scores the new champion
+  under the challenger's suite and records again, at most 3 rounds, then
+  `indeterminate` "champion moved";
+- a trial of the champion's own config records the verdicts other open arms
+  were waiting for (the champion's fifth seed, for example).
+
+**The chain.** A detached driver then starts the next approved queued trials
+while fewer than `max_parallel` (default 1) trials have a live job, round-robin
+across arms: lowest seed index first, arms in the order they were first
+queued; champion-0's control seeds wait for its bootstrap.
+
+**Exit.** 0 once an outcome or refusal is recorded, when another driver holds
+the trial and when it waits; non-zero only when nothing could be recorded, so
+systemd starts the unit again.
+
+**Recovery.** `blut queue recover` relaunches a job of an earlier boot whose
+directory holds `trial.json` as its trial's driver, in the trial's own unit,
+instead of `plan resume`: the driver stops what is left, records it lost and
+starts the next attempt.
 
 ### EX-sweep: sweeps
 
