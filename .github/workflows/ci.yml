@@ -34,6 +34,9 @@ concurrency:
 jobs:
   build-test-lint:
     name: build · test · clippy · fmt
+    # Split from `build-test-lint` on 2026-12-17: as one job it ran ~60 min
+    # and hit its timeout during the post-job cache save. The three jobs run in
+    # parallel; each keeps its own cache key so they do not overwrite each other.
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -78,8 +81,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          key: ${{ runner.os }}-cargo-core-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-core-
 
       # Charter enforcement (ADR 0034): the engine must not reimplement
       # delegated concerns (HTTP servers, GPU monitoring, plotting, log-agg,
@@ -111,6 +114,96 @@ jobs:
         working-directory: tools
         run: python3 -m unittest -v test_blender
 
+      - name: Rustdoc (deny broken public docs)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --all-features --no-deps
+
+      - name: Staged public package surface and tarballs
+        run: |
+          cargo package --locked --list > /tmp/blut-package.txt
+          ! grep -E '^(\.claude/|docker/|docs/|scripts/(k8s_kind|minio)_smoke\.sh)' /tmp/blut-package.txt
+          cargo publish --dry-run --locked --manifest-path crates/blut-types/Cargo.toml
+          cargo package --locked --list --manifest-path crates/blut-dsl/Cargo.toml > /tmp/blut-dsl-package.txt
+          # `cargo info <name>@<ver>` must be asked from OUTSIDE this workspace.
+          # Run inside it, cargo answers from the local PATH member and exits 0
+          # for a version that was never published, so the guards below always
+          # took their "already indexed" branch and ran `cargo package`, which
+          # then failed with "no matching package named `blut-types` found". A
+          # conditional that cannot take its false branch is not a guard.
+          indexed() { ( cd "$RUNNER_TEMP" && cargo info "$1" ) >/dev/null 2>&1; }
+          # The release train shares one version; read it from the manifest so
+          # a version bump cannot leave the guards asking about the old one.
+          ver=$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "blut") | .version')
+          test -n "$ver"
+          if indexed "blut-types@$ver" && indexed "blut-stats@$ver"; then
+            cargo package --locked
+          else
+            echo "::notice::blut tarball verification awaits blut-types $ver and blut-stats $ver indexing; rerun this exact SHA after publishing both"
+          fi
+          if indexed "blut@$ver"; then
+            cargo package --locked --manifest-path crates/blut-dsl/Cargo.toml
+          else
+            echo "::notice::blut-dsl tarball verification awaits blut $ver indexing; rerun this exact SHA after publishing blut"
+          fi
+
+      - name: In-tree public example smoke
+        run: cargo run --locked --example first_cookbook
+
+
+  engine-features:
+    name: engine · p2p + cloud features
+    # Split from `build-test-lint` on 2026-12-17: as one job it ran ~60 min
+    # and hit its timeout during the post-job cache save. The three jobs run in
+    # parallel; each keeps its own cache key so they do not overwrite each other.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+
+      # This job compiles EIGHT separate workspaces — the engine (three feature
+      # combinations, all targets) plus blut-dsl, blut-notify, blut-web,
+      # blut-web-ui on wasm32, blut-metrics, blut-semantic and blut-tui — each
+      # with its own `target/`. A hosted runner ships ~14 GiB free, and the run
+      # died partway through the wasm32 leg with "final link failed: No space
+      # left on device". That is a capacity failure, not a code failure, and it
+      # surfaces as a linker error deep in a dependency, which reads like a
+      # broken toolchain until you get to the last line.
+      #
+      # Reclaiming the preinstalled SDKs this repository never uses buys ~20 GiB
+      # for a few seconds of `rm`. Sizes are printed so a future squeeze is
+      # visible in the log rather than inferred.
+      - name: Reclaim runner disk
+        run: |
+          echo "before:"; df -h / | tail -1
+          sudo rm -rf /usr/local/lib/android \
+                      /usr/share/dotnet \
+                      /opt/ghc \
+                      /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost || true
+          echo "after:";  df -h / | tail -1
+
+      - name: Install MSRV toolchain (clippy + rustfmt)
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable action
+        with:
+          toolchain: 1.100.1
+          components: clippy, rustfmt
+
+      - name: Cache cargo registry + git + target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-features-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-features-
+
       # P2P distributed compute is off-by-default; without an explicit gate
       # the entire src/p2p tree (and the executor's #[cfg(feature = "p2p")]
       # dispatch path) never compiles in CI and rots silently.
@@ -139,6 +232,58 @@ jobs:
       # run the tests.
       - name: Clippy the combined feature union (cloud ⊇ p2p)
         run: cargo clippy --locked -p blut --features cloud --all-targets -- -D warnings
+
+  sidecars:
+    name: sidecar workspaces · build · lint · test
+    # Split from `build-test-lint` on 2026-12-17: as one job it ran ~60 min
+    # and hit its timeout during the post-job cache save. The three jobs run in
+    # parallel; each keeps its own cache key so they do not overwrite each other.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+        with:
+          persist-credentials: false
+
+      # This job compiles EIGHT separate workspaces — the engine (three feature
+      # combinations, all targets) plus blut-dsl, blut-notify, blut-web,
+      # blut-web-ui on wasm32, blut-metrics, blut-semantic and blut-tui — each
+      # with its own `target/`. A hosted runner ships ~14 GiB free, and the run
+      # died partway through the wasm32 leg with "final link failed: No space
+      # left on device". That is a capacity failure, not a code failure, and it
+      # surfaces as a linker error deep in a dependency, which reads like a
+      # broken toolchain until you get to the last line.
+      #
+      # Reclaiming the preinstalled SDKs this repository never uses buys ~20 GiB
+      # for a few seconds of `rm`. Sizes are printed so a future squeeze is
+      # visible in the log rather than inferred.
+      - name: Reclaim runner disk
+        run: |
+          echo "before:"; df -h / | tail -1
+          sudo rm -rf /usr/local/lib/android \
+                      /usr/share/dotnet \
+                      /opt/ghc \
+                      /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost || true
+          echo "after:";  df -h / | tail -1
+
+      - name: Install MSRV toolchain (clippy + rustfmt)
+        uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable action
+        with:
+          toolchain: 1.100.1
+          components: clippy, rustfmt
+
+      - name: Cache cargo registry + git + target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-sidecars-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-sidecars-
 
       # crates/blut-dsl is a STANDALONE workspace (path-deps on the engine).
       # It links `starlark` — and its `serde_json/arbitrary_precision` feature
@@ -257,43 +402,6 @@ jobs:
           else
             echo "crates/blut-store-s3 not present; nothing to check"
           fi
-
-      - name: Rustdoc (deny broken public docs)
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --workspace --all-features --no-deps
-
-      - name: Staged public package surface and tarballs
-        run: |
-          cargo package --locked --list > /tmp/blut-package.txt
-          ! grep -E '^(\.claude/|docker/|docs/|scripts/(k8s_kind|minio)_smoke\.sh)' /tmp/blut-package.txt
-          cargo publish --dry-run --locked --manifest-path crates/blut-types/Cargo.toml
-          cargo package --locked --list --manifest-path crates/blut-dsl/Cargo.toml > /tmp/blut-dsl-package.txt
-          # `cargo info <name>@<ver>` must be asked from OUTSIDE this workspace.
-          # Run inside it, cargo answers from the local PATH member and exits 0
-          # for a version that was never published, so the guards below always
-          # took their "already indexed" branch and ran `cargo package`, which
-          # then failed with "no matching package named `blut-types` found". A
-          # conditional that cannot take its false branch is not a guard.
-          indexed() { ( cd "$RUNNER_TEMP" && cargo info "$1" ) >/dev/null 2>&1; }
-          # The release train shares one version; read it from the manifest so
-          # a version bump cannot leave the guards asking about the old one.
-          ver=$(cargo metadata --locked --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "blut") | .version')
-          test -n "$ver"
-          if indexed "blut-types@$ver" && indexed "blut-stats@$ver"; then
-            cargo package --locked
-          else
-            echo "::notice::blut tarball verification awaits blut-types $ver and blut-stats $ver indexing; rerun this exact SHA after publishing both"
-          fi
-          if indexed "blut@$ver"; then
-            cargo package --locked --manifest-path crates/blut-dsl/Cargo.toml
-          else
-            echo "::notice::blut-dsl tarball verification awaits blut $ver indexing; rerun this exact SHA after publishing blut"
-          fi
-
-      - name: In-tree public example smoke
-        run: cargo run --locked --example first_cookbook
 
   sdk-parity:
     name: blut-sdk parity gate (ADR 0111)
