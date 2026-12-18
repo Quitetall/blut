@@ -1,0 +1,40 @@
+{
+  "queued": [
+    "digits.wide.s0",
+    "digits.wide.s1"
+  ],
+  "refused": [
+    [
+      "digits.deep.s0",
+      {
+        "budget": {
+          "projected_gpu_ms": 7200000,
+          "remaining_gpu_ms": 3600000
+        }
+      }
+    ],
+    [
+      "digits.deep.s1",
+      "not_comparable"
+    ],
+    [
+      "digits.slow.s0",
+      {
+        "preflight": {
+          "codes": [
+            "import_error"
+          ]
+        }
+      }
+    ]
+  ],
+  "awaiting_approval": [
+    "digits.wide.s2"
+  ],
+  "skipped_done": [
+    "digits.conv.s0"
+  ],
+  "skipped_live": [
+    "digits.conv.s1"
+  ]
+}

@@ -1505,6 +1505,20 @@ W&B and Trackio sinks for `blut-track`, through an embedded Python bridge
 
 ### EX-sdk-exp
 
+`blut_sdk.Experiment` (Python, stdlib only, preview): a client that runs
+`blut exp … --json` and returns its JSON (docs/EXPERIMENTS.md §9).
+
+| Item | Role |
+|---|---|
+| `Experiment(name, binary=None, dir=None, *, tenant=None, timeout=300.0)` | The binary is the argument, else `$BLUT_BIN`, else `blut`. `dir` goes to `exp arm …` as `--dir`, and to the other verbs as `BLUT_EXP_DIR` (its parent) when the folder is named after the experiment |
+| `arm_new(arm, *, hypothesis, …, dry_run=False) -> dict` | `exp arm new --json`: `blut.arm-new/v1` |
+| `submit(arms, *, seeds, rerun, reason, no_preflight, foreground) -> dict` | `exp submit --no-follow --json`: the `SubmitReport` |
+| `board(*, all_revisions=False) -> dict` | `exp board --json`: `blut.exp-board/v1` |
+| `wait(arms=None, *, timeout=3600.0, interval=5.0) -> dict` | Polls `board` until no watched trial is in `UNFINISHED_TRIAL_STATES` |
+| `verdict(arm, *, recompute=False) -> dict` | `exp verdict --json`: `blut.exp-verdict/v1` with `headline` |
+| `use(arm=None, *, seed=None) -> dict` | `exp use --json` |
+| `ExperimentError`, `NotComparable` (exit 3), `SubmitRefused` (exit 1), `WaitTimeout` | The errors; each keeps `argv`, `returncode`, `stdout`, `stderr` and the JSON printed |
+
 ### CF-manifest
 
 The cookbook format v0.1 (docs/COOKBOOK_FORMAT.md). Pure functions over files: nothing here starts a process.

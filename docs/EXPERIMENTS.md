@@ -2538,7 +2538,35 @@ is not linked to one.
 
 ### EX-sdk-exp: SDK experiments
 
-To be written by EX-sdk-exp.
+`blut_sdk.Experiment(name, binary=None, dir=None, *, tenant=None, timeout=300)`
+is a client of `blut exp`, standard library only (`dependencies = []`). Each
+method runs one `<binary> exp … --json` command, with an argv list and a
+timeout and never a shell, and returns the JSON it printed. It re-implements no
+merge, statistics or ledger logic. The binary is the argument, else `$BLUT_BIN`,
+else `blut`; a cookbook binary works the same way.
+
+| Method | Command | Returns or raises |
+|---|---|---|
+| `arm_new(arm, *, hypothesis, from_, set, overrides, seeds, tags, author, agent, control, revive, script, command, resolve, dry_run, no_gpu, run_secs, no_preflight)` | `exp arm new` (`command` after `--`) | `blut.arm-new/v1`, whose `resolved` is `blut.arm-resolved/v1`; preflight lines printed after it under `_preflight_output` |
+| `submit(arms, *, seeds, rerun, reason, no_preflight, foreground)` | `exp submit … --no-follow` | the `SubmitReport`; exit 1 with refused trials raises `SubmitRefused` carrying it |
+| `board(*, all_revisions)` | `exp board` | `blut.exp-board/v1` |
+| `wait(arms=None, *, timeout=3600, interval=5)` | `exp board`, repeated | the board once no watched trial is `awaiting_approval`, `queued`, `held`, `paused`, `running` or `scoring`; `WaitTimeout` (last board, unfinished trials) after `timeout`; an arm not on the board raises at once |
+| `verdict(arm, *, recompute)` | `exp verdict` | `blut.exp-verdict/v1` with `headline`; exit 3 raises `NotComparable` carrying the verdict |
+| `use(arm=None, *, seed)` | `exp use` | how to use the arm's or the champion's model |
+
+Any other non-zero exit raises `ExperimentError` with the argv, exit code,
+stdout, stderr and any JSON printed first. `dir` is passed as `--dir` to
+`exp arm …`; the other verbs get `BLUT_EXP_DIR` set to its parent when the
+folder is named after the experiment (§4). `tenant` is passed as `--tenant`.
+
+**Parity.** `sdk/tests/test_experiment.py` runs every method against a fake
+`blut` (`sdk/tests/fixtures/fake_blut`) whose answers are verbatim copies of
+`tests/fixtures/exp_arms/new_dry_run_v1.json`, `tests/goldens/exp_submit_report_v1.json`,
+`tests/goldens/exp_verdict_v1.json` and `tests/fixtures/exp/board.json`.
+`tests/exp_sdk_goldens.rs` pins the submit report's JSON, and `python -m
+blut_sdk.tests.parity` checks, from a checkout, that each copy equals its engine
+golden byte for byte; a test plants a change in a copy of each golden and
+requires the check to fail.
 
 ### CF-manifest: the manifest
 

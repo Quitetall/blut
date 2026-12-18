@@ -96,6 +96,47 @@ run.cancel()
 declare` — compiling without `--run` *is* the dry run, and passing `--dry-run`
 there is an unexpected-argument error (that flag belongs to `recipe run`).
 
+## Experiments
+
+`blut_sdk.Experiment` drives `blut exp` (docs/EXPERIMENTS.md): make an arm,
+queue its trials, wait for them and read the verdict against the champion.
+
+```python
+from blut_sdk import Experiment, NotComparable
+
+exp = Experiment("digits")                      # binary: argument, $BLUT_BIN, else "blut"
+exp.arm_new("wide", hypothesis="a wider layer learns more", set={"width": 8})
+exp.submit(["wide"])                            # queue and start the trials
+exp.wait(["wide"], timeout=6 * 3600)            # poll `exp board --json`
+try:
+    print(exp.verdict("wide")["headline"]["line"])
+except NotComparable as err:                    # `exp verdict` exited 3
+    print("not comparable:", err.stderr)
+print(exp.use("wide")["model_uri"])
+```
+
+Each method runs one `blut exp … --json` command and returns its JSON as plain
+dicts: `arm_new` the `blut.arm-new/v1` report (`dry_run=True` writes
+nothing), `submit` the submit report, `board` and `wait` the
+`blut.exp-board/v1` board, `verdict` the `blut.exp-verdict/v1` verdict with its
+headline, `use` how to load the model. The SDK merges no configs, computes no
+statistics and reads no ledger; it reports what the engine printed.
+
+- Commands run with an argv list and a timeout (`timeout=`, 300 s by default),
+  never through a shell.
+- Errors are `ExperimentError` (with `argv`, `returncode`, `stdout`, `stderr`
+  and any JSON printed first). `NotComparable` (exit 3) carries the verdict,
+  `SubmitRefused` (exit 1 with refused trials) the report, and `WaitTimeout`
+  the last board and the trials still unfinished.
+- `wait` returns when no watched trial is `queued`, `held`, `running`,
+  `scoring`, `paused` or `awaiting_approval`; the last two need a person.
+- `dir` is the spec folder: passed as `--dir` to `exp arm …`, and as
+  `BLUT_EXP_DIR` (its parent) to the other verbs when the folder is named after
+  the experiment. `tenant=` is passed as `--tenant`.
+
+The tests run against a fake `blut` (`tests/fixtures/fake_blut`) whose answers
+are copies of the engine's goldens, and the parity gate checks the copies.
+
 ## The parity gate
 
 ADR 0111's acceptance gate ships with the package:
