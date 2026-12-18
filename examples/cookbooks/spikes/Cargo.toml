@@ -1,0 +1,10 @@
+[package]
+name = "spikes"
+version = "0.1.0"
+edition = "2024"
+description = "Threshold-crossing detector for one-channel signals"
+license = "Apache-2.0"
+
+[dependencies]
+
+[workspace]

@@ -334,6 +334,15 @@ fn compile(args: TrainArgs) -> Plan<(), MyBackend> {
 blut::cli::run(registry()).await
 ```
 
+A cookbook does not have to link BLUT. An ordinary library or program in any
+language, plus one file, `blut-cookbook.toml`, is one too: its nodes run as
+separate processes, from a plain shell as well as inside BLUT
+([cookbook format v0.1](docs/COOKBOOK_FORMAT.md)).
+[`examples/cookbooks`](examples/cookbooks) holds two complete ones, a Python
+library and a Rust program, and [your first experiment](docs/FIRST_EXPERIMENT.md)
+takes a plain training script to a verdict. The `blut cookbook` and `blut exp`
+commands are hidden until 0.4 is released.
+
 Cookbooks may also expose an arbitrary custom TUI. `CookbookTui` only tells the
 engine how to discover and launch it; it does not replace Ratatui or prescribe a
 widget toolkit, event loop, layout, or component model. A cookbook can ship a
