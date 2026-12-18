@@ -11,10 +11,12 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 try:
@@ -518,6 +520,54 @@ class RunShDryRun(unittest.TestCase):
             self.assertFalse(os.path.exists(env["BLUT_RESP_SHIM_LOG"]))
         self.assertEqual(done.returncode, 2)
         self.assertIn("unknown phase 'Z'", done.stderr)
+
+
+class NowMs(unittest.TestCase):
+    """run.sh's phase times are the wall clock in ms, whatever `date` prints."""
+
+    def test_now_ms_is_the_wall_clock_without_date(self):
+        # uutils date (Ubuntu 26.04) prints %3N without its leading zeros, so
+        # x.024 s read as x.240 and a phase could end before it began. A `date`
+        # that lies proves run.sh no longer asks it.
+        with open(os.path.join(SCRIPTS, "run.sh"), encoding="utf-8") as f:
+            defs = [line for line in f if line.startswith("now_ms()")]
+        self.assertEqual(len(defs), 1, defs)
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = os.path.join(tmp, "bin")
+            os.makedirs(bindir)
+            date = os.path.join(bindir, "date")
+            with open(date, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho 1\n")
+            os.chmod(date, 0o755)
+            env = dict(os.environ, PATH=f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+            script = defs[0] + "for _ in $(seq 20); do now_ms; done\n"
+            before = int(time.time() * 1000)
+            done = subprocess.run(
+                ["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30, check=True
+            )
+            after = int(time.time() * 1000)
+        stamps = [int(x) for x in done.stdout.split()]
+        self.assertEqual(len(stamps), 20, done.stdout)
+        self.assertEqual(stamps, sorted(stamps))
+        for ms in stamps:
+            self.assertTrue(before <= ms <= after, (before, ms, after))
+
+    def test_no_script_asks_date_for_sub_second_digits(self):
+        # Every %N use in a shell script is the same uutils bug waiting to happen.
+        root = os.path.join(HERE, "..")
+        offenders = []
+        for top in ("scripts", "tools", ".github"):
+            for dirpath, _, files in os.walk(os.path.join(root, top)):
+                for name in files:
+                    if not name.endswith((".sh", ".yml", ".yaml")):
+                        continue
+                    path = os.path.join(dirpath, name)
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        for n, line in enumerate(f, 1):
+                            code = line.split("#", 1)[0]
+                            if "date" in code and re.search(r"%[0-9]*N", code):
+                                offenders.append(f"{os.path.relpath(path, root)}:{n}: {line.strip()}")
+        self.assertEqual(offenders, [])
 
 
 if __name__ == "__main__":
