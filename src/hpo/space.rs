@@ -310,6 +310,13 @@ impl SearchSpace {
         Ok((name.to_string(), dist))
     }
 
+    /// The dotted argument path of every dimension, in the deterministic
+    /// order [`sample`](Self::sample) draws them. `exp arm sweep` checks each
+    /// against the recipe's schema before it samples anything.
+    pub fn dim_paths(&self) -> Vec<&str> {
+        self.dims.keys().map(String::as_str).collect()
+    }
+
     /// Draw one overlay (in deterministic dim order).
     pub fn sample(&self, rng: &mut impl Rng) -> Overlay {
         self.dims
@@ -323,6 +330,13 @@ impl SearchSpace {
 /// nested path, creating intermediate objects as needed. A non-object blocking
 /// an intermediate path is overwritten with an object (the overlay wins — it is
 /// the operator's explicit per-trial choice).
+///
+/// This merge is lenient: it checks no path against a schema and overwrites
+/// whatever blocks one. `blut hpo run` relies on that. The arms a sweep makes
+/// (`exp arm sweep`, `crate::exp::generate`) never come through here: their
+/// overlay becomes the arm's `[set]` and goes through the strict
+/// `config::overlay::apply_arm`, which refuses unknown, trial, fixed and
+/// locked paths.
 pub fn apply_overlay(base: &mut Value, overlay: &Overlay) {
     for (path, val) in overlay {
         insert_path(base, path, val.clone());
