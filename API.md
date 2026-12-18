@@ -1311,6 +1311,13 @@ arm's unverified checkpoint when the experiment's `use_policy` says so.
 
 ### EX-stop
 
+| Item | Role |
+|---|---|
+| `exp::stop::ReferenceCurve::{from_jobs, from_series, at, seeds, is_empty}` | The champion config's training curve of one metric from the lineage store, by budget key; at budget `b` each seed's last point at or before `b`, within one reporting interval |
+| `exp::stop::ChampionStop::{new, decision_cell}` | The `ControlPolicy` that stops a challenger's train nodes behind the curve by the margin, percentile or ASHA rule; the metric's `Direction` is passed in |
+| `exp::stop::DecisionCell::{new, get}` | The `StopDecision` the policy wrote, read by the driver to tell an early stop from another prune |
+| `exp::stop::disabled_reason` | Why early stopping is off for a trial that asked for it: no champion curve, a changed invariant key, a model stage that reports no steps |
+
 ### EX-score
 
 | Item | Role |
