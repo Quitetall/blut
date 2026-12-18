@@ -177,7 +177,9 @@ override_set=0
 drained=0
 phase_name="" phase_kind="" phase_gate=true phase_start=0 phase_flips="" phase_aborted=""
 
-now_ms() { date +%s%3N; }
+# Bash's own clock, not `date +%s%3N`: uutils date (Ubuntu 26.04's) prints
+# %3N without its leading zeros, so 12:00:00.024 read as .240.
+now_ms() { local t=${EPOCHREALTIME/[.,]/}; echo "${t%???}"; }
 
 phase_begin() {
   phase_name=$1 phase_kind=$2 phase_gate=$3 phase_start=$(now_ms) phase_flips="" phase_aborted=""

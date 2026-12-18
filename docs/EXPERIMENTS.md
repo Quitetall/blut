@@ -2263,7 +2263,80 @@ starts the next attempt.
 
 ### EX-sweep: sweeps
 
-To be written by EX-sweep.
+`exp::generate` turns the HPO samplers into a generator of arms; `blut exp arm
+sweep` and `blut exp arm import` (hidden) are its verbs. A sweep writes arm files
+only: each arm is registered, trained and judged like any other, by `exp submit`
+and `exp verdict`.
+
+```text
+blut exp arm sweep <exp> --hypothesis WHY
+    (--sweep k=a,b ... | [--space FILE] [--param NAME=FN(...)] ... [--algo ALGO] [--levels N])
+    [--n N] [--seed S] [--objective METRIC] [--prefix P] [--from REF] [--dry-run] [--json]
+blut exp arm import <exp> <arm> --hpo JOB[:TRIAL] --hypothesis WHY [--from REF] [--dry-run] [--json]
+```
+
+**The space.** `--sweep` axes are Hydra's (`k=a,b`, `k=range(0,8,2)`) and every
+combination is a point, in `config::hydra::expand_simple_sweeps` order. Values are
+typed as `arm new --set` types them: text for a string argument, else read as an
+override value. `--space` (a `dims:` YAML file, found here or in the spec
+directory, conventionally `spaces/*.yaml`) and `--param` (later wins) give a
+search space for a sampler: `random` (the default), `grid` (`--levels` points per
+continuous dimension, default 3), `tpe`, `gp` or `mvtpe`. The schedulers `asha`,
+`median`, `percentile`, `pbt` and `surrogate` stop trials of a running search and
+propose nothing, so they are refused.
+
+**Refusals before anything is drawn** (exit 2, nothing written):
+
+- an experiment with a script target, or a script parent: sweeps over a
+  script's arguments are not in 0.4;
+- a dimension path the recipe's schema does not declare (with a did-you-mean),
+  an open path unless `[arms] allow_open_paths`, and a path under a trial,
+  `fixed` or `locked` key (`SearchSpace::dim_paths`, `schema_path_status`);
+- `--objective` that is not a metric of the experiment (default: the first
+  target; its direction tells the sampler which way is better);
+- a sweep past the cap (below).
+
+**Drawing.** Each draw becomes an arm whose `[set]` is the draw, resolved through
+`config::overlay::apply_arm`, the strict overlay every arm uses (the HPO runner's
+`apply_overlay` is lenient and is not used). Every candidate is resolved before
+any file is written. A draw whose config is already an arm (registered or a
+file), the parent's, or earlier in the batch is skipped as `duplicate`, like
+`StudyLedger::propose`; one whose config was killed or rejected is skipped as
+`killed`. A draw the recipe refuses makes no arm; when no draw resolves, the
+sweep fails with every reason. A grid makes every new point (or `--n` of them);
+a sampler makes `--n` (default 1), trying 64 draws per arm before it settles for
+fewer and says so. So a grid run again makes nothing new.
+
+**History.** Model-based samplers learn from `TrialResult { overlay, objective }`
+of the registered arms generated from the same space (`space_sha`, SHA-256 of
+the space's canonical JSON) on the same parent config (the parent fingerprint):
+the overlay is the arm's resolved arguments at the space's paths, the objective
+the mean of the metric over its scored seeds (the newest scorecard of each
+seed). Arms without a scored seed are left out.
+
+**Seeds, names and records.** The sampler's seed is SHA-256 of `--seed`, the
+space and the number of generated arms before the sweep (masked to `i64::MAX`),
+so a sweep is reproducible in a fresh process and the next sweep draws anew.
+Names are `<prefix>-<n>` (`sweep-<n>` by default) and continue after the highest
+`n` any arm or file has. Every arm records `[generator]`: `algo`, `space_sha`,
+`seed`, `index`, `batch_id` (from the experiment, space, seed and arm count),
+`batch_size` and `history_digest`. `batch_size` is for information only.
+
+**The family and the cap.** A generated arm is tested at family size
+`[arms].max_generated` under `generated_family = "cap"` (the default; EX-score
+reads `ArmCreated.generator`), whether it came from one sweep of 16 or from 16
+sweeps of one. The cap counts every generated arm of the experiment, registered
+or a file, killed or not, and a sweep that would pass it is refused before
+anything is drawn (`--n`) or before anything is written (a grid). The sweep
+prints the effective alpha, `alpha / max_looks / max_generated`.
+
+**Import.** `exp arm import` makes one arm from a trial of a `blut hpo run` job:
+the trial's overlay (the best completed trial when `:TRIAL` is left out) as
+`[set]` on `--from` (default `@champion`). The job must have searched the
+experiment's recipe. It is an ordinary arm, checked like `arm new`'s, tagged
+`hpo-<job>-<trial>`, with no `[generator]`: the job's trials are not part of the
+experiment's family. `arm new --from job:<id>:<trial>` starts from the trial's
+whole config instead.
 
 ### EX-sinks-core: tracker sidecar
 

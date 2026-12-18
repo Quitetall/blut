@@ -1454,6 +1454,15 @@ CONTRACT.md §9 lines under BLUT and writes the §11 records standalone
 
 ### EX-sweep
 
+| Item | Role |
+|---|---|
+| `exp::generate::{plan, write, Sweep, Skipped}` | `arm sweep` as a library: every candidate resolved through the strict overlay before anything is written; `Sweep::report` is the `--json` output (`blut.arm-sweep/v1`) |
+| `exp::generate::{SweepRequest, SweepSource, Algo}` | What a sweep draws from: Hydra axes, or a `SearchSpace` and `random`, `grid`, `tpe`, `gp` or `mvtpe` (`Algo::parse` refuses the schedulers) |
+| `exp::generate::{import, ImportRequest}` | `arm import`: one arm from a trial of an HPO job |
+| `exp::generate::{derive_seed, SWEEP_REPORT_SCHEMA, DEFAULT_PREFIX, DEFAULT_GRID_LEVELS, SCRIPT_REFUSAL, SCHEDULERS}` | The sampler's seed from `--seed`, the space and the arms generated before; the defaults and refusals |
+| `hpo::space::SearchSpace::dim_paths` | The dimensions' argument paths, in sampling order |
+| `blut exp arm sweep|import` (hidden) | The verbs; exit 0, or 2 for a refused space, algorithm, path, cap or arm |
+
 ### EX-sinks-core
 
 The tracker sidecar `crates/blut-track` (standalone, not published) and the
