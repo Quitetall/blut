@@ -551,7 +551,7 @@ pub(super) fn draw_jobs(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     let block = Block::default()
         .title(Span::styled(
             format!(
-                " jobs ({}) — ↑↓ select, c cancel, r refresh ",
+                " jobs ({}) — ↑↓ select, x cancel, r refresh ",
                 app.jobs.len()
             ),
             theme::title(),
@@ -1275,13 +1275,13 @@ pub(super) fn truncate(s: &str, max: usize) -> String {
 pub(super) fn draw_status(f: &mut Frame<'_>, area: Rect, app: &App) {
     let base = match app.view {
         View::Console => {
-            "q quit • r refresh • 0–7 tabs (…/Cache/Recipes/Build) • c open a cookbook TUI • Q queue • E experiments"
+            "q quit • r refresh • 0–7 tabs (…/Cache/Recipes/Build) • c open a cookbook TUI • J/L/Y/H/B/C/G/I/A/M/P/X views • Q queue • E experiments"
         }
         View::Cockpit => {
-            "q quit • ↑↓ select • Enter log • r refresh • c cancel • R recipe • J/L/Y/H/B/C/G/I/A/M/P/X/Q views • E experiments"
+            "q quit • ↑↓ select • Enter log • r refresh • x cancel (y confirms) • R recipe • J/L/Y/H/B/C/G/I/A/M/P/X/Q views • E experiments"
         }
-        View::Jobs => "↑↓ select • Enter log • c cancel • r refresh • b back • q quit",
-        View::Log => "↑↓ select job • c cancel • r refresh • b back • q quit",
+        View::Jobs => "↑↓ select • Enter log • x cancel (y confirms) • r refresh • b back • q quit",
+        View::Log => "↑↓ select job • x cancel (y confirms) • r refresh • b back • q quit",
         View::System => "r refresh • b back • q quit",
         View::History | View::Leaderboard => {
             "↑↓ move • m mark • Enter DAG • r refresh • b back • q quit"
@@ -1292,7 +1292,7 @@ pub(super) fn draw_status(f: &mut Frame<'_>, area: Rect, app: &App) {
         View::Catalog => "↑↓ move • b back • q quit",
         View::Reset => "↑↓ move • Enter confirm (2×) • b back • q quit",
         View::Queue => {
-            "↑↓ select • p pause • u unpause • c cancel (y confirms) • a all • r refresh • b back • q quit"
+            "↑↓ select • p pause • u unpause • x cancel (y confirms) • a all • r refresh • b back • q quit"
         }
         View::Experiments => app.exp.hint(),
     };

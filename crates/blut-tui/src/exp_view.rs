@@ -493,7 +493,20 @@ impl Detail {
     }
 }
 
-/// The Experiments view's state, held by the App.
+/// Where the operator is in the Experiments view: a refresh read for one
+/// place is dropped once they have moved to another.
+pub(crate) type Nav = (
+    Level,
+    Option<(String, String)>,
+    usize,
+    usize,
+    Option<(String, Option<String>, bool)>,
+    Option<View>,
+);
+
+/// The Experiments view's state, held by the App. Clone: a refresh reads
+/// into a copy off the UI thread.
+#[derive(Clone)]
 pub(crate) struct ExpView {
     pub(crate) level: Level,
     pub(crate) list: ListModel,
@@ -514,6 +527,21 @@ pub(crate) struct ExpView {
 }
 
 impl ExpView {
+    /// Where the operator is: level, experiment, cursors, arm and its
+    /// display options, and the view `L`/`G`/`M` opened.
+    pub(crate) fn nav(&self) -> Nav {
+        (
+            self.level,
+            self.open.clone(),
+            self.list_cursor,
+            self.board_cursor,
+            self.detail
+                .as_ref()
+                .map(|d| (d.arm.clone(), d.metric.clone(), d.mean)),
+            self.jumped,
+        )
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             level: Level::List,
