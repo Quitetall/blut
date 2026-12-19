@@ -463,7 +463,9 @@ impl WorkerAdmission {
                     retry_after: interval,
                 }
             }
-            Ok((HostVerdict::Refuse(message), _)) => WorkerVerdict::Refused(message),
+            Ok((HostVerdict::Refuse(message) | HostVerdict::Cancel(message), _)) => {
+                WorkerVerdict::Refused(message)
+            }
             Err(e) => WorkerVerdict::Refused(format!("host admission: {e}")),
         }
     }

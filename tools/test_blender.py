@@ -68,8 +68,7 @@ GOOD = {
         "units_seen": ["blut-cmd-blender-a-1-1.service"], "ledger": GOOD_LEDGER,
     },
     "contention": {
-        "submitters": [sub("s0"), sub("s1", outcome="refused", exit=75), sub("s2", outcome="superseded", exit=130),
-                        sub("s3", outcome="superseded_refused", exit=1)],
+        "submitters": [sub("s0"), sub("s1", outcome="refused", exit=75), sub("s2", outcome="superseded", exit=130)],
         "lock_wait_p99_ms": 3.0, "lock_wait_max_ms": 40.0, "order_violations": [],
         "ledger": dict(GOOD_LEDGER, events=[{"event": "admit", "job_id": "job-s0", "at_ms": 1}]),
     },
