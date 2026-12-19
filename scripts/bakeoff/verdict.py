@@ -355,17 +355,34 @@ def correctness(crit: dict, wruns: list, bruns: list) -> dict:
 
 
 def supersede(crit: dict, bruns: list) -> dict:
-    victims = [(run["rep"], r) for run in bruns for r in run["jobs"] if r.get("victim_of")]
+    # A victim counts only when it was still queued or running at the moment
+    # its superseding push was submitted. One that had already ended had
+    # nothing left to cancel, so it says nothing about supersede (the 2026-12-19
+    # ci4 run: a warm a1 ended 116 s before a2 existed).
+    victims, early = [], 0
+    for run in bruns:
+        submitted = {r["sub"]: r.get("submit_unix_ms") for r in run["jobs"]}
+        for r in run["jobs"]:
+            if not r.get("victim_of"):
+                continue
+            later = submitted.get(r["victim_of"])
+            if later is not None and r.get("end_unix_ms") is not None and r["end_unix_ms"] <= later:
+                early += 1
+                continue
+            victims.append((run["rep"], r))
     if not victims or not crit["supersede"]["required"]:
-        return {"verdict": SAME, "why": "not exercised by this schedule", "failed": []}
+        why = "not exercised by this schedule"
+        if early:
+            why = f"not exercised: {early} victim(s) ended before their superseding push was submitted"
+        return {"verdict": SAME, "why": why, "failed": [], "ended_before_push": early}
     failed = [
         {"rep": rep, "sub": r["sub"], "exit": r["exit"], "start_unix_ms": r.get("start_unix_ms")}
         for rep, r in victims
         if r.get("start_unix_ms") is not None and r["exit"] == 0
     ]
     if failed:
-        return {"verdict": WORSE, "why": f"{len(failed)} superseded job(s) ran to success under blut", "failed": failed}
-    return {"verdict": SAME, "why": f"all {len(victims)} superseded job(s) were cancelled or never started", "failed": []}
+        return {"verdict": WORSE, "why": f"{len(failed)} superseded job(s) ran to success under blut", "failed": failed, "ended_before_push": early}
+    return {"verdict": SAME, "why": f"all {len(victims)} superseded job(s) were cancelled or never started", "failed": [], "ended_before_push": early}
 
 
 def size_bytes(text):
