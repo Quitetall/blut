@@ -8,9 +8,10 @@
 //! imports, the other submodules' items, and the mod.rs helpers)
 //! resolves exactly as it did inline.
 
-/// ADR 0133 floor policy (fail-LOUD): an entirely undeclared plan bills the
-/// 2 GiB compatibility floor and SAYS SO on every launch — implement
-/// `Stage::resource_envelope` for real admission. `BLUT_STRICT_DECLARATIONS=1`
+/// ADR 0133 floor policy: an entirely undeclared plan bills the 2 GiB
+/// compatibility floor, which a debug notice (`--verbose`) names — implement
+/// `Stage::resource_envelope` for real admission. A shell command declares
+/// none, so the notice is not shown by default. `BLUT_STRICT_DECLARATIONS=1`
 /// is the operator strict mode: refuse instead of floor.
 pub(super) fn footprint_or_floor(
     declared_fp: Option<crate::broker::Footprint>,
@@ -25,10 +26,9 @@ pub(super) fn footprint_or_floor(
                      — implement Stage::resource_envelope (ADR 0133)"
                 );
             }
-            eprintln!(
-                "warning: no stage in '{name}' declares a resource envelope — billing the \
-                 2G compatibility floor. Implement Stage::resource_envelope (ADR 0133) for \
-                 real admission."
+            tracing::debug!(
+                "no stage in '{name}' declares a resource envelope; admission bills the 2G \
+                 compatibility floor (Stage::resource_envelope declares one)"
             );
             Ok(crate::broker::Footprint {
                 ram_bytes: 2 * 1024 * 1024 * 1024,

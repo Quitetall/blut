@@ -1,11 +1,11 @@
 BLUT — typed-DAG orchestrator for local ML training.
 
-Usage: blut [COMMAND]
+Usage: blut [OPTIONS] [COMMAND]
 
 Commands:
   jobs        List training jobs (running + completed)
   cancel      SIGTERM a running training job
-  log         Print rendered training log for a job
+  log         Print a job's output: its trainer progress, or what its stages wrote to stdout and stderr
   runs        Compare a recipe's two newest runs and resolve `run://<recipe>/<run>` handles. Two runs by job id: `blut compare`
   lineage     Query the lineage index: per-job view, reproducibility trace, reindex
   ledger      The append-only run ledger: list, promote, collect, verify
@@ -41,7 +41,8 @@ Commands:
   help        Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help     Print help
+  -v, --verbose  Also print BLUT's debug notices on stderr (`RUST_LOG` overrides)
+  -h, --help     Print help (see more with '--help')
   -V, --version  Print version
 
 Commands by task:

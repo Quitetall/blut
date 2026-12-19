@@ -206,7 +206,7 @@ impl ContainedChild {
                 return Err(e);
             }
         };
-        tracing::info!(
+        tracing::debug!(
             "containment: {unit} attached to {} (pid {})",
             backend.kind(),
             child
@@ -522,12 +522,12 @@ impl ContainedChild {
             );
         }
         match self.peak {
-            Some(peak) => tracing::info!(
+            Some(peak) => tracing::debug!(
                 "containment: {} exited; peak memory {peak} bytes ({})",
                 self.unit,
                 self.kind()
             ),
-            None => tracing::info!(
+            None => tracing::debug!(
                 "containment: {} exited; no peak measured ({})",
                 self.unit,
                 self.kind()

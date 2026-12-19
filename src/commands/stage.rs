@@ -51,7 +51,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -388,16 +388,31 @@ fn dir_size(path: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
-/// Whether command output is copied to this process's own stdout and stderr
-/// ([`attach_output`]).
-static ATTACH: AtomicBool = AtomicBool::new(false);
+/// Where command output is copied besides its logs ([`attach_output`]):
+/// [`ATTACH_OFF`], [`ATTACH_SAME`] or [`ATTACH_TO_STDERR`].
+static ATTACH: AtomicU8 = AtomicU8::new(ATTACH_OFF);
+
+/// Command output goes to its logs only.
+const ATTACH_OFF: u8 = 0;
+/// Each stream is copied to this process's stream of the same name.
+const ATTACH_SAME: u8 = 1;
+/// Both streams are copied to this process's stderr, so its stdout stays
+/// free for a machine-readable result (`blut run --json`).
+const ATTACH_TO_STDERR: u8 = 2;
 
 /// Copy the output of every command this process runs to its own stdout and
-/// stderr, as well as to the logs, until the guard drops (`blut run
-/// --attach`). Process-wide: the CLI process that sets it runs one plan. The
+/// stderr, as well as to the logs, until the guard drops (`blut run` in the
+/// foreground). Process-wide: the CLI process that sets it runs one plan. The
 /// command's stdin stays closed.
 pub(crate) fn attach_output() -> AttachGuard {
-    ATTACH.store(true, Ordering::SeqCst);
+    ATTACH.store(ATTACH_SAME, Ordering::SeqCst);
+    AttachGuard(())
+}
+
+/// [`attach_output`], with both of the command's streams copied to this
+/// process's stderr (`blut run --json`, whose stdout carries the result).
+pub(crate) fn attach_output_to_stderr() -> AttachGuard {
+    ATTACH.store(ATTACH_TO_STDERR, Ordering::SeqCst);
     AttachGuard(())
 }
 
@@ -407,7 +422,7 @@ pub(crate) struct AttachGuard(());
 
 impl Drop for AttachGuard {
     fn drop(&mut self) {
-        ATTACH.store(false, Ordering::SeqCst);
+        ATTACH.store(ATTACH_OFF, Ordering::SeqCst);
     }
 }
 
@@ -481,18 +496,19 @@ impl StreamLog {
     }
 }
 
-/// Copy `bytes` to this process's own `stream` (`--attach`) while `copying`.
-/// A caller that stopped reading ends the copy, not the command.
-fn tee(stream: Stream, bytes: &[u8], copying: &mut bool) {
+/// Copy `bytes` to this process's own stream while `copying`: the stream of
+/// the same name, or stderr for both when `to_stderr`. A caller that stopped
+/// reading ends the copy, not the command.
+fn tee(stream: Stream, bytes: &[u8], copying: &mut bool, to_stderr: bool) {
     if !*copying {
         return;
     }
     let written = match stream {
-        Stream::Stdout => {
+        Stream::Stdout if !to_stderr => {
             let mut out = std::io::stdout().lock();
             out.write_all(bytes).and_then(|()| out.flush())
         }
-        Stream::Stderr => {
+        Stream::Stdout | Stream::Stderr => {
             let mut err = std::io::stderr().lock();
             err.write_all(bytes).and_then(|()| err.flush())
         }
@@ -503,10 +519,12 @@ fn tee(stream: Stream, bytes: &[u8], copying: &mut bool) {
 /// Where the bytes of one of the command's streams go: its log, and this
 /// process's own stream when attached.
 fn raw_sink(stream: Stream, mut log: StreamLog) -> impl FnMut(&[u8]) + Send + 'static {
-    let mut copying = ATTACH.load(Ordering::SeqCst);
+    let mode = ATTACH.load(Ordering::SeqCst);
+    let mut copying = mode != ATTACH_OFF;
+    let to_stderr = mode == ATTACH_TO_STDERR;
     move |bytes| {
         log.write(bytes);
-        tee(stream, bytes, &mut copying);
+        tee(stream, bytes, &mut copying, to_stderr);
     }
 }
 

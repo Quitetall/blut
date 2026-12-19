@@ -39,6 +39,12 @@ const CLI_ABOUT: &str = "BLUT — typed-DAG orchestrator for local ML training."
     after_help = discover::command_index()
 )]
 struct Cli {
+    /// Also print BLUT's debug notices on stderr (`RUST_LOG` overrides).
+    ///
+    /// The notices say where each command was placed, which lock a launch
+    /// holds and which admission floor it was billed.
+    #[arg(short = 'v', long, global = true)]
+    verbose: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -62,16 +68,25 @@ enum Command {
         #[arg(long, default_value = "10s", value_parser = parse_duration)]
         grace: Duration,
     },
-    /// Print rendered training log for a job.
+    /// Print a job's output: its trainer progress, or what its stages wrote
+    /// to stdout and stderr.
     Log {
         /// Job id (or unique prefix).
         id: String,
-        /// How many lines to tail. 0 = all.
+        /// How many lines to tail (of each stage log). 0 = all.
         #[arg(long, default_value_t = 0)]
         tail: usize,
-        /// Emit the raw status stream as JSON lines (for scripts/agents).
+        /// Emit JSON lines (for scripts/agents): the trainer's status stream,
+        /// or one object per line of stage output.
         #[arg(long)]
         json: bool,
+        /// Show this stage's stdout and stderr logs: its node index, stage
+        /// name, label or node id.
+        #[arg(long, value_name = "STAGE")]
+        stage: Option<String>,
+        /// Keep printing the stage logs as they grow, until the job ends.
+        #[arg(long, short = 'f')]
+        follow: bool,
     },
     /// Compare a recipe's two newest runs and resolve `run://<recipe>/<run>`
     /// handles. Two runs by job id: `blut compare`.
@@ -1507,10 +1522,19 @@ async fn run_parsed(
         },
         None => Cli::parse(),
     };
+    if cli.verbose {
+        verbose_tracing();
+    }
     let result = match cli.command {
         Some(Command::Jobs { id, json }) => run_jobs(id.as_deref(), json),
         Some(Command::Cancel { id, grace }) => run_cancel(&id, grace).await,
-        Some(Command::Log { id, tail, json }) => run_log(&id, tail, json),
+        Some(Command::Log {
+            id,
+            tail,
+            json,
+            stage,
+            follow,
+        }) => run_log(&id, tail, json, stage.as_deref(), follow).await,
         Some(Command::Runs { cmd }) => run_runs_cmd(cmd),
         Some(Command::Lineage { cmd }) => run_lineage_cmd(cmd),
         Some(Command::Ledger { cmd }) => run_ledger_cmd(cmd),
@@ -2846,7 +2870,7 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
             eprintln!("resuming {} ({})", marker.name, job_id);
             eprintln!("dir      {}", job_dir.display());
             if let Some(lock) = &lock {
-                eprintln!("lock     {}", lock.path().display());
+                tracing::debug!("lock     {}", lock.path().display());
             }
             persist_plan_graph(&plan, &job_dir);
             let result = crate::framework::execute_plan(plan, ctx).await;
@@ -4112,16 +4136,45 @@ fn truncate_for_col(s: &str, max: usize) -> String {
     }
 }
 
+/// The filter of the CLI's log without `RUST_LOG`: BLUT's own notices at
+/// info and up. Its internal notices (where a command was placed, which lock
+/// a launch holds) are debug, shown with `--verbose`.
+const DEFAULT_LOG_FILTER: &str = "info,blut=info,hyper=warn,reqwest=warn";
+
+/// [`DEFAULT_LOG_FILTER`] with BLUT's debug notices (`--verbose`).
+const VERBOSE_LOG_FILTER: &str = "info,blut=debug,hyper=warn,reqwest=warn";
+
+/// The installed log filter, which `--verbose` swaps once the arguments are
+/// parsed. Unset when this process already had a subscriber (an embedding
+/// binary's, or a test's).
+static LOG_FILTER: std::sync::OnceLock<
+    tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, tracing_subscriber::Registry>,
+> = std::sync::OnceLock::new();
+
 fn init_tracing() {
-    use tracing_subscriber::{EnvFilter, fmt};
-    let _ = fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,blut=info,hyper=warn,reqwest=warn")),
-        )
-        .with_target(false)
-        .with_writer(std::io::stderr)
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    use tracing_subscriber::{EnvFilter, fmt, reload};
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
+    let (filter, handle) = reload::Layer::new(filter);
+    let installed = tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt::layer().with_target(false).with_writer(std::io::stderr))
         .try_init();
+    if installed.is_ok() {
+        let _ = LOG_FILTER.set(handle);
+    }
+}
+
+/// `--verbose`: BLUT's debug notices too, unless `RUST_LOG` chose a filter.
+fn verbose_tracing() {
+    if std::env::var_os("RUST_LOG").is_some() {
+        return;
+    }
+    if let Some(handle) = LOG_FILTER.get() {
+        let _ = handle.reload(tracing_subscriber::EnvFilter::new(VERBOSE_LOG_FILTER));
+    }
 }
 
 /// Install a one-shot SIGTERM + ctrl-c handler for an in-process
@@ -4239,6 +4292,7 @@ mod pause;
 mod plan_resume_spec;
 mod queue;
 mod run_cmd;
+mod stage_logs;
 
 #[cfg(test)]
 mod launcher_refusal_tests;
