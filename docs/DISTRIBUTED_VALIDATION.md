@@ -1,13 +1,16 @@
 # BLUT Distributed and Cross-Platform Validation
 
-Evidence ledger for engine `0.2.0-alpha.2`. Status means:
+Evidence ledger for the engine, started at `0.2.0-alpha.2`; the general-runner
+rows came with `0.3.0-alpha.2`. The 0.4 work (experiments and host scheduling)
+adds rows only as its host checks are recorded; until then ROADMAP.md lists
+what is owed. Status means:
 
 - **Validated:** exercised on named runtime or exact CI gate.
 - **Component-tested:** parser, command construction, or loopback component
   tested; no scale claim.
 - **Deferred:** unsupported in public preview.
 
-Last updated: 2026-11-05.
+Last updated: 2026-12-10.
 
 Nothing in the table below changed when the crates were published on
 2026-08-27. Publication moves code, not evidence: every row still says exactly

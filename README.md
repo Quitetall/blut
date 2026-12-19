@@ -24,7 +24,9 @@ match what it claims, and honest about how far that has got.
 is no `blut` binary to install from it. You get a `blut` command by writing a
 *cookbook* — a crate that registers your stages and calls `blut::cli::run` — and
 building that. [Build your own cookbook](#build-your-own-cookbook) is the short
-version; `examples/first_cookbook.rs` is the working one.
+version; `examples/first_cookbook.rs` is the working one, and
+`examples/blut_cli.rs` is the engine's own commands with no cookbook
+([Getting started](docs/GETTING_STARTED.md#1-get-a-blut-command)).
 
 Use it as a dependency:
 
@@ -176,14 +178,21 @@ the authority.
 ## The abstraction model
 
 ```text
-  BLUT   ▸   Cookbook   ▸   Course   ▸   Recipe    ▸   Ingredient
- engine     domain pack      phase      workflow       primitive
+  Stage   ▸   Recipe / Plan   ▸   Cookbook   ▸   BLUT
+  a step      a typed DAG         domain pack     engine
 ```
 
-- **Ingredient** — an atomic primitive: a typed `Stage` (`Input → Output`).
-- **Recipe** — composes ingredients into a typed `Plan` with typed args.
-- **Cookbook** — a domain pack: recipes + backend + ingredients.
-- **BLUT** — the engine: loads cookbooks, runs plans, manages cache/containment.
+- **Stage** — one unit of work: a typed `Stage` (`Input → Output`), cached by content.
+- **Plan** — a DAG of stages with their arguments; a **recipe** is a named,
+  argument-driven builder of one plan.
+- **Cookbook** — a domain pack: stages, recipes and artifact kinds, compiled in
+  or declared in a `blut-cookbook.toml`.
+- **BLUT** — the engine: loads cookbooks into a catalog, runs plans as jobs,
+  manages cache, admission and containment.
+
+Every other word (job, run, experiment, arm, champion, class, tenant, …) is
+defined in [the glossary](docs/GLOSSARY.md). [Getting started](docs/GETTING_STARTED.md)
+goes from a script to `blut run`, a recipe and a first experiment.
 
 ## Why
 
@@ -237,7 +246,6 @@ per capability is tracked in the
 
 | Feature | What |
 |---------|------|
-| **Ingredient system** | 12 kinds, registry pattern, frozen config validation |
 | **P2P module** | Trust model, Ed25519, AES-256-GCM, QUIC transport, dispatch policy |
 | **RemoteJob trait** | Slurm + Ray launchers |
 | **DDP single-node** | `torchrun --nproc_per_node=N`, auto-detect from `WORLD_SIZE` |
@@ -351,7 +359,9 @@ as an optional fallback.
 
 ## Status
 
-**Source version: 0.3.0-alpha.2.** Releases go to crates.io and are tagged here. Each
+**Source version: 0.4.0-alpha.1**, in development: the experiments and host
+scheduling work in [ROADMAP.md](ROADMAP.md), most of it hidden from `blut --help`
+until the release. The latest release is 0.3.0-alpha.2. Releases go to crates.io and are tagged here. Each
 published crate has a `<crate>-v<version>` tag and a GitHub release pointing at
 the exact commit it was built from, recovered from the published tarball's own
 `.cargo_vcs_info.json`.
@@ -401,6 +411,8 @@ A **commercial license** is available from the maintainer on request.
 
 ## Links
 
+- [Getting started](docs/GETTING_STARTED.md)
+- [Glossary](docs/GLOSSARY.md)
 - [API reference](API.md)
 - [Roadmap](ROADMAP.md) — what 1.0 needs, stated as missing evidence
 - [Validation status](https://github.com/Quitetall/blut/blob/blut-v0.3.0-alpha.2/docs/DISTRIBUTED_VALIDATION.md)

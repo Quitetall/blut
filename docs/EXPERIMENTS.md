@@ -7,10 +7,12 @@ is the decision record for that work. The federated ADR log is frozen
 (docs/adr/README.md), so the charter amendments live here and no file under
 docs/adr/ is edited.
 
-Status: planned for 0.4.0-alpha.1. Nothing described in sections 2 to 9 is in a
-0.3 release. Apart from what is marked "existing", the commands, files and types
-below do not exist yet; they land package by package (section 8). The charter
-amendments in section 1 are in force, and CI enforces the HTTP part.
+Status: landed for 0.4.0-alpha.1, which is not yet released; the new commands
+are hidden from `blut --help` until it is. Nothing described in sections 2 to 9
+is in a 0.3 release. The packages of section 8 have merged, apart from the
+release itself; ROADMAP.md gives each one's status and what is still owed on a
+real host. The charter amendments in section 1 are in force, and CI enforces
+the HTTP part. [GLOSSARY.md](GLOSSARY.md) has short definitions of the terms.
 
 ## 1. Charter amendments
 

@@ -1,8 +1,10 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Roadmap
 
-What stands between `0.3.0-alpha.2` and a 1.0, stated as evidence that does not
-exist yet rather than as features.
+What stands between the latest release, `0.3.0-alpha.2`, and a 1.0, stated as
+evidence that does not exist yet rather than as features. The source is
+`0.4.0-alpha.1`, not yet released: the experiments and scheduling tracks below
+have landed in it, hidden from `blut --help` until the release.
 
 The rule this file follows: a capability is only listed as done when something
 ran and was recorded. Everything else is named with the measurement it is
@@ -18,7 +20,8 @@ cache, memory admission, containment selection on Linux, durable resume, the
 PlanSpec IR, the Starlark front-end and the Python SDK. That is what
 `0.2.0-alpha.1` meant. `0.2.0-alpha.2` adds the distributed work below, each
 item with what it still lacks, which is why the version still says `alpha`.
-`0.3.0-alpha.2` adds the general runner.
+`0.3.0-alpha.2` adds the general runner. `0.4.0-alpha.1` (in development)
+adds champion-vs-challenger experiments and host scheduling.
 
 ## Before 1.0
 
@@ -169,9 +172,9 @@ Status: done. `blut queue status`, `blut queue view`, the cockpit's Queue view (
   part of the key, so the same repository at another path misses.
 - **`blut run` has no `--shared-cache`.** A second `blut run` hits only through
   `BLUT_REMOTE_CACHE`; `blut plan run SPEC --shared-cache` uses the global cache.
-- **Cancel from the cockpit's Jobs view** starts `current_exe() cancel`, which
-  fails from the standalone `blut-tui` binary. The Queue view cancels in
-  process.
+- **Cancel from the cockpit's Jobs view** started `current_exe() cancel`, which
+  failed from the standalone `blut-tui` binary. Fixed for 0.4: every view
+  cancels in process (POL-tui, #266).
 - **`nix` is an unused dependency on Windows.**
 
 ## Experiments: champion vs challenger (0.4)
@@ -181,26 +184,28 @@ general runner, score it on the champion's benchmark suite and get a
 statistical verdict. The design and the charter amendments are in
 [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
 
-Everything in this section is planned for 0.4.0-alpha.1. None of it is in a 0.3
-release, including one cut from a tree that already contains this page.
+Everything in this section is for 0.4.0-alpha.1. None of it is in a 0.3
+release, and the new commands stay hidden from `blut --help` until 0.4.0-alpha.1
+is released. Each status below was checked against the merged pull requests
+on 2026-12-19.
 
 ### GOLD
 
 Goldens of today's behaviour that 0.4 has to keep.
 
-Status: planned
+Status: landed (#178).
 
 ### EX-FND
 
 The foundation: experiment types, the experiment ledger, and the seams and hidden commands the other packages fill in.
 
-Status: landed; every new command is hidden and not implemented yet.
+Status: landed (#181); the commands it reserved were filled in by the packages below and stay hidden until the release.
 
 ### EX-stats
 
 The comparison engine: a paired per-item test for checkpoints, a seed permutation test for configs, guardrails, and corrections for repeated looks and for sweeps.
 
-Status: landed; the crate is complete and calibrated, and nothing calls it until EX-score.
+Status: landed (#189); `exp verdict` (EX-score) and the trial driver call it.
 
 ### EX-overlay
 
@@ -212,7 +217,7 @@ Status: landed as a library (`config::overlay`, `schema_path_status`, `validate_
 
 `experiment.toml` and arm files, and `blut exp init`.
 
-Status: landed (`exp::spec`, hidden `blut exp init` for recipes); script targets wait for CF-manifest and SA-script.
+Status: landed (`exp::spec`, hidden `blut exp init`, #195); script targets came with SA-script (#247).
 
 ### EX-track-wire
 
@@ -230,13 +235,13 @@ Status: landed (`run_record`, hidden `--intent` on `recipe run` and `plan run`);
 
 Champion and arm aliases in the model registry, with evidence on every move.
 
-Status: landed as a library (`model_registry` champion and arm functions, `exp::aliases`, `model-path://`); the `exp` verbs that call it come with EX-champion-ops, EX-driver and EX-submit.
+Status: landed (`model_registry` champion and arm functions, `exp::aliases`, `model-path://`, #190); the `exp` verbs of EX-champion-ops, EX-driver and EX-submit call it.
 
 ### EX-view
 
 One reader behind the CLI, the TUI, the web pages and the SDK: `blut exp board`, `list` and `curves`.
 
-Status: landed (`exp::view`, `exp::render`, `blut_types::experiment::view`, hidden `exp board|list|curves`); the TUI and web pages that read it come with EX-tui and EX-web.
+Status: landed (`exp::view`, `exp::render`, `blut_types::experiment::view`, hidden `exp board|list|curves`, #198); the TUI (EX-tui) and web pages (EX-web) read it.
 
 ### EX-launch
 
@@ -248,37 +253,37 @@ Status: landed (`exp::unit::spawn_driver`, the trial and preflight tickets, `--w
 
 Verdict and champion events through `blut-notify`.
 
-Status: planned
+Status: landed (#228: `source = "ledger"` rules over `exp-ledger.jsonl`); a run against a real ntfy topic is a host check still owed.
 
 ### EX-budget
 
 GPU budgets: projection, reservation and per-job ceilings.
 
-Status: landed as a library (`exp::budget`, `cost::projected_micros`); the submit and the trial driver that call it come with EX-submit and EX-driver.
+Status: landed (`exp::budget`, `cost::projected_micros`, #223); `exp submit` and the trial driver call it.
 
 ### EX-stop
 
 Early stopping of a losing challenger against the champion's training curve.
 
-Status: landed as a library (`exp::stop`); the trial driver that installs it comes with EX-driver.
+Status: landed (`exp::stop`, #232); the trial driver installs it on a trial's training node.
 
 ### EX-score
 
 Scorecards from eval jobs, and verdicts: `blut exp verdict` and `score`.
 
-Status: landed (`exp::scorecard`, `exp::items_store`, `exp::verdict`, hidden `exp verdict|score`); the driver that calls them after each eval job comes with EX-driver.
+Status: landed (`exp::scorecard`, `exp::items_store`, `exp::verdict`, hidden `exp verdict|score`, #204); the trial driver calls them after each eval job.
 
 ### EX-arms
 
 `blut exp arm`: create, compare, check and retire challengers.
 
-Status: landed (`exp::arms`, `exp::parent`, `exp::diff`, hidden `exp arm new|list|show|diff|check|kill|park|revive|rebase`); script arms wait for SA-script's resolver and scaffold.
+Status: landed (`exp::arms`, `exp::parent`, `exp::diff`, hidden `exp arm new|list|show|diff|check|kill|park|revive|rebase`, #239); script arms came with SA-script (#247).
 
 ### EX-track-store
 
 The built-in tracker's store: metrics and parameters for every stage that prints them, command nodes included.
 
-Status: landed (`framework::track`, `<job>/track/{metrics,params}.jsonl`, lineage `params` and `node_stages` tables); cookbook stages feed it from CB-R4 on, and `blut-track` mirrors it from EX-sinks-core on.
+Status: landed (`framework::track`, `<job>/track/{metrics,params}.jsonl`, lineage `params` and `node_stages` tables, #242); `blut-track` mirrors it (EX-sinks-core). Compiled cookbook stages feed it once their cookbooks adopt it (CB-R4, in blut-cookbooks).
 
 ### EX-model-cli
 
@@ -290,25 +295,25 @@ Status: landed (hidden `model list|show`, `--json` on `model resolve|history`, r
 
 Promotion by policy or by approval, rollback, and protection of champion checkpoints from cache pruning.
 
-Status: landed (`exp::champion`, `exp::reconcile`, `exp::retention`, hidden `exp use|promote|reject|rollback|reconcile|card` and `exp champion show`); the driver that applies the policy after each verdict comes with EX-driver, and `champion set` with EX-submit.
+Status: landed (`exp::champion`, `exp::reconcile`, `exp::retention`, hidden `exp use|promote|reject|rollback|reconcile|card` and `exp champion show`, #217); the trial driver applies the policy after each verdict, and `champion set` came with EX-submit.
 
 ### EX-trial
 
 The train and eval plans of a trial.
 
-Status: landed as a library (`exp::trial`, hidden `exp trial plan`); EX-driver launches the plans, and the `score` suite path waits for SA-score and SA-node.
+Status: landed (`exp::trial`, hidden `exp trial plan`, #219); the trial driver launches the plans, and script suites run through SA-score and SA-node.
 
 ### EX-tui
 
 An Experiments view in `blut-tui`.
 
-Status: landed (`E` from the console and the cockpit: list, board with seed glyphs and holds, an arm's verdicts and curve chart; read only); runs on real experiments come with EX-submit.
+Status: landed (`E` from the console and the cockpit: list, board with seed glyphs and holds, an arm's verdicts and curve chart; read only, #205).
 
 ### EX-web
 
 Read-only experiment pages in `blut-web`.
 
-Status: landed (`GET /api/exp…` as JSON or server-rendered HTML fragments, and the `/exp` page).
+Status: landed (`GET /api/exp…` as JSON or server-rendered HTML fragments, and the `/exp` page, #206).
 
 ### EX-sdk-track
 
@@ -320,7 +325,7 @@ Status: landed (`import blut_sdk.track as wandb`: prints CONTRACT 1.2 lines unde
 
 The trial driver: train, score, compare, and resume after a crash.
 
-Status: landed (`exp::driver`, hidden `exp trial run`, trial jobs relaunched by `queue recover`); `exp submit` that queues and starts it comes with EX-submit, and a script suite's eval job yields a scorecard once the SA-node and EX-score report layouts agree.
+Status: landed (`exp::driver`, hidden `exp trial run`, trial jobs relaunched by `queue recover`, #260, with a rerun fix in #268); `exp submit` queues and starts it, and a script suite's eval job yields a scorecard.
 
 ### EX-sweep
 
@@ -356,55 +361,73 @@ Status: landed (`arm_new`, `submit`, `board`, `wait`, `verdict`, `use` over `blu
 
 The cookbook format `blut-cookbook.toml` v0.1: its parser, its command-line rules and its reference document.
 
-Status: landed as a library (`cookbooks::{manifest, argv, schema}`, docs/COOKBOOK_FORMAT.md); `blut cookbook` waits for CF-catalog.
+Status: landed (`cookbooks::{manifest, argv, schema}`, docs/COOKBOOK_FORMAT.md, #237); `blut cookbook` came with CF-catalog.
 
 ### SA-snapshot
 
 Snapshots: a project's code is copied, its environment and its data are identified; a script's text is read without running it.
 
-Status: planned
+Status: landed (#226, `snapshot::{code, env, data}` and the script reader).
 
 ### SA-node
 
 The engine stages `node` and `node_gpu`, which run a cookbook node or a script in a contained copy of its project.
 
-Status: planned
+Status: landed (#245, the `node` and `node_gpu` stages and the `node` recipe); a node under real systemd containment is a host check still owed.
 
 ### SA-script
 
 A plain training script as an experiment's target or as an arm.
 
-Status: planned
+Status: landed (#247, `exp init --script`, `exp arm new --script`).
 
 ### SA-score
 
 A scoring function in the project as the suite, with the model rebuilt by the arm's own code.
 
-Status: planned
+Status: landed (#249, `[suite] score = "file.py:function"`); scoring on a GPU is a host check still owed.
 
 ### SA-diagnose
 
 What a run used, how fast it goes and what went wrong; `exp watch`.
 
-Status: planned
+Status: landed (#248, `exp::diagnose`, hidden `exp watch`); `run_mem_mib` against a real GPU is a host check still owed.
 
 ### SA-preflight
 
 Checks and a short capped run of an arm before its first trial.
 
-Status: planned
+Status: landed (#258, in `exp arm new` and `exp arm check`); a GPU preflight is a host check still owed.
 
 ### CF-catalog
 
 `blut cookbook`: install, list, show, check and run cookbooks, and a check that they work without BLUT.
 
-Status: landed, hidden until the release (`cookbooks::{install, lower, check}`, `blut cookbook`, manifest recipes in `recipe list|show|run`).
+Status: landed, hidden until the release (`cookbooks::{install, lower, check}`, `blut cookbook`, manifest recipes in `recipe list|show|run`, #252).
 
 ### CF-examples
 
 Example cookbooks in Python and Rust, and `exp try`: from a script to a verdict in one command.
 
-Status: planned
+Status: landed (#264: `examples/cookbooks/{tinyclf,spikes}`, `examples/script-arm`, hidden `exp try`). The walk-through is [`docs/FIRST_EXPERIMENT.md`](docs/FIRST_EXPERIMENT.md); its run with the torch scripts on a GPU is a host check still owed.
+
+### Polish (POL)
+
+Before the release: one vocabulary and fewer surprises.
+
+Status: landed.
+- `blut runs compare|resolve` and `run://` handles (#265); `blut exp` means
+  experiments only. The old spellings are deprecated aliases until 0.5.
+- `framework::Catalog` and `blut catalog export|check` (#271); `Registry` and
+  `blut registry` are deprecated aliases until 0.5.
+- `blut compare` for two runs, and no built-in metric default (#272).
+- Typo suggestions, grouped help and `BLUT_*` names for every `LAMU_*`
+  variable (#273); one `--json` envelope (#274); `blut run` shows its
+  command's output and `blut log` shows stage logs (#275).
+- Fixes in the queue ledger (#267), the trial driver (#268), `blut-tui`
+  (#266) and `blut-web` (#270).
+- [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md),
+  [`docs/GLOSSARY.md`](docs/GLOSSARY.md) and `blut::prelude`.
 
 ### REL
 
@@ -418,9 +441,10 @@ A short track of its own, in the same release. It starts after the foundation.
 
 - **#174** Stage and recipe IDs qualified by cookbook, `<cookbook>.<name>`. An
   ambiguous short name becomes an error instead of resolving to whichever
-  cookbook registered first. Status: planned
+  cookbook registered first. Status: landed (#246).
 - **#175** Artifact kinds owned and exported by the cookbook that produces them,
-  with a check that every kind a stage consumes has a producer. Status: planned
+  with a check that every kind a stage consumes has a producer. Status: landed
+  (#250, `blut catalog check`).
 
 ## Scheduling track (0.4)
 
@@ -430,14 +454,15 @@ per-class systemd settings, presence and opt-in freezing, nested launches,
 job-directory retention, and the GitHub Actions sidecar. The contracts are in
 [`docs/HOST_SCHEDULING.md`](docs/HOST_SCHEDULING.md). Everything is hidden
 until 0.4.0-alpha.1 is released, and nothing changes without new
-configuration.
+configuration. Each status below was checked against the merged pull requests
+on 2026-12-19.
 
 ### 0.4 scheduling track
 
 - **SCH-FND** The foundation: types, `[queue]` keys, seams, stubs and hidden commands. Status: landed; nothing it adds does anything yet.
-- **S1a-class-props** Per-class settings on BLUT's own units. Status: planned
+- **S1a-class-props** Per-class settings on BLUT's own units. Status: landed (#184), hidden.
 - **S1b-host-show** `blut host show`: the read-only slice, decider and inert-control report (`blut.host/v1`). Status: landed, hidden.
-- **S1c-host-setup** `blut host setup` and `[protect]`. Status: planned
+- **S1c-host-setup** `blut host setup` and `[protect]`. Status: landed (#221), hidden; applying the drop-ins on the owner's host is still owed.
 - **S2a-readings-rules** Session, logind and PSI readings; rules by needs. Status: landed, hidden.
 - **S2b-presence-state** Presence and its admission envelope. Status: landed; nothing writes `presence.json` until S2c-tick-freeze, so presence reads as unknown (the present profile) unless overridden.
 - **S2c-tick-freeze** The presence tick: opt-in freezing. Status: landed, hidden; nothing is frozen unless `[presence.freeze] classes = ["batch"]` and the node was launched with `--freezable`.
@@ -447,18 +472,20 @@ configuration.
 - **S3-fair** Fair share between projects. Status: landed, hidden; off unless `[queue.fair_share] enabled = true`.
 - **S3-easy** EASY backfill (`[queue] backfill = "easy"`). Status: landed, hidden; conservative stays the default.
 - **S3-supersede** Supersede. Status: landed, hidden; off unless `[queue.supersede] mode` is `report` or `enforce`.
-- **S3-after** `--after`. Status: planned
+- **S3-after** `--after`. Status: landed (#215), hidden.
 - **S3-hybrid** The `hybrid` policy. Status: landed, hidden.
 - **S3-sim** Queue traces and the simulator (`blut queue trace export`, `blut queue simulate`). Status: landed, hidden; no real trace replayed yet (host verification).
-- **S3-gates** Per-policy acceptance gates. Status: planned
-- **S4-env** `--env-pass`, `--attach`, `--log-max-bytes`. Status: planned
+- **S3-gates** Per-policy acceptance gates. Status: landed (#241).
+- **S4-env** `--env-pass`, `--attach`, `--log-max-bytes`. Status: landed (#192), hidden; `--attach` is the default since #275.
 - **S4-nest** Nested launches under a parent lease: pool slots only, cancelled and paused with the parent. Status: landed, hidden.
-- **S4-gha-core** `blut-gha`, shadow mode. Status: planned
-- **S4-gha-live** `blut-gha`, live mode. Status: planned
+- **S4-gha-core** `blut-gha`, shadow mode. Status: landed (#218); a run against the real GitHub App is still owed (it needs the owner).
+- **S4-gha-live** `blut-gha`, live mode. Status: landed (#220); just-in-time runners on a real repository are still owed (they need the owner).
 - **S5-retention** `--retain` and `blut queue prune-jobs`. Status: landed, hidden; nothing is pruned until the S5 shims pass `--retain` and the owner enables the timer H2 installs.
 - **S5-shims** The `heavy`, `oneoff` and `priority-build` shims on the queue, `interlock.sh` over `blut queue rules`, `ciq` over the queue views, and an example `broker.toml` (`contrib/`). Status: landed as templates; H2 installs them on the host.
 - **S6-harness** The responsiveness and utilisation harness (`scripts/responsiveness/`). Status: landed; no recorded run yet (S6-record).
+- **S6-bakeoff** The H2 bake-off: today's wrappers against blut (`scripts/bakeoff/`, docs/BAKEOFF.md). Status: landed (#238).
 - **S6-record** The recorded comparison of the arms. Status: planned
+- **S7-blender** Adversarial robustness scenarios for the host queue (`scripts/blender/`, docs/BLENDER.md). Status: landed (#235).
 
 ## The GUI (0.5)
 

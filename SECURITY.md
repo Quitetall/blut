@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-BLUT is in public preview. Security fixes target the current
-`0.2.0-alpha.x` line and `main`. Older previews and internal milestone tags are
+BLUT is in public preview. Security fixes target the latest release line
+(`0.3.0-alpha.x`) and `main`. Older previews and internal milestone tags are
 unsupported.
 
 ## Reporting a vulnerability

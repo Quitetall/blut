@@ -2,30 +2,27 @@
 // Copyright (C) 2026 Brian Lam
 //! `cargo run --example first_cookbook`
 //!
-//! A complete tour of the BLUT abstraction hierarchy in one runnable file:
+//! A complete tour of the BLUT model in one runnable file:
 //!
 //! ```text
-//!   BLUT  ▸  Cookbook  ▸  Course  ▸  Recipe  ▸  Ingredient
+//!   Stage  ▸  Recipe / Plan  ▸  Cookbook  ▸  BLUT
 //! ```
 //!
-//! - **Ingredient** — an atomic primitive: a typed [`Stage`] (`Input → Output`).
-//!   The smallest reusable unit of work. (A training cookbook also has finer
-//!   primitives — optimizers, schedulers, losses — that an ingredient composes.)
-//! - **Recipe** — a middle-level orchestration function: it composes ingredients
-//!   into a typed [`Plan`]. A named, args-driven workflow.
-//! - **Course** — the phase a recipe belongs to (`DataPrep`, `Pretrain`, `Train`,
-//!   `Eval`, `Gate`, `Export`, `Pipeline`, `User`). Recipes are grouped by
-//!   course; a cookbook's courses are selected and orchestrated in order.
+//! - **Stage** — one unit of work: a typed [`Stage`] (`Input → Output`), cached
+//!   by content. The smallest reusable unit.
+//! - **Recipe** — a named, args-driven builder of one typed [`Plan`], a DAG of
+//!   stages. It is listed under a category (`Course`: `DataPrep`, `Pretrain`,
+//!   `Train`, `Eval`, `Gate`, `Export`, `Pipeline`, `User`).
 //! - **Cookbook** — a domain pack: a set of recipes plus the backend they target.
 //!   Cookbooks are *loaded into* BLUT.
 //! - **BLUT** — the engine: it loads cookbooks into a [`Catalog`], then compiles
 //!   and runs a recipe's plan against the content-addressed cache, under
-//!   per-ingredient resource + memory admission.
+//!   per-stage resource + memory admission.
 //!
-//! Wrong wiring is a `cargo build` error, not a runtime panic: an ingredient's
-//! `Input` must equal the previous ingredient's `Output`, and an ingredient can
-//! only join a plan
-//! whose backend it is [`Compatible`] with.
+//! Wrong wiring is a `cargo build` error, not a runtime panic: a stage's
+//! `Input` must equal the previous stage's `Output`, and a stage can only join
+//! a plan whose backend it is [`Compatible`] with. docs/GLOSSARY.md defines
+//! every term.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -48,7 +45,7 @@ impl TrainingBackend for DemoBackend {
 }
 
 // ── Artifact ─────────────────────────────────────────────────────────────────
-// A content-hashed handle to an ingredient's output. Identical inputs + args ⇒ identical
+// A content-hashed handle to a stage's output. Identical inputs + args ⇒ identical
 // hash ⇒ a cache hit instead of a re-run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Counter {
@@ -70,8 +67,8 @@ impl Artifact for Counter {
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 struct NoArgs;
 
-// ── Ingredients (atomic primitives) ──────────────────────────────────────────
-// `MakeOne`: () → Counter{1}. `Input = ()` makes it a source ingredient.
+// ── Stages (units of work) ───────────────────────────────────────────────────
+// `MakeOne`: () → Counter{1}. `Input = ()` makes it a source stage.
 struct MakeOne;
 #[async_trait]
 impl Stage for MakeOne {
@@ -82,14 +79,14 @@ impl Stage for MakeOne {
     type Output = Counter;
     type Args = NoArgs;
     async fn run(&self, _: &StageContext, _: (), _: &NoArgs) -> Result<Counter, StageError> {
-        println!("    · ingredient make_one ran → Counter {{ n: 1 }}");
+        println!("    · stage make_one ran → Counter {{ n: 1 }}");
         Ok(Counter { n: 1 })
     }
 }
 impl Compatible<DemoBackend> for MakeOne {}
 
 // `Increment`: Counter → Counter{n+1}. Its `Input` MUST match the prior
-// ingredient's `Output` or `.then(...)` won't compile.
+// stage's `Output` or `.then(...)` won't compile.
 struct Increment;
 #[async_trait]
 impl Stage for Increment {
@@ -106,7 +103,7 @@ impl Stage for Increment {
         _: &NoArgs,
     ) -> Result<Counter, StageError> {
         let out = Counter { n: input.n + 1 };
-        println!("    · ingredient increment ran → {} → {}", input.n, out.n);
+        println!("    · stage increment ran → {} → {}", input.n, out.n);
         Ok(out)
     }
 
@@ -140,7 +137,7 @@ impl Stage for Increment {
 impl Compatible<DemoBackend> for Increment {}
 
 // ── Recipe (middle-level orchestration) ──────────────────────────────────────
-// Composes ingredients into a typed `Plan`, declares its `Course` (CATEGORY),
+// Composes stages into a typed `Plan`, declares its category (`Course`),
 // its backend, and its typed `Args`. `register_recipe!` then emits the erased
 // catalog entry (`DEF`) the engine lists + runs by name.
 #[derive(Default)]
@@ -148,7 +145,7 @@ struct CountToThree;
 impl Recipe for CountToThree {
     const NAME: &'static str = "count_to_three";
     const DESCRIPTION: &'static str = "MakeOne → Increment → Increment (demo)";
-    // The Course this recipe belongs to. A real cookbook uses DataPrep / Train /
+    // The category this recipe is listed under. A real cookbook uses DataPrep / Train /
     // Eval / Gate / Export / Pipeline; `User` is the catch-all for demos.
     const CATEGORY: RecipeCategory = RecipeCategory::User;
     const OUTPUT_KIND: &'static str = Counter::KIND;
@@ -168,7 +165,7 @@ blut::register_recipe!(CountToThree); // → `pub static DEF: RecipeDef`
 
 // ── Cookbook (a domain pack, loaded into BLUT) ───────────────────────────────
 // Groups recipes + their backend. A real cookbook returns many recipes across
-// several courses; this one has a single recipe.
+// several categories; this one has a single recipe.
 struct DemoCookbook;
 impl Cookbook for DemoCookbook {
     fn name(&self) -> &'static str {
@@ -187,7 +184,7 @@ async fn main() {
     let mut registry = Catalog::new();
     registry.register(Box::new(DemoCookbook));
 
-    println!("\nBLUT loaded cookbook 'demo'. Recipes by course:");
+    println!("\nBLUT loaded cookbook 'demo'. Recipes by category:");
     for def in registry.all() {
         println!(
             "  • {:?}  {}  — {}",
@@ -195,7 +192,7 @@ async fn main() {
         );
     }
 
-    // Compile the recipe (ingredients → typed Plan) and run it twice against the
+    // Compile the recipe (stages → typed Plan) and run it twice against the
     // SAME cache dir to show the content-addressed cache skip on the second run.
     let job_dir = std::env::temp_dir().join("blut_first_cookbook_example");
     std::fs::create_dir_all(&job_dir).expect("create job dir");
@@ -211,7 +208,7 @@ async fn main() {
         .await
         .expect("run 1");
     println!(
-        "  → {} ingredients, {} hits, {} misses",
+        "  → {} stages, {} hits, {} misses",
         r1.n_stages, r1.n_cache_hits, r1.n_cache_misses
     );
 
@@ -220,15 +217,15 @@ async fn main() {
         .await
         .expect("run 2");
     println!(
-        "  → {} ingredients, {} hits, {} misses",
+        "  → {} stages, {} hits, {} misses",
         r2.n_stages, r2.n_cache_hits, r2.n_cache_misses
     );
 
-    assert_eq!(r1.n_cache_misses, 3, "run 1 computes every ingredient");
+    assert_eq!(r1.n_cache_misses, 3, "run 1 computes every stage");
     assert_eq!(r2.n_cache_hits, 3, "run 2 is served entirely from cache");
 
     println!(
-        "\n✓ BLUT ▸ Cookbook ▸ Course ▸ Recipe ▸ Ingredient — run 2 recomputed {} of 3 ingredients.",
+        "\n✓ Stage ▸ Recipe / Plan ▸ Cookbook ▸ BLUT — run 2 recomputed {} of 3 stages.",
         r2.n_cache_misses
     );
     println!("  (delete {} to reset the cache.)", job_dir.display());

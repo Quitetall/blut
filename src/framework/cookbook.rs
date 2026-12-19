@@ -80,8 +80,9 @@ pub struct ArtifactDescriptor {
     pub schema: u32,
 }
 
-/// One ingredient in the DAG-builder palette: a registered stage plus its
-/// resolved artifact kinds. `input_kind == "()"` marks a graph-input (seed)
+/// One stage in the DAG-builder palette: a registered stage plus its
+/// resolved artifact kinds. ("Ingredient" is this type's name from an older
+/// taxonomy; it is a stage, see docs/GLOSSARY.md.) `input_kind == "()"` marks a graph-input (seed)
 /// stage that can start a plan; `element_kind` is `Some` for a list-producing
 /// stage (a `map_output` parent). Produced by [`Catalog::ingredient_palette`].
 /// `stage` is the short name; `cookbook` is the cookbook that registered it, so

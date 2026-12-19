@@ -21,15 +21,23 @@ crates that depend on `blut`.
 
 ## The abstraction model
 
-`BLUT ▸ Cookbook ▸ Course ▸ Recipe ▸ Ingredient`, mapped to the code:
+`Stage ▸ Recipe / Plan ▸ Cookbook ▸ BLUT`, mapped to the code (every term is
+defined in docs/GLOSSARY.md):
 
 | Layer | What it is | Code |
 |---|---|---|
-| **Cookbook** | a domain pack (recipes + backend), loaded into BLUT | `framework::Cookbook` + `framework::Catalog` |
-| **Course** | the phase, selected + orchestrated in order (DataPrep → … → Export) | `recipes::Course` (`RecipeCategory` alias) |
-| **Recipe** | middle-level orchestration: composes ingredients into a typed `Plan` | `recipes::Recipe` + `register_recipe!` → `RecipeDef` |
-| **Ingredient** | atomic primitive: a typed `Stage` (`Input → Output`) | `framework::Stage` |
-| **BLUT** | the engine: loads cookbooks, runs a recipe's plan over the cache | `cli::run(Catalog)` |
+| **Stage** | one unit of work: typed `Input → Output`, cached by content | `framework::Stage` |
+| **Plan** | a DAG of stages with their arguments; typed in Rust, or a PlanSpec file | `framework::{Plan, CompiledPlan, PlanSpec}` |
+| **Recipe** | a named, argument-driven builder of one plan, listed under a category (`Course`) | `recipes::Recipe` + `register_recipe!` → `RecipeDef`; `recipes::Course` (`RecipeCategory` alias) |
+| **Cookbook** | a domain pack (stages, recipes, artifact kinds, optional suites and TUI), loaded into BLUT's catalog | `framework::Cookbook` + `framework::Catalog`; `blut-cookbook.toml` (docs/COOKBOOK_FORMAT.md) |
+| **BLUT** | the engine: loads cookbooks, runs a recipe's or any plan as a job over the cache | `cli::run(Catalog)` |
+
+`Course` and `Ingredient` are the names of two public types from an older
+taxonomy, not layers: `recipes::Course` is a recipe's category in `recipe list`
+and the TUI, and `framework::Ingredient` is one stage row of
+`Catalog::ingredient_palette()`.
+
+`use blut::prelude::*;` imports the preview surface below in one line.
 
 See `examples/first_cookbook.rs` for one of each, runnable.
 
@@ -1651,6 +1659,15 @@ Installed cookbooks and the lowering of their nodes (docs/EXPERIMENTS.md §9, CF
 
 ### CF-examples
 
+| Item | Role |
+|---|---|
+| `examples/cookbooks/{tinyclf,spikes}` | Complete cookbooks in format v0.1: a Python library and a Rust program, both usable without BLUT |
+| `examples/script-arm` | A plain training script, a changed copy and a scoring function: the project of docs/FIRST_EXPERIMENT.md |
+| `blut exp try FILE` (hidden) | Make an arm from a script and submit it in one command |
+
+[docs/FIRST_EXPERIMENT.md](docs/FIRST_EXPERIMENT.md) takes that script to a
+verdict; docs/GETTING_STARTED.md leads up to it from `blut run`.
+
 ## Scheduling track (0.4)
 
 Hidden until `0.4.0-alpha.1` is released: no flag, key or command below is in
@@ -1813,10 +1830,12 @@ the same bytes).
 
 ## Preview surface (targeted for the 1.0 contract)
 
-The current `0.3.0-alpha.2` line is a development preview, not a semver-stable
-1.0 release. The following surface is the intended 1.0 contract, but it may
+The source is `0.4.0-alpha.1`, in development; the latest release is
+`0.3.0-alpha.2`. Both are development previews, not a semver-stable 1.0
+release. The following surface is the intended 1.0 contract, but it may
 still change before the M6 release gate. Cookbooks should pin the exact preview
-version while the campaign is in progress.
+version while the campaign is in progress. `blut::prelude` re-exports all of
+it (the CLI entry as `cli::run`); every item also stays at its own path.
 
 - **Traits:** `framework::Stage`, `framework::Artifact`, `framework::Compatible`,
   `recipes::recipe::Recipe`, `framework::Cookbook`, `backends::TrainingBackend`,
@@ -1828,8 +1847,8 @@ version while the campaign is in progress.
   `recipes::recipe::{RecipeDef, Course}`,
   `config::partition::{PartitionSpec, PartitionKey, PartitionValue}`,
   `error::TrainError`.
-- **Error enums (all variants):** `framework::{StageError, PlanError}`,
-  `recipes::recipe::RecipeError`.
+- **Error enums (all variants):** `framework::{StageError, PlanError,
+  RecipeError}`.
 - **Macro:** `register_recipe!` and the `RecipeDef` field shape it emits
   (`args_schema_fn` / `compile_fn` function pointers included).
 - **CLI entry:** `cli::run(Catalog)`.

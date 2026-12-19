@@ -10,6 +10,400 @@ depend on this crate.
 
 ## [Unreleased]
 
+Version 0.4.0-alpha.1 in the source; not yet released. Champion-vs-challenger
+experiments (docs/EXPERIMENTS.md, docs/FIRST_EXPERIMENT.md) and host scheduling
+(docs/HOST_SCHEDULING.md). Every new command, flag and `broker.toml` key below
+is hidden from `--help` until the release unless it says otherwise. Copied from
+the `Changelog:` blocks of the pull requests merged since 0.3.0-alpha.2
+(#177 to #275).
+
+### Deprecated
+- `blut exp compare` and `blut exp resolve` are `blut runs compare` and
+  `blut runs resolve`; `blut exp` means champion/challenger experiments only.
+  The old verbs remain as hidden aliases that print a deprecation warning and
+  will be removed in 0.5 (#265).
+- Lineage run handles are `run://<recipe>/<run>`; `experiment://<recipe>/<run>`
+  still resolves, in recipe args and `runs resolve` (#265).
+- `blut registry export|check` are `blut catalog export|check`. "Registry" no
+  longer names the cookbook catalog; the model registry (`blut model`) keeps
+  its name. `blut registry` remains as a hidden alias that warns on stderr
+  until 0.5 (#271).
+- `framework::Registry` is `framework::Catalog`, `framework::cookbook::RegistryError`
+  is `CatalogError`, and `cli::check_registry` is `cli::check_catalog`. The old
+  names remain as `#[deprecated]` aliases until 0.5 (#271).
+- `blut runs diff` is `blut compare <jobA> <jobB>`; the old spelling remains as
+  a hidden alias that warns on stderr until 0.5 (#272).
+- Every `LAMU_*` environment variable has a `BLUT_*` name (`BLUT_TRAIN_DATA_DIR`,
+  `BLUT_TRAIN_JOBS_DIR`, `BLUT_TRAIN_CACHE_DIR`, `BLUT_CACHE_MAX_GB`,
+  `BLUT_STATUS_MAX_MB`, `BLUT_MEMORY_DB`, `BLUT_TRAIN_POLICY`,
+  `BLUT_LLAMACPP_DIR`, `BLUT_TRAIN_PYTHON`, `BLUT_TRAINER_PY`, `BLUT_<NAME>_PY`;
+  `BLUT_REGISTRY_PATH` already existed). The `BLUT_*` name wins; the `LAMU_*`
+  name remains a fallback. docs/CLI.md lists the mapping (#273).
+
+### Added: experiments
+- **Foundation** (#181): `blut_types::experiment`, `blut_types::cookbook`,
+  `blut::exp`, `blut::cookbooks`, `framework::track`,
+  `framework::{lru_prune_protected, PruneReport}`,
+  `Cookbook::{eval_suites, metric_defs, experiment_hints}`,
+  `LineageDb::{open_read_only_at, metric_series_node}`,
+  `framework::lineage::fold_metrics_at`, `model_registry::open_read_only`,
+  `SnapshotOptions::without_history_ingest`, `ExecCtx::with_run_env`,
+  `StageContext::track`; docs/SCORECARD.md, the scorecard block and items file
+  of eval reports.
+- **`blut-stats` 0.4.0-alpha.1** (#189): the comparison engine behind verdicts.
+  `evaluate` compares an arm with the champion (paired sign-flip test per item
+  or cluster for a checkpoint, seed permutation test for a config, Holm over
+  targets, guardrails, looks and generated families, bootstrap intervals, the
+  items or seeds that would settle it); `ItemTable::parse_jsonl` reads a
+  `blut.items/v1` file; `seed_permutation` is the seed test alone. Algorithm
+  `blut.exp.stats/v1`; transcendental functions come from `libm`, so a verdict
+  has the same bits on Linux, Windows and wasm32.
+- **Strict arm overlay** (#185): `config::overlay` (`apply_arm`,
+  `apply_overrides`, `merge_tables`, `Applied`, `Touched`, `OverlayError`,
+  `OverlayErrorKind`): unknown paths, missing tables, `+k=v` on an existing key
+  and `~k` on a missing one are errors; values are typed by the recipe's
+  schema. `recipes::recipe::{schema_path_status, validate_args_deep,
+  PathStatus, ArgType, ArgKind}` look up and validate arguments at every depth.
+- **Experiment and arm files** (#195): `exp::spec` reads `experiment.toml` and
+  arm files strictly, checks the experiment, finds spec directories and hashes
+  the suite and policy. `blut exp init` writes and checks `experiment.toml` for
+  a recipe, a script or a command and declares the experiment in
+  `exp-ledger.jsonl` without claiming the model name.
+- **Champion and arm aliases** (#190): reserved aliases, model-name claims,
+  checkpoint origins and champion moves in `model_registry`
+  (`promote_champion`, `rollback_champion`, `current_champion`, …);
+  `exp::aliases`; `model-path://<name>@<alias>` in recipe arguments, the
+  directory of the pointed checkpoint on this host.
+- **Views** (#198): `blut_types::experiment::view` (`ExpList`, `ExpBoard`,
+  `CurveSet`, `ScorecardDiff`, `VerdictHistory`, schemas `blut.exp-*/v1`),
+  `exp::view::{list, board, curves, scorecard_diff, verdicts}` (one read-only
+  reader of the experiment ledger, host queue, lineage index and model
+  registry), `exp::render`, and `blut exp board|list|curves [--json]`.
+- **Scorecards and verdicts** (#204): `exp::scorecard` (an eval job to a
+  scorecard, first measurement per checkpoint, suite and comparability map),
+  `exp::items_store`, `exp::verdict` (looks counted per config, champion and
+  suite), `EvalReport::{new, scorecard_block}`, and `blut exp verdict|score`.
+- **Trainer wire lines, CONTRACT.md revision 1.2** (#211): `BLUT_STATUS`,
+  `BLUT_PARAMS`, `BLUT_SUMMARY`, `BLUT_IDENTITY` and `BLUT_ERROR` lines;
+  non-finite values as the strings "nan", "inf" and "-inf"; the environment of
+  a run (`BLUT_RUN_UID`, `BLUT_JOB_ID`, `BLUT_NODE_IDX`, `BLUT_STAGE_NAME`,
+  `BLUT_RUN_DIR`, `BLUT_TRACK`, …) and of a node or script (`BLUT_OUT_DIR`,
+  `BLUT_SEED`, `BLUT_SMOKE`). `blut_types::track` (`classify_line` and the
+  track records), `scripts/contract_lint.py --stream`, fuzz target
+  `fuzz_classify_line`.
+- **Run-ledger records from the engine** (#212): `RunStarted` and `RunEnded`
+  for `recipe run`, `plan run`, `hpo run`, train-role trial jobs and a
+  `plan resume` of one (`<job>~a<n>`). Eval jobs, preflights, bare `blut run`
+  and `recipe declare --run` write none. Hidden `--intent smoke|probe|campaign`
+  on `recipe run` and `plan run`; `<job>/trial.json` and `<job>/run_attempt`.
+- **Trial launches** (#214): `--wait unlimited` on `blut plan run` and
+  `blut run`; every launch sets `BLUT_RUN_UID`, `BLUT_JOB_ID` and
+  `BLUT_JOB_DIR`; `exp::unit::spawn_driver` runs a trial's driver as a
+  transient systemd user unit in its class's slice.
+- **Champion operations** (#217): `blut exp use|promote|reject|rollback|
+  reconcile|card` and `blut exp champion show`. `@champion` moves by the
+  experiment's promotion policy (`auto` or `approve`), by approval or override,
+  by bootstrap, repin or rollback, each move recorded once in the experiment
+  ledger. `blut cache prune` keeps the checkpoints of champions, rollback
+  targets and open arms' first seeds, and the code snapshots they need.
+- **Trial plans** (#219): `exp::trial` builds a trial's train and eval plans
+  deterministically (seed and run name `<arm>-s<seed>-<uid8>` injected last,
+  needs and hard timeout on the model node only); `blut exp trial plan`.
+- **GPU budgets** (#223): `exp::budget` (projection, accounting, reservation
+  under the ledger lock, per-node ceilings, script default timeouts, the USD
+  check, `gpu_ms_of_job`) and `cost::projected_micros`.
+- **Early stopping** (#232): `exp::stop::ChampionStop` stops a challenger that
+  is behind the champion's curve by the margin, percentile or ASHA rule;
+  `ReferenceCurve` comes from the lineage store, and `disabled_reason` says why
+  early stopping is off for a trial.
+- **Arms** (#239): `blut exp arm new|list|show|diff|check|kill|park|revive|rebase`.
+  `arm new` runs the full check (strict overlay, validation, a compile dry run,
+  identity by config fingerprint) and writes `arms/<arm>.toml`; `arm check`
+  exits 0, 1 (preflight failed) or 2 (refused). `exp::{arms, parent, diff}`.
+- **The built-in tracker's store** (#242): `BLUT_METRIC`, control,
+  `BLUT_PARAMS`, `BLUT_SUMMARY` and `BLUT_IDENTITY` lines of command and node
+  stages go losslessly to `<job>/track/{metrics,params}.jsonl`
+  (`BLUT_TRACK_MAX_MB`, default 2048, caps them with one gap line). Each node's
+  processes get `BLUT_TRACK=1`, `BLUT_NODE_IDX`, `BLUT_STAGE_NAME` and
+  `BLUT_RUN_DIR`; runs record one engine params record per node; a tqdm bar on
+  a command's output gives progress steps; lineage.db gains additive `params`
+  and `node_stages` tables; `RunEnded.metrics` holds the trainer's finite
+  `BLUT_SUMMARY` values.
+- **Scripts as targets and arms** (#247): `exp init --script` and
+  `exp arm new --script` read the script without running it and write its
+  declaration. An arm freezes its code and pins its environment and data; a
+  default edited in the arm's script is what the arm trains, and `[set]` wins.
+- **Diagnosis** (#248): `blut exp watch <exp> [<arm>...]`, one line per live
+  trial with findings, fixes and the verdict's headline;
+  `exp::diagnose::{progress, measured, findings, findings_with, Watch}`. The GPU
+  sampler's `gpu_gauge` events carry `run_mem_mib`.
+- **Scoring from user code** (#249): `[suite] score = "file.py:function"`
+  scores any checkpoint with a function in your project; the arm's own
+  `load_model` rebuilds the model.
+- **Preflight** (#258): `blut exp arm new` and `blut exp arm check` check a
+  script arm's snapshot without running it, then run a capped smoke run of the
+  trial's train and scoring jobs, measure VRAM, RAM and step time and estimate
+  the full run. Scores are checked, never stored.
+- **Sweeps** (#255): `blut exp arm sweep` and `blut exp arm import` make arms
+  from HPO samplers (grid, random, tpe, gp, mvtpe) or Hydra axes, capped by
+  `[arms].max_generated`, skipping duplicate and killed configs;
+  `SearchSpace::dim_paths`.
+- **The trial driver** (#260): `blut exp trial run` trains, scores each
+  subject, records verdicts, applies the promotion policy and resumes by phase
+  after a crash; `queue recover` relaunches a trial's driver instead of
+  resuming its job. `exp::driver::{Promoter, HostPromoter, run_trial_with}` is
+  the promotion policy's seam for tests (#268).
+- **Submit** (#262): `blut exp submit|approve|cancel|pause|unpause|resume` and
+  `blut exp champion set|rescore|replicate`; `exp::submit`.
+- **`blut exp try FILE`** (#264): make an arm from a script and submit it in
+  one command.
+- **`blut model list` and `blut model show`**, and `--json` on
+  `blut model resolve|history` (#256).
+- **Notifications** (#228): `blut-notify` rules with `source = "ledger"` tail
+  `exp-ledger.jsonl` and route verdicts and champion moves (presets
+  `exp-verdict`, `champion-moved`, `awaiting-approval`; at-least-once
+  delivery). Rules take `also = [{ field, equals }, …]`. A ledger line's tenant
+  is its own; a missing or unparseable one is restricted and stays on the box.
+- **Sidecar views** (preview): an Experiments view in `blut tui` (`E`, #205)
+  and read-only experiment pages in `blut-web` (`GET /api/exp…`, `/exp`, #206).
+
+### Added: cookbooks, snapshots and nodes
+- **Cookbook format v0.1** (#237): `blut-cookbook.toml`, as a library
+  (`cookbooks::{manifest, argv, schema}`); docs/COOKBOOK_FORMAT.md.
+- **`blut cookbook add|update|remove|list|show|check|run`** (#252): install
+  cookbooks as pinned copies, run their nodes and recipes in plans, and check
+  that a cookbook works without BLUT. `blut catalog export` lists installed
+  nodes with `source`, `inputs` and `outputs`.
+- **Snapshots** (#226): a project's files are copied by content without running
+  anything from the folder, Python environments are listed with `python -I`
+  and checked again before a trial, and data files are pinned by digest. A
+  script reader parses argparse arguments, path defaults, download calls and
+  the import closure with `ast`, without importing it.
+- **Node stages** (#245): `node` and `node_gpu` run one node of a cookbook or a
+  script from its pinned arguments in a fresh copy of its code snapshot;
+  `node.output`; `node_to_eval_report`; the recipe `node`; a Python node's
+  smoke run lists the files it read (`BLUT_OPENS`).
+- **Artifact-kind check** (#250): `Cookbook::graph_inputs()` and
+  `Catalog::check_kinds()`: every consumed kind must have a producer, be a
+  graph input or be structural; findings suggest a spelling.
+  `blut catalog check [--json]` runs validation and the kind check for a
+  cookbook's own CI. `PlanError::KindBreakSuggestion`.
+- **Examples** (#264): `examples/cookbooks/tinyclf` (Python) and
+  `examples/cookbooks/spikes` (Rust), both usable without BLUT;
+  `examples/script-arm` and docs/FIRST_EXPERIMENT.md.
+- `Cookbook::primary_metric` and `Catalog::{primary_metric, metric_maximizes}`
+  (#272).
+
+### Added: host scheduling
+- **Foundation** (#183): launch flags `--priority`, `--project`, `--supersede`
+  (`--supersede-ref`, `--generation`), `--freezable`, `--after` and `--retain`,
+  recorded in `launch.json`; `broker.toml` keys `[queue.class.<class>]`,
+  `[queue] policy`, `backfill`, `unknown_estimate`, `reserve_depth`,
+  `[queue.max_wait]`, `[queue.weights]`, `[queue.hybrid]`,
+  `[queue.fair_share]`, `[queue.default_needs]`, `[queue.supersede]`,
+  `[presence]` and `[protect]`; `blut_types::{sched, trace}`;
+  `HoldKind::{Presence, Dependency}`; `blut::cancel_origin`; `PauseOrigin`.
+- **Per-class unit properties** (#184): `CPUWeight` (or idle), `IOWeight`,
+  `OOMScoreAdjust`, `OOMPolicy`, `MemoryMax`, `MemoryHigh` and `MemorySwapMax`
+  from `[queue.class.<class>]` on BLUT's own units;
+  `cpu_quota_from_needs = false` and `mem_high_from_needs = true`;
+  `containment::CapSpec::{cpu_idle, oom_score_adjust, oom_policy}`.
+- **`blut host show [--json]`** (#186), a read-only slice, decider and
+  inert-control report (`blut.host/v1`), and **`blut host setup`** (#221): a
+  dry-run plan of user-manager drop-ins for `[protect]`, `--apply`/`--undo`
+  with typed consent, drift in `host show`.
+- **Readings** (#187): rule metrics `psi`, `session_idle_secs`,
+  `session_locked_secs` and `remote_sessions` read the host; a rule's pools
+  selector and needs filter; `blut queue rules --pool NAME`; a host-wide
+  readings cache; `$BLUT_RULES_POLL_MS`; example command metrics in
+  `contrib/metrics`.
+- **Presence** (#188, #225): `[presence]` present/away admission profiles,
+  `blut host presence`, presence ticks and opt-in freezing (`--freezable`,
+  batch, session CPU pressure) and thawing, `blut queue tick|install-tick`.
+- **Estimates on tickets** (#196): every host-queue ticket and lease records
+  its node's frozen duration estimate and remaining critical path
+  (`jobs[].nodes[].cp_ms` in `blut queue status --json`).
+- **Queue policies**: `wspt` and `critical_path` (#197), `pack` (#209) and
+  `hybrid` (#229), set by `[queue] policy`; integer keys only.
+- **Fair share between projects** per class, `[queue.fair_share]`, off by
+  default (#208).
+- **EASY backfill**, `[queue] backfill = "easy"`; conservative stays the
+  default (#210).
+- **`--after JOB`** dependency holds (#215) and **supersede**,
+  `[queue.supersede] off|report|enforce`, per workflow and ref (#216).
+- **Nested launches** inside an admitted node take pool slots only (#199), and
+  `blut pause`/`unpause` reach a job's nested launches one level down (#222).
+- **`blut queue prune-jobs`** for jobs launched with `--retain` (#201), with
+  `contrib/systemd/blut-prune-jobs.{service,timer}`.
+- **`blut run --env-pass NAME`, `--env-pass-prefix P`, `--attach`, `--label`,
+  `--log-max-bytes N`** (#192); command nodes write `usage.json`
+  (`peak_ram_bytes`, `oom_kills`, `exit_code`, `wall_ms`);
+  `ContainedChild::{pump_stdout, pump_stderr_to}`; `CommandSpec::log_max_bytes`.
+- **Queue traces and the simulator**: `blut queue simulate|trace export`
+  (#227), with per-policy acceptance gates in `tests/queue_policy_sim.rs`
+  (#241).
+- **`blut-gha`** (#218, #220): the GitHub Actions sidecar. Shadow mode decides
+  just-in-time runner tickets and starts nothing; live mode files each ticket
+  as a `blut run` driver in `ci.slice`. GitHub App credentials only
+  (`BLUT_GHA_APP_ID`, `BLUT_GHA_APP_KEY_B64` through `secrets run`);
+  `contrib/systemd/blut-gha-poll.{service,timer}`, `contrib/gha.toml.example`.
+- **Wrapper templates** over `blut run` (#224):
+  `contrib/wrappers/{heavy,oneoff,priority-build,interlock.sh,ciq}` and
+  `contrib/broker.toml.example`.
+
+### Added: tracking and the SDK
+- **`blut track`** (the `blut-track` sidecar, not published): mirrors runs to
+  MLflow over REST (#251) and to W&B and Trackio through a built-in Python
+  bridge (#254). `run [--once]`, `sync`, `status [--json]`, `doctor`;
+  configured in `track.toml`. Runs of clinical, restricted or unparseable
+  tenants never reach a non-loopback tracker. Hidden `blut exp link` records a
+  tracker link. docs/TRACKING.md.
+- **`blut_sdk.track`** (#253): a wandb-style tracking API with no dependencies
+  that prints CONTRACT.md 1.2 lines under BLUT and writes the same track
+  records standalone; `import blut_sdk.track as wandb` works for common
+  scripts. The parity gate checks its golden stream.
+- **`blut_sdk.Experiment`** (#263): drives `blut exp` from Python (`arm_new`,
+  `submit`, `board`, `wait`, `verdict`, `use`), with `NotComparable`,
+  `SubmitRefused` and `WaitTimeout`. `tests/goldens/exp_submit_report_v1.json`
+  pins `blut exp submit --json`.
+
+### Added: CLI and library
+- **One `--json` envelope** (#274), `{"schema": "blut.<noun>/v1", ...}`
+  (API.md), on `recipe show`, `plan inspect`, `plan history`, `partition list`,
+  `schedule list`, `dataset ingest list`, `cache show`, `policy show`,
+  `cookbook show` and `study report`. On `blut run`, `recipe run`,
+  `recipe declare --run`, `plan run` and `cookbook run` the last line of stdout
+  is `blut.run-result/v1` (`job_id`, `state`, `error`).
+  `blut jobs --id <ID>` (with `--json`, `blut.job/v1`).
+- Global **`-v/--verbose`** for BLUT's debug notices; `blut log --stage STAGE`,
+  `--follow`/`-f` and `--json` lines for stage output (#275).
+- `blut compare <jobA> <jobB> [--all] [--json]`: launch provenance, outcomes,
+  final metrics with deltas and GPU saturation (#272); docs/CLI.md says which
+  comparison and search command to use.
+- `experiment_registry::{RUN_SCHEME, LEGACY_RUN_SCHEME, run_uri,
+  parse_run_uri, is_run_uri}` (#265);
+  `blut::paths::{ENV_RENAMES, legacy_env_name, env_source, env_source_in,
+  env_var, env_var_os}` (#273).
+- **`blut::prelude`**: `use blut::prelude::*;` imports the preview surface API.md
+  lists (traits, plan and executor types, errors, `register_recipe!`, and
+  `cli` for `cli::run`). Every item stays at its own path.
+- **docs/GETTING_STARTED.md** (a script to `blut run`, a recipe and a first
+  experiment, and how to get a `blut` binary from `examples/blut_cli`) and
+  **docs/GLOSSARY.md** (one definition per concept, and how tenant and class
+  relate).
+
+### Changed
+- Version 0.4.0-alpha.1 for blut, blut-types, blut-notify, blut-dsl, blut-tui
+  and blut-operator (#181).
+- `run_ledger::Record`, `LedgerRead` and `registry_args::ResolvedHandles` are
+  `#[non_exhaustive]`. `Record::RunStarted` gains optional `arm`, `trial`,
+  `parent_run_uid`, `attempt`, `datasets`, `code_identity`, `host` and
+  `track`; build one with `Record::run_started`. `LedgerRead.unknown` counts
+  lines of a kind a later version wrote; they no longer block `ledger promote`
+  and `ledger gc` (#181).
+- `hpo::pareto::Direction` is `blut_types::experiment::Direction`, re-exported
+  at the old paths. `CardContent` gains an optional `experiment` section;
+  `ModelCard` gains `pointers`, outside `card_hash` (#181).
+- A command node may set `checkpoint = true` to get `BLUT_CHECKPOINT_DIR` and
+  `BLUT_RESUME` (#181).
+- The Python SDK (`blut-sdk`) is licensed Apache-2.0; the engine stays
+  AGPL-3.0-or-later (#182). Its `Run.submit()` launches with
+  `recipe declare --run --json` and needs a 0.4 `blut`; `Run.status()` reads
+  `blut jobs --id <ID> --json`; a paused job no longer counts as finished
+  (#274). `VERIFIED_AGAINST_ENGINE` is `0.4.0-alpha.1`.
+- An unknown `[queue]` key in `broker.toml` is refused, naming the closest
+  typed key (#183).
+- `model_registry::promote`, `promote_governed` and `rollback`, and
+  `blut model promote`, refuse the `champion` and `arm.*` aliases; only
+  `blut exp` moves them (#190, #256). `registry.db` gains nullable `actor`,
+  `reason` and `evidence` columns and the tables `model_origins` and
+  `model_experiments`; older binaries keep reading and writing it. Launch
+  records list every `model://` handle under `resolved_handles.models` (#190).
+- A command node's `stderr.log` holds the stream's bytes unchanged, and its
+  stdout is pumped so each complete line reaches the stage's `MetricSink`
+  (#192).
+- `blut cancel`, `queue recover` and every launcher end a job's run in the run
+  ledger when they write its terminal state (#212). Trial and preflight
+  launches file top-level tickets with only project and priority (#214).
+- The host ledger writes `file` and `withdraw` records to `events.jsonl`
+  (#227).
+- The GPU sampler reads the devices a node was granted and samples every
+  500 ms for a node's first 30 s (#248). The metric index reads a node's
+  points from its track file when it has one (#242).
+- Stage and recipe names resolve to exactly one cookbook (#246):
+  `<cookbook>.<name>` names one explicitly, a short name two cookbooks share is
+  refused with the candidates, and `cli::run`/`run_from` refuse (exit 2) a
+  catalog with duplicate cookbook names, a stage or recipe registered twice,
+  or an empty or dotted cookbook name. `Ingredient` gains `cookbook`.
+- `Cookbook::artifacts()` declares the kinds a cookbook owns, and two
+  cookbooks may not declare the same kind (`CatalogError::DuplicateKind`,
+  #250).
+- `blut results` and `blut hpo run` no longer default to the metric `val_r`:
+  they use `--metric`, else the recipe cookbook's primary metric, and fail
+  with a message when there is neither (#272).
+- A mistyped `blut <command>` fails with `unknown subcommand` (exit 2) and
+  suggests the nearest command. `blut --help` has a "Commands by task" index,
+  and help text no longer cites ADR or issue numbers (#273).
+- `blut jobs --json` prints `{"schema": "blut.jobs/v1", "jobs": [...]}`
+  instead of a bare array, and leaves unknown fields out instead of `null`
+  (#274). A failed plan run's error carries its job id and state.
+- `blut run` shows the command's stdout and stderr as it runs (`--attach` is
+  the default); with `--json` the command's output goes to stderr. `blut log
+  JOB` prints stage output when a job has no trainer progress. BLUT's internal
+  notices (envelope floor, scheduler lock path, containment placement lines)
+  are debug lines, shown with `-v` or `RUST_LOG` (#275).
+- `blut-tui`: cancel is `x` with a y/N confirm everywhere, and the periodic
+  refresh runs off the UI thread (#266).
+- `scripts/scope_guard.sh` also refuses HTTP clients in `src/` and PSI, cgroup
+  and `/proc/<pid>` readers outside its allowlist; `tools/check_engine_deps.py`
+  refuses direct HTTP dependencies in the engine crate (#177, #187).
+- Docs: docs/EXPERIMENTS.md (the 0.4 design and charter amendments),
+  docs/HOST_SCHEDULING.md, and ROADMAP 0.4 and 0.5 sections (#177). The
+  Course/Ingredient metaphor is gone from README, API.md and the examples; the
+  model is Stage → Recipe/Plan → Cookbook, and `Course` and `Ingredient`
+  remain only as public type names.
+
+### Fixed
+- A node whose declared input was edited while it waited for admission stored
+  its result under the old content's key (#179, #202).
+- `blut run --needs X --pool P` takes a slot of pool P (#194, #213).
+- A nested launch whose stage declares its own cpu or ram is no longer held by
+  capacity behind its own parent (#207).
+- `run_ledger::compare` (`blut ledger compare`) returned p = 0, "significant",
+  when a value was NaN; a non-finite value now gives an indeterminate result
+  (#204).
+- A job directory without a state file no longer reads as running forever
+  (#193, #234), nor does a launch killed between writing `running` and
+  recording its driver (#243, #267).
+- systemd containment runs a relative program from the node's `cwd` (#180,
+  #236).
+- Queue ledger: an `events.jsonl` record appended after a partial line is no
+  longer lost, a failed append leaves no partial record (#230), and a failed
+  ticket or lease write leaves no temp file (#231). A waiting job superseded by
+  a later generation ends `cancelled`, never `failed` (#233) (#267).
+- A script suite's eval job yields a scorecard (#260). A driver killed between
+  recording a promote verdict and applying the `auto` policy no longer leaves
+  the verdict pending (#268).
+- `blut-tui` (#266): cancelling from the Jobs/Log views or the cockpit runs in
+  process (it failed with exit 2 from the standalone binary while claiming
+  SIGTERM); the engine views open from the console; mouse capture is off; a
+  recipe run that exits non-zero is reported.
+- `blut-web` (#270): release binaries embed the dashboard (they served the
+  API-only stub); `/queue` has the same content security policy as `/exp`;
+  GET routes open `lineage.db` and `registry.db` read-only and create nothing;
+  the dashboard applies the token on change and shows network errors.
+- The fair-share decay property test allows for integer truncation (#244,
+  #257).
+
+### Tooling
+- Goldens of 0.3 behaviour for the 0.4 work (#178).
+- The responsiveness and utilisation harness, `scripts/responsiveness/`
+  (#200, #203, #259), the H2 bake-off, `scripts/bakeoff/` (#238, #257, #269),
+  and the host-queue robustness suite, `scripts/blender/` (#235). Bake-off and
+  harness times come from bash's `EPOCHREALTIME`, not `date +%s%3N`.
+- CI runs Windows, the kind end-to-end test and semver checks nightly, not per
+  pull request (#261).
+
 ## [0.3.0-alpha.2] — 2026-12-10
 
 The general runner (epic #146): BLUT runs arbitrary commands and plan nodes
