@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `blut runs diff` — compare two jobs' recipe/args PROVENANCE plus a
-//! one-line outcome each. Provenance (what was launched) is BLUT's noun;
-//! metric-curve comparison stays in wandb (ADR 0034). All data is already
-//! on disk per job dir: `recipe.json` (recipe + args) or `spec.json`
-//! (legacy TrainSpec), and the job state / last metric in the summary.
+//! Two jobs' recipe/args PROVENANCE plus a one-line outcome each: the
+//! provenance half of `blut compare` (before 0.4, `blut runs diff`).
+//! Provenance (what was launched) is BLUT's noun; metric curves stay in the
+//! sidecars and mirrors (ADR 0034). All data is already on disk per job dir:
+//! `recipe.json` (recipe + args) or `spec.json` (legacy TrainSpec), and the
+//! job state / last metric in the summary.
 
 use std::collections::BTreeMap;
 
@@ -119,83 +120,124 @@ fn outcome_line(job_id: &str) -> String {
     }
 }
 
-/// Run `blut runs diff`. `all` shows identical keys too; `json` emits a
-/// machine-readable diff instead of the human table.
+/// One key of two jobs' flattened args.
+#[derive(serde::Serialize)]
+struct KeyDiff {
+    key: String,
+    left: Option<String>,
+    right: Option<String>,
+    changed: bool,
+}
+
+/// Two jobs' launch provenance, key by key: the provenance half of `blut
+/// compare`.
+pub(crate) struct ProvenanceDiff {
+    id1: String,
+    id2: String,
+    p1: Provenance,
+    p2: Provenance,
+    keys: Vec<KeyDiff>,
+}
+
+impl ProvenanceDiff {
+    /// Read both jobs' provenance. The ids are already resolved.
+    pub(crate) fn load(id1: &str, id2: &str) -> Result<Self> {
+        let p1 = load_provenance(id1)?;
+        let p2 = load_provenance(id2)?;
+        // Union of keys, sorted (BTreeMap iteration is already sorted; merge).
+        let mut names: Vec<&String> = p1.flat.keys().chain(p2.flat.keys()).collect();
+        names.sort();
+        names.dedup();
+        let keys = names
+            .iter()
+            .map(|k| {
+                let l = p1.flat.get(*k).cloned();
+                let r = p2.flat.get(*k).cloned();
+                let changed = l != r;
+                KeyDiff {
+                    key: (*k).clone(),
+                    left: l,
+                    right: r,
+                    changed,
+                }
+            })
+            .collect();
+        Ok(Self {
+            id1: id1.to_string(),
+            id2: id2.to_string(),
+            p1,
+            p2,
+            keys,
+        })
+    }
+
+    /// The `--json` object: `left`, `right` and `diff` (changed keys only
+    /// unless `all`).
+    pub(crate) fn to_json(&self, all: bool) -> serde_json::Value {
+        let (id1, id2, p1, p2) = (&self.id1, &self.id2, &self.p1, &self.p2);
+        serde_json::json!({
+            "left":  { "job": id1, "source": p1.source, "recipe": p1.recipe, "outcome": outcome_json(id1) },
+            "right": { "job": id2, "source": p2.source, "recipe": p2.recipe, "outcome": outcome_json(id2) },
+            "diff": self.keys.iter().filter(|d| all || d.changed).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The human table: recipe, changed args (every arg if `all`), outcomes.
+    pub(crate) fn render(&self, all: bool) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let r1 = self.p1.recipe.as_deref().unwrap_or("(spec)");
+        let r2 = self.p2.recipe.as_deref().unwrap_or("(spec)");
+        if r1 == r2 {
+            let _ = writeln!(out, "recipe   {r1} == {r2}");
+        } else {
+            let _ = writeln!(out, "recipe   {r1}  →  {r2}");
+        }
+        let mut elided = 0usize;
+        for d in &self.keys {
+            if !d.changed {
+                if all {
+                    let _ = writeln!(
+                        out,
+                        "  {:<24} {}  ==",
+                        d.key,
+                        d.left.as_deref().unwrap_or("-")
+                    );
+                } else {
+                    elided += 1;
+                }
+                continue;
+            }
+            let l = d.left.as_deref().unwrap_or("(absent)");
+            let r = d.right.as_deref().unwrap_or("(absent)");
+            let _ = writeln!(out, "  {:<24} {}  →  {}", d.key, l, r);
+        }
+        if elided > 0 {
+            let _ = writeln!(out, "  ({elided} identical key(s) elided; --all to show)");
+        }
+        let _ = writeln!(out, "─ outcome ─");
+        let _ = writeln!(out, "  {}   {}", self.id1, outcome_line(&self.id1));
+        let _ = writeln!(out, "  {}   {}", self.id2, outcome_line(&self.id2));
+        out
+    }
+}
+
+/// Print two jobs' provenance diff. `all` shows identical keys too; `json`
+/// emits a machine-readable diff instead of the human table. This was `blut
+/// runs diff`; the CLI now prints it as part of `blut compare`.
 pub fn diff(id1_query: &str, id2_query: &str, all: bool, json: bool) -> Result<()> {
     let id1 = jobs::resolve_job_id(id1_query)?;
     let id2 = jobs::resolve_job_id(id2_query)?;
-    let p1 = load_provenance(&id1)?;
-    let p2 = load_provenance(&id2)?;
-
-    // Union of keys, sorted (BTreeMap iteration is already sorted; merge).
-    let mut keys: Vec<&String> = p1.flat.keys().chain(p2.flat.keys()).collect();
-    keys.sort();
-    keys.dedup();
-
-    #[derive(serde::Serialize)]
-    struct KeyDiff {
-        key: String,
-        left: Option<String>,
-        right: Option<String>,
-        changed: bool,
-    }
-    let diffs: Vec<KeyDiff> = keys
-        .iter()
-        .map(|k| {
-            let l = p1.flat.get(*k).cloned();
-            let r = p2.flat.get(*k).cloned();
-            let changed = l != r;
-            KeyDiff {
-                key: (*k).clone(),
-                left: l,
-                right: r,
-                changed,
-            }
-        })
-        .collect();
-
+    let pd = ProvenanceDiff::load(&id1, &id2)?;
     if json {
-        let payload = serde_json::json!({
-            "left":  { "job": id1, "source": p1.source, "recipe": p1.recipe, "outcome": outcome_json(&id1) },
-            "right": { "job": id2, "source": p2.source, "recipe": p2.recipe, "outcome": outcome_json(&id2) },
-            "diff": diffs.iter().filter(|d| all || d.changed).collect::<Vec<_>>(),
-        });
         println!(
             "{}",
-            serde_json::to_string_pretty(&payload)
+            serde_json::to_string_pretty(&pd.to_json(all))
                 .map_err(|e| TrainError::other(format!("serialize diff: {e}")))?
         );
-        return Ok(());
-    }
-
-    // Human table.
-    let r1 = p1.recipe.as_deref().unwrap_or("(spec)");
-    let r2 = p2.recipe.as_deref().unwrap_or("(spec)");
-    if r1 == r2 {
-        println!("recipe   {r1} == {r2}");
     } else {
-        println!("recipe   {r1}  →  {r2}");
+        print!("{}", pd.render(all));
     }
-    let mut elided = 0usize;
-    for d in &diffs {
-        if !d.changed {
-            if all {
-                println!("  {:<24} {}  ==", d.key, d.left.as_deref().unwrap_or("-"));
-            } else {
-                elided += 1;
-            }
-            continue;
-        }
-        let l = d.left.as_deref().unwrap_or("(absent)");
-        let r = d.right.as_deref().unwrap_or("(absent)");
-        println!("  {:<24} {}  →  {}", d.key, l, r);
-    }
-    if elided > 0 {
-        println!("  ({elided} identical key(s) elided; --all to show)");
-    }
-    println!("─ outcome ─");
-    println!("  {id1}   {}", outcome_line(&id1));
-    println!("  {id2}   {}", outcome_line(&id2));
     Ok(())
 }
 

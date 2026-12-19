@@ -69,8 +69,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Diff two jobs' provenance, compare a recipe's two newest runs, and
-    /// resolve `run://<recipe>/<run>` handles.
+    /// Compare a recipe's two newest runs and resolve `run://<recipe>/<run>`
+    /// handles. Two runs by job id: `blut compare`.
     Runs {
         #[command(subcommand)]
         cmd: RunsCommand,
@@ -118,32 +118,47 @@ enum Command {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Compare two runs: provenance + a final-metric panel + GPU saturation
-    /// (reads the queryable metric store). `blut compare <jobA> <jobB>`.
+    /// Compare two runs by job id: launch provenance, outcomes, final metrics
+    /// with deltas, GPU saturation.
+    ///
+    /// The one command for two runs you name (it absorbed `blut runs diff`).
+    /// For the two newest runs of a recipe, use `blut runs compare <recipe>`.
+    /// For an experiment's arm against its champion, decided under a metric
+    /// policy, use `blut exp verdict`.
     Compare {
         /// First job id (prefix ok).
         a: String,
-        /// Second job id.
+        /// Second job id (prefix ok).
         b: String,
+        /// Show identical args too (default elides them).
+        #[arg(long)]
+        all: bool,
+        /// Emit JSON (for scripts/agents) instead of the tables.
+        #[arg(long)]
+        json: bool,
     },
-    /// One run's results from the metric store (ADR 0156 A3): best val_r +
-    /// trajectory + per-band PRD + ckpt path. `blut results <job> [--json]` —
-    /// replaces grepping BLUT_METRIC out of raw logs + `ls -t`-hunting a CSV.
+    /// One run's results from the metric store (ADR 0156 A3): the best value
+    /// and trajectory of one metric, and the output sidecar path.
+    ///
+    /// The metric is `--metric`, or else the primary metric the recipe's
+    /// cookbook declares; with neither, the command fails and lists the
+    /// metrics the run recorded.
     Results {
         /// Job id (prefix ok).
         job: String,
         /// Emit machine-readable JSON instead of a human summary.
         #[arg(long)]
         json: bool,
-        /// The headline metric to report best/trajectory for (default `val_r`).
-        #[arg(long, default_value = "val_r")]
-        metric: String,
-        /// Force "best = max" (override the name heuristic for a non-standard
-        /// metric). Mutually exclusive with --minimize.
+        /// The metric to report the best value and trajectory of. Defaults to
+        /// the recipe's declared primary metric.
+        #[arg(long)]
+        metric: Option<String>,
+        /// Force "best = max" (overrides the cookbook's declared direction and
+        /// the name heuristic). Mutually exclusive with --minimize.
         #[arg(long, conflicts_with = "minimize")]
         maximize: bool,
-        /// Force "best = min" (override the name heuristic — e.g. a custom loss
-        /// not matching the prd/loss/err naming convention).
+        /// Force "best = min" (overrides the cookbook's declared direction and
+        /// the name heuristic).
         #[arg(long)]
         minimize: bool,
     },
@@ -1400,7 +1415,7 @@ async fn run_parsed(
         Some(Command::Catalog { cmd }) => catalog_export::run_catalog(&reg, cmd),
         Some(Command::Registry { cmd }) => catalog_export::run_deprecated_registry(&reg, cmd),
         Some(Command::Dag { job, json }) => run_dag(job, json),
-        Some(Command::Compare { a, b }) => run_compare(&a, &b),
+        Some(Command::Compare { a, b, all, json }) => run_compare(&a, &b, all, json),
         Some(Command::Results {
             job,
             json,
@@ -1417,7 +1432,7 @@ async fn run_parsed(
             } else {
                 None
             };
-            run_results(&job, json, &metric, force)
+            run_results(&reg, &job, json, metric.as_deref(), force)
         }
         Some(Command::Errors { cmd }) => run_errors(&reg, cmd),
         Some(Command::Checks { cmd }) => run_checks_cmd(cmd),
@@ -4157,3 +4172,5 @@ mod external_exit_code_tests {
 
 #[cfg(test)]
 mod help_golden_tests;
+#[cfg(test)]
+mod pol_compare_tests;

@@ -109,6 +109,11 @@ pub(crate) enum ExpCommand {
     #[command(hide = true)]
     Card(alias::CardArgs),
     /// Print or recompute an arm's verdict.
+    ///
+    /// The experiment-level comparison: an arm against the champion on the
+    /// experiment's benchmark suite, decided under its metric policy. To look
+    /// at two runs by job id, use `blut compare`; for a recipe's two newest
+    /// runs, `blut runs compare`.
     #[command(hide = true)]
     Verdict(verdict::VerdictArgs),
     /// Record the scorecard of an eval job.

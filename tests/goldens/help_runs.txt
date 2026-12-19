@@ -1,9 +1,8 @@
-Diff two jobs' provenance, compare a recipe's two newest runs, and resolve `run://<recipe>/<run>` handles
+Compare a recipe's two newest runs and resolve `run://<recipe>/<run>` handles. Two runs by job id: `blut compare`
 
 Usage: blut runs <COMMAND>
 
 Commands:
-  diff     Diff two jobs' recipe/args provenance + show each outcome
   compare  Compare the two newest runs of a recipe in one tenant
   resolve  Resolve `run://<recipe>/<run>` to its tenant-scoped lineage row
   help     Print this message or the help of the given subcommand(s)

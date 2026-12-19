@@ -14,7 +14,8 @@ use super::*;
 
 #[derive(Subcommand, Debug)]
 pub(super) enum RunsCommand {
-    /// Diff two jobs' recipe/args provenance + show each outcome.
+    /// Deprecated alias of `blut compare` (removed in 0.5).
+    #[command(hide = true)]
     Diff {
         /// First job id (or unique prefix).
         id1: String,
@@ -23,11 +24,14 @@ pub(super) enum RunsCommand {
         /// Show identical keys too (default elides them).
         #[arg(long)]
         all: bool,
-        /// Emit the diff as JSON (for scripts/agents).
+        /// Emit the comparison as JSON (for scripts/agents).
         #[arg(long)]
         json: bool,
     },
     /// Compare the two newest runs of a recipe in one tenant.
+    ///
+    /// For two runs you name by job id, use `blut compare <jobA> <jobB>`. For
+    /// arms of an experiment, use `blut exp verdict`.
     Compare {
         name: String,
         #[arg(long, default_value = "default")]
@@ -45,47 +49,95 @@ pub(super) enum RunsCommand {
     },
 }
 
-/// `blut compare <A> <B>` (E4): provenance + a side-by-side FINAL-metric panel
-/// (with Δ) + the GPU-saturation summary, all from the queryable metric store.
-pub(super) fn run_compare(a: &str, b: &str) -> Result<()> {
+/// The one stderr line `blut runs diff` prints before it runs `blut compare`.
+pub(super) fn runs_diff_deprecation_line() -> &'static str {
+    "warning: `blut runs diff` is deprecated and will be removed in 0.5; use `blut compare`"
+}
+
+/// `blut compare <A> <B>`: two jobs side by side. The launch provenance (recipe
+/// and the args that differ, then each outcome), the final metrics with Δ
+/// (B − A) from the queryable metric store, and GPU saturation when both runs
+/// recorded it. Before 0.4 the provenance half was `blut runs diff`.
+///
+/// The metric store is a derived index: when it cannot be opened, the
+/// provenance still prints and the panel says why it is missing.
+pub(super) fn run_compare(a: &str, b: &str, all: bool, json: bool) -> Result<()> {
     use std::collections::BTreeMap;
     let ja = crate::jobs::resolve_job_id(a).map_err(|e| anyhow!("{e}"))?;
     let jb = crate::jobs::resolve_job_id(b).map_err(|e| anyhow!("{e}"))?;
-    let db = crate::lineage_db::LineageDb::open().map_err(|e| anyhow!("open lineage.db: {e}"))?;
+    let provenance = crate::runs::ProvenanceDiff::load(&ja, &jb).map_err(|e| anyhow!("{e}"))?;
+    let db = crate::lineage_db::LineageDb::open().map_err(|e| format!("open lineage.db: {e}"));
 
-    let show_run = |id: &str| -> String {
-        match db.get_run(id) {
-            Ok(Some(r)) => format!(
-                "{id}  recipe={} outcome={} git={}",
-                r.recipe,
-                r.outcome.as_deref().unwrap_or("?"),
-                r.git_sha
-                    .as_deref()
-                    .map(|s| &s[..s.len().min(8)])
-                    .unwrap_or("?"),
-            ),
-            _ => format!("{id}  (no provenance row)"),
+    let finals = |id: &str| -> Result<BTreeMap<String, f64>> {
+        match &db {
+            Ok(db) => Ok(db
+                .final_metrics(id)
+                .map_err(|e| anyhow!("{e}"))?
+                .into_iter()
+                .collect()),
+            Err(_) => Ok(BTreeMap::new()),
         }
     };
-    println!("A  {}", show_run(&ja));
-    println!("B  {}", show_run(&jb));
-
-    let ma: BTreeMap<String, f64> = db
-        .final_metrics(&ja)
-        .map_err(|e| anyhow!("{e}"))?
-        .into_iter()
-        .collect();
-    let mb: BTreeMap<String, f64> = db
-        .final_metrics(&jb)
-        .map_err(|e| anyhow!("{e}"))?
-        .into_iter()
-        .collect();
+    let (ma, mb) = (finals(&ja)?, finals(&jb)?);
     let keys: std::collections::BTreeSet<&String> = ma.keys().chain(mb.keys()).collect();
-    if keys.is_empty() {
-        println!("\n(no metrics recorded for either run)");
+    let sat = |id: &str| {
+        db.as_ref()
+            .ok()
+            .and_then(|db| db.gpu_saturation(id, 50.0).ok().flatten())
+    };
+    let (sa, sb) = (sat(&ja), sat(&jb));
+
+    if json {
+        let mut out = provenance.to_json(all);
+        let metrics: Vec<serde_json::Value> = keys
+            .iter()
+            .map(|k| {
+                let (x, y) = (ma.get(*k).copied(), mb.get(*k).copied());
+                serde_json::json!({
+                    "metric": k,
+                    "a": x,
+                    "b": y,
+                    "delta": x.zip(y).map(|(x, y)| y - x),
+                })
+            })
+            .collect();
+        let sat_json = |s: &Option<crate::lineage_db::GpuSaturation>| {
+            s.as_ref()
+                .map(|s| serde_json::json!({ "saturation": s.saturation, "wasted": s.wasted }))
+        };
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("metrics".into(), serde_json::json!(metrics));
+            obj.insert(
+                "gpu_saturation".into(),
+                serde_json::json!({ "a": sat_json(&sa), "b": sat_json(&sb) }),
+            );
+            if let Err(e) = &db {
+                obj.insert("metric_store_error".into(), serde_json::json!(e));
+            }
+        }
+        return emit_json(&out);
+    }
+
+    let git = |id: &str| {
+        db.as_ref()
+            .ok()
+            .and_then(|db| db.get_run(id).ok().flatten())
+            .and_then(|r| r.git_sha)
+            .map(|s| s[..s.len().min(8)].to_string())
+            .unwrap_or_else(|| "?".into())
+    };
+    println!("A  {ja}  git={}", git(&ja));
+    println!("B  {jb}  git={}", git(&jb));
+    print!("{}", provenance.render(all));
+
+    println!("─ final metrics ─");
+    if let Err(e) = &db {
+        println!("  (metric store unavailable: {e})");
+    } else if keys.is_empty() {
+        println!("  (no metrics recorded for either run)");
     } else {
         println!(
-            "\n{:<18} {:>12} {:>12} {:>12}",
+            "  {:<18} {:>12} {:>12} {:>12}",
             "metric", "A", "B", "Δ(B−A)"
         );
         for k in keys {
@@ -95,7 +147,7 @@ pub(super) fn run_compare(a: &str, b: &str) -> Result<()> {
                 _ => "—".into(),
             };
             println!(
-                "{:<18} {:>12} {:>12} {:>12}",
+                "  {:<18} {:>12} {:>12} {:>12}",
                 k,
                 fmt(ma.get(k)),
                 fmt(mb.get(k)),
@@ -103,10 +155,7 @@ pub(super) fn run_compare(a: &str, b: &str) -> Result<()> {
             );
         }
     }
-
-    // GPU saturation (the owner's first-class metric).
-    let sat = |id: &str| db.gpu_saturation(id, 50.0).ok().flatten();
-    if let (Some(sa), Some(sb)) = (sat(&ja), sat(&jb)) {
+    if let (Some(sa), Some(sb)) = (sa, sb) {
         println!(
             "\nGPU saturation   A {:.1}% (wasted {:.0}%)   B {:.1}% (wasted {:.0}%)",
             sa.saturation,
@@ -119,32 +168,45 @@ pub(super) fn run_compare(a: &str, b: &str) -> Result<()> {
 }
 
 /// `blut results <job> [--json] [--metric M]` — one run's results from the
-/// metric store (ADR 0156 A3): best (peak) value + per-step trajectory +
-/// per-band PRD + the produced ckpt path. Replaces grepping `BLUT_METRIC` out
-/// of raw logs and `ls -t`-hunting the run CSV. The metric store is a derived,
+/// metric store (ADR 0156 A3): best (peak) value + per-step trajectory of one
+/// metric + the produced output's sidecar path (and, when the run reports
+/// them, per-band `*prd` finals). Replaces grepping `BLUT_METRIC` out of raw
+/// logs and `ls -t`-hunting the run CSV. The metric store is a derived,
 /// rebuildable index (ADR 0156 §3) — an un-flushed/just-started job has no rows
 /// yet, so we say "no data yet" rather than erroring.
+///
+/// The metric is `metric`, else the primary metric the job's recipe declares
+/// ([`crate::framework::Cookbook::primary_metric`]). The engine names none of
+/// its own: with neither, this fails and lists the metrics the job recorded.
 pub(super) fn run_results(
+    reg: &crate::framework::Catalog,
     job: &str,
     json: bool,
-    metric: &str,
+    metric: Option<&str>,
     force_maximize: Option<bool>,
 ) -> Result<()> {
     let job_id = crate::jobs::resolve_job_id(job).map_err(|e| anyhow!("{e}"))?;
     let db = crate::lineage_db::LineageDb::open().map_err(|e| anyhow!("open lineage.db: {e}"))?;
+    let metric = match metric {
+        Some(m) => m.to_string(),
+        None => results_metric(reg, &db, &job_id)?,
+    };
+    let metric = metric.as_str();
 
-    // Direction: explicit --maximize/--minimize wins; else the name heuristic —
-    // val_r-shaped headlines maximize, a PRD/loss/err-shaped name minimizes.
-    // `--maximize`/`--minimize` is the escape hatch for a non-standard name.
-    let maximize = force_maximize.unwrap_or_else(|| {
-        let lower = metric.to_ascii_lowercase();
-        !(lower.contains("prd")
-            || lower.contains("loss")
-            || lower.contains("err")
-            || lower.contains("mae")
-            || lower.contains("rmse")
-            || lower.contains("nrmse"))
-    });
+    // Direction: explicit --maximize/--minimize wins; then the direction a
+    // cookbook declares for the metric; else the name heuristic (a
+    // loss/error-shaped name minimizes, anything else maximizes).
+    let maximize = force_maximize
+        .or_else(|| reg.metric_maximizes(metric))
+        .unwrap_or_else(|| {
+            let lower = metric.to_ascii_lowercase();
+            !(lower.contains("prd")
+                || lower.contains("loss")
+                || lower.contains("err")
+                || lower.contains("mae")
+                || lower.contains("rmse")
+                || lower.contains("nrmse"))
+        });
 
     let best = db
         .best_metric(&job_id, metric, maximize)
@@ -227,6 +289,52 @@ pub(super) fn run_results(
         println!();
     }
     Ok(())
+}
+
+/// The metric `blut results` reports when no `--metric` is given: the
+/// primary metric the job's recipe declares. Without one, an error that names
+/// the metrics the job did record, so the next command is a copy away.
+fn results_metric(
+    reg: &crate::framework::Catalog,
+    db: &crate::lineage_db::LineageDb,
+    job_id: &str,
+) -> Result<String> {
+    let recipe = db
+        .get_run(job_id)
+        .map_err(|e| anyhow!("{e}"))?
+        .map(|run| run.recipe);
+    if let Some(metric) = recipe.as_deref().and_then(|r| reg.primary_metric(r)) {
+        return Ok(metric);
+    }
+    let recorded: Vec<String> = db
+        .final_metrics(job_id)
+        .map_err(|e| anyhow!("{e}"))?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    Err(anyhow!(
+        "{}",
+        no_metric_message("blut results", recipe.as_deref(), &recorded)
+    ))
+}
+
+/// Why a command that needs a metric has none: no `--metric`, and `recipe`
+/// (when known) declares no primary metric. `recorded` lists what the run
+/// reported, when the caller knows.
+pub(super) fn no_metric_message(
+    command: &str,
+    recipe: Option<&str>,
+    recorded: &[String],
+) -> String {
+    let why = match recipe {
+        Some(r) => format!("recipe '{r}' declares no primary metric"),
+        None => "the run has no recipe in the lineage index".to_string(),
+    };
+    let mut msg = format!("{command} needs --metric NAME: {why}");
+    if !recorded.is_empty() {
+        msg.push_str(&format!("; this run recorded: {}", recorded.join(", ")));
+    }
+    msg
 }
 
 /// `blut dag <job> [--json]` — render a job's DAG: per-node status + edges,
@@ -406,7 +514,10 @@ pub(super) fn run_runs_cmd(cmd: RunsCommand) -> Result<()> {
             id2,
             all,
             json,
-        } => crate::runs::diff(&id1, &id2, all, json).map_err(|e| anyhow!("{e}")),
+        } => {
+            eprintln!("{}", runs_diff_deprecation_line());
+            run_compare(&id1, &id2, all, json)
+        }
         RunsCommand::Compare { name, tenant, json } => compare_latest_runs(&name, &tenant, json),
         RunsCommand::Resolve { uri, tenant, json } => resolve_run_uri(&uri, &tenant, json),
     }

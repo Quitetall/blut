@@ -153,8 +153,8 @@ pub(super) async fn run_study(reg: &crate::framework::Catalog, cmd: StudyCommand
                 space: Some(tmp.display().to_string()),
                 param: Vec::new(),
                 algo: algo.to_string(),
-                metric: primary.metric.clone(),
-                mode: mode.to_string(),
+                metric: Some(primary.metric.clone()),
+                mode: Some(mode.to_string()),
                 // Only the surrogate driver consumes this; the single-objective
                 // schedulers ignore it and must not be handed a vector they
                 // would silently reduce to its first element.
