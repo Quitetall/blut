@@ -1,0 +1,167 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+# Participation: any computer helps, on its owner's terms
+
+Any computer, strong or weak, joins a BLUT cluster with one command. It gives
+all of itself when nobody is using it, and a fixed share when someone is. The
+operating system enforces that share. BLUT knows how long jobs take on each
+machine and places work across the cluster accordingly.
+
+This file is the decision record for that work. The federated ADR log is frozen
+(docs/adr/README.md), so the decisions live here, as they do for
+[EXPERIMENTS.md](EXPERIMENTS.md) and [GENERAL_RUNNER.md](GENERAL_RUNNER.md), and
+no file under docs/adr/ is edited.
+
+Status: decided 2026-12-19; nothing in section 4 has started. PT-ADM is in
+review. The other packages start when it merges.
+
+## 1. The owner's goal
+
+Owner, 2026-12-19, verbatim:
+
+> have CI running and be able to play games at decent fps when using the
+> computer while using blut, or distribute CI across multiple devices while
+> coordinating across the cluster, or generally being a good api for
+> contributing to a distributed cluster, that lets itself limit itself when
+> needed so that when you're able to, 100% of the computer is used, and CI/jobs
+> are done fast, but when you need it, you can set blut to not take more than x
+> amount of resources to do the jobs, and it can know how long jobs can take.
+> [...] A super easy api so that any computer can be added to a compute cluster
+> and help out, no matter how strong or weak, and the participation to this
+> cluster is able to be configured, for example when not used, the gaming PC
+> does 100%, while when used, it can use 6gb ram and 10-40% cpu or something
+> for BLUT compute, or the GPU for things like training.
+
+And, the same day: "Make admission configurable and make the default behavior
+not be limiting."
+
+## 2. Why: what the bake-off measured
+
+The recorded H2 bake-off of 2026-12-19 (schedule `trace13`, two repetitions,
+evidence in `artifacts/BLUT/keep/bakeoff/2026-12-19/trace13/`) ran today's
+wrappers against BLUT on this desktop. All 14 jobs ended identically in both
+arms. The results:
+
+| Metric | Wrappers | BLUT |
+|---|---|---|
+| Makespan | 1804 s | 1186 s |
+| Median job completion | 262 s | 822 s |
+| 95th-percentile job completion | 551 s | 1054 s |
+| Desktop latency and session pressure | | no difference |
+
+The admission ledger shows the cause. The broker reserved each node's declared
+`cpu=` against the 32 probed cores, although `cpu_quota_from_needs = false`
+made that number admission-only. Three things followed:
+
+1. At t=0 a batch trial at idle CPU weight took 16 of the 32 reserved cores.
+2. CI nodes waited 2 to 8 minutes on `capacity.cpu`.
+3. 1-CPU link steps waited behind compile steps that did not fit (`queue.order`).
+
+The kernel was already sharing the CPU through the weights BLUT puts on each
+unit, and the wrappers, which start everything at once, cost the desktop
+nothing measurable. BLUT acted as a second CPU scheduler in front of the
+kernel, and it was the slower of the two.
+
+## 3. Decisions
+
+**P1. The default does not limit.** With no configuration, BLUT starts work as
+soon as it arrives. CPU and RAM are not admission resources, and a node's `cpu=`
+does not become a CPU quota. Declared needs are still recorded, for estimates
+and placement.
+
+**P2. Limits are operating-system limits on BLUT's own slice.**
+- A participation cap is applied to the slice that holds all of BLUT's work, so
+  the kernel enforces it: `CPUQuota=`, `MemoryHigh=`/`MemoryMax=`, `IOWeight=`,
+  and GPU device access.
+- It is applied with `systemctl --user set-property --runtime`, and changes live
+  without restarting anything.
+- A cap is never an admission reservation. The kernel shares what is left inside
+  the cap, by the per-class weights that already exist (S1a).
+
+**P3. Admission gates only what cannot be shared.**
+- GPU devices (exclusive assignment) and named pools (slots a job asks for by
+  name, such as the `heavy` disk-write slots) stay gated.
+- CPU and RAM admission exist as opt-in switches, globally and per class
+  (`[queue.admission]`, PT-ADM), for anyone who wants the 0.3 behaviour back.
+
+**P4. Participation is set on the machine, by its owner.**
+- Each node's profiles live in that node's own `broker.toml`.
+- A cluster can see a node's current profile and capacity, but cannot raise
+  them. A mesh worker already obeys its own host's `broker.toml`, and this
+  keeps that rule.
+
+**P5. Presence switches profiles.**
+- The presence tick (S2b, S2c) moves a node between profiles: `away` (no cap),
+  `present` (for example `cpu = "10-40%"`, `ram = "6G"`, `gpu = false`), and
+  any named profile a trigger selects (P6).
+- A switch never kills work:
+  - Lowering the CPU cap throttles it.
+  - Lowering the memory cap sets `MemoryHigh` first, so the kernel reclaims and
+    throttles.
+  - If usage stays above the new cap, BLUT freezes batch work (S2c) before it
+    tightens `MemoryMax`.
+- In a range such as `"10-40%"`, the upper bound is a hard ceiling
+  (`CPUQuota`). The lower bound is best-effort: cgroup v2 has no CPU floor, so
+  it is expressed as a weight that wins against the desktop's background tasks,
+  not against the user's foreground application.
+
+**P6. Interactive triggers.**
+- Besides idle time, a profile can be selected by things the user does: a game
+  started through Feral GameMode, a fullscreen window, a named process, or
+  another process using the GPU.
+- The trigger picks a profile, and the profile says what to do. It can cap
+  further, freeze batch, or release the GPU (P7).
+
+**P7. The GPU is released by checkpointing, not by freezing.**
+- A frozen trainer keeps its VRAM, so a game still stutters.
+- A GPU job that wants to be preemptible declares it. BLUT signals it to
+  checkpoint and exit, through the existing resume contract (CONTRACT §5,
+  §8), then requeues it, and it resumes when the GPU is offered again.
+- A job that does not declare it is never started on a node whose profiles can
+  take the GPU away.
+
+**P8. Estimates are per node.**
+- Run history (#141, `broker::history`) is also keyed by node.
+- BLUT can then say how long a job takes on this machine, under its current
+  profile, not just how long it took somewhere.
+- A new node with no history borrows a relative speed from a short calibration
+  run at join.
+
+**P9. Joining is one command.**
+- `blut join <cluster>` sets up identity and keys, then advertises the node's
+  capacity, profiles, current profile and speed. From then on the node serves
+  as a mesh worker (ADR 0079).
+- `blut leave` and `blut cluster status` complete the set.
+- The submitter's queue class travels with the work, which closes the known
+  0.3 gap "Queue class on the mesh".
+
+**P10. Charter.**
+- None of this adds an HTTP server to the engine or a resident scheduler
+  service.
+- Profile switches are driven by the presence tick (waiting processes and a
+  systemd timer).
+- Cluster membership uses the existing `p2p node`.
+
+## 4. Work packages
+
+| Package | What | Depends on | Release |
+|---|---|---|---|
+| PT-ADM | Configurable admission: `[queue.admission]` CPU and RAM switches, globally and per class. Default off, and `cpu_quota_from_needs` defaults to false. GPU and pools stay gated. | none | 0.4 |
+| PT-CAP | Participation profiles as live caps on BLUT's slice: profile syntax (`cpu = "40%"` or `"10-40%"`, `ram`, `io`, `gpu`), applied with `set-property --runtime`. The presence envelope's CPU and RAM caps move here; only `gpu` stays an admission cap. Memory-cap lowering follows P5: `MemoryHigh`, then freeze, then `MemoryMax`. `blut host show` reports the profile in force. | PT-ADM | 0.4 |
+| PT-PROOF | Evidence on this desktop: (1) a bake-off schedule that runs a frame-time probe under full CI load with the `present` profile, recording frame-time percentiles against an idle baseline; (2) utilisation near 100% under `away`; (3) the trace13 rerun under PT-ADM defaults. Results go in DISTRIBUTED_VALIDATION.md. | PT-CAP | 0.4 |
+| PT-GAME | Interactive triggers (P6): GameMode over D-Bus, fullscreen, named processes, foreign GPU use. Each selects a named profile, and switches back when it ends. | PT-CAP | 0.4 |
+| PT-EST | Per-node estimates (P8): history keyed by node, a calibration run at join, and `queue estimate` per node and profile. | none | 0.5 |
+| PT-JOIN | `blut join`, `blut leave`, `blut cluster status` (P9), over the existing mesh, with no hand-edited peer lists. | PT-EST | 0.5 |
+| PT-PLACE | Cluster placement: pick the node with the earliest estimated finish under its current profile, weighted by data locality. The class travels with `ExecutionRequest`. Fair share across the cluster. | PT-JOIN | 0.5 |
+| PT-GPU | GPU release by checkpoint-and-exit (P7): a preemptible declaration, the signal, the requeue and the resume. Running it on a real GPU needs the owner's go. | PT-CAP | 0.5 |
+| PT-PROOF2 | Two-machine evidence: CI spread across the desktop and a second machine, each under its own profile, against the same CI on one machine. | PT-PLACE | 0.5 |
+
+PT-ADM merges first. After it, PT-CAP and PT-EST can run in parallel. PT-PROOF
+follows PT-CAP, and PT-GAME and PT-GPU follow PT-CAP as well.
+
+## 5. Not decided here
+
+- Which second machine PT-PROOF2 uses.
+- The frame-time probe's exact workload. It must run without the owner present,
+  so it is a scripted renderer, not a game the owner plays.
+- Whether a cluster-wide budget ("at most N cores across all my machines")
+  belongs in 0.5 or later.
