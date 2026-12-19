@@ -3,6 +3,8 @@
 
 [Introduction](introduction.md)
 
+- [Getting started](getting-started.md)
+- [Glossary](glossary.md)
 - [API reference](api.md)
 - [Eventing, SLA, and notifications](eventing.md)
 - [Distributed validation](distributed.md)

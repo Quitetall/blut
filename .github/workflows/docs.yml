@@ -17,6 +17,8 @@ on:
       - "CONTRIBUTING.md"
       - "SECURITY.md"
       - "docs/DISTRIBUTED_VALIDATION.md"
+      - "docs/GETTING_STARTED.md"
+      - "docs/GLOSSARY.md"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 

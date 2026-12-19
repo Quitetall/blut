@@ -312,7 +312,7 @@ BLUT_METRIC {"step":10,"total":3000}
   `checkpoint_sha256` and `ledger_rows` are lists of strings. `blut_job_id` is allowed
   and ignored, since the engine knows the job. A later line's key replaces an
   earlier one.
-- `BLUT_ERROR`: any JSON object. The `blut_error` logging ingredient writes
+- `BLUT_ERROR`: any JSON object. The `blut_error` logging helper writes
   `exception_type`, `exception_message`, `traceback` and `stage`, then re-raises.
 
 ## 10. The environment of a run (revision 1.2)

@@ -389,10 +389,9 @@ macro_rules! register_recipe {
 /// Courses are also used by `blut recipe list --category <…>`
 /// for filtered CLI browsing.
 ///
-/// "Course" is the culinary cookbook-taxonomy grouping layer
-/// (ADR 0055: BLUT → Cookbook → Course → Recipe → Ingredient) — a
-/// static tag, not a registered object. `RecipeCategory` remains as a
-/// back-compat alias below.
+/// A static tag on a recipe, not a layer of its own: the model is
+/// Stage → Recipe/Plan → Cookbook (docs/GLOSSARY.md). The name comes from
+/// an older taxonomy (ADR 0055); `RecipeCategory` remains as an alias below.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Course {
@@ -456,10 +455,8 @@ impl Course {
     }
 }
 
-/// Back-compat alias. The canonical name is [`Course`] (ADR 0055 — the
-/// culinary cookbook taxonomy BLUT → Cookbook → Course → Recipe →
-/// Ingredient). Existing `RecipeCategory` references keep compiling; new
-/// code should prefer `Course`.
+/// Alias of [`Course`], a recipe's category. Existing `RecipeCategory`
+/// references keep compiling; new code should prefer `Course`.
 pub type RecipeCategory = Course;
 
 /// Erased registry entry. Stored in the static `RECIPES` slice.

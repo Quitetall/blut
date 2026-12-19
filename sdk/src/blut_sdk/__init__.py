@@ -53,11 +53,14 @@ from .run import JobState, Run, RunError, submit
 
 __version__ = "0.2.0a1"
 
-#: The engine release this SDK's wire expectations were verified against.  The
-#: SDK tracks the PlanSpec IR, not the engine's full surface, so a newer engine
-#: is fine as long as `PLAN_SPEC_VERSION` and `SUPPORTED_MANIFEST_VERSION` still
-#: match — which `RegistryManifest.from_json` checks rather than assumes.
-VERIFIED_AGAINST_ENGINE = "0.2.0-alpha.1"
+#: The engine version this SDK's wire expectations were verified against: the
+#: parity gate checks its fixtures against that engine's goldens.  The PlanSpec
+#: and manifest readers track the IR, not the engine's full surface, so a newer
+#: engine is fine as long as `PLAN_SPEC_VERSION` and `SUPPORTED_MANIFEST_VERSION`
+#: still match — which `RegistryManifest.from_json` checks rather than assumes.
+#: `Run.submit`, `Run.status` and `Experiment` need a 0.4 `blut` (`--json` run
+#: results, `jobs --id`, `blut exp`).
+VERIFIED_AGAINST_ENGINE = "0.4.0-alpha.1"
 
 __all__ = [
     "PLAN_SPEC_VERSION",

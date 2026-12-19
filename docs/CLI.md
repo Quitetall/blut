@@ -1,8 +1,8 @@
 # Which command
 
 Some BLUT commands sound alike. This page says which one to use. The terms are
-defined in `docs/GLOSSARY.md` once it exists, and in docs/EXPERIMENTS.md §2
-(Vocabulary) until then.
+defined in [GLOSSARY.md](GLOSSARY.md); docs/EXPERIMENTS.md §2 (Vocabulary) has
+the longer experiment vocabulary.
 
 ## Comparing runs
 

@@ -5,11 +5,13 @@
 //!
 //! A standalone, domain-agnostic Rust framework for orchestrating ML workflows
 //! via typed stages, plans, and recipes. Compile-time DAG enforcement
-//! via PhantomData on `Plan<Out>` — wrong ingredient wiring = `cargo build`
+//! via PhantomData on `Plan<Out>` — wrong stage wiring = `cargo build`
 //! error, not runtime panic.
 //!
 //! Public surface:
 //!
+//!   - [`prelude`] — `use blut::prelude::*;` for the preview surface API.md
+//!     lists (traits, plan and executor types, errors, `register_recipe!`).
 //!   - `framework::*` — Artifact / Stage / Plan / Executor + cache.
 //!   - built-in policy/check/connector stages shared by downstream cookbooks.
 //!   - CLI/TUI orchestration seams used by cookbook-owned binaries.
@@ -74,6 +76,7 @@ pub mod p2p;
 pub mod paths;
 pub mod pause;
 pub mod policy;
+pub mod prelude;
 pub mod protocol;
 pub mod python_kill;
 pub mod queue;
