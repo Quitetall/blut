@@ -55,3 +55,53 @@ The three stay separate. `hpo` and `study` find good settings. `exp arm sweep`
 turns candidate settings into arms that must earn a verdict before anything is
 promoted. To bring a good HPO trial into an experiment, use
 `blut exp arm import`.
+
+## A mistyped command
+
+`blut <name>` runs a built-in command, or else a `blut-<name>` program on
+`PATH` (that is how `blut web` and `blut notify` reach their own binaries).
+When neither exists, `blut` exits 2 with `unknown subcommand` and names the
+nearest built-in command when one is a likely typo:
+
+```
+$ blut jbos
+unknown subcommand `jbos`
+
+  tip: a similar command exists: `blut jobs`
+
+Run `blut --help` for the commands.
+```
+
+A `blut-<name>` program on `PATH` always runs, as in cargo. Hidden commands
+are never suggested.
+
+## Environment variables: `BLUT_*` and `LAMU_*`
+
+Before 0.4 some variables had only a `LAMU_*` name. Each now has a `BLUT_*`
+name. When both are set, the `BLUT_*` name wins. The `LAMU_*` name is read only
+when the `BLUT_*` one is unset or empty, so existing setups keep working.
+
+| `BLUT_*` name (preferred) | `LAMU_*` fallback | What it sets |
+|---|---|---|
+| `BLUT_TRAIN_DATA_DIR` | `LAMU_TRAIN_DATA_DIR` | the root of a separate install: every store of user state goes under it |
+| `BLUT_TRAIN_JOBS_DIR` | `LAMU_TRAIN_JOBS_DIR` | the jobs directory |
+| `BLUT_TRAIN_CACHE_DIR` | `LAMU_TRAIN_CACHE_DIR` | the global stage cache |
+| `BLUT_CACHE_MAX_GB` | `LAMU_CACHE_MAX_GB` | the `blut cache prune` cap in GiB (default 50) |
+| `BLUT_STATUS_MAX_MB` | `LAMU_STATUS_MAX_MB` | the size at which a job's `status.jsonl` rotates (default 64, 0 never rotates) |
+| `BLUT_MEMORY_DB` | `LAMU_MEMORY_DB` | the datasets registry database |
+| `BLUT_TRAIN_POLICY` | `LAMU_TRAIN_POLICY` | the auto-train policy file |
+| `BLUT_REGISTRY_PATH` | `LAMU_REGISTRY_PATH` | the backend registry config (`registry.yaml`) |
+| `BLUT_LLAMACPP_DIR` | `LAMU_LLAMACPP_DIR` | the llama.cpp checkout |
+| `BLUT_TRAIN_PYTHON` | `LAMU_TRAIN_PYTHON` | the Python interpreter that runs trainer scripts |
+| `BLUT_TRAINER_PY` | `LAMU_TRAINER_PY` | `trainer.py` |
+| `BLUT_<NAME>_PY` | `LAMU_<NAME>_PY` | a paradigm trainer script, such as `BLUT_TRAINER_DPO_PY` for `trainer_dpo.py` |
+
+Experiment drivers receive every `BLUT_CACHE_*` and `LAMU_CACHE_*` variable of
+the shell that starts them, except names that end in `_TOKEN`, `_KEY` or
+`_SECRET`. `blut schedule install` copies both names of each variable above
+that it copies into a timer unit. The engine's list is
+`blut::paths::ENV_RENAMES`.
+
+The `blut-notify`, `blut-track` and `blut-gha` programs follow the same rule
+for the jobs and data directories, and the Python `blut-sdk` for the jobs
+directory.

@@ -1,4 +1,4 @@
-The append-only run ledger (ADR 0154): list, promote, collect, verify
+The append-only run ledger: list, promote, collect, verify
 
 Usage: blut ledger <COMMAND>
 

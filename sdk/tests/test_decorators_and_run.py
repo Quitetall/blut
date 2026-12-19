@@ -251,3 +251,16 @@ def test_status_path_does_not_create_the_directory(tmp_path, monkeypatch):
     path = run.status_path()
     assert not path.parent.exists()
     assert run.events() == []
+
+
+def test_status_path_prefers_blut_train_jobs_dir(tmp_path, monkeypatch):
+    # POL-discover: `BLUT_TRAIN_JOBS_DIR` wins; `LAMU_TRAIN_JOBS_DIR` is the
+    # pre-0.4 fallback, as in the engine's `paths::jobs_dir`.
+    new, old = tmp_path / "new", tmp_path / "old"
+    monkeypatch.setenv("BLUT_TRAIN_JOBS_DIR", str(new))
+    monkeypatch.setenv("LAMU_TRAIN_JOBS_DIR", str(old))
+    run = Run(_spec())
+    run.job_id = "20260101-000000-000000001"
+    assert run.status_path() == new / run.job_id / "status.jsonl"
+    monkeypatch.delenv("BLUT_TRAIN_JOBS_DIR")
+    assert run.status_path() == old / run.job_id / "status.jsonl"

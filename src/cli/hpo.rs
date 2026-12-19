@@ -17,7 +17,8 @@ use super::*;
 pub(super) enum HpoCommand {
     /// Run hyperparameter optimization over a recipe: sample trials from a
     /// search space, run them as parallel nodes in one plan, adaptively
-    /// early-stop the underperformers (v0.20).
+    /// early-stop the underperformers.
+    // Since v0.20.
     Run {
         /// Recipe name (the trial's base; the search space overlays its args).
         name: String,
@@ -90,7 +91,8 @@ pub(super) enum HpoCommand {
         /// profile. This is execution-only and does not change trial/cache identity.
         #[arg(long, default_value_t = false)]
         sync_io: bool,
-        /// Tenant (`project[/domain]`, ADR 0096) that owns this HPO job, cache,
+        // ADR 0096.
+        /// Tenant (`project[/domain]`) that owns this HPO job, cache,
         /// lineage row, and RAM sub-envelope.
         #[arg(long, default_value = "default")]
         tenant: String,

@@ -6,29 +6,36 @@
 //! var the user can override. Defaults match a conventional local
 //! layout (`~/local-llm/.venv` for python, `<crate>/python/` for the
 //! bundled trainer.py during dev, XDG `data_local_dir/lamu/` for
-//! everything else); the `LAMU_*` env vars below are the real
-//! back-compat override hooks.
+//! everything else).
 //!
-//! # One root for a separate install: `$LAMU_TRAIN_DATA_DIR`
+//! # `BLUT_*` names, `LAMU_*` fallbacks
 //!
-//! When `$LAMU_TRAIN_DATA_DIR` is set, it is the root of ALL of a user's
+//! Every variable BLUT once read under a `LAMU_*` name has a `BLUT_*` name
+//! ([`ENV_RENAMES`]): `BLUT_TRAIN_DATA_DIR` for `LAMU_TRAIN_DATA_DIR`, and so
+//! on. The `BLUT_*` name wins; the `LAMU_*` name is read only when the
+//! `BLUT_*` one is unset or empty ([`env_var_os`]). docs/CLI.md lists them.
+//! Below, `$BLUT_TRAIN_DATA_DIR` stands for either name.
+//!
+//! # One root for a separate install: `$BLUT_TRAIN_DATA_DIR`
+//!
+//! When `$BLUT_TRAIN_DATA_DIR` is set, it is the root of ALL of a user's
 //! BLUT state ([`state_root`]), so two values of it are two independent
 //! installs. Each store resolves, in order:
 //!
 //! 1. its own explicit variable, if set (unchanged, e.g. `$BLUT_REGISTRY_DB`);
-//! 2. `$LAMU_TRAIN_DATA_DIR/<name>` (the table below);
+//! 2. `$BLUT_TRAIN_DATA_DIR/<name>` (the table below);
 //! 3. its historical default under `$HOME` / XDG.
 //!
-//! With `$LAMU_TRAIN_DATA_DIR` unset, every path is exactly what it was.
+//! With `$BLUT_TRAIN_DATA_DIR` unset, every path is exactly what it was.
 //!
 //! | Store | Explicit variable | Under the root | Default |
 //! |---|---|---|---|
-//! | jobs | `LAMU_TRAIN_JOBS_DIR` | `train-jobs/` | `~/.local/share/lamu/train-jobs/` |
-//! | global stage cache | `LAMU_TRAIN_CACHE_DIR` | `train-cache/` | `~/.local/share/lamu/train-cache/` |
+//! | jobs | `BLUT_TRAIN_JOBS_DIR` | `train-jobs/` | `~/.local/share/lamu/train-jobs/` |
+//! | global stage cache | `BLUT_TRAIN_CACHE_DIR` | `train-cache/` | `~/.local/share/lamu/train-cache/` |
 //! | model + plan registry | `BLUT_REGISTRY_DB` | `registry.db` | `~/.blut/registry.db` |
 //! | dataset catalog tags | `BLUT_CATALOG_DB` | `catalog.db` | `~/.blut/catalog.db` |
-//! | datasets (shared with LAMU memory) | `LAMU_MEMORY_DB` | `conversations.db` | `~/.local/share/lamu/conversations.db` |
-//! | auto-train policy | `LAMU_TRAIN_POLICY` | `train-policy.toml` | `~/.config/lamu/train-policy.toml` |
+//! | datasets (shared with LAMU memory) | `BLUT_MEMORY_DB` | `conversations.db` | `~/.local/share/lamu/conversations.db` |
+//! | auto-train policy | `BLUT_TRAIN_POLICY` | `train-policy.toml` | `~/.config/lamu/train-policy.toml` |
 //! | footprint calibration | `BLUT_FOOTPRINT_PATH` | `footprints.json` | `~/.config/blut/footprints.json` |
 //! | backend registry config | `BLUT_REGISTRY_PATH` | `registry.yaml` | `~/.config/blut/registry.yaml` |
 //! | partitions | `BLUT_PARTITIONS_DIR` | `partitions/` | `~/.config/blut/partitions/` |
@@ -49,7 +56,7 @@
 //! so queued work survives a logout),
 //! the systemd timer units of `blut schedule` (systemd reads only
 //! `~/.config/systemd/user`), and the materialized training data, which
-//! already lived in `$LAMU_TRAIN_DATA_DIR`.
+//! already lived in `$BLUT_TRAIN_DATA_DIR`.
 //!
 //! Setting the variable on an existing install points it at a new, empty
 //! state; set the per-store variables to keep using the old stores. The CLI
@@ -63,15 +70,83 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Result, TrainError};
 
-/// The root of a separate install: `$LAMU_TRAIN_DATA_DIR` when set and
-/// non-empty (see the module docs for what lives under it).
+/// The variables BLUT reads under a `BLUT_*` name, each with the `LAMU_*`
+/// name it had before 0.4, which stays a fallback. Besides these, every
+/// paradigm trainer's `BLUT_<NAME>_PY` falls back to `LAMU_<NAME>_PY`
+/// ([`legacy_env_name`]), and experiment drivers receive every `BLUT_CACHE_*`
+/// and `LAMU_CACHE_*` variable.
+#[rustfmt::skip]
+pub const ENV_RENAMES: &[(&str, &str)] = &[
+    ("BLUT_TRAIN_DATA_DIR", "LAMU_TRAIN_DATA_DIR"),
+    ("BLUT_TRAIN_JOBS_DIR", "LAMU_TRAIN_JOBS_DIR"),
+    ("BLUT_TRAIN_CACHE_DIR", "LAMU_TRAIN_CACHE_DIR"),
+    ("BLUT_CACHE_MAX_GB", "LAMU_CACHE_MAX_GB"),
+    ("BLUT_STATUS_MAX_MB", "LAMU_STATUS_MAX_MB"),
+    ("BLUT_MEMORY_DB", "LAMU_MEMORY_DB"),
+    ("BLUT_TRAIN_POLICY", "LAMU_TRAIN_POLICY"),
+    ("BLUT_REGISTRY_PATH", "LAMU_REGISTRY_PATH"),
+    ("BLUT_LLAMACPP_DIR", "LAMU_LLAMACPP_DIR"),
+    ("BLUT_TRAIN_PYTHON", "LAMU_TRAIN_PYTHON"),
+    ("BLUT_TRAINER_PY", "LAMU_TRAINER_PY"),
+];
+
+/// The `LAMU_*` fallback of the `BLUT_*` variable `name`: its row of
+/// [`ENV_RENAMES`], or `LAMU_<NAME>_PY` for a trainer script's
+/// `BLUT_<NAME>_PY`. `None` for a variable that never had a `LAMU_*` name.
+pub fn legacy_env_name(name: &str) -> Option<String> {
+    if let Some((_, old)) = ENV_RENAMES.iter().find(|(new, _)| *new == name) {
+        return Some((*old).to_string());
+    }
+    let stem = name.strip_prefix("BLUT_")?;
+    stem.ends_with("_PY").then(|| format!("LAMU_{stem}"))
+}
+
+/// The value of the `BLUT_*` variable `name` and the variable it came from:
+/// `name` when it is set and non-empty, else its `LAMU_*` fallback
+/// ([`legacy_env_name`]) when that is set, else `name` when it is set to the
+/// empty string. `None` when neither is set.
+pub fn env_source(name: &str) -> Option<(String, OsString)> {
+    env_source_in(&|n| std::env::var_os(n), name)
+}
+
+/// [`env_source`] over an explicit environment.
+pub fn env_source_in(
+    env: &dyn Fn(&str) -> Option<OsString>,
+    name: &str,
+) -> Option<(String, OsString)> {
+    let own = env(name);
+    if let Some(value) = own.as_ref().filter(|v| !v.is_empty()) {
+        return Some((name.to_string(), value.clone()));
+    }
+    if let Some(old) = legacy_env_name(name)
+        && let Some(value) = env(&old)
+    {
+        return Some((old, value));
+    }
+    own.map(|value| (name.to_string(), value))
+}
+
+/// The value of the `BLUT_*` variable `name`, else of its `LAMU_*` fallback
+/// (see [`env_source`]).
+pub fn env_var_os(name: &str) -> Option<OsString> {
+    env_source(name).map(|(_, value)| value)
+}
+
+/// [`env_var_os`] as a `String`; `None` when unset or not valid UTF-8.
+pub fn env_var(name: &str) -> Option<String> {
+    env_var_os(name).and_then(|value| value.into_string().ok())
+}
+
+/// The root of a separate install: `$BLUT_TRAIN_DATA_DIR` (or
+/// `$LAMU_TRAIN_DATA_DIR`) when set and non-empty (see the module docs for
+/// what lives under it).
 pub fn state_root() -> Option<PathBuf> {
-    std::env::var_os("LAMU_TRAIN_DATA_DIR")
+    env_var_os("BLUT_TRAIN_DATA_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
 
-/// `<state root>/<name>` when `$LAMU_TRAIN_DATA_DIR` is set, else `None`
+/// `<state root>/<name>` when `$BLUT_TRAIN_DATA_DIR` is set, else `None`
 /// (the store keeps its historical default).
 pub fn under_state_root(name: &str) -> Option<PathBuf> {
     state_root().map(|root| root.join(name))
@@ -105,12 +180,12 @@ enum Base {
 /// and its old default as a base directory plus a relative path.
 #[rustfmt::skip]
 const ROOTED_STORES: &[(&str, &[&str], &str, Base, &str)] = &[
-    ("jobs", &["LAMU_TRAIN_JOBS_DIR"], "train-jobs", Base::DataLocal, "lamu/train-jobs"),
-    ("global stage cache", &["LAMU_TRAIN_CACHE_DIR"], "train-cache", Base::DataLocal, "lamu/train-cache"),
+    ("jobs", &["BLUT_TRAIN_JOBS_DIR", "LAMU_TRAIN_JOBS_DIR"], "train-jobs", Base::DataLocal, "lamu/train-jobs"),
+    ("global stage cache", &["BLUT_TRAIN_CACHE_DIR", "LAMU_TRAIN_CACHE_DIR"], "train-cache", Base::DataLocal, "lamu/train-cache"),
     ("model + plan registry", &["BLUT_REGISTRY_DB"], "registry.db", Base::Home, ".blut/registry.db"),
     ("dataset catalog tags", &["BLUT_CATALOG_DB"], "catalog.db", Base::Home, ".blut/catalog.db"),
-    ("datasets", &["LAMU_MEMORY_DB"], "conversations.db", Base::DataLocal, "lamu/conversations.db"),
-    ("auto-train policy", &["LAMU_TRAIN_POLICY"], "train-policy.toml", Base::Config, "lamu/train-policy.toml"),
+    ("datasets", &["BLUT_MEMORY_DB", "LAMU_MEMORY_DB"], "conversations.db", Base::DataLocal, "lamu/conversations.db"),
+    ("auto-train policy", &["BLUT_TRAIN_POLICY", "LAMU_TRAIN_POLICY"], "train-policy.toml", Base::Config, "lamu/train-policy.toml"),
     ("footprint calibration", &["BLUT_FOOTPRINT_PATH"], "footprints.json", Base::Config, "blut/footprints.json"),
     ("backend registry config", &["BLUT_REGISTRY_PATH", "LAMU_REGISTRY_PATH"], "registry.yaml", Base::Config, "blut/registry.yaml"),
     ("partitions", &["BLUT_PARTITIONS_DIR"], "partitions", Base::Config, "blut/partitions"),
@@ -145,7 +220,8 @@ fn stranded_stores_in(
     data_local: Option<&Path>,
     config: Option<&Path>,
 ) -> Vec<StrandedStore> {
-    let Some(root) = env("LAMU_TRAIN_DATA_DIR")
+    let Some(root) = env_source_in(env, "BLUT_TRAIN_DATA_DIR")
+        .map(|(_, v)| v)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
     else {
@@ -245,7 +321,7 @@ fn stranded_stores_warning(root: &Path, stranded: &[StrandedStore]) -> Option<St
         return None;
     }
     let mut msg = format!(
-        "$LAMU_TRAIN_DATA_DIR ({}) is the root of every BLUT store, and these stores \
+        "$BLUT_TRAIN_DATA_DIR ({}) is the root of every BLUT store, and these stores \
          are empty under it while their old default locations hold data. To keep \
          using that data, set:",
         root.display()
@@ -258,7 +334,7 @@ fn stranded_stores_warning(root: &Path, stranded: &[StrandedStore]) -> Option<St
             s.store
         ));
     }
-    msg.push_str("\nor move the data under $LAMU_TRAIN_DATA_DIR.");
+    msg.push_str("\nor move the data under $BLUT_TRAIN_DATA_DIR.");
     Some(msg)
 }
 
@@ -369,18 +445,19 @@ pub fn broker_config_path() -> Option<PathBuf> {
 /// Directory holding all per-job state. One subdir per job id.
 ///
 /// Default: `~/.local/share/lamu/train-jobs/`
-/// Override: `$LAMU_TRAIN_JOBS_DIR`, else `$LAMU_TRAIN_DATA_DIR/train-jobs/`
+/// Override: `$BLUT_TRAIN_JOBS_DIR`, else `$BLUT_TRAIN_DATA_DIR/train-jobs/`
+/// (each falls back to its `LAMU_*` name).
 pub fn jobs_dir() -> Result<PathBuf> {
-    if let Some(p) = utf8_path_env("LAMU_TRAIN_JOBS_DIR")? {
+    if let Some(p) = utf8_path_env("BLUT_TRAIN_JOBS_DIR")? {
         return Ok(p);
     }
     // Job paths are recorded in JSON, so the root must be UTF-8 as well.
-    if let Some(root) = utf8_path_env("LAMU_TRAIN_DATA_DIR")?.filter(|p| !p.as_os_str().is_empty())
+    if let Some(root) = utf8_path_env("BLUT_TRAIN_DATA_DIR")?.filter(|p| !p.as_os_str().is_empty())
     {
         return Ok(root.join("train-jobs"));
     }
     let base = dirs::data_local_dir().ok_or_else(|| {
-        TrainError::other("data_local_dir() unavailable; set $LAMU_TRAIN_JOBS_DIR")
+        TrainError::other("data_local_dir() unavailable; set $BLUT_TRAIN_JOBS_DIR")
     })?;
     Ok(base.join("lamu").join("train-jobs"))
 }
@@ -389,13 +466,16 @@ pub fn jobs_dir() -> Result<PathBuf> {
 /// sidecars, lineage). A non-UTF-8 value cannot be recorded there, so it is
 /// refused up front, naming the variable, rather than ignored (it used to
 /// fall back to the default directory without a word) or accepted only for
-/// the first stage to fail serializing its output.
+/// the first stage to fail serializing its output. A `BLUT_*` name falls back
+/// to its `LAMU_*` name ([`env_source`]); the error names the one that was set.
 fn utf8_path_env(name: &str) -> Result<Option<PathBuf>> {
-    match std::env::var(name) {
+    let Some((source, raw)) = env_source(name) else {
+        return Ok(None);
+    };
+    match raw.into_string() {
         Ok(p) => Ok(Some(PathBuf::from(p))),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(raw)) => Err(TrainError::other(format!(
-            "${name} ({}) is not valid UTF-8; blut records job paths in JSON, so \
+        Err(raw) => Err(TrainError::other(format!(
+            "${source} ({}) is not valid UTF-8; blut records job paths in JSON, so \
              point it at a UTF-8 path",
             raw.to_string_lossy()
         ))),
@@ -415,13 +495,13 @@ pub fn job_dir(job_id: &str) -> Result<PathBuf> {
 /// Materialized JSONL data dir for `--from-conversations` etc.
 ///
 /// Default: `~/.local/share/lamu/train-data/`
-/// Override: `$LAMU_TRAIN_DATA_DIR`
+/// Override: `$BLUT_TRAIN_DATA_DIR` (or `$LAMU_TRAIN_DATA_DIR`)
 pub fn data_dir() -> Result<PathBuf> {
-    if let Some(p) = utf8_path_env("LAMU_TRAIN_DATA_DIR")? {
+    if let Some(p) = utf8_path_env("BLUT_TRAIN_DATA_DIR")? {
         return Ok(p);
     }
     let base = dirs::data_local_dir().ok_or_else(|| {
-        TrainError::other("data_local_dir() unavailable; set $LAMU_TRAIN_DATA_DIR")
+        TrainError::other("data_local_dir() unavailable; set $BLUT_TRAIN_DATA_DIR")
     })?;
     Ok(base.join("lamu").join("train-data"))
 }
@@ -519,17 +599,17 @@ pub fn join_existing(
 /// Resolve the python interpreter to run trainer.py with.
 ///
 /// Order:
-///   1. `$LAMU_TRAIN_PYTHON` env (explicit override)
+///   1. `$BLUT_TRAIN_PYTHON` (or `$LAMU_TRAIN_PYTHON`) env (explicit override)
 ///   2. `~/local-llm/.venv/bin/python` (user's existing workhorse venv)
 ///   3. `~/.local/share/lamu/train-venv/bin/python` (managed venv, if
 ///      ever created — placeholder; venv bootstrap is a future step)
 ///   4. `python3` on `$PATH` (last resort; deps may be missing)
 pub fn resolve_python() -> Result<PathBuf> {
-    if let Some(p) = std::env::var_os("LAMU_TRAIN_PYTHON") {
+    if let Some(p) = env_var_os("BLUT_TRAIN_PYTHON") {
         return Ok(PathBuf::from(p));
     }
     let home = dirs::home_dir()
-        .ok_or_else(|| TrainError::other("home_dir() unavailable; set $LAMU_TRAIN_PYTHON"))?;
+        .ok_or_else(|| TrainError::other("home_dir() unavailable; set $BLUT_TRAIN_PYTHON"))?;
     let candidates = [
         home.join("local-llm/.venv/bin/python"),
         home.join(".local/share/lamu/train-venv/bin/python"),
@@ -547,7 +627,8 @@ pub fn resolve_python() -> Result<PathBuf> {
 /// Resolve trainer.py.
 ///
 /// Order:
-///   1. `$LAMU_TRAINER_PY` env (explicit override; for hermetic tests)
+///   1. `$BLUT_TRAINER_PY` (or `$LAMU_TRAINER_PY`) env (explicit override;
+///      for hermetic tests)
 ///   2. `<crate manifest dir>/python/trainer.py` (development /
 ///      cargo-run path; works when the binary is invoked from the
 ///      workspace).
@@ -562,7 +643,7 @@ pub fn resolve_python() -> Result<PathBuf> {
 /// order as `resolve_trainer_script` but with a configurable
 /// filename. Used by DPO + distill stages.
 pub fn resolve_trainer_script_named(name: &str) -> Result<PathBuf> {
-    if let Ok(p) = std::env::var(format!("LAMU_{}_PY", name.to_uppercase())) {
+    if let Some(p) = env_var(&format!("BLUT_{}_PY", name.to_uppercase())) {
         return Ok(PathBuf::from(p));
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -585,7 +666,7 @@ pub fn resolve_trainer_script_named(name: &str) -> Result<PathBuf> {
         }
     }
     Err(TrainError::other(format!(
-        "{name} not found. Tried: {}. Set $LAMU_{}_PY to override.",
+        "{name} not found. Tried: {}. Set $BLUT_{}_PY to override.",
         candidates
             .iter()
             .map(|p| p.display().to_string())
@@ -596,7 +677,7 @@ pub fn resolve_trainer_script_named(name: &str) -> Result<PathBuf> {
 }
 
 pub fn resolve_trainer_script() -> Result<PathBuf> {
-    resolve_trainer_script_with(std::env::var("LAMU_TRAINER_PY").ok())
+    resolve_trainer_script_with(env_var("BLUT_TRAINER_PY"))
 }
 
 /// [`resolve_trainer_script`] with the override passed in rather than read from
@@ -640,7 +721,7 @@ fn resolve_trainer_script_with(override_path: Option<String>) -> Result<PathBuf>
     }
     Err(TrainError::other(format!(
         "trainer.py not found. Tried: {}. \
-         Set $LAMU_TRAINER_PY to override.",
+         Set $BLUT_TRAINER_PY to override.",
         candidates
             .iter()
             .map(|p| p.display().to_string())
@@ -934,12 +1015,12 @@ mod tests {
             named,
             vec![
                 (
-                    "LAMU_TRAIN_JOBS_DIR",
+                    "BLUT_TRAIN_JOBS_DIR",
                     data.join("lamu/train-jobs").as_path()
                 ),
                 ("BLUT_REGISTRY_DB", home.join(".blut/registry.db").as_path()),
                 (
-                    "LAMU_TRAIN_POLICY",
+                    "BLUT_TRAIN_POLICY",
                     config.join("lamu/train-policy.toml").as_path()
                 ),
             ]
@@ -958,10 +1039,13 @@ mod tests {
             &[("LAMU_TRAIN_JOBS_DIR", "/elsewhere")],
             root.clone(),
         ));
-        assert!(
-            got.iter().all(|s| s.variable != "LAMU_TRAIN_JOBS_DIR"),
-            "{got:?}"
-        );
+        assert!(got.iter().all(|s| s.store != "jobs"), "{got:?}");
+        // ...under either of its names.
+        let got = found(&vars(
+            &[("BLUT_TRAIN_JOBS_DIR", "/elsewhere")],
+            root.clone(),
+        ));
+        assert!(got.iter().all(|s| s.store != "jobs"), "{got:?}");
 
         // A store already in use under the root is not stranded.
         std::fs::write(root.join("train-policy.toml"), "y = 2\n").unwrap();
@@ -970,7 +1054,7 @@ mod tests {
         drop(reg);
         let got = found(&vars(&[], root.clone()));
         let named: Vec<&str> = got.iter().map(|s| s.variable).collect();
-        assert_eq!(named, vec!["LAMU_TRAIN_JOBS_DIR"]);
+        assert_eq!(named, vec!["BLUT_TRAIN_JOBS_DIR"]);
 
         // Unset: nothing to say.
         let unset = |_: &str| -> Option<OsString> { None };

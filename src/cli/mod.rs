@@ -20,12 +20,12 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 
-/// Top-level `about` line. The cockpit lives in the `blut-tui` sidecar crate
-/// (ADR 0083 M2): a cookbook binary that links it opens it on bare invocation;
-/// the bare engine reaches it via `blut tui` (external dispatch).
-const CLI_ABOUT: &str = "BLUT — typed-DAG orchestrator for local ML training. Subcommands: recipe, \
-     jobs, log, cancel, plan, cache, footprint, partition, schedule, sensor, \
-     policy, tui.";
+/// Top-level `about` line. The commands, grouped by task, follow the
+/// generated list as `after_help` ([`discover::command_index`]). The cockpit
+/// lives in the `blut-tui` sidecar crate (ADR 0083 M2): a cookbook binary that
+/// links it opens it on bare invocation; the bare engine reaches it via
+/// `blut tui` (external dispatch).
+const CLI_ABOUT: &str = "BLUT — typed-DAG orchestrator for local ML training.";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -35,7 +35,8 @@ const CLI_ABOUT: &str = "BLUT — typed-DAG orchestrator for local ML training. 
     // is visible at a glance; build.rs composes BLUT_VERSION. Complements the
     // runtime `warn_if_stale_binary` check.
     version = env!("BLUT_VERSION"),
-    about = CLI_ABOUT
+    about = CLI_ABOUT,
+    after_help = discover::command_index()
 )]
 struct Cli {
     #[command(subcommand)]
@@ -80,17 +81,20 @@ enum Command {
         #[command(subcommand)]
         cmd: LineageCommand,
     },
-    /// The append-only run ledger (ADR 0154): list, promote, collect, verify.
+    // ADR 0154.
+    /// The append-only run ledger: list, promote, collect, verify.
     Ledger {
         #[command(subcommand)]
         cmd: LedgerCommand,
     },
-    /// Hyperparameter optimization: adaptive search over a recipe (v0.20).
+    // Since v0.20.
+    /// Hyperparameter optimization: adaptive search over a recipe.
     Hpo {
         #[command(subcommand)]
         cmd: HpoCommand,
     },
-    /// The cookbook catalog (ADR 0111), read only: the stages and recipes the
+    // ADR 0111.
+    /// The cookbook catalog, read only: the stages and recipes the
     /// loaded cookbooks offer, with their arg schemas, which `blut-sdk`
     /// validates a plan against. Not `blut cookbook` (install cookbooks) or
     /// `blut dataset catalog` (datasets).
@@ -104,13 +108,15 @@ enum Command {
         #[command(subcommand)]
         cmd: catalog_export::CatalogExportCommand,
     },
-    /// Multi-objective studies (ADR 0109): run trials through the ordinary HPO
+    // ADR 0109.
+    /// Multi-objective studies: run trials through the ordinary HPO
     /// path and report the Pareto front instead of a single winner.
     Study {
         #[command(subcommand)]
         cmd: study::StudyCommand,
     },
-    /// Render a job's DAG: per-node status + edges (the graph backend, v0.20).
+    // The graph backend, since v0.20.
+    /// Render a job's DAG: per-node status + edges.
     Dag {
         /// Job id (defaults to the most recent job).
         job: Option<String>,
@@ -137,7 +143,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// One run's results from the metric store (ADR 0156 A3): the best value
+    // ADR 0156 A3.
+    /// One run's results from the metric store: the best value
     /// and trajectory of one metric, and the output sidecar path.
     ///
     /// The metric is `--metric`, or else the primary metric the recipe's
@@ -162,24 +169,28 @@ enum Command {
         #[arg(long)]
         minimize: bool,
     },
-    /// Error-domain catalog + per-job failure breakdown (ADR 0072 A4).
+    // ADR 0072 A4.
+    /// Error-domain catalog + per-job failure breakdown.
     Errors {
         #[command(subcommand)]
         cmd: ErrorsCommand,
     },
-    /// Data-quality checks (ADR 0091): report a run's guardrail breaches.
+    // ADR 0091.
+    /// Data-quality checks: report a run's guardrail breaches.
     Checks {
         #[command(subcommand)]
         cmd: ChecksCommand,
     },
-    /// Ecosystem connectors (ADR 0112): list the registered connector stages +
+    // ADR 0112.
+    /// Ecosystem connectors: list the registered connector stages +
     /// their typed I/O kinds, and validate the registry.
     Connectors {
         #[command(subcommand)]
         cmd: ConnectorsCommand,
     },
     /// Declared, persistent partition key-space over a recipe + per-cell
-    /// backfill (Dagster-class partitions, v0.20 Phase G).
+    /// backfill (Dagster-class partitions).
+    // Since v0.20 Phase G.
     Partition {
         #[command(subcommand)]
         cmd: PartitionCommand,
@@ -195,7 +206,8 @@ enum Command {
         cmd: ScheduleCommand,
     },
     /// Dataset lifecycle: ingest sources, pin/resolve immutable versions, and
-    /// inspect the read-only catalog projection (ADR 0170).
+    /// inspect the read-only catalog projection.
+    // ADR 0170.
     Dataset {
         #[command(subcommand)]
         cmd: DatasetCommand,
@@ -215,7 +227,8 @@ enum Command {
         #[command(subcommand)]
         cmd: PlanCommand,
     },
-    /// Model registry (ADR 0090): bind a name + alias to a checkpoint hash and
+    // ADR 0090.
+    /// Model registry: bind a name + alias to a checkpoint hash and
     /// move that binding under audit — `model://<name>@<alias>`. Same verbs as
     /// `plan`.
     Model {
@@ -237,25 +250,29 @@ enum Command {
         #[command(subcommand)]
         cmd: CacheCommand,
     },
-    /// Inspect / heal the resource-footprint calibration store (ADR 0046).
+    // ADR 0046.
+    /// Inspect / heal the resource-footprint calibration store.
     Footprint {
         #[command(subcommand)]
         cmd: FootprintCommand,
     },
-    /// Named sensors (G2): observe external state (GPU lock, auto-train
+    // G2.
+    /// Named sensors: observe external state (GPU lock, auto-train
     /// policy gates) and report a typed READY/SKIP/WAIT outcome.
     Sensor {
         #[command(subcommand)]
         cmd: SensorCommand,
     },
-    /// SLA rules (ADR 0094): evaluate `max_runtime` / `deadline` / `freshness`
+    // ADR 0094.
+    /// SLA rules: evaluate `max_runtime` / `deadline` / `freshness`
     /// over recorded runs and append breaches to `sla.jsonl`. A pure lineage
     /// read — never mutates a run.
     Sla {
         #[command(subcommand)]
         cmd: SlaCommand,
     },
-    /// Trigger daemon (ADR 0094): poll file/spool/cron events, evaluate SLA
+    // ADR 0094.
+    /// Trigger daemon: poll file/spool/cron events, evaluate SLA
     /// rules, and dispatch bound plans through broker admission (never
     /// bypassed). `--once` runs a single poll and exits (for smoke/CI).
     Sensord {
@@ -281,7 +298,8 @@ enum Command {
         #[command(subcommand)]
         cmd: P2pCommand,
     },
-    /// Cloud compute queue (ADR 0082 / 0067 T3.1) — submit a job, get the
+    // ADR 0082 / 0067 T3.1.
+    /// Cloud compute queue — submit a job, get the
     /// result back, billed on compute. Behind the off-by-default `cloud`
     /// feature (implies `p2p`).
     #[cfg(feature = "cloud")]
@@ -295,7 +313,8 @@ enum Command {
     /// presets / live-metrics / reset views. Keys: ↑↓ select, Enter log,
     /// c cancel, R recipe picker, J/L/Y/H/B/K/P/M/X switch views, q quit.
     ///
-    /// The cockpit lives in the `blut-tui` SIDECAR crate (ADR 0083 M2): a
+    // ADR 0083 M2.
+    /// The cockpit lives in the separate `blut-tui` crate: a
     /// cookbook binary that links it opens it in-process over the live
     /// registry; the bare engine execs the `blut-tui` binary from PATH
     /// (engine-generic views, no cookbook recipes).
@@ -306,9 +325,10 @@ enum Command {
         check: bool,
     },
     /// Report whether the installed binary is behind what is published, and
-    /// optionally perform the upgrade. Asks `cargo info` rather than a registry
-    /// over HTTP: ADR 0034 keeps network clients out of the engine, and cargo
-    /// already holds the user's registry configuration.
+    /// optionally perform the upgrade. Asks `cargo info`, which already holds
+    /// your registry configuration.
+    // Not a registry client over HTTP: ADR 0034 keeps network clients out of
+    // the engine.
     Update {
         /// Only report; never offer to install.
         #[arg(long, conflicts_with = "yes")]
@@ -317,33 +337,37 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
-    /// Run a host command, or a command DAG file, as a plan (general runner,
-    /// #137).
+    // General runner, #137.
+    /// Run a host command, or a command DAG file, as a plan.
     Run(run_cmd::RunArgs),
-    /// The host queue (general runner, #138-#145).
+    // General runner, #138-#145.
+    /// The host queue: status, estimates, pools, admission rules and recovery.
     Queue {
         #[command(subcommand)]
         cmd: queue::QueueCommand,
     },
-    /// This host's setup for the queue, and presence (0.4 scheduling track;
-    /// hidden until release).
+    // 0.4 scheduling track; hidden until the release.
+    /// This host's setup for the queue, and presence.
     #[command(hide = true)]
     Host {
         #[command(subcommand)]
         cmd: host::HostCommand,
     },
-    /// Pause a job, or one node of it (general runner, #142).
+    // General runner, #142.
+    /// Pause a job, or one node of it.
     Pause(pause::PauseArgs),
-    /// Resume a paused job or node (general runner, #142).
+    // General runner, #142.
+    /// Resume a paused job or node.
     Unpause(pause::UnpauseArgs),
-    /// Run one plan node sent from another host (general runner, #144).
+    // General runner, #144.
+    /// Run one plan node sent from another host.
     /// Internal: invoked over SSH, never by hand.
     #[command(hide = true)]
     NodeExec(node_exec::NodeExecArgs),
-    /// A cargo-style EXTERNAL subcommand (ADR 0083): `blut <cmd> …` with no
-    /// built-in match execs `blut-<cmd>` from PATH with the remaining args — the
-    /// seam by which `blut web`/`blut notify` (and eventually `blut tui`) route
-    /// to their SIDECAR binaries the engine never links.
+    // A cargo-style EXTERNAL subcommand (ADR 0083): `blut <cmd> …` with no
+    // built-in match execs `blut-<cmd>` from PATH with the remaining args — the
+    // seam by which `blut web`/`blut notify` (and eventually `blut tui`) route
+    // to their SIDECAR binaries the engine never links.
     #[command(external_subcommand)]
     External(Vec<String>),
 }
@@ -370,7 +394,8 @@ enum CatalogCommand {
     Search {
         /// e.g. `"modality:eeg fs:256 tag:sleep"`.
         query: String,
-        /// A cloud-surfaced view — exclude clinical/PHI entries (ADR 0061).
+        // ADR 0061.
+        /// A cloud-surfaced view — exclude clinical/PHI entries.
         #[arg(long)]
         cloud: bool,
         #[arg(long)]
@@ -444,26 +469,26 @@ enum PlanCommand {
     },
     /// EXECUTE a `.json` PlanSpec: typecheck it, then launch it as a job.
     ///
-    /// The counterpart to `check`. ADR 0085's deployment registry could publish
-    /// a plan identity, promote it and roll it back, but nothing could dispatch
-    /// one — `registry_db`'s own module doc described a `blut run
-    /// registry://plan@prod` that was never written. A deploy identity you
-    /// cannot deploy is a rehearsal.
-    ///
-    /// Runs through the same executor `recipe run` uses, with no
-    /// `RecipeMarker`: there is no registry recipe to re-compile from, which is
-    /// the case `launch_compiled_plan` already documents. Prints the job id,
-    /// so `blut lineage`, `blut log` and `blut dag` all work on the result.
+    /// The counterpart to `check`: it runs a plan you can also publish to the
+    /// deployment registry. Runs through the same executor `recipe run` uses
+    /// and prints the job id, so `blut lineage`, `blut log` and `blut dag` all
+    /// work on the result.
     ///
     /// LOCAL launches only. `recipe run` takes a `--launcher` and can dispatch
-    /// to Slurm, Ray or k8s; this does not, because none of those paths has
-    /// been exercised from a PlanSpec and offering an untested flag is worse
-    /// than not offering one.
+    /// to Slurm, Ray or k8s; this does not.
     ///
-    /// The spec path is trusted as far as any CLI argument is. A spec can only
-    /// name stages compiled into this binary — dynamic loading is forbidden —
-    /// but it chooses their ARGS, so running one is as privileged as
-    /// `recipe run --args`, not as cheap as `plan check`.
+    /// A spec can only name stages compiled into this binary, but it chooses
+    /// their ARGS, so running one is as privileged as `recipe run --args`, not
+    /// as cheap as `plan check`.
+    //
+    // Why it exists: ADR 0085's deployment registry could publish a plan
+    // identity, promote it and roll it back, but nothing could dispatch one.
+    // It runs with no `RecipeMarker` (there is no registry recipe to
+    // re-compile from, the case `launch_compiled_plan` documents). No
+    // `--launcher`: none of those paths has been exercised from a PlanSpec,
+    // and offering an untested flag is worse than not offering one. Dynamic
+    // stage loading is forbidden, so the spec path is trusted as far as any
+    // CLI argument is.
     Run {
         /// Path to a `.json` PlanSpec.
         spec: std::path::PathBuf,
@@ -476,7 +501,8 @@ enum PlanCommand {
         /// Force async-I/O lanes onto their synchronous fallback.
         #[arg(long, default_value_t = false)]
         sync_io: bool,
-        /// Tenant that owns the launched job (ADR 0096). Every verb defaults
+        // ADR 0096.
+        /// Tenant that owns the launched job. Every verb defaults
         /// to `default`, the tenant the quota policy admits out of the box.
         #[arg(long, default_value = "default")]
         tenant: String,
@@ -498,7 +524,8 @@ enum PlanCommand {
         )]
         intent: crate::run_ledger::Intent,
     },
-    /// Publish a `.json` PlanSpec to the deployment registry (ADR 0085):
+    // ADR 0085.
+    /// Publish a `.json` PlanSpec to the deployment registry:
     /// typecheck fail-closed, then store an immutable fingerprint-keyed row.
     Publish {
         /// Path to a `.json` PlanSpec.
@@ -558,7 +585,8 @@ enum ModelCommand {
     /// Promote a registered hash onto `model://<name>@<alias>`, recording the
     /// move in the audit trail. Promotion to a GOVERNED alias (default `prod`,
     /// override `$BLUT_MODEL_GOVERNED_ALIASES`) fail-closes on a governance gate
-    /// (`--gate-cmd` / `$BLUT_MODEL_GATE_CMD`) + `--change-id` (ADR 0090) — so
+    /// (`--gate-cmd` / `$BLUT_MODEL_GATE_CMD`) + `--change-id` — so
+    // ADR 0090.
     /// `@prod` can never point at an unvetted checkpoint.
     Promote {
         /// The checkpoint hash to promote.
@@ -618,7 +646,6 @@ enum ModelCommand {
     /// List every pointer: model name, alias, checkpoint, when it moved, the
     /// alias class (governed, champion, arm or open), the checkpoint's status
     /// and where it came from.
-    #[command(hide = true)]
     List {
         /// Only this tenant's pointers.
         #[arg(long)]
@@ -635,7 +662,6 @@ enum ModelCommand {
     },
     /// Show one checkpoint: its registration, status, origins, the pointers
     /// at it, its model card's hash and the verdicts that cite it.
-    #[command(hide = true)]
     Show {
         /// A checkpoint hash, or a pointer such as `model://encoder-v1@champion`.
         model: String,
@@ -653,12 +679,12 @@ enum CacheCommand {
     /// Show the global cache path + current size.
     Show,
     /// LRU-prune the global cache to fit under `max_gb` (or the
-    /// `LAMU_CACHE_MAX_GB` env var, or 50 GiB by default), and delete
+    /// `BLUT_CACHE_MAX_GB` env var, or 50 GiB by default), and delete
     /// mid-stage checkpoint slots nothing has used for
     /// `--checkpoint-max-age-hours`. A slot whose stage is running, or whose
     /// trainer may still be alive, is never deleted.
     Prune {
-        /// Cap in GiB. Overrides `LAMU_CACHE_MAX_GB`.
+        /// Cap in GiB. Overrides `BLUT_CACHE_MAX_GB`.
         #[arg(long)]
         max_gb: Option<f64>,
         /// Delete checkpoint slots unused for this many hours (default one
@@ -934,23 +960,27 @@ fn policy_cron_hint(exe: &str, log_path: &str, policy_override: Option<&str>) ->
     )
 }
 
-/// The `cache prune` cap in GiB: `--max-gb`, else `$LAMU_CACHE_MAX_GB`, else
-/// 50. A negative or non-finite cap is refused: cast to bytes it was 0, so
-/// `--max-gb=-1` or `--max-gb NaN` deleted the whole shared cache and then
-/// reported the cap it had been given. An unparseable `$LAMU_CACHE_MAX_GB`
-/// is refused too, instead of quietly meaning 50.
-fn resolve_prune_cap_gb(flag: Option<f64>, env: Option<std::ffi::OsString>) -> Result<f64> {
+/// The `cache prune` cap in GiB: `--max-gb`, else `$BLUT_CACHE_MAX_GB` (or
+/// `$LAMU_CACHE_MAX_GB`; `env` is the variable that was set and its value),
+/// else 50. A negative or non-finite cap is refused: cast to bytes it was 0,
+/// so `--max-gb=-1` or `--max-gb NaN` deleted the whole shared cache and then
+/// reported the cap it had been given. An unparseable variable is refused
+/// too, instead of quietly meaning 50.
+fn resolve_prune_cap_gb(
+    flag: Option<f64>,
+    env: Option<(String, std::ffi::OsString)>,
+) -> Result<f64> {
     let (cap, source) = match (flag, env) {
         (Some(cap), _) => (cap, "--max-gb".to_string()),
-        (None, Some(raw)) => {
+        (None, Some((name, raw))) => {
             let text = raw.to_str().unwrap_or("").trim().to_string();
             let cap = text.parse::<f64>().map_err(|_| {
                 anyhow!(
-                    "LAMU_CACHE_MAX_GB={raw:?} is not a number of GiB; set it to e.g. 50, \
+                    "{name}={raw:?} is not a number of GiB; set it to e.g. 50, \
                      or unset it for the 50 GiB default"
                 )
             })?;
-            (cap, "LAMU_CACHE_MAX_GB".to_string())
+            (cap, name)
         }
         (None, None) => (50.0, String::new()),
     };
@@ -994,7 +1024,17 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
 /// (Leptos+WASM dashboard), `blut-notify`, and eventually `blut-tui` — are
 /// reachable as first-class `blut` subcommands without the engine growing an
 /// in-process server or a dylib-plugin loader (ADR 0034 charter).
+///
+/// As cargo does, a name with no `blut-<name>` on PATH is an unknown command
+/// (exit 2) that names the nearest built-in, so a typo is never reported as a
+/// missing sidecar.
 fn run_external(argv: Vec<String>) -> Result<()> {
+    run_external_in(argv, std::env::var_os("PATH"))
+}
+
+/// [`run_external`] over an explicit `PATH` value, so tests need not touch the
+/// process environment.
+fn run_external_in(argv: Vec<String>, path: Option<std::ffi::OsString>) -> Result<()> {
     let (name, rest) = argv
         .split_first()
         .ok_or_else(|| anyhow!("empty external subcommand"))?;
@@ -1020,18 +1060,53 @@ fn run_external(argv: Vec<String>) -> Result<()> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        return Err(anyhow!("unknown subcommand `{name}`"));
+        return Err(CliExit::new(
+            exit::EXIT_USAGE,
+            format!("unknown subcommand `{name}`"),
+        ));
     }
     let bin = format!("blut-{name}");
+    let Some(program) = discover::find_on_path(&bin, path) else {
+        return Err(CliExit::new(
+            exit::EXIT_USAGE,
+            discover::unknown_command_message(name),
+        ));
+    };
+    run_sidecar(name, &bin, &program, rest)
+}
+
+/// `blut tui` without an attached cockpit: run `blut-tui` from PATH, or say
+/// which crate installs it.
+fn run_tui_program(check: bool) -> Result<()> {
+    let bin = "blut-tui";
+    let Some(program) = discover::find_on_path(bin, std::env::var_os("PATH")) else {
+        return Err(anyhow!(
+            "`blut tui` opens the cockpit from the `{bin}` program, which is not on \
+             PATH; install it with `cargo install {bin}`, or use a cookbook binary, \
+             which opens it directly"
+        ));
+    };
+    let args = if check {
+        vec!["--check".to_string()]
+    } else {
+        Vec::new()
+    };
+    run_sidecar("tui", bin, &program, &args)
+}
+
+/// Run the sidecar `program` (found on PATH as `bin`) for `blut <name>`, and
+/// exit with its exit code when it fails.
+fn run_sidecar(name: &str, bin: &str, program: &std::path::Path, rest: &[String]) -> Result<()> {
     // Inherits the parent's stdio (no capture) — a sidecar's own output reaches
     // the terminal directly; diagnostics that must survive a pipe go to stderr.
-    let status = std::process::Command::new(&bin)
+    let status = std::process::Command::new(program)
         .args(rest)
         .status()
         .map_err(|e| {
             anyhow!(
-                "`{bin}` could not be executed — `blut {name}` dispatches to the \
-                 `{bin}` sidecar binary (ADR 0083); install it or check PATH: {e}"
+                "`{bin}` ({}) could not be executed — `blut {name}` runs the `{bin}` \
+                 sidecar: {e}",
+                program.display()
             )
         })?;
     // Pass the sidecar's own exit code through, as cargo does for
@@ -1477,13 +1552,7 @@ async fn run_parsed(
             }
             // No in-process cockpit: exec the `blut-tui` sidecar from PATH
             // (the ADR-0083 dispatch — same seam as any external subcommand).
-            None => {
-                let mut argv = vec!["tui".to_string()];
-                if check {
-                    argv.push("--check".to_string());
-                }
-                run_external(argv)
-            }
+            None => run_tui_program(check),
         },
         Some(Command::Update { check, yes }) => run_update(check, yes),
         Some(Command::Run(args)) => run_cmd::run(&reg, args).await,
@@ -1579,15 +1648,17 @@ mod external_subcommand_tests {
     }
 
     #[test]
-    fn missing_sidecar_reports_the_binary_name() {
-        // A name that resolves to no `blut-<name>` binary on PATH: the error must
-        // name the sidecar and cite the dispatch, not silently succeed.
-        let err = run_external(vec!["nonexistent-sidecar-xyz".to_string()])
-            .expect_err("a missing sidecar must be a hard error, never a silent no-op");
+    fn a_name_with_no_program_is_an_unknown_command() {
+        // No `blut-<name>` on PATH: an unknown command (POL-discover), never a
+        // silent no-op and never a "sidecar could not be executed".
+        let err = run_external(vec!["nonexistent-program-xyz".to_string()])
+            .expect_err("a missing program must be a hard error, never a silent no-op");
         let msg = err.to_string();
         assert!(
-            msg.contains("blut-nonexistent-sidecar-xyz") && msg.contains("could not be executed"),
-            "error must name the sidecar binary + the dispatch: {msg}"
+            msg.contains("unknown subcommand `nonexistent-program-xyz`")
+                && !msg.contains("could not be executed")
+                && !msg.contains("sidecar"),
+            "{msg}"
         );
     }
 
@@ -1965,16 +2036,24 @@ mod cache_prune_cap_tests {
         assert_eq!(resolve_prune_cap_gb(Some(12.5), None).unwrap(), 12.5);
     }
 
-    /// A garbage `$LAMU_CACHE_MAX_GB` quietly meant 50 GiB; the flag still
+    /// A garbage `$BLUT_CACHE_MAX_GB` quietly meant 50 GiB; the flag still
     /// wins over the variable, and no setting at all is the 50 GiB default.
     #[test]
     fn the_env_cap_is_validated_and_the_flag_wins() {
-        let err = resolve_prune_cap_gb(None, Some("fifty".into())).expect_err("must refuse");
+        let var = |name: &str, v: &str| Some((name.to_string(), std::ffi::OsString::from(v)));
+        let err =
+            resolve_prune_cap_gb(None, var("BLUT_CACHE_MAX_GB", "fifty")).expect_err("must refuse");
+        assert!(err.to_string().contains("BLUT_CACHE_MAX_GB"), "{err}");
+        let err =
+            resolve_prune_cap_gb(None, var("LAMU_CACHE_MAX_GB", "fifty")).expect_err("must refuse");
         assert!(err.to_string().contains("LAMU_CACHE_MAX_GB"), "{err}");
-        assert!(resolve_prune_cap_gb(None, Some("-3".into())).is_err());
-        assert_eq!(resolve_prune_cap_gb(None, Some(" 7 ".into())).unwrap(), 7.0);
+        assert!(resolve_prune_cap_gb(None, var("BLUT_CACHE_MAX_GB", "-3")).is_err());
         assert_eq!(
-            resolve_prune_cap_gb(Some(1.0), Some("fifty".into())).unwrap(),
+            resolve_prune_cap_gb(None, var("BLUT_CACHE_MAX_GB", " 7 ")).unwrap(),
+            7.0
+        );
+        assert_eq!(
+            resolve_prune_cap_gb(Some(1.0), var("BLUT_CACHE_MAX_GB", "fifty")).unwrap(),
             1.0
         );
         assert_eq!(resolve_prune_cap_gb(None, None).unwrap(), 50.0);
@@ -3303,9 +3382,10 @@ fn run_cache_cmd(cmd: CacheCommand) -> Result<()> {
             max_gb,
             checkpoint_max_age_hours,
         } => {
-            // Resolution order: --max-gb flag → $LAMU_CACHE_MAX_GB →
-            // 50 GiB default. The default matches the plan's spec.
-            let cap_gb = resolve_prune_cap_gb(max_gb, std::env::var_os("LAMU_CACHE_MAX_GB"))?;
+            // Resolution order: --max-gb flag → $BLUT_CACHE_MAX_GB (or
+            // $LAMU_CACHE_MAX_GB) → 50 GiB default.
+            let cap_gb =
+                resolve_prune_cap_gb(max_gb, crate::paths::env_source("BLUT_CACHE_MAX_GB"))?;
             let cap_bytes = (cap_gb * 1024.0 * 1024.0 * 1024.0) as u64;
             let protected = crate::exp::retention::protected_content_ids()
                 .context("find the checkpoints experiments still need")?;
@@ -4174,3 +4254,7 @@ mod external_exit_code_tests {
 mod help_golden_tests;
 #[cfg(test)]
 mod pol_compare_tests;
+#[cfg(test)]
+mod pol_discover_tests;
+
+mod discover;

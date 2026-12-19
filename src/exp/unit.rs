@@ -59,7 +59,9 @@ const COMMAND_WAIT: Duration = Duration::from_secs(30);
 const FORWARDED: &[&str] = &[
     "PATH",
     "HOME",
+    "BLUT_TRAIN_DATA_DIR",
     "LAMU_TRAIN_DATA_DIR",
+    "BLUT_TRAIN_JOBS_DIR",
     "LAMU_TRAIN_JOBS_DIR",
     "BLUT_REGISTRY_DB",
     "BLUT_EXP_STATE_DIR",
@@ -77,8 +79,9 @@ const FORWARDED: &[&str] = &[
 ];
 
 #[cfg(target_os = "linux")]
-/// Forwarded by prefix, after [`FORWARDED`]: every `LAMU_CACHE_*`, sorted.
-const FORWARDED_PREFIX: &str = "LAMU_CACHE_";
+/// Forwarded by prefix, after [`FORWARDED`]: every `BLUT_CACHE_*` and
+/// `LAMU_CACHE_*` (its pre-0.4 name), sorted.
+const FORWARDED_PREFIXES: &[&str] = &["BLUT_CACHE_", "LAMU_CACHE_"];
 
 #[cfg(target_os = "linux")]
 /// Never forwarded: a trial is always top-level, so it must not look nested
@@ -315,7 +318,7 @@ impl DriverUnit<'_> {
 
 #[cfg(target_os = "linux")]
 /// The variables of `vars` a driver gets, in [`FORWARDED`] order and then the
-/// `LAMU_CACHE_*` names sorted.
+/// `BLUT_CACHE_*` and `LAMU_CACHE_*` names sorted.
 fn forwarded_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(String, OsString)> {
     let mut named: Vec<Option<OsString>> = vec![None; FORWARDED.len()];
     let mut caches: Vec<(String, OsString)> = Vec::new();
@@ -326,7 +329,7 @@ fn forwarded_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Strin
         }
         if let Some(i) = FORWARDED.iter().position(|known| *known == name) {
             named[i] = Some(value);
-        } else if name.starts_with(FORWARDED_PREFIX) {
+        } else if FORWARDED_PREFIXES.iter().any(|p| name.starts_with(p)) {
             caches.push((name.to_string(), value));
         }
     }
@@ -489,6 +492,9 @@ mod tests {
             ("AWS_SECRET", "s"),
             ("LAMU_CACHE_KEY", "k"),
             ("LAMU_CACHE_DIR", "/c"),
+            ("BLUT_CACHE_DIR", "/c2"),
+            ("BLUT_CACHE_KEY", "k"),
+            ("BLUT_TRAIN_JOBS_DIR", "/j"),
             ("PATH", "/bin"),
             ("UNRELATED", "u"),
         ]
@@ -497,6 +503,15 @@ mod tests {
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        assert_eq!(names, ["PATH", "HOME", "LAMU_CACHE_DIR"]);
+        assert_eq!(
+            names,
+            [
+                "PATH",
+                "HOME",
+                "BLUT_TRAIN_JOBS_DIR",
+                "BLUT_CACHE_DIR",
+                "LAMU_CACHE_DIR"
+            ]
+        );
     }
 }

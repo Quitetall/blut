@@ -254,7 +254,7 @@ fn isolate_datasets_db_for_tests() {
     // dataset picker calls synchronously from the (single-threaded) test driving
     // the key handler, never concurrently with this write.
     unsafe {
-        std::env::set_var("LAMU_MEMORY_DB", path);
+        std::env::set_var("BLUT_MEMORY_DB", path);
     }
 }
 

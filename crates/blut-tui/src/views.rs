@@ -380,11 +380,10 @@ impl ResetAction {
     }
 }
 
-/// Cache cap in bytes: `$LAMU_CACHE_MAX_GB` GiB, else 50 GiB (matches the
-/// `blut cache prune` default).
+/// Cache cap in bytes: `$BLUT_CACHE_MAX_GB` (or `$LAMU_CACHE_MAX_GB`) GiB,
+/// else 50 GiB (matches the `blut cache prune` default).
 fn cache_cap_bytes() -> u64 {
-    let gib = std::env::var("LAMU_CACHE_MAX_GB")
-        .ok()
+    let gib = blut::paths::env_var("BLUT_CACHE_MAX_GB")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(50);
     gib.saturating_mul(1024 * 1024 * 1024)
@@ -482,7 +481,7 @@ mod tests {
     #[test]
     fn cache_cap_defaults_to_50_gib() {
         // No env override → 50 GiB. (Env-independent: we don't set the var.)
-        if std::env::var("LAMU_CACHE_MAX_GB").is_err() {
+        if blut::paths::env_var_os("BLUT_CACHE_MAX_GB").is_none() {
             assert_eq!(cache_cap_bytes(), 50 * 1024 * 1024 * 1024);
         }
     }

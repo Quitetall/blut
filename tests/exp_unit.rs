@@ -60,11 +60,16 @@ impl Sandbox {
         // Nothing of the caller's environment reaches a golden.
         let inherited: Vec<String> = std::env::vars_os()
             .filter_map(|(name, _)| name.into_string().ok())
-            .filter(|name| name.starts_with("LAMU_CACHE_"))
+            .filter(|name| name.starts_with("LAMU_CACHE_") || name.starts_with("BLUT_CACHE_"))
             .chain(
-                ["BLUT_ACTOR", "BLUT_MODEL_GOVERNED_ALIASES"]
-                    .into_iter()
-                    .map(String::from),
+                [
+                    "BLUT_ACTOR",
+                    "BLUT_MODEL_GOVERNED_ALIASES",
+                    "BLUT_TRAIN_DATA_DIR",
+                    "BLUT_TRAIN_JOBS_DIR",
+                ]
+                .into_iter()
+                .map(String::from),
             )
             .collect();
         for name in inherited {

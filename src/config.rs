@@ -169,14 +169,11 @@ pub fn expand_and_fingerprint(
 }
 
 /// Root of the user's `llama.cpp` checkout. Resolution order:
-///   1. `$LAMU_LLAMACPP_DIR` env var (legacy, accepted for back-compat)
-///   2. `$BLUT_LLAMACPP_DIR` env var (preferred new name)
+///   1. `$BLUT_LLAMACPP_DIR` env var
+///   2. `$LAMU_LLAMACPP_DIR` env var (the pre-0.4 name, a fallback)
 ///   3. `~/llama.cpp` (default for users who built from source in $HOME)
 pub fn llamacpp_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("BLUT_LLAMACPP_DIR") {
-        return PathBuf::from(p);
-    }
-    if let Some(p) = std::env::var_os("LAMU_LLAMACPP_DIR") {
+    if let Some(p) = crate::paths::env_var_os("BLUT_LLAMACPP_DIR") {
         return PathBuf::from(p);
     }
     dirs::home_dir().unwrap_or_default().join("llama.cpp")
@@ -210,10 +207,7 @@ pub fn llama_tool(name: &str) -> Result<PathBuf> {
 /// Override: `$BLUT_REGISTRY_PATH` (preferred) or `$LAMU_REGISTRY_PATH`
 /// (back-compat).
 pub fn registry_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("BLUT_REGISTRY_PATH") {
-        return PathBuf::from(p);
-    }
-    if let Some(p) = std::env::var_os("LAMU_REGISTRY_PATH") {
+    if let Some(p) = crate::paths::env_var_os("BLUT_REGISTRY_PATH") {
         return PathBuf::from(p);
     }
     if let Some(p) = crate::paths::under_state_root("registry.yaml") {

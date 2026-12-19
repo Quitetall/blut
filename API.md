@@ -585,17 +585,25 @@ and plan commands default to the same `default` tenant as recipe launches;
 records made under the older `shared` default remain reachable with explicit
 `--tenant shared`.
 
-State locations: with `$LAMU_TRAIN_DATA_DIR` set, every store of user state
+State locations: with `$BLUT_TRAIN_DATA_DIR` (or its pre-0.4 name
+`$LAMU_TRAIN_DATA_DIR`) set, every store of user state
 (jobs, stage cache, registries, dataset and catalog databases, policy,
 footprints, partitions, tenant and recipe config, and the `~/.blut` files)
 lives under that one directory, so two values are two independent installs.
-A store's own variable (`LAMU_TRAIN_JOBS_DIR`, `BLUT_REGISTRY_DB`, …) takes
+A store's own variable (`BLUT_TRAIN_JOBS_DIR`, `BLUT_REGISTRY_DB`, …) takes
 precedence; unset, every path is the historical default. `blut::paths` lists
 each store, its variable and its location. When the variable is set, a store
 whose own variable is unset, that is empty under the root, and whose old
 default location holds data is stranded: `blut` warns once per invocation and
 names the variable to set (`BLUT_REGISTRY_DB=~/.blut/registry.db`, …);
 `paths::stranded_stores` returns the same list to a cookbook.
+
+Every variable BLUT once read only under a `LAMU_*` name has a `BLUT_*` name;
+the `BLUT_*` name wins and the `LAMU_*` name is the fallback when it is unset
+or empty. `paths::ENV_RENAMES` lists the pairs, `paths::legacy_env_name` gives
+one fallback name, and `paths::env_var_os`, `paths::env_var`,
+`paths::env_source` and `paths::env_source_in` read a variable by that rule
+(the last two also say which name was set). docs/CLI.md has the table.
 
 `blut hpo run` and `blut study run` isolate trial failures: a failed trial is
 recorded with its error and the search continues; the job fails only when no

@@ -42,7 +42,8 @@ pub(crate) enum QueueCommand {
     Recover(recover::RecoverArgs),
     /// Install the user systemd oneshot that runs `queue recover` at login.
     InstallRecovery(recover::InstallRecoveryArgs),
-    /// One presence tick now (0.4, hidden until release).
+    // 0.4 scheduling track, hidden until the release.
+    /// One presence tick now.
     #[command(hide = true)]
     Tick(tick::TickArgs),
     /// Write the user timer that runs the presence tick (0.4).

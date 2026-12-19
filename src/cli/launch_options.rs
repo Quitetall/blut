@@ -62,8 +62,8 @@ pub struct LaunchFlags {
 /// (docs/HOST_SCHEDULING.md).
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct SchedLaunchFlags {
-    /// Priority within the class, -8..=8; higher runs first (0.4 scheduling
-    /// track, hidden until release).
+    // 0.4 scheduling track, hidden until the release.
+    /// Priority within the class, -8..=8; higher runs first.
     #[arg(
         long,
         value_name = "N",

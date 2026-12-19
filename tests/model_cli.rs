@@ -817,17 +817,19 @@ fn resolving_an_unverified_arm_warns_on_stderr() {
     );
 }
 
-// ── 6. hidden until the release ─────────────────────────────────────
+// ── 6. visible verbs, hidden flags ──────────────────────────────────
 
+/// `model list` and `model show` are listed since POL-discover; the `--json`
+/// of `resolve` and `history` stays hidden until the release.
 #[test]
-fn the_new_verbs_and_flags_are_hidden() {
+fn list_and_show_are_listed_and_the_new_flags_are_hidden() {
     let _sb = Sandbox::new();
     let (code, out, err) = cli(&["model", "--help"]);
     assert_eq!(code, 0, "{err}");
-    for hidden in ["list", "show"] {
+    for listed in ["list", "show"] {
         assert!(
-            !out.lines().any(|l| l.trim_start().starts_with(hidden)),
-            "{hidden} is listed:\n{out}"
+            out.lines().any(|l| l.trim_start().starts_with(listed)),
+            "{listed} is not listed:\n{out}"
         );
     }
     for verb in ["resolve", "history"] {

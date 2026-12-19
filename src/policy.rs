@@ -155,17 +155,17 @@ pub enum Decision {
     Skip(String),
 }
 
-/// Path to the policy file. Override via `$LAMU_TRAIN_POLICY` for
-/// hermetic tests + bespoke installs.
+/// Path to the policy file. Override via `$BLUT_TRAIN_POLICY` (or
+/// `$LAMU_TRAIN_POLICY`) for hermetic tests + bespoke installs.
 pub fn policy_path() -> Result<PathBuf> {
-    if let Some(p) = std::env::var_os("LAMU_TRAIN_POLICY") {
+    if let Some(p) = crate::paths::env_var_os("BLUT_TRAIN_POLICY") {
         return Ok(PathBuf::from(p));
     }
     if let Some(p) = crate::paths::under_state_root("train-policy.toml") {
         return Ok(p);
     }
     let dir = dirs::config_dir()
-        .ok_or_else(|| TrainError::other("config_dir() unavailable; set $LAMU_TRAIN_POLICY"))?
+        .ok_or_else(|| TrainError::other("config_dir() unavailable; set $BLUT_TRAIN_POLICY"))?
         .join("lamu");
     Ok(dir.join("train-policy.toml"))
 }
