@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use blut::framework::graph::NodeStatus;
 
 /// One test at a time: each mutates the process environment.
@@ -113,7 +113,7 @@ async fn blut(args: &[&str]) -> anyhow::Result<()> {
         .chain(args.iter().copied())
         .map(String::from)
         .collect();
-    blut::cli::run_from(Registry::new(), argv).await
+    blut::cli::run_from(Catalog::new(), argv).await
 }
 
 async fn run_file(file: &Path, extra: &[&str]) -> anyhow::Result<()> {

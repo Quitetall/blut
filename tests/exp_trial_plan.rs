@@ -19,7 +19,7 @@ use blut::exp::trial::{
     plan_view, run_name, trial_spec,
 };
 use blut::framework::artifact::{Artifact, ContentHash};
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::error::StageError;
 use blut::framework::resource::Resource;
 use blut::framework::stage::{ErasedStageCtor, Stage, StageContext, StageDyn};
@@ -210,8 +210,8 @@ impl Cookbook for Toy {
     }
 }
 
-fn registry() -> Registry {
-    let mut reg = Registry::new();
+fn registry() -> Catalog {
+    let mut reg = Catalog::new();
     reg.register(Box::new(Toy));
     reg
 }

@@ -19,7 +19,7 @@ use std::path::Path;
 
 use blut::exp::arms::{self, ArmContext, ResolveOptions};
 use blut::exp::champion::Sources;
-use blut::framework::Registry;
+use blut::framework::Catalog;
 use blut_types::experiment::PreflightOutcome;
 use sandbox::{Sandbox, blut, codes};
 
@@ -105,7 +105,7 @@ async fn a_new_script_arm_passes_its_preflight_and_leaves_no_trace() {
     let read = sources.ledger().read().unwrap();
     let ctx = ArmContext::new(spec, dir, read, sources);
     let (_, resolved) =
-        arms::resolve_named(&Registry::new(), &ctx, "conv", &ResolveOptions::new()).unwrap();
+        arms::resolve_named(&Catalog::new(), &ctx, "conv", &ResolveOptions::new()).unwrap();
     assert_eq!(resolved.fingerprint, record.config_fingerprint);
     let code_id = resolved.target.as_ref().unwrap().code.clone().unwrap();
     assert_eq!(resolved.args["code"], code_id.as_str());

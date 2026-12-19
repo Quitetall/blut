@@ -58,10 +58,7 @@ struct KeyView {
 }
 
 /// Run `blut queue history`.
-pub(crate) async fn run(
-    _reg: &crate::framework::Registry,
-    args: HistoryArgs,
-) -> anyhow::Result<()> {
+pub(crate) async fn run(_reg: &crate::framework::Catalog, args: HistoryArgs) -> anyhow::Result<()> {
     let jobs_dir = crate::paths::jobs_dir()?;
     if args.rebuild {
         history::rebuild(&jobs_dir)?;

@@ -225,7 +225,7 @@ mod cli {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use blut::framework::cookbook::Registry;
+    use blut::framework::cookbook::Catalog;
 
     /// One test at a time: each mutates the process environment, and the
     /// signal case must not cancel anyone else's run.
@@ -354,7 +354,7 @@ mod cli {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(blut::cli::run_from(Registry::new(), argv))
+            .block_on(blut::cli::run_from(Catalog::new(), argv))
     }
 
     pub(super) fn wait_for(what: &str, within: Duration, mut cond: impl FnMut() -> bool) {

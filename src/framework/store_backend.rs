@@ -11,7 +11,7 @@
 //! Backends are registered in code (the charter forbids dynamic plugins):
 //!
 //! ```ignore
-//! let mut reg = blut::framework::Registry::new();
+//! let mut reg = blut::framework::Catalog::new();
 //! reg.register_store_backend(Box::new(MyBackend::default()));
 //! ```
 //!
@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail};
 
-use crate::framework::cookbook::Registry;
+use crate::framework::cookbook::Catalog;
 use crate::framework::object_store::BlockingObjectStore;
 
 /// A remote cache tier: immutable bytes under content-addressed keys.
@@ -213,7 +213,7 @@ pub(crate) enum Dispatch<'a> {
 }
 
 /// Registered backends win, then the built-in local directory backend.
-pub(crate) fn dispatch<'a>(reg: &'a Registry, location: &str) -> Dispatch<'a> {
+pub(crate) fn dispatch<'a>(reg: &'a Catalog, location: &str) -> Dispatch<'a> {
     let scheme = scheme_of(location);
     if let Some(backend) = reg.store_backend(scheme) {
         Dispatch::Registered(backend)
@@ -704,7 +704,7 @@ mod tests {
         }
     }
 
-    fn served_by(reg: &Registry, location: &str) -> Option<String> {
+    fn served_by(reg: &Catalog, location: &str) -> Option<String> {
         match dispatch(reg, location) {
             Dispatch::Registered(backend) => Some(backend.scheme().to_string()),
             Dispatch::LocalDir => Some("<local-dir>".into()),
@@ -714,7 +714,7 @@ mod tests {
 
     #[test]
     fn store_backend_dispatch_prefers_registered_then_local_dir_then_builtin() {
-        let mut reg = Registry::new();
+        let mut reg = Catalog::new();
         let local = Some("<local-dir>");
         assert_eq!(served_by(&reg, "/srv/cache").as_deref(), local);
         assert_eq!(served_by(&reg, "file:///srv/cache").as_deref(), local);
@@ -747,7 +747,7 @@ mod tests {
                 bail!("{}", self.0)
             }
         }
-        let mut reg = Registry::new();
+        let mut reg = Catalog::new();
         reg.register_store_backend(Box::new(Tagged("first")));
         reg.register_store_backend(Box::new(Tagged("second")));
         let backend = reg.store_backend("MEM").expect("registered");

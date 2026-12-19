@@ -417,7 +417,7 @@ fn run_cli(args: &[&str]) {
         .build()
         .unwrap();
     rt.block_on(blut::cli::run_from(
-        blut::framework::cookbook::Registry::new(),
+        blut::framework::cookbook::Catalog::new(),
         argv,
     ))
     .unwrap_or_else(|e| panic!("blut {args:?}: {e:#}"));
@@ -502,7 +502,7 @@ mod cross_process {
         println!("<<<cli");
         std::io::stdout().flush().unwrap();
         let result = rt.block_on(blut::cli::run_from(
-            blut::framework::cookbook::Registry::new(),
+            blut::framework::cookbook::Catalog::new(),
             args,
         ));
         std::io::stdout().flush().unwrap();

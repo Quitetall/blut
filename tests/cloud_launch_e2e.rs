@@ -19,7 +19,7 @@ use blut::backends::TrainingBackend;
 use blut::framework::artifact::ContentHash;
 use blut::framework::code_identity::{BuildIdentity, CodeIdentity};
 use blut::framework::compat::Compatible;
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::plan::{CompiledPlan, Plan};
 use blut::framework::resource::Resource;
 use blut::framework::stage::{ErasedStageCtor, Stage, StageContext};
@@ -269,8 +269,8 @@ impl Cookbook for E2eCookbook {
     }
 }
 
-fn registry() -> Registry {
-    let mut r = Registry::new();
+fn registry() -> Catalog {
+    let mut r = Catalog::new();
     r.register(Box::new(E2eCookbook));
     r
 }

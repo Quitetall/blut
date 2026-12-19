@@ -72,19 +72,19 @@ impl Cookbook for CommandsCookbook {
 }
 
 /// Register the built-in `commands` cookbook into `reg`.
-pub fn register(reg: &mut crate::framework::Registry) {
+pub fn register(reg: &mut crate::framework::Catalog) {
     reg.register(Box::new(CommandsCookbook));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::framework::Registry;
+    use crate::framework::Catalog;
 
     #[test]
     fn registering_the_cookbook_leaves_the_code_identity_unchanged() {
-        let bare = Registry::new();
-        let mut with_commands = Registry::new();
+        let bare = Catalog::new();
+        let mut with_commands = Catalog::new();
         register(&mut with_commands);
         assert_eq!(
             bare.code_identity().digest(),
@@ -94,7 +94,7 @@ mod tests {
 
     #[test]
     fn every_stage_resolves_by_name() {
-        let mut reg = Registry::new();
+        let mut reg = Catalog::new();
         register(&mut reg);
         for name in [
             "command",
@@ -110,7 +110,7 @@ mod tests {
 
     #[test]
     fn the_node_recipe_is_in_the_catalogue() {
-        let mut reg = Registry::new();
+        let mut reg = Catalog::new();
         register(&mut reg);
         let recipe = reg.find("node").expect("recipe node");
         assert_eq!(recipe.name, "node");

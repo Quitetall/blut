@@ -16,9 +16,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use blut::framework::Registry;
+use blut::framework::Catalog;
 use blut::framework::artifact::{Artifact, ContentHash, ListOf};
-use blut::framework::cookbook::{ArtifactDescriptor, Cookbook, KindFinding, RegistryError};
+use blut::framework::cookbook::{ArtifactDescriptor, CatalogError, Cookbook, KindFinding};
 use blut::framework::error::{PlanError, StageError};
 use blut::framework::plan::CompiledPlan;
 use blut::framework::plan_spec::{PlanSpec, PlanSpecError, SpecNode};
@@ -187,8 +187,8 @@ fn kt(stages: &'static [(&'static str, ErasedStageCtor)]) -> Kt {
     }
 }
 
-fn registry_of(cookbooks: Vec<Kt>) -> Registry {
-    let mut reg = Registry::new();
+fn registry_of(cookbooks: Vec<Kt>) -> Catalog {
+    let mut reg = Catalog::new();
     for c in cookbooks {
         reg.register(Box::new(c));
     }
@@ -307,7 +307,7 @@ fn two_cookbooks_declaring_one_kind_are_refused_naming_both() {
     let error = reg.validate().expect_err("two owners of kt.report");
     assert_eq!(
         error,
-        RegistryError::DuplicateKind {
+        CatalogError::DuplicateKind {
             kind: "kt.report".into(),
             first: "kt".into(),
             second: "dup".into(),
@@ -345,13 +345,13 @@ fn a_kind_prefixed_with_another_cookbooks_name_is_a_note() {
         }]
     );
     assert!(findings[0].is_note());
-    let report = blut::cli::check_registry(&reg);
+    let report = blut::cli::check_catalog(&reg);
     assert!(!report.failed(), "a note does not fail the check");
 }
 
 #[test]
 fn the_engine_cookbooks_have_zero_findings() {
-    let mut reg = Registry::new();
+    let mut reg = Catalog::new();
     blut::checks::register(&mut reg);
     blut::connectors::register(&mut reg);
     blut::commands::register(&mut reg);
@@ -435,7 +435,7 @@ fn the_compile_error_for_a_kind_break_names_the_likely_spelling() {
 }
 
 /// Run the CLI over `reg` with `args`.
-fn cli(reg: Registry, args: &[&str]) -> anyhow::Result<()> {
+fn cli(reg: Catalog, args: &[&str]) -> anyhow::Result<()> {
     let argv: Vec<String> = std::iter::once("blut")
         .chain(args.iter().copied())
         .map(String::from)
@@ -450,18 +450,18 @@ fn cli(reg: Registry, args: &[&str]) -> anyhow::Result<()> {
 #[test]
 fn registry_check_exits_1_on_a_finding_and_0_without() {
     let _env = Sandbox::new();
-    let error = cli(registry_of(vec![kt(TYPO_STAGES)]), &["registry", "check"])
+    let error = cli(registry_of(vec![kt(TYPO_STAGES)]), &["catalog", "check"])
         .expect_err("a finding fails the check");
     assert_eq!(blut::cli::exit_code_of(&error), 1, "{error}");
     let error = cli(
         registry_of(vec![kt(TYPO_STAGES)]),
-        &["registry", "check", "--json"],
+        &["catalog", "check", "--json"],
     )
     .expect_err("a finding fails the check");
     assert_eq!(blut::cli::exit_code_of(&error), 1, "{error}");
-    cli(registry_of(vec![kt(CLEAN_STAGES)]), &["registry", "check"]).expect("no findings");
+    cli(registry_of(vec![kt(CLEAN_STAGES)]), &["catalog", "check"]).expect("no findings");
 
-    let report = blut::cli::check_registry(&registry_of(vec![kt(TYPO_STAGES)]));
+    let report = blut::cli::check_catalog(&registry_of(vec![kt(TYPO_STAGES)]));
     assert!(report.failed());
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(json["findings"][0]["level"], "error");

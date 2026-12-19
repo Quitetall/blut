@@ -36,7 +36,7 @@ use serde_json::{Map, Value, json};
 
 use super::arms::{self, ArmContext, ArmErrors, Draft, Identity, ResolveOptions};
 use super::spec;
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::framework::cache::CacheHandle;
 use crate::hpo::results::{HpoManifest, TrialOutcome};
 use crate::hpo::space::{Dist, Overlay, SearchSpace, TrialResult};
@@ -293,7 +293,7 @@ impl Sweep {
 /// is the time the files record. With `offline`, nothing is frozen (a dry
 /// run). The error lists every problem.
 pub fn plan(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     req: &SweepRequest,
     created_unix: i64,
@@ -738,7 +738,7 @@ struct Known {
 }
 
 impl Known {
-    fn read(reg: &Registry, ctx: &ArmContext, opts: &ResolveOptions) -> Self {
+    fn read(reg: &Catalog, ctx: &ArmContext, opts: &ResolveOptions) -> Self {
         let mut known = Self {
             names: BTreeSet::new(),
             generated: BTreeSet::new(),
@@ -1101,7 +1101,7 @@ import_builders!(
 /// `exp arm new`'s, and is not a generated arm: an HPO job's trials are not
 /// in the experiment's family. Nothing is written.
 pub fn import(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     req: &ImportRequest,
     manifest: &HpoManifest,

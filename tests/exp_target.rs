@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use blut::exp::arms::{self, ArmContext, NewRequest, ScriptSource};
 use blut::exp::champion::Sources;
 use blut::exp::spec;
-use blut::framework::Registry;
+use blut::framework::Catalog;
 use blut_types::experiment::ArmScript;
 
 /// Serializes every change of the environment and the current folder.
@@ -159,7 +159,7 @@ async fn blut(args: &[&str]) -> (i32, String) {
         .chain(args.iter().copied())
         .map(OsString::from)
         .collect();
-    match blut::cli::run_from(Registry::new(), argv).await {
+    match blut::cli::run_from(Catalog::new(), argv).await {
         Ok(()) => (0, String::new()),
         Err(error) => (blut::cli::exit_code_of(&error), format!("{error:#}")),
     }
@@ -228,7 +228,7 @@ fn a_new_script_arm_writes_what_differs() {
     let req = NewRequest::new("conv", "two conv layers beat one hidden layer")
         .with_from(Some("defaults".to_string()))
         .with_script(Some(ScriptSource::File("train_v2.py".to_string())));
-    let draft = arms::draft(&Registry::new(), &ctx, &req, 1_765_398_667, false)
+    let draft = arms::draft(&Catalog::new(), &ctx, &req, 1_765_398_667, false)
         .unwrap_or_else(|e| panic!("{e:?}"));
     let run = [
         "python",

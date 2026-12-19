@@ -334,7 +334,7 @@ pub(crate) async fn refuse(send: &mut quinn::SendStream, reason: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::framework::cookbook::Registry;
+    use crate::framework::cookbook::Catalog;
     use crate::framework::stage::ErasedArtifact;
     use crate::p2p::TestDirs;
     use crate::p2p::chunkstore::ChunkIndex;
@@ -373,7 +373,7 @@ mod tests {
 
     /// Publish a `p2p-echo` input of `text` into `store`; return its id.
     async fn publish(t: &TestDirs, store: &ObjectStore, text: &str) -> ArtifactContentId {
-        let mut registry = Registry::new();
+        let mut registry = Catalog::new();
         crate::p2p::smoke::register(&mut registry);
         let src = t.dir();
         let path = src.join("p2p-echo-in.txt");

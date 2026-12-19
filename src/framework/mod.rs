@@ -71,8 +71,10 @@ pub use async_io::{
 };
 pub use cache::{CacheHandle, CacheHit, PruneReport, lru_prune, lru_prune_protected};
 pub use compat::Compatible;
+#[allow(deprecated)]
+pub use cookbook::Registry;
 pub use cookbook::{
-    ArtifactDescriptor, Cookbook, CookbookTui, Ingredient, Registry, StageDescriptor,
+    ArtifactDescriptor, Catalog, Cookbook, CookbookTui, Ingredient, StageDescriptor,
 };
 pub use dag_opt::{DagOptimizer, ScheduleHint};
 pub use error::{PlanError, RecipeError, StageError};

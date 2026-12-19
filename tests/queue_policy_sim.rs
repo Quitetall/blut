@@ -18,7 +18,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use blut::framework::Registry;
+use blut::framework::Catalog;
 use blut_types::admission::{QueueClass, ResourceNeeds};
 use blut_types::sched::{SupersedeTag, TicketMeta};
 use blut_types::trace::{CapacityStep, SIM_SCHEMA, SimReport, SimRun, Trace, TraceJob, TraceNode};
@@ -119,7 +119,7 @@ fn blut(args: &[&str]) -> anyhow::Result<()> {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), argv))
+        .block_on(blut::cli::run_from(Catalog::new(), argv))
 }
 
 // ── Replays ─────────────────────────────────────────────────────────────

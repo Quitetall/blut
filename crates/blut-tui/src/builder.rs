@@ -97,7 +97,7 @@ impl DagBuilder {
     /// its args prefilled from the stage's schema template (serde defaults +
     /// `<TODO>` placeholders for required fields) — the same start the recipe
     /// editor uses.
-    fn add_from_palette(&mut self, palette: &[Ingredient], reg: &blut::framework::Registry) {
+    fn add_from_palette(&mut self, palette: &[Ingredient], reg: &blut::framework::Catalog) {
         let Some(ing) = palette.get(self.palette_cursor) else {
             return;
         };
@@ -268,7 +268,7 @@ impl DagBuilder {
 
     /// `v`: the real kind-check — build the `PlanSpec` and `compile` it against
     /// the registry. Sets an Ok/Err status with the precise typed error.
-    fn validate(&mut self, reg: &blut::framework::Registry) {
+    fn validate(&mut self, reg: &blut::framework::Catalog) {
         if self.nodes.is_empty() {
             self.set(
                 "nothing to validate — add ingredients first",
@@ -291,7 +291,7 @@ impl DagBuilder {
 
     /// `w`: write the plan as a `.json` PlanSpec under `<data_dir>/plans/` — the
     /// same IR `blut recipe declare <file>.json` consumes. Validates first.
-    fn write(&mut self, reg: &blut::framework::Registry) {
+    fn write(&mut self, reg: &blut::framework::Catalog) {
         // Restrict the name to a safe filename charset — it's the only place the
         // (pub, editable) name touches the filesystem, so this fail-closed guard
         // closes any path-traversal vector (`../`, absolute paths, NUL).
@@ -353,7 +353,7 @@ impl DagBuilder {
         &mut self,
         code: crossterm::event::KeyCode,
         palette: &[Ingredient],
-        reg: &blut::framework::Registry,
+        reg: &blut::framework::Catalog,
     ) -> bool {
         use crossterm::event::KeyCode;
         // The args editor is a modal: while open it captures every key.
@@ -617,7 +617,7 @@ mod tests {
 
     #[test]
     fn add_wire_delete_reindexes_edges() {
-        let reg = blut::framework::Registry::new();
+        let reg = blut::framework::Catalog::new();
         let p = palette();
         let mut b = DagBuilder::default();
         // add two nodes
@@ -641,7 +641,7 @@ mod tests {
 
     #[test]
     fn self_loop_is_refused() {
-        let reg = blut::framework::Registry::new();
+        let reg = blut::framework::Catalog::new();
         let p = palette();
         let mut b = DagBuilder::default();
         b.handle_key(KeyCode::Enter, &p, &reg);
@@ -655,7 +655,7 @@ mod tests {
 
     #[test]
     fn write_refuses_unsafe_names() {
-        let reg = blut::framework::Registry::new();
+        let reg = blut::framework::Catalog::new();
         let mut b = DagBuilder {
             name: "../evil".into(),
             ..DagBuilder::default()
@@ -671,7 +671,7 @@ mod tests {
 
     #[test]
     fn edit_args_saves_valid_json_and_rejects_invalid() {
-        let reg = blut::framework::Registry::new();
+        let reg = blut::framework::Catalog::new();
         let p = palette();
         let mut b = DagBuilder::default();
         b.handle_key(KeyCode::Enter, &p, &reg); // add node 0
@@ -703,7 +703,7 @@ mod tests {
 
     #[test]
     fn validate_empty_is_an_error() {
-        let reg = blut::framework::Registry::new();
+        let reg = blut::framework::Catalog::new();
         let mut b = DagBuilder::default();
         b.handle_key(KeyCode::Char('v'), &[], &reg);
         assert!(matches!(b.status, Some((_, StatusKind::Err))));
@@ -712,7 +712,7 @@ mod tests {
     #[test]
     fn to_plan_spec_is_dense_and_versioned() {
         let p = palette();
-        let reg = blut::framework::Registry::new();
+        let reg = blut::framework::Catalog::new();
         let mut b = DagBuilder::default();
         b.handle_key(KeyCode::Enter, &p, &reg);
         let spec = b.to_plan_spec();

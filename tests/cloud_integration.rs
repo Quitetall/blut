@@ -15,7 +15,7 @@ use blut::cloud::worker::run_one;
 use blut::framework::artifact::{ContentHash, InvocationKey};
 use blut::framework::artifact_store::{ArtifactRole, capture};
 use blut::framework::cache::CacheHandle;
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use blut::framework::execution::{
     DataClassification, ExecutionAdapter, ExecutionDeadline, ExecutionMode, ExecutionRequest,
     ExecutionResources, ExecutionResult, ExecutionTerminal, drive_execution,
@@ -29,8 +29,8 @@ use blut::p2p::trust::{DataClass, DispatchMatrix, TrustLevel};
 use tokio_util::sync::CancellationToken;
 
 /// Build a registry with the built-in `p2p-echo` smoke stage registered.
-fn smoke_registry() -> Arc<Registry> {
-    let mut reg = Registry::new();
+fn smoke_registry() -> Arc<Catalog> {
+    let mut reg = Catalog::new();
     smoke::register(&mut reg);
     Arc::new(reg)
 }
@@ -51,7 +51,7 @@ fn make_input(text: &str) -> (ErasedArtifact, tempfile::TempDir) {
 fn canonical_request(
     id: &str,
     text: &str,
-    registry: &Registry,
+    registry: &Catalog,
 ) -> (ExecutionRequest, tempfile::TempDir) {
     let (input, source) = make_input(text);
     let stage = registry.find_erased_stage(SMOKE_STAGE).unwrap()();

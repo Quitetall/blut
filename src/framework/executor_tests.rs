@@ -1166,7 +1166,7 @@ async fn bypass_cache_forces_rerun_but_still_caches() {
 /// its `Counter` output, proving the `.toml` → CompiledPlan → execute bridge.
 #[tokio::test]
 async fn declarative_toml_compiles_and_executes_to_completion() {
-    use crate::framework::cookbook::{Cookbook, Registry};
+    use crate::framework::cookbook::{Catalog, Cookbook};
     use crate::framework::stage::ErasedStageCtor;
     use crate::recipes::declarative::DeclarativeRecipe;
     use crate::recipes::recipe::RecipeDef;
@@ -1176,7 +1176,7 @@ async fn declarative_toml_compiles_and_executes_to_completion() {
     INC_RUN_COUNT.store(0, Ordering::SeqCst);
 
     // A cookbook exposing the two toy stages as erased ctors — exactly what
-    // `Registry::find_erased_stage` resolves a `.toml` stage NAME against.
+    // `Catalog::find_erased_stage` resolves a `.toml` stage NAME against.
     static ERASED: &[(&str, ErasedStageCtor)] = &[
         ("make_one", || std::sync::Arc::new(MakeOne)),
         ("increment", || std::sync::Arc::new(Increment)),
@@ -1194,7 +1194,7 @@ async fn declarative_toml_compiles_and_executes_to_completion() {
             ERASED
         }
     }
-    let mut reg = Registry::new();
+    let mut reg = Catalog::new();
     reg.register(Box::new(ToyCookbook));
 
     // The declarative recipe: () → make_one → increment.

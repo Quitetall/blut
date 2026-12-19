@@ -21,7 +21,7 @@ mod sandbox;
 use blut::exp::arms::{self, ArmContext, ResolveOptions};
 use blut::exp::champion::Sources;
 use blut::exp::ledger::ExpLedger;
-use blut::framework::Registry;
+use blut::framework::Catalog;
 use blut_types::experiment::{
     ArmCreated, ChampionChanged, ChampionRef, ChangeCause, ExpRecord, ExperimentState, StateChange,
     TrialEnded, TrialOutcome, TrialPurpose, TrialQueued, TrialRefusal, TrialRole, TrialStarted,
@@ -65,7 +65,7 @@ async fn with_arm_using(sb: &Sandbox, script: &str, score: &str) -> ArmCreated {
     let read = sources.ledger().read().unwrap();
     let ctx = ArmContext::new(spec, dir, read, sources);
     let (arm, resolved) =
-        arms::resolve_named(&Registry::new(), &ctx, "conv", &ResolveOptions::new()).unwrap();
+        arms::resolve_named(&Catalog::new(), &ctx, "conv", &ResolveOptions::new()).unwrap();
     let text = std::fs::read(blut::exp::spec::arm_path(&ctx.dir, "conv").unwrap()).unwrap();
     let created = arms::created_record(&ctx, &arm, &resolved, &arms::sha256_hex(&text), 10)
         .unwrap()
@@ -404,7 +404,7 @@ fn cli_child() {
     };
     let args: Vec<String> = serde_json::from_str(&args).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    if let Err(error) = runtime.block_on(blut::cli::run_from(Registry::new(), args)) {
+    if let Err(error) = runtime.block_on(blut::cli::run_from(Catalog::new(), args)) {
         eprintln!("child error: {error:#}");
         std::process::exit(blut::cli::exit_code_of(&error));
     }

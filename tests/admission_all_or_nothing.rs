@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use blut::framework::artifact::{Artifact, ContentHash};
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::error::StageError;
 use blut::framework::executor::{ExecCtx, ParallelExecutor};
 use blut::framework::plan::CompiledPlan;
@@ -184,7 +184,7 @@ fn compile(name: &str, needs: Vec<ResourceNeeds>, run_ms: u64) -> CompiledPlan {
         condition_gates: Vec::new(),
         version: PLAN_SPEC_VERSION,
     };
-    let mut registry = Registry::new();
+    let mut registry = Catalog::new();
     registry.register(Box::new(AllOrNothingCookbook));
     spec.compile(&registry).expect("the plan compiles")
 }

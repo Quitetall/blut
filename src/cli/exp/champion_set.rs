@@ -14,7 +14,7 @@ use anyhow::Result;
 use crate::cli::CliExit;
 use crate::cli::exit::EXIT_USAGE;
 use crate::exp::submit::{self, Start};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 
 /// How a champion verb starts its trials.
 #[derive(clap::Args, Debug, Clone, Copy)]
@@ -37,7 +37,7 @@ impl StartFlags {
     }
 
     /// Follow the trials when they run detached, on a terminal.
-    async fn follow(self, reg: &Registry, exp: &str, queued: &[String]) -> Result<()> {
+    async fn follow(self, reg: &Catalog, exp: &str, queued: &[String]) -> Result<()> {
         if !self.foreground
             && !self.no_wait
             && !queued.is_empty()
@@ -83,7 +83,7 @@ struct SetFlags {
     tenant: Option<String>,
 }
 
-pub(crate) async fn run_set(reg: &Registry, args: SetArgs) -> Result<()> {
+pub(crate) async fn run_set(reg: &Catalog, args: SetArgs) -> Result<()> {
     let f = *args.flags;
     if f.reason.trim().is_empty() {
         return Err(CliExit::new(EXIT_USAGE, "--reason must say why"));
@@ -137,7 +137,7 @@ pub(crate) struct RescoreArgs {
     tenant: Option<String>,
 }
 
-pub(crate) async fn run_rescore(reg: &Registry, args: RescoreArgs) -> Result<()> {
+pub(crate) async fn run_rescore(reg: &Catalog, args: RescoreArgs) -> Result<()> {
     let queued = Box::pin(submit::champion_rescore(
         reg,
         &args.exp,
@@ -164,7 +164,7 @@ pub(crate) struct ReplicateArgs {
     tenant: Option<String>,
 }
 
-pub(crate) async fn run_replicate(reg: &Registry, args: ReplicateArgs) -> Result<()> {
+pub(crate) async fn run_replicate(reg: &Catalog, args: ReplicateArgs) -> Result<()> {
     let queued = Box::pin(submit::champion_replicate(
         reg,
         &args.exp,

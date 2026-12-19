@@ -8,7 +8,7 @@ plugins at run time. A binary that wants the tier links this crate and registers
 the backend in code:
 
 ```rust
-let mut reg = blut::framework::Registry::new();
+let mut reg = blut::framework::Catalog::new();
 reg.register_store_backend(Box::new(blut_store_s3::S3Backend::default()));
 ```
 

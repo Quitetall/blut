@@ -17,7 +17,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use serde_json::Value;
 
 const CHILD_ARGS_ENV: &str = "BLUT_PRUNE_JOBS_TEST_CLI_ARGS";
@@ -306,7 +306,7 @@ fn cli_child() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), argv));
+        .block_on(blut::cli::run_from(Catalog::new(), argv));
     println!("{END}");
     std::io::stdout().flush().unwrap();
     if let Err(error) = &result {

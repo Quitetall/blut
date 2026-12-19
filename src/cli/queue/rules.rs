@@ -69,7 +69,7 @@ impl RulesArgs {
 }
 
 /// Run `blut queue rules`.
-pub(crate) async fn run(_reg: &crate::framework::Registry, args: RulesArgs) -> anyhow::Result<()> {
+pub(crate) async fn run(_reg: &crate::framework::Catalog, args: RulesArgs) -> anyhow::Result<()> {
     let cfg = crate::config::broker::load()?;
     let rules = cfg.rules.checked().map_err(anyhow::Error::msg)?.to_vec();
     if !args.explain && !args.eval {

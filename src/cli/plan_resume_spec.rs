@@ -40,7 +40,7 @@ use crate::run_record::OutcomeSrc;
 /// the error reading the recipe marker gave, is not needed: the caller only
 /// comes here when `planspec.json` exists.
 pub(super) async fn resume(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     job_id: &str,
     job_dir: &Path,
     _marker_err: anyhow::Error,

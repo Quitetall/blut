@@ -135,7 +135,7 @@ async fn blut(args: &[&OsStr]) -> anyhow::Result<()> {
     let argv: Vec<OsString> = std::iter::once(OsString::from("blut"))
         .chain(args.iter().map(|arg| arg.to_os_string()))
         .collect();
-    blut::cli::run_from(blut::framework::Registry::new(), argv).await
+    blut::cli::run_from(blut::framework::Catalog::new(), argv).await
 }
 
 #[tokio::test]

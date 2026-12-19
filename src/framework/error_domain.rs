@@ -113,7 +113,7 @@ pub trait ErrorDomain: Send + Sync + 'static {
 /// [`macro@crate::register_recipe`] makes for `Recipe` →
 /// `RecipeDef`. This is what actually travels through
 /// [`crate::framework::cookbook::Cookbook::error_domains`] and
-/// [`crate::framework::cookbook::Registry::all_error_domains`] for
+/// [`crate::framework::cookbook::Catalog::all_error_domains`] for
 /// `blut errors list` (ADR 0072 A4) to enumerate.
 #[derive(Clone, Copy, Debug)]
 pub struct ErrorDomainDef {

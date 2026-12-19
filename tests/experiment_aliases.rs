@@ -1243,7 +1243,7 @@ mod resume {
     use blut::framework::artifact::{Artifact, ContentHash};
     use blut::framework::code_identity::BuildIdentity;
     use blut::framework::compat::Compatible;
-    use blut::framework::cookbook::{Cookbook, Registry};
+    use blut::framework::cookbook::{Catalog, Cookbook};
     use blut::framework::plan::{CompiledPlan, Plan};
     use blut::framework::resource::Resource;
     use blut::framework::stage::{ErasedStageCtor, Stage, StageContext};
@@ -1350,7 +1350,7 @@ mod resume {
     }
 
     async fn blut(args: &[&str]) -> anyhow::Result<()> {
-        let mut reg = Registry::new();
+        let mut reg = Catalog::new();
         reg.register(Box::new(AliasCookbook));
         let argv: Vec<String> = std::iter::once("blut")
             .chain(args.iter().copied())

@@ -17,7 +17,7 @@ use crate::exp::arms::{self, ArmContext, ArmErrors};
 use crate::exp::champion::Sources;
 use crate::exp::generate::{self, Algo, ImportRequest, SweepRequest, SweepSource};
 use crate::exp::spec::SpecSearch;
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::hpo::space::SearchSpace;
 
 /// Defines a verb's argument type: the raw words after it, parsed into
@@ -238,7 +238,7 @@ impl SweepFlags {
     }
 }
 
-pub(crate) async fn run_sweep(reg: &Registry, args: SweepArgs) -> Result<()> {
+pub(crate) async fn run_sweep(reg: &Catalog, args: SweepArgs) -> Result<()> {
     let Some(flags) = args.flags()? else {
         return Ok(());
     };
@@ -370,7 +370,7 @@ fn job_and_trial(text: &str) -> Result<(String, Option<u32>)> {
     }
 }
 
-pub(crate) async fn run_import(reg: &Registry, args: ImportArgs) -> Result<()> {
+pub(crate) async fn run_import(reg: &Catalog, args: ImportArgs) -> Result<()> {
     let Some(flags) = args.flags()? else {
         return Ok(());
     };

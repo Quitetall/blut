@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use super::alias::{classified, tenant};
 use crate::exp::champion::{self, Sources};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::model_registry::{self as mr, ChampionState, ModelOrigin, MoveRecord};
 
 /// Arguments of `exp champion show`.
@@ -94,7 +94,7 @@ fn shown(src: &Sources, tenant: Option<&str>, exp: &str) -> Result<Shown> {
     })
 }
 
-pub(crate) async fn run(_reg: &Registry, args: ShowArgs) -> Result<()> {
+pub(crate) async fn run(_reg: &Catalog, args: ShowArgs) -> Result<()> {
     let tenant = tenant(args.tenant.as_deref())?;
     let src = Sources::from_env()?;
     let s = shown(&src, tenant, &args.exp).map_err(classified)?;

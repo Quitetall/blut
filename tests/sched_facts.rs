@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use blut::broker::history::{EstimateKey, estimate_from};
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use blut_types::history::{DurationSample, SampleOutcome};
 use blut_types::queue::Estimate;
 
@@ -196,7 +196,7 @@ fn blut(args: &[&str]) -> anyhow::Result<()> {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), argv))
+        .block_on(blut::cli::run_from(Catalog::new(), argv))
 }
 
 fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {

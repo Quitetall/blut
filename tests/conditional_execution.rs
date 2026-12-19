@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use blut::framework::artifact::{Artifact, BranchDecision, ContentHash};
 use blut::framework::async_io::{IoMode, TrainingIoCandidate, TrainingIoHints};
 use blut::framework::cache::{CacheHandle, CacheProof};
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::dag_opt::DagOptimizer;
 use blut::framework::error::{PlanError, StageError};
 use blut::framework::executor::{ExecCtx, PlanResult};
@@ -602,8 +602,8 @@ impl Cookbook for ConditionalTestCookbook {
     }
 }
 
-fn registry() -> Registry {
-    let mut registry = Registry::new();
+fn registry() -> Catalog {
+    let mut registry = Catalog::new();
     registry.register(Box::new(ConditionalTestCookbook));
     registry
 }
@@ -677,7 +677,7 @@ fn speculation_ungated_spec() -> PlanSpec {
     }
 }
 
-fn speculation_same_key_supersede_plan(registry: &Registry) -> CompiledPlan {
+fn speculation_same_key_supersede_plan(registry: &Catalog) -> CompiledPlan {
     let conditional = speculation_spec(true)
         .compile(registry)
         .expect("compile conditional same-key component");
@@ -704,7 +704,7 @@ fn speculation_same_key_supersede_plan(registry: &Registry) -> CompiledPlan {
 
 // Used only by a Unix-gated test.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn speculation_with_unrelated_failure_plan(registry: &Registry) -> CompiledPlan {
+fn speculation_with_unrelated_failure_plan(registry: &Catalog) -> CompiledPlan {
     let conditional = speculation_spec(true)
         .compile(registry)
         .expect("compile conditional cleanup component");

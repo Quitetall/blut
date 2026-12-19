@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use blut::jobs::JobState;
 
 /// One test at a time: the cases share the process environment.
@@ -126,7 +126,7 @@ impl Drop for Sandbox {
 async fn blut(args: &[&str]) -> anyhow::Result<()> {
     let mut argv = vec!["blut"];
     argv.extend_from_slice(args);
-    blut::cli::run_from(Registry::new(), argv).await
+    blut::cli::run_from(Catalog::new(), argv).await
 }
 
 fn position(lines: &[String], needle: &str) -> usize {

@@ -21,7 +21,7 @@ use crate::cli::exit::EXIT_USAGE;
 use crate::exp::ledger::{ExpLedger, ExpLedgerRead};
 use crate::exp::spec::{self, SpecSearch};
 use crate::exp::trial::{self, PlanView};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 
 /// Which plan to print.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +55,7 @@ pub(crate) struct TrialPlanArgs {
     pub json: bool,
 }
 
-pub(crate) async fn run(reg: &Registry, args: TrialPlanArgs) -> Result<()> {
+pub(crate) async fn run(reg: &Catalog, args: TrialPlanArgs) -> Result<()> {
     let ledger = ExpLedger::at(ExpLedger::default_path()?);
     let read = ledger
         .read()

@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use blut::framework::NodeCacheExtras;
 use blut::framework::artifact::{Artifact, ContentHash};
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::error::StageError;
 use blut::framework::plan_spec::{PLAN_SPEC_VERSION, PlanSpec, SpecNode};
 use blut::framework::resource::Resource;
@@ -184,7 +184,7 @@ impl Sandbox {
     }
 
     /// Start `blut plan run SPEC --shared-cache` on a thread of its own.
-    fn start(&self, spec: &Path, registry: fn() -> Registry) -> Run {
+    fn start(&self, spec: &Path, registry: fn() -> Catalog) -> Run {
         let before = self.jobs();
         let argv: Vec<OsString> = ["blut", "plan", "run"]
             .into_iter()
@@ -216,7 +216,7 @@ impl Sandbox {
     }
 
     /// `blut plan run SPEC --shared-cache` to its end, which must succeed.
-    fn plan_run(&self, spec: &Path, registry: fn() -> Registry) -> PathBuf {
+    fn plan_run(&self, spec: &Path, registry: fn() -> Catalog) -> PathBuf {
         let mut run = self.start(spec, registry);
         let result = run.join();
         let job = self.job_of(&run);
@@ -388,7 +388,7 @@ outputs = ["out.txt"]
 fn run_with_edit_while_held(sandbox: &Sandbox, spec: &Path, edited: &str) -> PathBuf {
     let runs_before = runs(sandbox);
     sandbox.hold();
-    let mut run = sandbox.start(spec, Registry::new);
+    let mut run = sandbox.start(spec, Catalog::new);
     let job = sandbox.job_of(&run);
     sandbox.wait_for("the node to be held", || {
         event(&job, "stage_held", 0).map(|held| {
@@ -420,12 +420,12 @@ fn an_input_edited_while_held_is_cached_under_its_new_key() {
     // Before #179 the held run stored its result under the old content's
     // key, and this run got "new" back from the cache.
     sandbox.write("a.txt", "old\n");
-    let old = sandbox.plan_run(&spec, Registry::new);
+    let old = sandbox.plan_run(&spec, Catalog::new);
     assert_eq!(outcome(&old, 0), "ran", "{}", status_text(&old));
     assert_eq!(sandbox.read("out.txt"), "old\n");
 
     sandbox.write("a.txt", "new\n");
-    let new = sandbox.plan_run(&spec, Registry::new);
+    let new = sandbox.plan_run(&spec, Catalog::new);
     assert_eq!(outcome(&new, 0), "skipped:local", "{}", status_text(&new));
     assert_eq!(sandbox.read("out.txt"), "new\n");
     assert_eq!(runs(&sandbox), 2);
@@ -443,7 +443,7 @@ fn an_input_edited_to_cached_content_while_held_is_a_hit_that_frees_its_lease() 
     let sandbox = Sandbox::new();
     sandbox.write("a.txt", "new\n");
     let spec = sandbox.planspec("copy.toml", COPY);
-    let first = sandbox.plan_run(&spec, Registry::new);
+    let first = sandbox.plan_run(&spec, Catalog::new);
     assert_eq!(outcome(&first, 0), "ran");
 
     sandbox.write("a.txt", "old\n");
@@ -474,7 +474,7 @@ fn an_input_edited_during_the_run_keeps_the_output_and_caches_nothing() {
     sandbox.write("a.txt", "old\n");
     let spec = sandbox.planspec("copy.toml", COPY_ON_GO);
 
-    let mut run = sandbox.start(&spec, Registry::new);
+    let mut run = sandbox.start(&spec, Catalog::new);
     let job = sandbox.job_of(&run);
     sandbox.wait_for("the command to start", || {
         sandbox.work().join("started").exists().then_some(())
@@ -504,12 +504,12 @@ fn an_input_edited_during_the_run_keeps_the_output_and_caches_nothing() {
 
     // Before #179 the run stored "new" under the old content's key.
     sandbox.write("a.txt", "old\n");
-    let old = sandbox.plan_run(&spec, Registry::new);
+    let old = sandbox.plan_run(&spec, Catalog::new);
     assert_eq!(outcome(&old, 0), "ran", "{}", status_text(&old));
     assert_eq!(sandbox.read("out.txt"), "old\n");
 
     sandbox.write("a.txt", "new\n");
-    let new = sandbox.plan_run(&spec, Registry::new);
+    let new = sandbox.plan_run(&spec, Catalog::new);
     assert_eq!(outcome(&new, 0), "ran", "{}", status_text(&new));
     assert_eq!(runs(&sandbox), 3);
 }
@@ -611,8 +611,8 @@ impl Cookbook for PassCookbook {
     }
 }
 
-fn pass_registry() -> Registry {
-    let mut registry = Registry::new();
+fn pass_registry() -> Catalog {
+    let mut registry = Catalog::new();
     registry.register(Box::new(PassCookbook));
     registry
 }

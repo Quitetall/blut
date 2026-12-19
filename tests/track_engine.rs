@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use blut::lineage_db::LineageDb;
 use serde_json::Value;
 
@@ -66,7 +66,7 @@ fn cli_child() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), argv));
+        .block_on(blut::cli::run_from(Catalog::new(), argv));
     let code = result.as_ref().err().map_or(0, blut::cli::exit_code_of);
     if let Err(error) = &result {
         eprintln!("child error: {error:#}");

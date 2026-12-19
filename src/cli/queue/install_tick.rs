@@ -90,7 +90,7 @@ fn unit_dir() -> anyhow::Result<PathBuf> {
 }
 
 pub(crate) async fn run(
-    _reg: &crate::framework::Registry,
+    _reg: &crate::framework::Catalog,
     args: InstallTickArgs,
 ) -> anyhow::Result<()> {
     let dir = unit_dir()?;

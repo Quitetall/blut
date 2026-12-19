@@ -36,10 +36,7 @@ pub(crate) struct NodeExecArgs {
 }
 
 /// Run `blut node-exec`.
-pub(crate) async fn run(
-    reg: &crate::framework::Registry,
-    args: NodeExecArgs,
-) -> anyhow::Result<()> {
+pub(crate) async fn run(reg: &crate::framework::Catalog, args: NodeExecArgs) -> anyhow::Result<()> {
     let cfg = crate::ssh::ServeConfig::from_host()?;
     let reader = tokio::io::BufReader::new(stdin_reader());
     crate::ssh::run_node_exec(args.probe, reader, tokio::io::stdout(), reg, &cfg).await

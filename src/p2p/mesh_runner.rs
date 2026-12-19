@@ -52,7 +52,7 @@ use crate::error::TrainError;
 use crate::framework::artifact::ArtifactContentId;
 use crate::framework::artifact_store::StoredArtifact;
 use crate::framework::cache::CacheHandle;
-use crate::framework::cookbook::Registry;
+use crate::framework::cookbook::Catalog;
 use crate::framework::object_store::{ObjectKey, ObjectStore};
 use crate::framework::stage::{ErasedArtifact, StageContext};
 use crate::p2p::bundle::{self, BlobDir};
@@ -69,7 +69,7 @@ use ed25519_dalek::VerifyingKey;
 /// Executes dispatched cookbook stages, sourcing/sinking artifacts through a
 /// shared content-addressed [`ObjectStore`].
 pub struct SharedCacheRunner {
-    registry: Arc<Registry>,
+    registry: Arc<Catalog>,
     store: ObjectStore,
     work_root: PathBuf,
     keypair: Arc<KeyPair>,
@@ -86,7 +86,7 @@ pub struct SharedCacheRunner {
 
 impl SharedCacheRunner {
     pub fn new(
-        registry: Arc<Registry>,
+        registry: Arc<Catalog>,
         store: ObjectStore,
         work_root: PathBuf,
         keypair: Arc<KeyPair>,
@@ -135,7 +135,7 @@ impl SharedCacheRunner {
     /// backing paths.
     pub async fn publish_input(
         store: &ObjectStore,
-        registry: &Registry,
+        registry: &Catalog,
         stage_name: &str,
         input: ErasedArtifact,
         src_root: &std::path::Path,
@@ -442,7 +442,7 @@ pub struct MeshDispatch {
 pub async fn dispatch_stage(
     node: &MeshNode,
     objects: &MeshObjects,
-    registry: &Registry,
+    registry: &Catalog,
     keypair: &KeyPair,
     conn: &quinn::Connection,
     worker_key: &VerifyingKey,
@@ -618,7 +618,7 @@ mod tests {
         let store_dir = tempfile::tempdir().unwrap();
         let store = ObjectStore::filesystem(store_dir.path());
 
-        let mut registry = Registry::new();
+        let mut registry = Catalog::new();
         crate::p2p::smoke::register(&mut registry);
         let registry = Arc::new(registry);
         let policy: Arc<dyn DispatchPolicy> =
@@ -713,7 +713,7 @@ mod tests {
     #[tokio::test]
     async fn forged_manifest_signature_is_rejected() {
         let store = ObjectStore::filesystem(tempfile::tempdir().unwrap().path());
-        let mut registry = Registry::new();
+        let mut registry = Catalog::new();
         crate::p2p::smoke::register(&mut registry);
         let policy: Arc<dyn DispatchPolicy> =
             Arc::new(DefaultDispatchPolicy::new(DispatchMatrix::default()));
@@ -768,7 +768,7 @@ mod tests {
         use crate::p2p::registry::PeerRegistry;
 
         let t = crate::p2p::TestDirs::default();
-        let mut registry = Registry::new();
+        let mut registry = Catalog::new();
         crate::p2p::smoke::register(&mut registry);
         let registry = Arc::new(registry);
         let d_kp = Arc::new(KeyPair::generate());
@@ -928,7 +928,7 @@ mod tests {
         use crate::p2p::registry::PeerRegistry;
 
         let t = crate::p2p::TestDirs::default();
-        let mut registry = Registry::new();
+        let mut registry = Catalog::new();
         crate::p2p::smoke::register(&mut registry);
         let registry = Arc::new(registry);
         let d_kp = Arc::new(KeyPair::generate());

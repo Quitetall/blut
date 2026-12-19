@@ -27,7 +27,7 @@ pub(crate) struct ShowArgs {
     json: bool,
 }
 
-pub(crate) async fn run(_reg: &crate::framework::Registry, args: ShowArgs) -> anyhow::Result<()> {
+pub(crate) async fn run(_reg: &crate::framework::Catalog, args: ShowArgs) -> anyhow::Result<()> {
     // Boxed, as `host setup` is: the probe's future would otherwise grow
     // every CLI future that can reach this arm.
     Box::pin(run_boxed(args)).await

@@ -41,7 +41,7 @@ use super::parent::short;
 use super::spec;
 use crate::config::overlay;
 use crate::cookbooks::manifest::{DeclSite, validate_node};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::snapshot::code::CodeRules;
 use crate::snapshot::script::ScriptFacts;
 
@@ -133,7 +133,7 @@ struct Frozen {
 /// Resolve `input`. The error lists everything that is wrong.
 #[allow(dead_code)] // read by EX-arms
 pub(crate) fn resolve(
-    _reg: &Registry,
+    _reg: &Catalog,
     input: &TargetInput<'_>,
 ) -> Result<TargetOutput, Vec<String>> {
     if input.freeze == Freeze::Parent {
@@ -1113,7 +1113,7 @@ mod tests {
                 parent,
                 freeze,
             };
-            resolve(&Registry::new(), &input)
+            resolve(&Catalog::new(), &input)
         }
 
         /// The first champion.

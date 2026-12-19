@@ -7,7 +7,7 @@
 //! `RecipeCategory` is its back-compat alias) live here; concrete
 //! recipes live in cookbook crates (`cookbook-lamu`, `cookbook-lamquant`)
 //! that depend on this crate and register their recipes at runtime via
-//! [`crate::framework::Registry`]. The lamu recipes moved to
+//! [`crate::framework::Catalog`]. The lamu recipes moved to
 //! `cookbook-lamu` at C2b, the lamquant recipes to `cookbook-lamquant`
 //! at C2a. See `[[project_blut_cookbook_split]]`.
 

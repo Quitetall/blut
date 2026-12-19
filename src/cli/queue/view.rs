@@ -42,7 +42,7 @@ fn parse_interval(text: &str) -> Result<Duration, String> {
 }
 
 /// Run `blut queue view`.
-pub(crate) async fn run(_reg: &crate::framework::Registry, args: ViewArgs) -> anyhow::Result<()> {
+pub(crate) async fn run(_reg: &crate::framework::Catalog, args: ViewArgs) -> anyhow::Result<()> {
     use std::io::Write as _;
     loop {
         let snap = crate::queue::snapshot_with(SnapshotOptions::new())

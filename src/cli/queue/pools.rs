@@ -16,7 +16,7 @@ pub(crate) struct PoolsArgs {
 /// Run `blut queue pools`: every `[pools.<name>]` of `broker.toml` with the
 /// slots live ledger leases hold and the legacy `heavy` slots held outside
 /// the ledger.
-pub(crate) async fn run(_reg: &crate::framework::Registry, args: PoolsArgs) -> anyhow::Result<()> {
+pub(crate) async fn run(_reg: &crate::framework::Catalog, args: PoolsArgs) -> anyhow::Result<()> {
     let pools = crate::broker::ledger::pool_usage().map_err(|e| anyhow!("queue pools: {e}"))?;
     print!("{}", render(&pools, args.json)?);
     Ok(())

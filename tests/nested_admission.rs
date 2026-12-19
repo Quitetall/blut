@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use blut::broker::host_admission::{AdmissionQuery, HostAdmission, HostLease, HostVerdict};
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use blut::jobs::JobState;
 use blut_types::admission::{HoldKind, HoldReason, QueueClass};
 use blut_types::queue::{QueueEntry, QueueEntryState};
@@ -205,7 +205,7 @@ fn blut(args: &[&str]) -> anyhow::Result<()> {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), argv))
+        .block_on(blut::cli::run_from(Catalog::new(), argv))
 }
 
 /// The child: run `blut` with the arguments in the file `CHILD_ARGS` names,
@@ -222,7 +222,7 @@ fn blut_child() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), argv));
+        .block_on(blut::cli::run_from(Catalog::new(), argv));
     if let Err(e) = result {
         eprintln!("child error: {e:#}");
         std::process::exit(1);

@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use blut::broker::host_admission::{AdmissionQuery, HostVerdict};
 use blut::broker::probe;
 use blut::broker::rules;
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 
 /// One test at a time: each mutates the process environment.
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -191,7 +191,7 @@ fn blut(args: &[&str]) -> anyhow::Result<()> {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), argv))
+        .block_on(blut::cli::run_from(Catalog::new(), argv))
 }
 
 /// The child process: run the CLI with the arguments in `CHILD_ARGS_ENV`,

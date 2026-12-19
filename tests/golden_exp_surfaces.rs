@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use blut::lineage_db::{ArtifactRow, EdgeRow, LineageDb, MetricRow, RunRow};
 use blut::lineage_report::CardContent;
 use blut::run_ledger::Record;
@@ -61,7 +61,7 @@ fn cli_child() {
         .build()
         .unwrap();
     println!("{BEGIN}");
-    let result = rt.block_on(blut::cli::run_from(Registry::new(), argv));
+    let result = rt.block_on(blut::cli::run_from(Catalog::new(), argv));
     println!("{END}");
     if let Err(error) = result {
         eprintln!("child error: {error:#}");

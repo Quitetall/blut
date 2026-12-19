@@ -96,7 +96,7 @@ pub(crate) struct RunArgs {
 }
 
 /// Run `blut run`.
-pub(crate) async fn run(reg: &crate::framework::Registry, args: RunArgs) -> Result<()> {
+pub(crate) async fn run(reg: &crate::framework::Catalog, args: RunArgs) -> Result<()> {
     let RunArgs {
         launch: mut flags,
         dry_run,

@@ -19,7 +19,7 @@ use serde::Serialize;
 use crate::cli::CliExit;
 use crate::cli::exit::EXIT_USAGE;
 use crate::exp::champion::{self, OpError, Sources};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::model_registry::{self as mr, ChampionMove};
 use crate::tenant::Tenant;
 
@@ -295,7 +295,7 @@ fn model_use(src: &Sources, args: &UseArgs) -> Result<ModelUse> {
     })
 }
 
-pub(crate) async fn run_use(_reg: &Registry, args: UseArgs) -> Result<()> {
+pub(crate) async fn run_use(_reg: &Catalog, args: UseArgs) -> Result<()> {
     let src = Sources::from_env()?;
     let used = model_use(&src, &args).map_err(classified)?;
     if args.path {
@@ -370,7 +370,7 @@ pub(crate) struct PromoteArgs {
     pub json: bool,
 }
 
-pub(crate) async fn run_promote(_reg: &Registry, args: PromoteArgs) -> Result<()> {
+pub(crate) async fn run_promote(_reg: &Catalog, args: PromoteArgs) -> Result<()> {
     let tenant = tenant(args.tenant.as_deref())?;
     let src = Sources::from_env()?;
     let actor = crate::exp::actor::acting_user();
@@ -423,7 +423,7 @@ pub(crate) struct RejectArgs {
     pub json: bool,
 }
 
-pub(crate) async fn run_reject(_reg: &Registry, args: RejectArgs) -> Result<()> {
+pub(crate) async fn run_reject(_reg: &Catalog, args: RejectArgs) -> Result<()> {
     let tenant = tenant(args.tenant.as_deref())?;
     let src = Sources::from_env()?;
     let actor = crate::exp::actor::acting_user();
@@ -473,7 +473,7 @@ pub(crate) struct RollbackArgs {
     pub json: bool,
 }
 
-pub(crate) async fn run_rollback(_reg: &Registry, args: RollbackArgs) -> Result<()> {
+pub(crate) async fn run_rollback(_reg: &Catalog, args: RollbackArgs) -> Result<()> {
     let tenant = tenant(args.tenant.as_deref())?;
     let src = Sources::from_env()?;
     let actor = crate::exp::actor::acting_user();
@@ -509,7 +509,7 @@ pub(crate) struct ReconcileArgs {
     pub json: bool,
 }
 
-pub(crate) async fn run_reconcile(_reg: &Registry, args: ReconcileArgs) -> Result<()> {
+pub(crate) async fn run_reconcile(_reg: &Catalog, args: ReconcileArgs) -> Result<()> {
     let tenant = tenant(args.tenant.as_deref())?;
     let src = Sources::from_env()?;
     let report =
@@ -573,7 +573,7 @@ fn decision_word(decision: &Decision) -> &'static str {
     }
 }
 
-pub(crate) async fn run_card(_reg: &Registry, args: CardArgs) -> Result<()> {
+pub(crate) async fn run_card(_reg: &Catalog, args: CardArgs) -> Result<()> {
     let tenant = tenant(args.tenant.as_deref())?;
     let src = Sources::from_env()?;
     let alias = champion::alias_of(args.arm.as_deref(), args.seed);

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-use blut::framework::Registry;
+use blut::framework::Catalog;
 use blut_types::experiment::{ExpRecord, PreflightRecord};
 
 /// Serializes every change of the environment and the current folder.
@@ -225,7 +225,7 @@ pub async fn blut(args: &[&str]) -> (i32, String) {
         .chain(args.iter().copied())
         .map(OsString::from)
         .collect();
-    match blut::cli::run_from(Registry::new(), argv).await {
+    match blut::cli::run_from(Catalog::new(), argv).await {
         Ok(()) => (0, String::new()),
         Err(error) => (blut::cli::exit_code_of(&error), format!("{error:#}")),
     }

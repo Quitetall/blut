@@ -28,7 +28,7 @@ use crate::cli::exit::EXIT_USAGE;
 use crate::exp::arms::{self, ArmContext};
 use crate::exp::champion::Sources;
 use crate::exp::spec::{self, EXPERIMENTS_DIR, SpecSearch};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 
 /// Arguments of `exp try`. Boxed, so the frozen `ExpCommand` stays small.
 #[derive(clap::Args, Debug)]
@@ -79,7 +79,7 @@ struct ExpWords {
     cmd: ExpCommand,
 }
 
-pub(crate) async fn run(reg: &Registry, args: TryArgs) -> Result<()> {
+pub(crate) async fn run(reg: &Catalog, args: TryArgs) -> Result<()> {
     let f = *args.flags;
     let cwd = std::env::current_dir()?;
     let exp = match &f.exp {
@@ -151,7 +151,7 @@ pub(crate) async fn run(reg: &Registry, args: TryArgs) -> Result<()> {
 }
 
 /// Run `blut exp WORDS…`.
-async fn exp_command(reg: &Registry, words: &[&str]) -> Result<()> {
+async fn exp_command(reg: &Catalog, words: &[&str]) -> Result<()> {
     let parsed = ExpWords::try_parse_from(words.iter().map(OsString::from))
         .map_err(|e| CliExit::new(EXIT_USAGE, e.render()))?;
     Box::pin(super::run(reg, parsed.cmd)).await

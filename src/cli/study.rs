@@ -98,7 +98,7 @@ fn algo_for(sampler: &str) -> Result<&'static str> {
     }
 }
 
-pub(super) async fn run_study(reg: &crate::framework::Registry, cmd: StudyCommand) -> Result<()> {
+pub(super) async fn run_study(reg: &crate::framework::Catalog, cmd: StudyCommand) -> Result<()> {
     match cmd {
         StudyCommand::Report { job, spec } => {
             let spec = load_spec(&spec)?;

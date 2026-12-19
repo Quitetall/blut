@@ -29,7 +29,7 @@
 //!     and `FootprintStore::resolve` (calibration lookup). `ResourceSnapshot::
 //!     probe` is benched SEPARATELY and is syscall-bound (reads /proc/meminfo +
 //!     shells out to nvidia-smi) — not a fair micro-bench, recorded for context.
-//!   - Registry: `Registry::new` + `register` + `find` over a synthetic static
+//!   - Catalog: `Catalog::new` + `register` + `find` over a synthetic static
 //!     cookbook. NOTE: blut is lib-only (recipes live in blut-lamquant), so we
 //!     register a domain-free synthetic `RecipeDef` set, not the real cookbook.
 //!   - Metric store: `fold_metrics` / `fold_gauges` over a synthetic
@@ -60,8 +60,9 @@ impl TrainingBackend for LamuTrainerBackend {
     const DESCRIPTION: &'static str = "Bench fixture backend (engine framework benches only).";
 }
 use blut::framework::{
-    Artifact, CacheHandle, Compatible, CompiledPlan, ContentHash, ErasedArtifact, InvocationKey,
-    Plan, Registry, Resource, Stage, StageContext, StageDyn, StageError, StageEvent, StatusHub,
+    Artifact, CacheHandle, Catalog, Compatible, CompiledPlan, ContentHash, ErasedArtifact,
+    InvocationKey, Plan, Resource, Stage, StageContext, StageDyn, StageError, StageEvent,
+    StatusHub,
 };
 use blut::lineage_db::{LineageDb, MetricRow};
 use blut::recipes::{Course, RecipeDef};
@@ -649,13 +650,13 @@ impl blut::framework::Cookbook for BenchCookbook {
 }
 
 fn bench_registry_build(c: &mut Criterion) {
-    // Cold-start: construct a Registry + register the synthetic cookbook +
+    // Cold-start: construct a Catalog + register the synthetic cookbook +
     // resolve a recipe by name. The real cold-start cost in production is the
     // cookbook crate's static recipe slice (NOT reachable from lib-only blut);
     // this measures the registry's own machinery as a lower bound.
     c.bench_function("registry new + register + find", |b| {
         b.iter(|| {
-            let mut r = Registry::new();
+            let mut r = Catalog::new();
             r.register(Box::new(BenchCookbook));
             let hit = r.find(black_box("bench_recipe"));
             black_box(hit.is_some());

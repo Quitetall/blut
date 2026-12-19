@@ -776,7 +776,7 @@ kind of tier served the hit, in `tier`: `local` or `remote`.
 `BLUT_REMOTE_CACHE` picks a store backend by the scheme of its value:
 
 - a backend the binary registered for that scheme
-  (`Registry::register_store_backend`); store backends are registered in
+  (`Catalog::register_store_backend`); store backends are registered in
   code, never loaded at run time;
 - otherwise a plain path or `file://` URL opens a directory, keys under
   `<path>/cache` (`cache/<tenant>` for a tenant);
@@ -785,7 +785,7 @@ kind of tier served the hit, in `tier`: `local` or `remote`.
 
 Two ways serve `s3://bucket[/prefix]`: that engine feature, or the sidecar
 crate `blut-store-s3` (`crates/blut-store-s3`, not on crates.io), whose
-`S3Backend` a binary registers with `Registry::register_store_backend`. The
+`S3Backend` a binary registers with `Catalog::register_store_backend`. The
 sidecar keeps the network client out of the engine, takes precedence when both
 are present, and reads its endpoint and credentials from `AWS_*` only. Both
 write the same envelope and layout with create-only PUTs, so binaries built

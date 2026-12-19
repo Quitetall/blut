@@ -18,7 +18,7 @@ use crate::cli::CliExit;
 use crate::cli::exit::EXIT_USAGE;
 use crate::exp::diagnose::{Looked, Watch};
 use crate::exp::view::{Sources, ViewOptions};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::tenant::Tenant;
 
 /// How often the live lines are printed when stdout is not a terminal.
@@ -45,7 +45,7 @@ pub(crate) struct WatchArgs {
     pub interval: Duration,
 }
 
-pub(crate) async fn run(_reg: &Registry, args: WatchArgs) -> Result<()> {
+pub(crate) async fn run(_reg: &Catalog, args: WatchArgs) -> Result<()> {
     let opts = match args.tenant.as_deref() {
         None => ViewOptions::new(),
         Some(t) if Tenant::parse(t).is_some() => ViewOptions::new().for_tenant(t),
@@ -63,7 +63,7 @@ pub(crate) async fn run(_reg: &Registry, args: WatchArgs) -> Result<()> {
 /// Watch `arms` of `exp`, or all of them when it is empty, until each has a
 /// verdict. It only reads, so stopping it stops no trial.
 #[allow(dead_code)] // read by EX-submit
-pub(crate) async fn follow(_reg: &Registry, exp: &str, arms: &[String]) -> Result<()> {
+pub(crate) async fn follow(_reg: &Catalog, exp: &str, arms: &[String]) -> Result<()> {
     follow_with(exp, arms, &ViewOptions::new(), Duration::from_secs(2)).await
 }
 

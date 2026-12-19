@@ -47,7 +47,7 @@ impl PlanDraft {
     }
 
     /// Finalize into a `PlanSpec` (still to be `compile`d against a
-    /// `Registry` — this is pure structure, no stage resolution yet).
+    /// `Catalog` — this is pure structure, no stage resolution yet).
     pub fn into_spec(self, name: String) -> PlanSpec {
         PlanSpec {
             name,

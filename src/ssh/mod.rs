@@ -33,7 +33,7 @@ use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
 use crate::broker::host_admission::{AdmissionQuery, HostAdmission, HostVerdict};
 use crate::framework::artifact::ArtifactContentId;
 use crate::framework::artifact_store::{ArtifactRole, StoredArtifact};
-use crate::framework::cookbook::Registry;
+use crate::framework::cookbook::Catalog;
 use crate::framework::execution::DataClassification;
 use crate::framework::stage::{ErasedArtifact, StagePlacement};
 use crate::framework::status::StageEvent;
@@ -98,7 +98,7 @@ pub(crate) async fn run_node_exec<R, W>(
     probe: bool,
     reader: R,
     writer: W,
-    reg: &Registry,
+    reg: &Catalog,
     cfg: &ServeConfig,
 ) -> Result<()>
 where
@@ -174,7 +174,7 @@ fn probe_verdict(admission: Option<&dyn HostAdmission>, request: &ProbeRequest) 
 pub(crate) async fn serve<R, W>(
     mut reader: R,
     mut writer: W,
-    reg: &Registry,
+    reg: &Catalog,
     cfg: &ServeConfig,
 ) -> Result<()>
 where
@@ -339,7 +339,7 @@ fn create_job_dir(root: &Path, job_id: &str, node_idx: u32) -> Result<PathBuf, S
 async fn run_request<R, W>(
     reader: &mut R,
     writer: &mut W,
-    reg: &Registry,
+    reg: &Catalog,
     cfg: &ServeConfig,
     request: NodeExecRequest,
 ) -> Result<(StoredArtifact, ArtifactContentId), String>
@@ -678,8 +678,8 @@ mod tests {
         }
     }
 
-    fn registry() -> Registry {
-        let mut reg = Registry::new();
+    fn registry() -> Catalog {
+        let mut reg = Catalog::new();
         reg.register(Box::new(TestCookbook));
         reg
     }

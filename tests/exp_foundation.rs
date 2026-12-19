@@ -132,7 +132,7 @@ async fn blut(args: &[&OsStr]) -> anyhow::Result<()> {
     let argv: Vec<OsString> = std::iter::once(OsString::from("blut"))
         .chain(args.iter().map(|arg| arg.to_os_string()))
         .collect();
-    blut::cli::run_from(blut::framework::Registry::new(), argv).await
+    blut::cli::run_from(blut::framework::Catalog::new(), argv).await
 }
 
 // ── the experiment ledger's lines ───────────────────────────────────
@@ -1218,7 +1218,7 @@ impl blut::framework::Cookbook for Suites {
 
 #[test]
 fn a_registry_finds_what_its_cookbooks_offer() {
-    let mut reg = blut::framework::Registry::new();
+    let mut reg = blut::framework::Catalog::new();
     assert!(reg.suite("quick").is_none() && reg.metric_def("a").is_none());
     reg.register(Box::new(Suites("a")));
     reg.register(Box::new(Suites("b")));

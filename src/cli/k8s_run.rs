@@ -71,7 +71,7 @@ const MAX_READ_FAILURES: u32 = 30;
 /// and print the manifest without touching a cluster. `intent` is why the
 /// run was launched, as the run ledger records it.
 pub(super) async fn run_recipe_on_k8s(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     name: &str,
     args_json: &str,
     dry_run: bool,
@@ -104,7 +104,7 @@ pub(super) async fn run_recipe_on_k8s(
 /// and follow the plan. The file is compiled here first, against this
 /// binary's cookbooks, so a wrong stage name fails before submission.
 pub(super) async fn run_file_on_k8s(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     path: &std::path::Path,
     star_args: &str,
     unsupported: K8sUnsupported,
@@ -556,7 +556,7 @@ mod run_record_tests {
             args: serde_json::json!({"seed": 1, "lr": 0.1}),
         };
         let facts = crate::run_record::surface_facts(
-            &crate::framework::Registry::new(),
+            &crate::framework::Catalog::new(),
             "toy",
             crate::run_ledger::Intent::Probe,
         );

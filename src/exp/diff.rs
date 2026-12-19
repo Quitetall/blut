@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::arms::{self, ArmContext};
 use super::parent;
-use crate::framework::Registry;
+use crate::framework::Catalog;
 
 /// One file of a script arm's code that differs from its parent's.
 #[non_exhaustive]
@@ -98,7 +98,7 @@ fn leaves(value: &Value, prefix: &str, out: &mut BTreeMap<String, Value>) {
 
 /// What differs between `resolved` and its parent, and between it and the
 /// current champion of `ctx`.
-pub fn diff(reg: &Registry, ctx: &ArmContext, resolved: &ResolvedArm) -> ArmDiff {
+pub fn diff(reg: &Catalog, ctx: &ArmContext, resolved: &ResolvedArm) -> ArmDiff {
     let mut out = ArmDiff {
         arm: resolved.arm.clone(),
         parent: resolved.parent.clone(),

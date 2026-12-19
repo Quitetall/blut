@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use blut::broker::host_admission::{AdmissionQuery, HostVerdict};
 use blut::broker::rules;
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use blut_types::admission::QueueClass;
 
 /// One test at a time: each mutates the process environment.
@@ -173,7 +173,7 @@ fn blut(args: &[&str]) -> anyhow::Result<()> {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), argv))
+        .block_on(blut::cli::run_from(Catalog::new(), argv))
 }
 
 fn exit_code(result: &anyhow::Result<()>) -> i32 {

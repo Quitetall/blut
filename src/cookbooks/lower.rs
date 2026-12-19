@@ -38,24 +38,24 @@ use serde_json::{Map, Value};
 
 use crate::commands::node::stage::PLACEHOLDER_PREFIX;
 use crate::cookbooks::install::ManifestCookbook;
-use crate::framework::cookbook::{Registry, ResolvedStage};
+use crate::framework::cookbook::{Catalog, ResolvedStage};
 use crate::framework::plan_spec::{PlanSpec, SpecNode};
 
 /// `spec` ready to launch: every cookbook node is an engine stage whose
 /// arguments pin its code, its environment and its inputs. A plan without
 /// cookbook nodes is returned as it is.
-pub fn lower_for_launch(spec: &PlanSpec, reg: &Registry) -> anyhow::Result<PlanSpec> {
+pub fn lower_for_launch(spec: &PlanSpec, reg: &Catalog) -> anyhow::Result<PlanSpec> {
     lower(spec, reg, &mut Launch::default())
 }
 
 /// The same for a check: nothing is run or copied, so the pins are
 /// placeholders that no launch accepts.
-pub fn lower_for_check(spec: &PlanSpec, reg: &Registry) -> anyhow::Result<PlanSpec> {
+pub fn lower_for_check(spec: &PlanSpec, reg: &Catalog) -> anyhow::Result<PlanSpec> {
     lower(spec, reg, &mut Check)
 }
 
 /// Whether `spec` names a node of an installed cookbook.
-pub fn has_cookbook_nodes(spec: &PlanSpec, reg: &Registry) -> bool {
+pub fn has_cookbook_nodes(spec: &PlanSpec, reg: &Catalog) -> bool {
     spec.nodes.iter().any(|node| {
         matches!(
             reg.resolve_stage(&node.stage),
@@ -190,7 +190,7 @@ enum Binding {
     Path(PathBuf),
 }
 
-fn lower(spec: &PlanSpec, reg: &Registry, pins: &mut dyn Pins) -> anyhow::Result<PlanSpec> {
+fn lower(spec: &PlanSpec, reg: &Catalog, pins: &mut dyn Pins) -> anyhow::Result<PlanSpec> {
     let resolved: Vec<Option<(&ManifestCookbook, &NodeDecl)>> = spec
         .nodes
         .iter()

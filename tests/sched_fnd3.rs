@@ -25,7 +25,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use blut::broker::host_admission::{AdmissionQuery, HostAdmission, HostLease, HostVerdict};
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use blut::jobs::JobState;
 use blut::pause::{PauseOrigin, PauseRecord};
 use blut_types::admission::QueueClass;
@@ -208,7 +208,7 @@ fn blut(args: &[&str]) -> anyhow::Result<()> {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), argv))
+        .block_on(blut::cli::run_from(Catalog::new(), argv))
 }
 
 /// A running job whose node 0 runs in `unit`, which the shim describes as

@@ -22,7 +22,7 @@
 use rusqlite::{Connection, OpenFlags, params};
 
 use crate::error::{Result, TrainError};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::framework::plan_spec::PlanSpec;
 
 /// The clinical / PHI tenant tag. A deployment under this tenant can never be
@@ -305,7 +305,7 @@ pub fn fingerprint(spec: &PlanSpec) -> String {
 /// then pass review and be refused at deploy, which is the failure a pre-flight
 /// check exists to prevent. Anything that must hold before a spec is publishable
 /// belongs in here, not in [`publish`]'s body, or the two drift apart again.
-pub fn typecheck(reg: &Registry, spec: &PlanSpec) -> Result<crate::framework::plan::CompiledPlan> {
+pub fn typecheck(reg: &Catalog, spec: &PlanSpec) -> Result<crate::framework::plan::CompiledPlan> {
     spec.compile(reg)
         .map_err(|e| TrainError::other(format!("PlanSpec does not typecheck: {e}")))
 }
@@ -316,7 +316,7 @@ pub fn typecheck(reg: &Registry, spec: &PlanSpec) -> Result<crate::framework::pl
 /// returns the existing fingerprint without a second insert. Returns the id.
 pub fn publish(
     conn: &Connection,
-    reg: &Registry,
+    reg: &Catalog,
     spec: &PlanSpec,
     publisher: &str,
     tenant: &str,

@@ -12,7 +12,7 @@
 //! blut-core ships ZERO concrete recipes: the static catalog + lookup
 //! helpers moved to the cookbook crates (`cookbook-lamu` at C2b,
 //! `cookbook-lamquant` at C2a). Recipes are composed at runtime via
-//! [`crate::framework::Registry`] (find / by_category / all over the
+//! [`crate::framework::Catalog`] (find / by_category / all over the
 //! union of registered cookbooks).
 
 use crate::backends::TrainingBackend;
@@ -299,7 +299,7 @@ fn placeholder_for(prop: &serde_json::Value) -> serde_json::Value {
 /// without a default gets a type-aware `<TODO>` placeholder. This is the
 /// single defaults source — cookbooks no longer hand-duplicate them; a
 /// cookbook's `default_args` overlay only adds domain paths + curated
-/// non-default starts on top (see `Registry::prefill_args`).
+/// non-default starts on top (see `Catalog::prefill_args`).
 pub fn args_template(def: &RecipeDef) -> serde_json::Value {
     args_template_from_schema(&(def.args_schema_fn)())
 }
@@ -494,7 +494,7 @@ pub struct RecipeDef {
 
 // blut-core ships NO static recipe catalog and NO by-name lookup over
 // one. Concrete recipes live in cookbook crates; the
-// [`crate::framework::Registry`] composes the live catalog (find /
+// [`crate::framework::Catalog`] composes the live catalog (find /
 // by_category / all) over the union of registered cookbooks. The old
 // free-fn lookups + the static catalog slices moved out with the recipes
 // (C2a/C2b).

@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 use super::launch_options::{LaunchFlags, LaunchOptions};
 use crate::cookbooks::argv::{Bindings, shell_line};
 use crate::cookbooks::install::{self, ManifestCookbook, short_id};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::framework::cookbook::ResolvedStage;
 use crate::framework::plan_spec::PlanSpec;
 
@@ -102,7 +102,7 @@ enum CookbookCommand {
     },
 }
 
-pub(crate) async fn run(reg: &Registry, args: CookbookArgs) -> Result<()> {
+pub(crate) async fn run(reg: &Catalog, args: CookbookArgs) -> Result<()> {
     match args.cmd {
         CookbookCommand::Add { dir, python } => {
             let compiled: Vec<&str> = reg.compiled_cookbook_names().collect();
@@ -225,7 +225,7 @@ fn set_value(node: &NodeDecl, name: &str, text: &str) -> Value {
 }
 
 /// The node `id` names, which must be a node of an installed cookbook.
-fn manifest_node<'a>(reg: &'a Registry, id: &str) -> Result<(&'a ManifestCookbook, &'a NodeDecl)> {
+fn manifest_node<'a>(reg: &'a Catalog, id: &str) -> Result<(&'a ManifestCookbook, &'a NodeDecl)> {
     match reg.resolve_stage(id) {
         Ok(ResolvedStage::Manifest { cookbook, node }) => Ok((cookbook, node)),
         Ok(other) => bail!(
@@ -263,11 +263,11 @@ pub(crate) struct SpecLaunch {
 ///
 /// The launch future is large; it is boxed so the callers' futures (and the
 /// stack of a `block_on` that polls them) stay as small as before.
-pub(crate) async fn launch_plan_text(reg: &Registry, text: String, o: SpecLaunch) -> Result<()> {
+pub(crate) async fn launch_plan_text(reg: &Catalog, text: String, o: SpecLaunch) -> Result<()> {
     Box::pin(launch_plan_text_inner(reg, text, o)).await
 }
 
-async fn launch_plan_text_inner(reg: &Registry, text: String, o: SpecLaunch) -> Result<()> {
+async fn launch_plan_text_inner(reg: &Catalog, text: String, o: SpecLaunch) -> Result<()> {
     let launch = LaunchOptions::from_flags(&o.launch)?;
     let text = match serde_json::from_str::<PlanSpec>(&text) {
         Ok(spec) if crate::cookbooks::lower::has_cookbook_nodes(&spec, reg) => {
@@ -347,7 +347,7 @@ async fn launch_plan_text_inner(reg: &Registry, text: String, o: SpecLaunch) -> 
 
 /// The recipe `name` names when it is `<cookbook>.<recipe>` of an installed
 /// cookbook. `None` for any other name.
-pub(super) fn manifest_recipe(reg: &Registry, name: &str) -> Result<Option<PlanSpec>> {
+pub(super) fn manifest_recipe(reg: &Catalog, name: &str) -> Result<Option<PlanSpec>> {
     let Some((cookbook, stem)) = name.rsplit_once('.') else {
         return Ok(None);
     };
@@ -364,7 +364,7 @@ pub(super) fn manifest_recipe(reg: &Registry, name: &str) -> Result<Option<PlanS
 }
 
 /// The recipes of installed cookbooks, as `(id, cookbook)`.
-pub(super) fn manifest_recipes(reg: &Registry) -> Vec<(String, &ManifestCookbook)> {
+pub(super) fn manifest_recipes(reg: &Catalog) -> Vec<(String, &ManifestCookbook)> {
     let mut out: Vec<(String, &ManifestCookbook)> = reg
         .manifests()
         .iter()
@@ -376,7 +376,7 @@ pub(super) fn manifest_recipes(reg: &Registry) -> Vec<(String, &ManifestCookbook
 
 // ── list and show ───────────────────────────────────────────────────
 
-fn list(reg: &Registry, json: bool) -> Result<()> {
+fn list(reg: &Catalog, json: bool) -> Result<()> {
     let mut compiled: Vec<&'static str> = reg.compiled_cookbook_names().collect();
     compiled.sort();
     compiled.dedup();
@@ -436,7 +436,7 @@ fn list(reg: &Registry, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn show(reg: &Registry, id: &str, shell: bool) -> Result<()> {
+fn show(reg: &Catalog, id: &str, shell: bool) -> Result<()> {
     if let Some(m) = reg.manifest(id) {
         if shell {
             bail!("--shell takes a node: `blut cookbook show {id}.<node> --shell`");

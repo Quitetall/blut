@@ -171,7 +171,7 @@ pub(super) enum RecipeCommand {
 /// name points at `blut recipe list`; an ambiguous one names its candidates
 /// (#174).
 pub(super) fn lookup_recipe(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     name: &str,
 ) -> Result<&'static crate::recipes::recipe::RecipeDef> {
     reg.resolve_recipe(name).map(|r| r.def).map_err(|e| {
@@ -184,7 +184,7 @@ pub(super) fn lookup_recipe(
     })
 }
 
-pub(super) async fn run_recipe(reg: &crate::framework::Registry, cmd: RecipeCommand) -> Result<()> {
+pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeCommand) -> Result<()> {
     match cmd {
         RecipeCommand::List { json } => {
             // Sort by (category label, name) so the catalog reads
@@ -740,7 +740,7 @@ fn dry_run_footprint(
 /// re-run can skip this combo (best-effort — recording never fails the run).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_one_recipe(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     name: &str,
     args: serde_json::Value,
     sweep_fp: Option<crate::framework::ContentHash>,
@@ -793,7 +793,7 @@ pub(super) async fn run_one_recipe(
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)] // retained as the single-cell convenience entry point
 pub(super) async fn run_one_partitioned_recipe(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     name: &str,
     source_args: serde_json::Value,
     shared_cache: bool,
@@ -861,7 +861,7 @@ impl PreparedPartitionedRecipeLaunch {
 /// outer backfill semaphore and the executor's private preparation witness.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_one_partitioned_recipe(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     name: &str,
     source_args: serde_json::Value,
     shared_cache: bool,
@@ -922,7 +922,7 @@ pub(super) fn prepare_one_partitioned_recipe(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_one_recipe_resolved(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     name: &str,
     source_args: serde_json::Value,
     args: serde_json::Value,
@@ -989,7 +989,7 @@ async fn run_one_recipe_resolved(
 /// code loading) and are fully kind-checked before returning. Returns
 /// `(plan_name, plan, n_nodes)`.
 pub(super) fn compile_declared_recipe(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     path: &std::path::Path,
     args_json: &str,
     tenant: &crate::tenant::Tenant,
@@ -1053,7 +1053,7 @@ pub(super) fn compile_declared_recipe(
 /// it against the registry through the same path a `.json` recipe uses. The
 /// engine binary itself never links Starlark.
 fn compile_star_recipe(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     path: &std::path::Path,
     args_json: &str,
     tenant: &crate::tenant::Tenant,
@@ -1610,7 +1610,7 @@ fn check_preset_job_id(job_id: &str) -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_compiled_plan_launch(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     name: &str,
     plan: crate::framework::plan::CompiledPlan,
     marker: Option<RecipeMarker>,
@@ -1789,7 +1789,7 @@ pub(super) const REMOTE_CACHE_ENV: &str = "BLUT_REMOTE_CACHE";
 /// remote tier are best-effort later on, and a run that silently kept its
 /// outputs local would look like a success to whoever reads the store.
 fn remote_cache_from_env(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     tenant: &crate::tenant::Tenant,
 ) -> Result<Option<std::sync::Arc<dyn crate::framework::store_backend::RemoteTier>>> {
     let Some(raw) = std::env::var_os(REMOTE_CACHE_ENV) else {
@@ -1821,7 +1821,7 @@ fn remote_cache_from_env(
 /// scheme wins, then the built-in local directory backend (a path or a
 /// `file://` URL), then the built-in `s3` support.
 fn open_remote_tier(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     raw: &str,
     prefix: &str,
 ) -> Result<std::sync::Arc<dyn crate::framework::store_backend::RemoteTier>> {
@@ -1876,7 +1876,7 @@ fn redact_store_location(raw: &str) -> String {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn launch_compiled_plan(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     name: &str,
     plan: crate::framework::plan::CompiledPlan,
     marker: Option<RecipeMarker>,
@@ -1952,7 +1952,7 @@ pub(super) async fn launch_compiled_plan(
 /// [`LaunchOptions::resolve`]: super::launch_options::LaunchOptions::resolve
 #[allow(dead_code)] // read by EX-driver
 pub(crate) async fn launch_trial_plan(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     name: &str,
     plan: crate::framework::plan::CompiledPlan,
     tenant: crate::tenant::Tenant,
@@ -2111,7 +2111,7 @@ pub(crate) enum PreflightLaunchError {
 /// this module.
 #[allow(dead_code)] // read by SA-preflight
 pub(crate) async fn launch_preflight_plan(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     name: &str,
     plan: crate::framework::plan::CompiledPlan,
     tenant: crate::tenant::Tenant,
@@ -2204,7 +2204,7 @@ pub(super) fn stage_idx_of(sidecar: &std::path::Path) -> u32 {
 /// a failed combo is tallied and reported, never aborting the rest.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_recipe_sweep(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     name: &str,
     config_dir: Option<String>,
     config_name: Option<String>,
@@ -2491,7 +2491,7 @@ mod launch_refusal_tests {
         )
         .0;
         let result = super::launch_compiled_plan(
-            &crate::framework::Registry::new(),
+            &crate::framework::Catalog::new(),
             "refused",
             plan,
             None,
@@ -2907,10 +2907,10 @@ mod declare_dispatch_tests {
     use super::{
         compile_declared_recipe, resolve_declarative_args_with, resolve_plan_spec_args_with,
     };
-    use crate::framework::Registry;
+    use crate::framework::Catalog;
 
     fn compile(
-        reg: &Registry,
+        reg: &Catalog,
         path: &std::path::Path,
         args: &str,
     ) -> super::Result<(String, crate::framework::plan::CompiledPlan, usize)> {
@@ -2949,7 +2949,7 @@ mod declare_dispatch_tests {
             r#"{"name":"js","nodes":[{"stage":"nope"}],"edges":[]}"#,
         );
         // Routes to the .json arm, parses, then fails at unknown stage.
-        let err = expect_err(compile(&Registry::new(), &p, "{}"));
+        let err = expect_err(compile(&Catalog::new(), &p, "{}"));
         assert!(
             err.to_string().contains("nope"),
             "names the unknown stage: {err}"
@@ -2962,7 +2962,7 @@ mod declare_dispatch_tests {
         let toml = write(td.path(), "r.toml", "name=\"x\"\n[[stages]]\nstage=\"a\"\n");
         let json = write(td.path(), "r.json", r#"{"name":"x","nodes":[],"edges":[]}"#);
         for p in [toml, json] {
-            let err = expect_err(compile(&Registry::new(), &p, r#"{"n":1}"#));
+            let err = expect_err(compile(&Catalog::new(), &p, r#"{"n":1}"#));
             assert!(
                 err.to_string().contains("--args is only for .star"),
                 "{err}"
@@ -2974,7 +2974,7 @@ mod declare_dispatch_tests {
     fn unsupported_extension_is_rejected() {
         let td = tempfile::tempdir().unwrap();
         let p = write(td.path(), "r.yaml", "nope");
-        let err = expect_err(compile(&Registry::new(), &p, "{}"));
+        let err = expect_err(compile(&Catalog::new(), &p, "{}"));
         assert!(
             err.to_string().contains("unsupported recipe extension"),
             "{err}"
@@ -3053,7 +3053,7 @@ mod declare_dispatch_tests {
         let td = tempfile::tempdir().unwrap();
         let toml = write(td.path(), "r.toml", "name=\"x\"\n[[stages]]\nstage=\"a\"\n");
         for a in ["{ }", "{}\n", "null"] {
-            let err = expect_err(compile(&Registry::new(), &toml, a));
+            let err = expect_err(compile(&Catalog::new(), &toml, a));
             // Reaches stage resolution (unknown stage 'a'), NOT the --args guard.
             assert!(
                 !err.to_string().contains("--args is only for"),
@@ -3079,7 +3079,7 @@ mod declare_dispatch_tests {
         unsafe {
             std::env::set_var("BLUT_DSL_BIN", td.path().join("no-such-blut-dsl"));
         }
-        let err = expect_err(compile(&Registry::new(), &p, "{}"));
+        let err = expect_err(compile(&Catalog::new(), &p, "{}"));
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("BLUT_DSL_BIN", v),

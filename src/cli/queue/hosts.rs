@@ -91,7 +91,7 @@ impl ProbeRow {
 }
 
 /// Run `blut queue hosts`.
-pub(crate) async fn run(_reg: &crate::framework::Registry, args: HostsArgs) -> anyhow::Result<()> {
+pub(crate) async fn run(_reg: &crate::framework::Catalog, args: HostsArgs) -> anyhow::Result<()> {
     let cfg = crate::config::broker::load()?;
     let named = cfg.hosts.targets().map_err(|e| match &cfg.source {
         Some(source) => anyhow!("{}: {e}", source.display()),

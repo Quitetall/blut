@@ -6,7 +6,7 @@
 use anyhow::Result;
 
 use super::{trial_plan, trial_run};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 
 /// The verbs of `exp trial`.
 #[derive(clap::Subcommand, Debug)]
@@ -17,7 +17,7 @@ pub(crate) enum TrialCommand {
     Run(trial_run::TrialRunArgs),
 }
 
-pub(crate) async fn run(reg: &Registry, cmd: TrialCommand) -> Result<()> {
+pub(crate) async fn run(reg: &Catalog, cmd: TrialCommand) -> Result<()> {
     match cmd {
         TrialCommand::Plan(args) => trial_plan::run(reg, args).await,
         TrialCommand::Run(args) => trial_run::run(reg, args).await,

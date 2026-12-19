@@ -586,7 +586,7 @@ after = ["c", "a"]
         )
         .unwrap();
         assert_eq!(ids(&spec), ["a", "c", "b", "d"]);
-        let mut reg = crate::framework::Registry::new();
+        let mut reg = crate::framework::Catalog::new();
         super::super::register(&mut reg);
         let plan = spec.compile(&reg).unwrap();
         let order = plan.topo_order().unwrap();

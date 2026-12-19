@@ -15,7 +15,7 @@ use blut::framework::async_io::{
 };
 use blut::framework::cache::CacheHandle;
 use blut::framework::control::{Control, ControlPolicy, SpawnDelta, StepMetrics};
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::error::StageError;
 #[cfg(feature = "p2p")]
 use blut::framework::execution::{
@@ -493,8 +493,8 @@ impl ExecutionAdapter for RefuseProfileAdapter {
     }
 }
 
-fn registry() -> Registry {
-    let mut registry = Registry::new();
+fn registry() -> Catalog {
+    let mut registry = Catalog::new();
     registry.register(Box::new(TestCookbook));
     registry
 }

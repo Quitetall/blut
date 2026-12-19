@@ -12,7 +12,7 @@ cloud, tui, update) was covered separately.
 - **Binaries.** `blut-core` and `blut-standard` from the public cookbooks
   repository (branch `agent/slurm-launch-placement`), with `blut` pointed at
   the candidate by path; a bare engine driver calling
-  `blut::cli::run(Registry::new())`; and a throwaway test cookbook whose
+  `blut::cli::run(Catalog::new())`; and a throwaway test cookbook whose
   stages write real files, emit metrics through `StageStep`, sleep (to be
   cancelled), fail on demand (to be resumed), and emit `checks.jsonl` (to feed
   the built-in checks). No model was trained and no GPU was used.

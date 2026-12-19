@@ -18,7 +18,7 @@
 //!   course; a cookbook's courses are selected and orchestrated in order.
 //! - **Cookbook** — a domain pack: a set of recipes plus the backend they target.
 //!   Cookbooks are *loaded into* BLUT.
-//! - **BLUT** — the engine: it loads cookbooks into a [`Registry`], then compiles
+//! - **BLUT** — the engine: it loads cookbooks into a [`Catalog`], then compiles
 //!   and runs a recipe's plan against the content-addressed cache, under
 //!   per-ingredient resource + memory admission.
 //!
@@ -33,7 +33,7 @@ use std::path::Path;
 
 use blut::backends::TrainingBackend;
 use blut::framework::{
-    Artifact, Compatible, ContentHash, Cookbook, ExecCtx, Plan, RecipeError, Registry, Resource,
+    Artifact, Catalog, Compatible, ContentHash, Cookbook, ExecCtx, Plan, RecipeError, Resource,
     SequentialExecutor, Stage, StageContext, StageError,
 };
 use blut::recipes::{Recipe, RecipeCategory, RecipeDef};
@@ -182,9 +182,9 @@ impl Cookbook for DemoCookbook {
 
 #[tokio::main]
 async fn main() {
-    // BLUT: load the cookbook into a Registry. This is what `blut::cli::run`
+    // BLUT: load the cookbook into a Catalog. This is what `blut::cli::run`
     // receives; here we drive the layers directly.
-    let mut registry = Registry::new();
+    let mut registry = Catalog::new();
     registry.register(Box::new(DemoCookbook));
 
     println!("\nBLUT loaded cookbook 'demo'. Recipes by course:");

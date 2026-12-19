@@ -124,8 +124,8 @@ impl crate::framework::Cookbook for ProbeCookbook {
     }
 }
 
-fn registry() -> crate::framework::Registry {
-    let mut registry = crate::framework::Registry::new();
+fn registry() -> crate::framework::Catalog {
+    let mut registry = crate::framework::Catalog::new();
     registry.register(Box::new(ProbeCookbook));
     registry
 }
@@ -616,7 +616,7 @@ async fn the_local_launch_path_refuses_p2p_and_cloud_before_writing_a_job() {
         let sandbox = Sandbox::new();
         let plan = compile_probe(json!({ "marker": sandbox.marker() })).unwrap();
         let err = super::launch_compiled_plan(
-            &crate::framework::Registry::new(),
+            &crate::framework::Catalog::new(),
             "launcher_probe",
             plan,
             None,

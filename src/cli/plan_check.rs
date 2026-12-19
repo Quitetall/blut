@@ -40,7 +40,7 @@
 //! binary produced it; `recipes_registered` in the `--json` output exists to
 //! make a bare registry visible rather than surprising.
 
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::framework::plan_spec::PlanSpec;
 
 /// A spec that typechecked, the plan it compiled to, and the id publishing it
@@ -81,7 +81,7 @@ impl std::fmt::Debug for Accepted {
 /// This signature is the non-mutation guarantee: it is handed a registry and a
 /// string, and returns a verdict. It is given no database connection, no path,
 /// and no clock.
-pub fn check(reg: &Registry, text: &str) -> Result<Accepted, String> {
+pub fn check(reg: &Catalog, text: &str) -> Result<Accepted, String> {
     let spec: PlanSpec =
         serde_json::from_str(text).map_err(|e| format!("PlanSpec JSON does not parse: {e}"))?;
     let plan = crate::registry_db::typecheck(reg, &spec).map_err(|e| e.to_string())?;
@@ -155,8 +155,8 @@ mod tests {
             ERASED
         }
     }
-    fn toy_registry() -> Registry {
-        let mut reg = Registry::new();
+    fn toy_registry() -> Catalog {
+        let mut reg = Catalog::new();
         reg.register(Box::new(ToyCookbook));
         reg
     }
@@ -183,7 +183,7 @@ mod tests {
     /// "does not typecheck" alone sends the author looking at their JSON.
     #[test]
     fn the_same_spec_is_refused_by_a_registry_with_no_cookbooks() {
-        let why = check(&Registry::new(), GOOD).expect_err("no cookbook can resolve the stage");
+        let why = check(&Catalog::new(), GOOD).expect_err("no cookbook can resolve the stage");
         assert!(why.contains("plancheck_make_unit"), "{why}");
         assert!(why.contains("not in any registered cookbook"), "{why}");
     }
@@ -227,8 +227,8 @@ mod tests {
     #[test]
     fn check_and_publish_share_the_gate_they_agree_on() {
         let reg = toy_registry();
-        let bare = Registry::new();
-        let cases: &[(&Registry, &str)] = &[
+        let bare = Catalog::new();
+        let cases: &[(&Catalog, &str)] = &[
             (&reg, GOOD),
             (&bare, GOOD),
             (

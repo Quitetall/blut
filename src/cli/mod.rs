@@ -90,11 +90,19 @@ enum Command {
         #[command(subcommand)]
         cmd: HpoCommand,
     },
-    /// Read-only registry manifest (ADR 0111): the recipe catalog + arg
-    /// schemas that `blut-sdk` validates against before submitting a plan.
+    /// The cookbook catalog (ADR 0111), read only: the stages and recipes the
+    /// loaded cookbooks offer, with their arg schemas, which `blut-sdk`
+    /// validates a plan against. Not `blut cookbook` (install cookbooks) or
+    /// `blut dataset catalog` (datasets).
+    Catalog {
+        #[command(subcommand)]
+        cmd: catalog_export::CatalogExportCommand,
+    },
+    /// Deprecated alias of `blut catalog` (removed in 0.5).
+    #[command(hide = true)]
     Registry {
         #[command(subcommand)]
-        cmd: registry_export::RegistryCommand,
+        cmd: catalog_export::CatalogExportCommand,
     },
     /// Multi-objective studies (ADR 0109): run trials through the ordinary HPO
     /// path and report the Pareto front instead of a single winner.
@@ -975,12 +983,10 @@ fn run_external(argv: Vec<String>) -> Result<()> {
     let (name, rest) = argv
         .split_first()
         .ok_or_else(|| anyhow!("empty external subcommand"))?;
-    if matches!(name.as_str(), "data" | "catalog") {
-        let replacement = if name == "data" {
-            "blut dataset ingest"
-        } else {
-            "blut dataset catalog"
-        };
+    // `blut catalog` was the dataset catalog's root too; since 0.4 it is the
+    // built-in cookbook catalog, which refuses the dataset verbs itself.
+    if name == "data" {
+        let replacement = "blut dataset ingest";
         let suffix = if rest.is_empty() {
             String::new()
         } else {
@@ -1263,20 +1269,20 @@ pub struct TuiHook {
     /// Run the interactive console to completion (owns the terminal).
     pub console: ConsoleFn,
     /// Headless self-check: render every view to a test backend (CI / smoke).
-    pub check: fn(crate::framework::Registry) -> Result<()>,
+    pub check: fn(crate::framework::Catalog) -> Result<()>,
 }
 
 /// The console entry a [`TuiHook`] carries: registry in, boxed future out
 /// (a plain `fn` pointer — the sidecar's `run_console_loop` wrapped in a pin).
 pub type ConsoleFn = fn(
-    std::sync::Arc<crate::framework::Registry>,
+    std::sync::Arc<crate::framework::Catalog>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>>>>;
 
 /// Fix the code identity every stage cache key folds
 /// ([`crate::framework::code_identity`]) from the registered cookbooks, before
 /// anything computes a key. A cookbook without an identity is named, because
 /// the cache cannot tell its builds apart.
-fn install_code_identity(reg: &crate::framework::Registry) {
+fn install_code_identity(reg: &crate::framework::Catalog) {
     let identity = reg.code_identity();
     for name in &identity.unidentified {
         tracing::warn!(
@@ -1290,7 +1296,7 @@ fn install_code_identity(reg: &crate::framework::Registry) {
 }
 
 /// BLUT CLI entrypoint. The recipe catalog is supplied by the caller as
-/// a composed [`crate::framework::cookbook::Registry`] (the binary — in a cookbook crate — registers
+/// a composed [`crate::framework::cookbook::Catalog`] (the binary — in a cookbook crate — registers
 /// the cookbooks it ships and passes them here). This is the library seam that
 /// keeps the engine domain-agnostic; the engine crate itself has no binary.
 /// No cockpit attached — `blut tui` execs the `blut-tui` sidecar from PATH.
@@ -1298,12 +1304,12 @@ fn install_code_identity(reg: &crate::framework::Registry) {
 /// An error that carries a [`CliExit`] (a usage error, a node the host did not
 /// admit) is printed here and the process exits with its code; every other
 /// error is returned unchanged.
-pub async fn run(reg: crate::framework::Registry) -> Result<()> {
+pub async fn run(reg: crate::framework::Catalog) -> Result<()> {
     run_with_tui(reg, None).await
 }
 
 /// [`run`] with an optional in-process cockpit (see [`TuiHook`]).
-pub async fn run_with_tui(reg: crate::framework::Registry, tui: Option<TuiHook>) -> Result<()> {
+pub async fn run_with_tui(reg: crate::framework::Catalog, tui: Option<TuiHook>) -> Result<()> {
     let result = run_parsed(reg, tui, None).await;
     // run_parsed has returned, so every drop inside it has run.
     if let Err(err) = &result
@@ -1320,7 +1326,7 @@ pub async fn run_with_tui(reg: crate::framework::Registry, tui: Option<TuiHook>)
 /// rewrite their arguments, and for tests that drive the CLI in a child
 /// process. It never exits the process: a usage error, or any error carrying
 /// an exit code, is returned; read the code with [`exit_code_of`].
-pub async fn run_from<I, T>(reg: crate::framework::Registry, args: I) -> Result<()>
+pub async fn run_from<I, T>(reg: crate::framework::Catalog, args: I) -> Result<()>
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
@@ -1337,7 +1343,7 @@ where
 }
 
 async fn run_parsed(
-    reg: crate::framework::Registry,
+    reg: crate::framework::Catalog,
     tui: Option<TuiHook>,
     args: Option<Vec<std::ffi::OsString>>,
 ) -> Result<()> {
@@ -1362,7 +1368,7 @@ async fn run_parsed(
     if let Err(error) = reg.validate() {
         return Err(CliExit::new(
             exit::EXIT_USAGE,
-            format!("invalid cookbook registry: {error}"),
+            format!("invalid cookbook catalog: {error}"),
         ));
     }
     install_code_identity(&reg);
@@ -1391,7 +1397,8 @@ async fn run_parsed(
         Some(Command::Ledger { cmd }) => run_ledger_cmd(cmd),
         Some(Command::Hpo { cmd }) => run_hpo(&reg, cmd).await.map(|_| ()),
         Some(Command::Study { cmd }) => study::run_study(&reg, cmd).await,
-        Some(Command::Registry { cmd }) => registry_export::run_registry(&reg, cmd),
+        Some(Command::Catalog { cmd }) => catalog_export::run_catalog(&reg, cmd),
+        Some(Command::Registry { cmd }) => catalog_export::run_deprecated_registry(&reg, cmd),
         Some(Command::Dag { job, json }) => run_dag(job, json),
         Some(Command::Compare { a, b }) => run_compare(&a, &b),
         Some(Command::Results {
@@ -1571,27 +1578,21 @@ mod external_subcommand_tests {
 
     #[test]
     fn removed_dataset_roots_fail_with_canonical_routes() {
-        for (old, expected) in [
-            (
-                vec!["data", "add", "raw", "recording.edf"],
-                "blut dataset ingest add raw recording.edf",
-            ),
-            (
-                vec!["catalog", "search", "modality:eeg"],
-                "blut dataset catalog search modality:eeg",
-            ),
-        ] {
-            let parsed = Cli::try_parse_from(std::iter::once("blut").chain(old.iter().copied()))
-                .expect("removed root must reach fail-loud external dispatch");
-            let Command::External(argv) = parsed.command.expect("command must be present") else {
-                panic!("removed dataset root must not remain a built-in command");
-            };
-            let err = run_external(argv)
-                .expect_err("removed dataset root must fail before sidecar dispatch");
-            let message = err.to_string();
-            assert!(message.contains("removed by ADR 0170"), "{message}");
-            assert!(message.contains(expected), "{message}");
-        }
+        // `blut catalog` is the cookbook catalog since 0.4; its dataset verbs
+        // are refused in `catalog_export` (the_dataset_verbs_still_point_...).
+        let parsed = Cli::try_parse_from(["blut", "data", "add", "raw", "recording.edf"])
+            .expect("removed root must reach fail-loud external dispatch");
+        let Command::External(argv) = parsed.command.expect("command must be present") else {
+            panic!("removed dataset root must not remain a built-in command");
+        };
+        let err =
+            run_external(argv).expect_err("removed dataset root must fail before sidecar dispatch");
+        let message = err.to_string();
+        assert!(message.contains("removed by ADR 0170"), "{message}");
+        assert!(
+            message.contains("blut dataset ingest add raw recording.edf"),
+            "{message}"
+        );
     }
 }
 
@@ -2499,9 +2500,9 @@ impl RecipeMarker {
     }
 }
 
-async fn run_plan_cmd(reg: &crate::framework::Registry, cmd: PlanCommand) -> Result<()> {
+async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Result<()> {
     use crate::framework::{CacheHandle, ExecCtx};
-    // Recipes resolve via the caller-supplied cookbook registry.
+    // Recipes resolve via the caller-supplied cookbook catalog.
     match cmd {
         PlanCommand::Resume {
             id,
@@ -3489,7 +3490,7 @@ fn inspect_target(recs: &[crate::framework::lineage::ArtifactRecord]) -> Inspect
     }
 }
 
-fn run_schedule_cmd(reg: &crate::framework::Registry, cmd: ScheduleCommand) -> Result<()> {
+fn run_schedule_cmd(reg: &crate::framework::Catalog, cmd: ScheduleCommand) -> Result<()> {
     use crate::schedule;
     match cmd {
         ScheduleCommand::List => {
@@ -3672,8 +3673,8 @@ mod toy_plan {
     }
 
     /// A registry holding only the toy cookbook.
-    pub(super) fn registry() -> crate::framework::Registry {
-        let mut reg = crate::framework::Registry::new();
+    pub(super) fn registry() -> crate::framework::Catalog {
+        let mut reg = crate::framework::Catalog::new();
         reg.register(Box::new(ToyCookbook));
         reg
     }
@@ -4021,8 +4022,10 @@ use k8s_run::*;
 mod runs;
 use runs::*;
 
-mod registry_export;
-pub use registry_export::{CheckLine, CheckReport, check_registry};
+mod catalog_export;
+#[allow(deprecated)]
+pub use catalog_export::check_registry;
+pub use catalog_export::{CheckLine, CheckReport, check_catalog};
 mod stale;
 mod study;
 use stale::*;

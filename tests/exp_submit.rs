@@ -24,7 +24,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use blut::exp::submit::{Start, SubmitRequest};
-use blut::framework::Registry;
+use blut::framework::Catalog;
 use blut_types::experiment::{
     ArmCreated, ExpRecord, TrialPurpose, TrialQueued, TrialRefusal, TrialRole,
 };
@@ -114,8 +114,8 @@ async fn with_champion_and_conv(sb: &Sandbox) {
 
 /// The registry `run_from` builds: the built-in `commands` cookbook runs
 /// script nodes.
-fn registry() -> Registry {
-    let mut reg = Registry::new();
+fn registry() -> Catalog {
+    let mut reg = Catalog::new();
     blut::commands::register(&mut reg);
     reg
 }

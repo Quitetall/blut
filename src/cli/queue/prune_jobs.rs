@@ -25,7 +25,7 @@ pub(crate) struct PruneJobsArgs {
 /// whole report (`--json`, schema `blut.queue-prune-jobs/v1`). Fails after
 /// printing when a directory could not be removed.
 pub(crate) async fn run(
-    _reg: &crate::framework::Registry,
+    _reg: &crate::framework::Catalog,
     args: PruneJobsArgs,
 ) -> anyhow::Result<()> {
     let opts = PruneOptions::new(args.dry_run);

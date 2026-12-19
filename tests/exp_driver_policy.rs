@@ -30,7 +30,7 @@ use blut::exp::arms::{self, ArmContext, ResolveOptions};
 use blut::exp::champion::{self, PolicyOutcome, Sources};
 use blut::exp::driver::{HostPromoter, Promoter, run_trial_with};
 use blut::exp::ledger::ExpLedger;
-use blut::framework::Registry;
+use blut::framework::Catalog;
 use blut::model_registry::{self as mr, ChampionEvidence, ChampionExpectation};
 use blut_types::experiment::{
     ArmCreated, ChampionChanged, ChampionPins, Decider, Decision, ExpRecord, ExperimentDeclared,
@@ -47,8 +47,8 @@ const STALE_ROUNDS: u32 = 3;
 
 /// The registry `run_from` builds: the built-in `commands` cookbook runs
 /// script nodes.
-fn registry() -> Registry {
-    let mut reg = Registry::new();
+fn registry() -> Catalog {
+    let mut reg = Catalog::new();
     blut::commands::register(&mut reg);
     reg
 }
@@ -168,7 +168,7 @@ async fn new_arm(sb: &Sandbox, name: &str, script: &str, more: &[&str]) -> ArmCr
     let read = sources.ledger().read().unwrap();
     let ctx = ArmContext::new(spec, dir, read, sources);
     let (arm, resolved) =
-        arms::resolve_named(&Registry::new(), &ctx, name, &ResolveOptions::new()).unwrap();
+        arms::resolve_named(&Catalog::new(), &ctx, name, &ResolveOptions::new()).unwrap();
     let text = std::fs::read(blut::exp::spec::arm_path(&ctx.dir, name).unwrap()).unwrap();
     let created = arms::created_record(&ctx, &arm, &resolved, &arms::sha256_hex(&text), 10)
         .unwrap()

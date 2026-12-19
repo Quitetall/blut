@@ -50,7 +50,7 @@ pub(crate) struct SimulateArgs {
 }
 
 pub(crate) async fn run(
-    _reg: &crate::framework::Registry,
+    _reg: &crate::framework::Catalog,
     args: SimulateArgs,
 ) -> anyhow::Result<()> {
     let Some(path) = &args.trace else {

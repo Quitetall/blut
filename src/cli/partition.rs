@@ -126,7 +126,7 @@ pub(super) fn apply_cell_overrides(
 }
 
 fn partition_matrix(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     set: &crate::config::partition::PartitionSet,
     base: &serde_json::Value,
     tenant: &crate::tenant::Tenant,
@@ -267,7 +267,7 @@ struct PartitionEvaluation {
 }
 
 pub(super) async fn run_partition(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     cmd: PartitionCommand,
 ) -> Result<()> {
     use crate::config::partition::{PartitionDim, PartitionSet, PartitionStatus};
@@ -1157,7 +1157,7 @@ mod cell_override_and_truncate_tests {
                 .unwrap(),
             Some(4)
         );
-        let mut registry = crate::framework::Registry::new();
+        let mut registry = crate::framework::Catalog::new();
         registry.register(Box::new(AsyncPartitionCookbook));
         let prepare = |corpus: &str, sync_io: bool| {
             super::prepare_one_partitioned_recipe(
@@ -1244,7 +1244,7 @@ mod cell_override_and_truncate_tests {
         ASYNC_PARTITION_SAW_INLINE.store(false, std::sync::atomic::Ordering::SeqCst);
         ASYNC_PARTITION_CANDIDATE_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
 
-        let mut registry = crate::framework::Registry::new();
+        let mut registry = crate::framework::Catalog::new();
         registry.register(Box::new(AsyncPartitionCookbook));
         let set = PartitionSet {
             name: "inline".into(),
@@ -1307,7 +1307,7 @@ mod cell_override_and_truncate_tests {
     #[allow(clippy::await_holding_lock)]
     async fn partition_backfill_executes_three_cells_indexes_matrix_and_refuses_restricted() {
         use crate::config::partition::{CellStatus, PartitionDim, PartitionSet};
-        use crate::framework::Registry;
+        use crate::framework::Catalog;
 
         let _lock = crate::TEST_ENV_LOCK
             .lock()
@@ -1325,7 +1325,7 @@ mod cell_override_and_truncate_tests {
         ]);
         TOY_PARTITION_RUNS.store(0, std::sync::atomic::Ordering::SeqCst);
 
-        let mut reg = Registry::new();
+        let mut reg = Catalog::new();
         reg.register(Box::new(ToyPartitionCookbook));
         let set = PartitionSet {
             name: "three".into(),

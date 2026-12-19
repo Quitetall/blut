@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use blut::framework::artifact::{Artifact, ContentHash};
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::error::{PlanError, StageError};
 use blut::framework::executor::{ExecCtx, FailurePolicy, PlanResult, execute_plan};
 use blut::framework::plan::CompiledPlan;
@@ -149,7 +149,7 @@ impl Cookbook for FailurePolicyCookbook {
 
 /// `a -> b` (`b` fails), `c`, and `b -> d`, from stages named with `prefix`.
 fn plan(prefix: &str) -> CompiledPlan {
-    let mut registry = Registry::new();
+    let mut registry = Catalog::new();
     registry.register(Box::new(FailurePolicyCookbook));
     let spec: PlanSpec = serde_json::from_value(json!({
         "name": "failure-policy",

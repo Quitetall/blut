@@ -65,7 +65,7 @@ pub(crate) struct SetArgs {
 }
 
 pub(crate) async fn run(
-    _reg: &crate::framework::Registry,
+    _reg: &crate::framework::Catalog,
     cmd: PresenceCommand,
 ) -> anyhow::Result<()> {
     match cmd {

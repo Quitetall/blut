@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use blut::checks::JsonlArtifact;
-use blut::framework::Registry;
+use blut::framework::Catalog;
 use blut::framework::artifact::ContentHash;
 use blut::framework::cookbook::Cookbook;
 use blut::framework::error::StageError;
@@ -91,8 +91,8 @@ fn valid_spec(min_rows: u64) -> PlanSpec {
     }
 }
 
-fn test_registry() -> Registry {
-    let mut reg = Registry::new();
+fn test_registry() -> Catalog {
+    let mut reg = Catalog::new();
     reg.register(Box::new(TestCookbook));
     blut::checks::register(&mut reg); // brings in `check_jsonl`
     reg
