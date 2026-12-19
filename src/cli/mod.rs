@@ -69,7 +69,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Compare two runs: spec/args provenance diff + one-line outcomes.
+    /// Diff two jobs' provenance, compare a recipe's two newest runs, and
+    /// resolve `run://<recipe>/<run>` handles.
     Runs {
         #[command(subcommand)]
         cmd: RunsCommand,
@@ -198,7 +199,8 @@ enum Command {
         #[command(subcommand)]
         cmd: ModelCommand,
     },
-    /// Experiment registry views over lineage (`experiment://<recipe>/<run>`).
+    /// Champion/challenger experiments (docs/EXPERIMENTS.md). Lineage views of
+    /// runs are under `runs`.
     #[command(name = "exp", visible_alias = "experiment")]
     Experiment {
         #[command(subcommand)]
@@ -2064,6 +2066,23 @@ mod registry_completion_cli_tests {
             }) if sources == ["lichess=CC0-1.0", "book=LicenseRef-pd"]
         ));
 
+        let runs = Cli::try_parse_from([
+            "blut",
+            "runs",
+            "compare",
+            "codec-train",
+            "--tenant",
+            "research/dev",
+        ])
+        .unwrap();
+        assert!(matches!(
+            runs.command,
+            Some(Command::Runs {
+                cmd: super::RunsCommand::Compare { name, tenant, json: false }
+            }) if name == "codec-train" && tenant == "research/dev"
+        ));
+
+        // The 0.3 spelling stays as a hidden alias until 0.5.
         let experiment = Cli::try_parse_from([
             "blut",
             "exp",

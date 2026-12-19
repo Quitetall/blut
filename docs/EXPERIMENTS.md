@@ -139,7 +139,8 @@ enables linger.
 Rules that keep these words unambiguous:
 
 - An experiment has one name. The lineage marker, the run ledger's
-  `experiment` field and the `experiment://` URI all use it.
+  `experiment` field and the `run://` URI (`experiment://` before 0.4) all use
+  it.
 - An arm is identified by (experiment, config fingerprint). Its name is a label.
 - A verdict is checkpoint-level or config-level (D6). "This checkpoint is
   better" and "this config is better" are different claims.
@@ -377,8 +378,11 @@ A spec directory is found in this order:
 ## 5. CLI
 
 Planned, and hidden until the release package (D8). Commands that print a result
-take `--json`. `blut exp compare` and `blut exp resolve` exist today and do not
-change.
+take `--json`. The lineage views `blut exp compare` and `blut exp resolve` moved
+to `blut runs compare` and `blut runs resolve` in 0.4, and their handle from
+`experiment://` to `run://`; `exp` means champion/challenger experiments only.
+The old verbs stay as hidden aliases that print one deprecation line until 0.5,
+and `experiment://` handles resolve on read forever.
 
 ```text
 blut exp init <exp> --recipe R --model M (--suite NAME | --suite-recipe R --model-arg A)

@@ -6,7 +6,8 @@
 //! ordinary strings are byte-for-byte unchanged. Dataset handles become a
 //! hash-verified local path, model handles become their immutable checkpoint
 //! hash, `model-path://` handles become the directory that checkpoint is in on
-//! this host, and experiment handles become the tenant-scoped run id.
+//! this host, and run handles (`run://`, or the older `experiment://`) become
+//! the tenant-scoped run id.
 //!
 //! The reserved aliases of experiments (`champion`, `arm.<arm>[.s<seed>]`)
 //! also record how far the checkpoint had come, and an arm's checkpoint
@@ -175,7 +176,7 @@ pub fn resolve_recipe_args_reported(
     }
     let datasets = needs.dataset.then(crate::datasets_db::open).transpose()?;
     let models = needs.model.then(crate::model_registry::open).transpose()?;
-    let lineage = needs.experiment.then(LineageDb::open).transpose()?;
+    let lineage = needs.run.then(LineageDb::open).transpose()?;
     let mut handles = ResolvedHandles::default();
     let args = resolve_inner(
         raw,
@@ -336,7 +337,7 @@ fn resolve_string(
         );
         return Ok(serde_json::Value::String(resolved));
     }
-    if value.starts_with("experiment://") {
+    if crate::experiment_registry::is_run_uri(&value) {
         let db = lineage.ok_or_else(|| TrainError::other("lineage registry unavailable"))?;
         let run = crate::experiment_registry::resolve_uri(db, &value, tenant)?;
         return Ok(serde_json::Value::String(run.job_id));
@@ -471,7 +472,7 @@ pub(crate) fn names_registry_handles(raw: &serde_json::Value) -> bool {
 struct Needed {
     dataset: bool,
     model: bool,
-    experiment: bool,
+    run: bool,
 }
 
 impl Needed {
@@ -486,7 +487,7 @@ impl Needed {
             serde_json::Value::String(value) => {
                 self.dataset |= value.starts_with("dataset://");
                 self.model |= value.starts_with("model://") || value.starts_with("model-path://");
-                self.experiment |= value.starts_with("experiment://");
+                self.run |= crate::experiment_registry::is_run_uri(value);
             }
             serde_json::Value::Array(values) => {
                 for value in values {
@@ -503,7 +504,7 @@ impl Needed {
     }
 
     fn any(self) -> bool {
-        self.dataset || self.model || self.experiment
+        self.dataset || self.model || self.run
     }
 }
 

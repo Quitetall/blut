@@ -268,7 +268,7 @@ pub(crate) fn terminal_state_unix(job_id: &str) -> Option<i64> {
     }
 }
 
-/// Persist the experiment grouping key used by `experiment://<name>/<run>`.
+/// Persist the experiment grouping key used by `run://<name>/<run>`.
 /// Safe identifier grammar keeps the marker URI/log-safe and path-free.
 pub fn write_experiment(job_id: &str, experiment: &str) -> Result<()> {
     if !crate::experiment_registry::is_safe_experiment_name(experiment) {

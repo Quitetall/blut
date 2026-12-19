@@ -80,6 +80,17 @@ fn exp_help_golden() {
     );
 }
 
+/// `runs` took the lineage views `exp compare|resolve` in 0.4
+/// (POL-rename-exp).
+#[test]
+fn runs_help_golden() {
+    assert_golden(
+        "help_runs.txt",
+        include_str!("../../tests/goldens/help_runs.txt"),
+        &subcommand_help("runs"),
+    );
+}
+
 #[test]
 fn model_help_golden() {
     assert_golden(

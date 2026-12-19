@@ -510,7 +510,7 @@ refuses to wire a stage tagged for a different backend.
 | `datasets_db` | raw local dataset source records |
 | `dataset_registry` | immutable tenant-scoped `dataset://name@version` bindings with live hash verification |
 | `model_registry` | governed `model://name@alias` checkpoint pointers with append-only history |
-| `experiment_registry` | tenant-scoped `experiment://recipe/run` lineage views and latest-run comparison |
+| `experiment_registry` | tenant-scoped `run://recipe/run` lineage views and latest-run comparison (`experiment://` still resolves on read) |
 | `registry_args` | recursive registry-URI resolution before recipe args are typed/deserialized |
 | `sensor`, `sensord`, `trigger`, `schedule`, `policy` | readiness sensors; file/spool/cron event dispatch with durable dedupe + exact admission acknowledgement; systemd schedules; auto-retrain policy |
 | `sla` | max-runtime, deadline, and fail-closed measured artifact-freshness rules; deduplicated `sla.jsonl` breaches |
@@ -543,16 +543,21 @@ dispatch, and a bare invocation prints help.
 source records, `dataset pin` and `dataset resolve` govern immutable
 `dataset://name@version` bindings, and `dataset catalog` queries the read-only
 catalog projection. Removed top-level `data` and `catalog` commands fail with
-their canonical replacement route. `blut exp compare` compares the two newest
+their canonical replacement route. `blut runs compare` compares the two newest
 lineage runs for an explicit `--experiment` campaign and tenant (falling back
-to the recipe name for legacy/default runs); governed `blut model promote`
+to the recipe name for legacy/default runs), and `blut runs resolve` turns a
+`run://<recipe>/<run>` handle into its run id. Until 0.4 these were `blut exp
+compare|resolve` and the handle was `experiment://`: the old verbs are hidden
+aliases that print one deprecation line until 0.5, and `experiment://` handles
+resolve on read forever; `exp` itself means champion/challenger experiments
+only. Governed `blut model promote`
 processes run asynchronously under `--gate-timeout` (default five minutes).
 `recipe run`, resumable recipe markers, HPO, declarative TOML, JSON PlanSpecs,
 frozen registry PlanSpecs, and Starlark build/stage args resolve these URIs
 recursively before cookbook-defined typed args are deserialized. Dataset
 handles become a live hash-verified local path, model handles become the
-immutable checkpoint hash, and experiment handles become the tenant-scoped run
-id. Restricted dataset/model handles refuse every non-local launcher. Model
+immutable checkpoint hash, and run handles (`run://<recipe>/<run>`) become the
+tenant-scoped run id. Restricted dataset/model handles refuse every non-local launcher. Model
 and plan commands default to the same `default` tenant as recipe launches;
 records made under the older `shared` default remain reachable with explicit
 `--tenant shared`.

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `experiment://<recipe>/<run>` views over lineage (ADR 0090 M2.2).
+//! `run://<recipe>/<run>` views over lineage (ADR 0090 M2.2).
+//!
+//! The scheme was `experiment://` until 0.4, when "experiment" came to mean a
+//! champion/challenger experiment (docs/EXPERIMENTS.md). Existing ledgers,
+//! lineage databases and recipe args hold the old scheme, so it resolves on
+//! read forever; everything new writes `run://` ([`run_uri`]).
 //!
 //! An experiment is deliberately not a second mutable store. BLUT already
 //! records every run with its recipe, tenant, input/argument fingerprint, gate
@@ -25,10 +30,29 @@ pub struct ExperimentComparison {
     pub diff: RunDiff,
 }
 
-/// Parse `experiment://<recipe>/<run>`. Both identifiers are kept path-free so
-/// the URI cannot be reinterpreted as a filesystem location.
-pub fn parse_experiment_uri(uri: &str) -> Option<(&str, &str)> {
-    let rest = uri.strip_prefix("experiment://")?;
+/// The scheme every new run handle is written with.
+pub const RUN_SCHEME: &str = "run://";
+
+/// The scheme of run handles written before 0.4. Read, never written.
+pub const LEGACY_RUN_SCHEME: &str = "experiment://";
+
+/// Whether `value` is a run handle, in either scheme.
+pub fn is_run_uri(value: &str) -> bool {
+    value.starts_with(RUN_SCHEME) || value.starts_with(LEGACY_RUN_SCHEME)
+}
+
+/// Format the handle of `run` under `recipe`: `run://<recipe>/<run>`.
+pub fn run_uri(recipe: &str, run: &str) -> String {
+    format!("{RUN_SCHEME}{recipe}/{run}")
+}
+
+/// Parse `run://<recipe>/<run>`, or the older `experiment://<recipe>/<run>`.
+/// Both identifiers are kept path-free so the URI cannot be reinterpreted as a
+/// filesystem location.
+pub fn parse_run_uri(uri: &str) -> Option<(&str, &str)> {
+    let rest = uri
+        .strip_prefix(RUN_SCHEME)
+        .or_else(|| uri.strip_prefix(LEGACY_RUN_SCHEME))?;
     let (experiment, run) = rest.split_once('/')?;
     if !is_safe_experiment_name(experiment) || !is_safe_experiment_name(run) || run.contains('/') {
         return None;
@@ -36,20 +60,23 @@ pub fn parse_experiment_uri(uri: &str) -> Option<(&str, &str)> {
     Some((experiment, run))
 }
 
-/// Resolve one experiment URI against the exact owning tenant.
+/// [`parse_run_uri`] under its 0.3 name; accepts both schemes.
+pub fn parse_experiment_uri(uri: &str) -> Option<(&str, &str)> {
+    parse_run_uri(uri)
+}
+
+/// Resolve one run URI (`run://` or the older `experiment://`) against the
+/// exact owning tenant.
 pub fn resolve_uri(db: &LineageDb, uri: &str, tenant: &Tenant) -> Result<RunRow> {
-    let (experiment, run) = parse_experiment_uri(uri).ok_or_else(|| {
-        TrainError::other(format!("not an `experiment://<name>/<run>` URI: {uri}"))
-    })?;
-    let row = db.get_run(run)?.ok_or_else(|| {
-        TrainError::other(format!(
-            "unresolved experiment run {uri} for tenant '{tenant}'"
-        ))
-    })?;
+    let (experiment, run) = parse_run_uri(uri)
+        .ok_or_else(|| TrainError::other(format!("not a `run://<recipe>/<run>` URI: {uri}")))?;
+    let row = db
+        .get_run(run)?
+        .ok_or_else(|| TrainError::other(format!("unresolved run {uri} for tenant '{tenant}'")))?;
     let actual_experiment = row.experiment.as_deref().unwrap_or(&row.recipe);
     if actual_experiment != experiment || row.tenant != tenant.to_string() {
         return Err(TrainError::other(format!(
-            "unresolved experiment run {uri} for tenant '{tenant}'"
+            "unresolved run {uri} for tenant '{tenant}'"
         )));
     }
     Ok(row)
