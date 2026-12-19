@@ -186,6 +186,14 @@ pub trait Cookbook: Send + Sync + 'static {
     fn experiment_hints(&self, _recipe: &str) -> Option<ExperimentHints> {
         None
     }
+    /// The metric that says how well a run of `recipe`, one of this
+    /// cookbook's, did: what `blut results` and `blut hpo run` use when no
+    /// `--metric` is given. Its direction comes from [`Cookbook::metric_defs`]
+    /// when that lists it. The engine names no metric of its own, so `None`
+    /// (the default) makes those commands require `--metric`.
+    fn primary_metric(&self, _recipe: &str) -> Option<String> {
+        None
+    }
 }
 
 /// The cookbook catalog: holds boxed cookbooks and exposes `find` /
@@ -802,6 +810,19 @@ impl Catalog {
         self.cookbooks
             .iter()
             .find_map(|c| c.experiment_hints(recipe))
+    }
+
+    /// The primary metric a cookbook declares for `recipe`
+    /// ([`Cookbook::primary_metric`]; first match wins).
+    pub fn primary_metric(&self, recipe: &str) -> Option<String> {
+        self.cookbooks.iter().find_map(|c| c.primary_metric(recipe))
+    }
+
+    /// Whether a higher value of `metric` is better, when a cookbook's
+    /// [`Cookbook::metric_defs`] says. `None` when no cookbook describes it.
+    pub fn metric_maximizes(&self, metric: &str) -> Option<bool> {
+        self.metric_def(metric)
+            .map(|def| matches!(def.direction, blut_types::experiment::Direction::Maximize))
     }
 
     /// Resolve an erased stage CONSTRUCTOR by name (a short name or

@@ -6,15 +6,15 @@ Commands:
   jobs        List training jobs (running + completed)
   cancel      SIGTERM a running training job
   log         Print rendered training log for a job
-  runs        Diff two jobs' provenance, compare a recipe's two newest runs, and resolve `run://<recipe>/<run>` handles
+  runs        Compare a recipe's two newest runs and resolve `run://<recipe>/<run>` handles. Two runs by job id: `blut compare`
   lineage     Query the lineage index: per-job view, reproducibility trace, reindex
   ledger      The append-only run ledger (ADR 0154): list, promote, collect, verify
   hpo         Hyperparameter optimization: adaptive search over a recipe (v0.20)
   catalog     The cookbook catalog (ADR 0111), read only: the stages and recipes the loaded cookbooks offer, with their arg schemas, which `blut-sdk` validates a plan against. Not `blut cookbook` (install cookbooks) or `blut dataset catalog` (datasets)
   study       Multi-objective studies (ADR 0109): run trials through the ordinary HPO path and report the Pareto front instead of a single winner
   dag         Render a job's DAG: per-node status + edges (the graph backend, v0.20)
-  compare     Compare two runs: provenance + a final-metric panel + GPU saturation (reads the queryable metric store). `blut compare <jobA> <jobB>`
-  results     One run's results from the metric store (ADR 0156 A3): best val_r + trajectory + per-band PRD + ckpt path. `blut results <job> [--json]` — replaces grepping BLUT_METRIC out of raw logs + `ls -t`-hunting a CSV
+  compare     Compare two runs by job id: launch provenance, outcomes, final metrics with deltas, GPU saturation
+  results     One run's results from the metric store (ADR 0156 A3): the best value and trajectory of one metric, and the output sidecar path
   errors      Error-domain catalog + per-job failure breakdown (ADR 0072 A4)
   checks      Data-quality checks (ADR 0091): report a run's guardrail breaches
   connectors  Ecosystem connectors (ADR 0112): list the registered connector stages + their typed I/O kinds, and validate the registry

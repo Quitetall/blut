@@ -566,7 +566,14 @@ to the recipe name for legacy/default runs), and `blut runs resolve` turns a
 compare|resolve` and the handle was `experiment://`: the old verbs are hidden
 aliases that print one deprecation line until 0.5, and `experiment://` handles
 resolve on read forever; `exp` itself means champion/challenger experiments
-only. Governed `blut model promote`
+only. `blut compare <jobA> <jobB>` is the one comparison of two runs by job id:
+launch provenance, outcomes, final metrics with deltas and GPU saturation.
+`blut runs diff` is its hidden alias until 0.5 (one deprecation line on
+stderr). `blut results` and `blut hpo run` take `--metric`, else the recipe's
+declared primary metric (`Cookbook::primary_metric`), and fail when there is
+neither. [docs/CLI.md](docs/CLI.md) says which of the similar commands to use
+(`compare`, `runs compare`, `exp verdict`, `ledger compare`; `hpo`, `study`,
+`exp arm sweep`). Governed `blut model promote`
 processes run asynchronously under `--gate-timeout` (default five minutes).
 `recipe run`, resumable recipe markers, HPO, declarative TOML, JSON PlanSpecs,
 frozen registry PlanSpecs, and Starlark build/stage args resolve these URIs
@@ -1187,6 +1194,7 @@ of it may change (docs/EXPERIMENTS.md). Each package adds to its own subsection.
 | `blut::exp::fingerprint::arm_fingerprint` | The fingerprint of a config, without its seed and run name |
 | `blut::exp::marker::{write_trial_marker, read_trial_marker}` | `<job>/trial.json` |
 | `Cookbook::{eval_suites, metric_defs, experiment_hints}` | Defaulted methods with which a cookbook offers suites, describes metrics and says which stage makes the model. `Catalog::{suite, metric_def, experiment_hints}` look them up |
+| `Cookbook::primary_metric`, `Catalog::{primary_metric, metric_maximizes}` (POL-compare) | A defaulted method with which a cookbook names a recipe's primary metric. `blut results` and `blut hpo run` use it when `--metric` is not given, and take the metric's direction from `metric_defs`. The engine names no metric of its own |
 | `framework::{lru_prune_protected, PruneReport}` | A cache prune that keeps the given artifacts |
 | `framework::track::{MetricSink, Fed}`, `StageContext::track`, `ExecCtx::with_run_env` | Where a stage's output lines go, and the variables the engine sets for its processes. Inert for now |
 | `LineageDb::{open_read_only_at, metric_series_node}`, `framework::lineage::fold_metrics_at`, `model_registry::open_read_only`, `SnapshotOptions::without_history_ingest` | Reads that create and change nothing |

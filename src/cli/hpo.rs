@@ -40,13 +40,15 @@ pub(super) enum HpoCommand {
         /// --objectives, normally supplied by `blut study run`).
         #[arg(long, default_value = "asha")]
         algo: String,
-        /// Objective metric — a dotted key read from each trial's StageStep
-        /// payload (e.g. `val_r`).
-        #[arg(long, default_value = "val_r")]
-        metric: String,
-        /// Optimization direction.
-        #[arg(long, default_value = "max", value_parser = ["max", "min"])]
-        mode: String,
+        /// Objective metric: a dotted key read from each trial's StageStep
+        /// payload (e.g. `eval.loss`). Defaults to the primary metric the
+        /// recipe's cookbook declares; required when it declares none.
+        #[arg(long)]
+        metric: Option<String>,
+        /// Optimization direction. Defaults to the direction the cookbook
+        /// declares for the metric, else `max`.
+        #[arg(long, value_parser = ["max", "min"])]
+        mode: Option<String>,
         /// Declared objectives as JSON (`[{"name","metric","direction"}, …]`),
         /// required by `--algo surrogate`. This is how `blut study run` hands a
         /// multi-objective contract through the ONE launch path rather than
@@ -116,6 +118,34 @@ pub(super) enum HpoCommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+}
+
+/// The objective of an HPO run: `--metric`, else the primary metric the
+/// recipe's cookbook declares; `--mode`, else the direction the cookbook
+/// declares for that metric, else `max`. The engine names no metric of its
+/// own, so a recipe that declares none needs `--metric`.
+pub(super) fn hpo_objective(
+    reg: &crate::framework::Catalog,
+    recipe: &str,
+    metric: Option<String>,
+    mode: Option<String>,
+) -> Result<(String, String)> {
+    let metric = metric
+        .or_else(|| reg.primary_metric(recipe))
+        .ok_or_else(|| {
+            anyhow!(
+                "{}",
+                super::runs::no_metric_message("blut hpo run", Some(recipe), &[])
+            )
+        })?;
+    let mode = mode.unwrap_or_else(|| {
+        match reg.metric_maximizes(&metric) {
+            Some(false) => "min",
+            _ => "max",
+        }
+        .to_string()
+    });
+    Ok((metric, mode))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -538,6 +568,7 @@ pub(super) async fn run_hpo(
     // `study run` comes through here too.
     crate::config::launcher::check_launcher_placeable(launch_target, "`hpo` and `study` trials")
         .map_err(|e| anyhow!("{e}"))?;
+    let (metric, mode) = hpo_objective(reg, &name, metric, mode)?;
     let tenant = crate::tenant::Tenant::parse(&tenant)
         .ok_or_else(|| anyhow!("invalid --tenant '{tenant}'"))?;
     // The marker records the UNION of every dataset any trial can reach: the
