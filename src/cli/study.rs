@@ -57,6 +57,10 @@ pub(super) enum StudyCommand {
         /// The study spec whose objectives are read back.
         #[arg(long)]
         spec: String,
+        /// Also print the report as JSON, with the job and the file it was
+        /// written to.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -100,10 +104,10 @@ fn algo_for(sampler: &str) -> Result<&'static str> {
 
 pub(super) async fn run_study(reg: &crate::framework::Catalog, cmd: StudyCommand) -> Result<()> {
     match cmd {
-        StudyCommand::Report { job, spec } => {
+        StudyCommand::Report { job, spec, json } => {
             let spec = load_spec(&spec)?;
             let (job_id, manifest) = super::hpo::resolve_hpo_job(job)?;
-            emit_report(&spec, &job_id, &manifest)
+            emit_report(&spec, &job_id, &manifest, json)
         }
         StudyCommand::Run {
             spec,
@@ -187,7 +191,7 @@ pub(super) async fn run_study(reg: &crate::framework::Catalog, cmd: StudyCommand
             let job_id = outcome?.ok_or_else(|| anyhow!("study run produced no job id"))?;
 
             let (_, manifest) = super::hpo::resolve_hpo_job(Some(job_id.clone()))?;
-            emit_report(&spec, &job_id, &manifest)
+            emit_report(&spec, &job_id, &manifest, false)
         }
     }
 }
@@ -203,6 +207,7 @@ fn emit_report(
     spec: &StudySpec,
     job_id: &str,
     manifest: &crate::hpo::results::HpoManifest,
+    json: bool,
 ) -> Result<()> {
     let lines = crate::jobs::read_status_lines(job_id)
         .with_context(|| format!("read status stream for {job_id}"))?;
@@ -246,6 +251,12 @@ fn emit_report(
              produced a complete measurement."
         );
     }
+    if json {
+        super::json_out::emit(
+            "blut.study-report/v1",
+            serde_json::json!({ "job_id": job_id, "path": path, "report": report }),
+        )?;
+    }
     Ok(())
 }
 
@@ -286,7 +297,7 @@ mod tests {
             Cli::try_parse_from(["blut", "study", "report", "--spec", "s.toml"]).expect("parse");
         match cli.command {
             Some(Command::Study {
-                cmd: StudyCommand::Report { job, spec },
+                cmd: StudyCommand::Report { job, spec, .. },
             }) => {
                 assert_eq!(spec, "s.toml");
                 assert!(job.is_none(), "omitted job means the most recent");

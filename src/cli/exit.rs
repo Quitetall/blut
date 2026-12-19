@@ -38,6 +38,12 @@ impl CliExit {
     pub fn code(&self) -> i32 {
         self.code
     }
+
+    /// The error it wraps. [`source`](std::error::Error::source) skips it,
+    /// so a walk of the chain does not see that error itself.
+    pub(crate) fn inner(&self) -> &anyhow::Error {
+        &self.source
+    }
 }
 
 impl fmt::Display for CliExit {

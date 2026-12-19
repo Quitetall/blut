@@ -21,6 +21,9 @@ pub(super) enum RecipeCommand {
     Show {
         /// Recipe name (as listed by `recipe list`).
         name: String,
+        /// Print the recipe as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// DECLARATIVE recipes (G/C3): compile a `.toml` recipe (a named chain
     /// of stages-by-name + args) into a runtime-kind-checked plan and render
@@ -80,6 +83,10 @@ pub(super) enum RecipeCommand {
         launcher: String,
         #[command(flatten)]
         mesh: super::mesh_launch::MeshArgs,
+        /// With `--run`, print the job id and its final state as JSON, on the
+        /// last line of stdout.
+        #[arg(long, requires = "run")]
+        json: bool,
     },
     /// Execute a recipe, or a config-driven sweep over it.
     Run {
@@ -167,6 +174,10 @@ pub(super) enum RecipeCommand {
         intent: crate::run_ledger::Intent,
         #[command(flatten)]
         mesh: super::mesh_launch::MeshArgs,
+        /// Print the job id and its final state as JSON, on the last line of
+        /// stdout. Not with `--dry-run`, a sweep or `--launcher k8s`.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -188,6 +199,18 @@ pub(super) fn lookup_recipe(
 }
 
 pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeCommand) -> Result<()> {
+    let json = matches!(
+        cmd,
+        RecipeCommand::Run { json: true, .. } | RecipeCommand::Declare { json: true, .. }
+    );
+    super::json_out::finish(json, run_recipe_cmd(reg, cmd).await)
+}
+
+/// [`run_recipe`]: `Some(job)` when it ran a job to its end.
+async fn run_recipe_cmd(
+    reg: &crate::framework::Catalog,
+    cmd: RecipeCommand,
+) -> Result<Option<String>> {
     match cmd {
         RecipeCommand::List { json } => {
             // Sort by (category label, name) so the catalog reads
@@ -239,11 +262,11 @@ pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeComma
                     })
                 }));
                 emit_json(&arr)?;
-                return Ok(());
+                return Ok(None);
             }
             if sorted.is_empty() && installed.is_empty() {
                 println!("(no recipes registered in this binary)");
-                return Ok(());
+                return Ok(None);
             }
             println!(
                 "{:<32} {:<16} {:<12} {:<24} → output",
@@ -275,7 +298,11 @@ pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeComma
                 );
             }
         }
-        RecipeCommand::Show { name } => {
+        RecipeCommand::Show { name, json } => {
+            if json {
+                show_json(reg, &name)?;
+                return Ok(None);
+            }
             if let Some(spec) = super::cookbook::manifest_recipe(reg, &name)? {
                 let (cookbook, _) = name.rsplit_once('.').unwrap_or((&name, ""));
                 println!("name        : {name}");
@@ -287,7 +314,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeComma
                     serde_json::to_string_pretty(&spec)
                         .unwrap_or_else(|e| format!("(serialize error: {e})"))
                 );
-                return Ok(());
+                return Ok(None);
             }
             let r = lookup_recipe(reg, &name)?;
             println!("name        : {}", r.name);
@@ -321,10 +348,14 @@ pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeComma
             experiment,
             launcher,
             mesh: mesh_args,
+            json,
         } => {
             let declare_target: crate::config::launcher::LaunchTarget = launcher
                 .parse()
                 .map_err(|e| anyhow!("invalid --launcher {launcher:?}: {e}"))?;
+            if json && declare_target == crate::config::launcher::LaunchTarget::K8s {
+                return Err(super::json_out::refuse("`--launcher k8s`"));
+            }
             // Before the arm below, which sends other launchers to `recipe
             // run`. p2p and cloud are placed here.
             super::mesh_launch::refuse_stray(&mesh_args, declare_target)?;
@@ -383,7 +414,8 @@ pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeComma
                             experiment: experiment.is_some(),
                         },
                     )
-                    .await;
+                    .await
+                    .map(|()| None);
                 }
                 other => {
                     return Err(anyhow!(
@@ -448,9 +480,14 @@ pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeComma
                         // run`. No RecipeMarker (declared recipes don't resume
                         // by registry name); `Local` placement (clusters target
                         // registry recipes only).
-                        println!(
+                        let compiled = format!(
                             "✓ '{name}' compiles + kind-checks ({n} ingredient(s)); launching…"
                         );
+                        if json {
+                            eprintln!("{compiled}");
+                        } else {
+                            println!("{compiled}");
+                        }
                         let mesh = if launch_target == crate::config::launcher::LaunchTarget::P2P {
                             Some(
                                 super::mesh_launch::join(&mesh_args, "`recipe declare --run`")
@@ -483,7 +520,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeComma
                         if let Some(mesh) = mesh {
                             mesh.close().await;
                         }
-                        launched?;
+                        return launched.map(Some);
                     } else {
                         // Render-only (default): print the runnable DAG, no exec.
                         print!("{}", plan.render_ascii().map_err(|e| anyhow!("{e}"))?);
@@ -509,7 +546,24 @@ pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeComma
             experiment,
             intent,
             mesh: mesh_args,
+            json,
         } => {
+            if json {
+                let config_mode = config_dir.is_some()
+                    || config_name.is_some()
+                    || config_key.is_some()
+                    || !set.is_empty()
+                    || !sweep.is_empty();
+                if dry_run {
+                    return Err(super::json_out::refuse("`--dry-run`"));
+                }
+                if config_mode {
+                    return Err(super::json_out::refuse("config mode (a sweep)"));
+                }
+                if launcher == "k8s" {
+                    return Err(super::json_out::refuse("`--launcher k8s`"));
+                }
+            }
             // A recipe of an installed cookbook is a PlanSpec: it launches
             // through the function `blut plan run` uses. It takes no
             // arguments, so a flag that would not reach it is refused.
@@ -553,6 +607,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeComma
                         dry_run,
                         launch: super::launch_options::LaunchFlags::default(),
                         intent,
+                        json,
                     },
                 )
                 .await;
@@ -604,7 +659,8 @@ pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeComma
                     },
                     intent,
                 )
-                .await;
+                .await
+                .map(|()| None);
             }
             // M2.1: fail before compilation or job-dir creation when the tenant
             // is unknown to the active quota policy. With no config, only the
@@ -626,7 +682,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeComma
             } else {
                 None
             };
-            let outcome: Result<()> = async {
+            let outcome: Result<Option<String>> = async {
                 if config_mode {
                     if args != "{}" {
                         eprintln!(
@@ -651,6 +707,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeComma
                         intent,
                     )
                     .await?;
+                    Ok(None)
                 } else {
                     let raw: serde_json::Value = serde_json::from_str(&args)
                         .with_context(|| format!("parse --args as JSON: {args}"))?;
@@ -671,7 +728,7 @@ pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeComma
                         let def = lookup_recipe(reg, &name)?;
                         let plan = (def.compile_fn)(raw.clone()).map_err(|e| anyhow!("{e}"))?;
                         println!("{}", dry_run_footprint(&name, &plan)?.1);
-                        return Ok(());
+                        return Ok(None);
                     }
                     run_one_recipe(
                         reg,
@@ -687,19 +744,53 @@ pub(super) async fn run_recipe(reg: &crate::framework::Catalog, cmd: RecipeComma
                         experiment,
                         intent,
                     )
-                    .await?;
+                    .await
+                    .map(Some)
                 }
-                Ok(())
             }
             .await;
             if let Some(mesh) = mesh {
                 mesh.close().await;
             }
-            outcome?;
+            return outcome;
         }
     }
-    Ok(())
+    Ok(None)
 }
+
+/// `recipe show --json`: schema `blut.recipe/v1`. A recipe of an installed
+/// cookbook has its `cookbook` and `plan_spec`; a compiled-in one its
+/// `backend`, kinds, `description` and `args_schema`.
+fn show_json(reg: &crate::framework::Catalog, name: &str) -> Result<()> {
+    if let Some(spec) = super::cookbook::manifest_recipe(reg, name)? {
+        let (cookbook, _) = name.rsplit_once('.').unwrap_or((name, ""));
+        return super::json_out::emit(
+            RECIPE_SCHEMA,
+            serde_json::json!({
+                "name": name,
+                "category": "cookbook",
+                "cookbook": cookbook,
+                "plan_spec": spec,
+            }),
+        );
+    }
+    let r = lookup_recipe(reg, name)?;
+    super::json_out::emit(
+        RECIPE_SCHEMA,
+        serde_json::json!({
+            "name": r.name,
+            "category": r.category.label(),
+            "backend": r.backend_id,
+            "input_kinds": r.input_kinds,
+            "output_kind": r.output_kind,
+            "description": r.description,
+            "args_schema": (r.args_schema_fn)(),
+        }),
+    )
+}
+
+/// The schema tag of `recipe show --json`.
+const RECIPE_SCHEMA: &str = "blut.recipe/v1";
 
 /// The RAM footprint `recipe run --dry-run` reports, and its report line. It is
 /// the footprint launch admission bills before auto-tuning
@@ -1469,7 +1560,12 @@ impl PreparedRecipeLaunch {
                 if let Err(index_error) = crate::lineage_db::ingest_job(&job_id, &name, outcome) {
                     tracing::debug!("lineage index ({outcome}) {job_id}: {index_error}");
                 }
-                let error = anyhow::Error::from(error).context("plan execution failed");
+                // Carries the job and its state, for a `--json` run result.
+                let error = anyhow::Error::new(super::json_out::LaunchEnded {
+                    job_id: job_id.clone(),
+                    state,
+                    source: error,
+                });
                 write_run_summary(&job_id, &job_dir, RunOutcome::Failed { error: &error });
                 Err(error)
             }
@@ -2762,6 +2858,7 @@ mod recipe_declare_flag_tests {
                         experiment: _,
                         launcher: _,
                         mesh: _,
+                        json: _,
                     },
             }) => (file, run, shared_cache, no_cache, sync_io),
             other => panic!("expected recipe declare, got {other:?}"),

@@ -27,7 +27,11 @@ pub(super) enum PartitionCommand {
         partitions: Option<String>,
     },
     /// List all defined partition sets.
-    List,
+    List {
+        /// Print them as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Per-cell lineage-derived status matrix for a set.
     Status {
         recipe: String,
@@ -331,8 +335,18 @@ pub(super) async fn run_partition(
                 path.display()
             );
         }
-        PartitionCommand::List => {
+        PartitionCommand::List { json } => {
             let sets = PartitionSet::list().map_err(|e| anyhow!("{e}"))?;
+            if json {
+                let sets: Vec<_> = sets
+                    .iter()
+                    .map(|(recipe, name)| serde_json::json!({ "recipe": recipe, "name": name }))
+                    .collect();
+                return super::json_out::emit(
+                    "blut.partitions/v1",
+                    serde_json::json!({ "sets": sets }),
+                );
+            }
             if sets.is_empty() {
                 println!("(no partition sets defined)");
             }

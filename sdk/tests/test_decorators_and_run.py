@@ -194,41 +194,88 @@ def test_the_temp_plan_file_does_not_outlive_the_call(tmp_path):
     assert not pathlib.Path(captured.read_text().strip()).exists()
 
 
-def test_submit_without_a_job_id_in_the_output_is_an_error(tmp_path):
+def _fake_blut(tmp_path, body: str):
+    fake = tmp_path / "blut"
+    fake.write_text("#!/bin/sh\n" + body)
+    fake.chmod(0o755)
+    return str(fake)
+
+
+_JOB = "20260619-082149-230733595"
+_DONE = json.dumps({"schema": "blut.run-result/v1", "job_id": _JOB, "state": "done"})
+
+
+def test_submit_without_a_run_result_is_an_error(tmp_path):
     # Launching and then being unable to monitor is worse than a clean failure:
     # the job is running and the caller has no handle to it.
-    fake = tmp_path / "blut"
-    fake.write_text("#!/bin/sh\necho 'launched, good luck'\nexit 0\n")
-    fake.chmod(0o755)
-    with pytest.raises(RunError, match="no job id"):
-        Run(_spec(), blut=str(fake)).submit()
+    fake = _fake_blut(tmp_path, "echo 'launched, good luck'\nexit 0\n")
+    with pytest.raises(RunError, match="no run result"):
+        Run(_spec(), blut=fake).submit()
 
 
-def test_submit_extracts_the_job_id(tmp_path):
-    fake = tmp_path / "blut"
-    fake.write_text("#!/bin/sh\necho 'started job 20260619-082149-230733595'\nexit 0\n")
-    fake.chmod(0o755)
-    run = Run(_spec(), blut=str(fake))
-    assert run.submit() == "20260619-082149-230733595"
-
-
-def test_status_reads_the_job_row(tmp_path):
-    rows = json.dumps([{"id": "20260619-082149-230733595", "state": "done", "final_loss": 1.5}])
-    fake = tmp_path / "blut"
-    fake.write_text(
-        "#!/bin/sh\n"
-        "if [ \"$1\" = jobs ]; then\n"
-        f"  echo '{rows}'\n"
-        "else\n"
-        "  echo 'started job 20260619-082149-230733595'\n"
-        "fi\n"
-        "exit 0\n"
+def test_submit_reads_the_job_id_from_the_last_line_of_its_json(tmp_path):
+    argv = tmp_path / "argv.txt"
+    # A stage may print before the run result, even a job-id-shaped string.
+    fake = _fake_blut(
+        tmp_path,
+        f'echo "$@" > {argv}\n'
+        "echo 'stage says 20991231-235959-000000001'\n"
+        f"echo '{_DONE}'\n"
+        "exit 0\n",
     )
-    fake.chmod(0o755)
-    run = Run(_spec(), blut=str(fake))
+    run = Run(_spec(), blut=fake)
+    assert run.submit() == _JOB
+    assert "--json" in argv.read_text().split()
+
+
+def test_a_failed_run_raises_but_keeps_its_job(tmp_path):
+    failed = json.dumps(
+        {"schema": "blut.run-result/v1", "job_id": _JOB, "state": "failed", "error": "boom"}
+    )
+    fake = _fake_blut(tmp_path, f"echo '{failed}'\necho 'boom' >&2\nexit 1\n")
+    run = Run(_spec(), blut=fake)
+    with pytest.raises(RunError, match=f"job {_JOB} \\(failed\\)"):
+        run.submit()
+    assert run.job_id == _JOB
+
+
+def test_status_reads_the_job_from_jobs_id(tmp_path):
+    row = json.dumps({"schema": "blut.job/v1", "id": _JOB, "state": "done", "final_loss": 1.5})
+    argv = tmp_path / "argv.txt"
+    fake = _fake_blut(
+        tmp_path,
+        'if [ "$1" = jobs ]; then\n'
+        f'  echo "$@" > {argv}\n'
+        f"  echo '{row}'\n"
+        "else\n"
+        f"  echo '{_DONE}'\n"
+        "fi\n"
+        "exit 0\n",
+    )
+    run = Run(_spec(), blut=fake)
     run.submit()
     state = run.status()
     assert state.state == "done" and state.finished and state.final_loss == 1.5
+    assert argv.read_text().split() == ["jobs", "--id", _JOB, "--json"]
+
+
+def test_a_shell_job_has_no_training_fields(tmp_path):
+    row = json.dumps({"schema": "blut.job/v1", "id": _JOB, "state": "paused"})
+    fake = _fake_blut(tmp_path, f"echo '{row}'\nexit 0\n")
+    run = Run(_spec(), blut=fake)
+    run.job_id = _JOB
+    state = run.status()
+    assert state.final_loss is None and state.last_step is None
+    # A paused job is not over.
+    assert not state.finished
+
+
+def test_status_refuses_another_schema(tmp_path):
+    fake = _fake_blut(tmp_path, f"echo '[{{\"id\": \"{_JOB}\", \"state\": \"done\"}}]'\nexit 0\n")
+    run = Run(_spec(), blut=fake)
+    run.job_id = _JOB
+    with pytest.raises(RunError, match="not 'blut.job/v1'"):
+        run.status()
 
 
 def test_events_tolerates_a_partial_trailing_line(tmp_path, monkeypatch):

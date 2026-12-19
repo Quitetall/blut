@@ -47,7 +47,10 @@ struct Cli {
 enum Command {
     /// List training jobs (running + completed).
     Jobs {
-        /// Emit the job list as a JSON array (for scripts/agents).
+        /// Only this job (id or unique prefix).
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// Print the jobs as JSON (for scripts and agents).
         #[arg(long)]
         json: bool,
     },
@@ -452,6 +455,9 @@ enum PlanCommand {
         /// Recipe args as inline JSON. Defaults to `{}`, as for `recipe run`.
         #[arg(long, default_value = "{}")]
         args: String,
+        /// Print the plan graph as JSON instead of the ASCII render.
+        #[arg(long)]
+        json: bool,
     },
     /// Typecheck a `.json` PlanSpec against the compiled-in stages WITHOUT
     /// publishing it. Runs exactly the check `plan publish` runs — schema
@@ -523,6 +529,10 @@ enum PlanCommand {
             value_parser = crate::run_record::parse_intent
         )]
         intent: crate::run_ledger::Intent,
+        /// Print the job id and its final state as JSON, on the last line of
+        /// stdout. Not with `--dry-run`.
+        #[arg(long)]
+        json: bool,
     },
     // ADR 0085.
     /// Publish a `.json` PlanSpec to the deployment registry:
@@ -564,6 +574,9 @@ enum PlanCommand {
         pointer: String,
         #[arg(long, default_value = "default")]
         tenant: String,
+        /// Print the trail as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -677,7 +690,11 @@ enum ModelCommand {
 #[derive(Subcommand, Debug)]
 enum CacheCommand {
     /// Show the global cache path + current size.
-    Show,
+    Show {
+        /// Print them as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// LRU-prune the global cache to fit under `max_gb` (or the
     /// `BLUT_CACHE_MAX_GB` env var, or 50 GiB by default), and delete
     /// mid-stage checkpoint slots nothing has used for
@@ -770,7 +787,11 @@ enum FootprintCommand {
 #[derive(Subcommand, Debug)]
 enum ScheduleCommand {
     /// List installed blut recipe timers.
-    List,
+    List {
+        /// Print them as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Install (or replace) a timer that runs a recipe on a schedule.
     ///
     /// The unit runs `recipe run` with the flags given here, from the current
@@ -839,7 +860,11 @@ enum ArtifactCommand {
 #[derive(Subcommand, Debug)]
 enum DatasetIngestCommand {
     /// List registered datasets, newest first.
-    List,
+    List {
+        /// Print them as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Register a source file under a name.
     Add {
         /// Registry name (must match [A-Za-z0-9_.-]+).
@@ -924,7 +949,11 @@ enum DatasetCommand {
 #[derive(Subcommand, Debug)]
 enum PolicyCommand {
     /// Print the current policy (TOML).
-    Show,
+    Show {
+        /// Print it as JSON, with the file it was loaded from.
+        #[arg(long)]
+        json: bool,
+    },
     /// Set enabled=true and write the policy file. Prints a
     /// suggested cron line on success.
     Enable,
@@ -1479,7 +1508,7 @@ async fn run_parsed(
         None => Cli::parse(),
     };
     let result = match cli.command {
-        Some(Command::Jobs { json }) => run_jobs(json),
+        Some(Command::Jobs { id, json }) => run_jobs(id.as_deref(), json),
         Some(Command::Cancel { id, grace }) => run_cancel(&id, grace).await,
         Some(Command::Log { id, tail, json }) => run_log(&id, tail, json),
         Some(Command::Runs { cmd }) => run_runs_cmd(cmd),
@@ -2077,7 +2106,7 @@ mod registry_completion_cli_tests {
             ingest.command,
             Some(Command::Dataset {
                 cmd: DatasetCommand::Ingest {
-                    cmd: DatasetIngestCommand::List
+                    cmd: DatasetIngestCommand::List { json: false }
                 }
             })
         ));
@@ -2864,11 +2893,20 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
                 }
             }
         }
-        PlanCommand::Inspect { name, args } => {
+        PlanCommand::Inspect { name, args, json } => {
             let r = recipe::lookup_recipe(reg, &name)?;
             let raw: serde_json::Value = serde_json::from_str(&args)
                 .with_context(|| format!("parse --args as JSON: {args}"))?;
             let plan = (r.compile_fn)(raw).map_err(|e| anyhow!("recipe compile: {e}"))?;
+            if json {
+                let graph = plan
+                    .graph_structure()
+                    .map_err(|e| anyhow!("plan graph: {e}"))?;
+                return json_out::emit(
+                    "blut.plan-graph/v1",
+                    serde_json::json!({ "recipe": name, "graph": graph }),
+                );
+            }
             let rendered = plan
                 .render_ascii()
                 .map_err(|e| anyhow!("render plan: {e}"))?;
@@ -2938,25 +2976,31 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
             dry_run,
             launch,
             intent,
+            json,
         } => {
-            let text = std::fs::read_to_string(&spec)
-                .with_context(|| format!("read PlanSpec {}", spec.display()))?;
-            // Cookbook nodes are lowered for the launch first, so the lowered
-            // plan is what is checked, launched and kept for `plan resume`.
-            cookbook::launch_plan_text(
-                reg,
-                text,
-                cookbook::SpecLaunch {
-                    shared_cache,
-                    no_cache,
-                    sync_io,
-                    tenant,
-                    dry_run,
-                    launch,
-                    intent,
-                },
-            )
-            .await
+            let launched = async {
+                let text = std::fs::read_to_string(&spec)
+                    .with_context(|| format!("read PlanSpec {}", spec.display()))?;
+                // Cookbook nodes are lowered for the launch first, so the lowered
+                // plan is what is checked, launched and kept for `plan resume`.
+                cookbook::launch_plan_text(
+                    reg,
+                    text,
+                    cookbook::SpecLaunch {
+                        shared_cache,
+                        no_cache,
+                        sync_io,
+                        tenant,
+                        dry_run,
+                        launch,
+                        intent,
+                        json,
+                    },
+                )
+                .await
+            }
+            .await;
+            json_out::finish(json, launched)
         }
         PlanCommand::Publish { spec, tenant } => {
             let tenant = parse_plan_tenant(&tenant)?;
@@ -3006,13 +3050,37 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
             println!("rolled back registry://plan@{name} → {prev}");
             Ok(())
         }
-        PlanCommand::History { pointer, tenant } => {
+        PlanCommand::History {
+            pointer,
+            tenant,
+            json,
+        } => {
             let tenant = parse_plan_tenant(&tenant)?;
             let name = crate::registry_db::parse_pointer_uri(&pointer)
                 .ok_or_else(|| anyhow!("not a `registry://plan@<name>` URI: {pointer}"))?;
             let conn = crate::registry_db::open().map_err(|e| anyhow!("{e}"))?;
             let hist = crate::registry_db::history_moves(&conn, &tenant, name)
                 .map_err(|e| anyhow!("{e}"))?;
+            if json {
+                let moves: Vec<_> = hist
+                    .iter()
+                    .map(|(h, kind)| {
+                        serde_json::json!({
+                            "moved_at": h.moved_at,
+                            "plan_fingerprint": h.plan_fingerprint,
+                            "kind": kind.as_str(),
+                        })
+                    })
+                    .collect();
+                return json_out::emit(
+                    "blut.plan-history/v1",
+                    serde_json::json!({
+                        "pointer": format!("registry://plan@{name}"),
+                        "tenant": tenant.to_string(),
+                        "moves": moves,
+                    }),
+                );
+            }
             if hist.is_empty() {
                 println!("no history for registry://plan@{name} (tenant {tenant})");
             }
@@ -3368,7 +3436,22 @@ fn run_cache_cmd(cmd: CacheCommand) -> Result<()> {
     let global = CacheHandle::default_global_path()
         .ok_or_else(|| anyhow!("could not determine global cache path"))?;
     match cmd {
-        CacheCommand::Show => {
+        CacheCommand::Show { json: true } => {
+            let size = if global.exists() {
+                Some(dir_size_bytes(&global)?)
+            } else {
+                None
+            };
+            json_out::emit(
+                "blut.cache/v1",
+                json_out::without_nulls(serde_json::json!({
+                    "path": global,
+                    "exists": size.is_some(),
+                    "size_bytes": size,
+                })),
+            )
+        }
+        CacheCommand::Show { json: false } => {
             println!("global cache: {}", global.display());
             if !global.exists() {
                 println!("(not created yet)");
@@ -3588,8 +3671,14 @@ fn inspect_target(recs: &[crate::framework::lineage::ArtifactRecord]) -> Inspect
 fn run_schedule_cmd(reg: &crate::framework::Catalog, cmd: ScheduleCommand) -> Result<()> {
     use crate::schedule;
     match cmd {
-        ScheduleCommand::List => {
+        ScheduleCommand::List { json } => {
             let recipes = schedule::list().map_err(|e| anyhow!("{e}"))?;
+            if json {
+                return json_out::emit(
+                    "blut.schedules/v1",
+                    serde_json::json!({ "recipes": recipes }),
+                );
+            }
             if recipes.is_empty() {
                 println!("no blut schedules installed.");
             } else {
@@ -3836,7 +3925,14 @@ fn run_policy(cmd: PolicyCommand) -> Result<()> {
         );
     }
     match cmd {
-        PolicyCommand::Show => {
+        PolicyCommand::Show { json: true } => {
+            let p = policy::load().context("load policy")?;
+            json_out::emit(
+                "blut.policy/v1",
+                serde_json::json!({ "path": path, "policy": p }),
+            )?;
+        }
+        PolicyCommand::Show { json: false } => {
             let p = policy::load().context("load policy")?;
             print!(
                 "{}",
@@ -3888,8 +3984,11 @@ fn run_dataset_ingest(cmd: DatasetIngestCommand) -> Result<()> {
     use crate::datasets_db;
     let conn = datasets_db::open()?;
     match cmd {
-        DatasetIngestCommand::List => {
+        DatasetIngestCommand::List { json } => {
             let rows = datasets_db::list(&conn)?;
+            if json {
+                return json_out::emit("blut.datasets/v1", serde_json::json!({ "datasets": rows }));
+            }
             if rows.is_empty() {
                 println!("no datasets registered.");
                 return Ok(());
@@ -4127,6 +4226,7 @@ use stale::*;
 mod cookbook;
 mod exit;
 mod exp;
+mod json_out;
 mod model;
 pub use exit::{CliExit, exit_code_of};
 #[allow(unused_imports)] // read by EX-driver, SA-preflight
@@ -4258,3 +4358,5 @@ mod pol_compare_tests;
 mod pol_discover_tests;
 
 mod discover;
+#[cfg(test)]
+mod pol_json_tests;
