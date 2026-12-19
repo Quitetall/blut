@@ -2797,6 +2797,13 @@ impl HostAsk {
                 self.withdraw().await;
                 Err(NodeFailure::Other(message))
             }
+            // Withdrawn from outside (superseded, #233): the node, and with
+            // it the plan, ends cancelled rather than failed.
+            HostVerdict::Cancel(message) => {
+                self.withdraw().await;
+                tracing::info!("{} cancelled: {message}", self.base.job_id);
+                Err(NodeFailure::Cancelled)
+            }
             HostVerdict::Hold(holds) => {
                 if !self.held_emitted || hold_identity(&holds) != hold_identity(&self.last_holds) {
                     env.status.emit(StageEvent::StageHeld {
@@ -9563,6 +9570,9 @@ mod executor_tests_gr143;
 #[cfg(test)]
 #[path = "executor_tests_gr144.rs"]
 mod executor_tests_gr144;
+#[cfg(test)]
+#[path = "executor_tests_pol_ledger.rs"]
+mod executor_tests_pol_ledger;
 #[cfg(test)]
 #[path = "executor_tests_sched.rs"]
 mod executor_tests_sched;

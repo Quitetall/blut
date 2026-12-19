@@ -67,10 +67,7 @@ slots = 2
 # name) -> issue. Such a failure is reported as `known` and does not fail the
 # run; once the defect is fixed the check passes and the entry must go
 # (tools/test_blender.py fails on a known defect that no longer reproduces).
-KNOWN_DEFECTS: dict[tuple[str, str], str] = {
-    ("corrupt", "new events are appended on a line of their own"): "#230",
-    ("disk-full", "a failed entry write leaves no temp file behind"): "#231",
-}
+KNOWN_DEFECTS: dict[tuple[str, str], str] = {}
 
 
 @dataclass
@@ -134,10 +131,7 @@ def record(sc: Scenario, status: str, checks: list, metrics: dict, secs: float, 
 
 # Filed defects that are races: their check fails only when the race is
 # hit, so a pass does not mean the defect is gone. A failure reads `known`.
-RACY_DEFECTS: dict[tuple[str, str], str] = {
-    ("kill9", "no killed job reads running for good with no driver on record (#243)"): "#243",
-    ("kill9-units", "no killed job reads running for good with no driver on record (#243)"): "#243",
-}
+RACY_DEFECTS: dict[tuple[str, str], str] = {}
 
 
 def mark_known(scenario_name: str, checks: list) -> list:

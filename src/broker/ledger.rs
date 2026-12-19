@@ -445,6 +445,15 @@ fn read_entries(dir: &Path) -> Vec<(PathBuf, Entry)> {
 
 /// Write `value` to `path` through a temp file and a rename.
 fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_json_atomic_with(path, value, |tmp, body| std::fs::write(tmp, body))
+}
+
+/// [`write_json_atomic`] with the temp file write explicit (tests fail it).
+fn write_json_atomic_with(
+    path: &Path,
+    value: &impl Serialize,
+    write: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<()> {
     let body = serde_json::to_vec_pretty(value)
         .map_err(|e| TrainError::other(format!("serialize {}: {e}", path.display())))?;
     let tmp = path.with_file_name(format!(
@@ -454,7 +463,12 @@ fn write_json_atomic(path: &Path, value: &impl Serialize) -> Result<()> {
             .unwrap_or_default(),
         std::process::id()
     ));
-    std::fs::write(&tmp, body).map_err(|e| io_error(&tmp, e))?;
+    // A failed write (ENOSPC) leaves a partial temp file: remove it, as a
+    // failed rename does, so nothing leaks into the ledger dirs (#231).
+    write(&tmp, &body).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io_error(&tmp, e)
+    })?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         io_error(path, e)
@@ -511,14 +525,47 @@ pub(crate) fn append_event(dir: &Path, event: serde_json::Value) {
         Ok(line) => line,
         Err(_) => return,
     };
-    let appended = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .and_then(|mut f| writeln!(f, "{line}"));
-    if let Err(e) = appended {
+    if let Err(e) = append_line(&path, &line, |f, bytes| f.write_all(bytes)) {
         tracing::warn!("host ledger: append {}: {e}", path.display());
     }
+}
+
+/// Append `line` and a newline to `path`, creating it, through `write`
+/// (tests fail it), so that the record is a line of its own (#230):
+///
+/// - a file that ends inside a line (a writer killed mid-record) gets a
+///   newline first, so the partial line does not swallow this record;
+/// - the record goes out in one write;
+/// - a write that fails (a full disk) is cut back to the file's length
+///   before it, so it leaves no partial record behind.
+///
+/// The caller holds `ledger.lock`, so no other appender runs in between.
+fn append_line(
+    path: &Path,
+    line: &str,
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    let mut record = String::with_capacity(line.len() + 2);
+    if len > 0 {
+        let mut last = [0u8; 1];
+        file.seek(SeekFrom::Start(len - 1))?;
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            record.push('\n');
+        }
+    }
+    record.push_str(line);
+    record.push('\n');
+    write(&mut file, record.as_bytes()).inspect_err(|_| {
+        let _ = file.set_len(len);
+    })
 }
 
 // ── ledger.lock ────────────────────────────────────────────────────────────
@@ -1198,13 +1245,25 @@ impl Ledger {
             .get_mut(&key)
             .ok_or_else(|| TrainError::other("host ledger: ticket vanished"))?;
         let filed = ticket.entry.waiting(&ticket.json);
-        // A ticket a later generation superseded is withdrawn.
-        if let Some(why) = super::supersede::check(&dir, &filed) {
+        // A ticket a later generation superseded is withdrawn, and its job
+        // ends cancelled: the superseder's `cancel_victims` may not have
+        // reached it yet (#233). The cancel origin goes on record first, so
+        // the job reads as superseded whichever side gets there first.
+        if let Some(superseded) = super::supersede::superseded(&dir, &filed) {
             if let Some(ticket) = tickets.remove(&key) {
                 remove_entry_files(&ticket.json);
             }
-            return Ok(HostVerdict::Refuse(format!(
-                "host ledger: superseded: {why}"
+            let origin = blut_types::sched::CancelOrigin::supersede(superseded.by_job.clone());
+            if let Err(e) = crate::cancel_origin::record(&q.job_id, &origin) {
+                tracing::warn!(
+                    "record that {} supersedes {}: {e}",
+                    superseded.by_job,
+                    q.job_id
+                );
+            }
+            return Ok(HostVerdict::Cancel(format!(
+                "host ledger: superseded: {}",
+                superseded.why
             )));
         }
         let leases: Vec<LeaseView> = scan.leases.iter().map(|(_, e)| e.lease_view()).collect();
@@ -1511,6 +1570,10 @@ impl HostAdmission for Ledger {
         drop(ticket);
     }
 }
+
+#[cfg(test)]
+#[path = "ledger_tests_pol.rs"]
+mod tests_pol;
 
 #[cfg(test)]
 mod tests {
