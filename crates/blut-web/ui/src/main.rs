@@ -8,16 +8,24 @@
 //! keystone premise: one set of Rust structs on both sides of the wire.
 //!
 //! Surfaces (deliberately the TUI's read set + the exec bridge):
-//! * jobs table (auto-refresh) → per-job `status.jsonl` tail + cancel
+//! * jobs table (auto-refresh every 5 s, an explicit empty state) → the
+//!   selected job's live status tail over the SSE endpoint
+//!   (`/api/jobs/{id}/events`) + cancel, which asks first
 //! * a recipe launcher (POST /api/jobs through the rbac exec bridge)
 //! * lineage lookup: artifact hash → provenance graph summary + model card
 //!
-//! Auth: an optional bearer token (the ADR-0095 store) held in memory and
-//! attached to every request; the sidecar's custody posture (shared-tenant,
-//! restricted-excluded) is enforced SERVER-side — this UI holds no policy.
+//! Every failed request, network errors included, is shown, never dropped.
+//!
+//! Auth: an optional bearer token (the ADR-0095 store) typed into the nav
+//! blut-web puts on every page (`src/pages.rs`), held in memory, and applied
+//! when that box changes (Enter or leaving it), not per keystroke. It is attached to every
+//! request; the sidecar's custody posture (shared-tenant, restricted-excluded)
+//! is enforced SERVER-side — this UI holds no policy.
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use wasm_bindgen::{JsCast as _, JsValue};
+use wasm_bindgen_futures::JsFuture;
 
 use blut_types::report::{ModelCard, ProvenanceGraph};
 
@@ -98,24 +106,66 @@ fn console_error_panic_hook_lite() {
     }));
 }
 
+/// A JS exception as text.
+fn js_err(e: JsValue) -> String {
+    e.as_string()
+        .or_else(|| {
+            e.dyn_ref::<web_sys::js_sys::Error>()
+                .map(|e| String::from(e.message()))
+        })
+        .unwrap_or_else(|| format!("{e:?}"))
+}
+
+/// The message line under the nav.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Flash {
+    text: String,
+    error: bool,
+}
+
+impl Flash {
+    fn info(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            error: false,
+        }
+    }
+
+    fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            error: true,
+        }
+    }
+}
+
+/// The nav's token box (`#token`), which blut-web puts on every page.
+fn nav_token_input() -> Option<web_sys::HtmlInputElement> {
+    document()
+        .get_element_by_id("token")
+        .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+}
+
 #[component]
 fn App() -> impl IntoView {
-    let token = RwSignal::new(String::new());
-    let flash = RwSignal::new(String::new());
+    // Whatever is in the nav's box when the app mounts.
+    let token = RwSignal::new(nav_token_input().map(|i| i.value()).unwrap_or_default());
+    let flash = RwSignal::new(Flash::default());
+
+    // Apply the token when the box CHANGES (Enter or leaving it), never on
+    // each keystroke: every apply re-reads the jobs and the status tail.
+    let _apply = window_event_listener(leptos::ev::change, move |ev| {
+        if let Some(input) = ev
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+            && input.id() == "token"
+        {
+            token.set(input.value());
+        }
+    });
 
     view! {
-        <header class="bar">
-            <h1>"BLUT"</h1>
-            <span class="sub">"dashboard — blut-web sidecar (ADR 0083)"</span>
-            <span class="spacer"></span>
-            <input
-                type="password"
-                placeholder="bearer token (optional on loopback)"
-                prop:value=move || token.get()
-                on:input=move |ev| token.set(event_target_value(&ev))
-            />
-        </header>
-        <p class="flash">{move || flash.get()}</p>
+        <p class="flash" class:error=move || flash.get().error>{move || flash.get().text}</p>
         <main>
             <Jobs token=token flash=flash />
             <Launcher token=token flash=flash />
@@ -124,15 +174,112 @@ fn App() -> impl IntoView {
     }
 }
 
+/// `GET /api/jobs`, every failure as text.
+async fn fetch_jobs(token: &str) -> Result<Vec<JobRow>, String> {
+    let res = api_get(token, "/api/jobs")
+        .await
+        .map_err(|e| format!("jobs: network error: {e}"))?;
+    if !res.ok() {
+        return Err(format!("jobs: {}", err_of(res).await));
+    }
+    res.json::<Vec<JobRow>>()
+        .await
+        .map_err(|e| format!("jobs: unreadable response: {e}"))
+}
+
+/// The most status lines the tail keeps.
+const TAIL_KEEP: usize = 200;
+
+/// Server-sent events, parsed from the bytes of a `text/event-stream` body:
+/// each event's `data:` lines, joined. Comments (keep-alives) and other
+/// fields are skipped.
+#[derive(Default)]
+struct SseParser {
+    pending: Vec<u8>,
+    data: Vec<String>,
+}
+
+impl SseParser {
+    /// Feed `bytes`; the events they complete.
+    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.pending.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        while let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
+            let raw: Vec<u8> = self.pending.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&raw);
+            let line = line.trim_end_matches(['\n', '\r']);
+            if line.is_empty() {
+                if !self.data.is_empty() {
+                    out.push(self.data.join("\n"));
+                    self.data.clear();
+                }
+            } else if let Some(data) = line.strip_prefix("data:") {
+                self.data
+                    .push(data.strip_prefix(' ').unwrap_or(data).to_string());
+            }
+        }
+        out
+    }
+}
+
+/// Follow job `id`'s status over `GET /api/jobs/{id}/events` (SSE), appending
+/// each line to `events` (the last [`TAIL_KEEP`]) until the stream ends or
+/// `signal` aborts it. A fetch, not an `EventSource`, because only a fetch
+/// can send the bearer header.
+async fn tail_events(
+    token: &str,
+    id: &str,
+    signal: Option<&web_sys::AbortSignal>,
+    events: RwSignal<Vec<String>>,
+) -> Result<(), String> {
+    let mut req = gloo_net::http::Request::get(&format!("/api/jobs/{id}/events"))
+        .header("Accept", "text/event-stream")
+        .abort_signal(signal);
+    if !token.is_empty() {
+        req = req.header("Authorization", &format!("Bearer {token}"));
+    }
+    let res = req
+        .send()
+        .await
+        .map_err(|e| format!("network error: {e}"))?;
+    if !res.ok() {
+        return Err(err_of(res).await);
+    }
+    let body = res.body().ok_or("the event stream has no body")?;
+    let reader = web_sys::ReadableStreamDefaultReader::new(&body).map_err(js_err)?;
+    let mut parser = SseParser::default();
+    loop {
+        let chunk: web_sys::ReadableStreamReadResult = JsFuture::from(reader.read())
+            .await
+            .map_err(js_err)?
+            .unchecked_into();
+        if chunk.get_done().unwrap_or(true) {
+            return Ok(());
+        }
+        let bytes = web_sys::js_sys::Uint8Array::new(&chunk.get_value()).to_vec();
+        let lines = parser.push(&bytes);
+        if !lines.is_empty() {
+            events.update(|tail| {
+                tail.extend(lines);
+                let excess = tail.len().saturating_sub(TAIL_KEEP);
+                tail.drain(..excess);
+            });
+        }
+    }
+}
+
 #[component]
-fn Jobs(token: RwSignal<String>, flash: RwSignal<String>) -> impl IntoView {
-    let jobs = RwSignal::new(Vec::<JobRow>::new());
+fn Jobs(token: RwSignal<String>, flash: RwSignal<Flash>) -> impl IntoView {
+    // `None` until the first read lands.
+    let jobs = RwSignal::new(Option::<Vec<JobRow>>::None);
+    let jobs_error = RwSignal::new(Option::<String>::None);
     let selected = RwSignal::new(String::new());
     let events = RwSignal::new(Vec::<String>::new());
+    let tail_note = RwSignal::new(String::new());
     let tick = RwSignal::new(0u64);
 
-    // Auto-refresh loop: re-fetch the jobs table every 5s (and immediately
-    // whenever the token changes, since `tick` is only part of the trigger).
+    // Auto-refresh loop: re-read the jobs table every 5 s, and at once when
+    // the token is applied.
     spawn_local(async move {
         loop {
             gloo_timers::future::TimeoutFuture::new(5_000).await;
@@ -143,41 +290,52 @@ fn Jobs(token: RwSignal<String>, flash: RwSignal<String>) -> impl IntoView {
         tick.get();
         let tok = token.get();
         spawn_local(async move {
-            if let Ok(res) = api_get(&tok, "/api/jobs").await {
-                if res.ok() {
-                    if let Ok(list) = res.json::<Vec<JobRow>>().await {
-                        jobs.set(list);
-                    }
-                } else {
-                    flash.set(err_of(res).await);
+            match fetch_jobs(&tok).await {
+                Ok(list) => {
+                    jobs.set(Some(list));
+                    jobs_error.set(None);
                 }
+                Err(e) => jobs_error.set(Some(e)),
             }
         });
     });
 
-    // Selected-job status tail.
-    Effect::new(move |_| {
+    // The selected job's live tail. Selecting another job, or applying a new
+    // token, aborts the old stream before the new one starts.
+    Effect::new(move |previous: Option<Option<web_sys::AbortController>>| {
+        if let Some(Some(old)) = previous {
+            old.abort();
+        }
         let id = selected.get();
         let tok = token.get();
+        events.set(Vec::new());
+        tail_note.set(String::new());
         if id.is_empty() {
-            return;
+            return None;
         }
+        let ctrl = web_sys::AbortController::new().ok();
+        let signal = ctrl.as_ref().map(|c| c.signal());
+        tail_note.set("following…".into());
         spawn_local(async move {
-            let path = format!("/api/jobs/{id}/status?tail=50");
-            if let Ok(res) = api_get(&tok, &path).await
-                && res.ok()
-                && let Ok(v) = res.json::<serde_json::Value>().await
-            {
-                let lines = v["events"]
-                    .as_array()
-                    .map(|a| a.iter().map(|e| e.to_string()).collect())
-                    .unwrap_or_default();
-                events.set(lines);
+            let ended = tail_events(&tok, &id, signal.as_ref(), events).await;
+            if signal.as_ref().is_some_and(|s| s.aborted()) {
+                return; // replaced by a newer tail
             }
+            tail_note.set(match ended {
+                Ok(()) => "the stream ended".into(),
+                Err(e) => format!("status tail: {e}"),
+            });
         });
+        ctrl
     });
 
     let cancel = move |id: String| {
+        let asked = window().confirm_with_message(&format!(
+            "Cancel job {id}? It gets SIGTERM, then SIGKILL after the grace period."
+        ));
+        if !matches!(asked, Ok(true)) {
+            return;
+        }
         let tok = token.get_untracked();
         spawn_local(async move {
             match api_post(
@@ -187,16 +345,27 @@ fn Jobs(token: RwSignal<String>, flash: RwSignal<String>) -> impl IntoView {
             )
             .await
             {
-                Ok(res) if res.ok() => flash.set(format!("cancel sent to {id}")),
-                Ok(res) => flash.set(err_of(res).await),
-                Err(e) => flash.set(e),
+                Ok(res) if res.ok() => flash.set(Flash::info(format!("cancel sent to {id}"))),
+                Ok(res) => flash.set(Flash::error(format!("cancel {id}: {}", err_of(res).await))),
+                Err(e) => flash.set(Flash::error(format!("cancel {id}: network error: {e}"))),
             }
         });
+    };
+
+    let empty_note = move || match jobs.get() {
+        None if jobs_error.get().is_none() => "reading jobs…",
+        Some(list) if list.is_empty() => {
+            "No jobs yet. Launch a recipe here, or run one with the CLI."
+        }
+        _ => "",
     };
 
     view! {
         <section>
             <h2>"Jobs"</h2>
+            <Show when=move || jobs_error.get().is_some()>
+                <p class="flash error">{move || jobs_error.get().unwrap_or_default()}</p>
+            </Show>
             <table>
                 <thead>
                     <tr>
@@ -204,7 +373,7 @@ fn Jobs(token: RwSignal<String>, flash: RwSignal<String>) -> impl IntoView {
                     </tr>
                 </thead>
                 <tbody>
-                    <For each=move || jobs.get() key=|j| j.id.clone() let:j>
+                    <For each=move || jobs.get().unwrap_or_default() key=|j| j.id.clone() let:j>
                         {
                             let id = j.id.clone();
                             let id2 = j.id.clone();
@@ -230,8 +399,10 @@ fn Jobs(token: RwSignal<String>, flash: RwSignal<String>) -> impl IntoView {
                     </For>
                 </tbody>
             </table>
+            <p class="empty">{empty_note}</p>
             <Show when=move || !selected.get().is_empty()>
                 <h3>{move || format!("status — {}", selected.get())}</h3>
+                <p class="hint">{move || tail_note.get()}</p>
                 <pre class="tail">
                     {move || events.get().join("\n")}
                 </pre>
@@ -241,7 +412,7 @@ fn Jobs(token: RwSignal<String>, flash: RwSignal<String>) -> impl IntoView {
 }
 
 #[component]
-fn Launcher(token: RwSignal<String>, flash: RwSignal<String>) -> impl IntoView {
+fn Launcher(token: RwSignal<String>, flash: RwSignal<Flash>) -> impl IntoView {
     let recipe = RwSignal::new(String::new());
     let args = RwSignal::new(String::from("{}"));
 
@@ -252,22 +423,24 @@ fn Launcher(token: RwSignal<String>, flash: RwSignal<String>) -> impl IntoView {
         let body = match parsed {
             Ok(a) => serde_json::json!({ "recipe": name, "args": a }),
             Err(e) => {
-                flash.set(format!("args is not valid JSON: {e}"));
+                flash.set(Flash::error(format!("args is not valid JSON: {e}")));
                 return;
             }
         };
         spawn_local(async move {
             match api_post(&tok, "/api/jobs", body).await {
-                Ok(res) if res.ok() => {
-                    let v = res.json::<serde_json::Value>().await.unwrap_or_default();
-                    flash.set(format!(
+                Ok(res) if res.ok() => match res.json::<serde_json::Value>().await {
+                    Ok(v) => flash.set(Flash::info(format!(
                         "launched {} (pid {})",
                         v["recipe"].as_str().unwrap_or("?"),
                         v["pid"]
-                    ));
-                }
-                Ok(res) => flash.set(err_of(res).await),
-                Err(e) => flash.set(e),
+                    ))),
+                    Err(e) => flash.set(Flash::error(format!(
+                        "launched, but the response was unreadable: {e}"
+                    ))),
+                },
+                Ok(res) => flash.set(Flash::error(format!("launch: {}", err_of(res).await))),
+                Err(e) => flash.set(Flash::error(format!("launch: network error: {e}"))),
             }
         });
     };
@@ -299,6 +472,7 @@ fn Lineage(token: RwSignal<String>) -> impl IntoView {
     let hash = RwSignal::new(String::new());
     let summary = RwSignal::new(String::new());
     let card = RwSignal::new(Option::<ModelCard>::None);
+    let card_note = RwSignal::new(String::new());
 
     let look = move |_| {
         let tok = token.get_untracked();
@@ -314,18 +488,22 @@ fn Lineage(token: RwSignal<String>) -> impl IntoView {
                     Err(e) => summary.set(format!("bad graph payload: {e}")),
                 },
                 Ok(res) => summary.set(err_of(res).await),
-                Err(e) => summary.set(e),
+                Err(e) => summary.set(format!("network error: {e}")),
             }
         });
         let tok = token.get_untracked();
         let h = hash.get_untracked();
         spawn_local(async move {
             card.set(None);
-            if let Ok(res) = api_get(&tok, &format!("/api/lineage/card/{h}")).await
-                && res.ok()
-                && let Ok(c) = res.json::<ModelCard>().await
-            {
-                card.set(Some(c));
+            card_note.set(String::new());
+            match api_get(&tok, &format!("/api/lineage/card/{h}")).await {
+                Ok(res) if res.ok() => match res.json::<ModelCard>().await {
+                    Ok(c) => card.set(Some(c)),
+                    Err(e) => card_note.set(format!("bad model card payload: {e}")),
+                },
+                Ok(res) if res.status() == 404 => card_note.set("no model card".into()),
+                Ok(res) => card_note.set(format!("model card: {}", err_of(res).await)),
+                Err(e) => card_note.set(format!("model card: network error: {e}")),
             }
         });
     };
@@ -340,6 +518,7 @@ fn Lineage(token: RwSignal<String>) -> impl IntoView {
             />
             <button on:click=look>"trace"</button>
             <p>{move || summary.get()}</p>
+            <p class="hint">{move || card_note.get()}</p>
             <Show when=move || card.get().is_some()>
                 <pre class="tail">
                     {move || {

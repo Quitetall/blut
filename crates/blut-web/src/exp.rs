@@ -18,12 +18,14 @@
 //!   is no write route: promote, reject and cancel stay `blut exp` verbs.
 //! - `GET /exp?e=<exp>&arm=<arm>` is a static page with no data in it, served
 //!   without a token like the dashboard shell. Its script reads the
-//!   fragments every 5 s with the bearer token typed into it, which stays in
-//!   the page's memory, and inserts them. A content security policy lets only
-//!   its own script and style run.
+//!   fragments every 5 s with the bearer token typed into the shared nav
+//!   (see [`crate::pages`]), and inserts them. The policy
+//!   every page shares lets only its own script and style run.
 
 use std::sync::LazyLock;
 
+use crate::pages::{Page, Scripts};
+use crate::{err, exp_render};
 use axum::Json;
 use axum::extract::{Path as AxPath, Query};
 use axum::http::{StatusCode, header};
@@ -31,9 +33,6 @@ use axum::response::{IntoResponse, Response};
 use blut::exp::view::{self, Sources, ViewOptions};
 use blut_types::experiment::is_valid_exp_name;
 use serde::Serialize;
-use sha2::{Digest as _, Sha256};
-
-use crate::{err, exp_render};
 
 /// The 404 of an experiment the web does not show.
 const NO_EXPERIMENT: &str = "no such experiment";
@@ -284,111 +283,40 @@ pub(crate) async fn api_verdicts(
 // ── the page ────────────────────────────────────────────────────────
 
 /// The page. Static: it names no experiment; its script reads which one from
-/// the address.
-const PAGE: &str = include_str!("exp_page.html");
-
-/// The page's content security policy: its one script and its one style
-/// sheet by hash, fetches to this server only, and nothing else.
-static PAGE_CSP: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "default-src 'none'; script-src 'sha256-{}'; style-src 'sha256-{}'; \
-         connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-        inline_hash(PAGE, "<script>", "</script>"),
-        inline_hash(PAGE, "<style>", "</style>"),
-    )
-});
-
-/// The base64 SHA-256 of the text between the first `open` and the `close`
-/// after it in `page`, as a CSP source expression wants it.
-fn inline_hash(page: &str, open: &str, close: &str) -> String {
-    let body = page
-        .split_once(open)
-        .and_then(|(_, rest)| rest.split_once(close))
-        .map(|(body, _)| body)
-        .unwrap_or_default();
-    base64(&Sha256::digest(body.as_bytes()))
-}
-
-/// Standard base64 with padding.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
+/// the address. Served with the nav and policy every page shares.
+static PAGE: LazyLock<Page> =
+    LazyLock::new(|| Page::new(include_str!("exp_page.html"), Scripts::InlineOnly));
 
 /// `GET /exp`: the page, whatever the query.
 pub(crate) async fn page() -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CONTENT_SECURITY_POLICY, PAGE_CSP.as_str()),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::REFERRER_POLICY, "no-referrer"),
-        ],
-        PAGE,
-    )
-        .into_response()
+    PAGE.respond()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn base64_matches_known_vectors() {
-        for (input, encoded) in [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foobar", "Zm9vYmFy"),
-        ] {
-            assert_eq!(base64(input.as_bytes()), encoded, "{input:?}");
-        }
-        // SHA-256 of "abc", base64 (RFC 6234 vector).
-        assert_eq!(
-            base64(&Sha256::digest(b"abc")),
-            "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
-        );
-    }
+    use crate::pages::{base64, inline_blocks};
+    use sha2::{Digest as _, Sha256};
 
     #[test]
     fn the_policy_hashes_the_page_s_own_script_and_style() {
-        assert_eq!(PAGE.matches("<script>").count(), 1, "one inline script");
-        assert_eq!(PAGE.matches("<style>").count(), 1, "one inline style");
-        assert!(!PAGE.contains("<script src"), "no other script");
-        let script = PAGE
-            .split_once("<script>")
-            .and_then(|(_, rest)| rest.split_once("</script>"))
-            .unwrap()
-            .0;
+        let html = PAGE.html();
+        assert_eq!(inline_blocks(html, "script").len(), 1, "one inline script");
+        assert_eq!(inline_blocks(html, "style").len(), 1, "one inline style");
+        assert!(!html.contains("<script src"), "no other script");
+        let script = inline_blocks(html, "script")[0];
         assert!(script.contains("setTimeout(loop, 5000"), "polls every 5 s");
         assert!(
-            PAGE_CSP.contains(&format!(
+            PAGE.csp().contains(&format!(
                 "script-src 'sha256-{}'",
                 base64(&Sha256::digest(script.as_bytes()))
             )),
             "{}",
-            *PAGE_CSP
+            PAGE.csp()
         );
-        assert!(PAGE_CSP.starts_with("default-src 'none';"));
+        assert!(PAGE.csp().starts_with("default-src 'none';"));
         // No inline handler, which the policy would block anyway.
-        assert!(!PAGE.contains(" onclick=") && !PAGE.contains(" onload="));
+        assert!(!html.contains(" onclick=") && !html.contains(" onload="));
     }
 
     #[test]

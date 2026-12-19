@@ -15,8 +15,11 @@
 //!   prefix of several exportable jobs a 400). Pool usage is aggregate counts
 //!   and stays.
 //! - `GET /queue` is a static page with no data in it, served like the
-//!   dashboard shell. Its script reads the text form every two seconds with
-//!   the bearer token typed into it, which stays in the page's memory.
+//!   dashboard shell with the nav, token box and content security policy
+//!   every page shares ([`crate::pages`]). Its script reads the text form
+//!   every two seconds with that token.
+
+use std::sync::LazyLock;
 
 use axum::Json;
 use axum::extract::Query;
@@ -24,6 +27,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use blut_types::queue::QueueSnapshot;
 
+use crate::pages::{Page, Scripts};
 use crate::{err, exportable_job_dir, valid_name};
 
 /// The query of `GET /api/queue`.
@@ -138,41 +142,48 @@ fn respond(snap: &QueueSnapshot, format: Format) -> Response {
     }
 }
 
-/// `GET /queue`: the page. Static, with no data in it.
+/// `GET /queue`: the page. Static, with no data in it, served with the nav
+/// and policy every page shares.
 pub(crate) async fn page() -> Response {
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], PAGE).into_response()
+    PAGE.respond()
 }
+
+static PAGE: LazyLock<Page> = LazyLock::new(|| Page::new(PAGE_TEMPLATE, Scripts::InlineOnly));
 
 /// The queue page. Its script fills the `<pre>` with `textContent`, so
 /// nothing in a snapshot is ever parsed as HTML.
-const PAGE: &str = r#"<!DOCTYPE html>
+const PAGE_TEMPLATE: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
 <title>BLUT queue</title>
 <style>
-body { font-family: monospace; background: #101418; color: #cfd8dc; margin: 0; padding: 1.5em; }
+/*blut:nav-css*/
+body { font-family: monospace; background: #101418; color: #cfd8dc; margin: 0; }
+.page { padding: 1em 1.5em; }
 header { display: flex; gap: 1em; align-items: center; flex-wrap: wrap; }
 h1 { font-size: 1.2em; margin: 0; }
-input[type=password] { background: #1b2228; color: #cfd8dc; border: 1px solid #37474f; padding: 0.3em; min-width: 22em; }
 #error { color: #ef9a9a; min-height: 1.2em; }
 pre { white-space: pre; overflow-x: auto; }
 </style>
 </head>
 <body>
+<!--blut:nav-->
+<div class="page">
 <header>
-  <h1>blut queue</h1>
+  <h1>queue</h1>
   <span>read-only; every 2 s</span>
-  <input id="token" type="password" placeholder="bearer token (optional on loopback)" autocomplete="off">
   <label><input id="all" type="checkbox"> also finished jobs</label>
 </header>
 <p id="error"></p>
 <pre id="queue">reading the queue...</pre>
+</div>
 <script>
 "use strict";
+//blut:token-js
 const pre = document.getElementById("queue");
 const error = document.getElementById("error");
-const token = document.getElementById("token");
 const all = document.getElementById("all");
 async function read() {
   const headers = {};
@@ -194,6 +205,7 @@ async function read() {
 read();
 setInterval(read, 2000);
 all.addEventListener("change", read);
+token.addEventListener("change", read);
 </script>
 </body>
 </html>
