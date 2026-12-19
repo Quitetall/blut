@@ -237,6 +237,11 @@ fn cancel(job: &str) -> Result<(), String> {
     done.map_err(|e| e.to_string())
 }
 
+/// Read the queue through `source`; `all` adds the finished jobs. Blocks.
+pub(crate) fn read(source: Source, all: bool) -> Result<QueueModel, String> {
+    source(all).and_then(QueueModel::from_json)
+}
+
 /// The Queue view's state, held by the App.
 pub(crate) struct QueueView {
     pub(crate) model: QueueModel,
@@ -316,7 +321,13 @@ impl QueueView {
 
     /// Read the queue again. A failed read keeps the rows it had and says why.
     pub(crate) fn reload(&mut self) {
-        match (self.source)(self.all).and_then(QueueModel::from_json) {
+        let read = read(self.source, self.all);
+        self.apply_read(read);
+    }
+
+    /// Take in a read of the queue (from [`read`], on any thread).
+    pub(crate) fn apply_read(&mut self, read: Result<QueueModel, String>) {
+        match read {
             Ok(model) => {
                 self.model = model;
                 self.error = None;
@@ -393,7 +404,7 @@ impl QueueView {
 ///
 /// While a confirm is open it takes every key: `y` or `Y` runs the action,
 /// any other key leaves the job as it is. Otherwise: ↑↓/j/k select, `p`
-/// pause, `u` unpause, `c` cancel (each asks first), `a` toggles finished
+/// pause, `u` unpause, `x` (or `c`) cancel (each asks first), `a` toggles finished
 /// jobs, `r` reads the queue again, Esc/`b` go back.
 pub(crate) fn handle_key(app: &mut App, k: KeyEvent) -> bool {
     if let Some(action) = app.queue.confirm.take() {
@@ -422,7 +433,9 @@ pub(crate) fn handle_key(app: &mut App, k: KeyEvent) -> bool {
         KeyCode::Down | KeyCode::Char('j') => app.queue.move_cursor(1),
         KeyCode::Char('p') => ask(app, ActionKind::Pause),
         KeyCode::Char('u') => ask(app, ActionKind::Unpause),
-        KeyCode::Char('c') => ask(app, ActionKind::Cancel),
+        // `x` cancels everywhere in the cockpit; `c` stays an alias here,
+        // where it never meant anything else (the y/N guards both).
+        KeyCode::Char('x' | 'c') => ask(app, ActionKind::Cancel),
         KeyCode::Char('a') => {
             app.queue.all = !app.queue.all;
             app.queue.reload();
@@ -485,7 +498,7 @@ pub(crate) fn draw(f: &mut Frame<'_>, area: Rect, app: &App) {
     let block = Block::default()
         .title(Span::styled(
             format!(
-                " {} (↑↓ select · p pause · u unpause · c cancel · a all · b back) ",
+                " {} (↑↓ select · p pause · u unpause · x cancel · a all · b back) ",
                 View::Queue.title()
             ),
             theme::title(),

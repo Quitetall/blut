@@ -6,7 +6,9 @@
 //!
 //! A [`HostAdmission`] layer answers each [`AdmissionQuery`] with a
 //! [`HostVerdict`]: admit (with a [`HostLease`] held until the node ends),
-//! hold (with the reasons), or refuse. The executor files the node once
+//! hold (with the reasons), refuse (the node fails), or cancel (the node was
+//! withdrawn from outside, as a superseded ticket is, and ends cancelled). The
+//! executor files the node once
 //! ([`HostAdmission::enqueue`]), then polls [`HostAdmission::try_admit`] at
 //! the layer's [`poll_interval`](HostAdmission::poll_interval) until it is
 //! admitted, its `--wait` runs out, or the plan is cancelled; it calls
@@ -220,6 +222,9 @@ pub enum HostVerdict {
     Hold(Vec<HoldReason>),
     /// Never on this host: the node fails with this message.
     Refuse(String),
+    /// Withdrawn from outside (a later generation superseded the job): the
+    /// node ends cancelled, not failed, and this message says why.
+    Cancel(String),
 }
 
 /// A host admission layer. See the module docs for the call protocol.
@@ -304,6 +309,7 @@ impl HostAdmission for Composite {
                 }
                 // Dropping `leases` here releases what earlier layers granted.
                 HostVerdict::Refuse(message) => return HostVerdict::Refuse(message),
+                HostVerdict::Cancel(message) => return HostVerdict::Cancel(message),
             }
         }
         if held {

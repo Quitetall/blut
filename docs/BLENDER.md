@@ -101,10 +101,10 @@ end in the build job, against the `target/debug/examples/blut_cli` it just built
 | Defect | Scenario | Disposition |
 |---|---|---|
 | #193: a job directory without a state file shows as running forever | `corrupt` | fixed in `jobs::summarize`: once older than 60 s with no driver and no pid record it reads `failed` (agent/s7-fix-1) |
-| #230: an event appended after a partial `events.jsonl` line is glued to it and lost | `corrupt` | filed (`ledger.rs` is frozen); `known` until fixed |
-| #231: a ticket or lease write that fails (a full disk) leaves its `.tmp` file behind for good | `disk-full` | filed (`ledger.rs` is frozen); `known` until fixed |
-| #243: a launch killed between writing `state = running` and recording its driver reads running for good | `kill9` (seen in CI) | filed; a race, listed in `blender.RACY_DEFECTS`, so its check reads `known` when the race is hit |
-| #233: a waiting supersede victim whose own poll sees the marker before the superseder's cancel ends `failed`, not `cancelled` | `contention` | filed; a race, so not a check: `contention` counts it as refused with a reason (`metrics.outcomes.superseded_refused`) |
+| #230: an event appended after a partial `events.jsonl` line is glued to it and lost | `corrupt` | fixed in `ledger::append_event`: a newline first when the file ends inside a line, one write per record, and a failed write is cut back (agent/pol-ledger) |
+| #231: a ticket or lease write that fails (a full disk) leaves its `.tmp` file behind for good | `disk-full` | fixed in `ledger::write_json_atomic`: a failed write removes its temp file (agent/pol-ledger) |
+| #243: a launch killed between writing `state = running` and recording its driver reads running for good | `kill9` (seen in CI) | fixed in `jobs::write_state`: writing `running` records the writer as the driver first, so a killed launch reads `failed` at once (agent/pol-ledger) |
+| #233: a waiting supersede victim whose own poll sees the marker before the superseder's cancel ends `failed`, not `cancelled` | `contention` | fixed: the ledger records the supersede as the cancel origin and answers `HostVerdict::Cancel`, so the job ends `cancelled` either way; `contention` now counts such a job as `superseded` (agent/pol-ledger) |
 
 A filed defect is listed in `blender.KNOWN_DEFECTS` with its issue (a race
 that only sometimes reproduces, in `blender.RACY_DEFECTS`). Its check
