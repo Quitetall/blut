@@ -198,14 +198,15 @@ class Run:
     def status_path(self) -> Path:
         """Path to this job's ``status.jsonl``.
 
-        Mirrors ``paths::jobs_dir`` — ``$LAMU_TRAIN_JOBS_DIR`` if set, else
+        Mirrors ``paths::jobs_dir`` — ``$BLUT_TRAIN_JOBS_DIR`` (or its pre-0.4
+        name ``$LAMU_TRAIN_JOBS_DIR``) if set, else
         ``~/.local/share/lamu/train-jobs``.  The engine's own
         ``paths::job_dir`` *creates* the directory; this deliberately does not,
         because an SDK that conjured an empty job directory would make a typo'd
         id look like a real job with no events yet.
         """
         job_id = self._require_job()
-        base = os.environ.get("LAMU_TRAIN_JOBS_DIR")
+        base = os.environ.get("BLUT_TRAIN_JOBS_DIR") or os.environ.get("LAMU_TRAIN_JOBS_DIR")
         root = Path(base) if base else Path.home() / ".local/share/lamu/train-jobs"
         return root / job_id / "status.jsonl"
 

@@ -95,11 +95,17 @@ fn systemd_quote(word: &str) -> String {
 /// choice that decides what the run does and where its state goes; none is a
 /// credential. A variable outside this list is never written to a unit file.
 pub const ENVIRONMENT_ALLOWLIST: &[&str] = &[
-    // Where state lives.
+    // Where state lives. Each `BLUT_*` name precedes its pre-0.4 `LAMU_*`
+    // name (`crate::paths::ENV_RENAMES`); both are copied when set.
+    "BLUT_TRAIN_DATA_DIR",
     "LAMU_TRAIN_DATA_DIR",
+    "BLUT_TRAIN_JOBS_DIR",
     "LAMU_TRAIN_JOBS_DIR",
+    "BLUT_TRAIN_CACHE_DIR",
     "LAMU_TRAIN_CACHE_DIR",
+    "BLUT_CACHE_MAX_GB",
     "LAMU_CACHE_MAX_GB",
+    "BLUT_MEMORY_DB",
     "LAMU_MEMORY_DB",
     "LAMU_REGISTRY_PATH",
     "BLUT_CHECKPOINTS_DIR",
@@ -120,9 +126,12 @@ pub const ENVIRONMENT_ALLOWLIST: &[&str] = &[
     "BLUT_REMOTE_CACHE",
     // The policy the launch is admitted under.
     "BLUT_TENANTS_CONFIG",
+    "BLUT_TRAIN_POLICY",
     "LAMU_TRAIN_POLICY",
     // What runs the stages, and on which devices.
+    "BLUT_TRAIN_PYTHON",
     "LAMU_TRAIN_PYTHON",
+    "BLUT_TRAINER_PY",
     "LAMU_TRAINER_PY",
     "BLUT_CONTAINMENT",
     "BLUT_NO_CONTAIN",

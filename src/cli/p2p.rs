@@ -29,7 +29,8 @@ pub(super) enum P2pCommand {
         /// Identity key file (defaults to the standard p2p key path).
         #[arg(long)]
         key: Option<std::path::PathBuf>,
-        /// Turnkey smoke test (ADR 0067 · T2.3): instead of the long-running
+        // ADR 0067 · T2.3.
+        /// Turnkey smoke test: instead of the long-running
         /// coordinator, accept ONE worker and dispatch this built-in stage to it
         /// over the full data plane (bundle → blob → remote run → verify), print
         /// the verified output, then exit. Use `p2p-echo` for connectivity.
@@ -53,7 +54,8 @@ pub(super) enum P2pCommand {
         #[arg(long)]
         key: Option<std::path::PathBuf>,
     },
-    /// Run a symmetric MESH NODE (ADR 0079): one process that is a QUIC server,
+    // ADR 0079.
+    /// Run a symmetric MESH NODE: one process that is a QUIC server,
     /// a worker, and an optional scheduler at once. Supersedes the role-locked
     /// `serve` (coordinator) / `connect` (worker) split. Runs until Ctrl-C.
     Node {

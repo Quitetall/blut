@@ -225,11 +225,14 @@ impl Host {
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|h| h.join(".local").join("share")))
             .ok_or("neither XDG_DATA_HOME nor HOME is set")?;
-        let jobs_dir = non_empty(env, "LAMU_TRAIN_JOBS_DIR")
+        // The engine's jobs dir: each `BLUT_*` name, else its pre-0.4
+        // `LAMU_*` name.
+        let renamed = |name: &str| {
+            non_empty(env, name).or_else(|| non_empty(env, &name.replacen("BLUT_", "LAMU_", 1)))
+        };
+        let jobs_dir = renamed("BLUT_TRAIN_JOBS_DIR")
             .map(PathBuf::from)
-            .or_else(|| {
-                non_empty(env, "LAMU_TRAIN_DATA_DIR").map(|d| PathBuf::from(d).join("train-jobs"))
-            })
+            .or_else(|| renamed("BLUT_TRAIN_DATA_DIR").map(|d| PathBuf::from(d).join("train-jobs")))
             .unwrap_or_else(|| data_home.join("lamu").join("train-jobs"));
         let self_exe =
             std::env::current_exe().map_err(|e| format!("cannot find this binary's path: {e}"))?;

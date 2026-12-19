@@ -35,28 +35,36 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// The engine's rule: `$LAMU_TRAIN_DATA_DIR` (else
+    /// The engine's rule: `$BLUT_TRAIN_DATA_DIR` (else
     /// `<data_local>/lamu/train-data`) holds both ledgers; jobs are under
-    /// `$LAMU_TRAIN_JOBS_DIR`, else `$LAMU_TRAIN_DATA_DIR/train-jobs`, else
-    /// `<data_local>/lamu/train-jobs`.
+    /// `$BLUT_TRAIN_JOBS_DIR`, else `$BLUT_TRAIN_DATA_DIR/train-jobs`, else
+    /// `<data_local>/lamu/train-jobs`. Each `BLUT_*` name falls back to its
+    /// pre-0.4 `LAMU_*` name when unset or empty.
     pub fn from_env(
         env: &dyn Fn(&str) -> Option<OsString>,
         data_local: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let data = match env("LAMU_TRAIN_DATA_DIR") {
+        let renamed = |name: &str| {
+            let own = env(name);
+            if own.as_ref().is_some_and(|v| !v.is_empty()) {
+                return own;
+            }
+            env(&name.replacen("BLUT_", "LAMU_", 1)).or(own)
+        };
+        let data = match renamed("BLUT_TRAIN_DATA_DIR") {
             Some(dir) => PathBuf::from(dir),
             None => data_local
                 .clone()
-                .ok_or("no data directory: set $LAMU_TRAIN_DATA_DIR")?
+                .ok_or("no data directory: set $BLUT_TRAIN_DATA_DIR")?
                 .join("lamu")
                 .join("train-data"),
         };
-        let jobs = match env("LAMU_TRAIN_JOBS_DIR") {
+        let jobs = match renamed("BLUT_TRAIN_JOBS_DIR") {
             Some(dir) => PathBuf::from(dir),
-            None => match env("LAMU_TRAIN_DATA_DIR").filter(|d| !d.is_empty()) {
+            None => match renamed("BLUT_TRAIN_DATA_DIR").filter(|d| !d.is_empty()) {
                 Some(root) => PathBuf::from(root).join("train-jobs"),
                 None => data_local
-                    .ok_or("no jobs directory: set $LAMU_TRAIN_JOBS_DIR")?
+                    .ok_or("no jobs directory: set $BLUT_TRAIN_JOBS_DIR")?
                     .join("lamu")
                     .join("train-jobs"),
             },

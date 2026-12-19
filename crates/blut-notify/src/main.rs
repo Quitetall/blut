@@ -113,15 +113,27 @@ fn main() -> Result<()> {
     deliver(&mut sink, &envelope).map_err(|error| anyhow!(error))
 }
 
-/// `$LAMU_TRAIN_DATA_DIR` when set: the root of a separate BLUT install, whose
-/// jobs and `~/.blut` files live under it (the engine's `blut::paths` rule;
-/// this crate does not depend on the engine, so it is restated here).
+/// `$BLUT_TRAIN_DATA_DIR` (or `$LAMU_TRAIN_DATA_DIR`) when set: the root of a
+/// separate BLUT install, whose jobs and `~/.blut` files live under it (the
+/// engine's `blut::paths` rule; this crate does not depend on the engine, so
+/// it is restated here).
 fn state_root() -> Option<std::path::PathBuf> {
     state_root_from(&|name| std::env::var_os(name))
 }
 
+/// The `BLUT_*` variable `name`, else its pre-0.4 `LAMU_*` name: the engine's
+/// `blut::paths::env_source` rule (a set-but-empty `BLUT_*` name falls back).
+fn renamed(env: &Env<'_>, name: &str) -> Option<std::ffi::OsString> {
+    let own = env(name);
+    if own.as_ref().is_some_and(|v| !v.is_empty()) {
+        return own;
+    }
+    let old = format!("LAMU_{}", name.strip_prefix("BLUT_").unwrap_or(name));
+    env(&old).or(own)
+}
+
 fn state_root_from(env: &Env<'_>) -> Option<std::path::PathBuf> {
-    env("LAMU_TRAIN_DATA_DIR")
+    renamed(env, "BLUT_TRAIN_DATA_DIR")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
 }
@@ -152,12 +164,12 @@ fn default_ledger_path() -> std::path::PathBuf {
 }
 
 /// The engine's `blut::paths::exp_ledger_path` rule: `exp-ledger.jsonl` in
-/// the data dir, which is `$LAMU_TRAIN_DATA_DIR` when it is set, else
-/// `<data_local>/lamu/train-data`. Unlike the jobs dir, the engine's data dir
-/// takes a set-but-empty `$LAMU_TRAIN_DATA_DIR` as given (a relative
+/// the data dir, which is `$BLUT_TRAIN_DATA_DIR` (or `$LAMU_TRAIN_DATA_DIR`)
+/// when it is set, else `<data_local>/lamu/train-data`. Unlike the jobs dir,
+/// the engine's data dir takes a set-but-empty variable as given (a relative
 /// `exp-ledger.jsonl`), and so does this.
 fn ledger_path_from(env: &Env<'_>, data_local: Option<std::path::PathBuf>) -> std::path::PathBuf {
-    env("LAMU_TRAIN_DATA_DIR")
+    renamed(env, "BLUT_TRAIN_DATA_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             data_local
@@ -172,14 +184,15 @@ fn default_jobs_dir() -> std::path::PathBuf {
     jobs_dir_from(&|name| std::env::var_os(name), dirs::data_local_dir())
 }
 
-/// The engine's `blut::paths::jobs_dir` rule: `$LAMU_TRAIN_JOBS_DIR`, else
-/// `$LAMU_TRAIN_DATA_DIR/train-jobs`, else `<data_local>/lamu/train-jobs`,
+/// The engine's `blut::paths::jobs_dir` rule: `$BLUT_TRAIN_JOBS_DIR`, else
+/// `$BLUT_TRAIN_DATA_DIR/train-jobs`, else `<data_local>/lamu/train-jobs`
+/// (each `BLUT_*` name falls back to its `LAMU_*` name),
 /// where `data_local` is `dirs::data_local_dir()` (`$XDG_DATA_HOME` when set,
 /// else `~/.local/share` on Linux). It used to be `$HOME/.local/share/...`
 /// regardless of `$XDG_DATA_HOME`, so the notifier tailed an empty directory
 /// while the engine wrote its jobs elsewhere.
 fn jobs_dir_from(env: &Env<'_>, data_local: Option<std::path::PathBuf>) -> std::path::PathBuf {
-    env("LAMU_TRAIN_JOBS_DIR")
+    renamed(env, "BLUT_TRAIN_JOBS_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| state_root_from(env).map(|root| root.join("train-jobs")))
         .unwrap_or_else(|| {
@@ -232,6 +245,38 @@ mod tests {
                 xdg
             ),
             PathBuf::from("/jobs")
+        );
+    }
+
+    /// POL-discover: the `BLUT_*` names win; the `LAMU_*` names are fallbacks.
+    #[test]
+    fn blut_names_win_and_lamu_names_fall_back() {
+        let xdg = Some(PathBuf::from("/xdg/data"));
+        assert_eq!(
+            jobs_dir_from(
+                &env(&[
+                    ("BLUT_TRAIN_JOBS_DIR", "/new"),
+                    ("LAMU_TRAIN_JOBS_DIR", "/old")
+                ]),
+                xdg.clone()
+            ),
+            PathBuf::from("/new")
+        );
+        assert_eq!(
+            jobs_dir_from(
+                &env(&[("BLUT_TRAIN_JOBS_DIR", ""), ("LAMU_TRAIN_JOBS_DIR", "/old")]),
+                xdg.clone()
+            ),
+            PathBuf::from("/old"),
+            "an empty BLUT_* name falls back"
+        );
+        assert_eq!(
+            jobs_dir_from(&env(&[("BLUT_TRAIN_DATA_DIR", "/root")]), xdg.clone()),
+            PathBuf::from("/root/train-jobs")
+        );
+        assert_eq!(
+            ledger_path_from(&env(&[("BLUT_TRAIN_DATA_DIR", "/root")]), xdg),
+            PathBuf::from("/root/exp-ledger.jsonl")
         );
     }
 

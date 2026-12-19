@@ -28,10 +28,11 @@ pub(super) enum LineageCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Provenance GRAPH (ADR 0099): the full transitive upstream DAG of an
+    // ADR 0099; the restricted-tenant exclusion is ADR 0061.
+    /// Provenance GRAPH: the full transitive upstream DAG of an
     /// artifact (every input that produced it, recursively). Emits DOT by
     /// default; `--json` emits typed rows. Clinical/`restricted`-tenant nodes are
-    /// fail-closed excluded from the export (ADR 0061).
+    /// fail-closed excluded from the export.
     Graph {
         /// Output content-hash of the leaf artifact (or a unique prefix).
         hash: String,
@@ -39,7 +40,8 @@ pub(super) enum LineageCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Model CARD (ADR 0099): a deterministic, content-addressed card for a
+    // ADR 0099.
+    /// Model CARD: a deterministic, content-addressed card for a
     /// model artifact — its data sources, recipe/config, metrics, and gate
     /// outcome. Rebuilding on the same lineage yields a byte-identical
     /// `card_hash`. Clinical/`restricted` data is fail-closed excluded (export).
@@ -50,7 +52,8 @@ pub(super) enum LineageCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Run DIFF (ADR 0099): the symmetric difference of two runs — differing
+    // ADR 0099.
+    /// Run DIFF: the symmetric difference of two runs — differing
     /// recipe, config fingerprint, input hashes, args, gate outcome, and
     /// headline metrics.
     Diff {

@@ -14,8 +14,12 @@ use anyhow::{Context, Result};
 use blut_metrics::MetricStore;
 use clap::Parser;
 
+// ADR 0097.
 #[derive(Parser, Debug)]
-#[command(name = "blut-metrics", about = "BLUT telemetry sidecar (ADR 0097)")]
+#[command(
+    name = "blut-metrics",
+    about = "BLUT telemetry: an OpenMetrics scrape endpoint and OTLP span forwarder over job status records"
+)]
 struct Args {
     /// status.jsonl file(s) to tail. Repeatable.
     #[arg(long = "status", required = true)]

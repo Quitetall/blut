@@ -305,12 +305,11 @@ pub fn read_experiment(job_id: &str) -> Result<Option<String>> {
     Ok(Some(experiment.to_string()))
 }
 
-/// `status.jsonl` rotation threshold in bytes. `LAMU_STATUS_MAX_MB`
-/// overrides the 64 MiB default (0 disables rotation). A long training
-/// run's per-step spam can otherwise grow the log unbounded.
+/// `status.jsonl` rotation threshold in bytes. `BLUT_STATUS_MAX_MB` (or
+/// `LAMU_STATUS_MAX_MB`) overrides the 64 MiB default (0 disables rotation).
+/// A long training run's per-step spam can otherwise grow the log unbounded.
 pub fn status_max_bytes() -> u64 {
-    std::env::var("LAMU_STATUS_MAX_MB")
-        .ok()
+    crate::paths::env_var("BLUT_STATUS_MAX_MB")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(64)
         .saturating_mul(1024 * 1024)
@@ -327,7 +326,7 @@ pub fn rotate_status_if_needed(path: &std::path::Path) -> bool {
 }
 
 /// Cap-parameterized core of [`rotate_status_if_needed`] (env-free, so it
-/// is unit-testable without touching the process-global `LAMU_STATUS_MAX_MB`).
+/// is unit-testable without touching the process-global `BLUT_STATUS_MAX_MB`).
 fn rotate_status_with_cap(path: &std::path::Path, cap: u64) -> bool {
     if cap == 0 {
         return false;

@@ -60,7 +60,8 @@ pub(super) enum RecipeCommand {
         #[arg(long, default_value_t = false, requires = "run")]
         sync_io: bool,
         /// Tenant to resolve a `registry://plan@<name>` deploy URI against and,
-        /// with `--run`, to own the launched job (ADR 0085/0096).
+        /// with `--run`, to own the launched job.
+        // ADR 0085/0096.
         #[arg(long, default_value = "default")]
         tenant: String,
         /// Experiment/campaign name for lineage grouping. Defaults to the recipe
@@ -125,7 +126,8 @@ pub(super) enum RecipeCommand {
         /// running anything.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
-        /// #3 distributed placement: `local` (default) runs broker-gated +
+        // Distributed placement (#3).
+        /// Where the stages run: `local` (default) runs broker-gated +
         /// cgroup-contained on THIS box (the memory-admission path); `slurm`/`ray`
         /// submit each train stage to a cluster via the configured launcher
         /// (`BLUT_SLURM_*` / `RAY_ADDRESS` env). SHARED-FS CONTRACT: the
@@ -144,7 +146,8 @@ pub(super) enum RecipeCommand {
         /// `BLUT_CLOUD_PICKUP_SECS` (default 300) fails the run.
         #[arg(long, default_value = "local")]
         launcher: String,
-        /// Tenant (`project[/domain]`, ADR 0096) whose namespace this run's
+        // ADR 0096.
+        /// Tenant (`project[/domain]`) whose namespace this run's
         /// shared cache lives under (default `default` = the flat store). A
         /// `clinical/*` or `restricted` tenant is a sealed clinical namespace.
         #[arg(long, default_value = "default")]

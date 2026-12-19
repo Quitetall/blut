@@ -205,9 +205,9 @@ impl CacheHandle {
     }
 
     /// Default global cache location: `$XDG_DATA_HOME/lamu/train-cache/`.
-    /// Override with `$LAMU_TRAIN_CACHE_DIR`.
+    /// Override with `$BLUT_TRAIN_CACHE_DIR` (or `$LAMU_TRAIN_CACHE_DIR`).
     pub fn default_global_path() -> Option<PathBuf> {
-        if let Some(p) = std::env::var_os("LAMU_TRAIN_CACHE_DIR") {
+        if let Some(p) = crate::paths::env_var_os("BLUT_TRAIN_CACHE_DIR") {
             return Some(PathBuf::from(p));
         }
         if let Some(p) = crate::paths::under_state_root("train-cache") {
@@ -1125,7 +1125,7 @@ fn artifact_store_io(
 /// canonical typed object store; cache owns only reference/LRU decisions.
 ///
 /// `max_bytes`: cap, e.g. 50 GiB. Default driven by
-/// `$LAMU_CACHE_MAX_GB` (commit 8 wires the CLI knob).
+/// `$BLUT_CACHE_MAX_GB` (the `cache prune` CLI knob).
 ///
 /// Returns the bytes freed. [`lru_prune_protected`] can keep some artifacts.
 pub fn lru_prune(cache_root: &Path, max_bytes: u64) -> std::io::Result<u64> {

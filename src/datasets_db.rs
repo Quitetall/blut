@@ -112,9 +112,10 @@ pub fn count_jsonl_examples(path: &Path) -> Result<i64> {
 }
 
 /// Path to the datasets registry — same file LAMU's memory uses.
-/// Override via `$LAMU_MEMORY_DB` (matches `conversations::memory_db_path`).
+/// Override via `$BLUT_MEMORY_DB` or `$LAMU_MEMORY_DB` (matches
+/// `conversations::memory_db_path`).
 pub fn registry_path() -> Result<PathBuf> {
-    if let Some(p) = std::env::var_os("LAMU_MEMORY_DB") {
+    if let Some(p) = crate::paths::env_var_os("BLUT_MEMORY_DB") {
         return Ok(PathBuf::from(p));
     }
     if let Some(root) = crate::paths::state_root() {
@@ -125,7 +126,7 @@ pub fn registry_path() -> Result<PathBuf> {
         return Ok(root.join("conversations.db"));
     }
     let dir = dirs::data_local_dir()
-        .ok_or_else(|| TrainError::other("data_local_dir() unavailable; set $LAMU_MEMORY_DB"))?
+        .ok_or_else(|| TrainError::other("data_local_dir() unavailable; set $BLUT_MEMORY_DB"))?
         .join("lamu");
     std::fs::create_dir_all(&dir).map_err(|e| TrainError::Io {
         path: dir.clone(),

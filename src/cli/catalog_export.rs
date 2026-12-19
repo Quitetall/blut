@@ -42,14 +42,15 @@ use serde::Serialize;
 #[derive(Subcommand, Debug)]
 pub(super) enum CatalogExportCommand {
     /// Print the live recipe catalog as JSON: every registered recipe with its
-    /// args schema and artifact kinds. Consumed by `blut-sdk` (ADR 0111).
+    /// args schema and artifact kinds. Consumed by `blut-sdk`.
+    // ADR 0111.
     Export {
         /// Pretty-print instead of one dense line.
         #[arg(long, default_value_t = false)]
         pretty: bool,
-        /// Accepted for consistency with the other `--json` commands (and
-        /// ADR 0111, which documents `blut registry export --json`). The
+        /// Accepted for consistency with the other `--json` commands. The
         /// output is always JSON.
+        // ADR 0111 documents `blut registry export --json`.
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -63,25 +64,29 @@ pub(super) enum CatalogExportCommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Removed by ADR 0170: `blut dataset catalog rebuild`.
+    // Removed by ADR 0170.
+    /// Removed in 0.4: use `blut dataset catalog rebuild`.
     #[command(hide = true)]
     Rebuild {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         rest: Vec<String>,
     },
-    /// Removed by ADR 0170: `blut dataset catalog search`.
+    // Removed by ADR 0170.
+    /// Removed in 0.4: use `blut dataset catalog search`.
     #[command(hide = true)]
     Search {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         rest: Vec<String>,
     },
-    /// Removed by ADR 0170: `blut dataset catalog show`.
+    // Removed by ADR 0170.
+    /// Removed in 0.4: use `blut dataset catalog show`.
     #[command(hide = true)]
     Show {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         rest: Vec<String>,
     },
-    /// Removed by ADR 0170: `blut dataset catalog tag`.
+    // Removed by ADR 0170.
+    /// Removed in 0.4: use `blut dataset catalog tag`.
     #[command(hide = true)]
     Tag {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
