@@ -555,6 +555,35 @@ class DryRun(unittest.TestCase):
         self.assertFalse(os.path.exists(self.log), "run.sh started a host program without --yes")
         self.assertFalse(os.path.exists("/tmp/blut-bakeoff-t2"))
 
+class MetricsReadTheSamplerTest(unittest.TestCase):
+    """metrics() must read the field names sample.py actually writes.
+
+    Until 2026-12-18 it looked for `SwapTotal`/`SwapFree` while the sampler
+    writes `SwapTotal_kb`/`SwapFree_kb`, so swap_used_peak_kb was always null
+    and verdict.py refused every run. Build the samples with the sampler's own
+    parser so a rename on either side fails here.
+    """
+
+    def test_swap_used_peak_comes_from_sampler_meminfo(self):
+        sample = load_module("resp_sample", os.path.join(HERE, "..", "scripts", "responsiveness", "sample.py"))
+        bakeoff = load_module("bakeoff_metrics", os.path.join(BAKEOFF, "bakeoff.py"))
+        with tempfile.TemporaryDirectory() as d:
+            lines = []
+            for i, free in enumerate((900, 700)):
+                mi = sample.parse_meminfo(f"MemTotal: 4000 kB\nMemAvailable: 3000 kB\nSwapTotal: 1000 kB\nSwapFree: {free} kB\n")
+                lines.append({"schema": "blut.resp-sample/v1", "seq": i, "t_unix_ms": 1000 + i, "meminfo": mi, "vmstat": {}})
+            with open(os.path.join(d, "samples.jsonl"), "w") as f:
+                f.writelines(json.dumps(x) + "\n" for x in lines)
+            with open(os.path.join(d, "phases.jsonl"), "w") as f:
+                f.write(json.dumps({"schema": "blut.resp-phase/v1", "phase": "L", "kind": "present", "gate": True,
+                                    "start_unix_ms": 1000, "end_unix_ms": 1001, "flips": [], "aborted": None}) + "\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                bakeoff.main(["metrics", "--run", d, "--phase", "L"])
+            with open(os.path.join(d, "metrics.json")) as f:
+                m = json.load(f)
+            self.assertEqual(m["swap_used_peak_kb"], 300)
+
 
 if __name__ == "__main__":
     unittest.main()

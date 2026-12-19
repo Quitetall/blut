@@ -2,26 +2,22 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later
      The dashboard shell: loads the wasm-bindgen ES module emitted by
      scripts/build_ui.sh into dist/. Styling is inline and utilitarian —
-     the app is operated, not read. -->
+     the app is operated, not read. blut-web fills the marked slots below with
+     the nav and token box every page shares and serves the page with a
+     policy that hashes this style sheet and script (src/pages.rs). -->
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>BLUT — dashboard</title>
   <style>
+    /*blut:nav-css*/
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
     body {
       margin: 0; background: #101418; color: #cfd8dc;
       font: 14px/1.5 ui-monospace, "JetBrains Mono", Menlo, monospace;
     }
-    .bar {
-      display: flex; align-items: baseline; gap: 12px;
-      padding: 10px 16px; border-bottom: 1px solid #263238;
-    }
-    .bar h1 { margin: 0; font-size: 18px; letter-spacing: 2px; color: #80cbc4; }
-    .bar .sub { color: #607d8b; }
-    .bar .spacer { flex: 1; }
     main {
       display: grid; grid-template-columns: 2fr 1fr; gap: 16px;
       padding: 16px; align-items: start;
@@ -44,7 +40,6 @@
       border: 1px solid #263238; border-radius: 3px; padding: 5px 8px;
       margin: 3px 0; width: 100%;
     }
-    .bar input { width: 320px; }
     button { cursor: pointer; width: auto; background: #163230; border-color: #2e5d58; }
     button:hover { background: #1d4340; }
     button:focus-visible, input:focus-visible, textarea:focus-visible {
@@ -56,12 +51,16 @@
       word-break: break-all;
     }
     .flash { padding: 0 16px; color: #ffcc80; min-height: 1.5em; margin: 4px 0 0; }
+    .flash.error { color: #ef9a9a; }
+    .empty { color: #607d8b; }
     .hint { color: #607d8b; margin: 0 0 6px; }
     @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
   </style>
 </head>
 <body>
+  <!--blut:nav-->
   <script type="module">
+    //blut:token-js
     import init from "./blut_web_ui.js";
     init();
   </script>

@@ -2245,9 +2245,11 @@ phases are done:
   (`verdict::record_if_complete`). The arm's last trial scores what a
   config-level verdict lacks with `config_rescore` jobs, at most 2 rounds, and
   then records `indeterminate` needing a stable eval code. A recorded verdict
-  goes to `champion::apply_policy`; a `StaleVerdict` scores the new champion
-  under the challenger's suite and records again, at most 3 rounds, then
-  `indeterminate` "champion moved";
+  goes to `champion::apply_policy`, and so does one on record already (a
+  driver killed between recording it and applying the policy leaves that to
+  the next; the policy moves the champion once per verdict). A `StaleVerdict`
+  scores the new champion under the challenger's suite and records again, at
+  most 3 rounds, then `indeterminate` "champion moved";
 - a trial of the champion's own config records the verdicts other open arms
   were waiting for (the champion's fifth seed, for example).
 

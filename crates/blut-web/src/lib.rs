@@ -36,6 +36,7 @@ use axum::{Json, Router};
 
 mod exp;
 mod exp_render;
+mod pages;
 mod queue;
 
 /// The web surface is an EXPORT: restricted/clinical rows are excluded from
@@ -141,13 +142,19 @@ fn enforce_bridge(
     }
 }
 
+/// The lineage index, opened READ-ONLY: `None` when there is none yet. A GET
+/// never creates or migrates `lineage.db` (an empty home stays empty; an
+/// older binary sharing the file keeps the schema it wrote).
 #[allow(clippy::result_large_err)] // an axum Response IS the error surface here
-fn lineage(state: &AppState) -> Result<blut::lineage_db::LineageDb, Response> {
-    let db = match &state.lineage_path {
-        Some(p) => blut::lineage_db::LineageDb::open_at(p),
-        None => blut::lineage_db::LineageDb::open(),
+fn lineage(state: &AppState) -> Result<Option<blut::lineage_db::LineageDb>, Response> {
+    let path = match &state.lineage_path {
+        Some(p) => p.clone(),
+        None => blut::paths::data_dir()
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .join("lineage.db"),
     };
-    db.map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
+    blut::lineage_db::LineageDb::open_read_only_at(&path)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
 async fn healthz() -> Json<serde_json::Value> {
@@ -306,7 +313,8 @@ async fn lineage_graph(
     Query(q): Query<GraphQuery>,
 ) -> Response {
     let db = match lineage(&state) {
-        Ok(db) => db,
+        Ok(Some(db)) => db,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "unknown artifact"),
         Err(r) => return r,
     };
     match db.graph_upstream(&hash, EXPORT_EXCLUDES_RESTRICTED) {
@@ -331,7 +339,8 @@ async fn lineage_graph(
 
 async fn lineage_card(State(state): State<AppState>, AxPath(hash): AxPath<String>) -> Response {
     let db = match lineage(&state) {
-        Ok(db) => db,
+        Ok(Some(db)) => db,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "no card for artifact"),
         Err(r) => return r,
     };
     match db.model_card(&hash, EXPORT_EXCLUDES_RESTRICTED) {
@@ -346,7 +355,8 @@ async fn lineage_diff(
     AxPath((a, b)): AxPath<(String, String)>,
 ) -> Response {
     let db = match lineage(&state) {
-        Ok(db) => db,
+        Ok(Some(db)) => db,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "unknown run"),
         Err(r) => return r,
     };
     match db.run_diff(&a, &b) {
@@ -381,10 +391,25 @@ async fn model_pointer(
     }
     let tenant = tenant.to_string();
     let tenant = tenant.as_str();
-    let conn = match blut::model_registry::open() {
-        Ok(c) => c,
+    // READ-ONLY: a GET never creates `registry.db` or adds tables to it. No
+    // file, or a file only the plan registry has used, has no pointers.
+    let path = match blut::registry_db::registry_db_path() {
+        Ok(p) => p,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    let conn = match blut::model_registry::open_read_only(&path) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "no such pointer"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'model_pointers'")
+        .and_then(|mut stmt| stmt.exists([]))
+    {
+        Ok(true) => {}
+        Ok(false) => return err(StatusCode::NOT_FOUND, "no such pointer"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
     let resolved = match blut::model_registry::resolve_pointer(&conn, tenant, &name, &alias) {
         Ok(Some(h)) => h,
         Ok(None) => return err(StatusCode::NOT_FOUND, "no such pointer"),
@@ -776,11 +801,24 @@ async fn cancel_job(
 
 // ── the embedded dashboard ─────────────────────────────────────────
 
+/// The dashboard shell (the embedded `index.html`, the Leptos bundle's or the
+/// API-only stub), with the nav and policy every page shares.
+static DASHBOARD: std::sync::LazyLock<pages::Page> = std::sync::LazyLock::new(|| {
+    let shell = UI
+        .get_file("index.html")
+        .and_then(|f| f.contents_utf8())
+        .unwrap_or_default();
+    pages::Page::new(shell, pages::Scripts::SelfWasm)
+});
+
 async fn ui_index() -> Response {
-    ui_asset(AxPath(String::from("index.html"))).await
+    DASHBOARD.respond()
 }
 
 async fn ui_asset(AxPath(path): AxPath<String>) -> Response {
+    if path == "index.html" {
+        return ui_index().await;
+    }
     // The embedded dir is a closed set baked at compile time; include_dir's
     // lookup is by exact relative path, so nothing traversal-ish resolves.
     let Some(file) = UI.get_file(&path) else {

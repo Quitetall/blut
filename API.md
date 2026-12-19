@@ -1454,6 +1454,7 @@ CONTRACT.md §9 lines under BLUT and writes the §11 records standalone
 | `exp::driver::run_trial` | The same in this process with no chain, for `exp submit --foreground` (EX-submit) |
 | `exp::driver::{classify, JobFact, Classified, Next, ClassifyCtx, error_fact, usage_fact, Usage}` | The classifier table of docs/EXPERIMENTS.md §9 "EX-driver" as a pure function, and what a launch error or a node's `usage.json` says |
 | `exp::driver::{Preflighter, HostPreflight, preflight_refusal}` | The preflight gate's seam and the refusal a failed record gives |
+| `exp::driver::{Promoter, HostPromoter, run_trial_with, drive_with}` | The promotion policy's seam (public): `HostPromoter` is `champion::apply_policy`; tests pass their own to stop a driver between recording a verdict and applying it, or to move the champion first. A verdict on record whose policy a killed driver never applied is applied by the next driver, and moves the champion once |
 | `blut exp trial run EXP TRIAL [--tenant T] [--foreground]` (hidden) | The body of a trial's unit (`exp::unit::spawn_driver`). Exit 0 once something was recorded, when another driver holds the trial, or when it waits; non-zero only when nothing could be recorded |
 | `broker::recover` | A job of an earlier boot whose directory has `trial.json` relaunches its trial's driver in the trial's unit, not `plan resume` |
 

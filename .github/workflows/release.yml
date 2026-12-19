@@ -189,9 +189,26 @@ jobs:
           # Every crate in the matrix, blut-operator included, builds on the
           # engine's MSRV.
           toolchain: 1.100.1
+      # blut-web embeds its Leptos dashboard: build the bundle first, with the
+      # wasm-bindgen-cli ui/Cargo.toml pins (build_ui.sh refuses any other),
+      # and require it below (BLUT_WEB_REQUIRE_UI) so a release can never ship
+      # the API-only stub. tools/check_blut_release_state.py looks for these
+      # lines and both fail-closed guards.
+      - name: Build the dashboard bundle (blut-web)
+        if: matrix.crate == 'blut-web'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          (cd crates/blut-web && bash scripts/build_ui.sh)
+          if [ ! -s crates/blut-web/ui/dist/blut_web_ui_bg.wasm ]; then
+            echo "::error::the blut-web dashboard bundle is missing or empty"
+            exit 1
+          fi
       # blut-tui / blut-web / blut-operator are standalone workspaces;
       # blut-notify is a member.
       - name: Build release binary
+        env:
+          BLUT_WEB_REQUIRE_UI: ${{ matrix.crate == 'blut-web' && '1' || '' }}
         run: |
           if [ -f "crates/${{ matrix.crate }}/Cargo.toml" ] && grep -q '^\[workspace\]' "crates/${{ matrix.crate }}/Cargo.toml"; then
             (cd "crates/${{ matrix.crate }}" && cargo build --release --locked)
@@ -199,6 +216,12 @@ jobs:
           else
             cargo build --release --locked -p "${{ matrix.crate }}"
             BIN="target/release/${{ matrix.crate }}"
+          fi
+          if [ "${{ matrix.crate }}" = blut-web ]; then
+            if grep -aFq "blut-web (API-only build)" "$BIN"; then
+              echo "::error::the blut-web binary embeds the API-only stub, not the dashboard"
+              exit 1
+            fi
           fi
           mkdir -p dist
           cp "$BIN" "dist/${{ matrix.crate }}-${{ github.ref_name }}-x86_64-linux"

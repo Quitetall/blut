@@ -862,8 +862,9 @@ def metrics(args) -> int:
         vals = []
         for s in samples:
             mi = s.get("meminfo") or {}
-            if "SwapTotal" in mi and "SwapFree" in mi:
-                vals.append(mi["SwapTotal"] - mi["SwapFree"])
+            # sample.py's parse_meminfo writes kB values under `<Field>_kb`.
+            if "SwapTotal_kb" in mi and "SwapFree_kb" in mi:
+                vals.append(mi["SwapTotal_kb"] - mi["SwapFree_kb"])
         return max(vals) if vals else None
 
     wl = []

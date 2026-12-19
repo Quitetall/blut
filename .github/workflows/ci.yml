@@ -343,6 +343,42 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --target wasm32-unknown-unknown -- -D warnings
 
+      # The bundle itself: build it as a release does (scripts/build_ui.sh,
+      # the wasm-bindgen-cli ui/Cargo.toml pins), embed it, and prove "/"
+      # serves the dashboard and not the API-only stub. Releases shipped the
+      # stub until this was checked.
+      - name: wasm-bindgen-cli version pinned by blut-web-ui
+        id: wasm-bindgen
+        run: echo "version=$(bash crates/blut-web/scripts/build_ui.sh --wasm-bindgen-version)" >> "$GITHUB_OUTPUT"
+      - name: Cache wasm-bindgen-cli
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.wasm-bindgen-cli
+          key: ${{ runner.os }}-wasm-bindgen-cli-${{ steps.wasm-bindgen.outputs.version }}
+      - name: Build the blut-web dashboard bundle and check "/" serves it
+        working-directory: crates/blut-web
+        env:
+          WASM_BINDGEN_VERSION: ${{ steps.wasm-bindgen.outputs.version }}
+        run: |
+          export PATH="$HOME/.wasm-bindgen-cli/bin:$PATH"
+          if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $WASM_BINDGEN_VERSION" ]; then
+            cargo install --locked --root "$HOME/.wasm-bindgen-cli" wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION"
+          fi
+          bash scripts/build_ui.sh
+          BLUT_WEB_REQUIRE_UI=1 cargo build --locked
+          home=$(mktemp -d)
+          HOME="$home" LAMU_TRAIN_DATA_DIR="$home/data" BLUT_REGISTRY_DB="$home/registry.db" \
+            ./target/debug/blut-web --bind 127.0.0.1:7838 &
+          trap 'kill $!' EXIT
+          for _ in $(seq 100); do curl -sf -o /dev/null http://127.0.0.1:7838/healthz && break; sleep 0.2; done
+          curl -sf http://127.0.0.1:7838/ > "$home/root.html"
+          if ! grep -q 'blut_web_ui.js' "$home/root.html" || grep -q 'API-only build' "$home/root.html"; then
+            echo "::error::GET / serves the API-only stub, not the dashboard bundle"
+            exit 1
+          fi
+          test "$(curl -sf -o /dev/null -w '%{content_type}' http://127.0.0.1:7838/blut_web_ui_bg.wasm)" = application/wasm
+          echo "GET / serves the dashboard bundle"
+
       # ADR 0097: the telemetry sidecar owns ALL network I/O for metrics —
       # the engine only writes records. Gate it or the OpenMetrics exposition
       # and the mesh trace-propagation proof rot.
