@@ -105,9 +105,11 @@ pub(crate) async fn run_trial(
     run_trial_with(reg, exp, trial_id, &HostPromoter).await
 }
 
-/// [`run_trial`], with `promoter` applying the promotion policy to the
-/// verdicts it records. The seam the tests stop or steer a driver at
-/// (tests/exp_driver_policy.rs); [`HostPromoter`] is the real policy.
+/// Drive trial `trial_id` of `exp` in this process, with no chain of
+/// further drivers, as `exp submit --foreground` does, with `promoter`
+/// applying the promotion policy to the verdicts it records. The seam the
+/// tests stop or steer a driver at (tests/exp_driver_policy.rs);
+/// [`HostPromoter`] is the real policy.
 pub async fn run_trial_with(
     reg: &Registry,
     exp: &str,
