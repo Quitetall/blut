@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# ci4 with the superseding push 2 s after the first, so the first job is still
+# queued or running when it is superseded. In schedule-ci4.toml a warm a1 ends
+# in about 4 s and a2 comes at 120 s, so supersede is never exercised there
+# (recorded run 2026-12-19). Everything else is ci4's. Both arms replay exactly these submissions
+# (docs/BAKEOFF.md). Committed before any recorded run: do not edit it to fit
+# a result; add a new schedule file instead.
+schema = "blut.bakeoff-schedule/v1"
+name = "ci4s"
+description = "ci4 with the superseding push while the first job is still live"
+kind = "jobs"
+window = "150m"
+
+# Agent a pushes the parent of blut's b53e97fe to its branch ...
+[[submit]]
+id = "a1"
+at = 0
+agent = "agent-a"
+job = "blut-fast"
+commit = "2f1bfb1c1f85f019f4be5a147adc81fcbef676f1"
+ref = "refs/heads/agent/bakeoff-blut"
+generation = 1
+
+[[submit]]
+id = "b1"
+at = 20
+agent = "agent-b"
+job = "lamquant-gate"
+
+[[submit]]
+id = "c1"
+at = 45
+agent = "agent-c"
+job = "cookbooks-test"
+
+[[submit]]
+id = "h1"
+at = 60
+agent = "agent-c"
+job = "mem-hog"
+
+[[submit]]
+id = "d1"
+at = 90
+agent = "agent-d"
+job = "hpr-lint"
+
+# ... and 2 seconds later pushes b53e97fe to the same branch: a1 is superseded
+# while it is still queued or running.
+[[submit]]
+id = "a2"
+at = 2
+agent = "agent-a"
+job = "blut-fast"
+ref = "refs/heads/agent/bakeoff-blut"
+generation = 2

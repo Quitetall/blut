@@ -14,6 +14,7 @@ Everything lives in `scripts/bakeoff/`:
 | `criteria.toml` | What "better" means: each criterion's metrics, direction, threshold and floor. An unknown key is refused. |
 | `jobs.toml` | The jobs: real CI commands of the owner's repositories at pinned commits, and one planted memory hog. |
 | `schedule-ci4.toml` | Who submits what, when: four agents push to four repositories within two minutes, then one pushes again (a supersede), with a batch memory hog in the middle. |
+| `schedule-ci4s.toml` | ci4 with the superseding push 2 s after the first, so supersede is exercised while the first job is still live (in ci4 a warm first job ends long before the second push). |
 | `schedule-trace13.toml` | The S6-harness synthetic trace (`trace-ci13.jsonl`) through `load.py`, for a repeatable shape with no repositories. |
 | `schedule-smoke.toml` | One short job: the plumbing check. |
 | `broker.candidate.toml` | The broker configuration arm B runs with, in scratch state. |
