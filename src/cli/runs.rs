@@ -450,23 +450,78 @@ fn job_recipe(job: &jobs::JobSummary) -> Option<String> {
         .or_else(|| job.output_name.clone())
 }
 
-pub(super) fn run_jobs(json: bool) -> Result<()> {
-    let jobs = jobs::list_jobs()?;
+/// One job in `blut jobs --json` (`blut.jobs/v1`) and `blut jobs --id
+/// <ID> --json` (`blut.job/v1`). The training fields are absent for a job
+/// that reports none, such as a shell command.
+#[derive(serde::Serialize)]
+pub(super) struct JobRow {
+    id: String,
+    state: JobState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_step: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_loss: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_loss: Option<f32>,
+}
+
+/// The schema tag of `blut jobs --json`.
+pub(super) const JOBS_SCHEMA: &str = "blut.jobs/v1";
+/// The schema tag of `blut jobs --id <ID> --json`.
+pub(super) const JOB_SCHEMA: &str = "blut.job/v1";
+
+impl JobRow {
+    pub(super) fn of(job: &jobs::JobSummary) -> Self {
+        Self::with(job, job_pid(job), job_recipe(job))
+    }
+
+    /// `job`'s row, with the pid and recipe already looked up.
+    pub(super) fn with(job: &jobs::JobSummary, pid: Option<u32>, recipe: Option<String>) -> Self {
+        Self {
+            id: job.id.clone(),
+            state: job.state,
+            pid,
+            recipe,
+            output_name: job.output_name.clone(),
+            last_step: job.last_step,
+            last_loss: job.last_loss,
+            final_loss: job.final_loss,
+        }
+    }
+}
+
+/// The pid `blut cancel` signals: the trainer's, else, for a live job whose
+/// stages run in-process, the `blut` process driving it.
+fn job_pid(job: &jobs::JobSummary) -> Option<u32> {
+    job.pid.or_else(|| {
+        job.state
+            .is_live()
+            .then(|| jobs::live_driver(&job.id))
+            .flatten()
+    })
+}
+
+pub(super) fn run_jobs(id: Option<&str>, json: bool) -> Result<()> {
+    let mut jobs = jobs::list_jobs()?;
+    if let Some(query) = id {
+        let id = jobs::resolve_job_id(query)?;
+        jobs.retain(|job| job.id == id);
+        if json {
+            let job = jobs
+                .first()
+                .ok_or_else(|| anyhow!("job {id} is no longer listed"))?;
+            return super::json_out::emit(JOB_SCHEMA, JobRow::of(job));
+        }
+    }
     if json {
-        // JobSummary derives Serialize; each object also carries the `recipe`
-        // the table renders, so a script/agent gets the same data.
-        let rows = jobs
-            .iter()
-            .map(|job| {
-                let mut row = serde_json::to_value(job)?;
-                if let Some(object) = row.as_object_mut() {
-                    object.insert("recipe".into(), serde_json::json!(job_recipe(job)));
-                }
-                Ok(row)
-            })
-            .collect::<serde_json::Result<Vec<_>>>()?;
-        emit_json(&rows)?;
-        return Ok(());
+        let rows: Vec<JobRow> = jobs.iter().map(JobRow::of).collect();
+        return super::json_out::emit(JOBS_SCHEMA, serde_json::json!({ "jobs": rows }));
     }
     if jobs.is_empty() {
         println!("no jobs.");
@@ -482,16 +537,7 @@ pub(super) fn run_jobs(json: bool) -> Result<()> {
             (Some(step), Some(loss), _) => format!("step={step} loss={loss:.4}"),
             _ => "-".into(),
         };
-        // A job whose stages run in-process has no trainer pid; show the
-        // live `blut` process driving it, which is what `blut cancel` signals.
-        let pid = j
-            .pid
-            .or_else(|| {
-                j.state
-                    .is_live()
-                    .then(|| jobs::live_driver(&j.id))
-                    .flatten()
-            })
+        let pid = job_pid(&j)
             .map(|p| p.to_string())
             .unwrap_or_else(|| "-".into());
         let recipe = job_recipe(&j).unwrap_or_else(|| "-".into());

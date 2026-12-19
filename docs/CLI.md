@@ -56,6 +56,21 @@ turns candidate settings into arms that must earn a verdict before anything is
 promoted. To bring a good HPO trial into an experiment, use
 `blut exp arm import`.
 
+## Output for scripts: `--json`
+
+The commands that list or show state, and the commands that run a job, take
+`--json`. The output is one object whose `schema` key names its shape,
+`blut.<noun>/v<major>`; API.md ("The `--json` envelope") lists them.
+
+| You want to… | Use |
+|---|---|
+| list jobs | `blut jobs --json` (`{"schema": "blut.jobs/v1", "jobs": [...]}`) |
+| check one job | `blut jobs --id <ID> --json` (`blut.job/v1`) |
+| start a job from a script and learn its id and how it ended | `blut run --json -- CMD`, `blut recipe run NAME --json`, `blut plan run SPEC --json`: the last line of stdout is `{"schema": "blut.run-result/v1", "job_id": ..., "state": ...}` |
+
+A job's training fields (`last_step`, `last_loss`, `final_loss`) are absent
+when the job reports none, as for a shell command.
+
 ## A mistyped command
 
 `blut <name>` runs a built-in command, or else a `blut-<name>` program on

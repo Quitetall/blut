@@ -69,6 +69,10 @@ pub(crate) struct RunArgs {
     /// Print the PlanSpec instead of running it.
     #[arg(long)]
     pub dry_run: bool,
+    /// Print the job id and its final state as JSON, on the last line of
+    /// stdout. Not with `--dry-run`.
+    #[arg(long, conflicts_with = "dry_run")]
+    pub json: bool,
     /// Pass this variable from the launching environment to the command
     /// (repeatable). Credentials and BLUT's own variables are refused.
     #[arg(long = "env-pass", value_name = "NAME", hide = true)]
@@ -97,9 +101,16 @@ pub(crate) struct RunArgs {
 
 /// Run `blut run`.
 pub(crate) async fn run(reg: &crate::framework::Catalog, args: RunArgs) -> Result<()> {
+    let json = args.json;
+    super::json_out::finish(json, run_job(reg, args).await)
+}
+
+/// [`run`]: `Some(job)` when it ran one.
+async fn run_job(reg: &crate::framework::Catalog, args: RunArgs) -> Result<Option<String>> {
     let RunArgs {
         launch: mut flags,
         dry_run,
+        json,
         env_pass,
         env_pass_prefix,
         attach,
@@ -173,7 +184,7 @@ pub(crate) async fn run(reg: &crate::framework::Catalog, args: RunArgs) -> Resul
     let accepted = super::plan_check::check(reg, &text).map_err(|e| CliExit::new(EXIT_USAGE, e))?;
     if dry_run {
         println!("{}", serde_json::to_string_pretty(&accepted.spec)?);
-        return Ok(());
+        return Ok(None);
     }
     let node_ids = node_ids(&accepted.spec);
     let name = accepted.spec.name.clone();
@@ -197,8 +208,12 @@ pub(crate) async fn run(reg: &crate::framework::Catalog, args: RunArgs) -> Resul
     .await;
     match result {
         Ok(job_id) => {
-            println!("done {job_id}");
-            Ok(())
+            if json {
+                eprintln!("done {job_id}");
+            } else {
+                println!("done {job_id}");
+            }
+            Ok(Some(job_id))
         }
         Err(err) => {
             report_failed_nodes(&err, &node_ids);

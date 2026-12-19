@@ -67,6 +67,9 @@ enum CookbookCommand {
         /// Print the node's plain shell command, to run it without BLUT.
         #[arg(long)]
         shell: bool,
+        /// Print the cookbook or node as JSON.
+        #[arg(long, conflicts_with = "shell")]
+        json: bool,
     },
     /// Check that a cookbook works without BLUT. Exits 1 on any error.
     Check {
@@ -99,6 +102,10 @@ enum CookbookCommand {
         /// The tenant that owns the job.
         #[arg(long, default_value = "default")]
         tenant: String,
+        /// Print the job id and its final state as JSON, on the last line of
+        /// stdout. Not with `--dry-run`.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -150,7 +157,11 @@ pub(crate) async fn run(reg: &Catalog, args: CookbookArgs) -> Result<()> {
             Ok(())
         }
         CookbookCommand::List { json } => list(reg, json),
-        CookbookCommand::Show { id, shell } => show(reg, &id, shell),
+        CookbookCommand::Show { id, shell, json } if json => {
+            debug_assert!(!shell, "clap refuses --json with --shell");
+            show_json(reg, &id)
+        }
+        CookbookCommand::Show { id, shell, .. } => show(reg, &id, shell),
         CookbookCommand::Check { dir, run, json } => {
             let report = crate::cookbooks::check::check(&dir, run).await;
             if json {
@@ -180,40 +191,58 @@ pub(crate) async fn run(reg: &Catalog, args: CookbookArgs) -> Result<()> {
             dry_run,
             no_cache,
             tenant,
+            json,
         } => {
-            let (cookbook, node) = manifest_node(reg, &id)?;
-            let qualified = node_ref(cookbook.name(), &node.id);
-            let mut bound = BTreeMap::new();
-            for pair in &inputs {
-                let (port, path) = pair
-                    .split_once('=')
-                    .ok_or_else(|| anyhow!("--in {pair}: write INPUT=PATH"))?;
-                bound.insert(port.to_string(), path.to_string());
-            }
-            let mut values = Map::new();
-            for pair in &set {
-                let (name, text) = pair
-                    .split_once('=')
-                    .ok_or_else(|| anyhow!("--set {pair}: write ARG=VALUE"))?;
-                values.insert(name.to_string(), set_value(node, name, text));
-            }
-            let spec = crate::cookbooks::lower::one_node_plan(&qualified, values, &bound);
-            launch_plan_text(
-                reg,
-                serde_json::to_string(&spec)?,
-                SpecLaunch {
-                    shared_cache: false,
-                    no_cache,
-                    sync_io: false,
-                    tenant,
-                    dry_run,
-                    launch: LaunchFlags::default(),
-                    intent: crate::run_ledger::Intent::Probe,
-                },
-            )
-            .await
+            let launched = run_node(reg, &id, &inputs, &set, dry_run, no_cache, tenant, json).await;
+            super::json_out::finish(json, launched)
         }
     }
+}
+
+/// `blut cookbook run`: `Some(job)` when it ran one.
+#[allow(clippy::too_many_arguments)]
+async fn run_node(
+    reg: &Catalog,
+    id: &str,
+    inputs: &[String],
+    set: &[String],
+    dry_run: bool,
+    no_cache: bool,
+    tenant: String,
+    json: bool,
+) -> Result<Option<String>> {
+    let (cookbook, node) = manifest_node(reg, id)?;
+    let qualified = node_ref(cookbook.name(), &node.id);
+    let mut bound = BTreeMap::new();
+    for pair in inputs {
+        let (port, path) = pair
+            .split_once('=')
+            .ok_or_else(|| anyhow!("--in {pair}: write INPUT=PATH"))?;
+        bound.insert(port.to_string(), path.to_string());
+    }
+    let mut values = Map::new();
+    for pair in set {
+        let (name, text) = pair
+            .split_once('=')
+            .ok_or_else(|| anyhow!("--set {pair}: write ARG=VALUE"))?;
+        values.insert(name.to_string(), set_value(node, name, text));
+    }
+    let spec = crate::cookbooks::lower::one_node_plan(&qualified, values, &bound);
+    launch_plan_text(
+        reg,
+        serde_json::to_string(&spec)?,
+        SpecLaunch {
+            shared_cache: false,
+            no_cache,
+            sync_io: false,
+            tenant,
+            dry_run,
+            launch: LaunchFlags::default(),
+            intent: crate::run_ledger::Intent::Probe,
+            json,
+        },
+    )
+    .await
 }
 
 /// A `--set` value: text for a `str` argument, else JSON when it parses.
@@ -253,6 +282,9 @@ pub(crate) struct SpecLaunch {
     pub(crate) dry_run: bool,
     pub(crate) launch: LaunchFlags,
     pub(crate) intent: crate::run_ledger::Intent,
+    /// `--json`: the command prints a run result, so the human line about
+    /// the launch goes to stderr, and a dry run is refused.
+    pub(crate) json: bool,
 }
 
 /// Launch the PlanSpec `text`: lower its cookbook nodes for a launch (for a
@@ -263,11 +295,24 @@ pub(crate) struct SpecLaunch {
 ///
 /// The launch future is large; it is boxed so the callers' futures (and the
 /// stack of a `block_on` that polls them) stay as small as before.
-pub(crate) async fn launch_plan_text(reg: &Catalog, text: String, o: SpecLaunch) -> Result<()> {
+///
+/// Returns the job it ran, or `None` for a dry run.
+pub(crate) async fn launch_plan_text(
+    reg: &Catalog,
+    text: String,
+    o: SpecLaunch,
+) -> Result<Option<String>> {
     Box::pin(launch_plan_text_inner(reg, text, o)).await
 }
 
-async fn launch_plan_text_inner(reg: &Catalog, text: String, o: SpecLaunch) -> Result<()> {
+async fn launch_plan_text_inner(
+    reg: &Catalog,
+    text: String,
+    o: SpecLaunch,
+) -> Result<Option<String>> {
+    if o.json && o.dry_run {
+        return Err(super::json_out::refuse("`--dry-run`"));
+    }
     let launch = LaunchOptions::from_flags(&o.launch)?;
     let text = match serde_json::from_str::<PlanSpec>(&text) {
         Ok(spec) if crate::cookbooks::lower::has_cookbook_nodes(&spec, reg) => {
@@ -308,7 +353,7 @@ async fn launch_plan_text_inner(reg: &Catalog, text: String, o: SpecLaunch) -> R
             accepted.spec.nodes.len(),
             accepted.fingerprint
         );
-        return Ok(());
+        return Ok(None);
     }
     // A `plan run` records its run (D10).
     let run_facts = crate::run_record::surface_facts(reg, &accepted.spec.name, o.intent);
@@ -338,11 +383,16 @@ async fn launch_plan_text_inner(reg: &Catalog, text: String, o: SpecLaunch) -> R
     )
     .await
     .map_err(super::exit::plan_exit)?;
-    println!(
+    let launched = format!(
         "launched {job_id}  (plan {}, fingerprint {})",
         accepted.spec.name, accepted.fingerprint
     );
-    Ok(())
+    if o.json {
+        eprintln!("{launched}");
+    } else {
+        println!("{launched}");
+    }
+    Ok(Some(job_id))
 }
 
 /// The recipe `name` names when it is `<cookbook>.<recipe>` of an installed
@@ -514,6 +564,41 @@ fn show(reg: &Catalog, id: &str, shell: bool) -> Result<()> {
         serde_json::to_string_pretty(&crate::cookbooks::schema::args_schema(&node.args))?
     );
     Ok(())
+}
+
+/// `cookbook show --json`: schema `blut.cookbook/v1`, with `kind`
+/// `cookbook` (installed or compiled in) or `node`.
+fn show_json(reg: &Catalog, id: &str) -> Result<()> {
+    let body = if let Some(m) = reg.manifest(id) {
+        serde_json::json!({
+            "kind": "cookbook",
+            "name": m.name(),
+            "compiled_in": false,
+            "about": m.manifest.about,
+            "version": m.manifest.version,
+            "code": m.entry.code,
+            "source": m.entry.source,
+            "python": m.entry.python,
+            "nodes": m.manifest.nodes.iter().map(|n| node_ref(m.name(), &n.id)).collect::<Vec<_>>(),
+            "recipes": m.recipes.iter().map(|r| node_ref(m.name(), r)).collect::<Vec<_>>(),
+        })
+    } else if reg.compiled_cookbook_names().any(|c| c == id) {
+        serde_json::json!({
+            "kind": "cookbook",
+            "name": id,
+            "compiled_in": true,
+            "stages": reg.compiled_stage_names(id),
+        })
+    } else {
+        let (cookbook, node) = manifest_node(reg, id)?;
+        serde_json::json!({
+            "kind": "node",
+            "name": node_ref(cookbook.name(), &node.id),
+            "node": node,
+            "args_schema": crate::cookbooks::schema::args_schema(&node.args),
+        })
+    };
+    super::json_out::emit("blut.cookbook/v1", super::json_out::without_nulls(body))
 }
 
 /// The plain shell command that runs `node` from the folder its cookbook was

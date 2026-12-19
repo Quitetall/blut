@@ -605,6 +605,47 @@ one fallback name, and `paths::env_var_os`, `paths::env_var`,
 `paths::env_source` and `paths::env_source_in` read a variable by that rule
 (the last two also say which name was set). docs/CLI.md has the table.
 
+### The `--json` envelope
+
+A command's `--json` output is one JSON object, `{"schema":
+"blut.<noun>/v<major>", ...}`: `schema` is the first key and the payload's
+fields sit beside it. A new field keeps the version; a field removed, renamed
+or given another type bumps the major. An optional field is absent, not
+`null`, when it has no value, and a reader ignores fields it does not know.
+The commands below print it; outputs that predate
+it (`model list`, `ledger`, `lineage`, the `exp` verbs, …) keep their shapes
+until they move to it.
+
+| Command | Schema | Payload |
+|---|---|---|
+| `jobs --json` | `blut.jobs/v1` | `jobs[]` |
+| `jobs --id <ID> --json` | `blut.job/v1` | one job's fields |
+| `recipe show --json` | `blut.recipe/v1` | `name`, `category`; a compiled-in recipe `backend`, `input_kinds`, `output_kind`, `description`, `args_schema`; an installed cookbook's `cookbook`, `plan_spec` |
+| `plan inspect --json` | `blut.plan-graph/v1` | `recipe`, `graph` (the `plan.json` structure) |
+| `plan history --json` | `blut.plan-history/v1` | `pointer`, `tenant`, `moves[]` (`moved_at`, `plan_fingerprint`, `kind`) |
+| `partition list --json` | `blut.partitions/v1` | `sets[]` (`recipe`, `name`) |
+| `schedule list --json` | `blut.schedules/v1` | `recipes[]` |
+| `dataset ingest list --json` | `blut.datasets/v1` | `datasets[]`, the records `dataset ingest show` prints |
+| `cache show --json` | `blut.cache/v1` | `path`, `exists`, `size_bytes` when it exists |
+| `policy show --json` | `blut.policy/v1` | `path`, `policy` |
+| `cookbook show --json` | `blut.cookbook/v1` | `kind` (`cookbook` or `node`), `name`; a cookbook's `compiled_in`, `nodes`, `recipes` or `stages`, pin and source; a node's `node` declaration and `args_schema` |
+| `study report --json` | `blut.study-report/v1` | `job_id`, `path` (`pareto.json`), `report` |
+| `run`, `recipe run`, `recipe declare --run`, `plan run`, `cookbook run` with `--json` | `blut.run-result/v1` | `job_id` (absent when no job started), `state` (`done`, `failed`, `cancelled`, `not_started`), `error` (every state but `done`) |
+
+A job in `blut.jobs/v1` and `blut.job/v1` has `id` and `state`, and when known
+`pid` (the trainer's, else the live `blut` process driving the job, the one
+`blut cancel` signals), `recipe` and `output_name`. The training fields
+`last_step`, `last_loss` and `final_loss` are present only for a job that
+reports them, so a shell job has none. `--id` takes an id or a unique prefix.
+
+A run command waits for its job and prints its run result on one line, the
+last line of stdout, also when the run fails or is refused (the exit code is
+the one the command has without `--json`). Its stages may write to stdout
+before that line; the lines the command itself prints about the launch go to
+stderr. `--json` is refused, as a usage error, for a form that does not run
+one job: `--dry-run`, a `recipe run` sweep or config mode, `--launcher k8s`,
+and `recipe declare` without `--run`.
+
 `blut hpo run` and `blut study run` isolate trial failures: a failed trial is
 recorded with its error and the search continues; the job fails only when no
 trial completes with the objective. Trials a policy spawns while the search

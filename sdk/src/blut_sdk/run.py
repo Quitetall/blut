@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import tempfile
 import time
@@ -32,8 +31,31 @@ from .plan import PlanSpec
 
 __all__ = ["Run", "RunError", "JobState", "submit"]
 
-#: A job id as the engine mints it: `20260619-082149-230733595`.
-_JOB_ID = re.compile(r"\b(\d{8}-\d{6}-\d{9})\b")
+#: The schema tag of a run command's ``--json`` result (API.md, "The ``--json``
+#: envelope"): ``{"schema", "job_id"?, "state", "error"?}`` on the last line of
+#: stdout.
+RUN_RESULT_SCHEMA = "blut.run-result/v1"
+
+#: The schema tag of ``blut jobs --id <ID> --json``.
+JOB_SCHEMA = "blut.job/v1"
+
+
+def _run_result(stdout: str) -> dict[str, Any] | None:
+    """The run result on the last non-empty line of ``stdout``, if it is one.
+
+    Stages may write to the same stream before it, so only the last line is
+    read.
+    """
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if not lines:
+        return None
+    try:
+        value = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return None
+    if isinstance(value, dict) and value.get("schema") == RUN_RESULT_SCHEMA:
+        return value
+    return None
 
 
 class RunError(Exception):
@@ -42,7 +64,11 @@ class RunError(Exception):
 
 @dataclass
 class JobState:
-    """One row of ``blut jobs --json``."""
+    """One job, as ``blut jobs --id <ID> --json`` prints it (``blut.job/v1``).
+
+    The training fields are ``None`` for a job that reports none, such as a
+    shell command.
+    """
 
     id: str
     state: str
@@ -59,7 +85,7 @@ class JobState:
         # deliberate: a new terminal state added engine-side would otherwise
         # make `wait()` loop forever, whereas a new *running* state at worst
         # makes it return early and report that state verbatim.
-        return self.state not in ("running", "queued", "pending", "starting")
+        return self.state not in ("running", "queued", "paused", "pending", "starting")
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> "JobState":
@@ -119,10 +145,13 @@ class Run:
         no_cache: bool = False,
         extra_args: list[str] | None = None,
     ) -> str:
-        """LAUNCH the plan; return the job id.
+        """LAUNCH the plan and wait for it; return the job id.
 
         Goes through ``recipe declare --run``, i.e. the same admission-gated,
-        cgroup-contained, cache-honouring path as a hand-run recipe.
+        cgroup-contained, cache-honouring path as a hand-run recipe. The job id
+        and final state come from its ``--json`` run result. A run that started
+        and failed raises, with ``self.job_id`` set so ``status()`` and
+        ``events()`` still work.
         """
         args = list(extra_args or [])
         if tenant:
@@ -133,18 +162,41 @@ class Run:
             args.append("--shared-cache")
         if no_cache:
             args.append("--no-cache")
-        output = self._declare(run=True, timeout=timeout, extra_args=args)
-        match = _JOB_ID.search(output)
-        if not match:
+        args.append("--json")
+        completed = self._invoke(run=True, timeout=timeout, extra_args=args)
+        result = _run_result(completed.stdout)
+        if result is not None and result.get("job_id"):
+            self.job_id = result["job_id"]
+        if completed.returncode != 0:
+            state = result.get("state", "unknown") if result else "unknown"
+            job = f" job {self.job_id}" if result and result.get("job_id") else ""
             raise RunError(
-                "the launch succeeded but no job id appeared in its output, so this "
-                "Run cannot be monitored; check `blut jobs` for the new job.\n"
-                f"--- output ---\n{output.strip()[:1000]}"
+                f"`{self.blut} recipe declare --run` failed with exit "
+                f"{completed.returncode}{job} ({state}).\n"
+                f"--- stderr ---\n{completed.stderr.strip()[:2000]}\n"
+                f"--- stdout ---\n{completed.stdout.strip()[:2000]}"
             )
-        self.job_id = match.group(1)
+        if result is None or not result.get("job_id"):
+            raise RunError(
+                "the launch succeeded but its output held no run result with a job id, "
+                "so this Run cannot be monitored; check `blut jobs` for the new job.\n"
+                f"--- output ---\n{completed.stdout.strip()[:1000]}"
+            )
         return self.job_id
 
     def _declare(self, *, run: bool, timeout: float, extra_args: list[str] | None) -> str:
+        completed = self._invoke(run=run, timeout=timeout, extra_args=extra_args)
+        if completed.returncode != 0:
+            raise RunError(
+                f"`{self.blut} recipe declare` failed with exit {completed.returncode}.\n"
+                f"--- stderr ---\n{completed.stderr.strip()[:2000]}\n"
+                f"--- stdout ---\n{completed.stdout.strip()[:2000]}"
+            )
+        return completed.stdout
+
+    def _invoke(
+        self, *, run: bool, timeout: float, extra_args: list[str] | None
+    ) -> subprocess.CompletedProcess:
         # A NamedTemporaryFile that deletes on close would race the subprocess
         # on some platforms; write, close, invoke, then remove in `finally` so
         # the file cannot outlive a failure either.
@@ -156,33 +208,30 @@ class Run:
             if run:
                 args.append("--run")
             args += list(extra_args or [])
-            completed = _run_cli(self.blut, args, timeout=timeout)
-            if completed.returncode != 0:
-                raise RunError(
-                    f"`{self.blut} recipe declare` failed with exit {completed.returncode}.\n"
-                    f"--- stderr ---\n{completed.stderr.strip()[:2000]}\n"
-                    f"--- stdout ---\n{completed.stdout.strip()[:2000]}"
-                )
-            return completed.stdout
+            return _run_cli(self.blut, args, timeout=timeout)
         finally:
             Path(path).unlink(missing_ok=True)
 
     # -- monitoring -------------------------------------------------------
 
     def status(self, *, timeout: float = 60.0) -> JobState:
-        """This run's row from ``blut jobs --json``."""
+        """This run's job from ``blut jobs --id <ID> --json``."""
         job_id = self._require_job()
-        completed = _run_cli(self.blut, ["jobs", "--json"], timeout=timeout)
+        cmd = ["jobs", "--id", job_id, "--json"]
+        completed = _run_cli(self.blut, cmd, timeout=timeout)
+        shown = f"`{self.blut} {' '.join(cmd)}`"
         if completed.returncode != 0:
-            raise RunError(f"`{self.blut} jobs --json` failed: {completed.stderr.strip()[:400]}")
+            raise RunError(f"{shown} failed: {completed.stderr.strip()[:400]}")
         try:
-            rows = json.loads(completed.stdout)
+            row = json.loads(completed.stdout)
         except json.JSONDecodeError as exc:
-            raise RunError(f"`{self.blut} jobs --json` did not emit JSON: {exc}") from exc
-        for row in rows:
-            if row.get("id") == job_id:
-                return JobState.from_json(row)
-        raise RunError(f"job {job_id} is not in the job list")
+            raise RunError(f"{shown} did not emit JSON: {exc}") from exc
+        if not isinstance(row, dict) or row.get("schema") != JOB_SCHEMA:
+            got = row.get("schema") if isinstance(row, dict) else type(row).__name__
+            raise RunError(f"{shown} printed schema {got!r}, not {JOB_SCHEMA!r}")
+        if row.get("id") != job_id:
+            raise RunError(f"{shown} printed job {row.get('id')!r}")
+        return JobState.from_json(row)
 
     def wait(self, *, poll: float = 5.0, timeout: float | None = None) -> JobState:
         """Poll until the job leaves its running state."""
