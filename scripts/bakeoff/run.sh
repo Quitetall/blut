@@ -43,6 +43,10 @@ Options:
   --idle-secs N     phase A's length (default 120; smoke 30)
   --id ID           run id, letters and digits (default UTC time)
   --no-warm         skip the unrecorded warm-up pass through arm W
+  --min-load-secs N hold phase L open at least N seconds after the replay
+                    starts (default 0; smoke 35). The probe touches its
+                    memory every 30 s, so a phase L shorter than that has no
+                    mem event and the report rejects the run as incomplete.
   --smoke           one repetition, no quiet-host preflight, no warm-up;
                     results are marked SMOKE and never cited as the verdict
   --yes             consent: the load degrades the desktop on purpose
@@ -52,7 +56,7 @@ EOF
 }
 
 schedule="" jobs="$here/jobs.toml" out="" blut="" reps=2 order=ABBA idle_secs="" id=""
-warm=1 smoke=0 yes=0 dry_run=0
+warm=1 smoke=0 yes=0 dry_run=0 min_load_secs=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --schedule) schedule=$2; shift ;;
@@ -62,6 +66,7 @@ while [ $# -gt 0 ]; do
     --reps) reps=$2; shift ;;
     --order) order=$2; shift ;;
     --idle-secs) idle_secs=$2; shift ;;
+    --min-load-secs) min_load_secs=$2; shift ;;
     --id) id=$2; shift ;;
     --no-warm) warm=0 ;;
     --smoke) smoke=1 ;;
@@ -79,9 +84,11 @@ say() { echo "run.sh: $*" >&2; }
 [[ "$reps" =~ ^[1-9][0-9]*$ ]] || { say "--reps must be a whole number >= 1"; exit 2; }
 case "$order" in ABBA | ABAB) ;; *) say "--order must be ABBA or ABAB"; exit 2 ;; esac
 if [ "$smoke" = 1 ]; then
-  reps=1 warm=0 idle_secs=${idle_secs:-30}
+  reps=1 warm=0 idle_secs=${idle_secs:-30} min_load_secs=${min_load_secs:-35}
 fi
 idle_secs=${idle_secs:-120}
+min_load_secs=${min_load_secs:-0}
+[[ "$min_load_secs" =~ ^[0-9]+$ ]] || { say "--min-load-secs must be whole seconds"; exit 2; }
 [[ "$idle_secs" =~ ^[0-9]+$ ]] || { say "--idle-secs must be whole seconds"; exit 2; }
 id=${id:-$(date -u +%Y%m%dT%H%M%SZ)}
 [[ "$id" =~ ^[A-Za-z0-9]+$ ]] || { say "--id must be letters and digits (it names units)"; exit 2; }
@@ -204,6 +211,10 @@ one_run() {
   l0=$(now_ms)
   "$PY" "$here/bakeoff.py" replay --jobs "$jobs" --schedule "$schedule" --arm "$arm" --run-dir "$rd" \
     --state "$state" "${replay_args[@]}" || rc=$?
+  # A schedule that ends within one probe cycle leaves phase L without a mem
+  # event; hold the phase open (both arms alike) so the report has one.
+  local held=$(( ($(now_ms) - l0) / 1000 ))
+  if [ "$held" -lt "$min_load_secs" ]; then sleep $(( min_load_secs - held )); fi
   l1=$(now_ms)
   phase L present "$l0" "$l1"
   sleep 3
