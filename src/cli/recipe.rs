@@ -1464,7 +1464,7 @@ impl PreparedRecipeLaunch {
         eprintln!("job    {job_id}");
         eprintln!("dir    {}", job_dir.display());
         if let Some(lock) = &lock {
-            eprintln!("lock   {}", lock.path().display());
+            tracing::debug!("lock   {}", lock.path().display());
         }
 
         // A launch with no recipe marker (a plan file, a declared recipe, a

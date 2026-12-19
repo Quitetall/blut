@@ -1764,7 +1764,7 @@ Windows. They are portable: no shims, temp dirs from `tempfile`.
 Hidden `blut run` options. `--env-pass`, `--env-pass-prefix`, `--label` and
 `--log-max-bytes` belong to the single-command form (`blut run -- PROGRAM
 ...`); with a DAG file they exit 2, since the file sets them per node.
-`--attach` works with both forms.
+`--attach` works with both forms, and since 0.4 is the default.
 
 | Option | Effect |
 |---|---|
@@ -1772,7 +1772,7 @@ Hidden `blut run` options. `--env-pass`, `--env-pass-prefix`, `--label` and
 | `--env-pass-prefix PREFIX` (repeatable) | Pass every variable whose name starts with `PREFIX` |
 | `--label LABEL` | The node's `label`, shown in graphs and queue views |
 | `--log-max-bytes N` | Cap each of `stdout.log` and `stderr.log` at N bytes (`4096`, `16M`) |
-| `--attach` | Copy the commands' stdout and stderr to the caller as they arrive |
+| `--attach` | Copy the commands' stdout and stderr to the caller as they arrive (the default since 0.4; with `--json`, both go to stderr) |
 
 **The environment is an allowlist.** A command starts with `PATH`, `HOME`,
 `USER`, `LANG` and `TMPDIR` from the launching process, then the passed
@@ -1828,9 +1828,12 @@ credentials never pass, whatever the allowlist names.
   partial last line never arrives, nor does a line over 1 MiB.
 - systemd's `Memory peak:` and `Finished with result:` lines are still read
   from stderr.
-- `--attach` copies both streams to the caller's own, byte for byte. stdin
-  stays closed, the logs are still written, and a caller that stops reading
-  stops the copy, not the command.
+- `blut run` copies both streams to the caller's own, byte for byte
+  (`--attach`, the default since 0.4). With `--json` both go to the caller's
+  stderr, so its stdout holds only the run result. stdin stays closed, the
+  logs are still written, and a caller that stops reading stops the copy,
+  not the command. `blut log JOB` prints the logs again (`--stage`,
+  `--follow`).
 - `--log-max-bytes N` (the node's `log_max_bytes`, left out of the JSON when
   absent, never 0) keeps the first N bytes of each log. When more arrives the
   log gets one `[blut: log truncated at N bytes]` line, after a newline of

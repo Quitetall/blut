@@ -1,6 +1,6 @@
 Compare a recipe's two newest runs and resolve `run://<recipe>/<run>` handles. Two runs by job id: `blut compare`
 
-Usage: blut runs <COMMAND>
+Usage: blut runs [OPTIONS] <COMMAND>
 
 Commands:
   compare  Compare the two newest runs of a recipe in one tenant
@@ -8,4 +8,5 @@ Commands:
   help     Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help  Print help
+  -v, --verbose  Also print BLUT's debug notices on stderr (`RUST_LOG` overrides)
+  -h, --help     Print help (see more with '--help')

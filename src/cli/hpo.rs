@@ -177,9 +177,9 @@ fn hpo_trial_admission(
     let warm = warm_context(recipe_args);
     let resolved_footprint =
         plan_footprint_declared(declared, recipe, tuned, warm).unwrap_or_else(|| {
-            eprintln!(
-                "warning: HPO trial recipe '{recipe}' declares no resource envelope — \
-                 billing the 2G compatibility floor (ADR 0133)."
+            tracing::debug!(
+                "HPO trial recipe '{recipe}' declares no resource envelope; admission \
+                 bills the 2G compatibility floor"
             );
             crate::broker::Footprint {
                 ram_bytes: 2 * 1024 * 1024 * 1024,
@@ -1043,7 +1043,7 @@ pub(super) async fn run_hpo(
     eprintln!("job    {job_id}");
     eprintln!("dir    {}", job_dir.display());
     if let Some(lock) = &lock {
-        eprintln!("lock   {}", lock.path().display());
+        tracing::debug!("lock   {}", lock.path().display());
     }
 
     persist_plan_graph(&plan, &job_dir);

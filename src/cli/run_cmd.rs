@@ -33,9 +33,12 @@
 //! its slot while it runs, so a one-slot pool runs the job's nodes one at a
 //! time.
 //!
-//! `--attach` copies every command's output to this process's own stdout and
-//! stderr as it arrives, as well as to the logs; stdin stays closed. It works
-//! with a DAG file too.
+//! Every command's output is copied to this process's own stdout and stderr
+//! as it arrives, as well as to the logs (`blut log JOB` reads them again);
+//! stdin stays closed. With `--json` both streams are copied to stderr, so
+//! stdout holds only the run result. This holds for a DAG file too.
+//! `--attach`, which turned the copy on before it was the default, is still
+//! accepted.
 //!
 //! Exit codes: 0 ok; 1 a node failed (the single-command form: the command's
 //! code); 2 a usage or spec error; 75 a node not admitted within `--wait`;
@@ -49,7 +52,9 @@ use super::exit::{self, CliExit, EXIT_USAGE};
 use super::launch_options::{LaunchFlags, LaunchOptions};
 use crate::commands::dag_file;
 use crate::commands::spec::CommandSpec;
-use crate::commands::stage::{CommandStage, attach_output, command_exit_code};
+use crate::commands::stage::{
+    CommandStage, attach_output, attach_output_to_stderr, command_exit_code,
+};
 use crate::framework::PlanError;
 use crate::framework::plan_spec::{PLAN_SPEC_VERSION, PlanSpec, SpecNode};
 use crate::framework::stage::Stage;
@@ -82,6 +87,7 @@ pub(crate) struct RunArgs {
     #[arg(long = "env-pass-prefix", value_name = "PREFIX", hide = true)]
     pub env_pass_prefix: Vec<String>,
     /// Copy the commands' output to this terminal as well as to their logs.
+    /// The default; accepted for scripts written before it was.
     #[arg(long, hide = true)]
     pub attach: bool,
     /// The node's label in graphs and queue views.
@@ -113,7 +119,7 @@ async fn run_job(reg: &crate::framework::Catalog, args: RunArgs) -> Result<Optio
         json,
         env_pass,
         env_pass_prefix,
-        attach,
+        attach: _,
         label,
         log_max_bytes,
         file,
@@ -189,7 +195,13 @@ async fn run_job(reg: &crate::framework::Catalog, args: RunArgs) -> Result<Optio
     let node_ids = node_ids(&accepted.spec);
     let name = accepted.spec.name.clone();
     let launch = launch.with_resume_spec(accepted.spec.clone()).resolve()?;
-    let _attached = attach.then(attach_output);
+    // The run is in the foreground: show what the commands print as they
+    // print it. `--json` keeps stdout for the run result.
+    let _attached = if json {
+        attach_output_to_stderr()
+    } else {
+        attach_output()
+    };
     let result = super::recipe::launch_compiled_plan(
         reg,
         &name,

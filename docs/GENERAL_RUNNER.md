@@ -314,7 +314,11 @@ devices it was granted. `env_pass` values never reach the PlanSpec,
 `stdout.log`, `stderr.log`, `exit_code` and, when outputs are declared,
 `outputs.json` (path, size and SHA-256 of each) under
 `logs/<idx>-<stage>/attempt-<n>/`. A node that declares outputs is cached
-(see Cache).
+(see Cache). `blut run` copies each command's output to its own as it
+arrives, and `blut log JOB` prints the latest attempt's logs again:
+`--stage` picks a node by index, stage name, label or id, `--tail N` keeps
+the last lines, `--json` prints one object per line and `--follow` waits for
+more until the job ends.
 
 A failed node in a file stops only the nodes that depend on it: each reports
 `stage_upstream_failed` (`upstream_failed` in `blut dag`), the other branches

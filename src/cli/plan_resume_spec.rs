@@ -181,7 +181,7 @@ pub(super) async fn resume(
     eprintln!("resuming {name} ({job_id})");
     eprintln!("dir      {}", job_dir.display());
     if let Some(lock) = &lock {
-        eprintln!("lock     {}", lock.path().display());
+        tracing::debug!("lock     {}", lock.path().display());
     }
     super::persist_plan_graph_as(&plan, job_dir, &name);
     // launch.json now names this binary and boot; the options are the same.

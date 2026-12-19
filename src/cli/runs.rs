@@ -656,18 +656,22 @@ pub(super) async fn run_cancel(id_query: &str, grace: Duration) -> Result<()> {
     Ok(())
 }
 
-/// What `blut log` says when it has nothing to print. It renders trainer
-/// progress (`StatusUpdate`) only; a job whose stages run in-process records
-/// stage events instead, and the log printed nothing at all with exit 0, as
-/// if the job had never run. The hint goes to stderr so `--json` stays clean.
-fn empty_log_hint(id: &str) -> Result<String> {
+/// What `blut log` says when it has nothing to print: no trainer progress and
+/// no stage output (`stage`: of the stage `--stage` named). A job whose
+/// stages run in-process records stage events only, and the log printed
+/// nothing at all with exit 0, as if the job had never run. The hint goes to
+/// stderr so `--json` stays clean.
+fn empty_log_hint(id: &str, stage: bool) -> Result<String> {
+    if stage {
+        return Ok(format!("that stage of {id} has written no output yet."));
+    }
     let n = jobs::read_status_lines(id)?.len();
     Ok(if n == 0 {
         format!("no log entries recorded for {id} yet.")
     } else {
         format!(
-            "no trainer progress in {id}'s log; its {n} stage event(s) are shown by \
-             `blut dag {id}` (and `blut lineage show {id}`)."
+            "no output in {id}'s log: no trainer progress and no stage output; its {n} \
+             stage event(s) are shown by `blut dag {id}` (and `blut lineage show {id}`)."
         )
     })
 }
@@ -784,11 +788,37 @@ fn commit_attempt_paths(
     (progress, notes)
 }
 
-pub(super) fn run_log(id_query: &str, tail: usize, json: bool) -> Result<()> {
+/// `blut log`: a job's trainer progress when it has some, else what its
+/// stages wrote ([`stage_logs`]). `--stage` and `--follow` show the stage
+/// logs of any job.
+pub(super) async fn run_log(
+    id_query: &str,
+    tail: usize,
+    json: bool,
+    stage: Option<&str>,
+    follow: bool,
+) -> Result<()> {
     let id = jobs::resolve_job_id(id_query)?;
-    let progress = jobs::read_progress(&id)?;
+    let job_dir = jobs::job_dir_path(&id)?;
+    if follow {
+        return stage_logs::follow(&id, &job_dir, stage, tail, json).await;
+    }
+    let progress = if stage.is_some() {
+        Vec::new()
+    } else {
+        jobs::read_progress(&id)?
+    };
     if progress.is_empty() {
-        eprintln!("{}", empty_log_hint(&id)?);
+        let all = stage_logs::stage_logs(&job_dir)?;
+        let logs = stage_logs::select(&job_dir, all.clone(), stage);
+        if let Some(wanted) = stage
+            && logs.is_empty()
+        {
+            return Err(stage_logs::no_such_stage(&id, wanted, &all));
+        }
+        if !stage_logs::print(&logs, tail, json)? {
+            eprintln!("{}", empty_log_hint(&id, stage.is_some())?);
+        }
         return Ok(());
     }
     let (progress, notes) = commit_attempt_paths(&id, progress);
@@ -1018,13 +1048,13 @@ mod empty_log_hint_tests {
         let id = "20261020-000000-000000010";
         let dir = td.path().join(id);
         std::fs::create_dir_all(&dir).unwrap();
-        let empty = empty_log_hint(id).unwrap();
+        let empty = empty_log_hint(id, false).unwrap();
         std::fs::write(
             dir.join("status.jsonl"),
             "{\"kind\":\"stage_begin\",\"node_idx\":0,\"stage_name\":\"s\",\"input_hash\":\"x\"}\n",
         )
         .unwrap();
-        let events = empty_log_hint(id).unwrap();
+        let events = empty_log_hint(id, false).unwrap();
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("LAMU_TRAIN_JOBS_DIR", v),

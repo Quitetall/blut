@@ -1,6 +1,7 @@
 Champion/challenger experiments (docs/EXPERIMENTS.md). Lineage views of runs are under `runs`
 
-Usage: blut exp
+Usage: blut exp [OPTIONS]
 
 Options:
-  -h, --help  Print help
+  -v, --verbose  Also print BLUT's debug notices on stderr (`RUST_LOG` overrides)
+  -h, --help     Print help (see more with '--help')

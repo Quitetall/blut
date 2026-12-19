@@ -473,10 +473,13 @@ impl LocalSystemd {
         let run = backend.wrap_command(Path::new(program), args, req.cwd, &env, &unit, &caps)?;
         let line =
             format!("containment: {unit} placed by LocalSystemd under {kind}, {applied}{note}");
-        if matches!(kind, "bare" | "rlimit") {
+        // Where a command runs is a debug notice (`--verbose`). One that runs
+        // without a memory cap or tree teardown the user did not ask for
+        // (no systemd and no cgroup to fall back on) is a warning.
+        if matches!(kind, "bare" | "rlimit") && !containment_chosen_by_user() {
             tracing::warn!("{line}");
         } else {
-            tracing::info!("{line}");
+            tracing::debug!("{line}");
         }
         ContainedChild::spawn(backend, run, unit, configure).await
     }
@@ -601,6 +604,13 @@ fn local_stage_backend() -> Result<(Box<dyn crate::containment::Containment>, St
         .to_string()
     };
     Ok((backend, note))
+}
+
+/// Whether the user chose the containment backend: `BLUT_NO_CONTAIN`, or a
+/// `BLUT_CONTAINMENT` other than `auto`.
+fn containment_chosen_by_user() -> bool {
+    crate::config::env_flag("BLUT_NO_CONTAIN")
+        || std::env::var("BLUT_CONTAINMENT").is_ok_and(|v| !v.is_empty() && v != "auto")
 }
 
 /// A unit name every backend accepts: `[A-Za-z0-9_-]`, anything else `-`.
