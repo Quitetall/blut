@@ -221,7 +221,7 @@ let result = ParallelExecutor::execute(plan.into_compiled(), ctx).await?;
 | **Observability** | status.jsonl, metric store, lineage index |
 | **TUI cockpit** | the `crates/blut-tui` sidecar (ADR 0083): in-process via `blut_tui::hook()` in a cookbook binary, or `blut tui` execs the `blut-tui` binary |
 | **Multi-tenancy** | tenant-scoped cache/registry/lineage/privacy, RAM sub-envelopes, Restricted node-local custody |
-| **Registries** | governed `model://`, immutable `dataset://`, and lineage-backed `experiment://` handles resolved in recipe args |
+| **Registries** | governed `model://`, immutable `dataset://`, and lineage-backed `run://` handles resolved in recipe args |
 
 Registry handles are resolved before typed cookbook/declarative args compile,
 and resumable jobs retain the original handles so datasets are hash-revalidated

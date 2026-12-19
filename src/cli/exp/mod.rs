@@ -2,9 +2,12 @@
 // Copyright (C) 2026 Brian Lam
 //! `blut exp …` (docs/EXPERIMENTS.md §5).
 //!
-//! `compare` and `resolve` are older than experiments and read lineage only
-//! ([`legacy`]). Every other verb is hidden until 0.4 is released (D8) and
-//! lives in a file of the package that writes it, so no package edits this one.
+//! `exp` means champion/challenger experiments only. Every verb is hidden until
+//! 0.4 is released (D8) and lives in a file of the package that writes it.
+//!
+//! `exp compare` and `exp resolve` were lineage views from before experiments
+//! had records of their own. They moved to `blut runs compare|resolve` in 0.4
+//! and stay here as hidden aliases that print one deprecation line, until 0.5.
 
 use anyhow::Result;
 
@@ -18,7 +21,6 @@ mod champion;
 mod champion_set;
 mod champion_show;
 mod init;
-mod legacy;
 mod link;
 mod submit;
 mod trial;
@@ -31,7 +33,8 @@ pub(crate) mod watch;
 /// The verbs of `blut exp`.
 #[derive(clap::Subcommand, Debug)]
 pub(crate) enum ExpCommand {
-    /// Compare the two newest runs of a recipe in one tenant.
+    /// Deprecated alias of `blut runs compare` (removed in 0.5).
+    #[command(hide = true)]
     Compare {
         name: String,
         #[arg(long, default_value = "default")]
@@ -39,7 +42,8 @@ pub(crate) enum ExpCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Resolve `experiment://<recipe>/<run>` to its tenant-scoped lineage row.
+    /// Deprecated alias of `blut runs resolve` (removed in 0.5).
+    #[command(hide = true)]
     Resolve {
         uri: String,
         #[arg(long, default_value = "default")]
@@ -133,8 +137,14 @@ pub(crate) enum ExpCommand {
 /// Run one `blut exp` command.
 pub(crate) async fn run(reg: &Registry, cmd: ExpCommand) -> Result<()> {
     match cmd {
-        ExpCommand::Compare { name, tenant, json } => legacy::compare(&name, &tenant, json),
-        ExpCommand::Resolve { uri, tenant, json } => legacy::resolve(&uri, &tenant, json),
+        ExpCommand::Compare { name, tenant, json } => {
+            deprecated("compare");
+            super::compare_latest_runs(&name, &tenant, json)
+        }
+        ExpCommand::Resolve { uri, tenant, json } => {
+            deprecated("resolve");
+            super::resolve_run_uri(&uri, &tenant, json)
+        }
         ExpCommand::Init(args) => init::run(reg, args).await,
         ExpCommand::Arm { cmd } => arm::run(reg, cmd).await,
         ExpCommand::Submit(args) => submit::run_submit(reg, args).await,
@@ -160,4 +170,16 @@ pub(crate) async fn run(reg: &Registry, cmd: ExpCommand) -> Result<()> {
         ExpCommand::Watch(args) => watch::run(reg, args).await,
         ExpCommand::Try(args) => try_arm::run(reg, args).await,
     }
+}
+
+/// The one stderr line a deprecated `exp` verb prints before it runs.
+pub(crate) fn deprecation_line(verb: &str) -> String {
+    format!(
+        "warning: `blut exp {verb}` is deprecated and will be removed in 0.5; \
+         use `blut runs {verb}`"
+    )
+}
+
+fn deprecated(verb: &str) {
+    eprintln!("{}", deprecation_line(verb));
 }

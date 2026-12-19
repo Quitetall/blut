@@ -6,7 +6,7 @@ Commands:
   jobs        List training jobs (running + completed)
   cancel      SIGTERM a running training job
   log         Print rendered training log for a job
-  runs        Compare two runs: spec/args provenance diff + one-line outcomes
+  runs        Diff two jobs' provenance, compare a recipe's two newest runs, and resolve `run://<recipe>/<run>` handles
   lineage     Query the lineage index: per-job view, reproducibility trace, reindex
   ledger      The append-only run ledger (ADR 0154): list, promote, collect, verify
   hpo         Hyperparameter optimization: adaptive search over a recipe (v0.20)
@@ -26,7 +26,7 @@ Commands:
   recipe      Recipe catalog. List / show / run named recipes
   plan        Plan-level operations: resume a partially-run job
   model       Model registry (ADR 0090): bind a name + alias to a checkpoint hash and move that binding under audit — `model://<name>@<alias>`. Same verbs as `plan`
-  exp         Experiment registry views over lineage (`experiment://<recipe>/<run>`) [alias: experiment]
+  exp         Champion/challenger experiments (docs/EXPERIMENTS.md). Lineage views of runs are under `runs` [alias: experiment]
   cache       Inspect / prune the BLUT cache
   footprint   Inspect / heal the resource-footprint calibration store (ADR 0046)
   sensor      Named sensors (G2): observe external state (GPU lock, auto-train policy gates) and report a typed READY/SKIP/WAIT outcome

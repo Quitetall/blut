@@ -226,7 +226,7 @@ pub fn partition_args_are_restricted(
 
 /// Stable identity used by the lineage matrix to decide whether the inputs a
 /// cell would consume still match its last materialization. Source args retain
-/// immutable registry handles (`dataset://`, `model://`, `experiment://`),
+/// immutable registry handles (`dataset://`, `model://`, `run://`),
 /// while compiled args carry their live resolution and cookbook defaults.
 pub fn partition_input_fingerprint(
     source_args: &serde_json::Value,
