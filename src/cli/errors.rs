@@ -35,7 +35,7 @@ pub(super) enum ErrorsCommand {
 
 /// `blut errors list|show` (ADR 0072 A4) dispatch — mirrors `run_recipe`'s
 /// shape over `RecipeCommand`.
-pub(super) fn run_errors(reg: &crate::framework::Registry, cmd: ErrorsCommand) -> Result<()> {
+pub(super) fn run_errors(reg: &crate::framework::Catalog, cmd: ErrorsCommand) -> Result<()> {
     match cmd {
         ErrorsCommand::List { json } => run_errors_list(reg, json),
         ErrorsCommand::Show { job, json } => run_errors_show(&job, json),
@@ -47,7 +47,7 @@ pub(super) fn run_errors(reg: &crate::framework::Registry, cmd: ErrorsCommand) -
 /// composition over `reg.all()`). Cookbooks registering one is a separate,
 /// later workflow — no implementor ships today — so an empty union prints
 /// "no error domains registered" rather than assuming one exists.
-pub(super) fn run_errors_list(reg: &crate::framework::Registry, json: bool) -> Result<()> {
+pub(super) fn run_errors_list(reg: &crate::framework::Catalog, json: bool) -> Result<()> {
     let mut domains: Vec<&'static crate::framework::error_domain::ErrorDomainDef> =
         reg.all_error_domains().collect();
     domains.sort_by(|a, b| a.name.cmp(b.name));
@@ -241,13 +241,13 @@ mod errors_cli_tests {
     /// in both text and `--json` modes.
     #[test]
     fn errors_list_on_empty_registry_prints_gracefully_text() {
-        let reg = crate::framework::Registry::new();
+        let reg = crate::framework::Catalog::new();
         assert!(super::run_errors_list(&reg, false).is_ok());
     }
 
     #[test]
     fn errors_list_on_empty_registry_prints_gracefully_json() {
-        let reg = crate::framework::Registry::new();
+        let reg = crate::framework::Catalog::new();
         // `--json` on an empty catalog must still serialize (an empty
         // array), not error.
         assert!(super::run_errors_list(&reg, true).is_ok());

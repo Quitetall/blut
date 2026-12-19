@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use async_trait::async_trait;
 use blut::framework::artifact::{Artifact, ContentHash};
 use blut::framework::cache::CacheHandle;
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::error::StageError;
 use blut::framework::executor::{ExecCtx, SequentialExecutor};
 use blut::framework::invocation_identity::NodeCacheExtras;
@@ -281,8 +281,8 @@ impl Cookbook for IdentityCookbook {
     }
 }
 
-fn registry() -> Registry {
-    let mut registry = Registry::new();
+fn registry() -> Catalog {
+    let mut registry = Catalog::new();
     registry.register(Box::new(IdentityCookbook));
     registry
 }

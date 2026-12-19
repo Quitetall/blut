@@ -12,10 +12,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use blut::checks::JsonlArtifact;
-use blut::framework::Registry;
+use blut::framework::Catalog;
 use blut::framework::artifact::ContentHash;
 use blut::framework::cache::CacheHandle;
-use blut::framework::cookbook::{Cookbook, NameError, RegistryError, ResolvedStage};
+use blut::framework::cookbook::{CatalogError, Cookbook, NameError, ResolvedStage};
 use blut::framework::error::StageError;
 use blut::framework::executor::{ExecCtx, SequentialExecutor};
 use blut::framework::plan::CompiledPlan;
@@ -134,8 +134,8 @@ impl Cookbook for CookbookB {
     }
 }
 
-fn registry() -> Registry {
-    let mut reg = Registry::new();
+fn registry() -> Catalog {
+    let mut reg = Catalog::new();
     reg.register(Box::new(CookbookA));
     reg.register(Box::new(CookbookB));
     reg
@@ -298,7 +298,7 @@ fn an_ambiguous_stage_fails_in_a_toml_recipe_and_a_plan_spec() {
 
 #[test]
 fn the_engine_cookbooks_pass_validation_and_share_no_stage_name() {
-    let mut reg = Registry::new();
+    let mut reg = Catalog::new();
     blut::checks::register(&mut reg);
     blut::connectors::register(&mut reg);
     blut::commands::register(&mut reg);
@@ -334,7 +334,7 @@ impl Cookbook for Custom {
     }
 }
 
-fn invalid_registries() -> Vec<(&'static str, Registry, RegistryError)> {
+fn invalid_registries() -> Vec<(&'static str, Catalog, CatalogError)> {
     static TWICE: &[(&str, ErasedStageCtor)] = &[
         ("verify", || Arc::new(VerifyA)),
         ("verify", || Arc::new(VerifyA)),
@@ -348,19 +348,19 @@ fn invalid_registries() -> Vec<(&'static str, Registry, RegistryError)> {
 
     let mut duplicate_cookbook = registry();
     duplicate_cookbook.register(Box::new(CookbookA));
-    let mut stage_twice = Registry::new();
+    let mut stage_twice = Catalog::new();
     stage_twice.register(Box::new(custom("c", TWICE, &[])));
-    let mut recipe_twice = Registry::new();
+    let mut recipe_twice = Catalog::new();
     recipe_twice.register(Box::new(custom("c", &[], RECIPE_TWICE)));
-    let mut dotted = Registry::new();
+    let mut dotted = Catalog::new();
     dotted.register(Box::new(custom("c.d", &[], &[])));
-    let mut empty = Registry::new();
+    let mut empty = Catalog::new();
     empty.register(Box::new(custom("", &[], &[])));
     vec![
         (
             "duplicate cookbook",
             duplicate_cookbook,
-            RegistryError::DuplicateCookbook {
+            CatalogError::DuplicateCookbook {
                 name: "a".into(),
                 first: 1,
                 second: 3,
@@ -369,7 +369,7 @@ fn invalid_registries() -> Vec<(&'static str, Registry, RegistryError)> {
         (
             "stage twice",
             stage_twice,
-            RegistryError::DuplicateStage {
+            CatalogError::DuplicateStage {
                 cookbook: "c".into(),
                 stage: "verify".into(),
                 first: 1,
@@ -379,7 +379,7 @@ fn invalid_registries() -> Vec<(&'static str, Registry, RegistryError)> {
         (
             "recipe twice",
             recipe_twice,
-            RegistryError::DuplicateRecipe {
+            CatalogError::DuplicateRecipe {
                 cookbook: "c".into(),
                 recipe: "report".into(),
                 first: 1,
@@ -389,7 +389,7 @@ fn invalid_registries() -> Vec<(&'static str, Registry, RegistryError)> {
         (
             "dotted cookbook name",
             dotted,
-            RegistryError::BadCookbookName {
+            CatalogError::BadCookbookName {
                 name: "c.d".into(),
                 registration: 1,
             },
@@ -397,7 +397,7 @@ fn invalid_registries() -> Vec<(&'static str, Registry, RegistryError)> {
         (
             "empty cookbook name",
             empty,
-            RegistryError::BadCookbookName {
+            CatalogError::BadCookbookName {
                 name: String::new(),
                 registration: 1,
             },

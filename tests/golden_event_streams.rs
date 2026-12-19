@@ -20,7 +20,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use blut::framework::artifact::{Artifact, ContentHash};
 use blut::framework::cache::CacheHandle;
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::error::StageError;
 use blut::framework::executor::{ExecCtx, execute_plan};
 use blut::framework::plan::CompiledPlan;
@@ -179,7 +179,7 @@ impl Cookbook for GoldenCookbook {
 }
 
 fn compile(spec: serde_json::Value) -> CompiledPlan {
-    let mut registry = Registry::new();
+    let mut registry = Catalog::new();
     registry.register(Box::new(GoldenCookbook));
     let spec: PlanSpec = serde_json::from_value(spec).expect("golden PlanSpec parses");
     spec.compile(&registry).expect("golden PlanSpec compiles")

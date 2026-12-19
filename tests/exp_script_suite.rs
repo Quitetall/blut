@@ -17,7 +17,7 @@ use blut::exp::script_suite::{
     eval_args_with, files_of, helper_sha256, helper_source, pins, pins_with,
 };
 use blut::exp::{ids, spec, trial};
-use blut::framework::Registry;
+use blut::framework::Catalog;
 use blut_types::admission::ResourceNeeds;
 use blut_types::cookbook::{NODE_RECIPE, NodeArgs, SmokeSpec};
 use blut_types::experiment::{
@@ -102,11 +102,11 @@ impl Project {
     }
 
     fn hash(&self, spec: &ExperimentSpec) -> String {
-        spec::suite_hash(spec, &self.spec_dir(), &Registry::new(), true).unwrap()
+        spec::suite_hash(spec, &self.spec_dir(), &Catalog::new(), true).unwrap()
     }
 
     fn pins(&self, spec: &ExperimentSpec) -> SuitePins {
-        pins(&Registry::new(), spec, &self.spec_dir()).unwrap()
+        pins(&Catalog::new(), spec, &self.spec_dir()).unwrap()
     }
 
     /// `eval_args` with this project as the folder an environment is
@@ -258,7 +258,7 @@ fn the_suite_is_score_py_and_what_it_imports_not_the_train_script() {
     assert_ne!(p.hash(&spec), data, "a [suite] data file is");
 
     let pins = p.pins(&spec);
-    let other = pins_with(&Registry::new(), &spec, &p.spec_dir(), "sha256:other").unwrap();
+    let other = pins_with(&Catalog::new(), &spec, &p.spec_dir(), "sha256:other").unwrap();
     assert_ne!(
         ids::suite_hash(&serde_json::to_value(&pins).unwrap()),
         ids::suite_hash(&serde_json::to_value(&other).unwrap()),
@@ -288,7 +288,7 @@ fn a_file_of_the_same_name_elsewhere_is_left_out_and_suite_files_are_added() {
         ["labels.py", "score.py"]
     );
     let missing = experiment(score_suite().with_files(vec!["nope.py".into()]));
-    let err = pins_with(&Registry::new(), &missing, &p.spec_dir(), "h")
+    let err = pins_with(&Catalog::new(), &missing, &p.spec_dir(), "h")
         .unwrap_err()
         .to_string();
     assert!(err.contains("[suite] files holds `nope.py`"), "{err}");
@@ -476,7 +476,7 @@ fn an_eval_plan_scores_and_reports() {
     let env = p.eval(&spec, &pins, &subject, None).unwrap().env.unwrap();
     let arm = p.model("conv.s0", Some(trained_by_v2(ARM_CODE, Some(&env))));
     let subject = EvalSubject::new("conv.s0", "model-1", arm.display().to_string());
-    let mut reg = Registry::new();
+    let mut reg = Catalog::new();
     reg.register(Box::new(blut::commands::CommandsCookbook));
     let plan = trial::build_eval_plan(&reg, &spec, Some(&pins), &subject, None).unwrap();
     let view = trial::plan_view(&plan).unwrap();

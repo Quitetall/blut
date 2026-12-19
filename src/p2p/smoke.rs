@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::TrainError;
 use crate::framework::artifact::{Artifact, ContentHash};
-use crate::framework::cookbook::{Cookbook, Registry};
+use crate::framework::cookbook::{Catalog, Cookbook};
 use crate::framework::error::StageError;
 use crate::framework::resource::Resource;
 use crate::framework::stage::{
@@ -119,7 +119,7 @@ impl Cookbook for SmokeCookbook {
 /// Register the built-in smoke cookbook into `reg`. Call once per process before
 /// any `blut p2p` action so both the dispatching coordinator and the executing
 /// worker can resolve `p2p-echo` via `find_erased_stage`.
-pub fn register(reg: &mut Registry) {
+pub fn register(reg: &mut Catalog) {
     reg.register(Box::new(SmokeCookbook));
 }
 
@@ -146,7 +146,7 @@ pub async fn smoke_dispatch_once(
     server: &crate::p2p::transport::P2pServer,
     conn: &quinn::Connection,
     coord_kp: &crate::p2p::crypto::KeyPair,
-    reg: &Registry,
+    reg: &Catalog,
     peer_id: &crate::p2p::PeerId,
     stage_name: &str,
     input_text: &str,
@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn smoke_cookbook_exposes_echo() {
-        let mut reg = Registry::new();
+        let mut reg = Catalog::new();
         register(&mut reg);
         assert!(
             reg.find_erased_stage(SMOKE_STAGE).is_some(),

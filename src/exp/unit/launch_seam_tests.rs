@@ -31,7 +31,7 @@ use crate::framework::error::StageError;
 use crate::framework::plan::{CompiledPlan, Plan};
 use crate::framework::resource::Resource;
 use crate::framework::stage::{Stage, StageContext};
-use crate::framework::{Compatible, PlanError, Registry, StageEvent};
+use crate::framework::{Catalog, Compatible, PlanError, StageEvent};
 use crate::run_facts::RunFacts;
 
 // ── sandbox ─────────────────────────────────────────────────────────
@@ -260,7 +260,7 @@ async fn trial(plan: CompiledPlan, launch: LaunchOptions) -> anyhow::Result<Stri
     tokio::time::timeout(
         crate::TEST_HANG_GUARD,
         launch_trial_plan(
-            &Registry::new(),
+            &Catalog::new(),
             "ex-launch",
             plan,
             crate::tenant::Tenant::default(),
@@ -568,7 +568,7 @@ fn a_preflight_under_a_parent_lease_files_a_top_level_interactive_ticket() {
         .with_class(QueueClass::Interactive);
     launch.default_needs = Some(gpu_needs());
     let job = nested(launch_preflight_plan(
-        &Registry::new(),
+        &Catalog::new(),
         "ex-launch-preflight",
         plan_of(Probe, 50),
         crate::tenant::Tenant::default(),
@@ -602,7 +602,7 @@ async fn a_held_scheduler_lock_is_not_admitted_rather_than_failed() {
     .unwrap();
 
     let preflight = launch_preflight_plan(
-        &Registry::new(),
+        &Catalog::new(),
         "ex-launch-preflight",
         plan_of(Probe, 60),
         crate::tenant::Tenant::default(),
@@ -662,7 +662,7 @@ exit 3
     let dag = "version = 1\n\n[[node]]\nid = \"train\"\ncheckpoint = true\n\
                run = [\"sh\", \"train.sh\"]\n";
     let spec = crate::commands::dag_file::lower_toml(dag, &work).unwrap();
-    let mut reg = Registry::new();
+    let mut reg = Catalog::new();
     crate::commands::register(&mut reg);
 
     let first = trial(spec.compile(&reg).unwrap(), LaunchOptions::default()).await;

@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use blut::broker::host_admission::{AdmissionQuery, HostAdmission, HostLease, HostVerdict};
 use blut::framework::artifact::{Artifact, ContentHash};
 use blut::framework::cache::CacheHandle;
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::error::{PlanError, StageError};
 use blut::framework::executor::{ExecCtx, ParallelExecutor, SequentialExecutor};
 use blut::framework::invocation_identity::NodeCacheExtras;
@@ -288,8 +288,8 @@ impl Cookbook for SeamsCookbook {
     }
 }
 
-fn registry() -> Registry {
-    let mut registry = Registry::new();
+fn registry() -> Catalog {
+    let mut registry = Catalog::new();
     registry.register(Box::new(SeamsCookbook));
     registry
 }
@@ -674,11 +674,11 @@ async fn status_lines_carry_at_ms() {
 #[tokio::test]
 async fn run_from_returns_usage_errors_with_exit_code_2() {
     let _sandbox = Sandbox::new();
-    let err = blut::cli::run_from(Registry::new(), ["blut", "--no-such-flag"])
+    let err = blut::cli::run_from(Catalog::new(), ["blut", "--no-such-flag"])
         .await
         .expect_err("an unknown flag is a usage error");
     assert_eq!(blut::cli::exit_code_of(&err), 2);
-    blut::cli::run_from(Registry::new(), ["blut", "--help"])
+    blut::cli::run_from(Catalog::new(), ["blut", "--help"])
         .await
         .expect("help is not an error");
 }

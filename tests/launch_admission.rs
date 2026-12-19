@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use blut::framework::artifact::{Artifact, ContentHash};
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::error::StageError;
 use blut::framework::plan_spec::{PLAN_SPEC_VERSION, PlanSpec, SpecNode};
 use blut::framework::resource::Resource;
@@ -221,8 +221,8 @@ impl Cookbook for LaunchCookbook {
     }
 }
 
-fn registry() -> Registry {
-    let mut registry = Registry::new();
+fn registry() -> Catalog {
+    let mut registry = Catalog::new();
     registry.register(Box::new(LaunchCookbook));
     registry
 }

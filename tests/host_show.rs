@@ -16,7 +16,7 @@ use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -284,7 +284,7 @@ fn cli_child() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), argv));
+        .block_on(blut::cli::run_from(Catalog::new(), argv));
     println!("{END}");
     std::io::stdout().flush().unwrap();
     if let Err(error) = &result {

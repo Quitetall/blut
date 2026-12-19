@@ -23,7 +23,7 @@ use crate::exp::arms::{self, ArmContext, ArmErrors, NewRequest, ResolveOptions, 
 use crate::exp::champion::Sources;
 use crate::exp::preflight::{self, GpuWait, PreflightRequest};
 use crate::exp::spec::SpecSearch;
-use crate::framework::Registry;
+use crate::framework::Catalog;
 
 /// The verbs of `exp arm`.
 #[derive(clap::Subcommand, Debug)]
@@ -52,7 +52,7 @@ pub(crate) enum ArmCommand {
     Import(arm_sweep::ImportArgs),
 }
 
-pub(crate) async fn run(reg: &Registry, cmd: ArmCommand) -> Result<()> {
+pub(crate) async fn run(reg: &Catalog, cmd: ArmCommand) -> Result<()> {
     /// Parse a verb's flags, then run it; `--help` only prints. Each verb's
     /// future is boxed: inline, they would all sit in the future of
     /// `cli::run_from`, which tests poll on a 2 MiB thread stack.
@@ -208,7 +208,7 @@ fn print_warnings(warnings: &[String]) {
 pub(crate) trait Preflighter {
     async fn preflight(
         &mut self,
-        reg: &Registry,
+        reg: &Catalog,
         exp: &str,
         arm: &str,
         req: PreflightRequest,
@@ -222,7 +222,7 @@ struct RealPreflight;
 impl Preflighter for RealPreflight {
     async fn preflight(
         &mut self,
-        reg: &Registry,
+        reg: &Catalog,
         exp: &str,
         arm: &str,
         req: PreflightRequest,
@@ -409,7 +409,7 @@ impl NewFlags {
     }
 }
 
-pub(crate) async fn run_new(reg: &Registry, args: NewFlags) -> Result<()> {
+pub(crate) async fn run_new(reg: &Catalog, args: NewFlags) -> Result<()> {
     let ctx = context(&args.target)?;
     new_with(
         reg,
@@ -425,7 +425,7 @@ pub(crate) async fn run_new(reg: &Registry, args: NewFlags) -> Result<()> {
 /// given. After writing a script arm it runs the preflight once, unless
 /// `--no-preflight`.
 pub(crate) async fn new_with(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     args: &NewFlags,
     preflighter: &mut dyn Preflighter,
@@ -497,7 +497,7 @@ pub(crate) struct ListFlags {
     json: bool,
 }
 
-pub(crate) async fn run_list(_reg: &Registry, args: ListFlags) -> Result<()> {
+pub(crate) async fn run_list(_reg: &Catalog, args: ListFlags) -> Result<()> {
     let ctx = context(&args.target)?;
     let files = crate::exp::spec::arm_paths(&ctx.dir)?;
     let registered = arms::registered(&ctx);
@@ -588,7 +588,7 @@ pub(crate) struct ShowFlags {
     json: bool,
 }
 
-pub(crate) async fn run_show(reg: &Registry, args: ShowFlags) -> Result<()> {
+pub(crate) async fn run_show(reg: &Catalog, args: ShowFlags) -> Result<()> {
     let ctx = context(&args.target)?;
     let arm = args.arm.as_str();
     let record = arms::revision(&ctx, arm, None);
@@ -675,7 +675,7 @@ pub(crate) async fn run_show(reg: &Registry, args: ShowFlags) -> Result<()> {
 /// For a submitted script arm whose script changed since: what changed and
 /// the command for a new arm.
 fn script_changed(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     arm: &str,
     submitted: &ResolvedArm,
@@ -709,7 +709,7 @@ pub(crate) struct DiffFlags {
     json: bool,
 }
 
-pub(crate) async fn run_diff(reg: &Registry, args: DiffFlags) -> Result<()> {
+pub(crate) async fn run_diff(reg: &Catalog, args: DiffFlags) -> Result<()> {
     let ctx = context(&args.target)?;
     let resolved = match arms::revision(&ctx, &args.arm, None) {
         Some(record) => record.resolved.clone(),
@@ -779,13 +779,13 @@ pub(crate) struct CheckFlags {
 
 /// `exp arm check`: exit 0 when the arm passes, 2 when a check refuses it,
 /// 1 when its preflight fails.
-pub(crate) async fn run_check(reg: &Registry, args: CheckFlags) -> Result<()> {
+pub(crate) async fn run_check(reg: &Catalog, args: CheckFlags) -> Result<()> {
     let ctx = context(&args.target)?;
     check_with(reg, &ctx, &args, &mut RealPreflight).await
 }
 
 pub(crate) async fn check_with(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     args: &CheckFlags,
     preflighter: &mut dyn Preflighter,
@@ -836,7 +836,7 @@ macro_rules! disposition_verb {
             json: bool,
         }
 
-        pub(crate) async fn $run(reg: &Registry, args: $args) -> Result<()> {
+        pub(crate) async fn $run(reg: &Catalog, args: $args) -> Result<()> {
             let ctx = context(&args.target)?;
             set_state(reg, &ctx, &args.arm, $state, &args.reason, args.json)
         }
@@ -863,7 +863,7 @@ disposition_verb!(
 );
 
 fn set_state(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     arm: &str,
     state: ArmState,
@@ -906,7 +906,7 @@ pub(crate) struct RebaseFlags {
     json: bool,
 }
 
-pub(crate) async fn run_rebase(reg: &Registry, args: RebaseFlags) -> Result<()> {
+pub(crate) async fn run_rebase(reg: &Catalog, args: RebaseFlags) -> Result<()> {
     let ctx = context(&args.target)?;
     let draft = arms::rebase(
         reg,
@@ -966,7 +966,7 @@ mod tests {
     impl Preflighter for Counting {
         async fn preflight(
             &mut self,
-            _reg: &Registry,
+            _reg: &Catalog,
             _exp: &str,
             arm: &str,
             _req: PreflightRequest,
@@ -983,7 +983,7 @@ mod tests {
     }
 
     /// A script resolver that lays `[set]` over `{width: 1}`.
-    fn fake_target(_reg: &Registry, input: &TargetInput<'_>) -> Result<TargetOutput, Vec<String>> {
+    fn fake_target(_reg: &Catalog, input: &TargetInput<'_>) -> Result<TargetOutput, Vec<String>> {
         let mut args = serde_json::json!({"width": 1});
         if let Some(Value::Object(set)) = input.arm.map(|a| &a.set) {
             for (k, v) in set {
@@ -1062,7 +1062,7 @@ mod tests {
     /// exits 1.
     #[tokio::test]
     async fn a_new_script_arm_is_preflighted_once() {
-        let reg = Registry::new();
+        let reg = Catalog::new();
         for (extra, calls) in [(&[][..], 1), (&["--no-preflight"][..], 0)] {
             let tmp = tempfile::tempdir().unwrap();
             let ctx = script_context(tmp.path());

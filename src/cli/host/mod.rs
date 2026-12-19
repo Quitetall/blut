@@ -25,7 +25,7 @@ pub(crate) enum HostCommand {
 }
 
 /// Run one `blut host` subcommand.
-pub(crate) async fn run(reg: &crate::framework::Registry, cmd: HostCommand) -> anyhow::Result<()> {
+pub(crate) async fn run(reg: &crate::framework::Catalog, cmd: HostCommand) -> anyhow::Result<()> {
     match cmd {
         HostCommand::Show(args) => show::run(reg, args).await,
         HostCommand::Setup(args) => setup::run(reg, args).await,

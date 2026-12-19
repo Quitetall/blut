@@ -63,7 +63,7 @@ pub(crate) enum QueueCommand {
 }
 
 /// Run one `blut queue` subcommand.
-pub(crate) async fn run(reg: &crate::framework::Registry, cmd: QueueCommand) -> anyhow::Result<()> {
+pub(crate) async fn run(reg: &crate::framework::Catalog, cmd: QueueCommand) -> anyhow::Result<()> {
     match cmd {
         QueueCommand::Status(args) => status::run(reg, args).await,
         QueueCommand::View(args) => view::run(reg, args).await,

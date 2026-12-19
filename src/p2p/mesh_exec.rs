@@ -87,7 +87,7 @@ use crate::framework::artifact::{ArtifactContentId, ContentHash};
 use crate::framework::artifact_store::{ArtifactRole, StoredArtifact, bundle, unbundle};
 use crate::framework::cache::CacheHandle;
 use crate::framework::code_identity::CodeIdentity;
-use crate::framework::cookbook::Registry;
+use crate::framework::cookbook::Catalog;
 use crate::framework::execution::{
     Assignment, EXECUTION_PROTOCOL_VERSION, ExecutionAdapter, ExecutionArtifact, ExecutionFailure,
     ExecutionFailureKind, ExecutionHandle, ExecutionLifecycle, ExecutionMode, ExecutionPhase,
@@ -532,7 +532,7 @@ pub(crate) fn place_context(ctx: &mut StageContext, class: QueueClass, gpu_devic
 /// Attach it to a node with
 /// [`MeshNode::set_stage_worker`](crate::p2p::node::MeshNode::set_stage_worker).
 pub struct MeshStageWorker {
-    registry: Arc<Registry>,
+    registry: Arc<Catalog>,
     objects: Arc<MeshObjects>,
     keypair: Arc<KeyPair>,
     work_root: PathBuf,
@@ -553,7 +553,7 @@ impl MeshStageWorker {
     /// [`accept_from`](Self::accept_from) names one, and it runs with this
     /// process's installed code identity.
     pub fn new(
-        registry: Arc<Registry>,
+        registry: Arc<Catalog>,
         objects: Arc<MeshObjects>,
         keypair: Arc<KeyPair>,
         work_root: PathBuf,
@@ -2101,7 +2101,7 @@ mod tests {
     async fn worker(code: &CodeIdentity, accept: &KeyPair) -> Worker {
         let dir = tempfile::tempdir().unwrap();
         let key = Arc::new(KeyPair::generate());
-        let mut registry = Registry::new();
+        let mut registry = Catalog::new();
         crate::p2p::smoke::register(&mut registry);
         registry.register(Box::new(TestCookbook));
         let objects = objects(dir.path());

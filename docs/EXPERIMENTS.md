@@ -135,6 +135,8 @@ enables linger.
 | Look | One statistical test of an arm against a champion. Repeated looks cost confidence, so they are counted (D14). |
 | Cookbook node | A program or Python function with declared arguments, inputs and outputs, named `<cookbook>.<node>`. |
 | Preflight | Checks and a short capped run of an arm before its first trial. Never a score or a look. |
+| Catalog | The cookbooks this binary loads and the stages and recipes they offer (`framework::Catalog`, `blut catalog export\|check`). Called the registry before 0.4. |
+| Model registry | The `model://<name>@<alias>` pointers and their history (`blut model`). Not the catalog. |
 
 Rules that keep these words unambiguous:
 
@@ -965,7 +967,7 @@ A launch is a run when its run facts carry an intent (`recipe run` and `plan run
 |---|---|
 | `run_uid` | the job id; `<job>~a<n>` for the `n`th attempt of `plan resume`, with `parent_run_uid = <job>` and `attempt = n` |
 | `experiment` | the run facts', else `--experiment`. A recipe's default label (its own name) is not recorded |
-| `identity.config_fingerprint` | the run facts', else `arm_fingerprint(recipe, resolved args, keys)`, where the keys are the recipe's `seed_arg` and `run_arg` (`Registry::experiment_hints`), else `seed`. Replicates of a plain run group in `ledger compare` |
+| `identity.config_fingerprint` | the run facts', else `arm_fingerprint(recipe, resolved args, keys)`, where the keys are the recipe's `seed_arg` and `run_arg` (`Catalog::experiment_hints`), else `seed`. Replicates of a plain run group in `ledger compare` |
 | `seed` | the run facts', else the integer at the first key in the args |
 | `identity.git_sha`, `code_identity`, `started_unix` | the job's launch provenance |
 | `datasets` | the `dataset://` handles the recipe's args resolved (its `RecipeMarker`) |
@@ -1611,7 +1613,7 @@ revive|rebase` (hidden) are their verbs.
 | `@champion`, `@<alias>` | The checkpoint's origin job (`model_registry::origins`): its `recipe.json` (`source_args`, else `args`). When the origin names an arm of this experiment, that arm's `ArmCreated.resolved`, which also holds a script's declaration and code. A script job without an arm record falls back to `[target]`, with a warning |
 | `job:<id>` | The job's `recipe.json`. An HPO job (`hpo.json`) needs `job:<id>:<trial>`: the record holds the base arguments, and the trial's overlay is laid over them. `:<trial>` on a plain job is an error |
 | `arm:<name>` | The arm's newest registration, else its file, resolved the same way. A loop is an error that names it (`x -> y -> x`) |
-| `defaults` | The recipe's default arguments (`Registry::prefill_args`), or the script target |
+| `defaults` | The recipe's default arguments (`Catalog::prefill_args`), or the script target |
 
 The trial keys are removed first. `champion_seq` records the champion's trail row
 then. Resolution fails closed: no champion names `exp champion set <exp>
@@ -2593,7 +2595,7 @@ the only implementation of its rules:
   whatever folder starts it (`systemd-run` resolves a relative program against
   its own folder, #180).
 - `cookbooks::schema::args_schema` gives the declared arguments as an args
-  schema in the `$ref` and `definitions` shape, so `--set`, `registry export` and
+  schema in the `$ref` and `definitions` shape, so `--set`, `catalog export` and
   the args editor check them as they check a compiled recipe's.
 
 ### SA-snapshot: snapshots
@@ -3211,7 +3213,7 @@ the compiled ones, checks that they work without BLUT, and runs their nodes.
   `cd <folder> &&`, `PYTHONPATH=src` for a Python project with a `src` folder,
   then the command line (required arguments without a default take their smoke
   value).
-- **`blut registry export`** lists each installed node as `<cookbook>.<node>`
+- **`blut catalog export`** lists each installed node as `<cookbook>.<node>`
   with its args schema and the optional fields `source`, `inputs` and `outputs`;
   without installed cookbooks the export is as before.
 

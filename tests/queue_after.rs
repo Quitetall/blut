@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use blut::broker::host_admission::{AdmissionQuery, HostAdmission, HostVerdict};
 use blut::framework::artifact::{Artifact, ContentHash};
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::error::StageError;
 use blut::framework::plan_spec::{PLAN_SPEC_VERSION, PlanSpec, SpecNode};
 use blut::framework::resource::Resource;
@@ -391,7 +391,7 @@ impl Cookbook for AfterCookbook {
 }
 
 async fn plan_run(spec: &Path, flags: &[&str]) -> anyhow::Result<()> {
-    let mut registry = Registry::new();
+    let mut registry = Catalog::new();
     registry.register(Box::new(AfterCookbook));
     let mut args: Vec<std::ffi::OsString> = vec!["blut".into(), "plan".into(), "run".into()];
     args.push(spec.as_os_str().to_owned());

@@ -50,7 +50,7 @@ use super::spec::{self, SpecSearch};
 use super::trial::TrainInputs;
 use crate::cli::launch_options::{LaunchFlags, LaunchOptions, SchedLaunchFlags};
 use crate::cli::{PreflightLaunchError, launch_preflight_plan};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::framework::control::{Control, ControlPolicy, StepMetrics};
 use crate::framework::plan::CompiledPlan;
 use crate::framework::retry::StageTimeout;
@@ -162,7 +162,7 @@ pub(crate) struct PreflightRequest {
 /// no config to be filed under.
 #[allow(dead_code)] // read by EX-arms, EX-driver, EX-submit
 pub(crate) async fn run(
-    reg: &Registry,
+    reg: &Catalog,
     exp: &str,
     arm: &str,
     req: PreflightRequest,
@@ -178,7 +178,7 @@ pub(crate) async fn run(
 
 /// [`run`] against a loaded experiment.
 async fn run_in(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     arm: &str,
     req: &PreflightRequest,
@@ -328,7 +328,7 @@ impl Subject {
     /// The submitted arm, else arm `arm` as its file says now, resolved with
     /// snapshots. The suite is the submitted one, else the declared one.
     fn of(
-        reg: &Registry,
+        reg: &Catalog,
         ctx: &ArmContext,
         arm: &str,
         req: &PreflightRequest,
@@ -486,7 +486,7 @@ fn finding(
 
 /// Step 1. Returns the script for step 2, `None` for a recipe arm.
 async fn check(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     subject: &Subject,
     report: &mut Report,
@@ -512,7 +512,7 @@ async fn check(
 
 /// Call each stage's own `preflight` hook on the train plan. It starts no
 /// process.
-async fn stage_hooks(reg: &Registry, ctx: &ArmContext, subject: &Subject, report: &mut Report) {
+async fn stage_hooks(reg: &Catalog, ctx: &ArmContext, subject: &Subject, report: &mut Report) {
     let tspec = trial_spec(ctx, subject, &subject.resolved);
     let plan = match super::trial::build_train_plan_with(reg, &tspec, &TrainInputs::new()) {
         Ok(built) => built.plan,
@@ -1178,7 +1178,7 @@ fn run_secs(req: &PreflightRequest, spec: &ExperimentSpec) -> (u64, u64) {
 
 /// Step 2. Training with the `smoke` arguments, then scoring 64 items.
 async fn smoke_run(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     subject: &Subject,
     script: &Script,
@@ -1347,7 +1347,7 @@ async fn smoke_run(
 /// The scoring job of the smoke run: 64 items of the model it trained.
 #[allow(clippy::too_many_arguments)]
 async fn score_smoke(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     subject: &Subject,
     pins: &SuitePins,
@@ -1437,7 +1437,7 @@ fn busy_reason(exp: &str, arm: &str, why: &str) -> String {
 /// Launch the plan `plan` makes, asking again every 2 s while the host has
 /// no room, until `deadline` (`None`: wait in the queue as long as it takes).
 async fn launch_waiting(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     name: &str,
     plan: impl Fn() -> anyhow::Result<CompiledPlan>,

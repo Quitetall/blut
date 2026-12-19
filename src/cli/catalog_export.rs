@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `blut registry export` — the read-only registry manifest ADR 0111's Python
-//! SDK validates against — and `blut registry check`, the kind and naming
+//! `blut catalog export` — the read-only catalog manifest ADR 0111's Python
+//! SDK validates against — and `blut catalog check`, the kind and naming
 //! check a cookbook's CI runs (#175).
+//!
+//! The command was `blut registry` until 0.4. That name stays as a hidden
+//! alias that prints one deprecation line on stderr, removed in 0.5; the SDK
+//! still calls `blut registry export` and reads only stdout. The model
+//! registry (`blut model`) keeps its name.
 //!
 //! This is the ONLY engine surface that ADR exposes for the SDK, and it is
 //! deliberately read-only: the SDK is a client of the CLI, like a `kubectl`
@@ -35,7 +40,7 @@ use clap::Subcommand;
 use serde::Serialize;
 
 #[derive(Subcommand, Debug)]
-pub(super) enum RegistryCommand {
+pub(super) enum CatalogExportCommand {
     /// Print the live recipe catalog as JSON: every registered recipe with its
     /// args schema and artifact kinds. Consumed by `blut-sdk` (ADR 0111).
     Export {
@@ -58,18 +63,70 @@ pub(super) enum RegistryCommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Removed by ADR 0170: `blut dataset catalog rebuild`.
+    #[command(hide = true)]
+    Rebuild {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    /// Removed by ADR 0170: `blut dataset catalog search`.
+    #[command(hide = true)]
+    Search {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    /// Removed by ADR 0170: `blut dataset catalog show`.
+    #[command(hide = true)]
+    Show {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    /// Removed by ADR 0170: `blut dataset catalog tag`.
+    #[command(hide = true)]
+    Tag {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
 }
 
-/// The `registry check` result.
+impl CatalogExportCommand {
+    fn verb(&self) -> &'static str {
+        match self {
+            Self::Export { .. } => "export",
+            Self::Check { .. } => "check",
+            Self::Rebuild { .. } => "rebuild",
+            Self::Search { .. } => "search",
+            Self::Show { .. } => "show",
+            Self::Tag { .. } => "tag",
+        }
+    }
+}
+
+/// `blut catalog <verb>` for a verb of the dataset catalog, which ADR 0170 moved
+/// to `blut dataset catalog`. Before 0.4 `blut catalog` was not a command and
+/// these were refused the same way; the cookbook catalog keeps that route.
+fn moved_to_dataset_catalog(verb: &str, rest: &[String]) -> anyhow::Error {
+    let suffix = if rest.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", rest.join(" "))
+    };
+    anyhow::anyhow!(
+        "`blut catalog {verb}` was removed by ADR 0170; use `blut dataset catalog {verb}{suffix}` \
+         (`blut catalog` is the cookbook catalog: export, check)"
+    )
+}
+
+/// The `catalog check` result.
 #[derive(Debug, Serialize)]
 pub struct CheckReport {
-    /// `Registry::validate`'s refusal, if any.
+    /// `Catalog::validate`'s refusal, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registry_error: Option<String>,
     pub findings: Vec<CheckLine>,
 }
 
-/// One finding of `registry check`, as JSON.
+/// One finding of `catalog check`, as JSON.
 #[derive(Debug, Serialize)]
 pub struct CheckLine {
     /// `error` or `note`.
@@ -80,18 +137,18 @@ pub struct CheckLine {
 }
 
 impl CheckReport {
-    /// Whether `registry check` fails: a validation error or any finding that
+    /// Whether `catalog check` fails: a validation error or any finding that
     /// is not a note.
     pub fn failed(&self) -> bool {
         self.registry_error.is_some() || self.findings.iter().any(|f| f.level == "error")
     }
 }
 
-/// Run [`Registry::validate`] and [`Registry::check_kinds`].
+/// Run [`Catalog::validate`] and [`Catalog::check_kinds`].
 ///
-/// [`Registry::validate`]: crate::framework::Registry::validate
-/// [`Registry::check_kinds`]: crate::framework::Registry::check_kinds
-pub fn check_registry(reg: &crate::framework::Registry) -> CheckReport {
+/// [`Catalog::validate`]: crate::framework::Catalog::validate
+/// [`Catalog::check_kinds`]: crate::framework::Catalog::check_kinds
+pub fn check_catalog(reg: &crate::framework::Catalog) -> CheckReport {
     CheckReport {
         registry_error: reg.validate().err().map(|e| e.to_string()),
         findings: reg
@@ -126,9 +183,9 @@ pub struct RecipeManifest {
 /// One STAGE, as the SDK sees it — the vocabulary a `PlanSpec` node names.
 ///
 /// Distinct from a recipe and not interchangeable with one: `SpecNode::stage`
-/// resolves through [`Registry::resolve_stage`], which reads
+/// resolves through [`Catalog::resolve_stage`], which reads
 /// `Cookbook::stages_erased`, while a recipe is a named, pre-composed chain
-/// resolved through `Registry::find`. A client that validated plan nodes
+/// resolved through `Catalog::find`. A client that validated plan nodes
 /// against the recipe list would reject every legitimate plan, because the two
 /// namespaces barely overlap.
 #[derive(Debug, Serialize)]
@@ -162,7 +219,7 @@ pub struct StageManifest {
 
 /// The exported catalog.
 #[derive(Debug, Serialize)]
-pub struct RegistryManifest {
+pub struct CatalogManifest {
     /// Manifest format version. Bumped when the SHAPE changes, so an SDK
     /// pinned to an older engine can refuse loudly instead of mis-reading a
     /// field that moved. Additive fields do NOT bump it — same rule as
@@ -187,7 +244,7 @@ pub struct RegistryManifest {
 pub const MANIFEST_VERSION: u32 = 1;
 
 /// Build the manifest from the live registry.
-pub fn build_manifest(reg: &crate::framework::Registry) -> RegistryManifest {
+pub fn build_manifest(reg: &crate::framework::Catalog) -> CatalogManifest {
     // `name` is the short name, or `<cookbook>.<recipe>` where two cookbooks
     // register the same name (#174).
     let mut recipes: Vec<RecipeManifest> = reg
@@ -267,7 +324,7 @@ pub fn build_manifest(reg: &crate::framework::Registry) -> RegistryManifest {
             }
         })
         .collect();
-    RegistryManifest {
+    CatalogManifest {
         manifest_version: MANIFEST_VERSION,
         engine_version: env!("CARGO_PKG_VERSION").to_string(),
         plan_spec_version: crate::framework::plan_spec::PLAN_SPEC_VERSION,
@@ -276,9 +333,39 @@ pub fn build_manifest(reg: &crate::framework::Registry) -> RegistryManifest {
     }
 }
 
-pub(super) fn run_registry(reg: &crate::framework::Registry, cmd: RegistryCommand) -> Result<()> {
+/// Deprecated name of [`check_catalog`], removed in 0.5.
+#[deprecated(
+    since = "0.4.0-alpha.1",
+    note = "renamed to `check_catalog`; `check_registry` is removed in 0.5"
+)]
+pub fn check_registry(reg: &crate::framework::Catalog) -> CheckReport {
+    check_catalog(reg)
+}
+
+/// The one stderr line `blut registry …` prints before it runs.
+pub(crate) fn deprecation_line(verb: &str) -> String {
+    format!(
+        "warning: `blut registry {verb}` is deprecated and will be removed in 0.5; \
+         use `blut catalog {verb}`"
+    )
+}
+
+/// `blut registry …`, the 0.3 spelling: warn once, then run as `blut catalog`.
+pub(super) fn run_deprecated_registry(
+    reg: &crate::framework::Catalog,
+    cmd: CatalogExportCommand,
+) -> Result<()> {
+    eprintln!("{}", deprecation_line(cmd.verb()));
+    run_catalog(reg, cmd)
+}
+
+pub(super) fn run_catalog(
+    reg: &crate::framework::Catalog,
+    cmd: CatalogExportCommand,
+) -> Result<()> {
+    let cmd_verb = cmd.verb();
     match cmd {
-        RegistryCommand::Export { pretty, json: _ } => {
+        CatalogExportCommand::Export { pretty, json: _ } => {
             let manifest = build_manifest(reg);
             let body = if pretty {
                 serde_json::to_string_pretty(&manifest)?
@@ -288,8 +375,8 @@ pub(super) fn run_registry(reg: &crate::framework::Registry, cmd: RegistryComman
             println!("{body}");
             Ok(())
         }
-        RegistryCommand::Check { json } => {
-            let report = check_registry(reg);
+        CatalogExportCommand::Check { json } => {
+            let report = check_catalog(reg);
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -303,7 +390,7 @@ pub(super) fn run_registry(reg: &crate::framework::Registry, cmd: RegistryComman
                     }
                 }
                 if !report.failed() {
-                    println!("registry check: no findings");
+                    println!("catalog check: no findings");
                 }
             }
             if report.failed() {
@@ -315,11 +402,15 @@ pub(super) fn run_registry(reg: &crate::framework::Registry, cmd: RegistryComman
                     + usize::from(report.registry_error.is_some());
                 return Err(super::exit::CliExit::new(
                     1,
-                    format!("registry check: {errors} finding(s)"),
+                    format!("catalog check: {errors} finding(s)"),
                 ));
             }
             Ok(())
         }
+        CatalogExportCommand::Rebuild { rest }
+        | CatalogExportCommand::Search { rest }
+        | CatalogExportCommand::Show { rest }
+        | CatalogExportCommand::Tag { rest } => Err(moved_to_dataset_catalog(cmd_verb, &rest)),
     }
 }
 
@@ -330,21 +421,80 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn registry_export_parses() {
-        let cli = Cli::try_parse_from(["blut", "registry", "export"]).expect("parse");
+    fn catalog_export_parses() {
+        let cli = Cli::try_parse_from(["blut", "catalog", "export"]).expect("parse");
         match cli.command {
-            Some(Command::Registry {
-                cmd: RegistryCommand::Export { pretty, .. },
+            Some(Command::Catalog {
+                cmd: CatalogExportCommand::Export { pretty, .. },
             }) => assert!(!pretty, "dense by default — it is machine input"),
-            other => panic!("expected registry export, got {other:?}"),
+            other => panic!("expected catalog export, got {other:?}"),
         }
-        let cli = Cli::try_parse_from(["blut", "registry", "export", "--pretty"]).expect("parse");
+        let cli = Cli::try_parse_from(["blut", "catalog", "export", "--pretty"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Catalog {
+                cmd: CatalogExportCommand::Export { pretty: true, .. }
+            })
+        ));
+    }
+
+    #[test]
+    fn the_0_3_registry_spelling_still_parses() {
+        // blut-sdk (frozen, ADR 0111) shells `blut registry export`; the hidden
+        // alias keeps that working until 0.5.
+        let cli = Cli::try_parse_from(["blut", "registry", "export", "--json"]).expect("parse");
         assert!(matches!(
             cli.command,
             Some(Command::Registry {
-                cmd: RegistryCommand::Export { pretty: true, .. }
+                cmd: CatalogExportCommand::Export { json: true, .. }
             })
         ));
+        let cli = Cli::try_parse_from(["blut", "registry", "check"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Registry {
+                cmd: CatalogExportCommand::Check { json: false }
+            })
+        ));
+        assert_eq!(
+            deprecation_line("export"),
+            "warning: `blut registry export` is deprecated and will be removed in 0.5; \
+             use `blut catalog export`"
+        );
+    }
+
+    #[test]
+    fn the_dataset_verbs_still_point_at_the_dataset_catalog() {
+        // Before 0.4 `blut catalog …` was refused with a route to `blut dataset
+        // catalog` (ADR 0170). The cookbook catalog took the name; the old
+        // dataset verbs must keep that route, not fail as unknown subcommands.
+        let reg = crate::framework::Catalog::new();
+        for (argv, expected) in [
+            (
+                vec!["catalog", "search", "modality:eeg"],
+                "blut dataset catalog search modality:eeg",
+            ),
+            (vec!["catalog", "rebuild"], "blut dataset catalog rebuild"),
+            (
+                vec!["catalog", "show", "tuh@v3", "--json"],
+                "blut dataset catalog show tuh@v3 --json",
+            ),
+            (
+                vec!["catalog", "tag", "tuh@v3", "verified"],
+                "blut dataset catalog tag tuh@v3 verified",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("blut").chain(argv.iter().copied()))
+                .expect("a dataset verb under `catalog` must parse");
+            let Some(Command::Catalog { cmd }) = cli.command else {
+                panic!("expected the catalog command for {argv:?}");
+            };
+            let message = run_catalog(&reg, cmd)
+                .expect_err("a dataset verb must be refused")
+                .to_string();
+            assert!(message.contains("removed by ADR 0170"), "{message}");
+            assert!(message.contains(expected), "{message}");
+        }
     }
 
     #[test]
@@ -352,7 +502,7 @@ mod tests {
         // blut-core ships no recipes of its own; the catalog is whatever
         // cookbooks register. An engine with none must still emit a manifest an
         // SDK can parse, not an error or a bare `[]` with no version.
-        let reg = crate::framework::Registry::new();
+        let reg = crate::framework::Catalog::new();
         let m = build_manifest(&reg);
         assert_eq!(m.manifest_version, MANIFEST_VERSION);
         assert!(m.recipes.is_empty());
@@ -374,7 +524,7 @@ mod tests {
         // recipe list would give a client a catalog that rejects every valid
         // plan while looking like it validated one, so the two namespaces must
         // both be present and must not be conflated.
-        let reg = crate::framework::Registry::new();
+        let reg = crate::framework::Catalog::new();
         let m = build_manifest(&reg);
         let v = serde_json::to_value(&m).unwrap();
         assert!(
@@ -425,7 +575,7 @@ mod tests {
     /// its short name, recipes by theirs. Kept here to prove the engine's own
     /// cookbooks export the same bytes now that the palette lists every entry
     /// and a shared name is qualified (#174).
-    fn manifest_as_in_0_3(reg: &crate::framework::Registry) -> RegistryManifest {
+    fn manifest_as_in_0_3(reg: &crate::framework::Catalog) -> CatalogManifest {
         let mut stages: Vec<(&str, crate::framework::stage::ErasedStageCtor)> = Vec::new();
         for cookbook in [
             &crate::checks::ChecksCookbook as &dyn crate::framework::Cookbook,
@@ -466,7 +616,7 @@ mod tests {
             })
             .collect();
         recipes.sort_by(|a, b| a.name.cmp(&b.name));
-        RegistryManifest {
+        CatalogManifest {
             manifest_version: MANIFEST_VERSION,
             engine_version: env!("CARGO_PKG_VERSION").to_string(),
             plan_spec_version: crate::framework::plan_spec::PLAN_SPEC_VERSION,
@@ -477,7 +627,7 @@ mod tests {
 
     #[test]
     fn the_engine_cookbooks_export_the_same_bytes_as_before() {
-        let mut reg = crate::framework::Registry::new();
+        let mut reg = crate::framework::Catalog::new();
         crate::checks::register(&mut reg);
         crate::connectors::register(&mut reg);
         crate::commands::register(&mut reg);
@@ -491,7 +641,7 @@ mod tests {
     fn the_manifest_is_byte_stable_across_builds() {
         // A consumer may checksum this. Two builds of the same registry must
         // produce identical bytes, which is why recipes are sorted by name.
-        let reg = crate::framework::Registry::new();
+        let reg = crate::framework::Catalog::new();
         let a = serde_json::to_string(&build_manifest(&reg)).unwrap();
         let b = serde_json::to_string(&build_manifest(&reg)).unwrap();
         assert_eq!(a, b);
@@ -501,7 +651,7 @@ mod tests {
     fn recipes_are_sorted_by_name_not_registration_order() {
         // Registration order is whatever the cookbook slice happens to be, and
         // it changes when someone reorders a list for unrelated reasons.
-        let reg = crate::framework::Registry::new();
+        let reg = crate::framework::Catalog::new();
         let m = build_manifest(&reg);
         let names: Vec<&str> = m.recipes.iter().map(|r| r.name.as_str()).collect();
         let mut sorted = names.clone();
@@ -510,9 +660,10 @@ mod tests {
     }
 
     #[test]
-    fn registry_export_accepts_json() {
+    fn catalog_export_accepts_json() {
         // E2E regression: `blut registry export --json` (the spelling ADR 0111
         // documents) was rejected as an unexpected argument.
+        assert!(Cli::try_parse_from(["blut", "catalog", "export", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["blut", "registry", "export", "--json"]).is_ok());
     }
 }

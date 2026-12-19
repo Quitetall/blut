@@ -19,7 +19,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 
 /// One test at a time: each mutates the process environment.
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -125,7 +125,7 @@ impl Sandbox {
         let argv: Vec<OsString> = std::iter::once(OsString::from("blut"))
             .chain(args.iter().map(|arg| arg.to_os_string()))
             .collect();
-        let result = blut::cli::run_from(Registry::new(), argv).await;
+        let result = blut::cli::run_from(Catalog::new(), argv).await;
         let created: Vec<PathBuf> = self.jobs().difference(&before).cloned().collect();
         assert_eq!(created.len(), 1, "one new job: {created:?}");
         (result, created.into_iter().next().unwrap())

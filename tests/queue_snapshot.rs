@@ -404,7 +404,7 @@ fn cli_child() {
         .unwrap();
     println!("\n{BEGIN}");
     let result = rt.block_on(blut::cli::run_from(
-        blut::framework::cookbook::Registry::new(),
+        blut::framework::cookbook::Catalog::new(),
         args,
     ));
     println!("{END}");
@@ -477,7 +477,7 @@ fn an_unknown_job_is_an_error() {
         .unwrap();
     let err = rt
         .block_on(blut::cli::run_from(
-            blut::framework::cookbook::Registry::new(),
+            blut::framework::cookbook::Catalog::new(),
             ["blut", "queue", "status", "--job", "nope"].map(String::from),
         ))
         .unwrap_err();

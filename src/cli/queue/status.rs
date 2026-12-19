@@ -35,7 +35,7 @@ impl StatusArgs {
 }
 
 /// Run `blut queue status`.
-pub(crate) async fn run(_reg: &crate::framework::Registry, args: StatusArgs) -> anyhow::Result<()> {
+pub(crate) async fn run(_reg: &crate::framework::Catalog, args: StatusArgs) -> anyhow::Result<()> {
     let snap =
         crate::queue::snapshot_with(args.options()).map_err(|e| anyhow!("queue status: {e}"))?;
     if args.json {

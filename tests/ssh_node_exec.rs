@@ -26,7 +26,7 @@ use blut::framework::StageError;
 use blut::framework::artifact::{Artifact, ContentHash};
 use blut::framework::artifact_store::StoredArtifact;
 use blut::framework::code_identity::BuildIdentity;
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::resource::Resource;
 use blut::framework::stage::{ErasedStageCtor, Stage, StageContext};
 use blut::recipes::recipe::RecipeDef;
@@ -137,8 +137,8 @@ impl Cookbook for SshE2eCookbook {
     }
 }
 
-fn registry() -> Registry {
-    let mut reg = Registry::new();
+fn registry() -> Catalog {
+    let mut reg = Catalog::new();
     reg.register(Box::new(SshE2eCookbook));
     reg
 }

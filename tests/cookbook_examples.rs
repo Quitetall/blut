@@ -22,7 +22,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 
 const CHILD_ARGS_ENV: &str = "BLUT_COOKBOOK_EXAMPLES_TEST_CLI_ARGS";
 const BEGIN: &str = "COOKBOOK-EXAMPLES-CLI-BEGIN";
@@ -198,7 +198,7 @@ fn cli_child() {
         .build()
         .unwrap();
     println!("\n{BEGIN}");
-    let result = rt.block_on(blut::cli::run_from(Registry::new(), args));
+    let result = rt.block_on(blut::cli::run_from(Catalog::new(), args));
     println!("{END}");
     if let Err(error) = result {
         eprintln!("child error: {error:#}");

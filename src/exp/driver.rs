@@ -61,7 +61,7 @@ use crate::framework::error::StageError;
 use crate::framework::plan::CompiledPlan;
 use crate::framework::resource::Resource;
 use crate::framework::retry::StageTimeout;
-use crate::framework::{PlanError, Registry};
+use crate::framework::{Catalog, PlanError};
 use crate::run_facts::RunFacts;
 
 /// How long a driver waits before asking again when the host had no room
@@ -98,7 +98,7 @@ const EXIT_TEMPFAIL: i32 = 75;
 /// a refused one returns the same after its `trial_refused` line.
 #[allow(dead_code)] // read by EX-submit
 pub(crate) async fn run_trial(
-    reg: &Registry,
+    reg: &Catalog,
     exp: &str,
     trial_id: &str,
 ) -> anyhow::Result<TrialOutcome> {
@@ -111,7 +111,7 @@ pub(crate) async fn run_trial(
 /// tests stop or steer a driver at (tests/exp_driver_policy.rs);
 /// [`HostPromoter`] is the real policy.
 pub async fn run_trial_with(
-    reg: &Registry,
+    reg: &Catalog,
     exp: &str,
     trial_id: &str,
     promoter: &dyn Promoter,
@@ -172,7 +172,7 @@ pub(crate) trait Preflighter {
     /// Check `arm` of `exp` as `req` says.
     async fn run(
         &self,
-        reg: &Registry,
+        reg: &Catalog,
         exp: &str,
         arm: &str,
         req: PreflightRequest,
@@ -186,7 +186,7 @@ pub(crate) struct HostPreflight;
 impl Preflighter for HostPreflight {
     async fn run(
         &self,
-        reg: &Registry,
+        reg: &Catalog,
         exp: &str,
         arm: &str,
         req: PreflightRequest,
@@ -226,7 +226,7 @@ impl Promoter for HostPromoter {
 /// Lock the trial, drive it to its end, and, detached, start the next
 /// queued trials.
 pub(crate) async fn drive(
-    reg: &Registry,
+    reg: &Catalog,
     opts: &DriveOptions,
     preflight: &dyn Preflighter,
 ) -> Result<Driven> {
@@ -235,7 +235,7 @@ pub(crate) async fn drive(
 
 /// [`drive`], with `promoter` applying the promotion policy.
 pub(crate) async fn drive_with(
-    reg: &Registry,
+    reg: &Catalog,
     opts: &DriveOptions,
     preflight: &dyn Preflighter,
     promoter: &dyn Promoter,
@@ -860,7 +860,7 @@ struct NextJob {
 }
 
 struct Driver<'r> {
-    reg: &'r Registry,
+    reg: &'r Catalog,
     opts: &'r DriveOptions,
     preflight: &'r dyn Preflighter,
     promoter: &'r dyn Promoter,
@@ -877,7 +877,7 @@ struct Driver<'r> {
 
 impl<'r> Driver<'r> {
     fn new(
-        reg: &'r Registry,
+        reg: &'r Catalog,
         opts: &'r DriveOptions,
         preflight: &'r dyn Preflighter,
         promoter: &'r dyn Promoter,

@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use blut::framework::artifact::{Artifact, ContentHash};
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::error::StageError;
 use blut::framework::plan_spec::PlanSpec;
 use blut::framework::resource::Resource;
@@ -139,7 +139,7 @@ fn assert_golden(name: &str, golden: &str, actual: &str) {
 
 #[test]
 fn compiled_graph_structure_matches_golden() {
-    let mut registry = Registry::new();
+    let mut registry = Catalog::new();
     registry.register(Box::new(GraphCookbook));
     let plan = spec().compile(&registry).expect("golden PlanSpec compiles");
     let graph = plan

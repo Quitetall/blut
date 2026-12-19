@@ -27,7 +27,7 @@ pub(crate) struct InstallRecoveryArgs {}
 /// Run `blut queue recover`: decide what to do with every job a reboot
 /// interrupted and, unless `--dry-run`, do it. Fails when a job could not be
 /// failed or relaunched, after trying every job.
-pub(crate) async fn run(reg: &crate::framework::Registry, args: RecoverArgs) -> anyhow::Result<()> {
+pub(crate) async fn run(reg: &crate::framework::Catalog, args: RecoverArgs) -> anyhow::Result<()> {
     let env = recover::relaunch_environment(|name| std::env::var_os(name))?;
     let plans = recover::plan_recovery(reg, &env).map_err(|e| anyhow!("queue recover: {e:#}"))?;
     if args.json {
@@ -59,7 +59,7 @@ pub(crate) async fn run(reg: &crate::framework::Registry, args: RecoverArgs) -> 
 /// Run `blut queue install-recovery`: write the user unit, and say how to
 /// enable it. It never enables the unit and never runs `loginctl`.
 pub(crate) async fn install(
-    _reg: &crate::framework::Registry,
+    _reg: &crate::framework::Catalog,
     _args: InstallRecoveryArgs,
 ) -> anyhow::Result<()> {
     let binary = std::env::current_exe().context("resolve this binary's path")?;

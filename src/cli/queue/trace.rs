@@ -37,10 +37,7 @@ pub(crate) struct ExportArgs {
     out: Option<PathBuf>,
 }
 
-pub(crate) async fn run(
-    _reg: &crate::framework::Registry,
-    cmd: TraceCommand,
-) -> anyhow::Result<()> {
+pub(crate) async fn run(_reg: &crate::framework::Catalog, cmd: TraceCommand) -> anyhow::Result<()> {
     let TraceCommand::Export(args) = cmd;
     let opts = ExportOptions {
         since_ms: args.since.as_deref().map(parse_time).transpose()?,

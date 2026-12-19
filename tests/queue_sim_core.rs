@@ -23,7 +23,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use blut::framework::Registry;
+use blut::framework::Catalog;
 use blut_types::trace::{SIM_SCHEMA, SimReport, TRACE_SCHEMA, Trace};
 use support::trace_synth::{self, FIXTURE_SEED, FIXTURES, Rng};
 
@@ -116,7 +116,7 @@ fn blut(args: &[&str]) -> anyhow::Result<()> {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), argv))
+        .block_on(blut::cli::run_from(Catalog::new(), argv))
 }
 
 /// `blut queue simulate --trace TRACE --json ARGS...`, parsed.

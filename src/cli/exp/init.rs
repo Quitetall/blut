@@ -20,7 +20,7 @@ use crate::cli::exit::EXIT_USAGE;
 use crate::exp::ledger::ExpLedger;
 use crate::exp::scaffold::{self, Scaffold};
 use crate::exp::spec::{self, EXPERIMENT_FILE, EXPERIMENTS_DIR};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::tenant::Tenant;
 
 /// The seeds a new experiment lists.
@@ -106,7 +106,7 @@ fn usage(message: impl std::fmt::Display) -> anyhow::Error {
     CliExit::new(EXIT_USAGE, message)
 }
 
-pub(crate) async fn run(reg: &Registry, args: InitArgs) -> Result<()> {
+pub(crate) async fn run(reg: &Catalog, args: InitArgs) -> Result<()> {
     let cwd = std::env::current_dir().context("read the current directory")?;
     let exp_dir = std::env::var_os(spec::EXP_DIR_ENV)
         .filter(|value| !value.is_empty())
@@ -186,7 +186,7 @@ fn short(hash: &str) -> &str {
 }
 
 fn init(
-    reg: &Registry,
+    reg: &Catalog,
     args: &InitFlags,
     cwd: &Path,
     exp_dir: Option<&Path>,
@@ -403,7 +403,7 @@ fn init(
 /// Build the declaration of `spec` and append it, unless an earlier one of
 /// the same experiment got there first.
 fn declare(
-    reg: &Registry,
+    reg: &Catalog,
     spec: &blut_types::experiment::ExperimentSpec,
     dir: &Path,
     offline: bool,
@@ -481,7 +481,7 @@ fn in_project(project: &Path, cwd: &Path, script: &str) -> Result<String> {
 /// `[target]` of a recipe, and a note when the cookbook did not say how the
 /// seed reaches it.
 fn recipe_target(
-    reg: &Registry,
+    reg: &Catalog,
     recipe: &str,
     model: &str,
     model_stage: Option<&str>,

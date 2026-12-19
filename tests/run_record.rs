@@ -408,7 +408,7 @@ mod launches {
     use blut::backends::TrainingBackend;
     use blut::framework::artifact::{Artifact, ContentHash};
     use blut::framework::compat::Compatible;
-    use blut::framework::cookbook::{Cookbook, Registry};
+    use blut::framework::cookbook::{Catalog, Cookbook};
     use blut::framework::plan::{CompiledPlan, Plan};
     use blut::framework::resource::Resource;
     use blut::framework::stage::{ErasedStageCtor, Stage, StageContext};
@@ -617,7 +617,7 @@ mod launches {
         config_fingerprint: Option<String>,
     }
 
-    async fn blut_with(reg: Registry, args: &[&str]) -> anyhow::Result<()> {
+    async fn blut_with(reg: Catalog, args: &[&str]) -> anyhow::Result<()> {
         let argv: Vec<String> = std::iter::once("blut")
             .chain(args.iter().copied())
             .map(String::from)
@@ -754,8 +754,8 @@ mod launches {
         }
     }
 
-    fn registry() -> Registry {
-        let mut reg = Registry::new();
+    fn registry() -> Catalog {
+        let mut reg = Catalog::new();
         reg.register(Box::new(RrCookbook));
         reg
     }

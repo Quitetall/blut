@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 
 /// One test at a time: each mutates the process environment.
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -178,7 +178,7 @@ fn blut(args: &[&str]) -> anyhow::Result<()> {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), argv))
+        .block_on(blut::cli::run_from(Catalog::new(), argv))
 }
 
 fn exit_code(result: &anyhow::Result<()>) -> i32 {

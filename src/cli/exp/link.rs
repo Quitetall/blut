@@ -19,7 +19,7 @@ use crate::cli::CliExit;
 use crate::cli::exit::EXIT_USAGE;
 use crate::error::TrainError;
 use crate::exp::ledger::{ExpLedger, ExpLedgerRead};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::tenant::Tenant;
 
 /// Arguments of `exp link`.
@@ -76,7 +76,7 @@ fn usage(message: impl std::fmt::Display) -> anyhow::Error {
     CliExit::new(EXIT_USAGE, message)
 }
 
-pub(crate) async fn run(_reg: &Registry, args: LinkArgs) -> Result<()> {
+pub(crate) async fn run(_reg: &Catalog, args: LinkArgs) -> Result<()> {
     let ledger = ExpLedger::at(ExpLedger::default_path()?);
     let linked = link(&ledger, &args, crate::exp::champion::now_unix())?;
     if args.json {

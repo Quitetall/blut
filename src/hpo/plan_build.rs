@@ -11,7 +11,7 @@
 
 use serde_json::Value;
 
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::framework::plan::{CompiledPlan, NodeId};
 
 use super::sampler::Sampler;
@@ -30,7 +30,7 @@ pub struct TrialPlan {
 /// Build the merged fan-out plan + per-trial metadata. Errors if the recipe is
 /// unknown or any trial fails to compile.
 pub fn build_hpo_plan(
-    reg: &Registry,
+    reg: &Catalog,
     recipe: &str,
     base_args: &Value,
     space: &SearchSpace,

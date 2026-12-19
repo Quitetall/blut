@@ -14,7 +14,7 @@ use anyhow::Result;
 use crate::cli::CliExit;
 use crate::cli::exit::EXIT_USAGE;
 use crate::exp::submit::{self, Start, SubmitRequest};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 
 /// Arguments of `exp submit`. Boxed, so the frozen `ExpCommand` stays small.
 #[derive(clap::Args, Debug)]
@@ -62,7 +62,7 @@ struct SubmitFlags {
     json: bool,
 }
 
-pub(crate) async fn run_submit(reg: &Registry, args: SubmitArgs) -> Result<()> {
+pub(crate) async fn run_submit(reg: &Catalog, args: SubmitArgs) -> Result<()> {
     let f = *args.flags;
     let start = start_of(f.foreground);
     let req = SubmitRequest::new(&f.exp, f.arms.clone())
@@ -133,7 +133,7 @@ pub(crate) struct ApproveArgs {
     pub tenant: Option<String>,
 }
 
-pub(crate) async fn run_approve(reg: &Registry, args: ApproveArgs) -> Result<()> {
+pub(crate) async fn run_approve(reg: &Catalog, args: ApproveArgs) -> Result<()> {
     let approved = Box::pin(submit::approve(
         reg,
         &args.exp,
@@ -159,7 +159,7 @@ pub(crate) struct CancelArgs {
     pub tenant: Option<String>,
 }
 
-pub(crate) async fn run_cancel(_reg: &Registry, args: CancelArgs) -> Result<()> {
+pub(crate) async fn run_cancel(_reg: &Catalog, args: CancelArgs) -> Result<()> {
     let stopped = Box::pin(submit::cancel(
         &args.exp,
         args.tenant.as_deref(),
@@ -187,7 +187,7 @@ pub(crate) struct PauseArgs {
     pub tenant: Option<String>,
 }
 
-pub(crate) async fn run_pause(_reg: &Registry, args: PauseArgs) -> Result<()> {
+pub(crate) async fn run_pause(_reg: &Catalog, args: PauseArgs) -> Result<()> {
     let jobs = submit::pause(&args.exp, args.tenant.as_deref(), args.arm.as_deref())?;
     println!("paused {}; {} running job(s) paused", args.exp, jobs.len());
     Ok(())
@@ -205,7 +205,7 @@ pub(crate) struct UnpauseArgs {
     pub tenant: Option<String>,
 }
 
-pub(crate) async fn run_unpause(_reg: &Registry, args: UnpauseArgs) -> Result<()> {
+pub(crate) async fn run_unpause(_reg: &Catalog, args: UnpauseArgs) -> Result<()> {
     let jobs = submit::unpause(&args.exp, args.tenant.as_deref(), args.arm.as_deref())?;
     println!(
         "unpaused {0}; {1} job(s) go on. `blut exp resume {0}` starts trials whose driver \
@@ -232,7 +232,7 @@ pub(crate) struct ResumeArgs {
     pub tenant: Option<String>,
 }
 
-pub(crate) async fn run_resume(reg: &Registry, args: ResumeArgs) -> Result<()> {
+pub(crate) async fn run_resume(reg: &Catalog, args: ResumeArgs) -> Result<()> {
     if args.exp.is_none() && !args.all {
         return Err(CliExit::new(
             EXIT_USAGE,

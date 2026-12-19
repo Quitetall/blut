@@ -24,7 +24,7 @@ use blut::backends::TrainingBackend;
 use blut::framework::artifact::{Artifact, ContentHash};
 use blut::framework::code_identity::BuildIdentity;
 use blut::framework::compat::Compatible;
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::execution::DataClassification;
 use blut::framework::plan::Plan;
 use blut::framework::resource::Resource;
@@ -336,7 +336,7 @@ fn child_entry() {
         return;
     };
     let spec: ChildSpec = serde_json::from_str(&spec).unwrap();
-    let mut registry = Registry::new();
+    let mut registry = Catalog::new();
     registry.register(Box::new(E2eCookbook {
         version: Box::leak(spec.version.into_boxed_str()),
     }));

@@ -1363,7 +1363,7 @@ pub trait StageDyn: Send + Sync + 'static {
     // These mirror `output_content_hash` / `rebase_output_paths` but for the
     // INPUT side, so a peer can ship/rebase/verify the artifact it was handed.
     // Keyed on `S::Input`/`S::Output` via monomorphization — the dispatched
-    // stage (resolved by name through the Registry) fixes the concrete type on
+    // stage (resolved by name through the Catalog) fixes the concrete type on
     // both ends, so no per-artifact KIND registry is needed.
 
     /// Absolute paths embedded in this stage's INPUT artifact that are `root`

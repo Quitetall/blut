@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Brian Lam
-"""Client-side validation against the engine's exported registry manifest.
+"""Client-side validation against the engine's exported catalog manifest.
 
-``blut registry export`` prints the live catalog; this module turns it into a
+``blut catalog export`` (``blut registry export`` before engine 0.4, still
+accepted as a hidden alias until 0.5; :meth:`RegistryManifest.from_engine`
+runs that spelling and reads only stdout) prints the live catalog of the
+cookbooks the engine loaded; this module turns it into a
 check that rejects an unknown stage or an unknown argument *before* a
 subprocess launch.  The engine re-validates authoritatively on ``recipe
 declare`` — this only shortens the loop, it does not move the authority.
@@ -48,7 +51,7 @@ __all__ = [
 ]
 
 #: The manifest shape this SDK understands (``MANIFEST_VERSION`` in
-#: ``src/cli/registry_export.rs``).  A newer engine that moved a field bumps
+#: ``src/cli/catalog_export.rs``).  A newer engine that moved a field bumps
 #: this, and :meth:`RegistryManifest.from_json` refuses rather than mis-reading.
 #: Additive fields do NOT bump it, matching the rule on ``PLAN_SPEC_VERSION``.
 SUPPORTED_MANIFEST_VERSION = 1

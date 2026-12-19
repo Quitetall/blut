@@ -15,7 +15,7 @@ use blut::framework::artifact::{
 };
 use blut::framework::async_io::{IoMode, TrainingIoCandidate, TrainingIoHints};
 use blut::framework::cache::{CacheHandle, CacheProof};
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::dag_opt::DagOptimizer;
 use blut::framework::executor::{ExecCtx, ParallelExecutor};
 use blut::framework::object_store::{ObjectKey, ObjectStore, ObjectStoreAdapter, StoreError};
@@ -1101,7 +1101,7 @@ fn compiled_nodes(nodes: &[(&str, Option<i32>)]) -> CompiledPlan {
 }
 
 fn compiled_graph(nodes: &[(&str, &str, Option<i32>)], edges: &[(u32, u32)]) -> CompiledPlan {
-    let mut registry = Registry::new();
+    let mut registry = Catalog::new();
     registry.register(Box::new(GateCookbook));
     PlanSpec {
         name: "priority-gate".into(),
@@ -1127,7 +1127,7 @@ fn compiled_graph(nodes: &[(&str, &str, Option<i32>)], edges: &[(u32, u32)]) -> 
 }
 
 fn speculation_discard_plan() -> CompiledPlan {
-    let mut registry = Registry::new();
+    let mut registry = Catalog::new();
     registry.register(Box::new(GateCookbook));
     PlanSpec {
         name: "speculation-discard-gate".into(),
@@ -1174,7 +1174,7 @@ fn speculation_discard_plan() -> CompiledPlan {
 }
 
 fn pipeline_plan(case: PipelineCase) -> CompiledPlan {
-    let mut registry = Registry::new();
+    let mut registry = Catalog::new();
     registry.register(Box::new(GateCookbook));
     PlanSpec {
         name: format!("pipeline-{case:?}"),
@@ -1218,7 +1218,7 @@ fn pipeline_plan(case: PipelineCase) -> CompiledPlan {
 }
 
 fn pipeline_with_running_sibling_plan() -> CompiledPlan {
-    let mut registry = Registry::new();
+    let mut registry = Catalog::new();
     registry.register(Box::new(GateCookbook));
     PlanSpec {
         name: "pipeline-running-sibling".into(),

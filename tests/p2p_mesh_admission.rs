@@ -30,7 +30,7 @@ use blut::framework::StageError;
 use blut::framework::artifact::{ContentHash, InvocationKey};
 use blut::framework::artifact_store::{ArtifactRole, capture};
 use blut::framework::code_identity::{BuildIdentity, CodeIdentity};
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::execution::{
     DataClassification, EXECUTION_PROTOCOL_VERSION, ExecutionDeadline, ExecutionFailureKind,
     ExecutionRequest, ExecutionResources, ExecutionResult, drive_execution,
@@ -190,8 +190,8 @@ impl Cookbook for ProbeCookbook {
     }
 }
 
-fn registry() -> Arc<Registry> {
-    let mut registry = Registry::new();
+fn registry() -> Arc<Catalog> {
+    let mut registry = Catalog::new();
     registry.register(Box::new(ProbeCookbook));
     Arc::new(registry)
 }

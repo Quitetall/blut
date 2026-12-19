@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 
 use super::ledger::{ExpLedger, ExpLedgerRead};
 use crate::config::launcher::LaunchTarget;
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::framework::artifact::ContentHash;
 use crate::framework::cache::CacheHandle;
 use crate::framework::plan::{CompiledPlan, NodeId, PlanNode};
@@ -278,7 +278,7 @@ pub struct TrainPlan {
 
 /// The train plan of `spec`, with what this host adds
 /// ([`TrainInputs::from_host`]).
-pub fn build_train_plan(reg: &Registry, spec: &TrialSpec) -> Result<TrainPlan> {
+pub fn build_train_plan(reg: &Catalog, spec: &TrialSpec) -> Result<TrainPlan> {
     build_train_plan_with(reg, spec, &TrainInputs::from_host(spec)?)
 }
 
@@ -293,7 +293,7 @@ pub fn build_train_plan(reg: &Registry, spec: &TrialSpec) -> Result<TrainPlan> {
 ///   RAM need lowers the unit's MemoryMax.
 /// - Its hard timeout is the trial's, else the default in `inputs`.
 pub fn build_train_plan_with(
-    reg: &Registry,
+    reg: &Catalog,
     spec: &TrialSpec,
     inputs: &TrainInputs,
 ) -> Result<TrainPlan> {
@@ -439,7 +439,7 @@ fn workload(node: &PlanNode) -> String {
 /// - A `score` suite: the node args come from `script_suite::eval_args` with
 ///   the frozen `pins`, never files on disk, compiled through the recipe
 ///   `node`.
-/// - Otherwise the named suite (`Registry::suite`) or the inline one, with its
+/// - Otherwise the named suite (`Catalog::suite`) or the inline one, with its
 ///   `model_arg` set to the model in the subject's location
 ///   ([`model_path`](crate::commands::node::output::model_path)).
 ///
@@ -448,7 +448,7 @@ fn workload(node: &PlanNode) -> String {
 /// typechecked as `blut plan check` does whenever its stages are named stages
 /// of this binary.
 pub fn build_eval_plan(
-    reg: &Registry,
+    reg: &Catalog,
     spec: &ExperimentSpec,
     pins: Option<&SuitePins>,
     subject: &EvalSubject,
@@ -493,7 +493,7 @@ pub fn build_eval_plan(
 }
 
 /// The suite `suite` stands for: the cookbook's when it is named.
-fn resolve_suite(reg: &Registry, suite: &SuiteSpec) -> Result<SuiteSpec> {
+fn resolve_suite(reg: &Catalog, suite: &SuiteSpec) -> Result<SuiteSpec> {
     match &suite.name {
         Some(name) => reg
             .suite(name)
@@ -506,7 +506,7 @@ fn resolve_suite(reg: &Registry, suite: &SuiteSpec) -> Result<SuiteSpec> {
 /// Check `plan` as `blut plan check` checks a PlanSpec, when it can be written
 /// as one: a plain graph of named stages of this binary. Any other plan was
 /// kind-checked by its recipe's compile.
-fn typecheck(reg: &Registry, plan: &CompiledPlan) -> Result<()> {
+fn typecheck(reg: &Catalog, plan: &CompiledPlan) -> Result<()> {
     let named = plan
         .nodes
         .iter()
@@ -702,7 +702,7 @@ fn topo_index(order: &[NodeId]) -> HashMap<NodeId, u32> {
         .collect()
 }
 
-fn find_recipe(reg: &Registry, name: &str) -> Result<&'static RecipeDef> {
+fn find_recipe(reg: &Catalog, name: &str) -> Result<&'static RecipeDef> {
     reg.find(name)
         .ok_or_else(|| anyhow!("recipe `{name}` is not in this binary's cookbooks"))
 }

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use blut_types::sched::CANCEL_ORIGIN_FILE;
 
 /// Set in a launcher child's environment: the `blut` arguments, as JSON.
@@ -40,7 +40,7 @@ fn launcher() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), full));
+        .block_on(blut::cli::run_from(Catalog::new(), full));
     if let Err(e) = result {
         eprintln!("launcher: {e:#}");
         std::process::exit(3);

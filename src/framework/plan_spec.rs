@@ -12,7 +12,7 @@
 //!
 //! A `PlanSpec` is a graph of `{stage-name, args}` nodes plus `(from, to)`
 //! edges. [`PlanSpec::compile`] resolves each stage name against a
-//! [`Registry`] (registered stages ONLY — no dynamic code loading) and builds
+//! [`Catalog`] (registered stages ONLY — no dynamic code loading) and builds
 //! a fully kind-checked [`CompiledPlan`] via
 //! [`CompiledPlan::from_erased_graph`]. Every wiring break is a typed error
 //! before anything executes; the produced plan runs through the SAME executor
@@ -23,7 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::framework::cache::CacheHandle;
 use crate::framework::error::PlanError;
 use crate::framework::plan::CompiledPlan;
@@ -40,7 +40,7 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// Registry-resolved erased nodes: `(stage, args)` pairs ready for
+/// Catalog-resolved erased nodes: `(stage, args)` pairs ready for
 /// `CompiledPlan::from_erased_graph`/`from_erased_template`.
 type ResolvedNodes = Vec<(
     std::sync::Arc<dyn crate::framework::stage::StageDyn>,
@@ -59,7 +59,7 @@ type ResolvedNodes = Vec<(
 #[serde(deny_unknown_fields)]
 pub struct SpecNode {
     /// Stage name, short or `<cookbook>.<stage>` — must resolve via
-    /// [`Registry::resolve_stage`] to exactly one registered stage.
+    /// [`Catalog::resolve_stage`] to exactly one registered stage.
     pub stage: String,
     /// Per-stage args (validated against the stage's schema at run time).
     #[serde(default)]
@@ -245,7 +245,7 @@ impl PlanSpec {
 
     /// Resolve this spec's node stage-names against `reg` (registered stages
     /// only — no dynamic loading). Returns the erased `(stage, args)` pairs.
-    fn resolve_nodes(&self, reg: &Registry) -> Result<ResolvedNodes, PlanSpecError> {
+    fn resolve_nodes(&self, reg: &Catalog) -> Result<ResolvedNodes, PlanSpecError> {
         let mut nodes = Vec::with_capacity(self.nodes.len());
         for sn in &self.nodes {
             // `stage` is a short name or `<cookbook>.<stage>`; an ambiguous
@@ -414,7 +414,7 @@ impl PlanSpec {
     /// ([`crate::cookbooks::lower::lower_for_check`]): it compiles, but its
     /// environment and data are placeholders that only `blut plan run`
     /// replaces, so a plan compiled here alone never runs one.
-    pub fn compile(&self, reg: &Registry) -> Result<CompiledPlan, PlanSpecError> {
+    pub fn compile(&self, reg: &Catalog) -> Result<CompiledPlan, PlanSpecError> {
         crate::cookbooks::lower::lower_for_check(self, reg)
             .map_err(|e| PlanSpecError::Plan {
                 name: self.name.clone(),
@@ -424,7 +424,7 @@ impl PlanSpec {
     }
 
     /// [`PlanSpec::compile`] once no node names an installed cookbook.
-    fn compile_lowered(&self, reg: &Registry) -> Result<CompiledPlan, PlanSpecError> {
+    fn compile_lowered(&self, reg: &Catalog) -> Result<CompiledPlan, PlanSpecError> {
         let nodes = self.resolve_nodes(reg)?;
         let condition_gates = self.compile_condition_gates(&nodes)?;
 
@@ -777,8 +777,8 @@ mod tests {
             ERASED
         }
     }
-    fn toy_registry() -> Registry {
-        let mut reg = Registry::new();
+    fn toy_registry() -> Catalog {
+        let mut reg = Catalog::new();
         reg.register(Box::new(ToyCookbook));
         reg
     }
@@ -1231,7 +1231,7 @@ mod tests {
             condition_gates: Vec::new(),
             version: 1,
         };
-        match spec.compile(&Registry::new()) {
+        match spec.compile(&Catalog::new()) {
             Err(PlanSpecError::UnknownStage { stage, .. }) => assert_eq!(stage, "no_such"),
             Err(e) => panic!("expected UnknownStage, got {e:?}"),
             Ok(_) => panic!("expected UnknownStage, got Ok"),

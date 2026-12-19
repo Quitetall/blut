@@ -347,7 +347,7 @@ after = ["build"]
     /// `dag` lowered and compiled as `blut run FILE.toml` does.
     fn compile(dag: &str) -> CompiledPlan {
         let spec = crate::commands::dag_file::lower_toml(dag, &std::env::temp_dir()).unwrap();
-        let mut reg = crate::framework::Registry::new();
+        let mut reg = crate::framework::Catalog::new();
         crate::commands::register(&mut reg);
         spec.compile(&reg).unwrap()
     }

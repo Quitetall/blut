@@ -11,7 +11,7 @@
 
 use anyhow::Result;
 
-use crate::framework::Registry;
+use crate::framework::Catalog;
 
 mod alias;
 mod arm;
@@ -135,7 +135,7 @@ pub(crate) enum ExpCommand {
 }
 
 /// Run one `blut exp` command.
-pub(crate) async fn run(reg: &Registry, cmd: ExpCommand) -> Result<()> {
+pub(crate) async fn run(reg: &Catalog, cmd: ExpCommand) -> Result<()> {
     match cmd {
         ExpCommand::Compare { name, tenant, json } => {
             deprecated("compare");

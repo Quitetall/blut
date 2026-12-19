@@ -483,7 +483,7 @@ pub(crate) mod loopback {
     use tokio_util::sync::CancellationToken;
 
     use super::{ChildOutput, ChildStdin, RemoteChild, SshTarget, Transport};
-    use crate::framework::cookbook::Registry;
+    use crate::framework::cookbook::Catalog;
     use crate::ssh::ServeConfig;
 
     /// Every `(host, argv)` a loopback transport spawned.
@@ -495,7 +495,7 @@ pub(crate) mod loopback {
     /// Serves every spawned command with one registry and one host config.
     #[derive(Clone)]
     pub(crate) struct LoopbackTransport {
-        reg: Arc<Registry>,
+        reg: Arc<Catalog>,
         cfg: ServeConfig,
         spawned: Spawned,
     }
@@ -510,7 +510,7 @@ pub(crate) mod loopback {
 
     impl LoopbackTransport {
         /// A host serving `reg`'s stages under `cfg`.
-        pub(crate) fn new(reg: Registry, cfg: ServeConfig) -> Self {
+        pub(crate) fn new(reg: Catalog, cfg: ServeConfig) -> Self {
             Self {
                 reg: Arc::new(reg),
                 cfg,

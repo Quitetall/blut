@@ -1095,7 +1095,7 @@ pub(super) fn draw_catalog(f: &mut Frame<'_>, area: Rect, app: &App) {
     let mut lines: Vec<Line> = vec![view_header("Recipe Catalog"), Line::from("")];
     if app.catalog.is_empty() {
         lines.push(Line::from(Span::styled(
-            "No recipes registered — load a cookbook into the binary's Registry.",
+            "No recipes registered — load a cookbook into the binary's Catalog.",
             theme::dim(),
         )));
     } else {

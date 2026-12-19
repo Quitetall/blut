@@ -10,7 +10,7 @@
 use anyhow::Result;
 
 use crate::exp::driver::{self, DriveOptions, Driven, HostPreflight};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 
 /// Arguments of `exp trial run`.
 #[derive(clap::Args, Debug)]
@@ -28,7 +28,7 @@ pub(crate) struct TrialRunArgs {
     pub foreground: bool,
 }
 
-pub(crate) async fn run(reg: &Registry, args: TrialRunArgs) -> Result<()> {
+pub(crate) async fn run(reg: &Catalog, args: TrialRunArgs) -> Result<()> {
     let mut opts = DriveOptions::new(&args.exp, &args.trial);
     opts.tenant = args.tenant;
     opts.detached = !args.foreground;

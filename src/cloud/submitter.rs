@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use super::CloudError;
 use super::job::{CloudJob, JobOutcome};
 use super::queue::{CloudQueue, JobStatus};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::framework::artifact::{ArtifactContentId, ContentHash, InvocationKey};
 use crate::framework::artifact_store::StoredArtifact;
 use crate::framework::cache::CacheHandle;
@@ -64,12 +64,12 @@ pub struct CloudSubmitSpec {
 }
 
 /// Submits cloud jobs over an [`ObjectStore`] + [`CloudQueue`], resolving stages from
-/// a `Registry` (needed to bundle/unbundle the typed artifact).
+/// a `Catalog` (needed to bundle/unbundle the typed artifact).
 #[derive(Clone)]
 pub struct CloudSubmitter {
     store: ObjectStore,
     queue: Arc<dyn CloudQueue>,
-    registry: Arc<Registry>,
+    registry: Arc<Catalog>,
     /// How long an enqueued job may wait for a worker before it is withdrawn
     /// and the attempt fails (`None`: until the execution deadline).
     pickup_timeout: Option<std::time::Duration>,
@@ -129,7 +129,7 @@ pub enum CloudPoll {
 }
 
 impl CloudSubmitter {
-    pub fn new(store: ObjectStore, queue: Arc<dyn CloudQueue>, registry: Arc<Registry>) -> Self {
+    pub fn new(store: ObjectStore, queue: Arc<dyn CloudQueue>, registry: Arc<Catalog>) -> Self {
         Self {
             store,
             queue,
@@ -861,7 +861,7 @@ fn cloud_failure(error: CloudError) -> ExecutionFailure {
 pub struct CloudJobHandle {
     store: ObjectStore,
     queue: Arc<dyn CloudQueue>,
-    registry: Arc<Registry>,
+    registry: Arc<Catalog>,
     job_id: String,
     stage_name: String,
     expected_content_id: Option<ArtifactContentId>,

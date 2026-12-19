@@ -19,7 +19,7 @@ use crate::broker::placement::{
     place_until_admitted,
 };
 use crate::framework::artifact::Artifact;
-use crate::framework::cookbook::{Cookbook, Registry};
+use crate::framework::cookbook::{Catalog, Cookbook};
 use crate::framework::execution::DataClassification;
 use crate::framework::remote_exec::{RemoteExecError, RemoteExecutor};
 use crate::framework::stage::{ErasedStageCtor, Stage, StagePlacement};
@@ -617,8 +617,8 @@ impl Cookbook for RouteCookbook {
     }
 }
 
-fn registry() -> Registry {
-    let mut reg = Registry::new();
+fn registry() -> Catalog {
+    let mut reg = Catalog::new();
     reg.register(Box::new(RouteCookbook));
     reg
 }

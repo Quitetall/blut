@@ -18,7 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 
 /// One test at a time: each mutates the process environment.
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -40,7 +40,7 @@ fn node_child() {
         .enable_all()
         .build()
         .unwrap();
-    if let Err(error) = rt.block_on(blut::cli::run_from(Registry::new(), argv)) {
+    if let Err(error) = rt.block_on(blut::cli::run_from(Catalog::new(), argv)) {
         eprintln!("child error: {error:#}");
         std::process::exit(1);
     }
@@ -224,7 +224,7 @@ async fn run_file(file: &Path, extra: &[&str]) -> anyhow::Result<()> {
     argv.extend_from_slice(extra);
     tokio::time::timeout(
         std::time::Duration::from_secs(120),
-        blut::cli::run_from(Registry::new(), argv),
+        blut::cli::run_from(Catalog::new(), argv),
     )
     .await
     .expect("blut run ends")

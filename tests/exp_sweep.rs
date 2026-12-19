@@ -24,7 +24,7 @@ use blut::exp::scorecard;
 use blut::exp::spec::{self, SpecSearch};
 use blut::exp::verdict::{self, VerdictRecord};
 use blut::framework::stage::StageDyn;
-use blut::framework::{CompiledPlan, Cookbook, RecipeError, Registry};
+use blut::framework::{Catalog, CompiledPlan, Cookbook, RecipeError};
 use blut::hpo::space::SearchSpace;
 use blut::recipes::recipe::{Course, RecipeDef, schema_of};
 use blut_types::experiment::*;
@@ -166,8 +166,8 @@ impl Cookbook for Toy {
     }
 }
 
-fn registry() -> Registry {
-    let mut reg = Registry::new();
+fn registry() -> Catalog {
+    let mut reg = Catalog::new();
     reg.register(Box::new(Toy));
     reg
 }

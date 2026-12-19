@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use blut::broker::host_admission::{AdmissionQuery, HostAdmission, HostLease, HostVerdict};
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use blut_types::admission::{HoldReason, QueueClass};
 use blut_types::sched::TicketMeta;
 use serde_json::{Value, json};
@@ -482,7 +482,7 @@ pub fn blut(args: &[&str]) -> anyhow::Result<()> {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), argv))
+        .block_on(blut::cli::run_from(Catalog::new(), argv))
 }
 
 /// The tick interval of [`broker`] is one second, and a tick less than half
@@ -530,7 +530,7 @@ pub fn child_main() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(blut::cli::run_from(Registry::new(), argv));
+        .block_on(blut::cli::run_from(Catalog::new(), argv));
     std::io::stdout().flush().unwrap();
     println!("cli>>>");
     std::io::stdout().flush().unwrap();

@@ -162,7 +162,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::framework::artifact::{Artifact, ContentHash};
-use crate::framework::cookbook::{Cookbook, Registry};
+use crate::framework::cookbook::{Catalog, Cookbook};
 use crate::framework::error::StageError;
 use crate::framework::error_domain::{ErrorDomain, ErrorDomainDef, Severity, StageFailure};
 use crate::framework::resource::Resource;
@@ -1220,7 +1220,7 @@ impl Cookbook for ChecksCookbook {
 }
 
 /// Register the built-in `checks` cookbook into `reg`.
-pub fn register(reg: &mut Registry) {
+pub fn register(reg: &mut Catalog) {
     reg.register(Box::new(ChecksCookbook));
 }
 
@@ -1482,7 +1482,7 @@ mod tests {
     /// The error domain publishes its data-quality codes for `blut errors list`.
     #[test]
     fn checks_error_domain_lists_codes() {
-        let mut reg = Registry::new();
+        let mut reg = Catalog::new();
         register(&mut reg);
         let codes: Vec<_> = reg.all_error_domains().flat_map(|d| d.codes).collect();
         assert!(codes.iter().any(|(c, _)| *c == "DATA_QUALITY_MIN_ROWS"));
@@ -2406,7 +2406,7 @@ mod line_check_tests {
     #[test]
     fn a_plan_spec_with_a_bad_schema_does_not_compile() {
         use crate::framework::plan_spec::{PlanSpec, SpecNode};
-        let mut reg = Registry::new();
+        let mut reg = Catalog::new();
         register(&mut reg);
         let node = |args: serde_json::Value| SpecNode {
             stage: CHECK_JSONL.into(),
@@ -2472,7 +2472,7 @@ mod line_check_tests {
 
     #[test]
     fn the_domain_lists_the_line_codes() {
-        let mut reg = Registry::new();
+        let mut reg = Catalog::new();
         register(&mut reg);
         let codes: Vec<&str> = reg
             .all_error_domains()

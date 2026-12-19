@@ -15,8 +15,8 @@ use blut::broker::{Footprint, GIB, ResourceSnapshot};
 use blut::checks::JsonlArtifact;
 use blut::config::tenants::TenantQuotaPolicy;
 use blut::framework::CacheHandle;
+use blut::framework::Catalog;
 use blut::framework::ExecCtx;
-use blut::framework::Registry;
 use blut::framework::artifact::ContentHash;
 #[cfg(feature = "p2p")]
 use blut::framework::artifact::{ArtifactContentId, InvocationKey};
@@ -308,7 +308,7 @@ async fn same_graph_executes_in_disjoint_tenant_cache_namespaces() {
     // 3. Execute the SAME graph through the real compiler/executor path under
     //    both tenant contexts. The shared cache base is identical; only the
     //    tenant namespace differs.
-    let mut reg = Registry::new();
+    let mut reg = Catalog::new();
     reg.register(Box::new(TestCookbook));
     blut::checks::register(&mut reg);
 
@@ -531,7 +531,7 @@ fn spec() -> PlanSpec {
 
 #[test]
 fn clinical_fingerprint_never_promotes_onto_shared_pointer() {
-    let mut reg = Registry::new();
+    let mut reg = Catalog::new();
     reg.register(Box::new(TestCookbook));
     blut::checks::register(&mut reg);
 

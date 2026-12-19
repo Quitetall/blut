@@ -187,7 +187,7 @@ pub enum PlanError {
     /// produces, with the registered kind closest to it (a likely
     /// misspelling). The graph compilers never return it; a caller with the
     /// registry wraps the break
-    /// ([`crate::framework::cookbook::Registry::suggest_for_kind_break`]).
+    /// ([`crate::framework::cookbook::Catalog::suggest_for_kind_break`]).
     #[error("{kind_break}; did you mean '{suggestion}'?")]
     KindBreakSuggestion {
         kind_break: Box<PlanError>,

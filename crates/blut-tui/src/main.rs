@@ -64,9 +64,9 @@ async fn main() -> ExitCode {
             println!("blut-tui {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Mode::Check => blut_tui::check(blut::framework::Registry::new()),
+        Mode::Check => blut_tui::check(blut::framework::Catalog::new()),
         Mode::Console => {
-            blut_tui::run_console_loop(std::sync::Arc::new(blut::framework::Registry::new())).await
+            blut_tui::run_console_loop(std::sync::Arc::new(blut::framework::Catalog::new())).await
         }
     };
     match result {

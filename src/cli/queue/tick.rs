@@ -25,7 +25,7 @@ pub(crate) struct TickArgs {
     json: bool,
 }
 
-pub(crate) async fn run(_reg: &crate::framework::Registry, args: TickArgs) -> anyhow::Result<()> {
+pub(crate) async fn run(_reg: &crate::framework::Catalog, args: TickArgs) -> anyhow::Result<()> {
     let cfg = crate::config::broker::load()?;
     let dry_run = args.dry_run;
     let report = tokio::task::spawn_blocking(move || {

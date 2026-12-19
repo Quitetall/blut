@@ -429,7 +429,7 @@ fn constrain_dynamic_hpo_admission(
 /// branches cannot drift on how a proposed trial becomes a node, because there
 /// is only one place that decides.
 fn fresh_trial_factory(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     name: &str,
     base_args: &serde_json::Value,
     trials: &[crate::hpo::TrialPlan],
@@ -449,7 +449,7 @@ fn fresh_trial_factory(
 }
 
 pub(super) async fn run_hpo(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     cmd: HpoCommand,
 ) -> Result<Option<String>> {
     use crate::framework::ExecCtx;

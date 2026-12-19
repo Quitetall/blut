@@ -68,7 +68,7 @@ use ratatui::{
 };
 
 use blut::jobs::{JobState, JobSummary};
-// The TUI sources its recipe catalog from the injected Registry
+// The TUI sources its recipe catalog from the injected Catalog
 // (App.catalog) — blut-core ships NO recipes. The in-module tests bring
 // their own domain-free fixture catalog (`test_fixtures`) so the generic
 // catalog / filter / menu logic is exercised without any concrete
@@ -83,7 +83,7 @@ use test_fixtures::{FIXTURE, test_registry};
 /// names) and avoid the reserved-hotkey first chars.
 #[cfg(test)]
 mod test_fixtures {
-    use blut::framework::{Cookbook, Registry};
+    use blut::framework::{Catalog, Cookbook};
     use blut::recipes::recipe::{RecipeCategory, RecipeDef};
 
     fn empty_object_schema() -> serde_json::Value {
@@ -226,8 +226,8 @@ mod test_fixtures {
     /// A registry holding exactly the fixture cookbook — what the TUI
     /// tests build their `App` from (stands in for a real cookbook crate's
     /// `registry()`).
-    pub(super) fn test_registry() -> Registry {
-        let mut r = Registry::new();
+    pub(super) fn test_registry() -> Catalog {
+        let mut r = Catalog::new();
         r.register(Box::new(FixtureCookbook));
         r
     }
@@ -473,11 +473,11 @@ struct App {
     queue: queue_view::QueueView,
     /// The Experiments view: its level, what it read and its selection.
     exp: exp_view::ExpView,
-    /// The cookbook registry this session was launched with (the binary
+    /// The cookbook catalog this session was launched with (the binary
     /// composes it). Source of the recipe catalog + per-recipe default
     /// args — the TUI indexes the composed catalog, not any static slice,
     /// so it is domain-agnostic. [[project_blut_cookbook_split]]
-    registry: std::sync::Arc<blut::framework::Registry>,
+    registry: std::sync::Arc<blut::framework::Catalog>,
     /// Flat recipe catalog (union of the registry's cookbooks), collected
     /// once at startup. `filter_recipes` / `recipe_menu` index into this.
     catalog: Vec<&'static blut::recipes::RecipeDef>,
@@ -520,7 +520,7 @@ const RESET_ROWS: &[views::ResetAction] = &[
 ];
 
 impl App {
-    fn new(registry: impl Into<std::sync::Arc<blut::framework::Registry>>) -> Self {
+    fn new(registry: impl Into<std::sync::Arc<blut::framework::Catalog>>) -> Self {
         let registry = registry.into();
         let mut selected = ListState::default();
         selected.select(Some(0));
@@ -1430,14 +1430,14 @@ fn assemble_fields(fields: &[EditorField]) -> String {
 }
 
 /// Entrypoint registered as `blut tui`. The caller (the cookbook binary)
-/// supplies the composed cookbook [`blut::framework::cookbook::Registry`]; the cockpit's recipe
+/// supplies the composed cookbook [`blut::framework::cookbook::Catalog`]; the cockpit's recipe
 /// catalog comes from it, not a static slice.
 /// Why the console/cockpit event loop returned.
 pub enum ConsoleOutcome {
     /// The operator quit BLUT.
     Quit,
     /// The operator chose to open a cookbook's TUI from the console selector —
-    /// the index into [`blut::framework::Registry::cookbook_tuis`]. The CLI
+    /// the index into [`blut::framework::Catalog::cookbook_tuis`]. The CLI
     /// launches that TUI, then re-enters the console.
     OpenCookbookTui(usize),
 }
@@ -1445,14 +1445,14 @@ pub enum ConsoleOutcome {
 /// Open the BLUT engine console (the default surface). Returns whether the
 /// operator quit or asked to launch a cookbook's TUI; the CLI owns the
 /// console↔cookbook loop so the registry survives across launches.
-pub async fn run(registry: std::sync::Arc<blut::framework::Registry>) -> Result<ConsoleOutcome> {
+pub async fn run(registry: std::sync::Arc<blut::framework::Catalog>) -> Result<ConsoleOutcome> {
     run_surface(registry, View::Console).await
 }
 
 /// Open a cookbook's built-in training cockpit (the retired surface, now a
 /// cookbook's TUI — see [`blut::framework::CookbookTui`]). Owns the terminal
 /// for its lifetime; returns when the operator leaves the cockpit.
-pub async fn run_cockpit(registry: std::sync::Arc<blut::framework::Registry>) -> Result<()> {
+pub async fn run_cockpit(registry: std::sync::Arc<blut::framework::Catalog>) -> Result<()> {
     run_surface(registry, View::Cockpit).await.map(|_| ())
 }
 
@@ -1460,7 +1460,7 @@ pub async fn run_cockpit(registry: std::sync::Arc<blut::framework::Registry>) ->
 /// picks a cookbook's TUI from the selector, launch it and return to the console
 /// on exit. The registry is shared (`Arc`) so it survives across launches. Loops
 /// until the operator quits BLUT from the console.
-pub async fn run_console_loop(registry: std::sync::Arc<blut::framework::Registry>) -> Result<()> {
+pub async fn run_console_loop(registry: std::sync::Arc<blut::framework::Catalog>) -> Result<()> {
     loop {
         match run(registry.clone()).await? {
             ConsoleOutcome::Quit => return Ok(()),
@@ -1490,7 +1490,7 @@ pub fn hook() -> blut::cli::TuiHook {
 /// Shared terminal setup/teardown around [`run_app`], parameterised by the
 /// surface it opens on.
 async fn run_surface(
-    registry: std::sync::Arc<blut::framework::Registry>,
+    registry: std::sync::Arc<blut::framework::Catalog>,
     initial_view: View,
 ) -> Result<ConsoleOutcome> {
     // Detect NO_COLOR / TERM=dumb / locale once before the first draw so
@@ -1529,7 +1529,7 @@ async fn run_surface(
 /// every view headless to a `TestBackend`, asserting each produces a non-blank
 /// buffer; exits 0 on success. Lets CI / an operator verify the cockpit builds
 /// + every view draws without entering raw mode.
-pub fn check(registry: impl Into<std::sync::Arc<blut::framework::Registry>>) -> Result<()> {
+pub fn check(registry: impl Into<std::sync::Arc<blut::framework::Catalog>>) -> Result<()> {
     use ratatui::backend::TestBackend;
     let views = [
         View::Console,
@@ -1677,7 +1677,7 @@ fn render_overlay_check(
 
 async fn run_app<B: ratatui::backend::Backend>(
     term: &mut Terminal<B>,
-    registry: std::sync::Arc<blut::framework::Registry>,
+    registry: std::sync::Arc<blut::framework::Catalog>,
     initial_view: View,
 ) -> Result<ConsoleOutcome> {
     let mut app = App::new(registry);

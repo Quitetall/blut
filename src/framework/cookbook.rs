@@ -5,7 +5,7 @@
 //! A "cookbook" is the unit a domain hands BLUT (ADR 0034 / ADR 0037):
 //! a bundle of recipes plus the stages / artifacts they reference.
 //! blut-core ships ZERO concrete cookbooks and ZERO recipes — it owns
-//! only the [`Cookbook`] trait + the [`Registry`] that composes the live
+//! only the [`Cookbook`] trait + the [`Catalog`] that composes the live
 //! catalog. The cookbook crates (`cookbook-lamu`, moved out at C2b;
 //! `cookbook-lamquant`, moved out at C2a) define concrete `Cookbook`
 //! impls and register their recipes at runtime; the binary in each
@@ -37,7 +37,7 @@ use std::pin::Pin;
 /// BLUT's own surface is the engine console (mesh / DAG / broker / ε / cache /
 /// governance). A cookbook MAY additionally ship a domain TUI — a training
 /// cockpit, a dataset browser, a domain dashboard — and expose it here. The
-/// console DETECTS the cookbooks that provide one (via [`Registry::cookbook_tuis`])
+/// console DETECTS the cookbooks that provide one (via [`Catalog::cookbook_tuis`])
 /// and offers them in its selector, so an operator can open a cookbook's TUI or
 /// stay in BLUT. A cookbook without one is still fully usable from the console
 /// (build + inspect a DAG, run via the CLI); the TUI is a convenience, not a
@@ -57,7 +57,7 @@ pub trait CookbookTui: Send + Sync {
     /// `async_trait` dep.
     fn run<'a>(
         &'a self,
-        reg: std::sync::Arc<Registry>,
+        reg: std::sync::Arc<Catalog>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + 'a>>;
 }
 
@@ -83,9 +83,9 @@ pub struct ArtifactDescriptor {
 /// One ingredient in the DAG-builder palette: a registered stage plus its
 /// resolved artifact kinds. `input_kind == "()"` marks a graph-input (seed)
 /// stage that can start a plan; `element_kind` is `Some` for a list-producing
-/// stage (a `map_output` parent). Produced by [`Registry::ingredient_palette`].
+/// stage (a `map_output` parent). Produced by [`Catalog::ingredient_palette`].
 /// `stage` is the short name; `cookbook` is the cookbook that registered it, so
-/// two cookbooks' stages of one name stay apart ([`Registry::stage_id`]).
+/// two cookbooks' stages of one name stay apart ([`Catalog::stage_id`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ingredient {
     pub stage: String,
@@ -110,7 +110,7 @@ pub trait Cookbook: Send + Sync + 'static {
     }
     /// The artifact kinds this cookbook OWNS: the kinds its stages are the
     /// producers of, and that no other registered cookbook may declare
-    /// ([`Registry::validate`] refuses two owners of one kind). Default empty,
+    /// ([`Catalog::validate`] refuses two owners of one kind). Default empty,
     /// so a cookbook that declares nothing keeps working.
     ///
     /// A producer exports its artifact types (or a `pub const` of each kind),
@@ -124,7 +124,7 @@ pub trait Cookbook: Send + Sync + 'static {
     }
     /// The kinds this cookbook's stages accept from outside any registered
     /// producer: files a person names on disk, uploads, a manifest input.
-    /// [`Registry::check_kinds`] accepts a consumed kind listed here without
+    /// [`Catalog::check_kinds`] accepts a consumed kind listed here without
     /// a producer. Default empty.
     fn graph_inputs(&self) -> &'static [&'static str] {
         &[]
@@ -188,12 +188,17 @@ pub trait Cookbook: Send + Sync + 'static {
     }
 }
 
-/// Runtime registry that ingests cookbooks: holds boxed cookbooks and
-/// exposes `find` / `by_category` / `all` over their union. This is the
-/// live catalog source for the CLI (the cookbook binary builds one and
-/// passes it to [`crate::cli::run`]) and the TUI (which indexes the
-/// composed catalog, not any static slice).
-pub struct Registry {
+/// The cookbook catalog: holds boxed cookbooks and exposes `find` /
+/// `by_category` / `all` over their union. This is the live catalog source
+/// for the CLI (the cookbook binary builds one and passes it to
+/// [`crate::cli::run`]), for `blut catalog export|check` and for the TUI
+/// (which indexes the composed catalog, not any static slice).
+///
+/// Named `Registry` until 0.4; [`Registry`] stays as a deprecated alias until
+/// 0.5. It is not the model registry ([`crate::model_registry`], `blut
+/// model`) and not the dataset catalog ([`crate::catalog`], `blut dataset
+/// catalog`).
+pub struct Catalog {
     cookbooks: Vec<Box<dyn Cookbook>>,
     store_backends: Vec<Box<dyn crate::framework::store_backend::StoreBackend>>,
     /// Installed cookbooks, read from their pinned copies
@@ -203,7 +208,7 @@ pub struct Registry {
     broken_manifests: Vec<(String, String)>,
 }
 
-impl Registry {
+impl Catalog {
     pub fn new() -> Self {
         Self {
             cookbooks: Vec::new(),
@@ -219,7 +224,7 @@ impl Registry {
 
     /// Add an installed cookbook. Its nodes resolve as stages
     /// ([`ResolvedStage::Manifest`]) and its recipes are listed beside the
-    /// compiled ones. It adds nothing to [`Registry::code_identity`]: each
+    /// compiled ones. It adds nothing to [`Catalog::code_identity`]: each
     /// node's arguments carry its code id.
     pub fn register_manifest(&mut self, cookbook: crate::cookbooks::install::ManifestCookbook) {
         self.manifests.push(cookbook);
@@ -307,7 +312,7 @@ impl Registry {
     /// this copies pointers; it is what an execution adapter that resolves
     /// stages by name needs to outlive a borrowed registry.
     #[cfg(feature = "cloud")]
-    pub(crate) fn stages_only(&self) -> Registry {
+    pub(crate) fn stages_only(&self) -> Catalog {
         struct Stages {
             name: &'static str,
             stages: &'static [(&'static str, crate::framework::stage::ErasedStageCtor)],
@@ -325,7 +330,7 @@ impl Registry {
                 self.stages
             }
         }
-        let mut out = Registry::new();
+        let mut out = Catalog::new();
         for c in &self.cookbooks {
             out.register(Box::new(Stages {
                 name: c.name(),
@@ -342,7 +347,7 @@ impl Registry {
     }
 
     /// The recipe `name` names: a short name or `<cookbook>.<recipe>`. `None`
-    /// when no recipe matches or when several do; [`Registry::resolve_recipe`]
+    /// when no recipe matches or when several do; [`Catalog::resolve_recipe`]
     /// says which.
     pub fn find(&self, name: &str) -> Option<&'static RecipeDef> {
         self.resolve_recipe(name).ok().map(|r| r.def)
@@ -399,7 +404,7 @@ impl Registry {
     }
 
     /// Resolve a stage name: a short name, or `<cookbook>.<stage>`, by the
-    /// rule of [`Registry::resolve_recipe`].
+    /// rule of [`Catalog::resolve_recipe`].
     ///
     /// A stage whose short name another registered cookbook also uses is
     /// built behind a wrapper that adds `cookbook = <name>` to its cache
@@ -440,7 +445,7 @@ impl Registry {
     }
 
     /// A node of an installed cookbook that `name` names, by the rule of
-    /// [`Registry::resolve_recipe`] among installed cookbooks only.
+    /// [`Catalog::resolve_recipe`] among installed cookbooks only.
     fn resolve_manifest_node(&self, name: &str) -> Result<ResolvedStage<'_>, NameError> {
         let candidates: Vec<_> = self
             .manifests
@@ -510,17 +515,17 @@ impl Registry {
     /// twice, and every cookbook name is non-empty and free of `.` (the
     /// separator of a qualified ID). [`crate::cli::run`] calls this once
     /// before dispatch and exits with the usage-error code when it fails.
-    pub fn validate(&self) -> Result<(), RegistryError> {
+    pub fn validate(&self) -> Result<(), CatalogError> {
         for (i, c) in self.cookbooks.iter().enumerate() {
             let name = c.name();
             if name.is_empty() || name.contains('.') {
-                return Err(RegistryError::BadCookbookName {
+                return Err(CatalogError::BadCookbookName {
                     name: name.to_string(),
                     registration: i + 1,
                 });
             }
             if let Some(j) = self.cookbooks[..i].iter().position(|o| o.name() == name) {
-                return Err(RegistryError::DuplicateCookbook {
+                return Err(CatalogError::DuplicateCookbook {
                     name: name.to_string(),
                     first: j + 1,
                     second: i + 1,
@@ -529,7 +534,7 @@ impl Registry {
             let stages = c.stages_erased();
             for (k, (stage, _)) in stages.iter().enumerate() {
                 if let Some(j) = stages[..k].iter().position(|(o, _)| o == stage) {
-                    return Err(RegistryError::DuplicateStage {
+                    return Err(CatalogError::DuplicateStage {
                         cookbook: name.to_string(),
                         stage: stage.to_string(),
                         first: j + 1,
@@ -540,7 +545,7 @@ impl Registry {
             let recipes = c.recipes();
             for (k, recipe) in recipes.iter().enumerate() {
                 if let Some(j) = recipes[..k].iter().position(|o| o.name == recipe.name) {
-                    return Err(RegistryError::DuplicateRecipe {
+                    return Err(CatalogError::DuplicateRecipe {
                         cookbook: name.to_string(),
                         recipe: recipe.name.to_string(),
                         first: j + 1,
@@ -553,7 +558,7 @@ impl Registry {
                     .iter()
                     .find(|o| o.artifacts().iter().any(|a| a.kind == artifact.kind))
                 {
-                    return Err(RegistryError::DuplicateKind {
+                    return Err(CatalogError::DuplicateKind {
                         kind: artifact.kind.to_string(),
                         first: owner.name().to_string(),
                         second: name.to_string(),
@@ -577,7 +582,7 @@ impl Registry {
                         .map(|j| compiled + j)
                 });
             if let Some(first) = taken {
-                return Err(RegistryError::DuplicateCookbook {
+                return Err(CatalogError::DuplicateCookbook {
                     name: m.name().to_string(),
                     first: first + 1,
                     second: compiled + k + 1,
@@ -592,7 +597,7 @@ impl Registry {
     /// list, produced), every cookbook's [`Cookbook::graph_inputs`] and
     /// [`Cookbook::artifacts`]. [`KindTable::check`] reads it; a caller may add
     /// rows first (the nodes of manifest cookbooks). Each stage is constructed
-    /// once to read its kinds, as [`Registry::ingredient_palette`] does.
+    /// once to read its kinds, as [`Catalog::ingredient_palette`] does.
     pub fn kind_table(&self) -> KindTable {
         let mut table = KindTable::default();
         for c in &self.cookbooks {
@@ -644,7 +649,7 @@ impl Registry {
     }
 
     /// Check that every kind a registered stage consumes has a source
-    /// ([`KindTable::check`] over [`Registry::kind_table`]). `blut registry
+    /// ([`KindTable::check`] over [`Catalog::kind_table`]). `blut registry
     /// check` reports these; a normal run does not fail on them.
     pub fn check_kinds(&self) -> Vec<KindFinding> {
         self.kind_table().check()
@@ -683,7 +688,7 @@ impl Registry {
     }
 
     /// Every registered `ErrorDomain` catalog, unioned across every
-    /// registered cookbook (ADR 0072 A4) — mirrors [`Registry::all`]'s
+    /// registered cookbook (ADR 0072 A4) — mirrors [`Catalog::all`]'s
     /// composition over `Cookbook::recipes`. Empty until a cookbook calls
     /// [`crate::register_error_domain!`]; `blut errors list` handles that
     /// gracefully rather than assuming a catalog exists.
@@ -697,7 +702,7 @@ impl Registry {
     /// with its cookbook and resolved input/output kinds, sorted by name and
     /// then cookbook — the building blocks the console DAG builder composes
     /// into a `PlanSpec`. Two cookbooks' stages of one name are both listed;
-    /// [`Registry::stage_id`] gives the ID that names each. Each stage is
+    /// [`Catalog::stage_id`] gives the ID that names each. Each stage is
     /// constructed once to read its kinds (ctors are trivial `Arc::new`);
     /// nothing runs.
     pub fn ingredient_palette(&self) -> Vec<Ingredient> {
@@ -817,7 +822,7 @@ impl Registry {
         }
     }
 
-    /// Resolve `name` with [`Registry::resolve_stage`] and build a fresh
+    /// Resolve `name` with [`Catalog::resolve_stage`] and build a fresh
     /// instance of it ([`ResolvedStage::instantiate`]).
     pub fn instantiate_stage(
         &self,
@@ -826,7 +831,7 @@ impl Registry {
         self.resolve_stage(name)?.instantiate()
     }
 
-    /// [`Registry::instantiate_stage`] for a stage that is about to be sent to
+    /// [`Catalog::instantiate_stage`] for a stage that is about to be sent to
     /// another machine. Remote dispatch names the stage by its short name
     /// (the wire carries no cookbook), so a stage whose short name another
     /// registered cookbook shares is refused here, naming the candidates,
@@ -898,7 +903,7 @@ fn qualified(cookbook: &str, short: &str) -> String {
     format!("{cookbook}.{short}")
 }
 
-/// A recipe name resolved to one registered recipe ([`Registry::resolve_recipe`]).
+/// A recipe name resolved to one registered recipe ([`Catalog::resolve_recipe`]).
 #[derive(Clone, Copy)]
 #[non_exhaustive]
 pub struct ResolvedRecipe {
@@ -924,7 +929,7 @@ impl ResolvedRecipe {
     }
 }
 
-/// A stage name resolved to one registered stage ([`Registry::resolve_stage`]).
+/// A stage name resolved to one registered stage ([`Catalog::resolve_stage`]).
 /// Match it with a wildcard arm: other kinds of stage may be added, and a call
 /// site that cannot use one reports that the stage cannot be used there.
 #[derive(Clone, Copy, Debug)]
@@ -1061,11 +1066,25 @@ impl NameError {
     }
 }
 
-/// A registry whose cookbooks do not name things unambiguously
-/// ([`Registry::validate`]). Registrations and entries count from 1.
+/// Deprecated name of [`Catalog`], removed in 0.5.
+#[deprecated(
+    since = "0.4.0-alpha.1",
+    note = "renamed to `Catalog`; `Registry` is removed in 0.5"
+)]
+pub type Registry = Catalog;
+
+/// Deprecated name of [`CatalogError`], removed in 0.5.
+#[deprecated(
+    since = "0.4.0-alpha.1",
+    note = "renamed to `CatalogError`; `RegistryError` is removed in 0.5"
+)]
+pub type RegistryError = CatalogError;
+
+/// A catalog whose cookbooks do not name things unambiguously
+/// ([`Catalog::validate`]). Registrations and entries count from 1.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub enum RegistryError {
+pub enum CatalogError {
     /// Two registered cookbooks have the same name.
     #[error(
         "cookbook '{name}' is registered twice (registrations {first} and {second}); \
@@ -1142,7 +1161,7 @@ impl KindRow {
     }
 }
 
-/// Everything the kind check reads ([`Registry::kind_table`]). Pairs are
+/// Everything the kind check reads ([`Catalog::kind_table`]). Pairs are
 /// `(cookbook, kind)`. A caller may add rows and graph inputs before
 /// [`KindTable::check`]; a manifest node's input is always also a graph
 /// input, because a person can give it a path.
@@ -1233,7 +1252,7 @@ impl KindTable {
     }
 }
 
-/// A result of [`Registry::check_kinds`]. [`KindFinding::is_note`] tells a
+/// A result of [`Catalog::check_kinds`]. [`KindFinding::is_note`] tells a
 /// note (reported, never a failure) from a finding.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, thiserror::Error)]
 #[serde(tag = "finding", rename_all = "snake_case")]
@@ -1541,7 +1560,7 @@ impl crate::framework::stage::StageDyn for CookbookScoped {
     }
 }
 
-impl Default for Registry {
+impl Default for Catalog {
     fn default() -> Self {
         Self::new()
     }
@@ -1597,15 +1616,15 @@ mod tests {
         }
     }
 
-    fn registry() -> Registry {
-        let mut r = Registry::new();
+    fn registry() -> Catalog {
+        let mut r = Catalog::new();
         r.register(Box::new(FixtureCookbook));
         r
     }
 
     #[test]
     fn empty_registry_has_no_recipes() {
-        let r = Registry::new();
+        let r = Catalog::new();
         assert_eq!(r.all().count(), 0, "blut-core ships no recipes");
         assert!(r.find("anything").is_none());
     }
@@ -1617,7 +1636,7 @@ mod tests {
     /// registered".
     #[test]
     fn empty_registry_has_no_error_domains() {
-        let r = Registry::new();
+        let r = Catalog::new();
         assert_eq!(r.all_error_domains().count(), 0);
     }
 
@@ -1701,7 +1720,7 @@ mod tests {
                     .then(|| r#"{"lma_root":"/data/lma","subband":true}"#.to_string())
             }
         }
-        let mut r = Registry::new();
+        let mut r = Catalog::new();
         r.register(Box::new(PrefillCookbook));
         let v: serde_json::Value = serde_json::from_str(&r.prefill_args("prefill_recipe")).unwrap();
         assert_eq!(

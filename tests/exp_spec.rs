@@ -20,7 +20,7 @@ use blut::commands::stage::{CommandGpuStage, CommandStage};
 use blut::exp::ledger::ExpLedger;
 use blut::exp::spec::{self, SpecSearch, SpecSource};
 use blut::framework::stage::StageDyn;
-use blut::framework::{CompiledPlan, Cookbook, RecipeError, Registry};
+use blut::framework::{Catalog, CompiledPlan, Cookbook, RecipeError};
 use blut::recipes::recipe::{Course, RecipeDef, schema_of};
 use blut_types::admission::QueueClass;
 use blut_types::cookbook::{ArgDecl, ArgType};
@@ -187,8 +187,8 @@ impl Cookbook for Toy {
     }
 }
 
-fn registry() -> Registry {
-    let mut reg = Registry::new();
+fn registry() -> Catalog {
+    let mut reg = Catalog::new();
     reg.register(Box::new(Toy));
     reg
 }

@@ -34,7 +34,7 @@ use std::sync::Arc;
 use super::CloudError;
 use super::job::{CloudJob, CloudResult, JobOutcome};
 use super::queue::{CloudQueue, is_safe_job_id};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::framework::artifact::ContentHash;
 use crate::framework::cache::CacheHandle;
 use crate::framework::execution::{
@@ -64,7 +64,7 @@ impl From<ExecutionFailure> for WorkerFailure {
 
 struct WorkerExecution<'a> {
     store: &'a ObjectStore,
-    registry: &'a Registry,
+    registry: &'a Catalog,
     policy: &'a dyn DispatchPolicy,
     matrix: &'a DispatchMatrix,
     worker_trust: TrustLevel,
@@ -78,7 +78,7 @@ struct WorkerExecution<'a> {
 pub async fn run_one(
     store: &ObjectStore,
     queue: &dyn CloudQueue,
-    registry: &Registry,
+    registry: &Catalog,
     policy: &dyn DispatchPolicy,
     matrix: &DispatchMatrix,
     worker_id: &str,
@@ -570,7 +570,7 @@ pub struct ServeReport {
 pub async fn serve(
     store: &ObjectStore,
     queue: &dyn CloudQueue,
-    registry: &Registry,
+    registry: &Catalog,
     policy: &dyn DispatchPolicy,
     matrix: &DispatchMatrix,
     options: &ServeOptions,

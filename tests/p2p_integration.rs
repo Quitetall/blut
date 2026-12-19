@@ -244,7 +244,7 @@ mod e2e {
     use async_trait::async_trait;
     use blut::framework::artifact::Artifact;
     use blut::framework::artifact_store::{ArtifactRole, capture};
-    use blut::framework::cookbook::{Cookbook, Registry};
+    use blut::framework::cookbook::{Catalog, Cookbook};
     use blut::framework::error::StageError;
     use blut::framework::execution::{
         DataClassification, EXECUTION_PROTOCOL_VERSION, ExecutionDeadline, ExecutionRequest,
@@ -325,8 +325,8 @@ mod e2e {
         }
     }
 
-    fn registry() -> Registry {
-        let mut r = Registry::new();
+    fn registry() -> Catalog {
+        let mut r = Catalog::new();
         r.register(Box::new(UpperCookbook));
         r
     }
@@ -653,7 +653,7 @@ async fn recv_blob_rejects_oversized_total_len() {
 /// `DefaultDispatchPolicy` (which now allow-lists `p2p-echo`).
 #[tokio::test]
 async fn smoke_serve_dispatches_echo_over_loopback() {
-    use blut::framework::cookbook::Registry;
+    use blut::framework::cookbook::Catalog;
     use blut::p2p::crypto::KeyPair;
     use blut::p2p::dispatch::DefaultDispatchPolicy;
     use blut::p2p::peer::PeerId;
@@ -689,7 +689,7 @@ async fn smoke_serve_dispatches_echo_over_loopback() {
         pin.copy_from_slice(coord_verifying.as_bytes());
         let client = P2pClient::with_coordinator_pin(peer_kp_c.clone(), pin);
         let (conn, _my_id) = client.connect(addr).await.unwrap();
-        let mut reg = Registry::new();
+        let mut reg = Catalog::new();
         smoke::register(&mut reg);
         let policy = DefaultDispatchPolicy::new(DispatchMatrix::default());
         let ck = CoordinatorKeys {
@@ -706,7 +706,7 @@ async fn smoke_serve_dispatches_echo_over_loopback() {
     // Coordinator accepts the worker, then drives the smoke dispatch.
     let (peer_id, conn) = server.accept_peer().await.unwrap();
     assert_eq!(peer_id, PeerId::from_pubkey(&peer_kp.verifying));
-    let mut reg = Registry::new();
+    let mut reg = Catalog::new();
     smoke::register(&mut reg);
     let out = smoke::smoke_dispatch_once(
         &server,

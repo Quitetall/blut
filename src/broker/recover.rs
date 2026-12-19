@@ -41,7 +41,7 @@ use std::time::Duration;
 use anyhow::{Context, anyhow, bail};
 use serde::Serialize;
 
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::framework::graph::{NodeObservation, NodeStatus, PlanGraph};
 use crate::framework::plan::CompiledPlan;
 use crate::jobs::JobState;
@@ -412,7 +412,7 @@ pub(crate) struct JobRecovery {
 /// semantics. `env` is what a relaunched job is given
 /// ([`relaunch_environment`]).
 pub(crate) fn plan_recovery(
-    reg: &Registry,
+    reg: &Catalog,
     env: &[(String, String)],
 ) -> anyhow::Result<Vec<JobRecovery>> {
     let Some(current) = crate::host_identity::boot_id() else {
@@ -454,7 +454,7 @@ pub(crate) fn plan_recovery(
 }
 
 /// The recovery of one job of an earlier boot.
-fn plan_job(reg: &Registry, job_id: &str, job_dir: &Path, env: &[(String, String)]) -> JobRecovery {
+fn plan_job(reg: &Catalog, job_id: &str, job_dir: &Path, env: &[(String, String)]) -> JobRecovery {
     let skip = |why: String| JobRecovery {
         job_id: job_id.to_string(),
         job_dir: job_dir.to_path_buf(),
@@ -562,7 +562,7 @@ fn plan_trial_job(job_id: &str, job_dir: &Path) -> Option<JobRecovery> {
 }
 
 /// Compile the plan a job recorded against `reg`.
-fn compile_recorded(reg: &Registry, job_dir: &Path, kind: JobKind) -> anyhow::Result<CompiledPlan> {
+fn compile_recorded(reg: &Catalog, job_dir: &Path, kind: JobKind) -> anyhow::Result<CompiledPlan> {
     match kind {
         JobKind::PlanSpec => {
             let path = job_dir.join("planspec.json");
@@ -1129,8 +1129,8 @@ mod tests {
         }
     }
 
-    fn registry() -> Registry {
-        let mut reg = Registry::new();
+    fn registry() -> Catalog {
+        let mut reg = Catalog::new();
         crate::commands::register(&mut reg);
         reg
     }

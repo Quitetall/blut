@@ -9,7 +9,7 @@
 //! this tier registers it in code:
 //!
 //! ```
-//! let mut reg = blut::framework::Registry::new();
+//! let mut reg = blut::framework::Catalog::new();
 //! reg.register_store_backend(Box::new(blut_store_s3::S3Backend::default()));
 //! ```
 //!

@@ -25,11 +25,11 @@ crates that depend on `blut`.
 
 | Layer | What it is | Code |
 |---|---|---|
-| **Cookbook** | a domain pack (recipes + backend), loaded into BLUT | `framework::Cookbook` + `framework::Registry` |
+| **Cookbook** | a domain pack (recipes + backend), loaded into BLUT | `framework::Cookbook` + `framework::Catalog` |
 | **Course** | the phase, selected + orchestrated in order (DataPrep → … → Export) | `recipes::Course` (`RecipeCategory` alias) |
 | **Recipe** | middle-level orchestration: composes ingredients into a typed `Plan` | `recipes::Recipe` + `register_recipe!` → `RecipeDef` |
 | **Ingredient** | atomic primitive: a typed `Stage` (`Input → Output`) | `framework::Stage` |
-| **BLUT** | the engine: loads cookbooks, runs a recipe's plan over the cache | `cli::run(Registry)` |
+| **BLUT** | the engine: loads cookbooks, runs a recipe's plan over the cache | `cli::run(Catalog)` |
 
 See `examples/first_cookbook.rs` for one of each, runnable.
 
@@ -56,8 +56,8 @@ BLUT-owned widgets.
 | `framework::resource::Resource` | `Gpu \| Cpu \| Network \| Disk` capacity declarations |
 | `framework::retry::{RetryPolicy, Backoff, RetryOn, StageTimeout, RetryHook}` | per-stage retry / timeout / backoff |
 | `framework::status::{StatusHub, StageEvent, make_broadcast, spawn_status_writer, spawn_status_writer_checked}` | the `status.jsonl` event stream; the checked writer surfaces flush failures |
-| `framework::cookbook::{Cookbook, Registry, StageDescriptor, ArtifactDescriptor}` | the domain-pack seam |
-| `framework::cookbook::{ResolvedStage, ResolvedRecipe, NameError, RegistryError}` | name resolution and registry validation (below) |
+| `framework::cookbook::{Cookbook, Catalog, StageDescriptor, ArtifactDescriptor}` | the domain-pack seam |
+| `framework::cookbook::{ResolvedStage, ResolvedRecipe, NameError, CatalogError}` | name resolution and catalog validation (below) |
 | `framework::cookbook::{KindTable, KindRow, KindFinding}` | the artifact-kind check (below) |
 | `framework::graph::{PlanGraph, GraphSnapshot, NodeStatus, graph_snapshot}` | DAG inspection |
 
@@ -163,7 +163,7 @@ result, including when it must be aggregated with an existing stage failure.
 ### Stage and recipe names (#174)
 
 A stage or recipe is named by its short name or by `<cookbook>.<name>`.
-`Registry::resolve_stage(name)` and `Registry::resolve_recipe(name)` collect
+`Catalog::resolve_stage(name)` and `Catalog::resolve_recipe(name)` collect
 every entry whose short name or qualified ID equals `name`: one resolves, more
 than one is `NameError::Ambiguous { name, candidates }` (qualified IDs, sorted),
 none is `NameError::Unknown`. A short name that contains a dot keeps working
@@ -172,7 +172,7 @@ signatures, delegate to this, and return `None` for an ambiguous name; they
 never pick one. `ResolvedStage` is `#[non_exhaustive]`: match it with a
 wildcard arm.
 
-`ResolvedStage::instantiate` (or `Registry::instantiate_stage(name)`) builds
+`ResolvedStage::instantiate` (or `Catalog::instantiate_stage(name)`) builds
 the stage. A stage whose short name another registered cookbook shares is
 wrapped so its cache extras carry `cookbook = <name>`: `a.verify` and
 `b.verify` with equal args and input never share a cache entry. A unique short
@@ -182,19 +182,19 @@ resolve by name and get no wrapper; such a recipe must not rely on a short
 name another cookbook shares.
 
 Remote dispatch (p2p, mesh, cloud, ssh) names a stage by its short name, so
-`Registry::instantiate_remote_stage` refuses a shared short name before
+`Catalog::instantiate_remote_stage` refuses a shared short name before
 sending, naming the candidates, and a worker that finds the name ambiguous
 refuses it too.
 
-`Registry::validate()` refuses two cookbooks of one name, a cookbook that
+`Catalog::validate()` refuses two cookbooks of one name, a cookbook that
 registers a stage or a recipe twice, and a cookbook name that is empty or
-contains `.`; the `RegistryError` names both sides. `cli::run` and
+contains `.`; the `CatalogError` names both sides. `cli::run` and
 `cli::run_from` call it once before dispatch and exit with the usage code (2).
 
-`Registry::ingredient_palette()` lists every stage, each `Ingredient` with its
-`cookbook`; `Registry::stage_id` and `Registry::recipe_id` give the short name,
+`Catalog::ingredient_palette()` lists every stage, each `Ingredient` with its
+`cookbook`; `Catalog::stage_id` and `Catalog::recipe_id` give the short name,
 or the qualified ID where the short name is shared. The console builder,
-`blut registry export` and `blut recipe list` use them, so an export with no
+`blut catalog export` and `blut recipe list` use them, so an export with no
 shared name is unchanged. `.toml` recipes, `PlanSpec` nodes and `blut recipe
 show|run <cookbook>.<recipe>` accept qualified IDs.
 
@@ -207,17 +207,17 @@ as `<T as Artifact>::KIND` or that constant, never a retyped string literal.
 from outside any registered producer: files on disk, uploads. Both are
 defaulted, so a cookbook that declares nothing keeps working.
 
-`Registry::validate()` also refuses two cookbooks that declare the same kind
-in `artifacts()` (`RegistryError::DuplicateKind`, naming both).
+`Catalog::validate()` also refuses two cookbooks that declare the same kind
+in `artifacts()` (`CatalogError::DuplicateKind`, naming both).
 
-`Registry::check_kinds()` returns a `KindFinding` for every kind a registered
+`Catalog::check_kinds()` returns a `KindFinding` for every kind a registered
 stage consumes without a source. A kind has a source when a registered stage
 produces it (its output kind, or its element kind for a `list`), a cookbook
 lists it in `graph_inputs()`, or it needs no producer under the graph
 compilers' own rules: `()`, `any_upstream`, or a fan-in `tuple<k>`. A finding
 names the cookbook, the stage and the kind, and a registered kind within two
 edits as `suggestion`. The check runs over a `KindTable` of `KindRow`s
-(`Registry::kind_table()`), so a caller can add rows (manifest nodes, whose
+(`Catalog::kind_table()`), so a caller can add rows (manifest nodes, whose
 inputs are also graph inputs) before `KindTable::check()`.
 
 Naming rule for new kinds: `<cookbook>.<kind>`; the engine's own new kinds
@@ -226,13 +226,27 @@ cache identity). `check_kinds` adds a note (`KindFinding::is_note()`, never a
 failure) for a declared kind whose prefix is another registered cookbook's
 name.
 
-`blut registry check [--json]` runs `validate` and `check_kinds` and exits 1
+`blut catalog check [--json]` runs `validate` and `check_kinds` and exits 1
 on any finding that is not a note: run it in a cookbook's own CI. A normal
 run does not check kinds, so it never fails on a finding. A plan-compile kind
 break whose expected kind has no source and is close to a registered one says
 `did you mean '<kind>'?`: a `.toml` recipe in its message, a `PlanSpec` as
 `PlanError::KindBreakSuggestion` wrapping the `KindBreak`
-(`Registry::suggest_for_kind_break`).
+(`Catalog::suggest_for_kind_break`).
+
+### The 0.4 rename: registry → catalog
+
+`framework::Catalog` (the cookbooks a binary loads, and the stages and recipes
+they offer) was `framework::Registry` until 0.4, and `blut catalog
+export|check` was `blut registry export|check`. The model registry
+(`model_registry`, `blut model`) and the dataset registry keep their names. Until 0.5 the old names stay:
+`framework::Registry`, `framework::cookbook::RegistryError` and
+`cli::check_registry` are `#[deprecated]` aliases of `Catalog`, `CatalogError`
+and `cli::check_catalog`, and `blut registry export|check` is a hidden alias
+that prints one deprecation line on stderr and the same stdout. blut-sdk still
+runs `blut registry export` and reads only its stdout, so it keeps working
+unchanged. The export's JSON (`manifest_version` 1) and `catalog check
+--json`'s fields, including `registry_error`, are unchanged.
 
 ## Recipes (`recipes/`) — the named catalog
 
@@ -248,7 +262,7 @@ parses args → a backend-erased `CompiledPlan`.
 
 ## Built-in checks (`checks/`, ADR 0091)
 
-Every registry gets two passthrough guard stages: `check_jsonl` (row-count
+Every catalog gets two passthrough guard stages: `check_jsonl` (row-count
 bounds, and optionally a per-row schema and required fields) and `assert` (a
 literal scalar predicate). Both take and return
 `checks::JsonlArtifact`, kind `checks.jsonl`, and edges kind-check by exact
@@ -357,7 +371,7 @@ stable, versioned wire IR. Evolve additive-only (`#[serde(default)]`); bump
   literals; construct with
   `DagOptimizer { speculative_execution: true, ..DagOptimizer::new() }` so the
   documented migration also tolerates later preview passes.
-- `PlanSpec::compile(&Registry) -> CompiledPlan`; `provenance_fingerprint`
+- `PlanSpec::compile(&Catalog) -> CompiledPlan`; `provenance_fingerprint`
   hashes `(source, args, spec)` for lineage.
 
 **`.star` contract** (evaluated by `blut-dsl`, hermetic — no `load()`/IO/clock/
@@ -527,23 +541,25 @@ names resolved only at send time.
 
 ## CLI (`cli`)
 
-`blut::cli::run(registry: Registry).await` — the public entry point
-(`blut::cli::run_from(registry, args)` takes the command line explicitly). A
-cookbook binary supplies its `Registry` and delegates the whole CLI to it
+`blut::cli::run(catalog: Catalog).await` — the public entry point
+(`blut::cli::run_from(catalog, args)` takes the command line explicitly). A
+cookbook binary supplies its `Catalog` and delegates the whole CLI to it
 (`recipe`, `jobs`, `log`, `cancel`, `plan`, `cache`, `footprint`, `partition`,
 `schedule`, `sensor`, `policy`, `run`, `queue`, `pause`, …). The cockpit lives in the `crates/blut-tui`
 SIDECAR (ADR 0083 M2 — the engine carries no terminal-UI deps): a cookbook
 binary that wants the in-process cockpit calls
 `blut::cli::run_with_tui(reg, Some(blut_tui::hook())).await` instead (bare
-invocation opens the console over its live registry); with plain `run`, the
+invocation opens the console over its live catalog); with plain `run`, the
 `tui` subcommand execs the `blut-tui` binary from PATH via the external
 dispatch, and a bare invocation prints help.
 
 `blut dataset` is the sole dataset namespace: `dataset ingest` manages mutable
 source records, `dataset pin` and `dataset resolve` govern immutable
 `dataset://name@version` bindings, and `dataset catalog` queries the read-only
-catalog projection. Removed top-level `data` and `catalog` commands fail with
-their canonical replacement route. `blut runs compare` compares the two newest
+catalog projection. The removed top-level `data` command, and the dataset verbs
+(`search`, `rebuild`, `show`, `tag`) under top-level `catalog`, fail with
+their canonical replacement route. Top-level `blut catalog export|check` is
+the cookbook catalog (below), not the dataset catalog. `blut runs compare` compares the two newest
 lineage runs for an explicit `--experiment` campaign and tenant (falling back
 to the recipe name for legacy/default runs), and `blut runs resolve` turns a
 `run://<recipe>/<run>` handle into its run id. Until 0.4 these were `blut exp
@@ -727,8 +743,8 @@ Any host command as a plan node, and a TOML file of them as a plan
 - `commands::dag_file::{lower_toml, lower_file, apply_default_needs}`: a
   command DAG file to a `PlanSpec`.
 - `commands::{CommandsCookbook, register}`: the built-in cookbook, registered
-  in every CLI registry. It uses the engine's build identity, so it leaves
-  `Registry::code_identity()` unchanged.
+  in every CLI catalog. It uses the engine's build identity, so it leaves
+  `Catalog::code_identity()` unchanged.
 - `FailurePolicy::ContinueIndependent` (`ExecCtx::with_failure_policy`, the
   default of `blut run FILE.toml`, `--keep-going` elsewhere): a failed node
   stops only its dependants, which emit `StageEvent::StageUpstreamFailed`;
@@ -987,7 +1003,7 @@ Module `blut::framework::store_backend` (pluggable remote cache stores):
   as `InvalidData`; `list_prefix` lists the filesystem store only (other
   adapters return `Unsupported`).
 
-`Registry::register_store_backend(Box<dyn StoreBackend>)`. `BLUT_REMOTE_CACHE`
+`Catalog::register_store_backend(Box<dyn StoreBackend>)`. `BLUT_REMOTE_CACHE`
 dispatches by the location's scheme (the text before `://`; a plain path is
 `file`): a registered backend wins (the last one registered for a scheme,
 matched case-insensitively), then `LocalDirBackend`, then the built-in `s3`
@@ -1170,7 +1186,7 @@ of it may change (docs/EXPERIMENTS.md). Each package adds to its own subsection.
 | `blut::exp::ids` | `scorecard_id`, `scorecard_key`, `verdict_id`, `evidence_digest`, `suite_hash`, `policy_hash`, `pins_digest`, `comparability_digest` |
 | `blut::exp::fingerprint::arm_fingerprint` | The fingerprint of a config, without its seed and run name |
 | `blut::exp::marker::{write_trial_marker, read_trial_marker}` | `<job>/trial.json` |
-| `Cookbook::{eval_suites, metric_defs, experiment_hints}` | Defaulted methods with which a cookbook offers suites, describes metrics and says which stage makes the model. `Registry::{suite, metric_def, experiment_hints}` look them up |
+| `Cookbook::{eval_suites, metric_defs, experiment_hints}` | Defaulted methods with which a cookbook offers suites, describes metrics and says which stage makes the model. `Catalog::{suite, metric_def, experiment_hints}` look them up |
 | `framework::{lru_prune_protected, PruneReport}` | A cache prune that keeps the given artifacts |
 | `framework::track::{MetricSink, Fed}`, `StageContext::track`, `ExecCtx::with_run_env` | Where a stage's output lines go, and the variables the engine sets for its processes. Inert for now |
 | `LineageDb::{open_read_only_at, metric_series_node}`, `framework::lineage::fold_metrics_at`, `model_registry::open_read_only`, `SnapshotOptions::without_history_ingest` | Reads that create and change nothing |
@@ -1568,11 +1584,11 @@ Installed cookbooks and the lowering of their nodes (docs/EXPERIMENTS.md §9, CF
 | Item | Role |
 |---|---|
 | `cookbooks::install::{add, update, remove, Added, Updated}` | Pin a folder and change `cookbooks.json` (written whole, under a lock). Nothing from the folder runs |
-| `cookbooks::install::{ManifestCookbook, load_into, read_installed}` | An installed cookbook read from its pinned copy (`node`, `recipe`, `python_for`); load every entry into a `Registry`, warning about broken ones |
+| `cookbooks::install::{ManifestCookbook, load_into, read_installed}` | An installed cookbook read from its pinned copy (`node`, `recipe`, `python_for`); load every entry into a `Catalog`, warning about broken ones |
 | `cookbooks::install::{manifest_changes, manifest_sha256, short_id, RECIPES_DIR}` | What `update` prints; the manifest digest an entry records |
 | `cookbooks::lower::{lower_for_check, lower_for_launch, has_cookbook_nodes, one_node_plan}` | A PlanSpec whose cookbook nodes are the stages `node`/`node_gpu` with `NodeArgs`: placeholders for a check, a probed environment and pinned inputs for a launch |
 | `cookbooks::check::{check, Report, Finding, FORBIDDEN_DEPENDENCIES, RUN_LIMIT}` | `blut cookbook check`: the static checks, and with `run` the standalone run |
-| `Registry::{register_manifest, register_broken_manifest, manifests, manifest, broken_manifests, compiled_cookbook_names, compiled_stage_names}` | Installed cookbooks in the registry, beside the compiled ones |
+| `Catalog::{register_manifest, register_broken_manifest, manifests, manifest, broken_manifests, compiled_cookbook_names, compiled_stage_names}` | Installed cookbooks in the catalog, beside the compiled ones |
 | `ResolvedStage::Manifest { cookbook, node }` | A name that resolves to a node of an installed cookbook. `ResolvedStage` now has a lifetime; `instantiate` refuses it with `NameError::CookbookNode` |
 | `NameError::{Broken, CookbookNode}` | A name of an installed cookbook that could not be loaded; a cookbook node built by name |
 
@@ -1759,7 +1775,7 @@ version while the campaign is in progress.
   `recipes::recipe::RecipeError`.
 - **Macro:** `register_recipe!` and the `RecipeDef` field shape it emits
   (`args_schema_fn` / `compile_fn` function pointers included).
-- **CLI entry:** `cli::run(Registry)`.
+- **CLI entry:** `cli::run(Catalog)`.
 
 **Not yet stable** (may change before they're promoted): the cockpit's internal
 `tui` module surface (the cockpit is included in the preview, but it is driven

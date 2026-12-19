@@ -85,7 +85,7 @@ pub(crate) fn records_run(facts: Option<&RunFacts>) -> bool {
 /// run`, `hpo run`): why it ran, and which arguments the config fingerprint
 /// leaves out ([`seed_keys`]).
 pub(crate) fn surface_facts(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     recipe: &str,
     intent: Intent,
 ) -> RunFacts {
@@ -97,12 +97,12 @@ pub(crate) fn surface_facts(
 }
 
 /// The arguments a plain run's config fingerprint leaves out: the recipe's
-/// `seed_arg` and `run_arg` ([`Registry::experiment_hints`]), else `seed`. They
+/// `seed_arg` and `run_arg` ([`Catalog::experiment_hints`]), else `seed`. They
 /// are what differs between replicates, so replicates of one config share a
 /// fingerprint.
 ///
-/// [`Registry::experiment_hints`]: crate::framework::Registry::experiment_hints
-pub(crate) fn seed_keys(reg: &crate::framework::Registry, recipe: &str) -> Vec<String> {
+/// [`Catalog::experiment_hints`]: crate::framework::Catalog::experiment_hints
+pub(crate) fn seed_keys(reg: &crate::framework::Catalog, recipe: &str) -> Vec<String> {
     let keys: Vec<String> = reg
         .experiment_hints(recipe)
         .map(|hints| hints.seed_arg.into_iter().chain(hints.run_arg).collect())
@@ -627,7 +627,7 @@ pub(crate) mod test_support {
         /// `blut ledger verify` over the sandbox's ledger.
         pub(crate) async fn verify(&self) {
             let argv = ["blut", "ledger", "verify"].map(String::from).to_vec();
-            crate::cli::run_from(crate::framework::Registry::new(), argv)
+            crate::cli::run_from(crate::framework::Catalog::new(), argv)
                 .await
                 .expect("ledger verify");
         }
@@ -881,7 +881,7 @@ mod tests {
     async fn trial_launches_record_by_role() {
         use crate::cli::launch_options::LaunchOptions;
         let sandbox = Sandbox::new();
-        let mut reg = crate::framework::Registry::new();
+        let mut reg = crate::framework::Catalog::new();
         crate::commands::register(&mut reg);
         let plan = || {
             let node = crate::commands::spec::CommandSpec::from_argv(

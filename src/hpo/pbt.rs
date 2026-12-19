@@ -50,7 +50,7 @@ pub struct PbtTrial {
 
 /// Compiles a perturbed clone's sub-plan: applies `overlay` over the base recipe
 /// AND wires `--resume-from resume.resume_dir`. Cookbook-provided (it owns the
-/// `Registry` + recipe + the trainer's resume contract).
+/// `Catalog` + recipe + the trainer's resume contract).
 pub type TrialFactory =
     Arc<dyn Fn(&Overlay, &PbtResume) -> Result<CompiledPlan, String> + Send + Sync>;
 

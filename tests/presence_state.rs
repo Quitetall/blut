@@ -473,7 +473,7 @@ mod host {
             .build()
             .unwrap()
             .block_on(blut::cli::run_from(
-                blut::framework::cookbook::Registry::new(),
+                blut::framework::cookbook::Catalog::new(),
                 argv,
             ))
     }
@@ -576,7 +576,7 @@ mod host {
         println!("<<<cli");
         std::io::stdout().flush().unwrap();
         let result = rt.block_on(blut::cli::run_from(
-            blut::framework::cookbook::Registry::new(),
+            blut::framework::cookbook::Catalog::new(),
             args,
         ));
         std::io::stdout().flush().unwrap();

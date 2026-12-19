@@ -20,7 +20,7 @@ use crate::cli::exit::EXIT_USAGE;
 use crate::exp::ledger::ExpLedger;
 use crate::exp::scorecard::{self, RecordResult};
 use crate::exp::verdict::{self, NotFound, Sources};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::tenant::Tenant;
 
 /// Exit code of a verdict whose sides are not comparable.
@@ -87,7 +87,7 @@ fn tenant(raw: Option<&str>) -> Result<Option<&str>> {
     }
 }
 
-pub(crate) async fn run_verdict(_reg: &Registry, args: VerdictArgs) -> Result<()> {
+pub(crate) async fn run_verdict(_reg: &Catalog, args: VerdictArgs) -> Result<()> {
     let tenant = tenant(args.tenant.as_deref())?;
     let src = Sources::from_env()?;
     if args.recompute {
@@ -389,7 +389,7 @@ fn markdown(v: &ExpVerdict) -> String {
 
 // ── exp score ───────────────────────────────────────────────────────
 
-pub(crate) async fn run_score(_reg: &Registry, args: ScoreArgs) -> Result<()> {
+pub(crate) async fn run_score(_reg: &Catalog, args: ScoreArgs) -> Result<()> {
     if !is_valid_exp_name(&args.exp) {
         return Err(CliExit::new(
             EXIT_USAGE,

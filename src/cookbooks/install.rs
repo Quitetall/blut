@@ -25,7 +25,7 @@ use blut_types::cookbook::{
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, TrainError};
-use crate::framework::cookbook::Registry;
+use crate::framework::cookbook::Catalog;
 use crate::framework::plan_spec::PlanSpec;
 use crate::snapshot::code::CodeRules;
 
@@ -221,7 +221,7 @@ fn list_or_none(items: &[String]) -> String {
 /// Load every installed cookbook into `reg`. A cookbook that cannot be read,
 /// or whose name a compiled cookbook has, is named in a warning and recorded
 /// as broken: a plan that names it then says why. Reads the store only.
-pub fn load_into(reg: &mut Registry) {
+pub fn load_into(reg: &mut Catalog) {
     let installed = match read_installed() {
         Ok(installed) => installed,
         Err(error) => {

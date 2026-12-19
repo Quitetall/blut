@@ -47,7 +47,7 @@ use super::parent::{self, NODE_TARGET, Parent, short};
 use super::spec::{self, SpecSearch};
 use super::target::{self, Freeze, TargetInput, TargetOutput};
 use crate::config::overlay;
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::framework::cache::CacheHandle;
 
 /// Where an arm file goes, under the spec directory.
@@ -352,7 +352,7 @@ pub(crate) enum Identity {
 }
 
 /// What resolves a script target: [`target::resolve`], or a test's own.
-pub(crate) type TargetFn = fn(&Registry, &TargetInput<'_>) -> Result<TargetOutput, Vec<String>>;
+pub(crate) type TargetFn = fn(&Catalog, &TargetInput<'_>) -> Result<TargetOutput, Vec<String>>;
 
 /// The error for a recipe this binary does not have.
 pub(crate) fn missing_recipe(recipe: &str) -> String {
@@ -364,7 +364,7 @@ pub(crate) fn missing_recipe(recipe: &str) -> String {
 /// Resolve `arm` of `ctx` with every check (see the module docs). The error
 /// lists every problem.
 pub fn resolve(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     arm: &ArmSpec,
     opts: &ResolveOptions,
@@ -374,7 +374,7 @@ pub fn resolve(
 
 /// Read arm `name` from the spec directory and [`resolve`] it.
 pub fn resolve_named(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     name: &str,
     opts: &ResolveOptions,
@@ -386,7 +386,7 @@ pub fn resolve_named(
 }
 
 pub(crate) fn resolve_inner(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     arm: &ArmSpec,
     opts: &ResolveOptions,
@@ -409,7 +409,7 @@ struct Body {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_with(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     arm: &ArmSpec,
     opts: &ResolveOptions,
@@ -514,7 +514,7 @@ pub(crate) fn reserved(name: &str) -> String {
 }
 
 fn recipe_body(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     arm: &ArmSpec,
     parent: &Parent,
@@ -594,7 +594,7 @@ fn recipe_body(
 
 #[allow(clippy::too_many_arguments)]
 fn script_body(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     arm: &ArmSpec,
     parent: &Parent,
@@ -685,7 +685,7 @@ pub(crate) fn set_path(root: &mut Value, path: &str, value: Value) {
 
 /// The parent's config fingerprint: its record's, else that of an arm that
 /// changes nothing. `None` for a script no record describes.
-fn parent_fingerprint(reg: &Registry, ctx: &ArmContext, parent: &Parent) -> Option<String> {
+fn parent_fingerprint(reg: &Catalog, ctx: &ArmContext, parent: &Parent) -> Option<String> {
     if let Some(resolved) = &parent.resolved {
         return Some(resolved.fingerprint.clone());
     }
@@ -699,7 +699,7 @@ fn parent_fingerprint(reg: &Registry, ctx: &ArmContext, parent: &Parent) -> Opti
 
 /// The parent's arguments as an arm that changes nothing would have them:
 /// numbers typed by the schema, `trial.fixed` applied. `None` for a script.
-pub(crate) fn normalised_args(reg: &Registry, ctx: &ArmContext, parent: &Parent) -> Option<Value> {
+pub(crate) fn normalised_args(reg: &Catalog, ctx: &ArmContext, parent: &Parent) -> Option<Value> {
     if let Some(resolved) = &parent.resolved {
         return Some(resolved.args.clone());
     }
@@ -899,7 +899,7 @@ fn engine_author() -> Author {
 ///
 /// A champion set by bare hash has no origin and cannot be replicated: set
 /// it by `job:<id>`.
-pub fn resolve_replicate(reg: &Registry, ctx: &ArmContext) -> Result<EngineArm, ArmErrors> {
+pub fn resolve_replicate(reg: &Catalog, ctx: &ArmContext) -> Result<EngineArm, ArmErrors> {
     let provisional = ArmSpec::new(
         "champion-r",
         "replicates the champion's config to measure its noise",
@@ -932,7 +932,7 @@ pub fn resolve_replicate(reg: &Registry, ctx: &ArmContext) -> Result<EngineArm, 
 
 /// The control arm `champion-0` that `exp champion set --train` trains: the
 /// target's defaults. No person can make it.
-pub fn resolve_bootstrap(reg: &Registry, ctx: &ArmContext) -> Result<EngineArm, ArmErrors> {
+pub fn resolve_bootstrap(reg: &Catalog, ctx: &ArmContext) -> Result<EngineArm, ArmErrors> {
     let spec = ArmSpec::new(
         BOOTSTRAP_ARM,
         "the first champion, trained from the target's defaults",
@@ -1051,7 +1051,7 @@ pub struct StateChange {
 /// Kill, park or revive `arm`. An arm that only has a file is registered
 /// first (`ArmCreated`, then `ArmDisposition`), in one locked append.
 pub fn set_state(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     arm: &str,
     state: ArmState,
@@ -1232,7 +1232,7 @@ impl Draft {
 /// `created` is the time to record, in Unix seconds. With `offline`, nothing
 /// is frozen (a dry run).
 pub fn draft(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     req: &NewRequest,
     created_unix: i64,
@@ -1242,7 +1242,7 @@ pub fn draft(
 }
 
 pub(crate) fn draft_with(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     req: &NewRequest,
     created_unix: i64,
@@ -1497,7 +1497,7 @@ pub fn next_name(ctx: &ArmContext, arm: &str) -> String {
 /// Make arm `arm` again from what its parent is now, as `new_name` or
 /// [`next_name`]: the same changes, a new file.
 pub fn rebase(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     arm: &str,
     new_name: Option<&str>,

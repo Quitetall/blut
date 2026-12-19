@@ -370,7 +370,7 @@ fn cli_child() {
     let args: Vec<String> = serde_json::from_str(&args).unwrap();
     println!("\n{BEGIN}");
     let result = run(blut::cli::run_from(
-        blut::framework::cookbook::Registry::new(),
+        blut::framework::cookbook::Catalog::new(),
         args,
     ));
     println!("{END}");

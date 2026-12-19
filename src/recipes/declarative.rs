@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::framework::cookbook::NameError;
 use crate::framework::plan::CompiledPlan;
 
@@ -109,7 +109,7 @@ impl DeclarativeRecipe {
     /// Resolve every stage by name from `reg`, then build a runtime-kind-checked
     /// linear [`CompiledPlan`]. An unknown stage or a kind-chain break is a
     /// clear error naming the offending stage.
-    pub fn compile(&self, reg: &Registry) -> Result<CompiledPlan, DeclarativeError> {
+    pub fn compile(&self, reg: &Catalog) -> Result<CompiledPlan, DeclarativeError> {
         if self.stages.is_empty() {
             return Err(DeclarativeError::NoStages {
                 recipe: self.name.clone(),
@@ -283,7 +283,7 @@ mod tests {
         // An empty registry resolves no stages → UnknownStage names it.
         let toml = "name = \"x\"\n[[stages]]\nstage = \"no_such_stage\"\n";
         let r = DeclarativeRecipe::parse(toml, "x.toml").unwrap();
-        let reg = Registry::new();
+        let reg = Catalog::new();
         // (CompiledPlan has no Debug, so don't format the Ok arm.)
         match r.compile(&reg) {
             Err(DeclarativeError::UnknownStage { stage, .. }) => assert_eq!(stage, "no_such_stage"),
@@ -298,7 +298,7 @@ mod tests {
         let toml = "name = \"x\"\nstages = []\n";
         let r = DeclarativeRecipe::parse(toml, "x.toml").unwrap();
         assert!(matches!(
-            r.compile(&Registry::new()),
+            r.compile(&Catalog::new()),
             Err(DeclarativeError::NoStages { .. })
         ));
     }

@@ -36,7 +36,7 @@ fn trampoline() -> ! {
         .enable_all()
         .build()
         .expect("a tokio runtime")
-        .block_on(blut::cli::run_from(blut::framework::Registry::new(), args));
+        .block_on(blut::cli::run_from(blut::framework::Catalog::new(), args));
     match result {
         Ok(()) => std::process::exit(0),
         Err(err) => {

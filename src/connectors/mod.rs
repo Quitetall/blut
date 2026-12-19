@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::framework::artifact::{Artifact, ContentHash};
-use crate::framework::cookbook::{Cookbook, Registry};
+use crate::framework::cookbook::{Catalog, Cookbook};
 use crate::framework::error::StageError;
 use crate::framework::resource::Resource;
 use crate::framework::stage::{ErasedStageCtor, Stage, StageContext, StageExecutionBoundary};
@@ -329,7 +329,7 @@ impl Cookbook for ConnectorsCookbook {
 }
 
 /// Register the built-in `connectors` cookbook into `reg`.
-pub fn register(reg: &mut Registry) {
+pub fn register(reg: &mut Catalog) {
     reg.register(Box::new(ConnectorsCookbook));
 }
 
@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn roundtrip_graph_kind_checks_mismatch_fails() {
         use crate::framework::plan_spec::{PlanSpec, SpecNode};
-        let mut reg = Registry::new();
+        let mut reg = Catalog::new();
         register(&mut reg);
         let node = |stage: &str, args: serde_json::Value| SpecNode {
             stage: stage.into(),

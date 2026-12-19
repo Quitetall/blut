@@ -40,7 +40,7 @@ struct EstimateView<'a> {
 
 /// Run `blut queue estimate`.
 pub(crate) async fn run(
-    _reg: &crate::framework::Registry,
+    _reg: &crate::framework::Catalog,
     args: EstimateArgs,
 ) -> anyhow::Result<()> {
     let now = now_unix_ms();

@@ -412,7 +412,7 @@ fn exercise_inside_a_runtime() {
 
 #[test]
 fn the_backend_registers_for_the_s3_scheme() {
-    let mut reg = blut::framework::Registry::new();
+    let mut reg = blut::framework::Catalog::new();
     reg.register_store_backend(Box::new(S3Backend::default()));
     assert_eq!(S3Backend::new().scheme(), "s3");
 }

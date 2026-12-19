@@ -12,7 +12,7 @@
 //!   fail-closed verification gates.
 //! - [`crate::p2p::transport`] — `recv_task` / `send_result` / the blob
 //!   side-stream (`recv_blob` / `send_blob`).
-//! - [`crate::framework::cookbook::Registry::instantiate_stage`] — resolve a
+//! - [`crate::framework::cookbook::Catalog::instantiate_stage`] — resolve a
 //!   stage by name; the peer hosts the cookbook, and refuses a short name two
 //!   of its cookbooks share.
 //! - [`crate::framework::stage::StageContext::for_peer`] — an isolated context
@@ -31,7 +31,7 @@ use crate::error::TrainError;
 use crate::framework::artifact::{ArtifactContentId, ContentHash, InvocationKey};
 use crate::framework::artifact_store::StoredArtifact;
 use crate::framework::cache::CacheHandle;
-use crate::framework::cookbook::Registry;
+use crate::framework::cookbook::Catalog;
 use crate::framework::execution::{
     Assignment, ExecutionDeadline, ExecutionFailure, ExecutionFailureKind, ExecutionLifecycle,
     ExecutionPhase, ExecutionRequest,
@@ -69,7 +69,7 @@ pub async fn run_peer_loop(
     conn: &QuinnConnection,
     keypair: &KeyPair,
     coordinator: &CoordinatorKeys,
-    registry: &Registry,
+    registry: &Catalog,
     policy: &dyn DispatchPolicy,
     work_root: &std::path::Path,
 ) -> Result<(), TrainError> {
@@ -201,7 +201,7 @@ async fn execute_one(
     conn: &QuinnConnection,
     keypair: &KeyPair,
     coordinator: &CoordinatorKeys,
-    registry: &Registry,
+    registry: &Catalog,
     policy: &dyn DispatchPolicy,
     work_root: &std::path::Path,
     task: TaskManifest,
@@ -756,7 +756,7 @@ pub async fn dispatch_to_peer(
     conn: &QuinnConnection,
     coordinator_kp: &KeyPair,
     peer: &crate::p2p::PeerInfo,
-    registry: &Registry,
+    registry: &Catalog,
     task_id: &str,
     stage_name: &str,
     input: ErasedArtifact,

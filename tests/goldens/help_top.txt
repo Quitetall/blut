@@ -10,7 +10,7 @@ Commands:
   lineage     Query the lineage index: per-job view, reproducibility trace, reindex
   ledger      The append-only run ledger (ADR 0154): list, promote, collect, verify
   hpo         Hyperparameter optimization: adaptive search over a recipe (v0.20)
-  registry    Read-only registry manifest (ADR 0111): the recipe catalog + arg schemas that `blut-sdk` validates against before submitting a plan
+  catalog     The cookbook catalog (ADR 0111), read only: the stages and recipes the loaded cookbooks offer, with their arg schemas, which `blut-sdk` validates a plan against. Not `blut cookbook` (install cookbooks) or `blut dataset catalog` (datasets)
   study       Multi-objective studies (ADR 0109): run trials through the ordinary HPO path and report the Pareto front instead of a single winner
   dag         Render a job's DAG: per-node status + edges (the graph backend, v0.20)
   compare     Compare two runs: provenance + a final-metric panel + GPU saturation (reads the queryable metric store). `blut compare <jobA> <jobB>`

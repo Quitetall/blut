@@ -62,7 +62,7 @@ fn cli_child() {
         .unwrap();
     println!("\n{BEGIN}");
     let result = rt.block_on(blut::cli::run_from(
-        blut::framework::cookbook::Registry::new(),
+        blut::framework::cookbook::Catalog::new(),
         args,
     ));
     println!("{END}");

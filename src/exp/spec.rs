@@ -44,7 +44,7 @@ use sha2::{Digest, Sha256};
 use crate::cookbooks::manifest::{DeclSite, parse_args_table, validate_node};
 use crate::exp::ids;
 use crate::exp::ledger::ExpLedger;
-use crate::framework::{CompiledPlan, Registry};
+use crate::framework::{Catalog, CompiledPlan};
 use crate::recipes::recipe::{PathStatus, RecipeDef, closest_name, schema_path_status};
 use crate::tenant::Tenant;
 
@@ -1854,7 +1854,7 @@ pub fn project_root(spec: &ExperimentSpec, dir: &Path) -> Result<PathBuf, String
 
 /// Check `spec`, whose `experiment.toml` is in `dir`, against this binary's
 /// cookbooks. Every error is collected.
-pub fn validate(spec: &ExperimentSpec, dir: &Path, reg: &Registry) -> Checked {
+pub fn validate(spec: &ExperimentSpec, dir: &Path, reg: &Catalog) -> Checked {
     let mut checked = Checked::default();
     check_names_and_seeds(spec, &mut checked.errors);
     match &spec.target {
@@ -1945,7 +1945,7 @@ fn stage_names(plan: &CompiledPlan) -> Vec<&'static str> {
 
 /// Compile the training recipe `def` as `exp init` and a trial start from:
 /// with its default arguments, else with the cookbook's prefill.
-fn compile_target(def: &RecipeDef, reg: &Registry) -> Result<CompiledPlan, String> {
+fn compile_target(def: &RecipeDef, reg: &Catalog) -> Result<CompiledPlan, String> {
     compile(def, json!({})).or_else(|_| {
         let prefill: Value =
             serde_json::from_str(&reg.prefill_args(def.name)).unwrap_or_else(|_| json!({}));
@@ -1955,7 +1955,7 @@ fn compile_target(def: &RecipeDef, reg: &Registry) -> Result<CompiledPlan, Strin
 
 /// The stages of the training recipe `recipe`, in plan order, each once: what
 /// `model_stage` may name.
-pub fn recipe_stages(recipe: &str, reg: &Registry) -> anyhow::Result<Vec<String>> {
+pub fn recipe_stages(recipe: &str, reg: &Catalog) -> anyhow::Result<Vec<String>> {
     let def = reg
         .find(recipe)
         .ok_or_else(|| anyhow!("recipe `{recipe}` is not in this binary's cookbooks"))?;
@@ -1993,7 +1993,7 @@ fn unknown_path(schema: &Value, path: &str, recipe: &str) -> Option<String> {
     }
 }
 
-fn check_recipe_target(spec: &ExperimentSpec, reg: &Registry, checked: &mut Checked) {
+fn check_recipe_target(spec: &ExperimentSpec, reg: &Catalog, checked: &mut Checked) {
     let Some(def) = reg.find(&spec.recipe) else {
         checked.errors.push(format!(
             "[target] recipe `{}` is not in this binary's cookbooks",
@@ -2144,7 +2144,7 @@ fn check_metrics(spec: &ExperimentSpec, errors: &mut Vec<String>) {
     }
 }
 
-fn check_suite(spec: &ExperimentSpec, reg: &Registry, errors: &mut Vec<String>) {
+fn check_suite(spec: &ExperimentSpec, reg: &Catalog, errors: &mut Vec<String>) {
     let suite = &spec.suite;
     if let Some(name) = &suite.name {
         match reg.suite(name) {
@@ -2188,7 +2188,7 @@ fn check_suite(spec: &ExperimentSpec, reg: &Registry, errors: &mut Vec<String>) 
 fn check_suite_recipe(
     recipe: &str,
     suite: &SuiteSpec,
-    reg: &Registry,
+    reg: &Catalog,
     what: &str,
     errors: &mut Vec<String>,
 ) {
@@ -2392,7 +2392,7 @@ pub type ResolveDataset<'r> = dyn FnMut(&str) -> anyhow::Result<String> + 'r;
 fn canonical_suite(
     spec: &ExperimentSpec,
     dir: &Path,
-    reg: &Registry,
+    reg: &Catalog,
     offline: bool,
     resolve: &mut ResolveDataset<'_>,
 ) -> anyhow::Result<(Value, Option<SuitePins>)> {
@@ -2461,7 +2461,7 @@ fn canonical_suite(
 pub fn suite_canonical_with(
     spec: &ExperimentSpec,
     dir: &Path,
-    reg: &Registry,
+    reg: &Catalog,
     offline: bool,
     resolve: &mut ResolveDataset<'_>,
 ) -> anyhow::Result<Value> {
@@ -2480,7 +2480,7 @@ pub fn suite_canonical_with(
 pub fn suite_canonical(
     spec: &ExperimentSpec,
     dir: &Path,
-    reg: &Registry,
+    reg: &Catalog,
     offline: bool,
 ) -> anyhow::Result<Value> {
     let mut resolver = DatasetResolver::new(&spec.tenant);
@@ -2524,7 +2524,7 @@ impl DatasetResolver {
 pub fn suite_hash(
     spec: &ExperimentSpec,
     dir: &Path,
-    reg: &Registry,
+    reg: &Catalog,
     offline: bool,
 ) -> anyhow::Result<String> {
     Ok(ids::suite_hash(&suite_canonical(spec, dir, reg, offline)?))
@@ -2541,7 +2541,7 @@ pub fn policy_hash(spec: &ExperimentSpec) -> String {
 pub fn declared(
     spec: &ExperimentSpec,
     dir: &Path,
-    reg: &Registry,
+    reg: &Catalog,
     offline: bool,
 ) -> anyhow::Result<ExperimentDeclared> {
     let mut resolver = DatasetResolver::new(&spec.tenant);
@@ -2553,7 +2553,7 @@ pub fn declared(
 pub fn declared_with(
     spec: &ExperimentSpec,
     dir: &Path,
-    reg: &Registry,
+    reg: &Catalog,
     offline: bool,
     resolve: &mut ResolveDataset<'_>,
 ) -> anyhow::Result<ExperimentDeclared> {

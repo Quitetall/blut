@@ -28,7 +28,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use blut::framework::artifact::{Artifact, ContentHash};
-use blut::framework::cookbook::{Cookbook, Registry};
+use blut::framework::cookbook::{Catalog, Cookbook};
 use blut::framework::error::StageError;
 use blut::framework::resource::Resource;
 use blut::framework::stage::{ErasedStageCtor, Stage, StageContext};
@@ -168,7 +168,7 @@ fn copy_tree(from: &Path, to: &Path, fill: &dyn Fn(String) -> String) {
     }
 }
 
-async fn blut_with(reg: Registry, args: &[&str]) -> anyhow::Result<()> {
+async fn blut_with(reg: Catalog, args: &[&str]) -> anyhow::Result<()> {
     let argv: Vec<String> = std::iter::once("blut")
         .chain(args.iter().copied())
         .map(String::from)
@@ -189,7 +189,7 @@ fn cli_child() {
         .build()
         .unwrap();
     println!("\n{BEGIN}");
-    let result = rt.block_on(blut::cli::run_from(Registry::new(), args));
+    let result = rt.block_on(blut::cli::run_from(Catalog::new(), args));
     println!("{END}");
     if let Err(error) = result {
         eprintln!("child error: {error:#}");
@@ -320,7 +320,7 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 #[tokio::test]
 async fn resume_of_an_at_most_once_node_interrupted_by_reboot_fails_the_job() {
     let sandbox = Sandbox::new().with_fixture_jobs();
-    let err = blut_with(Registry::new(), &["plan", "resume", ONCE])
+    let err = blut_with(Catalog::new(), &["plan", "resume", ONCE])
         .await
         .expect_err("an at-most-once node that was running must not run again");
     assert!(
@@ -340,7 +340,7 @@ async fn resume_of_an_at_most_once_node_interrupted_by_reboot_fails_the_job() {
 #[tokio::test]
 async fn install_recovery_writes_the_unit_golden() {
     let sandbox = Sandbox::new();
-    blut_with(Registry::new(), &["queue", "install-recovery"])
+    blut_with(Catalog::new(), &["queue", "install-recovery"])
         .await
         .unwrap();
     let path = sandbox
@@ -487,8 +487,8 @@ impl Cookbook for ResumeCookbook {
     }
 }
 
-fn resume_registry() -> Registry {
-    let mut reg = Registry::new();
+fn resume_registry() -> Catalog {
+    let mut reg = Catalog::new();
     reg.register(Box::new(ResumeCookbook));
     reg
 }

@@ -22,7 +22,7 @@ use blut_types::experiment::{
 use serde_json::Value;
 
 use super::arms::{ArmContext, Identity, ResolveOptions};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::model_registry as mr;
 
 /// The recipe id of a script target.
@@ -107,7 +107,7 @@ pub(crate) fn parse_reference(text: &str) -> Result<Reference<'_>, String> {
 /// Resolve `text` for an arm of `ctx`. `chain` holds the arms being resolved,
 /// outermost first, so `arm:` parents cannot loop.
 pub(crate) fn resolve(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     text: &str,
     chain: &mut Vec<String>,
@@ -314,7 +314,7 @@ fn job_args(
 }
 
 fn from_arm(
-    reg: &Registry,
+    reg: &Catalog,
     ctx: &ArmContext,
     text: &str,
     arm: &str,
@@ -361,7 +361,7 @@ fn from_arm(
     })
 }
 
-fn defaults(reg: &Registry, ctx: &ArmContext, text: &str) -> Result<Parent, String> {
+fn defaults(reg: &Catalog, ctx: &ArmContext, text: &str) -> Result<Parent, String> {
     let reference = ParentRef::new(text);
     if ctx.spec.target.is_some() {
         return Ok(Parent {

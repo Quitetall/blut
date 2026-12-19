@@ -283,7 +283,7 @@ mod dispatch {
     use super::*;
     use async_trait::async_trait;
     use blut::framework::artifact::{Artifact, ContentHash};
-    use blut::framework::cookbook::{Cookbook, Registry};
+    use blut::framework::cookbook::{Catalog, Cookbook};
     use blut::framework::error::StageError;
     use blut::framework::plan_spec::{PLAN_SPEC_VERSION, PlanSpec, SpecNode};
     use blut::framework::resource::Resource;
@@ -348,8 +348,8 @@ mod dispatch {
         }
     }
 
-    fn registry(backend: Option<&MemoryBackend>) -> Registry {
-        let mut registry = Registry::new();
+    fn registry(backend: Option<&MemoryBackend>) -> Catalog {
+        let mut registry = Catalog::new();
         registry.register(Box::new(DispatchCookbook));
         if let Some(backend) = backend {
             registry.register_store_backend(Box::new(backend.clone()));
@@ -358,7 +358,7 @@ mod dispatch {
     }
 
     /// `blut plan run` of a one-node plan.
-    async fn plan_run(sandbox: &Sandbox, registry: Registry) {
+    async fn plan_run(sandbox: &Sandbox, registry: Catalog) {
         let plan = PlanSpec {
             name: "dispatch".into(),
             nodes: vec![SpecNode::new(

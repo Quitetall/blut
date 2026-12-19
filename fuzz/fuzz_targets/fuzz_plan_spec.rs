@@ -20,6 +20,6 @@ fuzz_target!(|data: &[u8]| {
         // Empty registry: any stage name is unknown, so this returns early
         // with `UnknownStage` for most inputs — the point is that neither the
         // parse above nor this call ever panics on adversarial input.
-        let _ = spec.compile(&blut::framework::Registry::new());
+        let _ = spec.compile(&blut::framework::Catalog::new());
     }
 });

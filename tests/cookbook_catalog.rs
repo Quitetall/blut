@@ -22,7 +22,7 @@ use std::sync::Mutex;
 
 use blut::cookbooks::install::{self, ManifestCookbook};
 use blut::cookbooks::lower::{lower_for_check, lower_for_launch};
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use blut::framework::plan_spec::PlanSpec;
 use serde_json::{Value, json};
 
@@ -202,7 +202,7 @@ fn cli_child() {
         .build()
         .unwrap();
     println!("\n{BEGIN}");
-    let result = rt.block_on(blut::cli::run_from(Registry::new(), args));
+    let result = rt.block_on(blut::cli::run_from(Catalog::new(), args));
     println!("{END}");
     if let Err(error) = result {
         eprintln!("child error: {error:#}");
@@ -539,11 +539,11 @@ fn normalized(lowered: &PlanSpec, tree: &Path) -> String {
         + "\n"
 }
 
-fn installed_registry(sb: &Sandbox) -> (Registry, ManifestCookbook) {
+fn installed_registry(sb: &Sandbox) -> (Catalog, ManifestCookbook) {
     let src = sb.cookbook("tinyclf");
     let added = install::add(&src, None, &[]).unwrap();
     let cookbook = ManifestCookbook::load(&added.entry).unwrap();
-    let mut reg = Registry::new();
+    let mut reg = Catalog::new();
     blut::commands::register(&mut reg);
     reg.register_manifest(cookbook.clone());
     (reg, cookbook)
@@ -572,7 +572,7 @@ fn a_two_node_plan_and_the_fixture_recipe_lower_to_the_golden() {
 
     // Installing a cookbook moves no cache key: the code identity is the
     // same with and without it.
-    let mut bare = Registry::new();
+    let mut bare = Catalog::new();
     blut::commands::register(&mut bare);
     assert_eq!(reg.code_identity(), bare.code_identity());
 }
@@ -724,13 +724,13 @@ fn a_short_name_two_cookbooks_share_is_ambiguous() {
 #[test]
 fn the_registry_export_keeps_its_entries_and_adds_the_nodes() {
     let sb = Sandbox::new();
-    let before = sb.cli(&["registry", "export", "--pretty"]);
+    let before = sb.cli(&["catalog", "export", "--pretty"]);
     before.ok();
     for name in ["tinyclf", "other"] {
         let src = sb.cookbook(name);
         sb.cli(&["cookbook", "add", &src.to_string_lossy()]).ok();
     }
-    let after = sb.cli(&["registry", "export", "--pretty"]);
+    let after = sb.cli(&["catalog", "export", "--pretty"]);
     after.ok();
     let mut after: Value = serde_json::from_str(&after.stdout).unwrap();
     let stages = after["stages"].as_array_mut().unwrap();

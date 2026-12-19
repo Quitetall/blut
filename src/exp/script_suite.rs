@@ -30,7 +30,7 @@ use blut_types::experiment::{EvalSubject, ExperimentSpec, SuitePins};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::framework::Registry;
+use crate::framework::Catalog;
 
 /// The scoring helper, written into a scoring node's copy as
 /// `.blut/blut_score.py`.
@@ -74,13 +74,13 @@ pub fn helper_source(sha256: &str) -> Option<&'static str> {
 /// Freeze the suite of `spec`, whose spec file is in `dir`: what its suite
 /// hash covers (the module docs). The script reader runs in the suite's
 /// interpreter with `-I`; nothing of the project runs.
-pub fn pins(reg: &Registry, spec: &ExperimentSpec, dir: &Path) -> anyhow::Result<SuitePins> {
+pub fn pins(reg: &Catalog, spec: &ExperimentSpec, dir: &Path) -> anyhow::Result<SuitePins> {
     pins_with(reg, spec, dir, helper_sha256())
 }
 
 /// [`pins`], with `helper` as the digest of the scoring helper.
 pub fn pins_with(
-    _reg: &Registry,
+    _reg: &Catalog,
     spec: &ExperimentSpec,
     dir: &Path,
     helper: &str,

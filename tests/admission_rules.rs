@@ -13,7 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use blut::broker::host_admission::{AdmissionQuery, HostVerdict};
 use blut::broker::rules::{self, FixedReadings, Rule, RuleVerdict};
-use blut::framework::cookbook::Registry;
+use blut::framework::cookbook::Catalog;
 use blut_types::admission::{HoldKind, HoldReason, QueueClass};
 
 /// One test at a time: the cases share the process environment.
@@ -418,7 +418,7 @@ fn an_unknown_metric_fails_to_load_naming_the_rule() {
 async fn queue_rules(args: &[&str]) -> anyhow::Result<()> {
     let mut argv = vec!["blut", "queue", "rules"];
     argv.extend_from_slice(args);
-    blut::cli::run_from(Registry::new(), argv).await
+    blut::cli::run_from(Catalog::new(), argv).await
 }
 
 #[tokio::test]

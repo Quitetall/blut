@@ -6,7 +6,7 @@
 use anyhow::Result;
 
 use super::{champion_set, champion_show};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 
 /// The verbs of `exp champion`.
 #[derive(clap::Subcommand, Debug)]
@@ -21,7 +21,7 @@ pub(crate) enum ChampionCommand {
     Show(champion_show::ShowArgs),
 }
 
-pub(crate) async fn run(reg: &Registry, cmd: ChampionCommand) -> Result<()> {
+pub(crate) async fn run(reg: &Catalog, cmd: ChampionCommand) -> Result<()> {
     match cmd {
         ChampionCommand::Set(args) => champion_set::run_set(reg, args).await,
         ChampionCommand::Rescore(args) => champion_set::run_rescore(reg, args).await,

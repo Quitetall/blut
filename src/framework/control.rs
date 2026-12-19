@@ -67,7 +67,7 @@ impl PartialEq for Control {
 
 /// A runtime graph mutation: a self-contained sub-plan to inject. The policy
 /// builds the `subplan` via a factory it captured at construction (it owns the
-/// `Registry` + recipe + any resume-from wiring); the executor only performs the
+/// `Catalog` + recipe + any resume-from wiring); the executor only performs the
 /// structural injection — id-offset relabel, seed roots, extend the schedule.
 pub struct SpawnDelta {
     pub subplan: crate::framework::plan::CompiledPlan,

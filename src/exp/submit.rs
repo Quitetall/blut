@@ -45,7 +45,7 @@ use super::unit::{self, SpawnResult};
 use crate::cli::CliExit;
 /// Exit code of a usage or spec error (`cli::exit::EXIT_USAGE`).
 const EXIT_USAGE: i32 = 2;
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::model_registry::{self as mr, ChampionState, ModelOrigin};
 
 /// How many drivers a submit starts at once when the experiment does not
@@ -148,7 +148,7 @@ fn usage(message: impl std::fmt::Display) -> anyhow::Error {
 /// An experiment loaded for queueing: its spec, its records, its
 /// declaration as the files say now, and its champion.
 struct Session<'r> {
-    reg: &'r Registry,
+    reg: &'r Catalog,
     ctx: ArmContext,
     /// The declaration the files give now.
     declared: ExperimentDeclared,
@@ -165,7 +165,7 @@ struct Session<'r> {
 
 impl<'r> Session<'r> {
     /// Load `exp` (of `tenant`, else the one tenant it is declared in).
-    fn open(reg: &'r Registry, exp: &str, tenant: Option<&str>) -> Result<Self> {
+    fn open(reg: &'r Catalog, exp: &str, tenant: Option<&str>) -> Result<Self> {
         let sources = Sources::from_env()?;
         let read = sources.ledger().read()?;
         let tenant = match tenant {
@@ -932,7 +932,7 @@ pub(crate) fn refusal_text(reason: &TrialRefusal) -> String {
 /// (see the module docs). A refusal of the whole submit is a usage error
 /// (exit 2) and writes nothing; a trial the budget refuses is in
 /// [`SubmitReport::refused`].
-pub async fn submit(reg: &Registry, req: &SubmitRequest) -> Result<SubmitReport> {
+pub async fn submit(reg: &Catalog, req: &SubmitRequest) -> Result<SubmitReport> {
     if req.rerun && req.reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
         return Err(usage("--rerun needs --reason WHY"));
     }
@@ -1138,7 +1138,7 @@ fn replicate_side(s: &Session<'_>, n: u32) -> std::result::Result<Side, String> 
 /// `max_parallel` drivers round-robin; in the foreground, one at a time
 /// until none is left. `only` limits it to those trial ids.
 async fn start(
-    reg: &Registry,
+    reg: &Catalog,
     exp: &str,
     tenant: Option<&str>,
     how: Start,
@@ -1282,7 +1282,7 @@ fn spawn_ready(
 /// until none is left; each trial is driven once per call. The trial ids
 /// driven.
 async fn run_foreground(
-    reg: &Registry,
+    reg: &Catalog,
     exp: &str,
     tenant: Option<&str>,
     only: Option<&BTreeSet<String>>,
@@ -1319,7 +1319,7 @@ async fn run_foreground(
 
 /// `driver::run_trial`, printing the hold reasons of the trial's
 /// running job from the host queue while it waits.
-async fn drive_watching_holds(reg: &Registry, exp: &str, trial: &str) -> Result<TrialOutcome> {
+async fn drive_watching_holds(reg: &Catalog, exp: &str, trial: &str) -> Result<TrialOutcome> {
     let run = super::driver::run_trial(reg, exp, trial);
     tokio::pin!(run);
     let mut shown = String::new();
@@ -1412,7 +1412,7 @@ fn pending_approval<'a>(read: &'a ExpLedgerRead, folded: &Folded<'a>) -> Vec<&'a
 /// `blut exp approve`: record `trials` (or every waiting one) approved, then
 /// start them. The trial ids approved.
 pub async fn approve(
-    reg: &Registry,
+    reg: &Catalog,
     exp: &str,
     tenant: Option<&str>,
     trials: &[String],
@@ -1588,7 +1588,7 @@ pub fn unpause(exp: &str, tenant: Option<&str>, arm: Option<&str>) -> Result<Vec
 /// of every experiment) that have none. A trial whose driver was lost goes
 /// on where its records end. The trial ids started.
 pub async fn resume(
-    reg: &Registry,
+    reg: &Catalog,
     exp: Option<&str>,
     tenant: Option<&str>,
     how: Start,
@@ -1627,7 +1627,7 @@ pub async fn resume(
 /// the checkpoint, and its driver sets the champion. A bare hash without a
 /// scorecard is refused: nothing says where it is. The trial ids queued.
 pub async fn champion_set(
-    reg: &Registry,
+    reg: &Catalog,
     exp: &str,
     tenant: Option<&str>,
     reference: &str,
@@ -1838,7 +1838,7 @@ fn model_location(s: &Session<'_>, job: &str, hash: &str) -> Result<(u32, String
 /// now. Its first seed is the bootstrap trial, the others control seeds that
 /// wait for it. The trial ids queued.
 pub async fn champion_train(
-    reg: &Registry,
+    reg: &Catalog,
     exp: &str,
     tenant: Option<&str>,
     seeds: Option<u32>,
@@ -1934,7 +1934,7 @@ pub async fn champion_train(
 /// `champion_rescore`); its driver repins the champion. The trial ids
 /// queued.
 pub async fn champion_rescore(
-    reg: &Registry,
+    reg: &Catalog,
     exp: &str,
     tenant: Option<&str>,
     how: Start,
@@ -2013,7 +2013,7 @@ pub async fn champion_rescore(
 /// the champion's config on its control arm `champion-r-<fp12>`, with seeds
 /// no trial of that config used. The trial ids queued.
 pub async fn champion_replicate(
-    reg: &Registry,
+    reg: &Catalog,
     exp: &str,
     tenant: Option<&str>,
     n: u32,

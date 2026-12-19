@@ -9,5 +9,5 @@
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    blut::cli::run(blut::framework::Registry::new()).await
+    blut::cli::run(blut::framework::Catalog::new()).await
 }

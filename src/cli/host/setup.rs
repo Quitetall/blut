@@ -60,7 +60,7 @@ pub(super) fn host_paths() -> anyhow::Result<HostPaths> {
     })
 }
 
-pub(crate) async fn run(_reg: &crate::framework::Registry, args: SetupArgs) -> anyhow::Result<()> {
+pub(crate) async fn run(_reg: &crate::framework::Catalog, args: SetupArgs) -> anyhow::Result<()> {
     // Boxed: the probe and the plan would otherwise grow every CLI future
     // that can reach this arm, and a test thread's stack overflowed.
     Box::pin(run_boxed(args)).await

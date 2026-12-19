@@ -13,7 +13,7 @@ use crate::cli::CliExit;
 use crate::cli::exit::EXIT_USAGE;
 use crate::exp::render;
 use crate::exp::view::{self, Sources, ViewOptions};
-use crate::framework::Registry;
+use crate::framework::Catalog;
 use crate::tenant::Tenant;
 
 /// The shortest `--interval`: a redraw reads the ledger and the queue.
@@ -91,7 +91,7 @@ fn no_such(what: &str) -> anyhow::Error {
     )
 }
 
-pub(crate) async fn run_board(_reg: &Registry, args: BoardArgs) -> Result<()> {
+pub(crate) async fn run_board(_reg: &Catalog, args: BoardArgs) -> Result<()> {
     use std::io::Write as _;
     let src = sources()?;
     let opts = options(args.tenant.as_deref())?.with_all_revisions(args.all_revisions);
@@ -135,7 +135,7 @@ pub(crate) struct ListArgs {
     pub json: bool,
 }
 
-pub(crate) async fn run_list(_reg: &Registry, args: ListArgs) -> Result<()> {
+pub(crate) async fn run_list(_reg: &Catalog, args: ListArgs) -> Result<()> {
     let opts = options(args.tenant.as_deref())?;
     let list = view::list(&sources()?, &opts).map_err(|e| anyhow!("exp list: {e}"))?;
     if args.json {
@@ -168,7 +168,7 @@ pub(crate) struct CurvesArgs {
     pub all_revisions: bool,
 }
 
-pub(crate) async fn run_curves(_reg: &Registry, args: CurvesArgs) -> Result<()> {
+pub(crate) async fn run_curves(_reg: &Catalog, args: CurvesArgs) -> Result<()> {
     let opts = options(args.tenant.as_deref())?.with_all_revisions(args.all_revisions);
     let curves = view::curves(
         &sources()?,

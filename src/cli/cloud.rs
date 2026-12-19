@@ -110,7 +110,7 @@ fn default_worker_id() -> String {
 #[cfg(feature = "cloud")]
 #[allow(clippy::too_many_arguments)]
 async fn run_cloud_worker(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     queue: Option<String>,
     id: Option<String>,
     lease_secs: u64,
@@ -265,7 +265,7 @@ pub(super) struct CloudRun {
 /// enqueues in `job_dir`. Opens nothing remote yet ([`CloudRun::probe`] does).
 #[cfg(feature = "cloud")]
 pub(super) fn install_cloud_launch(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     ctx: crate::framework::ExecCtx,
     job_dir: &std::path::Path,
     tenant: &crate::tenant::Tenant,
@@ -369,7 +369,7 @@ impl CloudRun {
 /// `blut cloud` — the cloud compute queue (ADR 0082 / 0067 T3.1).
 #[cfg(feature = "cloud")]
 pub(super) async fn run_cloud_cmd(
-    mut reg: crate::framework::Registry,
+    mut reg: crate::framework::Catalog,
     cmd: CloudCommand,
 ) -> Result<()> {
     use crate::cloud::queue::MemQueue;
@@ -571,7 +571,7 @@ mod cloud_cli_tests {
     #[tokio::test]
     async fn cloud_smoke_handler_round_trips() {
         let dir = tempfile::tempdir().unwrap();
-        let reg = crate::framework::Registry::new();
+        let reg = crate::framework::Catalog::new();
         run_cloud_cmd(
             reg,
             CloudCommand::Smoke {
@@ -607,7 +607,7 @@ mod cloud_cli_tests {
         assert_eq!((given.as_str(), guard.is_none()), ("/x/y", true));
 
         run_cloud_cmd(
-            crate::framework::Registry::new(),
+            crate::framework::Catalog::new(),
             CloudCommand::Smoke {
                 store: None,
                 input: "hello default".to_string(),

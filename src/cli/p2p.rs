@@ -271,10 +271,7 @@ pub(super) mod p2p_cli {
 }
 
 #[cfg(feature = "p2p")]
-pub(super) async fn run_p2p_cmd(
-    mut reg: crate::framework::Registry,
-    cmd: P2pCommand,
-) -> Result<()> {
+pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pCommand) -> Result<()> {
     use crate::p2p::crypto::KeyPair;
     use crate::p2p::peer::PeerId;
     use crate::p2p::registry::PeerRegistry;
@@ -607,7 +604,7 @@ pub(super) fn connect_hint(bound: std::net::SocketAddr) -> String {
 pub(super) async fn run_p2p_smoke_serve(
     addr: String,
     keypair: std::sync::Arc<crate::p2p::crypto::KeyPair>,
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     stage: String,
     input: String,
 ) -> Result<()> {
@@ -683,7 +680,7 @@ pub(super) async fn run_p2p_smoke_serve(
 /// Run as a worker peer: connect to the coordinator and execute dispatched tasks.
 #[cfg(feature = "p2p")]
 pub(super) async fn run_p2p_connect(
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     coordinator: String,
     coordinator_pubkey_hex: String,
     keypair: crate::p2p::crypto::KeyPair,
@@ -1027,7 +1024,7 @@ pub(super) async fn discover(node: &crate::p2p::node::MeshNode, window: std::tim
 /// dispatch one stage over it and exit.
 #[cfg(feature = "p2p")]
 pub(super) async fn run_p2p_node(
-    reg: crate::framework::Registry,
+    reg: crate::framework::Catalog,
     opts: NodeOptions,
     keypair: std::sync::Arc<crate::p2p::crypto::KeyPair>,
 ) -> Result<()> {
@@ -1340,7 +1337,7 @@ async fn resolve_dispatch_target(
 async fn run_node_dispatch(
     node: &crate::p2p::node::MeshNode,
     objects: &crate::p2p::objects::MeshObjects,
-    reg: &crate::framework::Registry,
+    reg: &crate::framework::Catalog,
     keypair: &crate::p2p::crypto::KeyPair,
     d: &NodeDispatch,
 ) -> Result<()> {

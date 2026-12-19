@@ -233,7 +233,7 @@ fn cli_child() {
         .build()
         .unwrap();
     println!("\n{BEGIN}");
-    let result = rt.block_on(blut::cli::run_from(blut::framework::Registry::new(), args));
+    let result = rt.block_on(blut::cli::run_from(blut::framework::Catalog::new(), args));
     if let Err(error) = &result {
         eprintln!("Error: {error:#}");
     }
@@ -1191,7 +1191,7 @@ impl blut::framework::Cookbook for ToyCookbook {
 
 /// `blut ARGS…` in this process, with the toy recipe compiled in.
 async fn blut_with_toy(args: &[&str]) -> (i32, String) {
-    let mut reg = blut::framework::Registry::new();
+    let mut reg = blut::framework::Catalog::new();
     reg.register(Box::new(ToyCookbook));
     let argv: Vec<std::ffi::OsString> = std::iter::once("blut")
         .chain(args.iter().copied())

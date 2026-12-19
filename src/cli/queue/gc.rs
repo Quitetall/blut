@@ -17,7 +17,7 @@ pub(crate) struct GcArgs {
 /// Run `blut queue gc`: remove the ledger entries of this boot whose process
 /// is gone and whose node has no running unit. Entries of an earlier boot are
 /// kept for recovery.
-pub(crate) async fn run(_reg: &crate::framework::Registry, args: GcArgs) -> anyhow::Result<()> {
+pub(crate) async fn run(_reg: &crate::framework::Catalog, args: GcArgs) -> anyhow::Result<()> {
     let report = crate::broker::ledger::gc(args.dry_run).map_err(|e| anyhow!("queue gc: {e}"))?;
     print!("{}", render(&report, args.dry_run));
     Ok(())
