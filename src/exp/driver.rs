@@ -25,7 +25,10 @@
 //!    champion, and the budget, which appends the `TrialStarted`.
 //! 5. **Bookkeeping.** The arm's verdict (rescoring what a config-level one
 //!    lacks), the promotion policy, the first champion or its repin, and
-//!    verdicts that waited for the champion's seeds.
+//!    verdicts that waited for the champion's seeds. The policy is applied
+//!    to a verdict on record too, so a driver killed between recording a
+//!    verdict and applying it leaves the move to the next one; the champion
+//!    still moves once.
 //! 6. **Chain.** A detached driver starts the next approved trials while
 //!    fewer than `max_parallel` run.
 //!
@@ -99,8 +102,21 @@ pub(crate) async fn run_trial(
     exp: &str,
     trial_id: &str,
 ) -> anyhow::Result<TrialOutcome> {
+    run_trial_with(reg, exp, trial_id, &HostPromoter).await
+}
+
+/// [`run_trial`], with `promoter` applying the promotion policy to the
+/// verdicts it records. The seam the tests stop or steer a driver at
+/// (tests/exp_driver_policy.rs); [`HostPromoter`] is the real policy.
+pub async fn run_trial_with(
+    reg: &Registry,
+    exp: &str,
+    trial_id: &str,
+    promoter: &dyn Promoter,
+) -> anyhow::Result<TrialOutcome> {
     let opts = DriveOptions::new(exp, trial_id);
-    Ok(match drive(reg, &opts, &HostPreflight).await? {
+    let driven = drive_with(reg, &opts, &HostPreflight, promoter).await?;
+    Ok(match driven {
         Driven::Ended(outcome) => outcome,
         Driven::Busy | Driven::Waiting(_) | Driven::Refused(_) => TrialOutcome::Refused,
     })
@@ -177,6 +193,34 @@ impl Preflighter for HostPreflight {
     }
 }
 
+/// Applies the experiment's promotion policy to a recorded verdict.
+/// [`HostPromoter`] applies the real one; tests pass their own, to stop a
+/// driver between recording a verdict and applying it, or to move the
+/// champion first.
+#[async_trait::async_trait(?Send)]
+pub trait Promoter {
+    /// Do what the policy says with `recorded` ([`champion::apply_policy`]).
+    async fn apply(
+        &self,
+        src: &champion::Sources,
+        recorded: &VerdictRecorded,
+    ) -> Result<PolicyOutcome>;
+}
+
+/// [`champion::apply_policy`].
+pub struct HostPromoter;
+
+#[async_trait::async_trait(?Send)]
+impl Promoter for HostPromoter {
+    async fn apply(
+        &self,
+        src: &champion::Sources,
+        recorded: &VerdictRecorded,
+    ) -> Result<PolicyOutcome> {
+        champion::apply_policy(src, recorded).await
+    }
+}
+
 /// Lock the trial, drive it to its end, and, detached, start the next
 /// queued trials.
 pub(crate) async fn drive(
@@ -184,12 +228,22 @@ pub(crate) async fn drive(
     opts: &DriveOptions,
     preflight: &dyn Preflighter,
 ) -> Result<Driven> {
+    drive_with(reg, opts, preflight, &HostPromoter).await
+}
+
+/// [`drive`], with `promoter` applying the promotion policy.
+pub(crate) async fn drive_with(
+    reg: &Registry,
+    opts: &DriveOptions,
+    preflight: &dyn Preflighter,
+    promoter: &dyn Promoter,
+) -> Result<Driven> {
     let state_dir = crate::paths::exp_state_dir()?;
     let Some(_lock) = lock_trial(&state_dir, &opts.exp, &opts.trial_id)? else {
         eprintln!("trial {} has a driver already", opts.trial_id);
         return Ok(Driven::Busy);
     };
-    let mut driver = Driver::new(reg, opts, preflight, state_dir)?;
+    let mut driver = Driver::new(reg, opts, preflight, promoter, state_dir)?;
     driver.startup().await?;
     let driven = driver.run().await?;
     if opts.detached
@@ -807,6 +861,7 @@ struct Driver<'r> {
     reg: &'r Registry,
     opts: &'r DriveOptions,
     preflight: &'r dyn Preflighter,
+    promoter: &'r dyn Promoter,
     state_dir: PathBuf,
     ledger: ExpLedger,
     /// Jobs the classifier of this process said to try again, whatever
@@ -823,12 +878,14 @@ impl<'r> Driver<'r> {
         reg: &'r Registry,
         opts: &'r DriveOptions,
         preflight: &'r dyn Preflighter,
+        promoter: &'r dyn Promoter,
         state_dir: PathBuf,
     ) -> Result<Self> {
         Ok(Self {
             reg,
             opts,
             preflight,
+            promoter,
             state_dir,
             ledger: ExpLedger::at(crate::paths::exp_ledger_path()?),
             retry_jobs: BTreeSet::new(),
@@ -1677,6 +1734,12 @@ impl<'r> Driver<'r> {
 
     /// Record the verdict on `arm` once its evidence is complete, rescoring
     /// what a config-level verdict lacks, then apply the promotion policy.
+    ///
+    /// A verdict on this evidence that is on record already gets the policy
+    /// too: the driver that recorded it may have died before applying it.
+    /// Applying the policy to a verdict again changes nothing
+    /// ([`champion::apply_policy`] finds the move it made), so the champion
+    /// moves once.
     async fn verdict_of(&mut self, trial: &Trial, spec: &ExperimentSpec, arm: &str) -> Result<()> {
         let vsrc = verdict::Sources::from_env()?;
         let csrc = champion::Sources::from_env()?;
@@ -1685,8 +1748,7 @@ impl<'r> Driver<'r> {
         let mut round = 0;
         loop {
             match verdict::record_if_complete(&vsrc, tenant, exp, arm)? {
-                VerdictRecord::Recorded { .. } => break,
-                VerdictRecord::Existing { .. } => return Ok(()),
+                VerdictRecord::Recorded { .. } | VerdictRecord::Existing { .. } => break,
                 VerdictRecord::NotReady { reason } => {
                     // Only the arm's last trial rescores what the verdict
                     // lacks; earlier ones leave it to that one.
@@ -1714,9 +1776,9 @@ impl<'r> Driver<'r> {
             let Some(line) = verdict::latest_recorded(&vsrc, tenant, exp, arm)? else {
                 return Ok(());
             };
-            match champion::apply_policy(&csrc, &line).await? {
+            match self.promoter.apply(&csrc, &line).await? {
                 PolicyOutcome::Promoted(moved) => {
-                    eprintln!("@champion of {exp} moved to {} (arm {arm})", moved.to);
+                    eprintln!("@champion of {exp} is {} by the verdict on {arm}", moved.to);
                     return Ok(());
                 }
                 PolicyOutcome::StaleVerdict(why) => {
