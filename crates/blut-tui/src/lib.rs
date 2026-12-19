@@ -31,16 +31,20 @@
 //!   ↑ / ↓ / j / k   move selection (jobs/list rows)
 //!   Enter           open the selected job's log
 //!   r               refresh jobs + system
-//!   c               cancel selected job (SIGTERM via `blut cancel`)
+//!   x               cancel the selected job (asks first; `y` confirms). Runs
+//!                   in-process (`blut::cancel_origin::cancel_by_user`) and
+//!                   the status line shows the engine's answer
+//!   c               (console) open a cookbook's TUI
 //!   R               custom-recipe fuzzy picker
 //!   `<recipe hotkey>` launch a recipe (pre-baked defaults for the
 //!                   registered cookbook recipes, schema template else)
 //!   J/L/Y/H/B/C/G/I/A/M/P/X  switch to Jobs / Log / sYstem / History /
 //!                      leaderBoard / Compare / daG / lIneage / Artifacts /
-//!                      Metrics / catalog(P) / maintenance(X) views
+//!                      Metrics / catalog(P) / maintenance(X) views, from the
+//!                      console and the cockpit alike
 //!   Q               the Queue view (from the console and the cockpit)
 //!   E               the Experiments view (from the console and the cockpit)
-//!   Esc / b         back to cockpit view (or quit from cockpit)
+//!   Esc / b         back to the console or cockpit (Esc quits the cockpit)
 //!   q / Ctrl-C      quit
 //! (cockpit + output + file_browser). T1/T2 of the BLUT cockpit track;
 //! U3-U7 + the three-cockpit merge per the training-cockpit directive.
@@ -50,7 +54,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers},
+    event::{self, Event, KeyCode, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -63,7 +67,7 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-use blut::jobs::{self, JobState, JobSummary};
+use blut::jobs::{JobState, JobSummary};
 // The TUI sources its recipe catalog from the injected Registry
 // (App.catalog) — blut-core ships NO recipes. The in-module tests bring
 // their own domain-free fixture catalog (`test_fixtures`) so the generic
@@ -258,6 +262,7 @@ mod builder;
 mod console;
 mod exp_view;
 mod queue_view;
+mod refresh;
 mod render;
 mod system;
 mod theme;
@@ -486,6 +491,21 @@ struct App {
     /// whose job never surfaces (child died before writing its job dir)
     /// can't hijack focus onto an unrelated job that appears much later.
     focus_ticks_left: u8,
+    /// The job `x` asked to cancel, waiting for its y/N.
+    cancel_confirm: Option<String>,
+    /// The program a recipe launch runs (`recipe run …`): this binary.
+    recipe_exe: fn() -> std::path::PathBuf,
+    /// Recipe runs this cockpit started that have not exited yet.
+    recipe_children: Vec<(String, std::process::Child)>,
+    /// The GPU / memory / disk probe a refresh runs (`nvidia-smi`, `df`).
+    system_probe: fn() -> system::SystemSnapshot,
+    /// The background refresh in flight, if any.
+    refresh_rx: Option<std::sync::mpsc::Receiver<refresh::Gathered>>,
+}
+
+/// This binary, else `blut` on PATH.
+fn this_exe() -> std::path::PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| "blut".into())
 }
 
 /// Two-press confirm window for the destructive Maintenance actions.
@@ -543,6 +563,11 @@ impl App {
             pending_focus: false,
             focus_baseline_top: None,
             focus_ticks_left: 0,
+            cancel_confirm: None,
+            recipe_exe: this_exe,
+            recipe_children: Vec::new(),
+            system_probe: system::SystemSnapshot::probe,
+            refresh_rx: None,
         }
     }
 
@@ -590,22 +615,22 @@ impl App {
     /// running job). `job` is the run the per-job views target.
     fn load_view_data(&mut self, view: View, job: Option<&str>) {
         match view {
-            View::History => self.runs = views::run_history(views::DEFAULT_METRIC),
-            View::Leaderboard => self.runs = views::leaderboard(views::DEFAULT_METRIC, false),
-            View::Compare => self.compare = views::compare(&self.marked),
-            View::Artifacts => self.artifacts = job.map(views::artifacts_for).unwrap_or_default(),
-            View::Dag => self.dag = job.and_then(views::dag_for),
-            View::Lineage => self.lineage = job.map(views::lineage_for).unwrap_or_default(),
-            View::Metrics => self.metrics = job.map(views::metrics_for).unwrap_or_default(),
             View::Queue => self.queue.reload(),
             View::Experiments => self.exp.reload(),
-            _ => {}
+            _ => {
+                let data = refresh::read_view_data(view, job, &self.marked);
+                self.apply_view_data(data);
+            }
         }
-        // A refresh may have SHRUNK the active list (a job disappeared, the DB
-        // returned fewer rows). Re-clamp the cursor so it can't point past the
-        // end — otherwise `current_job_id()` (which drives Compare-mark,
-        // Enter→DAG, and the Reset→ClearJob target) would act on a different run
-        // than the highlighted row.
+        self.clamp_list_cursor();
+    }
+
+    /// A refresh may have SHRUNK the active list (a job disappeared, the DB
+    /// returned fewer rows). Re-clamp the cursor so it can't point past the
+    /// end — otherwise `current_job_id()` (which drives Compare-mark,
+    /// Enter→DAG, and the Reset→ClearJob target) would act on a different run
+    /// than the highlighted row.
+    fn clamp_list_cursor(&mut self) {
         let len = self.active_list_len();
         self.list_cursor = self.list_cursor.min(len.saturating_sub(1));
     }
@@ -947,10 +972,14 @@ impl App {
         }
     }
 
-    /// Spawn `blut recipe run <name> --args '<json>'` detached. Status
-    /// bar reports pid; new job appears on next refresh tick.
+    /// Spawn `<this binary> recipe run <name> --args '<json>'` as a child.
+    /// Recipes come from the registry this binary was built with, so only
+    /// this binary can run them; the recipe is a process of its own so the
+    /// run outlives a cockpit that quits. The status bar reports the pid; the
+    /// new job appears on a later refresh, and a run that exits non-zero is
+    /// reported by [`Self::report_outcomes`] rather than lost.
     fn spawn_recipe(&mut self, name: &str, args_json: &str) {
-        let exe = std::env::current_exe().unwrap_or_else(|_| "blut".into());
+        let exe = (self.recipe_exe)();
         match std::process::Command::new(exe)
             .args(["recipe", "run", name, "--args", args_json])
             .stdin(std::process::Stdio::null())
@@ -963,6 +992,7 @@ impl App {
                     "spawned '{name}' (pid {}) — focusing its log when it appears…",
                     child.id()
                 ));
+                self.recipe_children.push((name.to_string(), child));
                 // F1: remember the current newest job so refresh_jobs can
                 // detect the new one (which lands at index 0, newest-first)
                 // and jump straight to its live status.jsonl tail.
@@ -977,7 +1007,8 @@ impl App {
     /// Auto-assigned recipe hotkeys. Builds the menu dynamically from
     /// the injected catalog (sorted by category + name), assigning hotkeys from
     /// the pool `1..9, then a..z` skipping the reserved keys (q quit,
-    /// r refresh, c cancel, R custom-recipe-picker, j/k vi navigation,
+    /// r refresh, x cancel (c stays reserved: the console's cookbook
+    /// selector), R custom-recipe-picker, j/k vi navigation,
     /// l reserved for U3 log toggle). Recipes beyond the available
     /// hotkeys still show in the menu but require `R` to launch.
     fn recipe_menu(
@@ -993,10 +1024,10 @@ impl App {
                 .cmp(&b.category.order())
                 .then_with(|| a.name.cmp(b.name))
         });
-        // Reserved keys: the cockpit built-ins (q/r/c/R), vi nav (j/k/l), and
+        // Reserved keys: the cockpit built-ins (q/r/x/R, and c), vi nav (j/k/l), and
         // back-nav (b) — excluded from the recipe-hotkey pool so a recipe can
         // never shadow a navigation key (lowercase + uppercase both reserved).
-        let reserved: &[char] = &['q', 'Q', 'r', 'R', 'c', 'C', 'j', 'k', 'l', 'b', 'B'];
+        let reserved: &[char] = &['q', 'Q', 'r', 'R', 'c', 'C', 'x', 'j', 'k', 'l', 'b', 'B'];
         let mut pool: Vec<char> = ('1'..='9').collect();
         pool.extend('a'..='z');
         pool.retain(|c| !reserved.contains(c));
@@ -1013,16 +1044,22 @@ impl App {
         &[
             ('q', BuiltinAction::Quit, "quit"),
             ('r', BuiltinAction::Refresh, "refresh"),
-            ('c', BuiltinAction::Cancel, "cancel job"),
+            ('x', BuiltinAction::Cancel, "cancel job (y confirms)"),
             ('R', BuiltinAction::OpenPicker, "custom recipe"),
         ]
     }
 
+    /// Read the jobs store now (on this thread) and take it in.
     fn refresh_jobs(&mut self) {
-        match jobs::list_jobs() {
-            Ok(mut js) => {
-                // Newest first (jobs::list_jobs already sorts by id desc but be defensive).
-                js.sort_by(|a, b| b.id.cmp(&a.id));
+        let read = refresh::read_jobs();
+        self.apply_jobs(read);
+    }
+
+    /// Take in a read of the jobs store: keep the selection in range and
+    /// finish a pending post-spawn auto-focus.
+    fn apply_jobs(&mut self, read: Result<Vec<JobSummary>, String>) {
+        match read {
+            Ok(js) => {
                 self.jobs = js;
                 if self.jobs.is_empty() {
                     self.selected.select(None);
@@ -1058,41 +1095,8 @@ impl App {
         }
     }
 
-    /// Rebuild the engine-console model. Starts from the empty idle model, then
-    /// overlays the newest RUNNING job's real DAG / cache / phase from its
-    /// `status.jsonl`, the broker's live memory snapshot, and (with `p2p`) the
-    /// peer registry + ε ledger. A panel with no loader data stays empty rather
-    /// than showing made-up numbers.
-    fn refresh_console(&mut self) {
-        let mut m = console::ConsoleModel::idle();
-        let job = self
-            .jobs
-            .iter()
-            .find(|j| matches!(j.state, JobState::Running))
-            .or_else(|| self.jobs.first());
-        if let Some(job) = job
-            && let Ok(dir) = jobs::job_dir_path(&job.id)
-            && m.apply_status_jsonl(&dir.join("status.jsonl"))
-        {
-            // The whole id: its first 8 characters are the launch date, so the
-            // old 8-character cut showed every run of a day as the same id.
-            m.run_id = job.id.clone();
-            m.plan = job.output_name.clone().unwrap_or_else(|| "-".into());
-        }
-        m.apply_broker();
-        // Overlay the real mesh + ε budgets when the p2p plane is compiled in.
-        #[cfg(feature = "p2p")]
-        {
-            m.apply_mesh();
-            m.apply_privacy();
-        }
-        self.console = m;
-    }
-
-    fn refresh_system(&mut self) {
-        self.system = system::SystemSnapshot::probe();
-    }
-
+    /// Re-read the selected job's log now (on this thread): on a key that
+    /// selects or opens a job.
     fn refresh_log(&mut self) {
         let Some(idx) = self.selected.selected() else {
             self.log_lines.clear();
@@ -1102,23 +1106,9 @@ impl App {
         let Some(job) = self.jobs.get(idx) else {
             return;
         };
-        match jobs::read_status(&job.id) {
-            Ok(updates) => {
-                let rendered = jobs::render_log(&updates);
-                let lines: Vec<String> = rendered
-                    .lines()
-                    .rev()
-                    .take(MAX_LOG_LINES)
-                    .map(String::from)
-                    .collect();
-                self.log_lines = lines.into_iter().rev().collect();
-                self.log_job_id = Some(job.id.clone());
-            }
-            Err(e) => {
-                self.log_lines = vec![format!("read_status({}): {e}", job.id)];
-                self.log_job_id = Some(job.id.clone());
-            }
-        }
+        let id = job.id.clone();
+        self.log_lines = refresh::read_log(&id);
+        self.log_job_id = Some(id);
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -1137,15 +1127,28 @@ impl App {
         self.status_msg = Some((msg.into(), Instant::now()));
     }
 
+    /// The view Esc and `b` return to: the cockpit on a cookbook's surface,
+    /// the console on the engine's.
+    fn home_view(&self) -> View {
+        if self.cookbook_mode {
+            View::Cockpit
+        } else {
+            View::Console
+        }
+    }
+
+    /// `x`: ask before cancelling the selected job. Only a live job (running,
+    /// queued or paused) can be cancelled; the next key answers the y/N.
     fn cancel_selected(&mut self) {
         let Some(idx) = self.selected.selected() else {
             self.set_status("no job selected");
             return;
         };
         let Some(job) = self.jobs.get(idx) else {
+            self.set_status("no job selected");
             return;
         };
-        if !matches!(job.state, JobState::Running) {
+        if !job.state.is_live() {
             self.set_status(format!(
                 "job {} is {} — nothing to cancel",
                 job.id,
@@ -1154,34 +1157,54 @@ impl App {
             return;
         }
         let id = job.id.clone();
-        self.set_status(format!("SIGTERM {id} (grace 10s)..."));
-        // Spawn detached process so we don't block the UI on grace
-        // period; user sees state flip on next refresh.
-        let _ =
-            std::process::Command::new(std::env::current_exe().unwrap_or_else(|_| "blut".into()))
-                .args(["cancel", &id])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+        self.set_status(format!("cancel job {id}? y confirms"));
+        self.cancel_confirm = Some(id);
     }
 
-    /// Refresh every live data source: jobs, system probes, log tail,
-    /// and — if a diagnostic view is active — its scanned rows.
-    fn refresh_all(&mut self) {
-        // Report the Queue view's actions that finished since the last tick.
-        let done = self.queue.take_outcomes();
+    /// Cancel `job` in-process through `blut::cancel_origin::cancel_by_user`,
+    /// as the Queue view does, on a blocking thread when the cockpit's runtime
+    /// is there. The status line says what was started; the engine's real
+    /// answer (`cancelled job …` or why not) replaces it when it arrives.
+    fn start_cancel(&mut self, job: String) {
+        let started = self.queue.start(queue_view::QueueAction {
+            kind: queue_view::ActionKind::Cancel,
+            job,
+            node: None,
+        });
+        self.set_status(started);
+        self.report_outcomes();
+    }
+
+    /// Put the outcomes of finished cancels, pauses and recipe runs on the
+    /// status line. Cheap (a channel drain and `try_wait`), so the run loop
+    /// calls it every pass.
+    fn report_outcomes(&mut self) {
+        let mut done = self.queue.take_outcomes();
+        self.recipe_children
+            .retain_mut(|(name, child)| match child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(status)) if status.success() => false,
+                Ok(Some(status)) => {
+                    done.push(format!("recipe run '{name}' failed ({status})"));
+                    false
+                }
+                Err(e) => {
+                    done.push(format!("recipe run '{name}': {e}"));
+                    false
+                }
+            });
         if !done.is_empty() {
             self.set_status(done.join("; "));
         }
-        self.refresh_jobs();
-        self.refresh_console();
-        self.refresh_system();
-        self.refresh_log();
-        // Re-pull whatever the active view shows (keeps a running job's DAG /
-        // metrics live).
-        let job = self.current_job_id();
-        self.load_view_data(self.view, job.as_deref());
+    }
+
+    /// Refresh every live data source (jobs, system probes, console model,
+    /// log tail, the active view's data) now, on this thread: for `r` and the
+    /// headless paths. The run loop's periodic refresh is
+    /// [`Self::start_refresh`], which reads off the UI thread.
+    fn refresh_all(&mut self) {
+        let gathered = refresh::gather(self.refresh_request());
+        self.apply_gathered(gathered);
         self.last_refresh = Instant::now();
     }
 
@@ -1486,7 +1509,9 @@ async fn run_surface(
     }
     enable_raw_mode().context("enable raw mode")?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture).context("alt screen")?;
+    // No mouse capture: no mouse event is handled, and capturing the mouse
+    // takes the terminal's own text selection away from the operator.
+    execute!(stdout, EnterAlternateScreen).context("alt screen")?;
     let backend = CrosstermBackend::new(stdout);
     let mut term = Terminal::new(backend).context("terminal")?;
 
@@ -1494,12 +1519,7 @@ async fn run_surface(
 
     // Always restore the terminal, even on error.
     disable_raw_mode().ok();
-    execute!(
-        term.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )
-    .ok();
+    execute!(term.backend_mut(), LeaveAlternateScreen).ok();
     term.show_cursor().ok();
     result
 }
@@ -1664,24 +1684,27 @@ async fn run_app<B: ratatui::backend::Backend>(
     app.view = initial_view;
     app.cookbook_mode = initial_view != View::Console;
     app.refresh_jobs();
-    app.refresh_system();
     app.refresh_log();
+    app.start_refresh();
 
     while !app.quit {
         // Stale status banner cleared after 3 s.
+        // A pending y/N keeps its question up.
         if let Some((_, when)) = &app.status_msg
+            && app.cancel_confirm.is_none()
             && when.elapsed() > Duration::from_secs(3)
         {
             app.status_msg = None;
         }
-        // Periodic auto-refresh (jobs + system) — log tail re-fetched
-        // on Enter / selection change to avoid blocking the loop on
-        // every tick.
+        // Periodic auto-refresh: jobs + system + console + log + the ACTIVE
+        // view's data, so a running job's DAG / Metrics / Lineage / Artifacts
+        // panels stay live without a manual `r`. The reads run on a blocking
+        // thread (`start_refresh` stamps `last_refresh`); a finished one is
+        // swapped in here, so no frame waits on a disk or GPU probe.
+        app.report_outcomes();
+        app.poll_refresh();
         if app.last_refresh.elapsed() >= REFRESH_TICK {
-            // Full refresh: jobs + system + log + the ACTIVE view's data, so a
-            // running job's DAG / Metrics / Lineage / Artifacts panels stay live
-            // without a manual `r`. (`refresh_all` stamps `last_refresh`.)
-            app.refresh_all();
+            app.start_refresh();
         }
 
         term.draw(|f| draw(f, &mut app))
@@ -1873,6 +1896,16 @@ fn handle_key(app: &mut App, k: event::KeyEvent) {
 /// (jobs nav + recipe hotkeys + view switches); the detail views handle
 /// their own list nav + actions and route Esc/b back to the cockpit.
 fn handle_key_main(app: &mut App, k: event::KeyEvent) {
+    // An open cancel confirm takes every key: `y` cancels, anything else
+    // leaves the job alone.
+    if let Some(job) = app.cancel_confirm.take() {
+        if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+            app.start_cancel(job);
+        } else {
+            app.set_status(format!("did not cancel job {job}"));
+        }
+        return;
+    }
     // The Queue view takes its own keys first; while its y/N confirm is open
     // that is every key.
     if app.view == View::Queue && queue_view::handle_key(app, k) {
@@ -1911,23 +1944,17 @@ fn handle_key_main(app: &mut App, k: event::KeyEvent) {
             app.open_cookbook_picker();
             return;
         }
-        // ── Cookbook cockpit keys (training surface only) ───────────
-        // Capital letters jump straight to a training view. Gated to the
-        // cockpit surface so they don't leak into the BLUT console. (The
-        // cockpit is reached from the console via the `c` selector, not an
-        // in-app switch — the retired K→Cockpit fallback is gone.)
-        KeyCode::Char('J') if app.cookbook_mode => return app.set_view(View::Jobs),
-        KeyCode::Char('L') if app.cookbook_mode => return app.set_view(View::Log),
-        KeyCode::Char('Y') if app.cookbook_mode => return app.set_view(View::System),
-        KeyCode::Char('H') if app.cookbook_mode => return app.set_view(View::History),
-        KeyCode::Char('B') if app.cookbook_mode => return app.set_view(View::Leaderboard),
-        KeyCode::Char('C') if app.cookbook_mode => return app.set_view(View::Compare),
-        KeyCode::Char('G') if app.cookbook_mode => return app.set_view(View::Dag),
-        KeyCode::Char('I') if app.cookbook_mode => return app.set_view(View::Lineage),
-        KeyCode::Char('A') if app.cookbook_mode => return app.set_view(View::Artifacts),
-        KeyCode::Char('M') if app.cookbook_mode => return app.set_view(View::Metrics),
-        KeyCode::Char('P') if app.cookbook_mode => return app.set_view(View::Catalog),
-        KeyCode::Char('X') if app.cookbook_mode => return app.set_view(View::Reset),
+        // ── Engine views (both surfaces) ────────────────────────────
+        // Capital letters jump straight to a detail view. Every one of these
+        // reads only the engine's own stores (jobs / lineage / cache / graph),
+        // so the standalone `blut-tui` console reaches them as well as a
+        // cookbook's cockpit; Esc / b return to the surface's home.
+        KeyCode::Char(c) if view_for_key(c).is_some() => {
+            if let Some(view) = view_for_key(c) {
+                app.set_view(view);
+            }
+            return;
+        }
         // The queue, from the console and the cockpit alike.
         KeyCode::Char('Q') => return app.open_queue(),
         // The experiments, likewise.
@@ -1945,6 +1972,25 @@ fn handle_key_main(app: &mut App, k: event::KeyEvent) {
     } else {
         handle_key_detail(app, k);
     }
+}
+
+/// The detail view a capital letter jumps to, on either surface.
+fn view_for_key(c: char) -> Option<View> {
+    Some(match c {
+        'J' => View::Jobs,
+        'L' => View::Log,
+        'Y' => View::System,
+        'H' => View::History,
+        'B' => View::Leaderboard,
+        'C' => View::Compare,
+        'G' => View::Dag,
+        'I' => View::Lineage,
+        'A' => View::Artifacts,
+        'M' => View::Metrics,
+        'P' => View::Catalog,
+        'X' => View::Reset,
+        _ => return None,
+    })
 }
 
 /// Cockpit-view keys: the original single-column overview behavior.
@@ -1992,7 +2038,9 @@ fn handle_key_cockpit(app: &mut App, k: event::KeyEvent) {
 /// to the cockpit.
 fn handle_key_detail(app: &mut App, k: event::KeyEvent) {
     match k.code {
-        KeyCode::Esc | KeyCode::Char('b') => app.set_view(View::Cockpit),
+        // The console is its own home: Esc / b there stay put (q quits).
+        KeyCode::Esc | KeyCode::Char('b') if app.view == View::Console => {}
+        KeyCode::Esc | KeyCode::Char('b') => app.set_view(app.home_view()),
         KeyCode::Up | KeyCode::Char('k') => {
             if matches!(app.view, View::Jobs | View::Log) {
                 app.move_selection(-1);
@@ -2011,7 +2059,7 @@ fn handle_key_detail(app: &mut App, k: event::KeyEvent) {
             app.refresh_all();
             app.set_status("refreshed");
         }
-        KeyCode::Char('c') if matches!(app.view, View::Jobs | View::Log) => {
+        KeyCode::Char('x') if matches!(app.view, View::Jobs | View::Log) => {
             app.cancel_selected();
         }
         KeyCode::Enter => match app.view {
@@ -2054,6 +2102,12 @@ mod state_tests;
 #[cfg(test)]
 #[path = "harness_tests.rs"]
 mod harness_tests;
+
+/// The 0.4 polish: cancel through the engine with a confirm, the engine views
+/// on both surfaces, `x` vs `c`, no mouse capture, recipe-run exits reported.
+#[cfg(test)]
+#[path = "polish_tests.rs"]
+mod polish_tests;
 
 /// The Queue view (#145) rendered from a fixture snapshot, and its key
 /// actions with their confirm step.

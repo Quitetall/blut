@@ -198,9 +198,25 @@ fn mark_in(
     Ok(cancel)
 }
 
-/// Why `t` is superseded, when its job has a marker: its ticket is then
-/// withdrawn. Only a ticket with a supersede tag can have one.
+/// A waiting ticket's job that a later generation superseded ([`superseded`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Superseded {
+    /// The job of the later generation.
+    pub(crate) by_job: String,
+    /// Why, for messages.
+    pub(crate) why: String,
+}
+
+/// Why `t` is superseded ([`superseded`]'s message).
+#[cfg(test)]
 pub(crate) fn check(dir: &Path, t: &Waiting) -> Option<String> {
+    superseded(dir, t).map(|s| s.why)
+}
+
+/// Whether `t` is superseded, when its job has a marker (its ticket is then
+/// withdrawn), with the job that supersedes it and why. Only a ticket with a
+/// supersede tag can have one.
+pub(crate) fn superseded(dir: &Path, t: &Waiting) -> Option<Superseded> {
     t.meta.supersede.as_ref()?;
     let markers = dir.join(SUPERSEDED);
     if !markers.is_dir() {
@@ -213,10 +229,13 @@ pub(crate) fn check(dir: &Path, t: &Waiting) -> Option<String> {
     }
     let body = std::fs::read(markers.join(format!("{}.json", file.job_id))).ok()?;
     let marker: Marker = serde_json::from_slice(&body).ok()?;
-    Some(format!(
-        "{} (generation {}) replaces {} (generation {}) of {}",
-        marker.by_job, marker.by_generation, marker.job_id, marker.generation, marker.key
-    ))
+    Some(Superseded {
+        why: format!(
+            "{} (generation {}) replaces {} (generation {}) of {}",
+            marker.by_job, marker.by_generation, marker.job_id, marker.generation, marker.key
+        ),
+        by_job: marker.by_job,
+    })
 }
 
 /// The jobs among `entries` that `tag` supersedes (pure), sorted and

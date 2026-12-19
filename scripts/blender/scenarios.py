@@ -401,9 +401,6 @@ def drive_contention(sb: Sandbox) -> dict:
             s["outcome"] = "admitted"
         elif state == "cancelled" and origin is not None and origin.exists():
             s["outcome"] = "superseded"
-        elif s["exit"] not in (0, None) and "host ledger: superseded:" in log:
-            # refused by its own poll before the superseder's cancel (#233)
-            s["outcome"] = "superseded_refused"
         elif s["exit"] in (2, 75) and log.strip():
             s["outcome"] = "refused"
         else:

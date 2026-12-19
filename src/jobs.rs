@@ -470,8 +470,20 @@ pub fn read_pid(job_id: &str) -> Result<Option<u32>> {
     }
 }
 
+/// Write `job_id`'s state. Writing `running` first records this process as
+/// the job's driver (the record [`record_driver`] writes, which the launch
+/// then holds), so a `running` state never exists without a driver on
+/// record: a launch killed between the two writes reads `failed`, not
+/// `running` forever (#243).
 pub fn write_state(job_id: &str, state: JobState) -> Result<()> {
-    let path = paths::job_dir(job_id)?.join("state");
+    let dir = paths::job_dir(job_id)?;
+    if state == JobState::Running {
+        let me = crate::python_kill::capture_identity(std::process::id());
+        let body = driver_record_body(&me, crate::host_identity::boot_id().as_deref());
+        let path = dir.join(DRIVER_FILE);
+        std::fs::write(&path, body).map_err(|e| TrainError::Io { path, source: e })?;
+    }
+    let path = dir.join("state");
     std::fs::write(&path, state.as_str()).map_err(|e| TrainError::Io { path, source: e })
 }
 
@@ -2777,6 +2789,8 @@ mod tests {
         with_jobs_dir(|| {
             let id = "20261030-000000-000000002";
             write_state(id, JobState::Running).unwrap();
+            // A job whose driver is gone: this process wrote its state.
+            clear_driver(id).unwrap();
             assert!(live_systemd_units(id).unwrap().is_empty());
             assert_eq!(systemd_resume_blocker(id).unwrap(), None);
             assert!(cancel_systemd_units(id).unwrap().is_empty());
@@ -2816,6 +2830,8 @@ mod tests {
             let id = "20261030-000000-000000003";
             let dir = paths::job_dir(id).unwrap();
             write_state(id, JobState::Running).unwrap();
+            // A job whose driver is gone: this process wrote its state.
+            clear_driver(id).unwrap();
             let cg = tempfile::tempdir().unwrap();
             let leaf = cg.path().join("blut-train-77-1");
             let (pid, reaper) = orphan_in_fake_leaf(&leaf);
@@ -2907,3 +2923,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "jobs_tests_pol.rs"]
+mod tests_pol;

@@ -158,7 +158,9 @@ fn probe_verdict(admission: Option<&dyn HostAdmission>, request: &ProbeRequest) 
             grant: lease.grant.clone(),
         },
         HostVerdict::Hold(hold) => ProbeVerdict::Hold { hold },
-        HostVerdict::Refuse(message) => ProbeVerdict::Refuse { message },
+        HostVerdict::Refuse(message) | HostVerdict::Cancel(message) => {
+            ProbeVerdict::Refuse { message }
+        }
     };
     admission.withdraw(&query);
     verdict
