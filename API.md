@@ -1858,9 +1858,9 @@ adds to its own block.
 | Item | Role |
 |---|---|
 | `config::broker::presence::PresenceConfig` | The typed `[presence]`: `tick_secs`, `away_idle_secs`, `busy_idle_secs`, `lock_away_secs`, `confirm_ticks`, `no_session`, `remote_is_present`, `present_if`, `pressure`, `present`, `away`, `freeze`; `is_enabled` (any key), `profile(state)` (away, else present), `from_toml` |
-| `config::broker::presence::{PresenceProfile, PressureConfig, PressureSignal, PresentIf, GpuHold, FreezeConfig, NoSession}` | `[presence.profiles.present\|away]` (`classes`, `cpu`, `ram`, `gpu`, `gpu_hold`, per-class sub-caps), `[presence.pressure]` (session CPU PSI only), `[presence.freeze]` (`batch` only, no `on_overdue`) |
+| `config::broker::presence::{PresenceProfile, PressureConfig, PressureSignal, PresentIf, GpuHold, FreezeConfig, NoSession}` | `[presence.profiles.present\|away]` (`classes`, `cpu`, `ram`, `io`, `gpu`, `gpu_hold`, per-class GPU sub-caps), `[presence.pressure]` (session CPU PSI only), `[presence.freeze]` (`batch` only, no `on_overdue`) |
 | `QueueSnapshot.presence` | Filled from `presence.json` and `presence_override.json` when `[presence]` is configured, read-only |
-| `HoldKind::Presence` holds `presence.cpu`, `presence.ram`, `presence.gpu` | The ledger's envelope: classes over the profile's caps wait, keeping their place and reserving nothing |
+| `HoldKind::Presence` holds `presence.gpu` | The ledger's envelope: classes over the profile's GPU cap wait, keeping their place and reserving nothing. `presence.cpu` and `presence.ram` are no longer written (PT-CAP) |
 | `blut host presence show [--explain] [--json] [--readings FILE]`, `set present\|away --for DUR [--reason TEXT]`, `clear` | Hidden. `--explain --json` output replays as a readings file; `--for` is required and at most 24h |
 <!-- S2b-presence-state:end -->
 
@@ -1877,6 +1877,20 @@ adds to its own block.
 | `events.jsonl`: `presence_state`, `presence_freeze` (`rolled_back` on failure), `presence_thaw` (`reason`: `away`, `calm`, `overdue`, `off`), `presence_no_victim` (`reason`, `detail`) | What the tick did |
 | Launches on the ledger | Tick in-process every `tick_secs` while `[presence]` is configured, on live readings only |
 <!-- S2c-tick-freeze:end -->
+
+<!-- PT-CAP:begin -->
+### PT-CAP: participation caps on BLUT's slice
+
+| Item | Role |
+|---|---|
+| `config::broker::presence::{SliceCaps, CpuShare, CpuCeiling, SIBLING_CPU_WEIGHT}` | A profile's `cpu` (`"40%"`, `"10-40%"`, CPUs), `ram`, `io`; `PresenceProfile.slice_caps`; `CpuShare::quota_pct(cpus)`, `floor_weight()` |
+| `PresenceConfig.slice` (`[presence] slice`) | The slice the caps go on; default: the common parent of the capped classes' `[queue.slices]` |
+| The presence tick | Applies the profile in force with `systemctl --user set-property --runtime` (`$BLUT_SYSTEMCTL` in tests): `CPUQuota`, `CPUWeight`, `IOWeight`, `MemoryHigh`, then `MemoryMax` once usage fits; freezes batch work (`resource = "memory"`) while it does not |
+| `<admission_state_dir>/participation.json` (`blut.participation/v1`) | What is applied |
+| `events.jsonl`: `presence_caps` (`profile`, `slice`, `from`, `to`, `pending_memory_max`); `presence_freeze.resource`; `presence_thaw` reason `uncapped` | What changed |
+| `blut.queue-tick/v1` `participation` | `profile`, `slice`, `wanted`, `applied`, `set`, `pending_memory_max`, `memory_current`, `errors` |
+| `blut host show` Participation section, `blut.host/v1` `participation` | The profile in force, slice, wanted and applied properties; `participation.slice` warning when the slice cannot be derived |
+<!-- PT-CAP:end -->
 
 <!-- S3-sim:begin -->
 ### S3-sim: queue traces and the simulator

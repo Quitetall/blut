@@ -234,10 +234,10 @@ RUN/frametime.jsonl --phases RUN/phases.jsonl` folds it. The verdict is
 `<out>/verdict.json` (`blut.participation-verdict/v1`) and `verdict.md`. The
 results go in docs/DISTRIBUTED_VALIDATION.md when recorded.
 
-Before the recorded run, `broker.participation.toml` follows PT-CAP's profile
-syntax (it uses the S2b presence envelope as parsed today). Until PT-CAP
-lands, a `present` run fails its cap check, which is the point: the proof
-reads the caps the kernel enforces, not the configuration that asks for them.
+`broker.participation.toml` uses PT-CAP's profile syntax (`cpu = "40%"`,
+`ram = "6G"`, `gpu = false`): the presence tick puts the caps on `ci.slice`,
+the common slice of arm B's ci and batch classes. The proof reads the caps the
+kernel enforces, not the configuration that asks for them.
 
 ## What this does not cover
 

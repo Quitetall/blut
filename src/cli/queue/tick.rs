@@ -79,6 +79,28 @@ fn text(r: &TickReport) -> String {
     if let Some(why) = &r.no_victim {
         let _ = writeln!(out, "{prefix}no freeze: {why}");
     }
+    if let Some(p) = &r.participation {
+        let _ = writeln!(
+            out,
+            "{prefix}participation: profile {} on {}",
+            p.profile,
+            p.slice.as_deref().unwrap_or("no slice")
+        );
+        for call in &p.set {
+            let _ = writeln!(out, "{prefix}set-property {call}");
+        }
+        if let Some(cap) = p.pending_memory_max {
+            let _ = writeln!(
+                out,
+                "{prefix}MemoryMax={cap} waits: the slice uses {}",
+                p.memory_current
+                    .map_or_else(|| "?".to_string(), |c| c.to_string())
+            );
+        }
+        for e in &p.errors {
+            let _ = writeln!(out, "error: {e}");
+        }
+    }
     for e in &r.errors {
         let _ = writeln!(out, "error: {e}");
     }

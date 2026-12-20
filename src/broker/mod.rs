@@ -57,6 +57,7 @@ pub(crate) mod objective;
 pub(crate) mod placement;
 pub(crate) mod preempt;
 pub(crate) mod presence;
+pub(crate) mod presence_caps;
 pub(crate) mod presence_tick;
 pub mod probe;
 pub mod queue_policy;

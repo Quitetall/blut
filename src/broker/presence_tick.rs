@@ -61,12 +61,27 @@ const CPU_READ: Duration = Duration::from_secs(3);
 /// After a freeze that failed and was rolled back, no freeze for this long
 /// (or `cooldown_secs`, whichever is longer).
 const FAILED_FREEZE_BACKOFF_MS: u64 = 60_000;
-/// The `resource` of a presence pause: session CPU pressure is the only one
-/// that freezes.
+/// The `resource` of a presence pause for session CPU pressure.
 const RESOURCE: &str = "cpu";
+/// The `resource` of a presence pause that brings the slice under a lowered
+/// `ram` cap (PT-CAP, docs/PARTICIPATION.md P5).
+const RESOURCE_MEMORY: &str = "memory";
 
 fn presence_origin() -> PauseOrigin {
     PauseOrigin::presence(RESOURCE, "")
+}
+
+/// Whether a presence pause was for a lowered `ram` cap.
+fn memory_freeze(node: &PausedNode) -> bool {
+    matches!(&node.record.origin, PauseOrigin::Presence { resource, .. } if resource == RESOURCE_MEMORY)
+}
+
+/// Why the tick freezes: session CPU pressure, or a lowered `ram` cap the
+/// slice is still above.
+struct Cause {
+    resource: &'static str,
+    signal: String,
+    reason: String,
 }
 
 fn is_presence(node: &PausedNode) -> bool {
@@ -354,6 +369,9 @@ pub(crate) struct TickReport {
     /// Why a wanted freeze froze nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) no_victim: Option<String>,
+    /// The participation caps of this tick (PT-CAP).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) participation: Option<super::presence_caps::CapsReport>,
     /// Preemptible GPU nodes asked to checkpoint and exit (PT-GPU).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) preempted: Vec<Acted>,
@@ -407,7 +425,10 @@ pub(crate) fn tick(
     let dir = crate::paths::locate_admission_state_dir()?;
     let pcfg = &cfg.presence;
     let enabled = pcfg.is_enabled();
-    if !enabled && !dir.join(pause::PAUSE_DIR).is_dir() {
+    if !enabled
+        && !dir.join(pause::PAUSE_DIR).is_dir()
+        && !dir.join(super::presence_caps::CAPS_FILE).is_file()
+    {
         // Off, and nothing it could have frozen: touch nothing.
         return Ok(TickReport::skipped(opts.dry_run, "presence is off"));
     }
@@ -423,8 +444,17 @@ pub(crate) fn tick(
     };
     let now = presence::now_unix_ms();
     if !enabled {
-        // Presence was turned off: thaw what it froze, and nothing else.
+        // Presence was turned off: lift its caps, thaw what it froze, and
+        // nothing else.
         let mut report = TickReport::skipped(opts.dry_run, "presence is off");
+        report.participation = super::presence_caps::tick_caps(
+            &dir,
+            cfg,
+            None,
+            opts.dry_run,
+            &mut super::presence_caps::Systemctl,
+            now,
+        );
         if !opts.dry_run {
             for node in newest_first(presence_records(&mut report)) {
                 thaw(&dir, &node, "off", now, &mut report);
@@ -452,8 +482,23 @@ pub(crate) fn tick(
     report.why = Some(record.why.clone());
     report.want_freeze = next.want_freeze;
     report.want_thaw = next.want_thaw;
+    // The profile in force follows the effective state: an override wins.
+    let in_force = presence::load_override(&dir, now).map_or(record.state, |ov| ov.state);
+    report.participation = super::presence_caps::tick_caps(
+        &dir,
+        cfg,
+        Some(in_force),
+        opts.dry_run,
+        &mut super::presence_caps::Systemctl,
+        now,
+    );
+    let memory_over = report
+        .participation
+        .as_ref()
+        .is_some_and(super::presence_caps::CapsReport::memory_over);
+    let ram_capped = pcfg.profile(in_force).1.slice_caps.ram_bytes.is_some();
     if opts.dry_run {
-        dry_run_freeze(cfg, &record, &next, now, &mut report);
+        dry_run_freeze(cfg, &record, &next, memory_over, now, &mut report);
         preempt_pass(&dir, pcfg, record.state, now, true, &mut report);
         return Ok(report);
     }
@@ -469,13 +514,26 @@ pub(crate) fn tick(
     let mut state = load_state(&dir);
     state.refreeze_after.retain(|_, until| *until > now);
     let thawed_before = report.thawed.len();
-    thaw_pass(&dir, pcfg, &next, now, &mut state, &mut report);
+    thaw_pass(
+        &dir,
+        pcfg,
+        &next,
+        Memory {
+            over: memory_over,
+            capped: ram_capped,
+        },
+        now,
+        &mut state,
+        &mut report,
+    );
     let thawed_now = report.thawed.len() > thawed_before;
 
-    if next.want_freeze && !pcfg.freeze.classes.is_empty() && !thawed_now {
-        freeze_pass(&dir, cfg, &mut record, now, &mut state, &mut report);
-    } else {
-        state.no_victim_reported = false;
+    let cause = freeze_cause(pcfg, &record, &next, &report);
+    match cause {
+        Some(cause) if !pcfg.freeze.classes.is_empty() && !thawed_now => {
+            freeze_pass(&dir, cfg, &mut record, &cause, now, &mut state, &mut report);
+        }
+        _ => state.no_victim_reported = false,
     }
 
     record.frozen = presence_records(&mut report)
@@ -663,14 +721,57 @@ fn thaw(dir: &Path, node: &PausedNode, reason: &str, now: u64, report: &mut Tick
     }
 }
 
+/// The memory side of a tick's participation caps.
+#[derive(Debug, Clone, Copy)]
+struct Memory {
+    /// The slice is above a lowered `ram` cap: `MemoryMax=` waits.
+    over: bool,
+    /// The profile in force has a `ram` cap.
+    capped: bool,
+}
+
+/// What a tick freezes for: session CPU pressure (`want_freeze`), else a
+/// lowered `ram` cap the slice is still above.
+fn freeze_cause(
+    pcfg: &PresenceConfig,
+    record: &PresenceRecord,
+    next: &presence::Step,
+    report: &TickReport,
+) -> Option<Cause> {
+    if next.want_freeze {
+        let signal = hot_signal(pcfg, record);
+        return Some(Cause {
+            resource: RESOURCE,
+            reason: format!("presence: session cpu pressure ({signal})"),
+            signal,
+        });
+    }
+    let caps = report.participation.as_ref()?;
+    let cap = caps.pending_memory_max?;
+    let slice = caps.slice.clone().unwrap_or_default();
+    Some(Cause {
+        resource: RESOURCE_MEMORY,
+        signal: format!("{slice} MemoryMax={cap}"),
+        reason: format!(
+            "presence: {slice} uses {} bytes, above the {} profile's ram cap of {cap}",
+            caps.memory_current
+                .map_or_else(|| "?".to_string(), |c| c.to_string()),
+            caps.profile
+        ),
+    })
+}
+
 /// The thaws of one tick: every overdue presence freeze (with a refreeze
-/// back-off of `max_freeze_secs`), then on away every presence freeze,
-/// newest first, and while present with calm pressure the newest one. With
-/// `[presence.freeze] classes` empty, every presence freeze is thawed.
+/// back-off of `max_freeze_secs`); while the slice is above a lowered `ram`
+/// cap nothing else; a freeze for a `ram` cap once no `ram` cap is in force;
+/// then, of the CPU-pressure freezes, on away every one, newest first, and
+/// while present with calm pressure the newest one. With `[presence.freeze]
+/// classes` empty, every presence freeze is thawed.
 fn thaw_pass(
     dir: &Path,
     pcfg: &PresenceConfig,
     next: &presence::Step,
+    memory: Memory,
     now: u64,
     state: &mut TickState,
     report: &mut TickReport,
@@ -697,6 +798,17 @@ fn thaw_pass(
             thaw(dir, &node, "off", now, report);
         }
         return;
+    }
+    if memory.over {
+        // Thawing now would push the slice further above the cap.
+        return;
+    }
+    let (for_memory, left): (Vec<PausedNode>, Vec<PausedNode>) =
+        left.into_iter().partition(memory_freeze);
+    if !memory.capped {
+        for node in for_memory {
+            thaw(dir, &node, "uncapped", now, report);
+        }
     }
     if !next.want_thaw {
         return;
@@ -773,6 +885,7 @@ fn freeze_pass(
     dir: &Path,
     cfg: &BrokerConfig,
     record: &mut PresenceRecord,
+    cause: &Cause,
     now: u64,
     state: &mut TickState,
     report: &mut TickReport,
@@ -817,10 +930,10 @@ fn freeze_pass(
         );
         return;
     }
-    let signal = hot_signal(&cfg.presence, record);
+    let signal = cause.signal.clone();
     let expires = now.saturating_add(fcfg.max_freeze_secs.saturating_mul(1000));
-    let req = PauseRequest::new(PauseOrigin::presence(RESOURCE, signal.clone()))
-        .with_reason(format!("presence: session cpu pressure ({signal})"))
+    let req = PauseRequest::new(PauseOrigin::presence(cause.resource, signal.clone()))
+        .with_reason(cause.reason.clone())
         .with_expires_unix_ms(expires)
         .with_freeze(FreezeMode::Once {
             call_timeout: FREEZE_CALL,
@@ -859,6 +972,7 @@ fn freeze_pass(
                     "job_id": victim.job_id,
                     "node_idx": victim.node_idx,
                     "signal": signal,
+                    "resource": cause.resource,
                     "units": done.frozen,
                     "cpu_delta_ns": victim.cpu_delta_ns,
                     "expires_unix_ms": expires,
@@ -884,6 +998,7 @@ fn freeze_pass(
                     "job_id": victim.job_id,
                     "node_idx": victim.node_idx,
                     "signal": signal,
+                    "resource": cause.resource,
                     "rolled_back": true,
                     "error": e,
                 }),
@@ -902,11 +1017,12 @@ fn dry_run_freeze(
     cfg: &BrokerConfig,
     record: &PresenceRecord,
     next: &presence::Step,
+    memory_over: bool,
     now: u64,
     report: &mut TickReport,
 ) {
     let fcfg = &cfg.presence.freeze;
-    if !next.want_freeze || fcfg.classes.is_empty() {
+    if !(next.want_freeze || memory_over) || fcfg.classes.is_empty() {
         return;
     }
     let dir = crate::paths::locate_admission_state_dir();

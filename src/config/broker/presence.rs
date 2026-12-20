@@ -96,6 +96,118 @@ pub struct GpuHold {
     pub above: f64,
 }
 
+/// The sum of the `CPUWeight=` of the user manager's default top-level
+/// slices a participation slice competes with (`session.slice` 100,
+/// `app.slice` 100, `background.slice` 30): the base of the floor weight
+/// ([`CpuShare::floor_weight`]).
+pub const SIBLING_CPU_WEIGHT: u64 = 230;
+
+/// The ceiling of a profile's `cpu`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CpuCeiling {
+    /// A share of the whole machine, percent (`cpu = "40%"`), in (0, 100].
+    Percent(f64),
+    /// A number of CPUs (`cpu = 4`).
+    Cores(f64),
+}
+
+/// A profile's `cpu` (PT-CAP, docs/PARTICIPATION.md P5): a hard ceiling,
+/// `CPUQuota=` on BLUT's slice, and an optional best-effort floor, a
+/// `CPUWeight=` on it (cgroup v2 has no CPU floor).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CpuShare {
+    /// The floor of `"10-40%"`, percent of the machine.
+    pub floor_pct: Option<f64>,
+    /// The ceiling.
+    pub ceiling: CpuCeiling,
+}
+
+impl CpuShare {
+    /// A ceiling without a floor.
+    pub fn new(ceiling: CpuCeiling) -> Self {
+        Self {
+            floor_pct: None,
+            ceiling,
+        }
+    }
+
+    /// With a floor, percent of the machine.
+    pub fn with_floor_pct(mut self, floor: Option<f64>) -> Self {
+        self.floor_pct = floor;
+        self
+    }
+
+    /// `CPUQuota=` in systemd's percent (100 is one CPU) on a machine of
+    /// `cpus` CPUs, at least 1.
+    pub fn quota_pct(&self, cpus: u32) -> u64 {
+        let pct = match self.ceiling {
+            CpuCeiling::Percent(p) => p * f64::from(cpus.max(1)),
+            CpuCeiling::Cores(c) => c * 100.0,
+        };
+        (pct.round() as u64).max(1)
+    }
+
+    /// The `CPUWeight=` of the floor: the weight `w` with
+    /// `w / (w + SIBLING_CPU_WEIGHT) = floor`, so against the user
+    /// manager's default slices all busy the slice gets about the floor.
+    /// Best effort: a foreground application of higher weight still wins.
+    /// `None` without a floor (or a floor of 0).
+    pub fn floor_weight(&self) -> Option<u64> {
+        let floor = self.floor_pct.filter(|f| *f > 0.0)?;
+        if floor >= 100.0 {
+            return Some(10_000);
+        }
+        let w = (floor * SIBLING_CPU_WEIGHT as f64 / (100.0 - floor)).ceil() as u64;
+        Some(w.clamp(1, 10_000))
+    }
+}
+
+/// A profile's participation caps: operating-system limits on the slice
+/// that holds BLUT's work, applied live with `systemctl --user set-property
+/// --runtime` by the presence tick (PT-CAP). Never admission resources.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SliceCaps {
+    /// `cpu`: `CPUQuota=` and the floor's `CPUWeight=`.
+    pub cpu: Option<CpuShare>,
+    /// `ram`: `MemoryHigh=` (seven eighths of it) and `MemoryMax=`.
+    pub ram_bytes: Option<u64>,
+    /// `io`: `IOWeight=`, 1 to 10000.
+    pub io_weight: Option<u16>,
+}
+
+impl SliceCaps {
+    /// No caps.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// With a CPU share.
+    pub fn with_cpu(mut self, cpu: Option<CpuShare>) -> Self {
+        self.cpu = cpu;
+        self
+    }
+
+    /// With a RAM cap, bytes.
+    pub fn with_ram_bytes(mut self, ram: Option<u64>) -> Self {
+        self.ram_bytes = ram;
+        self
+    }
+
+    /// With an IO weight.
+    pub fn with_io_weight(mut self, io: Option<u16>) -> Self {
+        self.io_weight = io;
+        self
+    }
+
+    /// Whether nothing is capped.
+    pub fn is_empty(&self) -> bool {
+        self.cpu.is_none() && self.ram_bytes.is_none() && self.io_weight.is_none()
+    }
+}
+
 /// One profile, `[presence.profiles.present]` or `[presence.profiles.away]`:
 /// what the capped classes may use together while it is in force.
 #[non_exhaustive]
@@ -104,11 +216,14 @@ pub struct PresenceProfile {
     /// The classes the caps apply to (`ci`, `batch`); interactive work is
     /// never capped. Empty caps nothing.
     pub classes: Vec<QueueClass>,
-    /// What the leases of those classes may hold together.
+    /// The admission caps of the leases of those classes together: only
+    /// `gpu` (`gpu = false` is 0). CPU and RAM are [`Self::slice_caps`].
     pub caps: CapacityConfig,
+    /// The participation caps on BLUT's slice (PT-CAP).
+    pub slice_caps: SliceCaps,
     /// Hold GPU work while a desktop GPU reading is high (present only).
     pub gpu_hold: Option<GpuHold>,
-    /// Caps of one class alone (`[presence.profiles.present.batch]`).
+    /// GPU caps of one class alone (`[presence.profiles.present.batch]`).
     pub class_caps: BTreeMap<QueueClass, CapacityConfig>,
 }
 
@@ -205,6 +320,9 @@ pub struct PresenceConfig {
     pub away: PresenceProfile,
     /// `[presence.freeze]`.
     pub freeze: FreezeConfig,
+    /// `slice`: the slice the participation caps go on (PT-CAP). `None`
+    /// derives it from `[queue.slices]` (`broker::presence_caps`).
+    pub slice: Option<String>,
     /// How long a preemptible GPU node has, after SIGTERM, to checkpoint and
     /// exit when a profile takes the GPU away, before it is killed (default
     /// 120; docs/HOST_SCHEDULING.md, PT-GPU).
@@ -227,6 +345,7 @@ impl Default for PresenceConfig {
             present: PresenceProfile::default(),
             away: PresenceProfile::default(),
             freeze: FreezeConfig::default(),
+            slice: None,
             preempt_grace_secs: DEFAULT_PREEMPT_GRACE_SECS,
         }
     }
@@ -293,6 +412,7 @@ struct Raw {
     pressure: RawPressure,
     profiles: RawProfiles,
     freeze: RawFreeze,
+    slice: Option<String>,
     preempt_grace_secs: u64,
 }
 
@@ -311,6 +431,7 @@ impl Default for Raw {
             pressure: RawPressure::default(),
             profiles: RawProfiles::default(),
             freeze: RawFreeze::default(),
+            slice: None,
             preempt_grace_secs: d.preempt_grace_secs,
         }
     }
@@ -379,7 +500,8 @@ struct RawProfile {
     classes: Vec<QueueClass>,
     cpu: Option<toml::Value>,
     ram: Option<toml::Value>,
-    gpu: Option<u32>,
+    io: Option<toml::Value>,
+    gpu: Option<toml::Value>,
     gpu_hold: Option<RawGpuHold>,
     ci: Option<CapacityConfig>,
     batch: Option<CapacityConfig>,
@@ -455,6 +577,16 @@ impl Raw {
         if self.confirm_ticks == 0 {
             return Err(refusal(T, "confirm_ticks must be at least 1"));
         }
+        if let Some(slice) = &self.slice
+            && !crate::containment::systemd::valid_slice_name(slice)
+        {
+            return Err(refusal(
+                T,
+                format!(
+                    "slice = {slice:?} is not a slice unit name ([A-Za-z0-9_.:-], ending in .slice)"
+                ),
+            ));
+        }
         if !(1..=MAX_PREEMPT_GRACE_SECS).contains(&self.preempt_grace_secs) {
             return Err(refusal(
                 T,
@@ -486,6 +618,7 @@ impl Raw {
             present: self.profiles.present.check("present")?,
             away: self.profiles.away.check("away")?,
             freeze: self.freeze.check()?,
+            slice: self.slice,
             preempt_grace_secs: self.preempt_grace_secs,
         })
     }
@@ -539,23 +672,33 @@ impl RawProfile {
         let mut classes = self.classes;
         classes.sort();
         classes.dedup();
-        let mut caps = toml::Table::new();
-        if let Some(cpu) = self.cpu {
-            caps.insert("cpu".into(), cpu);
-        }
-        if let Some(ram) = self.ram {
-            caps.insert("ram".into(), ram);
-        }
-        if let Some(gpu) = self.gpu {
-            caps.insert("gpu".into(), toml::Value::Integer(i64::from(gpu)));
-        }
-        let capped = !caps.is_empty();
-        let caps: CapacityConfig = toml::Value::Table(caps)
-            .try_into()
-            .map_err(|e: toml::de::Error| refusal(t, e.message()))?;
+        let slice_caps = SliceCaps {
+            cpu: self.cpu.as_ref().map(|v| parse_cpu(t, v)).transpose()?,
+            ram_bytes: self.ram.as_ref().map(|v| parse_ram(t, v)).transpose()?,
+            io_weight: self.io.as_ref().map(|v| parse_io(t, v)).transpose()?,
+        };
+        let caps = CapacityConfig {
+            gpu: self
+                .gpu
+                .as_ref()
+                .map(|v| parse_gpu(t, v))
+                .transpose()?
+                .flatten(),
+            ..CapacityConfig::default()
+        };
+        let capped = !slice_caps.is_empty() || self.gpu.is_some();
         let mut class_caps = BTreeMap::new();
         for (class, sub) in [(QueueClass::Ci, self.ci), (QueueClass::Batch, self.batch)] {
             let Some(sub) = sub else { continue };
+            if sub.cpu_millis.is_some() || sub.ram_bytes.is_some() {
+                return Err(refusal(
+                    t,
+                    format!(
+                        "a {class} sub-cap takes only gpu: cpu and ram are participation caps \
+                         on BLUT's slice as a whole, set on the profile (PT-CAP)"
+                    ),
+                ));
+            }
             if !classes.contains(&class) {
                 return Err(refusal(
                     t,
@@ -582,12 +725,108 @@ impl RawProfile {
         Ok(PresenceProfile {
             classes,
             caps,
+            slice_caps,
             gpu_hold: self.gpu_hold.map(|h| GpuHold {
                 metric: h.metric,
                 above: h.above,
             }),
             class_caps,
         })
+    }
+}
+
+/// `cpu`: cores (`4`, `2.5`), a ceiling (`"40%"`) or a floor and a ceiling
+/// (`"10-40%"`, `"10%-40%"`), percent of the whole machine.
+fn parse_cpu(t: &str, v: &toml::Value) -> Result<CpuShare, String> {
+    let bad = |why: String| {
+        refusal(
+            t,
+            format!(
+                "cpu = {v}: {why}; write a number of CPUs (cpu = 4), a ceiling (\"40%\") \
+                 or a floor and a ceiling (\"10-40%\")"
+            ),
+        )
+    };
+    let cores = |c: f64| {
+        if c.is_finite() && c > 0.0 {
+            Ok(CpuShare::new(CpuCeiling::Cores(c)))
+        } else {
+            Err(bad("a number of CPUs must be above 0".into()))
+        }
+    };
+    match v {
+        toml::Value::Integer(n) => cores(*n as f64),
+        toml::Value::Float(f) => cores(*f),
+        toml::Value::String(text) => {
+            let text = text.trim();
+            let Some(body) = text.strip_suffix('%') else {
+                return Err(bad("a string must be a percent".into()));
+            };
+            let pct = |s: &str| -> Result<f64, String> {
+                let s = s.trim();
+                let s = s.strip_suffix('%').unwrap_or(s).trim();
+                match s.parse::<f64>() {
+                    Ok(p) if p.is_finite() => Ok(p),
+                    _ => Err(bad(format!("{s:?} is not a number"))),
+                }
+            };
+            let (floor, ceiling) = match body.split_once('-') {
+                Some((lo, hi)) => (Some(pct(lo)?), pct(hi)?),
+                None => (None, pct(body)?),
+            };
+            if !(ceiling > 0.0 && ceiling <= 100.0) {
+                return Err(bad("the ceiling must be above 0% and at most 100%".into()));
+            }
+            if let Some(floor) = floor
+                && !(0.0..=ceiling).contains(&floor)
+            {
+                return Err(bad("the floor must be from 0% to the ceiling".into()));
+            }
+            Ok(CpuShare::new(CpuCeiling::Percent(ceiling)).with_floor_pct(floor))
+        }
+        _ => Err(bad("not a number or a string".into())),
+    }
+}
+
+/// `ram`: a size (`"6G"`) or bytes, above 0.
+fn parse_ram(t: &str, v: &toml::Value) -> Result<u64, String> {
+    let bytes = match v {
+        toml::Value::Integer(n) => u64::try_from(*n).ok(),
+        toml::Value::String(s) => crate::containment::memsize::parse_memsize(s),
+        _ => None,
+    };
+    match bytes {
+        Some(b) if b > 0 => Ok(b),
+        _ => Err(refusal(
+            t,
+            format!("ram = {v}: write a size above 0, such as \"6G\" or \"512M\""),
+        )),
+    }
+}
+
+/// `io`: an `IOWeight=`, 1 to 10000.
+fn parse_io(t: &str, v: &toml::Value) -> Result<u16, String> {
+    match v.as_integer() {
+        Some(n) if (1..=10_000).contains(&n) => Ok(n as u16),
+        _ => Err(refusal(
+            t,
+            format!("io = {v}: write an IO weight from 1 to 10000 (systemd's IOWeight=)"),
+        )),
+    }
+}
+
+/// `gpu`: `false` (no GPU: a cap of 0), `true` (no cap) or a device count.
+fn parse_gpu(t: &str, v: &toml::Value) -> Result<Option<u32>, String> {
+    match v {
+        toml::Value::Boolean(false) => Ok(Some(0)),
+        toml::Value::Boolean(true) => Ok(None),
+        toml::Value::Integer(n) => u32::try_from(*n)
+            .map(Some)
+            .map_err(|_| refusal(t, format!("gpu = {n}: write true, false or a device count"))),
+        _ => Err(refusal(
+            t,
+            format!("gpu = {v}: write true, false or a device count"),
+        )),
     }
 }
 
@@ -701,13 +940,14 @@ hot_ticks = 3
 
 [presence.profiles.present]
 classes = ["ci", "batch"]
-cpu = 16
+cpu = "10-40%"
 ram = "24G"
+io = 50
 gpu = 1
 gpu_hold = { metric = "gpu_used_mib", above = 2048 }
 
 [presence.profiles.present.batch]
-cpu = 4
+gpu = 0
 
 [presence.profiles.away]
 classes = ["batch"]
@@ -727,16 +967,22 @@ max_freeze_secs = 600
             cfg.pressure.signals[0].metric.key(),
             "psi:session.slice/*:cpu:some:avg10"
         );
-        assert_eq!(cfg.present.caps.cpu_millis, Some(16_000));
-        assert_eq!(cfg.present.caps.ram_bytes, Some(24 << 30));
-        assert_eq!(cfg.present.caps.gpu, Some(1));
+        let caps = &cfg.present.slice_caps;
         assert_eq!(
-            cfg.present.class_caps[&QueueClass::Batch].cpu_millis,
-            Some(4_000)
+            caps.cpu,
+            Some(CpuShare::new(CpuCeiling::Percent(40.0)).with_floor_pct(Some(10.0)))
         );
+        assert_eq!(caps.ram_bytes, Some(24 << 30));
+        assert_eq!(caps.io_weight, Some(50));
+        assert_eq!(cfg.present.caps.cpu_millis, None, "cpu is no admission cap");
+        assert_eq!(cfg.present.caps.ram_bytes, None, "ram is no admission cap");
+        assert_eq!(cfg.present.caps.gpu, Some(1));
+        assert_eq!(cfg.present.class_caps[&QueueClass::Batch].gpu, Some(0));
         assert!(cfg.present.caps_class(QueueClass::Ci));
         assert!(!cfg.present.caps_class(QueueClass::Interactive));
         assert_eq!(cfg.away.caps, CapacityConfig::default());
+        assert!(cfg.away.slice_caps.is_empty());
+        assert_eq!(cfg.slice, None);
         assert_eq!(cfg.freeze.classes, [QueueClass::Batch]);
         assert_eq!(cfg.freeze.max_freeze_secs, 600);
         assert_eq!(cfg.profile(PresenceState::Unknown).0, "present");
@@ -775,7 +1021,7 @@ max_freeze_secs = 600
             ("[presence.profiles.present]\ncpu = 4\n", "cap nothing"),
             (
                 "[presence.profiles.present]\nclasses = [\"ci\"]\n\
-                 [presence.profiles.present.batch]\ncpu = 1\n",
+                 [presence.profiles.present.batch]\ngpu = 1\n",
                 "batch sub-cap needs batch",
             ),
             (
@@ -801,5 +1047,99 @@ max_freeze_secs = 600
             let err = parse(text).unwrap_err();
             assert!(err.contains(OWNER_DECISION_1), "{text}: {err}");
         }
+    }
+
+    fn profile(body: &str) -> Result<PresenceProfile, String> {
+        parse(&format!(
+            "[presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\n{body}\n"
+        ))
+        .map(|c| c.present)
+    }
+
+    #[test]
+    fn participation_caps_parse() {
+        for (cpu, want) in [
+            ("4", CpuShare::new(CpuCeiling::Cores(4.0))),
+            ("2.5", CpuShare::new(CpuCeiling::Cores(2.5))),
+            ("\"40%\"", CpuShare::new(CpuCeiling::Percent(40.0))),
+            (
+                "\"10-40%\"",
+                CpuShare::new(CpuCeiling::Percent(40.0)).with_floor_pct(Some(10.0)),
+            ),
+            (
+                "\"10% - 40%\"",
+                CpuShare::new(CpuCeiling::Percent(40.0)).with_floor_pct(Some(10.0)),
+            ),
+            ("\"100%\"", CpuShare::new(CpuCeiling::Percent(100.0))),
+        ] {
+            let p = profile(&format!("cpu = {cpu}")).expect(cpu);
+            assert_eq!(p.slice_caps.cpu, Some(want), "{cpu}");
+        }
+        let p = profile("ram = \"6G\"\nio = 10\ngpu = false").unwrap();
+        assert_eq!(p.slice_caps.ram_bytes, Some(6 << 30));
+        assert_eq!(p.slice_caps.io_weight, Some(10));
+        assert_eq!(p.caps.gpu, Some(0), "gpu = false caps GPU work at 0");
+        let p = profile("gpu = true").unwrap();
+        assert_eq!(p.caps.gpu, None, "gpu = true caps nothing");
+        assert!(p.slice_caps.is_empty());
+        let cfg = parse("[presence]\nslice = \"blut.slice\"\n").unwrap();
+        assert_eq!(cfg.slice.as_deref(), Some("blut.slice"));
+    }
+
+    #[test]
+    fn the_cpu_share_gives_quota_and_floor_weight() {
+        let range = CpuShare::new(CpuCeiling::Percent(40.0)).with_floor_pct(Some(10.0));
+        assert_eq!(range.quota_pct(32), 1280);
+        assert_eq!(range.quota_pct(1), 40);
+        assert_eq!(range.floor_weight(), Some(26));
+        assert_eq!(CpuShare::new(CpuCeiling::Cores(3.0)).quota_pct(64), 300);
+        assert_eq!(CpuShare::new(CpuCeiling::Percent(0.01)).quota_pct(1), 1);
+        assert_eq!(
+            CpuShare::new(CpuCeiling::Percent(40.0)).floor_weight(),
+            None
+        );
+        let full = CpuShare::new(CpuCeiling::Percent(100.0)).with_floor_pct(Some(100.0));
+        assert_eq!(full.floor_weight(), Some(10_000));
+        let half = CpuShare::new(CpuCeiling::Percent(100.0)).with_floor_pct(Some(50.0));
+        assert_eq!(half.floor_weight(), Some(SIBLING_CPU_WEIGHT));
+    }
+
+    #[test]
+    fn bad_participation_syntax_is_refused() {
+        for (body, want) in [
+            ("cpu = 0", "above 0"),
+            ("cpu = -2", "above 0"),
+            ("cpu = \"40\"", "must be a percent"),
+            ("cpu = \"0%\"", "ceiling must be above 0%"),
+            ("cpu = \"140%\"", "at most 100%"),
+            ("cpu = \"50-40%\"", "floor must be from 0% to the ceiling"),
+            ("cpu = \"a-40%\"", "is not a number"),
+            ("cpu = \"lots%\"", "is not a number"),
+            ("cpu = true", "not a number or a string"),
+            ("ram = \"6X\"", "write a size"),
+            ("ram = 0", "write a size"),
+            ("ram = -1", "write a size"),
+            ("io = 0", "from 1 to 10000"),
+            ("io = 10001", "from 1 to 10000"),
+            ("io = \"high\"", "from 1 to 10000"),
+            ("gpu = \"yes\"", "true, false or a device count"),
+            ("gpu = -1", "true, false or a device count"),
+        ] {
+            let err = profile(body).expect_err(body);
+            assert!(err.contains(want), "{body}: {err}");
+            assert!(err.contains(DOCS), "{body}: {err}");
+        }
+        for sub in ["cpu = 2", "ram = \"1G\""] {
+            let text = format!(
+                "[presence.profiles.present]\nclasses = [\"batch\"]\n\
+                 [presence.profiles.present.batch]\n{sub}\n"
+            );
+            let err = parse(&text).expect_err(&text);
+            assert!(err.contains("sub-cap takes only gpu"), "{text}: {err}");
+        }
+        let err = parse("[presence]\nslice = \"blut\"\n").unwrap_err();
+        assert!(err.contains("not a slice unit name"), "{err}");
+        let err = parse("[presence.profiles.away]\ncpu = \"40%\"\n").unwrap_err();
+        assert!(err.contains("cap nothing"), "{err}");
     }
 }
