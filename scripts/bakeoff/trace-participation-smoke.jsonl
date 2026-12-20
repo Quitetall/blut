@@ -1,2 +1,2 @@
-{"schema":"blut.resp-trace/v1","job":"s01","project":"s01","class":"ci","arrival_s":0,"wrapper":"oneoff","nodes":[{"id":"compile","kind":"compile","cpu":2,"ram":"256M","duration_s":20},{"id":"test","kind":"test","cpu":1,"ram":"256M","duration_s":10,"after":["compile"]}]}
+{"schema":"blut.resp-trace/v1","job":"s01","project":"s01","class":"ci","arrival_s":0,"wrapper":"oneoff","nodes":[{"id":"compile","kind":"compile","cpu":2,"ram":"256M","duration_s":20},{"id":"test","kind":"compile","cpu":1,"ram":"256M","duration_s":10,"after":["compile"]}]}
 {"schema":"blut.resp-trace/v1","job":"s02","project":"s02","class":"batch","arrival_s":5,"wrapper":"oneoff","nodes":[{"id":"work","kind":"compile","cpu":1,"ram":"256M","duration_s":20}]}

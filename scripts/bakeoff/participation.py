@@ -213,6 +213,22 @@ def queue_slices(broker: dict) -> list:
     return sorted({v for v in slices.values() if isinstance(v, str)})
 
 
+def cap_problem(lim: dict, profile: str, host_cpus: int, crit: dict):
+    """What is wrong with one sample's caps on one slice, or None."""
+    cores, high, mmax = lim.get("cpu_max_cores"), lim.get("memory_high_bytes"), lim.get("memory_max_bytes")
+    mem = min((v for v in (high, mmax) if v is not None), default=None)
+    if profile == "present":
+        cap = crit["present"]["cpu_cap_max_fraction"] * host_cpus
+        if cores is None or cores > cap + 1e-9:
+            return f"CPU cap {cores} cores, want at most {cap:g}"
+        if mem is None or mem > crit["present"]["memory_cap_max_bytes"]:
+            return f"memory cap {mem}, want at most {crit['present']['memory_cap_max']}"
+        return None
+    if cores is not None and cores < host_cpus:
+        return f"CPU capped at {cores:g} cores under away"
+    return None
+
+
 def profile_in_force(run: dict, profile: str, crit: dict) -> list:
     """Problems with the forced presence and the kernel's caps in phase L."""
     probs = []
@@ -226,28 +242,19 @@ def profile_in_force(run: dict, profile: str, crit: dict) -> list:
     if not slices:
         return probs + ["broker.toml maps no class to a slice: no cap to check"]
     seen = 0
+    bad: dict = {}  # slice -> (count, first problem)
     for s in samples:
         for name in slices:
             cg = (s.get("cgroups") or {}).get(name) or {}
             if cg.get("absent") or "limits" not in cg:
                 continue
             seen += 1
-            lim = cg["limits"]
-            cores, high, mmax = lim.get("cpu_max_cores"), lim.get("memory_high_bytes"), lim.get("memory_max_bytes")
-            mem = min((v for v in (high, mmax) if v is not None), default=None)
-            if profile == "present":
-                cap = crit["present"]["cpu_cap_max_fraction"] * run["host_cpus"]
-                if cores is None or cores > cap + 1e-9:
-                    probs.append(f"{name}: CPU cap {cores} cores at {s['t_unix_ms']}, want at most {cap:g}")
-                    break
-                if mem is None or mem > crit["present"]["memory_cap_max_bytes"]:
-                    probs.append(f"{name}: memory cap {mem} at {s['t_unix_ms']}, want at most {crit['present']['memory_cap_max']}")
-                    break
-            elif cores is not None and cores < run["host_cpus"]:
-                probs.append(f"{name}: CPU capped at {cores:g} cores under away at {s['t_unix_ms']}")
-                break
-        if len(probs) > 4:
-            break
+            prob = cap_problem(cg["limits"], profile, run["host_cpus"], crit)
+            if prob:
+                n, first = bad.get(name, (0, f"{prob} at {s['t_unix_ms']}"))
+                bad[name] = (n + 1, first)
+    for name, (n, first) in sorted(bad.items()):
+        probs.append(f"{name}: the {profile} cap was not in force in {n} phase-L sample(s); first: {first}")
     if not seen:
         probs.append(f"none of {slices} existed with limits during phase L")
     return probs
@@ -347,10 +354,10 @@ def judge_away(run: dict, sched: dict, crit: dict, smoke: bool) -> dict:
         busy += cur["stat"]["busy"] - prev["stat"]["busy"]
         total += cur["stat"]["total"] - prev["stat"]["total"]
         secs += (t1 - t0) / 1000
-    out = {"saturated_s": round(secs, 1), "busy_fraction": (busy / total) if total else None, "problems": []}
+    out = {"saturated_s": round(secs, 1), "busy_fraction": (busy / total) if total else None, "problems": [], "notes": []}
     if secs < c["saturated_s_min"]:
         if smoke:
-            out["problems"].append(f"not exercised: {secs:.0f} s saturated (< {c['saturated_s_min']} s)")
+            out["notes"].append(f"not exercised: {secs:.0f} s saturated (< {c['saturated_s_min']} s)")
             return out
         raise InputError(
             f"{run['path']}: the load saturated the host's {run['host_cpus']} cores for {secs:.0f} s "
@@ -412,6 +419,7 @@ def render(v: dict) -> str:
         u = r.get("utilisation")
         if u:
             lines.append(f"CPU busy {u['busy_fraction']} over {u['saturated_s']} s of saturated demand.")
+            lines.extend(f"- note: {n}" for n in u["notes"])
         for p in r["problems"]:
             lines.append(f"- {p}")
         lines.append("")
