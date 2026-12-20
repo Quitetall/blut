@@ -45,7 +45,8 @@ METRICS_SCHEMA = "blut.bakeoff-metrics/v1"
 VERDICT_SCHEMA = "blut.bakeoff-verdict/v1"
 BETTER, WORSE, SAME = "BETTER", "WORSE", "NO DIFFERENCE"
 CRITERIA = ("correctness", "throughput", "responsiveness", "resource_safety", "fairness", "supersede", "limits", "overhead")
-TOP_KEYS = {"schema", "min_reps", "strict_win", "correctness", "supersede", "limits", "overhead", "metric"}
+# [participation] is participation.py's (PT-PROOF); verdict.py does not read it.
+TOP_KEYS = {"schema", "min_reps", "strict_win", "correctness", "supersede", "limits", "overhead", "metric", "participation"}
 SECTION_KEYS = {
     "correctness": {"same_exit", "same_tests"},
     "supersede": {"required"},

@@ -14,9 +14,15 @@
 # ~/.local/state or the user's systemd configuration is written. The only
 # units it starts are its own transient ones (blut-bakeoff-*), and the jobs'.
 #
-# Exit codes: 0 the verdict is BETTER; 1 WORSE or NO DIFFERENCE; 2 usage,
-# missing --yes, or an incomplete run; 3 the host is not quiet or short of
-# disk. A --smoke run exits 0 when the plumbing worked; it is never a verdict.
+# A participation schedule (one with a `profile`, docs/BAKEOFF.md
+# "Participation") runs arm B only, forces blut's presence to the profile in
+# scratch state, ticks presence every 10 s as the installed timer would, may
+# add the frame-time probe, and is judged by participation.py instead.
+#
+# Exit codes: 0 the verdict is BETTER (participation: PASS); 1 WORSE or NO
+# DIFFERENCE (FAIL); 2 usage, missing --yes, or an incomplete run; 3 the host
+# is not quiet or short of disk. A --smoke run exits 0 when the plumbing
+# worked; it is never a verdict.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -26,7 +32,7 @@ SYSTEMCTL=${BLUT_BAKEOFF_SYSTEMCTL:-systemctl}
 PY=${BLUT_BAKEOFF_PYTHON:-python3}
 
 usage() {
-  sed -n '3,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '3,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
 
 Usage: run.sh --schedule FILE --out DIR --blut PATH --yes [options]
@@ -94,15 +100,28 @@ id=${id:-$(date -u +%Y%m%dT%H%M%SZ)}
 [[ "$id" =~ ^[A-Za-z0-9]+$ ]] || { say "--id must be letters and digits (it names units)"; exit 2; }
 work=/tmp/blut-bakeoff-$id
 
-# arms ORDER REP: the two arms of one repetition, in order.
+# The schedule's run-level settings: sched_arms, sched_profile,
+# sched_broker_extra, sched_frametime_hz, sched_frametime_work, sched_window_s.
+info=$("$PY" "$here/bakeoff.py" info --jobs "$jobs" --schedule "$schedule") || exit 2
+eval "$info"
+
+# arms ORDER REP: the arms of one repetition, in order (only the schedule's).
 arms() {
-  if [ "$1" = ABAB ] || [ $(($2 % 2)) = 1 ]; then echo "W B"; else echo "B W"; fi
+  local both a out=""
+  if [ "$1" = ABAB ] || [ $(($2 % 2)) = 1 ]; then both="W B"; else both="B W"; fi
+  for a in $both; do
+    case " $sched_arms " in *" $a "*) out="${out:+$out }$a" ;; esac
+  done
+  echo "$out"
 }
+case " $sched_arms " in *" W "*) ;; *) warm=0 ;; esac
 
 if [ "$dry_run" = 1 ]; then
   echo "Bake-off $id: schedule $schedule, $reps repetition(s), order $order$([ "$smoke" = 1 ] && echo ', SMOKE')"
   for r in $(seq 1 "$reps"); do echo "  repetition $r: arms $(arms "$order" "$r")"; done
   echo "  each run: phase A idle ${idle_secs}s, phase L the schedule; probe, sampler and /mnt/4tb write-latency units"
+  [ -n "$sched_frametime_hz" ] && echo "  plus the frame-time probe at ${sched_frametime_hz} Hz in app.slice"
+  [ -n "$sched_profile" ] && echo "  arm B: presence forced to '$sched_profile' (blut host presence set, scratch state), a presence tick every 10s; judged by participation.py"
   [ "$warm" = 1 ] && echo "  warm-up: one unrecorded pass through arm W first"
   "$PY" "$here/bakeoff.py" plan --jobs "$jobs" --schedule "$schedule" --work "$work"
   exit $?
@@ -170,7 +189,8 @@ one_run() {
   local envs=() replay_args=() sample_extra=(--queue-every 0)
   if [ "$arm" = B ]; then
     cp "$here/broker.candidate.toml" "$state/broker.toml"
-    cp "$here/broker.candidate.toml" "$rd/broker.toml"
+    [ -z "$sched_broker_extra" ] || cat "$sched_broker_extra" >>"$state/broker.toml"
+    cp "$state/broker.toml" "$rd/broker.toml"
     envs=("--setenv=BLUT_BROKER_CONFIG=$state/broker.toml" "--setenv=BLUT_ADMISSION_DIR=$state/admission"
       "--setenv=XDG_STATE_HOME=$state/xdg/state" "--setenv=XDG_CONFIG_HOME=$state/xdg/config")
     replay_args=(--blut "$blut")
@@ -198,8 +218,45 @@ one_run() {
   "$SYSTEMD_RUN" --user --quiet --collect --unit="$wlat_unit" --slice=background.slice "--setenv=PATH=$PATH" \
     -- "$PY" "$here/bakeoff.py" wlat --dir "$wlat_dir" --out "$rd/wlat.jsonl"
   units+=("$wlat_unit")
+  if [ -n "$sched_frametime_hz" ]; then
+    local ft_unit=app-blut-bakeoff-frametime-$unit_tag.service
+    "$SYSTEMD_RUN" --user --quiet --collect --unit="$ft_unit" --slice=app.slice "--setenv=PATH=$PATH" \
+      -- "$PY" "$resp/frametime.py" run --hz "$sched_frametime_hz" --work-fraction "$sched_frametime_work" \
+      --id "$unit_tag" --out "$rd/frametime.jsonl"
+    units+=("$ft_unit")
+  fi
+  if [ -n "$sched_profile" ] && [ "$arm" = B ]; then
+    # Scratch state only: the override and presence.json land in the run's
+    # BLUT_ADMISSION_DIR. The override outlives the run's window and is
+    # cleared after phase L.
+    # The same scratch state the replayed jobs get (bakeoff.py STATE_ENV), so
+    # the tick sees their jobs.
+    local bstate=("BLUT_BROKER_CONFIG=$state/broker.toml" "BLUT_ADMISSION_DIR=$state/admission"
+      "BLUT_EXP_STATE_DIR=$state/exp" "BLUT_REGISTRY_DB=$state/registry.db"
+      "LAMU_TRAIN_DATA_DIR=$state/lamu/data" "LAMU_TRAIN_JOBS_DIR=$state/lamu/jobs"
+      "XDG_CONFIG_HOME=$state/xdg/config" "XDG_DATA_HOME=$state/xdg/data"
+      "XDG_STATE_HOME=$state/xdg/state" "XDG_CACHE_HOME=$state/xdg/cache")
+    local hold=$(( sched_window_s + idle_secs + 600 ))
+    [ "$hold" -le 86400 ] || hold=86400
+    if ! env "${bstate[@]}" "$blut" host presence set "$sched_profile" --for "${hold}s" --reason "bakeoff $unit_tag" >&2; then
+      if [ "$smoke" = 1 ]; then
+        say "$tag: could not force presence to '$sched_profile' (SMOKE: carrying on; participation.py will say so)"
+      else
+        say "$tag: could not force presence to '$sched_profile'; the run is incomplete"
+        exit 2
+      fi
+    fi
+    local tick_unit=blut-bakeoff-tick-$unit_tag.service
+    "$SYSTEMD_RUN" --user --quiet --collect --unit="$tick_unit" --slice=background.slice "--setenv=PATH=$PATH" \
+      "${bstate[@]/#/--setenv=}" -- bash -c 'while :; do "$0" queue tick >/dev/null 2>&1; sleep 10; done' "$blut"
+    units+=("$tick_unit")
+  fi
   for _ in $(seq 1 120); do [ -s "$rd/probe.jsonl" ] && break; sleep 0.5; done
   [ -s "$rd/probe.jsonl" ] || { say "the probe printed nothing in 60s"; exit 2; }
+  if [ -n "$sched_frametime_hz" ]; then
+    for _ in $(seq 1 60); do [ -s "$rd/frametime.jsonl" ] && break; sleep 0.5; done
+    [ -s "$rd/frametime.jsonl" ] || { say "the frame-time probe printed nothing in 30s"; exit 2; }
+  fi
 
   say "$tag: phase A (idle, ${idle_secs}s)"
   local a0 a1 l0 l1 rc=0
@@ -219,6 +276,9 @@ one_run() {
   phase L present "$l0" "$l1"
   sleep 3
   stop_units
+  if [ -n "$sched_profile" ] && [ "$arm" = B ]; then
+    env "${bstate[@]}" "$blut" host presence clear >/dev/null 2>&1 || true
+  fi
   if [ "$rc" = 2 ]; then say "$tag: the replay did not finish; the bake-off is incomplete"; exit 2; fi
   set +e
   "$PY" "$resp/report.py" --run "$rd" >/dev/null
@@ -252,8 +312,13 @@ rm -rf "$work"
 smoke_flag=()
 [ "$smoke" = 1 ] && smoke_flag=(--smoke)
 set +e
-"$PY" "$here/verdict.py" --criteria "$here/criteria.toml" --wrappers "${wdirs[@]}" --blut "${bdirs[@]}" \
-  --out "$out/verdict.json" "${smoke_flag[@]}" | tee "$out/verdict.md"
+if [ -n "$sched_profile" ]; then
+  "$PY" "$here/participation.py" --criteria "$here/criteria.toml" --schedule "$schedule" --jobs "$jobs" \
+    --runs "${bdirs[@]}" --out "$out/verdict.json" "${smoke_flag[@]}" | tee "$out/verdict.md"
+else
+  "$PY" "$here/verdict.py" --criteria "$here/criteria.toml" --wrappers "${wdirs[@]}" --blut "${bdirs[@]}" \
+    --out "$out/verdict.json" "${smoke_flag[@]}" | tee "$out/verdict.md"
+fi
 vrc=${PIPESTATUS[0]}
 set -e
 [ -f "$out/verdict.json" ] && sha256sum "$out/verdict.json" | tee "$out/verdict.json.sha256" >&2
