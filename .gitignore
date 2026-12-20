@@ -15,3 +15,7 @@
 
 # mdBook build artifact (ADR 0083 M6)
 /book
+
+# Python bytecode
+__pycache__/
+*.pyc

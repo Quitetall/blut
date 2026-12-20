@@ -77,14 +77,14 @@ scripts/bakeoff/run.sh --schedule scripts/bakeoff/schedule-ci4.toml --dry-run
 
 # The plumbing check: one job per arm, no quiet-host preflight, marked SMOKE.
 scripts/bakeoff/run.sh --schedule scripts/bakeoff/schedule-smoke.toml --smoke \
-  --blut "$PWD/target/release/blut" --out /tmp/blut-bakeoff-smoke --yes
+  --blut "$PWD/target/release/examples/blut_cli" --out /tmp/blut-bakeoff-smoke --yes
 
 # The recorded run (a quiet host; about 2 hours for ci4).
 d=/mnt/4tb/artifacts/BLUT/keep/bakeoff/$(date -u +%F)
 scripts/bakeoff/run.sh --schedule scripts/bakeoff/schedule-ci4.toml \
-  --blut "$PWD/target/release/blut" --reps 2 --out "$d/ci4" --yes
+  --blut "$PWD/target/release/examples/blut_cli" --reps 2 --out "$d/ci4" --yes
 scripts/bakeoff/run.sh --schedule scripts/bakeoff/schedule-trace13.toml \
-  --blut "$PWD/target/release/blut" --reps 2 --out "$d/trace13" --yes
+  --blut "$PWD/target/release/examples/blut_cli" --reps 2 --out "$d/trace13" --yes
 ```
 
 `run.sh` refuses (exit 3) when `/mnt/4tb` has under 200 GB free or `/` under
