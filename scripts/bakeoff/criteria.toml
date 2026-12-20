@@ -255,3 +255,35 @@ busy_fraction_min = 0.90
 saturated_s_min = 60
 # Seconds skipped at the start of each saturated span (process start-up).
 ramp_s = 10
+
+# Two nodes (PT-PROOF2, docs/BAKEOFF.md "Two nodes"): read by cluster.py for
+# the schedules with [cluster], which run arm B (the trace on the first node
+# alone, under its profile) against arm C (the same trace spread over every
+# node, each under its own profile). Never read by verdict.py. Fixed before
+# any recorded run, like everything above.
+[cluster]
+# A recorded verdict needs at least this many repetitions of each arm.
+min_reps = 2
+# Correctness: every job ends with the same exit status in every repetition
+# of both arms. One difference makes the verdict WORSE.
+same_exit = true
+# Arm C must have run work on at least this many nodes, or the cluster was
+# not used and the verdict is at most NO DIFFERENCE. Under `split`, a job
+# that ran anywhere but the node it was pinned to is WORSE.
+nodes_used_min = 2
+# makespan_s, completion_p50_s and completion_p95_s (lower is better), each
+# the median over an arm's repetitions. BETTER when arm C's is lower by more
+# than the spread (the larger of the two arms' ranges) and floor_s; WORSE
+# when higher by more than the spread, floor_s and tolerance times arm B's.
+floor_s = 5.0
+tolerance = 0.10
+# Per job: a job is slower under arm C when its median completion (submit to
+# exit) exceeds arm B's by more than per_job_floor_s and per_job_tolerance
+# times arm B's. More than per_job_slower_max slower jobs is WORSE: a spread
+# that shortens the makespan by starving one job is not better.
+per_job_tolerance = 0.25
+per_job_floor_s = 10.0
+per_job_slower_max = 0
+# BETTER overall needs correctness, no WORSE, the cluster used, and a BETTER
+# on at least one of these.
+strict_win = ["makespan_s", "completion_p95_s"]

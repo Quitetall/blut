@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Two nodes (PT-PROOF2, docs/BAKEOFF.md "Two nodes"): trace13's CI load on
+# the desktop alone under `present` (arm B), against the same load spread
+# over the desktop (`present`) and a second node (`away`, no cap) (arm C).
+# Judged by cluster.py: makespan and per-job completion.
+#
+# The second node is a loopback scratch node on this host until the owner
+# picks a second machine (docs/PARTICIPATION.md section 5). A loopback node
+# shares this host's CPU and memory, so its run proves the plumbing and the
+# profiles, never the speed-up: it is not cited as evidence.
+schema = "blut.bakeoff-schedule/v1"
+name = "cluster"
+description = "trace-ci13.jsonl at half time scale, one node against two"
+kind = "trace"
+trace = "../responsiveness/trace-ci13.jsonl"
+time_scale = 0.5
+window = "60m"
+arms = ["B", "C"]
+broker_extra = "broker.participation.toml"
+
+[cluster]
+placement = "split"
+
+[[cluster.node]]
+name = "desk"
+profile = "present"
+
+[[cluster.node]]
+name = "spare"
+profile = "away"

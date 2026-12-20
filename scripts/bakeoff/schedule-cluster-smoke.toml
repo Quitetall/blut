@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The two-node plumbing check (docs/BAKEOFF.md "Two nodes"): the two small
+# participation smoke jobs, on `desk` alone (arm B) and split over `desk`
+# and a loopback node `spare` (arm C), each node under its own profile. Run
+# with --smoke; it is never cited as the verdict.
+schema = "blut.bakeoff-schedule/v1"
+name = "cluster-smoke"
+description = "two small trace jobs, one node against two loopback nodes"
+kind = "trace"
+trace = "trace-participation-smoke.jsonl"
+time_scale = 1.0
+window = "10m"
+arms = ["B", "C"]
+broker_extra = "broker.participation.toml"
+
+[cluster]
+placement = "split"
+
+[[cluster.node]]
+name = "desk"
+profile = "present"
+
+[[cluster.node]]
+name = "spare"
+profile = "away"
