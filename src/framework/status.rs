@@ -223,6 +223,12 @@ pub enum StageEvent {
         target: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        /// The node identity of the machine it runs on (`blut node`), when
+        /// the placement knows it: a mesh peer's advert names it, so the
+        /// submitter's history learns per node from remote runs (PT-EST).
+        /// Absent from older records.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
     },
 }
 

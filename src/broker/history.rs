@@ -25,7 +25,9 @@
 //!
 //! Per node (P8, docs/PARTICIPATION.md): a sample of a node that ran here
 //! records this machine's identity (`broker::node_identity`) in `node`; a
-//! node placed on another host keeps only its `host`. A key with a node
+//! node placed on a mesh peer records the peer's identity from the
+//! `stage_placed` line (its advert names it); a node placed on another host
+//! without one keeps only its `host`. A key with a node
 //! ([`EstimateKey::with_node`]) estimates from that node's own samples, and
 //! when it has too few, from every node's samples scaled by the calibrated
 //! speeds in [`SPEEDS_FILE`] (`blut node calibrate`). Samples written before
@@ -863,7 +865,11 @@ fn job_samples(
         if let Some(host) = seen.host.as_ref().or(launch.host.as_ref()) {
             sample = sample.with_host(host);
         }
-        if seen.host.is_none()
+        // A placement that names the node (a mesh peer's advert) is that
+        // node's run; one on another host without it keeps only the host.
+        if let Some(node) = &seen.node {
+            sample = sample.with_node(node);
+        } else if seen.host.is_none()
             && let Some(node) = local_node
         {
             sample = sample.with_node(node);
@@ -1301,6 +1307,50 @@ mod tests {
         let mine = detail(&samples, "host-me", &ctx);
         assert_eq!(mine.basis, Some(EstimateBasis::Node));
         assert_eq!(mine.estimate, Estimate::known(3, 1, 1, None));
+    }
+
+    /// A one-node done job whose status log carries `placed`, a
+    /// `stage_placed` line (or none).
+    fn placed_job(placed: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = serde_json::json!({
+            "name": "run",
+            "nodes": [{"idx": 0, "stage_name": "fit", "args_summary": "", "label": "fit"}],
+            "edges": [],
+        });
+        std::fs::write(dir.path().join("plan.json"), plan.to_string()).unwrap();
+        let mut lines = vec![line("stage_begin", 0, r#","at_ms":1000"#)];
+        lines.extend(placed.map(|extra| line("stage_placed", 0, extra)));
+        lines.push(line("stage_end", 0, r#","at_ms":4000"#));
+        std::fs::write(dir.path().join("status.jsonl"), lines.join("\n") + "\n").unwrap();
+        dir
+    }
+
+    /// A stage a mesh peer ran is that peer's sample (PT-EST learns per node
+    /// from remote runs); an SSH placement without a node keeps its host; a
+    /// local run and a `stage_placed` from before the node field keep
+    /// working as before.
+    #[test]
+    fn a_placement_that_names_the_node_attributes_the_sample_to_it() {
+        let one = |placed: Option<&str>| {
+            let job = placed_job(placed);
+            let mut samples = job_samples(job.path(), "j", Some("node-local")).unwrap();
+            assert_eq!(samples.len(), 1);
+            samples.remove(0)
+        };
+        let mesh = one(Some(r#","target":"p2p","host":"desk","node":"node-desk""#));
+        assert_eq!(mesh.node.as_deref(), Some("node-desk"), "{mesh:?}");
+        assert_eq!(mesh.host.as_deref(), Some("desk"));
+        assert_eq!(mesh.elapsed_ms, 3000);
+        let ctx = NodeContext::new().with_local("node-local", "box");
+        assert_eq!(ctx.origin(&mesh), Some("node-desk"));
+
+        let ssh = one(Some(r#","target":"ssh","host":"worker-7""#));
+        assert_eq!(ssh.node, None, "an old-style placement names no node");
+        assert_eq!(ctx.origin(&ssh), Some("worker-7"));
+
+        let local = one(None);
+        assert_eq!(local.node.as_deref(), Some("node-local"));
     }
 
     #[test]

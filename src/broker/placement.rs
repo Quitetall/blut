@@ -18,11 +18,14 @@
 //!   host that admits it now; else on this host, where it waits in the local
 //!   queue. Auto never holds a node for a remote host. With run history of
 //!   the node's workload (PARTICIPATION.md P8, PT-PLACE), auto instead asks
-//!   every host whose estimated finish is earlier than this host's (every
-//!   host, when this host would not start it now), and among this host and
-//!   the hosts that admit the node now it picks the earliest estimated finish
-//!   ([`cluster_place::choose`]), this host first on a tie. Each host is
-//!   still admitted by its own `broker.toml` (P4);
+//!   every host that could win over this host: an earlier estimated finish,
+//!   or a tie while this host already runs work (every host, when this host
+//!   would not start it now). Among this host and the hosts that admit the
+//!   node now it picks the earliest estimated finish
+//!   ([`cluster_place::choose`]); on a tie, the one whose admission runs the
+//!   fewest nodes now (this host's ledger, an SSH host's probe answer), then
+//!   this host. Concurrent work therefore spreads over equal hosts. Each
+//!   host is still admitted by its own `broker.toml` (P4);
 //! - `p2p`: through the p2p execution adapter (`--features p2p`), as nodes
 //!   without `launch` already may be; a node that no peer can take fails.
 //!
@@ -123,6 +126,32 @@ impl HostProbe for RemoteExecutor {
 pub(crate) trait LocalProbe: Send + Sync {
     /// True when the node would be admitted here at once.
     async fn admits_now(&self) -> bool;
+
+    /// How many nodes this host's admission runs now (its live leases),
+    /// when it keeps a ledger: auto's ranking counts them so concurrent work
+    /// spreads over tied hosts.
+    async fn running(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// The live top-level leases of this host's ledger: the nodes its admission
+/// runs now, from every process. `None` when the ledger cannot be read.
+/// `node-exec --probe` reports the same count for its host
+/// ([`ProbeVerdict::Admit`]), so auto ranks this host and the SSH hosts by
+/// one measure.
+pub(crate) fn leases_here() -> Option<u32> {
+    let entries = crate::broker::ledger::queue_entries().ok()?;
+    let host = crate::host_identity::hostname();
+    let n = entries
+        .iter()
+        .filter(|e| {
+            e.state == blut_types::queue::QueueEntryState::Leased
+                && e.parent.is_none()
+                && e.host.as_deref().is_none_or(|h| h == host)
+        })
+        .count();
+    Some(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 /// The check that decides whether a node's whole local admission is free.
@@ -164,6 +193,14 @@ impl LocalProbe for LocalAdmission {
         })
         .await
         .unwrap_or(false)
+    }
+
+    async fn running(&self) -> Option<u32> {
+        self.host.as_ref()?;
+        tokio::task::spawn_blocking(leases_here)
+            .await
+            .ok()
+            .flatten()
     }
 }
 
@@ -218,10 +255,20 @@ impl AutoRanking {
             .map_or_else(|| NodeView::new(name), |(_, view)| view.clone())
     }
 
-    fn finish_ms(&self, view: &NodeView) -> Option<u64> {
-        let choice =
-            cluster_place::choose(&self.work, std::slice::from_ref(view), &Default::default());
-        choice.ranked.first().map(|scored| scored.finish_ms)
+    /// Whether `host` (counted as running nothing, as before it is asked)
+    /// would be chosen over `local`.
+    fn could_win(&self, local: &NodeView, host: &NodeView) -> bool {
+        let pair = [local.clone(), host.clone()];
+        cluster_place::choose(&self.work, &pair, &Default::default()).chosen_index == Some(1)
+    }
+}
+
+/// Count `running` nodes on `view`: they occupy its slots and stand as the
+/// tasks in flight there, which break ties ([`place_auto_ranked`]).
+fn occupied(view: &mut NodeView, running: Option<u32>) {
+    if let Some(n) = running {
+        view.running = view.running.max(n);
+        view.in_flight = view.in_flight.max(n);
     }
 }
 
@@ -241,34 +288,42 @@ pub(crate) async fn place(
 
 /// `auto` by estimated finish (PT-PLACE): among this host (when it would
 /// start the node now) and the hosts that admit it now, the earliest
-/// estimated finish. A host is asked only when it could finish earlier than
-/// this host. Nothing admits: this host, where the node waits.
+/// estimated finish. A host is asked only when it could win over this host:
+/// it finishes earlier, or it ties and this host already runs work. Nothing
+/// admits: this host, where the node waits.
+///
+/// Headroom: each candidate counts the nodes its own admission runs now,
+/// this host from its ledger (`local_running`) and an SSH host from its
+/// probe's answer (`ProbeVerdict::Admit::running`, the same count of its
+/// ledger). The count stands as the tasks in flight there, so among tied
+/// hosts the one running fewer wins and concurrent work spreads
+/// (PARTICIPATION.md P8, `cluster_place` "Ties"). A host that does not say
+/// counts as running nothing.
 async fn place_auto_ranked(
     ranking: &AutoRanking,
     hosts: &[(String, SshTarget)],
     probe: &dyn HostProbe,
     local_admits: bool,
+    local_running: Option<u32>,
     request: &ProbeRequest,
 ) -> Decision {
-    let local_finish = local_admits
-        .then(|| ranking.finish_ms(&ranking.local))
-        .flatten();
+    let mut local = ranking.local.clone();
+    occupied(&mut local, local_running);
     let mut views = Vec::new();
     let mut targets: Vec<Option<(SshTarget, Option<NodeResources>)>> = Vec::new();
     if local_admits {
-        views.push(ranking.local.clone());
+        views.push(local.clone());
         targets.push(None);
     }
     for (name, target) in hosts {
-        let view = ranking.host(name);
-        if let (Some(here), Some(there)) = (local_finish, ranking.finish_ms(&view))
-            && there >= here
-        {
-            tracing::debug!(host = %name, "auto placement: not asked, it would not finish earlier");
+        let mut view = ranking.host(name);
+        if local_admits && !ranking.could_win(&local, &view) {
+            tracing::debug!(host = %name, "auto placement: not asked, it would not win over this host");
             continue;
         }
         match ask(probe, name, target, request).await {
-            Answer::Admit(grant) => {
+            Answer::Admit(grant, running) => {
+                occupied(&mut view, running);
                 views.push(view);
                 targets.push(Some((target.clone(), grant)));
             }
@@ -320,7 +375,7 @@ pub(crate) async fn place_ranked(
             let mut refusals = Vec::new();
             for (name, target) in candidates {
                 match ask(probe, name, target, &request).await {
-                    Answer::Admit(grant) => {
+                    Answer::Admit(grant, _) => {
                         return Decision::Placed(Placement::Ssh(target.clone()), grant);
                     }
                     Answer::Hold(reasons) => holds.extend(reasons),
@@ -335,11 +390,19 @@ pub(crate) async fn place_ranked(
         }
         NodeLaunch::Auto => {
             if let Some(ranking) = ranking.filter(|r| r.has_estimates()) {
-                let local_admits = match local {
-                    Some(local) => local.admits_now().await,
-                    None => false,
+                let (local_admits, local_running) = match local {
+                    Some(local) => (local.admits_now().await, local.running().await),
+                    None => (false, None),
                 };
-                return place_auto_ranked(ranking, hosts, probe, local_admits, &request).await;
+                return place_auto_ranked(
+                    ranking,
+                    hosts,
+                    probe,
+                    local_admits,
+                    local_running,
+                    &request,
+                )
+                .await;
             }
             if let Some(local) = local
                 && local.admits_now().await
@@ -348,7 +411,7 @@ pub(crate) async fn place_ranked(
             }
             for (name, target) in hosts {
                 match ask(probe, name, target, &request).await {
-                    Answer::Admit(grant) => {
+                    Answer::Admit(grant, _) => {
                         return Decision::Placed(Placement::Ssh(target.clone()), grant);
                     }
                     Answer::Hold(_) | Answer::Refuse(_) => {
@@ -378,7 +441,8 @@ fn unknown_host(name: &str, hosts: &[(String, SshTarget)]) -> String {
 
 /// One host's answer, as placement reads it.
 enum Answer {
-    Admit(Option<NodeResources>),
+    /// The grant, and how many nodes the host runs now when it says.
+    Admit(Option<NodeResources>, Option<u32>),
     Hold(Vec<HoldReason>),
     Refuse(String),
 }
@@ -393,7 +457,7 @@ async fn ask(
     request: &ProbeRequest,
 ) -> Answer {
     match probe.probe(target, request).await {
-        Ok(ProbeVerdict::Admit { grant }) => Answer::Admit(grant),
+        Ok(ProbeVerdict::Admit { grant, running }) => Answer::Admit(grant, running),
         Ok(ProbeVerdict::Hold { hold }) if hold.is_empty() => Answer::Hold(vec![
             HoldReason::new("host", HoldKind::Host)
                 .with_resource("host")
@@ -711,6 +775,7 @@ fn emit_placed(wait: &HoldWait<'_>, host: Option<&str>) {
         stage_name: wait.stage_name.to_string(),
         target: if host.is_some() { "ssh" } else { "local" }.to_string(),
         host: host.map(str::to_string),
+        node: None,
     });
 }
 

@@ -59,7 +59,8 @@ use crate::framework::execution::{
 };
 #[cfg(feature = "p2p")]
 use crate::framework::execution::{
-    ExecutionFailure, ExecutionFailureKind, ExecutionResult, drive_execution,
+    ExecutionFailure, ExecutionFailureKind, ExecutionPlacement, ExecutionResult,
+    drive_execution_placed,
 };
 use crate::framework::plan::{CompiledPlan, NodeId};
 use crate::framework::resource::Resource;
@@ -4109,13 +4110,27 @@ async fn run_node_with_admission(
                 .execution_adapter
                 .as_ref()
                 .expect("remote request requires execution adapter");
-            let result = drive_execution(
+            // Where the adapter placed it (a mesh peer names its host and
+            // node), so the history attributes the run to that node (PT-EST).
+            let placed_status = env.status.clone();
+            let placed_stage = stage_name.clone();
+            let mut on_placed = move |p: &ExecutionPlacement| {
+                placed_status.emit(StageEvent::StagePlaced {
+                    node_idx: idx,
+                    stage_name: placed_stage.clone(),
+                    target: p.target.clone(),
+                    host: p.host.clone(),
+                    node: p.node.clone(),
+                });
+            };
+            let result = drive_execution_placed(
                 adapter.as_ref(),
                 request,
                 &stage_cancel,
                 task.stage.clone(),
                 &tmp_stage_dir,
                 std::time::Duration::from_millis(100),
+                &mut on_placed,
             )
             .await;
             Some(match result {

@@ -370,3 +370,47 @@ fn a_freeze_batch_profile_freezes_while_in_force_and_thaws_when_it_ends() {
     assert!(thaws.iter().all(|t| t["reason"] == "trigger_ended"));
     drop(leases);
 }
+
+/// Preemption follows the profile in force, the same one the caps follow
+/// (PT-CAP, PT-GAME, PT-GPU): an override wins over a trigger, and a
+/// trigger whose profile takes the GPU preempts a preemptible GPU lease.
+#[test]
+fn preemption_follows_the_profile_the_caps_follow() {
+    let mut sb = sandbox(
+        "[queue]\nlegacy_gpu_lock = false\ncapacity = { cpu = 8, ram = \"16G\", gpu = 1 }\n\n\
+         [presence]\ntick_secs = 1\nconfirm_ticks = 1\n\n\
+         [presence.profiles.game]\nclasses = [\"batch\"]\ngpu = false\n\n\
+         [[presence.triggers]]\nsource = \"gamemode\"\nprofile = \"game\"\n",
+    );
+    sb.set("BLUT_GPU_INVENTORY", Some("1".into()));
+    set_source(&sb, "gamemode", Some("0"));
+    let ledger = sb.ledger();
+    let q = harness::query("g1", QueueClass::Batch, "cpu=1,gpu=1", false)
+        .with_meta(blut_types::sched::TicketMeta::new().with_preemptible(true));
+    let lease = harness::admit(&ledger, &q);
+    tick();
+    assert!(
+        sb.events("presence_preempt").is_empty(),
+        "nothing takes the GPU"
+    );
+
+    // The game is on, but an away override is in force: it ends the
+    // trigger's say over the caps, and so over the GPU.
+    blut(&["host", "presence", "set", "away", "--for", "5m"]).unwrap();
+    set_source(&sb, "gamemode", Some("1"));
+    tick();
+    assert!(
+        sb.events("presence_preempt").is_empty(),
+        "the override wins over the trigger: {:?}",
+        sb.events("presence_preempt")
+    );
+
+    // Without the override the trigger's profile is in force and takes it.
+    blut(&["host", "presence", "clear"]).unwrap();
+    tick();
+    let preempts = sb.events("presence_preempt");
+    assert_eq!(preempts.len(), 1, "{preempts:?}");
+    assert_eq!(preempts[0]["job_id"], "g1", "{preempts:?}");
+    assert_eq!(preempts[0]["profile"], "game", "{preempts:?}");
+    drop(lease);
+}

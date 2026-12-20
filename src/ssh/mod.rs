@@ -148,14 +148,20 @@ where
 /// dropped at once.
 fn probe_verdict(admission: Option<&dyn HostAdmission>, request: &ProbeRequest) -> ProbeVerdict {
     let Some(admission) = admission else {
-        return ProbeVerdict::Admit { grant: None };
+        return ProbeVerdict::Admit {
+            grant: None,
+            running: None,
+        };
     };
+    // Counted before the probe's own lease exists.
+    let running = crate::broker::placement::leases_here();
     let query = AdmissionQuery::new(PROBE_JOB_ID, 0, "probe")
         .with_needs(request.needs.clone())
         .with_class(request.class);
     let verdict = match admission.try_admit(&query, &[]) {
         HostVerdict::Admit(lease) => ProbeVerdict::Admit {
             grant: lease.grant.clone(),
+            running,
         },
         HostVerdict::Hold(hold) => ProbeVerdict::Hold { hold },
         HostVerdict::Refuse(message) | HostVerdict::Cancel(message) => {
@@ -1134,7 +1140,13 @@ mod tests {
             .probe(&target(), &request)
             .await
             .unwrap();
-        assert_eq!(verdict, ProbeVerdict::Admit { grant: None });
+        assert_eq!(
+            verdict,
+            ProbeVerdict::Admit {
+                grant: None,
+                running: None
+            }
+        );
 
         let layer = Scripted::holding(usize::MAX);
         let held = LoopbackTransport::new(registry(), sandbox.cfg(Some(layer.clone())));

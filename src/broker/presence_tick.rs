@@ -533,10 +533,7 @@ pub(crate) fn tick(
         preempt_pass(
             &dir,
             pcfg,
-            (
-                record.state,
-                record.trigger.as_ref().map(|t| t.profile.as_str()),
-            ),
+            (in_force, trigger.as_deref()),
             now,
             true,
             &mut report,
@@ -613,10 +610,7 @@ pub(crate) fn tick(
     preempt_pass(
         &dir,
         pcfg,
-        (
-            record.state,
-            record.trigger.as_ref().map(|t| t.profile.as_str()),
-        ),
+        (in_force, trigger.as_deref()),
         now,
         false,
         &mut report,
@@ -626,23 +620,19 @@ pub(crate) fn tick(
 
 /// Ask the preemptible GPU nodes the profile in force takes the GPU from to
 /// checkpoint and exit (PT-GPU, [`super::preempt`]), and drop requests whose
-/// node no longer holds a lease. The profile is the effective one: a valid
-/// override wins over `tick_state`, as in admission.
+/// node no longer holds a lease. `(state, trigger)` is what
+/// [`presence::in_force`] gave this tick, the same pair the participation
+/// caps follow (PT-CAP): a valid override wins over the state and ends any
+/// trigger's say, else an active trigger's profile (PT-GAME) is in force.
 fn preempt_pass(
     dir: &Path,
     pcfg: &PresenceConfig,
-    (tick_state, tick_trigger): (PresenceState, Option<&str>),
+    (state, trigger): (PresenceState, Option<&str>),
     now: u64,
     dry_run: bool,
     report: &mut TickReport,
 ) {
     use super::preempt::{self, GpuLease, PreemptRequest};
-    let eff = presence::effective(dir, pcfg, now);
-    let (state, trigger) = if eff.source == blut_types::sched::PRESENCE_SOURCE_OVERRIDE {
-        (eff.state, None)
-    } else {
-        (tick_state, tick_trigger)
-    };
     let (name, profile) = pcfg.profile_for(state, trigger);
     let entries = match super::ledger::queue_entries() {
         Ok(entries) => entries,

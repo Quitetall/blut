@@ -179,7 +179,8 @@ missing file means no host admission. Unknown keys are an error.
 New `StageEvent` variants, all on the lossless lane: `stage_held` (holds),
 `stage_admitted` (waited_ms, grant), `stage_paused` (reason), `stage_resumed`
 (paused_ms), `stage_upstream_failed` (upstream_idx) and `stage_placed`
-(target, host). `stage_skipped` gains an optional `tier`. Every status line
+(target, host, and the machine's node identity when the placement knows
+it). `stage_skipped` gains an optional `tier`. Every status line
 the writer emits carries `at_ms` (unix milliseconds); a forwarded remote line
 keeps its own.
 
@@ -987,6 +988,16 @@ node now, it runs here. Otherwise the configured hosts are asked in name
 order, and the node goes to the first that admits it, or stays here when
 none does.
 
+With run history of the node's workload (PT-PLACE), `auto` picks the
+earliest estimated finish among this host and the hosts that admit the node
+now. On a tie, the machine whose admission runs the fewest nodes now wins:
+this host counts the live leases of its ledger, and an SSH host reports its
+own in the `node-exec --probe` answer (`running`). A host is asked only
+when it could win: an earlier finish, or a tie while this host already runs
+work. Concurrent work therefore spreads over equal hosts instead of all
+staying here. A host whose probe does not report the count (an older blut,
+or no ledger) counts as running nothing.
+
 A node is placed on another host only when its data may leave this one. A
 node stays here under `auto`, and fails under `ssh:`, when its stage handles
 restricted data, its tenant is restricted, it is a training-I/O node, it is
@@ -996,7 +1007,10 @@ cannot be sent yet. The remote host checks restricted data again itself.
 
 The executor emits `stage_placed` with `target: "ssh"` and the host's
 configured name when a node goes to a host, and with `target: "local"` when
-`auto` keeps it here. A node without `launch` emits none, as before. The
+`auto` keeps it here. A stage the mesh adapter (`--launcher p2p`) runs on a
+peer emits `stage_placed` with `target: "p2p"`, the peer's host and its node
+identity from its advert, so the submitter's duration history records the
+run as that node's (PT-EST) rather than its own. A node without `launch` emits none, as before. The
 job's graph snapshot gives each placed node its `host`. An SSH-placed node
 takes no local lease:
 the remote host's `broker.toml` admits it and runs it in that host's slice

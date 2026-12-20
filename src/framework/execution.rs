@@ -539,6 +539,48 @@ pub enum LifecycleError {
 pub trait ExecutionHandle: Send + Sync {
     async fn snapshot(&self) -> Result<ExecutionSnapshot, ExecutionFailure>;
     async fn cancel(&self) -> Result<(), ExecutionFailure>;
+    /// Where the attempt was placed, once the adapter knows: the mesh
+    /// adapter names the peer's host and node identity from its advert, so
+    /// the submitter's history attributes the run to that node (PT-EST).
+    /// `None` by default and for adapters that do not place on other nodes.
+    fn placement(&self) -> Option<ExecutionPlacement> {
+        None
+    }
+}
+
+/// Where an adapter placed an attempt ([`ExecutionHandle::placement`]),
+/// recorded as `stage_placed` in the job's status log.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ExecutionPlacement {
+    /// The launch target, as `stage_placed` names it (`p2p`).
+    pub target: String,
+    /// The host it runs on, when known.
+    pub host: Option<String>,
+    /// That host's node identity (`blut node`), when known.
+    pub node: Option<String>,
+}
+
+impl ExecutionPlacement {
+    /// A placement on `target`, with nothing known about the host.
+    pub fn new(target: impl Into<String>) -> Self {
+        Self {
+            target: target.into(),
+            ..Self::default()
+        }
+    }
+
+    /// The host it runs on.
+    pub fn with_host(mut self, host: impl Into<String>) -> Self {
+        self.host = Some(host.into());
+        self
+    }
+
+    /// That host's node identity.
+    pub fn with_node(mut self, node: impl Into<String>) -> Self {
+        self.node = Some(node.into());
+        self
+    }
 }
 
 /// The only executor-facing seam for local/mesh/cloud placement variation.
@@ -736,6 +778,31 @@ pub async fn drive_execution(
     output_dir: &Path,
     poll_interval: Duration,
 ) -> ExecutionResult {
+    drive_execution_placed(
+        adapter,
+        request,
+        cancel,
+        stage,
+        output_dir,
+        poll_interval,
+        &mut |_| {},
+    )
+    .await
+}
+
+/// [`drive_execution`], calling `on_placed` each time the handle reports a
+/// new [`ExecutionPlacement`] (before the terminal result is returned, so a
+/// stage that ends between two polls still reports where it ran).
+pub async fn drive_execution_placed(
+    adapter: &dyn ExecutionAdapter,
+    request: ExecutionRequest,
+    cancel: &CancellationToken,
+    stage: Arc<dyn StageDyn>,
+    output_dir: &Path,
+    poll_interval: Duration,
+    on_placed: &mut (dyn FnMut(&ExecutionPlacement) + Send),
+) -> ExecutionResult {
+    let mut placed: Option<ExecutionPlacement> = None;
     let deadline = request.deadline;
     let expected_content_id = request.expected_content_id;
     let mut last_phase = ExecutionPhase::Preparing;
@@ -790,6 +857,12 @@ pub async fn drive_execution(
             }
         };
         last_phase = state.phase;
+        if let Some(placement) = handle.placement()
+            && placed.as_ref() != Some(&placement)
+        {
+            on_placed(&placement);
+            placed = Some(placement);
+        }
         if let Some(terminal) = state.terminal {
             return validate_terminal(
                 terminal,

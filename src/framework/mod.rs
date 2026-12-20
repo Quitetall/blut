@@ -85,9 +85,9 @@ pub use error_domain::{
 pub use execution::{
     Assignment, DEFAULT_REMOTE_TIMEOUT, DataClassification, EXECUTION_PROTOCOL_VERSION,
     ExecutionAdapter, ExecutionArtifact, ExecutionDeadline, ExecutionFailure, ExecutionFailureKind,
-    ExecutionHandle, ExecutionLifecycle, ExecutionMode, ExecutionPhase, ExecutionRequest,
-    ExecutionResources, ExecutionResult, ExecutionSnapshot, ExecutionTerminal, LifecycleError,
-    LocalExecutionAdapter, drive_execution,
+    ExecutionHandle, ExecutionLifecycle, ExecutionMode, ExecutionPhase, ExecutionPlacement,
+    ExecutionRequest, ExecutionResources, ExecutionResult, ExecutionSnapshot, ExecutionTerminal,
+    LifecycleError, LocalExecutionAdapter, drive_execution, drive_execution_placed,
 };
 pub use executor::{
     ExecCtx, FailurePolicy, ParallelExecutor, PlanResult, SequentialExecutor, execute_plan,

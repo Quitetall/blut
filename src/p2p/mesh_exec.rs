@@ -105,7 +105,7 @@ use crate::framework::cookbook::Catalog;
 use crate::framework::execution::{
     Assignment, EXECUTION_PROTOCOL_VERSION, ExecutionAdapter, ExecutionArtifact, ExecutionFailure,
     ExecutionFailureKind, ExecutionHandle, ExecutionLifecycle, ExecutionMode, ExecutionPhase,
-    ExecutionRequest, ExecutionSnapshot, ExecutionTerminal,
+    ExecutionPlacement, ExecutionRequest, ExecutionSnapshot, ExecutionTerminal,
 };
 use crate::framework::object_store::ObjectKey;
 use crate::framework::stage::{StageContext, StageDyn};
@@ -1289,6 +1289,9 @@ struct Candidate {
     /// The peer as cluster placement sees it, without this submitter's
     /// counts, which [`AdapterInner::reserve_best`] fills in.
     view: NodeView,
+    /// Where the stage runs when this peer takes it: the host and node
+    /// identity its advert names, for the submitter's history (PT-EST).
+    placement: ExecutionPlacement,
 }
 
 impl MeshExecutionAdapter {
@@ -1382,16 +1385,19 @@ impl ExecutionAdapter for MeshExecutionAdapter {
         }
         let lifecycle = ExecutionLifecycle::new(ExecutionMode::P2p);
         let cancel = CancellationToken::new();
+        let placement = Arc::new(parking_lot::Mutex::new(None));
         let task = tokio::spawn(run_dispatch(
             self.inner.clone(),
             request,
             lifecycle.clone(),
             cancel.clone(),
+            placement.clone(),
         ));
         Ok(Box::new(MeshHandle {
             lifecycle,
             cancel,
             task,
+            placement,
         }))
     }
 }
@@ -1400,6 +1406,8 @@ struct MeshHandle {
     lifecycle: ExecutionLifecycle,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+    /// The peer that took the stage, once one did.
+    placement: Arc<parking_lot::Mutex<Option<ExecutionPlacement>>>,
 }
 
 impl Drop for MeshHandle {
@@ -1416,6 +1424,10 @@ impl ExecutionHandle for MeshHandle {
         Ok(self.lifecycle.snapshot())
     }
 
+    fn placement(&self) -> Option<ExecutionPlacement> {
+        self.placement.lock().clone()
+    }
+
     async fn cancel(&self) -> Result<(), ExecutionFailure> {
         self.cancel.cancel();
         // Give the dispatch task the chance to put the cancel on the wire.
@@ -1430,6 +1442,26 @@ impl ExecutionHandle for MeshHandle {
             },
         );
         Ok(())
+    }
+}
+
+/// Where a stage runs when peer `id` takes it: target `p2p`, with the host
+/// and node identity of its advert. Without an advert (or with a withheld
+/// one) the host is the peer's short id, so the run is still not counted
+/// as this machine's.
+fn placement_of(
+    id: &PeerId,
+    advert: Option<&crate::p2p::cluster::NodeAdvert>,
+) -> ExecutionPlacement {
+    let advert = advert.filter(|a| !a.withheld);
+    let host = advert
+        .map(|a| a.host.clone())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| id.short());
+    let placement = ExecutionPlacement::new("p2p").with_host(host);
+    match advert.map(|a| a.node.as_str()).filter(|n| !n.is_empty()) {
+        Some(node) => placement.with_node(node),
+        None => placement,
     }
 }
 
@@ -1666,6 +1698,7 @@ impl AdapterInner {
                 continue;
             }
             let rank = (in_flight, dispatched, -((reputation * 1_000_000.0) as i64));
+            let placement = placement_of(&id, advert.as_ref());
             out.push(Candidate {
                 id,
                 conn,
@@ -1673,6 +1706,7 @@ impl AdapterInner {
                 hello,
                 rank,
                 view,
+                placement,
             });
         }
         if let Some(estimator) = self.estimator.clone() {
@@ -1750,6 +1784,7 @@ async fn run_dispatch(
     mut request: ExecutionRequest,
     lifecycle: ExecutionLifecycle,
     cancel: CancellationToken,
+    placed: Arc<parking_lot::Mutex<Option<ExecutionPlacement>>>,
 ) {
     let finish_failed = |failure: ExecutionFailure| {
         let _ = lifecycle.finish(None, ExecutionTerminal::Failed { failure });
@@ -1846,6 +1881,7 @@ async fn run_dispatch(
                         candidate.view.label
                     );
                     inner.note_holds(&candidate.id, input_id);
+                    *placed.lock() = Some(candidate.placement.clone());
                     accepted = Some((candidate, send, recv));
                     break;
                 }
@@ -2830,6 +2866,32 @@ mod tests {
         let mut a = WorkerAdmission::new();
         a.set_class(class);
         a
+    }
+
+    /// A peer that takes a stage is named by its advert's host and node
+    /// identity; without an advert, or with a withheld one, by its short
+    /// peer id and no node (PT-EST attributes the run to it, never to the
+    /// submitter).
+    #[test]
+    fn a_placement_names_the_peers_host_and_node() {
+        let id = PeerId::from_pubkey(&KeyPair::generate().verifying);
+        let advert = crate::p2p::cluster::NodeAdvert {
+            node: "node-desk".into(),
+            host: "desk".into(),
+            ..Default::default()
+        };
+        let p = placement_of(&id, Some(&advert));
+        assert_eq!(p.target, "p2p");
+        assert_eq!(p.host.as_deref(), Some("desk"));
+        assert_eq!(p.node.as_deref(), Some("node-desk"));
+        let bare = placement_of(&id, None);
+        assert_eq!(bare.host, Some(id.short()));
+        assert_eq!(bare.node, None);
+        let withheld = crate::p2p::cluster::NodeAdvert {
+            withheld: true,
+            ..advert
+        };
+        assert_eq!(placement_of(&id, Some(&withheld)), bare);
     }
 
     /// A remote submitter's `interactive` never runs as interactive, on any
