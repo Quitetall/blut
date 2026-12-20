@@ -30,12 +30,14 @@ const CONFIG: &str = r#"
 [queue.class.interactive]
 cpu_weight = 1000
 io_weight = 500
+cpu_quota_from_needs = true
 
 [queue.class.ci]
 cpu_weight = 200
 oom_score_adjust = 400
 oom_policy = "stop"
 mem_high_from_needs = true
+cpu_quota_from_needs = true
 
 [queue.class.batch]
 cpu_weight = "idle"
@@ -176,13 +178,13 @@ fn idle_except_gpu_lets_a_pooled_batch_node_go_idle() {
 #[test]
 fn cpu_becomes_a_quota_only_while_cpu_quota_from_needs_is_on() {
     for (table, quota) in [
-        // No class table: 0.3 parity.
-        ("", Some(400)),
+        // No class table: the default, off.
+        ("", None),
         (
             "[queue.class.batch]\ncpu_quota_from_needs = true\n",
             Some(400),
         ),
-        ("[queue.class.batch]\ncpu_weight = 10\n", Some(400)),
+        ("[queue.class.batch]\ncpu_weight = 10\n", None),
         ("[queue.class.batch]\ncpu_quota_from_needs = false\n", None),
     ] {
         let cfg = config(table);
@@ -248,7 +250,7 @@ fn class_properties_are_dropped_off_systemd() {
 }
 
 #[test]
-fn without_class_settings_the_03_mapping_holds() {
+fn without_class_settings_ram_and_io_map_and_cpu_sets_no_quota() {
     let cfg = config("");
     for class in CLASSES {
         let caps = caps_on("systemd", &node(&cfg, class, "cpu=4,ram=8G,io=200"));
@@ -256,11 +258,17 @@ fn without_class_settings_the_03_mapping_holds() {
             caps,
             launcher_caps()
                 .with_mem_max(Some(8 * GIB))
-                .with_cpu_quota_pct(Some(400))
                 .with_io_weight(Some(200)),
             "{class:?}"
         );
     }
+    // The 0.3 mapping is one key away.
+    let cfg = config("[queue.class.ci]\ncpu_quota_from_needs = true\n");
+    let caps = caps_on(
+        "systemd",
+        &node(&cfg, QueueClass::Ci, "cpu=4,ram=8G,io=200"),
+    );
+    assert_eq!(caps.cpu_quota_pct, Some(400));
 }
 
 /// A class's OOMScoreAdjust reaches the caps only through `broker.toml`,

@@ -61,7 +61,7 @@ impl Sandbox {
         sandbox.set("BLUT_SYSTEMCTL", root.join("no-systemctl"));
         sandbox.set("BLUT_SYSTEMD_RUN", root.join("no-systemd-run"));
         sandbox.set("CUDA_VISIBLE_DEVICES", "");
-        std::fs::write(root.join("broker.toml"), broker).unwrap();
+        std::fs::write(root.join("broker.toml"), with_admission(broker)).unwrap();
         sandbox
     }
 
@@ -250,4 +250,10 @@ mod ledger {
         );
         assert!(overruns(&sandbox).is_empty());
     }
+}
+
+/// `broker` with cpu and ram admission on: these tests are about capacity
+/// holds, which `[queue.admission]` turns off by default since 2026-12-19.
+fn with_admission(broker: &str) -> String {
+    format!("{broker}\n[queue.admission]\ncpu = true\nram = true\n")
 }

@@ -1086,6 +1086,7 @@ mod tests {
 [queue.class.ci]
 cpu_weight = 200
 oom_score_adjust = 400
+cpu_quota_from_needs = true
 
 [queue.class.batch]
 cpu_weight = "idle"
@@ -1189,10 +1190,11 @@ cpu_quota_from_needs = false
                 &TAIL_262
             )
         );
-        // No table: the 0.3 mapping, nothing new on the command line.
+        // No table: the defaults. cpu= maps to no CPUQuota= unless a class
+        // turns cpu_quota_from_needs on.
         assert_eq!(
             argv_on(&class_caps(QueueClass::Interactive), 262),
-            golden(&["CPUQuota=400%"], &TAIL_262)
+            golden(&[], &TAIL_262)
         );
         // 262 sets the idle weight with no warning.
         let caps = class_caps(QueueClass::Batch);

@@ -881,7 +881,13 @@ layer, a `HostAdmission`, when `broker.toml` exists. `broker::ledger::{
 queue_entries, pool_usage}` read the ledger without changing it.
 `config::broker::pools` types `[pools.<name>]` (`PoolsConfig`, `PoolConfig`)
 and `[queue]` (`QueueConfig`, `CapacityConfig`, `SlicesConfig`) and maps a
-queue class to its slice (`slice_for`). Commands: `blut queue pools
+queue class to its slice (`slice_for`). `[queue.admission]`
+(`config::broker::policy::AdmissionConfig`, `cpu` and `ram`, both default
+`false`) says which declared needs the ledger gates on;
+`[queue.class.<class>.admission]` (`AdmissionOverride`) overrides either for
+one class, and `QueueConfig::admission_for(class)` resolves the two. GPU
+devices and pools are always gated (docs/HOST_SCHEDULING.md, owner decision
+2026-12-19). Commands: `blut queue pools
 [--json]` and `blut queue gc [--dry-run]`.
 
 Launch: the `--class`, `--needs`, `--pool` and `--wait` flags of `blut run` and
@@ -1041,7 +1047,8 @@ The simulation is discrete-event, from now:
 - the same run with 80th-percentile durations gives the `p80` figures.
 
 Capacity is the ledger's: `[queue.capacity]` overrides, else the available
-parallelism and the probed RAM and GPUs, plus every pool's slots. The probe
+parallelism and the probed RAM and GPUs, plus every pool's slots. cpu and
+ram count only where `[queue.admission]` gates them, as in the ledger. The probe
 runs only when some open node has history. Without `broker.toml` capacity is
 unlimited and only the DAG is simulated. Legacy slot holders outside the
 ledger hold their slots throughout.
@@ -1071,8 +1078,9 @@ non-exhaustive, with constructors):
   ledger's `events.jsonl` (an admit without a release is a lease, a hold
   without an admit a ticket waiting since its first hold) and the job status
   logs cut at `at_ms` (lines without `at_ms` are left out). Both read only.
-  `AdmissionState::new()` (unlimited, default policy) with `with_capacity`,
-  `with_outside`, `with_age_step_ms`, `with_backfill`, `with_job` and
+  `AdmissionState::new()` (unlimited, default policy: cpu and ram not
+  gated) with `with_capacity`, `with_outside`, `with_age_step_ms`,
+  `with_backfill`, `with_admission(AdmissionConfig)`, `with_job` and
   `jobs()` builds one by hand from `JobProgress::new(job_id, class)`
   (`with_repo`, `with_node`), `NodeProgress::new(idx, workload, state)`
   (`with_needs`, `with_preds`) and `NodeState::{Pending, Waiting {
@@ -1785,7 +1793,7 @@ adds to its own block.
 | `blut_types::trace` | `TRACE_SCHEMA`, `SIM_SCHEMA` |
 | `blut_types::admission::HoldKind::{Presence, Dependency}` | External holds: the ticket keeps its place and reserves nothing |
 | `blut_types::queue` | `QueueSnapshot.presence`; `QueueNode.{meta, cp_ms}`; `QueueEntry.{meta, estimate, cp_ms, timeout_ms, backfilled, parent, engine}`, each left out of the JSON when unset |
-| `config::broker::{classes, policy, presence, protect}` | `[queue.class.<class>]`; the `[queue]` scheduling keys (`policy`, `backfill`, `unknown_estimate`, `reserve_depth`, `max_wait`, `weights`, `hybrid`, `fair_share`, `default_needs`, `supersede`); `[presence]` and `[protect]` placeholders |
+| `config::broker::{classes, policy, presence, protect}` | `[queue.class.<class>]` (with `admission`, an `AdmissionOverride`; `cpu_quota_from_needs` defaults to `false`); the `[queue]` scheduling keys (`policy`, `backfill`, `admission`, `unknown_estimate`, `reserve_depth`, `max_wait`, `weights`, `hybrid`, `fair_share`, `default_needs`, `supersede`); `[presence]` and `[protect]` placeholders |
 | `config::broker::pools::{QueueConfig, UNTYPED_QUEUE_KEYS}` | The accessors of those keys; an unknown `[queue]` key is refused naming the closest typed key |
 | `broker::HostConfigRefusal` | Every refusal of an objective or backfill mode this build does not implement |
 | `broker::rules::{Metric::{SessionIdleSecs, SessionLockedSecs, RemoteSessions, Psi}, RuleNeeds}` | Data-only metrics (the live reader lands with S2a) and `[[rules]] needs = "gpu"` or `"cpu-only"` |

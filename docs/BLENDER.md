@@ -40,7 +40,9 @@ Every scenario gets its own sandbox under `$TMPDIR`: `HOME`, every `XDG_*`
 directory, `BLUT_ADMISSION_DIR`, `BLUT_BROKER_CONFIG`, `LAMU_TRAIN_*`,
 `BLUT_REGISTRY_DB` and `BLUT_EXP_*` point into it, `BLUT_BOOT_ID` is fixed, and
 `CUDA_VISIBLE_DEVICES` is empty. Its `broker.toml` fixes the capacity (4 CPUs,
-8 GiB, no GPU, a pool `lic` of 2 slots) and turns `legacy_gpu_lock` off, so
+8 GiB, no GPU, a pool `lic` of 2 slots), turns cpu and ram admission on
+(`[queue.admission]`, off by default, so that capacity holds create the
+contention the scenarios check) and turns `legacy_gpu_lock` off, so
 nothing depends on the machine and nothing touches the box-wide GPU lock. No
 scenario launches GPU work: GPU holders and pressure come from readings
 fixtures (`$BLUT_ADMISSION_READINGS`).

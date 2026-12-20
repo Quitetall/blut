@@ -222,6 +222,9 @@ fn exec_ctx(job_dir: PathBuf, cpu_cap: usize, nodes: usize) -> ExecCtx {
         .with_resource_limit(Resource::Gpu, 1)
         .with_max_in_flight(nodes);
     ctx.dag_optimizer = None;
+    // These tests are about in-process CPU admission: declared cpu= takes
+    // permits only with `[queue.admission] cpu` on.
+    ctx.node_cpu_admission = true;
     ctx
 }
 
@@ -284,7 +287,8 @@ fn explicit_needs_replace_the_stage_envelope() {
         .with_cpu_millis(2500)
         .with_ram_bytes(3 << 29)
         .with_gpu(2, 8192);
-    let request = AdmissionRequest::for_stage(&Declared, &args, 16, None, Some(&needs)).unwrap();
+    let request =
+        AdmissionRequest::for_stage(&Declared, &args, 16, None, Some(&needs), true).unwrap();
     assert_eq!(
         request.resources,
         vec![
@@ -307,7 +311,8 @@ fn explicit_needs_replace_the_stage_envelope() {
     assert_eq!(request.host_needs, needs);
 
     let none = ResourceNeeds::new();
-    let request = AdmissionRequest::for_stage(&Declared, &args, 16, None, Some(&none)).unwrap();
+    let request =
+        AdmissionRequest::for_stage(&Declared, &args, 16, None, Some(&none), true).unwrap();
     assert_eq!(
         request.resources,
         vec![Resource::Cpu, Resource::Network],
@@ -320,7 +325,7 @@ fn explicit_needs_replace_the_stage_envelope() {
 #[test]
 fn without_needs_the_request_is_unchanged() {
     let args = serde_json::json!({ "id": 0, "run_ms": 0 });
-    let request = AdmissionRequest::for_stage(&Declared, &args, 16, None, None).unwrap();
+    let request = AdmissionRequest::for_stage(&Declared, &args, 16, None, None, true).unwrap();
     assert_eq!(request.resources, vec![Resource::Cpu, Resource::Network]);
     assert_eq!(request.memory_gib, 7);
     assert_eq!(
@@ -330,7 +335,7 @@ fn without_needs_the_request_is_unchanged() {
             &WorkArgs::default()
         ))
     );
-    let clamped = AdmissionRequest::for_stage(&Declared, &args, 4, None, None).unwrap();
+    let clamped = AdmissionRequest::for_stage(&Declared, &args, 4, None, None, true).unwrap();
     assert_eq!(clamped.memory_gib, 4, "the historical clamp to the budget");
 }
 
@@ -339,18 +344,38 @@ fn a_need_that_can_never_fit_names_both_numbers() {
     let args = serde_json::json!({ "id": 0, "run_ms": 0 });
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let too_many = cpu(cores as u32 + 1);
-    let error = AdmissionRequest::for_stage(&Work, &args, 16, None, Some(&too_many)).unwrap_err();
+    let error =
+        AdmissionRequest::for_stage(&Work, &args, 16, None, Some(&too_many), true).unwrap_err();
     assert!(
         error.contains(&format!("needs {} CPU", cores + 1))
             && error.contains(&format!("has {cores} CPU")),
         "{error}"
     );
     let too_much = ResourceNeeds::new().with_ram_bytes(5 << 30);
-    let error = AdmissionRequest::for_stage(&Work, &args, 4, None, Some(&too_much)).unwrap_err();
+    let error =
+        AdmissionRequest::for_stage(&Work, &args, 4, None, Some(&too_much), true).unwrap_err();
     assert!(
         error.contains("needs 5 GiB") && error.contains("budget is 4 GiB"),
         "{error}"
     );
+}
+
+#[test]
+fn without_cpu_admission_a_declared_cpu_takes_no_permit_and_never_overflows() {
+    let args = serde_json::json!({ "id": 0, "run_ms": 0 });
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let needs = cpu(cores as u32 + 1).with_ram_bytes(1 << 30);
+    // Off: the stage's own declarations stand, and cpu= above the machine's
+    // cores is no error.
+    let request =
+        AdmissionRequest::for_stage(&Declared, &args, 16, None, Some(&needs), false).unwrap();
+    assert_eq!(request.resources, vec![Resource::Cpu, Resource::Network]);
+    assert_eq!(request.memory_gib, 1, "ram still maps to memory permits");
+    assert_eq!(request.host_needs, needs, "the need is still recorded");
+    // On: the same declaration is refused, as before.
+    assert!(AdmissionRequest::for_stage(&Declared, &args, 16, None, Some(&needs), true).is_err());
+    // ExecCtx starts with it off.
+    assert!(!crate::framework::ExecCtx::new(std::env::temp_dir()).node_cpu_admission);
 }
 
 // ── All-or-nothing ─────────────────────────────────────────────────────

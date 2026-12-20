@@ -17,14 +17,16 @@
 //! | class `oom_score_adjust`, `oom_policy` | `oom_score_adjust`, `oom_policy` | not applied | no caps |
 //! | `ram` | `mem_max`: the smaller of it and the one before | `mem_max`, as for systemd | no caps |
 //! | `ram`, with class `mem_high_from_needs` | `mem_high`: the smaller of it and the one before | not applied | no caps |
-//! | `cpu` (millicores) | `cpu_quota_pct` = millicores / 10, rounded up, while class `cpu_quota_from_needs` is on (the default) | not applied | no caps |
+//! | `cpu` (millicores) | `cpu_quota_pct` = millicores / 10, rounded up, only while class `cpu_quota_from_needs` is on (default off) | not applied | no caps |
 //! | `io` weight | `io_weight` | not applied | no caps |
 //! | slice | `slice` | refused | refused |
 //!
-//! "Not applied" is admission-only: the need still counts against the host's
-//! capacity when the node is admitted, and the class settings are dropped,
-//! as the `cpu` and `io` needs are. With `cpu_quota_from_needs = false`,
-//! `cpu` is admission-only on `systemd` too.
+//! "Not applied" is admission-only: the need counts against the host's
+//! capacity when the node is admitted and `[queue.admission]` gates that
+//! resource (cpu and ram are not gated by default), and the class settings
+//! are dropped, as the `cpu` and `io` needs are. With
+//! `cpu_quota_from_needs = false` (the default), `cpu` is admission-only on
+//! `systemd` too, and the class `cpu_weight` is what shares the CPU.
 //!
 //! **Idle.** A node that would get the idle CPU weight but holds what its
 //! class's `idle_except` names (a GPU, any pool slot; both by default) gets
@@ -58,8 +60,8 @@ pub const IDLE_EXCEPT_WEIGHT: u64 = 100;
 ///
 /// With no scope, `base` is returned as it is. With one, the node's class
 /// settings and needs map as the module table says: `ram` lowers `mem_max`
-/// (never raises it), `cpu` sets a CPU quota (unless the class turns
-/// `cpu_quota_from_needs` off) and `io` an IO weight where the backend
+/// (never raises it), `cpu` sets a CPU quota (only when the class turns
+/// `cpu_quota_from_needs` on) and `io` an IO weight where the backend
 /// applies them, and the scope's slice replaces `base`'s. The class settings
 /// apply on `systemd` only. `rlimit` and `bare` get no caps at all, as
 /// `LocalSystemd::spawn_contained_with` already does for `rlimit`. An
@@ -275,6 +277,11 @@ mod tests {
         NodeScope::new(5, QueueClass::Ci).with_needs(Some(needs.parse().unwrap()))
     }
 
+    /// [`scope`] in a class that maps `cpu=` to `CPUQuota=`.
+    fn quota_scope(needs: &str) -> NodeScope {
+        scope(needs).with_class_settings(Some(ClassSettings::new().with_cpu_quota_from_needs(true)))
+    }
+
     #[test]
     fn no_scope_keeps_the_base_caps_on_every_backend() {
         for kind in KINDS {
@@ -293,8 +300,13 @@ mod tests {
             apply_node_scope(launcher_caps(), Some(&node), "systemd").unwrap(),
             launcher_caps()
                 .with_mem_max(Some(8 * GIB))
-                .with_cpu_quota_pct(Some(400))
-                .with_io_weight(Some(200))
+                .with_io_weight(Some(200)),
+            "cpu= sets no CPUQuota= by default"
+        );
+        assert_eq!(
+            apply_node_scope(launcher_caps(), Some(&quota_scope("cpu=4")), "systemd").unwrap(),
+            launcher_caps().with_cpu_quota_pct(Some(400)),
+            "cpu_quota_from_needs = true maps it"
         );
         for kind in ["cgroup2", "windows-job-object"] {
             assert_eq!(
@@ -340,8 +352,11 @@ mod tests {
             ("cpu=0.001", 1),
             ("cpu=0.015", 2),
         ] {
-            let caps = apply_node_scope(CapSpec::new(), Some(&scope(needs)), "systemd").unwrap();
+            let caps =
+                apply_node_scope(CapSpec::new(), Some(&quota_scope(needs)), "systemd").unwrap();
             assert_eq!(caps.cpu_quota_pct, Some(pct), "{needs}");
+            let caps = apply_node_scope(CapSpec::new(), Some(&scope(needs)), "systemd").unwrap();
+            assert_eq!(caps.cpu_quota_pct, None, "{needs}: off by default");
         }
     }
 
@@ -376,7 +391,6 @@ mod tests {
             apply_node_scope(launcher_caps(), Some(&node), "systemd").unwrap(),
             launcher_caps()
                 .with_slice(Some("blut-test.slice".into()))
-                .with_cpu_quota_pct(Some(100))
                 .with_io_weight(Some(200))
         );
         // The scope's slice replaces one already in the base caps, and a

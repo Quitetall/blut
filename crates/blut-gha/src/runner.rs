@@ -484,11 +484,21 @@ mod tests {
         (code, String::from_utf8(buf).unwrap())
     }
 
-    /// Plays the poller: once the marker appears, write `config` with `mode`.
-    fn poller(dir: PathBuf, config: &'static str, mode: u32) -> std::thread::JoinHandle<()> {
+    /// Plays the poller: once the marker appears and the runner has started
+    /// the poll unit, write `config` with `mode`. A real poller runs only when
+    /// started; answering before the trigger let a fast poller race the
+    /// runner's first trigger, leaving no systemctl call to assert on.
+    fn poller(
+        w: &World,
+        ticket: &str,
+        config: &'static str,
+        mode: u32,
+    ) -> std::thread::JoinHandle<()> {
+        let dir = w.marker_dir(ticket);
+        let triggered = w.root.join("systemctl.log");
         std::thread::spawn(move || {
             for _ in 0..200 {
-                if dir.join(ADMITTED_FILE).exists() {
+                if dir.join(ADMITTED_FILE).exists() && triggered.exists() {
                     let p = dir.join(JITCONFIG_FILE);
                     let tmp = dir.join(".jit.tmp");
                     std::fs::write(&tmp, config).unwrap();
@@ -504,7 +514,7 @@ mod tests {
     #[test]
     fn the_config_is_deleted_before_run_sh_starts_and_the_marker_triggers_the_poll() {
         let w = World::new();
-        let t = poller(w.marker_dir("blut-gha-alpha-1-1"), "JITSECRET1", 0o600);
+        let t = poller(&w, "blut-gha-alpha-1-1", "JITSECRET1", 0o600);
         let (code, log) = run_with(&w, &w.args("blut-gha-alpha-1-1"), fast());
         t.join().unwrap();
         assert_eq!(code, 0, "{log}");
@@ -523,7 +533,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(marker.runner_name, "alpha-local-1");
-        let sc = std::fs::read_to_string(w.root.join("systemctl.log")).unwrap();
+        let sc = std::fs::read_to_string(w.root.join("systemctl.log"))
+            .unwrap_or_else(|e| panic!("systemctl.log: {e}; runner log: {log}"));
         assert!(
             sc.contains("--user start --no-block blut-gha-poll.service"),
             "{sc}"
@@ -534,7 +545,7 @@ mod tests {
     #[test]
     fn the_arg_fallback_passes_jitconfig() {
         let w = World::new();
-        let t = poller(w.marker_dir("blut-gha-alpha-1-2"), "JITSECRET2", 0o600);
+        let t = poller(&w, "blut-gha-alpha-1-2", "JITSECRET2", 0o600);
         let mut a = w.args("blut-gha-alpha-1-2");
         a.jitconfig_via = JitconfigVia::Arg;
         let (code, log) = run_with(&w, &a, fast());
@@ -552,8 +563,8 @@ mod tests {
         let w = World::new();
         let a = w.args("blut-gha-alpha-1-3");
         let b = w.args("blut-gha-alpha-1-4");
-        let ta = poller(w.marker_dir("blut-gha-alpha-1-3"), "A", 0o600);
-        let tb = poller(w.marker_dir("blut-gha-alpha-1-4"), "B", 0o600);
+        let ta = poller(&w, "blut-gha-alpha-1-3", "A", 0o600);
+        let tb = poller(&w, "blut-gha-alpha-1-4", "B", 0o600);
         for n in 1..=2 {
             std::fs::write(w.root.join(format!("work/{n}/sleep")), "1").unwrap();
         }
@@ -579,8 +590,12 @@ mod tests {
                 .collect();
         assert_eq!(names.len(), 2, "{names:?}");
         // A third, with both slots held, gets none.
-        let _l1 = take_slot(&w.root.join("work"), 2).unwrap().unwrap();
-        let _l2 = take_slot(&w.root.join("work"), 2).unwrap().unwrap();
+        // The runners have returned, so both slots are free; another test's
+        // child may hold a copy of a lock fd for a moment (see `eventually`).
+        let work = w.root.join("work");
+        let l1 = state::eventually("slot", || take_slot(&work, 2).unwrap());
+        let l2 = state::eventually("second slot", || take_slot(&work, 2).unwrap());
+        assert_ne!(l1.n, l2.n, "both slots are held");
         let (code, log) = run_with(&w, &w.args("blut-gha-alpha-1-5"), fast());
         assert_eq!(code, EXIT_TEMPFAIL, "{log}");
     }
@@ -588,7 +603,7 @@ mod tests {
     #[test]
     fn a_wider_config_file_is_refused_and_deleted() {
         let w = World::new();
-        let t = poller(w.marker_dir("blut-gha-alpha-1-6"), "JITSECRET6", 0o644);
+        let t = poller(&w, "blut-gha-alpha-1-6", "JITSECRET6", 0o644);
         let (code, log) = run_with(&w, &w.args("blut-gha-alpha-1-6"), fast());
         t.join().unwrap();
         assert_eq!(code, EXIT_CONFIG, "{log}");
@@ -617,7 +632,7 @@ mod tests {
     #[test]
     fn run_sh_is_killed_at_the_lifetime_bound() {
         let w = World::new();
-        let t = poller(w.marker_dir("blut-gha-alpha-1-8"), "X", 0o600);
+        let t = poller(&w, "blut-gha-alpha-1-8", "X", 0o600);
         let mut a = w.args("blut-gha-alpha-1-8");
         a.max_job_secs = 1;
         std::fs::write(w.root.join("work/1/sleep"), "30").unwrap();
@@ -630,7 +645,7 @@ mod tests {
     #[test]
     fn run_sh_exit_codes_pass_through() {
         let w = World::new();
-        let t = poller(w.marker_dir("blut-gha-alpha-1-9"), "X", 0o600);
+        let t = poller(&w, "blut-gha-alpha-1-9", "X", 0o600);
         std::fs::write(w.root.join("work/1/exit"), "3").unwrap();
         let (code, _) = run_with(&w, &w.args("blut-gha-alpha-1-9"), fast());
         t.join().unwrap();

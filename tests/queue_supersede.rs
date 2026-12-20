@@ -76,7 +76,7 @@ impl Sandbox {
         for sub in ["home", "work", "jobs", "admission", "shim"] {
             std::fs::create_dir_all(root.join(sub)).unwrap();
         }
-        std::fs::write(root.join("broker.toml"), broker).unwrap();
+        std::fs::write(root.join("broker.toml"), with_admission(broker)).unwrap();
         let shim = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/supersede/systemctl-shim.sh");
         let mut env: Vec<(&'static str, OsString)> = Vec::new();
@@ -549,4 +549,10 @@ fn enforce_without_protect_is_refused() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("protect"), "{err}");
+}
+
+/// `broker` with cpu and ram admission on: these tests are about capacity
+/// holds, which `[queue.admission]` turns off by default since 2026-12-19.
+fn with_admission(broker: &str) -> String {
+    format!("{broker}\n[queue.admission]\ncpu = true\nram = true\n")
 }
