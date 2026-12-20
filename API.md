@@ -908,6 +908,48 @@ Library surface, module `blut::broker::history`:
   None }`, percentiles by nearest rank. `estimate_from(samples, key)` is the
   same over given samples, with no ingest.
 
+Per-node estimates (0.4 participation, P8 in docs/PARTICIPATION.md; the
+commands are hidden until the release):
+
+- Node identity, `blut::broker::node_identity`: `local() -> Result<NodeIdentity>`
+  and `local_id() -> Option<String>`. Chosen once and kept in
+  `<admission_state_dir>/node.json` (`blut.node-identity/v1`): the p2p mesh
+  identity `peer-<short>` when the build has `p2p` and
+  `<data_dir>/p2p/identity.key` exists, else `host-<16 hex>` from a BLAKE3 of
+  `/etc/machine-id` (never the machine id itself), else a random `host-` id.
+  `$BLUT_NODE_ID` overrides it and writes nothing.
+- Ingest records the local identity in a sample's `node`
+  (`DurationSample::with_node`) when the node ran here; a node placed on
+  another host keeps only `host`. Compaction keeps the newest samples per
+  repository, workload and node.
+- `EstimateKey::with_node(node)` estimates for one node.
+  `estimate_detail(samples, key, &NodeContext) -> DetailedEstimate {estimate,
+  basis}`: the node's own done samples when there are enough
+  (`EstimateBasis::Node`), else every node's samples, each scaled by its
+  node's speed over this node's when both are calibrated
+  (`EstimateBasis::Calibrated`), else as recorded (`EstimateBasis::AllNodes`).
+  A key without a node estimates exactly as before. `NodeContext::origin`
+  places samples from before node identities: no host, or this machine's host
+  name, is this node; another host is that host. `estimate_node_detail(key)`
+  is the on-disk form; `NodeContext::read()` reads this machine's identity
+  and the speeds.
+- Calibration, `blut::broker::calibrate`: a deterministic single-thread CPU
+  workload (`DEFAULT_ROUNDS` rounds of xorshift fill, sort and BLAKE3 over 1
+  MiB; checksum `DEFAULT_CHECKSUM`, `CALIBRATION_VERSION` 1), run
+  `DEFAULT_RUNS` times; the fastest counts and `speed = REFERENCE_MS / best`.
+  `history::record_speed(NodeSpeed)` and `read_speeds()` keep one
+  `blut_types::history::NodeSpeed` per node in `history/speeds.json`
+  (`blut.node-speeds/v1`).
+- `blut node show [--json]` prints the identity, host and speed; `blut node
+  calibrate [--runs N] [--json]` measures and records the speed. Both print
+  `{"schema": "blut.node/v1", "node", "host", "speed"?}`.
+- `blut queue estimate --node local|ID` simulates with every duration
+  estimated for that node (`broker::estimate::NodeDiskHistory`). The text
+  starts with a `node …` line (this machine, the `[presence]` profile in
+  force, the speed) and each node row ends with its basis; `--json` adds
+  `"node": {id, local, speed?, profile?}` and a `basis` on each
+  `NodeEstimate`. Without `--node` the output is unchanged.
+
 Behaviour change: `provenance.json` records `repo` at launch: the remote URL
 of the launch directory's git toplevel (`origin`, else the first remote) with
 any `user:password@` removed, else the toplevel path. Old records without it

@@ -142,6 +142,8 @@ slot shim.
   events.jsonl              ledger transitions
   pause/                    pause records per job and node
   history/durations.jsonl   one duration sample per finished node
+  history/speeds.json       calibrated node speeds (0.4, `blut node calibrate`)
+  node.json                 this machine's node identity (0.4)
   freezer_selftest.json     result of the cgroup freezer self-test
 ```
 
@@ -745,6 +747,16 @@ admission policy and the median duration of each workload; the 80th
 percentiles give the upper figure. A workload needs 3 samples. With fewer, the
 times that depend on it are lower bounds, and a node held by a rule or a pause
 has no time at all. API.md "Estimates (#141)" has the details and the library.
+
+Per node (0.4, docs/PARTICIPATION.md P8, hidden until the release): a sample
+of a node that ran here also records this machine's node identity (the p2p
+mesh identity if one existed when it was first chosen, else a host id; kept
+in `node.json`). `blut queue estimate --node local|ID` estimates each
+duration from that node's own runs, and when it has too few, from every
+node's runs scaled by the speeds `blut node calibrate` measures: a few
+seconds of a fixed, deterministic, single-thread CPU workload. Samples from
+before node identities are still read, as this machine's when they name no
+other host.
 
 ### Cache
 

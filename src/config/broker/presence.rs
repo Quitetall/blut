@@ -117,7 +117,27 @@ impl PresenceProfile {
     pub fn caps_class(&self, class: QueueClass) -> bool {
         class != QueueClass::Interactive && self.classes.contains(&class)
     }
+
+    /// The most GPU devices nodes of `class` may hold under this profile:
+    /// the lower of the group cap and the class's own cap, `None` when
+    /// neither caps GPUs or the profile does not cap the class.
+    pub fn gpu_limit(&self, class: QueueClass) -> Option<u32> {
+        if !self.caps_class(class) {
+            return None;
+        }
+        let own = self.class_caps.get(&class).and_then(|c| c.gpu);
+        match (self.caps.gpu, own) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
 }
+
+/// The default of `[presence] preempt_grace_secs`.
+pub const DEFAULT_PREEMPT_GRACE_SECS: u64 = 120;
+
+/// The largest `[presence] preempt_grace_secs`.
+pub const MAX_PREEMPT_GRACE_SECS: u64 = 3600;
 
 /// `[presence.freeze]`: what the presence tick may freeze (S2c-tick-freeze).
 #[non_exhaustive]
@@ -185,6 +205,10 @@ pub struct PresenceConfig {
     pub away: PresenceProfile,
     /// `[presence.freeze]`.
     pub freeze: FreezeConfig,
+    /// How long a preemptible GPU node has, after SIGTERM, to checkpoint and
+    /// exit when a profile takes the GPU away, before it is killed (default
+    /// 120; docs/HOST_SCHEDULING.md, PT-GPU).
+    pub preempt_grace_secs: u64,
 }
 
 impl Default for PresenceConfig {
@@ -203,6 +227,7 @@ impl Default for PresenceConfig {
             present: PresenceProfile::default(),
             away: PresenceProfile::default(),
             freeze: FreezeConfig::default(),
+            preempt_grace_secs: DEFAULT_PREEMPT_GRACE_SECS,
         }
     }
 }
@@ -268,6 +293,7 @@ struct Raw {
     pressure: RawPressure,
     profiles: RawProfiles,
     freeze: RawFreeze,
+    preempt_grace_secs: u64,
 }
 
 impl Default for Raw {
@@ -285,6 +311,7 @@ impl Default for Raw {
             pressure: RawPressure::default(),
             profiles: RawProfiles::default(),
             freeze: RawFreeze::default(),
+            preempt_grace_secs: d.preempt_grace_secs,
         }
     }
 }
@@ -428,6 +455,15 @@ impl Raw {
         if self.confirm_ticks == 0 {
             return Err(refusal(T, "confirm_ticks must be at least 1"));
         }
+        if !(1..=MAX_PREEMPT_GRACE_SECS).contains(&self.preempt_grace_secs) {
+            return Err(refusal(
+                T,
+                format!(
+                    "preempt_grace_secs = {} must be 1 to {MAX_PREEMPT_GRACE_SECS}",
+                    self.preempt_grace_secs
+                ),
+            ));
+        }
         let mut present_if = Vec::new();
         for (i, entry) in self.present_if.into_iter().enumerate() {
             check_metric(T, &format!("present_if[{i}]"), &entry.metric, entry.above)?;
@@ -450,6 +486,7 @@ impl Raw {
             present: self.profiles.present.check("present")?,
             away: self.profiles.away.check("away")?,
             freeze: self.freeze.check()?,
+            preempt_grace_secs: self.preempt_grace_secs,
         })
     }
 }
@@ -622,6 +659,31 @@ mod tests {
         assert!(cfg.remote_is_present && cfg.freeze.classes.is_empty());
         let body = PresenceConfig::from_toml("lock_away_secs = 30\n").unwrap();
         assert!(body.is_enabled() && body.lock_away_secs == 30);
+    }
+
+    #[test]
+    fn preempt_grace_defaults_and_is_bounded() {
+        let cfg = parse("[presence]\ntick_secs = 5\n").unwrap();
+        assert_eq!(cfg.preempt_grace_secs, DEFAULT_PREEMPT_GRACE_SECS);
+        let cfg = parse("[presence]\npreempt_grace_secs = 30\n").unwrap();
+        assert_eq!(cfg.preempt_grace_secs, 30);
+        for bad in ["0", "3601"] {
+            let err = parse(&format!("[presence]\npreempt_grace_secs = {bad}\n")).unwrap_err();
+            assert!(err.contains("preempt_grace_secs"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_gpu_limit_is_the_lower_of_the_group_and_class_caps() {
+        let cfg = parse(
+            "[presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\ngpu = 2\n\
+             batch = { gpu = 1 }\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.present.gpu_limit(QueueClass::Batch), Some(1));
+        assert_eq!(cfg.present.gpu_limit(QueueClass::Ci), Some(2));
+        assert_eq!(cfg.present.gpu_limit(QueueClass::Interactive), None);
+        assert_eq!(cfg.away.gpu_limit(QueueClass::Batch), None);
     }
 
     #[test]

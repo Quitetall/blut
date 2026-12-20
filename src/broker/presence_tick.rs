@@ -31,8 +31,8 @@ use std::time::Duration;
 use blut_types::admission::{QueueClass, ResourceNeeds};
 use blut_types::queue::{QueueEntry, QueueEntryState};
 use blut_types::sched::{
-    EVENT_PRESENCE_FREEZE, EVENT_PRESENCE_NO_VICTIM, EVENT_PRESENCE_STATE, EVENT_PRESENCE_THAW,
-    PresenceState,
+    EVENT_PRESENCE_FREEZE, EVENT_PRESENCE_NO_VICTIM, EVENT_PRESENCE_PREEMPT, EVENT_PRESENCE_STATE,
+    EVENT_PRESENCE_THAW, PresenceState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -354,6 +354,16 @@ pub(crate) struct TickReport {
     /// Why a wanted freeze froze nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) no_victim: Option<String>,
+    /// Preemptible GPU nodes asked to checkpoint and exit (PT-GPU).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) preempted: Vec<Acted>,
+    /// The nodes a preemption would ask (`--dry-run`), as `job/node`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) would_preempt: Vec<String>,
+    /// GPU caps of the profile in force that stay exceeded because no
+    /// node over them is preemptible.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) preempt_stuck: Vec<String>,
     /// Errors that did not stop the tick.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) errors: Vec<String>,
@@ -444,6 +454,7 @@ pub(crate) fn tick(
     report.want_thaw = next.want_thaw;
     if opts.dry_run {
         dry_run_freeze(cfg, &record, &next, now, &mut report);
+        preempt_pass(&dir, pcfg, record.state, now, true, &mut report);
         return Ok(report);
     }
     if record.state != prev.state {
@@ -477,7 +488,121 @@ pub(crate) fn tick(
     if let Err(e) = store_state(&dir, &state) {
         report.errors.push(format!("write {STATE_FILE}: {e:#}"));
     }
+    preempt_pass(&dir, pcfg, record.state, now, false, &mut report);
     Ok(report)
+}
+
+/// Ask the preemptible GPU nodes the profile in force takes the GPU from to
+/// checkpoint and exit (PT-GPU, [`super::preempt`]), and drop requests whose
+/// node no longer holds a lease. The profile is the effective one: a valid
+/// override wins over `tick_state`, as in admission.
+fn preempt_pass(
+    dir: &Path,
+    pcfg: &PresenceConfig,
+    tick_state: PresenceState,
+    now: u64,
+    dry_run: bool,
+    report: &mut TickReport,
+) {
+    use super::preempt::{self, GpuLease, PreemptRequest};
+    let eff = presence::effective(dir, pcfg, now);
+    let state = if eff.source == blut_types::sched::PRESENCE_SOURCE_OVERRIDE {
+        eff.state
+    } else {
+        tick_state
+    };
+    let (name, profile) = pcfg.profile(state);
+    let entries = match super::ledger::queue_entries() {
+        Ok(entries) => entries,
+        Err(e) => {
+            report.errors.push(format!("preempt: read the ledger: {e}"));
+            return;
+        }
+    };
+    let host = crate::host_identity::hostname();
+    let leases: Vec<GpuLease> = entries
+        .iter()
+        .filter(|e| {
+            e.state == QueueEntryState::Leased
+                && e.parent.is_none()
+                && e.needs.gpu.count > 0
+                && e.host.as_deref().is_none_or(|h| h == host)
+        })
+        .map(|e| GpuLease {
+            job_id: e.job_id.clone(),
+            node_idx: e.node_idx,
+            lease_id: e.lease_id.clone(),
+            class: e.class,
+            gpu: e.needs.gpu.count,
+            preemptible: e.meta.as_ref().is_some_and(|m| m.preemptible),
+            admitted_ms: e
+                .lease_id
+                .as_deref()
+                .and_then(|id| lease_admitted_ms(dir, id))
+                .unwrap_or(0),
+            requested: preempt::read_request(dir, &e.job_id, e.node_idx).is_some(),
+        })
+        .collect();
+    if !dry_run {
+        for (job, node) in preempt::list_requests(dir) {
+            if !leases.iter().any(|l| l.job_id == job && l.node_idx == node) {
+                preempt::remove_request(dir, &job, node);
+            }
+        }
+    }
+    let pick = preempt::pick(profile, &leases);
+    for stuck in &pick.stuck {
+        tracing::warn!("presence tick: the {name} profile: {stuck}");
+    }
+    report.preempt_stuck = pick.stuck;
+    for i in pick.victims {
+        let lease = &leases[i];
+        if dry_run {
+            report
+                .would_preempt
+                .push(node_key(&lease.job_id, lease.node_idx));
+            continue;
+        }
+        let reason = format!(
+            "the {name} profile ({state}) lets {} work hold fewer GPUs than it holds",
+            lease.class
+        );
+        let req = PreemptRequest {
+            schema: preempt::REQUEST_SCHEMA.to_string(),
+            job_id: lease.job_id.clone(),
+            node_idx: lease.node_idx,
+            lease_id: lease.lease_id.clone(),
+            requested_unix_ms: now,
+            grace_ms: pcfg.preempt_grace_secs.saturating_mul(1000),
+            profile: name.to_string(),
+            reason: reason.clone(),
+        };
+        if let Err(e) = preempt::write_request(dir, &req) {
+            report.errors.push(format!(
+                "preempt {}: {e}",
+                node_key(&lease.job_id, lease.node_idx)
+            ));
+            continue;
+        }
+        event(
+            dir,
+            EVENT_PRESENCE_PREEMPT,
+            now,
+            json!({
+                "job_id": lease.job_id,
+                "node_idx": lease.node_idx,
+                "profile": name,
+                "grace_ms": req.grace_ms,
+                "reason": reason,
+            }),
+        );
+        report.preempted.push(Acted {
+            job_id: lease.job_id.clone(),
+            node_idx: lease.node_idx,
+            reason,
+            units: Vec::new(),
+        });
+    }
 }
 
 /// Every presence pause record, as `pause::list_all` reads them.

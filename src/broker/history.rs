@@ -22,6 +22,16 @@
 //!
 //! [`estimate_node`] ingests at most once per [`INGEST_INTERVAL`] per
 //! process, then estimates from the last [`WINDOW`] done samples of the key.
+//!
+//! Per node (P8, docs/PARTICIPATION.md): a sample of a node that ran here
+//! records this machine's identity (`broker::node_identity`) in `node`; a
+//! node placed on another host keeps only its `host`. A key with a node
+//! ([`EstimateKey::with_node`]) estimates from that node's own samples, and
+//! when it has too few, from every node's samples scaled by the calibrated
+//! speeds in [`SPEEDS_FILE`] (`blut node calibrate`). Samples written before
+//! node identities are read as before: one with no host, or with this
+//! machine's host name, is this node's; one with another host is that
+//! host's. A key without a node estimates exactly as before.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, Read, Seek, Write};
@@ -30,7 +40,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use blut_types::admission::QueueClass;
-use blut_types::history::{DEFAULT_MIN_SAMPLES, DurationSample, SampleOutcome};
+use blut_types::history::{
+    DEFAULT_MIN_SAMPLES, DurationSample, EstimateBasis, NodeSpeed, SampleOutcome,
+};
 use blut_types::queue::Estimate;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,6 +57,9 @@ pub const HISTORY_DIR: &str = "history";
 pub const DURATIONS_FILE: &str = "durations.jsonl";
 /// How far [`ingest`] has scanned the job directories.
 pub const WATERMARK_FILE: &str = "watermark.json";
+/// Calibrated node speeds ([`NodeSpeed`] by node identity).
+pub const SPEEDS_FILE: &str = "speeds.json";
+const SPEEDS_SCHEMA: &str = "blut.node-speeds/v1";
 /// The lock every writer of the history takes.
 const LOCK_FILE: &str = "durations.lock";
 /// Done samples an estimate uses: the most recent ones of its key.
@@ -70,16 +85,108 @@ pub struct EstimateKey {
     pub repo: Option<String>,
     /// The workload: the node's label, else its stage name.
     pub workload: String,
+    /// The node (machine identity, or the host name of an old sample) the
+    /// estimate is for; `None` estimates over every node's samples.
+    pub node: Option<String>,
 }
 
 impl EstimateKey {
-    /// A key for `workload` in `repo`.
+    /// A key for `workload` in `repo`, on any node.
     pub fn new(repo: Option<String>, workload: impl Into<String>) -> Self {
         Self {
             repo,
             workload: workload.into(),
+            node: None,
         }
     }
+
+    /// The same key on `node` only.
+    pub fn with_node(mut self, node: impl Into<String>) -> Self {
+        self.node = Some(node.into());
+        self
+    }
+}
+
+/// What a per-node estimate needs besides the samples: who this machine is
+/// (to place samples from before node identities) and the calibrated
+/// speeds.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NodeContext {
+    /// This machine's node identity.
+    pub local_id: Option<String>,
+    /// This machine's host name.
+    pub local_host: Option<String>,
+    /// Calibrated relative speed by node identity.
+    pub speeds: BTreeMap<String, f64>,
+}
+
+impl NodeContext {
+    /// No local node and no speeds.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// This machine is `id`, named `host`.
+    pub fn with_local(mut self, id: impl Into<String>, host: impl Into<String>) -> Self {
+        self.local_id = Some(id.into());
+        self.local_host = Some(host.into());
+        self
+    }
+
+    /// `node` runs the calibration workload at `speed`.
+    pub fn with_speed(mut self, node: impl Into<String>, speed: f64) -> Self {
+        self.speeds.insert(node.into(), speed);
+        self
+    }
+
+    /// This machine's identity and host name, and the speeds on record.
+    pub fn read() -> Self {
+        let speeds = read_speeds()
+            .unwrap_or_else(|e| {
+                tracing::warn!("node speeds unreadable: {e}");
+                BTreeMap::new()
+            })
+            .into_iter()
+            .map(|(node, speed)| (node, speed.speed))
+            .collect();
+        Self {
+            local_id: super::node_identity::local_id(),
+            local_host: Some(crate::host_identity::hostname()),
+            speeds,
+        }
+    }
+
+    /// The node a sample ran on: its `node`, else (a sample from before
+    /// node identities) this machine when it has no host or this
+    /// machine's host name, else its host.
+    pub fn origin<'a>(&'a self, sample: &'a DurationSample) -> Option<&'a str> {
+        if let Some(node) = &sample.node {
+            return Some(node);
+        }
+        match &sample.host {
+            Some(host) if self.local_host.as_ref() != Some(host) => Some(host),
+            _ => self.local_id.as_deref(),
+        }
+    }
+
+    /// A usable speed of `node`: known, finite and positive.
+    fn speed(&self, node: Option<&str>) -> Option<f64> {
+        self.speeds
+            .get(node?)
+            .copied()
+            .filter(|s| s.is_finite() && *s > 0.0)
+    }
+}
+
+/// An estimate and where it came from.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetailedEstimate {
+    /// The estimate.
+    pub estimate: Estimate,
+    /// Where it came from; `None` for a key without a node.
+    pub basis: Option<EstimateBasis>,
 }
 
 /// `<admission_state_dir>/history`, created when missing.
@@ -134,20 +241,118 @@ pub fn read_samples() -> Result<Vec<DurationSample>> {
 /// the key names a repository with no done samples of the workload, it uses
 /// the workload's samples recorded without a repository. Fewer than
 /// [`DEFAULT_MIN_SAMPLES`] samples give [`Estimate::NoHistory`].
+///
+/// A key with a node also reads this machine's identity and the speeds on
+/// record ([`NodeContext::read`]); see [`estimate_detail`].
 pub fn estimate_node(key: &EstimateKey) -> Estimate {
+    estimate_node_detail(key).estimate
+}
+
+/// [`estimate_node`] with where the estimate came from.
+pub fn estimate_node_detail(key: &EstimateKey) -> DetailedEstimate {
+    let ctx = if key.node.is_some() {
+        NodeContext::read()
+    } else {
+        NodeContext::new()
+    };
+    estimate_node_detail_with(key, &ctx)
+}
+
+/// [`estimate_node_detail`] with this machine and the speeds in `ctx`
+/// instead of reading them.
+pub fn estimate_node_detail_with(key: &EstimateKey, ctx: &NodeContext) -> DetailedEstimate {
     lazy_ingest();
     match cached_samples() {
-        Ok(samples) => estimate_from(&samples, key),
+        Ok(samples) => estimate_detail(&samples, key, ctx),
         Err(e) => {
             tracing::warn!("duration history unreadable: {e}");
-            Estimate::no_history(0, DEFAULT_MIN_SAMPLES)
+            DetailedEstimate {
+                estimate: Estimate::no_history(0, DEFAULT_MIN_SAMPLES),
+                basis: None,
+            }
         }
     }
 }
 
 /// [`estimate_node`] over `samples` instead of the history on disk, with no
-/// ingest.
+/// ingest and no local node or speeds ([`NodeContext::new`]).
 pub fn estimate_from(samples: &[DurationSample], key: &EstimateKey) -> Estimate {
+    estimate_detail(samples, key, &NodeContext::new()).estimate
+}
+
+/// The estimate of `key` over `samples`.
+///
+/// Without a node, every sample of the key counts (the repository falling
+/// back to samples recorded without one). With a node, its own samples
+/// ([`NodeContext::origin`]) count first ([`EstimateBasis::Node`]). When
+/// they are too few, every node's samples count, each scaled by its node's
+/// speed over this node's when both are calibrated
+/// ([`EstimateBasis::Calibrated`] if any was), else as recorded
+/// ([`EstimateBasis::AllNodes`]).
+pub fn estimate_detail(
+    samples: &[DurationSample],
+    key: &EstimateKey,
+    ctx: &NodeContext,
+) -> DetailedEstimate {
+    let Some(node) = key.node.as_deref() else {
+        return DetailedEstimate {
+            estimate: any_node_estimate(samples, key),
+            basis: None,
+        };
+    };
+    let own: Vec<DurationSample> = samples
+        .iter()
+        .filter(|s| ctx.origin(s) == Some(node))
+        .cloned()
+        .collect();
+    let estimate = any_node_estimate(&own, key);
+    if matches!(estimate, Estimate::Known { .. }) {
+        return DetailedEstimate {
+            estimate,
+            basis: Some(EstimateBasis::Node),
+        };
+    }
+    let target = ctx.speed(Some(node));
+    let mut scaled_any = false;
+    let pooled: Vec<DurationSample> = samples
+        .iter()
+        .map(|s| {
+            let origin = ctx.origin(s);
+            let mut s = s.clone();
+            if origin != Some(node)
+                && let (Some(to), Some(from)) = (target, ctx.speed(origin))
+            {
+                scaled_any = true;
+                s.elapsed_ms = scale_ms(s.elapsed_ms, from / to);
+            }
+            s
+        })
+        .collect();
+    DetailedEstimate {
+        estimate: any_node_estimate(&pooled, key),
+        basis: Some(if scaled_any {
+            EstimateBasis::Calibrated
+        } else {
+            EstimateBasis::AllNodes
+        }),
+    }
+}
+
+/// `ms` times `factor`, rounded, saturating.
+fn scale_ms(ms: u64, factor: f64) -> u64 {
+    let scaled = (ms as f64 * factor).round();
+    if scaled >= u64::MAX as f64 {
+        u64::MAX
+    } else if scaled > 0.0 {
+        scaled as u64
+    } else {
+        0
+    }
+}
+
+/// The estimate of `key`'s repository and workload over `samples`, any
+/// node.
+fn any_node_estimate(samples: &[DurationSample], key: &EstimateKey) -> Estimate {
     let done = key_done(samples, key.repo.as_deref(), &key.workload);
     if done.is_empty() && key.repo.is_some() {
         return window_estimate(key_done(samples, None, &key.workload));
@@ -205,6 +410,56 @@ fn nearest_rank(sorted: &[u64], pct: usize) -> u64 {
     sorted[rank.min(sorted.len()) - 1]
 }
 
+// ── calibrated speeds ───────────────────────────────────────────────────
+
+/// `history/speeds.json`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SpeedsFile {
+    #[serde(default)]
+    schema: String,
+    #[serde(default)]
+    nodes: BTreeMap<String, NodeSpeed>,
+}
+
+/// The calibrated speeds on record, by node identity. A missing file has
+/// none.
+pub fn read_speeds() -> Result<BTreeMap<String, NodeSpeed>> {
+    read_speeds_in(&history_dir()?)
+}
+
+/// Record `speed`, replacing the node's earlier one.
+pub fn record_speed(speed: NodeSpeed) -> Result<()> {
+    record_speed_in(&history_dir()?, speed)
+}
+
+fn read_speeds_in(dir: &Path) -> Result<BTreeMap<String, NodeSpeed>> {
+    let path = dir.join(SPEEDS_FILE);
+    let body = match std::fs::read(&path) {
+        Ok(body) => body,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(source) => return Err(TrainError::Io { path, source }),
+    };
+    let file: SpeedsFile = serde_json::from_slice(&body)
+        .map_err(|e| TrainError::other(format!("{}: {e}", path.display())))?;
+    Ok(file.nodes)
+}
+
+fn record_speed_in(dir: &Path, speed: NodeSpeed) -> Result<()> {
+    let _lock = lock(dir)?;
+    let mut nodes = read_speeds_in(dir).unwrap_or_else(|e| {
+        tracing::warn!("{e}; starting the speeds over");
+        BTreeMap::new()
+    });
+    nodes.insert(speed.node.clone(), speed);
+    let file = SpeedsFile {
+        schema: SPEEDS_SCHEMA.to_string(),
+        nodes,
+    };
+    let body = serde_json::to_vec_pretty(&file)
+        .map_err(|e| TrainError::other(format!("serialize {SPEEDS_FILE}: {e}")))?;
+    write_atomic(&dir.join(SPEEDS_FILE), &body)
+}
+
 // ── ingest ──────────────────────────────────────────────────────────────
 
 fn ingest_into(jobs_dir: &Path, dir: &Path) -> Result<usize> {
@@ -231,9 +486,10 @@ fn ingest_locked(jobs_dir: &Path, dir: &Path, mut watermark: Watermark) -> Resul
     let path = dir.join(DURATIONS_FILE);
     let ids: BTreeSet<&str> = jobs.iter().map(|job| job.id.as_str()).collect();
     let mut recorded = recorded_keys(&path, &ids)?;
+    let local_node = super::node_identity::local_id();
     let mut fresh = Vec::new();
     for job in &jobs {
-        match job_samples(&job.dir, &job.id) {
+        match job_samples(&job.dir, &job.id, local_node.as_deref()) {
             Ok(samples) => fresh.extend(
                 samples
                     .into_iter()
@@ -496,7 +752,7 @@ fn to_lines(samples: &[DurationSample]) -> Result<Vec<u8>> {
 }
 
 /// When `path` is larger than `above` bytes, keep only the `per_key` most
-/// recent samples (by end time) of each repository and workload, in file
+/// recent samples (by end time) of each repository, workload and node, in file
 /// order, and replace the file atomically. The caller holds the lock.
 fn compact_if_above(path: &Path, above: u64, per_key: usize) -> Result<bool> {
     let len = match std::fs::metadata(path) {
@@ -517,14 +773,18 @@ fn compact_if_above(path: &Path, above: u64, per_key: usize) -> Result<bool> {
     Ok(true)
 }
 
-/// A sample's key: repository and workload.
-type KeyRef<'a> = (Option<&'a str>, &'a str);
+/// A sample's key: repository, workload and node.
+type KeyRef<'a> = (Option<&'a str>, &'a str, Option<&'a str>);
 
 fn compact(samples: Vec<DurationSample>, per_key: usize) -> Vec<DurationSample> {
     let mut by_key: HashMap<KeyRef<'_>, Vec<(u64, usize)>> = HashMap::new();
     for (i, sample) in samples.iter().enumerate() {
         by_key
-            .entry((sample.repo.as_deref(), sample.workload.as_str()))
+            .entry((
+                sample.repo.as_deref(),
+                sample.workload.as_str(),
+                sample.node.as_deref(),
+            ))
             .or_default()
             .push((sample.finished_unix_ms, i));
     }
@@ -545,7 +805,12 @@ fn compact(samples: Vec<DurationSample>, per_key: usize) -> Vec<DurationSample> 
 // ── one job ─────────────────────────────────────────────────────────────
 
 /// The samples of one finished job. A job without `plan.json` gives none.
-fn job_samples(job_dir: &Path, job_id: &str) -> Result<Vec<DurationSample>> {
+/// A node that ran here (not placed on another host) records `local_node`.
+fn job_samples(
+    job_dir: &Path,
+    job_id: &str,
+    local_node: Option<&str>,
+) -> Result<Vec<DurationSample>> {
     let Some(plan) = PlanGraph::read_from(job_dir) else {
         return Ok(Vec::new());
     };
@@ -597,6 +862,11 @@ fn job_samples(job_dir: &Path, job_id: &str) -> Result<Vec<DurationSample>> {
         }
         if let Some(host) = seen.host.as_ref().or(launch.host.as_ref()) {
             sample = sample.with_host(host);
+        }
+        if seen.host.is_none()
+            && let Some(node) = local_node
+        {
+            sample = sample.with_node(node);
         }
         if let Some(class) = launch.class {
             sample = sample.with_class(class);
@@ -937,6 +1207,124 @@ mod tests {
             key_estimate(&samples, Some("other"), "w"),
             Estimate::no_history(0, DEFAULT_MIN_SAMPLES)
         );
+    }
+
+    fn on(job: &str, node: &str, ms: u64, end: u64) -> DurationSample {
+        sample(job, 0, "w", ms, end).with_node(node)
+    }
+
+    fn detail(samples: &[DurationSample], node: &str, ctx: &NodeContext) -> DetailedEstimate {
+        estimate_detail(samples, &EstimateKey::new(None, "w").with_node(node), ctx)
+    }
+
+    #[test]
+    fn a_node_key_uses_that_nodes_samples_first() {
+        let samples = vec![
+            on("a1", "fast", 1_000, 1),
+            on("a2", "fast", 1_000, 2),
+            on("a3", "fast", 1_000, 3),
+            on("b1", "slow", 9_000, 4),
+            on("b2", "slow", 9_000, 5),
+            on("b3", "slow", 9_000, 6),
+        ];
+        let ctx = NodeContext::new();
+        let fast = detail(&samples, "fast", &ctx);
+        assert_eq!(fast.estimate, Estimate::known(3, 1_000, 1_000, None));
+        assert_eq!(fast.basis, Some(EstimateBasis::Node));
+        let slow = detail(&samples, "slow", &ctx);
+        assert_eq!(slow.estimate, Estimate::known(3, 9_000, 9_000, None));
+        // Without a node, every sample counts, exactly as before.
+        let any = estimate_detail(&samples, &EstimateKey::new(None, "w"), &ctx);
+        assert_eq!(any.estimate, Estimate::known(6, 1_000, 9_000, None));
+        assert_eq!(any.basis, None);
+    }
+
+    #[test]
+    fn a_node_without_history_falls_back_to_calibrated_speeds() {
+        let samples = vec![
+            on("a1", "desk", 10_000, 1),
+            on("a2", "desk", 10_000, 2),
+            on("a3", "desk", 10_000, 3),
+        ];
+        // `laptop` runs the calibration at half the desktop's speed.
+        let ctx = NodeContext::new()
+            .with_speed("desk", 2.0)
+            .with_speed("laptop", 1.0);
+        let est = detail(&samples, "laptop", &ctx);
+        assert_eq!(est.estimate, Estimate::known(3, 20_000, 20_000, None));
+        assert_eq!(est.basis, Some(EstimateBasis::Calibrated));
+
+        // Its own runs, once there are enough, win over the scaled ones.
+        let mut with_own = samples.clone();
+        with_own.extend([on("l1", "laptop", 15_000, 4), on("l2", "laptop", 15_000, 5)]);
+        let est = detail(&with_own, "laptop", &ctx);
+        assert_eq!(est.basis, Some(EstimateBasis::Calibrated));
+        assert_eq!(est.estimate, Estimate::known(5, 20_000, 20_000, None));
+        with_own.push(on("l3", "laptop", 15_000, 6));
+        let est = detail(&with_own, "laptop", &ctx);
+        assert_eq!(est.basis, Some(EstimateBasis::Node));
+        assert_eq!(est.estimate, Estimate::known(3, 15_000, 15_000, None));
+
+        // Uncalibrated, the other nodes' runs count as recorded.
+        let est = detail(
+            &samples,
+            "laptop",
+            &NodeContext::new().with_speed("desk", 2.0),
+        );
+        assert_eq!(est.estimate, Estimate::known(3, 10_000, 10_000, None));
+        assert_eq!(est.basis, Some(EstimateBasis::AllNodes));
+    }
+
+    #[test]
+    fn samples_from_before_node_identities_are_placed_by_host() {
+        let ctx = NodeContext::new().with_local("host-me", "box");
+        let old = |job: &str, host: Option<&str>| {
+            let s = sample(job, 0, "w", 1, 1);
+            match host {
+                Some(h) => s.with_host(h),
+                None => s,
+            }
+        };
+        assert_eq!(ctx.origin(&old("a", None)), Some("host-me"));
+        assert_eq!(ctx.origin(&old("b", Some("box"))), Some("host-me"));
+        assert_eq!(ctx.origin(&old("c", Some("worker-7"))), Some("worker-7"));
+        let tagged = old("d", Some("box")).with_node("peer-x");
+        assert_eq!(ctx.origin(&tagged), Some("peer-x"));
+        assert_eq!(NodeContext::new().origin(&old("e", None)), None);
+
+        let samples = vec![
+            old("a", None),
+            old("b", Some("box")),
+            old("c", Some("box")),
+            old("d", Some("worker-7")),
+        ];
+        let mine = detail(&samples, "host-me", &ctx);
+        assert_eq!(mine.basis, Some(EstimateBasis::Node));
+        assert_eq!(mine.estimate, Estimate::known(3, 1, 1, None));
+    }
+
+    #[test]
+    fn speeds_round_trip_and_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_speeds_in(dir.path()).unwrap().is_empty());
+        record_speed_in(dir.path(), NodeSpeed::new("a", 1.5, 600, 5, 1, 10)).unwrap();
+        record_speed_in(dir.path(), NodeSpeed::new("b", 0.5, 1800, 5, 1, 11)).unwrap();
+        record_speed_in(dir.path(), NodeSpeed::new("a", 2.0, 450, 5, 1, 12)).unwrap();
+        let speeds = read_speeds_in(dir.path()).unwrap();
+        assert_eq!(speeds.len(), 2);
+        assert_eq!(speeds["a"].speed, 2.0);
+        assert_eq!(speeds["b"].best_ms, 1800);
+    }
+
+    #[test]
+    fn compaction_keeps_the_newest_per_node() {
+        let samples = vec![
+            on("a", "x", 1, 30),
+            on("b", "y", 1, 10),
+            on("c", "x", 1, 20),
+        ];
+        let kept: Vec<String> = compact(samples, 1).into_iter().map(|s| s.job_id).collect();
+        assert_eq!(kept, ["a", "b"]);
     }
 
     #[test]

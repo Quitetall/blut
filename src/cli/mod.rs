@@ -371,6 +371,13 @@ enum Command {
         #[command(subcommand)]
         cmd: host::HostCommand,
     },
+    // 0.4 participation (docs/PARTICIPATION.md, P8); hidden until the release.
+    /// This machine as a node: its identity and calibrated speed.
+    #[command(hide = true)]
+    Node {
+        #[command(subcommand)]
+        cmd: node::NodeCommand,
+    },
     // General runner, #142.
     /// Pause a job, or one node of it.
     Pause(pause::PauseArgs),
@@ -1611,6 +1618,7 @@ async fn run_parsed(
         Some(Command::Run(args)) => run_cmd::run(&reg, args).await,
         Some(Command::Queue { cmd }) => queue::run(&reg, cmd).await,
         Some(Command::Host { cmd }) => host::run(&reg, cmd).await,
+        Some(Command::Node { cmd }) => node::run(&reg, cmd).await,
         Some(Command::Pause(args)) => pause::pause(args),
         Some(Command::Unpause(args)) => pause::unpause(args),
         Some(Command::NodeExec(args)) => node_exec::run(&reg, args).await,
@@ -4287,6 +4295,7 @@ pub(crate) use recipe::{PreflightLaunchError, launch_preflight_plan, launch_tria
 mod host;
 mod launch_admission;
 pub(crate) mod launch_options;
+mod node;
 mod node_exec;
 mod pause;
 mod plan_resume_spec;

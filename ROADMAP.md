@@ -487,6 +487,29 @@ on 2026-12-19.
 - **S6-record** The recorded comparison of the arms. Status: planned
 - **S7-blender** Adversarial robustness scenarios for the host queue (`scripts/blender/`, docs/BLENDER.md). Status: landed (#235).
 
+### Participation (0.4)
+
+Limits as operating-system caps on BLUT's own slice, and a default that does
+not limit. The decisions are in [`docs/PARTICIPATION.md`](docs/PARTICIPATION.md)
+(2026-12-19).
+
+- **PT-ADM** Configurable admission (`[queue.admission]`); CPU and RAM admission off by default. Status: in review.
+- **PT-CAP** Participation profiles as live caps on BLUT's slice, switched by presence. Status: planned.
+- **PT-PROOF** Frame-time probe under CI load at the `present` profile, utilisation when away, and the trace13 rerun. Status: planned.
+- **PT-GAME** Interactive triggers (GameMode, fullscreen, named processes, foreign GPU use). Status: planned.
+
+## Cluster participation (0.5)
+
+Any computer joins a cluster with one command, gives what its profile allows,
+and receives work by how fast it will finish there
+([`docs/PARTICIPATION.md`](docs/PARTICIPATION.md) §4).
+
+- **PT-EST** Per-node estimates and a calibration run at join. Status: planned.
+- **PT-JOIN** `blut join`, `blut leave`, `blut cluster status`. Status: planned.
+- **PT-PLACE** Placement by estimated finish under each node's profile; the class travels with the work. Status: planned.
+- **PT-GPU** GPU release by checkpoint-and-exit. Status: planned; a real GPU run needs the owner's go.
+- **PT-PROOF2** CI across two machines. Status: planned.
+
 ## The GUI (0.5)
 
 A visual plan editor in the `blut-web` sidecar, built on the read-only

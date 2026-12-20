@@ -43,6 +43,7 @@
 pub mod admission;
 pub(crate) mod after;
 pub(crate) mod backfill;
+pub mod calibrate;
 pub mod estimate;
 pub(crate) mod fair_share;
 pub mod footprint;
@@ -51,8 +52,10 @@ pub mod history;
 pub mod host_admission;
 pub mod ledger;
 pub(crate) mod nested;
+pub mod node_identity;
 pub(crate) mod objective;
 pub(crate) mod placement;
+pub(crate) mod preempt;
 pub(crate) mod presence;
 pub(crate) mod presence_tick;
 pub mod probe;

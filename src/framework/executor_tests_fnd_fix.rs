@@ -269,6 +269,7 @@ fn one_cpu() -> AdmissionRequest {
         memory_gib: 0,
         host_needs: ResourceNeeds::default(),
         host_label: None,
+        preemptible: false,
     }
 }
 
