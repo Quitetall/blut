@@ -17,7 +17,7 @@
 //!   class's `[queue.class.<class>.admission]`) turns them on, which is off
 //!   by default. A need that is not gated is never a hold: it reserves
 //!   nothing, and a lease of a class that does not gate it holds none of it
-//!   ([`Policy::gated`]);
+//!   (`Policy::gated`);
 //! - conservative backfill: a node behind others starts only when it still
 //!   fits after reserving the needs of every ticket ahead of it that is not
 //!   held by an earlier layer, so it never delays them; EASY backfill asks
