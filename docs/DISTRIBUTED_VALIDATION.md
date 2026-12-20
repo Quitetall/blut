@@ -248,6 +248,34 @@ blut recipe run <name> --args '...' --launcher p2p --p2p-seed <one peer>
   learned by gossip.
 - **Other run commands:** `hpo`, `study`, `partition` and `plan resume` still
   refuse `--launcher p2p`.
+- **Queue class:** the submitter's `--class` travels signed with each stage,
+  and the worker's host admits and runs it in that class (0.4). Before 0.4 a
+  worker admitted every stage in its own class (`batch`).
+
+**Joining with one command (0.4, hidden until the release;
+[PARTICIPATION.md](PARTICIPATION.md) P9).** Instead of the keys, seeds and
+`--coordinator-pubkey` above, a machine joins through any node of the
+cluster:
+
+```
+# on the node already in the cluster: its address and pubkey line
+blut p2p keys show
+
+# on the machine that joins
+blut join 192.0.2.10:9320@<that pubkey line>
+blut p2p node --cluster          # or `blut join … --run`, or the printed user unit
+
+# on any member
+blut cluster status              # every node: profile, speed, load
+blut leave                       # undo the join
+```
+
+`blut join` creates the identity if needed, pins the seed's key, gives it
+`registered` trust, calibrates this node's speed if it has none, and records
+the membership in `<data_dir>/p2p/cluster.json`. It prints a systemd user unit
+for the worker but installs nothing. Checked on loopback with two scratch
+nodes in one machine (`tests/cluster_join.rs`). A join between two separate
+machines has not been run yet; PT-PROOF2 does that.
 
 ## Recorded run: a four-continent P2P mesh (2026-10-20)
 

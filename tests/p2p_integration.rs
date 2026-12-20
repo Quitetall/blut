@@ -115,6 +115,7 @@ async fn task_manifest_sign_verify_roundtrip() {
         ),
         encrypted_input: None,
         signature: ed25519_dalek::Signature::from_bytes(&[0u8; 64]),
+        queue_class: None,
     };
     manifest.signature = kp.sign(&manifest.sign_payload());
 
@@ -565,6 +566,7 @@ mod e2e {
             resources: ExecutionResources::default(),
             data_class: DataClassification::Public,
             deadline: ExecutionDeadline::from_now(None, Duration::from_secs(5)),
+            queue_class: None,
         };
         let output_root = tempfile::tempdir().unwrap();
         let result = tokio::time::timeout(

@@ -338,7 +338,11 @@ impl SharedCacheRunner {
             cache,
             task.invocation_key,
         );
-        crate::p2p::mesh_exec::place_context(&mut ctx, self.admission.class(), gpu_devices);
+        crate::p2p::mesh_exec::place_context(
+            &mut ctx,
+            self.admission.class_for(&task),
+            gpu_devices,
+        );
         let started = std::time::Instant::now();
         let output =
             tokio::time::timeout(timeout, stage.run_erased(&ctx, input, task.args.clone()))
@@ -508,6 +512,7 @@ pub async fn dispatch_stage(
         deadline: crate::framework::execution::ExecutionDeadline::from_now(None, timeout),
         encrypted_input: None,
         signature: ed25519_dalek::Signature::from_bytes(&[0u8; 64]),
+        queue_class: None,
     };
     task.signature = keypair.sign(&task.sign_payload());
 
@@ -669,6 +674,7 @@ mod tests {
             ),
             encrypted_input: None,
             signature: coordinator.sign(b"placeholder"),
+            queue_class: None,
         };
         task.signature = coordinator.sign(&task.sign_payload());
 
@@ -742,6 +748,7 @@ mod tests {
             ),
             encrypted_input: None,
             signature: impostor.sign(b"placeholder"),
+            queue_class: None,
         };
         task.signature = impostor.sign(&task.sign_payload());
 
@@ -1019,6 +1026,7 @@ mod tests {
             ),
             encrypted_input: None,
             signature: d_kp.sign(b"placeholder"),
+            queue_class: None,
         };
         task.signature = d_kp.sign(&task.sign_payload());
         let err = tokio::time::timeout(crate::TEST_HANG_GUARD, d.dispatch(&conn, task))

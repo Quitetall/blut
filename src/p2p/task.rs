@@ -18,6 +18,9 @@ use crate::p2p::trust::DataClass;
 
 pub const TASK_PROTOCOL_VERSION: u16 = 3;
 
+/// Marks the optional queue class at the end of a manifest's signing payload.
+const QUEUE_CLASS_TAG: u8 = 0xC1;
+
 fn legacy_protocol_version() -> u16 {
     1
 }
@@ -64,6 +67,14 @@ pub struct TaskManifest {
     pub deadline: ExecutionDeadline,
     /// Encrypted input data (None for Public data on a shared filesystem).
     pub encrypted_input: Option<EncryptedPayload>,
+    /// The submitter's queue class, so the worker's host admits the task as
+    /// the submitter's class rather than its own default (PARTICIPATION.md
+    /// P9). Additive: absent on the wire when `None`, and then not part of
+    /// the signing payload, so a manifest from an older submitter verifies as
+    /// before. When present it is signed, so it cannot be stripped or changed
+    /// in transit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_class: Option<blut_types::admission::QueueClass>,
     /// Ed25519 signature over (task_id + stage_name + input_hash + args_hash +
     /// args + expected_output_hash + coordinator_id + resources + data_class +
     /// timeout_secs + deadline). The peer verifies this to confirm the task came
@@ -167,6 +178,12 @@ impl TaskManifest {
             None => buf.push(0),
         }
         buf.extend_from_slice(&self.deadline.hard_unix_ms.to_le_bytes());
+        // Appended only when present (fixed width), so a manifest without a
+        // class signs exactly as it did before the field existed.
+        if let Some(class) = self.queue_class {
+            buf.push(QUEUE_CLASS_TAG);
+            buf.push(class.rank());
+        }
         buf
     }
 
@@ -280,6 +297,7 @@ mod tests {
             deadline: ExecutionDeadline::from_now(None, std::time::Duration::from_secs(3600)),
             encrypted_input: None,
             signature: kp.sign(b"placeholder"),
+            queue_class: None,
         };
         manifest.signature = kp.sign(&manifest.sign_payload());
         manifest
@@ -413,6 +431,7 @@ mod tests {
             deadline: ExecutionDeadline::from_now(None, std::time::Duration::from_secs(3600)),
             encrypted_input: None,
             signature: kp.sign(b"placeholder"),
+            queue_class: None,
         };
         manifest.signature = kp.sign(&manifest.sign_payload());
         manifest
@@ -470,5 +489,55 @@ mod tests {
             &manifest_b.sign_payload(),
             &manifest_a.signature
         ));
+    }
+
+    /// A manifest without a queue class serializes without the field and
+    /// signs exactly as before the field existed, so a manifest from an
+    /// older submitter still verifies (PARTICIPATION.md P9).
+    #[test]
+    fn a_manifest_without_a_class_is_unchanged_on_the_wire() {
+        let kp = KeyPair::generate();
+        let manifest = make_manifest(&kp);
+        let json = serde_json::to_value(&manifest).unwrap();
+        assert!(json.get("queue_class").is_none(), "{json}");
+        let back: TaskManifest = serde_json::from_value(json).unwrap();
+        assert_eq!(back.queue_class, None);
+        assert!(verify(&kp.verifying, &back.sign_payload(), &back.signature));
+
+        let mut classed = manifest.clone();
+        classed.queue_class = Some(blut_types::admission::QueueClass::Ci);
+        let (bare, with) = (manifest.sign_payload(), classed.sign_payload());
+        assert_eq!(
+            &with[..bare.len()],
+            bare.as_slice(),
+            "the class is appended"
+        );
+        assert_eq!(&with[bare.len()..], &[QUEUE_CLASS_TAG, 1]);
+    }
+
+    /// The submitter's class is signed: stripping or changing it in transit
+    /// fails verification, and it survives a JSON round trip.
+    #[test]
+    fn the_queue_class_is_signed() {
+        use blut_types::admission::QueueClass;
+        let kp = KeyPair::generate();
+        let mut manifest = make_manifest(&kp);
+        manifest.queue_class = Some(QueueClass::Ci);
+        manifest.signature = kp.sign(&manifest.sign_payload());
+
+        let json = serde_json::to_string(&manifest).unwrap();
+        assert!(json.contains(r#""queue_class":"ci""#), "{json}");
+        let back: TaskManifest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.queue_class, Some(QueueClass::Ci));
+        assert!(verify(&kp.verifying, &back.sign_payload(), &back.signature));
+
+        for tampered in [None, Some(QueueClass::Batch), Some(QueueClass::Interactive)] {
+            let mut t = back.clone();
+            t.queue_class = tampered;
+            assert!(
+                !verify(&kp.verifying, &t.sign_payload(), &t.signature),
+                "{tampered:?} must not verify"
+            );
+        }
     }
 }
