@@ -153,6 +153,24 @@ class Verdict(unittest.TestCase):
         self.assertEqual(v["criteria"]["supersede"]["verdict"], "WORSE")
         self.assertEqual(v["overall"], "WORSE")
 
+    def test_a_victim_that_ended_before_its_superseding_push_does_not_count(self):
+        # The 2026-12-19 ci4 run: a1 ended 116 s before a2 was submitted, so
+        # there was nothing to cancel. That is "not exercised", not WORSE.
+        for run in ("r1-B", "r2-B"):
+            self.edit_jobs(run, "a1", exit=0, start_unix_ms=1800010000000, end_unix_ms=1800010004000)
+        _, v, _, _ = self.judge()
+        sup = v["criteria"]["supersede"]
+        self.assertEqual(sup["verdict"], "NO DIFFERENCE")
+        self.assertEqual(sup["ended_before_push"], 2)
+        self.assertIn("ended before their superseding push", sup["why"])
+
+    def test_a_victim_live_at_the_push_that_succeeds_is_still_worse(self):
+        # Ends 1 s after a2 is submitted: it was live and should have been cancelled.
+        self.edit_jobs("r1-B", "a1", exit=0, end_unix_ms=1800010121000)
+        code, v, _, _ = self.judge()
+        self.assertEqual(v["criteria"]["supersede"]["verdict"], "WORSE")
+        self.assertEqual(code, 1)
+
     def test_a_unit_outside_its_class_slice_is_worse(self):
         self.edit_jobs("r2-B", "c1", limits={"Slice": "app.slice", "MemoryMax": str(12 << 30), "CPUWeight": "20", "IOWeight": "20"})
         code, v, _, _ = self.judge()
@@ -328,6 +346,7 @@ class JobsAndSchedules(unittest.TestCase):
                 "schedule-away-smoke.toml",
                 "schedule-away.toml",
                 "schedule-ci4.toml",
+                "schedule-ci4s.toml",
                 "schedule-present-smoke.toml",
                 "schedule-present.toml",
                 "schedule-smoke.toml",
@@ -344,6 +363,12 @@ class JobsAndSchedules(unittest.TestCase):
         self.assertEqual(victims, {"a1": "a2"})
         projects = {self.jobs["jobs"][s["job"]]["project"] for s in sched["submits"] if s["at"] <= 120}
         self.assertGreaterEqual(len(projects), 3)
+
+    def test_ci4s_supersedes_while_the_first_push_is_live(self):
+        sched = bakeoff.load_schedule(os.path.join(BAKEOFF, "schedule-ci4s.toml"), self.jobs["jobs"])
+        subs = {s["id"]: s for s in sched["submits"]}
+        self.assertEqual({k: s["victim_of"] for k, s in subs.items() if s["victim_of"]}, {"a1": "a2"})
+        self.assertLessEqual(subs["a2"]["at"] - subs["a1"]["at"], 2)
 
     def test_every_commit_is_pinned(self):
         for job in self.jobs["jobs"].values():
