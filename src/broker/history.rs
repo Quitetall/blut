@@ -64,6 +64,8 @@ pub const SPEEDS_FILE: &str = "speeds.json";
 const SPEEDS_SCHEMA: &str = "blut.node-speeds/v1";
 /// The lock every writer of the history takes.
 const LOCK_FILE: &str = "durations.lock";
+/// Which mesh peer each node identity is bound to ([`bind_node_peer`]).
+pub const NODE_PEERS_FILE: &str = "node_peers.json";
 /// Done samples an estimate uses: the most recent ones of its key.
 pub const WINDOW: usize = 50;
 /// [`estimate_node`] ingests at most this often per process.
@@ -637,6 +639,35 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+/// Bind node identity `node` to the authenticated mesh peer `peer` (its
+/// full peer id), or check the binding: `true` when `node` is now bound to
+/// `peer`, `false` when another peer holds it. The first peer that runs a
+/// stage under a node identity keeps it, so a second peer naming the same
+/// identity cannot write samples under it (PT-EST). Bindings live in
+/// [`NODE_PEERS_FILE`] beside the samples, under the history lock.
+pub fn bind_node_peer(node: &str, peer: &str) -> Result<bool> {
+    bind_node_peer_in(&history_dir()?, node, peer)
+}
+
+fn bind_node_peer_in(dir: &Path, node: &str, peer: &str) -> Result<bool> {
+    let _lock = lock(dir)?;
+    let path = dir.join(NODE_PEERS_FILE);
+    let mut bindings: BTreeMap<String, String> = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| TrainError::other(format!("{}: {e}", path.display())))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(source) => return Err(TrainError::Io { path, source }),
+    };
+    if let Some(holder) = bindings.get(node) {
+        return Ok(holder == peer);
+    }
+    bindings.insert(node.to_string(), peer.to_string());
+    let body = serde_json::to_vec_pretty(&bindings)
+        .map_err(|e| TrainError::other(format!("serialize {NODE_PEERS_FILE}: {e}")))?;
+    write_atomic(&path, &body)?;
+    Ok(true)
 }
 
 /// What makes a sample unique: a node of a job ends once per attempt.
@@ -1351,6 +1382,26 @@ mod tests {
 
         let local = one(None);
         assert_eq!(local.node.as_deref(), Some("node-local"));
+    }
+
+    /// A node identity belongs to the first peer that ran a stage under
+    /// it; a second peer naming it is refused, and the binding outlives the
+    /// process (it is on disk).
+    #[test]
+    fn a_node_identity_stays_with_the_first_peer_that_claimed_it() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "peer-a").unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "peer-a").unwrap());
+        assert!(
+            !bind_node_peer_in(dir.path(), "node-desk", "peer-b").unwrap(),
+            "a second peer cannot claim node-desk"
+        );
+        assert!(bind_node_peer_in(dir.path(), "node-lab", "peer-b").unwrap());
+        let file = std::fs::read_to_string(dir.path().join(NODE_PEERS_FILE)).unwrap();
+        assert!(
+            file.contains("peer-a") && file.contains("node-lab"),
+            "{file}"
+        );
     }
 
     #[test]

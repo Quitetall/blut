@@ -1010,7 +1010,12 @@ configured name when a node goes to a host, and with `target: "local"` when
 `auto` keeps it here. A stage the mesh adapter (`--launcher p2p`) runs on a
 peer emits `stage_placed` with `target: "p2p"`, the peer's host and its node
 identity from its advert, so the submitter's duration history records the
-run as that node's (PT-EST) rather than its own. A node without `launch` emits none, as before. The
+run as that node's (PT-EST) rather than its own. The advert counts only when
+its `peer_id` is the authenticated peer of the connection, its node is not
+this machine's own identity, and no other peer holds that node: the first
+peer that runs a stage under a node identity is bound to it
+(`history/node_peers.json`), and a second peer naming it is refused. A peer
+whose advert does not count is recorded under its short peer id and no node. A node without `launch` emits none, as before. The
 job's graph snapshot gives each placed node its `host`. An SSH-placed node
 takes no local lease:
 the remote host's `broker.toml` admits it and runs it in that host's slice

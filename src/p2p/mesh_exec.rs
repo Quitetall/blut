@@ -1253,6 +1253,9 @@ struct AdapterInner {
     /// Each node's duration estimate of a stage (PT-PLACE); `None` leaves
     /// only speeds and adverts to the placement.
     estimator: Option<Arc<dyn RunEstimator>>,
+    /// This machine's node identity and the node-to-peer bindings, for
+    /// attributing a peer's runs to its node; without it no run names one.
+    node_book: Option<Arc<dyn NodeBook>>,
     place_policy: cluster_place::Policy,
 }
 
@@ -1318,6 +1321,7 @@ impl MeshExecutionAdapter {
                 generation: AtomicU64::new(0),
                 peers: parking_lot::Mutex::new(HashMap::new()),
                 estimator: None,
+                node_book: None,
                 place_policy: cluster_place::Policy::default(),
             }),
         }
@@ -1341,6 +1345,15 @@ impl MeshExecutionAdapter {
     /// Configure before the adapter is shared.
     pub(crate) fn with_estimator(mut self, estimator: Arc<dyn RunEstimator>) -> Self {
         self.inner_mut().estimator = Some(estimator);
+        self
+    }
+
+    /// Attribute each stage a peer runs to the peer's node identity through
+    /// `book` (PT-EST): this machine's identity is never accepted from a
+    /// peer, and a node bound to one peer is never accepted from another.
+    /// Configure before the adapter is shared.
+    pub(crate) fn with_node_book(mut self, book: Arc<dyn NodeBook>) -> Self {
+        self.inner_mut().node_book = Some(book);
         self
     }
 
@@ -1445,22 +1458,89 @@ impl ExecutionHandle for MeshHandle {
     }
 }
 
-/// Where a stage runs when peer `id` takes it: target `p2p`, with the host
-/// and node identity of its advert. Without an advert (or with a withheld
-/// one) the host is the peer's short id, so the run is still not counted
-/// as this machine's.
+/// This machine's node identity and which peer holds each node identity,
+/// as the mesh adapter needs them to attribute a peer's runs.
+pub(crate) trait NodeBook: Send + Sync {
+    /// This machine's node identity.
+    fn local_id(&self) -> Option<String>;
+    /// Bind `node` to peer `peer` (full peer id), or check the binding:
+    /// `false` when another peer holds it.
+    fn bind(&self, node: &str, peer: &str) -> bool;
+}
+
+/// [`NodeBook`] over `broker::node_identity` and the run history's
+/// bindings (`history::bind_node_peer`).
+pub(crate) struct HistoryNodeBook {
+    local_id: Option<String>,
+}
+
+impl HistoryNodeBook {
+    pub(crate) fn read() -> Self {
+        Self {
+            local_id: crate::broker::node_identity::local_id(),
+        }
+    }
+}
+
+impl NodeBook for HistoryNodeBook {
+    fn local_id(&self) -> Option<String> {
+        self.local_id.clone()
+    }
+
+    fn bind(&self, node: &str, peer: &str) -> bool {
+        crate::broker::history::bind_node_peer(node, peer).unwrap_or_else(|e| {
+            tracing::warn!("node binding of {node}: {e}");
+            false
+        })
+    }
+}
+
+/// Where a stage runs when peer `id` takes it: target `p2p`. Its advert's
+/// host and node identity count only when the advert is the peer's own
+/// (its `peer_id` is the authenticated `id` of the connection) and the node
+/// is not `local_node`, this machine's identity; otherwise the host is the
+/// peer's short id and no node is named, so the run is never counted as
+/// this machine's or as another node's. [`bound`] then checks that no other
+/// peer holds the node.
 fn placement_of(
     id: &PeerId,
     advert: Option<&crate::p2p::cluster::NodeAdvert>,
+    local_node: Option<&str>,
 ) -> ExecutionPlacement {
-    let advert = advert.filter(|a| !a.withheld);
-    let host = advert
-        .map(|a| a.host.clone())
-        .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| id.short());
-    let placement = ExecutionPlacement::new("p2p").with_host(host);
-    match advert.map(|a| a.node.as_str()).filter(|n| !n.is_empty()) {
-        Some(node) => placement.with_node(node),
+    let own = advert.filter(|a| !a.withheld && a.peer_id == id.to_string());
+    let node = own
+        .map(|a| a.node.as_str())
+        .filter(|n| !n.is_empty() && Some(*n) != local_node);
+    match (own, node) {
+        (Some(advert), Some(node)) => {
+            let host = Some(advert.host.as_str())
+                .filter(|h| !h.is_empty())
+                .map_or_else(|| id.short(), str::to_string);
+            ExecutionPlacement::new("p2p")
+                .with_host(host)
+                .with_node(node)
+        }
+        _ => anonymous(id),
+    }
+}
+
+/// The placement of peer `id` when nothing it says about itself counts: its
+/// short id as the host, and no node.
+fn anonymous(id: &PeerId) -> ExecutionPlacement {
+    ExecutionPlacement::new("p2p").with_host(id.short())
+}
+
+/// `placement` once `bind` (the history's node binding,
+/// `history::bind_node_peer`) agrees that its node belongs to peer `id`;
+/// otherwise the placement of a peer that names no node.
+fn bound(
+    placement: ExecutionPlacement,
+    id: &PeerId,
+    bind: impl FnOnce(&str, &str) -> bool,
+) -> ExecutionPlacement {
+    match placement.node.as_deref() {
+        Some(node) if bind(node, &id.to_string()) => placement,
+        Some(_) => anonymous(id),
         None => placement,
     }
 }
@@ -1698,7 +1778,8 @@ impl AdapterInner {
                 continue;
             }
             let rank = (in_flight, dispatched, -((reputation * 1_000_000.0) as i64));
-            let placement = placement_of(&id, advert.as_ref());
+            let local_node = self.node_book.as_ref().and_then(|b| b.local_id());
+            let placement = placement_of(&id, advert.as_ref(), local_node.as_deref());
             out.push(Candidate {
                 id,
                 conn,
@@ -1881,7 +1962,16 @@ async fn run_dispatch(
                         candidate.view.label
                     );
                     inner.note_holds(&candidate.id, input_id);
-                    *placed.lock() = Some(candidate.placement.clone());
+                    let (placement, peer) = (candidate.placement.clone(), candidate.id.clone());
+                    let book = inner.node_book.clone();
+                    let placement = tokio::task::spawn_blocking(move || {
+                        bound(placement, &peer, |node, peer| {
+                            book.is_some_and(|book| book.bind(node, peer))
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|_| ExecutionPlacement::new("p2p"));
+                    *placed.lock() = Some(placement);
                     accepted = Some((candidate, send, recv));
                     break;
                 }
@@ -2878,20 +2968,90 @@ mod tests {
         let advert = crate::p2p::cluster::NodeAdvert {
             node: "node-desk".into(),
             host: "desk".into(),
+            peer_id: id.to_string(),
             ..Default::default()
         };
-        let p = placement_of(&id, Some(&advert));
+        let p = placement_of(&id, Some(&advert), Some("node-me"));
         assert_eq!(p.target, "p2p");
         assert_eq!(p.host.as_deref(), Some("desk"));
         assert_eq!(p.node.as_deref(), Some("node-desk"));
-        let bare = placement_of(&id, None);
+        let bare = placement_of(&id, None, Some("node-me"));
         assert_eq!(bare.host, Some(id.short()));
         assert_eq!(bare.node, None);
         let withheld = crate::p2p::cluster::NodeAdvert {
             withheld: true,
             ..advert
         };
-        assert_eq!(placement_of(&id, Some(&withheld)), bare);
+        assert_eq!(placement_of(&id, Some(&withheld), Some("node-me")), bare);
+    }
+
+    /// An advert relayed or forged for another peer id names no node: only
+    /// the authenticated peer's own advert counts.
+    #[test]
+    fn a_spoofed_peer_id_names_no_node() {
+        let id = PeerId::from_pubkey(&KeyPair::generate().verifying);
+        let other = PeerId::from_pubkey(&KeyPair::generate().verifying);
+        let spoofed = crate::p2p::cluster::NodeAdvert {
+            node: "node-desk".into(),
+            host: "desk".into(),
+            peer_id: other.to_string(),
+            ..Default::default()
+        };
+        let p = placement_of(&id, Some(&spoofed), Some("node-me"));
+        assert_eq!(p.node, None, "{p:?}");
+        assert_eq!(
+            p.host,
+            Some(id.short()),
+            "the advert's host is not trusted either"
+        );
+    }
+
+    /// A peer naming this machine's own identity names no node: its runs
+    /// never count as this machine's.
+    #[test]
+    fn a_peer_cannot_claim_this_machines_node() {
+        let id = PeerId::from_pubkey(&KeyPair::generate().verifying);
+        let me = crate::p2p::cluster::NodeAdvert {
+            node: "node-me".into(),
+            host: "desk".into(),
+            peer_id: id.to_string(),
+            ..Default::default()
+        };
+        let p = placement_of(&id, Some(&me), Some("node-me"));
+        assert_eq!(p.node, None, "{p:?}");
+        assert_eq!(p.host, Some(id.short()));
+    }
+
+    /// A node identity bound to one peer is refused from a second: the
+    /// placement names no node and only the peer's short id.
+    #[test]
+    fn a_node_claimed_by_a_second_peer_is_refused() {
+        let first = PeerId::from_pubkey(&KeyPair::generate().verifying);
+        let second = PeerId::from_pubkey(&KeyPair::generate().verifying);
+        let book = std::sync::Mutex::new(std::collections::HashMap::<String, String>::new());
+        let bind = |node: &str, peer: &str| {
+            let mut book = book.lock().unwrap();
+            book.entry(node.to_string())
+                .or_insert_with(|| peer.to_string())
+                == peer
+        };
+        let claim = |id: &PeerId| {
+            let advert = crate::p2p::cluster::NodeAdvert {
+                node: "node-desk".into(),
+                host: "desk".into(),
+                peer_id: id.to_string(),
+                ..Default::default()
+            };
+            bound(placement_of(id, Some(&advert), Some("node-me")), id, bind)
+        };
+        assert_eq!(claim(&first).node.as_deref(), Some("node-desk"));
+        let p = claim(&second);
+        assert_eq!(p.node, None, "{p:?}");
+        assert_eq!(p.host, Some(second.short()));
+        assert_eq!(claim(&first).node.as_deref(), Some("node-desk"));
+        // Without a node book (no binding possible) no node is named.
+        let p = bound(claim(&first), &first, |_, _| false);
+        assert_eq!(p.node, None);
     }
 
     /// A remote submitter's `interactive` never runs as interactive, on any
