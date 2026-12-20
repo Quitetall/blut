@@ -357,6 +357,87 @@ fn calm_pressure_while_present_thaws() {
     drop(lease);
 }
 
+// ── Remote sessions ─────────────────────────────────────────────────────
+
+/// A remote session as a Tailscale SSH session shows in logind: no TTY,
+/// `IdleHint=no` and `IdleSinceHint=0`, which says nothing.
+const TAILSCALE_SSH: &str = "Remote=yes\nState=active\nActive=yes\nIdleHint=no\n\
+                             IdleSinceHint=0\nLockedHint=no\nTTY=\n";
+
+fn ssh_on(tty: &std::path::Path) -> String {
+    format!(
+        "Remote=yes\nState=active\nActive=yes\nIdleHint=no\nIdleSinceHint=0\n\
+         LockedHint=no\nTTY={}\n",
+        tty.display()
+    )
+}
+
+/// The host check of 2026-12-20: open SSH shells with no input for hours
+/// kept the desktop present, so the away profile never applied. An idle
+/// remote session, or one that shows no activity, leaves the owner away;
+/// one with recent input on its TTY, or an `IdleSinceHint` inside
+/// `remote_idle_secs`, is present.
+#[test]
+fn only_a_remote_session_with_recent_input_makes_the_machine_present() {
+    let sb = Sandbox::new(&broker(&[], ""));
+    sb.away();
+    let idle_tty = sb.tty("pts-3", 3 * 3600);
+    let idle_since_us = (harness::now_ms() - 2 * 3600 * 1000) * 1000;
+    sb.remote_sessions(&[
+        ("c135", TAILSCALE_SSH),
+        ("c151", &ssh_on(&idle_tty)),
+        (
+            "c152",
+            &format!(
+                "Remote=yes\nState=active\nActive=yes\nIdleHint=yes\n\
+                 IdleSinceHint={idle_since_us}\nLockedHint=no\nTTY=\n"
+            ),
+        ),
+    ]);
+    tick();
+    let record = sb.presence();
+    assert_eq!(record["state"], "away", "{record}");
+    assert_eq!(record["readings"]["remote_sessions"], 3.0, "{record}");
+    let idle = record["readings"]["remote_session_idle_secs"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (2.0 * 3600.0..2.0 * 3600.0 + 60.0).contains(&idle),
+        "the latest input of the three: {idle}"
+    );
+
+    // Only the Tailscale shape: nothing shows activity, still away.
+    sb.remote_sessions(&[("c135", TAILSCALE_SSH)]);
+    tick();
+    let record = sb.presence();
+    assert_eq!(record["state"], "away", "{record}");
+    assert!(
+        record["readings"]["remote_session_idle_secs"]["missing"]
+            .as_str()
+            .is_some_and(|why| why.contains("no activity")),
+        "{record}"
+    );
+
+    // Typing in one SSH shell: present at once.
+    let busy_tty = sb.tty("pts-4", 5);
+    sb.remote_sessions(&[("c135", TAILSCALE_SSH), ("c160", &ssh_on(&busy_tty))]);
+    tick();
+    let record = sb.presence();
+    assert_eq!(record["state"], "present", "{record}");
+    assert!(
+        record["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("remote session(s), input")),
+        "{record}"
+    );
+
+    // remote_is_present = false ignores even the busy one.
+    let text = broker(&[], "").replace("[presence]\n", "[presence]\nremote_is_present = false\n");
+    std::fs::write(sb.path().join("broker.toml"), text).unwrap();
+    tick();
+    assert_eq!(sb.presence()["state"], "away", "{}", sb.presence());
+}
+
 // ── Single flight ───────────────────────────────────────────────────────
 
 /// Two ticks at once, from two threads and then from two processes: one

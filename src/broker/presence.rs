@@ -202,11 +202,21 @@ pub(crate) fn load_record(dir: &Path) -> Option<PresenceRecord> {
 
 /// The record a tick or `presence show` steps from: the stored one when this
 /// process believes it and it is fresh, else a blank unknown one.
+///
+/// A believed record that is stale still gives its trigger: the trigger's
+/// profile was really applied (its caps stay on the slice until a tick
+/// lifts them), so its end is logged and its linger timed from when its
+/// source was last seen, however late the next tick comes.
 pub(crate) fn previous(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> PresenceRecord {
     let seams = current_seams();
-    load_record(dir)
-        .filter(|r| r.trusted(&seams) && r.fresh(cfg, now_ms))
-        .unwrap_or_default()
+    match load_record(dir).filter(|r| r.trusted(&seams)) {
+        Some(record) if record.fresh(cfg, now_ms) => record,
+        Some(stale) => PresenceRecord {
+            trigger: stale.trigger,
+            ..PresenceRecord::default()
+        },
+        None => PresenceRecord::default(),
+    }
 }
 
 /// Write `presence.json` atomically, creating the directory.
@@ -352,8 +362,10 @@ fn secs(v: f64) -> String {
 /// The next presence record from `prev`, the `readings` and `cfg` at
 /// `now_ms`. Pure apart from what `readings` does.
 ///
-/// - Present at once on an active remote session (`remote_is_present`) or
-///   any `present_if` reading above its threshold.
+/// - Present at once on an active remote session that saw input within
+///   `remote_idle_secs` (`remote_is_present`), or on any `present_if`
+///   reading above its threshold. An idle remote session (an SSH shell left
+///   open) does not count, nor does one that shows no activity at all.
 /// - A reading error gives unknown.
 /// - No graphical session (idle and lock both missing) gives `no_session`.
 /// - Away when locked for at least `lock_away_secs` or idle for at least
@@ -378,6 +390,9 @@ pub(crate) fn step(
     let idle = read(&Metric::SessionIdleSecs);
     let locked = read(&Metric::SessionLockedSecs);
     let remote = cfg.remote_is_present.then(|| read(&Metric::RemoteSessions));
+    let remote_idle = cfg
+        .remote_is_present
+        .then(|| read(&Metric::RemoteSessionIdleSecs));
     let present_if: Vec<(String, Reading, f64)> = cfg
         .present_if
         .iter()
@@ -404,7 +419,7 @@ pub(crate) fn step(
         now_ms,
         &idle,
         &locked,
-        remote.as_ref(),
+        remote.as_ref().zip(remote_idle.as_ref()),
         &present_if,
     );
 
@@ -491,15 +506,29 @@ fn decide(
     now_ms: u64,
     idle: &Reading,
     locked: &Reading,
-    remote: Option<&Reading>,
+    remote: Option<(&Reading, &Reading)>,
     present_if: &[(String, Reading, f64)],
 ) -> (PresenceState, String, u32) {
     use PresenceState::{Away, Present, Unknown};
-    if let Some(Ok(Some(n))) = remote.map(value)
+    // A remote session counts only with recent input: a shell left open is
+    // not a person (an error or a missing idle time is no input).
+    if let Some((sessions, idle)) = remote
+        && let Ok(Some(n)) = value(sessions)
         && n >= 1.0
+        && let Ok(Some(idle)) = value(idle)
+        && idle < cfg.remote_idle_secs as f64
     {
-        return (Present, format!("{n} remote session(s)"), 0);
+        return (
+            Present,
+            format!(
+                "{n} remote session(s), input {} ago (remote_idle_secs {})",
+                secs(idle),
+                cfg.remote_idle_secs
+            ),
+            0,
+        );
     }
+    let remote = remote.map(|(sessions, _)| sessions);
     for (key, reading, above) in present_if {
         if let Ok(Some(v)) = value(reading)
             && v > *above
@@ -880,11 +909,19 @@ mod tests {
         )
     }
 
+    /// The Display session's readings and `remote` active remote sessions,
+    /// one of them typed in just now.
     fn session(idle: f64, locked: f64, remote: f64) -> FixedReadings {
+        let remote_idle = if remote > 0.0 {
+            Reading::Value(0.0)
+        } else {
+            Reading::missing("no active remote session")
+        };
         readings(&[
             ("session_idle_secs", Reading::Value(idle)),
             ("session_locked_secs", Reading::Value(locked)),
             ("remote_sessions", Reading::Value(remote)),
+            ("remote_session_idle_secs", remote_idle),
         ])
     }
 
@@ -992,6 +1029,7 @@ mod tests {
                 Reading::missing("no graphical session"),
             ),
             ("remote_sessions", Reading::Value(1.0)),
+            ("remote_session_idle_secs", Reading::Value(3.0)),
         ]);
         assert_eq!(
             state_after(&prev(Away), &ssh, &cfg("no_session = \"away\"")),
@@ -1007,6 +1045,65 @@ mod tests {
         assert_eq!(out.record.state, Unknown);
         assert!(out.record.why.contains("timed out"), "{}", out.record.why);
         assert!(!out.want_freeze && !out.want_thaw);
+    }
+
+    /// Remote sessions count only with recent input (the host check of
+    /// 2026-12-20: eight idle Tailscale SSH shells kept the desktop present).
+    #[test]
+    fn only_a_remote_session_with_recent_input_is_present() {
+        let with_remote = |remote_idle: Reading| {
+            readings(&[
+                ("session_idle_secs", Reading::Value(5.0)),
+                ("session_locked_secs", Reading::Value(600.0)),
+                ("remote_sessions", Reading::Value(8.0)),
+                ("remote_session_idle_secs", remote_idle),
+            ])
+        };
+        let c = cfg("");
+        assert_eq!(c.remote_idle_secs, c.away_idle_secs);
+        // Locked at the desk: only a remote session could make it present.
+        for (remote_idle, want) in [
+            (Reading::Value(0.0), Present),
+            (Reading::Value(899.0), Present),
+            (Reading::Value(900.0), Away),
+            (Reading::Value(6.0 * 3600.0), Away),
+            (Reading::missing("no activity shown"), Away),
+            (Reading::error("loginctl: timed out"), Away),
+        ] {
+            let out = step(&prev(Present), &with_remote(remote_idle.clone()), &c, NOW);
+            assert_eq!(
+                out.record.state, want,
+                "{remote_idle:?}: {}",
+                out.record.why
+            );
+        }
+        let short = cfg("remote_idle_secs = 120");
+        assert_eq!(
+            state_after(&prev(Present), &with_remote(Reading::Value(119.0)), &short),
+            Present
+        );
+        assert_eq!(
+            state_after(&prev(Present), &with_remote(Reading::Value(120.0)), &short),
+            Away
+        );
+        let out = step(&prev(Away), &with_remote(Reading::Value(4.0)), &c, NOW);
+        assert_eq!(out.record.state, Present);
+        assert!(
+            out.record.why.contains("input 4s ago"),
+            "{}",
+            out.record.why
+        );
+        // remote_is_present = false reads neither remote metric.
+        let local_only = cfg("remote_is_present = false");
+        let out = step(
+            &prev(Present),
+            &with_remote(Reading::Value(0.0)),
+            &local_only,
+            NOW,
+        );
+        assert_eq!(out.record.state, Away);
+        assert!(!out.record.readings.contains_key("remote_sessions"));
+        assert!(!out.record.readings.contains_key("remote_session_idle_secs"));
     }
 
     #[test]

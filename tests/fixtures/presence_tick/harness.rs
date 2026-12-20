@@ -232,6 +232,37 @@ impl Sandbox {
         self.session("yes", since_us);
     }
 
+    /// Remote sessions beside the Display session `2`: `(id, properties)`,
+    /// each property a `KEY=value` line of `loginctl show-session`.
+    pub fn remote_sessions(&self, sessions: &[(&str, &str)]) {
+        let dir = self.path().join("loginctl");
+        let ids: Vec<&str> = sessions.iter().map(|(id, _)| *id).collect();
+        std::fs::write(
+            dir.join("user"),
+            format!("Display=2\nSessions=2 {}\n", ids.join(" ")),
+        )
+        .unwrap();
+        for (id, props) in sessions {
+            std::fs::write(dir.join(format!("session-{id}")), props).unwrap();
+        }
+    }
+
+    /// A stand-in TTY device `name` last read (input) `secs_ago` seconds
+    /// ago; its path is what `TTY=` names.
+    pub fn tty(&self, name: &str, secs_ago: u64) -> PathBuf {
+        let path = self.path().join("loginctl").join(name);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let at = std::time::SystemTime::now() - Duration::from_secs(secs_ago);
+        file.set_times(std::fs::FileTimes::new().set_accessed(at).set_modified(at))
+            .unwrap();
+        path
+    }
+
     /// Whether the `loginctl` stand-in answers slowly (one second a call).
     pub fn slow_loginctl(&self, slow: bool) {
         let path = self.path().join("loginctl/slow");

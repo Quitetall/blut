@@ -625,6 +625,10 @@ pub(crate) struct Logind {
     pub locked: std::result::Result<bool, Reading>,
     /// Active remote sessions.
     pub remote_sessions: Reading,
+    /// Seconds since the input of the active remote session that saw input
+    /// last ([`remote_idle_secs`]); missing when no active remote session
+    /// shows its activity.
+    pub remote_idle_secs: Reading,
 }
 
 impl Logind {
@@ -632,7 +636,8 @@ impl Logind {
         Self {
             idle_secs: reading.clone(),
             locked: Err(reading.clone()),
-            remote_sessions: reading,
+            remote_sessions: reading.clone(),
+            remote_idle_secs: reading,
         }
     }
 }
@@ -674,6 +679,7 @@ pub(crate) fn logind(seams: Option<&Seams>, now_ms: u64) -> Logind {
                     "no Display session: the user is not logged in",
                 )),
                 remote_sessions: Reading::Value(0.0),
+                remote_idle_secs: Reading::missing("no active remote session"),
             };
         }
         Err(reading) => return Logind::all(reading),
@@ -699,6 +705,8 @@ pub(crate) fn logind(seams: Option<&Seams>, now_ms: u64) -> Logind {
             "IdleSinceHint",
             "-p",
             "LockedHint",
+            "-p",
+            "TTY",
         ])
         .map(|out| parse_properties(&out))
     };
@@ -711,12 +719,16 @@ pub(crate) fn logind(seams: Option<&Seams>, now_ms: u64) -> Logind {
         shown.insert(id.as_str(), show(id.as_str()));
     }
     let mut remote = 0u32;
+    let mut remote_idle: Option<f64> = None;
     let mut remote_error = None;
     for id in &sessions {
         match &shown[id.as_str()] {
             Ok(props) => {
                 if is_remote_and_active(props) {
                     remote += 1;
+                    if let Some(idle) = remote_idle_secs(props, now_ms) {
+                        remote_idle = Some(remote_idle.map_or(idle, |least| least.min(idle)));
+                    }
                 }
             }
             // A session that ended between the two calls is not counted.
@@ -726,6 +738,15 @@ pub(crate) fn logind(seams: Option<&Seams>, now_ms: u64) -> Logind {
             }
         }
     }
+    let remote_idle_secs = match (&remote_error, remote_idle) {
+        (Some(reading), _) => reading.clone(),
+        (None, Some(idle)) => Reading::Value(idle),
+        (None, None) if remote == 0 => Reading::missing("no active remote session"),
+        (None, None) => Reading::missing(format!(
+            "no activity shown by {remote} remote session(s): no IdleSinceHint and no \
+             readable TTY"
+        )),
+    };
     let remote_sessions = remote_error.unwrap_or(Reading::Value(f64::from(remote)));
     let (idle_secs, locked) = match shown.get(display.as_str()) {
         None => {
@@ -739,7 +760,49 @@ pub(crate) fn logind(seams: Option<&Seams>, now_ms: u64) -> Logind {
         idle_secs,
         locked,
         remote_sessions,
+        remote_idle_secs,
     }
+}
+
+/// Seconds since a session's last input, from its properties, or `None`
+/// when nothing shows it:
+///
+/// - `IdleHint=yes` with an `IdleSinceHint`: now minus `IdleSinceHint`;
+/// - a `TTY` (`pts/3`): now minus the device's access time, which the
+///   kernel moves when the session reads input (logind's own idle rule for
+///   a TTY session), else minus `IdleSinceHint`, which logind takes from
+///   that access time; an absolute `TTY` is read as it is (the test seam);
+/// - no TTY, `IdleHint=no` with an `IdleSinceHint`: 0, logind tracks the
+///   session's idleness and says it is active;
+/// - otherwise `None`. logind reports `IdleHint=no` and `IdleSinceHint=0`
+///   for a session it knows nothing about (an SSH session from Tailscale
+///   has no TTY in logind), which shows no activity.
+pub(crate) fn remote_idle_secs(
+    props: &std::collections::BTreeMap<String, String>,
+    now_ms: u64,
+) -> Option<f64> {
+    let now_us = now_ms.saturating_mul(1000);
+    let ago = |since_us: u64| now_us.saturating_sub(since_us) as f64 / 1e6;
+    let since_us = props
+        .get("IdleSinceHint")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|us| *us > 0);
+    let hint = props.get("IdleHint").map(String::as_str);
+    if hint == Some("yes")
+        && let Some(since) = since_us
+    {
+        return Some(ago(since));
+    }
+    if let Some(tty) = props.get("TTY").filter(|t| !t.is_empty()) {
+        let path = std::path::Path::new("/dev").join(tty);
+        let atime_us = std::fs::metadata(path)
+            .and_then(|m| m.accessed())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
+        return atime_us.or(since_us).map(ago);
+    }
+    (hint == Some("no") && since_us.is_some()).then_some(0.0)
 }
 
 /// Whether a session's properties say it is remote and active.
@@ -799,6 +862,70 @@ fn own_uid() -> std::result::Result<String, Reading> {
 #[cfg(test)]
 mod reading_tests {
     use super::*;
+
+    #[test]
+    fn a_remote_session_idles_from_its_hint_else_its_tty() {
+        let props = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        const NOW_MS: u64 = 1_800_000_000_000;
+        let since = (NOW_MS - 120_000) * 1000;
+        let since = since.to_string();
+        // IdleHint=yes with a time.
+        assert_eq!(
+            remote_idle_secs(
+                &props(&[("IdleHint", "yes"), ("IdleSinceHint", &since)]),
+                NOW_MS
+            ),
+            Some(120.0)
+        );
+        // logind knows nothing (Tailscale SSH): no activity.
+        let nothing = props(&[("IdleHint", "no"), ("IdleSinceHint", "0"), ("TTY", "")]);
+        assert_eq!(remote_idle_secs(&nothing, NOW_MS), None);
+        assert_eq!(remote_idle_secs(&props(&[]), NOW_MS), None);
+        // Tracked and active, no TTY (a remote desktop).
+        assert_eq!(
+            remote_idle_secs(
+                &props(&[("IdleHint", "no"), ("IdleSinceHint", &since)]),
+                NOW_MS
+            ),
+            Some(0.0)
+        );
+        // A TTY: its access time, else logind's IdleSinceHint.
+        let dir = tempfile::tempdir().unwrap();
+        let tty = dir.path().join("pts-7");
+        let file = std::fs::File::create(&tty).unwrap();
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(NOW_MS - 300_000);
+        file.set_times(std::fs::FileTimes::new().set_accessed(at))
+            .unwrap();
+        let tty = tty.display().to_string();
+        assert_eq!(
+            remote_idle_secs(
+                &props(&[("IdleHint", "no"), ("IdleSinceHint", "0"), ("TTY", &tty)]),
+                NOW_MS
+            ),
+            Some(300.0)
+        );
+        let gone = dir.path().join("gone").display().to_string();
+        assert_eq!(
+            remote_idle_secs(
+                &props(&[
+                    ("IdleHint", "no"),
+                    ("IdleSinceHint", &since),
+                    ("TTY", &gone)
+                ]),
+                NOW_MS
+            ),
+            Some(120.0)
+        );
+        assert_eq!(
+            remote_idle_secs(&props(&[("IdleHint", "no"), ("TTY", &gone)]), NOW_MS),
+            None
+        );
+    }
 
     #[test]
     fn load1_is_the_first_loadavg_field() {

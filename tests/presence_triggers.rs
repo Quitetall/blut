@@ -335,6 +335,49 @@ fn a_trigger_lingers_then_reverts_and_an_override_wins() {
     assert_eq!(sets(&sb).last().unwrap(), &quota(&sb));
 }
 
+/// The host check of 2026-12-20: the tick after a game came 37 s late,
+/// with `presence.json` older than three ticks. The trigger was in force
+/// (its caps were on the slice), so its end is logged and the caps lifted,
+/// though the stored state is too old to believe.
+#[test]
+fn a_trigger_end_is_logged_when_the_next_tick_comes_late() {
+    let sb = sandbox(&config(&trigger("gamemode", "")));
+    set_source(&sb, "gamemode", Some("1"));
+    tick();
+    assert_eq!(trigger_profile(&sb).as_deref(), Some("game"));
+    assert_eq!(sets(&sb), [quota(&sb)]);
+    set_source(&sb, "gamemode", None);
+    // Past three one-second ticks: the stored record is stale.
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+    tick();
+    assert_eq!(trigger_profile(&sb), None);
+    assert_eq!(sets(&sb).last().unwrap(), "blut.slice CPUQuota=");
+    let events = sb.events("presence_trigger");
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[1]["from"], "gamemode", "{events:?}");
+    assert_eq!(events[1]["from_profile"], "game", "{events:?}");
+    assert!(events[1]["to"].is_null(), "{events:?}");
+}
+
+/// A late tick still lingers a trigger from when its source was last seen.
+#[test]
+fn a_late_tick_lingers_from_the_stored_trigger() {
+    let sb = sandbox(&config(&trigger("gamemode", "linger_secs = 60")));
+    set_source(&sb, "gamemode", Some("1"));
+    tick();
+    set_source(&sb, "gamemode", None);
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+    tick();
+    assert_eq!(
+        trigger_profile(&sb).as_deref(),
+        Some("game"),
+        "within linger_secs of the last sight: {}",
+        sb.presence()
+    );
+    assert_eq!(sb.events("presence_trigger").len(), 1, "no end yet");
+    assert_eq!(sets(&sb), [quota(&sb)], "the caps stay");
+}
+
 #[test]
 fn a_freeze_batch_profile_freezes_while_in_force_and_thaws_when_it_ends() {
     let sb = sandbox(&config(&trigger("gamemode", "")));

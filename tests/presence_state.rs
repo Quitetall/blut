@@ -657,6 +657,7 @@ mod host {
             ("away-locked", "away"),
             ("away-idle", "away"),
             ("locked-ssh", "present"),
+            ("locked-idle-ssh", "away"),
             ("no-session", "unknown"),
             ("error", "unknown"),
         ] {
