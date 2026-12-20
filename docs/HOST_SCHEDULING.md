@@ -100,9 +100,10 @@ is read-only: it reads those two files and nothing else (no probes, no
 ## `events.jsonl` kinds
 
 The track adds `file`, `withdraw`, `supersede`, `backfill_overrun`,
-`after_failed`, `presence_state`, `presence_freeze`, `presence_thaw` and
-`presence_no_victim` (`blut_types::sched::SCHED_EVENT_KINDS`). PT-CAP adds
-`presence_caps` (`broker::presence_caps::EVENT_PRESENCE_CAPS`). `file` and
+`after_failed`, `presence_state`, `presence_freeze`, `presence_thaw`,
+`presence_no_victim` and `presence_preempt` (PT-GPU)
+(`blut_types::sched::SCHED_EVENT_KINDS`). PT-CAP adds `presence_caps`
+(`broker::presence_caps::EVENT_PRESENCE_CAPS`). `file` and
 `withdraw` are written only once S3-sim turns
 `broker::trace::RECORD_FILE_EVENTS` on, together with the readers that count
 the ledger's records.
@@ -2504,3 +2505,82 @@ H2 cites a recorded verdict by path and sha256; a SMOKE run never counts.
 <!-- H4-gha:begin -->
 ### H4-gha
 <!-- H4-gha:end -->
+
+<!-- PT-GPU:begin -->
+### PT-GPU: GPU release by checkpoint-and-exit
+
+Decision P7 of [PARTICIPATION.md](PARTICIPATION.md). A frozen trainer keeps
+its VRAM, so presence never freezes GPU work. A GPU node gives the GPU back
+by checkpointing and exiting instead, and runs on from its checkpoint when
+the GPU is offered again. Hidden with the rest of 0.4.
+
+**Declaring it.** A command node declares `preemptible = true` in its DAG
+file (`[defaults]` or per node). It needs `checkpoint = true`, since the
+node resumes from its checkpoint slot (CONTRACT.md §8); without it the file
+is refused. The ticket carries `meta.preemptible`. Library stages declare it
+with `Stage::preemptible`; only a stage that stops when asked may (the
+command stages do).
+
+```toml
+[[node]]
+id = "train"
+run = ["python", "train.py"]
+needs = "cpu=4,ram=16G,gpu=1"
+checkpoint = true
+preemptible = true
+```
+
+**Which configurations take the GPU.** A profile switch takes GPUs from a
+class when `[presence.profiles.present]` and `[presence.profiles.away]` let
+it hold different numbers of GPUs (the lower of the group `gpu` cap and the
+class's own `gpu` sub-cap; no cap, or a cap at or above the host's GPU
+count, counts as unlimited). PT-CAP's `gpu = false` is a cap of 0. `gpu_hold` only holds new admissions and takes
+nothing back.
+
+**Refusal.** The ledger refuses a top-level GPU node that is not
+preemptible, in a class whose GPUs a switch can take, before it starts:
+`host ledger: refused: this node needs a GPU and is not preemptible; ...`,
+naming both profiles' limits and the fix (declare `preemptible = true`, or
+run the node in a class the profiles do not cap). Nested nodes, interactive
+work and nodes without a GPU are never refused for this.
+
+**The preemption.**
+
+1. Each presence tick takes the profile in force (a valid override wins),
+   and for the classes it caps, sums the GPUs of the live local top-level
+   leases. While that is above the group cap or a class's own cap, it picks
+   preemptible leases, newest admitted first, and writes
+   `preempt/<job>/<node>.json` (`blut.preempt-request/v1`: the lease, the
+   profile, the reason and `grace_ms`) in the admission state directory,
+   with a `presence_preempt` event. A lease already asked counts as released
+   and is not asked again. Caps still exceeded because nothing left is
+   preemptible are reported in `blut queue tick --json` as `preempt_stuck`;
+   `--dry-run` lists `would_preempt` and writes nothing. Requests whose node
+   holds no lease any more are removed.
+2. The launch process running the node polls for its request (every
+   250 ms), removes it, and sends the command SIGTERM: every process of its
+   systemd unit (`systemctl --user kill --signal=SIGTERM`), else the child's
+   process group when it leads one, else the child. A `sh` node should
+   `exec` its trainer. The command has `[presence] preempt_grace_secs`
+   (default 120, 1 to 3600) to checkpoint and exit; then the tree is
+   killed.
+3. The trainer, on SIGTERM, writes a checkpoint and its `running` marker
+   with the checkpoint's `step` (CONTRACT.md §8) and exits. A command that
+   exits with a success code within the grace is simply done.
+4. The attempt ends as preempted. The executor retries it at once without
+   spending one of the node's `retry` attempts: the lease and its GPU are
+   released, the node files a new ticket, and the presence envelope holds it
+   (`presence.gpu`) while the profile takes the GPU. When the GPU is offered
+   again it is admitted, and the slot decision (same invocation, the
+   previous attempt returned) resumes it with `BLUT_RESUME=1`. The wait
+   counts toward `--wait` afresh.
+
+A cancel or a kill during the grace wins over the preemption.
+
+**Tests.** `tests/preempt_gpu.rs` runs the whole cycle through `blut run
+FILE.toml`, the ledger and `blut queue tick` with a fake GPU
+(`BLUT_GPU_INVENTORY=1`), a failing `nvidia-smi` stand-in and a CPU-only
+shell trainer that checkpoints on SIGTERM; it checks that every step runs
+exactly once. `broker::preempt` unit-tests the victim rule and the refusal.
+Running it with a real GPU trainer needs the owner's go.
+<!-- PT-GPU:end -->

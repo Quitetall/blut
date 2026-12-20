@@ -134,7 +134,7 @@ mod host {
 
     use blut::broker::host_admission::{AdmissionQuery, HostAdmission, HostLease, HostVerdict};
     use blut_types::admission::{HoldKind, HoldReason, QueueClass};
-    use blut_types::sched::LeaseParentRef;
+    use blut_types::sched::{LeaseParentRef, TicketMeta};
     use serde_json::{Value, json};
 
     /// One test at a time: the cases share the process environment.
@@ -289,10 +289,13 @@ mod host {
             .as_millis() as u64
     }
 
+    /// Preemptible (PT-GPU): the profiles cap GPUs while present only, so
+    /// GPU work that cannot checkpoint and exit would be refused.
     fn query(job: &str, needs: &str, class: QueueClass) -> AdmissionQuery {
         AdmissionQuery::new(job, 0, "toy")
             .with_needs(needs.parse().expect("needs parse"))
             .with_class(class)
+            .with_meta(TicketMeta::new().with_preemptible(true))
     }
 
     /// One poll: the lease, or the holds.

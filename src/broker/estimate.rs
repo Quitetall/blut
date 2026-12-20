@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use blut_types::admission::{HoldKind, HoldReason, NodeResources, QueueClass, ResourceNeeds};
-use blut_types::history::DurationSample;
+use blut_types::history::{DurationSample, EstimateBasis};
 use blut_types::queue::{Estimate, QueueEntry, QueueEntryState, QueueSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -88,6 +88,59 @@ impl DiskHistory {
 impl HistorySource for DiskHistory {
     fn estimate(&self, key: &EstimateKey) -> Estimate {
         history::estimate_node(key)
+    }
+}
+
+/// The duration history on disk, estimated for one node (P8,
+/// docs/PARTICIPATION.md, [`history::estimate_detail`]): every key gets
+/// that node. It remembers where each estimate came from, for
+/// [`NodeDiskHistory::annotate`].
+#[derive(Debug)]
+pub struct NodeDiskHistory {
+    node: String,
+    ctx: history::NodeContext,
+    bases: std::sync::Mutex<BTreeMap<(Option<String>, String), EstimateBasis>>,
+}
+
+impl NodeDiskHistory {
+    /// Estimates for `node`, with this machine and the speeds in `ctx`.
+    pub fn new(node: impl Into<String>, ctx: history::NodeContext) -> Self {
+        Self {
+            node: node.into(),
+            ctx,
+            bases: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The node estimated for.
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    /// Set each node's [`NodeEstimate::basis`] in `estimate` from the
+    /// estimates this history gave, `repos` naming each job's repository.
+    pub fn annotate(&self, estimate: &mut QueueEstimate, repos: &BTreeMap<String, Option<String>>) {
+        let bases = self.bases.lock().unwrap_or_else(|p| p.into_inner());
+        for job in &mut estimate.jobs {
+            let repo = repos.get(&job.job_id).cloned().flatten();
+            for node in &mut job.nodes {
+                node.basis = bases.get(&(repo.clone(), node.workload.clone())).copied();
+            }
+        }
+    }
+}
+
+impl HistorySource for NodeDiskHistory {
+    fn estimate(&self, key: &EstimateKey) -> Estimate {
+        let key = key.clone().with_node(self.node.clone());
+        let detail = history::estimate_node_detail_with(&key, &self.ctx);
+        if let Some(basis) = detail.basis {
+            self.bases
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert((key.repo.clone(), key.workload.clone()), basis);
+        }
+        detail.estimate
     }
 }
 
@@ -841,6 +894,10 @@ pub struct NodeEstimate {
     pub blocked_by: Option<String>,
     /// Why the host refuses it: its needs can never fit.
     pub refused: Option<String>,
+    /// Where its duration estimate came from, when it was estimated for
+    /// one node (`blut queue estimate --node`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<EstimateBasis>,
 }
 
 impl NodeEstimate {
@@ -857,6 +914,7 @@ impl NodeEstimate {
             lower_bound: false,
             blocked_by: None,
             refused: None,
+            basis: None,
         }
     }
 }

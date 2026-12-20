@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The participation plumbing check (docs/BAKEOFF.md "Participation"): two
+# small jobs under the `present` profile with the frame-time probe, short and
+# light. Run with --smoke; it is never cited as the verdict.
+schema = "blut.bakeoff-schedule/v1"
+name = "present-smoke"
+description = "two small trace jobs under the present profile"
+kind = "trace"
+trace = "trace-participation-smoke.jsonl"
+time_scale = 1.0
+window = "10m"
+arms = ["B"]
+profile = "present"
+broker_extra = "broker.participation.toml"
+
+[frametime]
+hz = 60
+work_fraction = 0.3

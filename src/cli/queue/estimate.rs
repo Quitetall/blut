@@ -7,16 +7,27 @@
 //! [`AdmissionState`](crate::broker::estimate::AdmissionState) and the
 //! duration history), then prints one row per job and one per open node.
 //! `--job` filters what is printed, not what is simulated, so the times agree
-//! with `blut queue status`. Read-only.
+//! with `blut queue status`. Read-only, except that the first per-node
+//! estimate on a machine records its node identity.
+//!
+//! `--node local|ID` (0.4 participation, P8, hidden until the release)
+//! estimates every duration for one node: its own run history, else every
+//! node's scaled by calibrated speeds (`broker::history::estimate_detail`).
+//! The output then names the node, its speed and, for this machine, the
+//! presence profile in force, and each node row says where its estimate
+//! came from.
 
 use anyhow::{anyhow, bail};
 use blut_types::queue::Estimate;
 use serde::Serialize;
 
+use std::collections::BTreeMap;
+
 use crate::broker::estimate::{
-    AdmissionState, DiskHistory, ESTIMATE_SCHEMA, JobEstimate, NodeEstimate, QueueEstimate,
-    estimate_queue,
+    AdmissionState, DiskHistory, ESTIMATE_SCHEMA, JobEstimate, NodeDiskHistory, NodeEstimate,
+    QueueEstimate, estimate_queue,
 };
+use crate::broker::history::NodeContext;
 use crate::queue::render::elapsed;
 
 /// Arguments of `blut queue estimate`.
@@ -28,14 +39,35 @@ pub(crate) struct EstimateArgs {
     /// Only this live job: its id or a unique prefix of one.
     #[arg(long, value_name = "ID")]
     pub job: Option<String>,
+    /// Estimate durations for one node: `local` (this machine) or a node
+    /// identity (0.4).
+    #[arg(long, value_name = "NODE", hide = true)]
+    pub node: Option<String>,
 }
 
 /// `blut queue estimate --json`.
 #[derive(Debug, Serialize)]
 struct EstimateView<'a> {
     schema: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<&'a NodeHeader>,
     #[serde(flatten)]
     estimate: &'a QueueEstimate,
+}
+
+/// The node `--node` estimates for.
+#[derive(Debug, Serialize, PartialEq)]
+struct NodeHeader {
+    /// Its identity.
+    id: String,
+    /// Whether it is this machine.
+    local: bool,
+    /// Its calibrated relative speed, when calibrated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed: Option<f64>,
+    /// The presence profile in force, for this machine with `[presence]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
 }
 
 /// Run `blut queue estimate`.
@@ -45,20 +77,86 @@ pub(crate) async fn run(
 ) -> anyhow::Result<()> {
     let now = now_unix_ms();
     let state = AdmissionState::read(now).map_err(|e| anyhow!("queue estimate: {e}"))?;
-    let mut estimate = estimate_queue(state, &DiskHistory::new(), now);
+    let (mut estimate, header) = match &args.node {
+        None => (estimate_queue(state, &DiskHistory::new(), now), None),
+        Some(node) => {
+            let ctx = NodeContext::read();
+            let header = node_header(node, &ctx)?;
+            let repos: BTreeMap<String, Option<String>> = state
+                .jobs()
+                .iter()
+                .map(|job| (job.job_id.clone(), job.repo.clone()))
+                .collect();
+            let history = NodeDiskHistory::new(header.id.clone(), ctx);
+            let mut estimate = estimate_queue(state, &history, now);
+            history.annotate(&mut estimate, &repos);
+            (estimate, Some(header))
+        }
+    };
     if let Some(query) = &args.job {
         estimate.jobs = select(std::mem::take(&mut estimate.jobs), query)?;
     }
     if args.json {
         let view = EstimateView {
             schema: ESTIMATE_SCHEMA,
+            node: header.as_ref(),
             estimate: &estimate,
         };
         println!("{}", serde_json::to_string_pretty(&view)?);
     } else {
+        if let Some(header) = &header {
+            println!("{}", header_line(header));
+        }
         print!("{}", table(&estimate));
     }
     Ok(())
+}
+
+/// The node `--node` names: `local` is this machine.
+fn node_header(node: &str, ctx: &NodeContext) -> anyhow::Result<NodeHeader> {
+    let node = node.trim();
+    if node.is_empty() {
+        bail!("--node needs `local` or a node identity");
+    }
+    let local_id = ctx.local_id.as_deref();
+    let id = if node == "local" {
+        local_id
+            .ok_or_else(|| anyhow!("this machine's node identity is unreadable"))?
+            .to_string()
+    } else {
+        node.to_string()
+    };
+    let local = local_id == Some(id.as_str());
+    Ok(NodeHeader {
+        speed: ctx.speeds.get(&id).copied(),
+        profile: if local { local_profile() } else { None },
+        local,
+        id,
+    })
+}
+
+/// The presence profile in force here, when `[presence]` is configured.
+fn local_profile() -> Option<String> {
+    let dir = crate::paths::locate_admission_state_dir().ok()?;
+    let cfg = crate::config::broker::load().ok()?;
+    crate::broker::presence::view(&dir, &cfg).map(|view| view.profile)
+}
+
+fn header_line(header: &NodeHeader) -> String {
+    let mut text = format!("node {}", header.id);
+    let mut facts = Vec::new();
+    if header.local {
+        facts.push("this machine".to_string());
+    }
+    if let Some(profile) = &header.profile {
+        facts.push(format!("profile {profile}"));
+    }
+    facts.push(match header.speed {
+        Some(speed) => format!("speed {speed:.2}"),
+        None => "not calibrated".to_string(),
+    });
+    text.push_str(&format!(" ({})", facts.join(", ")));
+    text
 }
 
 fn now_unix_ms() -> u64 {
@@ -159,6 +257,10 @@ fn node_row(node: &NodeEstimate, now: u64) -> [String; 4] {
     let estimate = match &node.estimate {
         Estimate::Blocked { .. } => format!("held ({} samples)", node.samples),
         other => other.to_string(),
+    };
+    let estimate = match node.basis {
+        Some(basis) => format!("{estimate} [{basis}]"),
+        None => estimate,
     };
     let start = match node.start_unix_ms {
         Some(at) if node.blocked_by.is_none() && at < now => "running".to_string(),
@@ -295,5 +397,44 @@ mod tests {
         assert!(ambiguous.contains("ambiguous (2 matches)"), "{ambiguous}");
         let missing = select(jobs(), "nope").unwrap_err().to_string();
         assert!(missing.contains("no live job matches 'nope'"), "{missing}");
+    }
+
+    #[test]
+    fn a_node_estimate_names_the_node_and_each_rows_basis() {
+        let ctx = NodeContext::new()
+            .with_local("host-me", "box")
+            .with_speed("host-me", 2.0);
+        let local = node_header("local", &ctx).unwrap();
+        assert_eq!((local.id.as_str(), local.local), ("host-me", true));
+        assert_eq!(local.speed, Some(2.0));
+        let other = node_header("peer-laptop", &ctx).unwrap();
+        assert_eq!(
+            other,
+            NodeHeader {
+                id: "peer-laptop".into(),
+                local: false,
+                speed: None,
+                profile: None,
+            }
+        );
+        assert_eq!(header_line(&other), "node peer-laptop (not calibrated)");
+        let with_profile = NodeHeader {
+            profile: Some("present".into()),
+            ..local
+        };
+        assert_eq!(
+            header_line(&with_profile),
+            "node host-me (this machine, profile present, speed 2.00)"
+        );
+        assert!(node_header(" ", &ctx).is_err());
+        assert!(node_header("local", &NodeContext::new()).is_err());
+
+        let mut node = NodeEstimate::new(0, "make", Estimate::known(3, 120_000, 120_000, None));
+        node.basis = Some(blut_types::history::EstimateBasis::Calibrated);
+        assert_eq!(node_row(&node, NOW)[1], "~2m (3 samples) [calibrated]");
+        let json = serde_json::to_value(&node).unwrap();
+        assert_eq!(json["basis"], "calibrated");
+        node.basis = None;
+        assert!(serde_json::to_value(&node).unwrap().get("basis").is_none());
     }
 }

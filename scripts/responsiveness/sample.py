@@ -10,7 +10,9 @@ One JSON line per second (schema ``blut.resp-sample/v1``) to ``--out``:
   ci.slice, every ``[queue.slices]`` target of broker.toml and the harness's
   own drivers slice;
 - each of those cgroups' ``cpu.stat`` usage, ``memory.events``, selected
-  ``memory.stat`` counters and ``io.stat``;
+  ``memory.stat`` counters and ``io.stat``, and the tightest ``cpu.max``,
+  ``memory.high`` and ``memory.max`` on its path (``limits``: the
+  participation cap in force, wherever it was set);
 - ``/proc/stat`` busy and total jiffies (iowait counts as idle),
   ``/proc/loadavg``, ``/proc/vmstat`` swap, fault and refault counters,
   ``MemAvailable`` and ``SwapFree``, and each disk's ``io_ticks``;
@@ -157,6 +159,60 @@ def parse_disk_stat(text: str) -> dict:
     if len(v) < 10:
         raise InputError("short disk stat line")
     return {"io_ticks_ms": int(v[9]), "in_flight": int(v[8])}
+
+
+def parse_cpu_max(text: str):
+    """``cpu.max`` (``"QUOTA PERIOD"`` or ``"max PERIOD"``) as cores, or None."""
+    parts = text.split()
+    if len(parts) != 2:
+        raise InputError(f"cpu.max is not 'QUOTA PERIOD': {text!r}")
+    if parts[0] == "max":
+        return None
+    try:
+        return int(parts[0]) / int(parts[1])
+    except (ValueError, ZeroDivisionError):
+        raise InputError(f"cpu.max is not 'QUOTA PERIOD': {text!r}") from None
+
+
+def parse_memory_limit(text: str):
+    """``memory.high`` or ``memory.max`` in bytes, or None for ``max``."""
+    value = text.strip()
+    if value == "max":
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        raise InputError(f"not a memory limit: {text!r}") from None
+
+
+def effective_limits(root: str, rel: str) -> dict:
+    """The tightest CPU and memory limits on ``rel`` and its ancestors up to
+    ``root`` (the user manager): the caps the kernel enforces on everything
+    in it, wherever on the path a participation profile set them.
+
+    ``cpu_max_cores`` from ``cpu.max``; ``memory_high_bytes`` and
+    ``memory_max_bytes``; None when nothing on the path limits it. A file
+    that does not parse is skipped: the sampler never fails on one cgroup.
+    """
+    out = {"cpu_max_cores": None, "memory_high_bytes": None, "memory_max_bytes": None}
+    parts = [p for p in rel.split("/") if p]
+    for depth in range(len(parts), -1, -1):
+        base = os.path.join(root, *parts[:depth])
+        for key, name, parse in (
+            ("cpu_max_cores", "cpu.max", parse_cpu_max),
+            ("memory_high_bytes", "memory.high", parse_memory_limit),
+            ("memory_max_bytes", "memory.max", parse_memory_limit),
+        ):
+            text = read_text(os.path.join(base, name))
+            if text is None:
+                continue
+            try:
+                value = parse(text)
+            except InputError:
+                continue
+            if value is not None and (out[key] is None or value < out[key]):
+                out[key] = value
+    return out
 
 
 def slice_path(unit: str) -> str:
@@ -319,6 +375,7 @@ class Sampler:
         io = read_text(os.path.join(base, "io.stat"))
         if io is not None:
             out["io_stat"] = parse_io_stat(io)
+        out["limits"] = effective_limits(os.path.join(self.cgroot, self.user_cg), rel)
         return out
 
     def frozen_cgroups(self) -> int:

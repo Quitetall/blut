@@ -11,12 +11,20 @@
 mod harness;
 
 use blut_types::admission::{HoldKind, QueueClass};
+use blut_types::sched::TicketMeta;
 use harness::{Sandbox, broker, now_ms, tick};
 
 /// The present profile caps batch work at one GPU; away caps nothing. The
 /// GPU is the envelope's only admission cap since PT-CAP (CPU and RAM are
 /// participation caps on BLUT's slice, tests/participation_caps.rs).
 const PROFILES: &str = "[presence.profiles.present]\nclasses = [\"batch\"]\ngpu = 1\n";
+
+/// A batch ticket needing `gpu`, preemptible (PT-GPU): the profiles cap GPUs
+/// while present only, so GPU work that cannot checkpoint would be refused.
+fn gpu_query(job: &str, gpu: &str) -> blut::broker::host_admission::AdmissionQuery {
+    harness::query(job, QueueClass::Batch, gpu, false)
+        .with_meta(TicketMeta::new().with_preemptible(true))
+}
 
 /// The sandbox's broker.toml with two GPUs of capacity and `PROFILES`.
 fn with_profiles() -> String {
@@ -57,7 +65,7 @@ fn a_mid_run_readings_flip_moves_capacity_between_profiles_within_two_polls() {
     tick();
     assert_eq!(sb.presence()["state"], "present");
     let ledger = sb.ledger();
-    let q = harness::query("wide", QueueClass::Batch, "gpu=2", false);
+    let q = gpu_query("wide", "gpu=2");
     assert!(presence_held(&ledger, &q).is_none(), "capped while present");
 
     sb.away();
@@ -69,7 +77,7 @@ fn a_mid_run_readings_flip_moves_capacity_between_profiles_within_two_polls() {
     sb.present();
     tick();
     assert_eq!(sb.presence()["state"], "present");
-    let q2 = harness::query("wide-2", QueueClass::Batch, "gpu=2", false);
+    let q2 = gpu_query("wide-2", "gpu=2");
     assert!(
         (0..2).all(|_| presence_held(&ledger, &q2).is_none()),
         "capped again while present"
@@ -146,7 +154,7 @@ fn an_expired_override_reads_as_present() {
     assert_eq!(view.state.as_str(), "present");
     assert_eq!(view.profile.as_str(), "present");
     let ledger = sb.ledger();
-    let q = harness::query("wide", QueueClass::Batch, "gpu=2", false);
+    let q = gpu_query("wide", "gpu=2");
     assert!(presence_held(&ledger, &q).is_none());
 }
 

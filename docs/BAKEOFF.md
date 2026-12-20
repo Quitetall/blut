@@ -22,6 +22,10 @@ Everything lives in `scripts/bakeoff/`:
 | `bakeoff.py` | The job side: `plan`, `prepare`, `replay`, `wlat`, `metrics`. |
 | `stamp.sh` | Put between each wrapper and its job: records the start, the unit and its limits. |
 | `verdict.py` | Turns the runs into BETTER, WORSE or NO DIFFERENCE. |
+| `schedule-present.toml`, `schedule-away.toml` | Participation (below): trace13's CI load through blut alone under the `present` or `away` profile. |
+| `schedule-present-smoke.toml`, `schedule-away-smoke.toml`, `trace-participation-smoke.jsonl` | Their plumbing checks: two small jobs. |
+| `broker.participation.toml` | The `present` and `away` profiles, appended to arm B's broker.toml by those schedules. |
+| `participation.py` | Judges participation runs: PASS or FAIL. |
 
 The committed criteria, jobs and schedules are the contract. Do not edit them
 to fit a result: a changed file has a new sha256, every run records the
@@ -146,6 +150,95 @@ was not quiet); fewer repetitions than `min_reps`; runs of different schedule
 or jobs files; a run given as the wrong arm; a SMOKE run without `--smoke`; or
 a criteria file with an unknown key.
 
+## Participation
+
+docs/PARTICIPATION.md asks for proof, on this desktop, that blut can take all
+of the machine when nobody uses it and stay out of the way when someone does
+(PT-PROOF). Two schedules carry it; both run arm B only, and
+`participation.py` judges them against `[participation]` in `criteria.toml`.
+No recorded run exists yet: it runs before the 0.4 release, after PT-CAP
+puts the profile caps on blut's slice.
+
+| Schedule | Profile | What it proves |
+|---|---|---|
+| `schedule-present.toml` | `present`: 40% of the cores, 6 GB, no GPU | A scripted 144 Hz renderer keeps its frame times under full CI load: phase L's frame-time p50, p95 and p99 and missed-frame fraction against the same run's idle phase A. |
+| `schedule-away.toml` | `away`: no cap | The host's CPU is busy (at least 90%) whenever the trace's declared demand is at or above its cores (P1). |
+
+The load is trace13's shape (13 CI projects and a trial-like batch job,
+about 49 cores of declared demand at the start, at half time scale) through
+`load.py`, so it needs no repositories and repeats exactly. The trace13 rerun
+that docs/PARTICIPATION.md also asks for is the H2 schedule above, run again
+with `broker.candidate.toml` as PT-ADM leaves it.
+
+**The frame-time probe** (`scripts/responsiveness/frametime.py`) stands in
+for a game: a frame loop paced to a 144 Hz display, each frame a fixed CPU
+workload calibrated at start to half the frame budget. A frame starts at a
+vsync deadline, works, and is shown at the first deadline after it is ready;
+each deadline it passed while not ready is a missed frame. The frame time is
+the time between two frames becoming ready, as a frame-time overlay shows
+it. It is a CPU loop, not a GL or Vulkan renderer, on purpose: the bake-off
+may not touch the GPU (that needs the owner's go), a headless GL context would
+land on the GPU the owner's games use, and the GPU side of participation is
+PT-GPU's (P7). What the `present` cap has to protect is the CPU time a
+game's main thread needs to make its deadline, which is what the loop
+measures. It runs in `app.slice` beside the S6 probe, in its own unit.
+
+**How a run forces the profile.** For a schedule with a `profile`, `run.sh`
+appends `broker.participation.toml` to arm B's scratch broker.toml, runs
+`blut host presence set PROFILE --for …` in the run's scratch state before
+phase A (so the owner's own session does not decide it), and runs `blut
+queue tick` every 10 s in a transient unit, as the installed timer would.
+After phase L it clears the override. Nothing outside the run's scratch state
+is written by the harness; the caps themselves are blut's (PT-CAP).
+
+**Judging.** `participation.py` reads the run, not the configuration:
+
+- the profile was in force: every phase-L sample shows presence forced to
+  the profile, and the caps the kernel enforces on blut's queue slices (the
+  tightest `cpu.max`, `memory.high` and `memory.max` on each slice's cgroup
+  path, which `sample.py` now records as `limits`) are at most 40% of the
+  host's cores and 6 GB under `present`, and absent under `away`;
+- `present`: each of p50, p95 and p99 under load at most 1.10, 1.25 and 1.50
+  times idle (a rise under 1 ms is no difference), and at most 1 more missed
+  frame in 100 than idle;
+- `away`: the CPU busy fraction (`/proc/stat`) over the seconds where the
+  trace's nodes, started as soon as their job was submitted and their
+  dependencies ended, declare at least the host's cores, skipping the first
+  10 s of each such span, is at least 0.90.
+
+A run PASSes when all of its checks hold; the verdict is PASS when every
+repetition passes and there are at least two. It fails closed (exit 2) on a
+missing or truncated input, a run of another schedule, a SMOKE run without
+`--smoke`, an idle phase that missed more than 1% of its frames (the host was
+not quiet), or a load that saturated the host for under 60 s (nothing to
+judge).
+
+```sh
+# Plumbing checks (short and light; marked SMOKE, never cited):
+scripts/bakeoff/run.sh --schedule scripts/bakeoff/schedule-present-smoke.toml --smoke \
+  --blut "$PWD/target/release/examples/blut_cli" --out /tmp/blut-participation-smoke-present --yes
+scripts/bakeoff/run.sh --schedule scripts/bakeoff/schedule-away-smoke.toml --smoke \
+  --blut "$PWD/target/release/examples/blut_cli" --out /tmp/blut-participation-smoke-away --yes
+
+# The recorded runs (a quiet host; after PT-CAP):
+d=/mnt/4tb/artifacts/BLUT/keep/bakeoff/$(date -u +%F)
+scripts/bakeoff/run.sh --schedule scripts/bakeoff/schedule-present.toml \
+  --blut "$PWD/target/release/examples/blut_cli" --reps 2 --out "$d/present" --yes
+scripts/bakeoff/run.sh --schedule scripts/bakeoff/schedule-away.toml \
+  --blut "$PWD/target/release/examples/blut_cli" --reps 2 --out "$d/away" --yes
+```
+
+Each run directory also holds `frametime.jsonl` (schema
+`blut.frametime/v1`); `python3 scripts/responsiveness/frametime.py summarize
+RUN/frametime.jsonl --phases RUN/phases.jsonl` folds it. The verdict is
+`<out>/verdict.json` (`blut.participation-verdict/v1`) and `verdict.md`. The
+results go in docs/DISTRIBUTED_VALIDATION.md when recorded.
+
+`broker.participation.toml` uses PT-CAP's profile syntax (`cpu = "40%"`,
+`ram = "6G"`, `gpu = false`): the presence tick puts the caps on `ci.slice`,
+the common slice of arm B's ci and batch classes. The proof reads the caps the
+kernel enforces, not the configuration that asks for them.
+
 ## What this does not cover
 
 - HPR's self-hosted runner guard (`RUNNER_NAME=hpr-local-N` makes
@@ -156,7 +249,9 @@ a criteria file with an unknown key.
 - The synthetic trace's jobs carry no test counts or units: on that schedule
   correctness is the exit status, and supersede and limits are not exercised.
 - GPU work, the GitHub App (blut-gha) and presence freezing are out of scope:
-  each needs the owner's go.
+  each needs the owner's go. The participation proof's frame-time probe is a
+  CPU loop for the same reason; GPU release (PT-GPU) is proved separately.
 
 Tests: `tools/test_bakeoff.py` (fixtures in `tools/fixtures/bakeoff/`,
-written by `gen_fixtures.py` there), run by CI's release-gates job.
+written by `gen_fixtures.py` there; the participation fixtures are built in
+the tests), run by CI's release-gates job.

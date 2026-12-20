@@ -35,7 +35,7 @@ use blut::framework::cookbook::Catalog;
 use blut::jobs::JobState;
 use blut_types::admission::{HoldKind, HoldReason, QueueClass};
 use blut_types::queue::{QueueEntry, QueueEntryState};
-use blut_types::sched::{CancelOrigin, LeaseParentRef};
+use blut_types::sched::{CancelOrigin, LeaseParentRef, TicketMeta};
 
 /// One test at a time: the cases share the process environment.
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -609,6 +609,10 @@ fn the_presence_envelope_leaves_a_nested_lease_out() {
         .unwrap(),
     )
     .unwrap();
+    // Preemptible (PT-GPU): the profiles cap GPUs while present only.
+    let query = |job: &str, needs: &str, class: QueueClass| {
+        query(job, needs, class).with_meta(TicketMeta::new().with_preemptible(true))
+    };
     let ledger = sb.ledger();
     let _parent = admit(&ledger, &query("p", "gpu=2", QueueClass::Ci));
     let _child = admit(

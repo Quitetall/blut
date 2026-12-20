@@ -438,6 +438,49 @@ impl ContainedChild {
         }
     }
 
+    /// Ask the contained tree to stop on its own: SIGTERM, without the
+    /// backend's teardown, so the workload can checkpoint and exit (PT-GPU,
+    /// docs/PARTICIPATION.md P7). Under systemd every process of the unit
+    /// gets it (`systemctl --user kill --signal=SIGTERM`); elsewhere the
+    /// child's process group when the child leads one, else the child.
+    /// Best-effort: the caller kills the tree after its grace either way.
+    pub async fn terminate(&self) {
+        if self.backend.kind() == "systemd" {
+            let mut kill = tokio::process::Command::from(crate::jobs::systemctl_command());
+            kill.args(["--user", "kill", "--signal=SIGTERM"])
+                .arg(format!("{}.service", self.unit))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            match tokio::time::timeout(TEARDOWN_TIMEOUT, kill.status()).await {
+                Ok(Ok(status)) if status.success() => return,
+                Ok(Ok(status)) => tracing::warn!(
+                    "containment: SIGTERM to {} through systemctl: {status}",
+                    self.unit
+                ),
+                Ok(Err(e)) => tracing::warn!("containment: SIGTERM to {}: {e}", self.unit),
+                Err(_) => tracing::warn!(
+                    "containment: SIGTERM to {} did not finish in {TEARDOWN_TIMEOUT:?}",
+                    self.unit
+                ),
+            }
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            use nix::sys::signal::{Signal, kill, killpg};
+            use nix::unistd::{Pid, getpgid};
+            let pid = Pid::from_raw(pid as i32);
+            let sent = match getpgid(Some(pid)) {
+                Ok(group) if group == pid => killpg(group, Signal::SIGTERM),
+                _ => kill(pid, Signal::SIGTERM),
+            };
+            if let Err(e) = sent {
+                tracing::debug!("containment: SIGTERM to {}: {e}", self.unit);
+            }
+        }
+    }
+
     /// Kill every process in the contained tree, then reap the child.
     ///
     /// Uses the backend's own teardown (`TerminateJobObject`, `cgroup.kill`,
