@@ -378,6 +378,23 @@ enum Command {
         #[command(subcommand)]
         cmd: node::NodeCommand,
     },
+    // 0.4 participation (docs/PARTICIPATION.md, P9); hidden until the release.
+    /// Join a cluster through one of its nodes (`ADDR@PUBKEY`) and serve it
+    /// as a mesh worker.
+    #[cfg(feature = "p2p")]
+    #[command(hide = true)]
+    Join(cluster::JoinArgs),
+    /// Leave the cluster this machine joined.
+    #[cfg(feature = "p2p")]
+    #[command(hide = true)]
+    Leave(cluster::LeaveArgs),
+    /// The cluster this machine joined.
+    #[cfg(feature = "p2p")]
+    #[command(hide = true)]
+    Cluster {
+        #[command(subcommand)]
+        cmd: cluster::ClusterCommand,
+    },
     // General runner, #142.
     /// Pause a job, or one node of it.
     Pause(pause::PauseArgs),
@@ -1619,6 +1636,12 @@ async fn run_parsed(
         Some(Command::Queue { cmd }) => queue::run(&reg, cmd).await,
         Some(Command::Host { cmd }) => host::run(&reg, cmd).await,
         Some(Command::Node { cmd }) => node::run(&reg, cmd).await,
+        #[cfg(feature = "p2p")]
+        Some(Command::Join(args)) => cluster::join(reg, args).await,
+        #[cfg(feature = "p2p")]
+        Some(Command::Leave(args)) => cluster::leave(args).await,
+        #[cfg(feature = "p2p")]
+        Some(Command::Cluster { cmd }) => cluster::run(cmd).await,
         Some(Command::Pause(args)) => pause::pause(args),
         Some(Command::Unpause(args)) => pause::unpause(args),
         Some(Command::NodeExec(args)) => node_exec::run(&reg, args).await,
@@ -4254,6 +4277,8 @@ use update::*;
 mod p2p;
 #[cfg(feature = "p2p")]
 use p2p::*;
+#[cfg(feature = "p2p")]
+mod cluster;
 
 #[cfg(feature = "cloud")]
 mod cloud;

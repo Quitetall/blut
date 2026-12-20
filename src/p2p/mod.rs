@@ -12,6 +12,7 @@
 
 pub mod bundle;
 pub mod chunkstore;
+pub mod cluster;
 pub mod coordinator;
 pub mod crypto;
 pub mod dispatch;

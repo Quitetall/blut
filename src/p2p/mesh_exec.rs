@@ -47,7 +47,9 @@
 //! [`MeshStageWorker::with_host_admission`] names one, the layers the host's
 //! `broker.toml` configures, read at the first stage) whether the stage may
 //! start now. It asks with the needs a local run of the stage would ask for,
-//! raised to what the dispatch requests, and the worker's queue class
+//! raised to what the dispatch requests, and the submitter's queue class,
+//! which travels signed in the manifest (PARTICIPATION.md P9); a submitter
+//! that predates it gets the worker's class
 //! ([`MeshStageWorker::with_queue_class`], default `batch`). A hold goes back
 //! as a typed refusal carrying the hold reasons, each naming the host, and
 //! nothing stays filed or starts: the submitter offers the stage to its other
@@ -393,14 +395,18 @@ impl WorkerAdmission {
         self.class = class;
     }
 
-    /// The class tasks are admitted as.
-    pub(crate) fn class(&self) -> QueueClass {
-        self.class
+    /// The class one task is admitted and run as: the submitter's, carried
+    /// in the signed manifest, else this worker's own (a submitter that
+    /// predates the field). PARTICIPATION.md P9; the class only orders and
+    /// weights work inside this host's own caps, which the submitter cannot
+    /// raise (P4).
+    pub(crate) fn class_for(&self, manifest: &TaskManifest) -> QueueClass {
+        manifest.queue_class.unwrap_or(self.class)
     }
 
     /// The query for one dispatched task of `stage`: job `p2p-<task id>`,
     /// node 0, the stage's label (else the submitter), [`task_needs`] and
-    /// this worker's class.
+    /// [`class_for`](Self::class_for) the task.
     pub(crate) fn query(&self, stage: &dyn StageDyn, manifest: &TaskManifest) -> AdmissionQuery {
         let label = stage
             .node_label_erased(&manifest.args)
@@ -408,7 +414,7 @@ impl WorkerAdmission {
         AdmissionQuery::new(format!("p2p-{}", manifest.task_id), 0, &manifest.stage_name)
             .with_label(Some(label))
             .with_needs(task_needs(stage, manifest))
-            .with_class(self.class)
+            .with_class(self.class_for(manifest))
     }
 
     async fn layer(&self) -> Result<Option<Arc<dyn HostAdmission>>, String> {
@@ -590,6 +596,12 @@ impl MeshStageWorker {
         self
     }
 
+    /// Stages running now, and the most this worker runs at once (`blut
+    /// cluster status`, PARTICIPATION.md P9).
+    pub fn task_load(&self) -> (u32, u32) {
+        (self.running.load(Ordering::Relaxed), self.max_tasks)
+    }
+
     /// Run at most `n` stages at once (default: the CPU count, at most 16).
     pub fn with_max_tasks(mut self, n: usize) -> Self {
         let n = n.clamp(1, 1024);
@@ -623,8 +635,8 @@ impl MeshStageWorker {
         self
     }
 
-    /// Ask the host's admission as `class` (default `batch`: the submitter's
-    /// launch class does not travel with a dispatch).
+    /// Ask the host's admission as `class` when the submitter's manifest
+    /// names no class (default `batch`; a current submitter sends its own).
     pub fn with_queue_class(mut self, class: QueueClass) -> Self {
         self.admission.set_class(class);
         self
@@ -1093,7 +1105,7 @@ impl MeshStageWorker {
             manifest.invocation_key,
         );
         ctx.cancel = cancel.child_token();
-        place_context(&mut ctx, self.admission.class(), gpu_devices);
+        place_context(&mut ctx, self.admission.class_for(manifest), gpu_devices);
         let started = Instant::now();
         let run = stage.run_erased(&ctx, input, manifest.args.clone());
         tokio::pin!(run);
@@ -1643,6 +1655,7 @@ async fn run_dispatch(
         deadline: request.deadline,
         encrypted_input: None,
         signature: Signature::from_bytes(&[0u8; 64]),
+        queue_class: request.queue_class,
     };
     let dispatch = inner.sign(manifest);
 
@@ -2237,6 +2250,7 @@ mod tests {
                 },
                 data_class: class,
                 deadline: ExecutionDeadline::from_now(None, Duration::from_secs(120)),
+                queue_class: None,
             }
         }
     }
@@ -2408,6 +2422,7 @@ mod tests {
             deadline: ExecutionDeadline::from_now(None, Duration::from_secs(60)),
             encrypted_input: None,
             signature: Signature::from_bytes(&[0u8; 64]),
+            queue_class: None,
         }
     }
 

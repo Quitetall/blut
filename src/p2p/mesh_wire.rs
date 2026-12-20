@@ -115,6 +115,12 @@ pub enum MeshFrame {
         host: String,
         event: Box<crate::framework::status::StageEvent>,
     },
+    /// Ask a node for its participation advert: capacity, profiles, speed,
+    /// load and the peers it is connected to (`blut cluster status`,
+    /// PARTICIPATION.md P9).
+    AdvertRequest,
+    /// Response to `AdvertRequest`.
+    Advert(Box<crate::p2p::cluster::NodeAdvert>),
     /// Generic acknowledgement.
     Ack,
     /// A protocol-level error (either direction).
@@ -136,6 +142,8 @@ impl MeshFrame {
             MeshFrame::ChunkRequest { .. } => "ChunkRequest",
             MeshFrame::PeerExchange(_) => "PeerExchange",
             MeshFrame::Status { .. } => "Status",
+            MeshFrame::AdvertRequest => "AdvertRequest",
+            MeshFrame::Advert(_) => "Advert",
             MeshFrame::Ack => "Ack",
             MeshFrame::Error { .. } => "Error",
         }

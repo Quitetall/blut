@@ -1,0 +1,874 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! Cluster membership over the `p2p node` mesh: `blut join`, `blut leave`
+//! and `blut cluster status` (PARTICIPATION.md P9, ADR 0079).
+//!
+//! **A cluster** is the mesh reachable from one seed node. `blut join` takes
+//! that node's address and key fingerprint, `ADDR@PUBKEY`, where `PUBKEY` is
+//! the `pubkey` line `blut p2p keys show` prints there (or its first 64 hex
+//! characters, the Ed25519 key). The key pins the seed's TLS identity, so the
+//! token names one node and nothing else can answer for it. It is not a
+//! secret: it holds only public keys.
+//!
+//! **Membership** is one file, `<data_dir>/p2p/cluster.json`
+//! ([`Membership`]): the seed, when this machine joined, and what joining
+//! changed in the peer registry, so `blut leave` can undo exactly that.
+//! `blut p2p node --cluster` reads it, so nobody edits a peer list by hand.
+//!
+//! **Adverts.** Every `p2p node` answers an `AdvertRequest` with a
+//! [`NodeAdvert`]: its node identity, capacity, participation profiles and
+//! the one in force, calibrated speed, load, and the peers it is connected
+//! to. Adverts describe; they grant nothing. A node's profiles and caps are
+//! set in its own `broker.toml` (P4), and no advert can change them.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use ed25519_dalek::VerifyingKey;
+use serde::{Deserialize, Serialize};
+
+use crate::error::TrainError;
+use crate::p2p::peer::PeerId;
+
+/// Schema of `cluster.json`.
+pub const MEMBERSHIP_SCHEMA: &str = "blut.cluster/v1";
+
+/// The file name of the membership record under `<data_dir>/p2p/`.
+pub const MEMBERSHIP_FILE: &str = "cluster.json";
+
+/// The key file `blut join` and `blut cluster status` dial with, under
+/// `<data_dir>/p2p/`. It is not the node's identity: a status query must not
+/// take over the connection the node's own worker holds to the same peer.
+pub const CLIENT_KEY_FILE: &str = "cluster-client.key";
+
+/// What a node says about itself (PARTICIPATION.md P9). Every field has a
+/// default, so a newer node's advert still reads here.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct NodeAdvert {
+    /// The node identity history and estimates use (`blut node show`).
+    pub node: String,
+    /// The mesh peer id (hex).
+    pub peer_id: String,
+    /// The `pubkey` line: Ed25519 ‖ X25519, 128 hex.
+    pub pubkey: String,
+    /// Host name.
+    pub host: String,
+    /// The code identity the node runs (stages move only between equal ones).
+    pub code: String,
+    /// Whether it runs dispatched stages.
+    pub worker: bool,
+    pub capacity: NodeCapacity,
+    /// The participation profiles its `broker.toml` configures.
+    pub profiles: Vec<String>,
+    /// The profile in force now, when `[presence]` is configured.
+    pub profile: Option<String>,
+    /// Calibrated relative CPU speed (`blut node calibrate`).
+    pub speed: Option<f64>,
+    pub load: NodeLoad,
+    /// The peers it is connected to and can name an address for.
+    pub peers: Vec<AdvertPeer>,
+}
+
+/// What a node has.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct NodeCapacity {
+    pub cpus: u32,
+    pub ram_bytes: u64,
+    pub gpus: u32,
+    /// Stages its worker runs at once.
+    pub max_tasks: u32,
+}
+
+impl NodeCapacity {
+    pub fn new(cpus: u32, ram_bytes: u64, gpus: u32, max_tasks: u32) -> Self {
+        Self {
+            cpus,
+            ram_bytes,
+            gpus,
+            max_tasks,
+        }
+    }
+}
+
+/// How busy a node is now.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct NodeLoad {
+    /// One-minute load average.
+    pub load1: f64,
+    pub ram_available_bytes: u64,
+    /// Dispatched stages running now.
+    pub tasks_running: u32,
+}
+
+impl NodeLoad {
+    pub fn new(load1: f64, ram_available_bytes: u64, tasks_running: u32) -> Self {
+        Self {
+            load1,
+            ram_available_bytes,
+            tasks_running,
+        }
+    }
+}
+
+/// A peer named in an advert: where to dial it and the key to pin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdvertPeer {
+    pub peer_id: String,
+    pub addr: SocketAddr,
+    /// Ed25519 key, 64 hex.
+    pub key: String,
+}
+
+impl AdvertPeer {
+    pub fn new(key: &VerifyingKey, addr: SocketAddr) -> Self {
+        Self {
+            peer_id: PeerId::from_pubkey(key).to_string(),
+            addr,
+            key: faster_hex::hex_string(key.as_bytes()),
+        }
+    }
+
+    /// The key to pin when dialing it.
+    pub fn key_bytes(&self) -> Result<[u8; 32], TrainError> {
+        ed25519_hex(&self.key)
+    }
+}
+
+/// `<cluster>` as `blut join` takes it: the seed's address and key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClusterToken {
+    /// `host:port` as given (a name or an IP literal).
+    pub addr: String,
+    /// The seed's Ed25519 key.
+    pub key: [u8; 32],
+    /// The X25519 half, when the whole `pubkey` line was given.
+    pub x25519: Option<[u8; 32]>,
+}
+
+impl ClusterToken {
+    /// Parse `ADDR@PUBKEY`; `PUBKEY` is 64 hex (Ed25519) or the 128-hex
+    /// `pubkey` line.
+    pub fn parse(spec: &str) -> Result<Self, TrainError> {
+        let spec = spec.trim();
+        let (addr, hex) = spec.rsplit_once('@').ok_or_else(|| {
+            TrainError::other(format!(
+                "cluster must be ADDR@PUBKEY (the seed's host:port and the `pubkey` line of \
+                 `blut p2p keys show` there), got '{spec}'"
+            ))
+        })?;
+        if addr.is_empty() || !addr.contains(':') {
+            return Err(TrainError::other(format!(
+                "cluster address '{addr}' needs a host and a port (host:port)"
+            )));
+        }
+        let hex = hex.trim();
+        if hex.len() != 64 && hex.len() != 128 {
+            return Err(TrainError::other(format!(
+                "cluster key must be 64 or 128 hex characters (the `pubkey` line of \
+                 `blut p2p keys show` on the seed); got {}",
+                hex.len()
+            )));
+        }
+        let key = ed25519_hex(&hex[..64])?;
+        let x25519 = if hex.len() == 128 {
+            let mut x = [0u8; 32];
+            faster_hex::hex_decode(&hex.as_bytes()[64..], &mut x)
+                .map_err(|e| TrainError::other(format!("cluster key hex: {e}")))?;
+            Some(x)
+        } else {
+            None
+        };
+        Ok(Self {
+            addr: addr.to_string(),
+            key,
+            x25519,
+        })
+    }
+
+    /// The seed's peer id.
+    pub fn peer_id(&self) -> Result<PeerId, TrainError> {
+        Ok(PeerId::from_pubkey(&verifying(&self.key)?))
+    }
+
+    /// `ADDR@KEY` with the Ed25519 key alone, the form `--seed` takes.
+    pub fn seed_spec(&self, addr: SocketAddr) -> String {
+        format!("{addr}@{}", faster_hex::hex_string(&self.key))
+    }
+}
+
+/// What joining did to this machine's peer registry, so leaving undoes
+/// exactly that.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "change")]
+pub enum RegistryChange {
+    /// The seed was not in the registry; joining added it.
+    Added,
+    /// The seed was there with lower trust; joining raised it from this.
+    Raised { from: crate::p2p::trust::TrustLevel },
+    /// The seed already had this trust or more.
+    Unchanged,
+}
+
+/// `cluster.json`: this machine's membership.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Membership {
+    pub schema: String,
+    /// The seed as `--seed` takes it (resolved address @ Ed25519 key).
+    pub seed: String,
+    /// The seed's `pubkey` line, when known (128 hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_pubkey: Option<String>,
+    pub seed_peer_id: String,
+    /// The seed's node identity, from its advert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_node: Option<String>,
+    /// This machine's node identity when it joined.
+    pub node: String,
+    /// This machine's mesh peer id.
+    pub peer_id: String,
+    /// The address its mesh worker listens on.
+    pub listen: String,
+    /// When it joined (RFC 3339).
+    pub joined_at: String,
+    pub registry: RegistryChange,
+}
+
+impl Membership {
+    /// The seed's address and Ed25519 key.
+    pub fn seed_parts(&self) -> Result<(SocketAddr, [u8; 32]), TrainError> {
+        let (addr, key) = self
+            .seed
+            .rsplit_once('@')
+            .ok_or_else(|| TrainError::other(format!("membership seed '{}'", self.seed)))?;
+        let addr = addr
+            .parse()
+            .map_err(|e| TrainError::other(format!("membership seed address '{addr}': {e}")))?;
+        Ok((addr, ed25519_hex(key)?))
+    }
+
+    /// The seed's Ed25519 key, 64 hex: the submitter a joined worker
+    /// accepts stages from.
+    pub fn seed_key_hex(&self) -> &str {
+        self.seed.rsplit_once('@').map_or("", |(_, key)| key)
+    }
+}
+
+/// Give the seed `level` trust in `reg` (registering it from `info` if it
+/// is not there), never lowering a trust it already has. Returns what
+/// changed, for [`untrust_seed`].
+pub fn trust_seed(
+    reg: &mut crate::p2p::registry::PeerRegistry,
+    info: crate::p2p::peer::PeerInfo,
+    level: crate::p2p::trust::TrustLevel,
+) -> RegistryChange {
+    let id = info.id.clone();
+    match reg.get(&id).map(|p| p.trust) {
+        None => {
+            let mut info = info;
+            info.trust = level;
+            reg.upsert(info);
+            RegistryChange::Added
+        }
+        Some(have) if have.level() < level.level() => {
+            reg.set_trust(&id, level);
+            RegistryChange::Raised { from: have }
+        }
+        Some(_) => RegistryChange::Unchanged,
+    }
+}
+
+/// Undo [`trust_seed`]: remove a seed joining added, or put back the trust it
+/// raised. A trust the operator changed since joining is left alone.
+pub fn untrust_seed(
+    reg: &mut crate::p2p::registry::PeerRegistry,
+    id: &PeerId,
+    change: &RegistryChange,
+    joined_with: crate::p2p::trust::TrustLevel,
+) -> bool {
+    let now = reg.get(id).map(|p| p.trust);
+    match change {
+        RegistryChange::Added if now == Some(joined_with) => reg.remove(id),
+        RegistryChange::Raised { from } if now == Some(joined_with) => reg.set_trust(id, *from),
+        _ => false,
+    }
+}
+
+/// The trust `blut join` gives the seed: registered, so this machine may
+/// send it public and internal data (never restricted, ADR 0079).
+pub const SEED_TRUST: crate::p2p::trust::TrustLevel = crate::p2p::trust::TrustLevel::Registered;
+
+/// `<data_dir>/p2p/cluster.json`.
+pub fn membership_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("p2p").join(MEMBERSHIP_FILE)
+}
+
+/// The membership recorded under `data_dir`, if this machine joined a
+/// cluster.
+pub fn read_membership(data_dir: &Path) -> Result<Option<Membership>, TrainError> {
+    let path = membership_path(data_dir);
+    let body = match std::fs::read(&path) {
+        Ok(body) => body,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(TrainError::Io { path, source }),
+    };
+    let m: Membership = serde_json::from_slice(&body)
+        .map_err(|e| TrainError::other(format!("corrupt {}: {e}", path.display())))?;
+    if m.schema != MEMBERSHIP_SCHEMA {
+        return Err(TrainError::other(format!(
+            "{} has schema '{}', this build reads '{MEMBERSHIP_SCHEMA}'",
+            path.display(),
+            m.schema
+        )));
+    }
+    Ok(Some(m))
+}
+
+/// Write the membership atomically (temp file, then rename).
+pub fn write_membership(data_dir: &Path, m: &Membership) -> Result<(), TrainError> {
+    let path = membership_path(data_dir);
+    let dir = path.parent().expect("membership path has a parent");
+    std::fs::create_dir_all(dir).map_err(|source| TrainError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let body = serde_json::to_vec_pretty(m)
+        .map_err(|e| TrainError::other(format!("encode membership: {e}")))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body).map_err(|source| TrainError::Io {
+        path: tmp.clone(),
+        source,
+    })?;
+    std::fs::rename(&tmp, &path).map_err(|source| TrainError::Io { path, source })
+}
+
+/// Remove the membership; `false` when there was none.
+pub fn remove_membership(data_dir: &Path) -> Result<bool, TrainError> {
+    let path = membership_path(data_dir);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(TrainError::Io { path, source }),
+    }
+}
+
+/// The participation profiles `cfg` configures: `present`, `away` and the
+/// named profiles its triggers select (PT-GAME) with `[presence]`, none
+/// without.
+pub fn profile_names(cfg: &crate::config::broker::BrokerConfig) -> Vec<String> {
+    if cfg.presence.is_enabled() {
+        cfg.presence
+            .profiles()
+            .map(|(name, _)| name.to_string())
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Builds this machine's advert for a running `p2p node`. Capacity is
+/// probed once at start; profile, speed and load are read at each request.
+pub struct LocalAdvert {
+    peer_id: String,
+    pubkey: String,
+    capacity: NodeCapacity,
+    worker: Option<std::sync::Arc<crate::p2p::mesh_exec::MeshStageWorker>>,
+    runs_stages: bool,
+}
+
+impl LocalAdvert {
+    /// Probe this machine. `worker` is the node's stage worker, if any;
+    /// `runs_stages` says whether it accepts any submitter.
+    pub fn probe(
+        keypair: &crate::p2p::crypto::KeyPair,
+        worker: Option<std::sync::Arc<crate::p2p::mesh_exec::MeshStageWorker>>,
+        runs_stages: bool,
+    ) -> Self {
+        let snapshot = crate::broker::probe::ResourceSnapshot::probe();
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+        let max_tasks = worker.as_ref().map_or(0, |w| w.task_load().1);
+        let mut pubkey = [0u8; 64];
+        pubkey[..32].copy_from_slice(keypair.verifying.as_bytes());
+        pubkey[32..].copy_from_slice(keypair.x25519_public.as_bytes());
+        Self {
+            peer_id: PeerId::from_pubkey(&keypair.verifying).to_string(),
+            pubkey: faster_hex::hex_string(&pubkey),
+            capacity: NodeCapacity::new(
+                cpus,
+                gib_to_bytes(snapshot.mem_total_gb),
+                snapshot.gpu_count(),
+                max_tasks,
+            ),
+            worker,
+            runs_stages,
+        }
+    }
+}
+
+impl crate::p2p::node::AdvertSource for LocalAdvert {
+    fn advert(&self) -> NodeAdvert {
+        let node = crate::broker::node_identity::local_id().unwrap_or_default();
+        let speed = crate::broker::history::read_speeds()
+            .ok()
+            .and_then(|speeds| speeds.get(&node).map(|s| s.speed));
+        let (profiles, profile) = match crate::config::broker::load() {
+            Ok(cfg) => {
+                let profile = crate::paths::locate_admission_state_dir()
+                    .ok()
+                    .and_then(|dir| crate::broker::presence::view(&dir, &cfg))
+                    .map(|view| view.profile);
+                (profile_names(&cfg), profile)
+            }
+            Err(e) => {
+                tracing::warn!("advert: broker.toml: {e}");
+                (Vec::new(), None)
+            }
+        };
+        let running = self.worker.as_ref().map_or(0, |w| w.task_load().0);
+        NodeAdvert {
+            node,
+            peer_id: self.peer_id.clone(),
+            pubkey: self.pubkey.clone(),
+            host: crate::host_identity::hostname(),
+            code: crate::framework::code_identity::current().to_string(),
+            worker: self.runs_stages,
+            capacity: self.capacity.clone(),
+            profiles,
+            profile,
+            speed,
+            load: NodeLoad::new(load1(), mem_available_bytes(), running),
+            peers: Vec::new(),
+        }
+    }
+}
+
+fn gib_to_bytes(gib: f64) -> u64 {
+    (gib * (1u64 << 30) as f64) as u64
+}
+
+/// `MemAvailable`, through the broker's probe (the one place BLUT reads
+/// host state, ADR 0046); 0 where it cannot be read. Not the full snapshot,
+/// which also asks the GPU tools, too slow for every request.
+fn mem_available_bytes() -> u64 {
+    match crate::broker::probe::mem_available_gib() {
+        crate::broker::rules::Reading::Value(gib) => gib_to_bytes(gib),
+        _ => 0,
+    }
+}
+
+/// The one-minute load average, through the broker's probe; 0 where it
+/// cannot be read.
+fn load1() -> f64 {
+    match crate::broker::probe::load1() {
+        crate::broker::rules::Reading::Value(load) => load,
+        _ => 0.0,
+    }
+}
+
+/// One row of `blut cluster status`.
+#[derive(Clone, Debug, Serialize)]
+pub struct StatusRow {
+    pub peer_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub addr: Option<SocketAddr>,
+    /// Whether this is the seed the membership names.
+    pub seed: bool,
+    /// Whether it is this machine's own node.
+    pub local: bool,
+    /// Its advert, or `None` with `error` when it did not answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advert: Option<NodeAdvert>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Ask the seed, then every peer it names, for their adverts, through
+/// `client` (a node dialing with the cluster client key). `me` is this
+/// machine's own mesh peer id (hex), marked `local`. Each dial and request is
+/// bounded by `timeout`. Rows are the seed first, then by peer id.
+pub async fn status(
+    client: &crate::p2p::node::MeshNode,
+    seed_addr: SocketAddr,
+    seed_key: [u8; 32],
+    me: &str,
+    timeout: std::time::Duration,
+) -> Result<Vec<StatusRow>, TrainError> {
+    let seed_id = PeerId::from_pubkey(&verifying(&seed_key)?);
+    let seed_advert = ask(client, seed_addr, seed_key, timeout)
+        .await
+        .map_err(|e| TrainError::other(format!("seed {seed_addr}: {e}")))?;
+    let mut others: Vec<AdvertPeer> = seed_advert
+        .peers
+        .iter()
+        .filter(|p| p.peer_id != seed_id.to_string() && p.peer_id != client.node_id().to_string())
+        .cloned()
+        .collect();
+    others.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+    others.dedup_by(|a, b| a.peer_id == b.peer_id);
+    let mut rows = vec![StatusRow {
+        peer_id: seed_id.to_string(),
+        addr: Some(seed_addr),
+        seed: true,
+        local: seed_id.to_string() == me,
+        advert: Some(seed_advert),
+        error: None,
+    }];
+    let asks = others.iter().map(|peer| async move {
+        let answer = match peer.key_bytes() {
+            Ok(key) => ask(client, peer.addr, key, timeout).await,
+            Err(e) => Err(e.to_string()),
+        };
+        (peer, answer)
+    });
+    for (peer, answer) in futures::future::join_all(asks).await {
+        let (advert, error) = match answer {
+            Ok(advert) => (Some(advert), None),
+            Err(e) => (None, Some(e)),
+        };
+        rows.push(StatusRow {
+            peer_id: peer.peer_id.clone(),
+            addr: Some(peer.addr),
+            seed: false,
+            local: peer.peer_id == me,
+            advert,
+            error,
+        });
+    }
+    Ok(rows)
+}
+
+/// Dial `addr` pinning `key` and ask for its advert, within `timeout`.
+pub async fn ask(
+    client: &crate::p2p::node::MeshNode,
+    addr: SocketAddr,
+    key: [u8; 32],
+    timeout: std::time::Duration,
+) -> Result<NodeAdvert, String> {
+    let asked = async {
+        let conn = client.connect_to(addr, key).await?;
+        let advert = client.request_advert(&conn).await;
+        conn.close(0u32.into(), b"advert read");
+        advert
+    };
+    match tokio::time::timeout(timeout, asked).await {
+        Ok(Ok(advert)) => {
+            let want = PeerId::from_pubkey(&verifying(&key).map_err(|e| e.to_string())?);
+            if advert.peer_id != want.to_string() {
+                return Err(format!(
+                    "answered as {}, not the pinned {want}",
+                    advert.peer_id
+                ));
+            }
+            Ok(advert)
+        }
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("no answer within {}s", timeout.as_secs())),
+    }
+}
+
+/// The `blut cluster status` table.
+pub fn status_text(rows: &[StatusRow]) -> String {
+    let mut out = format!(
+        "{:<12} {:<22} {:<22} {:<9} {:>6} {:>6} {:>5} {:>10} {:>6}  {}\n",
+        "PEER", "NODE", "HOST", "PROFILE", "SPEED", "LOAD1", "CPUS", "RAM FREE", "TASKS", "ROLE"
+    );
+    for row in rows {
+        let short: String = row.peer_id.chars().take(12).collect();
+        let mut role = Vec::new();
+        if row.seed {
+            role.push("seed");
+        }
+        if row.local {
+            role.push("this machine");
+        }
+        match (&row.advert, &row.error) {
+            (Some(a), _) => {
+                if !a.worker {
+                    role.push("no stages");
+                }
+                out.push_str(&format!(
+                    "{:<12} {:<22} {:<22} {:<9} {:>6} {:>6.2} {:>5} {:>10} {:>6}  {}\n",
+                    short,
+                    trunc(&a.node, 22),
+                    trunc(&a.host, 22),
+                    a.profile.as_deref().unwrap_or("-"),
+                    a.speed
+                        .map_or_else(|| "-".to_string(), |s| format!("{s:.2}")),
+                    a.load.load1,
+                    a.capacity.cpus,
+                    gib(a.load.ram_available_bytes),
+                    format!("{}/{}", a.load.tasks_running, a.capacity.max_tasks),
+                    role.join(", "),
+                ));
+            }
+            (None, error) => {
+                role.push("unreachable");
+                out.push_str(&format!(
+                    "{short:<12} {}  {}: {}\n",
+                    row.addr.map_or_else(|| "?".to_string(), |a| a.to_string()),
+                    role.join(", "),
+                    error.as_deref().unwrap_or("no answer"),
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn trunc(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(n - 1).collect();
+        t.push('~');
+        t
+    }
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1}G", bytes as f64 / (1u64 << 30) as f64)
+}
+
+fn verifying(key: &[u8; 32]) -> Result<VerifyingKey, TrainError> {
+    VerifyingKey::from_bytes(key)
+        .map_err(|e| TrainError::other(format!("invalid Ed25519 key: {e}")))
+}
+
+fn ed25519_hex(hex: &str) -> Result<[u8; 32], TrainError> {
+    let hex = hex.trim();
+    if hex.len() != 64 {
+        return Err(TrainError::other(format!(
+            "an Ed25519 key is 64 hex characters, got {}",
+            hex.len()
+        )));
+    }
+    let mut key = [0u8; 32];
+    faster_hex::hex_decode(hex.as_bytes(), &mut key)
+        .map_err(|e| TrainError::other(format!("key hex: {e}")))?;
+    verifying(&key)?;
+    Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::p2p::crypto::KeyPair;
+
+    fn line(kp: &KeyPair) -> String {
+        let mut b = [0u8; 64];
+        b[..32].copy_from_slice(kp.verifying.as_bytes());
+        b[32..].copy_from_slice(kp.x25519_public.as_bytes());
+        faster_hex::hex_string(&b)
+    }
+
+    #[test]
+    fn the_advert_names_every_profile_a_trigger_selects() {
+        let cfg =
+            |text: &str| -> crate::config::broker::BrokerConfig { toml::from_str(text).unwrap() };
+        assert!(profile_names(&cfg("")).is_empty());
+        assert_eq!(
+            profile_names(&cfg("[presence]\ntick_secs = 10\n")),
+            ["present", "away"]
+        );
+        let game = cfg(
+            "[presence.profiles.game]\nclasses = [\"batch\"]\ngpu = false\n\
+             [[presence.triggers]]\nsource = \"gamemode\"\nprofile = \"game\"\n",
+        );
+        assert_eq!(profile_names(&game), ["present", "away", "game"]);
+    }
+
+    #[test]
+    fn a_token_is_an_address_and_a_key() {
+        let kp = KeyPair::generate();
+        let full = ClusterToken::parse(&format!("10.0.0.2:9320@{}", line(&kp))).unwrap();
+        assert_eq!(full.addr, "10.0.0.2:9320");
+        assert_eq!(full.key, kp.verifying.to_bytes());
+        assert_eq!(full.x25519, Some(kp.x25519_public.to_bytes()));
+        let ed = faster_hex::hex_string(kp.verifying.as_bytes());
+        let short = ClusterToken::parse(&format!(" box.lan:9320@{ed} ")).unwrap();
+        assert_eq!(short.addr, "box.lan:9320");
+        assert_eq!(short.x25519, None);
+        assert_eq!(short.peer_id().unwrap(), PeerId::from_pubkey(&kp.verifying));
+        assert_eq!(
+            short.seed_spec("10.0.0.2:9320".parse().unwrap()),
+            format!("10.0.0.2:9320@{ed}")
+        );
+    }
+
+    #[test]
+    fn a_bad_token_says_what_is_wrong() {
+        let ed = faster_hex::hex_string(KeyPair::generate().verifying.as_bytes());
+        for (spec, why) in [
+            ("10.0.0.2:9320".to_string(), "ADDR@PUBKEY"),
+            (format!("10.0.0.2@{ed}"), "host and a port"),
+            ("10.0.0.2:9320@abcd".to_string(), "64 or 128 hex"),
+            (format!("10.0.0.2:9320@{}", "zz".repeat(32)), "hex"),
+        ] {
+            let err = ClusterToken::parse(&spec).unwrap_err().to_string();
+            assert!(err.contains(why), "{spec}: {err}");
+        }
+    }
+
+    #[test]
+    fn membership_round_trips_and_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_membership(dir.path()).unwrap(), None);
+        let kp = KeyPair::generate();
+        let m = Membership {
+            schema: MEMBERSHIP_SCHEMA.into(),
+            seed: format!(
+                "127.0.0.1:9320@{}",
+                faster_hex::hex_string(kp.verifying.as_bytes())
+            ),
+            seed_pubkey: Some(line(&kp)),
+            seed_peer_id: PeerId::from_pubkey(&kp.verifying).to_string(),
+            seed_node: Some("host-00".into()),
+            node: "peer-11".into(),
+            peer_id: "11".into(),
+            listen: "0.0.0.0:9320".into(),
+            joined_at: "2026-12-19T00:00:00Z".into(),
+            registry: RegistryChange::Raised {
+                from: crate::p2p::trust::TrustLevel::Anonymous,
+            },
+        };
+        write_membership(dir.path(), &m).unwrap();
+        assert_eq!(read_membership(dir.path()).unwrap(), Some(m.clone()));
+        let (addr, key) = m.seed_parts().unwrap();
+        assert_eq!(addr, "127.0.0.1:9320".parse().unwrap());
+        assert_eq!(key, kp.verifying.to_bytes());
+        assert!(remove_membership(dir.path()).unwrap());
+        assert!(!remove_membership(dir.path()).unwrap());
+        assert_eq!(read_membership(dir.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn joining_trusts_the_seed_and_leaving_undoes_exactly_that() {
+        use crate::p2p::peer::{PeerCapabilities, PeerInfo};
+        use crate::p2p::registry::PeerRegistry;
+        use crate::p2p::trust::TrustLevel;
+        let dir = tempfile::tempdir().unwrap();
+        let info = |kp: &KeyPair, trust| {
+            PeerInfo::new(
+                kp.verifying,
+                kp.x25519_public,
+                trust,
+                PeerCapabilities::default(),
+            )
+        };
+        let (a, b, c) = (
+            KeyPair::generate(),
+            KeyPair::generate(),
+            KeyPair::generate(),
+        );
+        let id = |kp: &KeyPair| PeerId::from_pubkey(&kp.verifying);
+        let mut reg = PeerRegistry::load(&dir.path().join("peers.json")).unwrap();
+        reg.upsert(info(&b, TrustLevel::Anonymous));
+        reg.upsert(info(&c, TrustLevel::Trusted));
+
+        let added = trust_seed(&mut reg, info(&a, TrustLevel::Anonymous), SEED_TRUST);
+        let raised = trust_seed(&mut reg, info(&b, TrustLevel::Anonymous), SEED_TRUST);
+        let kept = trust_seed(&mut reg, info(&c, TrustLevel::Anonymous), SEED_TRUST);
+        assert_eq!(added, RegistryChange::Added);
+        assert_eq!(
+            raised,
+            RegistryChange::Raised {
+                from: TrustLevel::Anonymous
+            }
+        );
+        assert_eq!(kept, RegistryChange::Unchanged);
+        assert_eq!(reg.get(&id(&a)).unwrap().trust, TrustLevel::Registered);
+        assert_eq!(reg.get(&id(&b)).unwrap().trust, TrustLevel::Registered);
+        assert_eq!(reg.get(&id(&c)).unwrap().trust, TrustLevel::Trusted);
+
+        assert!(untrust_seed(&mut reg, &id(&a), &added, SEED_TRUST));
+        assert!(untrust_seed(&mut reg, &id(&b), &raised, SEED_TRUST));
+        assert!(!untrust_seed(&mut reg, &id(&c), &kept, SEED_TRUST));
+        assert!(
+            reg.get(&id(&a)).is_none(),
+            "added by join, removed by leave"
+        );
+        assert_eq!(reg.get(&id(&b)).unwrap().trust, TrustLevel::Anonymous);
+        assert_eq!(reg.get(&id(&c)).unwrap().trust, TrustLevel::Trusted);
+
+        // A trust the operator set after joining is theirs: leave keeps it.
+        let again = trust_seed(&mut reg, info(&a, TrustLevel::Anonymous), SEED_TRUST);
+        reg.set_trust(&id(&a), TrustLevel::Trusted);
+        assert!(!untrust_seed(&mut reg, &id(&a), &again, SEED_TRUST));
+        assert_eq!(reg.get(&id(&a)).unwrap().trust, TrustLevel::Trusted);
+    }
+
+    #[test]
+    fn an_advert_from_a_newer_node_still_reads() {
+        let json = serde_json::json!({
+            "node": "peer-aa", "peer_id": "aa", "speed": 1.5,
+            "load": {"load1": 0.5, "tasks_running": 2, "gpu_busy": true},
+            "a_field_from_later": [1, 2],
+        });
+        let advert: NodeAdvert = serde_json::from_value(json).unwrap();
+        assert_eq!(advert.node, "peer-aa");
+        assert_eq!(advert.speed, Some(1.5));
+        assert_eq!(advert.load.tasks_running, 2);
+        assert!(advert.peers.is_empty());
+    }
+
+    #[test]
+    fn the_status_table_names_profile_speed_and_load() {
+        let advert = NodeAdvert {
+            node: "peer-0123456789ab".into(),
+            peer_id: "0123456789abcdef".into(),
+            host: "desk".into(),
+            worker: true,
+            capacity: NodeCapacity::new(32, 64 << 30, 1, 16),
+            profiles: vec!["present".into(), "away".into()],
+            profile: Some("present".into()),
+            speed: Some(1.25),
+            load: NodeLoad::new(3.5, 8 << 30, 2),
+            ..NodeAdvert::default()
+        };
+        let rows = [
+            StatusRow {
+                peer_id: advert.peer_id.clone(),
+                addr: Some("127.0.0.1:9320".parse().unwrap()),
+                seed: true,
+                local: false,
+                advert: Some(advert),
+                error: None,
+            },
+            StatusRow {
+                peer_id: "fedcba9876543210".into(),
+                addr: Some("127.0.0.1:9321".parse().unwrap()),
+                seed: false,
+                local: true,
+                advert: None,
+                error: Some("no answer within 5s".into()),
+            },
+        ];
+        let text = status_text(&rows);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        for want in [
+            "0123456789ab",
+            "peer-0123456789ab",
+            "desk",
+            "present",
+            "1.25",
+            "3.50",
+            "32",
+            "8.0G",
+            "2/16",
+            "seed",
+        ] {
+            assert!(lines[1].contains(want), "{want} in {}", lines[1]);
+        }
+        assert!(
+            lines[2].contains("this machine, unreachable: no answer within 5s"),
+            "{}",
+            lines[2]
+        );
+    }
+}

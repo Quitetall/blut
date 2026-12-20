@@ -2940,6 +2940,7 @@ fn build_local_request(task: &NodeTask, env: &NodeEnv, attempt: u32) -> Executio
             DataClassification::Internal
         },
         deadline: execution_deadline(task, env),
+        queue_class: Some(env.class),
     }
 }
 
@@ -3027,6 +3028,7 @@ fn build_remote_request(
         },
         data_class: data_class.into(),
         deadline: execution_deadline(task, env),
+        queue_class: Some(env.class),
     }))
 }
 

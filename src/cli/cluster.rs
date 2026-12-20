@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! `blut join`, `blut leave`, `blut cluster status` (0.4 participation, P9,
+//! docs/PARTICIPATION.md). Hidden until the release. Behind the `p2p`
+//! feature; the mesh is ADR 0079's, and [`crate::p2p::cluster`] holds the
+//! membership record and adverts.
+//!
+//! - `join ADDR@PUBKEY` creates this machine's mesh identity if it has none,
+//!   reaches the seed (pinning its key), reads its advert, gives it
+//!   `registered` trust in the peer registry, makes sure this node has a
+//!   calibrated speed (running `blut node calibrate` if not), records the
+//!   membership, and prints how to run the mesh worker: `blut p2p node
+//!   --cluster`, by hand or as the user unit it prints. It never installs
+//!   or enables a unit. `--run` starts the worker in the foreground instead.
+//! - `leave` undoes what join recorded: the registry change, the membership
+//!   and the client key. A worker still running is told to stop by hand.
+//! - `cluster status` asks the seed and every peer it names for their
+//!   adverts, and lists each node's profile, speed and load.
+
+use anyhow::{Context, anyhow};
+use serde::Serialize;
+
+use crate::broker::{calibrate, history, node_identity};
+use crate::p2p::cluster::{self, ClusterToken, Membership, StatusRow};
+use crate::p2p::crypto::KeyPair;
+use crate::p2p::peer::PeerId;
+
+/// Schema of `blut cluster status --json`.
+pub(crate) const STATUS_SCHEMA: &str = "blut.cluster-status/v1";
+
+/// The default address a joined worker listens on.
+const DEFAULT_LISTEN: &str = "0.0.0.0:9320";
+
+/// Arguments of `blut join`.
+#[derive(clap::Args, Debug)]
+pub(crate) struct JoinArgs {
+    /// The cluster: a node in it, as `ADDR@PUBKEY`, where `PUBKEY` is the
+    /// `pubkey` line `blut p2p keys show` prints on that node.
+    #[arg(value_name = "ADDR@PUBKEY")]
+    cluster: String,
+    /// Where this machine's mesh worker will listen (host:port).
+    #[arg(long, default_value = DEFAULT_LISTEN)]
+    listen: String,
+    /// This machine's mesh identity key (default `<data_dir>/p2p/identity.key`,
+    /// created if missing).
+    #[arg(long)]
+    key: Option<std::path::PathBuf>,
+    /// Runs of the calibration workload when this node has no speed yet.
+    #[arg(long, default_value_t = calibrate::DEFAULT_RUNS,
+          value_parser = clap::value_parser!(u32).range(1..=50))]
+    calibrate_runs: u32,
+    /// Seconds to wait for the seed to answer.
+    #[arg(long, default_value_t = 10)]
+    timeout_secs: u64,
+    /// After joining, run the mesh worker in the foreground (`blut p2p node
+    /// --cluster`) until Ctrl-C.
+    #[arg(long)]
+    run: bool,
+}
+
+/// Arguments of `blut leave`.
+#[derive(clap::Args, Debug)]
+pub(crate) struct LeaveArgs {}
+
+/// `blut cluster` subcommands.
+#[derive(clap::Subcommand, Debug)]
+pub(crate) enum ClusterCommand {
+    /// The nodes of the cluster this machine joined: profile, speed, load.
+    Status(StatusArgs),
+}
+
+/// Arguments of `blut cluster status`.
+#[derive(clap::Args, Debug)]
+pub(crate) struct StatusArgs {
+    /// Print JSON (schema `blut.cluster-status/v1`).
+    #[arg(long)]
+    json: bool,
+    /// Seconds to wait for each node to answer.
+    #[arg(long, default_value_t = 5)]
+    timeout_secs: u64,
+}
+
+fn data_dir() -> anyhow::Result<std::path::PathBuf> {
+    crate::paths::data_dir().map_err(|e| anyhow!("{e}"))
+}
+
+/// Load the key at `path`, or create it (0600, never overwriting) when
+/// missing. `true` when it was created.
+fn load_or_create_key(path: &std::path::Path) -> anyhow::Result<(KeyPair, bool)> {
+    if path.exists() {
+        return Ok((super::p2p_cli::load_keypair(path)?, false));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let kp = KeyPair::generate();
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = match opts.open(path) {
+        Ok(f) => f,
+        // Another process created it first: use theirs.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok((super::p2p_cli::load_keypair(path)?, false));
+        }
+        Err(e) => return Err(anyhow!("create key {}: {e}", path.display())),
+    };
+    f.write_all(&kp.to_bytes())
+        .and_then(|()| f.sync_all())
+        .with_context(|| format!("write key {}", path.display()))?;
+    Ok((kp, true))
+}
+
+fn client_key_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("p2p").join(cluster::CLIENT_KEY_FILE)
+}
+
+/// A short-lived, scheduler-only node that dials with the cluster client
+/// key. Its registry is a scratch file next to the key: dialing never
+/// registers anyone, and nothing it learns is kept.
+async fn client_node(
+    data_dir: &std::path::Path,
+    toward: std::net::SocketAddr,
+) -> anyhow::Result<std::sync::Arc<crate::p2p::node::MeshNode>> {
+    use crate::p2p::node::{MeshNode, NodeCapabilities};
+    let (key, _) = load_or_create_key(&client_key_path(data_dir))?;
+    let scratch = data_dir.join("p2p").join("cluster-client-peers.json");
+    let peers = crate::p2p::registry::PeerRegistry::load(&scratch).map_err(|e| anyhow!("{e}"))?;
+    let bind: std::net::SocketAddr = if toward.is_ipv6() {
+        "[::]:0".parse()?
+    } else {
+        "0.0.0.0:0".parse()?
+    };
+    MeshNode::bind(
+        bind,
+        std::sync::Arc::new(key),
+        peers,
+        NodeCapabilities {
+            worker: false,
+            scheduler: true,
+        },
+        None,
+        false,
+    )
+    .await
+    .map_err(|e| anyhow!("start a client node: {e}"))
+}
+
+/// Run `blut join`.
+pub(crate) async fn join(reg: crate::framework::Catalog, args: JoinArgs) -> anyhow::Result<()> {
+    let token = ClusterToken::parse(&args.cluster).map_err(|e| anyhow!("{e}"))?;
+    let data_dir = data_dir()?;
+    if let Some(m) = cluster::read_membership(&data_dir).map_err(|e| anyhow!("{e}"))?
+        && m.seed_key_hex() != faster_hex::hex_string(&token.key)
+    {
+        return Err(anyhow!(
+            "this machine is already in the cluster of {} ({}); run `blut leave` first",
+            m.seed_peer_id,
+            m.seed
+        ));
+    }
+    let key_path = match &args.key {
+        Some(path) => path.clone(),
+        None => super::p2p_cli::default_key_path()?,
+    };
+    let (identity, created) = load_or_create_key(&key_path)?;
+    let me = PeerId::from_pubkey(&identity.verifying);
+    if identity.verifying.to_bytes() == token.key {
+        return Err(anyhow!(
+            "{} is this machine's own key: join through another node of the cluster",
+            args.cluster
+        ));
+    }
+    if created {
+        println!("created mesh identity {} ({})", me, key_path.display());
+    }
+    let seed_addr = super::resolve_coordinator(&token.addr).await?;
+    let timeout = std::time::Duration::from_secs(args.timeout_secs.max(1));
+
+    // Reach the seed, pinning its key, and read its advert.
+    let client = client_node(&data_dir, seed_addr).await?;
+    let advert = cluster::ask(&client, seed_addr, token.key, timeout)
+        .await
+        .map_err(|e| anyhow!("reach the seed {seed_addr}: {e}"))?;
+    client.shutdown(std::time::Duration::from_millis(200)).await;
+    let seed_line = seed_pubkey_line(&token, &advert)?;
+    let code = crate::framework::code_identity::current().to_string();
+    if !advert.code.is_empty() && advert.code != code {
+        eprintln!(
+            "warning: the seed runs other code ({}); stages move only between nodes \
+             that run the same code",
+            advert.code
+        );
+    }
+
+    // Trust it: the seed may be sent public and internal work.
+    let reg_path = super::p2p_cli::default_registry_path()?;
+    let mut peers =
+        crate::p2p::registry::PeerRegistry::load(&reg_path).map_err(|e| anyhow!("{e}"))?;
+    let info = super::peer_from_pubkey_line(&seed_line, cluster::SEED_TRUST)?;
+    let previous = cluster::read_membership(&data_dir)
+        .map_err(|e| anyhow!("{e}"))?
+        .map(|m| m.registry);
+    let change = cluster::trust_seed(&mut peers, info, cluster::SEED_TRUST);
+    peers
+        .save()
+        .map_err(|e| anyhow!("save peer registry: {e}"))?;
+    // Re-joining the same cluster keeps what the first join changed.
+    let change = previous.unwrap_or(change);
+
+    // A speed for estimates and placement (P8): calibrate if there is none.
+    let node = node_identity::local().map_err(|e| anyhow!("node identity: {e}"))?;
+    let speed = match history::read_speeds()
+        .map_err(|e| anyhow!("node speeds: {e}"))?
+        .remove(&node.id)
+    {
+        Some(speed) => speed,
+        None => {
+            println!(
+                "calibrating this node's speed ({} runs, one thread)...",
+                args.calibrate_runs
+            );
+            let (id, runs) = (node.id.clone(), args.calibrate_runs);
+            let speed =
+                tokio::task::spawn_blocking(move || calibrate::calibrate_default(&id, runs))
+                    .await?
+                    .map_err(|e| anyhow!("calibrate: {e}"))?;
+            history::record_speed(speed.clone()).map_err(|e| anyhow!("record speed: {e}"))?;
+            speed
+        }
+    };
+
+    let membership = Membership {
+        schema: cluster::MEMBERSHIP_SCHEMA.to_string(),
+        seed: token.seed_spec(seed_addr),
+        seed_pubkey: Some(seed_line),
+        seed_peer_id: advert.peer_id.clone(),
+        seed_node: (!advert.node.is_empty()).then(|| advert.node.clone()),
+        node: node.id.clone(),
+        peer_id: me.to_string(),
+        listen: args.listen.clone(),
+        joined_at: jiff::Timestamp::now().to_string(),
+        registry: change,
+    };
+    cluster::write_membership(&data_dir, &membership).map_err(|e| anyhow!("{e}"))?;
+
+    println!(
+        "joined the cluster of {} ({}, {} other node{} connected)",
+        short(&advert.peer_id),
+        if advert.host.is_empty() {
+            "?"
+        } else {
+            &advert.host
+        },
+        advert.peers.len(),
+        if advert.peers.len() == 1 { "" } else { "s" }
+    );
+    println!("node    {} (mesh peer {})", node.id, me.short());
+    println!("speed   {:.2}", speed.speed);
+    println!(
+        "seed    {} trust {}",
+        membership.seed,
+        cluster::SEED_TRUST.label()
+    );
+    let worker_cmd = worker_command(&args.listen, args.key.as_deref());
+    if args.run {
+        println!("starting the mesh worker: {}", worker_cmd.join(" "));
+        return run_worker(reg, &args.listen, args.key.as_deref()).await;
+    }
+    print!("{}", worker_instructions(&worker_cmd));
+    Ok(())
+}
+
+/// The seed's `pubkey` line: from its advert, checked against the pinned
+/// key, else from the token.
+fn seed_pubkey_line(token: &ClusterToken, advert: &cluster::NodeAdvert) -> anyhow::Result<String> {
+    let pinned = faster_hex::hex_string(&token.key);
+    if advert.pubkey.len() == 128 {
+        if advert.pubkey[..64] != pinned {
+            return Err(anyhow!(
+                "the seed advertised a key other than the pinned one"
+            ));
+        }
+        return Ok(advert.pubkey.clone());
+    }
+    match token.x25519 {
+        Some(x) => Ok(format!("{pinned}{}", faster_hex::hex_string(&x))),
+        None => Err(anyhow!(
+            "the seed did not send its whole key: give the whole `pubkey` line (128 hex)"
+        )),
+    }
+}
+
+/// `blut p2p node --cluster …`, as argv.
+fn worker_command(listen: &str, key: Option<&std::path::Path>) -> Vec<String> {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "blut".to_string());
+    let mut cmd = vec![
+        exe,
+        "p2p".into(),
+        "node".into(),
+        "--cluster".into(),
+        "--listen".into(),
+        listen.to_string(),
+    ];
+    if let Some(key) = key {
+        cmd.push("--key".into());
+        cmd.push(key.display().to_string());
+    }
+    cmd
+}
+
+/// How to run the worker: by hand, or as a user unit the owner installs.
+/// Nothing here installs or enables anything.
+fn worker_instructions(cmd: &[String]) -> String {
+    let line = cmd.join(" ");
+    format!(
+        "\nRun the mesh worker now:\n  {line}\n\
+         \nOr run it as a user service: save this as \
+         ~/.config/systemd/user/blut-mesh-worker.service\n\
+         \n[Unit]\nDescription=BLUT mesh worker (blut join)\nAfter=network-online.target\n\
+         \n[Service]\nExecStart={line}\nRestart=on-failure\n\
+         \n[Install]\nWantedBy=default.target\n\
+         \nthen: systemctl --user daemon-reload && systemctl --user enable --now blut-mesh-worker\n"
+    )
+}
+
+/// Run `blut p2p node --cluster` in this process.
+async fn run_worker(
+    reg: crate::framework::Catalog,
+    listen: &str,
+    key: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let mut argv = worker_command(listen, key);
+    argv[0] = "blut".into();
+    let parsed = <super::Cli as clap::Parser>::try_parse_from(argv)?;
+    match parsed.command {
+        Some(super::Command::P2p { cmd }) => super::run_p2p_cmd(reg, cmd).await,
+        _ => Err(anyhow!(
+            "internal: the worker command did not parse as `p2p node`"
+        )),
+    }
+}
+
+/// Run `blut leave`.
+pub(crate) async fn leave(_args: LeaveArgs) -> anyhow::Result<()> {
+    let data_dir = data_dir()?;
+    let Some(m) = cluster::read_membership(&data_dir).map_err(|e| anyhow!("{e}"))? else {
+        println!("this machine is not in a cluster");
+        return Ok(());
+    };
+    let reg_path = super::p2p_cli::default_registry_path()?;
+    let mut peers =
+        crate::p2p::registry::PeerRegistry::load(&reg_path).map_err(|e| anyhow!("{e}"))?;
+    let (_, seed_key) = m.seed_parts().map_err(|e| anyhow!("{e}"))?;
+    let seed_id = PeerId::from_pubkey(
+        &ed25519_dalek::VerifyingKey::from_bytes(&seed_key).map_err(|e| anyhow!("{e}"))?,
+    );
+    if cluster::untrust_seed(&mut peers, &seed_id, &m.registry, cluster::SEED_TRUST) {
+        peers
+            .save()
+            .map_err(|e| anyhow!("save peer registry: {e}"))?;
+    }
+    cluster::remove_membership(&data_dir).map_err(|e| anyhow!("{e}"))?;
+    for name in [cluster::CLIENT_KEY_FILE, "cluster-client-peers.json"] {
+        let path = data_dir.join("p2p").join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(anyhow!("remove {}: {e}", path.display())),
+        }
+    }
+    println!(
+        "left the cluster of {} ({})",
+        short(&m.seed_peer_id),
+        m.seed
+    );
+    println!(
+        "A mesh worker started with `blut p2p node --cluster` keeps running until stopped; \
+         as a user service: systemctl --user disable --now blut-mesh-worker"
+    );
+    Ok(())
+}
+
+/// The `blut.cluster-status/v1` payload.
+#[derive(Serialize)]
+struct StatusView<'a> {
+    seed: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    join: Option<String>,
+    nodes: &'a [StatusRow],
+}
+
+/// Run `blut cluster status`.
+pub(crate) async fn run(cmd: ClusterCommand) -> anyhow::Result<()> {
+    let ClusterCommand::Status(args) = cmd;
+    let data_dir = data_dir()?;
+    let m = cluster::read_membership(&data_dir)
+        .map_err(|e| anyhow!("{e}"))?
+        .ok_or_else(|| anyhow!("this machine is not in a cluster (run `blut join ADDR@PUBKEY`)"))?;
+    let (seed_addr, seed_key) = m.seed_parts().map_err(|e| anyhow!("{e}"))?;
+    let client = client_node(&data_dir, seed_addr).await?;
+    let timeout = std::time::Duration::from_secs(args.timeout_secs.max(1));
+    let rows = cluster::status(&client, seed_addr, seed_key, &m.peer_id, timeout).await;
+    client.shutdown(std::time::Duration::from_millis(200)).await;
+    let rows = rows.map_err(|e| anyhow!("{e}"))?;
+    let join = m
+        .seed_pubkey
+        .as_ref()
+        .map(|line| format!("{seed_addr}@{line}"));
+    if args.json {
+        return super::json_out::emit(
+            STATUS_SCHEMA,
+            StatusView {
+                seed: &m.seed,
+                join,
+                nodes: &rows,
+            },
+        );
+    }
+    print!("{}", cluster::status_text(&rows));
+    if let Some(join) = join {
+        println!("\njoin another machine: blut join {join}");
+    }
+    Ok(())
+}
+
+fn short(peer_id: &str) -> String {
+    peer_id.chars().take(16).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_worker_instructions_install_nothing() {
+        let cmd = worker_command("0.0.0.0:9320", None);
+        assert_eq!(
+            cmd[1..],
+            ["p2p", "node", "--cluster", "--listen", "0.0.0.0:9320"]
+        );
+        let text = worker_instructions(&cmd);
+        assert!(text.contains("[Service]\nExecStart="), "{text}");
+        assert!(text.contains("p2p node --cluster --listen 0.0.0.0:9320"));
+        let keyed = worker_command("127.0.0.1:1", Some(std::path::Path::new("/k")));
+        assert_eq!(keyed[keyed.len() - 2..], ["--key", "/k"]);
+    }
+
+    #[test]
+    fn the_worker_command_parses_as_p2p_node_cluster() {
+        let mut argv = worker_command("127.0.0.1:9321", Some(std::path::Path::new("/k")));
+        argv[0] = "blut".into();
+        let parsed = <super::super::Cli as clap::Parser>::try_parse_from(argv).unwrap();
+        match parsed.command {
+            Some(super::super::Command::P2p {
+                cmd:
+                    super::super::P2pCommand::Node {
+                        cluster,
+                        listen,
+                        key,
+                        ..
+                    },
+            }) => {
+                assert!(cluster);
+                assert_eq!(listen, "127.0.0.1:9321");
+                assert_eq!(key.as_deref(), Some(std::path::Path::new("/k")));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
