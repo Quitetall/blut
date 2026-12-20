@@ -29,10 +29,13 @@
 //! A node gives exactly one of `run` (argv) and `sh` (a `/bin/sh -c`
 //! script). Its other keys are `after`, `needs`, `launch`, `cache`,
 //! `timeout`, `retry`, `inputs`, `outputs`, `env`, `env_pass`, `toolchain`,
-//! `label`, `effect`, `cwd`, `success_codes` and `checkpoint` (true gives the
-//! command a checkpoint directory that a retry finds again). A node's `env`
-//! adds to the default `env`, its `env_pass` to the default `env_pass`; its
-//! `needs`, `timeout`, `retry`, `cwd` and `checkpoint` replace the defaults.
+//! `label`, `effect`, `cwd`, `success_codes`, `checkpoint` (true gives the
+//! command a checkpoint directory that a retry finds again) and
+//! `preemptible` (true lets a GPU node give its GPU back by checkpointing
+//! and exiting when a participation profile takes the GPU, then resume;
+//! needs `checkpoint`). A node's `env` adds to the default `env`, its
+//! `env_pass` to the default `env_pass`; its `needs`, `timeout`, `retry`,
+//! `cwd`, `checkpoint` and `preemptible` replace the defaults.
 //!
 //! Lowering refuses, naming the node and its line: a missing or unsupported
 //! `version`, an unknown key, a bad or duplicate id, an `after` id that names
@@ -90,6 +93,7 @@ struct Defaults {
     env_pass: Vec<String>,
     cwd: Option<String>,
     checkpoint: Option<bool>,
+    preemptible: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -120,6 +124,7 @@ struct NodeToml {
     cwd: Option<String>,
     success_codes: Option<Vec<i32>>,
     checkpoint: Option<bool>,
+    preemptible: Option<bool>,
 }
 
 /// 1-based line of byte `offset` in `text`.
@@ -447,7 +452,8 @@ fn lower_node(
         .with_outputs(node.outputs.clone())
         .with_toolchain(node.toolchain.clone())
         .with_label(node.label.clone())
-        .with_checkpoint(node.checkpoint.or(defaults.checkpoint).unwrap_or(false));
+        .with_checkpoint(node.checkpoint.or(defaults.checkpoint).unwrap_or(false))
+        .with_preemptible(node.preemptible.or(defaults.preemptible).unwrap_or(false));
     if let Some(codes) = &node.success_codes {
         command = command.with_success_codes(codes.clone());
     }
@@ -699,6 +705,29 @@ after = ["train"]
         apply_default_needs(&mut plain, &needs).unwrap();
         assert_eq!(plain.nodes[0].stage, "command_gpu");
         assert_eq!(plain.nodes[0].args["gpus"], 1);
+    }
+
+    #[test]
+    fn preemptible_reaches_the_node_and_needs_checkpoint() {
+        let spec = lower(
+            "version = 1\n[defaults]\ncheckpoint = true\npreemptible = true\n\
+             [[node]]\nid = \"train\"\nrun = [\"t\"]\nneeds = \"gpu=1\"\n\
+             [[node]]\nid = \"eval\"\nrun = [\"e\"]\npreemptible = false\n",
+        )
+        .unwrap();
+        assert_eq!(spec.nodes[0].args["preemptible"], true);
+        assert_eq!(spec.nodes[0].args["checkpoint"], true);
+        assert!(
+            spec.nodes[1].args.get("preemptible").is_none(),
+            "false stays out of the args, and out of the cache key: {}",
+            spec.nodes[1].args
+        );
+        let err = lower("version = 1\n[[node]]\nid = \"t\"\nrun = [\"t\"]\npreemptible = true\n")
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("preemptible needs checkpoint = true"),
+            "{err:#}"
+        );
     }
 
     #[test]

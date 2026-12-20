@@ -1284,6 +1284,15 @@ impl Ledger {
                 return Ok(HostVerdict::Refuse(format!("host ledger: {why}")));
             }
         }
+        // A GPU node a profile switch could take the GPU from must be able to
+        // give it back (PT-GPU, docs/PARTICIPATION.md P7).
+        let host_gpus = self.capacity().needs.gpu.count;
+        if let Some(why) = super::preempt::refusal(&self.cfg, &filed, host_gpus) {
+            if let Some(ticket) = tickets.remove(&key) {
+                remove_entry_files(&ticket.json);
+            }
+            return Ok(HostVerdict::Refuse(format!("host ledger: {why}")));
+        }
         if !filed.nested {
             external.extend(super::presence::envelope_holds(
                 &dir, &self.cfg, &filed, &leases, now,
