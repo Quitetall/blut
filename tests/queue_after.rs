@@ -76,7 +76,7 @@ impl Sandbox {
         sandbox.set("BLUT_SYSTEMD_RUN", root.join("no-systemd-run"));
         sandbox.set("BLUT_NO_CONTAIN", "1");
         sandbox.set("CUDA_VISIBLE_DEVICES", "");
-        std::fs::write(root.join("broker.toml"), HOST).unwrap();
+        std::fs::write(root.join("broker.toml"), with_admission(HOST)).unwrap();
         sandbox
     }
 
@@ -434,4 +434,10 @@ async fn a_launch_runs_after_a_finished_job_and_is_refused_after_a_failed_or_unk
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["dependency"], a.as_str());
     assert_eq!(events[0]["state"], "failed");
+}
+
+/// `broker` with cpu and ram admission on: these tests are about capacity
+/// holds, which `[queue.admission]` turns off by default since 2026-12-19.
+fn with_admission(broker: &str) -> String {
+    format!("{broker}\n[queue.admission]\ncpu = true\nram = true\n")
 }

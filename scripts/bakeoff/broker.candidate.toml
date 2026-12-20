@@ -4,6 +4,9 @@
 # H2 installs a broker.toml only after the owner has seen the verdict, and
 # may change any value here; the verdict holds for these values only.
 #
+# No [queue.admission]: since 2026-12-19 that means cpu= and ram= are not
+# gated (docs/HOST_SCHEDULING.md); runs recorded before then gated both.
+#
 # Pools and slices: contrib/broker.toml.example (S5-shims). The heavy pools
 # share the legacy flock files with the installed wrappers, so blut and any
 # other session's `heavy` count each other's slots.

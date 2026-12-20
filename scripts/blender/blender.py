@@ -45,7 +45,9 @@ HERE = Path(__file__).resolve().parent
 SHIMS = HERE / "shims"
 
 # The broker every scenario starts from: a fixed capacity, so admission does
-# not depend on the machine, and no box-wide GPU lock.
+# not depend on the machine, and no box-wide GPU lock. cpu and ram admission
+# are on (they are off by default since 2026-12-19): the contention and order
+# checks need capacity holds to create waiting tickets.
 BASE_BROKER = """\
 [queue]
 legacy_gpu_lock = false
@@ -54,6 +56,10 @@ legacy_gpu_lock = false
 cpu = 4
 ram = "8G"
 gpu = 0
+
+[queue.admission]
+cpu = true
+ram = true
 
 [pools.lic]
 slots = 2

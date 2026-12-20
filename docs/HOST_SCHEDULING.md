@@ -10,9 +10,14 @@ sidecar `blut-gha`.
 
 Everything here is hidden until 0.4.0-alpha.1 is released: no flag, key or
 command below is in the help, and all of it may change. With no new
-configuration nothing behaves differently from 0.3: fifo, conservative
-backfill, `cpu_quota_from_needs = true`, no `[presence]`, no `[protect]`,
-supersede off, nothing freezable, nothing pruned.
+configuration the queue keeps 0.3's order and policy: fifo, conservative
+backfill, no `[presence]`, no `[protect]`, supersede off, nothing freezable,
+nothing pruned. Two defaults differ from 0.3 (owner decision 2026-12-19,
+[below](#owner-decision-of-2026-12-19-admission-does-not-limit-by-default)):
+the ledger no longer holds a node on its declared `cpu=` or `ram=`
+(`[queue.admission]` is off), and a declared `cpu=` no longer becomes
+`CPUQuota=` (`cpu_quota_from_needs = false`). GPU devices and pool slots are
+gated as before.
 
 The first part of this page holds the contracts every package codes against.
 The second has one section per package, between its own markers; a package
@@ -31,6 +36,78 @@ edits only its own section.
    through the `heavy`, `oneoff` and `priority-build` shims.
 3. #140 uses a GitHub App with one-hour installation tokens, its private key
    in the secrets store. Not a personal access token.
+
+## Owner decision of 2026-12-19: admission does not limit by default
+
+"Make admission configurable and make the default behavior not be limiting."
+
+The recorded bakeoff (trace13, `r1-B`) put BLUT's per-job completion at 3x
+the plain wrappers' (median 822 s against 262 s). The cause was the ledger
+reserving each node's declared `cpu=` against the probed cores: a batch
+trial took 16 of 32 "cores" at t=0 and CI waited minutes on `capacity.cpu`,
+and small link nodes queued behind compile nodes, while the kernel was
+already sharing the CPU through the `CPUWeight=` and `cpu.idle` BLUT sets on
+every unit. BLUT lets the OS do that: cgroups and systemd share CPU and
+memory, and BLUT is not a replacement scheduler unless asked to be.
+
+```toml
+[queue.admission]        # both default to false
+cpu = false              # gate on declared cpu= against [queue.capacity] cpu
+ram = false              # gate on declared ram= against [queue.capacity] ram
+
+[queue.class.ci.admission]   # one class's override; a key left out inherits
+cpu = true
+```
+
+- **A resource that is off** is never a hold: no ticket waits on
+  `capacity.cpu` or `capacity.ram`, a ticket ahead reserves none of it for
+  backfill, the fair-share cap ignores it, and a need beyond the whole host
+  is not refused. The need is still recorded on the ticket, the lease, in
+  `events.jsonl` and history, so estimates and `queue status` still show it.
+  `queue status` prints only the holds the ledger wrote, so it names no
+  ungated resource.
+- **A resource that is on** works as in 0.3, against `[queue.capacity]`
+  (else the probe). Per class: a node of a class that gates cpu is held
+  until its need fits beside the cpu held by leases of classes that also
+  gate cpu. A lease of a class that does not gate cpu holds none, since the
+  kernel shares it.
+- **GPU devices and pools have no switch.** A GPU lease is an exclusive
+  device assignment, and a pool slot (`heavy-*`, a legacy flock slot) is a
+  slot someone asked for; neither is a throughput throttle, so both stay
+  gated.
+- **The protection is the cgroup settings per class**:
+  `[queue.class.<class>]` `cpu_weight` (`idle` for batch), `io_weight`,
+  `mem_high`, `mem_max`, `swap_max`, and a node's own `ram=`, which still
+  lowers its unit's `MemoryMax=`.
+- **`cpu_quota_from_needs` defaults to `false`**: `cpu=` sets no
+  `CPUQuota=`, so a build may use idle cores. `true` in a class table gives
+  0.3's quota.
+- **In-process CPU permits follow the switch.** The executor gives a node
+  with a declared `cpu=` that many of its CPU permits
+  (`available_parallelism` of them) only when its class gates cpu; off, the
+  node takes the permits its stage declares, as a node without needs does,
+  and a `cpu=` above the machine's cores is not an error. Memory permits
+  are unchanged: they are the job's own reserved budget (`--memory`, the
+  tenant reservation), not the host's capacity.
+- **Replaying a trace**: `blut queue simulate` replays a trace whose
+  recorded `[queue]` table has no `admission` key with cpu and ram gated,
+  which is what the host that recorded it did. `--config` replays under
+  that file's table.
+
+The 0.3 behaviour back, for every class:
+
+```toml
+[queue.admission]
+cpu = true
+ram = true
+
+[queue.class.interactive]
+cpu_quota_from_needs = true
+[queue.class.ci]
+cpu_quota_from_needs = true
+[queue.class.batch]
+cpu_quota_from_needs = true
+```
 
 ## Ticket metadata
 
@@ -161,6 +238,8 @@ presence freezes cost nothing. Both tracks estimate through
   engine ships no branch names.
 - `[queue.class.<class>] oom_score_adjust` is 0..=1000: an unprivileged user
   manager cannot lower it.
+- `[queue.admission]` and `[queue.class.<class>.admission]` take only `cpu`
+  and `ram`, as booleans; any other key (`gpu`, `pools`) is refused at parse.
 
 ## The heavy-shim contract
 
@@ -214,7 +293,7 @@ the launcher's caps, then the class settings, then the node's needs.
 | `mem_max`, `mem_high`, `swap_max` | replace the launcher's `MemoryMax=`, `MemoryHigh=`, `MemorySwapMax=`; `infinity` is none | dropped |
 | `oom_score_adjust`, `oom_policy` | `OOMScoreAdjust=`, `OOMPolicy=` | dropped |
 | `mem_high_from_needs = true` | `MemoryHigh=` lowered to the node's `ram=` | dropped |
-| `cpu_quota_from_needs` (default `true`) | `cpu=` becomes `CPUQuota=`; with `false` it is admission-only | `cpu=` is admission-only |
+| `cpu_quota_from_needs` (default `false` since 2026-12-19; was `true`) | with `true`, `cpu=` becomes `CPUQuota=`; with `false` it is admission-only | `cpu=` is admission-only |
 | (any class) `ram=` need | lowers `MemoryMax=`, never raises it | the same on `cgroup2` and `windows-job-object` |
 
 "Dropped" is how the `cpu` and `io` needs already behave off systemd: the
@@ -246,10 +325,11 @@ waiting `ci` node before the owner drops `pools`.
   OOMScoreAdjust` (`$BLUT_SYSTEMCTL` in tests), and the refusal names both
   values. If the answer cannot be read, the launch warns and goes on.
 
-With `cpu_quota_from_needs = false` a node's `cpu=` is admission-only: it
-still counts against the host's CPU capacity, and the unit gets no quota,
-so a build may use idle cores. The owner's configuration sets this (H2),
-which honours `README-ci.md:25`; the default keeps 0.3's quota.
+With `cpu_quota_from_needs = false` (the default) a node's `cpu=` is
+admission-only: it counts against the host's CPU capacity only where
+`[queue.admission] cpu` is on, and the unit gets no quota, so a build may
+use idle cores. This honours `README-ci.md:25`. `true` restores 0.3's
+quota for a class.
 <!-- S1a-class-props:end -->
 
 <!-- S1b-host-show:begin -->

@@ -976,14 +976,17 @@ impl<'a> Sim<'a> {
         }
     }
 
-    /// Whether `needs` fits what the leases leave of the capacity, in every
-    /// dimension `decide` checks (cpu, ram, GPU count, pools). `decide`
-    /// holds a ticket that does not.
-    fn fits_free(&self, needs: &ResourceNeeds) -> bool {
+    /// Whether `needs`, of a node of `class`, fits what the leases leave of
+    /// the capacity, in every dimension `decide` checks (GPU count, pools,
+    /// and cpu and ram where `[queue.admission]` gates them for the class).
+    /// `decide` holds a ticket that does not.
+    fn fits_free(&self, class: QueueClass, needs: &ResourceNeeds) -> bool {
+        let needs = self.policy.gated(Some(class), needs);
+        let needs = needs.as_ref();
         let used = |get: &dyn Fn(&ResourceNeeds) -> u64| {
-            self.leases
-                .iter()
-                .fold(0u64, |acc, l| acc.saturating_add(get(&l.needs)))
+            self.leases.iter().fold(0u64, |acc, l| {
+                acc.saturating_add(get(&self.policy.gated(l.class, &l.needs)))
+            })
         };
         let fits = |need: u64, cap: u64, get: &dyn Fn(&ResourceNeeds) -> u64| {
             need == 0 || used(get).saturating_add(need) <= cap
@@ -1032,7 +1035,14 @@ impl<'a> Sim<'a> {
                     continue;
                 }
                 let needs = &self.nodes[n].needs;
-                if needs.fits_within(&self.capacity).is_ok() && !self.fits_free(needs) {
+                let class = self.waiting[self.nodes[n].wpos].class;
+                if self
+                    .policy
+                    .gated(Some(class), needs)
+                    .fits_within(&self.capacity)
+                    .is_ok()
+                    && !self.fits_free(class, needs)
+                {
                     continue;
                 }
                 self.ops.decide_calls += 1;
@@ -1331,7 +1341,9 @@ mod tests {
 
     fn opts(queue: QueueConfig, estimates: Estimates) -> SimOptions {
         SimOptions {
-            queue,
+            // These tests are about capacity holds: cpu and ram gated, as
+            // before 2026-12-19 (off by default since).
+            queue: queue.with_admission(crate::config::broker::policy::AdmissionConfig::gate_all()),
             estimates,
             poll_ms: 0,
         }

@@ -109,3 +109,28 @@ pools = ["gha-lamquant"]
 # only under the systemd containment backend.
 [queue.slices]
 ci = "ci.slice"
+
+# ── Admission ──────────────────────────────────────────────────────────────
+# Which declared needs the queue holds a node on (docs/HOST_SCHEDULING.md,
+# owner decision 2026-12-19). By default neither: the kernel shares CPU and
+# memory through the per-class cgroup settings below, and a declared cpu= or
+# ram= is recorded but never a reason to wait. GPU devices and the pools
+# above are always gated. Set either to true to reserve it against
+# [queue.capacity] (else the probed cores and MemTotal), as 0.3 did.
+[queue.admission]
+cpu = false
+ram = false
+
+# A class may override either key:
+# [queue.class.batch.admission]
+# ram = true
+
+# ── Per-class cgroup settings ──────────────────────────────────────────────
+# What protects the desktop when admission does not: weights are
+# work-conserving, so batch gets the whole machine while nothing else wants
+# it. cpu_quota_from_needs = false (the default) gives a unit no CPUQuota=
+# from its cpu=; true restores the 0.3 quota.
+# [queue.class.batch]
+# cpu_weight = "idle"
+# io_weight = 10
+# mem_high = "48G"

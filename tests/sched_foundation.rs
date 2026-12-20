@@ -84,8 +84,8 @@ cpu_quota_from_needs = false
     assert!(
         queue
             .class_settings(QueueClass::Ci)
-            .is_none_or(|ci| ci.cpu_quota_from_needs),
-        "cpu_quota_from_needs defaults on"
+            .is_none_or(|ci| !ci.cpu_quota_from_needs),
+        "cpu_quota_from_needs defaults off"
     );
 }
 

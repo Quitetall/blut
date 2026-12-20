@@ -385,10 +385,18 @@ pub(crate) fn cap_holds(t: &Waiting, ctx: &OrderCtx<'_>, policy: &Policy) -> Vec
         u128::from(used) * 1000 >= u128::from(cap_permille) * u128::from(dim.get(capacity))
     };
     let me = account(t.meta.project.as_deref());
+    // cpu and ram count only where the class is gated on them
+    // (`[queue.admission]`): an ungated need is never a reason to wait.
+    let gates = policy.gates.of(Some(t.class));
+    let gated = |dim: Dim<'_>| match dim {
+        Dim::Cpu => gates.cpu,
+        Dim::Ram => gates.ram,
+        Dim::Gpu | Dim::Pool(_) => true,
+    };
     for dim in dims(capacity) {
         let cap = dim.get(capacity);
         let mine = used(&me, dim);
-        if dim.get(&t.needs) == 0 || cap == 0 || !over(mine, dim) {
+        if !gated(dim) || dim.get(&t.needs) == 0 || cap == 0 || !over(mine, dim) {
             continue;
         }
         let rival = ctx.waiting.iter().find_map(|u| {

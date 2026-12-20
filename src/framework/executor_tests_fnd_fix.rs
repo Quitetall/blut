@@ -256,6 +256,7 @@ fn node_env(ctx: ExecCtx) -> NodeEnv {
         run_env: Arc::new(Vec::new()),
         ticket_meta: blut_types::sched::TicketMeta::default(),
         node_class_settings: None,
+        node_cpu_admission: false,
         plan_facts: Arc::new(Vec::new()),
     }
 }
@@ -370,7 +371,10 @@ async fn a_node_admitted_after_an_in_process_wait_folds_as_running() {
     let jobs = tempfile::tempdir().unwrap();
     let job_dir = jobs.path().join("job-fnd-fix-fold");
     std::fs::create_dir_all(&job_dir).unwrap();
-    let ctx = ExecCtx::new(job_dir.clone()).with_resource_limit(Resource::Cpu, 1);
+    // The wait comes from in-process CPU admission (off by default).
+    let ctx = ExecCtx::new(job_dir.clone())
+        .with_resource_limit(Resource::Cpu, 1)
+        .with_cpu_admission(true);
     let one_core = || Some(ResourceNeeds::new().with_cpu_millis(1000));
     let plan = plan_of(vec![nap(0, 300), nap(1, 300)], vec![one_core(), one_core()]);
     let graph = plan.graph_structure().unwrap();

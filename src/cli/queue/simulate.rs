@@ -136,11 +136,24 @@ fn load_queue(path: &std::path::Path) -> anyhow::Result<QueueConfig> {
 }
 
 /// The `[queue]` table the trace recorded (`null` is the empty table).
+///
+/// A recorded table without an `admission` key was exported by a blut that
+/// had no `[queue.admission]` and gated cpu and ram on every host, so it
+/// replays with both gated: what that host did.
 fn trace_queue(trace: &Trace) -> anyhow::Result<QueueConfig> {
     if trace.header.policy.is_null() {
         return Ok(QueueConfig::new());
     }
-    serde_json::from_value(trace.header.policy.clone())
+    let mut policy = trace.header.policy.clone();
+    if let Some(table) = policy.as_object_mut()
+        && !table.contains_key("admission")
+    {
+        table.insert(
+            "admission".into(),
+            serde_json::json!({ "cpu": true, "ram": true }),
+        );
+    }
+    serde_json::from_value(policy)
         .map_err(|e| anyhow!("queue simulate: the trace's [queue] table: {e}"))
 }
 
