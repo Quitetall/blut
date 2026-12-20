@@ -445,6 +445,8 @@ impl ContainedChild {
     /// child's process group when the child leads one, else the child.
     /// Best-effort: the caller kills the tree after its grace either way.
     pub async fn terminate(&self) {
+        // The systemd backend exists on Linux only.
+        #[cfg(target_os = "linux")]
         if self.backend.kind() == "systemd" {
             let mut kill = tokio::process::Command::from(crate::jobs::systemctl_command());
             kill.args(["--user", "kill", "--signal=SIGTERM"])
