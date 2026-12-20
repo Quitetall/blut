@@ -564,7 +564,14 @@ fn append_line(
     record.push_str(line);
     record.push('\n');
     write(&mut file, record.as_bytes()).inspect_err(|_| {
-        let _ = file.set_len(len);
+        // An append-only handle cannot truncate on Windows (it lacks
+        // FILE_WRITE_DATA), so cut the file back through a handle opened for
+        // writing when this one is refused.
+        if file.set_len(len).is_err()
+            && let Ok(writer) = OpenOptions::new().write(true).open(path)
+        {
+            let _ = writer.set_len(len);
+        }
     })
 }
 
