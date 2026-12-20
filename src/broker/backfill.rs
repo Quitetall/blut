@@ -265,13 +265,16 @@ pub(crate) struct Protected {
 pub(crate) struct Plan {
     dims: Dims,
     profile: Profile,
+    /// Which needs count (`[queue.admission]`, `Policy::gated`).
+    policy: Policy,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) protected: Vec<Protected>,
 }
 
 impl Plan {
     /// The plan `me` is decided against: the live leases of `ctx`, then
-    /// `ahead` walked in queue order.
+    /// `ahead` walked in queue order. Only gated needs are placed: cpu and
+    /// ram of a class that admission does not gate on hold nothing.
     pub(crate) fn new(
         me: &Waiting,
         ctx: &OrderCtx<'_>,
@@ -291,12 +294,16 @@ impl Plan {
             spans: Vec::new(),
         };
         for lease in ctx.leases {
-            profile.add(now, lease_end(lease, now), dims.amounts(&lease.needs));
+            profile.add(
+                now,
+                lease_end(lease, now),
+                dims.amounts(&policy.gated(lease.class, &lease.needs)),
+            );
         }
         let mut depth = policy.reserve_depth;
         let mut protected = Vec::new();
         for t in in_queue_order(ctx, policy, ahead) {
-            let need = dims.amounts(&t.needs);
+            let need = dims.amounts(&policy.gated(Some(t.class), &t.needs));
             let bound = ticket_bound(t);
             let starving = starvation::is_starving(t, policy, now);
             let start = match profile.earliest(&need, bound) {
@@ -331,6 +338,7 @@ impl Plan {
         Self {
             dims,
             profile,
+            policy: *policy,
             protected,
         }
     }
@@ -339,7 +347,9 @@ impl Plan {
     /// plan holds.
     pub(crate) fn admits(&self, me: &Waiting) -> bool {
         let now = self.profile.now;
-        let need = self.dims.amounts(&me.needs);
+        let need = self
+            .dims
+            .amounts(&self.policy.gated(Some(me.class), &me.needs));
         self.profile
             .fits_during(now, end_of(now, ticket_bound(me)), &need)
     }

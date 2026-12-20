@@ -78,8 +78,20 @@ fn host() -> ResourceNeeds {
     needs(16, 64).with_gpu(1, 24_576).with_pool("build", 2)
 }
 
+/// The header of a synthetic trace: `policy` as its `[queue]` table, with cpu
+/// and ram admission on. The fixtures were made to exercise capacity holds,
+/// which are off by default since 2026-12-19.
 fn header(policy: serde_json::Value) -> TraceHeader {
-    TraceHeader::new("synth-host", host(), T0, T0 + 24 * 60 * MIN).with_policy(policy)
+    let mut table = match policy {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    table.insert(
+        "admission".into(),
+        serde_json::json!({ "cpu": true, "ram": true }),
+    );
+    TraceHeader::new("synth-host", host(), T0, T0 + 24 * 60 * MIN)
+        .with_policy(serde_json::Value::Object(table))
 }
 
 /// Past runs of the workloads the generators use, ended before `T0`.
@@ -470,7 +482,9 @@ pub fn recorded_fifo(jobs: usize, slots: u32, seed: u64) -> Trace {
         }
         out.push(job);
     }
-    let header = TraceHeader::new("recorded-host", cpu(u64::from(slots)), T0, T0 + 86_400_000);
+    // A host that gated cpu, as the model's `slots` servers assume.
+    let header = TraceHeader::new("recorded-host", cpu(u64::from(slots)), T0, T0 + 86_400_000)
+        .with_policy(serde_json::json!({ "admission": { "cpu": true, "ram": true } }));
     let mut trace = Trace::new(header, out);
     fifo_model(&mut trace, slots as usize);
     trace

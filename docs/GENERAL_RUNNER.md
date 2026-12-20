@@ -358,7 +358,11 @@ process polls.
   `events.jsonl.1` at 8 MiB.
 
 Capacity: `cpu` is `available_parallelism` cores, `ram` is MemTotal, `gpu`
-the probed devices; `[queue].capacity` overrides each. IO is not an admitted
+the probed devices; `[queue].capacity` overrides each. Only the gated
+resources count: GPU devices and pools always, `cpu` and `ram` only where
+`[queue.admission]` (or `[queue.class.<class>.admission]`) turns them on,
+which is off by default (HOST_SCHEDULING.md, owner decision 2026-12-19). An
+ungated need is recorded but never held or refused. IO is not an admitted
 resource: a node's `io` weight is passed as systemd `IOWeight=`
 (P138-slices), which has no effect unless the block device uses the BFQ
 scheduler or the cgroup iocost controller is configured (`io.cost.qos`). On
@@ -373,8 +377,8 @@ behind others starts only if it still fits after reserving the needs of every
 ticket ahead of it that no earlier layer holds, so it never delays them. A
 ticket an earlier layer holds keeps its place and reserves nothing.
 
-Holds: `capacity.cpu`, `capacity.ram` and `capacity.gpu` (reading: in use,
-limit: capacity), `pool.<name>` (slots in use, limit: slots) and
+Holds: `capacity.cpu` and `capacity.ram` (only while gated), `capacity.gpu`
+(reading: in use, limit: capacity), `pool.<name>` (slots in use, limit: slots) and
 `queue.order` (`behind N higher-priority node(s)`). A node whose needs exceed
 the whole capacity, or that names a pool `broker.toml` does not declare, is
 refused.
@@ -426,9 +430,9 @@ admits the job as it was launched.
 With the ledger active a launch does not take the job-wide `scheduler.lock`:
 each GPU node's ledger lease takes its devices and shares the box-wide lock
 instead. The tenant RAM reservation (`broker/tenant_quota.rs`) is still
-taken once per launch and stays authoritative. The ledger admits each node's
-declared RAM need against the host's capacity, a separate account, so
-nothing is counted twice. Without a `broker.toml` a launch runs exactly as
+taken once per launch and stays authoritative. With `[queue.admission] ram`
+on, the ledger admits each node's declared RAM need against the host's
+capacity, a separate account, so nothing is counted twice. Without a `broker.toml` a launch runs exactly as
 before.
 
 ### Rules

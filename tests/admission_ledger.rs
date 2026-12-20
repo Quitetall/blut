@@ -79,7 +79,7 @@ impl Sandbox {
     /// Write `broker.toml`; `{root}` stands for the sandbox dir.
     fn broker(&self, text: &str) {
         let text = text.replace("{root}", &self.path().display().to_string());
-        std::fs::write(self.path().join("broker.toml"), text).unwrap();
+        std::fs::write(self.path().join("broker.toml"), with_admission(&text)).unwrap();
     }
 
     /// A fresh ledger layer, as one blut process builds it.
@@ -879,4 +879,10 @@ mod cross_process {
         drop(lease);
         assert!(!lock_dir(&sb).join("scheduler.lock").exists());
     }
+}
+
+/// `broker` with cpu and ram admission on: these tests are about capacity
+/// holds, which `[queue.admission]` turns off by default since 2026-12-19.
+fn with_admission(broker: &str) -> String {
+    format!("{broker}\n[queue.admission]\ncpu = true\nram = true\n")
 }

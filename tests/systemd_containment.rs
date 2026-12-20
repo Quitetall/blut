@@ -427,9 +427,14 @@ async fn the_systemd_backend_contains_reports_and_tears_down() {
     }
     let job = tmp.path().join("20261209-000000-000000001");
     std::fs::create_dir_all(&job).unwrap();
+    // `cpu=` maps to `CPUQuota=` only in a class that turns
+    // `cpu_quota_from_needs` on (off by default).
     let scope = NodeScope::new(0, QueueClass::Ci)
         .with_slice(Some("blut-test.slice".into()))
-        .with_needs(Some("cpu=1,io=200".parse().unwrap()));
+        .with_needs(Some("cpu=1,io=200".parse().unwrap()))
+        .with_class_settings(Some(
+            blut::config::broker::classes::ClassSettings::new().with_cpu_quota_from_needs(true),
+        ));
     // Long enough to read the properties while the unit is loaded:
     // `--collect` unloads it once it exits.
     let inner = ["sleep".to_string(), "5".to_string()];

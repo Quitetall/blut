@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
 //! The scheduling keys of `[queue]` in `broker.toml` (0.4 scheduling track,
-//! docs/HOST_SCHEDULING.md): the ordering policy, backfill, ageing bounds,
-//! class weights, fair share, default needs per class and supersede. They
+//! docs/HOST_SCHEDULING.md): the ordering policy, backfill, which resources
+//! admission gates on, ageing bounds, class weights, fair share, default needs per class and supersede. They
 //! are parsed and checked here; [`super::pools::QueueConfig`] holds them and
 //! `broker::queue_policy::Policy::from_config` reads them.
 //!
@@ -12,6 +12,10 @@
 //! backfill = "conservative"  # true, false, "off", "easy"
 //! unknown_estimate = "30m"
 //! reserve_depth = 1
+//!
+//! [queue.admission]
+//! cpu = false                # gate on declared cpu= (default off)
+//! ram = false                # gate on declared ram= (default off)
 //!
 //! [queue.max_wait]
 //! batch = "12h"
@@ -203,6 +207,104 @@ impl HybridWeights {
     /// The weights in the order time, dependency, pack, age, fair.
     pub fn as_array(&self) -> [u32; 5] {
         [self.time, self.dependency, self.pack, self.age, self.fair]
+    }
+}
+
+/// `[queue.admission]`: which resources the host ledger gates on. A
+/// resource that is on holds a node until its declared need fits what the
+/// live leases leave of the host's capacity (`[queue.capacity]`, else the
+/// probe), as 0.3 did. A resource that is off is never a reason to wait: the
+/// need is still recorded on the ticket and the lease (history, estimates,
+/// `queue status`), but it counts against no capacity, and the kernel shares
+/// the resource through the per-class cgroup settings
+/// (`[queue.class.<class>]`: `cpu_weight`, `io_weight`, `mem_high`,
+/// `mem_max`).
+///
+/// Both are off by default (owner decision 2026-12-19: BLUT does not
+/// replace the OS scheduler). GPU devices and pool slots have no switch:
+/// a GPU lease is an exclusive device assignment and a pool slot is a slot
+/// someone asked for, so both stay gated. `[queue.class.<class>.admission]`
+/// overrides either key for one class.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdmissionConfig {
+    /// Gate on declared `cpu=` against the host's cores. Default off.
+    pub cpu: bool,
+    /// Gate on declared `ram=` against the host's memory. Default off.
+    pub ram: bool,
+}
+
+impl AdmissionConfig {
+    /// The defaults: neither cpu nor ram is gated.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Both cpu and ram gated: the 0.3 behaviour.
+    pub fn gate_all() -> Self {
+        Self {
+            cpu: true,
+            ram: true,
+        }
+    }
+
+    /// Set whether cpu is gated.
+    pub fn with_cpu(mut self, on: bool) -> Self {
+        self.cpu = on;
+        self
+    }
+
+    /// Set whether ram is gated.
+    pub fn with_ram(mut self, on: bool) -> Self {
+        self.ram = on;
+        self
+    }
+}
+
+/// `[queue.class.<class>.admission]`: one class's override of
+/// `[queue.admission]`. A key left out takes the `[queue.admission]` value.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdmissionOverride {
+    /// Gate this class on cpu, whatever `[queue.admission] cpu` says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<bool>,
+    /// Gate this class on ram, whatever `[queue.admission] ram` says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ram: Option<bool>,
+}
+
+impl AdmissionOverride {
+    /// No override.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Override the cpu switch.
+    pub fn with_cpu(mut self, on: bool) -> Self {
+        self.cpu = Some(on);
+        self
+    }
+
+    /// Override the ram switch.
+    pub fn with_ram(mut self, on: bool) -> Self {
+        self.ram = Some(on);
+        self
+    }
+
+    /// Whether it overrides nothing.
+    pub fn is_empty(&self) -> bool {
+        self.cpu.is_none() && self.ram.is_none()
+    }
+
+    /// `base` with this override applied.
+    pub fn over(self, base: AdmissionConfig) -> AdmissionConfig {
+        AdmissionConfig {
+            cpu: self.cpu.unwrap_or(base.cpu),
+            ram: self.ram.unwrap_or(base.ram),
+        }
     }
 }
 
@@ -408,6 +510,7 @@ mod tests {
     #[derive(Debug, Default, Serialize, Deserialize)]
     #[serde(default)]
     struct Doc {
+        admission: AdmissionConfig,
         max_wait: MaxWaitConfig,
         weights: ClassWeights,
         hybrid: HybridWeights,
@@ -424,6 +527,10 @@ mod tests {
     #[test]
     fn defaults() {
         let doc = parse("").unwrap();
+        assert!(
+            !doc.admission.cpu && !doc.admission.ram,
+            "admission gates nothing by default"
+        );
         assert_eq!(doc.weights, ClassWeights::default());
         assert_eq!(doc.weights.for_class(QueueClass::Interactive), 4);
         assert_eq!(doc.max_wait.for_class(QueueClass::Batch), None);
@@ -446,6 +553,8 @@ mod tests {
         let doc = parse(
             r#"
 unknown_estimate = "45m"
+[admission]
+cpu = true
 [max_wait]
 batch = "12h"
 [weights]
@@ -477,6 +586,7 @@ protect = ["refs/heads/main", "refs/tags/*"]
             doc.max_wait.for_class(QueueClass::Batch),
             Some(Duration::from_secs(12 * 3600))
         );
+        assert_eq!(doc.admission, AdmissionConfig::new().with_cpu(true));
         assert_eq!(doc.weights.for_class(QueueClass::Batch), 3);
         assert_eq!(doc.hybrid.as_array(), [2, 1, 1, 1, 0]);
         assert_eq!(doc.fair_share.weights.get("github.com/o/r"), Some(&5));
@@ -498,6 +608,7 @@ protect = ["refs/heads/main", "refs/tags/*"]
         assert_eq!(back.default_needs, doc.default_needs);
         assert_eq!(back.supersede, doc.supersede);
         assert_eq!(back.max_wait, doc.max_wait);
+        assert_eq!(back.admission, doc.admission);
     }
 
     #[test]
@@ -517,6 +628,8 @@ protect = ["refs/heads/main", "refs/tags/*"]
             ("[max_wait]\nnightly = \"1h\"\n", "nightly"),
             ("[weights]\nbatch = 1.5\n", "1.5"),
             ("unknown_estimate = \"soon\"\n", "soon"),
+            ("[admission]\ngpu = false\n", "gpu"),
+            ("[admission]\ncpu = \"off\"\n", "bool"),
         ] {
             let err = parse(bad).unwrap_err();
             assert!(err.contains(why), "{bad}: {err}");

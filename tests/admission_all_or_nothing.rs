@@ -193,7 +193,10 @@ fn exec_ctx(job: PathBuf, cpu_permits: usize, nodes: usize) -> ExecCtx {
     let mut ctx = ExecCtx::new(job)
         .with_resource_limit(Resource::Cpu, cpu_permits)
         .with_resource_limit(Resource::Gpu, 1)
-        .with_max_in_flight(nodes);
+        .with_max_in_flight(nodes)
+        // In-process CPU admission is what these tests check; it is off by
+        // default since 2026-12-19.
+        .with_cpu_admission(true);
     ctx.dag_optimizer = None;
     ctx
 }

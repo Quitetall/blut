@@ -13,7 +13,10 @@
 //! mem_high = "48G"
 //! oom_score_adjust = 500
 //! oom_policy = "kill"
-//! cpu_quota_from_needs = false
+//! cpu_quota_from_needs = false # the default; true maps cpu= to CPUQuota=
+//!
+//! [queue.class.ci.admission]   # override [queue.admission] for one class
+//! cpu = true
 //! ```
 
 use std::fmt;
@@ -22,6 +25,7 @@ use blut_types::admission::{QueueClass, ResourceNeeds};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::BrokerConfig;
+use super::policy::AdmissionOverride;
 
 /// `[queue.class]`: settings per queue class. A class without a table keeps
 /// what the launcher gives it.
@@ -119,8 +123,14 @@ pub struct ClassSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oom_policy: Option<OomPolicy>,
     /// Map the node's declared `cpu=` to `CPUQuota=`, as 0.3 does. Default
-    /// on.
+    /// off (owner decision 2026-12-19): a declared `cpu=` is a hint for
+    /// history and, when `[queue.admission] cpu` is on, an admission need;
+    /// the class's `cpu_weight` shares the CPU.
     pub cpu_quota_from_needs: bool,
+    /// `[queue.class.<class>.admission]`: this class's override of
+    /// `[queue.admission]`.
+    #[serde(skip_serializing_if = "AdmissionOverride::is_empty")]
+    pub admission: AdmissionOverride,
 }
 
 impl Default for ClassSettings {
@@ -135,14 +145,15 @@ impl Default for ClassSettings {
             mem_high_from_needs: false,
             oom_score_adjust: None,
             oom_policy: None,
-            cpu_quota_from_needs: true,
+            cpu_quota_from_needs: false,
+            admission: AdmissionOverride::default(),
         }
     }
 }
 
 impl ClassSettings {
     /// The defaults: no weights or limits, `idle_except = [gpu, pools]`,
-    /// `cpu_quota_from_needs = true`.
+    /// `cpu_quota_from_needs = false`, no admission override.
     pub fn new() -> Self {
         Self::default()
     }
@@ -156,6 +167,12 @@ impl ClassSettings {
     /// Set whether `cpu=` maps to `CPUQuota=`.
     pub fn with_cpu_quota_from_needs(mut self, on: bool) -> Self {
         self.cpu_quota_from_needs = on;
+        self
+    }
+
+    /// Override `[queue.admission]` for this class.
+    pub fn with_admission(mut self, admission: AdmissionOverride) -> Self {
+        self.admission = admission;
         self
     }
 
@@ -357,8 +374,12 @@ oom_score_adjust = 500
 oom_policy = "continue"
 cpu_quota_from_needs = false
 
+[class.batch.admission]
+ram = true
+
 [class.ci]
 cpu_weight = 200
+cpu_quota_from_needs = true
 "#;
         let cfg = parse(text).unwrap();
         let batch = cfg.for_class(QueueClass::Batch).unwrap();
@@ -368,9 +389,18 @@ cpu_weight = 200
         assert_eq!(batch.oom_score_adjust, Some(500));
         assert_eq!(batch.oom_policy, Some(OomPolicy::Continue));
         assert!(!batch.cpu_quota_from_needs);
+        assert_eq!(batch.admission, AdmissionOverride::new().with_ram(true));
         let ci = cfg.for_class(QueueClass::Ci).unwrap();
         assert_eq!(ci.cpu_weight, Some(CpuWeight::Weight(200)));
-        assert!(ci.cpu_quota_from_needs, "default on");
+        assert!(ci.cpu_quota_from_needs);
+        assert!(
+            ci.admission.is_empty(),
+            "no override inherits [queue.admission]"
+        );
+        assert!(
+            !ClassSettings::default().cpu_quota_from_needs,
+            "cpu= maps to no CPUQuota= by default"
+        );
         assert_eq!(ci.idle_except, vec![IdleExcept::Gpu, IdleExcept::Pools]);
         assert!(cfg.for_class(QueueClass::Interactive).is_none());
 
@@ -392,6 +422,7 @@ cpu_weight = 200
             ("[class.batch]\noom_policy = \"panic\"\n", "panic"),
             ("[class.batch]\nidle_except = [\"cpu\"]\n", "cpu"),
             ("[class.batch]\nnice = 5\n", "nice"),
+            ("[class.batch.admission]\ngpu = false\n", "gpu"),
             ("[class.nightly]\ncpu_weight = 1\n", "nightly"),
         ] {
             let err = parse(bad).unwrap_err();
