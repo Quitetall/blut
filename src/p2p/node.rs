@@ -115,6 +115,13 @@ pub trait MeshTaskRunner: Send + Sync {
     }
 }
 
+/// Builds the advert a node answers `AdvertRequest` with: its capacity,
+/// profiles, speed and load (PARTICIPATION.md P9). It may read files, so the
+/// node calls it on a blocking thread. The node fills in the peers itself.
+pub trait AdvertSource: Send + Sync {
+    fn advert(&self) -> crate::p2p::cluster::NodeAdvert;
+}
+
 /// Max distinct peers the gossip address book will hold — a memory bound
 /// against a flood of distinct keys gossiped over many exchanges (A5).
 const MAX_ADDR_BOOK: usize = 4096;
@@ -310,6 +317,9 @@ pub struct MeshNode {
     stage_worker: std::sync::Mutex<Option<Arc<MeshStageWorker>>>,
     /// The address advertised in this node's own gossip record.
     advertise: std::sync::Mutex<Option<SocketAddr>>,
+    /// What this node says about itself when a peer asks (`AdvertRequest`,
+    /// PARTICIPATION.md P9). `None`: it does not advertise.
+    advert: std::sync::Mutex<Option<Arc<dyn AdvertSource>>>,
     /// Some once gossip runs.
     gossip: std::sync::Mutex<Option<GossipConfig>>,
     gossip_rx: std::sync::Mutex<HashMap<PeerId, GossipRx>>,
@@ -356,6 +366,7 @@ impl MeshNode {
             objects: std::sync::Mutex::new(None),
             stage_worker: std::sync::Mutex::new(None),
             advertise: std::sync::Mutex::new(None),
+            advert: std::sync::Mutex::new(None),
             gossip: std::sync::Mutex::new(None),
             gossip_rx: std::sync::Mutex::new(HashMap::new()),
             dialing: std::sync::Mutex::new(HashSet::new()),
@@ -567,6 +578,55 @@ impl MeshNode {
     /// port differs from the listen port, set this to the public address.
     pub fn set_advertise_addr(&self, addr: SocketAddr) {
         *self.advertise.lock().unwrap_or_else(|p| p.into_inner()) = Some(addr);
+    }
+
+    /// Answer `AdvertRequest` with what `source` builds (PARTICIPATION.md
+    /// P9). Without one the node refuses the request.
+    pub fn set_advert_source(&self, source: Arc<dyn AdvertSource>) {
+        *self.advert.lock().unwrap_or_else(|p| p.into_inner()) = Some(source);
+    }
+
+    /// Ask the peer at the other end of `conn` for its advert.
+    pub async fn request_advert(
+        &self,
+        conn: &quinn::Connection,
+    ) -> Result<crate::p2p::cluster::NodeAdvert, TrainError> {
+        match mesh_request(conn, &MeshFrame::AdvertRequest).await? {
+            MeshFrame::Advert(advert) => Ok(*advert),
+            MeshFrame::Error { message } => Err(TrainError::other(message)),
+            other => Err(TrainError::other(format!(
+                "unexpected advert response: {}",
+                other.kind()
+            ))),
+        }
+    }
+
+    /// This node's advert for `asker`: what the source builds, plus every
+    /// other connected peer this node can name an address and key for.
+    async fn advert_for(&self, asker: &PeerId) -> Result<crate::p2p::cluster::NodeAdvert, String> {
+        let source = self
+            .advert
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| "this node does not advertise (not a `blut p2p node`)".to_string())?;
+        let mut advert = tokio::task::spawn_blocking(move || source.advert())
+            .await
+            .map_err(|e| format!("build advert: {e}"))?;
+        let mut peers = Vec::new();
+        for view in self.mesh_view().await {
+            if !view.connected || &view.id == asker {
+                continue;
+            }
+            let (Some(addr), Some(key)) = (view.addr, self.peer_pubkey(&view.id).await) else {
+                continue;
+            };
+            if dialable(&addr) {
+                peers.push(crate::p2p::cluster::AdvertPeer::new(&key, addr));
+            }
+        }
+        advert.peers = peers;
+        Ok(advert)
     }
 
     /// Remember a seed peer: it is dialed (and redialed after a drop) by the
@@ -1136,6 +1196,10 @@ impl MeshNode {
             MeshFrame::PeerExchange(ex) => (self.handle_peer_exchange(peer, conn, *ex).await, None),
             // D5: ingest a forwarded worker lifecycle event into the local hub
             // (if this node is an initiator with one attached).
+            MeshFrame::AdvertRequest => match self.advert_for(peer).await {
+                Ok(advert) => (MeshFrame::Advert(Box::new(advert)), None),
+                Err(message) => (MeshFrame::Error { message }, None),
+            },
             MeshFrame::Status { host, event } => {
                 if let Some(hub) = self.status_hub.lock().unwrap().as_ref() {
                     hub.ingest_remote(host, *event);
@@ -1363,6 +1427,7 @@ mod tests {
             ),
             encrypted_input: None,
             signature: signer.sign(b"placeholder"),
+            queue_class: None,
         };
         task.signature = signer.sign(&task.sign_payload());
         task

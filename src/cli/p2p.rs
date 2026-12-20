@@ -152,6 +152,11 @@ pub(super) enum P2pCommand {
         /// fetch, in seconds.
         #[arg(long, default_value_t = 600)]
         timeout_secs: u64,
+        /// Serve the cluster this machine joined with `blut join`: dial its
+        /// seed and run the stages it submits (its key is the default
+        /// `--coordinator-pubkey`). Hidden until the 0.4 release.
+        #[arg(long, hide = true, default_value_t = false)]
+        cluster: bool,
     },
     /// Peer registry: list / set-trust / remove.
     Peers {
@@ -389,9 +394,15 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
             to,
             out,
             timeout_secs,
+            cluster,
         } => {
             let path = key.map(Ok).unwrap_or_else(default_key_path)?;
             let kp = std::sync::Arc::new(load_keypair(&path)?);
+            let (seeds, coordinator_pubkey) = if cluster {
+                with_membership(seeds, coordinator_pubkey)?
+            } else {
+                (seeds, coordinator_pubkey)
+            };
             if (probe || dispatch_stage.is_some()) && no_scheduler {
                 return Err(anyhow!(
                     "--probe and --dispatch-stage dispatch tasks, so they need the scheduler \
@@ -508,10 +519,29 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
     }
 }
 
+/// `p2p node --cluster`: add the seed `blut join` recorded to `seeds`, and
+/// accept stages from it unless `--coordinator-pubkey` names a submitter.
+#[cfg(feature = "p2p")]
+fn with_membership(
+    mut seeds: Vec<String>,
+    coordinator_pubkey: Option<String>,
+) -> Result<(Vec<String>, Option<String>)> {
+    let membership = crate::p2p::cluster::read_membership(&paths::data_dir()?)
+        .map_err(|e| anyhow!("{e}"))?
+        .ok_or_else(|| {
+            anyhow!("--cluster: this machine is not in a cluster (run `blut join ADDR@PUBKEY`)")
+        })?;
+    if !seeds.contains(&membership.seed) {
+        seeds.push(membership.seed.clone());
+    }
+    let coordinator = coordinator_pubkey.or_else(|| Some(membership.seed_key_hex().to_string()));
+    Ok((seeds, coordinator))
+}
+
 /// A registry entry for the peer whose `pubkey` line (128 hex: Ed25519 ‖
 /// X25519, as `blut p2p keys show` prints it) is `line`.
 #[cfg(feature = "p2p")]
-fn peer_from_pubkey_line(
+pub(super) fn peer_from_pubkey_line(
     line: &str,
     trust: crate::p2p::trust::TrustLevel,
 ) -> Result<crate::p2p::peer::PeerInfo> {
@@ -744,7 +774,7 @@ pub(super) async fn run_p2p_connect(
 
 /// Resolve `host:port` (an IP literal or a DNS name) to the address to dial.
 #[cfg(feature = "p2p")]
-async fn resolve_coordinator(coordinator: &str) -> Result<std::net::SocketAddr> {
+pub(super) async fn resolve_coordinator(coordinator: &str) -> Result<std::net::SocketAddr> {
     if let Ok(addr) = coordinator.parse() {
         return Ok(addr);
     }
@@ -832,6 +862,7 @@ async fn probe_peer(
         ),
         encrypted_input: None,
         signature: keypair.sign(b"placeholder"),
+        queue_class: None,
     };
     task.signature = keypair.sign(&task.sign_payload());
     let task_id = task.task_id.clone();
@@ -1103,6 +1134,7 @@ pub(super) async fn run_p2p_node(
     // The stage plane: `recipe run --launcher p2p` sends a run's eligible
     // stages here. Every worker answers on it (so a submitter can say why it
     // passed this node over); only `--coordinator-pubkey` lets one run them.
+    let mut stage_worker = None;
     let stage_plane = if opts.worker {
         let mut worker = crate::p2p::mesh_exec::MeshStageWorker::new(
             reg.clone(),
@@ -1116,7 +1148,9 @@ pub(super) async fn run_p2p_node(
         if let Some(n) = opts.max_tasks {
             worker = worker.with_max_tasks(n);
         }
-        node.set_stage_worker(Arc::new(worker));
+        let worker = Arc::new(worker);
+        stage_worker = Some(worker.clone());
+        node.set_stage_worker(worker);
         if opts.coordinator_pubkey.is_some() {
             "runs `recipe run --launcher p2p` stages for the --coordinator-pubkey submitter"
         } else {
@@ -1125,6 +1159,15 @@ pub(super) async fn run_p2p_node(
     } else {
         "off (--no-worker)"
     };
+    // Answer `blut cluster status` (PARTICIPATION.md P9): capacity, profiles,
+    // speed and load. It describes this machine; it grants nothing.
+    let runs_stages = opts.worker && opts.coordinator_pubkey.is_some();
+    let advert = tokio::task::spawn_blocking({
+        let keypair = keypair.clone();
+        move || crate::p2p::cluster::LocalAdvert::probe(&keypair, stage_worker, runs_stages)
+    })
+    .await?;
+    node.set_advert_source(Arc::new(advert));
     if let Some(spec) = &opts.advertise {
         node.set_advertise_addr(resolve_advertise(spec).await?);
     }

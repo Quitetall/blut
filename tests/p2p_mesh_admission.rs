@@ -487,6 +487,7 @@ impl Submitter {
             },
             data_class: DataClassification::Public,
             deadline: ExecutionDeadline::from_now(None, Duration::from_secs(90)),
+            queue_class: None,
         }
     }
 
@@ -639,6 +640,38 @@ fn an_admitted_stage_runs_holding_its_lease_on_the_granted_gpu() {
                 .as_str()
             )
         );
+    });
+}
+
+/// The submitter's queue class travels signed with the stage
+/// (PARTICIPATION.md P9): a worker configured as `batch` admits and runs a
+/// `ci` submitter's stage as `ci`, and an `interactive` one as `interactive`.
+#[test]
+fn the_submitters_class_travels_with_the_stage() {
+    run(async {
+        for class in [QueueClass::Ci, QueueClass::Interactive] {
+            let sub_key = Arc::new(KeyPair::generate());
+            let fake = Fake::new(0, scratch());
+            let w = stage_worker(Arc::new(KeyPair::generate()), &sub_key, &fake).await;
+            let s = submitter(sub_key.clone(), &[&w]).await;
+            let args = probe_args(&fake);
+            let mut request = s.request("classed", &args);
+            request.queue_class = Some(class);
+
+            let out = succeeded(
+                s.run_request(&s.adapter(Duration::from_secs(10)), request)
+                    .await,
+            );
+
+            assert_eq!(out, "CLASSED");
+            assert_eq!(
+                fake.queries()[0].class,
+                class,
+                "admitted as the submitter's"
+            );
+            let seen = report(&args).expect("the stage ran");
+            assert_eq!(seen.class, class.as_str(), "ran as the submitter's class");
+        }
     });
 }
 

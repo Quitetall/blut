@@ -457,6 +457,66 @@ runs; a cancel message, a closed connection, or the QUIC idle timeout on a
 silent one cancels the stage on the worker. `blut cancel <job>` reaches it
 that way.
 
+The submitter's queue class travels with the stage (0.4, PARTICIPATION.md
+P9): `ExecutionRequest.queue_class` and `TaskManifest.queue_class`
+(`Option<QueueClass>`, absent on the wire when `None`). The executor sets it
+to the job's `--class`. In the manifest it is signed: appended to
+`sign_payload` as `[0xC1, rank]` only when present, so a manifest without it
+signs and verifies exactly as before. The worker admits and runs the stage
+in that class, and in its own (`with_queue_class`, default `batch`) only when
+a submitter predates the field. The class orders and weights work inside the
+worker host's own caps; it cannot raise them.
+
+Cluster membership (0.4 participation, P9; `blut join`, `blut leave` and
+`blut cluster` are hidden until the release, feature `p2p`, module
+`blut::p2p::cluster`):
+
+- `blut join ADDR@PUBKEY [--listen HOST:PORT] [--key FILE]
+  [--calibrate-runs N] [--timeout-secs N] [--run]`. `ADDR@PUBKEY` names one
+  node of the cluster: its address and the `pubkey` line of `blut p2p keys
+  show` there (128 hex, or the 64-hex Ed25519 half). The key pins the node's
+  TLS identity; the token holds no secret. Join creates this machine's
+  identity key if missing, dials the seed with a separate client key
+  (`<data_dir>/p2p/cluster-client.key`, so a query never takes over the
+  connection this machine's worker holds), reads its advert, gives it
+  `registered` trust in the peer registry (never lowering a higher one),
+  calibrates this node's speed if it has none (`blut node calibrate`), and
+  writes `<data_dir>/p2p/cluster.json` (`blut.cluster/v1`: the seed, its
+  peer id and node, this node, the listen address, the join time, and what
+  join changed in the registry). It refuses a second cluster while a member
+  and a token naming this machine's own key. It prints the worker command,
+  `blut p2p node --cluster --listen …`, and a user unit to install by hand;
+  it installs and enables nothing. `--run` runs that worker in the
+  foreground instead.
+- `blut p2p node --cluster` (hidden flag) adds the recorded seed to
+  `--seed` and accepts stages from it unless `--coordinator-pubkey` names a
+  submitter.
+- `blut leave` undoes exactly what join recorded: it removes the seed if
+  join added it, or puts back the trust join raised (a trust changed since is
+  left alone), then removes the membership and the client key. It keeps the
+  identity key, and a running worker keeps running until stopped. Leaving
+  when not a member prints so and succeeds.
+- Every `p2p node` answers `MeshFrame::AdvertRequest` with
+  `MeshFrame::Advert(NodeAdvert)` (additive frames; the mesh protocol version
+  is unchanged): `node` (the PT-EST identity), `peer_id`, `pubkey`, `host`,
+  `code`, `worker` (whether it accepts a submitter), `capacity {cpus,
+  ram_bytes, gpus, max_tasks}`, `profiles` (`present` and `away` with
+  `[presence]`), `profile` (the one in force), `speed`, `load {load1,
+  ram_available_bytes, tasks_running}`, and `peers` (the connected peers it
+  can name an address and key for). Every field has a default, so a newer
+  node's advert reads. An advert describes the node and grants nothing.
+  `MeshNode::set_advert_source(Arc<dyn AdvertSource>)` and
+  `MeshNode::request_advert(&conn)` are the library surface;
+  `cluster::LocalAdvert` is the source `p2p node` installs.
+- `blut cluster status [--json] [--timeout-secs N]` asks the seed, then
+  every peer it names, for its advert, and prints one row per node: peer,
+  node, host, profile, speed, load, CPUs, free RAM, running and maximum
+  tasks, and its role (`seed`, `this machine`, `no stages`, or
+  `unreachable` with why). Then it prints the token another machine joins
+  with. `--json` prints `{"schema": "blut.cluster-status/v1", "seed",
+  "join"?, "nodes": [{peer_id, addr?, seed, local, advert?, error?}]}`. It
+  fails when the seed does not answer or this machine is in no cluster.
+
 Outcomes count in the submitter's peer registry (`MeshNode::record_peer_outcome`:
 completed and failed tasks, local reputation), which is saved off the async
 path. Library callers build the same thing from a `MeshNode`, its

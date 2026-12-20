@@ -618,6 +618,7 @@ pub async fn dispatch_stored_to_peer(
         deadline: request.deadline,
         encrypted_input: Some(encrypted_input),
         signature: ed25519_dalek::Signature::from_bytes(&[0u8; 64]),
+        queue_class: request.queue_class,
     };
     task.signature = coordinator_kp.sign(&task.sign_payload());
 
@@ -798,6 +799,7 @@ pub async fn dispatch_to_peer(
             None,
             std::time::Duration::from_secs(timeout_secs.max(1)),
         ),
+        queue_class: None,
     };
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs.max(1).saturating_add(30)),

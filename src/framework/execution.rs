@@ -197,6 +197,12 @@ pub struct ExecutionRequest {
     pub resources: ExecutionResources,
     pub data_class: DataClassification,
     pub deadline: ExecutionDeadline,
+    /// The submitter's queue class (`--class`), so the host that runs the
+    /// attempt admits it as the submitter would (PARTICIPATION.md P9). `None`
+    /// from a submitter that predates it; the runner then uses its own class.
+    /// Additive: absent on the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_class: Option<blut_types::admission::QueueClass>,
 }
 
 /// Stable failure category used by retry, telemetry, and cross-host decoding.

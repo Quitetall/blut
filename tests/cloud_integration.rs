@@ -80,6 +80,7 @@ fn canonical_request(
             resources: ExecutionResources::default(),
             data_class: DataClassification::Public,
             deadline: ExecutionDeadline::from_now(None, std::time::Duration::from_secs(30)),
+            queue_class: None,
         },
         source,
     )

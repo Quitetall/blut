@@ -108,6 +108,7 @@ fn request(deadline: ExecutionDeadline) -> ExecutionRequest {
         resources: ExecutionResources::default(),
         data_class: DataClassification::Public,
         deadline,
+        queue_class: None,
     }
 }
 
