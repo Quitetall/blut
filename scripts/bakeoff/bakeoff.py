@@ -19,6 +19,9 @@ Subcommands (docs/BAKEOFF.md):
   /mnt/4tb write latency of the resource-safety criterion).
 - ``metrics``: fold a run directory's samples and write latencies over its
   load phase into ``metrics.json`` (``blut.bakeoff-metrics/v1``).
+- ``info``: a schedule's run-level settings as shell assignments, for
+  run.sh: which arms run, the participation profile, the frame-time probe and
+  the broker.toml overlay (docs/BAKEOFF.md, "Participation").
 
 Exit codes: 0 done; 1 a replayed job failed; 2 bad input, a refused path or
 an incomplete run.
@@ -65,7 +68,25 @@ WRAPPERS = {
 JOBS_TOP = {"schema", "work_root", "job"}
 JOB_KEYS = {"project", "source", "commit", "wrapper", "class", "timeout", "run", "sh", "env", "needs_extra", "expect"}
 EXPECTS = ("same", "oom_under_blut")
-SCHEDULE_TOP = {"schema", "name", "description", "kind", "window", "submit", "trace", "time_scale"}
+SCHEDULE_TOP = {
+    "schema",
+    "name",
+    "description",
+    "kind",
+    "window",
+    "submit",
+    "trace",
+    "time_scale",
+    # Participation schedules (PT-PROOF, docs/BAKEOFF.md "Participation").
+    "arms",
+    "profile",
+    "broker_extra",
+    "frametime",
+}
+FRAMETIME_KEYS = {"hz", "work_fraction"}
+# The profiles `blut host presence set` can force. P6's named profiles join
+# when PT-GAME gives them a way to be forced.
+PROFILES = ("present", "away")
 SUBMIT_KEYS = {"id", "at", "agent", "job", "commit", "ref", "generation"}
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -174,6 +195,52 @@ def load_jobs(path: str) -> dict:
     return {"work_root": work_root, "jobs": jobs}
 
 
+def participation(path: str, data: dict, sched: dict) -> None:
+    """The run-level keys of a participation schedule, checked into ``sched``.
+
+    ``arms`` (default both) says which arms run; ``profile`` forces blut's
+    presence to that profile for the whole run and needs ``arms = ["B"]``
+    (only blut has profiles); ``broker_extra`` is a TOML file appended to arm
+    B's broker.toml (the profile definitions); ``[frametime]`` starts the
+    frame-time probe beside the S6 probe.
+    """
+    arms = data.get("arms", list(ARMS))
+    if not isinstance(arms, list) or not arms or any(a not in ARMS for a in arms) or len(set(arms)) != len(arms):
+        raise BakeoffError(f"{path}: arms must be a non-empty list of {list(ARMS)} without repeats")
+    sched["arms"] = [a for a in ARMS if a in arms]
+    profile = data.get("profile")
+    if profile is not None:
+        if profile not in PROFILES:
+            raise BakeoffError(f"{path}: profile must be one of {list(PROFILES)}")
+        if sched["arms"] != ["B"]:
+            raise BakeoffError(f"{path}: a profile is blut's: it needs arms = [\"B\"]")
+    sched["profile"] = profile
+    extra = data.get("broker_extra")
+    if extra is not None:
+        if not isinstance(extra, str):
+            raise BakeoffError(f"{path}: broker_extra names a file")
+        if "B" not in sched["arms"]:
+            raise BakeoffError(f"{path}: broker_extra is arm B's; arms has no B")
+        extra = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(path)), extra))
+        if not os.path.isfile(extra):
+            raise BakeoffError(f"{path}: broker_extra {extra} does not exist")
+        read_toml(extra)
+    sched["broker_extra"] = extra
+    ft = data.get("frametime")
+    if ft is not None:
+        if not isinstance(ft, dict):
+            raise BakeoffError(f"{path}: [frametime] is a table")
+        unknown(f"{path}: [frametime]", ft, FRAMETIME_KEYS)
+        hz = ft.get("hz", 144)
+        frac = ft.get("work_fraction", 0.5)
+        if not isinstance(hz, (int, float)) or not 1 <= hz <= 1000:
+            raise BakeoffError(f"{path}: [frametime] hz must be 1..1000")
+        if not isinstance(frac, (int, float)) or not 0 < frac < 1:
+            raise BakeoffError(f"{path}: [frametime] work_fraction must be between 0 and 1")
+        ft = {"hz": float(hz), "work_fraction": float(frac)}
+    sched["frametime"] = ft
+
+
 def load_schedule(path: str, jobs: dict) -> dict:
     data = read_toml(path)
     unknown(path, data, SCHEDULE_TOP)
@@ -188,6 +255,7 @@ def load_schedule(path: str, jobs: dict) -> dict:
     }
     if not ID_RE.match(sched["name"]):
         raise BakeoffError(f"{path}: name must match {ID_RE.pattern}")
+    participation(path, data, sched)
     if kind == "trace":
         if "submit" in data:
             raise BakeoffError(f"{path}: a trace schedule has no [[submit]]")
@@ -321,11 +389,36 @@ def run_paths(state: str, run_dir: str, wrappers_dir: str) -> dict:
     }
 
 
+def info(args) -> int:
+    """A schedule's run-level settings as ``name=value`` shell lines."""
+    jobs = load_jobs(args.jobs)
+    sched = load_schedule(args.schedule, jobs["jobs"])
+    ft = sched["frametime"] or {}
+    values = {
+        "sched_arms": " ".join(sched["arms"]),
+        "sched_profile": sched["profile"] or "",
+        "sched_broker_extra": sched["broker_extra"] or "",
+        "sched_frametime_hz": f"{ft['hz']:g}" if ft else "",
+        "sched_frametime_work": f"{ft['work_fraction']:g}" if ft else "",
+        "sched_window_s": str(sched["window_s"]),
+    }
+    for k, v in values.items():
+        print(f"{k}={shlex.quote(v)}")
+    return 0
+
+
 def plan(args) -> int:
     jobs = load_jobs(args.jobs)
     sched = load_schedule(args.schedule, jobs["jobs"])
-    arms = ARMS if args.arm == "both" else (args.arm,)
+    arms = sched["arms"] if args.arm == "both" else (args.arm,)
     print(f"# schedule {sched['name']} ({sched['kind']}), window {sched['window_s']}s")
+    if sched["profile"]:
+        print(f"# profile {sched['profile']}: arm B's presence is forced to it for the whole run")
+    if sched["broker_extra"]:
+        print(f"# arm B's broker.toml: broker.candidate.toml + {os.path.basename(sched['broker_extra'])}")
+    if sched["frametime"]:
+        ft = sched["frametime"]
+        print(f"# frame-time probe: {ft['hz']:g} Hz, work {ft['work_fraction']:g} of each frame")
     for arm in arms:
         run_dir = os.path.join(args.work, f"rN-{arm}")
         paths = run_paths(os.path.join(run_dir, "state"), run_dir, args.wrappers_dir)
@@ -918,12 +1011,16 @@ def main(argv=None) -> int:
     q.add_argument("--dir", required=True)
     q.add_argument("--out", required=True)
     q.add_argument("--every", type=float, default=2.0)
+    q = sub.add_parser("info", help="a schedule's run-level settings, as shell assignments")
+    common(q)
     q = sub.add_parser("metrics", help="fold a run's samples into metrics.json")
     q.add_argument("--run", required=True)
     q.add_argument("--phase", default="L")
     args = p.parse_args(argv)
     try:
-        return {"plan": plan, "prepare": prepare, "replay": replay, "wlat": wlat, "metrics": metrics}[args.cmd](args)
+        return {"plan": plan, "prepare": prepare, "replay": replay, "wlat": wlat, "metrics": metrics, "info": info}[
+            args.cmd
+        ](args)
     except BakeoffError as err:
         print(f"bakeoff: {err}", file=sys.stderr)
         return 2

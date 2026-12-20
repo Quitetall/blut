@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Participation, part 1 (docs/BAKEOFF.md "Participation", PT-PROOF): full CI
+# load through blut with the `present` profile in force, while a scripted
+# 144 Hz renderer (scripts/responsiveness/frametime.py) runs in app.slice.
+# Judged by participation.py against [participation.present] in
+# criteria.toml: frame times in phase L against the same run's idle phase A.
+# The load is trace13's shape (13 CI projects and a trial, about 49 cores of
+# declared demand at t=0), so it needs no repositories and repeats exactly.
+# Committed before any recorded run: do not edit it to fit a result.
+schema = "blut.bakeoff-schedule/v1"
+name = "present"
+description = "trace13 CI load under the present profile, with a 144 Hz frame-time probe"
+kind = "trace"
+trace = "../responsiveness/trace-ci13.jsonl"
+time_scale = 0.5
+window = "60m"
+arms = ["B"]
+profile = "present"
+broker_extra = "broker.participation.toml"
+
+[frametime]
+hz = 144
+work_fraction = 0.5
