@@ -183,6 +183,32 @@ pub enum Metric {
     /// from `loginctl`; 0 when the user has no session. Missing without
     /// `loginctl` and off Linux.
     RemoteSessions,
+    /// Games running under Feral GameMode: the `ClientCount` property of
+    /// `com.feralinteractive.GameMode` on the session bus, read with
+    /// `busctl --user`. Missing while GameMode is not running or without
+    /// `busctl` (PT-GAME).
+    GamemodeClients,
+    /// 1 while the active X11 window (an X11 session, or an XWayland window
+    /// under Wayland) is fullscreen, else 0, read with `xprop`. A native
+    /// Wayland window is invisible to it (reads 0). Missing without a
+    /// display or `xprop` (PT-GAME).
+    FullscreenWindow,
+    /// How many processes of these names run: a process matches by `comm`
+    /// (its first 15 bytes) or by the last part of `argv[0]`, so
+    /// `Game.exe` under Wine matches too (PT-GAME). Missing off Linux.
+    ProcessCount {
+        /// The names.
+        names: Vec<String>,
+    },
+    /// GPU memory of the largest process on an NVIDIA GPU that BLUT did not
+    /// launch (no `blut-*` unit or slice in its cgroup), compute or
+    /// graphics, MiB, from `nvidia-smi pmon`; processes named in `ignore`
+    /// never count. Missing without nvidia-smi (PT-GAME).
+    GpuForeignMib {
+        /// Process names never counted.
+        #[serde(default)]
+        ignore: Vec<String>,
+    },
     /// A pressure stall reading of the kernel (PSI), percent: `resource`
     /// (`cpu`, `memory`, `io` or `irq`), `kind` (`some` or `full`) and
     /// `window` (`avg10`, `avg60` or `avg300`) of `cgroup`. `/` is the whole
@@ -345,6 +371,10 @@ impl Metric {
         match self {
             Metric::DiskFreeGib { path } => format!("disk_free_gib:{}", path.display()),
             Metric::Command { argv, .. } => format!("command:{}", argv.join(" ")),
+            Metric::ProcessCount { names } => format!("process_count:{}", names.join(",")),
+            Metric::GpuForeignMib { ignore } if !ignore.is_empty() => {
+                format!("gpu_foreign_mib:{}", ignore.join(","))
+            }
             Metric::Psi {
                 cgroup,
                 resource,
@@ -373,6 +403,10 @@ impl Metric {
             Metric::SessionIdleSecs => "session_idle_secs",
             Metric::SessionLockedSecs => "session_locked_secs",
             Metric::RemoteSessions => "remote_sessions",
+            Metric::GamemodeClients => "gamemode_clients",
+            Metric::FullscreenWindow => "fullscreen_window",
+            Metric::ProcessCount { .. } => "process_count",
+            Metric::GpuForeignMib { .. } => "gpu_foreign_mib",
             Metric::Psi { .. } => "psi",
         }
     }
@@ -390,13 +424,16 @@ impl Metric {
     pub fn unit(&self) -> &'static str {
         match self {
             Metric::RamAvailableGib | Metric::DiskFreeGib { .. } => "GiB",
-            Metric::GpuLargestProcMib | Metric::GpuUsedMib => "MiB",
+            Metric::GpuLargestProcMib | Metric::GpuUsedMib | Metric::GpuForeignMib { .. } => "MiB",
             Metric::SessionIdleSecs | Metric::SessionLockedSecs => "s",
             Metric::Psi { .. } => "%",
             Metric::Load1
             | Metric::Load1PerCore
             | Metric::Command { .. }
-            | Metric::RemoteSessions => "",
+            | Metric::RemoteSessions
+            | Metric::GamemodeClients
+            | Metric::FullscreenWindow
+            | Metric::ProcessCount { .. } => "",
         }
     }
 
@@ -870,6 +907,11 @@ fn validate_metric(metric: &Metric) -> std::result::Result<(), String> {
                 return Err("command metric needs timeout_secs of at least 1".into());
             }
         }
+        Metric::ProcessCount { names } => {
+            if names.is_empty() || names.iter().any(|n| n.trim().is_empty()) {
+                return Err("process_count needs non-empty names".into());
+            }
+        }
         Metric::Psi { cgroup, .. } if cgroup != "/" => {
             if cgroup.is_empty() || cgroup.starts_with('/') {
                 return Err(format!(
@@ -1060,6 +1102,24 @@ impl Readings for LiveReadings {
                 let timeout = Duration::from_secs(*timeout_secs);
                 self.single(key, Some(timeout + QUICK_PROBE_BOUND), || {
                     read_command(argv, timeout)
+                })
+            }
+            Metric::GamemodeClients => {
+                let seams = self.seams.as_ref();
+                self.single(key, quick, || super::probe::gamemode_clients(seams))
+            }
+            Metric::FullscreenWindow => {
+                let seams = self.seams.as_ref();
+                self.single(key, quick, || super::probe::fullscreen_window(seams))
+            }
+            Metric::ProcessCount { names } => {
+                let seams = self.seams.as_ref();
+                self.single(key, quick, || super::probe::process_count(names, seams))
+            }
+            Metric::GpuForeignMib { ignore } => {
+                let seams = self.seams.as_ref();
+                self.single(key, Some(GPU_PROBE_BOUND), || {
+                    super::gpu::gpu_foreign_mib(ignore, seams)
                 })
             }
             Metric::SessionIdleSecs | Metric::SessionLockedSecs | Metric::RemoteSessions => {

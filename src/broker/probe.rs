@@ -207,6 +207,13 @@ pub const CGROUP_ROOT_ENV: &str = "BLUT_CGROUP_ROOT";
 pub const PROC_PRESSURE_ENV: &str = "BLUT_PROC_PRESSURE";
 /// Names the program run instead of `loginctl` (a test seam).
 pub const LOGINCTL_ENV: &str = "BLUT_LOGINCTL";
+/// Names the program run instead of `busctl` (a test seam, PT-GAME).
+pub const BUSCTL_ENV: &str = "BLUT_BUSCTL";
+/// Names the program run instead of `xprop` (a test seam, PT-GAME).
+pub const XPROP_ENV: &str = "BLUT_XPROP";
+/// Names the directory read instead of `/proc` by the process and foreign
+/// GPU readings (a test seam, PT-GAME).
+pub const PROC_ROOT_ENV: &str = "BLUT_PROC_ROOT";
 
 /// The test seams in force: where the PSI and logind readers look instead
 /// of the host. Read only by [`seams`].
@@ -222,6 +229,15 @@ pub struct Seams {
     /// `$BLUT_LOGINCTL`: run instead of `loginctl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loginctl: Option<std::path::PathBuf>,
+    /// `$BLUT_BUSCTL`: run instead of `busctl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busctl: Option<std::path::PathBuf>,
+    /// `$BLUT_XPROP`: run instead of `xprop`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xprop: Option<std::path::PathBuf>,
+    /// `$BLUT_PROC_ROOT`: read instead of `/proc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_root: Option<std::path::PathBuf>,
 }
 
 impl Seams {
@@ -235,6 +251,9 @@ impl Seams {
             cgroup_root: var(CGROUP_ROOT_ENV),
             proc_pressure: var(PROC_PRESSURE_ENV),
             loginctl: var(LOGINCTL_ENV),
+            busctl: var(BUSCTL_ENV),
+            xprop: var(XPROP_ENV),
+            proc_root: var(PROC_ROOT_ENV),
         };
         (seams != Self::default()).then_some(seams)
     }
@@ -263,13 +282,122 @@ pub fn allow_seams() -> SeamScope {
     SeamScope(())
 }
 
-/// The one reader of `$BLUT_CGROUP_ROOT`, `$BLUT_PROC_PRESSURE` and
-/// `$BLUT_LOGINCTL`. `None` unless a [`SeamScope`] is alive (or in this
+/// The one reader of `$BLUT_CGROUP_ROOT`, `$BLUT_PROC_PRESSURE`,
+/// `$BLUT_LOGINCTL`, `$BLUT_BUSCTL`, `$BLUT_XPROP` and `$BLUT_PROC_ROOT`. `None` unless a [`SeamScope`] is alive (or in this
 /// crate's unit tests) and at least one of them is set, so inside a launch
 /// the readers always read the host.
 pub fn seams() -> Option<Seams> {
     let allowed = cfg!(test) || SEAM_SCOPES.load(std::sync::atomic::Ordering::SeqCst) > 0;
     if allowed { Seams::from_env() } else { None }
+}
+
+// ── interactive trigger readers (PT-GAME) ───────────────────────────────
+
+/// How long `busctl` and each `xprop` call may run.
+const TRIGGER_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Games registered with Feral GameMode, from its `ClientCount` property.
+/// Missing while GameMode is not running (nothing owns or activates its bus
+/// name) and without `busctl`.
+pub fn gamemode_clients(seams: Option<&Seams>) -> Reading {
+    let program = seams
+        .and_then(|s| s.busctl.clone())
+        .unwrap_or_else(|| std::path::PathBuf::from("busctl"));
+    let mut cmd = std::process::Command::new(&program);
+    cmd.args([
+        "--user",
+        "get-property",
+        super::presence_triggers::GAMEMODE,
+        super::presence_triggers::GAMEMODE_PATH,
+        super::presence_triggers::GAMEMODE,
+        "ClientCount",
+    ]);
+    match super::rules::run_for_stdout(&mut cmd, TRIGGER_CALL_TIMEOUT) {
+        Ok(out) => super::presence_triggers::parse_busctl_int(&out),
+        Err(Reading::Error(why)) if super::presence_triggers::gamemode_absent(&why) => {
+            Reading::missing(format!("GameMode is not running ({why})"))
+        }
+        Err(reading) => reading,
+    }
+}
+
+/// 1 while the active X11 window is fullscreen, else 0. Under Wayland this
+/// sees XWayland windows only (most games under Proton or Wine are): no
+/// Wayland protocol lets another client read a native window's state, and
+/// a compositor's own interface (KWin scripting, GNOME Shell's `Eval`) is
+/// not cheap or not open. Missing without a display or `xprop`.
+pub fn fullscreen_window(seams: Option<&Seams>) -> Reading {
+    let program = seams
+        .and_then(|s| s.xprop.clone())
+        .unwrap_or_else(|| std::path::PathBuf::from("xprop"));
+    let run = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(args);
+        super::rules::run_for_stdout(&mut cmd, TRIGGER_CALL_TIMEOUT)
+    };
+    let root = match run(&["-root", "_NET_ACTIVE_WINDOW"]) {
+        Ok(out) => out,
+        Err(Reading::Error(why)) if why.contains("unable to open display") => {
+            return Reading::missing(format!("no X display ({why})"));
+        }
+        Err(reading) => return reading,
+    };
+    let Some(window) = super::presence_triggers::parse_active_window(&root) else {
+        return Reading::Value(0.0);
+    };
+    match run(&["-id", &window, "_NET_WM_STATE"]) {
+        Ok(out) => Reading::Value(if super::presence_triggers::parse_fullscreen(&out) {
+            1.0
+        } else {
+            0.0
+        }),
+        // The window closed between the two calls.
+        Err(Reading::Error(why)) if why.contains("BadWindow") => Reading::Value(0.0),
+        Err(reading) => reading,
+    }
+}
+
+/// `/proc`, or `$BLUT_PROC_ROOT` under the test seams.
+pub(crate) fn proc_root(seams: Option<&Seams>) -> std::path::PathBuf {
+    seams
+        .and_then(|s| s.proc_root.clone())
+        .unwrap_or_else(|| std::path::PathBuf::from("/proc"))
+}
+
+/// How many processes named one of `names` run.
+pub fn process_count(names: &[String], seams: Option<&Seams>) -> Reading {
+    let root = proc_root(seams);
+    if !cfg!(target_os = "linux") && seams.and_then(|s| s.proc_root.as_ref()).is_none() {
+        return Reading::missing("the process scan reads /proc, which only Linux has");
+    }
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) => return Reading::error(format!("read {}: {e}", root.display())),
+    };
+    let mut count = 0u64;
+    for entry in entries.flatten() {
+        let pid_dir = entry.path();
+        let is_pid = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if !is_pid {
+            continue;
+        }
+        // A process that exits during the scan has no files: skip it.
+        let comm = std::fs::read_to_string(pid_dir.join("comm")).unwrap_or_default();
+        let comm = comm.trim_end_matches('\n');
+        let argv0 = std::fs::read(pid_dir.join("cmdline"))
+            .ok()
+            .and_then(|c| super::presence_triggers::argv0_name(&c));
+        if names
+            .iter()
+            .any(|n| super::presence_triggers::process_matches(n, comm, argv0.as_deref()))
+        {
+            count += 1;
+        }
+    }
+    Reading::Value(count as f64)
 }
 
 // ── pressure stall information (PSI) ───────────────────────────────────
