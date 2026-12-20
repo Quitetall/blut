@@ -218,3 +218,38 @@ source = "derived"
 direction = "lower"
 tolerance = 0.0
 floor = 0.05
+
+# Participation (PT-PROOF, docs/BAKEOFF.md "Participation"): read by
+# participation.py for the schedules with a `profile` (arm B only), never by
+# verdict.py. Fixed before any recorded run, like everything above.
+[participation]
+# A recorded verdict needs at least this many repetitions; each must pass.
+min_reps = 2
+
+# `present` (schedule-present.toml): the frame-time probe's phase L against
+# the idle phase A of the same run.
+[participation.present]
+# The idle baseline must be smooth, or the host was not quiet (fails closed).
+idle_missed_fraction_max = 0.01
+# Frame-time percentiles under load may be at most this many times idle's.
+# A rise smaller than ratio_floor_ms is no difference (timer jitter).
+p50_ratio_max = 1.10
+p95_ratio_max = 1.25
+p99_ratio_max = 1.50
+ratio_floor_ms = 1.0
+# At most one more frame in a hundred missed under load than idle.
+missed_fraction_delta_max = 0.01
+# The caps the kernel enforces on blut's queue slices during phase L
+# (sample.py `limits`, the tightest on each slice's path): the profile's
+# 40% of the host's cores and 6 GB (docs/PARTICIPATION.md section 1).
+cpu_cap_max_fraction = 0.40
+memory_cap_max = "6G"
+
+# `away` (schedule-away.toml): no cap, and the host's CPU busy while the
+# trace's declared demand is at or above its cores (P1).
+[participation.away]
+busy_fraction_min = 0.90
+# Fewer saturated seconds than this and there is nothing to judge (fails closed).
+saturated_s_min = 60
+# Seconds skipped at the start of each saturated span (process start-up).
+ramp_s = 10

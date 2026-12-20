@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The utilisation plumbing check (docs/BAKEOFF.md "Participation"): the same
+# two small jobs under the `away` profile. Their demand never exceeds the
+# host's cores, so the utilisation criterion has nothing to judge; run with
+# --smoke, never cited as the verdict.
+schema = "blut.bakeoff-schedule/v1"
+name = "away-smoke"
+description = "two small trace jobs under the away profile"
+kind = "trace"
+trace = "trace-participation-smoke.jsonl"
+time_scale = 1.0
+window = "10m"
+arms = ["B"]
+profile = "away"
+broker_extra = "broker.participation.toml"

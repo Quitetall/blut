@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Participation, part 2 (docs/BAKEOFF.md "Participation", PT-PROOF): the same
+# CI load under the `away` profile, which caps nothing. Judged by
+# participation.py against [participation.away] in criteria.toml: while the
+# trace's declared CPU demand exceeds the host's cores, the host's CPU is
+# busy (P1: blut holds back no work the kernel could run).
+# Committed before any recorded run: do not edit it to fit a result.
+schema = "blut.bakeoff-schedule/v1"
+name = "away"
+description = "trace13 CI load under the away profile: CPU busy while work is queued"
+kind = "trace"
+trace = "../responsiveness/trace-ci13.jsonl"
+time_scale = 0.5
+window = "60m"
+arms = ["B"]
+profile = "away"
+broker_extra = "broker.participation.toml"
+
+[frametime]
+hz = 144
+work_fraction = 0.5

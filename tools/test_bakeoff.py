@@ -8,6 +8,7 @@ stdlib unittest (CI's release-gates job runs it from tools/).
 """
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -321,7 +322,18 @@ class JobsAndSchedules(unittest.TestCase):
 
     def test_the_committed_schedules_parse(self):
         names = sorted(n for n in os.listdir(BAKEOFF) if re.fullmatch(r"schedule-.+\.toml", n))
-        self.assertEqual(names, ["schedule-ci4.toml", "schedule-smoke.toml", "schedule-trace13.toml"])
+        self.assertEqual(
+            names,
+            [
+                "schedule-away-smoke.toml",
+                "schedule-away.toml",
+                "schedule-ci4.toml",
+                "schedule-present-smoke.toml",
+                "schedule-present.toml",
+                "schedule-smoke.toml",
+                "schedule-trace13.toml",
+            ],
+        )
         for name in names:
             sched = bakeoff.load_schedule(os.path.join(BAKEOFF, name), self.jobs["jobs"])
             self.assertIn(sched["kind"], ("jobs", "trace"))
@@ -583,6 +595,318 @@ class MetricsReadTheSamplerTest(unittest.TestCase):
             with open(os.path.join(d, "metrics.json")) as f:
                 m = json.load(f)
             self.assertEqual(m["swap_used_peak_kb"], 300)
+
+
+
+# ---------------------------------------------------------------- participation (PT-PROOF)
+
+RESP = os.path.join(HERE, "..", "scripts", "responsiveness")
+frametime = load_module("frametime", os.path.join(RESP, "frametime.py"))
+participation = load_module("participation", os.path.join(BAKEOFF, "participation.py"))
+resp_sample = load_module("resp_sample_limits", os.path.join(RESP, "sample.py"))
+
+
+class FrameTime(unittest.TestCase):
+    """The scripted renderer's pacing model and its files."""
+
+    def test_a_frame_ready_by_its_deadline_misses_nothing(self):
+        self.assertEqual(frametime.step(0.9, 1.0, 1.0), (0, 1.0))
+        self.assertEqual(frametime.step(1.0, 1.0, 1.0), (0, 1.0))
+
+    def test_a_late_frame_misses_every_deadline_it_passed(self):
+        # Due at 1.0, ready at 2.5: deadlines 1.0 and 2.0 showed the old frame.
+        self.assertEqual(frametime.step(2.5, 1.0, 1.0), (2, 3.0))
+        self.assertEqual(frametime.step(1.01, 1.0, 1.0), (1, 2.0))
+
+    def test_a_short_run_writes_a_valid_file_and_folds_per_phase(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "ft.jsonl")
+            code, _, err = call(frametime, ["run", "--hz", "60", "--duration", "1.5", "--work-iters", "100", "--out", out])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(call(frametime, ["check", out])[0], 0)
+            header, windows = frametime.read(out)
+            self.assertEqual(header["hz"], 60.0)
+            self.assertGreaterEqual(len(windows), 1)
+            frames = sum(len(w["frames_ms"]) for w in windows)
+            self.assertGreater(frames, 50)  # 60 Hz for 1.5 s
+            t = [w["t_unix_ms"] for w in windows]
+            with open(os.path.join(d, "phases.jsonl"), "w") as f:
+                f.write(json.dumps({"phase": "A", "start_unix_ms": t[0] - 5000, "end_unix_ms": t[-1]}) + "\n")
+                f.write(json.dumps({"phase": "L", "start_unix_ms": t[-1] + 1, "end_unix_ms": t[-1] + 2}) + "\n")
+            s = frametime.summarize(out, os.path.join(d, "phases.jsonl"))
+            self.assertEqual(s["phases"]["A"]["windows"], len(windows))
+            self.assertEqual(s["phases"]["L"]["frames"], 0)
+            self.assertIsNotNone(s["phases"]["A"]["p99_ms"])
+
+    def test_a_bad_file_exits_2(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = os.path.join(d, "bad.jsonl")
+            with open(bad, "w") as f:
+                f.write(json.dumps({"schema": frametime.SCHEMA, "kind": "window", "seq": 1}) + "\n")
+            self.assertEqual(call(frametime, ["check", bad])[0], 2)
+
+
+class SamplerLimits(unittest.TestCase):
+    """sample.py reads the tightest cap on a slice's whole path."""
+
+    def test_the_tightest_cap_on_the_path_wins(self):
+        with tempfile.TemporaryDirectory() as root:
+            parent = os.path.join(root, "blut.slice")
+            child = os.path.join(parent, "blut-ci.slice")
+            os.makedirs(child)
+            for path, cpu, high, mmax in ((root, "max 100000", "max", "max"), (parent, "1200000 100000", "6442450944", "max"),
+                                          (child, "max 100000", "max", "8589934592")):
+                for name, value in (("cpu.max", cpu), ("memory.high", high), ("memory.max", mmax)):
+                    with open(os.path.join(path, name), "w") as f:
+                        f.write(value + "\n")
+            lim = resp_sample.effective_limits(root, "blut.slice/blut-ci.slice")
+            self.assertEqual(lim, {"cpu_max_cores": 12.0, "memory_high_bytes": 6442450944, "memory_max_bytes": 8589934592})
+            self.assertEqual(resp_sample.effective_limits(root, "other.slice")["cpu_max_cores"], None)
+
+
+@unittest.skipIf(tomllib is None, "needs Python 3.11+")
+class Participation(unittest.TestCase):
+    """participation.py judges present and away runs, and fails closed."""
+
+    CPUS = 32
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def sched(self, name):
+        return os.path.join(BAKEOFF, f"schedule-{name}.toml")
+
+    def make_run(self, name, rep, profile, *, idle_ms=6.9, load_ms=6.9, idle_missed=0, load_missed=0,
+                 busy=0.97, cores=12.0, mem=6442450944, state=None, smoke=False, sched_sha=None, cpus=None):
+        cpus = cpus or self.CPUS
+        d = os.path.join(self.tmp.name, f"{name}-r{rep}")
+        os.makedirs(d)
+        with open(self.sched(profile), "rb") as f:
+            sha = sched_sha or hashlib.sha256(f.read()).hexdigest()
+        a0, a1, l0, l1 = 1_000_000, 1_120_000, 1_120_001, 1_900_000
+        with open(os.path.join(d, "meta.json"), "w") as f:
+            json.dump({"host_cpus": cpus, "bakeoff": {"arm": "B", "rep": rep, "smoke": smoke, "schedule_sha256": sha}}, f)
+        with open(os.path.join(d, "phases.jsonl"), "w") as f:
+            for ph, s, e in (("A", a0, a1), ("L", l0, l1)):
+                f.write(json.dumps({"schema": "blut.resp-phase/v1", "phase": ph, "start_unix_ms": s, "end_unix_ms": e}) + "\n")
+        with open(os.path.join(d, "broker.toml"), "w") as f:
+            f.write('[queue.slices]\nci = "ci.slice"\nbatch = "ci.slice"\n')
+        with open(os.path.join(d, "frametime.jsonl"), "w") as f:
+            f.write(json.dumps({"schema": frametime.SCHEMA, "kind": "header", "id": "t", "hz": 144.0, "period_ms": 6.94,
+                                "work_fraction": 0.5, "work_iters": 1, "work_cal_ms": 3.5, "t_unix_ms": a0}) + "\n")
+            for i, t in enumerate(range(a0 + 1000, l1, 1000)):
+                ms, missed = (idle_ms, idle_missed) if t <= a1 else (load_ms, load_missed)
+                f.write(json.dumps({"schema": frametime.SCHEMA, "kind": "window", "seq": i + 1, "t_unix_ms": t,
+                                    "frames_ms": [ms] * 144, "deadlines": 144 + missed, "missed": missed,
+                                    "wake_late_max_ms": 0.1}) + "\n")
+        state = state or profile
+        with open(os.path.join(d, "samples.jsonl"), "w") as f:
+            b = tot = 0
+            for i, t in enumerate(range(a0, l1, 1000)):
+                lim = {"cpu_max_cores": cores, "memory_high_bytes": mem, "memory_max_bytes": None}
+                f.write(json.dumps({"schema": "blut.resp-sample/v1", "seq": i, "t_unix_ms": t,
+                                    "stat": {"busy": b, "total": tot},
+                                    "presence": {"override": {"state": state}},
+                                    "cgroups": {"ci.slice": {"limits": lim}}}) + "\n")
+                b += int(busy * 100 * cpus)
+                tot += 100 * cpus
+        with open(os.path.join(d, "jobs.jsonl"), "w") as f:
+            with open(os.path.join(RESP, "trace-ci13.jsonl")) as tf:
+                for line in tf:
+                    job = json.loads(line)
+                    f.write(json.dumps({"job": job["job"], "submit_unix_ms": l0 + int(job["arrival_s"] * 500)}) + "\n")
+        return d
+
+    def judge(self, profile, runs, *extra):
+        out = os.path.join(self.tmp.name, "verdict.json")
+        code, stdout, err = call(participation, ["--schedule", self.sched(profile), "--runs", *runs, "--out", out, *extra])
+        v = None
+        if os.path.exists(out):
+            with open(out) as f:
+                v = json.load(f)
+            os.remove(out)
+        return code, v, err
+
+    def present(self, **kw):
+        return [self.make_run("p", r, "present", **kw) for r in (1, 2)]
+
+    def test_the_committed_criteria_have_a_participation_section(self):
+        crit = participation.load_criteria(CRITERIA)
+        self.assertEqual(crit["min_reps"], 2)
+        self.assertEqual(crit["present"]["memory_cap_max_bytes"], 6 * 1024**3)
+        verdict.load_criteria(CRITERIA)  # verdict.py still accepts the file
+
+    def test_an_unknown_participation_key_is_refused(self):
+        with open(CRITERIA) as f:
+            text = f.read()
+        path = os.path.join(self.tmp.name, "c.toml")
+        with open(path, "w") as f:
+            f.write(text.replace("ramp_s = 10", "ramp_s = 10\nfps_bonus = 1"))
+        with self.assertRaisesRegex(participation.InputError, "fps_bonus"):
+            participation.load_criteria(path)
+
+    def test_smooth_frames_with_the_cap_in_force_pass(self):
+        code, v, err = self.judge("present", self.present(load_ms=7.2))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(v["overall"], "PASS")
+
+    def test_stuttering_frames_fail(self):
+        code, v, _ = self.judge("present", self.present(load_ms=12.0))
+        self.assertEqual(code, 1)
+        self.assertEqual(v["overall"], "FAIL")
+        self.assertIn("frame time p50", v["runs"][0]["problems"][0])
+
+    def test_missed_frames_under_load_fail(self):
+        code, v, _ = self.judge("present", self.present(load_missed=5))
+        self.assertEqual(code, 1)
+        self.assertTrue(any("missed frames" in p for p in v["runs"][0]["problems"]))
+
+    def test_no_cpu_cap_on_blut_slice_fails(self):
+        code, v, _ = self.judge("present", self.present(cores=None))
+        self.assertEqual(code, 1)
+        self.assertTrue(any("CPU cap None" in p for p in v["runs"][0]["problems"]))
+
+    def test_a_cap_looser_than_the_profile_fails(self):
+        code, v, _ = self.judge("present", self.present(cores=16.0))
+        self.assertEqual(code, 1)
+        code, v, _ = self.judge("present", [self.make_run("m", r, "present", mem=12 * 1024**3) for r in (1, 2)])
+        self.assertEqual(code, 1)
+        self.assertTrue(any("memory cap" in p for p in v["runs"][0]["problems"]))
+
+    def test_presence_not_forced_fails(self):
+        code, v, _ = self.judge("present", self.present(state="away"))
+        self.assertEqual(code, 1)
+        self.assertTrue(any("presence forced" in p for p in v["runs"][0]["problems"]))
+
+    def test_a_stuttering_idle_baseline_exits_2(self):
+        code, v, err = self.judge("present", self.present(idle_missed=10))
+        self.assertEqual(code, 2)
+        self.assertIn("not quiet", err)
+
+    def test_too_few_repetitions_exit_2(self):
+        code, _, err = self.judge("present", self.present()[:1])
+        self.assertEqual(code, 2)
+        self.assertIn("criteria need 2", err)
+
+    def test_a_run_of_another_schedule_exits_2(self):
+        runs = [self.make_run("o", 1, "present", sched_sha="0" * 64), self.make_run("o", 2, "present")]
+        code, _, err = self.judge("present", runs)
+        self.assertEqual(code, 2)
+        self.assertIn("another schedule", err)
+
+    def test_a_smoke_run_is_never_a_verdict(self):
+        runs = [self.make_run("s", 1, "present", smoke=True)]
+        code, _, err = self.judge("present", runs)
+        self.assertEqual(code, 2)
+        code, v, err = self.judge("present", runs, "--smoke")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(v["overall"], "SMOKE (PASS; not a verdict)")
+
+    def test_trace13_saturates_this_desktop(self):
+        run = {"jobs": []}
+        with open(os.path.join(RESP, "trace-ci13.jsonl")) as f:
+            for line in f:
+                job = json.loads(line)
+                run["jobs"].append({"job": job["job"], "submit_unix_ms": int(job["arrival_s"] * 500)})
+        sched = bakeoff.load_schedule(self.sched("away"), bakeoff.load_jobs(os.path.join(BAKEOFF, "jobs.toml"))["jobs"])
+        spans = participation.saturated(participation.demand_intervals(sched, run), self.CPUS)
+        self.assertGreater(sum(e - s for s, e in spans) / 1000, 120)
+
+    def test_saturated_spans(self):
+        iv = [(0, 10, 20), (5, 15, 20), (12, 30, 40)]
+        self.assertEqual(participation.saturated(iv, 32), [(5, 10), (12, 30)])
+        self.assertEqual(participation.saturated(iv, 100), [])
+
+    def test_a_busy_host_under_away_passes(self):
+        runs = [self.make_run("a", r, "away", cores=None, mem=None, busy=0.97) for r in (1, 2)]
+        code, v, err = self.judge("away", runs)
+        self.assertEqual(code, 0, err)
+        self.assertGreater(v["runs"][0]["utilisation"]["saturated_s"], 60)
+
+    def test_an_idle_host_with_queued_work_fails(self):
+        runs = [self.make_run("a", r, "away", cores=None, mem=None, busy=0.5) for r in (1, 2)]
+        code, v, _ = self.judge("away", runs)
+        self.assertEqual(code, 1)
+        self.assertIn("CPU busy 0.500", v["runs"][0]["problems"][0])
+
+    def test_a_cpu_cap_under_away_fails(self):
+        runs = [self.make_run("a", r, "away", cores=8.0, mem=None) for r in (1, 2)]
+        code, v, _ = self.judge("away", runs)
+        self.assertEqual(code, 1)
+        self.assertTrue(any("under away" in p for p in v["runs"][0]["problems"]))
+
+    def test_a_load_that_never_saturates_exits_2(self):
+        runs = [self.make_run("a", r, "away", cores=None, mem=None, cpus=4096) for r in (1, 2)]
+        code, _, err = self.judge("away", runs)
+        self.assertEqual(code, 2)
+        self.assertIn("nothing to judge", err)
+
+
+class ParticipationSchedules(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.jobs = bakeoff.load_jobs(os.path.join(BAKEOFF, "jobs.toml"))["jobs"]
+
+    def load(self, text):
+        path = os.path.join(self.tmp.name, "s.toml")
+        with open(path, "w") as f:
+            f.write('schema = "blut.bakeoff-schedule/v1"\nname = "t"\nkind = "trace"\n'
+                    'trace = "%s"\n' % os.path.join(RESP, "trace-ci13.jsonl") + text)
+        return bakeoff.load_schedule(path, self.jobs)
+
+    def test_the_committed_participation_schedules(self):
+        for name, profile in (("present", "present"), ("away", "away")):
+            s = bakeoff.load_schedule(os.path.join(BAKEOFF, f"schedule-{name}.toml"), self.jobs)
+            self.assertEqual((s["arms"], s["profile"]), (["B"], profile))
+            self.assertEqual(s["frametime"], {"hz": 144.0, "work_fraction": 0.5})
+            self.assertTrue(s["broker_extra"].endswith("broker.participation.toml"))
+        self.assertEqual(bakeoff.load_schedule(os.path.join(BAKEOFF, "schedule-trace13.toml"), self.jobs)["arms"], ["W", "B"])
+
+    def test_a_profile_needs_arm_b_alone(self):
+        with self.assertRaisesRegex(bakeoff.BakeoffError, "needs arms"):
+            self.load('profile = "present"\n')
+        with self.assertRaisesRegex(bakeoff.BakeoffError, "profile must be"):
+            self.load('arms = ["B"]\nprofile = "gaming"\n')
+
+    def test_bad_frametime_and_arms_are_refused(self):
+        with self.assertRaisesRegex(bakeoff.BakeoffError, "unknown key"):
+            self.load('[frametime]\nfps = 60\n')
+        with self.assertRaisesRegex(bakeoff.BakeoffError, "arms"):
+            self.load('arms = ["B", "B"]\n')
+
+    def test_the_overlay_keeps_the_candidate_valid_toml(self):
+        with open(os.path.join(BAKEOFF, "broker.candidate.toml")) as a, open(os.path.join(BAKEOFF, "broker.participation.toml")) as b:
+            data = tomllib.loads(a.read() + b.read())
+        self.assertEqual(data["presence"]["profiles"]["present"]["ram"], "6G")
+        self.assertIn("away", data["presence"]["profiles"])
+
+    def test_run_sh_gives_the_tick_every_scratch_state_variable(self):
+        with open(os.path.join(BAKEOFF, "run.sh")) as f:
+            text = f.read()
+        block = text.split("local bstate=(", 1)[1].split(")", 1)[0]
+        for name in bakeoff.STATE_ENV:
+            self.assertIn(f"{name}=$state/{bakeoff.STATE_ENV[name]}", block)
+
+    def test_dry_run_of_present_runs_arm_b_only_and_starts_nothing(self):
+        log = os.path.join(self.tmp.name, "calls.log")
+        shim = os.path.join(self.tmp.name, "shim")
+        with open(shim, "w") as f:
+            f.write(f'#!/bin/sh\necho "$0 $*" >> {log}\nexit 97\n')
+        os.chmod(shim, 0o755)
+        env = dict(os.environ, BLUT_BAKEOFF_SYSTEMD_RUN=shim, BLUT_BAKEOFF_SYSTEMCTL=shim,
+                   BLUT_BAKEOFF_PYTHON=sys.executable, TMPDIR=self.tmp.name)
+        r = subprocess.run(["bash", os.path.join(BAKEOFF, "run.sh"), "--schedule", os.path.join(BAKEOFF, "schedule-present.toml"),
+                            "--dry-run", "--id", "t3"], capture_output=True, text=True, timeout=120, env=env, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(log))
+        self.assertIn("repetition 1: arms B\n", r.stdout)
+        self.assertIn("repetition 2: arms B\n", r.stdout)
+        self.assertNotIn("## arm W", r.stdout)
+        self.assertNotIn("warm-up", r.stdout)
+        self.assertIn("presence forced to 'present'", r.stdout)
+        self.assertIn("frame-time probe at 144 Hz", r.stdout)
 
 
 if __name__ == "__main__":

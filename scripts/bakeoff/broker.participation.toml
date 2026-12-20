@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# ---- broker.participation.toml (PT-PROOF, docs/BAKEOFF.md "Participation")
+# Appended to arm B's copy of broker.candidate.toml by a participation
+# schedule (broker_extra). The profiles the owner described
+# (docs/PARTICIPATION.md section 1, P5): `present` gives blut at most 40% of
+# the CPU (12.8 of this desktop's 32 cores, rounded down), 6 GB of RAM and no
+# GPU; `away` caps nothing. run.sh forces the schedule's profile with
+# `blut host presence set` in scratch state, so presence readings of the
+# owner's session do not decide it.
+#
+# These keys are the S2b presence envelope as parsed today. PT-CAP moves the
+# CPU and RAM caps onto blut's slice (P2) and gives them its percentage
+# syntax; when it lands, this file follows its syntax, before any recorded
+# run. The proof reads the caps the kernel enforces (sample.py `limits`), not
+# this file.
+[presence]
+tick_secs = 10
+
+[presence.profiles.present]
+classes = ["ci", "batch"]
+cpu = 12
+ram = "6G"
+gpu = 0
+
+[presence.profiles.away]
