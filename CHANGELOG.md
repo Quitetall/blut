@@ -362,8 +362,14 @@ the `Changelog:` blocks of the pull requests merged since 0.3.0-alpha.2
   Course/Ingredient metaphor is gone from README, API.md and the examples; the
   model is Stage → Recipe/Plan → Cookbook, and `Course` and `Ingredient`
   remain only as public type names.
+- **Breaking (feature `p2p`, listed in `scripts/semver_exemptions.tsv`):**
+  `ExecutionRequest` and `p2p::task::TaskManifest` gain `queue_class`, and
+  `MeshFrame` gains `AdvertRequest` and `Advert` (#286).
 
 ### Fixed
+- `blut` builds on macOS and Windows again: the presence check of a
+  `broker.toml` slice name called into the Linux-only `systemd` module
+  (#282).
 - A node whose declared input was edited while it waited for admission stored
   its result under the old content's key (#179, #202).
 - `blut run --needs X --pool P` takes a slot of pool P (#194, #213).
@@ -403,6 +409,8 @@ the `Changelog:` blocks of the pull requests merged since 0.3.0-alpha.2
   harness times come from bash's `EPOCHREALTIME`, not `date +%s%3N`.
 - CI runs Windows, the kind end-to-end test and semver checks nightly, not per
   pull request (#261).
+- A push to `main` no longer cancels the nightly or a dispatched CI run: the
+  concurrency group includes the event.
 
 ## [0.3.0-alpha.2] — 2026-12-10
 

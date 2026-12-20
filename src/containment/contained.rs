@@ -444,6 +444,9 @@ impl ContainedChild {
     /// gets it (`systemctl --user kill --signal=SIGTERM`); elsewhere the
     /// child's process group when the child leads one, else the child.
     /// Best-effort: the caller kills the tree after its grace either way.
+    // The early `return` skips the unix signal block below; off unix that
+    // block is compiled out and clippy sees the `return` as needless.
+    #[cfg_attr(not(unix), allow(clippy::needless_return))]
     pub async fn terminate(&self) {
         if self.backend.kind() == "systemd" {
             let mut kill = tokio::process::Command::from(crate::jobs::systemctl_command());

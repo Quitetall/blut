@@ -728,7 +728,7 @@ impl Raw {
             ));
         }
         if let Some(slice) = &self.slice
-            && !crate::containment::systemd::valid_slice_name(slice)
+            && !crate::containment::valid_slice_name(slice)
         {
             return Err(refusal(
                 T,

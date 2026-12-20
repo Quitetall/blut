@@ -2,17 +2,21 @@
 // every backend, not from the folder `blut` was started in (#180). The
 // systemd backend makes it absolute before `systemd-run` sees it; the
 // backends that start the program themselves pass it on unchanged and the
-// child resolves it after changing to `cwd`.
+// child resolves it after changing to `cwd`. The systemd parts are Linux-only,
+// like the backend; the bare and rlimit parts run on every unix.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use blut::containment::Availability;
 use blut::containment::bare::Bare;
 use blut::containment::rlimit::RlimitAddressSpace;
+#[cfg(target_os = "linux")]
 use blut::containment::systemd::SystemdCgroup;
-use blut::containment::{Availability, CapSpec, Containment, WrappedRun};
+use blut::containment::{CapSpec, Containment, WrappedRun};
 
 /// Writes an executable `bin/p` under `root` that prints `word`.
 fn write_p(root: &Path, word: &str) {
@@ -23,6 +27,7 @@ fn write_p(root: &Path, word: &str) {
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 fn argv(run: &WrappedRun) -> Vec<String> {
     run.command
         .as_std()
@@ -32,6 +37,7 @@ fn argv(run: &WrappedRun) -> Vec<String> {
 }
 
 /// The command after `systemd-run`'s `--` terminator.
+#[cfg(target_os = "linux")]
 fn kernel_command(run: &WrappedRun) -> Vec<String> {
     let argv = argv(run);
     let dd = argv.iter().position(|a| a == "--").expect("-- terminator");
@@ -42,6 +48,7 @@ fn small_caps() -> CapSpec {
     CapSpec::new().with_mem_max(Some(256 * 1024 * 1024))
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_systemd_argv_holds_the_absolute_program_and_a_bare_name_untouched() {
     let caps = small_caps();
@@ -76,8 +83,13 @@ fn the_systemd_argv_holds_the_absolute_program_and_a_bare_name_untouched() {
         kernel_command(&bare_name),
         ["python3".to_string(), "train.py".to_string()]
     );
+}
 
-    // The backends that start the program themselves get the name as given.
+/// The backends that start the program themselves get the name as given.
+#[test]
+fn the_self_starting_backends_pass_the_program_unchanged() {
+    let caps = small_caps();
+    let job = Path::new("/srv/blut/job");
     let backends: [&dyn Containment; 2] = [&Bare, &RlimitAddressSpace];
     for backend in backends {
         for program in ["bin/p", "python3"] {
@@ -142,6 +154,7 @@ async fn two_bin_p_files_the_one_under_cwd_runs() {
     }
     std::env::set_current_dir(before).unwrap();
 
+    #[cfg(target_os = "linux")]
     if SystemdCgroup.available() == Availability::Present {
         let unit = format!("blut-relative-program-{}", std::process::id());
         let mut run = SystemdCgroup
