@@ -11,8 +11,11 @@ This file is the decision record for that work. The federated ADR log is frozen
 [EXPERIMENTS.md](EXPERIMENTS.md) and [GENERAL_RUNNER.md](GENERAL_RUNNER.md), and
 no file under docs/adr/ is edited.
 
-Status: decided 2026-12-19; nothing in section 4 has started. PT-ADM is in
-review. The other packages start when it merges.
+Status: decided 2026-12-19. Merged from section 4: PT-ADM (#281), PT-CAP
+(#282), PT-PROOF (#280), PT-EST (#284), PT-GPU (#283), PT-JOIN (#286, with
+security fixes #288), PT-GAME (#287), PT-PLACE (#289) and PT-PROOF2 (#290). The
+recorded runs (present, away, the trace13 rerun and the two-machine run) are
+pending and must be done before release.
 
 ## 1. The owner's goal
 
