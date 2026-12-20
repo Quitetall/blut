@@ -347,6 +347,8 @@ class JobsAndSchedules(unittest.TestCase):
                 "schedule-away.toml",
                 "schedule-ci4.toml",
                 "schedule-ci4s.toml",
+                "schedule-cluster-smoke.toml",
+                "schedule-cluster.toml",
                 "schedule-present-smoke.toml",
                 "schedule-present.toml",
                 "schedule-smoke.toml",
@@ -932,6 +934,440 @@ class ParticipationSchedules(unittest.TestCase):
         self.assertNotIn("warm-up", r.stdout)
         self.assertIn("presence forced to 'present'", r.stdout)
         self.assertIn("frame-time probe at 144 Hz", r.stdout)
+
+
+# ---------------------------------------------------------------- two nodes (PT-PROOF2)
+
+cluster = load_module("cluster", os.path.join(BAKEOFF, "cluster.py"))
+LOOPBACK_SSH = os.path.join(BAKEOFF, "loopback-ssh.sh")
+SMOKE_TRACE = os.path.join(BAKEOFF, "trace-participation-smoke.jsonl")
+
+
+@unittest.skipIf(tomllib is None, "needs Python 3.11+")
+class TwoNodeSchedules(unittest.TestCase):
+    """A [cluster] schedule names its nodes and their profiles, and runs arms B and C only."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.jobs = bakeoff.load_jobs(os.path.join(BAKEOFF, "jobs.toml"))["jobs"]
+
+    def load(self, text, head=None):
+        path = os.path.join(self.tmp.name, "s.toml")
+        shutil.copy(os.path.join(BAKEOFF, "broker.participation.toml"), os.path.join(self.tmp.name, "extra.toml"))
+        head = head if head is not None else 'arms = ["B", "C"]\nbroker_extra = "extra.toml"\n'
+        with open(path, "w") as f:
+            f.write('schema = "blut.bakeoff-schedule/v1"\nname = "t"\nkind = "trace"\n'
+                    f'trace = "{SMOKE_TRACE}"\n' + head + text)
+        return bakeoff.load_schedule(path, self.jobs)
+
+    NODES = '[[cluster.node]]\nname = "desk"\nprofile = "present"\n[[cluster.node]]\nname = "spare"\nprofile = "away"\n'
+
+    def test_the_committed_two_node_schedules(self):
+        for name in ("schedule-cluster.toml", "schedule-cluster-smoke.toml"):
+            s = bakeoff.load_schedule(os.path.join(BAKEOFF, name), self.jobs)
+            self.assertEqual(s["arms"], ["B", "C"])
+            self.assertIsNone(s["profile"])
+            self.assertEqual(s["cluster"], {"placement": "split", "nodes": [
+                {"name": "desk", "profile": "present"}, {"name": "spare", "profile": "away"}]})
+        self.assertIsNone(bakeoff.load_schedule(os.path.join(BAKEOFF, "schedule-trace13.toml"), self.jobs)["cluster"])
+
+    def test_a_good_cluster_parses(self):
+        s = self.load('[cluster]\nplacement = "auto"\n' + self.NODES)
+        self.assertEqual(s["cluster"]["placement"], "auto")
+
+    def test_bad_clusters_are_refused(self):
+        cases = [
+            ('[cluster]\n' + self.NODES, 'arms = ["W", "B"]\nbroker_extra = "extra.toml"\n', "arms"),
+            ('', 'arms = ["B", "C"]\nbroker_extra = "extra.toml"\n', "needs \\[cluster\\]"),
+            ('[cluster]\n' + self.NODES, 'arms = ["B", "C"]\n', "broker_extra"),
+            ('[cluster]\nfoo = 1\n' + self.NODES, None, "unknown key"),
+            ('[cluster]\nplacement = "random"\n' + self.NODES, None, "placement"),
+            ('[cluster]\n[[cluster.node]]\nname = "desk"\nprofile = "present"\n', None, "at least two"),
+            ('[cluster]\n' + self.NODES.replace('"spare"', '"desk"'), None, "duplicate"),
+            ('[cluster]\n' + self.NODES.replace('"away"', '"gaming"'), None, "profile must be"),
+            ('[cluster]\n' + self.NODES.replace('"spare"', '"Spare box"'), None, "name must match"),
+            ('[cluster]\n' + self.NODES + 'ssh = "me@box"\n', None, "unknown key"),
+        ]
+        for text, head, msg in cases:
+            with self.subTest(msg=msg), self.assertRaisesRegex(bakeoff.BakeoffError, msg):
+                self.load(text, head)
+
+    def test_a_top_level_profile_is_refused(self):
+        with self.assertRaisesRegex(bakeoff.BakeoffError, "profile"):
+            self.load('profile = "present"\n[cluster]\n' + self.NODES)
+
+
+@unittest.skipIf(tomllib is None, "needs Python 3.11+")
+class ClusterSetup(unittest.TestCase):
+    """cluster-setup gives every node its own state, slices, profile and (arm C) the hosts table."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.rd = os.path.join(self.tmp.name, "r1-C")
+        self.blut = os.path.join(self.tmp.name, "bin", "blut")
+
+    def setup(self, arm):
+        rd = os.path.join(self.tmp.name, f"r1-{arm}")
+        code, out, err = call(bakeoff, ["cluster-setup", "--schedule", os.path.join(BAKEOFF, "schedule-cluster-smoke.toml"),
+                                        "--arm", arm, "--run-dir", rd, "--state", os.path.join(rd, "state"),
+                                        "--blut", self.blut, "--tag", "T1"])
+        self.assertEqual(code, 0, err)
+        return rd, out
+
+    def broker(self, state):
+        with open(os.path.join(state, "broker.toml"), "rb") as f:
+            return tomllib.load(f)
+
+    def env(self, path):
+        with open(path) as f:
+            return dict(line.split("=", 1) for line in f.read().splitlines())
+
+    def test_arm_c_gives_each_node_its_own_slices_profile_and_state(self):
+        rd, out = self.setup("C")
+        with open(os.path.join(BAKEOFF, "broker.candidate.toml"), "rb") as f:
+            candidate = tomllib.load(f)
+        desk, spare = os.path.join(rd, "state"), os.path.join(rd, "nodes", "spare", "state")
+        for i, state in ((1, desk), (2, spare)):
+            b = self.broker(state)
+            self.assertEqual(b["queue"]["slices"], {"ci": f"blutbkoT1n{i}-ci.slice", "batch": f"blutbkoT1n{i}-batch.slice"})
+            # Everything else of the candidate is kept, and the profiles are appended.
+            self.assertEqual(b["pools"], candidate["pools"])
+            self.assertEqual(b["queue"]["class"], candidate["queue"]["class"])
+            self.assertEqual(b["presence"]["profiles"]["present"]["cpu"], "40%")
+            env = self.env(os.path.join(state, "env"))
+            self.assertEqual(set(env), set(bakeoff.STATE_ENV) | {"BLUT_NODE_ID"})
+            for name, rel in bakeoff.STATE_ENV.items():
+                self.assertEqual(env[name], os.path.join(state, rel))
+        self.assertEqual(self.broker(desk)["hosts"], {"spare": {"ssh": "spare", "blut_bin": self.blut}})
+        self.assertNotIn("hosts", self.broker(spare))
+        self.assertEqual(self.env(os.path.join(desk, "env"))["BLUT_NODE_ID"], "desk")
+        self.assertEqual(self.env(os.path.join(rd, "loopback", "spare.env")), self.env(os.path.join(spare, "env")))
+        self.assertFalse(os.path.exists(os.path.join(rd, "loopback", "desk.env")))
+        with open(os.path.join(rd, "nodes.json")) as f:
+            nodes = json.load(f)
+        self.assertEqual((nodes["arm"], nodes["placement"]), ("C", "split"))
+        self.assertEqual([(n["name"], n["profile"], n["slice"]) for n in nodes["nodes"]],
+                         [("desk", "present", "blutbkoT1n1.slice"), ("spare", "away", "blutbkoT1n2.slice")])
+        self.assertIn("cluster_n=2\n", out)
+        self.assertIn("cluster_name_2=spare\n", out)
+        self.assertIn("cluster_profile_1=present\n", out)
+
+    def test_arm_b_is_the_first_node_alone(self):
+        rd, out = self.setup("B")
+        b = self.broker(os.path.join(rd, "state"))
+        self.assertNotIn("hosts", b)
+        self.assertEqual(b["queue"]["slices"]["ci"], "blutbkoT1n1-ci.slice")
+        self.assertFalse(os.path.exists(os.path.join(rd, "nodes")))
+        self.assertFalse(os.path.exists(os.path.join(rd, "loopback")))
+        self.assertIn("cluster_n=1\n", out)
+
+    def test_a_tag_that_could_not_name_a_slice_is_refused(self):
+        code, _, err = call(bakeoff, ["cluster-setup", "--schedule", os.path.join(BAKEOFF, "schedule-cluster-smoke.toml"),
+                                      "--arm", "C", "--run-dir", self.rd, "--state", self.rd + "/s", "--blut", self.blut,
+                                      "--tag", "a-b"])
+        self.assertEqual(code, 2)
+        self.assertIn("--tag", err)
+
+    def test_with_slices_adds_a_missing_table_and_keeps_comments_out_of_it(self):
+        text = bakeoff.with_slices('[pools.x]\nslots = 1\n', {"ci": "a-ci.slice"})
+        self.assertEqual(tomllib.loads(text), {"pools": {"x": {"slots": 1}}, "queue": {"slices": {"ci": "a-ci.slice"}}})
+        text = bakeoff.with_slices('[queue.slices]\n# kept\nci = "ci.slice"\nbatch = "ci.slice"\n\n[queue.class.ci]\ncpu_weight = 20\n',
+                                   {"ci": "n-ci.slice"})
+        self.assertEqual(tomllib.loads(text)["queue"], {"slices": {"ci": "n-ci.slice"}, "class": {"ci": {"cpu_weight": 20}}})
+
+
+@unittest.skipIf(tomllib is None, "needs Python 3.11+")
+class ClusterPlacement(unittest.TestCase):
+    """Arm C's job files say where each job runs; the job directories say where it did."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.out = os.path.join(self.tmp.name, "load")
+        r = subprocess.run([sys.executable, os.path.join(RESP, "load.py"), "emit", "--trace", os.path.join(RESP, "trace-ci13.jsonl"),
+                            "--arm", "blut", "--out", self.out, "--scratch", os.path.join(self.tmp.name, "scratch"),
+                            "--time-scale", "0.5", "--blut", "/x/blut"], capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.nodes = [{"name": "desk", "profile": "present"}, {"name": "spare", "profile": "away"}]
+
+    def job_toml(self, job):
+        with open(os.path.join(self.out, "jobs", f"blut-resp-{job}.toml"), "rb") as f:
+            return tomllib.load(f)
+
+    def test_split_alternates_and_pins_the_other_node(self):
+        where = bakeoff.place_jobs(self.out, {"placement": "split", "nodes": self.nodes})
+        self.assertEqual(len(where), 14)
+        order = ["p01", "p02", "p03", "p04", "p05", "p06", "p07", "p08", "p09", "p10", "trial", "p11", "p12", "p13"]
+        self.assertEqual([where[j] for j in order], ["desk", "spare"] * 7)
+        for job, node in where.items():
+            launches = {n.get("launch") for n in self.job_toml(job)["node"]}
+            self.assertEqual(launches, {None} if node == "desk" else {"ssh:spare"}, job)
+
+    def test_auto_lets_blut_place_every_node(self):
+        where = bakeoff.place_jobs(self.out, {"placement": "auto", "nodes": self.nodes})
+        self.assertEqual(set(where.values()), {"auto"})
+        for job in where:
+            self.assertEqual({n.get("launch") for n in self.job_toml(job)["node"]}, {"auto"})
+
+    def job_dir(self, root, name, project, nodes, placed):
+        d = os.path.join(root, name)
+        os.makedirs(d)
+        with open(os.path.join(d, "launch.json"), "w") as f:
+            json.dump({"schema": "blut.launch/v1", "ticket": {"project": project}}, f)
+        with open(os.path.join(d, "plan.json"), "w") as f:
+            json.dump({"name": "dag", "nodes": [{"label": str(i)} for i in range(nodes)], "edges": []}, f)
+        with open(os.path.join(d, "status.jsonl"), "w") as f:
+            for idx, host in placed.items():
+                f.write(json.dumps({"kind": "stage_placed", "node_idx": idx, "target": "ssh", "host": host}) + "\n")
+            f.write(json.dumps({"kind": "stage_placed", "node_idx": 9, "target": "local"}) + "\n")
+
+    def test_ran_on_reads_the_submitters_job_directories(self):
+        root = os.path.join(self.tmp.name, "jobs")
+        self.job_dir(root, "j1", "p01", 2, {})
+        self.job_dir(root, "j2", "p02", 2, {0: "spare", 1: "spare"})
+        self.job_dir(root, "j3", "p03", 2, {1: "spare"})
+        self.assertEqual(bakeoff.ran_on(root, "desk"), {"p01": ["desk"], "p02": ["spare"], "p03": ["desk", "spare"]})
+        self.job_dir(root, "j4", "p03", 1, {})
+        with self.assertRaisesRegex(bakeoff.BakeoffError, "two jobs of project"):
+            bakeoff.ran_on(root, "desk")
+
+
+class LoopbackSsh(unittest.TestCase):
+    """loopback-ssh.sh runs the remote command with the named node's state, and nothing else."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        with open(os.path.join(self.tmp.name, "spare.env"), "w") as f:
+            f.write("BLUT_NODE_ID=spare\nBLUT_BROKER_CONFIG=/scratch/spare/broker.toml\n")
+
+    def ssh(self, *argv, loopback=True):
+        env = dict(os.environ, BLUT_NODE_ID="desk", BLUT_BROKER_CONFIG="/scratch/desk/broker.toml")
+        if loopback:
+            env["BLUT_BAKEOFF_LOOPBACK"] = self.tmp.name
+        else:
+            env.pop("BLUT_BAKEOFF_LOOPBACK", None)
+        return subprocess.run([LOOPBACK_SSH, *argv], capture_output=True, text=True, timeout=30, env=env, check=False)
+
+    def test_the_command_runs_in_the_nodes_state(self):
+        # The argument shape of blut's ssh transport: options, destination, --, one quoted command line.
+        r = self.ssh("-o", "BatchMode=yes", "-T", "spare", "--", "'sh' '-c' 'echo $BLUT_NODE_ID $BLUT_BROKER_CONFIG; exit 7'")
+        self.assertEqual(r.returncode, 7, r.stderr)
+        self.assertEqual(r.stdout, "spare /scratch/spare/broker.toml\n")
+
+    def test_a_user_in_the_destination_is_dropped(self):
+        r = self.ssh("me@spare", "--", "echo $BLUT_NODE_ID")
+        self.assertEqual((r.returncode, r.stdout), (0, "spare\n"))
+
+    def test_an_unknown_node_or_no_loopback_never_runs_here(self):
+        for argv, loopback in ((("desk", "--", "echo ran"), True), (("spare", "--", "echo ran"), False),
+                               (("../spare", "--", "echo ran"), True), (("spare",), True)):
+            with self.subTest(argv=argv, loopback=loopback):
+                r = self.ssh(*argv, loopback=loopback)
+                self.assertEqual(r.returncode, 255)
+                self.assertNotIn("ran", r.stdout)
+
+
+@unittest.skipIf(tomllib is None, "needs Python 3.11+")
+class ClusterJudge(unittest.TestCase):
+    """cluster.py judges one node against two: makespan, per-job completion, and fails closed."""
+
+    JOBS = ("a", "b", "c", "d")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.schedule = os.path.join(BAKEOFF, "schedule-cluster-smoke.toml")
+
+    def sched_sha(self, path=None):
+        with open(path or self.schedule, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+
+    def make_run(self, arm, rep, secs, *, ran_on=None, exits=None, profiles=None, smoke=False, sha=None,
+                 unfinished=None, truncate=False, meta_arm=None):
+        """A run directory: job i submitted at 1000 s + i, taking secs[job] seconds."""
+        d = os.path.join(self.tmp.name, f"r{rep}-{arm}")
+        os.makedirs(d)
+        with open(os.path.join(d, "meta.json"), "w") as f:
+            json.dump({"bakeoff": {"arm": meta_arm or arm, "rep": rep, "smoke": smoke, "schedule": "schedule-cluster-smoke.toml",
+                                   "schedule_sha256": sha or self.sched_sha()}}, f)
+        names = ["desk", "spare"] if arm == "C" else ["desk"]
+        profiles = profiles or {"desk": "present", "spare": "away"}
+        with open(os.path.join(d, "nodes.json"), "w") as f:
+            json.dump({"schema": bakeoff.NODES_SCHEMA, "arm": arm, "placement": "split" if arm == "C" else "local",
+                       "nodes": [{"name": n, "participation": {"profile": profiles[n]}} for n in names]}, f)
+        assigned = {j: ("desk", "spare")[i % 2] for i, j in enumerate(self.JOBS)} if arm == "C" else {}
+        lines = []
+        for i, job in enumerate(self.JOBS):
+            submit = 1_000_000 + i * 1000
+            where = (ran_on or {}).get(job) or ([assigned[job]] if arm == "C" else ["desk"])
+            lines.append(json.dumps({"schema": "blut.bakeoff-job/v1", "kind": "trace", "arm": arm, "job": job, "sub": job,
+                                     "project": job, "submit_unix_ms": submit, "end_unix_ms": submit + int(secs[job] * 1000),
+                                     "exit": (exits or {}).get(job, 0), "timed_out": job == unfinished,
+                                     "assigned": assigned.get(job), "ran_on": where}))
+        text = "\n".join(lines) + "\n"
+        if truncate:
+            text = text[:-20]
+        with open(os.path.join(d, "jobs.jsonl"), "w") as f:
+            f.write(text)
+        return d
+
+    def judge(self, ones, twos, *extra, schedule=None, criteria=CRITERIA):
+        out = os.path.join(self.tmp.name, "verdict.json")
+        if os.path.exists(out):
+            os.remove(out)
+        code, stdout, err = call(cluster, ["--criteria", criteria, "--schedule", schedule or self.schedule,
+                                           "--one", *ones, "--two", *twos, "--out", out, *extra])
+        v = None
+        if os.path.exists(out):
+            with open(out) as f:
+                v = json.load(f)
+        return code, v, stdout + err
+
+    SLOW = {"a": 200, "b": 205, "c": 210, "d": 215}
+    FAST = {"a": 100, "b": 104, "c": 108, "d": 112}
+
+    def arms(self, one=None, two=None, **kw):
+        ones = [self.make_run("B", r, one or self.SLOW) for r in (1, 2)]
+        twos = [self.make_run("C", r, two or self.FAST, **kw) for r in (1, 2)]
+        return ones, twos
+
+    def test_the_committed_criteria_have_a_cluster_section(self):
+        crit = cluster.load_criteria(CRITERIA)
+        self.assertEqual(crit["strict_win"], ["makespan_s", "completion_p95_s"])
+        self.assertEqual(crit["min_reps"], 2)
+
+    def test_spreading_that_finishes_sooner_is_better(self):
+        code, v, out = self.judge(*self.arms())
+        self.assertEqual(code, 0, out)
+        self.assertEqual(v["verdict"], "BETTER")
+        self.assertEqual(v["criteria"]["spread"]["nodes_used"], ["desk", "spare"])
+        self.assertEqual(v["criteria"]["throughput"]["metrics"]["makespan_s"]["one"], 218.0)
+        self.assertEqual(v["criteria"]["throughput"]["metrics"]["makespan_s"]["two"], 115.0)
+        self.assertEqual([j["ran_on"] for j in v["criteria"]["per_job"]["jobs"]], [["desk"], ["spare"], ["desk"], ["spare"]])
+        self.assertIn("| b | 205 | 104 | spare |", out)
+
+    def test_the_same_speed_is_no_difference(self):
+        code, v, _ = self.judge(*self.arms(two=self.SLOW))
+        self.assertEqual((code, v["verdict"]), (1, "NO DIFFERENCE"))
+
+    def test_a_correctness_loss_is_worse_even_when_faster(self):
+        code, v, _ = self.judge(*self.arms(exits={"c": 1}))
+        self.assertEqual((code, v["verdict"]), (1, "WORSE"))
+        self.assertEqual(v["criteria"]["correctness"]["differences"], ["c exited [0, 1]"])
+
+    def test_a_job_that_left_its_pinned_node_is_worse(self):
+        code, v, _ = self.judge(*self.arms(ran_on={"b": ["desk"]}))
+        self.assertEqual((code, v["verdict"]), (1, "WORSE"))
+        self.assertIn("b pinned to spare ran on ['desk']", v["criteria"]["spread"]["misplaced"][0])
+
+    def test_one_starved_job_is_worse_even_with_a_shorter_makespan(self):
+        two = dict(self.FAST, a=260)
+        code, v, _ = self.judge(*self.arms(two=two))
+        self.assertEqual((code, v["verdict"]), (1, "WORSE"))
+        self.assertEqual(v["criteria"]["per_job"]["slower"], ["a"])
+
+    def test_an_unused_cluster_is_never_better(self):
+        # placement auto that kept every job on the submitter: faster (here) but not spread.
+        sched = os.path.join(self.tmp.name, "auto.toml")
+        with open(self.schedule) as f:
+            text = f.read().replace('placement = "split"', 'placement = "auto"')
+        with open(sched, "w") as f:
+            f.write(text)
+        shutil.copy(os.path.join(BAKEOFF, "trace-participation-smoke.jsonl"), self.tmp.name)
+        shutil.copy(os.path.join(BAKEOFF, "broker.participation.toml"), self.tmp.name)
+        sha = self.sched_sha(sched)
+        ones = [self.make_run("B", r, self.SLOW, sha=sha) for r in (1, 2)]
+        twos = [self.make_run("C", r, self.FAST, sha=sha, ran_on={j: ["desk"] for j in self.JOBS}) for r in (1, 2)]
+        code, v, _ = self.judge(ones, twos, schedule=sched)
+        self.assertEqual((code, v["verdict"]), (1, "NO DIFFERENCE"))
+        self.assertFalse(v["criteria"]["spread"]["cluster_used"])
+
+    def test_fails_closed(self):
+        cases = {
+            "profile": dict(profiles={"desk": "present", "spare": "present"}),
+            "did not finish": dict(unfinished="b"),
+            "truncated": dict(truncate=True),
+            "another schedule": dict(sha="0" * 64),
+            "given as arm": dict(meta_arm="B"),
+            "SMOKE": dict(smoke=True),
+        }
+        for msg, kw in cases.items():
+            with self.subTest(msg=msg):
+                shutil.rmtree(self.tmp.name)
+                os.makedirs(self.tmp.name)
+                code, v, out = self.judge(*self.arms(**kw))
+                self.assertEqual(code, 2, out)
+                self.assertIn(msg, out)
+                self.assertIsNone(v)
+
+    def test_an_arm_b_job_on_another_node_exits_2(self):
+        ones = [self.make_run("B", r, self.SLOW, ran_on={"a": ["spare"]}) for r in (1, 2)]
+        twos = [self.make_run("C", r, self.FAST) for r in (1, 2)]
+        code, _, out = self.judge(ones, twos)
+        self.assertEqual(code, 2)
+        self.assertIn("not on desk alone", out)
+
+    def test_too_few_repetitions_exit_2(self):
+        code, _, out = self.judge([self.make_run("B", 1, self.SLOW)], [self.make_run("C", 1, self.FAST)])
+        self.assertEqual(code, 2)
+        self.assertIn("repetition", out)
+
+    def test_a_smoke_run_is_never_a_verdict(self):
+        code, v, _ = self.judge([self.make_run("B", 1, self.SLOW, smoke=True)], [self.make_run("C", 1, self.FAST, smoke=True)], "--smoke")
+        self.assertEqual(code, 0)
+        self.assertEqual(v["verdict"], "SMOKE (BETTER; not a verdict)")
+
+    def test_an_unknown_cluster_criterion_is_refused(self):
+        crit = os.path.join(self.tmp.name, "criteria.toml")
+        with open(CRITERIA) as f:
+            text = f.read()
+        with open(crit, "w") as f:
+            f.write(text.replace("[cluster]\n", "[cluster]\nspeedup_min = 2\n"))
+        code, _, out = self.judge(*self.arms(), criteria=crit)
+        self.assertEqual(code, 2)
+        self.assertIn("unknown key", out)
+        # verdict.py still reads the committed criteria with [cluster] in it.
+        self.assertIsNotNone(verdict.load_criteria(CRITERIA))
+
+
+class ClusterDryRun(unittest.TestCase):
+    """run.sh --dry-run of a two-node schedule: arms B and C get the same jobs, split over the nodes."""
+
+    def test_both_arms_launch_the_same_jobs_and_nothing_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "calls.log")
+            shim = os.path.join(tmp, "shim")
+            with open(shim, "w") as f:
+                f.write(f'#!/bin/sh\necho "$0 $*" >> {log}\nexit 97\n')
+            os.chmod(shim, 0o755)
+            env = dict(os.environ, BLUT_BAKEOFF_SYSTEMD_RUN=shim, BLUT_BAKEOFF_SYSTEMCTL=shim,
+                       BLUT_BAKEOFF_PYTHON=sys.executable, TMPDIR=tmp)
+            r = subprocess.run(["bash", os.path.join(BAKEOFF, "run.sh"), "--schedule", os.path.join(BAKEOFF, "schedule-cluster.toml"),
+                                "--dry-run", "--id", "t4"], capture_output=True, text=True, timeout=120, env=env, check=False)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse(os.path.exists(log), "a dry run started a host program")
+        self.assertIn("repetition 1: arms B C\n", r.stdout)
+        self.assertIn("repetition 2: arms C B\n", r.stdout)
+        self.assertNotIn("warm-up", r.stdout)
+        self.assertIn("judged by cluster.py", r.stdout)
+        b = r.stdout.split("## arm B", 1)[1].split("## arm C", 1)[0]
+        c = r.stdout.split("## arm C", 1)[1]
+        jobs_b = re.findall(r"^\+\S+ (\S+) \[\w+\]:", b, re.M)
+        jobs_c = re.findall(r"^\+\S+ (\S+) \[\w+\] on (\w+):", c, re.M)
+        self.assertEqual(len(jobs_b), 14)
+        self.assertEqual(jobs_b, [j for j, _ in jobs_c])
+        self.assertEqual({n for _, n in jobs_c}, {"desk", "spare"})
+
+    def test_run_sh_reverts_the_slices_it_capped(self):
+        with open(os.path.join(BAKEOFF, "run.sh")) as f:
+            text = f.read()
+        body = text.split("stop_slices() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn('--user stop "${all[@]}"', body)
+        self.assertIn('--user revert "${all[@]}"', body)
+        self.assertIn("stop_slices", text.split("cleanup() {", 1)[1].split("\n}", 1)[0])
 
 
 if __name__ == "__main__":

@@ -26,6 +26,9 @@ Everything lives in `scripts/bakeoff/`:
 | `schedule-present-smoke.toml`, `schedule-away-smoke.toml`, `trace-participation-smoke.jsonl` | Their plumbing checks: two small jobs. |
 | `broker.participation.toml` | The `present` and `away` profiles, appended to arm B's broker.toml by those schedules. |
 | `participation.py` | Judges participation runs: PASS or FAIL. |
+| `schedule-cluster.toml`, `schedule-cluster-smoke.toml` | Two nodes (below): trace13's CI load, or two small jobs, on one node against spread over two, each node under its own profile. |
+| `loopback-ssh.sh` | The `ssh` a loopback node is reached through: runs `blut node-exec` on this host with that node's own scratch state. |
+| `cluster.py` | Judges two-node runs: BETTER, WORSE or NO DIFFERENCE on makespan and per-job completion. |
 
 The committed criteria, jobs and schedules are the contract. Do not edit them
 to fit a result: a changed file has a new sha256, every run records the
@@ -238,6 +241,154 @@ results go in docs/DISTRIBUTED_VALIDATION.md when recorded.
 `ram = "6G"`, `gpu = false`): the presence tick puts the caps on `ci.slice`,
 the common slice of arm B's ci and batch classes. The proof reads the caps the
 kernel enforces, not the configuration that asks for them.
+
+## Two nodes
+
+docs/PARTICIPATION.md asks for evidence that CI spread across the desktop and
+a second machine, each under its own participation profile, does better than
+the same CI on one machine (PT-PROOF2). A schedule with a `[cluster]` table
+carries it. It runs two arms of blut, never the wrappers:
+
+- **B, one node**: every job of the trace on the first node (the submitter),
+  under that node's profile;
+- **C, the cluster**: the same jobs, the same submissions, spread over every
+  node, each node under its own profile.
+
+```toml
+arms = ["B", "C"]
+broker_extra = "broker.participation.toml"   # defines the profiles
+
+[cluster]
+placement = "split"                          # or "auto"
+
+[[cluster.node]]                             # the first node submits
+name = "desk"
+profile = "present"
+
+[[cluster.node]]
+name = "spare"
+profile = "away"
+```
+
+| Schedule | What it runs |
+|---|---|
+| `schedule-cluster.toml` | trace13 at half time scale: `desk` under `present` (40% of the cores, 6 GB) alone, against `desk` and `spare` (`away`, no cap). |
+| `schedule-cluster-smoke.toml` | The plumbing check: the two participation smoke jobs, one per node in arm C. |
+
+**Nodes.** Each node has its own scratch state (`BLUT_BROKER_CONFIG`,
+`BLUT_ADMISSION_DIR`, `XDG_*`, ..., and `BLUT_NODE_ID` set to its name), so
+its own admission ledger, run history and presence. Its `broker.toml` is
+`broker.candidate.toml` with its own `[queue.slices]`
+(`blutbko<run>n<i>-ci.slice` and `-batch.slice`, under
+`blutbko<run>n<i>.slice`), then `broker_extra`. `bakeoff.py cluster-setup`
+writes them, and `nodes.json` in the run directory records them. Before
+phase A, run.sh forces each node's presence to its profile in that node's
+state and starts a presence tick per node, so PT-CAP puts each profile's caps
+on that node's own slice only (P4). After phase L, `bakeoff.py
+cluster-snapshot` records in `nodes.json` the participation each node had in
+force (`blut host show --json`). Then run.sh clears the overrides, stops the
+run's slices, and reverts the runtime properties the caps set on them
+(`systemctl --user revert`), so nothing of the run outlives it.
+
+**Placement.** In arm C, the first node's `broker.toml` lists every other
+node as `[hosts.<name>]` (docs/GENERAL_RUNNER.md, Placement), and every job
+is still submitted on the first node with `blut run`. With `placement =
+"split"`, the trace's jobs in arrival order go to node 1, 2, 1, 2, and so on:
+a job for the first node runs there as in arm B, and a job for another node
+has `launch = "ssh:<node>"` on every plan node, so it waits for that node's
+own admission (P4) and never runs on the submitter instead. With `placement =
+"auto"`, every plan node has `launch = "auto"` and blut places it (PT-PLACE).
+Under the P1 defaults the submitter's admission starts everything at once,
+so without run history auto keeps every job on the submitter, and its
+verdict is at most NO DIFFERENCE. Each job record in `jobs.jsonl` gains
+`assigned` (the split's node, or `auto`) and `ran_on`, the nodes its plan
+nodes ran on. `ran_on` is read from the submitter's job directories:
+`stage_placed` with `target: "ssh"` names the host.
+
+**Loopback nodes.** Until the owner picks the second machine
+(docs/PARTICIPATION.md section 5), every node after the first is a loopback
+node on this host. blut reaches it through `loopback-ssh.sh` as its
+`BLUT_SSH_PROGRAM`. The script takes ssh's arguments, looks up the
+destination's environment file (`<run>/loopback/<node>.env`), and runs the
+remote command (`blut node-exec`) through `sh` with that node's state in
+place of the submitter's. A destination without a file is refused with exit
+255, as ssh refuses an unreachable host. A loopback node shares this host's
+CPU, memory and disks with the first node, so a loopback run proves the
+plumbing and the profiles, not a speed-up. It is a smoke run, never cited.
+
+**Judging.** `cluster.py` reads `[cluster]` of `criteria.toml`. Arms
+alternate BC, then CB, as the H2 arms do.
+
+| Criterion | What it measures |
+|---|---|
+| correctness | Every job ends with the same exit status in every repetition of both arms. One difference is WORSE. |
+| spread | Arm C ran work on at least `nodes_used_min` (2) nodes, or the cluster was not used and the verdict is at most NO DIFFERENCE. Under `split`, a job that ran anywhere but its pinned node is WORSE. |
+| throughput | `makespan_s` (first submit to last exit), `completion_p50_s` and `completion_p95_s` (submit to exit), each the median over an arm's repetitions. BETTER when arm C is lower by more than the run-to-run spread and 5 s. WORSE when it is higher by more than those plus 10% of arm B's. |
+| per_job | Each job's median completion under arm C against arm B's. A job is slower when it takes 10 s and 25% more. Any slower job is WORSE: a spread that shortens the makespan by starving one job is not better. The verdict lists every job with both times and where it ran. |
+
+BETTER overall needs correctness, no WORSE, the cluster used, and a BETTER
+on the makespan or the p95 completion. `cluster.py` fails closed (exit 2) on
+a missing or truncated input, a job that did not finish, a run of another
+schedule or given as the wrong arm, an arm-B job that ran off the first
+node, a node whose profile in force (`nodes.json`) was not the schedule's,
+fewer than 2 repetitions per arm, or a SMOKE run without `--smoke`. The
+verdict is `<out>/verdict.json` (`blut.cluster-verdict/v1`) and
+`verdict.md`.
+
+```sh
+# The plumbing check: two loopback scratch nodes on this host (SMOKE, never cited).
+scripts/bakeoff/run.sh --schedule scripts/bakeoff/schedule-cluster-smoke.toml --smoke \
+  --blut "$PWD/target/debug/examples/blut_cli" --out /tmp/blut-cluster-smoke --yes
+```
+
+The smoke run of 2026-12-20 (debug `blut_cli` of this branch, `--smoke`,
+one repetition per arm) put both jobs on `desk` in arm B, and in arm C `s01`
+on `desk` and `s02` on `spare`, with `desk` under `present` and `spare`
+under `away` in force, and ended `SMOKE (NO DIFFERENCE; not a verdict)`: on a loopback node both
+jobs share one CPU, and two light jobs never contend under the cap. Each
+node's `nodes.json` showed its own profile in force, and `desk`'s caps
+(`CPUQuota=1280%`, `MemoryMax=6G`) on its own slice only. No recorded run
+exists.
+
+### What a real second machine needs
+
+The recorded run waits for the owner to pick the second machine. Each item
+below is a precondition, not something the harness sets up:
+
+- **The same blut.** `node-exec` refuses a submitter whose code identity
+  differs, so the second machine runs a blut built from the same commit as
+  `--blut`, at a path the first node's `[hosts.<name>] blut_bin` names.
+- **Non-interactive ssh** from the desktop to it: a key the desktop's
+  `ssh` uses without a prompt (`BatchMode=yes`), and the host key already
+  in `known_hosts`. `BLUT_SSH_PROGRAM` is left unset, so blut runs `ssh`.
+- **Its own `broker.toml`, set by its owner** (P4): the profile the schedule
+  names, its own `[queue.slices]` for `ci` and `batch`, and the same
+  `[queue.class.*]` limits as `broker.candidate.toml`, so a job is limited
+  alike on both machines. The harness cannot write it and must not: the
+  machine's owner decides what it gives.
+- **The presence override and tick on that machine**: `blut host presence
+  set <profile> --for <window>` there before phase A, its presence timer (or
+  a `blut queue tick` loop) running during the load, and `blut host presence
+  clear` after. A `[[cluster.node]]` with an ssh destination is then the one
+  change to `cluster-setup`: no scratch state, no loopback file, the
+  presence commands run over ssh, and `cluster-snapshot` runs `blut host show
+  --json` over ssh.
+- **The workload's programs**: `stress-ng` on its `PATH`, and the scratch
+  directories the trace's plan nodes name (`cwd`) writable there. A command
+  node's `cwd` is a path on the machine it runs on.
+- **No GPU work and no secrets**: the trace has none; a GPU stub node needs
+  the owner's go on both machines.
+- **Clocks in step** (NTP): completion times are measured on the desktop,
+  from submit to the `blut run` driver's exit, so the second machine's clock
+  matters only for its own logs.
+- **Its own quiet check**: the S6 preflight runs on the desktop only. The
+  second machine must be idle apart from the run, or its profile's caps are
+  not what limits the jobs sent there.
+
+Then run `schedule-cluster.toml` with `--reps 2` into
+`/mnt/4tb/artifacts/BLUT/keep/bakeoff/<date>/cluster/` and cite
+`verdict.json` by path and sha256, with both machines' core counts, RAM and
+profiles.
 
 ## What this does not cover
 

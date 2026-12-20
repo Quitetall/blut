@@ -19,6 +19,12 @@
 # scratch state, ticks presence every 10 s as the installed timer would, may
 # add the frame-time probe, and is judged by participation.py instead.
 #
+# A two-node schedule (one with [cluster], docs/BAKEOFF.md "Two nodes") runs
+# arm B (the first node alone) against arm C (the trace spread over every
+# node), each node with its own scratch state, slices and forced profile;
+# the other nodes are loopback nodes on this host, reached through
+# loopback-ssh.sh. It is judged by cluster.py.
+#
 # Exit codes: 0 the verdict is BETTER (participation: PASS); 1 WORSE or NO
 # DIFFERENCE (FAIL); 2 usage, missing --yes, or an incomplete run; 3 the host
 # is not quiet or short of disk. A --smoke run exits 0 when the plumbing
@@ -32,7 +38,7 @@ SYSTEMCTL=${BLUT_BAKEOFF_SYSTEMCTL:-systemctl}
 PY=${BLUT_BAKEOFF_PYTHON:-python3}
 
 usage() {
-  sed -n '3,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '3,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
 
 Usage: run.sh --schedule FILE --out DIR --blut PATH --yes [options]
@@ -101,18 +107,18 @@ id=${id:-$(date -u +%Y%m%dT%H%M%SZ)}
 work=/tmp/blut-bakeoff-$id
 
 # The schedule's run-level settings: sched_arms, sched_profile,
-# sched_broker_extra, sched_frametime_hz, sched_frametime_work, sched_window_s.
+# sched_broker_extra, sched_frametime_hz, sched_frametime_work, sched_window_s,
+# and for a two-node schedule sched_placement, sched_nodes, sched_node_profiles.
 info=$("$PY" "$here/bakeoff.py" info --jobs "$jobs" --schedule "$schedule") || exit 2
 eval "$info"
 
 # arms ORDER REP: the arms of one repetition, in order (only the schedule's).
+# The schedule's first two arms take turns (W B, or B C for a two-node one).
 arms() {
-  local both a out=""
-  if [ "$1" = ABAB ] || [ $(($2 % 2)) = 1 ]; then both="W B"; else both="B W"; fi
-  for a in $both; do
-    case " $sched_arms " in *" $a "*) out="${out:+$out }$a" ;; esac
-  done
-  echo "$out"
+  local first second
+  read -r first second _ <<<"$sched_arms"
+  if [ -z "$second" ]; then echo "$first"; return; fi
+  if [ "$1" = ABAB ] || [ $(($2 % 2)) = 1 ]; then echo "$first $second"; else echo "$second $first"; fi
 }
 case " $sched_arms " in *" W "*) ;; *) warm=0 ;; esac
 
@@ -122,6 +128,12 @@ if [ "$dry_run" = 1 ]; then
   echo "  each run: phase A idle ${idle_secs}s, phase L the schedule; probe, sampler and /mnt/4tb write-latency units"
   [ -n "$sched_frametime_hz" ] && echo "  plus the frame-time probe at ${sched_frametime_hz} Hz in app.slice"
   [ -n "$sched_profile" ] && echo "  arm B: presence forced to '$sched_profile' (blut host presence set, scratch state), a presence tick every 10s; judged by participation.py"
+  if [ -n "$sched_nodes" ]; then
+    read -ra _n <<<"$sched_nodes"
+    read -ra _p <<<"$sched_node_profiles"
+    echo "  nodes: $(for i in "${!_n[@]}"; do printf '%s (%s) ' "${_n[$i]}" "${_p[$i]}"; done)- each with its own scratch state and slices, presence forced to its profile, a presence tick every 10s"
+    echo "  arm B: ${_n[0]} alone; arm C: placement '$sched_placement' over every node (loopback nodes through loopback-ssh.sh); judged by cluster.py"
+  fi
   [ "$warm" = 1 ] && echo "  warm-up: one unrecorded pass through arm W first"
   "$PY" "$here/bakeoff.py" plan --jobs "$jobs" --schedule "$schedule" --work "$work"
   exit $?
@@ -156,15 +168,27 @@ crit_sha=$(sha256sum "$here/criteria.toml" | cut -d' ' -f1)
 wlat_dir=/mnt/4tb/tmp/blut-bakeoff/wlat-$id
 mkdir -p "$work" "$out"
 
-units=()
+units=() slices=()
 stop_units() {
   [ "${#units[@]}" -gt 0 ] || return 0
   "$SYSTEMCTL" --user stop "${units[@]}" 2>/dev/null || true
   units=()
 }
+# A two-node run's own slices (blutbko<run><node>.slice): stopped, and the
+# runtime properties its profile put on them (and their class slices)
+# reverted, so nothing of the run outlives it in the user manager.
+stop_slices() {
+  [ "${#slices[@]}" -gt 0 ] || return 0
+  local s all=()
+  for s in "${slices[@]}"; do all+=("$s" "${s%.slice}-ci.slice" "${s%.slice}-batch.slice"); done
+  "$SYSTEMCTL" --user stop "${all[@]}" 2>/dev/null || true
+  "$SYSTEMCTL" --user revert "${all[@]}" >/dev/null 2>&1 || true
+  slices=()
+}
 cleanup() {
   local rc=$?
   stop_units
+  stop_slices
   rm -rf "$wlat_dir"
   exit $rc
 }
@@ -187,7 +211,19 @@ one_run() {
   mkdir -p "$rd" "$state"
   cp "$resp/slo.toml" "$rd/slo.toml"
   local envs=() replay_args=() sample_extra=(--queue-every 0)
-  if [ "$arm" = B ]; then
+  if [ -n "$sched_nodes" ]; then
+    # Every node's scratch state, broker.toml (own slices, own profile) and
+    # env file; nodes.json records them (bakeoff.py cluster-setup).
+    local setup
+    setup=$("$PY" "$here/bakeoff.py" cluster-setup --jobs "$jobs" --schedule "$schedule" --arm "$arm" \
+      --run-dir "$rd" --state "$state" --blut "$blut" --tag "$unit_tag") || exit 2
+    eval "$setup"
+    cp "$state/broker.toml" "$rd/broker.toml"
+    envs=("--setenv=BLUT_BROKER_CONFIG=$state/broker.toml" "--setenv=BLUT_ADMISSION_DIR=$state/admission"
+      "--setenv=XDG_STATE_HOME=$state/xdg/state" "--setenv=XDG_CONFIG_HOME=$state/xdg/config")
+    replay_args=(--blut "$blut")
+    sample_extra=(--broker-config "$state/broker.toml" --admission-dir "$state/admission" --blut "$state/bin/blut")
+  elif [ "$arm" = B ]; then
     cp "$here/broker.candidate.toml" "$state/broker.toml"
     [ -z "$sched_broker_extra" ] || cat "$sched_broker_extra" >>"$state/broker.toml"
     cp "$state/broker.toml" "$rd/broker.toml"
@@ -251,6 +287,27 @@ one_run() {
       "${bstate[@]/#/--setenv=}" -- bash -c 'while :; do "$0" queue tick >/dev/null 2>&1; sleep 10; done' "$blut"
     units+=("$tick_unit")
   fi
+  if [ -n "$sched_nodes" ]; then
+    # Each node's profile, forced in its own scratch state, and its own
+    # presence tick, which puts the profile's caps on its own slice. Its
+    # slice is stopped and its runtime properties reverted after the run.
+    local i nenv
+    for i in $(seq 1 "$cluster_n"); do
+      local nname=cluster_name_$i nprof=cluster_profile_$i nstate=cluster_state_$i nslice=cluster_slice_$i
+      mapfile -t nenv <"${!nstate}/env"
+      slices+=("${!nslice}")
+      local hold=$(( sched_window_s + idle_secs + 600 ))
+      [ "$hold" -le 86400 ] || hold=86400
+      if ! env "${nenv[@]}" "$blut" host presence set "${!nprof}" --for "${hold}s" --reason "bakeoff $unit_tag" >&2; then
+        say "$tag: could not force node ${!nname} to '${!nprof}'; the run is incomplete"
+        exit 2
+      fi
+      local tick_unit=blut-bakeoff-tick-$unit_tag-${!nname}.service
+      "$SYSTEMD_RUN" --user --quiet --collect --unit="$tick_unit" --slice=background.slice "--setenv=PATH=$PATH" \
+        "${nenv[@]/#/--setenv=}" -- bash -c 'while :; do "$0" queue tick >/dev/null 2>&1; sleep 10; done' "$blut"
+      units+=("$tick_unit")
+    done
+  fi
   for _ in $(seq 1 120); do [ -s "$rd/probe.jsonl" ] && break; sleep 0.5; done
   [ -s "$rd/probe.jsonl" ] || { say "the probe printed nothing in 60s"; exit 2; }
   if [ -n "$sched_frametime_hz" ]; then
@@ -274,10 +331,19 @@ one_run() {
   if [ "$held" -lt "$min_load_secs" ]; then sleep $(( min_load_secs - held )); fi
   l1=$(now_ms)
   phase L present "$l0" "$l1"
+  [ -z "$sched_nodes" ] || "$PY" "$here/bakeoff.py" cluster-snapshot --run-dir "$rd" --blut "$blut" || true
   sleep 3
   stop_units
   if [ -n "$sched_profile" ] && [ "$arm" = B ]; then
     env "${bstate[@]}" "$blut" host presence clear >/dev/null 2>&1 || true
+  fi
+  if [ -n "$sched_nodes" ]; then
+    for i in $(seq 1 "$cluster_n"); do
+      local nstate=cluster_state_$i
+      mapfile -t nenv <"${!nstate}/env"
+      env "${nenv[@]}" "$blut" host presence clear >/dev/null 2>&1 || true
+    done
+    stop_slices
   fi
   if [ "$rc" = 2 ]; then say "$tag: the replay did not finish; the bake-off is incomplete"; exit 2; fi
   set +e
@@ -300,11 +366,11 @@ if [ "$warm" = 1 ]; then
   rm -rf "$rd"
 fi
 
-wdirs=() bdirs=()
+wdirs=() bdirs=() cdirs=()
 for r in $(seq 1 "$reps"); do
   for arm in $(arms "$order" "$r"); do
     one_run "$r" "$arm"
-    if [ "$arm" = W ]; then wdirs+=("$out/r$r-W"); else bdirs+=("$out/r$r-B"); fi
+    case "$arm" in W) wdirs+=("$out/r$r-W") ;; B) bdirs+=("$out/r$r-B") ;; C) cdirs+=("$out/r$r-C") ;; esac
   done
 done
 rm -rf "$work"
@@ -312,7 +378,10 @@ rm -rf "$work"
 smoke_flag=()
 [ "$smoke" = 1 ] && smoke_flag=(--smoke)
 set +e
-if [ -n "$sched_profile" ]; then
+if [ -n "$sched_nodes" ]; then
+  "$PY" "$here/cluster.py" --criteria "$here/criteria.toml" --schedule "$schedule" \
+    --one "${bdirs[@]}" --two "${cdirs[@]}" --out "$out/verdict.json" "${smoke_flag[@]}" | tee "$out/verdict.md"
+elif [ -n "$sched_profile" ]; then
   "$PY" "$here/participation.py" --criteria "$here/criteria.toml" --schedule "$schedule" --jobs "$jobs" \
     --runs "${bdirs[@]}" --out "$out/verdict.json" "${smoke_flag[@]}" | tee "$out/verdict.md"
 else

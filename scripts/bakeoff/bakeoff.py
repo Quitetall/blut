@@ -22,6 +22,10 @@ Subcommands (docs/BAKEOFF.md):
 - ``info``: a schedule's run-level settings as shell assignments, for
   run.sh: which arms run, the participation profile, the frame-time probe and
   the broker.toml overlay (docs/BAKEOFF.md, "Participation").
+- ``cluster-setup`` and ``cluster-snapshot``: a two-node schedule's nodes
+  (docs/BAKEOFF.md, "Two nodes", PT-PROOF2): each node's scratch state,
+  broker.toml and environment, and, after the load, the participation
+  profile each node had in force.
 
 Exit codes: 0 done; 1 a replayed job failed; 2 bad input, a refused path or
 an incomplete run.
@@ -55,7 +59,9 @@ SCHEDULE_SCHEMA = "blut.bakeoff-schedule/v1"
 JOB_RECORD_SCHEMA = "blut.bakeoff-job/v1"
 WLAT_SCHEMA = "blut.bakeoff-wlat/v1"
 METRICS_SCHEMA = "blut.bakeoff-metrics/v1"
-ARMS = ("W", "B")
+# W: today's wrappers. B: blut, on one node. C: blut over a cluster of
+# nodes (a two-node schedule, docs/BAKEOFF.md "Two nodes").
+ARMS = ("W", "B", "C")
 CLASSES = ("ci", "batch")
 # wrapper name -> (extra env, program). The same table as load.py's.
 WRAPPERS = {
@@ -82,7 +88,17 @@ SCHEDULE_TOP = {
     "profile",
     "broker_extra",
     "frametime",
+    # Two-node schedules (PT-PROOF2, docs/BAKEOFF.md "Two nodes").
+    "cluster",
 }
+CLUSTER_KEYS = {"placement", "node"}
+CLUSTER_NODE_KEYS = {"name", "profile"}
+# split: job i of the trace (in arrival order) runs on node i mod N, pinned
+# there with `launch = "ssh:<node>"` (node 0, the submitter, runs its jobs
+# locally). auto: every plan node says `launch = "auto"` and blut places it.
+PLACEMENTS = ("split", "auto")
+NODE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
+NODES_SCHEMA = "blut.bakeoff-nodes/v1"
 FRAMETIME_KEYS = {"hz", "work_fraction"}
 # The profiles `blut host presence set` can force. P6's named profiles join
 # when PT-GAME gives them a way to be forced.
@@ -204,10 +220,11 @@ def participation(path: str, data: dict, sched: dict) -> None:
     B's broker.toml (the profile definitions); ``[frametime]`` starts the
     frame-time probe beside the S6 probe.
     """
-    arms = data.get("arms", list(ARMS))
+    arms = data.get("arms", ["W", "B"])
     if not isinstance(arms, list) or not arms or any(a not in ARMS for a in arms) or len(set(arms)) != len(arms):
         raise BakeoffError(f"{path}: arms must be a non-empty list of {list(ARMS)} without repeats")
     sched["arms"] = [a for a in ARMS if a in arms]
+    sched["cluster"] = cluster(path, data, sched)
     profile = data.get("profile")
     if profile is not None:
         if profile not in PROFILES:
@@ -239,6 +256,56 @@ def participation(path: str, data: dict, sched: dict) -> None:
             raise BakeoffError(f"{path}: [frametime] work_fraction must be between 0 and 1")
         ft = {"hz": float(hz), "work_fraction": float(frac)}
     sched["frametime"] = ft
+
+
+def cluster(path: str, data: dict, sched: dict):
+    """A two-node schedule's ``[cluster]``, or None (docs/BAKEOFF.md "Two nodes").
+
+    ``[cluster]`` names the nodes, the first being the submitter, each with
+    the participation profile it runs under (P4: its own), and how arm C
+    spreads the trace's jobs over them (``placement``). Arm B runs the same
+    schedule on the first node alone, under the same profile. Such a schedule
+    runs arms B and C and nothing else; its profiles are the nodes', so a
+    top-level ``profile`` is refused, and ``broker_extra`` must define them.
+    """
+    table = data.get("cluster")
+    if table is None:
+        if "C" in sched["arms"]:
+            raise BakeoffError(f"{path}: arm C runs over a cluster: it needs [cluster]")
+        return None
+    if not isinstance(table, dict):
+        raise BakeoffError(f"{path}: [cluster] is a table")
+    unknown(f"{path}: [cluster]", table, CLUSTER_KEYS)
+    if sched["arms"] != ["B", "C"]:
+        raise BakeoffError(f'{path}: a [cluster] schedule compares one node with the cluster: arms = ["B", "C"]')
+    if data.get("kind") != "trace":
+        raise BakeoffError(f"{path}: a [cluster] schedule replays a trace (kind = \"trace\")")
+    if data.get("profile") is not None:
+        raise BakeoffError(f"{path}: in a [cluster] schedule each [[cluster.node]] has its own profile; drop the top-level one")
+    if data.get("broker_extra") is None:
+        raise BakeoffError(f"{path}: a [cluster] schedule needs broker_extra, the file that defines its profiles")
+    placement = table.get("placement", "split")
+    if placement not in PLACEMENTS:
+        raise BakeoffError(f"{path}: [cluster] placement must be one of {list(PLACEMENTS)}")
+    nodes = table.get("node")
+    if not isinstance(nodes, list) or len(nodes) < 2:
+        raise BakeoffError(f"{path}: [cluster] needs at least two [[cluster.node]]")
+    out = []
+    for n, node in enumerate(nodes, 1):
+        where = f"{path}: [[cluster.node]] #{n}"
+        if not isinstance(node, dict):
+            raise BakeoffError(f"{where}: is a table")
+        unknown(where, node, CLUSTER_NODE_KEYS)
+        name = node.get("name")
+        if not isinstance(name, str) or not NODE_NAME_RE.match(name):
+            raise BakeoffError(f"{where}: name must match {NODE_NAME_RE.pattern}")
+        if name in (o["name"] for o in out):
+            raise BakeoffError(f"{where}: duplicate name {name!r}")
+        profile = node.get("profile")
+        if profile not in PROFILES:
+            raise BakeoffError(f"{where}: profile must be one of {list(PROFILES)}")
+        out.append({"name": name, "profile": profile})
+    return {"placement": placement, "nodes": out}
 
 
 def load_schedule(path: str, jobs: dict) -> dict:
@@ -401,6 +468,11 @@ def info(args) -> int:
         "sched_frametime_hz": f"{ft['hz']:g}" if ft else "",
         "sched_frametime_work": f"{ft['work_fraction']:g}" if ft else "",
         "sched_window_s": str(sched["window_s"]),
+        # A two-node schedule (docs/BAKEOFF.md "Two nodes"): its placement and
+        # its nodes' names and profiles, in order, the submitter first.
+        "sched_placement": (sched["cluster"] or {}).get("placement", ""),
+        "sched_nodes": " ".join(n["name"] for n in (sched["cluster"] or {}).get("nodes", [])),
+        "sched_node_profiles": " ".join(n["profile"] for n in (sched["cluster"] or {}).get("nodes", [])),
     }
     for k, v in values.items():
         print(f"{k}={shlex.quote(v)}")
@@ -419,6 +491,10 @@ def plan(args) -> int:
     if sched["frametime"]:
         ft = sched["frametime"]
         print(f"# frame-time probe: {ft['hz']:g} Hz, work {ft['work_fraction']:g} of each frame")
+    if sched["cluster"]:
+        c = sched["cluster"]
+        nodes = ", ".join(f"{n['name']} ({n['profile']})" for n in c["nodes"])
+        print(f"# cluster: {nodes}; arm B runs on {c['nodes'][0]['name']} alone, arm C places by {c['placement']}")
     for arm in arms:
         run_dir = os.path.join(args.work, f"rN-{arm}")
         paths = run_paths(os.path.join(run_dir, "state"), run_dir, args.wrappers_dir)
@@ -451,10 +527,14 @@ def trace_plan(arm: str, sched: dict, paths: dict, args) -> list:
         if r.returncode != 0:
             raise BakeoffError(f"load.py emit failed: {r.stderr.strip()}")
         lines = [f"  {shlex.join(['python3', *emit])}"]
+        where = {}
+        if arm == "C":
+            where = place_jobs(out, sched["cluster"])
         with open(os.path.join(out, "launch.jsonl"), encoding="utf-8") as f:
             for line in f:
                 rec = json.loads(line)
-                lines.append(f"+{rec['arrival_s']:g}s {rec['job']} [{rec['class']}]: {shlex.join(rec['argv'])}")
+                at = f" on {where[rec['job']]}" if rec["job"] in where else ""
+                lines.append(f"+{rec['arrival_s']:g}s {rec['job']} [{rec['class']}]{at}: {shlex.join(rec['argv'])}")
         return lines
 
 
@@ -473,9 +553,230 @@ def trace_emit_argv(arm: str, sched: dict, paths: dict, out: str, scratch: str) 
         "--time-scale",
         f"{sched['time_scale']:g}",
     ]
-    if arm == "B":
+    if arm in ("B", "C"):
         argv += ["--blut", os.path.join(paths["bindir"], "blut")]
     return argv
+
+
+# ---------------------------------------------------------------- cluster
+
+
+def with_slices(text: str, slices: dict) -> str:
+    """``text`` (a broker.toml) with its ``[queue.slices]`` table replaced by ``slices``.
+
+    Each loopback node runs its work in slices of its own, so its own
+    participation profile caps only its own work, as on a machine of its own.
+    """
+    body = [f"{cls} = {json.dumps(name)}" for cls, name in slices.items()]
+    out, skipping, done = [], False, False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            skipping = False
+            if stripped == "[queue.slices]":
+                out += [line, *body]
+                skipping = done = True
+                continue
+        if skipping and stripped and not stripped.startswith("#"):
+            continue
+        out.append(line)
+    if not done:
+        out += ["", "[queue.slices]", *body]
+    return "\n".join(out) + "\n"
+
+
+def node_slice(tag: str, index: int) -> str:
+    """The parent slice of node ``index`` in run ``tag``; its classes' slices sit under it."""
+    return f"blutbko{tag}n{index}"
+
+
+def node_env(state: str, name: str) -> dict:
+    env = {k: os.path.join(state, rel) for k, rel in STATE_ENV.items()}
+    env["BLUT_NODE_ID"] = name
+    return env
+
+
+def cluster_setup(args) -> int:
+    """Write each node's scratch state for one run of a two-node schedule.
+
+    Node 1 (the submitter) uses ``--state``, as arm B always has; node k uses
+    ``RUN_DIR/nodes/<name>/state``. Each gets broker.toml (the candidate, its
+    own slices, then ``broker_extra``), and an ``env`` file of its state
+    variables and ``BLUT_NODE_ID``. In arm C, node 1's broker.toml lists every
+    other node under ``[hosts.<name>]``, reached through loopback-ssh.sh, which
+    runs ``blut node-exec`` with that node's ``env`` (``RUN_DIR/loopback``).
+    ``RUN_DIR/nodes.json`` records the nodes; run.sh reads the printed lines.
+    """
+    jobs = load_jobs(args.jobs)
+    sched = load_schedule(args.schedule, jobs["jobs"])
+    c = sched["cluster"]
+    if c is None:
+        raise BakeoffError(f"{args.schedule}: not a two-node schedule (no [cluster])")
+    if not re.fullmatch(r"[A-Za-z0-9]+", args.tag):
+        raise BakeoffError("--tag must be letters and digits (it names slices)")
+    run_dir = os.path.abspath(args.run_dir)
+    nodes = c["nodes"] if args.arm == "C" else c["nodes"][:1]
+    with open(os.path.join(HERE, "broker.candidate.toml"), encoding="utf-8") as f:
+        candidate = f.read()
+    with open(sched["broker_extra"], encoding="utf-8") as f:
+        extra = f.read()
+    loopback = os.path.join(run_dir, "loopback")
+    blut = os.path.abspath(args.blut)
+    records = []
+    for i, node in enumerate(nodes, 1):
+        state = os.path.abspath(args.state) if i == 1 else os.path.join(run_dir, "nodes", node["name"], "state")
+        os.makedirs(state, exist_ok=True)
+        parent = node_slice(args.tag, i)
+        text = with_slices(candidate, {"ci": f"{parent}-ci.slice", "batch": f"{parent}-batch.slice"})
+        text += "\n" + extra
+        if i == 1:
+            for other in nodes[1:]:
+                text += (
+                    f"\n# Loopback node {other['name']} (bakeoff.py cluster-setup): loopback-ssh.sh runs\n"
+                    f"# `blut node-exec` here with that node's own scratch state.\n"
+                    f"[hosts.{other['name']}]\nssh = {json.dumps(other['name'])}\nblut_bin = {json.dumps(blut)}\n"
+                )
+        if tomllib is not None:
+            tomllib.loads(text)
+        with open(os.path.join(state, "broker.toml"), "w", encoding="utf-8") as f:
+            f.write(text)
+        env = node_env(state, node["name"])
+        for name, path in env.items():
+            if name in ("BLUT_BROKER_CONFIG", "BLUT_REGISTRY_DB", "BLUT_NODE_ID"):
+                continue
+            os.makedirs(path, exist_ok=True)
+        env_lines = "".join(f"{k}={v}\n" for k, v in env.items())
+        with open(os.path.join(state, "env"), "w", encoding="utf-8") as f:
+            f.write(env_lines)
+        if i > 1:
+            os.makedirs(loopback, exist_ok=True)
+            with open(os.path.join(loopback, node["name"] + ".env"), "w", encoding="utf-8") as f:
+                f.write(env_lines)
+        records.append({"name": node["name"], "profile": node["profile"], "state": state, "slice": parent + ".slice"})
+    doc = {
+        "schema": NODES_SCHEMA,
+        "arm": args.arm,
+        "placement": c["placement"] if args.arm == "C" else "local",
+        "loopback": loopback if len(nodes) > 1 else None,
+        "nodes": records,
+    }
+    with open(os.path.join(run_dir, "nodes.json"), "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2, sort_keys=True)
+    print(f"cluster_n={len(records)}")
+    for i, rec in enumerate(records, 1):
+        for key in ("name", "profile", "state", "slice"):
+            print(f"cluster_{key}_{i}={shlex.quote(rec[key])}")
+    return 0
+
+
+def read_nodes(run_dir: str):
+    path = os.path.join(run_dir, "nodes.json")
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        doc = json.load(f)
+    if doc.get("schema") != NODES_SCHEMA:
+        raise BakeoffError(f"{path}: schema {doc.get('schema')!r}, expected {NODES_SCHEMA}")
+    return doc
+
+
+def place_jobs(load_dir: str, cluster_cfg: dict) -> dict:
+    """Give every plan node of arm C's job files its ``launch``; return job -> where.
+
+    ``split``: the jobs in arrival order go to node 1, 2, ..., 1, 2, ...; a
+    job for node 1 stays without ``launch`` (it runs here, as in arm B), and a
+    job for another node is pinned there with ``launch = "ssh:<node>"``, so it
+    waits for that node's own admission rather than run here. ``auto``: every
+    plan node says ``launch = "auto"`` and blut decides (docs/GENERAL_RUNNER.md,
+    Placement).
+    """
+    names = [n["name"] for n in cluster_cfg["nodes"]]
+    launches = []
+    with open(os.path.join(load_dir, "launch.jsonl"), encoding="utf-8") as f:
+        for line in f:
+            launches.append(json.loads(line))
+    launches.sort(key=lambda r: (r["arrival_s"], r["job"]))
+    where = {}
+    for i, rec in enumerate(launches):
+        if cluster_cfg["placement"] == "auto":
+            launch, where[rec["job"]] = "auto", "auto"
+        else:
+            node = names[i % len(names)]
+            launch, where[rec["job"]] = (None if node == names[0] else f"ssh:{node}"), node
+        path = os.path.join(load_dir, rec["file"])
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        if launch is not None:
+            out = []
+            for line in lines:
+                out.append(line)
+                if line.strip() == "[[node]]":
+                    out.append(f"launch = {json.dumps(launch)}")
+            lines = out
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    return where
+
+
+def ran_on(jobs_dir: str, local: str) -> dict:
+    """project -> the nodes its job's plan nodes ran on, from the submitter's job directories.
+
+    A plan node placed on another host has a ``stage_placed`` event with
+    ``target: "ssh"`` and the host's name; every other node ran here (``local``).
+    """
+    out = {}
+    if not os.path.isdir(jobs_dir):
+        return out
+    for name in sorted(os.listdir(jobs_dir)):
+        d = os.path.join(jobs_dir, name)
+        try:
+            with open(os.path.join(d, "launch.json"), encoding="utf-8") as f:
+                project = ((json.load(f).get("ticket") or {}).get("project"))
+            with open(os.path.join(d, "plan.json"), encoding="utf-8") as f:
+                count = len(json.load(f).get("nodes") or [])
+        except (OSError, ValueError):
+            continue
+        if not project:
+            continue
+        hosts = {}
+        try:
+            with open(os.path.join(d, "status.jsonl"), encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if ev.get("kind") == "stage_placed" and ev.get("target") == "ssh" and ev.get("host"):
+                        hosts[ev.get("node_idx")] = ev["host"]
+        except OSError:
+            pass
+        where = set(hosts.values())
+        if len(hosts) < count:
+            where.add(local)
+        if project in out:
+            raise BakeoffError(f"{jobs_dir}: two jobs of project {project!r}; cannot tell which ran where")
+        out[project] = sorted(where)
+    return out
+
+
+def cluster_snapshot(args) -> int:
+    """Record in nodes.json the participation each node has in force now (``blut host show``)."""
+    run_dir = os.path.abspath(args.run_dir)
+    doc = read_nodes(run_dir)
+    if doc is None:
+        raise BakeoffError(f"{run_dir}: no nodes.json (run cluster-setup first)")
+    for node in doc["nodes"]:
+        env = dict(os.environ)
+        env.update(node_env(node["state"], node["name"]))
+        try:
+            r = subprocess.run([args.blut, "host", "show", "--json"], env=env, capture_output=True, text=True, timeout=60, check=False)
+            shown = json.loads(r.stdout).get("participation")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            shown = {"error": f"blut host show: {e}"}
+        node["participation"] = shown
+    with open(os.path.join(run_dir, "nodes.json"), "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2, sort_keys=True)
+    return 0
 
 
 # ---------------------------------------------------------------- prepare
@@ -645,9 +946,11 @@ def replay(args) -> int:
     paths = run_paths(args.state or os.path.join(run_dir, "state"), run_dir, args.wrappers_dir)
     paths["work_root"] = jobs["work_root"]
     paths["path"] = os.environ.get("PATH", "/usr/bin:/bin")
-    if args.arm == "B":
+    if args.arm == "C" and sched["cluster"] is None:
+        raise BakeoffError(f"{args.schedule}: arm C runs a two-node schedule ([cluster])")
+    if args.arm in ("B", "C"):
         if not args.blut:
-            raise BakeoffError("arm B needs --blut, the blut binary under test")
+            raise BakeoffError(f"arm {args.arm} needs --blut, the blut binary under test")
         install_bin(paths, args.blut)
         for name, rel in STATE_ENV.items():
             target = os.path.join(paths["state"], rel)
@@ -789,16 +1092,29 @@ def replay_trace(args, sched: dict, paths: dict, run_dir: str) -> int:
     """The synthetic trace through load.py; its results become job records."""
     load_dir = os.path.join(run_dir, "load")
     env = dict(os.environ)
-    if args.arm == "B":
+    nodes = None
+    if sched["cluster"] is not None:
+        nodes = read_nodes(run_dir)
+        if nodes is None or nodes.get("arm") != args.arm:
+            raise BakeoffError(f"{run_dir}: no nodes.json for arm {args.arm} (run cluster-setup first)")
+    if args.arm in ("B", "C"):
         env["PATH"] = f"{paths['bindir']}:{env.get('PATH', '')}"
         for name, rel in STATE_ENV.items():
             env[name] = os.path.join(paths["state"], rel)
     else:
         env["BLUT_RESP_WRAPPERS"] = paths["wrappers_dir"]
+    if nodes is not None:
+        env["BLUT_NODE_ID"] = nodes["nodes"][0]["name"]
+        if nodes.get("loopback"):
+            env["BLUT_SSH_PROGRAM"] = os.path.join(HERE, "loopback-ssh.sh")
+            env["BLUT_BAKEOFF_LOOPBACK"] = nodes["loopback"]
     emit = trace_emit_argv(args.arm, sched, paths, load_dir, os.path.join(paths["scratch"], "trace"))
     r = subprocess.run([sys.executable, *emit], env=env, timeout=300, check=False)
     if r.returncode != 0:
         raise BakeoffError("load.py emit failed")
+    assigned = {}
+    if args.arm == "C":
+        assigned = place_jobs(load_dir, sched["cluster"])
     try:
         rc = subprocess.run(
             [sys.executable, LOAD_PY, "replay", "--dir", load_dir], env=env, timeout=sched["window_s"], check=False
@@ -817,6 +1133,9 @@ def replay_trace(args, sched: dict, paths: dict, run_dir: str) -> int:
             for line in f:
                 rec = json.loads(line)
                 results[rec["job"]] = rec
+    placed = {}
+    if nodes is not None:
+        placed = ran_on(env["LAMU_TRAIN_JOBS_DIR"], nodes["nodes"][0]["name"])
     with open(os.path.join(run_dir, "jobs.jsonl"), "w", encoding="utf-8") as out:
         for job, launch in sorted(launches.items()):
             res = results.get(job)
@@ -844,6 +1163,11 @@ def replay_trace(args, sched: dict, paths: dict, run_dir: str) -> int:
                         "cgroup": None,
                         "limits": None,
                         "driver_cpu_s": None,
+                        # A two-node schedule: where the job was meant to run
+                        # (arm C's split; "auto"; None otherwise) and the
+                        # nodes its plan nodes ran on.
+                        "assigned": assigned.get(job),
+                        "ran_on": placed.get(launch["project"]) if nodes is not None else None,
                     },
                     sort_keys=True,
                 )
@@ -995,7 +1319,7 @@ def main(argv=None) -> int:
 
     q = sub.add_parser("plan", help="print both arms' commands")
     common(q)
-    q.add_argument("--arm", choices=("W", "B", "both"), default="both")
+    q.add_argument("--arm", choices=(*ARMS, "both"), default="both")
     q.add_argument("--work", default="/tmp/blut-bakeoff", help="where run.sh puts a run's directory (rN-<arm>)")
     q = sub.add_parser("prepare", help="make the shared clones")
     common(q)
@@ -1016,11 +1340,28 @@ def main(argv=None) -> int:
     q = sub.add_parser("metrics", help="fold a run's samples into metrics.json")
     q.add_argument("--run", required=True)
     q.add_argument("--phase", default="L")
+    q = sub.add_parser("cluster-setup", help="a two-node schedule: write each node's scratch state")
+    common(q)
+    q.add_argument("--arm", choices=("B", "C"), required=True)
+    q.add_argument("--run-dir", required=True)
+    q.add_argument("--state", required=True, help="node 1's state directory (the submitter's)")
+    q.add_argument("--blut", required=True, help="the blut under test (every node runs it)")
+    q.add_argument("--tag", required=True, help="letters and digits naming this run's slices")
+    q = sub.add_parser("cluster-snapshot", help="record each node's participation in force in nodes.json")
+    q.add_argument("--run-dir", required=True)
+    q.add_argument("--blut", required=True)
     args = p.parse_args(argv)
     try:
-        return {"plan": plan, "prepare": prepare, "replay": replay, "wlat": wlat, "metrics": metrics, "info": info}[
-            args.cmd
-        ](args)
+        return {
+            "plan": plan,
+            "prepare": prepare,
+            "replay": replay,
+            "wlat": wlat,
+            "metrics": metrics,
+            "info": info,
+            "cluster-setup": cluster_setup,
+            "cluster-snapshot": cluster_snapshot,
+        }[args.cmd](args)
     except BakeoffError as err:
         print(f"bakeoff: {err}", file=sys.stderr)
         return 2
