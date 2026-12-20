@@ -647,26 +647,65 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
 /// stage under a node identity keeps it, so a second peer naming the same
 /// identity cannot write samples under it (PT-EST). Bindings live in
 /// [`NODE_PEERS_FILE`] beside the samples, under the history lock.
-pub fn bind_node_peer(node: &str, peer: &str) -> Result<bool> {
-    bind_node_peer_in(&history_dir()?, node, peer)
+///
+/// Only a peer this machine's registry trusts at `ADVERT_TRUST` or more
+/// (`trusted`) creates a binding; an untrusted peer gets `false` and no
+/// binding, so it cannot squat an honest node's identity. A binding is
+/// dropped with its peer ([`unbind_peer`]: `blut p2p peers remove`, or
+/// lowering its trust below `registered`), after which another trusted
+/// peer, such as the same machine under a rotated key, can take the node.
+pub fn bind_node_peer(node: &str, peer: &str, trusted: bool) -> Result<bool> {
+    bind_node_peer_in(&history_dir()?, node, peer, trusted)
 }
 
-fn bind_node_peer_in(dir: &Path, node: &str, peer: &str) -> Result<bool> {
+/// Drop every node binding held by `peer` (full peer id); how many.
+pub fn unbind_peer(peer: &str) -> Result<usize> {
+    unbind_peer_in(&history_dir()?, peer)
+}
+
+fn read_bindings(path: &Path) -> Result<BTreeMap<String, String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| TrainError::other(format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(source) => Err(TrainError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn write_bindings(path: &Path, bindings: &BTreeMap<String, String>) -> Result<()> {
+    let body = serde_json::to_vec_pretty(bindings)
+        .map_err(|e| TrainError::other(format!("serialize {NODE_PEERS_FILE}: {e}")))?;
+    write_atomic(path, &body)
+}
+
+fn unbind_peer_in(dir: &Path, peer: &str) -> Result<usize> {
     let _lock = lock(dir)?;
     let path = dir.join(NODE_PEERS_FILE);
-    let mut bindings: BTreeMap<String, String> = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| TrainError::other(format!("{}: {e}", path.display())))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(source) => return Err(TrainError::Io { path, source }),
-    };
+    let mut bindings = read_bindings(&path)?;
+    let before = bindings.len();
+    bindings.retain(|_, holder| holder != peer);
+    let dropped = before - bindings.len();
+    if dropped > 0 {
+        write_bindings(&path, &bindings)?;
+    }
+    Ok(dropped)
+}
+
+fn bind_node_peer_in(dir: &Path, node: &str, peer: &str, trusted: bool) -> Result<bool> {
+    if !trusted {
+        return Ok(false);
+    }
+    let _lock = lock(dir)?;
+    let path = dir.join(NODE_PEERS_FILE);
+    let mut bindings = read_bindings(&path)?;
     if let Some(holder) = bindings.get(node) {
         return Ok(holder == peer);
     }
     bindings.insert(node.to_string(), peer.to_string());
-    let body = serde_json::to_vec_pretty(&bindings)
-        .map_err(|e| TrainError::other(format!("serialize {NODE_PEERS_FILE}: {e}")))?;
-    write_atomic(&path, &body)?;
+    write_bindings(&path, &bindings)?;
     Ok(true)
 }
 
@@ -1390,18 +1429,49 @@ mod tests {
     #[test]
     fn a_node_identity_stays_with_the_first_peer_that_claimed_it() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(bind_node_peer_in(dir.path(), "node-desk", "peer-a").unwrap());
-        assert!(bind_node_peer_in(dir.path(), "node-desk", "peer-a").unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "peer-a", true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "peer-a", true).unwrap());
         assert!(
-            !bind_node_peer_in(dir.path(), "node-desk", "peer-b").unwrap(),
+            !bind_node_peer_in(dir.path(), "node-desk", "peer-b", true).unwrap(),
             "a second peer cannot claim node-desk"
         );
-        assert!(bind_node_peer_in(dir.path(), "node-lab", "peer-b").unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-lab", "peer-b", true).unwrap());
         let file = std::fs::read_to_string(dir.path().join(NODE_PEERS_FILE)).unwrap();
         assert!(
             file.contains("peer-a") && file.contains("node-lab"),
             "{file}"
         );
+    }
+
+    /// A peer the registry does not trust creates no binding, so it cannot
+    /// squat an honest node's identity before that node runs anything.
+    #[test]
+    fn an_untrusted_peer_cannot_create_a_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!bind_node_peer_in(dir.path(), "node-desk", "squatter", false).unwrap());
+        assert!(
+            bind_node_peer_in(dir.path(), "node-desk", "honest", true).unwrap(),
+            "the honest, trusted peer still binds its node"
+        );
+        assert!(!bind_node_peer_in(dir.path(), "node-desk", "squatter", false).unwrap());
+    }
+
+    /// Dropping a peer's bindings (its key rotated, or it was removed) lets
+    /// another trusted peer take the node.
+    #[test]
+    fn after_unbinding_another_trusted_peer_can_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "old-key", true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-lab", "old-key", true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-gpu", "other", true).unwrap());
+        assert!(!bind_node_peer_in(dir.path(), "node-desk", "new-key", true).unwrap());
+        assert_eq!(unbind_peer_in(dir.path(), "old-key").unwrap(), 2);
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "new-key", true).unwrap());
+        assert!(
+            !bind_node_peer_in(dir.path(), "node-gpu", "new-key", true).unwrap(),
+            "other peers' bindings stay"
+        );
+        assert_eq!(unbind_peer_in(dir.path(), "nobody").unwrap(), 0);
     }
 
     #[test]

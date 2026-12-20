@@ -1295,6 +1295,9 @@ struct Candidate {
     /// Where the stage runs when this peer takes it: the host and node
     /// identity its advert names, for the submitter's history (PT-EST).
     placement: ExecutionPlacement,
+    /// This machine's registry trusts the peer at `ADVERT_TRUST` or more,
+    /// so it may bind a node identity.
+    trusted: bool,
 }
 
 impl MeshExecutionAdapter {
@@ -1464,8 +1467,9 @@ pub(crate) trait NodeBook: Send + Sync {
     /// This machine's node identity.
     fn local_id(&self) -> Option<String>;
     /// Bind `node` to peer `peer` (full peer id), or check the binding:
-    /// `false` when another peer holds it.
-    fn bind(&self, node: &str, peer: &str) -> bool;
+    /// `false` when another peer holds it, or when `trusted` is false
+    /// (the registry trusts the peer below `ADVERT_TRUST`).
+    fn bind(&self, node: &str, peer: &str, trusted: bool) -> bool;
 }
 
 /// [`NodeBook`] over `broker::node_identity` and the run history's
@@ -1487,8 +1491,8 @@ impl NodeBook for HistoryNodeBook {
         self.local_id.clone()
     }
 
-    fn bind(&self, node: &str, peer: &str) -> bool {
-        crate::broker::history::bind_node_peer(node, peer).unwrap_or_else(|e| {
+    fn bind(&self, node: &str, peer: &str, trusted: bool) -> bool {
+        crate::broker::history::bind_node_peer(node, peer, trusted).unwrap_or_else(|e| {
             tracing::warn!("node binding of {node}: {e}");
             false
         })
@@ -1788,6 +1792,7 @@ impl AdapterInner {
                 rank,
                 view,
                 placement,
+                trusted: trust.level() >= crate::p2p::node::ADVERT_TRUST.level(),
             });
         }
         if let Some(estimator) = self.estimator.clone() {
@@ -1962,11 +1967,15 @@ async fn run_dispatch(
                         candidate.view.label
                     );
                     inner.note_holds(&candidate.id, input_id);
-                    let (placement, peer) = (candidate.placement.clone(), candidate.id.clone());
+                    let (placement, peer, trusted) = (
+                        candidate.placement.clone(),
+                        candidate.id.clone(),
+                        candidate.trusted,
+                    );
                     let book = inner.node_book.clone();
                     let placement = tokio::task::spawn_blocking(move || {
                         bound(placement, &peer, |node, peer| {
-                            book.is_some_and(|book| book.bind(node, peer))
+                            book.is_some_and(|book| book.bind(node, peer, trusted))
                         })
                     })
                     .await
