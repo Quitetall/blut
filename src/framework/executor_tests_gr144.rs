@@ -112,8 +112,14 @@ impl HostProbe for ScriptedProbe {
             .map(|(_, script)| *script)
             .expect("a scripted host");
         match script {
-            Script::Admit => Ok(ProbeVerdict::Admit { grant: None }),
-            Script::HoldFor(n) if asked > n => Ok(ProbeVerdict::Admit { grant: None }),
+            Script::Admit => Ok(ProbeVerdict::Admit {
+                grant: None,
+                running: None,
+            }),
+            Script::HoldFor(n) if asked > n => Ok(ProbeVerdict::Admit {
+                grant: None,
+                running: None,
+            }),
             Script::Hold | Script::HoldFor(_) => Ok(ProbeVerdict::Hold {
                 hold: vec![ram_hold().with_current(asked as f64)],
             }),
@@ -378,6 +384,79 @@ async fn auto_with_history_and_a_busy_host_here_asks_every_host() {
         decide_ranked(&held, false, &r).await,
         Decision::Placed(Placement::Local, None)
     );
+}
+
+/// Two simulated machines, this host and SSH host `a`, each counting the
+/// nodes its admission runs, as its ledger would: a node placed on one runs
+/// there until the test ends.
+#[derive(Default)]
+struct Running {
+    here: AtomicUsize,
+    there: AtomicUsize,
+}
+
+struct CountingLocal<'a>(&'a Running);
+
+#[async_trait]
+impl LocalProbe for CountingLocal<'_> {
+    async fn admits_now(&self) -> bool {
+        true
+    }
+
+    async fn running(&self) -> Option<u32> {
+        Some(self.0.here.load(Ordering::SeqCst) as u32)
+    }
+}
+
+struct CountingHost<'a>(&'a Running);
+
+#[async_trait]
+impl HostProbe for CountingHost<'_> {
+    async fn probe(
+        &self,
+        _target: &SshTarget,
+        _request: &ProbeRequest,
+    ) -> Result<ProbeVerdict, RemoteExecError> {
+        Ok(ProbeVerdict::Admit {
+            grant: None,
+            running: Some(self.0.there.load(Ordering::SeqCst) as u32),
+        })
+    }
+}
+
+#[tokio::test]
+async fn auto_spreads_concurrent_work_over_equal_hosts() {
+    // This host and `a` finish the workload in the same time and both admit
+    // every node: concurrent nodes alternate between them instead of all
+    // landing here (PT-PLACE headroom).
+    let probe = ScriptedProbe::new(&[("a", Script::Admit)]);
+    let r = ranking(&probe, &[("here", 10_000), ("a", 10_000)]);
+    let running = Running::default();
+    let mut placed = Vec::new();
+    for _ in 0..4 {
+        let decision = crate::broker::placement::place_ranked(
+            &NodeLaunch::Auto,
+            &ResourceNeeds::new().with_cpu_millis(1000),
+            QueueClass::Ci,
+            &probe.hosts(),
+            &CountingHost(&running),
+            Some(&CountingLocal(&running) as &dyn LocalProbe),
+            Some(&r),
+        )
+        .await;
+        match decision {
+            Decision::Placed(Placement::Local, _) => {
+                running.here.fetch_add(1, Ordering::SeqCst);
+                placed.push("here");
+            }
+            Decision::Placed(Placement::Ssh(_), _) => {
+                running.there.fetch_add(1, Ordering::SeqCst);
+                placed.push("a");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(placed, ["here", "a", "here", "a"]);
 }
 
 #[tokio::test]

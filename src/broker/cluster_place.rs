@@ -44,10 +44,13 @@
 //!
 //! **Ties.** Every node whose finish is within [`Policy::tie_tolerance`] of
 //! the earliest counts as tied. Among those, a node that holds the input
-//! wins (locality), then the one with the fewest of this submitter's tasks in
-//! flight, then the earlier finish, then the one with more cores to spare
-//! under its profile (an owner at a capped machine is left alone when an
-//! idle one does as well), then the caller's order.
+//! wins (locality, when the input has a known size), then the one with the
+//! fewest of this submitter's tasks in flight, then the earlier finish,
+//! then the one with more cores to spare under its profile (an owner at a
+//! capped machine is left alone when an idle one does as well), then the
+//! caller's order. `launch = "auto"` over SSH hosts counts the nodes each
+//! machine's admission runs now as its tasks in flight
+//! (`broker::placement`).
 //!
 //! **Fair share across the cluster.** A node's running tasks, from every
 //! submitter, count against its slots and headroom, so a submitter does not
@@ -565,13 +568,17 @@ pub(crate) fn choose(work: &Work, nodes: &[NodeView], policy: &Policy) -> Choice
         };
     };
     let bound = earliest as f64 * (1.0 + policy.tie_tolerance.max(0.0));
+    // Locality breaks ties only for an input of known size: `launch =
+    // "auto"` over SSH hosts sizes none, and there the submitter's holding
+    // it must not win every tie (fair share spreads the work).
+    let sized = work.input_bytes > 0;
     let winner = scored
         .iter()
         .enumerate()
         .filter(|(_, (_, s))| s.finish_ms as f64 <= bound)
         .min_by_key(|(_, (i, s))| {
             (
-                !s.holds_input,
+                sized && !s.holds_input,
                 s.in_flight,
                 s.finish_ms,
                 std::cmp::Reverse(s.spare_millicores.unwrap_or(0)),
@@ -581,7 +588,7 @@ pub(crate) fn choose(work: &Work, nodes: &[NodeView], policy: &Policy) -> Choice
         .map(|(pos, _)| pos)
         .unwrap_or(0);
     let (_, best) = scored.remove(winner);
-    let why = explain(&best, scored.iter().map(|(_, s)| s), earliest, bound);
+    let why = explain(&best, scored.iter().map(|(_, s)| s), earliest, bound, sized);
     let mut ranked = vec![best];
     ranked.extend(scored.into_iter().map(|(_, s)| s));
     Choice {
@@ -598,6 +605,7 @@ fn explain<'a>(
     others: impl Iterator<Item = &'a Scored>,
     earliest: u64,
     bound: f64,
+    sized: bool,
 ) -> String {
     let others: Vec<&Scored> = others.collect();
     let Some(next) = others.first() else {
@@ -627,7 +635,7 @@ fn explain<'a>(
         fmt_ms(best.finish_ms),
         fmt_ms(earliest)
     );
-    if best.holds_input && tied.iter().any(|s| !s.holds_input) {
+    if sized && best.holds_input && tied.iter().any(|s| !s.holds_input) {
         format!("{tie}; it already holds the input (locality)")
     } else if tied.iter().any(|s| s.in_flight > best.in_flight) {
         format!("{tie}; fewer of this submitter's tasks in flight there (fair share)")

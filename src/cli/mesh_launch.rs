@@ -354,7 +354,10 @@ mod with_p2p {
         ));
         let adapter = MeshExecutionAdapter::new(node.clone(), objects, keypair, policy)
             .with_peer_wait(cfg.peer_wait)
-            .with_estimator(estimator);
+            .with_estimator(estimator)
+            .with_node_book(Arc::new(crate::p2p::mesh_exec::HistoryNodeBook::read(
+                crate::cli::p2p::p2p_cli::default_registry_path().ok(),
+            )));
         let session = Arc::new(MeshSession { node, adapter });
         *ACTIVE.lock().unwrap_or_else(|p| p.into_inner()) = Some(session.clone());
         Ok(MeshGuard { session })

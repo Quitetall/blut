@@ -4955,6 +4955,15 @@ struct MockExecutionHandle {
     snapshot: crate::framework::execution::ExecutionSnapshot,
 }
 
+/// Where [`MockExecutionAdapter`] says it ran a stage: a mesh peer whose
+/// advert names its host and node identity.
+#[cfg(feature = "p2p")]
+fn mock_placement() -> crate::framework::execution::ExecutionPlacement {
+    crate::framework::execution::ExecutionPlacement::new("p2p")
+        .with_host("desk")
+        .with_node("node-desk")
+}
+
 #[cfg(feature = "p2p")]
 #[async_trait]
 impl crate::framework::execution::ExecutionHandle for MockExecutionHandle {
@@ -4969,6 +4978,10 @@ impl crate::framework::execution::ExecutionHandle for MockExecutionHandle {
 
     async fn cancel(&self) -> Result<(), crate::framework::execution::ExecutionFailure> {
         Ok(())
+    }
+
+    fn placement(&self) -> Option<crate::framework::execution::ExecutionPlacement> {
+        Some(mock_placement())
     }
 }
 
@@ -5046,7 +5059,7 @@ impl crate::framework::execution::ExecutionAdapter for MockExecutionAdapter {
 #[tokio::test]
 async fn canonical_execution_adapter_returns_validated_artifact_through_run_node() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let (_td, base) = fresh_ctx();
+    let (td, base) = fresh_ctx();
     let base = base.with_resource_limit(Resource::Cpu, 1);
     let held_local_cpu = base
         .resources
@@ -5084,6 +5097,18 @@ async fn canonical_execution_adapter_returns_validated_artifact_through_run_node
         "remote artifact must survive common promotion"
     );
     assert_eq!(submit_count.load(Ordering::SeqCst), 1);
+    // Where the adapter placed it reaches the status log with the peer's
+    // node identity, so the history attributes the run to it (PT-EST).
+    let body = std::fs::read_to_string(td.path().join("status.jsonl")).unwrap();
+    let placed: Vec<serde_json::Value> = body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["kind"] == "stage_placed")
+        .collect();
+    assert_eq!(placed.len(), 1, "{body}");
+    assert_eq!(placed[0]["target"], "p2p", "{body}");
+    assert_eq!(placed[0]["host"], "desk", "{body}");
+    assert_eq!(placed[0]["node"], "node-desk", "{body}");
 }
 
 #[cfg(feature = "p2p")]

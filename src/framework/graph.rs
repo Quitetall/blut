@@ -240,6 +240,8 @@ pub(crate) struct NodeObservation {
     pub holds: Vec<blut_types::admission::HoldReason>,
     /// Host from the last `stage_placed`.
     pub host: Option<String>,
+    /// Node identity from the last `stage_placed` that names one.
+    pub node: Option<String>,
     /// Write time (`at_ms`) of the last `stage_begin`.
     pub begin_at_ms: Option<u64>,
     /// Write time of the last `stage_admitted`.
@@ -362,6 +364,9 @@ fn fold_status(lines: &[String], n_nodes: usize) -> Vec<NodeObservation> {
             "stage_placed" => {
                 if let Some(host) = ev.get("host").and_then(Value::as_str) {
                     o.host = Some(host.to_string());
+                }
+                if let Some(node) = ev.get("node").and_then(Value::as_str) {
+                    o.node = Some(node.to_string());
                 }
             }
             "stage_blocked" => {
@@ -627,6 +632,7 @@ mod tests {
                 stage_name: "c".into(),
                 target: "ssh".into(),
                 host: Some("worker-1".into()),
+                node: None,
             },
             8,
         );

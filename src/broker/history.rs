@@ -25,7 +25,9 @@
 //!
 //! Per node (P8, docs/PARTICIPATION.md): a sample of a node that ran here
 //! records this machine's identity (`broker::node_identity`) in `node`; a
-//! node placed on another host keeps only its `host`. A key with a node
+//! node placed on a mesh peer records the peer's identity from the
+//! `stage_placed` line (its advert names it); a node placed on another host
+//! without one keeps only its `host`. A key with a node
 //! ([`EstimateKey::with_node`]) estimates from that node's own samples, and
 //! when it has too few, from every node's samples scaled by the calibrated
 //! speeds in [`SPEEDS_FILE`] (`blut node calibrate`). Samples written before
@@ -62,6 +64,8 @@ pub const SPEEDS_FILE: &str = "speeds.json";
 const SPEEDS_SCHEMA: &str = "blut.node-speeds/v1";
 /// The lock every writer of the history takes.
 const LOCK_FILE: &str = "durations.lock";
+/// Which mesh peer each node identity is bound to ([`bind_node_peer`]).
+pub const NODE_PEERS_FILE: &str = "node_peers.json";
 /// Done samples an estimate uses: the most recent ones of its key.
 pub const WINDOW: usize = 50;
 /// [`estimate_node`] ingests at most this often per process.
@@ -637,6 +641,84 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
     })
 }
 
+/// Bind node identity `node` to the authenticated mesh peer `peer` (its
+/// full peer id), or check the binding: `true` when `node` is now bound to
+/// `peer`, `false` when another peer holds it. The first peer that runs a
+/// stage under a node identity keeps it, so a second peer naming the same
+/// identity cannot write samples under it (PT-EST). Bindings live in
+/// [`NODE_PEERS_FILE`] beside the samples, under the history lock.
+///
+/// Only a peer this machine's registry trusts at `ADVERT_TRUST` or more
+/// (`trusted_now`) creates a binding; an untrusted peer gets `false` and no
+/// binding, so it cannot squat an honest node's identity. A binding is
+/// dropped with its peer ([`unbind_peer`]: `blut p2p peers remove`, or
+/// lowering its trust below `registered`), after which another trusted
+/// peer, such as the same machine under a rotated key, can take the node.
+///
+/// `trusted_now` answers from the peer registry on disk and is asked while
+/// the history lock is held, after any earlier binding change: a process
+/// that loaded the registry before the peer was lowered or removed (whose
+/// `unbind_peer` ran under the same lock) cannot bind it again.
+pub fn bind_node_peer(node: &str, peer: &str, trusted_now: &dyn Fn() -> bool) -> Result<bool> {
+    bind_node_peer_in(&history_dir()?, node, peer, trusted_now)
+}
+
+/// Drop every node binding held by `peer` (full peer id); how many.
+pub fn unbind_peer(peer: &str) -> Result<usize> {
+    unbind_peer_in(&history_dir()?, peer)
+}
+
+fn read_bindings(path: &Path) -> Result<BTreeMap<String, String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| TrainError::other(format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(source) => Err(TrainError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn write_bindings(path: &Path, bindings: &BTreeMap<String, String>) -> Result<()> {
+    let body = serde_json::to_vec_pretty(bindings)
+        .map_err(|e| TrainError::other(format!("serialize {NODE_PEERS_FILE}: {e}")))?;
+    write_atomic(path, &body)
+}
+
+pub(crate) fn unbind_peer_in(dir: &Path, peer: &str) -> Result<usize> {
+    let _lock = lock(dir)?;
+    let path = dir.join(NODE_PEERS_FILE);
+    let mut bindings = read_bindings(&path)?;
+    let before = bindings.len();
+    bindings.retain(|_, holder| holder != peer);
+    let dropped = before - bindings.len();
+    if dropped > 0 {
+        write_bindings(&path, &bindings)?;
+    }
+    Ok(dropped)
+}
+
+pub(crate) fn bind_node_peer_in(
+    dir: &Path,
+    node: &str,
+    peer: &str,
+    trusted_now: &dyn Fn() -> bool,
+) -> Result<bool> {
+    let _lock = lock(dir)?;
+    if !trusted_now() {
+        return Ok(false);
+    }
+    let path = dir.join(NODE_PEERS_FILE);
+    let mut bindings = read_bindings(&path)?;
+    if let Some(holder) = bindings.get(node) {
+        return Ok(holder == peer);
+    }
+    bindings.insert(node.to_string(), peer.to_string());
+    write_bindings(&path, &bindings)?;
+    Ok(true)
+}
+
 /// What makes a sample unique: a node of a job ends once per attempt.
 #[derive(Debug, PartialEq, Eq, Hash, Deserialize)]
 struct SampleKey {
@@ -863,7 +945,11 @@ fn job_samples(
         if let Some(host) = seen.host.as_ref().or(launch.host.as_ref()) {
             sample = sample.with_host(host);
         }
-        if seen.host.is_none()
+        // A placement that names the node (a mesh peer's advert) is that
+        // node's run; one on another host without it keeps only the host.
+        if let Some(node) = &seen.node {
+            sample = sample.with_node(node);
+        } else if seen.host.is_none()
             && let Some(node) = local_node
         {
             sample = sample.with_node(node);
@@ -1301,6 +1387,101 @@ mod tests {
         let mine = detail(&samples, "host-me", &ctx);
         assert_eq!(mine.basis, Some(EstimateBasis::Node));
         assert_eq!(mine.estimate, Estimate::known(3, 1, 1, None));
+    }
+
+    /// A one-node done job whose status log carries `placed`, a
+    /// `stage_placed` line (or none).
+    fn placed_job(placed: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = serde_json::json!({
+            "name": "run",
+            "nodes": [{"idx": 0, "stage_name": "fit", "args_summary": "", "label": "fit"}],
+            "edges": [],
+        });
+        std::fs::write(dir.path().join("plan.json"), plan.to_string()).unwrap();
+        let mut lines = vec![line("stage_begin", 0, r#","at_ms":1000"#)];
+        lines.extend(placed.map(|extra| line("stage_placed", 0, extra)));
+        lines.push(line("stage_end", 0, r#","at_ms":4000"#));
+        std::fs::write(dir.path().join("status.jsonl"), lines.join("\n") + "\n").unwrap();
+        dir
+    }
+
+    /// A stage a mesh peer ran is that peer's sample (PT-EST learns per node
+    /// from remote runs); an SSH placement without a node keeps its host; a
+    /// local run and a `stage_placed` from before the node field keep
+    /// working as before.
+    #[test]
+    fn a_placement_that_names_the_node_attributes_the_sample_to_it() {
+        let one = |placed: Option<&str>| {
+            let job = placed_job(placed);
+            let mut samples = job_samples(job.path(), "j", Some("node-local")).unwrap();
+            assert_eq!(samples.len(), 1);
+            samples.remove(0)
+        };
+        let mesh = one(Some(r#","target":"p2p","host":"desk","node":"node-desk""#));
+        assert_eq!(mesh.node.as_deref(), Some("node-desk"), "{mesh:?}");
+        assert_eq!(mesh.host.as_deref(), Some("desk"));
+        assert_eq!(mesh.elapsed_ms, 3000);
+        let ctx = NodeContext::new().with_local("node-local", "box");
+        assert_eq!(ctx.origin(&mesh), Some("node-desk"));
+
+        let ssh = one(Some(r#","target":"ssh","host":"worker-7""#));
+        assert_eq!(ssh.node, None, "an old-style placement names no node");
+        assert_eq!(ctx.origin(&ssh), Some("worker-7"));
+
+        let local = one(None);
+        assert_eq!(local.node.as_deref(), Some("node-local"));
+    }
+
+    /// A node identity belongs to the first peer that ran a stage under
+    /// it; a second peer naming it is refused, and the binding outlives the
+    /// process (it is on disk).
+    #[test]
+    fn a_node_identity_stays_with_the_first_peer_that_claimed_it() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "peer-a", &|| true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "peer-a", &|| true).unwrap());
+        assert!(
+            !bind_node_peer_in(dir.path(), "node-desk", "peer-b", &|| true).unwrap(),
+            "a second peer cannot claim node-desk"
+        );
+        assert!(bind_node_peer_in(dir.path(), "node-lab", "peer-b", &|| true).unwrap());
+        let file = std::fs::read_to_string(dir.path().join(NODE_PEERS_FILE)).unwrap();
+        assert!(
+            file.contains("peer-a") && file.contains("node-lab"),
+            "{file}"
+        );
+    }
+
+    /// A peer the registry does not trust creates no binding, so it cannot
+    /// squat an honest node's identity before that node runs anything.
+    #[test]
+    fn an_untrusted_peer_cannot_create_a_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!bind_node_peer_in(dir.path(), "node-desk", "squatter", &|| false).unwrap());
+        assert!(
+            bind_node_peer_in(dir.path(), "node-desk", "honest", &|| true).unwrap(),
+            "the honest, trusted peer still binds its node"
+        );
+        assert!(!bind_node_peer_in(dir.path(), "node-desk", "squatter", &|| false).unwrap());
+    }
+
+    /// Dropping a peer's bindings (its key rotated, or it was removed) lets
+    /// another trusted peer take the node.
+    #[test]
+    fn after_unbinding_another_trusted_peer_can_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "old-key", &|| true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-lab", "old-key", &|| true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-gpu", "other", &|| true).unwrap());
+        assert!(!bind_node_peer_in(dir.path(), "node-desk", "new-key", &|| true).unwrap());
+        assert_eq!(unbind_peer_in(dir.path(), "old-key").unwrap(), 2);
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "new-key", &|| true).unwrap());
+        assert!(
+            !bind_node_peer_in(dir.path(), "node-gpu", "new-key", &|| true).unwrap(),
+            "other peers' bindings stay"
+        );
+        assert_eq!(unbind_peer_in(dir.path(), "nobody").unwrap(), 0);
     }
 
     #[test]

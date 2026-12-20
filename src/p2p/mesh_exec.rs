@@ -105,7 +105,7 @@ use crate::framework::cookbook::Catalog;
 use crate::framework::execution::{
     Assignment, EXECUTION_PROTOCOL_VERSION, ExecutionAdapter, ExecutionArtifact, ExecutionFailure,
     ExecutionFailureKind, ExecutionHandle, ExecutionLifecycle, ExecutionMode, ExecutionPhase,
-    ExecutionRequest, ExecutionSnapshot, ExecutionTerminal,
+    ExecutionPlacement, ExecutionRequest, ExecutionSnapshot, ExecutionTerminal,
 };
 use crate::framework::object_store::ObjectKey;
 use crate::framework::stage::{StageContext, StageDyn};
@@ -1253,6 +1253,9 @@ struct AdapterInner {
     /// Each node's duration estimate of a stage (PT-PLACE); `None` leaves
     /// only speeds and adverts to the placement.
     estimator: Option<Arc<dyn RunEstimator>>,
+    /// This machine's node identity and the node-to-peer bindings, for
+    /// attributing a peer's runs to its node; without it no run names one.
+    node_book: Option<Arc<dyn NodeBook>>,
     place_policy: cluster_place::Policy,
 }
 
@@ -1289,6 +1292,12 @@ struct Candidate {
     /// The peer as cluster placement sees it, without this submitter's
     /// counts, which [`AdapterInner::reserve_best`] fills in.
     view: NodeView,
+    /// Where the stage runs when this peer takes it: the host and node
+    /// identity its advert names, for the submitter's history (PT-EST).
+    placement: ExecutionPlacement,
+    /// This machine's registry trusts the peer at `ADVERT_TRUST` or more,
+    /// so it may bind a node identity.
+    trusted: bool,
 }
 
 impl MeshExecutionAdapter {
@@ -1315,6 +1324,7 @@ impl MeshExecutionAdapter {
                 generation: AtomicU64::new(0),
                 peers: parking_lot::Mutex::new(HashMap::new()),
                 estimator: None,
+                node_book: None,
                 place_policy: cluster_place::Policy::default(),
             }),
         }
@@ -1338,6 +1348,15 @@ impl MeshExecutionAdapter {
     /// Configure before the adapter is shared.
     pub(crate) fn with_estimator(mut self, estimator: Arc<dyn RunEstimator>) -> Self {
         self.inner_mut().estimator = Some(estimator);
+        self
+    }
+
+    /// Attribute each stage a peer runs to the peer's node identity through
+    /// `book` (PT-EST): this machine's identity is never accepted from a
+    /// peer, and a node bound to one peer is never accepted from another.
+    /// Configure before the adapter is shared.
+    pub(crate) fn with_node_book(mut self, book: Arc<dyn NodeBook>) -> Self {
+        self.inner_mut().node_book = Some(book);
         self
     }
 
@@ -1382,16 +1401,19 @@ impl ExecutionAdapter for MeshExecutionAdapter {
         }
         let lifecycle = ExecutionLifecycle::new(ExecutionMode::P2p);
         let cancel = CancellationToken::new();
+        let placement = Arc::new(parking_lot::Mutex::new(None));
         let task = tokio::spawn(run_dispatch(
             self.inner.clone(),
             request,
             lifecycle.clone(),
             cancel.clone(),
+            placement.clone(),
         ));
         Ok(Box::new(MeshHandle {
             lifecycle,
             cancel,
             task,
+            placement,
         }))
     }
 }
@@ -1400,6 +1422,8 @@ struct MeshHandle {
     lifecycle: ExecutionLifecycle,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+    /// The peer that took the stage, once one did.
+    placement: Arc<parking_lot::Mutex<Option<ExecutionPlacement>>>,
 }
 
 impl Drop for MeshHandle {
@@ -1416,6 +1440,10 @@ impl ExecutionHandle for MeshHandle {
         Ok(self.lifecycle.snapshot())
     }
 
+    fn placement(&self) -> Option<ExecutionPlacement> {
+        self.placement.lock().clone()
+    }
+
     async fn cancel(&self) -> Result<(), ExecutionFailure> {
         self.cancel.cancel();
         // Give the dispatch task the chance to put the cancel on the wire.
@@ -1430,6 +1458,127 @@ impl ExecutionHandle for MeshHandle {
             },
         );
         Ok(())
+    }
+}
+
+/// This machine's node identity and which peer holds each node identity,
+/// as the mesh adapter needs them to attribute a peer's runs.
+pub(crate) trait NodeBook: Send + Sync {
+    /// This machine's node identity.
+    fn local_id(&self) -> Option<String>;
+    /// Bind `node` to peer `peer` (full peer id), or check the binding:
+    /// `false` when another peer holds it, or when `trusted` is false
+    /// (the registry trusts the peer below `ADVERT_TRUST`).
+    fn bind(&self, node: &str, peer: &str, trusted: bool) -> bool;
+}
+
+/// [`NodeBook`] over `broker::node_identity` and the run history's
+/// bindings (`history::bind_node_peer`).
+pub(crate) struct HistoryNodeBook {
+    local_id: Option<String>,
+    /// The history directory; `None` is the default one.
+    history: Option<std::path::PathBuf>,
+    /// The peer registry on disk, read again for each new binding.
+    registry: Option<std::path::PathBuf>,
+}
+
+impl HistoryNodeBook {
+    /// This machine's identity, the default history, and the peer
+    /// registry at `registry`.
+    pub(crate) fn read(registry: Option<std::path::PathBuf>) -> Self {
+        Self {
+            local_id: crate::broker::node_identity::local_id(),
+            history: None,
+            registry,
+        }
+    }
+}
+
+/// Whether the registry at `path`, read now, trusts `peer` (full peer id)
+/// at [`ADVERT_TRUST`](crate::p2p::node::ADVERT_TRUST) or more.
+fn registry_trusts(path: Option<&std::path::Path>, peer: &str) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    match crate::p2p::registry::PeerRegistry::load(path) {
+        Ok(registry) => registry.list().iter().any(|p| {
+            p.id.to_string() == peer && p.trust.level() >= crate::p2p::node::ADVERT_TRUST.level()
+        }),
+        Err(e) => {
+            tracing::warn!("node binding: peer registry: {e}");
+            false
+        }
+    }
+}
+
+impl NodeBook for HistoryNodeBook {
+    fn local_id(&self) -> Option<String> {
+        self.local_id.clone()
+    }
+
+    fn bind(&self, node: &str, peer: &str, trusted: bool) -> bool {
+        // The snapshot from this process's start and the registry on disk,
+        // read under the history lock, must both trust the peer.
+        let registry = self.registry.as_deref();
+        let trusted_now = || trusted && registry_trusts(registry, peer);
+        let bound = match &self.history {
+            Some(dir) => crate::broker::history::bind_node_peer_in(dir, node, peer, &trusted_now),
+            None => crate::broker::history::bind_node_peer(node, peer, &trusted_now),
+        };
+        bound.unwrap_or_else(|e| {
+            tracing::warn!("node binding of {node}: {e}");
+            false
+        })
+    }
+}
+
+/// Where a stage runs when peer `id` takes it: target `p2p`. Its advert's
+/// host and node identity count only when the advert is the peer's own
+/// (its `peer_id` is the authenticated `id` of the connection) and the node
+/// is not `local_node`, this machine's identity; otherwise the host is the
+/// peer's short id and no node is named, so the run is never counted as
+/// this machine's or as another node's. [`bound`] then checks that no other
+/// peer holds the node.
+fn placement_of(
+    id: &PeerId,
+    advert: Option<&crate::p2p::cluster::NodeAdvert>,
+    local_node: Option<&str>,
+) -> ExecutionPlacement {
+    let own = advert.filter(|a| !a.withheld && a.peer_id == id.to_string());
+    let node = own
+        .map(|a| a.node.as_str())
+        .filter(|n| !n.is_empty() && Some(*n) != local_node);
+    match (own, node) {
+        (Some(advert), Some(node)) => {
+            let host = Some(advert.host.as_str())
+                .filter(|h| !h.is_empty())
+                .map_or_else(|| id.short(), str::to_string);
+            ExecutionPlacement::new("p2p")
+                .with_host(host)
+                .with_node(node)
+        }
+        _ => anonymous(id),
+    }
+}
+
+/// The placement of peer `id` when nothing it says about itself counts: its
+/// short id as the host, and no node.
+fn anonymous(id: &PeerId) -> ExecutionPlacement {
+    ExecutionPlacement::new("p2p").with_host(id.short())
+}
+
+/// `placement` once `bind` (the history's node binding,
+/// `history::bind_node_peer`) agrees that its node belongs to peer `id`;
+/// otherwise the placement of a peer that names no node.
+fn bound(
+    placement: ExecutionPlacement,
+    id: &PeerId,
+    bind: impl FnOnce(&str, &str) -> bool,
+) -> ExecutionPlacement {
+    match placement.node.as_deref() {
+        Some(node) if bind(node, &id.to_string()) => placement,
+        Some(_) => anonymous(id),
+        None => placement,
     }
 }
 
@@ -1666,6 +1815,8 @@ impl AdapterInner {
                 continue;
             }
             let rank = (in_flight, dispatched, -((reputation * 1_000_000.0) as i64));
+            let local_node = self.node_book.as_ref().and_then(|b| b.local_id());
+            let placement = placement_of(&id, advert.as_ref(), local_node.as_deref());
             out.push(Candidate {
                 id,
                 conn,
@@ -1673,6 +1824,8 @@ impl AdapterInner {
                 hello,
                 rank,
                 view,
+                placement,
+                trusted: trust.level() >= crate::p2p::node::ADVERT_TRUST.level(),
             });
         }
         if let Some(estimator) = self.estimator.clone() {
@@ -1750,6 +1903,7 @@ async fn run_dispatch(
     mut request: ExecutionRequest,
     lifecycle: ExecutionLifecycle,
     cancel: CancellationToken,
+    placed: Arc<parking_lot::Mutex<Option<ExecutionPlacement>>>,
 ) {
     let finish_failed = |failure: ExecutionFailure| {
         let _ = lifecycle.finish(None, ExecutionTerminal::Failed { failure });
@@ -1846,6 +2000,20 @@ async fn run_dispatch(
                         candidate.view.label
                     );
                     inner.note_holds(&candidate.id, input_id);
+                    let (placement, peer, trusted) = (
+                        candidate.placement.clone(),
+                        candidate.id.clone(),
+                        candidate.trusted,
+                    );
+                    let book = inner.node_book.clone();
+                    let placement = tokio::task::spawn_blocking(move || {
+                        bound(placement, &peer, |node, peer| {
+                            book.is_some_and(|book| book.bind(node, peer, trusted))
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|_| ExecutionPlacement::new("p2p"));
+                    *placed.lock() = Some(placement);
                     accepted = Some((candidate, send, recv));
                     break;
                 }
@@ -2830,6 +2998,136 @@ mod tests {
         let mut a = WorkerAdmission::new();
         a.set_class(class);
         a
+    }
+
+    /// A peer that takes a stage is named by its advert's host and node
+    /// identity; without an advert, or with a withheld one, by its short
+    /// peer id and no node (PT-EST attributes the run to it, never to the
+    /// submitter).
+    #[test]
+    fn a_placement_names_the_peers_host_and_node() {
+        let id = PeerId::from_pubkey(&KeyPair::generate().verifying);
+        let advert = crate::p2p::cluster::NodeAdvert {
+            node: "node-desk".into(),
+            host: "desk".into(),
+            peer_id: id.to_string(),
+            ..Default::default()
+        };
+        let p = placement_of(&id, Some(&advert), Some("node-me"));
+        assert_eq!(p.target, "p2p");
+        assert_eq!(p.host.as_deref(), Some("desk"));
+        assert_eq!(p.node.as_deref(), Some("node-desk"));
+        let bare = placement_of(&id, None, Some("node-me"));
+        assert_eq!(bare.host, Some(id.short()));
+        assert_eq!(bare.node, None);
+        let withheld = crate::p2p::cluster::NodeAdvert {
+            withheld: true,
+            ..advert
+        };
+        assert_eq!(placement_of(&id, Some(&withheld), Some("node-me")), bare);
+    }
+
+    /// An advert relayed or forged for another peer id names no node: only
+    /// the authenticated peer's own advert counts.
+    #[test]
+    fn a_spoofed_peer_id_names_no_node() {
+        let id = PeerId::from_pubkey(&KeyPair::generate().verifying);
+        let other = PeerId::from_pubkey(&KeyPair::generate().verifying);
+        let spoofed = crate::p2p::cluster::NodeAdvert {
+            node: "node-desk".into(),
+            host: "desk".into(),
+            peer_id: other.to_string(),
+            ..Default::default()
+        };
+        let p = placement_of(&id, Some(&spoofed), Some("node-me"));
+        assert_eq!(p.node, None, "{p:?}");
+        assert_eq!(
+            p.host,
+            Some(id.short()),
+            "the advert's host is not trusted either"
+        );
+    }
+
+    /// A peer naming this machine's own identity names no node: its runs
+    /// never count as this machine's.
+    #[test]
+    fn a_peer_cannot_claim_this_machines_node() {
+        let id = PeerId::from_pubkey(&KeyPair::generate().verifying);
+        let me = crate::p2p::cluster::NodeAdvert {
+            node: "node-me".into(),
+            host: "desk".into(),
+            peer_id: id.to_string(),
+            ..Default::default()
+        };
+        let p = placement_of(&id, Some(&me), Some("node-me"));
+        assert_eq!(p.node, None, "{p:?}");
+        assert_eq!(p.host, Some(id.short()));
+    }
+
+    /// A node identity bound to one peer is refused from a second: the
+    /// placement names no node and only the peer's short id.
+    #[test]
+    fn a_node_claimed_by_a_second_peer_is_refused() {
+        let first = PeerId::from_pubkey(&KeyPair::generate().verifying);
+        let second = PeerId::from_pubkey(&KeyPair::generate().verifying);
+        let book = std::sync::Mutex::new(std::collections::HashMap::<String, String>::new());
+        let bind = |node: &str, peer: &str| {
+            let mut book = book.lock().unwrap();
+            book.entry(node.to_string())
+                .or_insert_with(|| peer.to_string())
+                == peer
+        };
+        let claim = |id: &PeerId| {
+            let advert = crate::p2p::cluster::NodeAdvert {
+                node: "node-desk".into(),
+                host: "desk".into(),
+                peer_id: id.to_string(),
+                ..Default::default()
+            };
+            bound(placement_of(id, Some(&advert), Some("node-me")), id, bind)
+        };
+        assert_eq!(claim(&first).node.as_deref(), Some("node-desk"));
+        let p = claim(&second);
+        assert_eq!(p.node, None, "{p:?}");
+        assert_eq!(p.host, Some(second.short()));
+        assert_eq!(claim(&first).node.as_deref(), Some("node-desk"));
+        // Without a node book (no binding possible) no node is named.
+        let p = bound(claim(&first), &first, |_, _| false);
+        assert_eq!(p.node, None);
+    }
+
+    /// A binder that saw the peer trusted (its registry snapshot from
+    /// startup) cannot bind after the peer is lowered on disk: the registry
+    /// is read again under the history lock.
+    #[test]
+    fn a_stale_trust_snapshot_cannot_bind_after_the_peer_is_lowered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.json");
+        let key = KeyPair::generate();
+        let peer = PeerId::from_pubkey(&key.verifying).to_string();
+        let mut registry = PeerRegistry::load(&path).unwrap();
+        registry.upsert(PeerInfo::new(
+            key.verifying,
+            key.x25519_public,
+            TrustLevel::Registered,
+            PeerCapabilities::default(),
+        ));
+        registry.save().unwrap();
+        let book = HistoryNodeBook {
+            local_id: None,
+            history: Some(dir.path().to_path_buf()),
+            registry: Some(path.clone()),
+        };
+        assert!(book.bind("node-desk", &peer, true));
+        // The owner lowers the peer and drops its bindings.
+        let mut registry = PeerRegistry::load(&path).unwrap();
+        registry.set_trust(&PeerId::from_pubkey(&key.verifying), TrustLevel::Anonymous);
+        registry.save().unwrap();
+        crate::broker::history::unbind_peer_in(dir.path(), &peer).unwrap();
+        assert!(
+            !book.bind("node-desk", &peer, true),
+            "the snapshot said trusted, the registry on disk does not"
+        );
     }
 
     /// A remote submitter's `interactive` never runs as interactive, on any

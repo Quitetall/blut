@@ -121,7 +121,7 @@ pub(crate) async fn run(_reg: &crate::framework::Catalog, args: HostsArgs) -> an
         .await;
         for (row, verdict) in rows.iter_mut().zip(verdicts) {
             row.probe = Some(match verdict {
-                Ok(ProbeVerdict::Admit { grant }) => ProbeRow::Admit { grant },
+                Ok(ProbeVerdict::Admit { grant, .. }) => ProbeRow::Admit { grant },
                 Ok(ProbeVerdict::Hold { hold }) => ProbeRow::Hold { hold },
                 Ok(ProbeVerdict::Refuse { message }) => ProbeRow::Refuse { message },
                 Err(error) => ProbeRow::Error {

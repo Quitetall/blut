@@ -227,6 +227,11 @@ pub(crate) enum ProbeVerdict {
         /// What it would grant, when it says.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         grant: Option<NodeResources>,
+        /// How many nodes its admission runs now (live leases of its
+        /// ledger), for `launch = "auto"`'s ranking; absent from a host
+        /// without a ledger and from older hosts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        running: Option<u32>,
     },
     /// The host would hold the node, for these reasons.
     Hold {
@@ -506,7 +511,10 @@ mod tests {
         assert_eq!(empty.class, QueueClass::default());
 
         for verdict in [
-            ProbeVerdict::Admit { grant: None },
+            ProbeVerdict::Admit {
+                grant: None,
+                running: None,
+            },
             ProbeVerdict::Hold {
                 hold: vec![HoldReason::new("load", HoldKind::Ambient).with_host("h")],
             },

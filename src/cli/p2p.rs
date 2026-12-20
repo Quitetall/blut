@@ -499,6 +499,11 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
                     if registry.set_trust(&pid, lvl) {
                         registry.save().map_err(|e| anyhow!("save registry: {e}"))?;
                         println!("set {} trust = {}", pid.short(), lvl.label());
+                        // Below ADVERT_TRUST the peer no longer speaks for a
+                        // node identity (PARTICIPATION.md P9).
+                        if lvl.level() < crate::p2p::node::ADVERT_TRUST.level() {
+                            crate::cli::p2p::unbind(&pid);
+                        }
                         Ok(())
                     } else {
                         Err(anyhow!("peer {} not found", pid.short()))
@@ -509,6 +514,7 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
                     if registry.remove(&pid) {
                         registry.save().map_err(|e| anyhow!("save registry: {e}"))?;
                         println!("removed {}", pid.short());
+                        crate::cli::p2p::unbind(&pid);
                         Ok(())
                     } else {
                         Err(anyhow!("peer {} not found", pid.short()))
@@ -516,6 +522,18 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
                 }
             }
         }
+    }
+}
+
+/// Drop the node identities `pid` is bound to in the run history, so
+/// another trusted peer (the same machine under a rotated key) can take
+/// them (PARTICIPATION.md P9).
+#[cfg(feature = "p2p")]
+fn unbind(pid: &crate::p2p::peer::PeerId) {
+    match crate::broker::history::unbind_peer(&pid.to_string()) {
+        Ok(0) => {}
+        Ok(n) => println!("dropped {n} node binding(s) of {}", pid.short()),
+        Err(e) => eprintln!("warning: node bindings of {}: {e}", pid.short()),
     }
 }
 
