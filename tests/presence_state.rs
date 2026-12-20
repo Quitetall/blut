@@ -63,7 +63,6 @@ fn other_unknown_keys_are_refused() {
             "[presence.profiles.present]\nclasess = [\"ci\"]\n",
             "clasess",
         ),
-        ("[presence.profiles.lunch]\nclasses = [\"ci\"]\n", "lunch"),
         (
             "[presence.profiles.present]\nclasses = [\"batch\"]\n\
              [presence.profiles.present.batch]\ncpus = 2\n",
@@ -82,6 +81,15 @@ fn other_unknown_keys_are_refused() {
         );
         assert!(err.contains(DOCS), "{text}: {err}");
     }
+    // A profile other than present and away exists only for a trigger
+    // (PT-GAME).
+    let text = "[presence.profiles.lunch]\nclasses = [\"ci\"]\n";
+    let err = parse(text).expect_err(text);
+    assert!(
+        err.contains("no trigger selects the profile `lunch`"),
+        "{text}: {err}"
+    );
+    assert!(err.contains(DOCS), "{text}: {err}");
 }
 
 #[test]

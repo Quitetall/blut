@@ -1832,6 +1832,19 @@ adds to its own block.
 | `blut host show` Participation section, `blut.host/v1` `participation` | The profile in force, slice, wanted and applied properties; `participation.slice` warning when the slice cannot be derived |
 <!-- PT-CAP:end -->
 
+<!-- PT-GAME:begin -->
+### PT-GAME: interactive triggers
+
+| Item | Role |
+|---|---|
+| `config::broker::presence::{Trigger, TriggerSource, DEFAULT_GPU_FOREIGN_MIB, MAX_LINGER_SECS}` | `[[presence.triggers]]`: `source` (`gamemode`, `fullscreen`, `process` with `names`, `gpu_foreign` with `above_mib` and `ignore`), `profile`, optional `name` and `linger_secs`; keys a source does not take are refused |
+| `PresenceConfig.{named, triggers}`, `profile_for(state, trigger)`, `profiles()`; `PresenceProfile.freeze_batch` | Named profiles `[presence.profiles.<name>]`, each selected by a trigger (a profile no trigger selects is refused); `freeze_batch = true` freezes `--freezable` batch work while the profile is in force |
+| `broker::rules::Metric::{GamemodeClients, FullscreenWindow, ProcessCount, GpuForeignMib}` | The trigger readings, also usable in `[[rules]]` and `present_if`: `gamemode_clients`, `fullscreen_window`, `{ process_count = { names } }`, `{ gpu_foreign_mib = { ignore } }` |
+| `broker::probe::{BUSCTL_ENV, XPROP_ENV, PROC_ROOT_ENV}`, `Seams.{busctl, xprop, proc_root}` | Test seams `$BLUT_BUSCTL`, `$BLUT_XPROP`, `$BLUT_PROC_ROOT` |
+| `presence.json` `trigger`; `blut.queue-tick/v1` `profile`, `trigger`; `host presence show` and `host show` `trigger` | The trigger in force (`trigger`, `profile`, `since_unix_ms`, `seen_unix_ms`, `why`) |
+| `events.jsonl`: `presence_trigger` (`from`, `from_profile`, `to`, `to_profile`, `why`); `presence_freeze.resource = "trigger"`; `presence_thaw` reason `trigger_ended` | What changed |
+<!-- PT-GAME:end -->
+
 <!-- S3-sim:begin -->
 ### S3-sim: queue traces and the simulator
 

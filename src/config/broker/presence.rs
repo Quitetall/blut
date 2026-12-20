@@ -225,6 +225,11 @@ pub struct PresenceProfile {
     pub gpu_hold: Option<GpuHold>,
     /// GPU caps of one class alone (`[presence.profiles.present.batch]`).
     pub class_caps: BTreeMap<QueueClass, CapacityConfig>,
+    /// `freeze_batch = true` (a trigger's profile only, PT-GAME): while the
+    /// profile is in force the presence tick freezes the `--freezable` batch
+    /// nodes, one per tick under the `[presence.freeze]` rules, and thaws
+    /// them once it is not.
+    pub freeze_batch: bool,
 }
 
 impl PresenceProfile {
@@ -246,6 +251,86 @@ impl PresenceProfile {
             (a, b) => a.or(b),
         }
     }
+}
+
+/// What a trigger watches (PT-GAME, docs/PARTICIPATION.md P6).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum TriggerSource {
+    /// A game runs under Feral GameMode: its D-Bus `ClientCount` is above 0.
+    Gamemode,
+    /// The active X11 window (X11 or XWayland) is fullscreen.
+    Fullscreen,
+    /// A process of one of these names runs.
+    Process {
+        /// Process names (`comm`, or the last part of `argv[0]`).
+        names: Vec<String>,
+    },
+    /// A process BLUT did not launch uses more than `above_mib` of GPU
+    /// memory (compute or graphics).
+    GpuForeign {
+        /// The threshold, MiB.
+        above_mib: f64,
+        /// Process names never counted (a compositor, a browser).
+        ignore: Vec<String>,
+    },
+}
+
+impl TriggerSource {
+    /// The `source` keyword.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TriggerSource::Gamemode => "gamemode",
+            TriggerSource::Fullscreen => "fullscreen",
+            TriggerSource::Process { .. } => "process",
+            TriggerSource::GpuForeign { .. } => "gpu_foreign",
+        }
+    }
+
+    /// The reading the trigger watches.
+    pub fn metric(&self) -> Metric {
+        match self {
+            TriggerSource::Gamemode => Metric::GamemodeClients,
+            TriggerSource::Fullscreen => Metric::FullscreenWindow,
+            TriggerSource::Process { names } => Metric::ProcessCount {
+                names: names.clone(),
+            },
+            TriggerSource::GpuForeign { ignore, .. } => Metric::GpuForeignMib {
+                ignore: ignore.clone(),
+            },
+        }
+    }
+
+    /// The trigger is active while the reading is above this.
+    pub fn above(&self) -> f64 {
+        match self {
+            TriggerSource::GpuForeign { above_mib, .. } => *above_mib,
+            _ => 0.0,
+        }
+    }
+}
+
+/// The default `above_mib` of a `gpu_foreign` trigger: above what a desktop
+/// compositor and a browser hold.
+pub const DEFAULT_GPU_FOREIGN_MIB: f64 = 1024.0;
+
+/// The longest `linger_secs` of a trigger.
+pub const MAX_LINGER_SECS: u64 = 3600;
+
+/// One `[[presence.triggers]]` entry (PT-GAME, docs/PARTICIPATION.md P6):
+/// while `source` is active, `profile` is in force; it reverts
+/// `linger_secs` after the source was last seen active.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trigger {
+    /// `name`, else the source keyword: how reports name it.
+    pub name: String,
+    /// What it watches.
+    pub source: TriggerSource,
+    /// The profile it selects: `present`, `away` or a named profile.
+    pub profile: String,
+    /// How long the profile stays after the source was last active.
+    pub linger_secs: u64,
 }
 
 /// The default of `[presence] preempt_grace_secs`.
@@ -318,6 +403,12 @@ pub struct PresenceConfig {
     pub present: PresenceProfile,
     /// `[presence.profiles.away]`.
     pub away: PresenceProfile,
+    /// The named profiles a trigger selects (`[presence.profiles.<name>]`,
+    /// PT-GAME), by name.
+    pub named: BTreeMap<String, PresenceProfile>,
+    /// `[[presence.triggers]]` in priority order: the first active one picks
+    /// the profile (PT-GAME).
+    pub triggers: Vec<Trigger>,
     /// `[presence.freeze]`.
     pub freeze: FreezeConfig,
     /// `slice`: the slice the participation caps go on (PT-CAP). `None`
@@ -344,6 +435,8 @@ impl Default for PresenceConfig {
             pressure: PressureConfig::default(),
             present: PresenceProfile::default(),
             away: PresenceProfile::default(),
+            named: BTreeMap::new(),
+            triggers: Vec::new(),
             freeze: FreezeConfig::default(),
             slice: None,
             preempt_grace_secs: DEFAULT_PREEMPT_GRACE_SECS,
@@ -364,6 +457,32 @@ impl PresenceConfig {
             PresenceState::Away => ("away", &self.away),
             _ => ("present", &self.present),
         }
+    }
+
+    /// The profile in force and its name: the profile an active trigger
+    /// selected (`trigger`, PT-GAME), else the one of `state`. A trigger
+    /// profile the configuration no longer has falls back to `state`.
+    pub fn profile_for<'a>(
+        &'a self,
+        state: PresenceState,
+        trigger: Option<&'a str>,
+    ) -> (&'a str, &'a PresenceProfile) {
+        match trigger {
+            Some("present") => ("present", &self.present),
+            Some("away") => ("away", &self.away),
+            Some(name) => match self.named.get_key_value(name) {
+                Some((name, profile)) => (name.as_str(), profile),
+                None => self.profile(state),
+            },
+            None => self.profile(state),
+        }
+    }
+
+    /// Every profile with its name: `present`, `away`, then the named ones.
+    pub fn profiles(&self) -> impl Iterator<Item = (&str, &PresenceProfile)> {
+        [("present", &self.present), ("away", &self.away)]
+            .into_iter()
+            .chain(self.named.iter().map(|(n, p)| (n.as_str(), p)))
     }
 
     /// Parse the body of a `[presence]` table (the keys, without the
@@ -410,7 +529,8 @@ struct Raw {
     remote_is_present: bool,
     present_if: Vec<RawPresentIf>,
     pressure: RawPressure,
-    profiles: RawProfiles,
+    profiles: BTreeMap<String, RawProfile>,
+    triggers: Vec<RawTrigger>,
     freeze: RawFreeze,
     slice: Option<String>,
     preempt_grace_secs: u64,
@@ -429,7 +549,8 @@ impl Default for Raw {
             remote_is_present: d.remote_is_present,
             present_if: Vec::new(),
             pressure: RawPressure::default(),
-            profiles: RawProfiles::default(),
+            profiles: BTreeMap::new(),
+            triggers: Vec::new(),
             freeze: RawFreeze::default(),
             slice: None,
             preempt_grace_secs: d.preempt_grace_secs,
@@ -489,13 +610,6 @@ fn root_cgroup() -> String {
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct RawProfiles {
-    present: RawProfile,
-    away: RawProfile,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
 struct RawProfile {
     classes: Vec<QueueClass>,
     cpu: Option<toml::Value>,
@@ -503,10 +617,30 @@ struct RawProfile {
     io: Option<toml::Value>,
     gpu: Option<toml::Value>,
     gpu_hold: Option<RawGpuHold>,
+    freeze_batch: bool,
     ci: Option<CapacityConfig>,
     batch: Option<CapacityConfig>,
     /// Refused when present: interactive work is never capped.
     interactive: Option<toml::Value>,
+}
+
+/// One `[[presence.triggers]]` entry as written; which keys a source takes
+/// is checked in [`RawTrigger::check`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTrigger {
+    source: String,
+    profile: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    linger_secs: u64,
+    #[serde(default)]
+    names: Option<Vec<String>>,
+    #[serde(default)]
+    above_mib: Option<f64>,
+    #[serde(default)]
+    ignore: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -596,6 +730,51 @@ impl Raw {
                 ),
             ));
         }
+        let mut profiles = self.profiles;
+        let present = profiles
+            .remove("present")
+            .unwrap_or_default()
+            .check("present")?;
+        let away = profiles.remove("away").unwrap_or_default().check("away")?;
+        let mut triggers = Vec::new();
+        for (i, raw) in self.triggers.into_iter().enumerate() {
+            triggers.push(raw.check(i)?);
+        }
+        for (i, trigger) in triggers.iter().enumerate() {
+            let known = matches!(trigger.profile.as_str(), "present" | "away")
+                || profiles.contains_key(&trigger.profile);
+            if !known {
+                return Err(refusal(
+                    &format!("[[presence.triggers]] {i}"),
+                    format!(
+                        "profile = {:?} names no profile: define [presence.profiles.{}], or \
+                         use present or away",
+                        trigger.profile, trigger.profile
+                    ),
+                ));
+            }
+        }
+        let mut named = BTreeMap::new();
+        for (name, raw) in profiles {
+            let t = format!("[presence.profiles.{name}]");
+            if !valid_profile_name(&name) {
+                return Err(refusal(
+                    &t,
+                    "a profile name is lowercase letters, digits, `-` and `_`",
+                ));
+            }
+            if !triggers.iter().any(|tr: &Trigger| tr.profile == name) {
+                return Err(refusal(
+                    &t,
+                    format!(
+                        "no trigger selects the profile `{name}`: only present, away and the \
+                         profiles of [[presence.triggers]] are profiles"
+                    ),
+                ));
+            }
+            named.insert(name.clone(), raw.check(&name)?);
+        }
+        let freezes = named.values().any(|p: &PresenceProfile| p.freeze_batch);
         let mut present_if = Vec::new();
         for (i, entry) in self.present_if.into_iter().enumerate() {
             check_metric(T, &format!("present_if[{i}]"), &entry.metric, entry.above)?;
@@ -603,6 +782,13 @@ impl Raw {
                 metric: entry.metric,
                 above: entry.above,
             });
+        }
+        let freeze = self.freeze.check()?;
+        if freezes && freeze.classes.is_empty() {
+            return Err(refusal(
+                "[presence.profiles]",
+                "freeze_batch needs freezing on: set [presence.freeze] classes = [\"batch\"]",
+            ));
         }
         Ok(PresenceConfig {
             configured: true,
@@ -615,9 +801,11 @@ impl Raw {
             remote_is_present: self.remote_is_present,
             present_if,
             pressure: self.pressure.check()?,
-            present: self.profiles.present.check("present")?,
-            away: self.profiles.away.check("away")?,
-            freeze: self.freeze.check()?,
+            present,
+            away,
+            named,
+            triggers,
+            freeze,
             slice: self.slice,
             preempt_grace_secs: self.preempt_grace_secs,
         })
@@ -716,6 +904,16 @@ impl RawProfile {
             }
             check_metric(t, "gpu_hold", &hold.metric, hold.above)?;
         }
+        if self.freeze_batch && matches!(name, "present" | "away") {
+            return Err(refusal(
+                t,
+                "freeze_batch applies only to a profile a trigger selects \
+                 ([[presence.triggers]]); present freezes on session CPU pressure",
+            ));
+        }
+        if self.freeze_batch && !classes.contains(&QueueClass::Batch) {
+            return Err(refusal(t, "freeze_batch needs batch in classes"));
+        }
         if classes.is_empty() && (capped || self.gpu_hold.is_some()) {
             return Err(refusal(
                 t,
@@ -731,6 +929,112 @@ impl RawProfile {
                 above: h.above,
             }),
             class_caps,
+            freeze_batch: self.freeze_batch,
+        })
+    }
+}
+
+/// Lowercase ASCII letters, digits, `-` and `_`, not empty.
+fn valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Process names: not empty, no empty or `/`-holding name.
+fn check_names(t: &str, key: &str, names: &[String]) -> Result<(), String> {
+    if let Some(bad) = names
+        .iter()
+        .find(|n| n.trim().is_empty() || n.contains('/') || n.contains('\0'))
+    {
+        return Err(refusal(
+            t,
+            format!("{key}: {bad:?} is not a process name (no `/`, not empty)"),
+        ));
+    }
+    Ok(())
+}
+
+impl RawTrigger {
+    fn check(self, i: usize) -> Result<Trigger, String> {
+        let t = format!("[[presence.triggers]] {i}");
+        let t = t.as_str();
+        let refuse_key = |key: &str, present: bool| {
+            if present {
+                Err(refusal(
+                    t,
+                    format!("source = \"{}\" takes no `{key}`", self.source),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let source = match self.source.as_str() {
+            "gamemode" | "fullscreen" => {
+                refuse_key("names", self.names.is_some())?;
+                refuse_key("above_mib", self.above_mib.is_some())?;
+                refuse_key("ignore", self.ignore.is_some())?;
+                if self.source == "gamemode" {
+                    TriggerSource::Gamemode
+                } else {
+                    TriggerSource::Fullscreen
+                }
+            }
+            "process" => {
+                refuse_key("above_mib", self.above_mib.is_some())?;
+                refuse_key("ignore", self.ignore.is_some())?;
+                let names = self.names.clone().unwrap_or_default();
+                if names.is_empty() {
+                    return Err(refusal(
+                        t,
+                        "source = \"process\" needs names = [\"...\"], the process names to watch",
+                    ));
+                }
+                check_names(t, "names", &names)?;
+                TriggerSource::Process { names }
+            }
+            "gpu_foreign" => {
+                refuse_key("names", self.names.is_some())?;
+                let above_mib = self.above_mib.unwrap_or(DEFAULT_GPU_FOREIGN_MIB);
+                if !(above_mib.is_finite() && above_mib >= 0.0) {
+                    return Err(refusal(
+                        t,
+                        format!("above_mib = {above_mib}: write MiB, 0 or more"),
+                    ));
+                }
+                let ignore = self.ignore.clone().unwrap_or_default();
+                check_names(t, "ignore", &ignore)?;
+                TriggerSource::GpuForeign { above_mib, ignore }
+            }
+            other => {
+                return Err(refusal(
+                    t,
+                    format!(
+                        "source = {other:?} is not a trigger: write gamemode, fullscreen, \
+                         process or gpu_foreign"
+                    ),
+                ));
+            }
+        };
+        if self.linger_secs > MAX_LINGER_SECS {
+            return Err(refusal(
+                t,
+                format!(
+                    "linger_secs = {} must be at most {MAX_LINGER_SECS}",
+                    self.linger_secs
+                ),
+            ));
+        }
+        let name = self.name.unwrap_or_else(|| source.as_str().to_string());
+        if name.trim().is_empty() {
+            return Err(refusal(t, "name must not be empty"));
+        }
+        Ok(Trigger {
+            name,
+            source,
+            profile: self.profile,
+            linger_secs: self.linger_secs,
         })
     }
 }
@@ -1029,7 +1333,10 @@ max_freeze_secs = 600
                  gpu_hold = { metric = \"gpu_used_mib\", above = 1 }\n",
                 "only while present",
             ),
-            ("[presence.profiles.desk]\n", "unknown field `desk`"),
+            (
+                "[presence.profiles.desk]\n",
+                "no trigger selects the profile `desk`",
+            ),
             (
                 "[presence]\npresent_if = [{ metric = { command = { argv = [] } } }]\n",
                 "non-empty argv",
@@ -1141,5 +1448,148 @@ max_freeze_secs = 600
         assert!(err.contains("not a slice unit name"), "{err}");
         let err = parse("[presence.profiles.away]\ncpu = \"40%\"\n").unwrap_err();
         assert!(err.contains("cap nothing"), "{err}");
+    }
+
+    const GAME: &str = r#"
+[presence.freeze]
+classes = ["batch"]
+
+[presence.profiles.game]
+classes = ["ci", "batch"]
+cpu = "10%"
+ram = "4G"
+gpu = false
+freeze_batch = true
+
+[[presence.triggers]]
+source = "gamemode"
+profile = "game"
+linger_secs = 30
+
+[[presence.triggers]]
+name = "steam games"
+source = "process"
+names = ["Game.exe", "factorio"]
+profile = "game"
+
+[[presence.triggers]]
+source = "fullscreen"
+profile = "present"
+
+[[presence.triggers]]
+source = "gpu_foreign"
+ignore = ["kwin_wayland"]
+profile = "game"
+"#;
+
+    #[test]
+    fn triggers_select_named_profiles() {
+        let cfg = parse(&format!("[presence]\ntick_secs = 10\n{GAME}")).unwrap();
+        assert_eq!(cfg.triggers.len(), 4);
+        let t = &cfg.triggers;
+        assert_eq!((t[0].name.as_str(), t[0].linger_secs), ("gamemode", 30));
+        assert_eq!(t[0].source.metric(), Metric::GamemodeClients);
+        assert_eq!(t[1].name, "steam games");
+        assert_eq!(
+            t[1].source.metric().key(),
+            "process_count:Game.exe,factorio"
+        );
+        assert_eq!(t[2].source, TriggerSource::Fullscreen);
+        assert_eq!(t[3].source.above(), DEFAULT_GPU_FOREIGN_MIB);
+        assert_eq!(t[3].source.metric().key(), "gpu_foreign_mib:kwin_wayland");
+        let game = &cfg.named["game"];
+        assert!(game.freeze_batch);
+        assert_eq!(game.caps.gpu, Some(0));
+        assert_eq!(game.slice_caps.ram_bytes, Some(4 << 30));
+        assert_eq!(cfg.profile_for(PresenceState::Away, Some("game")).0, "game");
+        assert_eq!(cfg.profile_for(PresenceState::Away, None).0, "away");
+        assert_eq!(
+            cfg.profile_for(PresenceState::Away, Some("present")).0,
+            "present"
+        );
+        assert_eq!(
+            cfg.profile_for(PresenceState::Present, Some("removed")).0,
+            "present",
+            "a profile the config no longer has falls back to the state's"
+        );
+        let names: Vec<&str> = cfg.profiles().map(|(n, _)| n).collect();
+        assert_eq!(names, ["present", "away", "game"]);
+    }
+
+    #[test]
+    fn bad_triggers_are_refused() {
+        let base = "[presence.profiles.game]\nclasses = [\"batch\"]\ngpu = false\n";
+        for (body, want) in [
+            (
+                "source = \"gamemode\"\nprofile = \"game\"\nwhen = 1",
+                "unknown field `when`",
+            ),
+            ("source = \"steam\"\nprofile = \"game\"", "is not a trigger"),
+            ("source = \"gamemode\"", "missing field `profile`"),
+            (
+                "source = \"gamemode\"\nprofile = \"nope\"",
+                "names no profile",
+            ),
+            (
+                "source = \"gamemode\"\nprofile = \"game\"\nnames = [\"x\"]",
+                "takes no `names`",
+            ),
+            (
+                "source = \"fullscreen\"\nprofile = \"game\"\nabove_mib = 1",
+                "takes no `above_mib`",
+            ),
+            (
+                "source = \"process\"\nprofile = \"game\"\nignore = [\"x\"]",
+                "takes no `ignore`",
+            ),
+            ("source = \"process\"\nprofile = \"game\"", "needs names"),
+            (
+                "source = \"process\"\nprofile = \"game\"\nnames = [\"/usr/bin/x\"]",
+                "is not a process name",
+            ),
+            (
+                "source = \"gpu_foreign\"\nprofile = \"game\"\nabove_mib = -1",
+                "0 or more",
+            ),
+            (
+                "source = \"gamemode\"\nprofile = \"game\"\nlinger_secs = 99999",
+                "at most 3600",
+            ),
+        ] {
+            let text = format!("{base}[[presence.triggers]]\n{body}\n");
+            let err = parse(&text).expect_err(&text);
+            assert!(err.contains(want), "{text}: {err}");
+        }
+        for (text, want) in [
+            (
+                "[presence.profiles.Game]\nclasses = [\"batch\"]\n\
+                 [[presence.triggers]]\nsource = \"gamemode\"\nprofile = \"Game\"\n",
+                "lowercase letters",
+            ),
+            (
+                "[presence.profiles.present]\nclasses = [\"batch\"]\nfreeze_batch = true\n",
+                "only to a profile a trigger selects",
+            ),
+            (
+                "[presence.profiles.game]\nclasses = [\"ci\"]\nfreeze_batch = true\n\
+                 [[presence.triggers]]\nsource = \"gamemode\"\nprofile = \"game\"\n",
+                "needs batch in classes",
+            ),
+            (
+                "[presence.profiles.game]\nclasses = [\"batch\"]\nfreeze_batch = true\n\
+                 [[presence.triggers]]\nsource = \"gamemode\"\nprofile = \"game\"\n",
+                "needs freezing on",
+            ),
+            (
+                "[presence.profiles.game]\nclasses = [\"batch\"]\n\
+                 gpu_hold = { metric = \"gpu_used_mib\", above = 1 }\n\
+                 [[presence.triggers]]\nsource = \"gamemode\"\nprofile = \"game\"\n",
+                "only while present",
+            ),
+        ] {
+            let err = parse(text).expect_err(text);
+            assert!(err.contains(want), "{text}: {err}");
+            assert!(err.contains(DOCS), "{text}: {err}");
+        }
     }
 }

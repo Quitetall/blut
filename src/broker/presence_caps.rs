@@ -106,7 +106,7 @@ pub(crate) fn wanted(caps: &SliceCaps, cpus: u32) -> BTreeMap<String, String> {
 
 /// Whether any profile of `cfg` sets a participation cap.
 pub(crate) fn configured(cfg: &PresenceConfig) -> bool {
-    cfg.is_enabled() && (!cfg.present.slice_caps.is_empty() || !cfg.away.slice_caps.is_empty())
+    cfg.is_enabled() && cfg.profiles().any(|(_, p)| !p.slice_caps.is_empty())
 }
 
 /// The stem of a slice name and its ancestors, outermost first:
@@ -129,7 +129,7 @@ pub(crate) fn target_slice(cfg: &BrokerConfig) -> Result<Option<String>, String>
         Some(slice) => slice.clone(),
         None => {
             let mut classes = BTreeSet::new();
-            for profile in [&pcfg.present, &pcfg.away] {
+            for (_, profile) in pcfg.profiles() {
                 if !profile.slice_caps.is_empty() {
                     classes.extend(profile.classes.iter().copied());
                 }
@@ -467,8 +467,9 @@ pub(crate) fn converge(
     (next, calls)
 }
 
-/// The participation caps of one tick: the profile of `state` (`None`
-/// while `[presence]` is off) applied to the target slice, written to
+/// The participation caps of one tick: the profile of `state`, or the one
+/// an active `trigger` selects (PT-GAME), (`None` while `[presence]` is off)
+/// applied to the target slice, written to
 /// [`CAPS_FILE`], with a [`EVENT_PRESENCE_CAPS`] event when the properties
 /// changed. `None` when there is nothing to do: no caps configured and none
 /// applied. A dry run reads the slice's `MemoryCurrent` but sets and writes
@@ -477,6 +478,7 @@ pub(crate) fn tick_caps(
     dir: &Path,
     cfg: &BrokerConfig,
     state: Option<PresenceState>,
+    trigger: Option<&str>,
     dry_run: bool,
     ctl: &mut dyn SliceControl,
     now_ms: u64,
@@ -493,7 +495,7 @@ pub(crate) fn tick_caps(
     let prev = prev.unwrap_or_default();
     let (name, want, target, slice_error) = match state {
         Some(state) if enabled => {
-            let (name, profile) = pcfg.profile(state);
+            let (name, profile) = pcfg.profile_for(state, trigger);
             match target_slice(cfg) {
                 Ok(target) => (
                     name,
@@ -583,16 +585,15 @@ pub(crate) fn host_view(
     if !pcfg.is_enabled() && applied.is_none() {
         return None;
     }
-    let (state, source) = match dir {
-        Some(dir) if pcfg.is_enabled() => {
-            let eff = super::presence::effective(dir, pcfg, now_ms);
-            (Some(eff.state), eff.source)
-        }
-        _ => (None, String::new()),
+    let eff = match dir {
+        Some(dir) if pcfg.is_enabled() => Some(super::presence::effective(dir, pcfg, now_ms)),
+        _ => None,
     };
-    let (profile, wanted_now) = match state {
-        Some(state) => {
-            let (name, profile) = pcfg.profile(state);
+    let state = eff.as_ref().map(|e| e.state);
+    let source = eff.as_ref().map(|e| e.source.clone()).unwrap_or_default();
+    let (profile, wanted_now) = match &eff {
+        Some(eff) => {
+            let (name, profile) = eff.profile(pcfg);
             (name, wanted(&profile.slice_caps, machine_cpus()))
         }
         None => ("off", BTreeMap::new()),
@@ -612,6 +613,13 @@ pub(crate) fn host_view(
         "errors": applied.as_ref().map(|a| a.errors.clone()).unwrap_or_default(),
         "applied_at_unix_ms": applied.as_ref().map(|a| a.at_unix_ms),
     });
+    if let Some(t) = eff.as_ref().and_then(|e| e.trigger.as_ref()) {
+        view["trigger"] = json!({
+            "trigger": t.trigger,
+            "since_unix_ms": t.since_unix_ms,
+            "why": t.why,
+        });
+    }
     if let Err(e) = target {
         view["slice_error"] = json!(e);
     }

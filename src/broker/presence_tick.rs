@@ -38,6 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::presence::{self, PresenceRecord};
+use super::presence_triggers::TriggerHit;
 use super::rules::{LiveReadings, Readings};
 use crate::config::broker::BrokerConfig;
 use crate::config::broker::presence::{FreezeConfig, PresenceConfig};
@@ -66,6 +67,9 @@ const RESOURCE: &str = "cpu";
 /// The `resource` of a presence pause that brings the slice under a lowered
 /// `ram` cap (PT-CAP, docs/PARTICIPATION.md P5).
 const RESOURCE_MEMORY: &str = "memory";
+/// The `resource` of a presence pause for a trigger profile with
+/// `freeze_batch = true` (PT-GAME, docs/PARTICIPATION.md P6).
+const RESOURCE_TRIGGER: &str = "trigger";
 
 fn presence_origin() -> PauseOrigin {
     PauseOrigin::presence(RESOURCE, "")
@@ -74,6 +78,11 @@ fn presence_origin() -> PauseOrigin {
 /// Whether a presence pause was for a lowered `ram` cap.
 fn memory_freeze(node: &PausedNode) -> bool {
     matches!(&node.record.origin, PauseOrigin::Presence { resource, .. } if resource == RESOURCE_MEMORY)
+}
+
+/// Whether a presence pause was for a trigger profile's `freeze_batch`.
+fn trigger_freeze(node: &PausedNode) -> bool {
+    matches!(&node.record.origin, PauseOrigin::Presence { resource, .. } if resource == RESOURCE_TRIGGER)
 }
 
 /// Why the tick freezes: session CPU pressure, or a lowered `ram` cap the
@@ -359,6 +368,12 @@ pub(crate) struct TickReport {
     pub(crate) why: Option<String>,
     pub(crate) want_freeze: bool,
     pub(crate) want_thaw: bool,
+    /// The profile in force after the tick (PT-GAME).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) profile: Option<String>,
+    /// The trigger in force, when one is (PT-GAME).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) trigger: Option<TriggerHit>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) frozen: Vec<Acted>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -451,6 +466,7 @@ pub(crate) fn tick(
             &dir,
             cfg,
             None,
+            None,
             opts.dry_run,
             &mut super::presence_caps::Systemctl,
             now,
@@ -482,12 +498,20 @@ pub(crate) fn tick(
     report.why = Some(record.why.clone());
     report.want_freeze = next.want_freeze;
     report.want_thaw = next.want_thaw;
-    // The profile in force follows the effective state: an override wins.
-    let in_force = presence::load_override(&dir, now).map_or(record.state, |ov| ov.state);
+    report.trigger = record.trigger.clone();
+    // The profile in force follows the effective state and the trigger: an
+    // override wins over both.
+    let ov = presence::load_override(&dir, now);
+    let (in_force, trigger) = presence::in_force(&record, ov.as_ref());
+    let trigger = trigger.map(str::to_string);
+    let (profile_name, profile) = pcfg.profile_for(in_force, trigger.as_deref());
+    report.profile = Some(profile_name.to_string());
+    let trigger_freeze = profile.freeze_batch;
     report.participation = super::presence_caps::tick_caps(
         &dir,
         cfg,
         Some(in_force),
+        trigger.as_deref(),
         opts.dry_run,
         &mut super::presence_caps::Systemctl,
         now,
@@ -496,10 +520,27 @@ pub(crate) fn tick(
         .participation
         .as_ref()
         .is_some_and(super::presence_caps::CapsReport::memory_over);
-    let ram_capped = pcfg.profile(in_force).1.slice_caps.ram_bytes.is_some();
+    let ram_capped = profile.slice_caps.ram_bytes.is_some();
     if opts.dry_run {
-        dry_run_freeze(cfg, &record, &next, memory_over, now, &mut report);
-        preempt_pass(&dir, pcfg, record.state, now, true, &mut report);
+        dry_run_freeze(
+            cfg,
+            &record,
+            &next,
+            memory_over || trigger_freeze,
+            now,
+            &mut report,
+        );
+        preempt_pass(
+            &dir,
+            pcfg,
+            (
+                record.state,
+                record.trigger.as_ref().map(|t| t.profile.as_str()),
+            ),
+            now,
+            true,
+            &mut report,
+        );
         return Ok(report);
     }
     if record.state != prev.state {
@@ -508,6 +549,22 @@ pub(crate) fn tick(
             EVENT_PRESENCE_STATE,
             now,
             json!({ "from": prev.state, "to": record.state, "why": record.why }),
+        );
+    }
+    let trigger_key =
+        |t: &Option<TriggerHit>| t.as_ref().map(|t| (t.trigger.clone(), t.profile.clone()));
+    if trigger_key(&record.trigger) != trigger_key(&prev.trigger) {
+        event(
+            &dir,
+            super::presence_triggers::EVENT_PRESENCE_TRIGGER,
+            now,
+            json!({
+                "from": prev.trigger.as_ref().map(|t| &t.trigger),
+                "from_profile": prev.trigger.as_ref().map(|t| &t.profile),
+                "to": record.trigger.as_ref().map(|t| &t.trigger),
+                "to_profile": record.trigger.as_ref().map(|t| &t.profile),
+                "why": record.trigger.as_ref().map_or(record.why.as_str(), |t| t.why.as_str()),
+            }),
         );
     }
 
@@ -522,13 +579,20 @@ pub(crate) fn tick(
             over: memory_over,
             capped: ram_capped,
         },
+        trigger_freeze,
         now,
         &mut state,
         &mut report,
     );
     let thawed_now = report.thawed.len() > thawed_before;
 
-    let cause = freeze_cause(pcfg, &record, &next, &report);
+    let cause = freeze_cause(
+        pcfg,
+        &record,
+        &next,
+        &report,
+        trigger_freeze.then_some(profile_name),
+    );
     match cause {
         Some(cause) if !pcfg.freeze.classes.is_empty() && !thawed_now => {
             freeze_pass(&dir, cfg, &mut record, &cause, now, &mut state, &mut report);
@@ -546,7 +610,17 @@ pub(crate) fn tick(
     if let Err(e) = store_state(&dir, &state) {
         report.errors.push(format!("write {STATE_FILE}: {e:#}"));
     }
-    preempt_pass(&dir, pcfg, record.state, now, false, &mut report);
+    preempt_pass(
+        &dir,
+        pcfg,
+        (
+            record.state,
+            record.trigger.as_ref().map(|t| t.profile.as_str()),
+        ),
+        now,
+        false,
+        &mut report,
+    );
     Ok(report)
 }
 
@@ -557,19 +631,19 @@ pub(crate) fn tick(
 fn preempt_pass(
     dir: &Path,
     pcfg: &PresenceConfig,
-    tick_state: PresenceState,
+    (tick_state, tick_trigger): (PresenceState, Option<&str>),
     now: u64,
     dry_run: bool,
     report: &mut TickReport,
 ) {
     use super::preempt::{self, GpuLease, PreemptRequest};
     let eff = presence::effective(dir, pcfg, now);
-    let state = if eff.source == blut_types::sched::PRESENCE_SOURCE_OVERRIDE {
-        eff.state
+    let (state, trigger) = if eff.source == blut_types::sched::PRESENCE_SOURCE_OVERRIDE {
+        (eff.state, None)
     } else {
-        tick_state
+        (tick_state, tick_trigger)
     };
-    let (name, profile) = pcfg.profile(state);
+    let (name, profile) = pcfg.profile_for(state, trigger);
     let entries = match super::ledger::queue_entries() {
         Ok(entries) => entries,
         Err(e) => {
@@ -731,12 +805,14 @@ struct Memory {
 }
 
 /// What a tick freezes for: session CPU pressure (`want_freeze`), else a
-/// lowered `ram` cap the slice is still above.
+/// lowered `ram` cap the slice is still above, else a trigger profile with
+/// `freeze_batch` in force (`freeze_profile`, its name).
 fn freeze_cause(
     pcfg: &PresenceConfig,
     record: &PresenceRecord,
     next: &presence::Step,
     report: &TickReport,
+    freeze_profile: Option<&str>,
 ) -> Option<Cause> {
     if next.want_freeze {
         let signal = hot_signal(pcfg, record);
@@ -746,8 +822,24 @@ fn freeze_cause(
             signal,
         });
     }
-    let caps = report.participation.as_ref()?;
-    let cap = caps.pending_memory_max?;
+    let pending = report
+        .participation
+        .as_ref()
+        .and_then(|caps| caps.pending_memory_max.map(|cap| (caps, cap)));
+    let Some((caps, cap)) = pending else {
+        let profile = freeze_profile?;
+        let trigger = record
+            .trigger
+            .as_ref()
+            .map_or_else(|| "a trigger".to_string(), |t| t.trigger.clone());
+        return Some(Cause {
+            resource: RESOURCE_TRIGGER,
+            signal: format!("trigger {trigger}"),
+            reason: format!(
+                "presence: the {profile} profile (selected by {trigger}) freezes batch work"
+            ),
+        });
+    };
     let slice = caps.slice.clone().unwrap_or_default();
     Some(Cause {
         resource: RESOURCE_MEMORY,
@@ -764,14 +856,18 @@ fn freeze_cause(
 /// The thaws of one tick: every overdue presence freeze (with a refreeze
 /// back-off of `max_freeze_secs`); while the slice is above a lowered `ram`
 /// cap nothing else; a freeze for a `ram` cap once no `ram` cap is in force;
-/// then, of the CPU-pressure freezes, on away every one, newest first, and
-/// while present with calm pressure the newest one. With `[presence.freeze]
-/// classes` empty, every presence freeze is thawed.
+/// then a freeze for a trigger profile once no profile with `freeze_batch`
+/// is in force (`trigger_freeze_on` false); then, of the CPU-pressure
+/// freezes, on away every one, newest first, and while present with calm
+/// pressure the newest one. With `[presence.freeze] classes` empty, every
+/// presence freeze is thawed.
+#[allow(clippy::too_many_arguments)]
 fn thaw_pass(
     dir: &Path,
     pcfg: &PresenceConfig,
     next: &presence::Step,
     memory: Memory,
+    trigger_freeze_on: bool,
     now: u64,
     state: &mut TickState,
     report: &mut TickReport,
@@ -808,6 +904,13 @@ fn thaw_pass(
     if !memory.capped {
         for node in for_memory {
             thaw(dir, &node, "uncapped", now, report);
+        }
+    }
+    let (for_trigger, left): (Vec<PausedNode>, Vec<PausedNode>) =
+        left.into_iter().partition(trigger_freeze);
+    if !trigger_freeze_on {
+        for node in for_trigger {
+            thaw(dir, &node, "trigger_ended", now, report);
         }
     }
     if !next.want_thaw {

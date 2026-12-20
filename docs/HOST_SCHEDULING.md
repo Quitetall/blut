@@ -180,15 +180,17 @@ The track adds `file`, `withdraw`, `supersede`, `backfill_overrun`,
 `after_failed`, `presence_state`, `presence_freeze`, `presence_thaw`,
 `presence_no_victim` and `presence_preempt` (PT-GPU)
 (`blut_types::sched::SCHED_EVENT_KINDS`). PT-CAP adds `presence_caps`
-(`broker::presence_caps::EVENT_PRESENCE_CAPS`). `file` and
+(`broker::presence_caps::EVENT_PRESENCE_CAPS`), PT-GAME `presence_trigger`
+(`broker::presence_triggers::EVENT_PRESENCE_TRIGGER`). `file` and
 `withdraw` are written only once S3-sim turns
 `broker::trace::RECORD_FILE_EVENTS` on, together with the readers that count
 the ledger's records.
 
 ## Test seams
 
-`$BLUT_SYSFS_ROOT`, `$BLUT_CGROUP_ROOT`, `$BLUT_PROC_PRESSURE` and
-`$BLUT_LOGINCTL` are honoured only by the read-only CLI entries (`queue
+`$BLUT_SYSFS_ROOT`, `$BLUT_CGROUP_ROOT`, `$BLUT_PROC_PRESSURE`,
+`$BLUT_LOGINCTL`, and PT-GAME's `$BLUT_BUSCTL`, `$BLUT_XPROP` and
+`$BLUT_PROC_ROOT` are honoured only by the read-only CLI entries (`queue
 rules`, `queue tick`, `host show`, `host presence show`) and in `cfg(test)`,
 never inside a launch or its in-process ticker. Nothing derived from a seam is
 written to the shared `readings.json`. `$BLUT_RULES_POLL_MS` (a rate only),
@@ -1082,6 +1084,122 @@ host show` with a `$BLUT_SYSTEMCTL` stand-in
 (tests/fixtures/participation/systemctl-shim.sh) that logs `set-property`
 and answers `MemoryCurrent`; the user's systemd manager is never called.
 <!-- PT-CAP:end -->
+
+<!-- PT-GAME:begin -->
+### PT-GAME: interactive triggers
+
+Decision P6 of [PARTICIPATION.md](PARTICIPATION.md). Besides idle time, a
+profile can be selected by what the owner does: a game started through Feral
+GameMode, a fullscreen window, a named process, or another program using the
+GPU. The trigger picks a profile, the profile says what to do (cap further
+with PT-CAP's `cpu`, `ram` and `io`, take the GPU with `gpu = false`, which
+PT-GPU's preemption acts on, or freeze batch work), and the profile reverts
+when the trigger ends. Hidden with the rest of 0.4.
+
+```toml
+[presence.freeze]
+classes = ["batch"]                 # needed by freeze_batch
+
+[presence.profiles.game]            # a named profile: some trigger must select it
+classes = ["ci", "batch"]
+cpu = "10%"
+ram = "4G"
+gpu = false
+freeze_batch = true                 # freeze --freezable batch work while in force
+
+[[presence.triggers]]               # in priority order: the first active one wins
+source = "gamemode"
+profile = "game"
+linger_secs = 30                    # stay 30 s after the game ends (default 0, at most 3600)
+
+[[presence.triggers]]
+name = "steam"                      # optional; reports name it, default the source
+source = "process"
+names = ["steam", "Game.exe"]       # comm, or the last part of argv[0]
+profile = "game"
+
+[[presence.triggers]]
+source = "fullscreen"
+profile = "present"                 # present and away can be selected too
+
+[[presence.triggers]]
+source = "gpu_foreign"
+above_mib = 1024                    # default 1024
+ignore = ["kwin_wayland", "firefox"]
+profile = "game"
+```
+
+Every table refuses keys it does not know, and keys its source does not take
+(`names` on `gamemode`, `above_mib` on `process`). A trigger naming a profile
+that does not exist is refused, and so is a named profile no trigger selects.
+Profile names are lowercase letters, digits, `-` and `_`. `freeze_batch` is
+for a trigger's profile only (present freezes on session CPU pressure), needs
+`batch` in its classes and `[presence.freeze] classes = ["batch"]`. `gpu_hold`
+stays a present-only key.
+
+**Sources.** Each is a reading (`broker::rules::Metric`), so it is also
+usable in `[[rules]]` and `present_if`, and appears in `presence.json`'s
+readings. A trigger is active while its reading is above 0 (`above_mib` for
+`gpu_foreign`); a reading that is missing or failed is not active.
+
+| `source` | Metric | Read with | Missing when |
+|---|---|---|---|
+| `gamemode` | `gamemode_clients` | `busctl --user get-property com.feralinteractive.GameMode /com/feralinteractive/GameMode com.feralinteractive.GameMode ClientCount` (`i N`), bounded by 5 s | GameMode is not running (its bus name is not activatable or not provided); no `busctl` |
+| `fullscreen` | `fullscreen_window` | `xprop -root _NET_ACTIVE_WINDOW`, then `xprop -id W _NET_WM_STATE` holding `_NET_WM_STATE_FULLSCREEN` (1, else 0), each bounded by 5 s | no X display (`DISPLAY` unset or unreachable); no `xprop` |
+| `process` | `{ process_count = { names } }` | A `/proc` scan: a process matches by `comm` (its first 15 bytes) or by the last part of `argv[0]` split on `/` and `\`, so a Wine `Game.exe` matches | not Linux |
+| `gpu_foreign` | `{ gpu_foreign_mib = { ignore } }` | `nvidia-smi pmon -c 1 -s m` (compute and graphics processes, through the existing `nvidia-smi`-on-`PATH` seam), the largest `fb` of a process whose `/proc/<pid>/cgroup` names no `blut-*` unit or slice and whose name is not in `ignore`, bounded by 20 s | no `nvidia-smi` |
+
+The fullscreen reading sees X11 windows only: every window of an X11 session,
+and under Wayland the XWayland windows (most games under Proton or Wine). No
+Wayland protocol lets another client read a native window's fullscreen state,
+and the compositors' own interfaces (KWin scripting over D-Bus, GNOME
+Shell's `Eval`) are neither cheap nor generally open, so a native Wayland
+window in front reads as 0. Use `gamemode` or `process` for those. A desktop
+always has small GPU clients (the compositor holds about 150 MiB here), so
+`gpu_foreign` counts only a process above `above_mib`. BLUT's own work is
+recognised by its cgroup, so a node run without systemd containment counts as
+foreign; name it in `ignore`.
+
+**Selection and revert.** The presence tick (no daemon: the timer or a
+launch's in-process tick) reads every trigger, and the first active one in
+file order selects its profile, whatever the presence state. With none
+active, the trigger that was in force stays for `linger_secs` after the last
+tick that saw it active, then the profile of the presence state is in force
+again. An override (`blut host presence set`) wins over any trigger while it
+lasts. `presence.json` keeps the trigger in force (`trigger`, `profile`,
+`since_unix_ms`, `seen_unix_ms`, `why`), so admission (the GPU envelope),
+PT-CAP's caps, PT-GPU's preemption and the views all use the same profile.
+A record whose trigger names a profile the configuration no longer has falls
+back to the state's profile.
+
+**Freezing.** While a profile with `freeze_batch` is in force, each tick
+freezes one eligible `--freezable` batch node under the `[presence.freeze]`
+rules (`max_frozen`, `cooldown_secs`, `min_run_secs`, the self-test), after
+session CPU pressure and a pending `MemoryMax` have had their turn. Its pause
+record and `presence_freeze` carry `resource = "trigger"`. The calm and away
+thaws leave such a freeze alone; it is thawed (`reason = "trigger_ended"`)
+on the first tick whose profile has no `freeze_batch`, or when it is overdue.
+
+**GPU.** A trigger's profile counts for PT-GPU's refusal: a class that a
+named profile lets hold fewer GPUs than present does is a class whose GPUs a
+trigger can take, so non-preemptible GPU work of it is refused at filing.
+
+**Reports and events.** `blut queue tick --json` has `profile` (the profile
+in force) and `trigger`; `blut host presence show` prints a `trigger` line
+(and `--json` `trigger`, and `next.trigger`); `blut host show`'s
+participation object has `trigger` while one is in force. `presence_trigger`
+in `events.jsonl` when the trigger in force changes (`from`, `from_profile`,
+`to`, `to_profile`, `why`).
+
+**Tests.** tests/presence_triggers.rs drives `blut queue tick` for each
+source with a stand-in (`$BLUT_BUSCTL` and `$BLUT_XPROP` scripts reading
+files, a fake `$BLUT_PROC_ROOT`, `nvidia-smi` on `PATH` printing a recorded
+`pmon` table) and the participation `systemctl` stand-in, and checks that the
+profile's cap is set while the trigger is active and lifted when it ends, the
+linger, an override, and the `freeze_batch` freeze and thaw.
+`broker::presence_triggers` unit-tests the selection and the parsers;
+`config::broker::presence` the syntax and its refusals.
+<!-- PT-GAME:end -->
 
 <!-- S3-sched:begin -->
 ### S3-sched

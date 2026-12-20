@@ -154,14 +154,25 @@ pub(crate) fn takes_gpu(cfg: &PresenceConfig, class: QueueClass, host_gpus: u32)
     let effective = |limit: Option<u32>| limit.filter(|&n| n < host_gpus);
     let present = effective(cfg.present.gpu_limit(class));
     let away = effective(cfg.away.gpu_limit(class));
-    if present == away {
-        return None;
+    if present != away {
+        return Some(format!(
+            "[presence] lets {class} work hold {} while present and {} while away, so a \
+             profile switch can take the GPU away",
+            shown(present),
+            shown(away)
+        ));
     }
+    // A trigger's profile (PT-GAME) is in force whatever the state.
+    let (name, limit) = cfg
+        .named
+        .iter()
+        .map(|(name, p)| (name, effective(p.gpu_limit(class))))
+        .find(|(_, limit)| *limit != present)?;
     Some(format!(
-        "[presence] lets {class} work hold {} while present and {} while away, so a profile \
-         switch can take the GPU away",
-        shown(present),
-        shown(away)
+        "[presence] lets {class} work hold {} under the {name} profile a trigger selects and \
+         {} otherwise, so a trigger can take the GPU away",
+        shown(limit),
+        shown(present)
     ))
 }
 
@@ -372,6 +383,20 @@ mod tests {
         let one = cfg("[profiles.present]\nclasses = [\"batch\"]\ngpu = 1\n");
         assert_eq!(takes_gpu(&one, QueueClass::Batch, 1), None);
         assert!(takes_gpu(&one, QueueClass::Batch, 2).is_some());
+        // A trigger's profile (PT-GAME) can take the GPU whatever the state.
+        let game = cfg("[profiles.game]\nclasses = [\"batch\"]\ngpu = false\n\
+             [[triggers]]\nsource = \"gamemode\"\nprofile = \"game\"\n");
+        let why = takes_gpu(&game, QueueClass::Batch, 1).expect("game takes the GPU");
+        assert!(
+            why.contains("under the game profile a trigger selects"),
+            "{why}"
+        );
+        assert_eq!(takes_gpu(&game, QueueClass::Ci, 1), None, "game caps batch");
+        let same = cfg("[profiles.present]\nclasses = [\"batch\"]\ngpu = 0\n\
+             [profiles.away]\nclasses = [\"batch\"]\ngpu = 0\n\
+             [profiles.game]\nclasses = [\"batch\"]\ngpu = false\n\
+             [[triggers]]\nsource = \"gamemode\"\nprofile = \"game\"\n");
+        assert_eq!(takes_gpu(&same, QueueClass::Batch, 1), None, "0 everywhere");
     }
 
     #[test]
