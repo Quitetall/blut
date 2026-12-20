@@ -982,6 +982,18 @@ pub trait Stage: Send + Sync + 'static {
         false
     }
 
+    /// Declare that this invocation may give its GPU back by checkpointing
+    /// and exiting when a participation profile takes the GPU away
+    /// (docs/PARTICIPATION.md P7): BLUT signals it, requeues it and resumes
+    /// it from its checkpoint slot when the GPU is offered again. A GPU node
+    /// that does not declare it is never started where a profile switch can
+    /// take the GPU. Default `false`. A stage that returns `true` must stop
+    /// when asked; the command stages do (SIGTERM, then a kill after the
+    /// grace).
+    fn preemptible(&self, _args: &Self::Args) -> bool {
+        false
+    }
+
     /// Per-step divergence sentinel (P7). Given one `StageStep` update payload,
     /// return `true` if the run has diverged (loss > k·EMA, grad-norm spike, …)
     /// so the executor can stop it early with a typed `Diverged` error instead
@@ -1303,6 +1315,13 @@ pub trait StageDyn: Send + Sync + 'static {
     /// Defaults to `false` so hand-written `StageDyn` implementors keep
     /// compiling and get no slot.
     fn checkpoint_slot_erased(&self, _args: &serde_json::Value) -> bool {
+        false
+    }
+
+    /// Erased [`Stage::preemptible`]. A bad-args deserialize is `false`.
+    /// Defaults to `false` so hand-written `StageDyn` implementors keep
+    /// compiling and are never preempted.
+    fn preemptible_erased(&self, _args: &serde_json::Value) -> bool {
         false
     }
 
@@ -1870,6 +1889,12 @@ impl<S: Stage> StageDyn for S {
     fn checkpoint_slot_erased(&self, args: &serde_json::Value) -> bool {
         serde_json::from_value::<S::Args>(args.clone())
             .map(|typed| self.checkpoint_slot(&typed))
+            .unwrap_or(false)
+    }
+
+    fn preemptible_erased(&self, args: &serde_json::Value) -> bool {
+        serde_json::from_value::<S::Args>(args.clone())
+            .map(|typed| self.preemptible(&typed))
             .unwrap_or(false)
     }
 

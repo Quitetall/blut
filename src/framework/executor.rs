@@ -742,7 +742,11 @@ impl NodeEnv {
             .with_label(request.host_label.clone())
             .with_needs(request.host_needs.clone())
             .with_class(self.class)
-            .with_meta(self.ticket_meta.clone())
+            .with_meta(if request.preemptible {
+                self.ticket_meta.clone().with_preemptible(true)
+            } else {
+                self.ticket_meta.clone()
+            })
             .with_estimate(estimate)
             .with_cp_ms(cp_ms)
             .with_timeout_ms(hard_timeout.map(|t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX)))
@@ -1987,6 +1991,10 @@ struct AdmissionRequest {
     host_needs: blut_types::admission::ResourceNeeds,
     /// The node's label for queue views.
     host_label: Option<String>,
+    /// The node may give its GPU back by checkpointing and exiting
+    /// ([`Stage::preemptible`](crate::framework::stage::Stage::preemptible));
+    /// its ticket says so.
+    preemptible: bool,
 }
 
 impl AdmissionRequest {
@@ -2026,6 +2034,7 @@ impl AdmissionRequest {
                 memory_gib: stage.memory_gib_for(args).min(memory_budget_gib),
                 host_needs,
                 host_label,
+                preemptible: false,
             });
         }
         let base_bytes = profile.map_or_else(
@@ -2057,6 +2066,7 @@ impl AdmissionRequest {
             memory_gib,
             host_needs,
             host_label,
+            preemptible: false,
         })
     }
 
@@ -2121,18 +2131,21 @@ impl AdmissionRequest {
             memory_gib,
             host_needs: needs.clone(),
             host_label,
+            preemptible: false,
         })
     }
 
     fn for_task(task: &NodeTask, env: &NodeEnv) -> Result<Self, String> {
         let selected = env.training_io_node(task.node_id);
-        Self::for_stage(
+        let mut request = Self::for_stage(
             task.stage.as_ref(),
             &task.args,
             env.memory_budget_gib,
             selected.as_ref().map(|selected| &selected.profile),
             task.control.needs.as_ref(),
-        )
+        )?;
+        request.preemptible = task.stage.preemptible_erased(&task.args);
+        Ok(request)
     }
 
     fn for_chain(
@@ -3383,6 +3396,9 @@ async fn run_node_with_admission(
     // post-promote (below the loop, on success).
     let fused_handoff = allow_in_process_handoff && task.stage.supports_in_process_handoff();
     let mut attempt = 0u32;
+    // Attempts a participation profile preempted (PT-GPU): they gave their
+    // GPU back on request and do not count against `max_attempts`.
+    let mut preemptions = 0u32;
     #[cfg(feature = "p2p")]
     let mut remote_enabled = true;
     // Mid-stage checkpoint slot (CONTRACT.md §8). The lease is taken by the
@@ -4382,12 +4398,22 @@ async fn run_node_with_admission(
         // recover with a fresh RNG / lower effective LR.
         let diverged = matches!(err, StageError::Diverged { .. });
         let token_fired = task.node_cancel.is_cancelled();
-        let retry = attempt < task.retry.max_attempts
-            && (!token_fired || diverged)
-            && crate::framework::retry::is_retryable(&err, task.retry.retry_on);
+        // A preempted attempt (PT-GPU) checkpointed and gave its GPU back
+        // because a participation profile took it. It always runs again and
+        // spends no attempt: the next one files a new ticket, waits in
+        // admission until the GPU is offered again, and resumes from its
+        // checkpoint slot. A cancel or kill still wins.
+        let preempted = !token_fired && crate::broker::preempt::is_preempted(&err);
+        if preempted {
+            preemptions += 1;
+        }
+        let retry = preempted
+            || (attempt.saturating_sub(preemptions) < task.retry.max_attempts
+                && (!token_fired || diverged)
+                && crate::framework::retry::is_retryable(&err, task.retry.retry_on));
         if retry {
             // OOM-escalation / observability hook (broker wiring).
-            if let Some(hook) = &env.on_retry {
+            if !preempted && let Some(hook) = &env.on_retry {
                 hook(&crate::framework::retry::RetryEvent {
                     stage_name: stage_name.clone(),
                     recipe_name: env.recipe_name.clone(),

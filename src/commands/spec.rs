@@ -112,6 +112,14 @@ pub struct CommandSpec {
     /// Left out of the JSON when false, so it moves no other node's cache key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checkpoint: bool,
+    /// The node may give its GPU back when a participation profile takes it:
+    /// BLUT sends SIGTERM, the command checkpoints (CONTRACT.md §5, §8) and
+    /// exits within `[presence] preempt_grace_secs`, and the node is requeued
+    /// and resumes from its checkpoint when the GPU is offered again. Needs
+    /// `checkpoint`. Left out of the JSON when false, so it moves no other
+    /// node's cache key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preemptible: bool,
     /// The most bytes each of `stdout.log` and `stderr.log` keeps. Past it a
     /// log gets one `[blut: log truncated at N bytes]` line and stops growing;
     /// the command runs on, and `blut run --attach` still copies all of its
@@ -154,6 +162,8 @@ struct RawCommandSpec {
     #[serde(default)]
     checkpoint: bool,
     #[serde(default)]
+    preemptible: bool,
+    #[serde(default)]
     log_max_bytes: Option<u64>,
 }
 
@@ -176,6 +186,7 @@ impl<'de> Deserialize<'de> for CommandSpec {
             gpus: raw.gpus,
             gpu_vram_mib: raw.gpu_vram_mib,
             checkpoint: raw.checkpoint,
+            preemptible: raw.preemptible,
             log_max_bytes: raw.log_max_bytes,
         };
         spec.validate().map_err(serde::de::Error::custom)?;
@@ -206,6 +217,7 @@ impl CommandSpec {
             gpus: 0,
             gpu_vram_mib: 0,
             checkpoint: false,
+            preemptible: false,
             log_max_bytes: None,
         }
     }
@@ -290,6 +302,13 @@ impl CommandSpec {
         self
     }
 
+    /// Set whether the node may give its GPU back by checkpointing and
+    /// exiting (needs [`checkpoint`](Self::checkpoint)).
+    pub fn with_preemptible(mut self, preemptible: bool) -> Self {
+        self.preemptible = preemptible;
+        self
+    }
+
     /// Cap each of the command's logs at `bytes` (see
     /// [`log_max_bytes`](Self::log_max_bytes)).
     pub fn with_log_max_bytes(mut self, bytes: Option<u64>) -> Self {
@@ -366,6 +385,13 @@ impl CommandSpec {
         if self.log_max_bytes == Some(0) {
             return Err(
                 "log_max_bytes is 0: give the most bytes a log keeps, or leave it out".into(),
+            );
+        }
+        if self.preemptible && !self.checkpoint {
+            return Err(
+                "preemptible needs checkpoint = true: a preempted node resumes from its \
+                 checkpoint directory"
+                    .into(),
             );
         }
         Ok(())

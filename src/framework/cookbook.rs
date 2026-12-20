@@ -1497,6 +1497,9 @@ impl crate::framework::stage::StageDyn for CookbookScoped {
     fn checkpoint_slot_erased(&self, args: &serde_json::Value) -> bool {
         self.inner.checkpoint_slot_erased(args)
     }
+    fn preemptible_erased(&self, args: &serde_json::Value) -> bool {
+        self.inner.preemptible_erased(args)
+    }
     fn semantics_erased(&self, args: &serde_json::Value) -> blut_types::semantics::StageSemantics {
         self.inner.semantics_erased(args)
     }

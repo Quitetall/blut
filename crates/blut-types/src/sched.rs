@@ -188,6 +188,11 @@ pub struct TicketMeta {
     /// (`--freezable`, batch only).
     #[serde(skip_serializing_if = "is_false")]
     pub freezable: bool,
+    /// The node may give its GPU back by checkpointing and exiting when a
+    /// participation profile takes the GPU away, and is requeued to resume
+    /// later (docs/PARTICIPATION.md P7; a command node's `preemptible`).
+    #[serde(skip_serializing_if = "is_false")]
+    pub preemptible: bool,
     /// Job ids this one starts after (`--after`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
@@ -222,6 +227,12 @@ impl TicketMeta {
     /// Mark the work freezable or not.
     pub fn with_freezable(mut self, freezable: bool) -> Self {
         self.freezable = freezable;
+        self
+    }
+
+    /// Mark the work preemptible (checkpoint-and-exit GPU release) or not.
+    pub fn with_preemptible(mut self, preemptible: bool) -> Self {
+        self.preemptible = preemptible;
         self
     }
 
@@ -595,9 +606,12 @@ pub const EVENT_PRESENCE_FREEZE: &str = "presence_freeze";
 pub const EVENT_PRESENCE_THAW: &str = "presence_thaw";
 /// `events.jsonl` kind: presence wanted to freeze, and nothing could be.
 pub const EVENT_PRESENCE_NO_VICTIM: &str = "presence_no_victim";
+/// `events.jsonl` kind: a preemptible GPU node was asked to checkpoint and
+/// exit because the profile in force takes its GPU (PT-GPU).
+pub const EVENT_PRESENCE_PREEMPT: &str = "presence_preempt";
 
 /// Every `events.jsonl` kind the scheduling track adds.
-pub const SCHED_EVENT_KINDS: [&str; 9] = [
+pub const SCHED_EVENT_KINDS: [&str; 10] = [
     EVENT_FILE,
     EVENT_WITHDRAW,
     EVENT_SUPERSEDE,
@@ -607,6 +621,7 @@ pub const SCHED_EVENT_KINDS: [&str; 9] = [
     EVENT_PRESENCE_FREEZE,
     EVENT_PRESENCE_THAW,
     EVENT_PRESENCE_NO_VICTIM,
+    EVENT_PRESENCE_PREEMPT,
 ];
 
 #[cfg(test)]
