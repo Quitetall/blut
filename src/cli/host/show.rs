@@ -11,6 +11,11 @@
 //! with the sha256 its manifest recorded: a file edited or deleted since is
 //! an error (`setup.drift`, `setup.missing`), so a gate on `host show` fails
 //! until it is re-applied or undone (S1c-host-setup).
+//!
+//! While `[presence]` is configured, or participation caps are applied, it
+//! also prints the participation profile in force, the slice its caps go on,
+//! what the profile wants and what the presence tick applied (PT-CAP,
+//! docs/PARTICIPATION.md); in `--json` that is the `participation` object.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -52,10 +57,35 @@ async fn run_boxed(args: ShowArgs) -> anyhow::Result<()> {
             evidence: vec![e.to_string()],
         }),
     }
+    let participation = participation_view();
+    if let Some(e) = participation
+        .as_ref()
+        .and_then(|p| p.get("slice_error"))
+        .and_then(serde_json::Value::as_str)
+    {
+        report.findings.push(Finding {
+            id: "participation.slice".into(),
+            severity: Severity::Warn,
+            message: "the participation caps of [presence] cannot be applied".into(),
+            evidence: vec![e.to_string()],
+        });
+    }
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        /// The report with `participation` last, keys in the report's order.
+        #[derive(serde::Serialize)]
+        struct WithParticipation<'a> {
+            #[serde(flatten)]
+            report: &'a Report,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            participation: Option<&'a serde_json::Value>,
+        }
+        let out = WithParticipation {
+            report: &report,
+            participation: participation.as_ref(),
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
-        print!("{}", render(&report));
+        print!("{}", render_with(&report, participation.as_ref()));
     }
     match report.count(Severity::Error) {
         0 => Ok(()),
@@ -155,6 +185,71 @@ pub(crate) fn setup_findings(manifest: &Path) -> Vec<Finding> {
     out
 }
 
+/// The participation view of this host, when `[presence]` is configured or
+/// caps are applied. Reads `broker.toml` and the admission state files only.
+fn participation_view() -> Option<serde_json::Value> {
+    let cfg = crate::config::broker::load().ok()?;
+    let dir = crate::paths::locate_admission_state_dir().ok();
+    crate::broker::presence_caps::host_view(
+        dir.as_deref(),
+        &cfg,
+        crate::broker::presence::now_unix_ms(),
+    )
+}
+
+/// The participation section of the table form.
+fn render_participation(p: &serde_json::Value) -> String {
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or("-").to_string();
+    let mut out = String::new();
+    let state = match p["state"].as_str() {
+        Some(state) => format!(" ({state}, {})", text(&p["source"])),
+        None => String::new(),
+    };
+    let _ = writeln!(
+        out,
+        "\nParticipation: profile {}{state}, slice {}",
+        text(&p["profile"]),
+        text(&p["slice"])
+    );
+    if let Some(e) = p["slice_error"].as_str() {
+        let _ = writeln!(out, "  slice: {e}");
+    }
+    let props = |v: &serde_json::Value| -> String {
+        match v.as_object() {
+            Some(map) if !map.is_empty() => map
+                .iter()
+                .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("?")))
+                .collect::<Vec<_>>()
+                .join(" "),
+            Some(_) => "no cap".into(),
+            None => "nothing applied".into(),
+        }
+    };
+    let _ = writeln!(out, "  wanted   {}", props(&p["wanted"]));
+    let applied_by = match (p["applied_profile"].as_str(), p["applied_slice"].as_str()) {
+        (Some(profile), Some(slice)) => format!(" (profile {profile} on {slice})"),
+        (Some(profile), None) => format!(" (profile {profile})"),
+        _ => String::new(),
+    };
+    let _ = writeln!(out, "  applied  {}{applied_by}", props(&p["applied"]));
+    if let Some(cap) = p["pending_memory_max"].as_u64() {
+        let current = p["memory_current"]
+            .as_u64()
+            .map_or_else(|| "?".into(), probe::approx_bytes);
+        let _ = writeln!(
+            out,
+            "  pending  MemoryMax={}: the slice uses {current}; batch work is frozen until it fits",
+            crate::containment::memsize::fmt_bytes_as_memsize(cap)
+        );
+    }
+    if let Some(errors) = p["errors"].as_array() {
+        for e in errors {
+            let _ = writeln!(out, "  error    {}", text(e));
+        }
+    }
+    out
+}
+
 /// `-` for a property that is unset or unread.
 fn value(raw: Option<&str>) -> String {
     match raw {
@@ -210,8 +305,8 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
-/// The table form of `report`.
-pub(crate) fn render(report: &Report) -> String {
+/// The table form of `report`, with the participation section when given.
+pub(crate) fn render_with(report: &Report, participation: Option<&serde_json::Value>) -> String {
     let p: &HostProbe = &report.probe;
     let mut out = String::new();
     let _ = writeln!(
@@ -387,6 +482,10 @@ pub(crate) fn render(report: &Report) -> String {
         out.push_str("  none\n");
     }
     out.push_str(&table(&rows));
+
+    if let Some(p) = participation {
+        out.push_str(&render_participation(p));
+    }
 
     out.push_str("\nFindings\n");
     let mut findings: Vec<&probe::Finding> = report.findings.iter().collect();
