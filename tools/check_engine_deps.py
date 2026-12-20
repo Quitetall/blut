@@ -13,6 +13,10 @@ Cargo.toml, optional entries included, by the crate an entry pulls in, so
 build-dependencies, which are not linked into the engine, and transitive
 dependencies.
 
+It also fails when a Unix-only crate (UNIX_ONLY: `nix`) is a dependency of
+any target in the root Cargo.toml or a crates/*/Cargo.toml: it belongs under
+[target.'cfg(unix)'.dependencies], so a Windows build does not pull it in.
+
 Usage: check_engine_deps.py [CARGO_TOML]
 Exit: 0 clean, 1 a forbidden dependency, 2 the manifest cannot be read.
 """
@@ -36,6 +40,11 @@ FORBIDDEN = {
 # that client (docs/EXPERIMENTS.md section 1).
 SANCTIONED = {"object_store": "ADR 0082, docs/EXPERIMENTS.md section 1"}
 
+# Crates that only build for Unix. Each must sit under a `cfg(unix)` target
+# table, never in [dependencies] or a table another platform also reads.
+UNIX_ONLY = {"nix"}
+UNIX_TABLE = "target.'cfg(unix)'.dependencies"
+
 
 def direct_dependencies(manifest: dict) -> list[tuple[str, str]]:
     """(table, crate) for each normal dependency, renames resolved."""
@@ -49,6 +58,15 @@ def direct_dependencies(manifest: dict) -> list[tuple[str, str]]:
     ]
 
 
+def unix_only_misplaced(path: Path, manifest: dict) -> list[str]:
+    """One line per Unix-only crate outside a `cfg(unix)` table."""
+    return [
+        f"{path}: [{table}] {crate}: Unix-only, move it to [{UNIX_TABLE}]"
+        for table, crate in direct_dependencies(manifest)
+        if crate in UNIX_ONLY and table != UNIX_TABLE
+    ]
+
+
 def main(argv: list[str]) -> int:
     default = Path(__file__).resolve().parent.parent / "Cargo.toml"
     path = Path(argv[1]) if len(argv) > 1 else default
@@ -57,6 +75,25 @@ def main(argv: list[str]) -> int:
     except (OSError, ValueError) as error:
         print(f"check_engine_deps: cannot read {path}: {error}", file=sys.stderr)
         return 2
+
+    misplaced = unix_only_misplaced(path, manifest)
+    sidecars = sorted(path.parent.glob("crates/*/Cargo.toml"))
+    for sidecar in sidecars:
+        try:
+            sidecar_manifest = tomllib.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            print(f"check_engine_deps: cannot read {sidecar}: {error}", file=sys.stderr)
+            return 2
+        misplaced += unix_only_misplaced(sidecar, sidecar_manifest)
+    for line in misplaced:
+        print(line, file=sys.stderr)
+    if misplaced:
+        print(
+            "check_engine_deps: FAIL. A Unix-only crate is a dependency on "
+            "Windows too.",
+            file=sys.stderr,
+        )
+        return 1
 
     dependencies = direct_dependencies(manifest)
     bad = [(t, c) for t, c in dependencies if c.replace("_", "-") in FORBIDDEN]

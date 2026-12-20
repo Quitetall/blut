@@ -168,14 +168,19 @@ Status: done. `blut queue status`, `blut queue view`, the cockpit's Queue view (
 - **Queue class on the mesh.** The submitter's class does not travel with an
   `ExecutionRequest`, so a mesh worker admits every stage in its own class
   (`batch` by default).
-- **Command cache keys depend on the checkout path.** The absolute `cwd` is
-  part of the key, so the same repository at another path misses.
-- **`blut run` has no `--shared-cache`.** A second `blut run` hits only through
-  `BLUT_REMOTE_CACHE`; `blut plan run SPEC --shared-cache` uses the global cache.
+- **Command cache keys depend on the checkout path.** The absolute `cwd` was
+  part of the key, so the same repository at another path missed. Fixed for
+  0.4: inside a git repository the key holds `cwd` relative to the repository
+  root; outside one it stays absolute (docs/GENERAL_RUNNER.md, Cache).
+- **`blut run` has no `--shared-cache`.** A second `blut run` hit only through
+  `BLUT_REMOTE_CACHE`. Fixed for 0.4: `blut run --shared-cache` (hidden) uses
+  the global cache as `blut plan run SPEC --shared-cache` does.
 - **Cancel from the cockpit's Jobs view** started `current_exe() cancel`, which
   failed from the standalone `blut-tui` binary. Fixed for 0.4: every view
   cancels in process (POL-tui, #266).
-- **`nix` is an unused dependency on Windows.**
+- **`nix` is an unused dependency on Windows.** Fixed for 0.4: `blut` and
+  `blut-notify` take it under `[target.'cfg(unix)'.dependencies]`, and
+  `tools/check_engine_deps.py` refuses it anywhere else.
 
 ## Experiments: champion vs challenger (0.4)
 

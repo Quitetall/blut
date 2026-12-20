@@ -14,6 +14,12 @@
 //! - `input_digests`: the SHA-256 of each declared input. A directory is
 //!   walked in sorted order, hashing each entry's relative path, type and
 //!   content; a symlink inside it is hashed as its target, not followed.
+//! - `key_args`: when `cwd` is inside a git repository (the nearest
+//!   ancestor holding a `.git` directory or file), the spec with `cwd`
+//!   replaced by `cwd_in_repo`, its path relative to that root, so the same
+//!   repository checked out at another path keys the same. Outside a
+//!   repository the spec keys with its absolute `cwd`. Entries made under
+//!   the other form are not found: the node runs and is stored again.
 //!
 //! [`cacheable`] says whether a node may be cached at all: only when it
 //! declares outputs, every input exists, no input or output is a glob
@@ -112,7 +118,47 @@ pub(crate) fn cache_extras(spec: &CommandSpec) -> NodeCacheExtras {
         };
         extras = extras.with_input_digest(input.clone(), digest);
     }
+    if let Some(key_args) = repo_relative_key_args(spec) {
+        extras = extras.with_key_args(key_args);
+    }
     extras
+}
+
+/// The spec with `cwd` replaced by `cwd_in_repo`, its path relative to the
+/// root of the git repository it is in, or `None` outside a repository.
+fn repo_relative_key_args(spec: &CommandSpec) -> Option<serde_json::Value> {
+    let relative = repo_relative(&spec.cwd)?;
+    let mut value = serde_json::to_value(spec).ok()?;
+    let object = value.as_object_mut()?;
+    object.remove("cwd");
+    object.insert("cwd_in_repo".into(), relative.into());
+    Some(value)
+}
+
+/// `dir` relative to the nearest ancestor (itself included) that holds a
+/// `.git` directory or file, with `/` separators, `.` for the root itself.
+/// `None` when no ancestor does, or `dir` is relative or not UTF-8.
+fn repo_relative(dir: &Path) -> Option<String> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    let root = dir
+        .ancestors()
+        .find(|ancestor| ancestor.join(".git").symlink_metadata().is_ok())?;
+    let parts = dir
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(if parts.is_empty() {
+        ".".into()
+    } else {
+        parts.join("/")
+    })
 }
 
 /// Why `spec` may not be cached, or `None` when it may.
@@ -737,6 +783,37 @@ mod tests {
 
     fn spec_in(dir: &Path) -> CommandSpec {
         CommandSpec::from_argv("n", vec!["true".into()], dir)
+    }
+
+    #[test]
+    fn the_key_holds_cwd_relative_to_the_repository_root() {
+        let td = tempfile::tempdir().unwrap();
+        let (a, b) = (td.path().join("a"), td.path().join("b"));
+        std::fs::create_dir_all(a.join(".git")).unwrap();
+        std::fs::create_dir_all(a.join("x/y")).unwrap();
+        std::fs::create_dir_all(b.join("x/y")).unwrap();
+        std::fs::write(b.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        assert_eq!(repo_relative(&a).as_deref(), Some("."));
+        assert_eq!(repo_relative(&a.join("x/y")).as_deref(), Some("x/y"));
+        assert_eq!(repo_relative(&b.join("x/y")).as_deref(), Some("x/y"));
+        assert_eq!(repo_relative(Path::new("x/y")), None, "relative");
+
+        let key = |dir: &Path| cache_extras(&spec_in(dir)).key_args;
+        let here = key(&a.join("x/y")).expect("inside a repository");
+        assert_eq!(here.get("cwd"), None);
+        assert_eq!(here["cwd_in_repo"], "x/y");
+        assert_eq!(Some(here), key(&b.join("x/y")), "another checkout");
+        assert_ne!(key(&a), key(&a.join("x/y")), "another directory");
+    }
+
+    #[test]
+    fn outside_a_repository_the_key_keeps_the_absolute_cwd() {
+        let td = tempfile::tempdir().unwrap();
+        if repo_relative(td.path()).is_some() {
+            // The temp dir is itself inside a repository: nothing to check.
+            return;
+        }
+        assert_eq!(cache_extras(&spec_in(td.path())).key_args, None);
     }
 
     #[test]

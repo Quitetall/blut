@@ -237,7 +237,10 @@ fn wants_checkpoint(args: &NodeArgs) -> bool {
 fn extras(args: &NodeArgs) -> NodeCacheExtras {
     let probe = CommandSpec::from_argv(args.id.clone(), vec![args.id.clone()], "/")
         .with_env_pass(args.env_pass.clone());
-    crate::commands::cache::cache_extras(&probe)
+    let mut extras = crate::commands::cache::cache_extras(&probe);
+    // The probe is not the node: key on the node's own args.
+    extras.key_args = None;
+    extras
 }
 
 /// Restricted data: under `--launcher p2p` and `launch = auto` the node stays
