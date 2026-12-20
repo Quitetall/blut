@@ -25,7 +25,9 @@ same_exit = true
 same_tests = true
 
 # Arm B: a superseded commit's job is cancelled (ends non-zero) or never
-# starts. Not exercised by a schedule without a superseding push.
+# starts. Only a victim still queued or running when its superseding push is
+# submitted counts; one that already ended had nothing to cancel. Not
+# exercised by a schedule without a superseding push.
 [supersede]
 required = true
 
