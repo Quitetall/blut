@@ -57,6 +57,22 @@ pub use contained::ContainedChild;
 
 use crate::error::Result;
 
+/// Whether `--slice=` takes `name` as one slice unit: `[A-Za-z0-9_.:-]+`
+/// ending in `.slice`, with something before the suffix, at most 255 bytes
+/// (systemd's unit-name limit). A `-` separates the levels of a slice
+/// hierarchy: `blut-test.slice` sits under `blut.slice`. A plain string
+/// check, so it lives outside the Linux-only `systemd` module: broker.toml is
+/// validated on every platform.
+pub(crate) fn valid_slice_name(name: &str) -> bool {
+    name.len() <= 255
+        && name
+            .strip_suffix(".slice")
+            .is_some_and(|stem| !stem.is_empty())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+}
+
 /// Probe result for a containment backend. The three-state shape is the BUG
 /// FIX: the old `bool` conflated "mechanism present and usable" with "mechanism
 /// present but unusable right now", so a box with the `systemd-run` binary but
