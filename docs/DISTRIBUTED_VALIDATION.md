@@ -249,8 +249,9 @@ blut recipe run <name> --args '...' --launcher p2p --p2p-seed <one peer>
 - **Other run commands:** `hpo`, `study`, `partition` and `plan resume` still
   refuse `--launcher p2p`.
 - **Queue class:** the submitter's `--class` travels signed with each stage,
-  and the worker's host admits and runs it in that class (0.4). Before 0.4 a
-  worker admitted every stage in its own class (`batch`).
+  and the worker's host admits and runs it in that class, capped at the
+  worker's own class and never `interactive` (0.4, PARTICIPATION.md P4). Before
+  0.4 a worker admitted every stage in its own class (`batch`).
 
 **Joining with one command (0.4, hidden until the release;
 [PARTICIPATION.md](PARTICIPATION.md) P9).** Instead of the keys, seeds and

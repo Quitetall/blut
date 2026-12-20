@@ -674,6 +674,25 @@ pub fn gpu_used_mib() -> super::rules::Reading {
     )
 }
 
+/// GPU memory of the largest process BLUT did not launch, MiB, from
+/// `nvidia-smi pmon -c 1 -s m` (compute and graphics processes). Missing
+/// without nvidia-smi; an error when it fails.
+pub fn gpu_foreign_mib(
+    ignore: &[String],
+    seams: Option<&super::probe::Seams>,
+) -> super::rules::Reading {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args(["pmon", "-c", "1", "-s", "m"]);
+    match super::rules::run_for_stdout(&mut cmd, RULE_QUERY_TIMEOUT) {
+        Ok(out) => super::rules::Reading::Value(super::presence_triggers::largest_foreign(
+            &super::presence_triggers::parse_pmon(&out),
+            ignore,
+            &super::probe::proc_root(seams),
+        )),
+        Err(reading) => reading,
+    }
+}
+
 /// The largest of one MiB value per line (`csv,noheader,nounits` output of
 /// a single-field query). No lines is zero; any line that is not a number
 /// (such as `[N/A]`) makes the whole reading an error, since a process whose

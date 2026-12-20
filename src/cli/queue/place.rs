@@ -184,6 +184,14 @@ fn nodes_from_status(
                 let advert: crate::p2p::cluster::NodeAdvert =
                     serde_json::from_value(advert.clone())
                         .map_err(|e| anyhow!("node {peer}: {e}"))?;
+                if advert.withheld {
+                    unreachable.push(PassedOver {
+                        node: peer.clone(),
+                        label: peer.chars().take(12).collect(),
+                        why: "withholds its advert: it does not trust this machine".into(),
+                    });
+                    continue;
+                }
                 if advert.node == local_id {
                     continue;
                 }
@@ -338,14 +346,17 @@ mod tests {
                     "load": {"load1": 1.0, "tasks_running": 0}}},
                 {"peer_id": "bb", "seed": false, "local": true, "advert": {"node": "host-here"}},
                 {"peer_id": "cc", "seed": false, "local": false, "error": "no answer within 5s"},
+                {"peer_id": "dd", "seed": false, "local": false,
+                 "advert": {"peer_id": "dd", "withheld": true}},
             ],
         });
         let (nodes, unreachable) = nodes_from_status(&doc.to_string(), "host-here").unwrap();
         assert_eq!(nodes.len(), 1, "this machine's row is skipped");
         assert_eq!(nodes[0].id, "peer-aa");
         assert_eq!(nodes[0].caps.cpu_cores, Some(3.2));
-        assert_eq!(unreachable.len(), 1);
+        assert_eq!(unreachable.len(), 2);
         assert!(unreachable[0].why.contains("no answer within 5s"));
+        assert!(unreachable[1].why.contains("withholds its advert"));
         // `tower` is twice as fast, but its `present` profile caps BLUT at
         // 3.2 cores: 4-core CI work is never placed there (P4).
         let choice = decide(&work(4.0), here(), nodes, unreachable, &[], &Runs(vec![]));

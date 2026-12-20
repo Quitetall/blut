@@ -35,6 +35,7 @@ use blut_types::sched::{
 };
 use serde::{Deserialize, Serialize};
 
+use super::presence_triggers::TriggerHit;
 use super::queue_policy::{LeaseView, Waiting};
 use super::rules::{Metric, Reading, Readings};
 use crate::config::broker::BrokerConfig;
@@ -57,11 +58,14 @@ pub(crate) const STALE_TICKS: u64 = 3;
 /// The test seams (docs/HOST_SCHEDULING.md, Test seams). A record written
 /// while any is set carries them, and only a process with the same values
 /// believes it.
-pub(crate) const SEAM_VARS: [&str; 4] = [
+pub(crate) const SEAM_VARS: [&str; 7] = [
     "BLUT_LOGINCTL",
     "BLUT_PROC_PRESSURE",
     "BLUT_CGROUP_ROOT",
     "BLUT_SYSFS_ROOT",
+    "BLUT_BUSCTL",
+    "BLUT_XPROP",
+    "BLUT_PROC_ROOT",
 ];
 
 /// The seam variables set in this process, by name.
@@ -124,6 +128,9 @@ pub(crate) struct PresenceRecord {
     /// Every reading the step took, in the readings-file form.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub(crate) readings: serde_json::Map<String, serde_json::Value>,
+    /// The trigger in force and the profile it selects (PT-GAME).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) trigger: Option<TriggerHit>,
 }
 
 impl Default for PresenceRecord {
@@ -144,6 +151,7 @@ impl Default for PresenceRecord {
             frozen: 0,
             last_freeze_unix_ms: None,
             readings: serde_json::Map::new(),
+            trigger: None,
         }
     }
 }
@@ -382,6 +390,13 @@ pub(crate) fn step(
         .map(|s| (read(&s.metric), s.above))
         .collect();
     let gpu = cfg.present.gpu_hold.as_ref().map(|h| read(&h.metric));
+    let trigger_readings: Vec<Reading> = cfg
+        .triggers
+        .iter()
+        .map(|t| read(&t.source.metric()))
+        .collect();
+    let trigger =
+        super::presence_triggers::evaluate(prev.trigger.as_ref(), cfg, &trigger_readings, now_ms);
 
     let (state, why, active_ticks) = decide(
         prev,
@@ -448,6 +463,7 @@ pub(crate) fn step(
             .into_iter()
             .map(|(k, r)| (k, serde_json::to_value(&r).unwrap_or_default()))
             .collect(),
+        trigger,
     };
     Step {
         record,
@@ -602,6 +618,41 @@ pub(crate) struct Effective {
     /// The `gpu_hold` reading of a fresh record this process believes.
     pub(crate) gpu_reading: Option<f64>,
     pub(crate) why: String,
+    /// The trigger of a fresh record this process believes, unless an
+    /// override is in force (PT-GAME).
+    pub(crate) trigger: Option<TriggerHit>,
+}
+
+impl Effective {
+    /// The profile in force and its name: the trigger's, else the state's.
+    pub(crate) fn profile<'a>(
+        &'a self,
+        cfg: &'a PresenceConfig,
+    ) -> (
+        &'a str,
+        &'a crate::config::broker::presence::PresenceProfile,
+    ) {
+        cfg.profile_for(
+            self.state,
+            self.trigger.as_ref().map(|t| t.profile.as_str()),
+        )
+    }
+}
+
+/// The state and the trigger profile in force after a tick that wrote
+/// `record`: a valid override wins and ends any trigger's say, else the
+/// record's state and trigger.
+pub(crate) fn in_force<'a>(
+    record: &'a PresenceRecord,
+    ov: Option<&PresenceOverride>,
+) -> (PresenceState, Option<&'a str>) {
+    match ov {
+        Some(ov) => (ov.state, None),
+        None => (
+            record.state,
+            record.trigger.as_ref().map(|t| t.profile.as_str()),
+        ),
+    }
 }
 
 /// The state in force at `now_ms`: a valid override, else a `presence.json`
@@ -619,6 +670,7 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
             frozen: 0,
             gpu_reading: None,
             why: "no presence.json yet".into(),
+            trigger: None,
         },
         Some(r) if !r.trusted(&seams) => Effective {
             state: PresenceState::Unknown,
@@ -628,6 +680,7 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
             frozen: 0,
             gpu_reading: None,
             why: "presence.json was written under test seams this process does not have".into(),
+            trigger: None,
         },
         Some(r) if !r.fresh(cfg, now_ms) => Effective {
             state: PresenceState::Unknown,
@@ -640,6 +693,7 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
                 "presence.json is stale: last tick {}s ago",
                 now_ms.saturating_sub(r.tick_unix_ms) / 1000
             ),
+            trigger: None,
         },
         Some(r) => Effective {
             state: r.state,
@@ -649,6 +703,7 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
             frozen: r.frozen,
             gpu_reading: r.gpu_reading,
             why: r.why.clone(),
+            trigger: r.trigger.clone(),
         },
     };
     if let Some(ov) = load_override(dir, now_ms) {
@@ -656,6 +711,7 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
         out.since_unix_ms = ov.set_unix_ms;
         out.source = PRESENCE_SOURCE_OVERRIDE.to_string();
         out.override_until_unix_ms = Some(ov.until_unix_ms);
+        out.trigger = None;
         out.why = match &ov.reason {
             Some(reason) => format!("override by {}: {reason}", ov.by),
             None => format!("override by {}", ov.by),
@@ -725,7 +781,7 @@ pub(crate) fn envelope_holds(
         return Vec::new();
     }
     let eff = effective(dir, presence, now_ms);
-    let (name, profile) = presence.profile(eff.state);
+    let (name, profile) = eff.profile(presence);
     if !profile.caps_class(t.class) {
         return Vec::new();
     }
@@ -792,7 +848,7 @@ pub(crate) fn view_at(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Option<P
         return None;
     }
     let eff = effective(dir, cfg, now_ms);
-    let (profile, _) = cfg.profile(eff.state);
+    let profile = eff.profile(cfg).0.to_string();
     let view = PresenceView::new(eff.state, eff.since_unix_ms, eff.source)
         .with_profile(profile)
         .with_frozen(eff.frozen);

@@ -243,6 +243,7 @@ pub(crate) async fn join(reg: crate::framework::Catalog, args: JoinArgs) -> anyh
         seed_node: (!advert.node.is_empty()).then(|| advert.node.clone()),
         node: node.id.clone(),
         peer_id: me.to_string(),
+        pubkey: Some(faster_hex::hex_string(identity.verifying.as_bytes())),
         listen: args.listen.clone(),
         joined_at: jiff::Timestamp::now().to_string(),
         registry: change,
@@ -267,6 +268,18 @@ pub(crate) async fn join(reg: crate::framework::Catalog, args: JoinArgs) -> anyh
         membership.seed,
         cluster::SEED_TRUST.label()
     );
+    if advert.withheld {
+        // The seed shares its capacity, profile and peers only with peers
+        // its registry trusts (crate::p2p::node::ADVERT_TRUST).
+        let (client_key, _) = load_or_create_key(&client_key_path(&data_dir))?;
+        println!(
+            "the seed shares its details and peers only with peers it trusts; for \
+             `blut cluster status` to list them, run on the seed:\n  \
+             blut p2p peers trust {} {}",
+            cluster::pubkey_line(&client_key),
+            crate::p2p::node::ADVERT_TRUST.label()
+        );
+    }
     let worker_cmd = worker_command(&args.listen, args.key.as_deref());
     if args.run {
         println!("starting the mesh worker: {}", worker_cmd.join(" "));
@@ -408,7 +421,15 @@ pub(crate) async fn live_rows(
     };
     let (seed_addr, seed_key) = m.seed_parts().map_err(|e| anyhow!("{e}"))?;
     let client = client_node(&data_dir, seed_addr).await?;
-    let rows = cluster::status(&client, seed_addr, seed_key, &m.peer_id, timeout).await;
+    let rows = cluster::status(
+        &client,
+        seed_addr,
+        seed_key,
+        &m.peer_id,
+        m.local_parts(),
+        timeout,
+    )
+    .await;
     client.shutdown(std::time::Duration::from_millis(200)).await;
     rows.map(Some).map_err(|e| anyhow!("{e}"))
 }
@@ -423,7 +444,15 @@ pub(crate) async fn run(cmd: ClusterCommand) -> anyhow::Result<()> {
     let (seed_addr, seed_key) = m.seed_parts().map_err(|e| anyhow!("{e}"))?;
     let client = client_node(&data_dir, seed_addr).await?;
     let timeout = std::time::Duration::from_secs(args.timeout_secs.max(1));
-    let rows = cluster::status(&client, seed_addr, seed_key, &m.peer_id, timeout).await;
+    let rows = cluster::status(
+        &client,
+        seed_addr,
+        seed_key,
+        &m.peer_id,
+        m.local_parts(),
+        timeout,
+    )
+    .await;
     client.shutdown(std::time::Duration::from_millis(200)).await;
     let rows = rows.map_err(|e| anyhow!("{e}"))?;
     let join = m

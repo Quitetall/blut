@@ -463,9 +463,13 @@ P9): `ExecutionRequest.queue_class` and `TaskManifest.queue_class`
 to the job's `--class`. In the manifest it is signed: appended to
 `sign_payload` as `[0xC1, rank]` only when present, so a manifest without it
 signs and verifies exactly as before. The worker admits and runs the stage
-in that class, and in its own (`with_queue_class`, default `batch`) only when
-a submitter predates the field. The class orders and weights work inside the
-worker host's own caps; it cannot raise them.
+in the less privileged of that class and its own ceiling: its own class
+(`with_queue_class`, default `batch`), and never `interactive`, which a
+worker configured `interactive` runs as `ci` (PARTICIPATION.md P4). A
+remote `interactive`, or any class above the worker's, is downgraded to the
+ceiling, not refused; a class at or below it is honoured; a submitter that
+predates the field gets the ceiling. The class orders and weights work
+inside the worker host's own caps; it cannot raise them.
 
 Cluster membership (0.4 participation, P9; `blut join`, `blut leave` and
 `blut cluster` are hidden until the release, feature `p2p`, module
@@ -482,8 +486,11 @@ Cluster membership (0.4 participation, P9; `blut join`, `blut leave` and
   `registered` trust in the peer registry (never lowering a higher one),
   calibrates this node's speed if it has none (`blut node calibrate`), and
   writes `<data_dir>/p2p/cluster.json` (`blut.cluster/v1`: the seed, its
-  peer id and node, this node, the listen address, the join time, and what
-  join changed in the registry). It refuses a second cluster while a member
+  peer id and node, this node and its Ed25519 key (`pubkey`, optional), the
+  listen address, the join time, and what join changed in the registry).
+  When the seed withholds its advert, join prints the `blut p2p peers trust
+  <client pubkey line> registered` command its owner runs to let this
+  machine see it. It refuses a second cluster while a member
   and a token naming this machine's own key. It prints the worker command,
   `blut p2p node --cluster --listen …`, and a user unit to install by hand;
   it installs and enables nothing. `--run` runs that worker in the
@@ -505,13 +512,22 @@ Cluster membership (0.4 participation, P9; `blut join`, `blut leave` and
   ram_available_bytes, tasks_running}`, and `peers` (the connected peers it
   can name an address and key for). Every field has a default, so a newer
   node's advert reads. An advert describes the node and grants nothing.
+  Only a member sees it: a peer the node's registry trusts at
+  `node::ADVERT_TRUST` (`registered`, the trust `blut join` gives a seed) or
+  more, or this machine's own cluster client (`AdvertSource::is_local_client`;
+  `LocalAdvert::with_client_key`). Anyone else, an `anonymous` peer that is
+  only connected included, gets `NodeAdvert::withheld`: `peer_id`, `pubkey`
+  and `withheld: true` (absent on the wire when false), every other field
+  empty.
   `MeshNode::set_advert_source(Arc<dyn AdvertSource>)` and
   `MeshNode::request_advert(&conn)` are the library surface;
   `cluster::LocalAdvert` is the source `p2p node` installs.
 - `blut cluster status [--json] [--timeout-secs N]` asks the seed, then
-  every peer it names, for its advert, and prints one row per node: peer,
+  every peer it names, and this machine's own worker (its recorded listen
+  address and key), for its advert, and prints one row per node: peer,
   node, host, profile, speed, load, CPUs, free RAM, running and maximum
-  tasks, and its role (`seed`, `this machine`, `no stages`, or
+  tasks, and its role (`seed`, `this machine`, `no stages`, `details
+  withheld` when the node does not trust this machine's cluster client, or
   `unreachable` with why). Then it prints the token another machine joins
   with. `--json` prints `{"schema": "blut.cluster-status/v1", "seed",
   "join"?, "nodes": [{peer_id, addr?, seed, local, advert?, error?}]}`. It
@@ -1282,8 +1298,8 @@ node` does, the worker uses `broker::host_admission::configured()`, read at
 its first task, so the host's `broker.toml` rules and ledger apply; with no
 `broker.toml` nothing changes. The query is job `p2p-<task id>`, node 0, the
 stage's label, the needs a local run of the stage asks for (raised to what the
-signed manifest requests) and the worker's class (default `batch`; the
-submitter's launch class does not travel with a dispatch). The worker files
+signed manifest requests) and the class the task runs as: the submitter's
+signed class capped at the worker's (default `batch`, never `interactive`). The worker files
 the task, asks once, and withdraws it unless admitted. A hold goes back on the
 stage plane as a typed refusal carrying the `HoldReason`s, each naming the
 worker's host, and the worker's poll interval; the submitter offers the stage
@@ -1891,6 +1907,19 @@ adds to its own block.
 | `blut.queue-tick/v1` `participation` | `profile`, `slice`, `wanted`, `applied`, `set`, `pending_memory_max`, `memory_current`, `errors` |
 | `blut host show` Participation section, `blut.host/v1` `participation` | The profile in force, slice, wanted and applied properties; `participation.slice` warning when the slice cannot be derived |
 <!-- PT-CAP:end -->
+
+<!-- PT-GAME:begin -->
+### PT-GAME: interactive triggers
+
+| Item | Role |
+|---|---|
+| `config::broker::presence::{Trigger, TriggerSource, DEFAULT_GPU_FOREIGN_MIB, MAX_LINGER_SECS}` | `[[presence.triggers]]`: `source` (`gamemode`, `fullscreen`, `process` with `names`, `gpu_foreign` with `above_mib` and `ignore`), `profile`, optional `name` and `linger_secs`; keys a source does not take are refused |
+| `PresenceConfig.{named, triggers}`, `profile_for(state, trigger)`, `profiles()`; `PresenceProfile.freeze_batch` | Named profiles `[presence.profiles.<name>]`, each selected by a trigger (a profile no trigger selects is refused); `freeze_batch = true` freezes `--freezable` batch work while the profile is in force |
+| `broker::rules::Metric::{GamemodeClients, FullscreenWindow, ProcessCount, GpuForeignMib}` | The trigger readings, also usable in `[[rules]]` and `present_if`: `gamemode_clients`, `fullscreen_window`, `{ process_count = { names } }`, `{ gpu_foreign_mib = { ignore } }` |
+| `broker::probe::{BUSCTL_ENV, XPROP_ENV, PROC_ROOT_ENV}`, `Seams.{busctl, xprop, proc_root}` | Test seams `$BLUT_BUSCTL`, `$BLUT_XPROP`, `$BLUT_PROC_ROOT` |
+| `presence.json` `trigger`; `blut.queue-tick/v1` `profile`, `trigger`; `host presence show` and `host show` `trigger` | The trigger in force (`trigger`, `profile`, `since_unix_ms`, `seen_unix_ms`, `why`) |
+| `events.jsonl`: `presence_trigger` (`from`, `from_profile`, `to`, `to_profile`, `why`); `presence_freeze.resource = "trigger"`; `presence_thaw` reason `trigger_ended` | What changed |
+<!-- PT-GAME:end -->
 
 <!-- S3-sim:begin -->
 ### S3-sim: queue traces and the simulator

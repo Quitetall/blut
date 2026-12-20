@@ -57,9 +57,11 @@
 //! `broker.toml` configures, read at the first stage) whether the stage may
 //! start now. It asks with the needs a local run of the stage would ask for,
 //! raised to what the dispatch requests, and the submitter's queue class,
-//! which travels signed in the manifest (PARTICIPATION.md P9); a submitter
-//! that predates it gets the worker's class
-//! ([`MeshStageWorker::with_queue_class`], default `batch`). A hold goes back
+//! which travels signed in the manifest (PARTICIPATION.md P9), capped at the
+//! worker's own class ([`MeshStageWorker::with_queue_class`], default
+//! `batch`) and never `interactive` (P4: a cluster cannot raise a node's
+//! participation); a submitter that predates the field gets the worker's
+//! class. A hold goes back
 //! as a typed refusal carrying the hold reasons, each naming the host, and
 //! nothing stays filed or starts: the submitter offers the stage to its other
 //! peers and asks this one again after the worker's poll interval, until its
@@ -377,6 +379,12 @@ pub(crate) struct WorkerAdmission {
     class: QueueClass,
 }
 
+/// The less privileged of two classes: the one with the higher
+/// [`QueueClass::rank`].
+fn least_privileged(a: QueueClass, b: QueueClass) -> QueueClass {
+    if a.rank() >= b.rank() { a } else { b }
+}
+
 /// What the worker host's admission said about one task.
 pub(crate) enum WorkerVerdict {
     /// Run it, holding the lease (none when the host has no admission layer)
@@ -412,13 +420,22 @@ impl WorkerAdmission {
         self.class = class;
     }
 
-    /// The class one task is admitted and run as: the submitter's, carried
-    /// in the signed manifest, else this worker's own (a submitter that
-    /// predates the field). PARTICIPATION.md P9; the class only orders and
-    /// weights work inside this host's own caps, which the submitter cannot
-    /// raise (P4).
+    /// The class one task is admitted and run as (PARTICIPATION.md P4, P9).
+    ///
+    /// The submitter's class travels in the signed manifest, but the
+    /// submitter is another machine, so it never outranks this worker: the
+    /// task runs as the less privileged ([`QueueClass::rank`]) of the
+    /// submitter's class and the worker's ceiling. The ceiling is the
+    /// worker's own class, and never `interactive`, which means a person is
+    /// waiting at this machine: a worker configured `interactive` runs mesh
+    /// work as `ci`. A remote `interactive` is downgraded, not refused, so
+    /// the work still runs, at the worker's ceiling. A manifest with no
+    /// class (a submitter that predates the field) runs at the ceiling.
     pub(crate) fn class_for(&self, manifest: &TaskManifest) -> QueueClass {
-        manifest.queue_class.unwrap_or(self.class)
+        let ceiling = least_privileged(self.class, QueueClass::Ci);
+        manifest
+            .queue_class
+            .map_or(ceiling, |asked| least_privileged(asked, ceiling))
     }
 
     /// The query for one dispatched task of `stage`: job `p2p-<task id>`,
@@ -652,8 +669,10 @@ impl MeshStageWorker {
         self
     }
 
-    /// Ask the host's admission as `class` when the submitter's manifest
-    /// names no class (default `batch`; a current submitter sends its own).
+    /// This worker's class (default `batch`): the most privileged class a
+    /// submitter's task runs as here, and the class of a task whose manifest
+    /// names none. `interactive` acts as `ci`: mesh work never runs
+    /// interactive.
     pub fn with_queue_class(mut self, class: QueueClass) -> Self {
         self.admission.set_class(class);
         self
@@ -1464,8 +1483,9 @@ impl AdapterInner {
     }
 
     /// The peer's advert (PT-PLACE), cached for [`ADVERT_TTL`] per
-    /// connection. `None` from a peer that sends none (an older node, or one
-    /// that is not a `p2p node`): it is placed by its hello alone.
+    /// connection. `None` from a peer that sends none (an older node, one
+    /// that is not a `p2p node`, or one whose registry does not trust this
+    /// submitter and so withholds it): it is placed by its hello alone.
     async fn advert(
         &self,
         id: &PeerId,
@@ -1481,7 +1501,13 @@ impl AdapterInner {
         }
         let advert =
             match tokio::time::timeout(CONTROL_TIMEOUT, self.node.request_advert(conn)).await {
-                Ok(Ok(advert)) => Some(advert),
+                // A peer that does not trust this submitter withholds all
+                // but its identity (`ADVERT_TRUST`): placed by its hello.
+                Ok(Ok(advert)) if !advert.withheld => Some(advert),
+                Ok(Ok(_)) => {
+                    tracing::debug!("peer {}: withholds its advert", id.short());
+                    None
+                }
                 Ok(Err(e)) => {
                     tracing::debug!("peer {}: no advert: {e}", id.short());
                     None
@@ -1509,6 +1535,8 @@ impl AdapterInner {
             }
         };
         view.running = view.running.max(hello.running);
+        // The hello is what the worker accepts by.
+        view.max_tasks = Some(hello.max_tasks);
         view
     }
 
@@ -2275,8 +2303,27 @@ mod tests {
     }
 
     async fn worker(code: &CodeIdentity, accept: &KeyPair) -> Worker {
+        worker_with(code, accept, None).await
+    }
+
+    /// A worker whose registry holds `accept` at `trust` (a cluster member
+    /// at `Registered` sees its full advert).
+    async fn worker_with(
+        code: &CodeIdentity,
+        accept: &KeyPair,
+        trust: Option<TrustLevel>,
+    ) -> Worker {
         let dir = tempfile::tempdir().unwrap();
         let key = Arc::new(KeyPair::generate());
+        let mut peers = PeerRegistry::load(&dir.path().join("peers.json")).unwrap();
+        if let Some(trust) = trust {
+            peers.upsert(PeerInfo::new(
+                accept.verifying,
+                accept.x25519_public,
+                trust,
+                PeerCapabilities::default(),
+            ));
+        }
         let mut registry = Catalog::new();
         crate::p2p::smoke::register(&mut registry);
         registry.register(Box::new(TestCookbook));
@@ -2284,7 +2331,7 @@ mod tests {
         let node = MeshNode::bind(
             "127.0.0.1:0".parse().unwrap(),
             key.clone(),
-            PeerRegistry::load(&dir.path().join("peers.json")).unwrap(),
+            peers,
             NodeCapabilities {
                 worker: true,
                 scheduler: false,
@@ -2619,9 +2666,9 @@ mod tests {
     async fn stages_go_to_the_fastest_worker_and_never_past_a_profile() {
         let code = identity("1");
         let sub_key = Arc::new(KeyPair::generate());
-        let slow = worker(&code, &sub_key).await;
-        let fast = worker(&code, &sub_key).await;
-        let capped = worker(&code, &sub_key).await;
+        let slow = worker_with(&code, &sub_key, Some(TrustLevel::Registered)).await;
+        let fast = worker_with(&code, &sub_key, Some(TrustLevel::Registered)).await;
+        let capped = worker_with(&code, &sub_key, Some(TrustLevel::Registered)).await;
         advertise(&slow, "slow", 1.0, Default::default());
         advertise(&fast, "fast", 3.0, Default::default());
         let caps = crate::broker::cluster_place::ProfileCaps {
@@ -2664,8 +2711,8 @@ mod tests {
     async fn the_worker_holding_the_input_wins_a_tie() {
         let code = identity("1");
         let sub_key = Arc::new(KeyPair::generate());
-        let w1 = worker(&code, &sub_key).await;
-        let w2 = worker(&code, &sub_key).await;
+        let w1 = worker_with(&code, &sub_key, Some(TrustLevel::Registered)).await;
+        let w2 = worker_with(&code, &sub_key, Some(TrustLevel::Registered)).await;
         advertise(&w1, "w1", 1.0, Default::default());
         advertise(&w2, "w2", 1.0, Default::default());
         let s = submitter(sub_key, &[&w1, &w2]).await;
@@ -2752,6 +2799,96 @@ mod tests {
             signature: Signature::from_bytes(&[0u8; 64]),
             queue_class: None,
         }
+    }
+
+    /// A task manifest from a fresh submitter that asks for `class`.
+    fn classed(class: Option<QueueClass>) -> TaskManifest {
+        let mut m = TaskManifest {
+            protocol_version: TASK_PROTOCOL_VERSION,
+            task_id: "classed".into(),
+            coordinator_id: PeerId::from_pubkey(&KeyPair::generate().verifying),
+            stage_name: "x".into(),
+            stage_schema: 1,
+            input_content_id: ArtifactContentId::from_digest(ContentHash::of_bytes(b"in")),
+            invocation_key: InvocationKey::from_digest(ContentHash::of_bytes(b"classed")),
+            args_hash: ContentHash::of_bytes(b"{}"),
+            expected_content_id: None,
+            args: serde_json::json!({}),
+            resources: ResourceRequest::default(),
+            data_class: DataClass::Public,
+            timeout_secs: 60,
+            deadline: ExecutionDeadline::from_now(None, Duration::from_secs(60)),
+            encrypted_input: None,
+            signature: Signature::from_bytes(&[0u8; 64]),
+            queue_class: None,
+        };
+        m.queue_class = class;
+        m
+    }
+
+    fn admission_as(class: QueueClass) -> WorkerAdmission {
+        let mut a = WorkerAdmission::new();
+        a.set_class(class);
+        a
+    }
+
+    /// A remote submitter's `interactive` never runs as interactive, on any
+    /// worker, including one its owner configured as `interactive`.
+    #[test]
+    fn a_remote_interactive_class_never_runs_interactive() {
+        for worker in [QueueClass::Interactive, QueueClass::Ci, QueueClass::Batch] {
+            let got = admission_as(worker).class_for(&classed(Some(QueueClass::Interactive)));
+            assert_ne!(got, QueueClass::Interactive, "worker {worker}");
+            assert!(got.rank() >= worker.rank(), "worker {worker}: {got}");
+        }
+    }
+
+    /// A remote class more privileged than the worker's own is capped to
+    /// the worker's (P4: a cluster cannot raise a node's participation).
+    #[test]
+    fn a_remote_class_above_the_workers_is_capped() {
+        let batch = admission_as(QueueClass::Batch);
+        assert_eq!(
+            batch.class_for(&classed(Some(QueueClass::Ci))),
+            QueueClass::Batch
+        );
+        assert_eq!(
+            batch.class_for(&classed(Some(QueueClass::Interactive))),
+            QueueClass::Batch
+        );
+        let ci = admission_as(QueueClass::Ci);
+        assert_eq!(
+            ci.class_for(&classed(Some(QueueClass::Interactive))),
+            QueueClass::Ci
+        );
+    }
+
+    /// A remote class equal to or below the worker's is honoured.
+    #[test]
+    fn a_remote_class_at_or_below_the_workers_is_honoured() {
+        let ci = admission_as(QueueClass::Ci);
+        assert_eq!(ci.class_for(&classed(Some(QueueClass::Ci))), QueueClass::Ci);
+        assert_eq!(
+            ci.class_for(&classed(Some(QueueClass::Batch))),
+            QueueClass::Batch
+        );
+        let batch = admission_as(QueueClass::Batch);
+        assert_eq!(
+            batch.class_for(&classed(Some(QueueClass::Batch))),
+            QueueClass::Batch
+        );
+    }
+
+    /// A manifest with no class runs as the worker's class.
+    #[test]
+    fn a_manifest_without_a_class_uses_the_workers() {
+        for worker in [QueueClass::Ci, QueueClass::Batch] {
+            assert_eq!(admission_as(worker).class_for(&classed(None)), worker);
+        }
+        assert_eq!(
+            WorkerAdmission::new().class_for(&classed(None)),
+            QueueClass::Batch
+        );
     }
 
     fn refusal(reply: StageReply) -> StageRefusal {

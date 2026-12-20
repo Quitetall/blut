@@ -158,17 +158,24 @@ impl ProfileCaps {
 }
 
 /// The profile in force on this machine and its caps, from `cfg` and the
-/// presence state under `admission_dir`, on a machine of `cpus` CPUs.
+/// presence state (and any active trigger) under `admission_dir`, on a
+/// machine of `cpus` CPUs.
 /// `(None, empty)` without `[presence]`.
 pub(crate) fn local_profile_caps(
     cfg: &BrokerConfig,
     admission_dir: &std::path::Path,
     cpus: u32,
 ) -> (Option<String>, ProfileCaps) {
-    let Some(view) = crate::broker::presence::view(admission_dir, cfg) else {
+    if !cfg.presence.is_enabled() {
         return (None, ProfileCaps::default());
-    };
-    let (name, profile) = cfg.presence.profile(view.state);
+    }
+    let eff = crate::broker::presence::effective(
+        admission_dir,
+        &cfg.presence,
+        crate::broker::presence::now_unix_ms(),
+    );
+    // The trigger's profile when one is active (PT-GAME), else the state's.
+    let (name, profile) = eff.profile(&cfg.presence);
     let mut caps = ProfileCaps {
         classes: profile.classes.clone(),
         ..ProfileCaps::default()

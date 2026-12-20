@@ -644,19 +644,38 @@ fn an_admitted_stage_runs_holding_its_lease_on_the_granted_gpu() {
 }
 
 /// The submitter's queue class travels signed with the stage
-/// (PARTICIPATION.md P9): a worker configured as `batch` admits and runs a
-/// `ci` submitter's stage as `ci`, and an `interactive` one as `interactive`.
+/// (PARTICIPATION.md P9), capped at the worker's own class and never
+/// `interactive` (P4): a remote class at or below the worker's is honoured,
+/// one above it, `interactive` included, runs as the worker's.
 #[test]
-fn the_submitters_class_travels_with_the_stage() {
+fn the_submitters_class_travels_with_the_stage_capped_at_the_workers() {
     run(async {
-        for class in [QueueClass::Ci, QueueClass::Interactive] {
+        let cases = [
+            (QueueClass::Batch, QueueClass::Ci, QueueClass::Batch),
+            (
+                QueueClass::Batch,
+                QueueClass::Interactive,
+                QueueClass::Batch,
+            ),
+            (QueueClass::Ci, QueueClass::Interactive, QueueClass::Ci),
+            (QueueClass::Ci, QueueClass::Ci, QueueClass::Ci),
+            (QueueClass::Ci, QueueClass::Batch, QueueClass::Batch),
+        ];
+        for (own, asked, runs_as) in cases {
             let sub_key = Arc::new(KeyPair::generate());
             let fake = Fake::new(0, scratch());
-            let w = stage_worker(Arc::new(KeyPair::generate()), &sub_key, &fake).await;
+            let layer: Arc<dyn HostAdmission> = fake.clone();
+            let w = worker(
+                Arc::new(KeyPair::generate()),
+                &sub_key,
+                |w| w.with_host_admission(Some(layer)).with_queue_class(own),
+                |r| r,
+            )
+            .await;
             let s = submitter(sub_key.clone(), &[&w]).await;
             let args = probe_args(&fake);
             let mut request = s.request("classed", &args);
-            request.queue_class = Some(class);
+            request.queue_class = Some(asked);
 
             let out = succeeded(
                 s.run_request(&s.adapter(Duration::from_secs(10)), request)
@@ -664,13 +683,10 @@ fn the_submitters_class_travels_with_the_stage() {
             );
 
             assert_eq!(out, "CLASSED");
-            assert_eq!(
-                fake.queries()[0].class,
-                class,
-                "admitted as the submitter's"
-            );
+            let case = format!("worker {own}, submitter {asked}");
+            assert_eq!(fake.queries()[0].class, runs_as, "admitted: {case}");
             let seen = report(&args).expect("the stage ran");
-            assert_eq!(seen.class, class.as_str(), "ran as the submitter's class");
+            assert_eq!(seen.class, runs_as.as_str(), "ran: {case}");
         }
     });
 }

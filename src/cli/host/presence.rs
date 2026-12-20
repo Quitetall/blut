@@ -160,8 +160,8 @@ struct Report<'a> {
 }
 
 impl Report<'_> {
-    fn profile_name(&self) -> &'static str {
-        self.cfg.profile(self.eff.state).0
+    fn profile_name(&self) -> &str {
+        self.eff.profile(self.cfg).0
     }
 
     fn json(&self, explain: bool) -> serde_json::Value {
@@ -187,6 +187,12 @@ impl Report<'_> {
         });
         if let Some(until) = self.eff.override_until_unix_ms {
             out["override_until_unix_ms"] = json!(until);
+        }
+        if let Some(t) = &self.eff.trigger {
+            out["trigger"] = json!(t);
+        }
+        if let Some(t) = &next.trigger {
+            out["next"]["trigger"] = json!(t);
         }
         if explain {
             out["readings"] = serde_json::Value::Object(next.readings.clone());
@@ -221,8 +227,14 @@ impl Report<'_> {
         out.push_str(&format!(
             "profile    {}: {}\n",
             self.profile_name(),
-            describe_profile(self.cfg.profile(eff.state).1)
+            describe_profile(eff.profile(self.cfg).1)
         ));
+        if let Some(t) = &eff.trigger {
+            out.push_str(&format!(
+                "trigger    {} selects {}: {}\n",
+                t.trigger, t.profile, t.why
+            ));
+        }
         if eff.frozen > 0 {
             out.push_str(&format!("frozen     {} node(s)\n", eff.frozen));
         }
@@ -316,6 +328,9 @@ fn describe_profile(profile: &PresenceProfile) -> String {
             hold.metric.label(),
             hold.above
         ));
+    }
+    if profile.freeze_batch {
+        out.push_str("; freezes freezable batch work");
     }
     out
 }
