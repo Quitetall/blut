@@ -5,7 +5,10 @@
 //! status.jsonl lines with `at_ms`, provenance.json, launch.json), the
 //! samples it records, idempotent re-ingest, `estimate_node`, repository
 //! keying, and `blut queue history --json` against its golden
-//! (tests/fixtures/history/queue_history.json).
+//! (tests/fixtures/history/queue_history.json). Per node (P8,
+//! docs/PARTICIPATION.md): samples keyed by node identity, the fallback to
+//! calibrated speeds, history from before node identities, `blut queue
+//! estimate --node` and `blut node show | calibrate`.
 //!
 //! The CLI golden runs `blut::cli::run_from` in a child process (this test
 //! binary re-executed) so its stdout can be read.
@@ -17,7 +20,8 @@ use std::time::SystemTime;
 
 use blut::broker::history::{self, EstimateKey};
 use blut_types::admission::{QueueClass, ResourceNeeds};
-use blut_types::history::{DEFAULT_MIN_SAMPLES, DurationSample, SampleOutcome};
+use blut_types::history::EstimateBasis;
+use blut_types::history::{DEFAULT_MIN_SAMPLES, DurationSample, NodeSpeed, SampleOutcome};
 use blut_types::queue::Estimate;
 
 /// One test at a time: the cases share the process environment.
@@ -36,6 +40,8 @@ const JOB_A: &str = "20261201-080000-000000001";
 const JOB_B: &str = "20261201-090000-000000002";
 const JOB_C: &str = "20261201-100000-000000003";
 const JOB_D: &str = "20261201-110000-000000004";
+/// The node identity the sandbox gives this machine (`$BLUT_NODE_ID`).
+const NODE: &str = "host-test0000000000";
 
 /// Holds the test lock and points every state directory into a temp dir,
 /// restoring the environment on drop.
@@ -60,6 +66,7 @@ impl Sandbox {
             ("XDG_CACHE_HOME", root.join("xdg-cache").into()),
             ("XDG_CONFIG_HOME", root.join("xdg-config").into()),
             ("XDG_STATE_HOME", root.join("xdg-state").into()),
+            ("BLUT_NODE_ID", NODE.into()),
         ];
         let saved = vars
             .iter()
@@ -196,10 +203,11 @@ fn fixture_samples() -> Vec<DurationSample> {
         DurationSample::new(JOB_A, 0, "fetch", SampleOutcome::Done, 3_000, T + 4_500)
             .with_repo(REPO)
             .with_host("builder-1")
+            .with_node(NODE)
             .with_class(QueueClass::Ci)
             .with_needs(ResourceNeeds::new().with_cpu_millis(1000))
             .with_queued_ms(500),
-        // Placed on worker-7, and 400 ms of its 5 s were paused.
+        // Placed on worker-7, so not this node; 400 ms of its 5 s were paused.
         DurationSample::new(JOB_A, 1, "command", SampleOutcome::Done, 4_600, T + 9_600)
             .with_label("make test")
             .with_repo(REPO)
@@ -214,7 +222,8 @@ fn fixture_samples() -> Vec<DurationSample> {
             3_000,
             T + 23_000,
         )
-        .with_label("make lint"),
+        .with_label("make lint")
+        .with_node(NODE),
         DurationSample::new(
             JOB_C,
             0,
@@ -226,6 +235,7 @@ fn fixture_samples() -> Vec<DurationSample> {
         .with_label("sleep 60")
         .with_repo(REPO)
         .with_host("builder-1")
+        .with_node(NODE)
         .with_class(QueueClass::Batch),
     ]
 }
@@ -262,6 +272,7 @@ fn ingest_records_one_sample_per_node_that_ran_to_an_end() {
                 .with_label("make test")
                 .with_repo(REPO)
                 .with_host("builder-1")
+                .with_node(NODE)
                 .with_class(QueueClass::Ci)
         ]
     );
@@ -529,4 +540,135 @@ fn queue_history_json_matches_golden() {
         table.contains("median 4.2s, p80 5.0s (4 samples)"),
         "{table}"
     );
+}
+
+// ── per node (P8) ───────────────────────────────────────────────────────
+
+/// Without `$BLUT_NODE_ID`, the first ingest chooses this machine's
+/// identity, records it in `node.json` and keys its samples by it; the
+/// next ingest keeps it.
+#[test]
+fn ingest_keys_samples_by_a_node_identity_chosen_once() {
+    let sandbox = Sandbox::new();
+    // SAFETY: TEST_LOCK is held by the sandbox.
+    unsafe { std::env::remove_var("BLUT_NODE_ID") };
+    let jobs = sandbox.jobs();
+    write_job(&jobs, "20261205-000000-000000001", None, "w", 1_000, 5_000);
+    assert_eq!(history::ingest(&jobs).unwrap(), 1);
+    let identity = blut::broker::node_identity::local().unwrap();
+    assert!(identity.id.starts_with("host-") || identity.id.starts_with("peer-"));
+    let file = sandbox.dir.path().join("admission").join("node.json");
+    assert!(file.is_file(), "node.json is written on first use");
+    write_job(&jobs, "20261205-000000-000000002", None, "w", 1_000, 7_000);
+    assert_eq!(history::ingest(&jobs).unwrap(), 1);
+    let nodes: Vec<Option<String>> = history::read_samples()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.node)
+        .collect();
+    assert_eq!(nodes, [Some(identity.id.clone()), Some(identity.id)]);
+}
+
+/// A node with history estimates from its own runs; a node without any
+/// borrows the others', scaled by calibrated speed; history written before
+/// node identities is still read as this machine's.
+#[test]
+fn per_node_estimates_fall_back_to_calibration_and_read_old_history() {
+    let sandbox = Sandbox::new();
+    let jobs = sandbox.jobs();
+    for i in 0..3u64 {
+        write_job(
+            &jobs,
+            &format!("20261206-000000-00000000{i}"),
+            Some(REPO),
+            "make",
+            10_000,
+            20_000 * (i + 1),
+        );
+    }
+    assert_eq!(history::ingest(&jobs).unwrap(), 3);
+    let key = EstimateKey::new(Some(REPO.into()), "make");
+    let on = |node: &str| history::estimate_node_detail(&key.clone().with_node(node));
+
+    let here = on(NODE);
+    assert_eq!(here.estimate, Estimate::known(3, 10_000, 10_000, None));
+    assert_eq!(here.basis, Some(EstimateBasis::Node));
+
+    // No history and no calibration: the other nodes' runs as recorded.
+    let laptop = on("peer-laptop");
+    assert_eq!(laptop.estimate, Estimate::known(3, 10_000, 10_000, None));
+    assert_eq!(laptop.basis, Some(EstimateBasis::AllNodes));
+
+    // Calibrated at a quarter of this machine's speed: four times as long.
+    history::record_speed(NodeSpeed::new(NODE, 2.0, 500, 5, 1, 1)).unwrap();
+    history::record_speed(NodeSpeed::new("peer-laptop", 0.5, 2_000, 5, 1, 1)).unwrap();
+    let laptop = on("peer-laptop");
+    assert_eq!(laptop.estimate, Estimate::known(3, 40_000, 40_000, None));
+    assert_eq!(laptop.basis, Some(EstimateBasis::Calibrated));
+    // Without a node, nothing changes.
+    assert_eq!(
+        history::estimate_node(&key),
+        Estimate::known(3, 10_000, 10_000, None)
+    );
+
+    // Lines from before node identities (no `node`; no host, or this
+    // machine's) are this machine's history.
+    let host = blut::host_identity::hostname();
+    let old: String = (0..3u64)
+        .map(|i| {
+            let host = if i == 0 {
+                String::new()
+            } else {
+                format!(r#""host":"{host}","#)
+            };
+            format!(
+                r#"{{"workload":"old","stage":"command",{host}"elapsed_ms":3000,"outcome":"done","finished_unix_ms":{},"job_id":"old-{i}","node_idx":0}}"#,
+                T + i
+            ) + "\n"
+        })
+        .collect();
+    let mut body = std::fs::read_to_string(sandbox.history_file()).unwrap();
+    body.push_str(&old);
+    std::fs::write(sandbox.history_file(), body).unwrap();
+    let old_key = EstimateKey::new(None, "old").with_node(NODE);
+    let detail = history::estimate_node_detail(&old_key);
+    assert_eq!(detail.estimate, Estimate::known(3, 3_000, 3_000, None));
+    assert_eq!(detail.basis, Some(EstimateBasis::Node));
+}
+
+#[test]
+fn queue_estimate_node_and_node_show_name_this_node() {
+    let _sandbox = Sandbox::new();
+    history::record_speed(NodeSpeed::new(NODE, 1.25, 800, 5, 1, 1)).unwrap();
+
+    let out = run_cli(&["blut", "queue", "estimate", "--node", "local", "--json"]);
+    let view: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(view["schema"], "blut.queue-estimate/v1");
+    assert_eq!(view["node"]["id"], NODE);
+    assert_eq!(view["node"]["local"], true);
+    assert_eq!(view["node"]["speed"], 1.25);
+    assert_eq!(view["jobs"], serde_json::json!([]));
+
+    let plain = run_cli(&["blut", "queue", "estimate", "--json"]);
+    let view: serde_json::Value = serde_json::from_str(&plain).unwrap();
+    assert!(view.get("node").is_none(), "{plain}");
+
+    let out = run_cli(&["blut", "node", "show", "--json"]);
+    let view: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(view["schema"], "blut.node/v1");
+    assert_eq!(view["node"], NODE);
+    assert_eq!(view["speed"]["speed"], 1.25);
+}
+
+#[test]
+fn node_calibrate_records_this_nodes_speed() {
+    let _sandbox = Sandbox::new();
+    // One run: the default five are slow in an unoptimised test build.
+    let out = run_cli(&["blut", "node", "calibrate", "--runs", "1", "--json"]);
+    let view: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(view["node"], NODE);
+    let speed = view["speed"]["speed"].as_f64().unwrap();
+    assert!(speed.is_finite() && speed > 0.0, "{out}");
+    let recorded = history::read_speeds().unwrap();
+    assert_eq!(recorded[NODE].speed, speed);
 }

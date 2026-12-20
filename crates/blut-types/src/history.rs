@@ -71,6 +71,11 @@ pub struct DurationSample {
     /// The host the node ran on, when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The stable identity of the node (machine) it ran on (P8,
+    /// docs/PARTICIPATION.md), when recorded. Samples written before node
+    /// identities, and nodes placed on another host, have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
     /// The queue class the job was launched in, when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<QueueClass>,
@@ -115,6 +120,7 @@ impl DurationSample {
             stage,
             label: None,
             host: None,
+            node: None,
             class: None,
             needs: None,
             elapsed_ms,
@@ -146,6 +152,12 @@ impl DurationSample {
         self
     }
 
+    /// Set the identity of the node (machine) it ran on.
+    pub fn with_node(mut self, node: impl Into<String>) -> Self {
+        self.node = Some(node.into());
+        self
+    }
+
     /// Set the queue class.
     pub fn with_class(mut self, class: QueueClass) -> Self {
         self.class = Some(class);
@@ -162,6 +174,83 @@ impl DurationSample {
     pub fn with_queued_ms(mut self, queued_ms: u64) -> Self {
         self.queued_ms = Some(queued_ms);
         self
+    }
+}
+
+/// Where a per-node duration estimate came from (P8).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EstimateBasis {
+    /// The node's own past runs of the workload.
+    Node,
+    /// Every node's runs, each scaled by its node's calibrated speed
+    /// relative to this node's: the node has too few runs of its own.
+    Calibrated,
+    /// Every node's runs, unscaled: the node has too few runs of its own
+    /// and no calibrated speed (or none of the other nodes has one).
+    AllNodes,
+}
+
+impl EstimateBasis {
+    /// The snake_case name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EstimateBasis::Node => "node",
+            EstimateBasis::Calibrated => "calibrated",
+            EstimateBasis::AllNodes => "all_nodes",
+        }
+    }
+}
+
+impl std::fmt::Display for EstimateBasis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A node's relative CPU speed, measured by `blut node calibrate` (P8).
+///
+/// `speed` is the reference time of the calibration workload over the
+/// fastest measured run: 2.0 runs it twice as fast as the reference. Only
+/// ratios between nodes are meaningful, and only between calibrations of
+/// the same `version`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeSpeed {
+    /// The node's identity.
+    pub node: String,
+    /// Relative speed (reference time over the fastest run).
+    pub speed: f64,
+    /// The fastest run of the workload (ms).
+    pub best_ms: u64,
+    /// Runs measured.
+    pub runs: u32,
+    /// Version of the calibration workload.
+    pub version: u32,
+    /// When it was measured (unix ms).
+    pub measured_unix_ms: u64,
+}
+
+impl NodeSpeed {
+    /// `node`'s speed `speed`, from the fastest of `runs` runs of `best_ms`
+    /// of workload `version`, measured at `measured_unix_ms`.
+    pub fn new(
+        node: impl Into<String>,
+        speed: f64,
+        best_ms: u64,
+        runs: u32,
+        version: u32,
+        measured_unix_ms: u64,
+    ) -> Self {
+        Self {
+            node: node.into(),
+            speed,
+            best_ms,
+            runs,
+            version,
+            measured_unix_ms,
+        }
     }
 }
 
@@ -192,6 +281,7 @@ mod tests {
             .with_label("fit small")
             .with_repo("https://example.org/r.git")
             .with_host("box")
+            .with_node("host-0123456789abcdef")
             .with_class(QueueClass::Ci)
             .with_needs(ResourceNeeds::new().with_cpu_millis(2000))
             .with_queued_ms(7);
@@ -200,6 +290,30 @@ mod tests {
         assert_eq!(back, full);
         assert!(line.contains(r#""class":"ci""#), "{line}");
         assert!(line.contains(r#""queued_ms":7"#), "{line}");
+        assert!(line.contains(r#""node":"host-0123456789abcdef""#), "{line}");
+    }
+
+    #[test]
+    fn history_line_from_before_node_identities_still_parses() {
+        let old = r#"{"workload":"w","stage":"s","host":"box","elapsed_ms":5,"outcome":"done","finished_unix_ms":9,"job_id":"j","node_idx":0}"#;
+        let sample: DurationSample = serde_json::from_str(old).unwrap();
+        assert_eq!(sample.node, None);
+        assert_eq!(sample.host.as_deref(), Some("box"));
+    }
+
+    #[test]
+    fn history_basis_names() {
+        for (basis, name) in [
+            (EstimateBasis::Node, "node"),
+            (EstimateBasis::Calibrated, "calibrated"),
+            (EstimateBasis::AllNodes, "all_nodes"),
+        ] {
+            assert_eq!(basis.to_string(), name);
+            assert_eq!(
+                serde_json::to_string(&basis).unwrap(),
+                format!("\"{name}\"")
+            );
+        }
     }
 
     #[test]
