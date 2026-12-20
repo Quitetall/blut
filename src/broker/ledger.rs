@@ -564,7 +564,14 @@ fn append_line(
     record.push_str(line);
     record.push('\n');
     write(&mut file, record.as_bytes()).inspect_err(|_| {
-        let _ = file.set_len(len);
+        // On Windows an append handle lacks FILE_WRITE_DATA, so it cannot
+        // change the length; cut the file back through a write handle then.
+        if file.set_len(len).is_err() {
+            let _ = OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|f| f.set_len(len));
+        }
     })
 }
 

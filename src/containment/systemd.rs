@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::memsize::{parse_memory_peak_line, parse_unit_result_oom, resolve_mem_knob};
+pub(crate) use super::valid_slice_name;
 use super::{Availability, CapSpec, Containment, PeakSource, TeardownHandle, WrappedRun};
 use crate::config::broker::classes::OomPolicy;
 use crate::error::{Result, TrainError};
@@ -635,20 +636,6 @@ pub(crate) fn check_unit_caps(caps: &CapSpec) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Whether `--slice=` takes `name` as one slice unit: `[A-Za-z0-9_.:-]+`
-/// ending in `.slice`, with something before the suffix, at most 255 bytes
-/// (systemd's unit-name limit). A `-` separates the levels of a slice
-/// hierarchy: `blut-test.slice` sits under `blut.slice`.
-pub(crate) fn valid_slice_name(name: &str) -> bool {
-    name.len() <= 255
-        && name
-            .strip_suffix(".slice")
-            .is_some_and(|stem| !stem.is_empty())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
 }
 
 #[cfg(test)]

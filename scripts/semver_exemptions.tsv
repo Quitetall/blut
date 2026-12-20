@@ -118,3 +118,9 @@ blut-notify	0.3.0-alpha.1	enum_marked_non_exhaustive	enum NotifySource
 
 # NS-ids (stage and recipe names never resolve to the wrong cookbook, #174)
 blut	0.3.0-alpha.1	constructible_struct_adds_field	field Ingredient.cookbook
+
+# PT-JOIN (cluster join/status over the mesh; queue class on the wire, PARTICIPATION.md P9)
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field ExecutionRequest.queue_class
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field TaskManifest.queue_class
+blut	0.3.0-alpha.1	enum_variant_added	variant MeshFrame:AdvertRequest
+blut	0.3.0-alpha.1	enum_variant_added	variant MeshFrame:Advert

@@ -541,7 +541,9 @@ hosts, with no daemon. Design and limits: `docs/GENERAL_RUNNER.md`.
   `CapSpec::new().with_*`); `SpecNode`, `PlanGraphNode` and `GraphNode` gain
   fields (use `SpecNode::new` or `..Default::default()`);
   `StageEvent::StageSkipped` and `CacheHit` gain `tier`, and `CacheHandle`
-  gains `remote_tier`.
+  gains `remote_tier`. `ExecutionRequest` and `p2p::TaskManifest` gain
+  `queue_class`, and `MeshFrame` gains `AdvertRequest` and `Advert` (cluster
+  status over the mesh; additive on the wire).
 
 ### Fixed
 - A node waiting for in-process permits wakes as soon as a pre-acquired lease
