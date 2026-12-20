@@ -19,6 +19,9 @@
 //! legacy_gpu_lock = true
 //! capacity = { cpu = 16, ram = "64G", gpu = 2 }
 //!
+//! [queue.admission]       # which of cpu and ram gate admission (default: neither)
+//! cpu = true
+//!
 //! [queue.slices]
 //! ci = "ci.slice"
 //! batch = "ci.slice"
@@ -35,8 +38,8 @@ use blut_types::admission::{QueueClass, ResourceNeeds};
 use super::BrokerConfig;
 use super::classes::{ClassSettings, ClassesConfig};
 use super::policy::{
-    BackfillMode, ClassWeights, ConfigDuration, DefaultNeedsConfig, FairShareConfig, HybridWeights,
-    MaxWaitConfig, QueuePolicyName, SupersedeConfig,
+    AdmissionConfig, BackfillMode, ClassWeights, ConfigDuration, DefaultNeedsConfig,
+    FairShareConfig, HybridWeights, MaxWaitConfig, QueuePolicyName, SupersedeConfig,
 };
 
 /// `[pools.<name>]`: named slot pools, one table per pool.
@@ -158,7 +161,7 @@ fn expand_vars(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<St
 }
 
 /// `[queue]`: queue settings, with `[queue.slices]`, `[queue.capacity]`,
-/// `[queue.class.<class>]` and the scheduling keys of
+/// `[queue.admission]`, `[queue.class.<class>]` and the scheduling keys of
 /// [`super::policy`].
 ///
 /// The keys this module types are read through the accessors. The keys in
@@ -180,6 +183,7 @@ struct QueueSettings {
     backfill: BackfillMode,
     legacy_gpu_lock: bool,
     capacity: CapacityConfig,
+    admission: AdmissionConfig,
     slices: SlicesConfig,
     class: ClassesConfig,
     policy: QueuePolicyName,
@@ -194,11 +198,12 @@ struct QueueSettings {
 }
 
 /// The keys of [`QueueSettings`], split off `[queue]` before it is typed.
-const QUEUE_KEYS: [&str; 15] = [
+const QUEUE_KEYS: [&str; 16] = [
     "age_step_secs",
     "backfill",
     "legacy_gpu_lock",
     "capacity",
+    "admission",
     "slices",
     "class",
     "policy",
@@ -223,6 +228,7 @@ impl Default for QueueSettings {
             backfill: BackfillMode::Conservative,
             legacy_gpu_lock: true,
             capacity: CapacityConfig::default(),
+            admission: AdmissionConfig::default(),
             slices: SlicesConfig::default(),
             class: ClassesConfig::default(),
             policy: QueuePolicyName::Fifo,
@@ -299,7 +305,7 @@ impl<'de> Deserialize<'de> for QueueConfig {
 
 impl QueueConfig {
     /// The defaults: ageing every 300 s, conservative backfill, the shared
-    /// GPU lock on, probed capacity, no slices, the fifo policy, and every
+    /// GPU lock on, probed capacity, cpu and ram not gated, no slices, the fifo policy, and every
     /// scheduling key at its default.
     pub fn new() -> Self {
         Self::default()
@@ -391,6 +397,27 @@ impl QueueConfig {
     /// The systemd slice of each queue class.
     pub fn slices(&self) -> &SlicesConfig {
         &self.1.slices
+    }
+
+    /// `[queue.admission]`: which resources gate admission, before any
+    /// class override.
+    pub fn admission(&self) -> AdmissionConfig {
+        self.1.admission
+    }
+
+    /// Which resources gate admission for `class`: `[queue.admission]` with
+    /// `[queue.class.<class>.admission]` over it.
+    pub fn admission_for(&self, class: QueueClass) -> AdmissionConfig {
+        match self.class_settings(class) {
+            Some(settings) => settings.admission.over(self.1.admission),
+            None => self.1.admission,
+        }
+    }
+
+    /// Set `[queue.admission]`.
+    pub fn with_admission(mut self, admission: AdmissionConfig) -> Self {
+        self.1.admission = admission;
+        self
     }
 
     /// Set the ageing step.
@@ -862,6 +889,66 @@ mode = "report"
         let mut expected = QUEUE_KEYS.to_vec();
         expected.sort_unstable();
         assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn admission_defaults_off_and_a_class_overrides_either_way() {
+        use crate::config::broker::policy::AdmissionOverride;
+        let doc: Doc = toml::from_str("").unwrap();
+        assert_eq!(doc.queue.admission(), AdmissionConfig::new());
+        for class in [QueueClass::Interactive, QueueClass::Ci, QueueClass::Batch] {
+            let gates = doc.queue.admission_for(class);
+            assert!(!gates.cpu && !gates.ram, "{class} gated by default");
+        }
+        let text = r#"
+[queue.admission]
+cpu = true
+
+[queue.class.batch.admission]
+cpu = false
+ram = true
+
+[queue.class.ci]
+cpu_weight = 200
+"#;
+        let doc: Doc = toml::from_str(text).unwrap();
+        assert_eq!(doc.queue.admission(), AdmissionConfig::new().with_cpu(true));
+        assert_eq!(
+            doc.queue.admission_for(QueueClass::Batch),
+            AdmissionConfig::new().with_ram(true),
+            "the class override turns cpu off and ram on"
+        );
+        assert_eq!(
+            doc.queue.admission_for(QueueClass::Ci),
+            AdmissionConfig::new().with_cpu(true),
+            "a class table without an override inherits"
+        );
+        assert_eq!(
+            doc.queue.admission_for(QueueClass::Interactive),
+            AdmissionConfig::new().with_cpu(true)
+        );
+        assert_eq!(
+            doc.queue
+                .class_settings(QueueClass::Batch)
+                .unwrap()
+                .admission,
+            AdmissionOverride::new().with_cpu(false).with_ram(true)
+        );
+        let back: Doc = toml::from_str(&toml::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(back, doc);
+        for bad in [
+            "[queue.admission]
+gpu = true
+",
+            "[queue.admission]
+pools = false
+",
+            "[queue.class.ci.admission]
+pool = true
+",
+        ] {
+            assert!(toml::from_str::<Doc>(bad).is_err(), "accepted: {bad}");
+        }
     }
 
     #[test]

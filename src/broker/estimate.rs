@@ -338,15 +338,29 @@ impl Default for AdmissionState {
 
 impl AdmissionState {
     /// No capacity limit (only the DAG orders nodes), the default queue
-    /// policy (ageing every 300 s, backfill on) and no jobs.
+    /// policy (ageing every 300 s, backfill on, cpu and ram not gated) and
+    /// no jobs.
     pub fn new() -> Self {
         Self {
             capacity: CapacitySource::Unlimited,
             outside: Vec::new(),
             // The policy of an empty `[queue]` table.
-            policy: Policy::legacy(),
+            policy: Policy {
+                gates: super::queue_policy::Gates::OFF,
+                ..Policy::legacy()
+            },
             jobs: Vec::new(),
         }
+    }
+
+    /// Gate cpu and ram as `admission` says, for every class
+    /// (`[queue.admission]`).
+    pub fn with_admission(
+        mut self,
+        admission: crate::config::broker::policy::AdmissionConfig,
+    ) -> Self {
+        self.policy.gates = super::queue_policy::Gates::all(admission);
+        self
     }
 
     /// Simulate the host queue with this capacity (pools as slot counts,
@@ -916,6 +930,14 @@ impl SimNode {
         };
     }
 
+    /// Its lease as the policy sees it: its needs and class.
+    fn lease(&self) -> LeaseView {
+        LeaseView {
+            class: Some(self.class),
+            ..LeaseView::of_needs(self.needs.clone())
+        }
+    }
+
     /// Its ticket as the policy sees it, with the ledger's id form.
     fn waiting(&self) -> Option<Waiting> {
         let Phase::Ticket { enqueued, held } = self.phase else {
@@ -1005,7 +1027,7 @@ fn sim_nodes(
 
 /// Finish every running node due by `t`. A finished node whose time is a
 /// lower bound may in fact still run: its needs join `phantoms`.
-fn finish_due(nodes: &mut [SimNode], t: u64, phantoms: &mut Vec<ResourceNeeds>) -> bool {
+fn finish_due(nodes: &mut [SimNode], t: u64, phantoms: &mut Vec<LeaseView>) -> bool {
     let mut changed = false;
     for node in nodes.iter_mut() {
         if let Phase::Running { finish: Some(f) } = node.phase
@@ -1014,7 +1036,7 @@ fn finish_due(nodes: &mut [SimNode], t: u64, phantoms: &mut Vec<ResourceNeeds>) 
             node.phase = Phase::Finished;
             node.finish = Some(f);
             if node.lower_bound {
-                phantoms.push(node.needs.clone());
+                phantoms.push(node.lease());
             }
             changed = true;
         }
@@ -1053,14 +1075,13 @@ fn file_ready(nodes: &mut [SimNode], t: u64) -> bool {
     changed
 }
 
-/// The needs of every running node, plus the use outside the ledger.
+/// The lease of every running node, plus the use outside the ledger.
 fn leases(nodes: &[SimNode], outside: &[ResourceNeeds]) -> Vec<LeaseView> {
     nodes
         .iter()
         .filter(|n| matches!(n.phase, Phase::Running { .. }))
-        .map(|n| n.needs.clone())
-        .chain(outside.iter().cloned())
-        .map(LeaseView::of_needs)
+        .map(SimNode::lease)
+        .chain(outside.iter().cloned().map(LeaseView::of_needs))
         .collect()
 }
 
@@ -1070,7 +1091,7 @@ fn admit_one(
     nodes: &mut [SimNode],
     capacity: Option<&ResourceNeeds>,
     outside: &[ResourceNeeds],
-    phantoms: &[ResourceNeeds],
+    phantoms: &[LeaseView],
     policy: &Policy,
     t: u64,
 ) -> bool {
@@ -1112,7 +1133,7 @@ fn admit_one(
                 // Had the nodes that may still run held on, would it start?
                 if !phantoms.is_empty() {
                     let mut held_on = leases.clone();
-                    held_on.extend(phantoms.iter().cloned().map(LeaseView::of_needs));
+                    held_on.extend(phantoms.iter().cloned());
                     let held_ctx = OrderCtx {
                         leases: &held_on,
                         ..ctx
@@ -1174,7 +1195,7 @@ fn simulate(
     now_ms: u64,
 ) {
     let mut t = now_ms;
-    let mut phantoms: Vec<ResourceNeeds> = Vec::new();
+    let mut phantoms: Vec<LeaseView> = Vec::new();
     let mut capped = true;
     for _ in 0..MAX_EVENTS {
         loop {
@@ -1384,6 +1405,13 @@ mod tests {
     use blut_types::history::SampleOutcome;
     use blut_types::queue::{JobQueueState, NodeQueueState, QueueJob, QueueNode};
 
+    /// [`AdmissionState::new`] with cpu and ram gated: these tests are about
+    /// capacity holds, which are off by default since 2026-12-19.
+    fn gated_state() -> AdmissionState {
+        AdmissionState::new()
+            .with_admission(crate::config::broker::policy::AdmissionConfig::gate_all())
+    }
+
     const NOW: u64 = 1_000_000_000;
     const SEC: u64 = 1_000;
 
@@ -1460,7 +1488,7 @@ mod tests {
             ("head", 50 * SEC, 3),
             ("small", 10 * SEC, 3),
         ]);
-        let state = AdmissionState::new()
+        let state = gated_state()
             .with_capacity(capacity(8, 1))
             .with_backfill(backfill)
             .with_job(one(
@@ -1511,7 +1539,7 @@ mod tests {
             ("x", 10 * SEC, 3),
             ("y", 10 * SEC, 3),
         ]);
-        let state = AdmissionState::new()
+        let state = gated_state()
             .with_capacity(capacity(8, 1))
             .with_age_step_ms(age_step_ms)
             .with_job(one(
@@ -1562,7 +1590,7 @@ mod tests {
             ("x", 10 * SEC, 3),
             ("y", 10 * SEC, 3),
         ]);
-        let state = AdmissionState::new()
+        let state = gated_state()
             .with_capacity(capacity(4, 2))
             .with_age_step_ms(100 * SEC)
             .with_job(one(
@@ -1596,9 +1624,7 @@ mod tests {
             ))
             .with_node(NodeProgress::new(1, "report", NodeState::Pending).with_preds(vec![0]))
             .with_node(NodeProgress::new(2, "unknown", NodeState::Pending).with_preds(vec![1]));
-        let state = AdmissionState::new()
-            .with_capacity(capacity(8, 1))
-            .with_job(held);
+        let state = gated_state().with_capacity(capacity(8, 1)).with_job(held);
         let est = estimate_queue(state, &samples, NOW);
         for idx in [0, 1] {
             let n = node(&est, "ci", idx);
@@ -1646,7 +1672,7 @@ mod tests {
                 NodeState::waiting(NOW, vec![HoldReason::new("paused", HoldKind::Paused)]),
             ),
         );
-        let state = AdmissionState::new()
+        let state = gated_state()
             .with_capacity(capacity(8, 1))
             .with_job(paused)
             .with_job(waiting_on_slot)
@@ -1688,7 +1714,7 @@ mod tests {
             QueueClass::Batch,
             NodeProgress::new(0, "deploy", NodeState::waiting(NOW, vec![])).with_needs(pool(1)),
         );
-        let state = AdmissionState::new()
+        let state = gated_state()
             .with_capacity(capacity(8, 1))
             .with_job(chain)
             .with_job(unknown_lease)
@@ -1722,7 +1748,7 @@ mod tests {
     #[test]
     fn p80_finishes_are_never_before_median_ones() {
         let samples = history(&[("a", 100 * SEC, 5), ("b", 30 * SEC, 4), ("c", 70 * SEC, 6)]);
-        let mut state = AdmissionState::new().with_capacity(capacity(8, 1));
+        let mut state = gated_state().with_capacity(capacity(8, 1));
         for (i, w) in ["a", "b", "c", "a", "b", "c"].iter().enumerate() {
             state = state.with_job(one(
                 &format!("j{i}"),
@@ -1752,7 +1778,7 @@ mod tests {
                 NodeProgress::new(0, "huge", NodeState::waiting(NOW, vec![])).with_needs(cpu(100)),
             )
             .with_node(NodeProgress::new(1, "after", NodeState::Pending).with_preds(vec![0]));
-        let state = AdmissionState::new()
+        let state = gated_state()
             .with_capacity(capacity(8, 1))
             .with_job(refused);
         let est = estimate_queue(state, &samples, NOW);
@@ -1772,7 +1798,7 @@ mod tests {
     #[test]
     fn unlimited_capacity_simulates_only_the_dag() {
         let samples = history(&[("a", 10 * SEC, 3), ("b", 20 * SEC, 3)]);
-        let mut state = AdmissionState::new();
+        let mut state = gated_state();
         for i in 0..3 {
             state = state.with_job(
                 JobProgress::new(format!("j{i}"), QueueClass::Batch)
@@ -1794,7 +1820,7 @@ mod tests {
     #[test]
     fn a_node_past_its_estimate_finishes_now_as_a_lower_bound() {
         let samples = history(&[("slow", 10 * SEC, 3)]);
-        let state = AdmissionState::new().with_job(one(
+        let state = gated_state().with_job(one(
             "s",
             QueueClass::Batch,
             NodeProgress::new(0, "slow", NodeState::running(NOW - 60 * SEC)),
@@ -1815,7 +1841,7 @@ mod tests {
     #[test]
     fn the_snapshot_fill_sets_finishes_and_blocks_and_leaves_unknown_jobs_alone() {
         let samples = history(&[("suite", 60 * SEC, 3), ("build", 100 * SEC, 3)]);
-        let state = AdmissionState::new()
+        let state = gated_state()
             .with_job(one(
                 "unknown",
                 QueueClass::Batch,

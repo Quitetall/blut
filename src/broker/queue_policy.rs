@@ -11,8 +11,13 @@
 //!   policy's objective (`broker::objective`; `fifo` is higher priority
 //!   first), then arrival (FIFO). With every new key at its default this is
 //!   the 0.3 order;
-//! - a node is admitted all-or-nothing: every resource it needs must fit what
-//!   the live leases leave free;
+//! - a node is admitted all-or-nothing: every gated resource it needs must
+//!   fit what the live leases leave free. GPU devices and pool slots are
+//!   always gated; cpu and ram only where `[queue.admission]` (or the
+//!   class's `[queue.class.<class>.admission]`) turns them on, which is off
+//!   by default. A need that is not gated is never a hold: it reserves
+//!   nothing, and a lease of a class that does not gate it holds none of it
+//!   ([`Policy::gated`]);
 //! - conservative backfill: a node behind others starts only when it still
 //!   fits after reserving the needs of every ticket ahead of it that is not
 //!   held by an earlier layer, so it never delays them; EASY backfill asks
@@ -20,8 +25,9 @@
 //! - a ticket held by an earlier layer (an ambient rule, a pause, presence, a
 //!   dependency) or over its fair-share cap keeps its place but reserves
 //!   nothing;
-//! - a node whose needs exceed the host's whole capacity is refused.
+//! - a node whose gated needs exceed the host's whole capacity is refused.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -32,6 +38,7 @@ use blut_types::sched::{BackfillMode, QueuePolicyName, TicketMeta};
 use super::fair_share::{self, FairUsage};
 use super::objective::{self, ObjectiveKey};
 use super::starvation;
+use crate::config::broker::policy::AdmissionConfig;
 
 /// The rule name of a queue-order hold.
 pub(crate) const QUEUE_ORDER: &str = "queue.order";
@@ -162,6 +169,42 @@ pub(crate) struct FairPolicy {
     pub(crate) cap_permille: Option<u16>,
 }
 
+/// Which of cpu and ram each class is gated on (`[queue.admission]` and the
+/// per-class overrides). GPU devices and pool slots are always gated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Gates {
+    /// Per class, in [`QueueClass::rank`] order.
+    pub(crate) class: [AdmissionConfig; 3],
+    /// Use without a class (use outside the ledger): `[queue.admission]`.
+    pub(crate) unclassed: AdmissionConfig,
+}
+
+impl Gates {
+    /// Neither cpu nor ram gated for any class: the default.
+    pub(crate) const OFF: Self = Self::all(AdmissionConfig {
+        cpu: false,
+        ram: false,
+    });
+    /// cpu and ram gated for every class: 0.3.
+    pub(crate) const ON: Self = Self::all(AdmissionConfig {
+        cpu: true,
+        ram: true,
+    });
+
+    /// `gates` for every class.
+    pub(crate) const fn all(gates: AdmissionConfig) -> Self {
+        Self {
+            class: [gates; 3],
+            unclassed: gates,
+        }
+    }
+
+    /// The gates of `class` (`None`: use without a class).
+    pub(crate) fn of(&self, class: Option<QueueClass>) -> AdmissionConfig {
+        class.map_or(self.unclassed, |c| self.class[class_index(c)])
+    }
+}
+
 /// The `[queue]` settings the policy reads. Arrays indexed by class are in
 /// [`QueueClass::rank`] order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +222,8 @@ pub(crate) struct Policy {
     pub(crate) reserve_depth: u32,
     pub(crate) unknown_estimate_ms: u64,
     pub(crate) fair: FairPolicy,
+    /// Which of cpu and ram admission gates on, per class.
+    pub(crate) gates: Gates,
 }
 
 /// A `[queue]` setting this build refuses to run with: an objective or a
@@ -225,8 +270,10 @@ pub(crate) fn class_index(class: QueueClass) -> usize {
 }
 
 impl Policy {
-    /// The policy of an empty `[queue]` table: ageing every 300 s, fifo,
-    /// conservative backfill, no starvation bound, fair share off.
+    /// The 0.3 policy: ageing every 300 s, fifo, conservative backfill, no
+    /// starvation bound, fair share off, cpu and ram gated. An empty
+    /// `[queue]` table is this with cpu and ram not gated
+    /// ([`Gates::OFF`]).
     pub(crate) const fn legacy() -> Self {
         Self {
             age_step_ms: 300_000,
@@ -243,6 +290,7 @@ impl Policy {
                 default_weight: 1,
                 cap_permille: None,
             },
+            gates: Gates::ON,
         }
     }
 
@@ -269,6 +317,10 @@ impl Policy {
         let classes = [QueueClass::Interactive, QueueClass::Ci, QueueClass::Batch];
         let fair = queue.fair_share();
         let hybrid = queue.hybrid().as_array();
+        let gates = Gates {
+            class: classes.map(|c| queue.admission_for(c)),
+            unclassed: queue.admission(),
+        };
         Ok(Self {
             age_step_ms: queue.age_step_secs().saturating_mul(1000),
             objective,
@@ -284,7 +336,33 @@ impl Policy {
                 default_weight: fair.default_weight,
                 cap_permille: fair.cap_permille,
             },
+            gates,
         })
+    }
+
+    /// `needs` as admission counts them for a holder of `class` (`None`:
+    /// use without a class): cpu and ram zeroed where that class is not
+    /// gated on them. GPU devices and pools are kept: they are always
+    /// gated. Borrowed when nothing changes.
+    pub(crate) fn gated<'n>(
+        &self,
+        class: Option<QueueClass>,
+        needs: &'n ResourceNeeds,
+    ) -> Cow<'n, ResourceNeeds> {
+        let gates = self.gates.of(class);
+        let drop_cpu = !gates.cpu && needs.cpu_millis != 0;
+        let drop_ram = !gates.ram && needs.ram_bytes != 0;
+        if !drop_cpu && !drop_ram {
+            return Cow::Borrowed(needs);
+        }
+        let mut out = needs.clone();
+        if drop_cpu {
+            out.cpu_millis = 0;
+        }
+        if drop_ram {
+            out.ram_bytes = 0;
+        }
+        Cow::Owned(out)
     }
 
     /// The starvation bound of `class`.
@@ -473,7 +551,10 @@ fn held_queue_holds(n: usize) -> Vec<HoldReason> {
 /// ones (which may include `candidate` itself).
 pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -> Decision {
     let capacity = ctx.capacity;
-    if let Err(over) = candidate.needs.fits_within(capacity) {
+    // Only gated needs count: cpu and ram of a class that does not gate
+    // them are neither asked for nor held (`[queue.admission]`).
+    let me = policy.gated(Some(candidate.class), &candidate.needs);
+    if let Err(over) = me.fits_within(capacity) {
         return Decision::Refuse(format!(
             "needs {} can never fit this host ({})",
             candidate.needs,
@@ -494,17 +575,26 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
         .into_iter()
         .filter(|t| !t.held && fair_share::cap_holds(t, ctx, policy).is_empty())
         .collect();
-    let leases: Vec<&ResourceNeeds> = ctx.leases.iter().map(|l| &l.needs).collect();
+    let held: Vec<Cow<'_, ResourceNeeds>> = ctx
+        .leases
+        .iter()
+        .map(|l| policy.gated(l.class, &l.needs))
+        .collect();
+    let leases: Vec<&ResourceNeeds> = held.iter().map(|n| n.as_ref()).collect();
+    let reserved: Vec<Cow<'_, ResourceNeeds>> = blocking
+        .iter()
+        .map(|t| policy.gated(Some(t.class), &t.needs))
+        .collect();
     let dims = dims(
         std::iter::once(capacity)
             .chain(leases.iter().copied())
-            .chain(std::iter::once(&candidate.needs))
-            .chain(blocking.iter().map(|t| &t.needs)),
+            .chain(std::iter::once(me.as_ref()))
+            .chain(reserved.iter().map(|n| n.as_ref())),
     );
 
     let mut holds = Vec::new();
     for dim in &dims {
-        let need = dim.get(&candidate.needs);
+        let need = dim.get(&me);
         if need == 0 {
             continue;
         }
@@ -536,10 +626,10 @@ pub(crate) fn decide(ctx: &OrderCtx<'_>, candidate: &Waiting, policy: &Policy) -
         // ahead.
         _ => {
             let fits = dims.iter().all(|dim| {
-                let need = dim.get(&candidate.needs);
+                let need = dim.get(&me);
                 need == 0
                     || sum(dim, leases.iter().copied())
-                        .saturating_add(sum(dim, blocking.iter().map(|t| &t.needs)))
+                        .saturating_add(sum(dim, reserved.iter().map(|n| n.as_ref())))
                         .saturating_add(need)
                         <= dim.get(capacity)
             });
@@ -1085,9 +1175,295 @@ mod tests {
     }
 
     #[test]
-    fn legacy_is_the_policy_of_an_empty_queue_table() {
+    fn legacy_is_the_policy_of_an_empty_queue_table_with_cpu_and_ram_ungated() {
         let empty = crate::config::broker::pools::QueueConfig::new();
-        assert_eq!(Policy::from_config(&empty).unwrap(), Policy::legacy());
+        assert_eq!(
+            Policy::from_config(&empty).unwrap(),
+            Policy {
+                gates: Gates::OFF,
+                ..Policy::legacy()
+            }
+        );
+        let all_on = crate::config::broker::pools::QueueConfig::new()
+            .with_admission(AdmissionConfig::gate_all());
+        assert_eq!(Policy::from_config(&all_on).unwrap(), Policy::legacy());
+    }
+
+    /// The policy of a `[queue]` table written as TOML.
+    fn policy_of(queue_toml: &str) -> Policy {
+        let queue: crate::config::broker::pools::QueueConfig =
+            toml::from_str(queue_toml).expect("a [queue] table");
+        Policy::from_config(&queue).expect("an implemented policy")
+    }
+
+    /// A live lease of `class` holding `needs`.
+    fn lease_of(class: QueueClass, needs: ResourceNeeds) -> LeaseView {
+        LeaseView {
+            class: Some(class),
+            ..LeaseView::of_needs(needs)
+        }
+    }
+
+    /// [`decide`] for `me` with `leases` live and `me` the only ticket.
+    fn decide_one(
+        capacity: &ResourceNeeds,
+        leases: &[LeaseView],
+        me: &Waiting,
+        policy: &Policy,
+    ) -> Decision {
+        let ctx = OrderCtx {
+            capacity,
+            leases,
+            waiting: std::slice::from_ref(me),
+            fair: &NO_FAIR,
+            now_ms: 0,
+        };
+        decide(&ctx, me, policy)
+    }
+
+    fn ram_gib(n: u64) -> ResourceNeeds {
+        ResourceNeeds::new().with_ram_bytes(n << 30)
+    }
+
+    #[test]
+    fn by_default_cpu_needs_over_capacity_are_admitted_together() {
+        let policy = policy_of("");
+        let capacity = cap(4, 0);
+        let a = ticket("a", QueueClass::Ci, cpu(3), 0);
+        let b = ticket("b", QueueClass::Ci, cpu(3), 1);
+        let both = [a.clone(), b.clone()];
+        let ctx = OrderCtx {
+            capacity: &capacity,
+            leases: &[],
+            waiting: &both,
+            fair: &NO_FAIR,
+            now_ms: 2,
+        };
+        // Both waiting: neither holds the other back.
+        assert_eq!(rules(&decide(&ctx, &a, &policy)), ["admit"]);
+        assert_eq!(rules(&decide(&ctx, &b, &policy)), ["admit"]);
+        // a running: b still starts, 6 cores declared on a 4-core host.
+        let running = [lease_of(QueueClass::Ci, cpu(3))];
+        assert_eq!(
+            rules(&decide_one(&capacity, &running, &b, &policy)),
+            ["admit"]
+        );
+        // A need beyond the whole host is not refused either: cpu is not gated.
+        let big = ticket("big", QueueClass::Batch, cpu(64), 0);
+        assert_eq!(rules(&decide_one(&capacity, &[], &big, &policy)), ["admit"]);
+    }
+
+    #[test]
+    fn with_cpu_admission_on_the_second_is_held_on_capacity_cpu() {
+        let policy = policy_of("[admission]\ncpu = true\n");
+        let capacity = cap(4, 0);
+        let b = ticket("b", QueueClass::Ci, cpu(3), 1);
+        let running = [lease_of(QueueClass::Ci, cpu(3))];
+        match decide_one(&capacity, &running, &b, &policy) {
+            Decision::Hold(h) => {
+                assert_eq!(h.len(), 1);
+                assert_eq!(h[0].rule, "capacity.cpu");
+                assert_eq!(
+                    h[0].to_string(),
+                    "held by capacity.cpu: 3 (limit <= 4) - needs 3"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let big = ticket("big", QueueClass::Batch, cpu(64), 0);
+        assert!(matches!(
+            decide_one(&capacity, &[], &big, &policy),
+            Decision::Refuse(m) if m.contains("cpu")
+        ));
+    }
+
+    #[test]
+    fn a_class_override_turns_cpu_admission_on_and_off() {
+        let capacity = cap(4, 0);
+        // Off for the host, on for ci: only ci waits, and only on ci use.
+        let policy = policy_of("[class.ci.admission]\ncpu = true\n");
+        let ci = ticket("ci", QueueClass::Ci, cpu(3), 1);
+        let batch = ticket("batch", QueueClass::Batch, cpu(3), 1);
+        let ci_running = [lease_of(QueueClass::Ci, cpu(3))];
+        assert_eq!(
+            rules(&decide_one(&capacity, &ci_running, &ci, &policy)),
+            ["capacity.cpu"]
+        );
+        assert_eq!(
+            rules(&decide_one(&capacity, &ci_running, &batch, &policy)),
+            ["admit"]
+        );
+        // A batch lease holds no cpu, so ci fits beside it.
+        let batch_running = [lease_of(QueueClass::Batch, cpu(3))];
+        assert_eq!(
+            rules(&decide_one(&capacity, &batch_running, &ci, &policy)),
+            ["admit"]
+        );
+        // On for the host, off for batch.
+        let policy = policy_of("[admission]\ncpu = true\n[class.batch.admission]\ncpu = false\n");
+        assert_eq!(
+            rules(&decide_one(&capacity, &ci_running, &ci, &policy)),
+            ["capacity.cpu"]
+        );
+        assert_eq!(
+            rules(&decide_one(&capacity, &ci_running, &batch, &policy)),
+            ["admit"]
+        );
+        assert_eq!(
+            rules(&decide_one(&capacity, &batch_running, &ci, &policy)),
+            ["admit"]
+        );
+    }
+
+    #[test]
+    fn by_default_ram_needs_over_capacity_are_admitted_together() {
+        // cap(..) has 64 GiB.
+        let policy = policy_of("");
+        let capacity = cap(4, 0);
+        let b = ticket("b", QueueClass::Ci, ram_gib(40), 1);
+        let running = [lease_of(QueueClass::Ci, ram_gib(40))];
+        assert_eq!(
+            rules(&decide_one(&capacity, &running, &b, &policy)),
+            ["admit"]
+        );
+        let big = ticket("big", QueueClass::Batch, ram_gib(128), 0);
+        assert_eq!(rules(&decide_one(&capacity, &[], &big, &policy)), ["admit"]);
+    }
+
+    #[test]
+    fn with_ram_admission_on_the_second_is_held_on_capacity_ram() {
+        let policy = policy_of("[admission]\nram = true\n");
+        let capacity = cap(4, 0);
+        let b = ticket("b", QueueClass::Ci, ram_gib(40), 1);
+        let running = [lease_of(QueueClass::Ci, ram_gib(40))];
+        match decide_one(&capacity, &running, &b, &policy) {
+            Decision::Hold(h) => {
+                assert_eq!(h.len(), 1);
+                assert_eq!(h[0].rule, "capacity.ram");
+                assert_eq!(
+                    h[0].to_string(),
+                    "held by capacity.ram: 40G (limit <= 64G) - needs 40G"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // cpu stays off: a cpu-only node is not held.
+        let c = ticket("c", QueueClass::Ci, cpu(8), 1);
+        assert_eq!(
+            rules(&decide_one(&capacity, &running, &c, &policy)),
+            ["admit"]
+        );
+    }
+
+    #[test]
+    fn a_class_override_turns_ram_admission_on_and_off() {
+        let capacity = cap(4, 0);
+        let ci = ticket("ci", QueueClass::Ci, ram_gib(40), 1);
+        let batch = ticket("batch", QueueClass::Batch, ram_gib(40), 1);
+        let ci_running = [lease_of(QueueClass::Ci, ram_gib(40))];
+        let batch_running = [lease_of(QueueClass::Batch, ram_gib(40))];
+        let policy = policy_of("[class.ci.admission]\nram = true\n");
+        assert_eq!(
+            rules(&decide_one(&capacity, &ci_running, &ci, &policy)),
+            ["capacity.ram"]
+        );
+        assert_eq!(
+            rules(&decide_one(&capacity, &ci_running, &batch, &policy)),
+            ["admit"]
+        );
+        assert_eq!(
+            rules(&decide_one(&capacity, &batch_running, &ci, &policy)),
+            ["admit"]
+        );
+        let policy = policy_of("[admission]\nram = true\n[class.batch.admission]\nram = false\n");
+        assert_eq!(
+            rules(&decide_one(&capacity, &ci_running, &ci, &policy)),
+            ["capacity.ram"]
+        );
+        assert_eq!(
+            rules(&decide_one(&capacity, &ci_running, &batch, &policy)),
+            ["admit"]
+        );
+        assert_eq!(
+            rules(&decide_one(&capacity, &batch_running, &ci, &policy)),
+            ["admit"]
+        );
+    }
+
+    #[test]
+    fn gpu_and_pool_gating_ignore_the_admission_switches() {
+        let capacity = cap(4, 1);
+        let gpu_lease = [lease_of(
+            QueueClass::Batch,
+            ResourceNeeds::new().with_gpu(1, 0),
+        )];
+        let pool_lease = [lease_of(
+            QueueClass::Batch,
+            ResourceNeeds::new().with_pool("lic", 1),
+        )];
+        let wants_gpu = ticket("g", QueueClass::Ci, ResourceNeeds::new().with_gpu(1, 0), 1);
+        let wants_pool = ticket(
+            "p",
+            QueueClass::Ci,
+            ResourceNeeds::new().with_pool("lic", 1),
+            1,
+        );
+        let too_many_gpus = ticket("gg", QueueClass::Ci, ResourceNeeds::new().with_gpu(2, 0), 1);
+        for text in [
+            "",
+            "[admission]\ncpu = true\nram = true\n",
+            "[admission]\ncpu = false\nram = false\n",
+            "[class.ci.admission]\ncpu = false\nram = false\n[class.batch.admission]\ncpu = false\nram = false\n",
+        ] {
+            let policy = policy_of(text);
+            assert_eq!(
+                rules(&decide_one(&capacity, &gpu_lease, &wants_gpu, &policy)),
+                ["capacity.gpu"],
+                "{text}"
+            );
+            assert_eq!(
+                rules(&decide_one(&capacity, &pool_lease, &wants_pool, &policy)),
+                ["pool.lic"],
+                "{text}"
+            );
+            assert_eq!(
+                rules(&decide_one(&capacity, &[], &wants_gpu, &policy)),
+                ["admit"],
+                "{text}"
+            );
+            assert!(
+                matches!(
+                    decide_one(&capacity, &[], &too_many_gpus, &policy),
+                    Decision::Refuse(m) if m.contains("gpu")
+                ),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_capacity_hold_names_an_ungated_resource() {
+        // A full host on cpu and ram, a long queue ahead: whatever holds the
+        // node, it is never capacity.cpu or capacity.ram.
+        let policy = policy_of("");
+        let capacity = cap(4, 0);
+        let leases = [lease_of(QueueClass::Batch, cpu(4).with_ram_bytes(64 << 30))];
+        let ahead = ticket(
+            "ahead",
+            QueueClass::Interactive,
+            cpu(4).with_ram_bytes(64 << 30),
+            0,
+        );
+        let me = ticket("me", QueueClass::Batch, cpu(4).with_ram_bytes(64 << 30), 1);
+        let waiting = [ahead, me.clone()];
+        let ctx = OrderCtx {
+            capacity: &capacity,
+            leases: &leases,
+            waiting: &waiting,
+            fair: &NO_FAIR,
+            now_ms: 2,
+        };
+        assert_eq!(rules(&decide(&ctx, &me, &policy)), ["admit"]);
     }
 
     #[test]

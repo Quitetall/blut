@@ -298,6 +298,12 @@ pub struct ExecCtx {
     pub(crate) ticket_meta: blut_types::sched::TicketMeta,
     /// What `[queue.class.<class>]` sets for the units of the job's nodes.
     pub(crate) node_class_settings: Option<crate::config::broker::classes::ClassSettings>,
+    /// Whether a node's declared `cpu=` takes that many in-process CPU
+    /// permits (`[queue.admission] cpu` for the job's class). Off (the
+    /// default), a declared `cpu=` takes no CPU permit beyond what the stage
+    /// itself declares, and a `cpu=` above this machine's cores is not an
+    /// error: the kernel shares the CPU.
+    pub(crate) node_cpu_admission: bool,
 }
 
 /// What a failed node does to the rest of the plan (general runner, #137).
@@ -389,6 +395,7 @@ impl ExecCtx {
             run_env: Arc::new(Vec::new()),
             ticket_meta: blut_types::sched::TicketMeta::default(),
             node_class_settings: None,
+            node_cpu_admission: false,
         }
     }
 
@@ -404,6 +411,14 @@ impl ExecCtx {
         host: Option<Arc<dyn crate::broker::host_admission::HostAdmission>>,
     ) -> Self {
         self.host_admission = host;
+        self
+    }
+
+    /// Give a node's declared `cpu=` that many in-process CPU permits, and
+    /// refuse one above this machine's cores (`[queue.admission] cpu` on).
+    /// Off by default: the kernel shares the CPU.
+    pub fn with_cpu_admission(mut self, on: bool) -> Self {
+        self.node_cpu_admission = on;
         self
     }
 
@@ -717,6 +732,8 @@ struct NodeEnv {
     ticket_meta: blut_types::sched::TicketMeta,
     /// See [`ExecCtx::node_class_settings`].
     node_class_settings: Option<crate::config::broker::classes::ClassSettings>,
+    /// See [`ExecCtx::node_cpu_admission`].
+    node_cpu_admission: bool,
     /// Each node's estimate and remaining critical path, by node index
     /// (`broker::sched::plan_facts`, once per plan).
     plan_facts: Arc<Vec<(Option<blut_types::queue::Estimate>, Option<u64>)>>,
@@ -1996,10 +2013,17 @@ impl AdmissionRequest {
         memory_budget_gib: u32,
         profile: Option<&crate::framework::async_io::TrainingIoProfile>,
         explicit_needs: Option<&blut_types::admission::ResourceNeeds>,
+        cpu_admission: bool,
     ) -> Result<Self, String> {
         let host_label = stage.node_label_erased(args);
         if let Some(needs) = explicit_needs {
-            return Self::for_explicit_needs(stage, needs, memory_budget_gib, host_label);
+            return Self::for_explicit_needs(
+                stage,
+                needs,
+                memory_budget_gib,
+                host_label,
+                cpu_admission,
+            );
         }
         let host_needs = blut_types::admission::ResourceNeeds::from_envelope(
             &stage.resource_envelope(args),
@@ -2063,9 +2087,13 @@ impl AdmissionRequest {
     /// The in-process envelope of a node that declares its needs (#138,
     /// P138-exec). The declaration replaces the stage's own resource
     /// declarations for CPU, RAM and GPU, as it does for host admission:
-    /// - CPU: `ceil(cpu_millis / 1000)` permits, at least one, as that many
-    ///   repeated `Resource::Cpu` entries (repeated entries are repeated
-    ///   permits, as in `combine_pipeline`);
+    /// - CPU, when `cpu_admission` is on (`[queue.admission] cpu` for the
+    ///   job's class): `ceil(cpu_millis / 1000)` permits, at least one, as
+    ///   that many repeated `Resource::Cpu` entries (repeated entries are
+    ///   repeated permits, as in `combine_pipeline`). Off (the default), the
+    ///   stage's own `Resource::Cpu` declarations are kept and `cpu=` takes
+    ///   no permit and is never "more than the executor has": like host
+    ///   admission, the executor leaves the CPU to the kernel;
     /// - RAM: `ceil(ram_bytes / GiB)` memory permits, which replaces the
     ///   stage's `MEMORY_GIB` and any training-I/O profile envelope;
     /// - GPU: `gpu.count` devices with `gpu.min_vram_mib` each, none for zero.
@@ -2078,6 +2106,7 @@ impl AdmissionRequest {
         needs: &blut_types::admission::ResourceNeeds,
         memory_budget_gib: u32,
         host_label: Option<String>,
+        cpu_admission: bool,
     ) -> Result<Self, String> {
         let cpu_permits = needs.cpu_millis.div_ceil(1000).max(1);
         // The size ExecCtx::new gives the Cpu semaphore. A tokio semaphore
@@ -2086,7 +2115,7 @@ impl AdmissionRequest {
         let cpu_capacity = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        if cpu_permits as usize > cpu_capacity {
+        if cpu_admission && cpu_permits as usize > cpu_capacity {
             return Err(format!(
                 "stage '{}' needs {cpu_permits} CPU cores but the executor has {cpu_capacity} CPU permits",
                 stage.name()
@@ -2102,13 +2131,22 @@ impl AdmissionRequest {
                     stage.name()
                 )
             })?;
-        let mut resources: Vec<Resource> = stage
-            .resources()
-            .iter()
-            .copied()
-            .filter(|resource| !matches!(resource, Resource::Gpu | Resource::Cpu))
-            .chain(std::iter::repeat_n(Resource::Cpu, cpu_permits as usize))
-            .collect();
+        let mut resources: Vec<Resource> = if cpu_admission {
+            stage
+                .resources()
+                .iter()
+                .copied()
+                .filter(|resource| !matches!(resource, Resource::Gpu | Resource::Cpu))
+                .chain(std::iter::repeat_n(Resource::Cpu, cpu_permits as usize))
+                .collect()
+        } else {
+            stage
+                .resources()
+                .iter()
+                .copied()
+                .filter(|resource| !matches!(resource, Resource::Gpu))
+                .collect()
+        };
         resources.sort();
         let gpu = (needs.gpu.count > 0).then(|| crate::broker::gpu::GpuRequest {
             count: needs.gpu.count,
@@ -2132,12 +2170,14 @@ impl AdmissionRequest {
             env.memory_budget_gib,
             selected.as_ref().map(|selected| &selected.profile),
             task.control.needs.as_ref(),
+            env.node_cpu_admission,
         )
     }
 
     fn for_chain(
         nodes: &[crate::framework::plan::PlanNode],
         memory_budget_gib: u32,
+        cpu_admission: bool,
     ) -> Option<Self> {
         let request_for = |node: &crate::framework::plan::PlanNode| {
             Self::for_stage(
@@ -2146,6 +2186,7 @@ impl AdmissionRequest {
                 memory_budget_gib,
                 None,
                 node.control.needs.as_ref(),
+                cpu_admission,
             )
             .ok()
         };
@@ -5028,6 +5069,7 @@ async fn prepare_private(
         run_env: canonical_env.run_env.clone(),
         ticket_meta: canonical_env.ticket_meta.clone(),
         node_class_settings: canonical_env.node_class_settings.clone(),
+        node_cpu_admission: canonical_env.node_cpu_admission,
         plan_facts: canonical_env.plan_facts.clone(),
     });
     let started = Instant::now();
@@ -6521,6 +6563,7 @@ fn try_prepare_pipeline_launch(
                 .get(&child.node.id)
                 .map(|selected| &selected.profile),
             child.node.control.needs.as_ref(),
+            env.node_cpu_admission,
         )
         .map_err(|error| SpawnInjectionError::Structural(PlanError::Other(error)))?;
         if child_request
@@ -6901,6 +6944,7 @@ fn prelude(mut ctx: ExecCtx, plan: &CompiledPlan) -> Result<Prelude, PlanError> 
         run_env: ctx.run_env,
         ticket_meta: ctx.ticket_meta,
         node_class_settings: ctx.node_class_settings,
+        node_cpu_admission: ctx.node_cpu_admission,
         plan_facts: Arc::new(plan_facts),
     });
 
@@ -7224,6 +7268,7 @@ struct FusionGroup {
 fn internal_linear_fusion_groups(
     plan: &CompiledPlan,
     memory_budget_gib: u32,
+    cpu_admission: bool,
 ) -> HashMap<NodeId, FusionGroup> {
     let request_for = |id: NodeId| {
         let node = &plan.nodes[id as usize];
@@ -7233,6 +7278,7 @@ fn internal_linear_fusion_groups(
             memory_budget_gib,
             None,
             node.control.needs.as_ref(),
+            cpu_admission,
         )
         .ok()
     };
@@ -7567,8 +7613,11 @@ impl ParallelExecutor {
             && ctx.control.is_none()
             && fusion_runtime_is_local(&ctx)
             && let Some(order) = full_linear_fusion_order(&plan)
-            && let Some(admission_request) =
-                AdmissionRequest::for_chain(&plan.nodes, ctx.memory_budget_gib)
+            && let Some(admission_request) = AdmissionRequest::for_chain(
+                &plan.nodes,
+                ctx.memory_budget_gib,
+                ctx.node_cpu_admission,
+            )
         {
             return execute_fused_linear_plan(plan, ctx, order, admission_request, started).await;
         }
@@ -7580,7 +7629,7 @@ impl ParallelExecutor {
             && ctx.control.is_none()
             && fusion_runtime_is_local(&ctx)
         {
-            internal_linear_fusion_groups(&plan, ctx.memory_budget_gib)
+            internal_linear_fusion_groups(&plan, ctx.memory_budget_gib, ctx.node_cpu_admission)
         } else {
             HashMap::new()
         };
