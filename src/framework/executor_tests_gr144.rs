@@ -259,6 +259,142 @@ async fn auto_prefers_this_host_then_the_first_host_that_admits() {
     );
 }
 
+// ── auto by estimated finish (PT-PLACE) ───────────────────────────────
+
+/// Fixed run estimates by node.
+struct Runs(Vec<(&'static str, u64)>);
+
+impl crate::broker::cluster_place::RunEstimator for Runs {
+    fn run_ms(&self, _workload: &str, node: &str) -> Option<(u64, String)> {
+        self.0
+            .iter()
+            .find(|(n, _)| *n == node)
+            .map(|(_, ms)| (*ms, "node".to_string()))
+    }
+}
+
+fn ranking(
+    probe: &ScriptedProbe,
+    runs: &[(&'static str, u64)],
+) -> crate::broker::placement::AutoRanking {
+    let work = crate::broker::cluster_place::Work {
+        workload: "compile".into(),
+        class: QueueClass::Batch,
+        needs: crate::broker::cluster_place::PlaceNeeds {
+            cpu_cores: 1.0,
+            ram_bytes: 0,
+            gpus: 0,
+        },
+        input_bytes: 0,
+    };
+    crate::broker::placement::AutoRanking::estimate(
+        work,
+        "here",
+        &probe.hosts(),
+        &Runs(runs.to_vec()),
+        &|_| None,
+    )
+}
+
+async fn decide_ranked(
+    probe: &ScriptedProbe,
+    local: bool,
+    ranking: &crate::broker::placement::AutoRanking,
+) -> Decision {
+    let local = FixedLocal(local);
+    crate::broker::placement::place_ranked(
+        &NodeLaunch::Auto,
+        &ResourceNeeds::new().with_cpu_millis(1000),
+        QueueClass::Batch,
+        &probe.hosts(),
+        probe,
+        Some(&local as &dyn LocalProbe),
+        Some(ranking),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn auto_with_history_picks_the_earliest_finish() {
+    // This host admits, but `fast` has finished this workload in a quarter
+    // of the time: it is asked, admits, and wins. `slow` is not asked.
+    let probe = ScriptedProbe::new(&[("slow", Script::Admit), ("fast", Script::Admit)]);
+    let r = ranking(
+        &probe,
+        &[("here", 40_000), ("slow", 80_000), ("fast", 10_000)],
+    );
+    assert_eq!(
+        decide_ranked(&probe, true, &r).await,
+        Decision::Placed(Placement::Ssh(SshTarget::new("fast")), None)
+    );
+    assert_eq!(
+        probe.asked(),
+        ["fast"],
+        "only a host that could finish earlier"
+    );
+}
+
+#[tokio::test]
+async fn auto_with_history_skips_a_host_whose_own_admission_holds() {
+    // P4: `fast` would finish first, but its own broker.toml holds the node.
+    let probe = ScriptedProbe::new(&[("fast", Script::Hold), ("mid", Script::Admit)]);
+    let r = ranking(
+        &probe,
+        &[("here", 40_000), ("fast", 5_000), ("mid", 20_000)],
+    );
+    assert_eq!(
+        decide_ranked(&probe, true, &r).await,
+        Decision::Placed(Placement::Ssh(SshTarget::new("mid")), None)
+    );
+    // This host is fastest: nothing is asked.
+    let probe = ScriptedProbe::new(&[("a", Script::Admit)]);
+    let r = ranking(&probe, &[("here", 10_000), ("a", 30_000)]);
+    assert_eq!(
+        decide_ranked(&probe, true, &r).await,
+        Decision::Placed(Placement::Local, None)
+    );
+    assert!(probe.asked().is_empty());
+}
+
+#[tokio::test]
+async fn auto_with_history_and_a_busy_host_here_asks_every_host() {
+    // This host would not start it now: every host is asked, and the
+    // earliest finish among those that admit wins, not the first in order.
+    let probe = ScriptedProbe::new(&[
+        ("a", Script::Admit),
+        ("b", Script::Admit),
+        ("c", Script::Hold),
+    ]);
+    let r = ranking(&probe, &[("a", 30_000), ("b", 20_000), ("c", 1_000)]);
+    assert_eq!(
+        decide_ranked(&probe, false, &r).await,
+        Decision::Placed(Placement::Ssh(SshTarget::new("b")), None)
+    );
+    assert_eq!(probe.asked(), ["a", "b", "c"]);
+    // Nothing admits: it waits here, as without history.
+    let held = ScriptedProbe::new(&[("a", Script::Hold)]);
+    let r = ranking(&held, &[("a", 1_000)]);
+    assert_eq!(
+        decide_ranked(&held, false, &r).await,
+        Decision::Placed(Placement::Local, None)
+    );
+}
+
+#[tokio::test]
+async fn auto_without_history_keeps_its_order() {
+    let probe = ScriptedProbe::new(&[("a", Script::Admit), ("b", Script::Admit)]);
+    let r = ranking(&probe, &[]);
+    assert_eq!(
+        decide_ranked(&probe, true, &r).await,
+        Decision::Placed(Placement::Local, None)
+    );
+    assert!(probe.asked().is_empty());
+    assert_eq!(
+        decide_ranked(&probe, false, &r).await,
+        Decision::Placed(Placement::Ssh(SshTarget::new("a")), None)
+    );
+}
+
 #[tokio::test]
 async fn local_and_p2p_are_not_placed_on_ssh_hosts() {
     let probe = ScriptedProbe::new(&[("a", Script::Admit)]);

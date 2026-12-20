@@ -9,6 +9,7 @@ mod gc;
 mod history;
 mod hosts;
 mod install_tick;
+mod place;
 mod pools;
 mod prune_jobs;
 mod recover;

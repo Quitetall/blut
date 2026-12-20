@@ -15,9 +15,18 @@
 //! [code identity](crate::framework::code_identity) as the submitter, (c)
 //! accepts work from it, (d) holds the trust the stage's data class needs
 //! ([`DispatchMatrix`]), and (e) has the
-//! declared cores and memory. Among those it prefers the one with the fewest
-//! of this submitter's stages in flight, then the one it has used least, then
-//! the best local reputation, so a plan's stages spread over the mesh.
+//! declared cores and memory, and (f) whose participation profile in force,
+//! from its advert, does not cap BLUT below what the stage needs
+//! (PARTICIPATION.md P4). Among those it picks the one with the earliest
+//! estimated finish (`broker::cluster_place`, PT-PLACE): the stage's duration
+//! on that node from the run history by node (when the adapter has an
+//! estimator), else the node's calibrated speed, stretched by its profile
+//! headroom and load, plus moving the input there unless it already holds
+//! it. Peers within the tie tolerance go to the one holding the input, then
+//! the one with the fewest of this submitter's stages in flight, then the one
+//! it has used least, then the best local reputation, so a plan's stages
+//! spread over the mesh. Each choice is logged with its reason. A peer that
+//! sends no advert (an older node) is placed by its hello alone.
 //!
 //! **No peer is a failure.** When no such peer appears within the configured
 //! wait ([`MeshExecutionAdapter::with_peer_wait`]) the attempt fails with
@@ -83,6 +92,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use crate::broker::cluster_place::{self, NodeView, PlaceNeeds, RunEstimator, Work};
 use crate::broker::host_admission::{AdmissionQuery, HostAdmission, HostLease, HostVerdict};
 use crate::error::TrainError;
 use crate::framework::artifact::{ArtifactContentId, ContentHash};
@@ -125,6 +135,13 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long a peer's hello is trusted before it is asked again.
 const HELLO_TTL: Duration = Duration::from_secs(30);
+
+/// How long a peer's advert (profile, caps, speed, load) is trusted before
+/// it is asked again (PT-PLACE).
+const ADVERT_TTL: Duration = Duration::from_secs(5);
+
+/// The most content ids the adapter remembers a peer holding (locality).
+const HOLDS_CAP: usize = 4096;
 
 /// How long a peer that answered "busy" is left alone.
 const BUSY_BACKOFF: Duration = Duration::from_secs(1);
@@ -1214,6 +1231,10 @@ struct AdapterInner {
     peer_wait: Duration,
     generation: AtomicU64,
     peers: parking_lot::Mutex<HashMap<PeerId, PeerState>>,
+    /// Each node's duration estimate of a stage (PT-PLACE); `None` leaves
+    /// only speeds and adverts to the placement.
+    estimator: Option<Arc<dyn RunEstimator>>,
+    place_policy: cluster_place::Policy,
 }
 
 #[derive(Default)]
@@ -1227,7 +1248,17 @@ struct PeerState {
     /// its reasons. A held peer is asked again after that, and is not waited
     /// for past the peer wait.
     held: Option<(Instant, String)>,
+    /// The last advert (or `None` when it sent none), when, and on which
+    /// connection (PT-PLACE).
+    advert: Option<(Option<crate::p2p::cluster::NodeAdvert>, Instant, usize)>,
+    /// Artifacts it holds: inputs it was sent and outputs it made (data
+    /// locality; a worker reads an input from its own store first).
+    holds: HashSet<ArtifactContentId>,
 }
+
+/// The order among tied peers: fewest in flight, least used, best
+/// reputation, then peer id.
+type LegacyRank = (u32, u64, i64, [u8; 32]);
 
 /// One connected peer as the selection sees it.
 struct Candidate {
@@ -1236,6 +1267,9 @@ struct Candidate {
     key: VerifyingKey,
     hello: WorkerHello,
     rank: (u32, u64, i64),
+    /// The peer as cluster placement sees it, without this submitter's
+    /// counts, which [`AdapterInner::reserve_best`] fills in.
+    view: NodeView,
 }
 
 impl MeshExecutionAdapter {
@@ -1261,6 +1295,8 @@ impl MeshExecutionAdapter {
                 peer_wait: DEFAULT_PEER_WAIT,
                 generation: AtomicU64::new(0),
                 peers: parking_lot::Mutex::new(HashMap::new()),
+                estimator: None,
+                place_policy: cluster_place::Policy::default(),
             }),
         }
     }
@@ -1274,6 +1310,15 @@ impl MeshExecutionAdapter {
     /// the adapter is shared.
     pub fn with_peer_wait(mut self, wait: Duration) -> Self {
         self.inner_mut().peer_wait = wait;
+        self
+    }
+
+    /// Estimate each peer's run of a stage with `estimator` (the run history
+    /// by node, PT-PLACE), so the peer with the earliest estimated finish is
+    /// chosen. Without one only calibrated speeds, profiles and load decide.
+    /// Configure before the adapter is shared.
+    pub(crate) fn with_estimator(mut self, estimator: Arc<dyn RunEstimator>) -> Self {
+        self.inner_mut().estimator = Some(estimator);
         self
     }
 
@@ -1418,12 +1463,64 @@ impl AdapterInner {
         hello
     }
 
+    /// The peer's advert (PT-PLACE), cached for [`ADVERT_TTL`] per
+    /// connection. `None` from a peer that sends none (an older node, or one
+    /// that is not a `p2p node`): it is placed by its hello alone.
+    async fn advert(
+        &self,
+        id: &PeerId,
+        conn: &quinn::Connection,
+    ) -> Option<crate::p2p::cluster::NodeAdvert> {
+        let stable = conn.stable_id();
+        if let Some(state) = self.peers.lock().get(id)
+            && let Some((advert, at, conn_id)) = &state.advert
+            && *conn_id == stable
+            && at.elapsed() < ADVERT_TTL
+        {
+            return advert.clone();
+        }
+        let advert =
+            match tokio::time::timeout(CONTROL_TIMEOUT, self.node.request_advert(conn)).await {
+                Ok(Ok(advert)) => Some(advert),
+                Ok(Err(e)) => {
+                    tracing::debug!("peer {}: no advert: {e}", id.short());
+                    None
+                }
+                Err(_) => None,
+            };
+        self.peers.lock().entry(id.clone()).or_default().advert =
+            Some((advert.clone(), Instant::now(), stable));
+        advert
+    }
+
+    /// The peer as cluster placement sees it: its advert, else its hello.
+    fn view_of(
+        id: &PeerId,
+        hello: &WorkerHello,
+        advert: Option<&crate::p2p::cluster::NodeAdvert>,
+    ) -> NodeView {
+        let mut view = match advert {
+            Some(advert) => advert.node_view(),
+            None => {
+                let mut view = NodeView::new(id.short());
+                view.cpus = hello.cpu_cores;
+                view.ram_bytes = u64::from(hello.memory_gib) << 30;
+                view
+            }
+        };
+        view.running = view.running.max(hello.running);
+        view
+    }
+
     /// Every connected peer that may take this stage now, and why each other
     /// connected peer may not. `busy` counts capable peers that are full.
+    /// A peer whose profile in force caps BLUT below what `work` needs is
+    /// passed over (PARTICIPATION.md P4).
     async fn candidates(
         &self,
         request: &ExecutionRequest,
         excluded: &HashMap<PeerId, String>,
+        work: &Work,
     ) -> (Vec<Candidate>, Vec<String>, usize) {
         let class = DataClass::from(request.data_class);
         let resources = ResourceRequest {
@@ -1448,10 +1545,12 @@ impl AdapterInner {
                 reachable.push((id, conn, key));
             }
         }
-        let hellos =
-            futures::future::join_all(reachable.iter().map(|(id, conn, _)| self.hello(id, conn)))
-                .await;
-        for ((id, conn, key), hello) in reachable.into_iter().zip(hellos) {
+        let (hellos, adverts) = futures::future::join(
+            futures::future::join_all(reachable.iter().map(|(id, conn, _)| self.hello(id, conn))),
+            futures::future::join_all(reachable.iter().map(|(id, conn, _)| self.advert(id, conn))),
+        )
+        .await;
+        for (((id, conn, key), hello), advert) in reachable.into_iter().zip(hellos).zip(adverts) {
             let name = id.short();
             let hello = match hello {
                 Ok(hello) => hello,
@@ -1533,6 +1632,11 @@ impl AdapterInner {
                 passed_over.push(format!("{name}: busy"));
                 continue;
             }
+            let view = Self::view_of(&id, &hello, advert.as_ref());
+            if let Some(why) = cluster_place::refusal(work, &view) {
+                passed_over.push(format!("{name}: {why}"));
+                continue;
+            }
             let rank = (in_flight, dispatched, -((reputation * 1_000_000.0) as i64));
             out.push(Candidate {
                 id,
@@ -1540,7 +1644,22 @@ impl AdapterInner {
                 key,
                 hello,
                 rank,
+                view,
             });
+        }
+        if let Some(estimator) = self.estimator.clone() {
+            let asks: Vec<String> = out.iter().map(|c| c.view.id.clone()).collect();
+            let workload = work.workload.clone();
+            let runs = tokio::task::spawn_blocking(move || {
+                asks.iter()
+                    .map(|node| estimator.run_ms(&workload, node))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            for (candidate, run) in out.iter_mut().zip(runs) {
+                candidate.view.run = run;
+            }
         }
         out.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.id.0.cmp(&b.id.0)));
         (out, passed_over, busy)
@@ -1618,6 +1737,16 @@ async fn run_dispatch(
         Err(e) => return finish_failed(ExecutionFailure::artifact(format!("encode input: {e}"))),
     };
     drop(input);
+    let work = Work {
+        workload: stage_name.clone(),
+        class: request.queue_class.unwrap_or(QueueClass::Batch),
+        needs: PlaceNeeds {
+            cpu_cores: f64::from(request.resources.cpu_cores),
+            ram_bytes: u64::from(request.resources.memory_gib) << 30,
+            gpus: u32::from(request.resources.gpu),
+        },
+        input_bytes: bytes.len() as u64,
+    };
     if let Err(e) = inner
         .objects
         .store()
@@ -1673,15 +1802,22 @@ async fn run_dispatch(
             );
             return;
         }
-        let (mut candidates, mut passed_over, busy) = inner.candidates(&request, &excluded).await;
+        let (mut candidates, mut passed_over, busy) =
+            inner.candidates(&request, &excluded, &work).await;
         let mut accepted = None;
         // Choose and reserve under one lock, from the counts as they are now:
         // stages placed concurrently each see the others' reservations, so
         // they spread instead of all picking the peer that looked idlest.
-        while let Some(candidate) = inner.reserve_best(&mut candidates) {
+        while let Some((candidate, why)) = inner.reserve_best(&mut candidates, &work, input_id) {
             inner.objects.grant(&candidate.id, input_id);
             match offer(&candidate, &dispatch, &cancel).await {
                 Offer::Accepted(send, recv) => {
+                    tracing::info!(
+                        "stage {stage_name}: placed on {} ({}): {why}",
+                        candidate.id.short(),
+                        candidate.view.label
+                    );
+                    inner.note_holds(&candidate.id, input_id);
                     accepted = Some((candidate, send, recv));
                     break;
                 }
@@ -1915,6 +2051,7 @@ async fn run_dispatch(
         fetch_started.elapsed().as_millis()
     );
     inner.record(&chosen, true).await;
+    inner.note_holds(&chosen.id, result.content_id);
     let _ = lifecycle.finish(
         Some(&assignment),
         ExecutionTerminal::Succeeded {
@@ -1929,13 +2066,22 @@ async fn run_dispatch(
 }
 
 impl AdapterInner {
-    /// Take the best of `candidates` by the current counts (fewest in flight,
-    /// then least used, then reputation), skipping full or busy peers, and
-    /// count it as in flight and used before the lock is released.
-    fn reserve_best(&self, candidates: &mut Vec<Candidate>) -> Option<Candidate> {
+    /// Take the best of `candidates` for `work` with the current counts,
+    /// skipping full or busy peers, and count it as in flight and used before
+    /// the lock is released. Best is the earliest estimated finish
+    /// (`cluster_place::choose`: the peer's run estimate, speed, profile
+    /// headroom and load, and whether it holds the input); among ties the
+    /// fewest in flight, then the least used, then reputation. Returns why
+    /// it was chosen.
+    fn reserve_best(
+        &self,
+        candidates: &mut Vec<Candidate>,
+        work: &Work,
+        input: ArtifactContentId,
+    ) -> Option<(Candidate, String)> {
         let mut peers = self.peers.lock();
         let now = Instant::now();
-        let best = candidates
+        let mut open: Vec<(usize, NodeView, LegacyRank)> = candidates
             .iter()
             .enumerate()
             .filter_map(|(i, c)| {
@@ -1946,16 +2092,33 @@ impl AdapterInner {
                     .is_some_and(|until| until > now);
                 (in_flight < c.hello.max_tasks && !busy).then(|| {
                     let dispatched = state.map_or(0, |s| s.dispatched);
-                    ((in_flight, dispatched, c.rank.2, c.id.0), i)
+                    let mut view = c.view.clone();
+                    view.in_flight = in_flight;
+                    view.max_tasks = Some(c.hello.max_tasks);
+                    view.holds_input = state.is_some_and(|s| s.holds.contains(&input));
+                    (i, view, (in_flight, dispatched, c.rank.2, c.id.0))
                 })
             })
-            .min()
-            .map(|(_, i)| i)?;
+            .collect();
+        open.sort_by_key(|(_, _, rank)| *rank);
+        let views: Vec<NodeView> = open.iter().map(|(_, view, _)| view.clone()).collect();
+        let choice = cluster_place::choose(work, &views, &self.place_policy);
+        let best = open[choice.chosen_index?].0;
         let candidate = candidates.swap_remove(best);
         let state = peers.entry(candidate.id.clone()).or_default();
         state.in_flight += 1;
         state.dispatched += 1;
-        Some(candidate)
+        Some((candidate, choice.why))
+    }
+
+    /// Remember that `id` holds `content` (locality).
+    fn note_holds(&self, id: &PeerId, content: ArtifactContentId) {
+        let mut peers = self.peers.lock();
+        let holds = &mut peers.entry(id.clone()).or_default().holds;
+        if holds.len() >= HOLDS_CAP {
+            holds.clear();
+        }
+        holds.insert(content);
     }
 
     /// Undo [`reserve_best`](Self::reserve_best) for a peer that did not
@@ -2385,6 +2548,171 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
+    }
+
+    /// A fixed advert (PT-PLACE tests).
+    struct FixedAdvert(crate::p2p::cluster::NodeAdvert);
+
+    impl crate::p2p::node::AdvertSource for FixedAdvert {
+        fn advert(&self) -> crate::p2p::cluster::NodeAdvert {
+            self.0.clone()
+        }
+    }
+
+    /// Make `w` advertise itself as `name` with `speed` and `caps`.
+    fn advertise(
+        w: &Worker,
+        name: &str,
+        speed: f64,
+        caps: crate::broker::cluster_place::ProfileCaps,
+    ) {
+        let advert = crate::p2p::cluster::NodeAdvert {
+            node: name.into(),
+            peer_id: PeerId::from_pubkey(&w.key.verifying).to_string(),
+            host: name.into(),
+            worker: true,
+            capacity: crate::p2p::cluster::NodeCapacity::new(8, 16 << 30, 0, 4),
+            profile: Some(if caps.is_empty() { "away" } else { "present" }.into()),
+            caps,
+            speed: Some(speed),
+            ..Default::default()
+        };
+        w.node.set_advert_source(Arc::new(FixedAdvert(advert)));
+    }
+
+    /// Run `request` to the end, which must succeed.
+    async fn run_ok(
+        adapter: &MeshExecutionAdapter,
+        stage: &Arc<dyn StageDyn>,
+        request: ExecutionRequest,
+        dir: &std::path::Path,
+    ) {
+        let result = tokio::time::timeout(
+            crate::TEST_HANG_GUARD,
+            drive_execution(
+                adapter,
+                request,
+                &CancellationToken::new(),
+                stage.clone(),
+                dir,
+                Duration::from_millis(20),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, ExecutionResult::Succeeded { .. }));
+    }
+
+    /// Whether the submitter recorded a completed stage on `w`.
+    async fn ran_on(s: &Submitter, w: &Worker) -> bool {
+        let id = PeerId::from_pubkey(&w.key.verifying);
+        s.node
+            .peer_trust_and_reputation(&id)
+            .await
+            .is_some_and(|(_, rep)| rep > 0.5)
+    }
+
+    /// PT-PLACE: each stage goes to the worker with the earliest estimated
+    /// finish (the fastest by its advertised speed), never to one whose
+    /// profile in force caps BLUT below the stage's needs (P4), however fast.
+    #[tokio::test]
+    async fn stages_go_to_the_fastest_worker_and_never_past_a_profile() {
+        let code = identity("1");
+        let sub_key = Arc::new(KeyPair::generate());
+        let slow = worker(&code, &sub_key).await;
+        let fast = worker(&code, &sub_key).await;
+        let capped = worker(&code, &sub_key).await;
+        advertise(&slow, "slow", 1.0, Default::default());
+        advertise(&fast, "fast", 3.0, Default::default());
+        let caps = crate::broker::cluster_place::ProfileCaps {
+            classes: vec![QueueClass::Batch],
+            cpu_cores: Some(0.5),
+            ..Default::default()
+        };
+        advertise(&capped, "capped", 9.0, caps);
+        let s = submitter(sub_key, &[&slow, &fast, &capped]).await;
+        let adapter = s.adapter(&code, Duration::from_secs(10));
+        let stage: Arc<dyn StageDyn> = Arc::new(SmokeEcho);
+        let out = tempfile::tempdir().unwrap();
+        // One at a time: without placement, the spread rule would move the
+        // second and third to the workers used least.
+        for text in ["one", "two", "three"] {
+            let request = s.request(
+                stage.as_ref(),
+                text,
+                serde_json::json!({}),
+                DataClassification::Public,
+            );
+            run_ok(&adapter, &stage, request, &out.path().join(text)).await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ran_on(&s, &fast).await && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ran_on(&s, &fast).await, "the fast worker ran them");
+        assert!(!ran_on(&s, &slow).await, "the slow worker ran nothing");
+        assert!(
+            !ran_on(&s, &capped).await,
+            "the capped worker ran nothing (P4)"
+        );
+    }
+
+    /// PT-PLACE: between equal workers, the one that already holds the input
+    /// takes the stage again (locality), where the spread rule alone would
+    /// pick the worker used least.
+    #[tokio::test]
+    async fn the_worker_holding_the_input_wins_a_tie() {
+        let code = identity("1");
+        let sub_key = Arc::new(KeyPair::generate());
+        let w1 = worker(&code, &sub_key).await;
+        let w2 = worker(&code, &sub_key).await;
+        advertise(&w1, "w1", 1.0, Default::default());
+        advertise(&w2, "w2", 1.0, Default::default());
+        let s = submitter(sub_key, &[&w1, &w2]).await;
+        let adapter = s.adapter(&code, Duration::from_secs(10));
+        let stage: Arc<dyn StageDyn> = Arc::new(SmokeEcho);
+        let out = tempfile::tempdir().unwrap();
+        let first = s.request(
+            stage.as_ref(),
+            "same input",
+            serde_json::json!({}),
+            DataClassification::Public,
+        );
+        let mut again = first.clone();
+        again.execution_id = format!("exec-test-{}", uuid::Uuid::new_v4());
+        run_ok(&adapter, &stage, first, &out.path().join("first")).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(ran_on(&s, &w1).await || ran_on(&s, &w2).await) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (holder, other) = if ran_on(&s, &w1).await {
+            (&w1, &w2)
+        } else {
+            (&w2, &w1)
+        };
+        let holder_id = PeerId::from_pubkey(&holder.key.verifying);
+        let before = s
+            .node
+            .peer_trust_and_reputation(&holder_id)
+            .await
+            .unwrap()
+            .1;
+        run_ok(&adapter, &stage, again, &out.path().join("again")).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let now = s
+                .node
+                .peer_trust_and_reputation(&holder_id)
+                .await
+                .unwrap()
+                .1;
+            if now > before {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the holder ran it again");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!ran_on(&s, other).await, "the other worker ran nothing");
     }
 
     async fn raw_run(s: &Submitter, w: &Worker, dispatch: &StageDispatch) -> StageReply {
