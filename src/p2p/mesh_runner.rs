@@ -122,8 +122,9 @@ impl SharedCacheRunner {
         self
     }
 
-    /// Ask the host's admission as `class` (default `batch`: the dispatcher's
-    /// launch class does not travel with a task).
+    /// This worker's class (default `batch`): the most privileged class a
+    /// dispatched task runs as here, and the class of a task that names
+    /// none. `interactive` acts as `ci`: mesh work never runs interactive.
     pub fn with_queue_class(mut self, class: QueueClass) -> Self {
         self.admission.set_class(class);
         self

@@ -1160,11 +1160,18 @@ pub(super) async fn run_p2p_node(
         "off (--no-worker)"
     };
     // Answer `blut cluster status` (PARTICIPATION.md P9): capacity, profiles,
-    // speed and load. It describes this machine; it grants nothing.
+    // speed and load, to peers the registry trusts and to this machine's own
+    // cluster client. It describes this machine; it grants nothing.
     let runs_stages = opts.worker && opts.coordinator_pubkey.is_some();
+    let client_key = paths::data_dir()?
+        .join("p2p")
+        .join(crate::p2p::cluster::CLIENT_KEY_FILE);
     let advert = tokio::task::spawn_blocking({
         let keypair = keypair.clone();
-        move || crate::p2p::cluster::LocalAdvert::probe(&keypair, stage_worker, runs_stages)
+        move || {
+            crate::p2p::cluster::LocalAdvert::probe(&keypair, stage_worker, runs_stages)
+                .with_client_key(client_key)
+        }
     })
     .await?;
     node.set_advert_source(Arc::new(advert));

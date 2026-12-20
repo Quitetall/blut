@@ -132,7 +132,12 @@ and placement.
   as a mesh worker (ADR 0079).
 - `blut leave` and `blut cluster status` complete the set.
 - The submitter's queue class travels with the work, which closes the known
-  0.3 gap "Queue class on the mesh".
+  0.3 gap "Queue class on the mesh". Under P4 the worker runs it at the less
+  privileged of that class and its own, and never as `interactive`: a remote
+  `interactive`, or any class above the worker's, is downgraded, not refused.
+- A node's advert goes only to peers its own registry trusts at `registered`
+  (the trust `blut join` gives a seed) or more, and to its own machine's
+  cluster client. Anyone else learns only its peer id and public keys.
 
 **P10. Charter.**
 - None of this adds an HTTP server to the engine or a resident scheduler
