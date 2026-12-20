@@ -18,7 +18,11 @@
 //! **Adverts.** Every `p2p node` answers an `AdvertRequest` with a
 //! [`NodeAdvert`]: its node identity, capacity, participation profiles and
 //! the one in force, calibrated speed, load, and the peers it is connected
-//! to. Adverts describe; they grant nothing. A node's profiles and caps are
+//! to. Only a member sees it: a peer the node's registry trusts at
+//! [`ADVERT_TRUST`](crate::p2p::node::ADVERT_TRUST) or more, or this
+//! machine's own cluster client. Anyone else gets
+//! [`NodeAdvert::withheld`]: the node's peer id and public keys only.
+//! Adverts describe; they grant nothing. A node's profiles and caps are
 //! set in its own `broker.toml` (P4), and no advert can change them.
 
 use std::net::SocketAddr;
@@ -69,6 +73,34 @@ pub struct NodeAdvert {
     pub load: NodeLoad,
     /// The peers it is connected to and can name an address for.
     pub peers: Vec<AdvertPeer>,
+    /// The node withheld everything but its identity: the asker is not a
+    /// peer it trusts ([`crate::p2p::node::ADVERT_TRUST`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub withheld: bool,
+}
+
+impl NodeAdvert {
+    /// What a node tells a peer it does not trust: its peer id and its
+    /// `pubkey` line (Ed25519 ‖ X25519 public keys; the asker pinned the first
+    /// to dial it, and `blut join` needs the second). No host, code,
+    /// capacity, profile, speed, load or peers.
+    pub fn withheld(keypair: &crate::p2p::crypto::KeyPair) -> Self {
+        Self {
+            peer_id: PeerId::from_pubkey(&keypair.verifying).to_string(),
+            pubkey: pubkey_line(keypair),
+            withheld: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// The `pubkey` line of `keypair`: Ed25519 ‖ X25519 public keys, 128 hex,
+/// as `blut p2p keys show` prints it.
+pub fn pubkey_line(keypair: &crate::p2p::crypto::KeyPair) -> String {
+    let mut pubkey = [0u8; 64];
+    pubkey[..32].copy_from_slice(keypair.verifying.as_bytes());
+    pubkey[32..].copy_from_slice(keypair.x25519_public.as_bytes());
+    faster_hex::hex_string(&pubkey)
 }
 
 /// What a node has.
@@ -232,6 +264,10 @@ pub struct Membership {
     pub node: String,
     /// This machine's mesh peer id.
     pub peer_id: String,
+    /// This machine's Ed25519 key (64 hex), so `blut cluster status` can ask
+    /// its own worker. Absent in a record from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey: Option<String>,
     /// The address its mesh worker listens on.
     pub listen: String,
     /// When it joined (RFC 3339).
@@ -250,6 +286,22 @@ impl Membership {
             .parse()
             .map_err(|e| TrainError::other(format!("membership seed address '{addr}': {e}")))?;
         Ok((addr, ed25519_hex(key)?))
+    }
+
+    /// Where to ask this machine's own mesh worker: its listen address (an
+    /// unspecified one, such as `0.0.0.0`, as loopback) and Ed25519 key.
+    /// `None` for a record without the key or a listen address that does
+    /// not parse.
+    pub fn local_parts(&self) -> Option<(SocketAddr, [u8; 32])> {
+        let key = ed25519_hex(self.pubkey.as_deref()?).ok()?;
+        let mut addr: SocketAddr = self.listen.parse().ok()?;
+        if addr.ip().is_unspecified() {
+            addr.set_ip(match addr {
+                SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        Some((addr, key))
     }
 
     /// The seed's Ed25519 key, 64 hex: the submitter a joined worker
@@ -379,9 +431,18 @@ pub struct LocalAdvert {
     capacity: NodeCapacity,
     worker: Option<std::sync::Arc<crate::p2p::mesh_exec::MeshStageWorker>>,
     runs_stages: bool,
+    client_key: Option<PathBuf>,
 }
 
 impl LocalAdvert {
+    /// Treat the key at `path` (this machine's [`CLIENT_KEY_FILE`]) as this
+    /// machine's own cluster client: it sees the full advert. The file is
+    /// read at each request, so a key `blut join` creates later counts.
+    pub fn with_client_key(mut self, path: PathBuf) -> Self {
+        self.client_key = Some(path);
+        self
+    }
+
     /// Probe this machine. `worker` is the node's stage worker, if any;
     /// `runs_stages` says whether it accepts any submitter.
     pub fn probe(
@@ -392,12 +453,9 @@ impl LocalAdvert {
         let snapshot = crate::broker::probe::ResourceSnapshot::probe();
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
         let max_tasks = worker.as_ref().map_or(0, |w| w.task_load().1);
-        let mut pubkey = [0u8; 64];
-        pubkey[..32].copy_from_slice(keypair.verifying.as_bytes());
-        pubkey[32..].copy_from_slice(keypair.x25519_public.as_bytes());
         Self {
             peer_id: PeerId::from_pubkey(&keypair.verifying).to_string(),
-            pubkey: faster_hex::hex_string(&pubkey),
+            pubkey: pubkey_line(keypair),
             capacity: NodeCapacity::new(
                 cpus,
                 gib_to_bytes(snapshot.mem_total_gb),
@@ -406,6 +464,7 @@ impl LocalAdvert {
             ),
             worker,
             runs_stages,
+            client_key: None,
         }
     }
 }
@@ -443,7 +502,22 @@ impl crate::p2p::node::AdvertSource for LocalAdvert {
             speed,
             load: NodeLoad::new(load1(), mem_available_bytes(), running),
             peers: Vec::new(),
+            withheld: false,
         }
+    }
+
+    fn is_local_client(&self, peer: &PeerId) -> bool {
+        let Some(path) = &self.client_key else {
+            return false;
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        let Ok(bytes) = <[u8; 64]>::try_from(bytes.as_slice()) else {
+            return false;
+        };
+        let key = crate::p2p::crypto::KeyPair::from_bytes(&bytes);
+        PeerId::from_pubkey(&key.verifying) == *peer
     }
 }
 
@@ -489,13 +563,17 @@ pub struct StatusRow {
 
 /// Ask the seed, then every peer it names, for their adverts, through
 /// `client` (a node dialing with the cluster client key). `me` is this
-/// machine's own mesh peer id (hex), marked `local`. Each dial and request is
-/// bounded by `timeout`. Rows are the seed first, then by peer id.
+/// machine's own mesh peer id (hex), marked `local`; `local`, when given, is
+/// where this machine's own mesh worker listens and its Ed25519 key, asked
+/// too, because a seed that does not trust this machine names no peers
+/// ([`NodeAdvert::withheld`]). Each dial and request is bounded by `timeout`.
+/// Rows are the seed first, then by peer id.
 pub async fn status(
     client: &crate::p2p::node::MeshNode,
     seed_addr: SocketAddr,
     seed_key: [u8; 32],
     me: &str,
+    local: Option<(SocketAddr, [u8; 32])>,
     timeout: std::time::Duration,
 ) -> Result<Vec<StatusRow>, TrainError> {
     let seed_id = PeerId::from_pubkey(&verifying(&seed_key)?);
@@ -508,6 +586,12 @@ pub async fn status(
         .filter(|p| p.peer_id != seed_id.to_string() && p.peer_id != client.node_id().to_string())
         .cloned()
         .collect();
+    if let Some((addr, key)) = local {
+        let mine = AdvertPeer::new(&verifying(&key)?, addr);
+        if mine.peer_id != seed_id.to_string() && others.iter().all(|p| p.peer_id != mine.peer_id) {
+            others.push(mine);
+        }
+    }
     others.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
     others.dedup_by(|a, b| a.peer_id == b.peer_id);
     let mut rows = vec![StatusRow {
@@ -587,6 +671,14 @@ pub fn status_text(rows: &[StatusRow]) -> String {
             role.push("this machine");
         }
         match (&row.advert, &row.error) {
+            (Some(a), _) if a.withheld => {
+                role.push("details withheld: it does not trust this machine's cluster client");
+                out.push_str(&format!(
+                    "{short:<12} {}  {}\n",
+                    row.addr.map_or_else(|| "?".to_string(), |a| a.to_string()),
+                    role.join(", "),
+                ));
+            }
             (Some(a), _) => {
                 if !a.worker {
                     role.push("no stages");
@@ -730,6 +822,7 @@ mod tests {
             seed_node: Some("host-00".into()),
             node: "peer-11".into(),
             peer_id: "11".into(),
+            pubkey: None,
             listen: "0.0.0.0:9320".into(),
             joined_at: "2026-12-19T00:00:00Z".into(),
             registry: RegistryChange::Raised {

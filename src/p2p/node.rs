@@ -120,7 +120,22 @@ pub trait MeshTaskRunner: Send + Sync {
 /// node calls it on a blocking thread. The node fills in the peers itself.
 pub trait AdvertSource: Send + Sync {
     fn advert(&self) -> crate::p2p::cluster::NodeAdvert;
+
+    /// Whether `peer` is this machine's own cluster client (the key `blut
+    /// cluster status` dials with), which sees the full advert whatever the
+    /// registry says. Default: no peer is.
+    fn is_local_client(&self, peer: &PeerId) -> bool {
+        let _ = peer;
+        false
+    }
 }
+
+/// The registry trust a peer needs for this node's full advert: the trust
+/// `blut join` gives a cluster's seed ([`crate::p2p::cluster::SEED_TRUST`]),
+/// the first level an operator grants on purpose. A connecting peer is
+/// registered `Anonymous` by the handshake alone, so `Anonymous` means only
+/// "connected".
+pub const ADVERT_TRUST: TrustLevel = TrustLevel::Registered;
 
 /// Max distinct peers the gossip address book will hold — a memory bound
 /// against a flood of distinct keys gossiped over many exchanges (A5).
@@ -603,6 +618,14 @@ impl MeshNode {
 
     /// This node's advert for `asker`: what the source builds, plus every
     /// other connected peer this node can name an address and key for.
+    ///
+    /// Only a member sees it: a peer this node's registry trusts at
+    /// [`ADVERT_TRUST`] or more, or this machine's own cluster client
+    /// ([`AdvertSource::is_local_client`]). Anyone else gets
+    /// [`NodeAdvert::withheld`](crate::p2p::cluster::NodeAdvert::withheld):
+    /// this node's peer id and public keys, which the asker pinned to dial it
+    /// and which `blut join` needs, and nothing about its host, capacity,
+    /// profile, load or peers.
     async fn advert_for(&self, asker: &PeerId) -> Result<crate::p2p::cluster::NodeAdvert, String> {
         let source = self
             .advert
@@ -610,6 +633,19 @@ impl MeshNode {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
             .ok_or_else(|| "this node does not advertise (not a `blut p2p node`)".to_string())?;
+        let member = self
+            .peer_trust(asker)
+            .await
+            .is_some_and(|t| t.level() >= ADVERT_TRUST.level())
+            || {
+                let (source, asker) = (source.clone(), asker.clone());
+                tokio::task::spawn_blocking(move || source.is_local_client(&asker))
+                    .await
+                    .unwrap_or(false)
+            };
+        if !member {
+            return Ok(crate::p2p::cluster::NodeAdvert::withheld(&self.keypair));
+        }
         let mut advert = tokio::task::spawn_blocking(move || source.advert())
             .await
             .map_err(|e| format!("build advert: {e}"))?;
@@ -2184,5 +2220,133 @@ mod tests {
             .await
             .unwrap()
             .expect("connection still served");
+    }
+
+    /// An advert source that tells everything about a made-up host, and
+    /// takes `client` for this machine's own cluster client.
+    struct FullAdvert {
+        client: Option<PeerId>,
+    }
+
+    impl AdvertSource for FullAdvert {
+        fn advert(&self) -> crate::p2p::cluster::NodeAdvert {
+            crate::p2p::cluster::NodeAdvert {
+                node: "node-secret".into(),
+                host: "secret-host".into(),
+                code: "code-secret".into(),
+                worker: true,
+                capacity: crate::p2p::cluster::NodeCapacity::new(8, 1 << 34, 1, 2),
+                profiles: vec!["present".into(), "away".into()],
+                profile: Some("present".into()),
+                speed: Some(1.5),
+                ..Default::default()
+            }
+        }
+
+        fn is_local_client(&self, peer: &PeerId) -> bool {
+            self.client.as_ref() == Some(peer)
+        }
+    }
+
+    /// S advertises and is connected to a third node Y; A is connected to S.
+    async fn advertiser(
+        client: Option<PeerId>,
+    ) -> (
+        Arc<MeshNode>,
+        Arc<KeyPair>,
+        Arc<MeshNode>,
+        quinn::Connection,
+        Arc<MeshNode>,
+    ) {
+        let (s, s_kp, a, _a_kp, conn) = receiver_and_sender().await;
+        s.set_advert_source(Arc::new(FullAdvert { client }));
+        let (y, y_kp, _dir) = spawn_node(
+            NodeCapabilities {
+                worker: false,
+                scheduler: true,
+            },
+            None,
+        )
+        .await;
+        s.connect_to(y.local_addr().unwrap(), y_kp.verifying.to_bytes())
+            .await
+            .unwrap();
+        (s, s_kp, a, conn, y)
+    }
+
+    fn assert_withheld(advert: &crate::p2p::cluster::NodeAdvert, s_kp: &KeyPair) {
+        let full = crate::p2p::cluster::NodeAdvert::withheld(s_kp);
+        assert_eq!(advert, &full, "only identity: {advert:?}");
+        assert!(advert.withheld);
+        assert_eq!(
+            advert.peer_id,
+            PeerId::from_pubkey(&s_kp.verifying).to_string()
+        );
+        assert!(advert.peers.is_empty(), "no peers: {advert:?}");
+        assert!(advert.host.is_empty() && advert.node.is_empty() && advert.code.is_empty());
+        assert!(advert.profiles.is_empty() && advert.profile.is_none());
+        assert_eq!(advert.capacity, Default::default());
+        assert!(advert.speed.is_none() && !advert.worker);
+    }
+
+    /// A peer that is only connected (registered `Anonymous` by the
+    /// handshake) gets no advert: no host, profile, capacity or peers.
+    #[tokio::test]
+    async fn an_anonymous_peer_gets_no_advert() {
+        let (s, s_kp, a, conn, _y) = advertiser(None).await;
+        assert_eq!(s.peer_trust(a.node_id()).await, Some(TrustLevel::Anonymous));
+        let advert = a.request_advert(&conn).await.unwrap();
+        assert_withheld(&advert, &s_kp);
+        let wire = serde_json::to_string(&advert).unwrap();
+        assert!(
+            !wire.contains("secret") && !wire.contains("present"),
+            "{wire}"
+        );
+    }
+
+    /// A peer the registry trusts at `registered` (what `blut join` gives a
+    /// cluster's seed) or more gets the full advert, with S's other peers;
+    /// lowered back to `anonymous`, it gets nothing again.
+    #[tokio::test]
+    async fn a_trusted_member_gets_the_full_advert() {
+        let (s, s_kp, a, conn, y) = advertiser(None).await;
+        for level in [TrustLevel::Registered, TrustLevel::Trusted] {
+            s.server.peers.write().await.set_trust(a.node_id(), level);
+            let advert = a.request_advert(&conn).await.unwrap();
+            assert!(!advert.withheld, "{level:?}");
+            assert_eq!(advert.host, "secret-host");
+            assert_eq!(advert.node, "node-secret");
+            assert_eq!(advert.profile.as_deref(), Some("present"));
+            assert_eq!(advert.capacity.cpus, 8);
+            assert_eq!(
+                advert
+                    .peers
+                    .iter()
+                    .map(|p| p.peer_id.clone())
+                    .collect::<Vec<_>>(),
+                [y.node_id().to_string()],
+                "{level:?}"
+            );
+        }
+        s.server
+            .peers
+            .write()
+            .await
+            .set_trust(a.node_id(), TrustLevel::Anonymous);
+        assert_withheld(&a.request_advert(&conn).await.unwrap(), &s_kp);
+    }
+
+    /// This machine's own cluster client sees the full advert without a
+    /// registry entry above `anonymous`.
+    #[tokio::test]
+    async fn this_machines_cluster_client_gets_the_full_advert() {
+        let (s, s_kp, a, conn, _y) = advertiser(None).await;
+        assert_withheld(&a.request_advert(&conn).await.unwrap(), &s_kp);
+        s.set_advert_source(Arc::new(FullAdvert {
+            client: Some(a.node_id().clone()),
+        }));
+        let advert = a.request_advert(&conn).await.unwrap();
+        assert!(!advert.withheld);
+        assert_eq!(advert.host, "secret-host");
     }
 }

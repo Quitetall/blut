@@ -15,8 +15,10 @@
 //!   unit without installing anything;
 //! - joining a second cluster while a member, or joining through this
 //!   machine's own key, is refused;
-//! - status lists both nodes with node identity, speed, profile and load,
-//!   B marked as this machine and A as the seed;
+//! - status lists both nodes, B marked as this machine with node identity,
+//!   speed, profile and load, and A as the seed; A does not trust B's
+//!   cluster client, so it withholds everything but its identity, and join
+//!   says how A's owner can grant it;
 //! - leave removes the membership, the seed it added to the registry and
 //!   the client key, and status then says B is in no cluster.
 
@@ -219,6 +221,11 @@ fn a_node_joins_lists_and_leaves_a_cluster_on_loopback() {
     );
     assert!(joined.contains("trust registered"), "{joined}");
     assert!(
+        joined.contains("the seed shares its details and peers only with peers it trusts")
+            && joined.contains("blut p2p peers trust "),
+        "{joined}"
+    );
+    assert!(
         joined.contains("[Service]\nExecStart=") && joined.contains("p2p node --cluster --listen"),
         "the worker unit is printed:\n{joined}"
     );
@@ -277,7 +284,17 @@ fn a_node_joins_lists_and_leaves_a_cluster_on_loopback() {
     assert_eq!(sa["seed"], true);
     assert_eq!(sa["local"], false);
     assert_eq!(sa["peer_id"], a_peer.as_str());
-    assert_eq!(sa["advert"]["worker"], false, "A accepts no submitter");
+    let seed_advert = &sa["advert"];
+    assert_eq!(seed_advert["withheld"], true, "A does not trust B's client");
+    assert_eq!(seed_advert["pubkey"], a_pubkey.as_str());
+    assert_eq!(seed_advert["host"], "", "{seed_advert}");
+    assert_eq!(seed_advert["node"], "", "{seed_advert}");
+    assert_eq!(seed_advert["peers"], serde_json::json!([]), "{seed_advert}");
+    assert_eq!(
+        seed_advert["profiles"],
+        serde_json::json!([]),
+        "{seed_advert}"
+    );
     assert_eq!(sb["seed"], false);
     assert_eq!(sb["local"], true, "B is this machine");
     assert_eq!(sb["addr"], b_listen.as_str());
