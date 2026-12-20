@@ -1476,12 +1476,37 @@ pub(crate) trait NodeBook: Send + Sync {
 /// bindings (`history::bind_node_peer`).
 pub(crate) struct HistoryNodeBook {
     local_id: Option<String>,
+    /// The history directory; `None` is the default one.
+    history: Option<std::path::PathBuf>,
+    /// The peer registry on disk, read again for each new binding.
+    registry: Option<std::path::PathBuf>,
 }
 
 impl HistoryNodeBook {
-    pub(crate) fn read() -> Self {
+    /// This machine's identity, the default history, and the peer
+    /// registry at `registry`.
+    pub(crate) fn read(registry: Option<std::path::PathBuf>) -> Self {
         Self {
             local_id: crate::broker::node_identity::local_id(),
+            history: None,
+            registry,
+        }
+    }
+}
+
+/// Whether the registry at `path`, read now, trusts `peer` (full peer id)
+/// at [`ADVERT_TRUST`](crate::p2p::node::ADVERT_TRUST) or more.
+fn registry_trusts(path: Option<&std::path::Path>, peer: &str) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    match crate::p2p::registry::PeerRegistry::load(path) {
+        Ok(registry) => registry.list().iter().any(|p| {
+            p.id.to_string() == peer && p.trust.level() >= crate::p2p::node::ADVERT_TRUST.level()
+        }),
+        Err(e) => {
+            tracing::warn!("node binding: peer registry: {e}");
+            false
         }
     }
 }
@@ -1492,7 +1517,15 @@ impl NodeBook for HistoryNodeBook {
     }
 
     fn bind(&self, node: &str, peer: &str, trusted: bool) -> bool {
-        crate::broker::history::bind_node_peer(node, peer, trusted).unwrap_or_else(|e| {
+        // The snapshot from this process's start and the registry on disk,
+        // read under the history lock, must both trust the peer.
+        let registry = self.registry.as_deref();
+        let trusted_now = || trusted && registry_trusts(registry, peer);
+        let bound = match &self.history {
+            Some(dir) => crate::broker::history::bind_node_peer_in(dir, node, peer, &trusted_now),
+            None => crate::broker::history::bind_node_peer(node, peer, &trusted_now),
+        };
+        bound.unwrap_or_else(|e| {
             tracing::warn!("node binding of {node}: {e}");
             false
         })
@@ -3061,6 +3094,40 @@ mod tests {
         // Without a node book (no binding possible) no node is named.
         let p = bound(claim(&first), &first, |_, _| false);
         assert_eq!(p.node, None);
+    }
+
+    /// A binder that saw the peer trusted (its registry snapshot from
+    /// startup) cannot bind after the peer is lowered on disk: the registry
+    /// is read again under the history lock.
+    #[test]
+    fn a_stale_trust_snapshot_cannot_bind_after_the_peer_is_lowered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.json");
+        let key = KeyPair::generate();
+        let peer = PeerId::from_pubkey(&key.verifying).to_string();
+        let mut registry = PeerRegistry::load(&path).unwrap();
+        registry.upsert(PeerInfo::new(
+            key.verifying,
+            key.x25519_public,
+            TrustLevel::Registered,
+            PeerCapabilities::default(),
+        ));
+        registry.save().unwrap();
+        let book = HistoryNodeBook {
+            local_id: None,
+            history: Some(dir.path().to_path_buf()),
+            registry: Some(path.clone()),
+        };
+        assert!(book.bind("node-desk", &peer, true));
+        // The owner lowers the peer and drops its bindings.
+        let mut registry = PeerRegistry::load(&path).unwrap();
+        registry.set_trust(&PeerId::from_pubkey(&key.verifying), TrustLevel::Anonymous);
+        registry.save().unwrap();
+        crate::broker::history::unbind_peer_in(dir.path(), &peer).unwrap();
+        assert!(
+            !book.bind("node-desk", &peer, true),
+            "the snapshot said trusted, the registry on disk does not"
+        );
     }
 
     /// A remote submitter's `interactive` never runs as interactive, on any

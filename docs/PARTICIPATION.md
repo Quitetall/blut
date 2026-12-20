@@ -141,7 +141,8 @@ and placement.
 - A submitter records a stage a peer ran under the peer's node identity only
   when the advert is the authenticated peer's own, the identity is not the
   submitter's own, and the submitter's registry trusts the peer at
-  `registered` or more. The first such peer to run a stage under an identity
+  `registered` or more (read again from disk for each new binding, so a
+  running node sees a peer lowered or removed since it started). The first such peer to run a stage under an identity
   is bound to it (`history/node_peers.json`); another peer naming it is
   recorded under its peer id only. `blut p2p peers remove <peer>`, or
   lowering its trust below `registered` with `blut p2p peers trust`, drops

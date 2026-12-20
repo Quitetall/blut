@@ -649,13 +649,18 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
 /// [`NODE_PEERS_FILE`] beside the samples, under the history lock.
 ///
 /// Only a peer this machine's registry trusts at `ADVERT_TRUST` or more
-/// (`trusted`) creates a binding; an untrusted peer gets `false` and no
+/// (`trusted_now`) creates a binding; an untrusted peer gets `false` and no
 /// binding, so it cannot squat an honest node's identity. A binding is
 /// dropped with its peer ([`unbind_peer`]: `blut p2p peers remove`, or
 /// lowering its trust below `registered`), after which another trusted
 /// peer, such as the same machine under a rotated key, can take the node.
-pub fn bind_node_peer(node: &str, peer: &str, trusted: bool) -> Result<bool> {
-    bind_node_peer_in(&history_dir()?, node, peer, trusted)
+///
+/// `trusted_now` answers from the peer registry on disk and is asked while
+/// the history lock is held, after any earlier binding change: a process
+/// that loaded the registry before the peer was lowered or removed (whose
+/// `unbind_peer` ran under the same lock) cannot bind it again.
+pub fn bind_node_peer(node: &str, peer: &str, trusted_now: &dyn Fn() -> bool) -> Result<bool> {
+    bind_node_peer_in(&history_dir()?, node, peer, trusted_now)
 }
 
 /// Drop every node binding held by `peer` (full peer id); how many.
@@ -681,7 +686,7 @@ fn write_bindings(path: &Path, bindings: &BTreeMap<String, String>) -> Result<()
     write_atomic(path, &body)
 }
 
-fn unbind_peer_in(dir: &Path, peer: &str) -> Result<usize> {
+pub(crate) fn unbind_peer_in(dir: &Path, peer: &str) -> Result<usize> {
     let _lock = lock(dir)?;
     let path = dir.join(NODE_PEERS_FILE);
     let mut bindings = read_bindings(&path)?;
@@ -694,11 +699,16 @@ fn unbind_peer_in(dir: &Path, peer: &str) -> Result<usize> {
     Ok(dropped)
 }
 
-fn bind_node_peer_in(dir: &Path, node: &str, peer: &str, trusted: bool) -> Result<bool> {
-    if !trusted {
+pub(crate) fn bind_node_peer_in(
+    dir: &Path,
+    node: &str,
+    peer: &str,
+    trusted_now: &dyn Fn() -> bool,
+) -> Result<bool> {
+    let _lock = lock(dir)?;
+    if !trusted_now() {
         return Ok(false);
     }
-    let _lock = lock(dir)?;
     let path = dir.join(NODE_PEERS_FILE);
     let mut bindings = read_bindings(&path)?;
     if let Some(holder) = bindings.get(node) {
@@ -1429,13 +1439,13 @@ mod tests {
     #[test]
     fn a_node_identity_stays_with_the_first_peer_that_claimed_it() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(bind_node_peer_in(dir.path(), "node-desk", "peer-a", true).unwrap());
-        assert!(bind_node_peer_in(dir.path(), "node-desk", "peer-a", true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "peer-a", &|| true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "peer-a", &|| true).unwrap());
         assert!(
-            !bind_node_peer_in(dir.path(), "node-desk", "peer-b", true).unwrap(),
+            !bind_node_peer_in(dir.path(), "node-desk", "peer-b", &|| true).unwrap(),
             "a second peer cannot claim node-desk"
         );
-        assert!(bind_node_peer_in(dir.path(), "node-lab", "peer-b", true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-lab", "peer-b", &|| true).unwrap());
         let file = std::fs::read_to_string(dir.path().join(NODE_PEERS_FILE)).unwrap();
         assert!(
             file.contains("peer-a") && file.contains("node-lab"),
@@ -1448,12 +1458,12 @@ mod tests {
     #[test]
     fn an_untrusted_peer_cannot_create_a_binding() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!bind_node_peer_in(dir.path(), "node-desk", "squatter", false).unwrap());
+        assert!(!bind_node_peer_in(dir.path(), "node-desk", "squatter", &|| false).unwrap());
         assert!(
-            bind_node_peer_in(dir.path(), "node-desk", "honest", true).unwrap(),
+            bind_node_peer_in(dir.path(), "node-desk", "honest", &|| true).unwrap(),
             "the honest, trusted peer still binds its node"
         );
-        assert!(!bind_node_peer_in(dir.path(), "node-desk", "squatter", false).unwrap());
+        assert!(!bind_node_peer_in(dir.path(), "node-desk", "squatter", &|| false).unwrap());
     }
 
     /// Dropping a peer's bindings (its key rotated, or it was removed) lets
@@ -1461,14 +1471,14 @@ mod tests {
     #[test]
     fn after_unbinding_another_trusted_peer_can_bind() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(bind_node_peer_in(dir.path(), "node-desk", "old-key", true).unwrap());
-        assert!(bind_node_peer_in(dir.path(), "node-lab", "old-key", true).unwrap());
-        assert!(bind_node_peer_in(dir.path(), "node-gpu", "other", true).unwrap());
-        assert!(!bind_node_peer_in(dir.path(), "node-desk", "new-key", true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "old-key", &|| true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-lab", "old-key", &|| true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-gpu", "other", &|| true).unwrap());
+        assert!(!bind_node_peer_in(dir.path(), "node-desk", "new-key", &|| true).unwrap());
         assert_eq!(unbind_peer_in(dir.path(), "old-key").unwrap(), 2);
-        assert!(bind_node_peer_in(dir.path(), "node-desk", "new-key", true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "new-key", &|| true).unwrap());
         assert!(
-            !bind_node_peer_in(dir.path(), "node-gpu", "new-key", true).unwrap(),
+            !bind_node_peer_in(dir.path(), "node-gpu", "new-key", &|| true).unwrap(),
             "other peers' bindings stay"
         );
         assert_eq!(unbind_peer_in(dir.path(), "nobody").unwrap(), 0);
