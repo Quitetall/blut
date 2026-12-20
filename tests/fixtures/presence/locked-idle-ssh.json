@@ -1,0 +1,6 @@
+{
+  "session_idle_secs": 300,
+  "session_locked_secs": 300,
+  "remote_sessions": 8,
+  "remote_session_idle_secs": 7200
+}

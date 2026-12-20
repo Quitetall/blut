@@ -193,7 +193,10 @@ the ledger's records.
 `$BLUT_PROC_ROOT` are honoured only by the read-only CLI entries (`queue
 rules`, `queue tick`, `host show`, `host presence show`) and in `cfg(test)`,
 never inside a launch or its in-process ticker. Nothing derived from a seam is
-written to the shared `readings.json`. `$BLUT_RULES_POLL_MS` (a rate only),
+written to the shared `readings.json`. A `loginctl` stand-in may name an
+absolute path as a session's `TTY`, which is read as it is, so a test sets a
+remote session's input time without a device in `/dev`.
+`$BLUT_RULES_POLL_MS` (a rate only),
 `$BLUT_SYSTEMCTL` and `$BLUT_SYSTEMD_RUN` keep their 0.3 meaning.
 
 ## The `--freezable` contract
@@ -592,10 +595,11 @@ section 1); the readers live in `broker/probe.rs`, the one allowlisted file.
 | `"session_idle_secs"` | s | The Display session's idle time: now minus `IdleSinceHint` while `IdleHint=yes`, else 0 | no Display session; no `loginctl`; not Linux |
 | `"session_locked_secs"` | s | How long the Display session has been locked (`LockedHint=yes`), timed from the first poll that saw it; 0 while unlocked. The start is kept in the readings cache, so it survives between processes | as `session_idle_secs` |
 | `"remote_sessions"` | | This user's sessions with `Remote=yes` and `State=active` (`Active=yes` where logind has no `State`); 0 when the user has no session | no `loginctl`; not Linux |
+| `"remote_session_idle_secs"` | s | Seconds since the input of the active remote session that saw input last. A session's idle time is now minus `IdleSinceHint` while `IdleHint=yes`; else, with a `TTY`, now minus the access time of `/dev/<TTY>` (the kernel moves it when the session reads input; logind's own idle rule for a TTY session), or minus `IdleSinceHint` when the device cannot be read; else 0 with `IdleHint=no` and an `IdleSinceHint` (logind tracks the session and says it is active). A session with none of these shows no activity: logind reports `IdleHint=no`, `IdleSinceHint=0` and no `TTY` for a Tailscale SSH session | no active remote session; no active remote session shows activity; as `remote_sessions` |
 
 The logind readings come from `loginctl show-user <uid> -p Display -p
 Sessions`, then `loginctl show-session <id> -p Remote -p State -p Active -p
-IdleHint -p IdleSinceHint -p LockedHint` for each session, each call bounded
+IdleHint -p IdleSinceHint -p LockedHint -p TTY` for each session, each call bounded
 by 5 s. A failed call is an error (the rule's `on_error`); it keeps a lock's
 start, while an unlock or a missing Display session resets it. A `psi` cgroup
 that is absolute (other than `/`) or holds `..` is refused at load.
@@ -733,6 +737,7 @@ lock_away_secs = 60     # locked this long: away
 confirm_ticks = 2       # activity ticks in a row before away turns present
 no_session = "unknown"  # or "away"; unknown admits as present, so SSH use never reads as away
 remote_is_present = true
+remote_idle_secs = 900  # default away_idle_secs: a remote session idle this long is not presence
 present_if = [{ metric = { command = { argv = ["/usr/local/bin/sunshine-clients"] } }, above = 0 }]
 
 [presence.pressure]     # read by S2c; resource = "cpu" only
@@ -769,12 +774,18 @@ caps but no `classes`, a sub-cap for a class not in `classes`, `interactive`
 in a profile, and `gpu_hold` in the away profile are refused too.
 
 **The state machine** (`broker::presence::step`, pure). Each tick reads
-`session_idle_secs`, `session_locked_secs`, `remote_sessions`, the
+`session_idle_secs`, `session_locked_secs`, `remote_sessions` and
+`remote_session_idle_secs` (both only with `remote_is_present`), the
 `present_if` metrics, the pressure signals and the `gpu_hold` metric, and
 decides in this order:
 
-1. present at once on an active remote session (`remote_is_present`) or any
-   `present_if` reading above its `above` (default 0);
+1. present at once on an active remote session that saw input within
+   `remote_idle_secs` (`remote_is_present`; `remote_session_idle_secs` below
+   it), or on any `present_if` reading above its `above` (default 0). An open
+   SSH shell nobody types in is not presence: a remote session idle for
+   `remote_idle_secs`, or one that shows no activity at all, does not count,
+   so the away profile applies while shells stay open (PARTICIPATION.md P1,
+   P2). `remote_is_present = false` reads neither remote metric;
 2. unknown on any reading error;
 3. `no_session` when idle and lock are both missing (no graphical session);
 4. away when locked for at least `lock_away_secs`, or idle for at least
@@ -806,7 +817,11 @@ ignored.
 
 **The effective state** is a valid override, else a `presence.json` fresher
 than three ticks that this process believes, else unknown, which uses the
-present profile. Admission and `QueueSnapshot.presence` both read it.
+present profile. Admission and `QueueSnapshot.presence` both read it. A tick
+steps from the same fresh record, else from a blank unknown one that keeps
+the believed record's trigger even when the record is stale: the trigger's
+profile was applied, so its end is logged and its linger timed from when its
+source was last seen, however late the tick (PT-GAME).
 
 **The envelope** (`envelope_holds`, called by the ledger on every poll). For a
 ticket whose class the profile in force caps: when the live leases of the
@@ -1189,7 +1204,8 @@ in force) and `trigger`; `blut host presence show` prints a `trigger` line
 (and `--json` `trigger`, and `next.trigger`); `blut host show`'s
 participation object has `trigger` while one is in force. `presence_trigger`
 in `events.jsonl` when the trigger in force changes (`from`, `from_profile`,
-`to`, `to_profile`, `why`).
+`to`, `to_profile`, `why`), the end of a trigger included when the tick after
+it comes more than three ticks late.
 
 **Tests.** tests/presence_triggers.rs drives `blut queue tick` for each
 source with a stand-in (`$BLUT_BUSCTL` and `$BLUT_XPROP` scripts reading

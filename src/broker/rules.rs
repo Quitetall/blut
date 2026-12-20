@@ -183,6 +183,12 @@ pub enum Metric {
     /// from `loginctl`; 0 when the user has no session. Missing without
     /// `loginctl` and off Linux.
     RemoteSessions,
+    /// Seconds since the input of this user's active remote session that saw
+    /// input last: logind's `IdleSinceHint` while `IdleHint=yes`, else the
+    /// access time of the session's TTY. Missing when no active remote
+    /// session shows its activity (logind has neither for it), without
+    /// `loginctl` and off Linux.
+    RemoteSessionIdleSecs,
     /// Games running under Feral GameMode: the `ClientCount` property of
     /// `com.feralinteractive.GameMode` on the session bus, read with
     /// `busctl --user`. Missing while GameMode is not running or without
@@ -403,6 +409,7 @@ impl Metric {
             Metric::SessionIdleSecs => "session_idle_secs",
             Metric::SessionLockedSecs => "session_locked_secs",
             Metric::RemoteSessions => "remote_sessions",
+            Metric::RemoteSessionIdleSecs => "remote_session_idle_secs",
             Metric::GamemodeClients => "gamemode_clients",
             Metric::FullscreenWindow => "fullscreen_window",
             Metric::ProcessCount { .. } => "process_count",
@@ -425,7 +432,9 @@ impl Metric {
         match self {
             Metric::RamAvailableGib | Metric::DiskFreeGib { .. } => "GiB",
             Metric::GpuLargestProcMib | Metric::GpuUsedMib | Metric::GpuForeignMib { .. } => "MiB",
-            Metric::SessionIdleSecs | Metric::SessionLockedSecs => "s",
+            Metric::SessionIdleSecs | Metric::SessionLockedSecs | Metric::RemoteSessionIdleSecs => {
+                "s"
+            }
             Metric::Psi { .. } => "%",
             Metric::Load1
             | Metric::Load1PerCore
@@ -1122,7 +1131,10 @@ impl Readings for LiveReadings {
                     super::gpu::gpu_foreign_mib(ignore, seams)
                 })
             }
-            Metric::SessionIdleSecs | Metric::SessionLockedSecs | Metric::RemoteSessions => {
+            Metric::SessionIdleSecs
+            | Metric::SessionLockedSecs
+            | Metric::RemoteSessions
+            | Metric::RemoteSessionIdleSecs => {
                 let seams = self.seams.as_ref();
                 self.cached(&key, Some(LOGIND_PROBE_BOUND), |state, now_ms| {
                     logind_readings(seams, state, now_ms)
@@ -1148,7 +1160,7 @@ impl Readings for LiveReadings {
     }
 }
 
-/// The three logind readings from one round of `loginctl` calls. The lock
+/// The four logind readings from one round of `loginctl` calls. The lock
 /// is timed from the first poll that saw it (`state`); an unlock or a
 /// missing Display session resets that, a failed call does not.
 fn logind_readings(
@@ -1164,6 +1176,7 @@ fn logind_readings(
             time_lock(found.locked, state, now_ms),
         ),
         (Metric::RemoteSessions.key(), found.remote_sessions),
+        (Metric::RemoteSessionIdleSecs.key(), found.remote_idle_secs),
     ]
 }
 
@@ -2377,13 +2390,14 @@ mod tests {
         assert_eq!(psi.unit(), "%");
         let readings = FixedReadings::from_json(
             r#"{"session_idle_secs": 120, "session_locked_secs": 0, "remote_sessions": 1,
-                "psi:/:cpu:some:avg10": 37.5}"#,
+                "remote_session_idle_secs": 30, "psi:/:cpu:some:avg10": 37.5}"#,
         )
         .unwrap();
         for (metric, value) in [
             (Metric::SessionIdleSecs, 120.0),
             (Metric::SessionLockedSecs, 0.0),
             (Metric::RemoteSessions, 1.0),
+            (Metric::RemoteSessionIdleSecs, 30.0),
             (psi, 37.5),
         ] {
             assert_eq!(readings.read(&metric), Reading::Value(value), "{metric:?}");

@@ -393,8 +393,13 @@ pub struct PresenceConfig {
     pub confirm_ticks: u32,
     /// Presence without a graphical session (default unknown).
     pub no_session: NoSession,
-    /// Any active remote session means present (default true).
+    /// An active remote session that saw input within `remote_idle_secs`
+    /// means present (default true).
     pub remote_is_present: bool,
+    /// A remote session idle this long no longer means present (default
+    /// `away_idle_secs`). Its idle time is logind's `IdleSinceHint`, else
+    /// its TTY's access time; a session with neither shows no activity.
+    pub remote_idle_secs: u64,
     /// Readings that mean present; any one is enough.
     pub present_if: Vec<PresentIf>,
     /// `[presence.pressure]`.
@@ -431,6 +436,7 @@ impl Default for PresenceConfig {
             confirm_ticks: 2,
             no_session: NoSession::Unknown,
             remote_is_present: true,
+            remote_idle_secs: 900,
             present_if: Vec::new(),
             pressure: PressureConfig::default(),
             present: PresenceProfile::default(),
@@ -527,6 +533,8 @@ struct Raw {
     confirm_ticks: u32,
     no_session: NoSession,
     remote_is_present: bool,
+    /// `None`: `away_idle_secs`.
+    remote_idle_secs: Option<u64>,
     present_if: Vec<RawPresentIf>,
     pressure: RawPressure,
     profiles: BTreeMap<String, RawProfile>,
@@ -547,6 +555,7 @@ impl Default for Raw {
             confirm_ticks: d.confirm_ticks,
             no_session: d.no_session,
             remote_is_present: d.remote_is_present,
+            remote_idle_secs: None,
             present_if: Vec::new(),
             pressure: RawPressure::default(),
             profiles: BTreeMap::new(),
@@ -711,6 +720,13 @@ impl Raw {
         if self.confirm_ticks == 0 {
             return Err(refusal(T, "confirm_ticks must be at least 1"));
         }
+        if self.remote_idle_secs == Some(0) {
+            return Err(refusal(
+                T,
+                "remote_idle_secs must be at least 1; remote_is_present = false ignores \
+                 remote sessions",
+            ));
+        }
         if let Some(slice) = &self.slice
             && !crate::containment::systemd::valid_slice_name(slice)
         {
@@ -799,6 +815,7 @@ impl Raw {
             confirm_ticks: self.confirm_ticks,
             no_session: self.no_session,
             remote_is_present: self.remote_is_present,
+            remote_idle_secs: self.remote_idle_secs.unwrap_or(self.away_idle_secs),
             present_if,
             pressure: self.pressure.check()?,
             present,
@@ -1291,6 +1308,17 @@ max_freeze_secs = 600
         assert_eq!(cfg.freeze.max_freeze_secs, 600);
         assert_eq!(cfg.profile(PresenceState::Unknown).0, "present");
         assert_eq!(cfg.profile(PresenceState::Away).0, "away");
+    }
+
+    #[test]
+    fn remote_idle_secs_defaults_to_away_idle_secs() {
+        assert_eq!(PresenceConfig::default().remote_idle_secs, 900);
+        let cfg = parse("[presence]\naway_idle_secs = 600\n").unwrap();
+        assert_eq!(cfg.remote_idle_secs, 600);
+        let cfg = parse("[presence]\nremote_idle_secs = 120\n").unwrap();
+        assert_eq!((cfg.remote_idle_secs, cfg.away_idle_secs), (120, 900));
+        let err = parse("[presence]\nremote_idle_secs = 0\n").unwrap_err();
+        assert!(err.contains("remote_idle_secs must be at least 1"), "{err}");
     }
 
     #[test]

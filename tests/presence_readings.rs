@@ -62,6 +62,14 @@ cmp = ">="
 limit = 0
 on_missing = "admit"
 on_error = "admit"
+
+[[rules]]
+name = "remote_idle"
+metric = "remote_session_idle_secs"
+cmp = ">="
+limit = 0
+on_missing = "admit"
+on_error = "admit"
 "#;
 
 fn fixture(rel: &str) -> PathBuf {
@@ -287,6 +295,14 @@ fn logind_readings_through_queue_rules() {
         "IdleHint=yes: now - IdleSinceHint, got {idle}"
     );
     assert_eq!(value_of(&report, "remote_sessions"), 1.0);
+    // Session 5 has no TTY and no IdleSinceHint: it shows no activity.
+    assert!(
+        report["readings"]["remote_session_idle_secs"]["missing"]
+            .as_str()
+            .is_some_and(|why| why.contains("no activity")),
+        "{}",
+        report["readings"]["remote_session_idle_secs"]
+    );
     assert_eq!(value_of(&report, "session_locked_secs"), 0.0);
     let calls = std::fs::read_to_string(shim.join("calls.log")).unwrap();
     assert!(calls.starts_with("show-user "), "{calls}");
