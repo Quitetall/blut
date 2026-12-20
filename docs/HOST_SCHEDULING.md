@@ -101,7 +101,8 @@ is read-only: it reads those two files and nothing else (no probes, no
 
 The track adds `file`, `withdraw`, `supersede`, `backfill_overrun`,
 `after_failed`, `presence_state`, `presence_freeze`, `presence_thaw` and
-`presence_no_victim` (`blut_types::sched::SCHED_EVENT_KINDS`). `file` and
+`presence_no_victim` (`blut_types::sched::SCHED_EVENT_KINDS`). PT-CAP adds
+`presence_caps` (`broker::presence_caps::EVENT_PRESENCE_CAPS`). `file` and
 `withdraw` are written only once S3-sim turns
 `broker::trace::RECORD_FILE_EVENTS` on, together with the readers that count
 the ledger's records.
@@ -658,13 +659,13 @@ calm_ticks = 6
 
 [presence.profiles.present]   # also used while unknown
 classes = ["ci", "batch"]
-cpu = 16
-ram = "24G"
-gpu = 1
+cpu = "10-40%"          # participation caps on BLUT's slice (PT-CAP, below)
+ram = "6G"
+gpu = 1                 # admission cap; true, false or a device count
 gpu_hold = { metric = "gpu_used_mib", above = 2048 }
 
-[presence.profiles.present.batch]   # a sub-cap of one class
-cpu = 8
+[presence.profiles.present.batch]   # a GPU sub-cap of one class
+gpu = 0
 
 [presence.profiles.away]      # empty: nothing capped beyond [queue].capacity
 
@@ -726,16 +727,17 @@ present profile. Admission and `QueueSnapshot.presence` both read it.
 
 **The envelope** (`envelope_holds`, called by the ledger on every poll). For a
 ticket whose class the profile in force caps: when the live leases of the
-capped classes plus the ticket exceed `cpu`, `ram` or `gpu`, or the leases of
-the ticket's class plus the ticket exceed its sub-cap, the ticket is held with
-`presence.cpu`, `presence.ram` or `presence.gpu` (`HoldKind::Presence`). While
+capped classes plus the ticket exceed `gpu`, or the leases of the ticket's
+class plus the ticket exceed its sub-cap, the ticket is held with
+`presence.gpu` (`HoldKind::Presence`). Since PT-CAP, `cpu` and `ram` are no
+admission caps: they are operating-system limits on BLUT's slice (PT-CAP,
+below), and `presence.cpu` and `presence.ram` holds are no longer written. While
 the state is present (not unknown) and the last `gpu_hold` reading is above
 its threshold, GPU work of those classes is held with `presence.gpu` too.
 Presence holds are external: the ticket keeps its place and reserves nothing,
 and a change of state reaches it at its next poll. Interactive work is never
 capped, and a nested ticket is never held (its parent holds the lease). A
-node that declares no cpu, ram or GPU adds nothing to the caps; give batch
-work a `[queue.default_needs]` entry to cap it.
+node that declares no GPU adds nothing to the cap.
 
 **The CLI** (hidden). `blut host presence show [--explain] [--json]
 [--readings FILE]` prints the effective state and what the next tick would
@@ -749,7 +751,7 @@ conclude from the readings, without writing anything; `--readings` (or
 
 | HTCondor | Here |
 |---|---|
-| `START` | the profile envelope: `presence.cpu`, `.ram`, `.gpu` holds |
+| `START` | the profile envelope: `presence.gpu` holds; CPU and RAM are slice caps (PT-CAP) |
 | `KeyboardBusy` (`KeyboardIdle < 60`) | `busy_idle_secs` |
 | `StartIdleTime` | `away_idle_secs`; a lock counts after `lock_away_secs` |
 | Owner state | present (or unknown) uses `profiles.present` |
@@ -882,6 +884,123 @@ flag). `presence.json` carries `frozen` and `last_freeze_unix_ms`.
 has no live unit (after a reboot, none has) and `presence_tick.json`; a
 person's pause is kept.
 <!-- S2c-tick-freeze:end -->
+
+<!-- PT-CAP:begin -->
+### PT-CAP: participation caps on BLUT's slice
+
+Decided in docs/PARTICIPATION.md (P1, P2, P4, P5). A presence profile's
+`cpu`, `ram` and `io` are operating-system limits on the slice that holds
+BLUT's work, applied live by the presence tick with `systemctl --user
+set-property --runtime`, so the kernel enforces them and nothing restarts.
+They are never admission resources: only `gpu` stays an admission cap (the
+envelope above). With no caps configured nothing is called or written, and
+BLUT is not limited (P1).
+
+**Syntax.** The profiles stay `[presence.profiles.present|away]`: presence
+already picks the profile in force (an override included), a node's caps
+belong in its own `broker.toml` (P4), and PT-GAME's named profiles extend the
+same table. A second `[participation.<name>]` namespace would need its own
+switching rules for the same thing.
+
+```toml
+[queue.slices]
+ci = "blut-ci.slice"        # both under blut.slice, which the caps go on
+batch = "blut-batch.slice"
+
+[presence]
+slice = "blut.slice"        # optional; default: the common parent of the capped classes' slices
+
+[presence.profiles.present]
+classes = ["ci", "batch"]
+cpu = "10-40%"              # or "40%", or a number of CPUs (cpu = 4)
+ram = "6G"
+io = 50                     # IOWeight, 1 to 10000
+gpu = false                 # admission: no GPU work while present (true: no cap)
+
+[presence.profiles.away]    # no caps: everything lifted while away
+```
+
+| Key | Property on the slice |
+|---|---|
+| `cpu = "40%"` | `CPUQuota=` 40% of the machine: `40 × CPUs` in systemd's percent (100% is one CPU); a ceiling |
+| `cpu = "10-40%"` | the same ceiling, and `CPUWeight=` for the floor |
+| `cpu = 4` | `CPUQuota=400%` |
+| `ram = "6G"` | `MemoryHigh=` seven eighths of it, then `MemoryMax=6G` |
+| `io = 50` | `IOWeight=50` |
+| `gpu = false`, `true`, `N` | none: an admission cap of 0, none, or N devices |
+
+**The floor is best effort.** cgroup v2 has no CPU floor. The floor `f` of
+`"f-c%"` becomes the weight `w` with `w / (w + 230) = f`, where 230 is the sum
+of the user manager's default top-level weights (`session.slice` 100,
+`app.slice` 100, `background.slice` 30): with all of them busy, the slice gets
+about `f`. `"10-40%"` gives `CPUWeight=26`. A foreground application of
+higher weight still wins, and the per-class weights inside the slice (S1a)
+share what the slice gets.
+
+**Refused at parse**, naming this file's S2b section: a ceiling of 0% or
+above 100%, a floor above the ceiling, a string without `%`, a number of CPUs
+of 0 or less, a `ram` that is not a size above 0, an `io` outside 1 to 10000,
+a `gpu` that is not a boolean or a count, `cpu` or `ram` in a per-class
+sub-cap (only `gpu` is per class), and a `slice` that is not a slice name.
+
+**The slice.** `[presence] slice` when set. Otherwise the capped classes'
+`[queue.slices]` targets must share a parent: one slice (`ci.slice` for both)
+is that slice, and `blut-ci.slice` with `blut-batch.slice` give `blut.slice`.
+A capped class with no `[queue.slices]` entry runs in `app.slice` beside the
+desktop, and a slice that holds the `interactive` slice would cap interactive
+work; both are reported (in the tick's errors, `participation.json` and a
+`participation.slice` warning of `blut host show`) and nothing is set.
+
+**Each tick** (`broker::presence_caps::tick_caps`, after the state step) takes
+the profile of the effective state (a valid override wins), and sets only what
+differs from `participation.json`:
+
+1. `CPUQuota`, `CPUWeight`, `IOWeight`: set, or reset to the default (an
+   empty value) when the profile has none.
+2. Memory, raised or removed: `MemoryMax` first, then `MemoryHigh` (`infinity`
+   when removed).
+3. Memory, lowered: `MemoryHigh` first, so the kernel reclaims and throttles.
+   Then the slice's `MemoryCurrent` is read (`[not set]`, a slice holding
+   nothing, is 0). At or below the cap, `MemoryMax` is set. Above it,
+   `MemoryMax` waits (`pending_memory_max`), and the tick freezes one
+   `--freezable` batch node, by the S2c victim rules, with a presence pause of
+   `resource = "memory"`; the next tick tries again. A switch never sets
+   `MemoryMax` below what the slice uses, so it never OOM-kills.
+
+A failed call is reported and retried at the next tick. A new slice (changed
+`slice` or `[queue.slices]`) has every property reset on the old one first.
+`[presence]` turned off, or a profile without caps, resets everything set,
+and with nothing left applied `participation.json` is removed.
+
+**Freezes for memory.** P5 (2026-12-19) adds memory to what may freeze, after
+owner decision 1 of 2026-12-10 allowed only session CPU pressure; only for a
+lowered `ram` cap, and still only `batch` (`[presence.freeze] classes`, off
+when empty). While `MemoryMax` waits, no presence freeze is thawed except an
+overdue one. A memory freeze is thawed (`reason = "uncapped"`) once the
+profile in force has no `ram` cap, or when it is overdue (`max_freeze_secs`);
+the CPU-pressure thaws (away, calm) leave it alone.
+
+**Files and events.** `participation.json` (`blut.participation/v1`, in the
+admission state directory): the profile and slice applied, each property and
+its value, `pending_memory_max`, `memory_current`, the last errors and the
+time. `presence_caps` in `events.jsonl` when the applied properties change
+(`profile`, `slice`, `from`, `to`, `pending_memory_max`). `presence_freeze`
+carries `resource` (`cpu` or `memory`). `blut queue tick --json` has a
+`participation` object (`profile`, `slice`, `wanted`, `applied`, `set` (the
+calls, or on `--dry-run` the calls it would make), `pending_memory_max`,
+`memory_current`, `errors`).
+
+**`blut host show`** prints a Participation section (and `--json` a
+`participation` object) while `[presence]` is configured or caps are applied:
+the profile in force and its state and source, the slice, what the profile
+wants, what is applied and by which profile, a pending `MemoryMax` and the
+last errors. It reads files only.
+
+**Tests.** tests/participation_caps.rs drives `blut queue tick` and `blut
+host show` with a `$BLUT_SYSTEMCTL` stand-in
+(tests/fixtures/participation/systemctl-shim.sh) that logs `set-property`
+and answers `MemoryCurrent`; the user's systemd manager is never called.
+<!-- PT-CAP:end -->
 
 <!-- S3-sched:begin -->
 ### S3-sched

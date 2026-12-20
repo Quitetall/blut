@@ -581,16 +581,17 @@ fn a_marker_of_another_boot_gives_a_top_level_launch_and_a_warning() {
 
 // ── Through the ledger ─────────────────────────────────────────────────────
 
-/// The present profile caps ci and batch at 3 cores. The parent holds 2; its
-/// nested lease declares 2 more, which its parent's lease already holds, so a
-/// top-level batch node of 1 core still fits and one of 2 does not.
+/// The present profile caps ci and batch at 3 GPUs (the envelope's only
+/// admission cap since PT-CAP). The parent holds 2; its nested lease declares
+/// 2 more, which its parent's lease already holds, so a top-level batch node
+/// of 1 GPU still fits and one of 2 does not.
 #[test]
 fn the_presence_envelope_leaves_a_nested_lease_out() {
     let sb = Sandbox::new(
-        "[queue]\ncapacity = { cpu = 8, ram = \"16G\", gpu = 0 }\nlegacy_gpu_lock = false\n\n\
+        "[queue]\ncapacity = { cpu = 8, ram = \"16G\", gpu = 8 }\nlegacy_gpu_lock = false\n\n\
          [pools.heavy-oneoff]\nslots = 2\n\n\
          [presence]\ntick_secs = 10\n\n\
-         [presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\ncpu = 3\n",
+         [presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\ngpu = 3\n",
     );
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -609,16 +610,16 @@ fn the_presence_envelope_leaves_a_nested_lease_out() {
     )
     .unwrap();
     let ledger = sb.ledger();
-    let _parent = admit(&ledger, &query("p", "cpu=2", QueueClass::Ci));
+    let _parent = admit(&ledger, &query("p", "gpu=2", QueueClass::Ci));
     let _child = admit(
         &ledger,
-        &query("c", "cpu=2,pool=heavy-oneoff", QueueClass::Ci).with_parent(Some(parent_ref("p"))),
+        &query("c", "gpu=2,pool=heavy-oneoff", QueueClass::Ci).with_parent(Some(parent_ref("p"))),
     );
     {
         let other = sb.ledger();
         // Held: the verdict carries only the ledger's own holds; the
         // presence hold is on the ticket.
-        poll(&other, &query("big", "cpu=2", QueueClass::Batch)).unwrap_err();
+        poll(&other, &query("big", "gpu=2", QueueClass::Batch)).unwrap_err();
         let ticket = live_entries()
             .into_iter()
             .find(|e| e.job_id == "big")
@@ -629,15 +630,15 @@ fn the_presence_envelope_leaves_a_nested_lease_out() {
             .filter(|h| h.kind == HoldKind::Presence)
             .collect();
         assert_eq!(presence.len(), 1, "{ticket:?}");
-        assert_eq!(presence[0].rule, "presence.cpu");
+        assert_eq!(presence[0].rule, "presence.gpu");
         assert_eq!(
             (presence[0].current, presence[0].limit),
             (Some(2.0), Some(3.0)),
-            "the parent's 2 cores, not the child's: {:?}",
+            "the parent's 2 GPUs, not the child's: {:?}",
             presence[0]
         );
     }
-    drop(admit(&ledger, &query("small", "cpu=1", QueueClass::Batch)));
+    drop(admit(&ledger, &query("small", "gpu=1", QueueClass::Batch)));
 }
 
 /// `heavy-oneoff` mirrors the legacy `oneoff-slot<i>` files. Slot files

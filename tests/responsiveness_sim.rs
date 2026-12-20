@@ -13,8 +13,21 @@ mod harness;
 use blut_types::admission::{HoldKind, QueueClass};
 use harness::{Sandbox, broker, now_ms, tick};
 
-/// The present profile caps batch work at one core; away caps nothing.
-const PROFILES: &str = "[presence.profiles.present]\nclasses = [\"batch\"]\ncpu = 1\n";
+/// The present profile caps batch work at one GPU; away caps nothing. The
+/// GPU is the envelope's only admission cap since PT-CAP (CPU and RAM are
+/// participation caps on BLUT's slice, tests/participation_caps.rs).
+const PROFILES: &str = "[presence.profiles.present]\nclasses = [\"batch\"]\ngpu = 1\n";
+
+/// The sandbox's broker.toml with two GPUs of capacity and `PROFILES`.
+fn with_profiles() -> String {
+    let text = broker(&[("classes", "[]")], PROFILES);
+    let cpu_only = "capacity = { cpu = 32, ram = \"64G\" }";
+    assert!(text.contains(cpu_only), "{text}");
+    text.replace(
+        cpu_only,
+        "capacity = { cpu = 32, ram = \"64G\", gpu = 2 }\nlegacy_gpu_lock = false",
+    )
+}
 
 fn presence_held(
     ledger: &std::sync::Arc<dyn blut::broker::host_admission::HostAdmission>,
@@ -40,11 +53,11 @@ fn presence_held(
 /// the next one is held again.
 #[test]
 fn a_mid_run_readings_flip_moves_capacity_between_profiles_within_two_polls() {
-    let sb = Sandbox::new(&broker(&[("classes", "[]")], PROFILES));
+    let sb = Sandbox::new(&with_profiles());
     tick();
     assert_eq!(sb.presence()["state"], "present");
     let ledger = sb.ledger();
-    let q = harness::query("wide", QueueClass::Batch, "cpu=2", false);
+    let q = harness::query("wide", QueueClass::Batch, "gpu=2", false);
     assert!(presence_held(&ledger, &q).is_none(), "capped while present");
 
     sb.away();
@@ -56,7 +69,7 @@ fn a_mid_run_readings_flip_moves_capacity_between_profiles_within_two_polls() {
     sb.present();
     tick();
     assert_eq!(sb.presence()["state"], "present");
-    let q2 = harness::query("wide-2", QueueClass::Batch, "cpu=2", false);
+    let q2 = harness::query("wide-2", QueueClass::Batch, "gpu=2", false);
     assert!(
         (0..2).all(|_| presence_held(&ledger, &q2).is_none()),
         "capped again while present"
@@ -112,7 +125,7 @@ fn hot_io_and_hot_memory_pressure_freeze_nothing() {
 /// tick's, present, and the present profile caps admission again.
 #[test]
 fn an_expired_override_reads_as_present() {
-    let sb = Sandbox::new(&broker(&[("classes", "[]")], PROFILES));
+    let sb = Sandbox::new(&with_profiles());
     let now = now_ms();
     std::fs::write(
         sb.admission().join("presence_override.json"),
@@ -133,7 +146,7 @@ fn an_expired_override_reads_as_present() {
     assert_eq!(view.state.as_str(), "present");
     assert_eq!(view.profile.as_str(), "present");
     let ledger = sb.ledger();
-    let q = harness::query("wide", QueueClass::Batch, "cpu=2", false);
+    let q = harness::query("wide", QueueClass::Batch, "gpu=2", false);
     assert!(presence_held(&ledger, &q).is_none());
 }
 

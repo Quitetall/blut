@@ -106,7 +106,7 @@ gpu = 1
 gpu_hold = { metric = "gpu_used_mib", above = 2048 }
 
 [presence.profiles.present.batch]
-cpu = 8
+gpu = 0
 
 [presence.freeze]
 classes = ["batch"]
@@ -115,7 +115,12 @@ classes = ["batch"]
     .unwrap();
     let p = &cfg.presence;
     assert!(p.is_enabled());
-    assert_eq!(p.present.caps.cpu_millis, Some(16_000));
+    // cpu and ram are participation caps on BLUT's slice (PT-CAP), gpu
+    // stays an admission cap.
+    assert!(p.present.slice_caps.cpu.is_some());
+    assert_eq!(p.present.slice_caps.ram_bytes, Some(24 << 30));
+    assert_eq!(p.present.caps.cpu_millis, None);
+    assert_eq!(p.present.caps.gpu, Some(1));
     assert_eq!(p.freeze.max_freeze_secs, 1800);
     assert!(p.away.classes.is_empty(), "the away profile caps nothing");
 }
@@ -336,12 +341,15 @@ mod host {
         holds.iter().map(|h| h.rule.clone()).collect()
     }
 
-    /// `[queue].capacity` and a present profile capping ci and batch.
+    /// `[queue].capacity` and a present profile capping the GPUs of ci and
+    /// batch at one. Since PT-CAP the envelope's only admission cap is the
+    /// GPU: `cpu` and `ram` are participation caps on BLUT's slice
+    /// (tests/participation_caps.rs), so the cases here hold on `gpu`.
     fn broker(cpu: u32, gpu: u32) -> String {
         format!(
             "[queue]\ncapacity = {{ cpu = {cpu}, ram = \"16G\", gpu = {gpu} }}\n\n\
              [presence]\ntick_secs = 10\n\n\
-             [presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\ncpu = 2\ngpu = 1\n\
+             [presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\ngpu = 1\n\
              gpu_hold = {{ metric = \"gpu_used_mib\", above = 2048 }}\n"
         )
     }
@@ -350,33 +358,33 @@ mod host {
 
     #[test]
     fn while_present_ci_and_batch_are_capped_and_interactive_is_not() {
-        let sb = Sandbox::new(Some(&broker(8, 0)));
+        let sb = Sandbox::new(Some(&broker(8, 4)));
         sb.presence("present", json!({}));
         let ledger = sb.ledger();
-        let ci = admit(&ledger, &query("ci-a", "cpu=2", QueueClass::Ci));
+        let ci = admit(&ledger, &query("ci-a", "gpu=1", QueueClass::Ci));
         for (job, class) in [("batch-b", QueueClass::Batch), ("ci-c", QueueClass::Ci)] {
-            let holds = held(&ledger, &query(job, "cpu=1", class));
-            assert_eq!(rules(&holds), ["presence.cpu"], "{job}");
+            let holds = held(&ledger, &query(job, "gpu=1", class));
+            assert_eq!(rules(&holds), ["presence.gpu"], "{job}");
             let hold = &holds[0];
             assert_eq!(hold.kind, HoldKind::Presence);
-            assert_eq!((hold.current, hold.limit), (Some(2.0), Some(2.0)));
+            assert_eq!((hold.current, hold.limit), (Some(1.0), Some(1.0)));
             assert!(
                 hold.to_string()
                     .contains("present (live): the present profile caps ci, batch"),
                 "{hold}"
             );
         }
-        let interactive = admit(&ledger, &query("int-d", "cpu=4", QueueClass::Interactive));
+        let interactive = admit(&ledger, &query("int-d", "gpu=2", QueueClass::Interactive));
         drop((ci, interactive));
     }
 
     #[test]
     fn flipping_to_away_admits_the_held_ticket_at_its_next_poll() {
-        let sb = Sandbox::new(Some(&broker(8, 0)));
+        let sb = Sandbox::new(Some(&broker(8, 4)));
         sb.presence("present", json!({}));
         let ledger = sb.ledger();
-        let q = query("batch-a", "cpu=3", QueueClass::Batch);
-        assert_eq!(rules(&held(&ledger, &q)), ["presence.cpu"]);
+        let q = query("batch-a", "gpu=2", QueueClass::Batch);
+        assert_eq!(rules(&held(&ledger, &q)), ["presence.gpu"]);
         // The same process, no restart: the next poll reads the new state.
         sb.presence("away", json!({}));
         drop(admit(&ledger, &q));
@@ -384,23 +392,23 @@ mod host {
 
     #[test]
     fn a_presence_hold_reserves_nothing() {
-        let sb = Sandbox::new(Some(&broker(4, 0)));
+        let sb = Sandbox::new(Some(&broker(4, 2)));
         sb.presence("present", json!({}));
         let ledger = sb.ledger();
-        let big = query("batch-big", "cpu=4", QueueClass::Batch);
-        assert_eq!(rules(&held(&ledger, &big)), ["presence.cpu"]);
-        // Filed later and smaller: it would wait behind a reservation of 4
-        // cores on 4, but a presence hold reserves nothing.
-        let small = admit(&ledger, &query("batch-small", "cpu=1", QueueClass::Batch));
+        let big = query("batch-big", "gpu=2", QueueClass::Batch);
+        assert_eq!(rules(&held(&ledger, &big)), ["presence.gpu"]);
+        // Filed later and smaller: it would wait behind a reservation of 2
+        // GPUs on 2, but a presence hold reserves nothing.
+        let small = admit(&ledger, &query("batch-small", "gpu=1", QueueClass::Batch));
         drop(small);
     }
 
     #[test]
     fn a_nested_ticket_is_never_presence_held() {
-        let sb = Sandbox::new(Some(&broker(8, 0)));
+        let sb = Sandbox::new(Some(&broker(8, 4)));
         sb.presence("present", json!({}));
         let ledger = sb.ledger();
-        let nested = query("child", "cpu=6", QueueClass::Batch)
+        let nested = query("child", "gpu=3", QueueClass::Batch)
             .with_parent(Some(LeaseParentRef::new("lease-1", "parent", 0)));
         if let Ok(lease) = poll(&ledger, &nested) {
             drop(lease);
@@ -410,8 +418,8 @@ mod host {
         }
         // The same ticket without a parent is held.
         assert_eq!(
-            rules(&held(&ledger, &query("top", "cpu=6", QueueClass::Batch))),
-            ["presence.cpu"]
+            rules(&held(&ledger, &query("top", "gpu=3", QueueClass::Batch))),
+            ["presence.gpu"]
         );
     }
 
@@ -442,7 +450,7 @@ mod host {
 
     #[test]
     fn a_seam_record_reads_as_unknown_in_a_process_without_seams() {
-        let sb = Sandbox::new(Some(&broker(8, 0)));
+        let sb = Sandbox::new(Some(&broker(8, 4)));
         sb.presence(
             "away",
             json!({ "source": "seam", "seams": { "BLUT_LOGINCTL": "/fake/loginctl" } }),
@@ -456,8 +464,8 @@ mod host {
         );
         // Unknown admits with the present profile, though the file says away.
         let ledger = sb.ledger();
-        let q = query("batch-a", "cpu=3", QueueClass::Batch);
-        assert_eq!(rules(&held(&ledger, &q)), ["presence.cpu"]);
+        let q = query("batch-a", "gpu=2", QueueClass::Batch);
+        assert_eq!(rules(&held(&ledger, &q)), ["presence.gpu"]);
         // The same record written live is believed.
         sb.presence("away", json!({}));
         drop(admit(&ledger, &q));

@@ -664,31 +664,6 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
     out
 }
 
-/// A raw amount as holds print it (cores, GiB, devices), and the unit.
-fn shown(resource: &str, amount: u64) -> (f64, &'static str) {
-    match resource {
-        "cpu" => (amount as f64 / 1000.0, ""),
-        "ram" => (amount as f64 / (1u64 << 30) as f64, "G"),
-        _ => (amount as f64, ""),
-    }
-}
-
-fn amount(resource: &str, needs: &ResourceNeeds) -> u64 {
-    match resource {
-        "cpu" => u64::from(needs.cpu_millis),
-        "ram" => needs.ram_bytes,
-        _ => u64::from(needs.gpu.count),
-    }
-}
-
-fn cap_of(resource: &str, caps: &CapacityConfig) -> Option<u64> {
-    match resource {
-        "cpu" => caps.cpu_millis.map(u64::from),
-        "ram" => caps.ram_bytes,
-        _ => caps.gpu.map(u64::from),
-    }
-}
-
 fn fmt_amount(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{}", v as i64)
@@ -698,8 +673,10 @@ fn fmt_amount(v: f64) -> String {
     }
 }
 
-/// Holds for each of cpu, ram and gpu where `used` plus `need` exceeds
-/// `caps`, skipping resources already in `held`.
+/// A `presence.gpu` hold when `used` plus `need` exceeds the GPU cap of
+/// `caps`, unless GPU is already in `held`. CPU and RAM are no admission
+/// resources of the envelope: they are participation caps on BLUT's slice
+/// (PT-CAP, `broker::presence_caps`), which the kernel enforces.
 fn cap_holds(
     out: &mut Vec<HoldReason>,
     held: &mut BTreeSet<&'static str>,
@@ -708,37 +685,32 @@ fn cap_holds(
     need: &ResourceNeeds,
     scope: &str,
 ) {
-    for resource in ["cpu", "ram", "gpu"] {
-        let Some(cap) = cap_of(resource, caps) else {
-            continue;
-        };
-        let in_use = used
-            .iter()
-            .fold(0u64, |acc, n| acc.saturating_add(amount(resource, n)));
-        let mine = amount(resource, need);
-        if in_use.saturating_add(mine) <= cap || held.contains(resource) {
-            continue;
-        }
-        held.insert(resource);
-        let (current, unit) = shown(resource, in_use);
-        let (limit, _) = shown(resource, cap);
-        let (needed, _) = shown(resource, mine);
-        out.push(
-            HoldReason::new(format!("presence.{resource}"), HoldKind::Presence)
-                .with_resource(resource)
-                .with_current(current)
-                .with_limit("<=", limit)
-                .with_unit(unit)
-                .with_reason(format!("needs {}{unit}; {scope}", fmt_amount(needed))),
-        );
+    let Some(cap) = caps.gpu.map(u64::from) else {
+        return;
+    };
+    let in_use = used
+        .iter()
+        .fold(0u64, |acc, n| acc.saturating_add(u64::from(n.gpu.count)));
+    let mine = u64::from(need.gpu.count);
+    if mine == 0 || in_use.saturating_add(mine) <= cap || held.contains("gpu") {
+        return;
     }
+    held.insert("gpu");
+    out.push(
+        HoldReason::new("presence.gpu", HoldKind::Presence)
+            .with_resource("gpu")
+            .with_current(in_use as f64)
+            .with_limit("<=", cap as f64)
+            .with_unit("")
+            .with_reason(format!("needs {}; {scope}", fmt_amount(mine as f64))),
+    );
 }
 
 /// The presence holds of `t` at `now_ms`, given the live `leases`: for a
-/// ticket of a class the profile in force caps, one hold per resource where
-/// the leases of those classes plus the ticket exceed the caps (or the
-/// class's own sub-cap), and `presence.gpu` for GPU work while present and
-/// `gpu_hold` reads high. Nested tickets and interactive work are never
+/// ticket of a class the profile in force caps, `presence.gpu` where the
+/// leases of those classes plus the ticket exceed the profile's GPU cap (or
+/// the class's own sub-cap), or for GPU work while present and `gpu_hold`
+/// reads high. CPU and RAM are never held here (PT-CAP). Nested tickets and interactive work are never
 /// held. A presence hold is external: the ticket keeps its place and
 /// reserves nothing.
 pub(crate) fn envelope_holds(
@@ -1304,9 +1276,9 @@ mod tests {
     }
 
     const CAPS: &str = "[presence]\ntick_secs = 10\n\
-        [presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\ncpu = 4\nram = \"8G\"\ngpu = 1\n\
+        [presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\ncpu = \"10-40%\"\nram = \"8G\"\ngpu = 2\n\
         gpu_hold = { metric = \"gpu_used_mib\", above = 2048 }\n\
-        [presence.profiles.present.batch]\ncpu = 2\n";
+        [presence.profiles.present.batch]\ngpu = 1\n";
 
     #[test]
     fn the_envelope_caps_the_named_classes_of_the_profile_in_force() {
@@ -1314,59 +1286,62 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = broker(CAPS);
         let leases = [
-            lease(QueueClass::Ci, "cpu=3"),
-            lease(QueueClass::Interactive, "cpu=8"),
+            lease(QueueClass::Ci, "cpu=3,gpu=1"),
+            lease(QueueClass::Interactive, "gpu=8"),
         ];
-        // Unknown uses the present profile: 3 + 2 > 4.
+        // Unknown uses the present profile: 1 + 2 > 2.
         let held = envelope_holds(
             dir.path(),
             &cfg,
-            &ticket(QueueClass::Ci, "cpu=2"),
+            &ticket(QueueClass::Ci, "gpu=2"),
             &leases,
             NOW,
         );
-        assert_eq!(rules(&held), ["presence.cpu"]);
+        assert_eq!(rules(&held), ["presence.gpu"]);
         assert_eq!(held[0].kind, HoldKind::Presence);
-        assert_eq!((held[0].current, held[0].limit), (Some(3.0), Some(4.0)));
-        // The batch sub-cap: 0 + 3 > 2, though 3 + 1 fits the group cap.
+        assert_eq!((held[0].current, held[0].limit), (Some(1.0), Some(2.0)));
+        // The batch sub-cap: 0 + 2 > 1, though 1 + 1 fits the group cap...
         let held = envelope_holds(
             dir.path(),
             &cfg,
-            &ticket(QueueClass::Batch, "cpu=3"),
+            &ticket(QueueClass::Batch, "gpu=2"),
             &[],
             NOW,
         );
-        assert_eq!(rules(&held), ["presence.cpu"]);
+        assert_eq!(rules(&held), ["presence.gpu"]);
         assert!(held[0].reason.as_deref().unwrap().contains("batch alone"));
-        // Interactive is never capped; a nested ticket is never held.
+        // CPU and RAM are participation caps on the slice, never holds
+        // (PT-CAP): far above the profile's 40% and 8G, nothing waits.
         assert!(
             envelope_holds(
                 dir.path(),
                 &cfg,
-                &ticket(QueueClass::Interactive, "cpu=64"),
+                &ticket(QueueClass::Ci, "cpu=64,ram=64G"),
                 &leases,
                 NOW
             )
             .is_empty()
         );
-        let nested = ticket(QueueClass::Ci, "cpu=64").with_nested(true);
-        assert!(envelope_holds(dir.path(), &cfg, &nested, &leases, NOW).is_empty());
-        // RAM and GPU.
-        let held = envelope_holds(
-            dir.path(),
-            &cfg,
-            &ticket(QueueClass::Ci, "ram=9G,gpu=2"),
-            &[],
-            NOW,
+        // Interactive is never capped; a nested ticket is never held.
+        assert!(
+            envelope_holds(
+                dir.path(),
+                &cfg,
+                &ticket(QueueClass::Interactive, "gpu=64"),
+                &leases,
+                NOW
+            )
+            .is_empty()
         );
-        assert_eq!(rules(&held), ["presence.ram", "presence.gpu"]);
+        let nested = ticket(QueueClass::Ci, "gpu=64").with_nested(true);
+        assert!(envelope_holds(dir.path(), &cfg, &nested, &leases, NOW).is_empty());
         // Away: the away profile caps nothing here.
         store_record(dir.path(), &record(Away, NOW)).unwrap();
         assert!(
             envelope_holds(
                 dir.path(),
                 &cfg,
-                &ticket(QueueClass::Ci, "cpu=64"),
+                &ticket(QueueClass::Ci, "gpu=64"),
                 &leases,
                 NOW
             )
@@ -1377,7 +1352,7 @@ mod tests {
             envelope_holds(
                 dir.path(),
                 &BrokerConfig::default(),
-                &ticket(QueueClass::Ci, "cpu=64"),
+                &ticket(QueueClass::Ci, "gpu=64"),
                 &leases,
                 NOW
             )
