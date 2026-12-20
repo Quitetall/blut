@@ -30,6 +30,12 @@ pub struct NodeCacheExtras {
     pub toolchain: BTreeMap<String, String>,
     /// Input path to the digest of its contents.
     pub input_digests: BTreeMap<String, String>,
+    /// The args to key on in place of the node's own, when they hold a
+    /// value that names this machine and not the work: a command node's
+    /// absolute `cwd` inside a git repository becomes its path relative to
+    /// the repository root. `None` keys on the node's canonical args.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_args: Option<serde_json::Value>,
 }
 
 impl NodeCacheExtras {
@@ -40,7 +46,10 @@ impl NodeCacheExtras {
 
     /// No extras at all: the canonical args stay as they are.
     pub fn is_empty(&self) -> bool {
-        self.env.is_empty() && self.toolchain.is_empty() && self.input_digests.is_empty()
+        self.env.is_empty()
+            && self.toolchain.is_empty()
+            && self.input_digests.is_empty()
+            && self.key_args.is_none()
     }
 
     /// Add an environment variable's value digest.
@@ -60,18 +69,31 @@ impl NodeCacheExtras {
         self.input_digests.insert(path.into(), digest.into());
         self
     }
+
+    /// Key on `args` in place of the node's canonical args.
+    pub fn with_key_args(mut self, args: serde_json::Value) -> Self {
+        self.key_args = Some(args);
+        self
+    }
 }
 
 /// Domain tag separating the extras suffix from the canonical args.
 const EXTRAS_TAG: &[u8] = b"blut.extras/v1";
 
 /// Fold `extras` into `canon_args`: unchanged when there are none, else
-/// `canon_args ++ [0x00] ++ "blut.extras/v1" ++ sha256(canonical JSON of extras)`.
+/// `base ++ [0x00] ++ "blut.extras/v1" ++ sha256(canonical JSON of extras)`,
+/// where `base` is the canonical JSON of `extras.key_args` when set and
+/// `canon_args` otherwise.
 pub(crate) fn extend_canon_args(canon_args: &[u8], extras: &NodeCacheExtras) -> Vec<u8> {
     if extras.is_empty() {
         return canon_args.to_vec();
     }
     use sha2::{Digest, Sha256};
+    let key_args = extras
+        .key_args
+        .as_ref()
+        .map(crate::framework::cache::CacheHandle::canonical_json_bytes);
+    let canon_args = key_args.as_deref().unwrap_or(canon_args);
     let json = serde_json::to_value(extras).unwrap_or(serde_json::Value::Null);
     let canonical = crate::framework::cache::CacheHandle::canonical_json_bytes(&json);
     let digest = Sha256::digest(&canonical);
@@ -119,6 +141,22 @@ mod tests {
             extend_canon_args(&canon, &variants[0]),
             outs[0],
             "deterministic"
+        );
+    }
+
+    #[test]
+    fn key_args_replace_the_canonical_args() {
+        let here = b"{\"cwd\":\"/a/repo\"}".to_vec();
+        let there = b"{\"cwd\":\"/b/repo\"}".to_vec();
+        let key = NodeCacheExtras::new().with_key_args(serde_json::json!({ "cwd_in_repo": "." }));
+        assert!(!key.is_empty());
+        assert_eq!(
+            extend_canon_args(&here, &key),
+            extend_canon_args(&there, &key)
+        );
+        assert_ne!(
+            extend_canon_args(&here, &key),
+            extend_canon_args(&here, &NodeCacheExtras::new().with_env("CC", "d1"))
         );
     }
 }

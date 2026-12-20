@@ -30,6 +30,9 @@ dirs = "5"
 toml = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
+
+# The cursor lock's flock; Windows locks with the share mode instead.
+[target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["fs"] }
 
 [dev-dependencies]

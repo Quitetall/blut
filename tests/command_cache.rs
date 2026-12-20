@@ -512,3 +512,101 @@ async fn a_glob_input_is_refused_naming_the_deferral() {
     );
     assert!(!sandbox.work().join("out.txt").exists(), "nothing ran");
 }
+
+/// `blut run --shared-cache FILE` twice: the second run hits the global
+/// cache, as `blut plan run SPEC --shared-cache` does, with no remote tier.
+#[tokio::test]
+async fn blut_run_shared_cache_hits_the_global_cache() {
+    let sandbox = Sandbox::new();
+    concat_inputs(&sandbox);
+    let file = sandbox.write("concat.toml", CONCAT);
+    let args = [
+        OsStr::new("run"),
+        OsStr::new("--shared-cache"),
+        file.as_os_str(),
+    ];
+    let (result, first) = sandbox.run(&args).await;
+    result.expect("the first run succeeds");
+    std::fs::remove_file(sandbox.work().join("out.txt")).unwrap();
+    let (result, second) = sandbox.run(&args).await;
+    result.expect("the second run succeeds");
+    assert_eq!(
+        [outcome(&first, 0), outcome(&second, 0)],
+        ["ran", "skipped:local"]
+    );
+    assert_eq!(runs(&sandbox), 1, "the command ran once");
+    assert_eq!(
+        std::fs::read_to_string(sandbox.work().join("out.txt")).unwrap(),
+        "alpha\nbeta\n"
+    );
+
+    // Without the flag, a fresh job has only its own cache: a miss.
+    let plain = [OsStr::new("run"), file.as_os_str()];
+    let (result, third) = sandbox.run(&plain).await;
+    result.expect("the third run succeeds");
+    assert_eq!(outcome(&third, 0), "ran");
+}
+
+/// Write the CONCAT node and its inputs into `dir`, and lower it there.
+fn concat_checkout(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/a.txt"), "alpha\n").unwrap();
+    std::fs::write(dir.join("sub/b.txt"), "beta\n").unwrap();
+    let file = dir.join("sub/concat.toml");
+    std::fs::write(&file, CONCAT).unwrap();
+    let spec = blut::commands::dag_file::lower_file(&file).expect("the DAG lowers");
+    let path = file.with_extension("json");
+    std::fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
+    path
+}
+
+/// The same repository checked out at two paths: a command node's key holds
+/// its `cwd` relative to the repository root, so the second checkout hits.
+#[tokio::test]
+async fn the_same_repository_at_another_path_hits() {
+    let sandbox = Sandbox::new();
+    let (a, b) = (sandbox.work().join("a"), sandbox.work().join("b"));
+    for checkout in [&a, &b] {
+        // A `.git` file, as a git worktree has, marks the root too.
+        std::fs::create_dir_all(checkout).unwrap();
+        std::fs::write(checkout.join(".git"), "gitdir: /elsewhere\n").unwrap();
+    }
+    let first = sandbox.plan_run(&concat_checkout(&a)).await;
+    let second = sandbox.plan_run(&concat_checkout(&b)).await;
+    assert_eq!(
+        [outcome(&first, 0), outcome(&second, 0)],
+        ["ran", "skipped:local"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.join("sub/out.txt")).unwrap(),
+        "alpha\nbeta\n",
+        "the hit restored the output into the second checkout"
+    );
+
+    // Another directory inside the repository is another key.
+    std::fs::rename(b.join("sub"), b.join("other")).unwrap();
+    let file = b.join("other/concat.toml");
+    let spec = blut::commands::dag_file::lower_file(&file).expect("the DAG lowers");
+    let moved = file.with_extension("json");
+    std::fs::write(&moved, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let third = sandbox.plan_run(&moved).await;
+    assert_eq!(outcome(&third, 0), "ran");
+}
+
+/// Outside a repository the key keeps the absolute `cwd`: the same files at
+/// another path miss. An entry made outside a repository is not found once
+/// the directory becomes one; the node runs, and nothing fails.
+#[tokio::test]
+async fn outside_a_repository_another_path_misses_and_old_entries_miss() {
+    let sandbox = Sandbox::new();
+    let (a, b) = (sandbox.work().join("a"), sandbox.work().join("b"));
+    let first = sandbox.plan_run(&concat_checkout(&a)).await;
+    let second = sandbox.plan_run(&concat_checkout(&b)).await;
+    assert_eq!([outcome(&first, 0), outcome(&second, 0)], ["ran", "ran"]);
+
+    std::fs::create_dir_all(a.join(".git")).unwrap();
+    let third = sandbox.plan_run(&concat_checkout(&a)).await;
+    assert_eq!(outcome(&third, 0), "ran", "the absolute-cwd entry misses");
+    let fourth = sandbox.plan_run(&concat_checkout(&a)).await;
+    assert_eq!(outcome(&fourth, 0), "skipped:local");
+}

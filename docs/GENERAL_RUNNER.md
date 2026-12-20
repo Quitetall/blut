@@ -849,8 +849,16 @@ the lookup the node resolves its extras:
   content; a symlink inside it is hashed as its target and not followed.
 
 The node's spec is its args, so its command, `cwd`, node id and declared
-paths are part of the key as well: a checkout at another path, or a renamed
-node, is another key.
+paths are part of the key as well: a renamed node is another key. When `cwd`
+is inside a git repository (the nearest ancestor that holds a `.git`
+directory or file, as a worktree has), the key holds `cwd` relative to that
+root (`cwd_in_repo`) instead of the absolute path, so the same repository
+checked out at another path hits. Outside a repository the absolute `cwd` is
+kept, and a copy at another path is another key. An entry stored under one
+form is not found under the other: the node runs once and is stored again;
+nothing fails. The key still trusts the declared inputs: two repositories
+with the same relative `cwd`, command and inputs share a key, even when the
+command reads files it does not declare.
 
 After the command exits, its outputs are captured into the node's output
 (`CommandOutput.blobs`: path, mode `0o644` or `0o755`, bytes; sorted by
@@ -864,9 +872,10 @@ directory, say) runs the node instead. A hit writes
 "restored": <files>}`.
 
 `blut run` uses the job's own cache and `BLUT_REMOTE_CACHE`, so a second
-`blut run` of the same file hits only through a remote tier; `blut plan run
-SPEC --shared-cache` (with the PlanSpec from `blut run FILE --dry-run`) uses
-the global cache.
+`blut run` of the same file hits only through a remote tier. `blut run
+--shared-cache` (hidden until 0.4.0-alpha.1 is released) uses the global
+cache as `blut plan run SPEC --shared-cache` does: lookups try it first and
+results are written there.
 
 ### SSH
 

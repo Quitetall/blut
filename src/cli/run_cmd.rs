@@ -26,6 +26,10 @@
 //! - `--log-max-bytes N` (bytes, or a size such as `16M`) caps each of the
 //!   node's logs.
 //!
+//! `--shared-cache` (hidden, 0.4) looks nodes up in the global cache first
+//! and writes their results there, as `blut plan run SPEC --shared-cache`
+//! does, so a second `blut run` hits without a remote tier.
+//!
 //! `--pool NAME` is the job's pool: every node takes one slot of it. With
 //! `--needs`, `--needs X --pool P` is `--needs X,pool=P`; in a DAG file a
 //! node with needs of its own (or from `[defaults]`) gets the slot added, and
@@ -97,6 +101,10 @@ pub(crate) struct RunArgs {
     /// such as 16M).
     #[arg(long, value_name = "N", hide = true, value_parser = parse_log_max_bytes)]
     pub log_max_bytes: Option<u64>,
+    /// Look nodes up in the global cache first and store results there, as
+    /// `blut plan run --shared-cache` does.
+    #[arg(long, hide = true)]
+    pub shared_cache: bool,
     /// A command DAG file (TOML) to run.
     #[arg(value_name = "FILE")]
     pub file: Option<PathBuf>,
@@ -122,6 +130,7 @@ async fn run_job(reg: &crate::framework::Catalog, args: RunArgs) -> Result<Optio
         attach: _,
         label,
         log_max_bytes,
+        shared_cache,
         file,
         command,
     } = args;
@@ -208,7 +217,7 @@ async fn run_job(reg: &crate::framework::Catalog, args: RunArgs) -> Result<Optio
         accepted.plan,
         None,
         None,
-        false,
+        shared_cache,
         crate::config::launcher::LaunchTarget::Local,
         None,
         false,
