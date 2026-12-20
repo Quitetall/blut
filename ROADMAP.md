@@ -3,8 +3,9 @@
 
 What stands between the latest release, `0.3.0-alpha.2`, and a 1.0, stated as
 evidence that does not exist yet rather than as features. The source is
-`0.4.0-alpha.1`, not yet released: the experiments and scheduling tracks below
-have landed in it, hidden from `blut --help` until the release.
+`0.4.0-alpha.1`, not yet released: the experiments, scheduling and
+participation tracks below have landed in it, hidden from `blut --help` until
+the release.
 
 The rule this file follows: a capability is only listed as done when something
 ran and was recorded. Everything else is named with the measurement it is
@@ -21,7 +22,7 @@ PlanSpec IR, the Starlark front-end and the Python SDK. That is what
 `0.2.0-alpha.1` meant. `0.2.0-alpha.2` adds the distributed work below, each
 item with what it still lacks, which is why the version still says `alpha`.
 `0.3.0-alpha.2` adds the general runner. `0.4.0-alpha.1` (in development)
-adds champion-vs-challenger experiments and host scheduling.
+adds champion-vs-challenger experiments, host scheduling and participation.
 
 ## Before 1.0
 
@@ -165,9 +166,11 @@ Status: done. `blut queue status`, `blut queue view`, the cockpit's Queue view (
 - **Queue estimates on a real queue.** Checked live on one host with short
   sleeps, at most 4.3 % off the remaining time (PR #171, commit `a391e62`). A
   recorded queue of real builds has not been compared yet.
-- **Queue class on the mesh.** The submitter's class does not travel with an
-  `ExecutionRequest`, so a mesh worker admits every stage in its own class
-  (`batch` by default).
+- **Queue class on the mesh.** The submitter's class did not travel with an
+  `ExecutionRequest`, so a mesh worker admitted every stage in its own class
+  (`batch` by default). Fixed for 0.4: the class travels with the work and the
+  worker runs it at the less privileged of the two classes, never as
+  `interactive` (PT-JOIN, #286, #288).
 - **Command cache keys depend on the checkout path.** The absolute `cwd` was
   part of the key, so the same repository at another path missed. Fixed for
   0.4: inside a git repository the key holds `cwd` relative to the repository
@@ -460,7 +463,7 @@ job-directory retention, and the GitHub Actions sidecar. The contracts are in
 [`docs/HOST_SCHEDULING.md`](docs/HOST_SCHEDULING.md). Everything is hidden
 until 0.4.0-alpha.1 is released, and nothing changes without new
 configuration. Each status below was checked against the merged pull requests
-on 2026-12-19.
+on 2026-12-20.
 
 ### 0.4 scheduling track
 
@@ -495,25 +498,32 @@ on 2026-12-19.
 ### Participation (0.4)
 
 Limits as operating-system caps on BLUT's own slice, and a default that does
-not limit. The decisions are in [`docs/PARTICIPATION.md`](docs/PARTICIPATION.md)
-(2026-12-19).
+not limit, and a cluster any machine can join. The decisions are in
+[`docs/PARTICIPATION.md`](docs/PARTICIPATION.md) (2026-12-19). PT-EST, PT-JOIN,
+PT-PLACE, PT-GPU and PT-PROOF2 were planned for 0.5 and built in 0.4. The
+recorded runs (present, away, the trace13 rerun and the two-machine run) are
+still owed before the release.
 
-- **PT-ADM** Configurable admission (`[queue.admission]`); CPU and RAM admission off by default. Status: in review.
-- **PT-CAP** Participation profiles as live caps on BLUT's slice, switched by presence. Status: planned.
-- **PT-PROOF** Frame-time probe under CI load at the `present` profile, utilisation when away, and the trace13 rerun. Status: planned.
-- **PT-GAME** Interactive triggers (GameMode, fullscreen, named processes, foreign GPU use). Status: planned.
+- **PT-ADM** Configurable admission (`[queue.admission]`); CPU and RAM admission off by default. Status: landed (#281), hidden.
+- **PT-CAP** Participation profiles as live caps on BLUT's slice, switched by presence. Status: landed (#282), hidden.
+- **PT-PROOF** Frame-time probe under CI load at the `present` profile, utilisation when away, and the trace13 rerun. Status: landed as a harness (#280); the recorded runs are owed.
+- **PT-GAME** Interactive triggers (GameMode, fullscreen, named processes, foreign GPU use). Status: landed (#287), hidden.
+- **PT-EST** Per-node estimates, a calibration run at join, `queue estimate --node`. Status: landed (#284), hidden; history is not yet keyed by profile, and `blut node calibrate` on the owner's desktop needs the owner's go.
+- **PT-JOIN** `blut join`, `blut leave`, `blut cluster status`; the queue class travels with the work. Status: landed (#286, security fixes #288), hidden.
+- **PT-PLACE** Placement by earliest estimated finish under each node's profile (`blut queue estimate --place`). Status: landed (#289), hidden.
+- **PT-GPU** GPU release by checkpoint-and-exit. Status: landed (#283), hidden; tested end to end with a fake GPU only.
+- **PT-PROOF2** The two-node bake-off. Status: landed as a harness (#290), smoke-run with a loopback second node on one host.
+- **Follow-ups** #291 (participation status in PARTICIPATION.md, untracked `.pyc`, BAKEOFF path) and #292 (preemption follows the same profile as the caps, mesh runs credited to the peer's node, auto spread). Status: landed.
 
 ## Cluster participation (0.5)
 
-Any computer joins a cluster with one command, gives what its profile allows,
-and receives work by how fast it will finish there
-([`docs/PARTICIPATION.md`](docs/PARTICIPATION.md) §4).
+What is still 0.5 is evidence and two features the 0.4 packages left out
+([`docs/PARTICIPATION.md`](docs/PARTICIPATION.md) §4, §5).
 
-- **PT-EST** Per-node estimates and a calibration run at join. Status: planned.
-- **PT-JOIN** `blut join`, `blut leave`, `blut cluster status`. Status: planned.
-- **PT-PLACE** Placement by estimated finish under each node's profile; the class travels with the work. Status: planned.
-- **PT-GPU** GPU release by checkpoint-and-exit. Status: planned; a real GPU run needs the owner's go.
-- **PT-PROOF2** CI across two machines. Status: planned.
+- **A real second machine.** The PT-PROOF2 recorded run (`schedule-cluster.toml`) and a two-machine mesh with real adverts and history. The owner picks the machine; docs/BAKEOFF.md lists what it needs. Status: owed.
+- **A real GPU preemption run.** A real trainer preempted and resumed on this desktop, through the systemd path. Status: owed; needs the owner's go.
+- **Gossip of adverts.** Adverts are not gossiped or cached, so `blut cluster status` shows only nodes the seed is connected to. Status: planned.
+- **Key rotation detected automatically.** Rebinding a node after a key rotation needs the owner to remove or lower the old peer. Status: planned.
 
 ## The GUI (0.5)
 
