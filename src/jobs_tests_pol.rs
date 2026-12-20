@@ -9,6 +9,7 @@ use super::*;
 
 const CHILD_ENV: &str = "BLUT_TEST_POL_LEDGER_CHILD_JOB";
 
+#[cfg(unix)]
 fn with_jobs_dir<F: FnOnce(&Path)>(f: F) {
     let _g = crate::TEST_ENV_LOCK
         .lock()
