@@ -44,6 +44,7 @@ pub mod admission;
 pub(crate) mod after;
 pub(crate) mod backfill;
 pub mod calibrate;
+pub(crate) mod cluster_place;
 pub mod estimate;
 pub(crate) mod fair_share;
 pub mod footprint;

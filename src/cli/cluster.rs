@@ -410,6 +410,30 @@ struct StatusView<'a> {
     nodes: &'a [StatusRow],
 }
 
+/// The status rows of the cluster this machine joined, each node asked
+/// within `timeout`; `None` when it joined none (PT-PLACE reads them).
+pub(crate) async fn live_rows(
+    timeout: std::time::Duration,
+) -> anyhow::Result<Option<Vec<StatusRow>>> {
+    let data_dir = data_dir()?;
+    let Some(m) = cluster::read_membership(&data_dir).map_err(|e| anyhow!("{e}"))? else {
+        return Ok(None);
+    };
+    let (seed_addr, seed_key) = m.seed_parts().map_err(|e| anyhow!("{e}"))?;
+    let client = client_node(&data_dir, seed_addr).await?;
+    let rows = cluster::status(
+        &client,
+        seed_addr,
+        seed_key,
+        &m.peer_id,
+        m.local_parts(),
+        timeout,
+    )
+    .await;
+    client.shutdown(std::time::Duration::from_millis(200)).await;
+    rows.map(Some).map_err(|e| anyhow!("{e}"))
+}
+
 /// Run `blut cluster status`.
 pub(crate) async fn run(cmd: ClusterCommand) -> anyhow::Result<()> {
     let ClusterCommand::Status(args) = cmd;

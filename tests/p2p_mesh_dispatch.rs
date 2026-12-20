@@ -601,9 +601,12 @@ fn pid_of(line: &str) -> u32 {
     line.split_whitespace().nth(2).unwrap().parse().unwrap()
 }
 
-/// Eligible stages run on the workers (one each), the stages that must stay
-/// run in the submitting process, the output comes back verified, and the
-/// submitter's peer registry counts each worker's completed task.
+/// Eligible stages run on the workers, the stages that must stay run in the
+/// submitting process, the output comes back verified, and the submitter's
+/// peer registry counts the worker's completed tasks. The second transform
+/// reads the first one's output, which the worker that ran the first holds:
+/// the workers are otherwise equal, so it runs there too (data locality wins
+/// ties, PT-PLACE) and its input does not move.
 #[test]
 fn eligible_stages_run_on_mesh_workers_and_the_rest_stays_home() {
     if std::env::var_os(CHILD_ENV).is_some() {
@@ -626,11 +629,20 @@ fn eligible_stages_run_on_mesh_workers_and_the_rest_stays_home() {
         !remote.contains(&here),
         "a transform ran in the submitter: {report:?}"
     );
-    let mut workers = vec![w1.node.pid(), w2.node.pid()];
-    let mut used = remote.to_vec();
-    workers.sort();
-    used.sort();
-    assert_eq!(used, workers, "one transform on each worker: {report:?}");
+    let workers = [w1.node.pid(), w2.node.pid()];
+    assert!(
+        workers.contains(&remote[0]),
+        "the first transform ran on a worker: {report:?}"
+    );
+    assert_eq!(
+        remote[1], remote[0],
+        "the second transform ran where its input was (locality): {report:?}"
+    );
+    let (holder, idle) = if remote[0] == w1.node.pid() {
+        (&w1, &w2)
+    } else {
+        (&w2, &w1)
+    };
 
     let expected = transform(&transform(&seed_bytes(300_000, 7), 1), 2);
     assert_eq!(report.len, expected.len());
@@ -650,22 +662,29 @@ fn eligible_stages_run_on_mesh_workers_and_the_rest_stays_home() {
     assert!(log.contains("runs on this machine"), "{log}");
     assert!(log.contains("→ peer"), "{log}");
 
-    // The submitter's registry now holds each worker with one completed task.
+    // The submitter's registry now holds the worker that ran them with two
+    // completed tasks, and the other with none.
     let mut peers = run
         .submitter
         .spawn("1", &["p2p", "peers", "list", "--json"], "peers.log");
     assert!(peers.wait(Duration::from_secs(60)), "{}", peers.log());
     let log = peers.log();
     let listed = json_array(&log);
-    for w in [&w1, &w2] {
-        let entry = listed
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["id"] == w.home.peer_id())
-            .unwrap_or_else(|| panic!("worker {} missing from {log}", w.home.peer_id()));
-        assert_eq!(entry["tasks_completed"], 1, "{entry}");
-        assert!(entry["reputation"].as_f64().unwrap() > 0.5, "{entry}");
+    let entry = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == holder.home.peer_id())
+        .unwrap_or_else(|| panic!("worker {} missing from {log}", holder.home.peer_id()));
+    assert_eq!(entry["tasks_completed"], 2, "{entry}");
+    assert!(entry["reputation"].as_f64().unwrap() > 0.5, "{entry}");
+    if let Some(entry) = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == idle.home.peer_id())
+    {
+        assert_eq!(entry["tasks_completed"], 0, "{entry}");
     }
 }
 

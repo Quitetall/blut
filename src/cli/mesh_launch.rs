@@ -347,8 +347,14 @@ mod with_p2p {
             Arc::new(crate::p2p::dispatch::DefaultDispatchPolicy::new(
                 crate::p2p::trust::DispatchMatrix::default(),
             ));
+        // Place each stage on the peer with the earliest estimated finish,
+        // from the run history by node (PARTICIPATION.md P8, PT-PLACE).
+        let estimator = Arc::new(crate::broker::cluster_place::HistoryEstimator::read(
+            crate::broker::history::launch_repo(),
+        ));
         let adapter = MeshExecutionAdapter::new(node.clone(), objects, keypair, policy)
-            .with_peer_wait(cfg.peer_wait);
+            .with_peer_wait(cfg.peer_wait)
+            .with_estimator(estimator);
         let session = Arc::new(MeshSession { node, adapter });
         *ACTIVE.lock().unwrap_or_else(|p| p.into_inner()) = Some(session.clone());
         Ok(MeshGuard { session })

@@ -16,7 +16,13 @@
 //! - `auto`: on this host when its own admission (the in-process envelope and
 //!   the host layer) would start the node now; else on the first configured
 //!   host that admits it now; else on this host, where it waits in the local
-//!   queue. Auto never holds a node for a remote host;
+//!   queue. Auto never holds a node for a remote host. With run history of
+//!   the node's workload (PARTICIPATION.md P8, PT-PLACE), auto instead asks
+//!   every host whose estimated finish is earlier than this host's (every
+//!   host, when this host would not start it now), and among this host and
+//!   the hosts that admit the node now it picks the earliest estimated finish
+//!   ([`cluster_place::choose`]), this host first on a tie. Each host is
+//!   still admitted by its own `broker.toml` (P4);
 //! - `p2p`: through the p2p execution adapter (`--features p2p`), as nodes
 //!   without `launch` already may be; a node that no peer can take fails.
 //!
@@ -47,6 +53,7 @@ use blut_types::admission::{
 };
 use tokio_util::sync::CancellationToken;
 
+use crate::broker::cluster_place::{self, NodeView, PlaceNeeds, RunEstimator, Work};
 use crate::broker::host_admission::{AdmissionQuery, HostAdmission, HostVerdict};
 use crate::framework::artifact::{Artifact, ArtifactContentId};
 use crate::framework::artifact_store::ArtifactRole;
@@ -160,6 +167,64 @@ impl LocalProbe for LocalAdmission {
     }
 }
 
+/// What `launch = "auto"` ranks this host and the configured hosts by
+/// (PT-PLACE): the work, and each one's view with its run estimate.
+#[derive(Debug, Clone)]
+pub(crate) struct AutoRanking {
+    /// The node to place.
+    pub work: Work,
+    /// This host.
+    pub local: NodeView,
+    /// The configured hosts, by name.
+    pub hosts: Vec<(String, NodeView)>,
+}
+
+impl AutoRanking {
+    /// The ranking of `work` from `estimator`: this host is `local_id`, a
+    /// host is keyed by its configured name (the run history keys a node
+    /// placed over SSH by its host name).
+    pub(crate) fn estimate(
+        work: Work,
+        local_id: &str,
+        hosts: &[(String, SshTarget)],
+        estimator: &dyn RunEstimator,
+        speed: &dyn Fn(&str) -> Option<f64>,
+    ) -> Self {
+        let view = |id: &str| {
+            let mut view = NodeView::new(id);
+            view.speed = speed(id);
+            view.run = estimator.run_ms(&work.workload, id);
+            view
+        };
+        let mut local = view(local_id);
+        local.local = true;
+        local.label = format!("{local_id} (this host)");
+        let hosts = hosts
+            .iter()
+            .map(|(name, _)| (name.clone(), view(name)))
+            .collect();
+        Self { work, local, hosts }
+    }
+
+    /// Whether any run estimate is known: without one auto keeps its order.
+    fn has_estimates(&self) -> bool {
+        self.local.run.is_some() || self.hosts.iter().any(|(_, view)| view.run.is_some())
+    }
+
+    fn host(&self, name: &str) -> NodeView {
+        self.hosts
+            .iter()
+            .find(|(configured, _)| configured == name)
+            .map_or_else(|| NodeView::new(name), |(_, view)| view.clone())
+    }
+
+    fn finish_ms(&self, view: &NodeView) -> Option<u64> {
+        let choice =
+            cluster_place::choose(&self.work, std::slice::from_ref(view), &Default::default());
+        choice.ranked.first().map(|scored| scored.finish_ms)
+    }
+}
+
 /// One placement round for a node with `launch`, asking for `needs` in
 /// `class`: see the module docs. `hosts` are the configured hosts by name;
 /// `local` answers for this host under `auto`.
@@ -170,6 +235,73 @@ pub(crate) async fn place(
     hosts: &[(String, SshTarget)],
     probe: &dyn HostProbe,
     local: Option<&dyn LocalProbe>,
+) -> Decision {
+    place_ranked(launch, needs, class, hosts, probe, local, None).await
+}
+
+/// `auto` by estimated finish (PT-PLACE): among this host (when it would
+/// start the node now) and the hosts that admit it now, the earliest
+/// estimated finish. A host is asked only when it could finish earlier than
+/// this host. Nothing admits: this host, where the node waits.
+async fn place_auto_ranked(
+    ranking: &AutoRanking,
+    hosts: &[(String, SshTarget)],
+    probe: &dyn HostProbe,
+    local_admits: bool,
+    request: &ProbeRequest,
+) -> Decision {
+    let local_finish = local_admits
+        .then(|| ranking.finish_ms(&ranking.local))
+        .flatten();
+    let mut views = Vec::new();
+    let mut targets: Vec<Option<(SshTarget, Option<NodeResources>)>> = Vec::new();
+    if local_admits {
+        views.push(ranking.local.clone());
+        targets.push(None);
+    }
+    for (name, target) in hosts {
+        let view = ranking.host(name);
+        if let (Some(here), Some(there)) = (local_finish, ranking.finish_ms(&view))
+            && there >= here
+        {
+            tracing::debug!(host = %name, "auto placement: not asked, it would not finish earlier");
+            continue;
+        }
+        match ask(probe, name, target, request).await {
+            Answer::Admit(grant) => {
+                views.push(view);
+                targets.push(Some((target.clone(), grant)));
+            }
+            Answer::Hold(_) | Answer::Refuse(_) => {
+                tracing::debug!(host = %name, "auto placement: the host does not take the node now");
+            }
+        }
+    }
+    let choice = cluster_place::choose(&ranking.work, &views, &Default::default());
+    let Some(index) = choice.chosen_index else {
+        return Decision::Placed(Placement::Local, None);
+    };
+    tracing::info!(
+        "auto placement of {}: {} ({})",
+        ranking.work.workload,
+        choice.ranked[0].label,
+        choice.why
+    );
+    match targets.swap_remove(index) {
+        None => Decision::Placed(Placement::Local, None),
+        Some((target, grant)) => Decision::Placed(Placement::Ssh(target), grant),
+    }
+}
+
+/// [`place`], with `auto` ranked by `ranking` when it has estimates.
+pub(crate) async fn place_ranked(
+    launch: &NodeLaunch,
+    needs: &ResourceNeeds,
+    class: QueueClass,
+    hosts: &[(String, SshTarget)],
+    probe: &dyn HostProbe,
+    local: Option<&dyn LocalProbe>,
+    ranking: Option<&AutoRanking>,
 ) -> Decision {
     let request = ProbeRequest {
         needs: needs.clone(),
@@ -202,6 +334,13 @@ pub(crate) async fn place(
             }
         }
         NodeLaunch::Auto => {
+            if let Some(ranking) = ranking.filter(|r| r.has_estimates()) {
+                let local_admits = match local {
+                    Some(local) => local.admits_now().await,
+                    None => false,
+                };
+                return place_auto_ranked(ranking, hosts, probe, local_admits, &request).await;
+            }
             if let Some(local) = local
                 && local.admits_now().await
             {
@@ -499,7 +638,18 @@ pub(crate) async fn place_node(
     let placement = if explicit {
         place_until_admitted(site.launch, &needs, site.class, &hosts, remote, local, wait).await?
     } else {
-        match place(site.launch, &needs, site.class, &hosts, remote, local).await {
+        let ranking = auto_ranking(&site, &needs, &hosts).await;
+        match place_ranked(
+            site.launch,
+            &needs,
+            site.class,
+            &hosts,
+            remote,
+            local,
+            ranking.as_ref(),
+        )
+        .await
+        {
             Decision::Placed(placement, _) => placement,
             Decision::Held(_) | Decision::Refused(_) => Placement::Local,
         }
@@ -519,6 +669,40 @@ pub(crate) async fn place_node(
             Ok(None)
         }
     }
+}
+
+/// The run-history ranking of an `auto` node over this host and `hosts`
+/// (PT-PLACE); `None` when the history cannot be read.
+async fn auto_ranking(
+    site: &NodeSite<'_>,
+    needs: &ResourceNeeds,
+    hosts: &[(String, SshTarget)],
+) -> Option<AutoRanking> {
+    let work = Work {
+        workload: site
+            .stage
+            .node_label_erased(site.args)
+            .unwrap_or_else(|| site.stage.name().to_string()),
+        class: site.class,
+        needs: PlaceNeeds::from_needs(needs),
+        input_bytes: 0,
+    };
+    let hosts = hosts.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let estimator =
+            cluster_place::HistoryEstimator::read(crate::broker::history::launch_repo());
+        let local_id = estimator.local_id()?.to_string();
+        Some(AutoRanking::estimate(
+            work,
+            &local_id,
+            &hosts,
+            &estimator,
+            &|node| estimator.speed(node),
+        ))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn emit_placed(wait: &HoldWait<'_>, host: Option<&str>) {

@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
+use crate::broker::cluster_place::{NodeView, ProfileCaps};
 use crate::error::TrainError;
 use crate::p2p::peer::PeerId;
 
@@ -68,6 +69,11 @@ pub struct NodeAdvert {
     pub profiles: Vec<String>,
     /// The profile in force now, when `[presence]` is configured.
     pub profile: Option<String>,
+    /// The caps of the profile in force, for placement (PT-PLACE): what
+    /// that profile lets BLUT use there. Empty when nothing is capped, and
+    /// from nodes that predate it.
+    #[serde(skip_serializing_if = "ProfileCaps::is_empty")]
+    pub caps: ProfileCaps,
     /// Calibrated relative CPU speed (`blut node calibrate`).
     pub speed: Option<f64>,
     pub load: NodeLoad,
@@ -101,6 +107,40 @@ pub fn pubkey_line(keypair: &crate::p2p::crypto::KeyPair) -> String {
     pubkey[..32].copy_from_slice(keypair.verifying.as_bytes());
     pubkey[32..].copy_from_slice(keypair.x25519_public.as_bytes());
     faster_hex::hex_string(&pubkey)
+}
+
+impl NodeAdvert {
+    /// This node as cluster placement sees it (`broker::cluster_place`):
+    /// identity, capacity, the profile in force and its caps, speed and
+    /// load. A node that runs no stages has no task slots.
+    pub(crate) fn node_view(&self) -> NodeView {
+        let id = if self.node.is_empty() {
+            self.peer_id.clone()
+        } else {
+            self.node.clone()
+        };
+        let mut view = NodeView::new(id);
+        let short: String = self.peer_id.chars().take(12).collect();
+        view.label = match (self.host.is_empty(), short.is_empty()) {
+            (false, false) => format!("{} ({short})", self.host),
+            (false, true) => self.host.clone(),
+            _ => view.id.clone(),
+        };
+        view.speed = self.speed;
+        view.cpus = self.capacity.cpus;
+        view.ram_bytes = self.capacity.ram_bytes;
+        view.gpus = self.capacity.gpus;
+        view.profile = self.profile.clone();
+        view.caps = self.caps.clone();
+        view.running = self.load.tasks_running;
+        view.max_tasks = Some(if self.worker {
+            self.capacity.max_tasks
+        } else {
+            0
+        });
+        view.load1 = Some(self.load.load1);
+        view
+    }
 }
 
 /// What a node has.
@@ -475,17 +515,23 @@ impl crate::p2p::node::AdvertSource for LocalAdvert {
         let speed = crate::broker::history::read_speeds()
             .ok()
             .and_then(|speeds| speeds.get(&node).map(|s| s.speed));
-        let (profiles, profile) = match crate::config::broker::load() {
+        let (profiles, profile, caps) = match crate::config::broker::load() {
             Ok(cfg) => {
-                let profile = crate::paths::locate_admission_state_dir()
+                let (profile, caps) = crate::paths::locate_admission_state_dir()
                     .ok()
-                    .and_then(|dir| crate::broker::presence::view(&dir, &cfg))
-                    .map(|view| view.profile);
-                (profile_names(&cfg), profile)
+                    .map(|dir| {
+                        crate::broker::cluster_place::local_profile_caps(
+                            &cfg,
+                            &dir,
+                            self.capacity.cpus,
+                        )
+                    })
+                    .unwrap_or_default();
+                (profile_names(&cfg), profile, caps)
             }
             Err(e) => {
                 tracing::warn!("advert: broker.toml: {e}");
-                (Vec::new(), None)
+                (Vec::new(), None, ProfileCaps::default())
             }
         };
         let running = self.worker.as_ref().map_or(0, |w| w.task_load().0);
@@ -499,6 +545,7 @@ impl crate::p2p::node::AdvertSource for LocalAdvert {
             capacity: self.capacity.clone(),
             profiles,
             profile,
+            caps,
             speed,
             load: NodeLoad::new(load1(), mem_available_bytes(), running),
             peers: Vec::new(),
@@ -907,6 +954,38 @@ mod tests {
         assert_eq!(advert.speed, Some(1.5));
         assert_eq!(advert.load.tasks_running, 2);
         assert!(advert.peers.is_empty());
+        assert!(advert.caps.is_empty(), "an older node sends no caps");
+    }
+
+    #[test]
+    fn an_advert_is_a_placement_view_with_its_profile_caps() {
+        let json = serde_json::json!({
+            "node": "peer-aa", "peer_id": "aabbccddeeff0011", "host": "desk",
+            "worker": true,
+            "capacity": {"cpus": 16, "ram_bytes": 1u64 << 36, "gpus": 1, "max_tasks": 4},
+            "profile": "present",
+            "caps": {"classes": ["ci", "batch"], "cpu_cores": 4.0, "gpu": false},
+            "speed": 1.5,
+            "load": {"load1": 2.0, "tasks_running": 1},
+        });
+        let advert: NodeAdvert = serde_json::from_value(json).unwrap();
+        let view = advert.node_view();
+        assert_eq!(view.id, "peer-aa");
+        assert_eq!(view.label, "desk (aabbccddeeff)");
+        assert_eq!(view.caps.cpu_cores, Some(4.0));
+        assert_eq!(view.caps.gpu, Some(false));
+        assert_eq!((view.cpus, view.gpus, view.max_tasks), (16, 1, Some(4)));
+        assert_eq!((view.running, view.load1), (1, Some(2.0)));
+        // Round trip: the caps travel, and an uncapped advert sends none.
+        let back: NodeAdvert =
+            serde_json::from_str(&serde_json::to_string(&advert).unwrap()).unwrap();
+        assert_eq!(back.caps, advert.caps);
+        let plain = serde_json::to_value(NodeAdvert::default()).unwrap();
+        assert!(plain.get("caps").is_none());
+        // A node that runs no stages has no slots.
+        let mut idle = advert;
+        idle.worker = false;
+        assert_eq!(idle.node_view().max_tasks, Some(0));
     }
 
     #[test]
