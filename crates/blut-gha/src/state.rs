@@ -428,6 +428,32 @@ pub fn fmt_time(t: u64) -> String {
     )
 }
 
+/// Retry `take` until it yields, for at most 10 s: for tests that take a
+/// file lock right after dropping it.
+///
+/// Our locks are flocks, which belong to the open file description, and every
+/// test runs in one process. When another test thread spawns a child, the
+/// child gets a copy of the fd table, held locks included. The fds are
+/// O_CLOEXEC, so the copy closes at execve, but between clone and execve that
+/// child keeps a dropped lock alive; on a loaded machine for milliseconds
+/// (#279). Production cannot hit this: each tick and each runner is its own
+/// single-threaded process. The wait is bounded, so a lock that is never
+/// released still fails the test.
+#[cfg(test)]
+pub(crate) fn eventually<T>(what: &str, mut take: impl FnMut() -> Option<T>) -> T {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(t) = take() {
+            return t;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: not free within 10 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,7 +508,9 @@ mod tests {
         assert!(a.is_some());
         assert!(TickLock::acquire(dir.path()).unwrap().is_none());
         drop(a);
-        assert!(TickLock::acquire(dir.path()).unwrap().is_some());
+        eventually("the dropped tick lock", || {
+            TickLock::acquire(dir.path()).unwrap()
+        });
     }
 
     #[test]
