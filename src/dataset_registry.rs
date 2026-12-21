@@ -307,13 +307,25 @@ fn classify_source(source: &DatasetRecord, tenant: &Tenant) -> Result<bool> {
             )));
         }
     }
-    // `restricted` is the neutral spelling; `clinical` is the older key and
-    // still counts.
-    let mut explicit_clinical = false;
+    let explicit_clinical = metadata_restricted_flag(&meta)?;
+    if explicit_clinical && !tenant.is_restricted() {
+        return Err(TrainError::other(format!(
+            "dataset pin refused: a restricted source cannot enter non-restricted tenant '{tenant}'"
+        )));
+    }
+    Ok(explicit_clinical || tenant.is_restricted())
+}
+
+/// Whether dataset metadata marks the source restricted: `restricted` is the
+/// neutral spelling, `clinical` the older key; either set to `true` counts.
+/// Strict: a non-boolean value is an error. Callers that must fail closed
+/// (e.g. the cloud-surfaced catalog) treat the error as restricted.
+pub(crate) fn metadata_restricted_flag(meta: &serde_json::Value) -> Result<bool> {
+    let mut flagged = false;
     for key in ["restricted", "clinical"] {
         match meta.get(key) {
             None => {}
-            Some(serde_json::Value::Bool(flag)) => explicit_clinical |= *flag,
+            Some(serde_json::Value::Bool(flag)) => flagged |= *flag,
             Some(other) => {
                 return Err(TrainError::other(format!(
                     "dataset metadata field '{key}' must be a boolean, got {other}"
@@ -321,12 +333,7 @@ fn classify_source(source: &DatasetRecord, tenant: &Tenant) -> Result<bool> {
             }
         }
     }
-    if explicit_clinical && !tenant.is_restricted() {
-        return Err(TrainError::other(format!(
-            "dataset pin refused: a restricted source cannot enter non-restricted tenant '{tenant}'"
-        )));
-    }
-    Ok(explicit_clinical || tenant.is_restricted())
+    Ok(flagged)
 }
 
 fn verify_source(source: &DatasetRecord) -> Result<()> {
