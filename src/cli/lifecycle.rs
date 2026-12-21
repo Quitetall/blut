@@ -77,8 +77,12 @@ pub(crate) fn man(dir: &Path, quiet: bool) -> anyhow::Result<()> {
 
 /// The pages of `root` and its visible subcommands, written into `dir`.
 pub(crate) fn write_man_pages(root: &clap::Command, dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    // Built first, so each subcommand carries the global flags it inherits
+    // (a conflict with `--yes` names one) and its full usage line.
+    let mut root = root.clone();
+    root.build();
     let mut written = Vec::new();
-    write_page(root, root.get_name(), dir, &mut written)?;
+    write_page(&root, root.get_name(), dir, &mut written)?;
     Ok(written)
 }
 
