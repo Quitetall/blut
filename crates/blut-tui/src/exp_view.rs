@@ -820,7 +820,7 @@ impl ExpView {
             .map(|(_, job)| job.to_string())
     }
 
-    fn move_cursor(&mut self, delta: isize) {
+    pub(crate) fn move_cursor(&mut self, delta: isize) {
         let step = |cursor: usize, len: usize| {
             if len == 0 {
                 0
@@ -862,7 +862,7 @@ impl ExpView {
     }
 
     /// Enter: the list opens a board, the board opens an arm.
-    fn enter(&mut self) {
+    pub(crate) fn enter(&mut self) {
         match self.level {
             Level::List => {
                 let Some(row) = self.list.rows.get(self.list_cursor) else {
@@ -897,7 +897,7 @@ impl ExpView {
     }
 
     /// `m`: the next metric. Returns the status line.
-    fn next_metric(&mut self) -> String {
+    pub(crate) fn next_metric(&mut self) -> String {
         let Some(d) = self.detail.as_mut() else {
             return "no arm open".into();
         };
