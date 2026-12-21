@@ -749,7 +749,7 @@ percentiles give the upper figure. A workload needs 3 samples. With fewer, the
 times that depend on it are lower bounds, and a node held by a rule or a pause
 has no time at all. API.md "Estimates (#141)" has the details and the library.
 
-Per node (0.4, docs/PARTICIPATION.md P8, hidden until the release): a sample
+Per node (0.4, docs/PARTICIPATION.md P8): a sample
 of a node that ran here also records this machine's node identity (the p2p
 mesh identity if one existed when it was first chosen, else a host id; kept
 in `node.json`). `blut queue estimate --node local|ID` estimates each
@@ -873,7 +873,7 @@ directory, say) runs the node instead. A hit writes
 
 `blut run` uses the job's own cache and `BLUT_REMOTE_CACHE`, so a second
 `blut run` of the same file hits only through a remote tier. `blut run
---shared-cache` (hidden until 0.4.0-alpha.1 is released) uses the global
+--shared-cache` uses the global
 cache as `blut plan run SPEC --shared-cache` does: lookups try it first and
 results are written there.
 

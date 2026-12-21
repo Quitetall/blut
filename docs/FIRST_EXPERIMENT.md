@@ -6,9 +6,6 @@ one you have? This walks through it with the three files in
 in plain PyTorch, `train_v2.py`, the same with two convolution layers, and
 `score.py`, which scores a model on the test images.
 
-The `blut exp` commands are hidden until 0.4 is released. They work now; they are
-not in `blut --help` yet.
-
 **Where the output comes from.** Every block that starts with `$ blut` below is
 what those commands printed when the test `tests/exp_script_e2e.rs`
 (`the_first_experiment_guide_shows_a_real_run`) ran them, and the test fails when

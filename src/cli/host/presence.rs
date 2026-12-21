@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
 //! `blut host presence show | set | clear` (0.4 scheduling track,
-//! docs/HOST_SCHEDULING.md, S2b-presence-state). Hidden until release.
+//! docs/HOST_SCHEDULING.md, S2b-presence-state).
 //!
 //! - `show` prints the state admission uses now (an override, a fresh
 //!   `presence.json`, else unknown) and what the next tick would conclude

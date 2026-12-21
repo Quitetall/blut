@@ -253,7 +253,7 @@ blut recipe run <name> --args '...' --launcher p2p --p2p-seed <one peer>
   worker's own class and never `interactive` (0.4, PARTICIPATION.md P4). Before
   0.4 a worker admitted every stage in its own class (`batch`).
 
-**Joining with one command (0.4, hidden until the release;
+**Joining with one command (0.4;
 [PARTICIPATION.md](PARTICIPATION.md) P9).** Instead of the keys, seeds and
 `--coordinator-pubkey` above, a machine joins through any node of the
 cluster:

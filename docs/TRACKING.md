@@ -92,7 +92,7 @@ environment).
   read to the end.
 
 The link from a BLUT run to its MLflow run is recorded in `exp-ledger.jsonl`
-with `blut exp link` (hidden; the sidecar calls it), so `blut exp board` and the
+with `blut exp link` (the sidecar calls it), so `blut exp board` and the
 web pages can show it.
 
 ## Delivery

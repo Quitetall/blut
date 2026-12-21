@@ -348,8 +348,8 @@ separate processes, from a plain shell as well as inside BLUT
 ([cookbook format v0.1](docs/COOKBOOK_FORMAT.md)).
 [`examples/cookbooks`](examples/cookbooks) holds two complete ones, a Python
 library and a Rust program, and [your first experiment](docs/FIRST_EXPERIMENT.md)
-takes a plain training script to a verdict. The `blut cookbook` and `blut exp`
-commands are hidden until 0.4 is released.
+takes a plain training script to a verdict, with the `blut cookbook` and
+`blut exp` commands.
 
 Cookbooks may also expose an arbitrary custom TUI. `CookbookTui` only tells the
 engine how to discover and launch it; it does not replace Ratatui or prescribe a
@@ -360,8 +360,8 @@ as an optional fallback.
 ## Status
 
 **Source version: 0.4.0-alpha.1**, in development: the experiments and host
-scheduling work in [ROADMAP.md](ROADMAP.md), most of it hidden from `blut --help`
-until the release. The latest release is 0.3.0-alpha.2. Releases go to crates.io and are tagged here. Each
+scheduling work in [ROADMAP.md](ROADMAP.md), all of it in `blut --help`.
+The latest release is 0.3.0-alpha.2. Releases go to crates.io and are tagged here. Each
 published crate has a `<crate>-v<version>` tag and a GitHub release pointing at
 the exact commit it was built from, recovered from the published tarball's own
 `.cargo_vcs_info.json`.

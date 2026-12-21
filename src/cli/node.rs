@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
 //! `blut node show | calibrate` (0.4 participation, P8,
-//! docs/PARTICIPATION.md). Hidden until the release.
+//! docs/PARTICIPATION.md).
 //!
 //! - `show` prints this machine's node identity (`broker::node_identity`)
 //!   and its calibrated speed, if any.

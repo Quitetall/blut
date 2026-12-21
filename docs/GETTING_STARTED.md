@@ -9,9 +9,6 @@ The words are defined in [GLOSSARY.md](GLOSSARY.md).
 3. [Make it a recipe](#3-make-it-a-recipe)
 4. [Your first experiment](#4-your-first-experiment)
 
-`blut cookbook` and the `blut exp` subcommands below are hidden until
-0.4.0-alpha.1 is released: they work, but `--help` does not list them yet.
-
 ## 1. Get a `blut` command
 
 **The engine is a library.** The `blut` crate ships no binary: a program that

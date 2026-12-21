@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Brian Lam
 //! `blut host` (0.4 scheduling track, docs/HOST_SCHEDULING.md): what this
 //! machine offers the queue, its setup for the queue classes, and presence.
-//! Hidden until release. Each subcommand lives in its own file, owned by the
+//! Each subcommand lives in its own file, owned by the
 //! package that implements it; this file only dispatches.
 
 pub(super) mod presence;

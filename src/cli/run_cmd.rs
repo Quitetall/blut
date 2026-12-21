@@ -12,7 +12,7 @@
 //!   directory, fail-fast, and exits with the command's own exit code when it
 //!   fails.
 //!
-//! Hidden options of the single-command form (0.4 scheduling track, S4-env):
+//! Options of the single-command form (0.4 scheduling track, S4-env):
 //!
 //! - `--env-pass NAME` and `--env-pass-prefix PREFIX` (both repeatable) pass
 //!   variables from the launching environment on top of the base ones. A
@@ -26,7 +26,7 @@
 //! - `--log-max-bytes N` (bytes, or a size such as `16M`) caps each of the
 //!   node's logs.
 //!
-//! `--shared-cache` (hidden, 0.4) looks nodes up in the global cache first
+//! `--shared-cache` looks nodes up in the global cache first
 //! and writes their results there, as `blut plan run SPEC --shared-cache`
 //! does, so a second `blut run` hits without a remote tier.
 //!
@@ -84,26 +84,26 @@ pub(crate) struct RunArgs {
     pub json: bool,
     /// Pass this variable from the launching environment to the command
     /// (repeatable). Credentials and BLUT's own variables are refused.
-    #[arg(long = "env-pass", value_name = "NAME", hide = true)]
+    #[arg(long = "env-pass", value_name = "NAME")]
     pub env_pass: Vec<String>,
     /// Pass every variable whose name starts with this prefix (repeatable),
     /// except credentials and BLUT's own variables.
-    #[arg(long = "env-pass-prefix", value_name = "PREFIX", hide = true)]
+    #[arg(long = "env-pass-prefix", value_name = "PREFIX")]
     pub env_pass_prefix: Vec<String>,
     /// Copy the commands' output to this terminal as well as to their logs.
     /// The default; accepted for scripts written before it was.
-    #[arg(long, hide = true)]
+    #[arg(long)]
     pub attach: bool,
     /// The node's label in graphs and queue views.
-    #[arg(long, value_name = "LABEL", hide = true)]
+    #[arg(long, value_name = "LABEL")]
     pub label: Option<String>,
     /// The most bytes each of the command's logs keeps (bytes, or a size
     /// such as 16M).
-    #[arg(long, value_name = "N", hide = true, value_parser = parse_log_max_bytes)]
+    #[arg(long, value_name = "N", value_parser = parse_log_max_bytes)]
     pub log_max_bytes: Option<u64>,
     /// Look nodes up in the global cache first and store results there, as
     /// `blut plan run --shared-cache` does.
-    #[arg(long, hide = true)]
+    #[arg(long)]
     pub shared_cache: bool,
     /// A command DAG file (TOML) to run.
     #[arg(value_name = "FILE")]

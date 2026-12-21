@@ -3,7 +3,8 @@
 //! `blut queue install-tick`: print the user timer that runs `blut queue
 //! tick` (docs/HOST_SCHEDULING.md, S2c-tick-freeze), or write it with
 //! `--apply` into `$XDG_CONFIG_HOME/systemd/user/`. It never enables the
-//! timer and never calls `systemctl`: the owner does. Hidden until release.
+//! timer and never calls `systemctl`: the owner does. Hidden: it is the
+//! timer's plumbing.
 
 use std::path::PathBuf;
 
