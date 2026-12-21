@@ -932,11 +932,11 @@ fn shown(sb: &Sandbox, text: &str) -> String {
             .replace(&format!("{root}/digits"), "/home/you/digits")
             .replace(
                 &format!("{root}/jobs"),
-                "/home/you/.local/share/lamu/train-jobs",
+                "/home/you/.local/share/blut/train-jobs",
             )
             .replace(
                 &format!("{root}/code"),
-                "/home/you/.local/share/lamu/train-data/code",
+                "/home/you/.local/share/blut/train-data/code",
             )
             .replace(&root, "/home/you/.local/share/blut");
         if !host.is_empty() {
