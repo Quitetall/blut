@@ -75,7 +75,13 @@ pub(crate) fn none() -> HostStatus {
 pub(crate) fn read() -> HostStatus {
     let mut errors = Vec::new();
     let participation = blut::broker::participation_view();
-    let node = blut::broker::node_identity::recorded().map(|n| n.id);
+    let node = match blut::broker::node_identity::recorded() {
+        Ok(n) => n.map(|n| n.id),
+        Err(e) => {
+            errors.push(format!("node identity: {e}"));
+            None
+        }
+    };
     let speed = match (&node, blut::broker::history::read_speeds()) {
         (Some(id), Ok(mut speeds)) => speeds.remove(id).map(|s| (s.speed, s.measured_unix_ms)),
         (_, Err(e)) => {

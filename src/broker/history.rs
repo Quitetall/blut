@@ -431,6 +431,12 @@ pub fn read_speeds() -> Result<BTreeMap<String, NodeSpeed>> {
     read_speeds_in(&crate::paths::locate_admission_state_dir()?.join(HISTORY_DIR))
 }
 
+/// [`read_speeds`] without creating the history directory: a missing one
+/// reads as no speeds (`blut doctor`).
+pub fn read_speeds_if_any() -> Result<BTreeMap<String, NodeSpeed>> {
+    read_speeds_in(&crate::paths::locate_admission_state_dir()?.join(HISTORY_DIR))
+}
+
 /// Record `speed`, replacing the node's earlier one.
 pub fn record_speed(speed: NodeSpeed) -> Result<()> {
     record_speed_in(&history_dir()?, speed)
