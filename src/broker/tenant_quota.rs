@@ -105,6 +105,72 @@ impl TenantAdmission {
     }
 }
 
+/// The hold a launch waits on while the box's free RAM, right now, is too
+/// low for the launch-wide gates: [`TenantAdmission::executor_budget_gib`]
+/// (at least the executor's 1 GiB quantum above `floor_gib`) and the box
+/// check in [`TenantAdmission::reserve`] (`need_gib` above `floor_gib`).
+///
+/// Only the momentary shortage is a hold. `None` when the probe missed, or
+/// when the footprint can never fit this box: those keep their immediate
+/// refusal in the gates themselves, because no amount of waiting admits them.
+pub fn live_headroom_hold(
+    snapshot: &ResourceSnapshot,
+    need_gib: f64,
+    floor_gib: f64,
+) -> Option<blut_types::admission::HoldReason> {
+    if snapshot.mem_total_gb <= 0.0 || !snapshot.mem_avail_gb.is_finite() {
+        return None;
+    }
+    if need_gib > snapshot.mem_total_gb - floor_gib {
+        return None;
+    }
+    let want = need_gib.max(1.0) + floor_gib;
+    if snapshot.mem_avail_gb >= want {
+        return None;
+    }
+    Some(
+        blut_types::admission::HoldReason::new(
+            "free_ram",
+            blut_types::admission::HoldKind::Ambient,
+        )
+        .with_resource("ram")
+        .with_current(snapshot.mem_avail_gb)
+        .with_limit(">=", want)
+        .with_unit("G")
+        .with_reason(format!(
+            "{:.1}G free; the launch needs {:.1}G above the {floor_gib:.0}G floor",
+            snapshot.mem_avail_gb,
+            need_gib.max(1.0)
+        )),
+    )
+}
+
+/// Wait, re-probing every `poll`, until [`live_headroom_hold`] clears.
+/// `wait` bounds it (`None` waits without limit, zero probes once); on expiry
+/// the time waited and the last hold come back, for the caller to report as
+/// not admitted. A launch that only ever refused here used to fail outright
+/// with exit 1, though it had asked to wait (`blut run --wait`).
+pub async fn wait_for_live_headroom(
+    need_gib: f64,
+    floor_gib: f64,
+    wait: Option<std::time::Duration>,
+    poll: std::time::Duration,
+    mut probe: impl FnMut() -> ResourceSnapshot,
+) -> std::result::Result<(), Box<(std::time::Duration, blut_types::admission::HoldReason)>> {
+    let started = std::time::Instant::now();
+    loop {
+        let Some(hold) = live_headroom_hold(&probe(), need_gib, floor_gib) else {
+            return Ok(());
+        };
+        let waited = started.elapsed();
+        let left = wait.map(|w| w.saturating_sub(waited));
+        if left == Some(std::time::Duration::ZERO) {
+            return Err(Box::new((waited, hold)));
+        }
+        tokio::time::sleep(left.map_or(poll, |l| l.min(poll))).await;
+    }
+}
+
 #[derive(Debug, Default)]
 struct TrackerInner {
     in_flight_gib: Mutex<HashMap<Tenant, f64>>,
@@ -260,7 +326,7 @@ pub fn process_tracker() -> &'static TenantQuotaTracker {
 /// fixed snapshot via `from_snapshot_for_test` for the same reason; this
 /// extends that idiom to the tests that go through the CLI entry point and
 /// therefore cannot pass one in.
-fn launch_snapshot() -> ResourceSnapshot {
+pub(crate) fn launch_snapshot() -> ResourceSnapshot {
     #[cfg(test)]
     {
         ResourceSnapshot {
@@ -307,5 +373,75 @@ mod tests {
         let probe_miss_fractional =
             TenantAdmission::from_snapshot(tenant, 0.5, ResourceSnapshot::default());
         assert!(probe_miss_fractional.executor_budget_gib(6.0).is_err());
+    }
+
+    /// The trace13 bakeoff (2026-12-20): `blut run --wait 2h` of a plan whose
+    /// largest node declares ram=8G, launched while the box had 1.4G free,
+    /// failed with exit 1 on "effective RAM ceiling 0.000 GiB". A momentary
+    /// shortage is a hold; a footprint the box can never fit is not.
+    #[test]
+    fn only_a_momentary_ram_shortage_is_a_hold() {
+        let busy = snap(62.5, 1.4);
+        let hold = live_headroom_hold(&busy, 8.0, 6.0).expect("held while 1.4G free");
+        assert_eq!(hold.rule, "free_ram");
+        assert_eq!(hold.limit, Some(14.0));
+        // The gates themselves refuse the same snapshot.
+        let admission = TenantAdmission::from_snapshot(Tenant::default(), 1.0, busy);
+        assert!(admission.executor_budget_gib(6.0).is_err());
+
+        // Room for the footprint above the floor: no hold, and both gates admit.
+        let free = snap(62.5, 14.0);
+        assert!(live_headroom_hold(&free, 8.0, 6.0).is_none());
+        let admission = TenantAdmission::from_snapshot(Tenant::default(), 1.0, free.clone());
+        assert_eq!(admission.executor_budget_gib(6.0).unwrap(), Some(8));
+        let fp = Footprint {
+            ram_bytes: 8 * GIB,
+            vram_mib: 0,
+        };
+        let tracker = TenantQuotaTracker::new();
+        assert!(
+            tracker
+                .reserve(&free, &fp, 6.0, &Tenant::default(), 1.0)
+                .is_ok()
+        );
+
+        // A tiny footprint still needs the executor's 1 GiB quantum.
+        assert!(live_headroom_hold(&snap(62.5, 6.5), 0.0, 6.0).is_some());
+        // Never fits, or nothing measured: the gates refuse or admit at once.
+        assert!(live_headroom_hold(&snap(16.0, 1.0), 12.0, 6.0).is_none());
+        assert!(live_headroom_hold(&ResourceSnapshot::default(), 8.0, 6.0).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_launch_waits_for_free_ram_and_gives_up_at_its_wait() {
+        let poll = std::time::Duration::from_millis(1);
+        let mut readings = vec![snap(62.5, 1.4), snap(62.5, 3.0), snap(62.5, 20.0)].into_iter();
+        let mut probes = 0;
+        wait_for_live_headroom(8.0, 6.0, None, poll, || {
+            probes += 1;
+            readings.next().expect("probed past the free reading")
+        })
+        .await
+        .expect("admitted once RAM is free");
+        assert_eq!(probes, 3);
+
+        let (_, hold) =
+            *wait_for_live_headroom(8.0, 6.0, Some(std::time::Duration::ZERO), poll, || {
+                snap(62.5, 1.4)
+            })
+            .await
+            .expect_err("--wait 0 asks once");
+        assert_eq!(hold.current, Some(1.4));
+
+        let (waited, _) = *wait_for_live_headroom(
+            8.0,
+            6.0,
+            Some(std::time::Duration::from_millis(20)),
+            poll,
+            || snap(62.5, 1.4),
+        )
+        .await
+        .expect_err("still short when the wait ends");
+        assert!(waited >= std::time::Duration::from_millis(20));
     }
 }

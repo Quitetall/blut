@@ -306,6 +306,12 @@ impl LaunchOptions {
         self.class
     }
 
+    /// How long the launch waits for admission: `--wait`, else the class
+    /// default once resolved. `None` waits without limit.
+    pub(crate) fn admission_wait(&self) -> Option<Duration> {
+        self.wait
+    }
+
     /// Set the queue class.
     pub(crate) fn with_class(mut self, class: QueueClass) -> Self {
         self.class = Some(class);
