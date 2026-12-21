@@ -88,7 +88,7 @@ CI runs this same command on every push, so it is never allowed to rot.
 
 BLUT is meant to run on the machines people use. A presence profile says how
 much of a machine BLUT may take: `present` while you are at it (for example
-10–40% CPU, a memory cap, no GPU), `away` when you are not (everything).
+10–40% CPU, a memory cap, no GPU), `away` when you are not (no cap).
 Triggers such as a game in GameMode, a fullscreen window or a named process
 switch profiles on their own. The caps are live OS limits on BLUT's systemd
 slice, not advice, and a preemptible training stage hands its GPU back by

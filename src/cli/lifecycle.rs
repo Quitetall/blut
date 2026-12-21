@@ -48,10 +48,20 @@ pub(crate) enum ConfigCommand {
 
 /// Write the completion script for `shell` to stdout.
 pub(crate) fn completions(shell: clap_complete::Shell) -> anyhow::Result<()> {
-    let mut cli = Cli::command();
-    let mut out = std::io::stdout().lock();
-    clap_complete::generate(shell, &mut cli, "blut", &mut out);
-    Ok(())
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut Cli::command(), "blut", &mut script);
+    write_until_closed(&mut std::io::stdout().lock(), &script)
+        .context("writing the completion script to stdout")
+}
+
+/// Write `bytes` to `out`. A reader that closes the pipe early
+/// (`blut completions zsh | head`) is not an error: `clap_complete::generate`
+/// panicked on the broken pipe with exit 101.
+fn write_until_closed(out: &mut impl std::io::Write, bytes: &[u8]) -> std::io::Result<()> {
+    match out.write_all(bytes).and_then(|()| out.flush()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
 }
 
 /// Write `blut.1` and one page for each visible command (`blut-plan-run.1`)
@@ -262,6 +272,30 @@ mod tests {
         );
         let top = std::fs::read_to_string(dir.path().join("blut.1")).unwrap();
         assert!(top.starts_with(".ie") || top.contains(".TH"), "{top}");
+    }
+
+    #[test]
+    fn a_closed_pipe_ends_the_completion_script_quietly() {
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(super::write_until_closed(&mut Closed, b"#compdef blut\n").is_ok());
+        assert!(super::write_until_closed(&mut Full, b"#compdef blut\n").is_err());
     }
 
     #[test]

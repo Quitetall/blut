@@ -569,6 +569,8 @@ Breaking maps the old spellings.
 - `plan check` (on refusal), `host show`, `queue rules --eval` and
   `exp ledger verify` no longer print a second (error) object after their
   JSON (#305).
+- `blut completions <shell> | head` no longer panics (exit 101) when the
+  reader closes the pipe early.
 
 ### Changed: tooling
 - Goldens of 0.3 behaviour for the 0.4 work (#178).
