@@ -726,7 +726,10 @@ mod host {
             "[queue]\ncapacity = { cpu = 4, ram = \"8G\", gpu = 0 }\n",
         ));
         let out = cli_json(&sb, &["host", "presence", "show", "--json"]);
-        assert_eq!(out, json!({ "configured": false }));
+        assert_eq!(
+            out,
+            json!({ "schema": "blut.presence-show/v1", "configured": false })
+        );
         let text = cli_output(&sb, &["host", "presence", "show"]);
         assert!(text.starts_with("presence is off"), "{text}");
     }

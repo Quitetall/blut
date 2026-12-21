@@ -99,6 +99,9 @@ pub(super) enum HpoCommand {
         /// Experiment/campaign name for lineage grouping. Defaults to the recipe.
         #[arg(long)]
         experiment: Option<String>,
+        /// Print how the run ended as JSON, on the last line of stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Show a tuning job's trials, best first, with each trial's status.
     ///
@@ -516,6 +519,7 @@ pub(super) async fn run_hpo(
         sync_io,
         tenant,
         experiment,
+        json: _,
     } = cmd
     else {
         unreachable!("non-Run HpoCommand variants dispatched above")
@@ -1212,14 +1216,17 @@ pub(super) fn run_hpo_show(job: Option<String>, json: bool) -> Result<()> {
                 row
             })
             .collect();
-        emit_json(&serde_json::json!({
-            "job": id,
-            "recipe": manifest.recipe,
-            "algo": manifest.algo,
-            "metric": manifest.metric,
-            "mode": manifest.mode,
-            "trials": arr,
-        }))?;
+        json_out::emit(
+            "blut.hpo-study/v1",
+            serde_json::json!({
+                "job": id,
+                "recipe": manifest.recipe,
+                "algo": manifest.algo,
+                "metric": manifest.metric,
+                "mode": manifest.mode,
+                "trials": arr,
+            }),
+        )?;
         return Ok(());
     }
     println!(
@@ -1345,9 +1352,31 @@ pub(super) fn run_hpo_best(job: Option<String>, json: bool) -> Result<()> {
     }
     let overlay_obj =
         serde_json::Map::from_iter(best.overlay.iter().map(|(k, v)| (k.clone(), v.clone())));
+    // The overlay alone is not the trial: it lands on the job's base args
+    // (`args.json`, written by the executor). Printing only the overlay told
+    // the user to re-run with the recipe defaults in place of their `--args`,
+    // and a dotted dim (`optimizer.lr`) came out as a literal top-level key.
+    let base = crate::jobs::job_dir_path(&id)
+        .ok()
+        .and_then(|dir| std::fs::read_to_string(dir.join("args.json")).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let full = reproduce_args(base, &best.overlay);
     if json {
-        emit_json(&serde_json::Value::Object(overlay_obj))?;
-        return Ok(());
+        // `overlay` is what the trial changed; `args` is the trial's full
+        // arguments, the overlay over the job's base args.
+        return json_out::emit(
+            "blut.hpo-best/v1",
+            serde_json::json!({
+                "job": id,
+                "recipe": manifest.recipe,
+                "metric": manifest.metric,
+                "trial_id": best.trial_id,
+                "status": best.status,
+                "objective": best.objective,
+                "overlay": overlay_obj,
+                "args": full,
+            }),
+        );
     }
     let best_obj = best
         .objective
@@ -1359,15 +1388,6 @@ pub(super) fn run_hpo_best(job: Option<String>, json: bool) -> Result<()> {
     for (k, v) in &best.overlay {
         println!("  {k} = {v}");
     }
-    // The overlay alone is not the trial: it lands on the job's base args
-    // (`args.json`, written by the executor). Printing only the overlay told
-    // the user to re-run with the recipe defaults in place of their `--args`,
-    // and a dotted dim (`optimizer.lr`) came out as a literal top-level key.
-    let base = crate::jobs::job_dir_path(&id)
-        .ok()
-        .and_then(|dir| std::fs::read_to_string(dir.join("args.json")).ok())
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-    let full = reproduce_args(base, &best.overlay);
     println!(
         "\nreproduce: {} recipe run {} --args {}",
         invoked_binary_name(),

@@ -174,12 +174,18 @@ pub(super) enum P2pKeysCommand {
         /// Overwrite an existing key file.
         #[arg(long, default_value_t = false)]
         force: bool,
+        /// Print the new key's peer id and public key as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Print this machine's public key and peer id, to share with peers.
     Show {
         /// Key file (defaults to the standard peer key path).
         #[arg(long)]
         key: Option<std::path::PathBuf>,
+        /// Print them as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -293,7 +299,7 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
     crate::p2p::transport::congestion_from_env().map_err(|e| anyhow!("{e}"))?;
     match cmd {
         P2pCommand::Keys { cmd } => match cmd {
-            P2pKeysCommand::Generate { key, force } => {
+            P2pKeysCommand::Generate { key, force, json } => {
                 let path = key.map(Ok).unwrap_or_else(default_key_path)?;
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -331,15 +337,35 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
                 f.sync_all()
                     .with_context(|| format!("fsync identity key {}", path.display()))?;
                 let pid = PeerId::from_pubkey(&kp.verifying);
+                if json {
+                    return json_out::emit(
+                        "blut.peer-key/v1",
+                        serde_json::json!({
+                            "peer_id": pid.to_string(),
+                            "pubkey": p2p_pubkey_hex(&kp),
+                            "key_file": path,
+                        }),
+                    );
+                }
                 println!("identity written to {}", path.display());
                 println!("peer id   {pid}");
                 println!("pubkey    {}", p2p_pubkey_hex(&kp));
                 Ok(())
             }
-            P2pKeysCommand::Show { key } => {
+            P2pKeysCommand::Show { key, json } => {
                 let path = key.map(Ok).unwrap_or_else(default_key_path)?;
                 let kp = load_keypair(&path)?;
                 let pid = PeerId::from_pubkey(&kp.verifying);
+                if json {
+                    return json_out::emit(
+                        "blut.peer-key/v1",
+                        serde_json::json!({
+                            "peer_id": pid.to_string(),
+                            "pubkey": p2p_pubkey_hex(&kp),
+                            "key_file": path,
+                        }),
+                    );
+                }
                 println!("peer id   {pid}");
                 println!("pubkey    {}", p2p_pubkey_hex(&kp));
                 println!(
@@ -463,7 +489,7 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
                                 })
                             })
                             .collect();
-                        emit_json(&arr)?;
+                        json_out::emit_list("blut.peers/v1", "peers", &arr)?;
                     } else {
                         let peers = registry.list();
                         if peers.is_empty() {

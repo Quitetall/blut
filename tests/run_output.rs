@@ -359,7 +359,7 @@ fn log_prints_a_command_jobs_stage_output() {
     assert_eq!(lines.len(), 3, "{ran:?}");
     assert_eq!(
         lines[2],
-        serde_json::json!({"node_idx": 0, "stage": "command", "attempt": 1, "stream": "stderr", "line": "oops"})
+        serde_json::json!({"schema": "blut.log-line/v1", "node_idx": 0, "stage": "command", "attempt": 1, "stream": "stderr", "line": "oops"})
     );
 
     let ran = host.blut(&["logs", &both, "--stage", "nope"]);

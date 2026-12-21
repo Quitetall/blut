@@ -73,7 +73,7 @@ async fn run_boxed(args: SetupArgs) -> anyhow::Result<()> {
             .await?
             .map_err(usage_if_no_terminal)?;
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&undone)?);
+            crate::cli::json_out::emit("blut.host-setup-undo/v1", &undone)?;
         } else {
             print!("{}", render_undone(&undone));
         }
@@ -92,7 +92,9 @@ async fn run_boxed(args: SetupArgs) -> anyhow::Result<()> {
     let plan = plan::plan(&probe, &cfg.protect, &disk);
     if !args.apply {
         if args.json {
+            // The plan carries its own schema, `blut.host-setup-plan/v1`.
             println!("{}", serde_json::to_string_pretty(&plan)?);
+            crate::cli::error_report::note_stdout_json();
         } else {
             print!("{}", plan::render(&plan));
             if plan.has_changes() {
@@ -112,7 +114,7 @@ async fn run_boxed(args: SetupArgs) -> anyhow::Result<()> {
     if args.json {
         let mut value = serde_json::to_value(&applied)?;
         value["plan_sha256"] = plan_sha256.into();
-        println!("{}", serde_json::to_string_pretty(&value)?);
+        crate::cli::json_out::emit("blut.host-setup-apply/v1", &value)?;
     } else {
         print!("{}", render_applied(&applied, &plan_sha256));
     }

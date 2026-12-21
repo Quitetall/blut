@@ -101,7 +101,7 @@ pub(super) fn run_compare(a: &str, b: &str, all: bool, json: bool) -> Result<()>
                 obj.insert("metric_store_error".into(), serde_json::json!(e));
             }
         }
-        return emit_json(&out);
+        return super::json_out::emit("blut.compare/v1", &out);
     }
 
     let git = |id: &str| {
@@ -231,7 +231,7 @@ pub(super) fn run_results(
             "final_metrics": finals_obj,
             "ckpt_path": ckpt,
         });
-        emit_json(&out)?;
+        super::json_out::emit("blut.results/v1", &out)?;
         return Ok(());
     }
 
@@ -342,7 +342,7 @@ pub(super) fn run_dag(job: Option<String>, json: bool) -> Result<()> {
     };
     let snap = crate::framework::graph_snapshot(&job_id).map_err(|e| anyhow!("{e}"))?;
     if json {
-        emit_json(&snap)?;
+        super::json_out::emit("blut.dag/v1", &snap)?;
         return Ok(());
     }
     // Tally per-status for a one-line header.
@@ -560,7 +560,7 @@ pub(super) fn compare_latest_runs(name: &str, tenant: &str, json: bool) -> Resul
                 serde_json::json!({ "run_a": trial_a, "run_b": trial_b }),
             );
         }
-        emit_json(&value)?;
+        super::json_out::emit("blut.compare-recipe/v1", &value)?;
     } else {
         let note = |trial: Option<u32>| {
             trial
@@ -591,16 +591,26 @@ pub(super) fn resolve_run_uri(uri: &str, tenant: &str, json: bool) -> Result<()>
     let run =
         crate::experiment_registry::resolve_uri(&db, uri, &tenant).map_err(|e| anyhow!("{e}"))?;
     if json {
-        emit_json(&run)?;
+        super::json_out::emit("blut.lineage-resolve/v1", &run)?;
     } else {
         println!("{}", run.job_id);
     }
     Ok(())
 }
 
-pub(super) async fn run_cancel(id_query: &str, grace: Duration) -> Result<()> {
+pub(super) async fn run_cancel(id_query: &str, grace: Duration, json: bool) -> Result<()> {
     let id = jobs::resolve_job_id(id_query)?;
     let state = jobs::read_state(&id).ok();
+    let result = |cancelled: bool, state: Option<&str>| {
+        if !json {
+            return Ok(());
+        }
+        let mut body = serde_json::json!({ "job": id, "cancelled": cancelled });
+        if let Some(state) = state {
+            body["already"] = state.into();
+        }
+        super::json_out::emit(CANCEL_SCHEMA, body)
+    };
     if let Some(state @ (JobState::Done | JobState::Failed | JobState::Cancelled)) = state
         && jobs::live_driver(&id).is_none()
     {
@@ -612,14 +622,21 @@ pub(super) async fn run_cancel(id_query: &str, grace: Duration) -> Result<()> {
             "{id} already finished ({}); nothing else to cancel.",
             state.as_str()
         );
-        return Ok(());
+        return result(false, Some(state.as_str()));
     }
     eprintln!("cancelling {id} (grace {grace:?})...");
     // Says who cancelled before anything is stopped.
     crate::cancel_origin::cancel_by_user(&id, grace).await?;
     eprintln!("cancelled.");
-    Ok(())
+    result(true, None)
 }
+
+/// `blut cancel --json`: `{"job", "cancelled", "already"?}`; `already` is
+/// the state of a job that had finished.
+const CANCEL_SCHEMA: &str = "blut.cancel-result/v1";
+
+/// One line of `blut logs --json`: a status update the job recorded.
+const PROGRESS_SCHEMA: &str = "blut.progress/v1";
 
 /// What `blut logs` says when it has nothing to print: no trainer progress and
 /// no stage output (`stage`: of the stage `--stage` named). A job whose
@@ -788,9 +805,9 @@ pub(super) async fn run_log(
     }
     let (progress, notes) = commit_attempt_paths(&id, progress);
     if json {
-        // Status stream as JSON lines (one StatusUpdate per line), tail-trimmed
-        // like the rendered view. An update a stage forwarded also names it
-        // (`node_idx`, `stage_name`).
+        // Status stream as JSON lines (one StatusUpdate per line, each under
+        // `blut.progress/v1`), tail-trimmed like the rendered view. An update
+        // a stage forwarded also names it (`node_idx`, `stage_name`).
         let start = if tail == 0 {
             0
         } else {
@@ -799,11 +816,15 @@ pub(super) async fn run_log(
         for p in &progress[start..] {
             let mut line =
                 serde_json::to_value(&p.update).map_err(|e| anyhow!("serialize status: {e}"))?;
-            if let (Some((idx, stage)), Some(object)) = (&p.source, line.as_object_mut()) {
-                object.insert("node_idx".into(), serde_json::json!(idx));
-                object.insert("stage_name".into(), serde_json::json!(stage));
+            if let Some(object) = line.as_object_mut() {
+                if let Some((idx, stage)) = &p.source {
+                    object.insert("node_idx".into(), serde_json::json!(idx));
+                    object.insert("stage_name".into(), serde_json::json!(stage));
+                }
+            } else {
+                line = serde_json::json!({ "update": line });
             }
-            println!("{line}");
+            println!("{}", super::json_out::line(PROGRESS_SCHEMA, &line)?);
         }
         return Ok(());
     }

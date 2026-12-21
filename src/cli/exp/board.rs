@@ -100,7 +100,7 @@ pub(crate) async fn run_board(_reg: &Catalog, args: BoardArgs) -> Result<()> {
             .map_err(|e| anyhow!("exp board: {e}"))?
             .ok_or_else(|| no_such(&format!("experiment '{}'", args.exp)))?;
         if args.json {
-            return crate::cli::emit_json(&board);
+            return crate::cli::json_out::emit_tagged(&board);
         }
         if !args.follow {
             match args.format {
@@ -139,7 +139,7 @@ pub(crate) async fn run_list(_reg: &Catalog, args: ListArgs) -> Result<()> {
     let opts = options(args.tenant.as_deref())?;
     let list = view::list(&sources()?, &opts).map_err(|e| anyhow!("exp list: {e}"))?;
     if args.json {
-        crate::cli::emit_json(&list)
+        crate::cli::json_out::emit_tagged(&list)
     } else {
         print!("{}", render::list_table(&list));
         Ok(())
@@ -180,7 +180,7 @@ pub(crate) async fn run_curves(_reg: &Catalog, args: CurvesArgs) -> Result<()> {
     .map_err(|e| anyhow!("exp curves: {e}"))?
     .ok_or_else(|| no_such(&format!("arm '{}' in experiment '{}'", args.arm, args.exp)))?;
     if args.json {
-        crate::cli::emit_json(&curves)
+        crate::cli::json_out::emit_tagged(&curves)
     } else {
         print!("{}", render::curves_table(&curves));
         Ok(())

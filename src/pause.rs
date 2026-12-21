@@ -673,7 +673,7 @@ pub(crate) async fn hold_while_paused(
 // ── pause_job / unpause_job ─────────────────────────────────────────────
 
 /// What [`pause_job`] did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct PauseReport {
     /// Nodes paused by this call.
     pub(crate) paused: Vec<u32>,
@@ -687,7 +687,7 @@ pub(crate) struct PauseReport {
 }
 
 /// What [`unpause_job`] did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct UnpauseReport {
     /// Nodes unpaused.
     pub(crate) nodes: Vec<u32>,

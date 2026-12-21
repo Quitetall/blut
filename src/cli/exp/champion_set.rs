@@ -25,6 +25,9 @@ struct StartFlags {
     /// Start the drivers and return without following them.
     #[arg(long)]
     no_wait: bool,
+    /// Print the queued trials as JSON and return without following them.
+    #[arg(long)]
+    json: bool,
 }
 
 impl StartFlags {
@@ -36,8 +39,19 @@ impl StartFlags {
         }
     }
 
-    /// Follow the trials when they run detached, on a terminal.
-    async fn follow(self, reg: &Catalog, exp: &str, queued: &[String]) -> Result<()> {
+    /// Print what was queued, then follow the trials when they run
+    /// detached, on a terminal. With `--json`, print the queued trials as
+    /// one object and follow nothing.
+    async fn finish(self, reg: &Catalog, exp: &str, queued: &[String]) -> Result<()> {
+        if self.json {
+            return crate::cli::json_out::emit(
+                "blut.exp-champion-queued/v1",
+                serde_json::json!({ "experiment": exp, "queued": queued }),
+            );
+        }
+        if !queued.is_empty() {
+            println!("queued: {}", queued.join(" "));
+        }
         if !self.foreground
             && !self.no_wait
             && !queued.is_empty()
@@ -119,10 +133,7 @@ pub(crate) async fn run_set(reg: &Catalog, args: SetArgs) -> Result<()> {
             ));
         }
     };
-    if !queued.is_empty() {
-        println!("queued: {}", queued.join(" "));
-    }
-    f.start.follow(reg, &f.exp, &queued).await
+    f.start.finish(reg, &f.exp, &queued).await
 }
 
 /// Arguments of `exp champion rescore`.
@@ -145,8 +156,7 @@ pub(crate) async fn run_rescore(reg: &Catalog, args: RescoreArgs) -> Result<()> 
         args.start.start(),
     ))
     .await?;
-    println!("queued: {}", queued.join(" "));
-    args.start.follow(reg, &args.exp, &queued).await
+    args.start.finish(reg, &args.exp, &queued).await
 }
 
 /// Arguments of `exp champion replicate`.
@@ -173,6 +183,5 @@ pub(crate) async fn run_replicate(reg: &Catalog, args: ReplicateArgs) -> Result<
         args.start.start(),
     ))
     .await?;
-    println!("queued: {}", queued.join(" "));
-    args.start.follow(reg, &args.exp, &queued).await
+    args.start.finish(reg, &args.exp, &queued).await
 }

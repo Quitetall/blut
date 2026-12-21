@@ -317,50 +317,87 @@ fn installed_origin() -> Result<(Origin, Vec<String>)> {
 /// cargo's install ledger records (not necessarily the one running). Exit
 /// status 0 means a verdict was reached, "behind" included; non-zero means no
 /// verdict could be reached or the upgrade failed.
-pub(super) fn run_update(check_only: bool, assume_yes: bool) -> Result<()> {
+pub(super) fn run_update(check_only: bool, assume_yes: bool, json: bool) -> Result<()> {
+    // `--json`: one `blut.update/v1` object on stdout; the prose and the
+    // installer's own output go to stderr.
+    let say = |text: String| {
+        if json {
+            eprintln!("{text}");
+        } else {
+            println!("{text}");
+        }
+    };
+    let report = |body: serde_json::Value| -> Result<()> {
+        if json {
+            super::json_out::emit(UPDATE_SCHEMA, body)?;
+        }
+        Ok(())
+    };
     let (origin, flags) = installed_origin()?;
     match &origin {
         Origin::Path { pkg, dir } => {
-            println!("{pkg} was installed from a local checkout ({dir}).");
-            println!(
+            let argv = path_reinstall_argv(dir, &flags);
+            say(format!(
+                "{pkg} was installed from a local checkout ({dir})."
+            ));
+            say(format!(
                 "The registry cannot speak for it. Update the checkout and reinstall:\n  {}",
-                shell_join(&path_reinstall_argv(dir, &flags))
-            );
-            Ok(())
+                shell_join(&argv)
+            ));
+            report(serde_json::json!({
+                "package": pkg,
+                "source": "path",
+                "verdict": "local_checkout",
+                "command": argv,
+                "updated": false,
+            }))
         }
         Origin::Registry { pkg, version } => {
             let latest = published_version(pkg)?;
+            let base = |verdict: &str, latest: &str| {
+                serde_json::json!({
+                    "package": pkg,
+                    "source": "registry",
+                    "installed": version,
+                    "latest": latest,
+                    "verdict": verdict,
+                    "updated": false,
+                })
+            };
             match verdict(version, &latest)? {
                 Verdict::UpToDate => {
-                    println!("{pkg} {version} is the newest published version.");
-                    Ok(())
+                    say(format!("{pkg} {version} is the newest published version."));
+                    report(base("up_to_date", &latest))
                 }
                 Verdict::Ahead { latest } => {
-                    println!(
+                    say(format!(
                         "{pkg} {version} is installed; the registry's newest is {latest}. \
                          Nothing to update."
-                    );
-                    Ok(())
+                    ));
+                    report(base("ahead", &latest))
                 }
                 Verdict::NewerPrereleaseOnly { latest } => {
-                    println!(
+                    let argv = upgrade_argv(pkg, &latest, &flags);
+                    say(format!(
                         "{pkg} {version} is installed; the registry's newest is the \
                          prerelease {latest}. A stable install is not moved onto a \
                          prerelease; install it explicitly with:\n  {}",
-                        shell_join(&upgrade_argv(pkg, &latest, &flags))
-                    );
-                    Ok(())
+                        shell_join(&argv)
+                    ));
+                    let mut body = base("newer_prerelease_only", &latest);
+                    body["command"] = serde_json::json!(argv);
+                    report(body)
                 }
                 Verdict::Behind { latest } => {
                     let argv = upgrade_argv(pkg, &latest, &flags);
-                    println!("{pkg} {version} is installed; {latest} is published.");
+                    let mut body = base("behind", &latest);
+                    body["command"] = serde_json::json!(argv);
+                    say(format!(
+                        "{pkg} {version} is installed; {latest} is published."
+                    ));
                     use super::shared::{self, Confirm};
                     let apply = !check_only
-                        && match shared::confirm(
-                            assume_yes,
-                            shared::current().json,
-                            shared::interactive(),
-                        ) {
+                        && match shared::confirm(assume_yes, json, shared::interactive()) {
                             Confirm::Apply => true,
                             Confirm::Ask => {
                                 shared::ask(&format!("Run `{}` now?", shell_join(&argv)))?
@@ -368,27 +405,34 @@ pub(super) fn run_update(check_only: bool, assume_yes: bool) -> Result<()> {
                             Confirm::PlanOnly => false,
                         };
                     if !apply {
-                        println!("Update with:\n  {}", shell_join(&argv));
+                        say(format!("Update with:\n  {}", shell_join(&argv)));
                         if !check_only {
-                            println!("Or re-run with --yes to do it now.");
+                            say("Or re-run with --yes to do it now.".to_string());
                         }
-                        return Ok(());
+                        return report(body);
                     }
-                    println!("Running: {}", shell_join(&argv));
-                    let status = Proc::new(&argv[0])
-                        .args(&argv[1..])
-                        .status()
-                        .context("spawn cargo install")?;
+                    say(format!("Running: {}", shell_join(&argv)));
+                    let mut install = Proc::new(&argv[0]);
+                    install.args(&argv[1..]);
+                    if json {
+                        // stdout is the JSON object's.
+                        install.stdout(std::io::stderr());
+                    }
+                    let status = install.status().context("spawn cargo install")?;
                     if !status.success() {
                         return Err(anyhow!("cargo install failed ({status})"));
                     }
-                    println!("{pkg} updated to {latest}.");
-                    Ok(())
+                    say(format!("{pkg} updated to {latest}."));
+                    body["updated"] = true.into();
+                    report(body)
                 }
             }
         }
     }
 }
+
+/// `blut update --json`.
+const UPDATE_SCHEMA: &str = "blut.update/v1";
 
 #[cfg(test)]
 mod update_tests {
@@ -511,11 +555,14 @@ mod update_tests {
         // `Update` sits before the `external_subcommand` catch-all, which would
         // otherwise try to exec a `blut-update` binary from PATH.
         let cli = Cli::try_parse_from(["blut", "update", "--check"]).expect("update parses");
-        assert!(matches!(cli.command, Some(Command::Update { check: true })));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Update { check: true, .. })
+        ));
         let cli = Cli::try_parse_from(["blut", "update", "--yes"]).expect("update --yes parses");
         assert!(matches!(
             cli.command,
-            Some(Command::Update { check: false })
+            Some(Command::Update { check: false, .. })
         ));
         assert!(cli.shared.yes, "the shared --yes");
         let cli = Cli::try_parse_from(["blut", "update", "-y"]).expect("update -y parses");

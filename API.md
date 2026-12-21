@@ -695,9 +695,8 @@ A command's `--json` output is one JSON object, `{"schema":
 fields sit beside it. A new field keeps the version; a field removed, renamed
 or given another type bumps the major. An optional field is absent, not
 `null`, when it has no value, and a reader ignores fields it does not know.
-The commands below print it; outputs that predate
-it (`model list`, `exp ledger`, `lineage`, the `exp` verbs, …) keep their shapes
-until they move to it.
+Every command with `--json` prints it (docs/CLI.md, "Every `--json`
+output", lists them all); the payloads of the main ones are below.
 
 | Command | Schema | Payload |
 |---|---|---|

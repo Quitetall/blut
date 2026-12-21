@@ -150,6 +150,13 @@ def test_arm_new_keeps_preflight_lines(monkeypatch, log):
     assert report["arm"] == "wide"
 
 
+def test_arm_new_keeps_preflight_lines_from_stderr(monkeypatch, log):
+    monkeypatch.setenv("FAKE_BLUT_PREFLIGHT", "stderr")
+    report = exp().arm_new("wide", hypothesis="h")
+    assert report["_preflight_output"] == "preflight of wide: passed\n  Warn: slow"
+    assert report["arm"] == "wide"
+
+
 def test_seeds_refuses_a_bool(log):
     with pytest.raises(TypeError):
         exp().arm_new("wide", hypothesis="h", seeds=True)

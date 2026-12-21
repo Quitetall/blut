@@ -48,8 +48,8 @@ pub(super) enum CatalogExportCommand {
         /// Pretty-print instead of one dense line.
         #[arg(long, default_value_t = false)]
         pretty: bool,
-        /// Accepted for consistency with the other `--json` commands. The
-        /// output is always JSON.
+        /// Print it under its schema, `blut.catalog/v1`. Without it the
+        /// output is the same manifest, without the schema field.
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -305,13 +305,29 @@ pub fn check_registry(reg: &crate::framework::Catalog) -> CheckReport {
     check_catalog(reg)
 }
 
+/// `blut catalog export --json`.
+const CATALOG_SCHEMA: &str = "blut.catalog/v1";
+
 pub(super) fn run_catalog(
     reg: &crate::framework::Catalog,
     cmd: CatalogExportCommand,
 ) -> Result<()> {
     match cmd {
-        CatalogExportCommand::Export { pretty, json: _ } => {
+        CatalogExportCommand::Export { pretty, json } => {
             let manifest = build_manifest(reg);
+            if json {
+                // The same manifest under its schema; without --json the
+                // bytes are those of earlier releases, which a consumer may
+                // checksum.
+                let body = if pretty {
+                    super::json_out::pretty(CATALOG_SCHEMA, &manifest)?
+                } else {
+                    super::json_out::line(CATALOG_SCHEMA, &manifest)?
+                };
+                println!("{body}");
+                super::error_report::note_stdout_json();
+                return Ok(());
+            }
             let body = if pretty {
                 serde_json::to_string_pretty(&manifest)?
             } else {
@@ -323,7 +339,7 @@ pub(super) fn run_catalog(
         CatalogExportCommand::Check { json } => {
             let report = check_catalog(reg);
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                super::json_out::emit("blut.catalog-check/v1", &report)?;
             } else {
                 if let Some(error) = &report.registry_error {
                     println!("error: {error}");

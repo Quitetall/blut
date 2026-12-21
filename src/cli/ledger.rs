@@ -11,6 +11,8 @@
 use anyhow::{Result, anyhow};
 use clap::Subcommand;
 
+use super::json_out;
+
 use crate::run_ledger::{Arm, Record, RunLedger, Tier, Verdict, compare};
 use crate::tenant::Tenant;
 
@@ -44,6 +46,9 @@ pub(super) enum LedgerCommand {
         /// Who is marking it. Defaults to $USER.
         #[arg(long)]
         by: Option<String>,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Collect scratch runs, leaving a tombstone so citations still resolve.
     ///
@@ -52,6 +57,9 @@ pub(super) enum LedgerCommand {
         /// Append the tombstones. Without this, only reports.
         #[arg(long)]
         commit: bool,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Compare two configurations on a metric, and refuse to overclaim.
     ///
@@ -91,6 +99,9 @@ pub(super) enum LedgerCommand {
         /// Only runs of this tenant project may resolve a citation.
         #[arg(long, value_name = "PROJECT", requires = "citations")]
         project: Option<String>,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -159,7 +170,7 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
                         })
                     })
                     .collect();
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                json_out::emit_list("blut.ledger-runs/v1", "runs", &out)?;
             } else if rows.is_empty() {
                 println!("(no runs)");
             } else {
@@ -189,12 +200,20 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
             let read = ledger.read().map_err(|e| anyhow!("{e}"))?;
             let recs: Vec<&Record> = read.records.iter().filter(|r| r.run_uid() == uid).collect();
             if json {
-                println!("{}", serde_json::to_string_pretty(&recs)?);
+                json_out::emit(
+                    "blut.ledger-run/v1",
+                    serde_json::json!({ "run_uid": uid, "records": recs }),
+                )?;
             } else {
                 print!("{}", render_show(&uid, &recs));
             }
         }
-        LedgerCommand::MarkCanonical { uid, reason, by } => {
+        LedgerCommand::MarkCanonical {
+            uid,
+            reason,
+            by,
+            json,
+        } => {
             if reason.trim().is_empty() {
                 return Err(anyhow!("--reason must not be blank"));
             }
@@ -203,9 +222,15 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
                 .or_else(|| std::env::var("USER").ok())
                 .ok_or_else(|| anyhow!("cannot determine promoter; pass --by"))?;
             append_promotion(&ledger, &uid, reason, by)?;
+            if json {
+                return json_out::emit(
+                    "blut.ledger-mark-canonical-result/v1",
+                    serde_json::json!({ "run_uid": uid, "tier": "canonical" }),
+                );
+            }
             println!("marked {uid} canonical");
         }
-        LedgerCommand::Gc { commit } => {
+        LedgerCommand::Gc { commit, json } => {
             let tiers = ledger.tiers().map_err(|e| anyhow!("{e}"))?;
             let read = ledger.read().map_err(|e| anyhow!("{e}"))?;
             // Only Scratch is ever collectable, and a run already tombstoned is
@@ -223,9 +248,21 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
                 })
                 .map(|(uid, _)| uid)
                 .collect();
+            let gc_json = |collected: bool| {
+                json_out::emit(
+                    "blut.ledger-gc-result/v1",
+                    serde_json::json!({ "runs": victims, "collected": collected }),
+                )
+            };
             if victims.is_empty() {
+                if json {
+                    return gc_json(commit);
+                }
                 println!("nothing to collect");
                 return Ok(());
+            }
+            if !commit && json {
+                return gc_json(false);
             }
             if !commit {
                 println!("would collect {} scratch run(s):", victims.len());
@@ -235,7 +272,7 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
                 println!("re-run with --commit to append tombstones");
                 return Ok(());
             }
-            for uid in victims {
+            for uid in victims.iter().copied() {
                 let recipe = read
                     .records
                     .iter()
@@ -247,7 +284,12 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
                     })
                     .unwrap_or_else(|| "unknown".to_string());
                 append_clear(&ledger, uid, recipe)?;
-                println!("collected {uid}");
+                if !json {
+                    println!("collected {uid}");
+                }
+            }
+            if json {
+                return gc_json(true);
             }
         }
         LedgerCommand::Compare {
@@ -271,7 +313,7 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
             if json {
                 // Built with `json!`, not by string formatting: the formatted
                 // version printed `NaN` for an empty arm, which is not JSON.
-                println!("{}", comparison_json(&result));
+                json_out::emit("blut.ledger-compare/v1", comparison_json(&result))?;
             } else {
                 println!("experiment {experiment}  metric {}", result.metric);
                 println!(
@@ -321,7 +363,11 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
                 }
             }
         }
-        LedgerCommand::Verify { citations, project } => {
+        LedgerCommand::Verify {
+            citations,
+            project,
+            json,
+        } => {
             let read = ledger.read().map_err(|e| anyhow!("{e}"))?;
             let mut problems = Vec::new();
             if read.malformed > 0 {
@@ -334,6 +380,21 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
                     &read_citations(path)?,
                     project.as_deref(),
                 ));
+            }
+            if json {
+                json_out::emit(
+                    "blut.ledger-verify/v1",
+                    serde_json::json!({
+                        "ok": problems.is_empty(),
+                        "records": read.records.len(),
+                        "unknown": read.unknown,
+                        "problems": problems,
+                    }),
+                )?;
+                if problems.is_empty() {
+                    return Ok(());
+                }
+                return Err(anyhow!("{} problem(s)", problems.len()));
             }
             if let Some(note) = unknown_note(read.unknown) {
                 println!("{note}");

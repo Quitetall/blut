@@ -115,7 +115,7 @@ pub(crate) async fn run(reg: &Catalog, args: InitArgs) -> Result<()> {
     let args = &*args.flags;
     let report = init(reg, args, &cwd, exp_dir.as_deref(), &ledger)?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report.to_json())?);
+        crate::cli::json_out::emit("blut.exp-init/v1", report.to_json())?;
     } else {
         print!("{}", report.text(&cwd));
     }

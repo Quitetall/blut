@@ -60,7 +60,8 @@ promoted. To bring a good HPO trial into an experiment, use
 
 The commands that list or show state, and the commands that run a job, take
 `--json`. The output is one object whose `schema` key names its shape,
-`blut.<noun>/v<major>`; API.md ("The `--json` envelope") lists them.
+`blut.<noun>/v<major>`; the table below lists them, and API.md ("The
+`--json` envelope") describes the payloads of the main ones.
 
 | You want to… | Use |
 |---|---|
@@ -78,6 +79,92 @@ output refuses `--json` (exit 2). Under `--json` an error is one
 "remedy"?}`, argument errors included; `blut: error: …` goes to stderr either
 way. The exit codes are listed at the end of `blut --help`. The rules behind
 all of this are in [CLI_STANDARD.md](CLI_STANDARD.md).
+
+### Every `--json` output
+
+Every command that prints data takes `--json`, and so does every command that
+changes state and reports what it did (a `*-result` object). Each prints one
+object whose first key is `schema`; `blut logs --json` prints JSON lines, each
+an object with its own `schema`. A run command prints its stages' output, then
+`blut.run-result/v1` as the last line, also when the run fails or is refused.
+A command that fails before it has printed its object prints one
+`blut.error/v1` object instead. A test runs every command below against a
+scratch state and checks this (`src/cli/json_schema_tests.rs`), and it fails
+when a new command is in none of its tables.
+
+| Command | Schema |
+|---|---|
+| `run`, `recipe run`, `recipe declare --run`, `plan run`, `plan resume`, `cookbook run`, `hpo run`, `study run` | `blut.run-result/v1` |
+| `jobs` | `blut.jobs/v1`; with `--id`, `blut.job/v1` |
+| `logs` | JSON lines: `blut.progress/v1` (a trainer's progress update), else `blut.log-line/v1` (a line a stage wrote) |
+| `status` | `blut.status/v1` |
+| `cancel` | `blut.cancel-result/v1` |
+| `pause`, `resume` | `blut.pause-result/v1`, `blut.resume-result/v1` |
+| `recipe list`, `recipe show` | `blut.recipes/v1`, `blut.recipe/v1` |
+| `recipe partition list`, `status`, `define`, `backfill` | `blut.partitions/v1`, `blut.partition-status/v1`, `blut.partition-define-result/v1`, `blut.partition-backfill-result/v1` |
+| `plan check`, `plan inspect`, `plan history` | `blut.plan-check/v1`, `blut.plan-graph/v1`, `blut.plan-history/v1` |
+| `plan publish`, `plan promote`, `plan rollback` | `blut.plan-publish-result/v1`, `blut.plan-promote-result/v1`, `blut.plan-rollback-result/v1` |
+| `exp ledger list`, `show`, `compare`, `verify` | `blut.ledger-runs/v1`, `blut.ledger-run/v1`, `blut.ledger-compare/v1`, `blut.ledger-verify/v1` |
+| `exp ledger mark-canonical`, `gc` | `blut.ledger-mark-canonical-result/v1`, `blut.ledger-gc-result/v1` |
+| `exp init`, `exp list`, `exp board`, `exp curves` | `blut.exp-init/v1`, `blut.exp-list/v1`, `blut.exp-board/v1`, `blut.exp-curves/v1` |
+| `exp arm new`, `exp arm rebase`, `exp arm import` | `blut.arm-new/v1` |
+| `exp arm check` | `blut.arm-resolved/v1` |
+| `exp arm list`, `show`, `diff` | `blut.arm-list/v1`, `blut.arm-show/v1`, `blut.arm-diff/v1` |
+| `exp arm kill`, `park`, `revive` | `blut.arm-state-result/v1` |
+| `exp arm sweep` | `blut.arm-sweep/v1` |
+| `exp submit` | `blut.exp-submit/v1` |
+| `exp approve`, `cancel`, `pause`, `unpause`, `resume` | `blut.exp-approve-result/v1`, `blut.exp-cancel-result/v1`, `blut.exp-pause-result/v1`, `blut.exp-unpause-result/v1`, `blut.exp-resume-result/v1` |
+| `exp trial plan` | `blut.exp-trial-plan/v1` |
+| `exp champion set`, `rescore`, `replicate` | `blut.exp-champion-queued/v1` |
+| `exp champion show` | `blut.exp-champion/v1` |
+| `exp use`, `exp card` | `blut.exp-use/v1`, `blut.model-card/v1` |
+| `exp promote`, `reject`, `rollback` | `blut.exp-promote-result/v1`, `blut.exp-reject-result/v1`, `blut.exp-rollback-result/v1` |
+| `exp verdict` | `blut.exp-verdict/v1`; with `--recompute`, `blut.exp-verdict-recompute/v1` |
+| `exp score`, `exp link`, `exp reconcile` | `blut.exp-score-result/v1`, `blut.exp-link-result/v1`, `blut.exp-reconcile/v1` |
+| `hpo show`, `hpo best` | `blut.hpo-study/v1`, `blut.hpo-best/v1` |
+| `study report` | `blut.study-report/v1` |
+| `cookbook list`, `show`, `check` | `blut.cookbooks/v1`, `blut.cookbook/v1`, `blut.cookbook-check/v1` |
+| `cookbook add`, `update`, `remove` | `blut.cookbook-add-result/v1`, `blut.cookbook-update-result/v1`, `blut.cookbook-remove-result/v1` |
+| `catalog export`, `check`, `errors`, `connectors` | `blut.catalog/v1`, `blut.catalog-check/v1`, `blut.error-domains/v1`, `blut.connectors/v1` |
+| `compare` | `blut.compare/v1`; `--by lineage`, `blut.lineage-diff/v1`; `--by recipe`, `blut.compare-recipe/v1` |
+| `results` | `blut.results/v1`; `--checks`, `blut.results-checks/v1`; `--errors`, `blut.results-errors/v1` |
+| `dag` | `blut.dag/v1` |
+| `lineage show`, `trace`, `graph`, `card` | `blut.lineage/v1`, `blut.lineage-trace/v1`, `blut.lineage-graph/v1`, `blut.model-card/v1` |
+| `lineage resolve`, `freshness`, `reindex` | `blut.lineage-resolve/v1`, `blut.lineage-freshness/v1`, `blut.lineage-reindex-result/v1` |
+| `model list`, `show`, `resolve`, `history` | `blut.models/v1`, `blut.model/v1`, `blut.model-resolve/v1`, `blut.model-history/v1` |
+| `model register`, `promote`, `rollback` | `blut.model-register-result/v1`, `blut.model-promote-result/v1`, `blut.model-rollback-result/v1` |
+| `artifact ls`, `artifact inspect` | `blut.artifacts/v1`, `blut.artifact/v1` |
+| `dataset ingest list`, `show`, `add`, `rm` | `blut.datasets/v1`, `blut.dataset/v1`, `blut.dataset-add-result/v1`, `blut.dataset-rm-result/v1` |
+| `dataset pin`, `resolve`, `licences` | `blut.dataset-pin-result/v1`, `blut.dataset-binding/v1`, `blut.dataset-licences/v1` |
+| `dataset catalog rebuild`, `search`, `show`, `tag` | `blut.catalog-rebuild-result/v1`, `blut.catalog-search/v1`, `blut.catalog-entry/v1`, `blut.catalog-tag-result/v1` |
+| `queue status`, `estimate`, `history`, `simulate` | `blut.queue/v1`, `blut.queue-estimate/v1`, `blut.queue-history/v1`, `blut.queue-sim/v1` |
+| `queue pools`, `hosts`, `rules` | `blut.queue-pools/v1`, `blut.queue-hosts/v1`, `blut.queue-rules/v1`; `rules --explain` or `--eval`, `blut.queue-rules-check/v1` |
+| `queue gc`, `recover`, `tick`, `prune-jobs` | `blut.queue-gc-result/v1`, `blut.queue-recover/v1`, `blut.queue-tick/v1`, `blut.queue-prune-jobs/v1` |
+| `queue install-recovery` | `blut.queue-install-recovery-result/v1` |
+| `queue footprint list`, `forget` | `blut.footprints/v1`, `blut.footprint-forget-result/v1` |
+| `node show`, `node calibrate` | `blut.node/v1` |
+| `cluster status`, `cluster leave` (`p2p` builds) | `blut.cluster-status/v1`, `blut.cluster-leave-result/v1` |
+| `p2p keys generate`, `p2p keys show`, `p2p peers list` (`p2p` builds) | `blut.peer-key/v1`, `blut.peers/v1` |
+| `host show` | `blut.host/v1` |
+| `host setup` | `blut.host-setup-plan/v1`; `--apply`, `blut.host-setup-apply/v1`; `--undo`, `blut.host-setup-undo/v1` |
+| `host presence show`, `set`, `clear` | `blut.presence-show/v1`, `blut.presence-set-result/v1`, `blut.presence-clear-result/v1` |
+| `schedule list`, `install`, `uninstall` | `blut.schedules/v1`, `blut.schedule-install-result/v1`, `blut.schedule-uninstall-result/v1` |
+| `schedule policy show`, `enable`, `disable` | `blut.policy/v1`, `blut.policy-result/v1` |
+| `schedule sensor list`, `eval`, `schedule sla check` | `blut.sensors/v1`, `blut.sensor-eval/v1`, `blut.sla-check/v1` |
+| `init`, `doctor`, `update` | `blut.init/v1`, `blut.doctor/v1`, `blut.update/v1` |
+| `config path`, `config show` | `blut.config-path/v1`, `blut.config/v1` |
+| `cache show`, `stats`, `prune` | `blut.cache/v1`, `blut.cache-stats/v1`, `blut.cache-prune-result/v1` |
+| any command, on an error | `blut.error/v1` |
+
+Commands without `--json`, which refuse it: `tui`, `queue view` and `exp
+watch` (views for a terminal; `queue status --json` and `exp board --json`
+print their data), `exp try` (it runs `arm new`, `submit` and `watch`, which
+each take `--json`), `exp trial run` (it drives one trial for the unit that
+runs it), `queue trace export` (it writes a trace file, JSON lines of
+`blut.trace/v1`), `schedule daemon`, `cluster join`, `p2p serve`, `p2p
+connect`, `p2p node` and `cloud worker` (they serve until stopped), `p2p peers
+trust`, `p2p peers remove`, `cloud smoke`, `cloud queue`, `completions` and
+`man`.
 
 ## Setting up and checking an install
 

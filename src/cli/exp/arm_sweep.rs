@@ -53,6 +53,17 @@ deferred_args! {
     ImportArgs => ImportFlags, "import";
 }
 
+/// The commands of `exp arm sweep` and `exp arm import`, as they parse when
+/// they run, for tests that walk every command.
+#[cfg(test)]
+pub(super) fn deferred_commands() -> Vec<clap::Command> {
+    use clap::Args as _;
+    vec![
+        SweepFlags::augment_args(clap::Command::new("sweep")),
+        ImportFlags::augment_args(clap::Command::new("import")),
+    ]
+}
+
 /// Parse `raw` as the flags of `blut exp arm <verb>`. Help is printed and
 /// gives `None`; any other clap error is a usage error (exit 2).
 fn parse_flags<T: clap::Args + clap::FromArgMatches>(
@@ -257,11 +268,7 @@ pub(crate) async fn run_sweep(reg: &Catalog, args: SweepArgs) -> Result<()> {
     }
     let written = !flags.dry_run;
     if flags.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&sweep.report(&ctx.dir, written))?
-        );
-        return Ok(());
+        return crate::cli::json_out::emit_tagged(&sweep.report(&ctx.dir, written));
     }
     for warning in &sweep.warnings {
         eprintln!("warning: {warning}");
@@ -397,11 +404,7 @@ pub(crate) async fn run_import(reg: &Catalog, args: ImportArgs) -> Result<()> {
         arms::write(&draft)?;
     }
     if flags.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&draft.report(&ctx.dir, !flags.dry_run))?
-        );
-        return Ok(());
+        return crate::cli::json_out::emit_tagged(&draft.report(&ctx.dir, !flags.dry_run));
     }
     for warning in &draft.resolved.warnings {
         eprintln!("warning: {warning}");

@@ -9,8 +9,8 @@
 //! - `--stage` picks stages by node index, `<idx>-<stage>`, stage name, the
 //!   node's label or its node id (from the job's `plan.json`).
 //! - `--tail N` keeps each log's last N lines.
-//! - `--json` prints one object per line:
-//!   `{"node_idx", "stage", "attempt", "stream", "line"}`.
+//! - `--json` prints one object per line (JSON Lines):
+//!   `{"schema": "blut.log-line/v1", "node_idx", "stage", "attempt", "stream", "line"}`.
 //! - `--follow` prints what the logs gain until the job ends.
 
 use std::collections::BTreeMap;
@@ -200,6 +200,9 @@ fn tail_lines(bytes: &[u8], tail: usize) -> &[u8] {
     bytes
 }
 
+/// The schema of one `blut logs --stage --json` line.
+pub(super) const LOG_LINE_SCHEMA: &str = "blut.log-line/v1";
+
 /// `--json`: one object per line of `bytes`, from `log`.
 fn json_lines(log: &StageLog, bytes: &[u8], out: &mut Vec<u8>) {
     let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
@@ -209,6 +212,7 @@ fn json_lines(log: &StageLog, bytes: &[u8], out: &mut Vec<u8>) {
     for line in body.split(|b| *b == b'\n') {
         let line = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line));
         let object = serde_json::json!({
+            "schema": LOG_LINE_SCHEMA,
             "node_idx": log.node_idx,
             "stage": log.stage,
             "attempt": log.attempt,
@@ -487,9 +491,9 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                serde_json::json!({"node_idx": 0, "stage": "command", "attempt": 1, "stream": "stdout", "line": "hi"}),
-                serde_json::json!({"node_idx": 0, "stage": "command", "attempt": 1, "stream": "stdout", "line": "there"}),
-                serde_json::json!({"node_idx": 0, "stage": "command", "attempt": 1, "stream": "stderr", "line": "oops"}),
+                serde_json::json!({"schema": "blut.log-line/v1", "node_idx": 0, "stage": "command", "attempt": 1, "stream": "stdout", "line": "hi"}),
+                serde_json::json!({"schema": "blut.log-line/v1", "node_idx": 0, "stage": "command", "attempt": 1, "stream": "stdout", "line": "there"}),
+                serde_json::json!({"schema": "blut.log-line/v1", "node_idx": 0, "stage": "command", "attempt": 1, "stream": "stderr", "line": "oops"}),
             ]
         );
     }

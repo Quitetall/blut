@@ -33,7 +33,15 @@ pub(crate) enum PresenceCommand {
     /// Override presence for a while.
     Set(SetArgs),
     /// Drop the override.
-    Clear,
+    Clear(ClearArgs),
+}
+
+/// Arguments of `blut host presence clear`.
+#[derive(clap::Args, Debug)]
+pub(crate) struct ClearArgs {
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 /// Arguments of `blut host presence show`.
@@ -62,6 +70,9 @@ pub(crate) struct SetArgs {
     /// Why, for the record.
     #[arg(long)]
     reason: Option<String>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 pub(crate) async fn run(
@@ -71,7 +82,7 @@ pub(crate) async fn run(
     match cmd {
         PresenceCommand::Show(args) => show(args).await,
         PresenceCommand::Set(args) => set(args),
-        PresenceCommand::Clear => clear(),
+        PresenceCommand::Clear(args) => clear(args),
     }
 }
 
@@ -85,14 +96,14 @@ fn config_name(source: Option<&Path>) -> String {
 
 // ── show ────────────────────────────────────────────────────────────────
 
+/// `blut host presence show --json`.
+const PRESENCE_SHOW_SCHEMA: &str = "blut.presence-show/v1";
+
 async fn show(args: ShowArgs) -> anyhow::Result<()> {
     let cfg = crate::config::broker::load()?;
     if !cfg.presence.is_enabled() {
         if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({ "configured": false }))?
-            );
+            crate::cli::json_out::emit(PRESENCE_SHOW_SCHEMA, json!({ "configured": false }))?;
         } else {
             println!(
                 "presence is off: no [presence] in {}",
@@ -129,10 +140,7 @@ async fn show(args: ShowArgs) -> anyhow::Result<()> {
         now,
     };
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report.json(args.explain))?
-        );
+        crate::cli::json_out::emit(PRESENCE_SHOW_SCHEMA, report.json(args.explain))?;
     } else {
         print!("{}", report.text(args.explain));
     }
@@ -377,6 +385,16 @@ fn set(args: SetArgs) -> anyhow::Result<()> {
     let now = presence::now_unix_ms();
     let ov = PresenceOverride::new(state, now, for_ms, who(), args.reason);
     presence::store_override(&dir, &ov)?;
+    if args.json {
+        return crate::cli::json_out::emit(
+            "blut.presence-set-result/v1",
+            json!({
+                "state": state,
+                "since_unix_ms": now,
+                "until_unix_ms": ov.until_unix_ms,
+            }),
+        );
+    }
     println!(
         "presence: {state} for {} (until unix ms {}); `blut host presence clear` ends it",
         crate::human_duration::format_secs(for_ms / 1000),
@@ -385,9 +403,16 @@ fn set(args: SetArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn clear() -> anyhow::Result<()> {
+fn clear(args: ClearArgs) -> anyhow::Result<()> {
     let dir = crate::paths::locate_admission_state_dir()?;
-    if presence::clear_override(&dir)? {
+    let cleared = presence::clear_override(&dir)?;
+    if args.json {
+        return crate::cli::json_out::emit(
+            "blut.presence-clear-result/v1",
+            json!({ "cleared": cleared }),
+        );
+    }
+    if cleared {
         println!("presence override cleared");
     } else {
         println!("no presence override");

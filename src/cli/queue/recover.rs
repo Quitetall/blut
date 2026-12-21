@@ -22,7 +22,11 @@ pub(crate) struct RecoverArgs {
 
 /// Arguments of `blut queue install-recovery`.
 #[derive(clap::Args, Debug)]
-pub(crate) struct InstallRecoveryArgs {}
+pub(crate) struct InstallRecoveryArgs {
+    /// Print the unit written as JSON.
+    #[arg(long)]
+    json: bool,
+}
 
 /// Run `blut queue recover`: decide what to do with every job a reboot
 /// interrupted and, unless `--dry-run`, do it. Fails when a job could not be
@@ -33,7 +37,7 @@ pub(crate) async fn run(reg: &crate::framework::Catalog, args: RecoverArgs) -> a
     if args.json {
         let boot = crate::host_identity::boot_id();
         let report = recover::report_json(&plans, boot.as_deref(), args.dry_run);
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::cli::json_out::emit_tagged(&report)?;
     } else {
         print!("{}", recover::report_text(&plans, args.dry_run));
     }
@@ -60,12 +64,18 @@ pub(crate) async fn run(reg: &crate::framework::Catalog, args: RecoverArgs) -> a
 /// enable it. It never enables the unit and never runs `loginctl`.
 pub(crate) async fn install(
     _reg: &crate::framework::Catalog,
-    _args: InstallRecoveryArgs,
+    args: InstallRecoveryArgs,
 ) -> anyhow::Result<()> {
     let binary = std::env::current_exe().context("resolve this binary's path")?;
     let env = recover::state_environment(|name| std::env::var_os(name))?;
     let path = recover::install_recovery_unit(&binary, &env)
         .map_err(|e| anyhow!("queue install-recovery: {e:#}"))?;
+    if args.json {
+        return crate::cli::json_out::emit(
+            "blut.queue-install-recovery-result/v1",
+            serde_json::json!({ "unit": recover::RECOVERY_UNIT, "path": path, "enabled": false }),
+        );
+    }
     println!("wrote {}", path.display());
     println!(
         "enable it:  systemctl --user daemon-reload && systemctl --user enable {}",
