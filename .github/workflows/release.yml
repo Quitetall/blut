@@ -231,7 +231,8 @@ jobs:
           files: dist/*
 
   # ── publish: the crate chain to crates.io, in dependency order ──────
-  # MANUAL + owner-gated. blut-types → blut-notify → blut → blut-dsl, then
+  # MANUAL + owner-gated. blut-types → blut-stats → blut-notify → blut →
+  # blut-dsl, then
   # blut-operator. blut-web is publish=false and ships as a binary above.
   # blut-tui is NOT: it is published (0.2.0-alpha.1 is on crates.io) and ships
   # both ways. It is not in this chain because the chain is the four crates the
@@ -292,6 +293,9 @@ jobs:
           # before blut because the root package declares it as a versioned
           # dev-dependency, which cargo publish resolves against the registry.
           publish blut-types
+          # blut-stats (new in 0.4) depends only on blut-types; blut depends
+          # on it at the exact version, so it must be indexed before blut.
+          publish blut-stats
           publish blut-notify
           publish blut
           publish blut-dsl --manifest-path crates/blut-dsl/Cargo.toml
