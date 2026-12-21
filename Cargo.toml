@@ -72,7 +72,7 @@ futures = "0.3"
 async-trait = "0.1"
 dirs = "5"
 parking_lot = "0.12"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "string"] }
 # `blut completions` and `blut man`.
 clap_complete = "4"
 clap_mangen = "0.3"
