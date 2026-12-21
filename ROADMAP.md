@@ -525,6 +525,34 @@ What is still 0.5 is evidence and two features the 0.4 packages left out
 - **Gossip of adverts.** Adverts are not gossiped or cached, so `blut cluster status` shows only nodes the seed is connected to. Status: planned.
 - **Key rotation detected automatically.** Rebinding a node after a key rotation needs the owner to remove or lower the old peer. Status: planned.
 
+## Semantic graphs on the executor (0.5)
+
+`crates/blut-semantic` already turns an authorized `blut-graph-core` plan into
+a `CompiledPlan`. It refuses whatever the executor cannot honour (wrong realm,
+a retry or memory mismatch, transactional effects, explicit gaps, session
+state), but nothing calls it yet.
+
+- **One total mapping of semantics.** A tested projection in `blut-semantic`
+  from graph-core's `Determinism`, `Effect` and `Partiality` onto
+  `blut_types::semantics`:
+  - `BitExact`, `NumericallyEquivalent` and `Seeded` map to `Deterministic`;
+  - `ExplicitGaps` maps to `Partial`;
+  - `Transactional` stays refused.
+
+  The match is exhaustive, so a new graph-core variant fails to compile until
+  it is mapped. Status: planned.
+- **Grow `blut_types::semantics` only where the executor would act on the
+  difference.** `Seeded` is the candidate: a seeded step could be cached with
+  its seed in the key. Status: planned.
+- **A launch path.** A semantic plan runs through the executor from a cookbook
+  or `plan run`, with an end-to-end test. Status: planned, when a LamQuant
+  graph needs to run under BLUT.
+
+`blut_types::semantics` stays the engine's own contract. It is not replaced by
+graph-core's types: the engine and the wasm32 keystone do not depend on
+graph-core, and the dependency arrow keeps pointing from `blut-semantic`
+inward.
+
 ## The GUI (0.5)
 
 A visual plan editor in the `blut-web` sidecar, built on the read-only
