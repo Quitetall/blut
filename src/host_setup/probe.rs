@@ -1046,6 +1046,23 @@ fn and_list(items: &[String]) -> String {
     }
 }
 
+/// What `blut doctor` asks of the user manager: whether it answers at all
+/// (`Err` with why not), and the findings about the standard slices and
+/// every `[queue.slices]` target. Reads only, as [`collect`] does.
+pub(crate) async fn slice_check() -> Result<Vec<Finding>, String> {
+    systemctl_show(true, &["Version"], &[]).await?;
+    let broker_config = ConfigView::load();
+    let slices = read_slices(&broker_config).await;
+    let probe = HostProbe {
+        broker_config,
+        slices,
+        ..HostProbe::default()
+    };
+    let mut out = Vec::new();
+    slice_findings(&probe, &mut out);
+    Ok(out)
+}
+
 /// Everything `probe` shows, in a fixed order: the config, systemd, the
 /// slices, memory protection, OOM, IO, transient units, deciders, binaries.
 pub(crate) fn findings(probe: &HostProbe) -> Vec<Finding> {

@@ -25,9 +25,9 @@
 /// tree's CURRENT short HEAD, and the stamped source dir. Present only when
 /// there IS a trustworthy mismatch.
 pub(super) struct StaleInfo {
-    built: String,
-    live: String,
-    src: String,
+    pub(super) built: String,
+    pub(super) live: String,
+    pub(super) src: String,
 }
 
 /// Probe whether the running binary is stale (built from a different commit
