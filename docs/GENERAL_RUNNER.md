@@ -217,6 +217,12 @@ command's own code); 2 usage or spec error; 75 a node was not admitted within
 `plan run`: 75 when a node is not admitted within `--wait`; otherwise as
 before.
 
+On the host queue, a local launch is also held, before any node, while the
+box's free RAM is below the 6 GiB floor plus the plan's footprint (at least
+1 GiB): the hold is `free_ram`, probed every 5 seconds, for at most `--wait`
+(exit 75 when it ends; each node's own wait starts afterwards). A footprint
+larger than the box less the floor is refused at once.
+
 Library callers read the code from the error: `blut::cli::run_from` never
 exits the process, and `blut::cli::exit_code_of(&err)` gives the code.
 

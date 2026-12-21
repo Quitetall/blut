@@ -1987,6 +1987,7 @@ pub(super) async fn launch_compiled_plan(
     experiment: Option<String>,
     launch: super::launch_options::LaunchOptions,
 ) -> Result<String> {
+    wait_for_launch_ram(name, &plan, launch_target, &launch).await?;
     let tenant_admission = std::sync::Arc::new(
         crate::broker::tenant_quota::TenantAdmission::prepare(tenant.clone())
             .map_err(|error| anyhow!("tenant admission: {error}"))?,
@@ -2009,6 +2010,52 @@ pub(super) async fn launch_compiled_plan(
     )?
     .execute()
     .await
+}
+
+/// On the host queue, hold a local launch while the box's free RAM is too low
+/// for the launch-wide gates, within the launch's `--wait`, and fail it as not
+/// admitted (exit 75) when the wait ends. Those gates refuse at once and stay
+/// as they are: this only keeps a momentary shortage from reaching them. They
+/// probe again afterwards, so a shortage that returns in between still
+/// refuses, as before.
+///
+/// Without the host queue the launch keeps the old contract (no `--wait`; a
+/// refusal is final), and a launch that does not run here is not this box's
+/// to hold.
+async fn wait_for_launch_ram(
+    name: &str,
+    plan: &crate::framework::plan::CompiledPlan,
+    launch_target: crate::config::launcher::LaunchTarget,
+    launch: &super::launch_options::LaunchOptions,
+) -> Result<()> {
+    if !launch.gpu_via_ledger || launch_target != crate::config::launcher::LaunchTarget::Local {
+        return Ok(());
+    }
+    let declared = plan.max_declared_envelope();
+    let warm = warm_context(plan.exec_view().recipe_args);
+    let need_gib = footprint_or_floor(
+        plan_footprint_declared(declared.as_ref(), name, None, warm),
+        name,
+    )?
+    .ram_bytes as f64
+        / crate::broker::GIB as f64;
+    crate::broker::tenant_quota::wait_for_live_headroom(
+        need_gib,
+        crate::broker::admission::DEFAULT_FLOOR_GIB,
+        launch.admission_wait(),
+        std::time::Duration::from_secs(5),
+        crate::broker::tenant_quota::launch_snapshot,
+    )
+    .await
+    .map_err(|held| {
+        let (waited, hold) = *held;
+        anyhow::Error::new(crate::framework::PlanError::NotAdmitted {
+            node_idx: 0,
+            stage: "launch.ram".to_string(),
+            waited,
+            holds: vec![hold],
+        })
+    })
 }
 
 /// Launch one job of a trial and wait for it. Returns its job id.

@@ -10,7 +10,15 @@ depend on this crate.
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+- **A launch on the host queue waits for free RAM instead of failing.**
+  `blut run`, `plan run` and trials on a host with `broker.toml` refused a job
+  with exit 1 ("effective RAM ceiling 0.000 GiB ... below the executor's 1 GiB
+  accounting quantum") whenever the box's free RAM was momentarily below the
+  6 GiB floor plus the plan's footprint, though the launch had asked to wait
+  (`--wait`). It now holds on `free_ram` within `--wait`, probing every 5
+  seconds, and exits 75 when the wait ends. A footprint the box can never fit
+  is still refused at once. Found by the recorded trace13 bakeoff (p11 to p13).
 
 ## [0.4.0-alpha.1] — 2026-12-21
 
