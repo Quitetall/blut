@@ -49,6 +49,9 @@ pub(super) enum StudyCommand {
         /// Launcher for trial execution (mirrors `blut hpo run`).
         #[arg(long, default_value = "local")]
         launcher: String,
+        /// Print the study's report as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Rebuild `pareto.json` from a finished study without running it again.
     ///
@@ -118,6 +121,7 @@ pub(super) async fn run_study(reg: &crate::framework::Catalog, cmd: StudyCommand
             max_trials,
             tenant,
             launcher,
+            json,
         } => {
             let spec_path = spec;
             let spec = load_spec(&spec_path)?;
@@ -187,6 +191,7 @@ pub(super) async fn run_study(reg: &crate::framework::Catalog, cmd: StudyCommand
                 sync_io: false,
                 tenant,
                 experiment: None,
+                json: false,
             };
 
             let outcome = super::hpo::run_hpo(reg, hpo_cmd).await;
@@ -194,7 +199,7 @@ pub(super) async fn run_study(reg: &crate::framework::Catalog, cmd: StudyCommand
             let job_id = outcome?.ok_or_else(|| anyhow!("study run produced no job id"))?;
 
             let (_, manifest) = super::hpo::resolve_hpo_job(Some(job_id.clone()))?;
-            emit_report(&spec, &job_id, &manifest, false)
+            emit_report(&spec, &job_id, &manifest, json)
         }
     }
 }

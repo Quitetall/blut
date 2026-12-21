@@ -14,7 +14,7 @@ use anyhow::{Result, anyhow};
 use blut_types::experiment::ExpRecord;
 use serde::Serialize;
 
-use super::{ModelCommand, emit_json, now_unix};
+use super::{ModelCommand, now_unix};
 use crate::exp::aliases::{self, ModelStatus};
 use crate::exp::ledger::{ExpLedger, ExpLedgerRead};
 use crate::model_registry::{self as mr, AliasClass, ModelOrigin, MoveRecord};
@@ -34,10 +34,17 @@ pub(super) async fn run_model_cmd(cmd: ModelCommand) -> Result<()> {
             name,
             tenant,
             source,
+            json,
         } => {
             let conn = mr::open().map_err(|e| anyhow!("{e}"))?;
             mr::register(&conn, &hash, &name, &tenant, source.as_deref(), now_unix())
                 .map_err(|e| anyhow!("{e}"))?;
+            if json {
+                return super::json_out::emit(
+                    "blut.model-register-result/v1",
+                    serde_json::json!({ "hash": hash, "name": name, "tenant": tenant }),
+                );
+            }
             println!("registered {hash} as model '{name}'  (tenant={tenant})");
             Ok(())
         }
@@ -48,6 +55,7 @@ pub(super) async fn run_model_cmd(cmd: ModelCommand) -> Result<()> {
             change_id,
             gate_cmd,
             gate_timeout,
+            json,
         } => {
             let (name, alias) = parse(&pointer)?;
             // Governed-alias set: `$BLUT_MODEL_GOVERNED_ALIASES` can only add
@@ -96,14 +104,38 @@ pub(super) async fn run_model_cmd(cmd: ModelCommand) -> Result<()> {
                 now_unix(),
             )
             .map_err(|e| anyhow!("{e}"))?;
+            if json {
+                return super::json_out::emit(
+                    "blut.model-promote-result/v1",
+                    serde_json::json!({
+                        "pointer": format!("model://{name}@{alias}"),
+                        "hash": hash,
+                        "tenant": tenant,
+                    }),
+                );
+            }
             println!("promoted {hash} → model://{name}@{alias}");
             Ok(())
         }
-        ModelCommand::Rollback { pointer, tenant } => {
+        ModelCommand::Rollback {
+            pointer,
+            tenant,
+            json,
+        } => {
             let (name, alias) = parse(&pointer)?;
             let mut conn = mr::open().map_err(|e| anyhow!("{e}"))?;
             let prev = mr::rollback(&mut conn, &tenant, &name, &alias, now_unix())
                 .map_err(|e| anyhow!("{e}"))?;
+            if json {
+                return super::json_out::emit(
+                    "blut.model-rollback-result/v1",
+                    serde_json::json!({
+                        "pointer": format!("model://{name}@{alias}"),
+                        "hash": prev,
+                        "tenant": tenant,
+                    }),
+                );
+            }
             println!("rolled back model://{name}@{alias} → {prev}");
             Ok(())
         }
@@ -156,7 +188,7 @@ pub(super) async fn run_model_cmd(cmd: ModelCommand) -> Result<()> {
                 experiment.as_deref(),
             )?;
             if json {
-                return emit_json(&ListOut { pointers: rows });
+                return super::json_out::emit("blut.models/v1", ListOut { pointers: rows });
             }
             if rows.is_empty() {
                 println!("no model pointers");
@@ -182,7 +214,7 @@ pub(super) async fn run_model_cmd(cmd: ModelCommand) -> Result<()> {
             };
             let shown = show(&conn, &read_ledger()?, &lineage_db_path()?, &hash)?;
             if json {
-                return emit_json(&shown);
+                return super::json_out::emit("blut.model/v1", &shown);
             }
             for line in show_lines(&shown) {
                 println!("{line}");
@@ -278,14 +310,17 @@ fn resolved(
         );
     }
     if json {
-        return emit_json(&ResolveOut {
-            tenant,
-            name,
-            alias,
-            model_hash: hash,
-            class,
-            status: status.to_string(),
-        });
+        return super::json_out::emit(
+            "blut.model-resolve/v1",
+            ResolveOut {
+                tenant,
+                name,
+                alias,
+                model_hash: hash,
+                class,
+                status: status.to_string(),
+            },
+        );
     }
     println!("{hash}");
     Ok(())
@@ -320,12 +355,15 @@ struct HistoryMove {
 
 fn history_json(conn: &rusqlite::Connection, tenant: &str, name: &str, alias: &str) -> Result<()> {
     let records = mr::history_records(conn, tenant, name, alias).map_err(|e| anyhow!("{e}"))?;
-    emit_json(&HistoryOut {
-        tenant,
-        name,
-        alias,
-        moves: history_moves_json(records),
-    })
+    super::json_out::emit(
+        "blut.model-history/v1",
+        HistoryOut {
+            tenant,
+            name,
+            alias,
+            moves: history_moves_json(records),
+        },
+    )
 }
 
 fn history_moves_json(records: Vec<MoveRecord>) -> Vec<HistoryMove> {

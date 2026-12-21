@@ -60,7 +60,11 @@ pub(crate) struct JoinArgs {
 
 /// Arguments of `blut cluster leave`.
 #[derive(clap::Args, Debug)]
-pub(crate) struct LeaveArgs {}
+pub(crate) struct LeaveArgs {
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+}
 
 /// `blut cluster` subcommands.
 #[derive(clap::Subcommand, Debug)]
@@ -366,9 +370,15 @@ async fn run_worker(
 }
 
 /// Run `blut cluster leave`.
-pub(crate) async fn leave(_args: LeaveArgs) -> anyhow::Result<()> {
+/// `blut cluster leave --json`.
+const LEAVE_SCHEMA: &str = "blut.cluster-leave-result/v1";
+
+pub(crate) async fn leave(args: LeaveArgs) -> anyhow::Result<()> {
     let data_dir = data_dir()?;
     let Some(m) = cluster::read_membership(&data_dir).map_err(|e| anyhow!("{e}"))? else {
+        if args.json {
+            return super::json_out::emit(LEAVE_SCHEMA, serde_json::json!({ "left": false }));
+        }
         println!("this machine is not in a cluster");
         return Ok(());
     };
@@ -392,6 +402,12 @@ pub(crate) async fn leave(_args: LeaveArgs) -> anyhow::Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(anyhow!("remove {}: {e}", path.display())),
         }
+    }
+    if args.json {
+        return super::json_out::emit(
+            LEAVE_SCHEMA,
+            serde_json::json!({ "left": true, "seed": m.seed, "seed_peer_id": m.seed_peer_id }),
+        );
     }
     println!(
         "left the cluster of {} ({})",

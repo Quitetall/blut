@@ -107,7 +107,7 @@ pub(crate) async fn run(reg: &Catalog, args: TrialPlanArgs) -> Result<()> {
     };
     if args.json {
         out["plan"] = serde_json::to_value(&view)?;
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        crate::cli::json_out::emit("blut.exp-trial-plan/v1", &out)?;
     } else {
         print_text(&out, &view);
     }

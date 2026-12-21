@@ -26,6 +26,9 @@ pub(super) enum PartitionCommand {
         /// Finite inclusive range required when `--spec` contains `time`.
         #[arg(long, value_name = "START:END", requires = "spec")]
         partitions: Option<String>,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// List the declared partition sets.
     List {
@@ -78,8 +81,14 @@ pub(super) enum PartitionCommand {
         /// Force the admitted inline I/O profile for reproducibility/debugging.
         #[arg(long, default_value_t = false)]
         sync_io: bool,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
+
+/// `recipe partition backfill --json`: how many cells materialized and failed.
+const BACKFILL_SCHEMA: &str = "blut.partition-backfill-result/v1";
 
 /// Refuse a partition axis that is not one of the recipe's args, when the
 /// recipe's schema lists every arg it accepts.
@@ -288,6 +297,7 @@ pub(super) async fn run_partition(
             dim,
             spec,
             partitions,
+            json,
         } => {
             let Some(def) = reg.find(&recipe) else {
                 return Err(anyhow!(
@@ -334,6 +344,17 @@ pub(super) async fn run_partition(
                 );
             }
             let path = set.save().map_err(|e| anyhow!("{e}"))?;
+            if json {
+                return super::json_out::emit(
+                    "blut.partition-define-result/v1",
+                    serde_json::json!({
+                        "recipe": set.recipe,
+                        "name": set.name,
+                        "cells": cells,
+                        "path": path,
+                    }),
+                );
+            }
             println!(
                 "defined partition '{}/{}' — {cells} cells → {}",
                 set.recipe,
@@ -398,18 +419,17 @@ pub(super) async fn run_partition(
                         })
                     })
                     .collect();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                return super::json_out::emit(
+                    "blut.partition-status/v1",
+                    serde_json::json!({
                         "recipe": recipe,
                         "partition_set": name,
                         "tenant": tenant.to_string(),
                         "materialized": n_done,
                         "total": cells.len(),
                         "cells": rows,
-                    }))?
+                    }),
                 );
-                return Ok(());
             }
             println!("{recipe}/{name} — {n_done}/{} materialized", cells.len());
             for c in &cells {
@@ -427,6 +447,7 @@ pub(super) async fn run_partition(
             launcher,
             tenant,
             sync_io,
+            json,
         } => {
             let set = PartitionSet::load(&recipe, &name).map_err(|e| anyhow!("{e}"))?;
             let base: serde_json::Value = serde_json::from_str(&args)
@@ -488,6 +509,14 @@ pub(super) async fn run_partition(
                 ));
             }
             if targets.is_empty() {
+                if json {
+                    return super::json_out::emit(
+                        BACKFILL_SCHEMA,
+                        serde_json::json!({
+                            "recipe": recipe, "name": name, "materialized": 0, "failed": 0,
+                        }),
+                    );
+                }
                 println!("{recipe}/{name}: nothing selected for backfill");
                 return Ok(());
             }
@@ -676,6 +705,14 @@ pub(super) async fn run_partition(
             let ok: usize = totals.iter().map(|(o, _)| o).sum();
             let failed: usize = totals.iter().map(|(_, f)| f).sum();
             eprintln!("backfill done — {ok} materialized, {failed} failed");
+            if json {
+                super::json_out::emit(
+                    BACKFILL_SCHEMA,
+                    serde_json::json!({
+                        "recipe": recipe, "name": name, "materialized": ok, "failed": failed,
+                    }),
+                )?;
+            }
             if failed > 0 {
                 return Err(anyhow!(
                     "{failed} cell(s) failed (re-run `partition backfill` to retry only those)"
@@ -1301,6 +1338,7 @@ mod cell_override_and_truncate_tests {
                 launcher: "local".into(),
                 tenant: "default".into(),
                 sync_io: true,
+                json: false,
             },
         )
         .await
@@ -1382,6 +1420,7 @@ mod cell_override_and_truncate_tests {
                 launcher: "local".into(),
                 tenant: "default".into(),
                 sync_io: false,
+                json: false,
             },
         )
         .await
@@ -1426,6 +1465,7 @@ mod cell_override_and_truncate_tests {
                 launcher: "local".into(),
                 tenant: "default".into(),
                 sync_io: false,
+                json: false,
             },
         )
         .await
@@ -1504,6 +1544,7 @@ mod cell_override_and_truncate_tests {
                 launcher: "local".into(),
                 tenant: "default".into(),
                 sync_io: false,
+                json: false,
             },
         )
         .await
@@ -1563,6 +1604,7 @@ mod cell_override_and_truncate_tests {
                 launcher: "local".into(),
                 tenant: "default".into(),
                 sync_io: false,
+                json: false,
             },
         )
         .await
@@ -1620,6 +1662,7 @@ mod cell_override_and_truncate_tests {
                 launcher: "local".into(),
                 tenant: "default".into(),
                 sync_io: false,
+                json: false,
             },
         )
         .await
@@ -1642,6 +1685,7 @@ mod cell_override_and_truncate_tests {
                 launcher: "local".into(),
                 tenant: "default".into(),
                 sync_io: false,
+                json: false,
             },
         )
         .await
@@ -1669,6 +1713,7 @@ mod cell_override_and_truncate_tests {
                 launcher: "local".into(),
                 tenant: "default".into(),
                 sync_io: false,
+                json: false,
             },
         )
         .await

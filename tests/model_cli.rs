@@ -802,6 +802,7 @@ fn resolving_an_unverified_arm_warns_on_stderr() {
     assert_eq!(
         resolved,
         json!({
+            "schema": "blut.model-resolve/v1",
             "tenant": T,
             "name": MODEL,
             "alias": "arm.wide",

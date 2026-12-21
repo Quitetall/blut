@@ -99,7 +99,7 @@ pub(crate) async fn run(_reg: &Catalog, args: ShowArgs) -> Result<()> {
     let src = Sources::from_env()?;
     let s = shown(&src, tenant, &args.exp).map_err(classified)?;
     if args.json {
-        return crate::cli::emit_json(&s);
+        return crate::cli::json_out::emit("blut.exp-champion/v1", &s);
     }
     println!("champion  model://{}@{CHAMPION_ALIAS}", s.model);
     let Some(state) = &s.champion else {

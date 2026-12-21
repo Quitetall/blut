@@ -123,15 +123,18 @@ fn recompute(src: &Sources, tenant: Option<&str>, args: &VerdictArgs) -> Result<
             notes: &'a [String],
             verdict: serde_json::Value,
         }
-        crate::cli::emit_json(&Out {
-            recorded_verdict_id: &r.recorded.verdict_id,
-            recomputed_verdict_id: crate::exp::ids::verdict_id(&r.verdict),
-            equal: r.equal,
-            algo_changed: r.algo_changed,
-            differences: &r.differences,
-            notes: &r.notes,
-            verdict: with_headline(&r.verdict)?,
-        })?;
+        crate::cli::json_out::emit(
+            "blut.exp-verdict-recompute/v1",
+            Out {
+                recorded_verdict_id: &r.recorded.verdict_id,
+                recomputed_verdict_id: crate::exp::ids::verdict_id(&r.verdict),
+                equal: r.equal,
+                algo_changed: r.algo_changed,
+                differences: &r.differences,
+                notes: &r.notes,
+                verdict: with_headline(&r.verdict)?,
+            },
+        )?;
     } else if args.changed_only {
         for path in &r.differences {
             println!("{path}");
@@ -208,7 +211,7 @@ fn with_headline(v: &ExpVerdict) -> Result<serde_json::Value> {
 
 fn print_verdict(v: &ExpVerdict, args: &VerdictArgs) -> Result<()> {
     if args.json {
-        return crate::cli::emit_json(&with_headline(v)?);
+        return crate::cli::json_out::emit_tagged(&with_headline(v)?);
     }
     print!("{}", if args.md { markdown(v) } else { text(v) });
     Ok(())
@@ -432,12 +435,15 @@ pub(crate) async fn run_score(_reg: &Catalog, args: ScoreArgs) -> Result<()> {
             RecordResult::Existing { .. } => "existing",
             _ => "conflict",
         };
-        return crate::cli::emit_json(&Out {
-            result: kind,
-            scorecard_id: result.scorecard_id(),
-            measured_id: &id,
-            scorecard: &card,
-        });
+        return crate::cli::json_out::emit(
+            "blut.exp-score-result/v1",
+            Out {
+                result: kind,
+                scorecard_id: result.scorecard_id(),
+                measured_id: &id,
+                scorecard: &card,
+            },
+        );
     }
     let what = format!(
         "checkpoint {} on suite {}",

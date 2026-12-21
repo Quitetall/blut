@@ -144,7 +144,7 @@ pub fn pool_usage() -> Result<Vec<PoolUsage>> {
 }
 
 /// One entry `blut queue gc` removed (or would remove).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct GcEntry {
     /// `ticket` or `lease`.
     pub(crate) kind: &'static str,
@@ -154,7 +154,7 @@ pub(crate) struct GcEntry {
 }
 
 /// What `blut queue gc` found.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct GcReport {
     /// Dead entries of this boot, removed unless it was a dry run.
     pub(crate) dead: Vec<GcEntry>,

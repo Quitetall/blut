@@ -35,9 +35,74 @@ impl<'a, T: Serialize> Envelope<'a, T> {
     }
 }
 
-/// Pretty-print `body` under `schema` on stdout.
+/// Pretty-print `body` under `schema` on stdout. This is the only way a
+/// command prints its `--json` object, so none can print one without a
+/// schema. `body` must serialize as a struct or map; a list goes under a
+/// named key ([`emit_list`]).
 pub(crate) fn emit<T: Serialize>(schema: &str, body: T) -> anyhow::Result<()> {
-    super::emit_json(&Envelope::new(schema, body))
+    println!("{}", pretty(schema, body)?);
+    super::error_report::note_stdout_json();
+    Ok(())
+}
+
+/// Pretty-print `value`, a type that carries its own `schema` field, on
+/// stdout, its fields in the type's order. A value without a `blut.` schema
+/// is an error, not output.
+pub(crate) fn emit_tagged<T: Serialize>(value: &T) -> anyhow::Result<()> {
+    let tree =
+        serde_json::to_value(value).map_err(|e| anyhow::anyhow!("serialize --json output: {e}"))?;
+    match tree.get("schema").and_then(serde_json::Value::as_str) {
+        Some(schema) if schema.starts_with("blut.") => {}
+        _ => anyhow::bail!("--json output has no `blut.` schema field"),
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value)
+            .map_err(|e| anyhow::anyhow!("serialize --json output: {e}"))?
+    );
+    super::error_report::note_stdout_json();
+    Ok(())
+}
+
+/// `items` under `key`: `{"schema": .., key: [..]}`, each item's fields in
+/// its type's order.
+pub(crate) fn emit_list<T: Serialize>(schema: &str, key: &str, items: T) -> anyhow::Result<()> {
+    emit(schema, keyed(key, items))
+}
+
+/// `{key: value}`, whose field name is chosen at run time, with `value`'s
+/// fields in its type's order (a `json!` object would sort them).
+pub(crate) fn keyed<'a, T: Serialize + 'a>(key: &'a str, value: T) -> impl Serialize + 'a {
+    Keyed { key, value }
+}
+
+/// One field, `{key: value}`, whose name is chosen at run time.
+struct Keyed<'a, T> {
+    key: &'a str,
+    value: T,
+}
+
+impl<T: Serialize> Serialize for Keyed<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(self.key, &self.value)?;
+        map.end()
+    }
+}
+
+/// The envelope, pretty-printed. Serializing an in-memory value fails only on
+/// pathological data (a non-string map key) or a body that is not an object:
+/// either is an error, not a panic or an empty line.
+pub(crate) fn pretty<T: Serialize>(schema: &str, body: T) -> anyhow::Result<String> {
+    serde_json::to_string_pretty(&Envelope::new(schema, body))
+        .map_err(|e| anyhow::anyhow!("serialize --json output: {e}"))
+}
+
+/// The envelope on one line, for a stream of objects (JSON Lines).
+pub(crate) fn line<T: Serialize>(schema: &str, body: T) -> anyhow::Result<String> {
+    serde_json::to_string(&Envelope::new(schema, body))
+        .map_err(|e| anyhow::anyhow!("serialize --json output: {e}"))
 }
 
 /// `value` without its top-level `null` fields: an optional field is absent

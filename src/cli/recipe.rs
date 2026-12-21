@@ -260,7 +260,7 @@ async fn run_recipe_cmd(
                         "description": installed_about(m.name(), id),
                     })
                 }));
-                emit_json(&arr)?;
+                json_out::emit_list("blut.recipes/v1", "recipes", &arr)?;
                 return Ok(None);
             }
             if sorted.is_empty() && installed.is_empty() {

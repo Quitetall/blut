@@ -80,7 +80,7 @@ pub(crate) async fn run(_reg: &Catalog, args: LinkArgs) -> Result<()> {
     let ledger = ExpLedger::at(ExpLedger::default_path()?);
     let linked = link(&ledger, &args, crate::exp::champion::now_unix())?;
     if args.json {
-        println!("{}", serde_json::to_string(&linked.to_json())?);
+        crate::cli::json_out::emit("blut.exp-link-result/v1", linked.to_json())?;
     } else if linked.appended {
         println!(
             "linked {} to {} run {}",

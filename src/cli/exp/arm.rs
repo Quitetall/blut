@@ -124,6 +124,24 @@ deferred_args! {
     RebaseArgs => RebaseFlags, "rebase";
 }
 
+/// The commands of the verbs whose flags parse only when they run, as
+/// `blut exp arm <verb>` parses them, for tests that walk every command.
+#[cfg(test)]
+pub(super) fn deferred_commands() -> Vec<clap::Command> {
+    use clap::Args as _;
+    vec![
+        NewFlags::augment_args(clap::Command::new("new")),
+        ListFlags::augment_args(clap::Command::new("list")),
+        ShowFlags::augment_args(clap::Command::new("show")),
+        DiffFlags::augment_args(clap::Command::new("diff")),
+        CheckFlags::augment_args(clap::Command::new("check")),
+        KillFlags::augment_args(clap::Command::new("kill")),
+        ParkFlags::augment_args(clap::Command::new("park")),
+        ReviveFlags::augment_args(clap::Command::new("revive")),
+        RebaseFlags::augment_args(clap::Command::new("rebase")),
+    ]
+}
+
 /// Parse `raw` as the flags of `blut exp arm <verb>`. Help is printed and
 /// gives `None`; any other clap error is a usage error (exit 2).
 fn parse_flags<T: clap::Args + clap::FromArgMatches>(
@@ -261,7 +279,16 @@ impl PreflightFlags {
 }
 
 /// Print a preflight's report. `true` when it failed.
-fn print_preflight(record: &PreflightRecord) -> bool {
+/// Print a preflight record: on stdout, or on stderr beside `--json`, whose
+/// object is all of stdout.
+fn print_preflight(record: &PreflightRecord, json: bool) -> bool {
+    let say = |line: String| {
+        if json {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
     let outcome = match &record.outcome {
         PreflightOutcome::Passed => "passed".to_string(),
         PreflightOutcome::Partial { unchecked } => {
@@ -271,14 +298,14 @@ fn print_preflight(record: &PreflightRecord) -> bool {
         PreflightOutcome::Skipped { reason } => format!("skipped: {reason}"),
         _ => "ended".to_string(),
     };
-    println!("preflight of {}: {outcome}", record.arm);
+    say(format!("preflight of {}: {outcome}", record.arm));
     for finding in &record.findings {
         let fix = finding
             .fix
             .as_deref()
             .map(|fix| format!(" ({fix})"))
             .unwrap_or_default();
-        println!("  {:?}: {}{fix}", finding.level, finding.title);
+        say(format!("  {:?}: {}{fix}", finding.level, finding.title));
     }
     matches!(record.outcome, PreflightOutcome::Failed)
 }
@@ -436,10 +463,7 @@ pub(crate) async fn new_with(
         arms::draft_with(reg, ctx, &req, now_unix(), args.dry_run, target_fn).map_err(refused)?;
     if args.dry_run {
         if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&draft.report(&ctx.dir, false))?
-            );
+            crate::cli::json_out::emit_tagged(&draft.report(&ctx.dir, false))?;
         } else {
             print_warnings(&draft.resolved.warnings);
             println!("would write {}:\n{}", draft.file.display(), draft.text);
@@ -452,10 +476,7 @@ pub(crate) async fn new_with(
     }
     let file = arms::write(&draft)?;
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&draft.report(&ctx.dir, true))?
-        );
+        crate::cli::json_out::emit_tagged(&draft.report(&ctx.dir, true))?;
     } else {
         print_warnings(&draft.resolved.warnings);
         println!(
@@ -473,7 +494,7 @@ pub(crate) async fn new_with(
         let record = preflighter
             .preflight(reg, &ctx.spec.name, &args.arm, args.preflight.request())
             .await?;
-        if print_preflight(&record) {
+        if print_preflight(&record, args.json) {
             return Err(anyhow!(
                 "the preflight of arm `{}` failed; its file stays. then: blut exp arm check {} {}",
                 args.arm,
@@ -535,8 +556,7 @@ pub(crate) async fn run_list(_reg: &Catalog, args: ListFlags) -> Result<()> {
         }));
     }
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
-        return Ok(());
+        return crate::cli::json_out::emit_list("blut.arm-list/v1", "arms", &rows);
     }
     if rows.is_empty() {
         println!("experiment {} has no arms yet", ctx.spec.name);
@@ -615,9 +635,9 @@ pub(crate) async fn run_show(reg: &Catalog, args: ShowFlags) -> Result<()> {
     }
     let diff = crate::exp::diff::diff(reg, &ctx, &resolved);
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
+        return crate::cli::json_out::emit(
+            "blut.arm-show/v1",
+            json!({
                 "arm": arm,
                 "state": arms::state_name(&ctx, arm),
                 "file": file,
@@ -627,9 +647,8 @@ pub(crate) async fn run_show(reg: &Catalog, args: ShowFlags) -> Result<()> {
                 "resolved": resolved,
                 "against_champion": diff.against_champion,
                 "notes": notes,
-            }))?
+            }),
         );
-        return Ok(());
     }
     println!(
         "arm {} of {}: {}",
@@ -722,8 +741,7 @@ pub(crate) async fn run_diff(reg: &Catalog, args: DiffFlags) -> Result<()> {
     };
     let diff = crate::exp::diff::diff(reg, &ctx, &resolved);
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&diff)?);
-        return Ok(());
+        return crate::cli::json_out::emit("blut.arm-diff/v1", &diff);
     }
     println!("{} against its parent {}:", diff.arm, diff.parent.reference);
     print!("{}", crate::exp::diff::render_deltas(&diff.deltas));
@@ -796,7 +814,7 @@ pub(crate) async fn check_with(
         .with_resolve_uris(args.resolve);
     let (_, resolved) = arms::resolve_named(reg, ctx, &args.arm, &opts).map_err(refused)?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&resolved)?);
+        crate::cli::json_out::emit_tagged(&resolved)?;
     } else {
         print_warnings(&resolved.warnings);
         println!(
@@ -811,7 +829,7 @@ pub(crate) async fn check_with(
     let record = preflighter
         .preflight(reg, &ctx.spec.name, &args.arm, args.preflight.request())
         .await?;
-    if print_preflight(&record) {
+    if print_preflight(&record, args.json) {
         return Err(anyhow!("the preflight of arm `{}` failed", args.arm));
     }
     Ok(())
@@ -874,7 +892,7 @@ fn set_state(
     let change = arms::set_state(reg, ctx, arm, state, reason, &by, now_unix())
         .map_err(|e| CliExit::wrap(EXIT_USAGE, e))?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&change)?);
+        crate::cli::json_out::emit("blut.arm-state-result/v1", &change)?;
     } else {
         let registered = if change.registered {
             " (registered first)"
@@ -924,10 +942,7 @@ pub(crate) async fn run_rebase(reg: &Catalog, args: RebaseFlags) -> Result<()> {
         true
     };
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&draft.report(&ctx.dir, written))?
-        );
+        crate::cli::json_out::emit_tagged(&draft.report(&ctx.dir, written))?;
     } else {
         print_warnings(&draft.resolved.warnings);
         let verb = if written { "wrote" } else { "would write" };

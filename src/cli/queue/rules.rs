@@ -106,7 +106,7 @@ pub(crate) async fn run(_reg: &crate::framework::Catalog, args: RulesArgs) -> an
         if args.gpu {
             out["gpu"] = serde_json::Value::Bool(true);
         }
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        crate::cli::json_out::emit("blut.queue-rules-check/v1", &out)?;
     } else if args.explain {
         print!("{}", report.render(args.all));
     }
@@ -124,8 +124,7 @@ pub(crate) async fn run(_reg: &crate::framework::Catalog, args: RulesArgs) -> an
 fn print_list(rules: &[Rule], source: Option<&std::path::Path>, json: bool) -> anyhow::Result<()> {
     if json {
         let out = serde_json::json!({ "source": source, "rules": rules });
-        println!("{}", serde_json::to_string_pretty(&out)?);
-        return Ok(());
+        return crate::cli::json_out::emit("blut.queue-rules/v1", &out);
     }
     if rules.is_empty() {
         match source {

@@ -311,7 +311,7 @@ pub(crate) async fn run_use(_reg: &Catalog, args: UseArgs) -> Result<()> {
         return Ok(());
     }
     if args.json {
-        return crate::cli::emit_json(&used);
+        return crate::cli::json_out::emit("blut.exp-use/v1", &used);
     }
     let rows = [
         ("model", Some(used.model_uri.as_str())),
@@ -391,11 +391,14 @@ pub(crate) async fn run_promote(_reg: &Catalog, args: PromoteArgs) -> Result<()>
     .await
     .map_err(classified)?;
     if args.json {
-        return crate::cli::emit_json(&MoveOut {
-            experiment: &args.exp,
-            moved: &moved,
-            warning: None,
-        });
+        return crate::cli::json_out::emit(
+            "blut.exp-promote-result/v1",
+            MoveOut {
+                experiment: &args.exp,
+                moved: &moved,
+                warning: None,
+            },
+        );
     }
     let model = model_of(&src, tenant, &args.exp)?;
     let undo = format!("     undo: blut exp rollback {} --reason WHY", args.exp);
@@ -436,12 +439,15 @@ pub(crate) async fn run_reject(_reg: &Catalog, args: RejectArgs) -> Result<()> {
             verdict_id: &'a str,
             appended: bool,
         }
-        return crate::cli::emit_json(&Out {
-            experiment: &args.exp,
-            arm: &args.arm,
-            verdict_id: &done.verdict_id,
-            appended: done.appended,
-        });
+        return crate::cli::json_out::emit(
+            "blut.exp-reject-result/v1",
+            Out {
+                experiment: &args.exp,
+                arm: &args.arm,
+                verdict_id: &done.verdict_id,
+                appended: done.appended,
+            },
+        );
     }
     if done.appended {
         println!("rejected arm {} on verdict {}", args.arm, done.verdict_id);
@@ -483,11 +489,14 @@ pub(crate) async fn run_rollback(_reg: &Catalog, args: RollbackArgs) -> Result<(
         eprintln!("warning: {warning}");
     }
     if args.json {
-        return crate::cli::emit_json(&MoveOut {
-            experiment: &args.exp,
-            moved: &done.moved,
-            warning: done.warning.as_deref(),
-        });
+        return crate::cli::json_out::emit(
+            "blut.exp-rollback-result/v1",
+            MoveOut {
+                experiment: &args.exp,
+                moved: &done.moved,
+                warning: done.warning.as_deref(),
+            },
+        );
     }
     let model = model_of(&src, tenant, &args.exp)?;
     print_move(&src, &model, &done.moved, "  (rolled back)")
@@ -517,7 +526,7 @@ pub(crate) async fn run_reconcile(_reg: &Catalog, args: ReconcileArgs) -> Result
         eprintln!("warning: {problem}");
     }
     if args.json {
-        return crate::cli::emit_json(&report);
+        return crate::cli::json_out::emit("blut.exp-reconcile/v1", &report);
     }
     println!(
         "reconciled {} experiment(s): {} champion move(s) recorded, {} checkpoint(s) registered",
@@ -578,7 +587,7 @@ pub(crate) async fn run_card(_reg: &Catalog, args: CardArgs) -> Result<()> {
     let alias = champion::alias_of(args.arm.as_deref(), args.seed);
     let card = champion::card(&src, tenant, &args.exp, &alias).map_err(classified)?;
     if args.json {
-        return crate::cli::emit_json(&card);
+        return crate::cli::json_out::emit("blut.model-card/v1", &card);
     }
     print!("{}", card.render());
     if let Some(e) = &card.content.experiment {

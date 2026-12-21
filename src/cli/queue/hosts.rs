@@ -131,6 +131,9 @@ pub(crate) async fn run(_reg: &crate::framework::Catalog, args: HostsArgs) -> an
         }
     }
     print!("{}", render(&rows, args.json)?);
+    if args.json {
+        crate::cli::error_report::note_stdout_json();
+    }
     Ok(())
 }
 
@@ -148,10 +151,17 @@ fn row(name: &str, target: &SshTarget) -> HostRow {
     }
 }
 
+/// `blut queue hosts --json`.
+const HOSTS_SCHEMA: &str = "blut.queue-hosts/v1";
+
 /// The output of `blut queue hosts`.
 fn render(rows: &[HostRow], json: bool) -> anyhow::Result<String> {
     if json {
-        return Ok(format!("{}\n", serde_json::to_string_pretty(rows)?));
+        let body = crate::cli::json_out::keyed("hosts", rows);
+        return Ok(format!(
+            "{}\n",
+            crate::cli::json_out::pretty(HOSTS_SCHEMA, &body)?
+        ));
     }
     if rows.is_empty() {
         return Ok("no hosts configured ([hosts.<name>] in broker.toml)\n".to_string());
@@ -223,7 +233,10 @@ mod tests {
                 .unwrap()
                 .starts_with("no hosts configured")
         );
-        assert_eq!(render(&[], true).unwrap(), "[]\n");
+        assert_eq!(
+            render(&[], true).unwrap(),
+            "{\n  \"schema\": \"blut.queue-hosts/v1\",\n  \"hosts\": []\n}\n"
+        );
     }
 
     #[test]
@@ -249,6 +262,8 @@ mod tests {
         );
 
         let json: serde_json::Value = serde_json::from_str(&render(&rows, true).unwrap()).unwrap();
+        assert_eq!(json["schema"], HOSTS_SCHEMA);
+        let json = &json["hosts"];
         assert_eq!(json[0]["name"], "gpu-box");
         assert_eq!(json[0]["ssh"], "me@gpu-box.lan");
         assert_eq!(json[0]["port"], 2222);

@@ -12,6 +12,9 @@ pub(crate) struct GcArgs {
     /// List what would be removed without removing anything.
     #[arg(long)]
     dry_run: bool,
+    /// Print what was (or would be) removed as JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 /// Run `blut queue gc`: remove the ledger entries of this boot whose process
@@ -19,6 +22,12 @@ pub(crate) struct GcArgs {
 /// kept for recovery.
 pub(crate) async fn run(_reg: &crate::framework::Catalog, args: GcArgs) -> anyhow::Result<()> {
     let report = crate::broker::ledger::gc(args.dry_run).map_err(|e| anyhow!("queue gc: {e}"))?;
+    if args.json {
+        return crate::cli::json_out::emit(
+            "blut.queue-gc-result/v1",
+            serde_json::json!({ "dry_run": args.dry_run, "report": report }),
+        );
+    }
     print!("{}", render(&report, args.dry_run));
     Ok(())
 }

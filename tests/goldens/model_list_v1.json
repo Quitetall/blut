@@ -114,5 +114,6 @@
       "updated": "<TIME>",
       "updated_at": 0
     }
-  ]
+  ],
+  "schema": "blut.models/v1"
 }

@@ -63,7 +63,11 @@ pub(super) enum LineageCommand {
     /// Rebuild the lineage index from the job directories.
     ///
     /// The index is derived, so deleting it and rebuilding is safe.
-    Reindex,
+    Reindex {
+        /// Print the counts as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Check whether a job's output is stale: built by other code or data.
     ///
     /// Compares the commit that ran the job with this binary's; a stale
@@ -85,7 +89,7 @@ pub(super) enum LineageCommand {
 pub(super) fn run_lineage(id_query: &str, json: bool) -> Result<()> {
     let nodes = crate::framework::lineage::job_lineage(id_query).map_err(|e| anyhow!("{e}"))?;
     if json {
-        emit_json(&nodes)?;
+        json_out::emit_list("blut.lineage/v1", "nodes", &nodes)?;
         return Ok(());
     }
     if nodes.is_empty() {
@@ -175,7 +179,7 @@ pub(super) fn run_lineage_graph(hash: &str, json: bool) -> Result<()> {
         ));
     }
     if json {
-        emit_json(&graph)?;
+        json_out::emit("blut.lineage-graph/v1", &graph)?;
     } else {
         print!("{}", graph.to_dot());
     }
@@ -194,7 +198,7 @@ pub(super) fn run_lineage_card(hash: &str, json: bool) -> Result<()> {
             anyhow!("no exportable card for {hash} (unknown hash, or a restricted model)")
         })?;
     if json {
-        emit_json(&card)?;
+        json_out::emit("blut.model-card/v1", &card)?;
     } else {
         print!("{}", card.render());
     }
@@ -208,7 +212,7 @@ pub(super) fn run_lineage_diff(a_query: &str, b_query: &str, json: bool) -> Resu
     let db = crate::lineage_db::LineageDb::open().map_err(|e| anyhow!("{e}"))?;
     let diff = db.run_diff(&a, &b).map_err(|e| anyhow!("{e}"))?;
     if json {
-        emit_json(&diff)?;
+        json_out::emit("blut.lineage-diff/v1", &diff)?;
         return Ok(());
     }
     print!("{}", render_lineage_diff(&a, &b, &diff));
@@ -268,7 +272,16 @@ pub(super) fn run_lineage_cmd(cmd: LineageCommand) -> Result<()> {
         LineageCommand::Graph { hash, json } => run_lineage_graph(&hash, json),
         LineageCommand::Card { hash, json } => run_lineage_card(&hash, json),
         LineageCommand::Resolve { uri, tenant, json } => resolve_run_uri(&uri, &tenant, json),
-        LineageCommand::Reindex => run_lineage_reindex(),
+        LineageCommand::Reindex { json } => {
+            let (indexed, skipped) = run_lineage_reindex()?;
+            if json {
+                json_out::emit(
+                    "blut.lineage-reindex-result/v1",
+                    serde_json::json!({ "indexed": indexed, "skipped": skipped }),
+                )?;
+            }
+            Ok(())
+        }
         LineageCommand::Freshness {
             id,
             data_version,
@@ -321,7 +334,7 @@ pub(super) fn run_lineage_freshness(
                 .map(|(s, r)| serde_json::json!({ "stage": s, "recorded": r }))
                 .collect::<Vec<_>>(),
         });
-        emit_json(&v)?;
+        json_out::emit("blut.lineage-freshness/v1", &v)?;
         return Ok(());
     }
 
@@ -385,7 +398,7 @@ pub(super) fn run_lineage_trace(hash: &str, json: bool) -> Result<()> {
     };
     let chain = db.trace(&target).map_err(|e| anyhow!("{e}"))?;
     if json {
-        emit_json(&chain)?;
+        json_out::emit_list("blut.lineage-trace/v1", "steps", &chain)?;
         return Ok(());
     }
     let short = |h: &str| h.get(..16).unwrap_or(h).to_string();
@@ -427,7 +440,9 @@ pub(super) fn run_lineage_trace(hash: &str, json: bool) -> Result<()> {
 /// Rebuild the lineage index from the job dirs. The DB is a DERIVED index, so
 /// this is always safe (idempotent ingest); use it after deleting `lineage.db`
 /// or to backfill runs that predate the index.
-pub(super) fn run_lineage_reindex() -> Result<()> {
+/// Rebuild the lineage index from the job directories: how many runs were
+/// indexed and how many skipped.
+pub(super) fn run_lineage_reindex() -> Result<(u32, u32)> {
     let jobs_root = crate::paths::jobs_dir()?;
     let (mut indexed, mut skipped) = (0u32, 0u32);
     let rd = match std::fs::read_dir(&jobs_root) {
@@ -438,7 +453,7 @@ pub(super) fn run_lineage_reindex() -> Result<()> {
                 "reindexed 0 run(s), skipped 0 (no jobs under {})",
                 jobs_root.display()
             );
-            return Ok(());
+            return Ok((0, 0));
         }
         Err(e) => {
             return Err(anyhow::Error::from(e))
@@ -478,7 +493,7 @@ pub(super) fn run_lineage_reindex() -> Result<()> {
         }
     }
     eprintln!("reindexed {indexed} run(s), skipped {skipped}");
-    Ok(())
+    Ok((indexed, skipped))
 }
 
 #[cfg(test)]

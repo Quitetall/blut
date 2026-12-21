@@ -83,7 +83,9 @@ async fn run_boxed(args: ShowArgs) -> anyhow::Result<()> {
             report: &report,
             participation: participation.as_ref(),
         };
+        // The report carries its own schema, `blut.host/v1`.
         println!("{}", serde_json::to_string_pretty(&out)?);
+        crate::cli::error_report::note_stdout_json();
     } else {
         print!("{}", render_with(&report, participation.as_ref()));
     }

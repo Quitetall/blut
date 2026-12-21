@@ -73,7 +73,7 @@ pub(crate) async fn run_submit(reg: &Catalog, args: SubmitArgs) -> Result<()> {
         .with_start(start);
     let report = Box::pin(submit::submit(reg, &req)).await?;
     if f.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        crate::cli::json_out::emit("blut.exp-submit/v1", &report)?;
     } else {
         print_list("queued", &report.queued);
         print_list("waiting for an approval", &report.awaiting_approval);
@@ -131,6 +131,9 @@ pub(crate) struct ApproveArgs {
     /// The experiment's tenant, when its name is in several.
     #[arg(long)]
     pub tenant: Option<String>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 pub(crate) async fn run_approve(reg: &Catalog, args: ApproveArgs) -> Result<()> {
@@ -143,6 +146,12 @@ pub(crate) async fn run_approve(reg: &Catalog, args: ApproveArgs) -> Result<()> 
         start_of(args.foreground),
     ))
     .await?;
+    if args.json {
+        return crate::cli::json_out::emit(
+            "blut.exp-approve-result/v1",
+            serde_json::json!({ "experiment": args.exp, "approved": approved }),
+        );
+    }
     print_list("approved", &approved);
     Ok(())
 }
@@ -157,6 +166,9 @@ pub(crate) struct CancelArgs {
     /// The experiment's tenant, when its name is in several.
     #[arg(long)]
     pub tenant: Option<String>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 pub(crate) async fn run_cancel(_reg: &Catalog, args: CancelArgs) -> Result<()> {
@@ -166,6 +178,16 @@ pub(crate) async fn run_cancel(_reg: &Catalog, args: CancelArgs) -> Result<()> {
         args.arm.as_deref(),
     ))
     .await?;
+    if args.json {
+        return crate::cli::json_out::emit(
+            "blut.exp-cancel-result/v1",
+            serde_json::json!({
+                "experiment": args.exp,
+                "arm": args.arm,
+                "stopped": stopped,
+            }),
+        );
+    }
     println!(
         "cancelled {}{}; {} trial(s) stopped",
         args.exp,
@@ -185,10 +207,19 @@ pub(crate) struct PauseArgs {
     /// The experiment's tenant, when its name is in several.
     #[arg(long)]
     pub tenant: Option<String>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 pub(crate) async fn run_pause(_reg: &Catalog, args: PauseArgs) -> Result<()> {
     let jobs = submit::pause(&args.exp, args.tenant.as_deref(), args.arm.as_deref())?;
+    if args.json {
+        return crate::cli::json_out::emit(
+            "blut.exp-pause-result/v1",
+            serde_json::json!({ "experiment": args.exp, "arm": args.arm, "paused_jobs": jobs }),
+        );
+    }
     println!("paused {}; {} running job(s) paused", args.exp, jobs.len());
     Ok(())
 }
@@ -203,10 +234,19 @@ pub(crate) struct UnpauseArgs {
     /// The experiment's tenant, when its name is in several.
     #[arg(long)]
     pub tenant: Option<String>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 pub(crate) async fn run_unpause(_reg: &Catalog, args: UnpauseArgs) -> Result<()> {
     let jobs = submit::unpause(&args.exp, args.tenant.as_deref(), args.arm.as_deref())?;
+    if args.json {
+        return crate::cli::json_out::emit(
+            "blut.exp-unpause-result/v1",
+            serde_json::json!({ "experiment": args.exp, "arm": args.arm, "jobs": jobs }),
+        );
+    }
     println!(
         "unpaused {0}; {1} job(s) go on. `blut exp resume {0}` starts trials whose driver \
          stopped",
@@ -230,6 +270,9 @@ pub(crate) struct ResumeArgs {
     /// The experiment's tenant, when its name is in several.
     #[arg(long)]
     pub tenant: Option<String>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 pub(crate) async fn run_resume(reg: &Catalog, args: ResumeArgs) -> Result<()> {
@@ -246,6 +289,12 @@ pub(crate) async fn run_resume(reg: &Catalog, args: ResumeArgs) -> Result<()> {
         start_of(args.foreground),
     ))
     .await?;
+    if args.json {
+        return crate::cli::json_out::emit(
+            "blut.exp-resume-result/v1",
+            serde_json::json!({ "experiment": args.exp, "started": started }),
+        );
+    }
     if started.is_empty() {
         println!("no trial needed a driver");
     } else {

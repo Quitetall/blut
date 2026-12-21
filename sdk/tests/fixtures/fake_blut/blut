@@ -22,6 +22,7 @@ Knobs, all environment variables:
                                unfinished trial `scored`. Counted in
                                $FAKE_BLUT_LOG. Unset: always the golden
     FAKE_BLUT_PREFLIGHT=1      `arm new` prints a preflight line after its JSON
+    FAKE_BLUT_PREFLIGHT=stderr `arm new` prints it on stderr, as BLUT 0.4 does
     FAKE_BLUT_SLEEP=S          sleep S seconds before answering
 """
 
@@ -64,7 +65,10 @@ def main(argv):
     verb = argv[1]
     if verb == "arm" and argv[2:3] == ["new"]:
         sys.stdout.write(golden("arm_new.json"))
-        if os.environ.get("FAKE_BLUT_PREFLIGHT"):
+        preflight = os.environ.get("FAKE_BLUT_PREFLIGHT")
+        if preflight == "stderr":
+            sys.stderr.write("preflight of wide: passed\n  Warn: slow\nnote\n")
+        elif preflight:
             sys.stdout.write("preflight of wide: passed\n")
         return 0
     if verb == "submit":

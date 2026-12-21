@@ -41,17 +41,26 @@ enum CookbookCommand {
         /// python`: a path in the folder, an absolute path, or a program on PATH.
         #[arg(long)]
         python: Option<String>,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Pin the folder a cookbook was added from again, showing what changed.
     Update {
         /// The cookbook.
         name: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Remove an installed cookbook. Its pinned copy stays, for the jobs that
     /// ran it.
     Remove {
         /// The cookbook.
         name: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// List the installed cookbooks and those compiled in.
     List {
@@ -110,13 +119,24 @@ enum CookbookCommand {
 
 pub(crate) async fn run(reg: &Catalog, args: CookbookArgs) -> Result<()> {
     match args.cmd {
-        CookbookCommand::Add { dir, python } => {
+        CookbookCommand::Add { dir, python, json } => {
             let compiled: Vec<&str> = reg.compiled_cookbook_names().collect();
             let added = install::add(&dir, python, &compiled)?;
             let nodes: Vec<&str> = added.manifest.nodes.iter().map(|n| n.id.as_str()).collect();
             let mut what = nodes.join(", ");
             for recipe in &added.recipes {
                 what.push_str(&format!(", recipe {recipe}"));
+            }
+            if json {
+                return super::json_out::emit(
+                    "blut.cookbook-add-result/v1",
+                    serde_json::json!({
+                        "name": added.entry.name,
+                        "code": added.entry.code,
+                        "nodes": nodes,
+                        "recipes": added.recipes,
+                    }),
+                );
             }
             println!(
                 "pinned {} {}: {what}   (nothing was run)",
@@ -125,8 +145,20 @@ pub(crate) async fn run(reg: &Catalog, args: CookbookArgs) -> Result<()> {
             );
             Ok(())
         }
-        CookbookCommand::Update { name } => {
+        CookbookCommand::Update { name, json } => {
             let updated = install::update(&name)?;
+            if json {
+                return super::json_out::emit(
+                    "blut.cookbook-update-result/v1",
+                    serde_json::json!({
+                        "name": name,
+                        "code": updated.new.code,
+                        "previous_code": updated.old.code,
+                        "changed": updated.old.code != updated.new.code,
+                        "changes": updated.changes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    }),
+                );
+            }
             if updated.old.code == updated.new.code {
                 println!(
                     "{name} {} is unchanged   (nothing was run)",
@@ -147,8 +179,14 @@ pub(crate) async fn run(reg: &Catalog, args: CookbookArgs) -> Result<()> {
             );
             Ok(())
         }
-        CookbookCommand::Remove { name } => {
+        CookbookCommand::Remove { name, json } => {
             let removed = install::remove(&name)?;
+            if json {
+                return super::json_out::emit(
+                    "blut.cookbook-remove-result/v1",
+                    serde_json::json!({ "name": name, "code": removed.code }),
+                );
+            }
             println!(
                 "removed {name}; its pinned copy {} stays for the jobs that ran it",
                 short_id(&removed.code)
@@ -164,7 +202,7 @@ pub(crate) async fn run(reg: &Catalog, args: CookbookArgs) -> Result<()> {
         CookbookCommand::Check { dir, run, json } => {
             let report = crate::cookbooks::check::check(&dir, run).await;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                super::json_out::emit("blut.cookbook-check/v1", &report)?;
             } else {
                 for f in &report.findings {
                     println!("{:<5} {:<12} {}", f.level, f.subject, f.message);
@@ -455,8 +493,7 @@ fn list(reg: &Catalog, json: bool) -> Result<()> {
                 "stages": reg.compiled_stage_names(name),
             }));
         }
-        println!("{}", serde_json::to_string_pretty(&rows)?);
-        return Ok(());
+        return super::json_out::emit_list("blut.cookbooks/v1", "cookbooks", &rows);
     }
     for m in reg.manifests() {
         let nodes: Vec<&str> = m.manifest.nodes.iter().map(|n| n.id.as_str()).collect();

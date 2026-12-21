@@ -280,7 +280,7 @@ fn ledger_compare_json_is_unchanged() {
 #[test]
 fn compare_comparator_rejects_a_changed_value() {
     let golden = read("tests/goldens/ledger_compare_v1.json");
-    let drifted = golden.replacen("\"baseline_n\":3", "\"baseline_n\":4", 1);
+    let drifted = golden.replacen("\"baseline_n\": 3", "\"baseline_n\": 4", 1);
     assert_ne!(drifted, golden);
     assert!(!text_matches(&golden, &drifted));
 }

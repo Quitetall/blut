@@ -123,6 +123,15 @@ pub(crate) enum ExpCommand {
     Try(try_arm::TryArgs),
 }
 
+/// The `blut exp arm` verbs whose flags parse only when they run, each as a
+/// command named after its verb, for tests that walk every command.
+#[cfg(test)]
+pub(crate) fn deferred_arm_commands() -> Vec<clap::Command> {
+    let mut commands = arm::deferred_commands();
+    commands.extend(arm_sweep::deferred_commands());
+    commands
+}
+
 /// Run one `blut exp` command.
 pub(crate) async fn run(reg: &Catalog, cmd: ExpCommand) -> Result<()> {
     match cmd {

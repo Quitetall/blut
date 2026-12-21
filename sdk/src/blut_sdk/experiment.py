@@ -138,6 +138,21 @@ def _first_json(text: str) -> tuple[Any, str]:
     return value, stripped[end:].strip()
 
 
+def _preflight_lines(stderr: str) -> str:
+    """The preflight's lines in ``stderr``: from ``preflight of …`` on, that
+    line and its indented findings. ``exp arm new --json`` writes them to
+    stderr since BLUT 0.4, so its stdout is the report alone."""
+    lines: list[str] = []
+    for line in stderr.splitlines():
+        if line.startswith("preflight of "):
+            lines.append(line)
+        elif lines and line.startswith("  "):
+            lines.append(line)
+        elif lines:
+            break
+    return "\n".join(lines)
+
+
 def _kv(values: Mapping[str, Any] | Iterable[str] | None) -> list[str]:
     """``{"lr": 0.1}`` or ``["lr=0.1"]`` as ``["lr=0.1"]``. Values that are not
     strings are written as JSON, so ``True`` is ``true`` and ``0.1`` is
@@ -340,7 +355,8 @@ class Experiment:
         args.append("--json")
         if command:
             args += ["--", *command]
-        report, _, rest = self._json(args, timeout=timeout)
+        report, proc, rest = self._json(args, timeout=timeout)
+        rest = rest or _preflight_lines(proc.stderr or "")
         if rest and isinstance(report, dict):
             report["_preflight_output"] = rest
         return report

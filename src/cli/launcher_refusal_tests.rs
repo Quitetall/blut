@@ -475,6 +475,7 @@ async fn study_run_refuses_p2p_and_cloud_before_any_trial() {
                 max_trials: 1,
                 tenant: "default".into(),
                 launcher: launcher.into(),
+                json: false,
             },
         )
         .await
@@ -520,6 +521,7 @@ async fn partition_backfill_and_status_refuse_p2p_and_cloud() {
                 launcher: launcher.into(),
                 tenant: "default".into(),
                 sync_io: false,
+                json: false,
             },
             super::PartitionCommand::Status {
                 recipe: set.recipe.clone(),
@@ -578,6 +580,7 @@ async fn plan_resume_refuses_a_job_recorded_with_p2p_or_cloud() {
                 id: job_id.clone(),
                 shared_cache: false,
                 sync_io: false,
+                json: false,
             },
         )
         .await

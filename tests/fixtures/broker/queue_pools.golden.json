@@ -1,14 +1,17 @@
-[
-  {
-    "name": "4tb",
-    "capacity": 2,
-    "used": 0,
-    "legacy_used": 1
-  },
-  {
-    "name": "licence",
-    "capacity": 3,
-    "used": 2,
-    "legacy_used": 0
-  }
-]
+{
+  "schema": "blut.queue-pools/v1",
+  "pools": [
+    {
+      "name": "4tb",
+      "capacity": 2,
+      "used": 0,
+      "legacy_used": 1
+    },
+    {
+      "name": "licence",
+      "capacity": 3,
+      "used": 2,
+      "legacy_used": 0
+    }
+  ]
+}

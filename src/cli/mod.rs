@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
 //! The `blut` CLI — clap surface (`Cli` / `Command` + subcommand enums),
-//! the `run()` dispatcher, and the small shared helpers (`emit_json`,
+//! the `run()` dispatcher, and the small shared helpers (`json_out::emit`,
 //! `truncate_for_col`, tracing/cancel setup). Subcommand implementations
 //! live in the per-subsystem submodules declared at the bottom of this
 //! file (recipe, hpo, lineage, runs, errors, partition, p2p, stale, gate).
@@ -106,6 +106,9 @@ enum Command {
         /// How long to wait after SIGTERM before sending SIGKILL.
         #[arg(long, default_value = "10s", value_parser = parse_duration)]
         grace: Duration,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Pause a job, or one node of it.
     Pause(pause::PauseArgs),
@@ -290,6 +293,9 @@ enum Command {
         /// Only report; never offer to install.
         #[arg(long, conflicts_with = "yes")]
         check: bool,
+        /// Print what was found (and done) as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Check this install and print the command that fixes each problem.
     ///
@@ -335,7 +341,11 @@ enum CatalogCommand {
     /// Rebuild the dataset catalog from the dataset records and lineage.
     ///
     /// Checks each entry's schema against its source and prints the count.
-    Rebuild,
+    Rebuild {
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Search the dataset catalog with `key:value` terms (all must match).
     ///
     /// Keys: `modality`, `fs`, `kind`, `tag`, `hash`.
@@ -365,6 +375,9 @@ enum CatalogCommand {
         name: String,
         /// The tag to add.
         tag: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -383,6 +396,9 @@ enum PlanCommand {
         /// Run every asynchronous input/output lane synchronously.
         #[arg(long, default_value_t = false)]
         sync_io: bool,
+        /// Print how the run ended as JSON, on the last line of stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Compile a recipe into a plan and draw its graph, without running it.
     Inspect {
@@ -462,6 +478,9 @@ enum PlanCommand {
         /// Tenant that owns the published plan.
         #[arg(long, default_value = "default")]
         tenant: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Point a named alias (`registry://plan@NAME`) at a published plan.
     Promote {
@@ -472,6 +491,9 @@ enum PlanCommand {
         /// Acting tenant; must match the plan's tenant.
         #[arg(long, default_value = "default")]
         tenant: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Move an alias back one step through its history.
     ///
@@ -483,6 +505,9 @@ enum PlanCommand {
         /// Acting tenant; must match the plan's tenant.
         #[arg(long, default_value = "default")]
         tenant: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Print where an alias has pointed, oldest first.
     History {
@@ -512,6 +537,9 @@ enum ModelCommand {
         /// Free-form note on where the checkpoint came from.
         #[arg(long)]
         source: Option<String>,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Point `model://NAME@ALIAS` at a registered checkpoint.
     ///
@@ -538,6 +566,9 @@ enum ModelCommand {
         /// How long the gate command may run.
         #[arg(long, default_value = "5m", value_parser = parse_duration)]
         gate_timeout: Duration,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Move an alias back one step through its history.
     ///
@@ -549,6 +580,9 @@ enum ModelCommand {
         /// Acting tenant; must match the model's tenant.
         #[arg(long, default_value = "default")]
         tenant: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Print the checkpoint hash an alias points at.
     Resolve {
@@ -622,6 +656,9 @@ enum CacheCommand {
         /// week).
         #[arg(long, default_value_t = 168)]
         checkpoint_max_age_hours: u64,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Count a job's cache hits and misses, stage by stage.
     Stats {
@@ -691,6 +728,9 @@ pub(crate) enum FootprintCommand {
         /// Remove every key of this recipe instead.
         #[arg(long)]
         recipe: Option<String>,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -734,11 +774,17 @@ enum ScheduleCommand {
         /// Experiment the scheduled runs are grouped under.
         #[arg(long)]
         experiment: Option<String>,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Remove a recipe's timer and its service.
     Uninstall {
         /// Recipe name.
         recipe: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Show, enable or disable the auto-run policy.
     Policy {
@@ -825,16 +871,25 @@ enum DatasetIngestCommand {
         /// identifier where one exists). Repeat for each source.
         #[arg(long = "source", value_name = "ID=LICENCE")]
         sources: Vec<String>,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Remove a registered dataset's record (the file on disk is kept).
     Rm {
         /// Registered name.
         name: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Print one dataset's record as JSON.
     Show {
         /// Registered name.
         name: String,
+        /// Print it under its schema.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -854,6 +909,9 @@ enum DatasetCommand {
         /// Tenant that owns the version.
         #[arg(long, default_value = "default")]
         tenant: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Resolve a pinned version to its local path, checking its hash.
     Resolve {
@@ -904,9 +962,17 @@ enum PolicyCommand {
         json: bool,
     },
     /// Turn the auto-run policy on, and print a cron line that uses it.
-    Enable,
+    Enable {
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Turn the auto-run policy off; its thresholds are kept.
-    Disable,
+    Disable {
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// What `blut schedule policy enable` tells the operator to put in cron. It used to
@@ -1133,7 +1199,7 @@ fn exit_status_reason(status: &std::process::ExitStatus) -> String {
 pub(super) fn run_connectors_list(check: bool, json: bool) -> Result<()> {
     let list = crate::connectors::list();
     if json {
-        emit_json(&list)?;
+        json_out::emit_list("blut.connectors/v1", "connectors", &list)?;
     } else {
         for d in &list {
             println!("{:<20} {:<24} → {}", d.name, d.input_kind, d.output_kind);
@@ -1166,7 +1232,7 @@ fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
         .map_err(|e| anyhow!("{e}"))?;
 
     match cmd {
-        CatalogCommand::Rebuild => {
+        CatalogCommand::Rebuild { json } => {
             // Re-project + verify each entry against its source manifest.
             let records = crate::datasets_db::list(&datasets).map_err(|e| anyhow!("{e}"))?;
             let mut n = 0usize;
@@ -1174,6 +1240,12 @@ fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
                 let entry = catalog::project(r, &lineage).map_err(|e| anyhow!("{e}"))?;
                 catalog::verify_consistency(&entry, r).map_err(|e| anyhow!("{e}"))?;
                 n += 1;
+            }
+            if json {
+                return json_out::emit(
+                    "blut.catalog-rebuild-result/v1",
+                    serde_json::json!({ "entries": n }),
+                );
             }
             println!(
                 "catalog: {n} entr{} projected + verified",
@@ -1187,7 +1259,7 @@ fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
             let tags_of = |n: &str| catalog::tags_for(&tags, n).unwrap_or_default();
             let hits = catalog::search(&entries, tags_of, &q, cloud);
             if json {
-                emit_json(&hits)?;
+                json_out::emit_list("blut.catalog-search/v1", "hits", &hits)?;
             } else if hits.is_empty() {
                 println!("no catalog entries match {query:?}");
             } else {
@@ -1222,11 +1294,14 @@ fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
                 .map_err(|e| anyhow!("{e}"))?
                 .map(|s| crate::dataset_sources::licences_of(&s));
             if json {
-                emit_json(&serde_json::json!({
-                    "entry": entry,
-                    "tags": entry_tags,
-                    "licences": licences,
-                }))?;
+                json_out::emit(
+                    "blut.catalog-entry/v1",
+                    serde_json::json!({
+                        "entry": entry,
+                        "tags": entry_tags,
+                        "licences": licences,
+                    }),
+                )?;
             } else {
                 println!(
                     "name       : {}{}",
@@ -1276,11 +1351,17 @@ fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
             }
             Ok(())
         }
-        CatalogCommand::Tag { name, tag } => {
+        CatalogCommand::Tag { name, tag, json } => {
             // Tag a dataset that exists: a typo used to create a tag on a name
             // nothing would ever match, and print success.
             let record = resolve_catalog_record(&datasets, &name)?;
             catalog::add_tag(&tags, &record.name, &tag).map_err(|e| anyhow!("{e}"))?;
+            if json {
+                return json_out::emit(
+                    "blut.catalog-tag-result/v1",
+                    serde_json::json!({ "name": record.name, "tag": tag }),
+                );
+            }
             println!("tagged {} += {tag}", record.name);
             Ok(())
         }
@@ -1292,23 +1373,10 @@ fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
 fn run_checks_report(job: &str, json: bool) -> Result<()> {
     let breaches = crate::checks::report_job(job)?;
     if json {
-        emit_json(&breaches)?;
+        json_out::emit_list("blut.results-checks/v1", "breaches", &breaches)?;
     } else {
         print!("{}", crate::checks::render_report(&breaches));
     }
-    Ok(())
-}
-
-/// The uniform `--json` output tail every subcommand shares: pretty-print
-/// a serializable value to stdout. Serializing these in-memory values can
-/// only fail on pathological data (e.g. non-string map keys) — surface
-/// that as a CLI error rather than panicking or silently printing nothing.
-pub(super) fn emit_json<T: serde::Serialize>(value: &T) -> Result<()> {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).map_err(|e| anyhow!("serialize --json output: {e}"))?
-    );
-    error_report::note_stdout_json();
     Ok(())
 }
 
@@ -1534,7 +1602,7 @@ async fn run_parsed(
     }
     let result = match cli.command {
         Some(Command::Jobs { id, json }) => run_jobs(id.as_deref(), json),
-        Some(Command::Cancel { id, grace }) => run_cancel(&id, grace).await,
+        Some(Command::Cancel { id, grace, json }) => run_cancel(&id, grace, json).await,
         Some(Command::Logs {
             id,
             tail,
@@ -1545,7 +1613,12 @@ async fn run_parsed(
         Some(Command::Status(args)) => status::run(&reg, args).await,
         Some(Command::Init(args)) => init::run(&reg, args, &shared).await,
         Some(Command::Lineage { cmd }) => run_lineage_cmd(cmd),
-        Some(Command::Hpo { cmd }) => run_hpo(&reg, cmd).await.map(|_| ()),
+        Some(Command::Hpo { cmd }) => {
+            // `hpo run --json` reports its job as the other run commands do.
+            let json = matches!(cmd, hpo::HpoCommand::Run { json: true, .. });
+            let result = run_hpo(&reg, cmd).await;
+            json_out::finish(json, result)
+        }
         Some(Command::Study { cmd }) => study::run_study(&reg, cmd).await,
         Some(Command::Catalog { cmd }) => catalog_export::run_catalog(&reg, cmd),
         Some(Command::Dag { job, json }) => run_dag(job, json),
@@ -1613,7 +1686,7 @@ async fn run_parsed(
             // (the same seam as any external subcommand).
             None => run_tui_program(check),
         },
-        Some(Command::Update { check }) => run_update(check, shared.yes),
+        Some(Command::Update { check, json }) => run_update(check, shared.yes, json),
         Some(Command::Doctor(args)) => doctor::run(args).await,
         Some(Command::Config { cmd }) => lifecycle::config(cmd),
         Some(Command::Completions { shell }) => lifecycle::completions(shell),
@@ -1960,6 +2033,7 @@ mod plan_registry_input_tests {
                 PlanCommand::Publish {
                     spec: spec.clone(),
                     tenant: bad.into(),
+                    json: false,
                 },
             )
             .await
@@ -1980,6 +2054,7 @@ mod plan_registry_input_tests {
             PlanCommand::Publish {
                 spec,
                 tenant: " lab/vision ".into(),
+                json: false,
             },
         )
         .await
@@ -2010,6 +2085,7 @@ mod plan_registry_input_tests {
                 PlanCommand::Publish {
                     spec: write_spec(td.path(), n),
                     tenant: "default".into(),
+                    json: false,
                 },
             )
             .await
@@ -2032,6 +2108,7 @@ mod plan_registry_input_tests {
                     fingerprint,
                     pointer: "registry://plan@prod".into(),
                     tenant: "default".into(),
+                    json: false,
                 },
             )
         };
@@ -2143,7 +2220,7 @@ mod registry_completion_cli_tests {
         assert!(matches!(
             dataset.command,
             Some(Command::Dataset {
-                cmd: DatasetCommand::Pin { source, uri, tenant }
+                cmd: DatasetCommand::Pin { source, uri, tenant, json: false }
             }) if source == "raw" && uri == "dataset://corpus@v3" && tenant == "research/dev"
         ));
 
@@ -2627,6 +2704,39 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
             id,
             shared_cache,
             sync_io,
+            json: true,
+        } => {
+            let job = crate::jobs::resolve_job_id(&id).ok();
+            let result = Box::pin(run_plan_cmd(
+                reg,
+                PlanCommand::Resume {
+                    id,
+                    shared_cache,
+                    sync_io,
+                    json: false,
+                },
+            ))
+            .await;
+            // The job existed before the resume: name it even when the
+            // resume was refused.
+            let state = job.as_deref().and_then(|j| crate::jobs::read_state(j).ok());
+            json_out::RunResult {
+                state: match (&result, state) {
+                    (_, Some(state)) => state.as_str(),
+                    (Ok(()), None) => crate::jobs::JobState::Done.as_str(),
+                    (Err(_), None) => "not_started",
+                },
+                job_id: job,
+                error: result.as_ref().err().map(|e| format!("{e:#}")),
+            }
+            .emit()?;
+            result
+        }
+        PlanCommand::Resume {
+            id,
+            shared_cache,
+            sync_io,
+            json: false,
         } => {
             let job_id = crate::jobs::resolve_job_id(&id).with_context(|| {
                 format!("resolve job id '{id}' (ambiguous prefix or missing job)")
@@ -2920,8 +3030,8 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
             match plan_check::check(reg, &text) {
                 Ok(ok) => {
                     if json {
-                        println!(
-                            "{}",
+                        json_out::emit(
+                            PLAN_CHECK_SCHEMA,
                             serde_json::json!({
                                 "accepted": true,
                                 "spec": spec.to_string_lossy(),
@@ -2930,8 +3040,8 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
                                 "edges": ok.spec.edges.len(),
                                 "fingerprint": ok.fingerprint,
                                 "recipes_registered": recipes,
-                            })
-                        );
+                            }),
+                        )?;
                     } else {
                         println!(
                             "accepted  {}  ({} nodes, {} edges)  fingerprint={}",
@@ -2949,15 +3059,15 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
                     // reads stdout still gets a parseable refusal instead of
                     // an empty stream plus a non-zero exit.
                     if json {
-                        println!(
-                            "{}",
+                        json_out::emit(
+                            PLAN_CHECK_SCHEMA,
                             serde_json::json!({
                                 "accepted": false,
                                 "spec": spec.to_string_lossy(),
                                 "error": why,
                                 "recipes_registered": recipes,
-                            })
-                        );
+                            }),
+                        )?;
                     }
                     Err(anyhow!("{why}"))
                 }
@@ -2998,7 +3108,7 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
             .await;
             json_out::finish(json, launched)
         }
-        PlanCommand::Publish { spec, tenant } => {
+        PlanCommand::Publish { spec, tenant, json } => {
             let tenant = parse_plan_tenant(&tenant)?;
             let text = std::fs::read_to_string(&spec)
                 .with_context(|| format!("read PlanSpec {}", spec.display()))?;
@@ -3015,6 +3125,12 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
                 now_unix(),
             )
             .map_err(|e| anyhow!("{e}"))?;
+            if json {
+                return json_out::emit(
+                    "blut.plan-publish-result/v1",
+                    serde_json::json!({ "fingerprint": fp, "tenant": tenant.to_string() }),
+                );
+            }
             println!("published {fp}  (tenant={tenant})");
             Ok(())
         }
@@ -3022,6 +3138,7 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
             fingerprint,
             pointer,
             tenant,
+            json,
         } => {
             let tenant = parse_plan_tenant(&tenant)?;
             let name = crate::registry_db::parse_pointer_uri(&pointer)
@@ -3033,16 +3150,40 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
                 .map_err(|e| anyhow!("{e}"))?;
             crate::registry_db::promote(&mut conn, &fingerprint, &tenant, name, now_unix())
                 .map_err(|e| anyhow!("{e}"))?;
+            if json {
+                return json_out::emit(
+                    "blut.plan-promote-result/v1",
+                    serde_json::json!({
+                        "pointer": format!("registry://plan@{name}"),
+                        "fingerprint": fingerprint,
+                        "tenant": tenant.to_string(),
+                    }),
+                );
+            }
             println!("promoted {fingerprint} → registry://plan@{name}");
             Ok(())
         }
-        PlanCommand::Rollback { pointer, tenant } => {
+        PlanCommand::Rollback {
+            pointer,
+            tenant,
+            json,
+        } => {
             let tenant = parse_plan_tenant(&tenant)?;
             let name = crate::registry_db::parse_pointer_uri(&pointer)
                 .ok_or_else(|| anyhow!("not a `registry://plan@<name>` URI: {pointer}"))?;
             let mut conn = crate::registry_db::open().map_err(|e| anyhow!("{e}"))?;
             let prev = crate::registry_db::rollback(&mut conn, &tenant, name, now_unix())
                 .map_err(|e| anyhow!("{e}"))?;
+            if json {
+                return json_out::emit(
+                    "blut.plan-rollback-result/v1",
+                    serde_json::json!({
+                        "pointer": format!("registry://plan@{name}"),
+                        "fingerprint": prev,
+                        "tenant": tenant.to_string(),
+                    }),
+                );
+            }
             println!("rolled back registry://plan@{name} → {prev}");
             Ok(())
         }
@@ -3107,12 +3248,16 @@ fn run_dataset_cmd(cmd: DatasetCommand) -> Result<()> {
             source,
             uri,
             tenant,
+            json,
         } => {
             let conn = crate::datasets_db::open().map_err(|e| anyhow!("{e}"))?;
             let tenant = crate::tenant::Tenant::parse(&tenant)
                 .ok_or_else(|| anyhow!("invalid --tenant '{tenant}'"))?;
             let binding = crate::dataset_registry::pin(&conn, &source, &uri, &tenant, now_unix())
                 .map_err(|e| anyhow!("{e}"))?;
+            if json {
+                return json_out::emit("blut.dataset-pin-result/v1", &binding);
+            }
             println!(
                 "pinned dataset://{}@{} -> {} ({})",
                 binding.name,
@@ -3137,7 +3282,7 @@ fn run_dataset_cmd(cmd: DatasetCommand) -> Result<()> {
             let binding = crate::dataset_registry::resolve_uri(&conn, &uri, &tenant, target)
                 .map_err(|e| anyhow!("{e}"))?;
             if json {
-                emit_json(&binding)?;
+                json_out::emit("blut.dataset-binding/v1", &binding)?;
             } else {
                 println!("{}", binding.source_path.display());
             }
@@ -3195,14 +3340,17 @@ fn dataset_licences(
         Some(dataset_sources::check(dataset, sources.as_deref(), allow))
     };
     if json {
-        emit_json(&serde_json::json!({
-            "dataset": dataset,
-            "name": record.name,
-            "sha256": record.sha256,
-            "sources": sources,
-            "licences": sources.as_deref().map(dataset_sources::licences_of),
-            "allowed": verdict.as_ref().map(|v| v.is_ok()),
-        }))?;
+        json_out::emit(
+            "blut.dataset-licences/v1",
+            serde_json::json!({
+                "dataset": dataset,
+                "name": record.name,
+                "sha256": record.sha256,
+                "sources": sources,
+                "licences": sources.as_deref().map(dataset_sources::licences_of),
+                "allowed": verdict.as_ref().map(|v| v.is_ok()),
+            }),
+        )?;
     } else {
         match &sources {
             None => println!("{}: no sources declared (licence unknown)", record.name),
@@ -3271,7 +3419,7 @@ fn run_sensor_cmd(cmd: SensorCommand) -> Result<()> {
                         })
                     })
                     .collect();
-                emit_json(&arr)?;
+                json_out::emit_list("blut.sensors/v1", "sensors", &arr)?;
                 return Ok(());
             }
             let (hname, hstatus, hdetail) = ("sensor", "status", "detail");
@@ -3294,7 +3442,10 @@ fn run_sensor_cmd(cmd: SensorCommand) -> Result<()> {
             })?;
             let o = s.evaluate();
             if json {
-                emit_json(&serde_json::json!({ "name": s.name(), "outcome": o }))?;
+                json_out::emit(
+                    "blut.sensor-eval/v1",
+                    serde_json::json!({ "name": s.name(), "outcome": o }),
+                )?;
             } else {
                 println!("{}: {} {}", s.name(), o.tag(), o.reason());
             }
@@ -3334,7 +3485,7 @@ fn run_sla_cmd(cmd: SlaCommand) -> Result<()> {
             let report = crate::sla::check_paths(&rules_path, &out_path)
                 .with_context(|| format!("check SLA rules {}", rules_path.display()))?;
             if json {
-                emit_json(&report.breaches)?;
+                json_out::emit_list("blut.sla-check/v1", "breaches", &report.breaches)?;
             } else {
                 println!(
                     "sla check: {} rule(s) × {} run(s) → {} active breach(es), {} new row(s) in {}",
@@ -3375,7 +3526,10 @@ pub(crate) fn run_footprint_cmd(cmd: FootprintCommand) -> Result<()> {
                         )
                     })
                     .collect();
-                emit_json(&obj)?;
+                json_out::emit(
+                    "blut.footprints/v1",
+                    serde_json::json!({ "path": path, "footprints": obj }),
+                )?;
                 return Ok(());
             }
             println!("footprint store: {}", path.display());
@@ -3395,12 +3549,22 @@ pub(crate) fn run_footprint_cmd(cmd: FootprintCommand) -> Result<()> {
             }
             Ok(())
         }
-        FootprintCommand::Forget { key, recipe } => {
+        FootprintCommand::Forget { key, recipe, json } => {
             let mut store = store;
+            let forgot = |n: usize| {
+                json_out::emit(
+                    "blut.footprint-forget-result/v1",
+                    serde_json::json!({ "forgot": n }),
+                )
+            };
             match (key, recipe) {
                 (Some(_), Some(_)) => Err(anyhow!("pass EITHER a <key> OR --recipe, not both")),
                 (Some(k), None) => {
-                    if store.forget(&k)? {
+                    let removed = store.forget(&k)?;
+                    if json {
+                        return forgot(usize::from(removed));
+                    }
+                    if removed {
                         println!("forgot calibration entry: {k}");
                     } else {
                         println!("no entry for key: {k} (nothing to forget)");
@@ -3409,6 +3573,9 @@ pub(crate) fn run_footprint_cmd(cmd: FootprintCommand) -> Result<()> {
                 }
                 (None, Some(r)) => {
                     let n = store.forget_recipe(&r)?;
+                    if json {
+                        return forgot(n);
+                    }
                     println!(
                         "forgot {n} calibration entr{} for recipe '{r}'",
                         if n == 1 { "y" } else { "ies" }
@@ -3457,6 +3624,7 @@ fn run_cache_cmd(cmd: CacheCommand) -> Result<()> {
         CacheCommand::Prune {
             max_gb,
             checkpoint_max_age_hours,
+            json,
         } => {
             // Resolution order: --max-gb flag → $BLUT_CACHE_MAX_GB (or
             // $LAMU_CACHE_MAX_GB) → 50 GiB default.
@@ -3470,12 +3638,14 @@ fn run_cache_cmd(cmd: CacheCommand) -> Result<()> {
             let report =
                 crate::framework::cache::lru_prune_protected(&global, cap_bytes, &protected)
                     .with_context(|| format!("lru_prune {}", global.display()))?;
-            println!(
-                "pruned {} from {} (cap {cap_gb:.2} GiB)",
-                human_bytes(report.freed_bytes),
-                global.display(),
-            );
-            if !report.cap_met && report.kept_protected > 0 {
+            if !json {
+                println!(
+                    "pruned {} from {} (cap {cap_gb:.2} GiB)",
+                    human_bytes(report.freed_bytes),
+                    global.display(),
+                );
+            }
+            if !json && !report.cap_met && report.kept_protected > 0 {
                 println!(
                     "kept {} protected checkpoints ({}); cap not met",
                     report.kept_protected,
@@ -3484,7 +3654,7 @@ fn run_cache_cmd(cmd: CacheCommand) -> Result<()> {
             }
             let freed =
                 crate::snapshot::code::prune_unprotected(&snapshots, CODE_SNAPSHOT_MAX_AGE)?;
-            if freed > 0 {
+            if freed > 0 && !json {
                 println!("removed {} of unused code snapshots", human_bytes(freed));
             }
             let root =
@@ -3494,6 +3664,28 @@ fn run_cache_cmd(cmd: CacheCommand) -> Result<()> {
                 std::time::Duration::from_secs(checkpoint_max_age_hours.saturating_mul(3600)),
             )
             .with_context(|| format!("collect checkpoint slots under {}", root.display()))?;
+            if json {
+                return json_out::emit(
+                    "blut.cache-prune-result/v1",
+                    serde_json::json!({
+                        "cache": global,
+                        "cap_gb": cap_gb,
+                        "freed_bytes": report.freed_bytes,
+                        "cap_met": report.cap_met,
+                        "kept_protected": report.kept_protected,
+                        "kept_protected_bytes": report.kept_protected_bytes,
+                        "code_snapshot_bytes_freed": freed,
+                        "checkpoints": {
+                            "root": root,
+                            "removed": slots.removed.len(),
+                            "bytes_freed": slots.bytes_freed,
+                            "kept_in_use": slots.kept_locked.len(),
+                            "kept_live": slots.kept_live.len(),
+                            "kept_recent": slots.kept_recent.len(),
+                        },
+                    }),
+                );
+            }
             println!(
                 "checkpoint slots: removed {} ({}) from {}; kept {} in use, {} with a live \
                  trainer, {} used in the last {checkpoint_max_age_hours} h",
@@ -3509,7 +3701,7 @@ fn run_cache_cmd(cmd: CacheCommand) -> Result<()> {
         CacheCommand::Stats { id, json } => {
             let stats = crate::framework::lineage::cache_stats(&id).map_err(|e| anyhow!("{e}"))?;
             if json {
-                emit_json(&stats)?;
+                json_out::emit("blut.cache-stats/v1", &stats)?;
                 return Ok(());
             }
             let (th, tm) = stats.totals();
@@ -3542,7 +3734,7 @@ fn run_artifact_cmd(cmd: ArtifactCommand) -> Result<()> {
         ArtifactCommand::Ls { id, json } => {
             let recs = lineage::scan_artifacts(&id).map_err(|e| anyhow!("{e}"))?;
             if json {
-                emit_json(&recs)?;
+                json_out::emit_list("blut.artifacts/v1", "artifacts", &recs)?;
                 return Ok(());
             }
             if recs.is_empty() {
@@ -3583,7 +3775,7 @@ fn run_artifact_cmd(cmd: ArtifactCommand) -> Result<()> {
                 }
                 InspectTarget::One { record: r, also_in } => {
                     if json {
-                        emit_json(&r)?;
+                        json_out::emit("blut.artifact/v1", r)?;
                         return Ok(());
                     }
                     println!("sidecar: {}", r.sidecar_path.display());
@@ -3595,7 +3787,11 @@ fn run_artifact_cmd(cmd: ArtifactCommand) -> Result<()> {
                             also_in.join(", ")
                         );
                     }
-                    emit_json(&r.meta)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&r.meta)
+                            .map_err(|e| anyhow!("serialize the artifact's metadata: {e}"))?
+                    );
                     Ok(())
                 }
                 InspectTarget::Ambiguous(many) => {
@@ -3691,6 +3887,7 @@ async fn run_schedule_cmd(reg: &crate::framework::Catalog, cmd: ScheduleCommand)
             no_cache,
             sync_io,
             experiment,
+            json,
         } => {
             // Validate the recipe exists + the args parse before touching
             // systemd, so a typo doesn't leave a broken unit behind.
@@ -3735,11 +3932,29 @@ async fn run_schedule_cmd(reg: &crate::framework::Catalog, cmd: ScheduleCommand)
                 eprintln!("environment: {}", carried.join(", "));
             }
             eprintln!("inspect: systemctl --user list-timers | grep {recipe}");
+            if json {
+                return json_out::emit(
+                    "blut.schedule-install-result/v1",
+                    serde_json::json!({
+                        "recipe": recipe,
+                        "timer": format!("blut-{recipe}.timer"),
+                        "calendar": calendar,
+                        "tenant": tenant.to_string(),
+                        "environment": carried,
+                    }),
+                );
+            }
             Ok(())
         }
-        ScheduleCommand::Uninstall { recipe } => {
+        ScheduleCommand::Uninstall { recipe, json } => {
             schedule::uninstall(&recipe).map_err(|e| anyhow!("{e}"))?;
             eprintln!("removed timer for {recipe}");
+            if json {
+                return json_out::emit(
+                    "blut.schedule-uninstall-result/v1",
+                    serde_json::json!({ "recipe": recipe, "removed": true }),
+                );
+            }
             Ok(())
         }
         ScheduleCommand::Policy { cmd } => run_policy(cmd),
@@ -3943,14 +4158,16 @@ fn run_policy(cmd: PolicyCommand) -> Result<()> {
             let path = policy::policy_path()?;
             eprintln!("# loaded from: {}", path.display());
         }
-        PolicyCommand::Enable => {
+        PolicyCommand::Enable { json } => {
             let mut p = policy::load().context("load policy")?;
             p.enabled = true;
             policy::validate(&p).context("validate policy")?;
             policy::save(&p).context("save policy")?;
             let path = policy::policy_path()?;
-            println!("auto-trigger enabled (policy: {})", path.display());
-            println!();
+            if !json {
+                println!("auto-trigger enabled (policy: {})", path.display());
+                println!();
+            }
             let exe = std::env::current_exe()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| "blut".into());
@@ -3968,24 +4185,40 @@ fn run_policy(cmd: PolicyCommand) -> Result<()> {
             if let Some(dir) = log_path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            print!(
-                "{}",
-                policy_cron_hint(
-                    &exe,
-                    &log_path.display().to_string(),
-                    crate::paths::env_var("BLUT_TRAIN_POLICY").as_deref(),
-                )
+            let cron = policy_cron_hint(
+                &exe,
+                &log_path.display().to_string(),
+                crate::paths::env_var("BLUT_TRAIN_POLICY").as_deref(),
             );
+            if json {
+                return json_out::emit(
+                    POLICY_RESULT_SCHEMA,
+                    serde_json::json!({ "enabled": true, "policy": path, "cron_hint": cron }),
+                );
+            }
+            print!("{cron}");
         }
-        PolicyCommand::Disable => {
+        PolicyCommand::Disable { json } => {
             let mut p = policy::load().context("load policy")?;
             p.enabled = false;
             policy::save(&p).context("save policy")?;
+            if json {
+                return json_out::emit(
+                    POLICY_RESULT_SCHEMA,
+                    serde_json::json!({ "enabled": false, "policy": policy::policy_path()? }),
+                );
+            }
             println!("auto-trigger disabled");
         }
     }
     Ok(())
 }
+
+/// `blut plan check --json`: the verdict, accepted or not.
+const PLAN_CHECK_SCHEMA: &str = "blut.plan-check/v1";
+
+/// `blut schedule policy enable|disable --json`.
+const POLICY_RESULT_SCHEMA: &str = "blut.policy-result/v1";
 
 fn run_dataset_ingest(cmd: DatasetIngestCommand) -> Result<()> {
     use crate::datasets_db;
@@ -4022,6 +4255,7 @@ fn run_dataset_ingest(cmd: DatasetIngestCommand) -> Result<()> {
             n_examples,
             metadata,
             sources,
+            json,
         } => {
             let path = absolute_source_path(&path)?;
             let metadata = crate::dataset_sources::with_cli_sources(metadata, &sources)?;
@@ -4030,30 +4264,48 @@ fn run_dataset_ingest(cmd: DatasetIngestCommand) -> Result<()> {
                 None => datasets_db::record_from_jsonl(&name, &path, &kind, metadata)?,
             };
             datasets_db::add(&conn, &rec)?;
+            if json {
+                return json_out::emit(
+                    "blut.dataset-add-result/v1",
+                    serde_json::json!({
+                        "name": name,
+                        "n_examples": rec.n_examples,
+                        "sha256": rec.sha256,
+                    }),
+                );
+            }
             println!(
                 "registered '{name}' ({} examples, sha256={})",
                 rec.n_examples, rec.sha256
             );
         }
-        DatasetIngestCommand::Rm { name } => {
+        DatasetIngestCommand::Rm { name, json } => {
             refuse_if_pinned(&conn, &name)?;
             let removed = datasets_db::remove(&conn, &name)?;
-            if removed {
-                println!("removed '{name}'");
-            } else {
+            if !removed {
                 return Err(anyhow!("no dataset named '{name}'"));
             }
-        }
-        DatasetIngestCommand::Show { name } => match datasets_db::get_by_name(&conn, &name)? {
-            Some(rec) => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&rec)
-                        .unwrap_or_else(|e| format!("serialize error: {e}"))
+            if json {
+                return json_out::emit(
+                    "blut.dataset-rm-result/v1",
+                    serde_json::json!({ "name": name, "removed": true }),
                 );
             }
-            None => return Err(anyhow!("no dataset named '{name}'")),
-        },
+            println!("removed '{name}'");
+        }
+        DatasetIngestCommand::Show { name, json } => {
+            match datasets_db::get_by_name(&conn, &name)? {
+                Some(rec) if json => return json_out::emit("blut.dataset/v1", &rec),
+                Some(rec) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rec)
+                            .unwrap_or_else(|e| format!("serialize error: {e}"))
+                    );
+                }
+                None => return Err(anyhow!("no dataset named '{name}'")),
+            }
+        }
     }
     Ok(())
 }
@@ -4408,5 +4660,7 @@ mod pol_compare_tests;
 mod pol_discover_tests;
 
 mod discover;
+#[cfg(test)]
+mod json_schema_tests;
 #[cfg(test)]
 mod pol_json_tests;

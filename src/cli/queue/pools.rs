@@ -19,13 +19,23 @@ pub(crate) struct PoolsArgs {
 pub(crate) async fn run(_reg: &crate::framework::Catalog, args: PoolsArgs) -> anyhow::Result<()> {
     let pools = crate::broker::ledger::pool_usage().map_err(|e| anyhow!("queue pools: {e}"))?;
     print!("{}", render(&pools, args.json)?);
+    if args.json {
+        crate::cli::error_report::note_stdout_json();
+    }
     Ok(())
 }
+
+/// `blut queue pools --json`.
+const POOLS_SCHEMA: &str = "blut.queue-pools/v1";
 
 /// The output of `blut queue pools`.
 fn render(pools: &[PoolUsage], json: bool) -> anyhow::Result<String> {
     if json {
-        return Ok(format!("{}\n", serde_json::to_string_pretty(pools)?));
+        let body = crate::cli::json_out::keyed("pools", pools);
+        return Ok(format!(
+            "{}\n",
+            crate::cli::json_out::pretty(POOLS_SCHEMA, &body)?
+        ));
     }
     if pools.is_empty() {
         return Ok("no pools configured ([pools.<name>] in broker.toml)\n".to_string());
@@ -73,12 +83,15 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&render(&pools, true).unwrap()).unwrap();
         assert_eq!(
             json,
-            serde_json::json!([
+            serde_json::json!({"schema": "blut.queue-pools/v1", "pools": [
                 {"name": "4tb", "capacity": 2, "used": 0, "legacy_used": 2},
                 {"name": "licence", "capacity": 3, "used": 1, "legacy_used": 0}
-            ])
+            ]})
         );
-        assert_eq!(render(&[], true).unwrap(), "[]\n");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&render(&[], true).unwrap()).unwrap(),
+            serde_json::json!({"schema": "blut.queue-pools/v1", "pools": []})
+        );
         assert!(
             render(&[], false)
                 .unwrap()

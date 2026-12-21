@@ -32,7 +32,7 @@ pub(super) fn run_errors_list(reg: &crate::framework::Catalog, json: bool) -> Re
                 })
             })
             .collect();
-        emit_json(&arr)?;
+        json_out::emit_list("blut.error-domains/v1", "domains", &arr)?;
         return Ok(());
     }
 
@@ -78,7 +78,7 @@ pub(super) fn run_errors_show(job: &str, json: bool) -> Result<()> {
             "failure": lookup.failure,
             "parse_errors": lookup.parse_errors,
         });
-        emit_json(&out)?;
+        json_out::emit("blut.results-errors/v1", &out)?;
         return Ok(());
     }
 
