@@ -23,10 +23,9 @@ use crate::exp::verdict::{self, NotFound, Sources};
 use crate::framework::Catalog;
 use crate::tenant::Tenant;
 
-/// Exit code of a verdict whose sides are not comparable.
-const EXIT_NOT_COMPARABLE: i32 = 3;
-/// Exit code of a recomputed verdict that differs from the recorded one.
-const EXIT_MISMATCH: i32 = 1;
+// A verdict whose sides are not comparable exits EXIT_NOT_COMPARABLE; a
+// recomputed verdict that differs from the recorded one exits EXIT_MISMATCH.
+use crate::cli::exit::{EXIT_FAILED as EXIT_MISMATCH, EXIT_NOT_COMPARABLE};
 
 /// Arguments of `exp verdict`.
 #[derive(clap::Args, Debug)]

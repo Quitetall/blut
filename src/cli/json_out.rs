@@ -120,6 +120,7 @@ impl RunResult {
     /// Print it on one line of stdout.
     pub(crate) fn emit(&self) -> anyhow::Result<()> {
         println!("{}", self.line()?);
+        super::error_report::note_stdout_json();
         Ok(())
     }
 }

@@ -23,8 +23,7 @@ use crate::framework::Catalog;
 use crate::model_registry::{self as mr, ChampionMove};
 use crate::tenant::Tenant;
 
-/// Exit code of a verdict whose sides are not comparable (D7).
-const EXIT_NOT_COMPARABLE: i32 = 3;
+use crate::cli::exit::EXIT_NOT_COMPARABLE;
 
 /// The exit code an operation's error asks for.
 pub(super) fn classified(error: anyhow::Error) -> anyhow::Error {

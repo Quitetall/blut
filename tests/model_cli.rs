@@ -835,6 +835,9 @@ fn list_and_show_are_listed_and_the_new_flags_are_hidden() {
     for verb in ["resolve", "history"] {
         let (code, out, err) = cli(&["model", verb, "--help"]);
         assert_eq!(code, 0, "{err}");
-        assert!(!out.contains("--json"), "{verb}:\n{out}");
+        // The shared `--json` is listed under "Global options"; the verb's
+        // own flags are above it.
+        let own = out.split("Global options:").next().unwrap_or(&out);
+        assert!(!own.contains("--json"), "{verb}:\n{out}");
     }
 }

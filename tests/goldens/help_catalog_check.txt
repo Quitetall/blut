@@ -3,6 +3,11 @@ Check the registered cookbooks for kind and naming problems: two cookbooks of on
 Usage: blut catalog check [OPTIONS]
 
 Options:
-      --json     Print the result as JSON
-  -v, --verbose  Also print BLUT's debug notices on stderr (`RUST_LOG` overrides)
-  -h, --help     Print help (see more with '--help')
+      --json  Print the result as JSON
+  -h, --help  Print help (see more with '--help')
+
+Global options:
+  -y, --yes           Apply without asking
+  -q, --quiet         Print only errors and the result
+  -v, --verbose       Also print debug notices on stderr (`RUST_LOG` overrides)
+      --color <WHEN>  When to use color [default: auto] [possible values: auto, always, never]
