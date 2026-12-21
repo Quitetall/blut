@@ -51,7 +51,10 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
         "Checks and triggers",
         &["checks", "errors", "sla", "sensor", "sensord", "connectors"],
     ),
-    ("Maintenance", &["update"]),
+    (
+        "Maintenance",
+        &["doctor", "config", "completions", "man", "update"],
+    ),
 ];
 
 /// The groups of [`COMMAND_GROUPS`], with the feature-gated commands of this

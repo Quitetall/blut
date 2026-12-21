@@ -84,6 +84,17 @@ pub fn local() -> Result<NodeIdentity> {
     local_in(&dir, peer_id, machine_id)
 }
 
+/// The identity [`local`] would return, without choosing one: `$BLUT_NODE_ID`,
+/// else `node.json` when it exists, else `None`. Writes and creates nothing
+/// (`blut doctor`).
+pub fn recorded() -> Result<Option<NodeIdentity>> {
+    if let Some(id) = env_override() {
+        return Ok(Some(NodeIdentity::new(id, IdSource::Env, 0)));
+    }
+    let dir = crate::paths::locate_admission_state_dir()?;
+    read(&dir.join(NODE_FILE))
+}
+
 /// [`local`]'s id, or `None` (with a warning) when it cannot be read or
 /// written.
 pub fn local_id() -> Option<String> {
