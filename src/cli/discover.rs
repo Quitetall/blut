@@ -16,77 +16,104 @@ use clap::CommandFactory;
 
 use super::Cli;
 
-/// The commands under `blut --help`, by task. Every visible top-level command
-/// is in exactly one group (`pol_discover_tests` checks it). `p2p` and `cloud`
-/// exist only in builds with those features, so [`command_index`] adds them.
+/// The commands under `blut --help`, by task (docs/CLI_STANDARD.md, "Help").
+/// Every visible top-level command is in exactly one group
+/// (`pol_discover_tests` checks it). Commands of an off-by-default feature
+/// (`cluster` and `p2p` need `p2p`, `cloud` needs `cloud`) are listed only in
+/// builds that have them.
 const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     (
-        "Run work",
+        "Daily",
         &[
-            "recipe",
-            "run",
-            "plan",
-            "queue",
-            "pause",
-            "unpause",
-            "cancel",
-            "schedule",
-            "policy",
-            "partition",
+            "run", "jobs", "logs", "cancel", "pause", "resume", "status", "tui",
         ],
     ),
-    ("Watch jobs", &["jobs", "log", "dag", "tui"]),
+    (
+        "Work",
+        &[
+            "recipe", "plan", "exp", "hpo", "study", "cookbook", "catalog",
+        ],
+    ),
     (
         "Results",
         &[
-            "results", "compare", "runs", "lineage", "ledger", "artifact",
+            "compare", "results", "dag", "lineage", "model", "artifact", "dataset",
         ],
     ),
-    ("Experiments and search", &["exp", "hpo", "study"]),
     (
-        "Models, data and cache",
-        &["model", "dataset", "catalog", "cache", "footprint"],
+        "Queue",
+        &["queue", "node", "cluster", "host", "p2p", "cloud"],
     ),
-    (
-        "Checks and triggers",
-        &["checks", "errors", "sla", "sensor", "sensord", "connectors"],
-    ),
-    ("Maintenance", &["update"]),
+    ("Triggers", &["schedule"]),
+    ("Setup", &["init", "update", "cache"]),
 ];
 
-/// The groups of [`COMMAND_GROUPS`], with the feature-gated commands of this
-/// build added to "Run work".
+/// Commands that exist only in builds with an off-by-default feature.
+pub(super) const FEATURE_GATED: &[&str] = &["cluster", "p2p", "cloud"];
+
+/// The top-level command tree, without the help text that lists it (the
+/// list is built from this, so it cannot come from [`Cli::command`]).
+fn top_level_commands() -> clap::Command {
+    <super::Command as clap::Subcommand>::augment_subcommands(clap::Command::new("blut"))
+}
+
+/// The groups of [`COMMAND_GROUPS`], with the commands this build has.
 pub(super) fn command_groups() -> Vec<(&'static str, Vec<&'static str>)> {
+    let tree = top_level_commands();
     COMMAND_GROUPS
         .iter()
         .map(|(group, names)| {
-            let mut names = names.to_vec();
-            if *group == "Run work" {
-                if cfg!(feature = "p2p") {
-                    names.push("p2p");
-                }
-                if cfg!(feature = "cloud") {
-                    names.push("cloud");
-                }
-            }
+            let names = names
+                .iter()
+                .copied()
+                .filter(|name| tree.find_subcommand(name).is_some())
+                .collect();
             (*group, names)
         })
         .collect()
 }
 
-/// The `after_help` of `blut --help`: [`command_groups`], one line a group.
-pub(super) fn command_index() -> String {
+/// The command list of `blut --help`: each group under its heading, a
+/// command and its about a line, a shortcut shown beside the command it
+/// expands to.
+pub(super) fn grouped_commands() -> String {
+    let tree = top_level_commands();
     let groups = command_groups();
-    let width = groups.iter().map(|(g, _)| g.len()).max().unwrap_or(0) + 1;
-    let mut out = String::from("Commands by task:\n");
+    let label = |name: &str| -> String {
+        let sub = tree
+            .find_subcommand(name)
+            .expect("a grouped command exists");
+        let aliases: Vec<&str> = sub.get_visible_aliases().collect();
+        if aliases.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} ({})", aliases.join(", "))
+        }
+    };
+    let width = groups
+        .iter()
+        .flat_map(|(_, names)| names.iter().map(|n| label(n).chars().count()))
+        .max()
+        .unwrap_or(0);
+    let mut out = String::new();
     for (group, names) in groups {
-        out.push_str(&format!(
-            "  {:<width$} {}\n",
-            format!("{group}:"),
-            names.join(", ")
-        ));
+        if names.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("{group}:\n"));
+        for name in names {
+            let about = tree
+                .find_subcommand(name)
+                .and_then(|c| c.get_about())
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            out.push_str(&format!("  {:<width$}  {about}\n", label(name)));
+        }
     }
-    out.push_str("\nRun `blut <command> --help` for a command's options.");
+    out.push_str("\nRun `blut <command> --help` for a command's options and examples.");
     out
 }
 

@@ -2166,7 +2166,7 @@ credentials never pass, whatever the allowlist names.
   (`--attach`, the default since 0.4). With `--json` both go to the caller's
   stderr, so its stdout holds only the run result. stdin stays closed, the
   logs are still written, and a caller that stops reading stops the copy,
-  not the command. `blut log JOB` prints the logs again (`--stage`,
+  not the command. `blut logs JOB` prints the logs again (`--stage`,
   `--follow`).
 - `--log-max-bytes N` (the node's `log_max_bytes`, left out of the JSON when
   absent, never 0) keeps the first N bytes of each log. When more arrives the
@@ -2268,7 +2268,7 @@ this boot whose parent is a node of `job`, in the order they were filed.
 - `blut pause JOB` (and the TUI's pause, `pause::pause_job`) pauses each
   child as well, one level down, with pause origin
   `{"kind": "cascade", "parent_job": "<parent>"}`; a child's node that is
-  paused already keeps its own record. `blut unpause JOB` resumes only the
+  paused already keeps its own record. `blut resume JOB` resumes only the
   cascade-paused nodes of each child, so a child its own user paused stays
   paused. Neither cascades with `--node`. The CLI prints each child's report
   and warns on a child's error (SCH-FND-3, `tests/sched_fnd3.rs`).
@@ -2419,9 +2419,9 @@ install target is `timers.target`. H2 copies both into
 `~/.config/systemd/user/`, which enables nothing; the owner enables the
 timer with `systemctl --user enable --now blut-prune-jobs.timer`.
 
-**Lineage and `blut log`.** The lineage index may still name a pruned shim
-job. Shim jobs declare no outputs, so no artifact is lost. `blut log` of a
-pruned job reads `no job matches` for now: `blut log` lives in
+**Lineage and `blut logs`.** The lineage index may still name a pruned shim
+job. Shim jobs declare no outputs, so no artifact is lost. `blut logs` of a
+pruned job reads `no job matches` for now: `blut logs` lives in
 `src/cli/runs.rs`, frozen in this wave. `job_retention::pruned_record(job)`
 returns the job's `prune` record for it to report the directory as pruned,
 in a follow-up.

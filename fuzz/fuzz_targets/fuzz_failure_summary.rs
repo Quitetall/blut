@@ -5,7 +5,7 @@
 //!
 //! ADR 0072 item A1 (already landed on this branch) made `StageFailure`/
 //! `FailureSummary` derive `Serialize`/`Deserialize` and persist to
-//! `status.jsonl`, which item A4 (`blut errors show`) reads back. That read
+//! `status.jsonl`, which item A4 (`blut results --errors`) reads back. That read
 //! path is a NEW local-file untrusted-parse boundary this workflow is
 //! creating: a hand-edited or corrupted `status.jsonl` line must not panic
 //! the CLI. This target fuzzes that decode directly.

@@ -134,7 +134,7 @@ Status: done. `blut queue history` and `blut queue estimate`. CI replays a hand-
 
 Pause and resume through the cgroup freezer; queued and paused work survives a reboot.
 
-Status: done. `blut pause`, `blut unpause`, `blut queue recover` and `blut queue install-recovery`. Recovery is tested with a changed boot id, not yet across a real reboot.
+Status: done. `blut pause`, `blut resume`, `blut queue recover` and `blut queue install-recovery`. Recovery is tested with a changed boot id, not yet across a real reboot.
 
 ### #143
 
@@ -424,14 +424,15 @@ Status: landed (#264: `examples/cookbooks/{tinyclf,spikes}`, `examples/script-ar
 Before the release: one vocabulary and fewer surprises.
 
 Status: landed.
-- `blut runs compare|resolve` and `run://` handles (#265); `blut exp` means
-  experiments only. The old spellings are deprecated aliases until 0.5.
-- `framework::Catalog` and `blut catalog export|check` (#271); `Registry` and
-  `blut registry` are deprecated aliases until 0.5.
+- `run://` handles (#265); `blut exp` means experiments only. The run views
+  are `blut compare --by recipe` and `blut lineage resolve`; the old spellings
+  are refused, naming the new ones.
+- `framework::Catalog` and `blut catalog export|check` (#271); `Registry` is a
+  deprecated alias until 0.5, and `blut registry` is refused.
 - `blut compare` for two runs, and no built-in metric default (#272).
 - Typo suggestions, grouped help and `BLUT_*` names for every `LAMU_*`
   variable (#273); one `--json` envelope (#274); `blut run` shows its
-  command's output and `blut log` shows stage logs (#275).
+  command's output and `blut logs` shows stage logs (#275).
 - Fixes in the queue ledger (#267), the trial driver (#268), `blut-tui`
   (#266) and `blut-web` (#270).
 - [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md),
@@ -509,7 +510,7 @@ still owed before the release.
 - **PT-PROOF** Frame-time probe under CI load at the `present` profile, utilisation when away, and the trace13 rerun. Status: landed as a harness (#280); the recorded runs are owed.
 - **PT-GAME** Interactive triggers (GameMode, fullscreen, named processes, foreign GPU use). Status: landed (#287), hidden.
 - **PT-EST** Per-node estimates, a calibration run at join, `queue estimate --node`. Status: landed (#284), hidden; history is not yet keyed by profile, and `blut node calibrate` on the owner's desktop needs the owner's go.
-- **PT-JOIN** `blut join`, `blut leave`, `blut cluster status`; the queue class travels with the work. Status: landed (#286, security fixes #288), hidden.
+- **PT-JOIN** `blut cluster join`, `blut cluster leave`, `blut cluster status`; the queue class travels with the work. Status: landed (#286, security fixes #288), hidden.
 - **PT-PLACE** Placement by earliest estimated finish under each node's profile (`blut queue estimate --place`). Status: landed (#289), hidden.
 - **PT-GPU** GPU release by checkpoint-and-exit. Status: landed (#283), hidden; tested end to end with a fake GPU only.
 - **PT-PROOF2** The two-node bake-off. Status: landed as a harness (#290), smoke-run with a loopback second node on one host.

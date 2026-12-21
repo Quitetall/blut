@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `blut join`, `blut leave`, `blut cluster status` (0.4 participation, P9,
+//! `blut cluster join`, `blut cluster leave`, `blut cluster status` (0.4 participation, P9,
 //! docs/PARTICIPATION.md). Hidden until the release. Behind the `p2p`
 //! feature; the mesh is ADR 0079's, and [`crate::p2p::cluster`] holds the
 //! membership record and adverts.
@@ -31,7 +31,7 @@ pub(crate) const STATUS_SCHEMA: &str = "blut.cluster-status/v1";
 /// The default address a joined worker listens on.
 const DEFAULT_LISTEN: &str = "0.0.0.0:9320";
 
-/// Arguments of `blut join`.
+/// Arguments of `blut cluster join`.
 #[derive(clap::Args, Debug)]
 pub(crate) struct JoinArgs {
     /// The cluster: a node in it, as `ADDR@PUBKEY`, where `PUBKEY` is the
@@ -58,14 +58,18 @@ pub(crate) struct JoinArgs {
     run: bool,
 }
 
-/// Arguments of `blut leave`.
+/// Arguments of `blut cluster leave`.
 #[derive(clap::Args, Debug)]
 pub(crate) struct LeaveArgs {}
 
 /// `blut cluster` subcommands.
 #[derive(clap::Subcommand, Debug)]
 pub(crate) enum ClusterCommand {
-    /// The nodes of the cluster this machine joined: profile, speed, load.
+    /// Join a cluster through one of its nodes (`ADDR@PUBKEY`) and serve it.
+    Join(JoinArgs),
+    /// Leave the cluster this machine joined.
+    Leave(LeaveArgs),
+    /// Show the cluster's nodes: profile, speed and load.
     Status(StatusArgs),
 }
 
@@ -151,7 +155,7 @@ async fn client_node(
     .map_err(|e| anyhow!("start a client node: {e}"))
 }
 
-/// Run `blut join`.
+/// Run `blut cluster join`.
 pub(crate) async fn join(reg: crate::framework::Catalog, args: JoinArgs) -> anyhow::Result<()> {
     let token = ClusterToken::parse(&args.cluster).map_err(|e| anyhow!("{e}"))?;
     let data_dir = data_dir()?;
@@ -159,7 +163,7 @@ pub(crate) async fn join(reg: crate::framework::Catalog, args: JoinArgs) -> anyh
         && m.seed_key_hex() != faster_hex::hex_string(&token.key)
     {
         return Err(anyhow!(
-            "this machine is already in the cluster of {} ({}); run `blut leave` first",
+            "this machine is already in the cluster of {} ({}); run `blut cluster leave` first",
             m.seed_peer_id,
             m.seed
         ));
@@ -337,7 +341,7 @@ fn worker_instructions(cmd: &[String]) -> String {
         "\nRun the mesh worker now:\n  {line}\n\
          \nOr run it as a user service: save this as \
          ~/.config/systemd/user/blut-mesh-worker.service\n\
-         \n[Unit]\nDescription=BLUT mesh worker (blut join)\nAfter=network-online.target\n\
+         \n[Unit]\nDescription=BLUT mesh worker (blut cluster join)\nAfter=network-online.target\n\
          \n[Service]\nExecStart={line}\nRestart=on-failure\n\
          \n[Install]\nWantedBy=default.target\n\
          \nthen: systemctl --user daemon-reload && systemctl --user enable --now blut-mesh-worker\n"
@@ -361,7 +365,7 @@ async fn run_worker(
     }
 }
 
-/// Run `blut leave`.
+/// Run `blut cluster leave`.
 pub(crate) async fn leave(_args: LeaveArgs) -> anyhow::Result<()> {
     let data_dir = data_dir()?;
     let Some(m) = cluster::read_membership(&data_dir).map_err(|e| anyhow!("{e}"))? else {
@@ -434,13 +438,23 @@ pub(crate) async fn live_rows(
     rows.map(Some).map_err(|e| anyhow!("{e}"))
 }
 
+/// Run one `blut cluster` subcommand.
+pub(crate) async fn run(reg: crate::framework::Catalog, cmd: ClusterCommand) -> anyhow::Result<()> {
+    match cmd {
+        ClusterCommand::Join(args) => join(reg, args).await,
+        ClusterCommand::Leave(args) => leave(args).await,
+        ClusterCommand::Status(args) => status(args).await,
+    }
+}
+
 /// Run `blut cluster status`.
-pub(crate) async fn run(cmd: ClusterCommand) -> anyhow::Result<()> {
-    let ClusterCommand::Status(args) = cmd;
+async fn status(args: StatusArgs) -> anyhow::Result<()> {
     let data_dir = data_dir()?;
     let m = cluster::read_membership(&data_dir)
         .map_err(|e| anyhow!("{e}"))?
-        .ok_or_else(|| anyhow!("this machine is not in a cluster (run `blut join ADDR@PUBKEY`)"))?;
+        .ok_or_else(|| {
+            anyhow!("this machine is not in a cluster (run `blut cluster join ADDR@PUBKEY`)")
+        })?;
     let (seed_addr, seed_key) = m.seed_parts().map_err(|e| anyhow!("{e}"))?;
     let client = client_node(&data_dir, seed_addr).await?;
     let timeout = std::time::Duration::from_secs(args.timeout_secs.max(1));
@@ -471,7 +485,7 @@ pub(crate) async fn run(cmd: ClusterCommand) -> anyhow::Result<()> {
     }
     print!("{}", cluster::status_text(&rows));
     if let Some(join) = join {
-        println!("\njoin another machine: blut join {join}");
+        println!("\njoin another machine: blut cluster join {join}");
     }
     Ok(())
 }

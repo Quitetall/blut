@@ -318,7 +318,7 @@ devices it was granted. `env_pass` values never reach the PlanSpec,
 `outputs.json` (path, size and SHA-256 of each) under
 `logs/<idx>-<stage>/attempt-<n>/`. A node that declares outputs is cached
 (see Cache). `blut run` copies each command's output to its own as it
-arrives, and `blut log JOB` prints the latest attempt's logs again:
+arrives, and `blut logs JOB` prints the latest attempt's logs again:
 `--stage` picks a node by index, stage name, label or id, `--tail N` keeps
 the last lines, `--json` prints one object per line and `--follow` waits for
 more until the job ends.
@@ -588,7 +588,7 @@ status. They differ in three small ways:
 ### Pause
 
 `blut pause <job> [--node N] [--reason TEXT]` freezes a job, or one node of
-it, through systemd's cgroup freezer, and `blut unpause` thaws it. A paused
+it, through systemd's cgroup freezer, and `blut resume` thaws it. A paused
 node keeps every admission it holds. Neither command applies RBAC, like `blut
 cancel`.
 
@@ -638,10 +638,10 @@ wall-clock time on thaw. systemd thaws a unit before any job against it, so
 `systemctl --user stop` or `restart` of the unit by hand ends its freeze.
 Pause records survive a reboot; frozen processes do not (P142-durable).
 
-`blut unpause` thaws the live units first and then removes the records, so
+`blut resume` thaws the live units first and then removes the records, so
 a waiting node starts only once its units run again. `blut cancel` thaws a
 job's units before it stops them and removes its pause records. `blut plan
-resume` of a paused live job says `job <id> is paused; run blut unpause <id>`.
+resume` of a paused live job says `job <id> is paused; run blut resume <id>`.
 
 Every `systemctl` call here goes through `$BLUT_SYSTEMCTL` when set; with it
 set the self-test starts no unit and asks the shim for the states.
@@ -666,7 +666,7 @@ is not.
 | decision | when | what happens |
 |---|---|---|
 | `requeue` | no node was running | the job resumes; each waiting node's ticket is adopted with its `enqueued_ms`, so it keeps its place |
-| `restore-paused` | a node has a pause record | the job resumes; the record stays, so the node waits at the pause gate until `blut unpause` |
+| `restore-paused` | a node has a pause record | the job resumes; the record stays, so the node waits at the pause gate until `blut resume` |
 | `relaunch` | a node was running and may run again | the job resumes; the node runs again, an ML stage from its newest checkpoint |
 | `fail` | an at-most-once node already started | the job is marked failed: `interrupted by reboot: node <idx> (<label>) is at-most-once` |
 | `skip` | the job cannot be resumed from here | nothing; the reason says what to run instead |

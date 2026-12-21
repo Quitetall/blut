@@ -192,7 +192,7 @@ PLANTS = {
         (setter(pause_exit=1), "blut pause succeeds"),
         (setter(frozen_still=False), "the paused job stops making progress"),
         (setter(others_progress=False), "other running jobs keep running"),
-        (setter(resumed=False), "blut unpause resumes it"),
+        (setter(resumed=False), "blut resume resumes it"),
         (setter(all_done=False), "everything finishes"),
     ] + LEDGER_PLANTS,
     "reboot": [

@@ -8,7 +8,7 @@
 //! - an ambient GPU rule holds a node, and `--wait 1s` exits 75 naming it;
 //! - `blut queue status --json` shows that hold, and the node runs once the
 //!   reading drops;
-//! - `blut pause` and `blut unpause` of a running job, through a `systemctl`
+//! - `blut pause` and `blut resume` of a running job, through a `systemctl`
 //!   shim (Linux);
 //! - a second `blut run` is a cache hit that restores the outputs;
 //! - `blut queue history` lists the finished runs.
@@ -475,7 +475,7 @@ after = ["first"]
     assert_eq!(shown["nodes"][1]["state"], "paused", "{shown}");
     assert!(!sandbox.work().join("second.txt").exists());
 
-    blut(&["unpause", &job]).expect("unpause");
+    blut(&["resume", &job]).expect("unpause");
     assert!(!frozen.exists(), "the node's unit is thawed");
     let result = run.join().unwrap();
     assert_eq!(exit_code(&result), 0, "{result:?}");

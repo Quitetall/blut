@@ -2,7 +2,7 @@
 # Eventing, SLA, and notifications
 
 BLUT keeps the engine socket-free. `blut-web` authenticates webhook requests and
-spools files; `blut sensord` reads those files plus local spool/cron sources and
+spools files; `blut schedule daemon` reads those files plus local spool/cron sources and
 launches the cookbook CLI; `blut-notify` independently tails status and SLA
 streams. Every triggered recipe still acquires its exact tenant reservation and
 scheduler lock through the ordinary recipe path before sensord records the event
@@ -48,8 +48,8 @@ plan = "registry://plan@nightly"
 Run sensord with the cookbook binary that owns the configured recipes:
 
 ```bash
-blut sensord --cli /usr/local/bin/my-cookbook
-blut sensord --cli /usr/local/bin/my-cookbook --once # deterministic smoke
+blut schedule daemon --cli /usr/local/bin/my-cookbook
+blut schedule daemon --cli /usr/local/bin/my-cookbook --once # deterministic smoke
 ```
 
 Sensord refuses to start when `--cli` is neither an executable path nor on
@@ -78,7 +78,7 @@ web boundary while keeping the event itself Restricted.
 
 ## SLA rules
 
-Sensord and `blut sla check` call the same evaluator. Rules default to
+Sensord and `blut schedule sla check` call the same evaluator. Rules default to
 `~/.blut/sla.toml` or `$BLUT_SLA_RULES`; breaches append once to
 `$BLUT_SLA_PATH` or `~/.blut/sla.jsonl`. A rule file named by `--rules` or
 `$BLUT_SLA_RULES` must exist; the default file is optional.
@@ -117,7 +117,7 @@ counting once a newer run meets the rule:
   fails closed when none of a tenant's matching runs has a measurement.
 - `deadline_unix`: every matching run still running past the deadline.
 
-`blut sla check` exits nonzero while any breach is active, even if its durable
+`blut schedule sla check` exits nonzero while any breach is active, even if its durable
 row was already written.
 
 ## Notification rules

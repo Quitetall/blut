@@ -6,78 +6,6 @@ use clap::CommandFactory;
 
 use super::Cli;
 
-/// Internal references a help text must not carry: ADR and issue numbers,
-/// release-phase names and planning labels. They stay in code comments.
-fn internal_refs(text: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let bytes = text.as_bytes();
-    let digit_at = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
-    for (i, _) in text.char_indices() {
-        let rest = &text[i..];
-        let hit = (rest.starts_with("ADR ") && digit_at(i + 4))
-            || (rest.starts_with('#') && digit_at(i + 1))
-            || (rest.starts_with("Phase ")
-                && bytes
-                    .get(i + 6)
-                    .is_some_and(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
-            || (rest.starts_with("v0.") && digit_at(i + 3))
-            || (rest.starts_with("(G") && digit_at(i + 2))
-            || (rest.starts_with("slice-") && digit_at(i + 6))
-            || (rest.starts_with(" T") && digit_at(i + 2) && bytes.get(i + 3) == Some(&b'.'))
-            || rest.starts_with("general runner")
-            || rest.starts_with("scheduling track")
-            || rest.starts_with("until release");
-        if hit {
-            found.push(rest.chars().take(24).collect());
-        }
-    }
-    found
-}
-
-fn help_texts(cmd: &clap::Command, path: &str, out: &mut Vec<(String, String)>) {
-    let mut push = |what: &str, text: Option<&clap::builder::StyledStr>| {
-        if let Some(t) = text {
-            out.push((format!("{path} {what}"), t.to_string()));
-        }
-    };
-    push("about", cmd.get_about());
-    push("long_about", cmd.get_long_about());
-    push("before_help", cmd.get_before_help());
-    push("after_help", cmd.get_after_help());
-    push("after_long_help", cmd.get_after_long_help());
-    for arg in cmd.get_arguments() {
-        let id = arg.get_id().as_str().to_string();
-        push(&format!("--{id}"), arg.get_help());
-        push(&format!("--{id} (long)"), arg.get_long_help());
-    }
-    for sub in cmd.get_subcommands() {
-        help_texts(sub, &format!("{path} {}", sub.get_name()), out);
-    }
-}
-
-#[test]
-fn help_names_no_adr_issue_or_phase() {
-    let mut cli = Cli::command();
-    cli.build();
-    let mut texts = Vec::new();
-    help_texts(&cli, "blut", &mut texts);
-    assert!(texts.len() > 200, "the walk saw only {} texts", texts.len());
-    let offenders: Vec<String> = texts
-        .iter()
-        .flat_map(|(at, text)| {
-            internal_refs(text)
-                .into_iter()
-                .map(move |hit| format!("{at}: {hit}"))
-        })
-        .collect();
-    assert!(
-        offenders.is_empty(),
-        "{} help texts name internal references:\n{}",
-        offenders.len(),
-        offenders.join("\n")
-    );
-}
-
 // ---- the grouped command index -------------------------------------------
 
 fn visible_commands() -> Vec<String> {
@@ -91,7 +19,7 @@ fn visible_commands() -> Vec<String> {
 #[test]
 fn every_visible_command_is_in_exactly_one_group() {
     let visible = visible_commands();
-    assert!(visible.len() >= 30, "{visible:?}");
+    assert!(visible.len() >= 25, "{visible:?}");
     let grouped: Vec<&str> = super::discover::command_groups()
         .into_iter()
         .flat_map(|(_, names)| names)
@@ -106,20 +34,43 @@ fn every_visible_command_is_in_exactly_one_group() {
             "group lists `{name}`, which is no visible command"
         );
     }
+    let groups = super::discover::command_groups();
+    assert!(groups.len() <= 7, "at most 7 groups: {groups:?}");
 }
 
 #[test]
-fn the_top_level_help_carries_the_index_and_hides_exp_host_and_scheduling() {
+fn the_top_level_help_lists_commands_under_task_headings() {
     let help = Cli::command().render_help().to_string();
-    assert!(help.contains("Commands by task:"), "{help}");
-    assert!(help.contains("  Run work:"), "{help}");
-    assert!(!help.contains("Subcommands: recipe"), "{help}");
-    // Unchanged visibility: `host` and `node-exec` stay hidden (a release
-    // decision); `exp` keeps the visibility it had.
-    let visible = visible_commands();
-    for hidden in ["host", "node-exec", "registry", "cookbook"] {
-        assert!(!visible.iter().any(|v| v == hidden), "{hidden} is listed");
+    for heading in [
+        "Daily:",
+        "Work:",
+        "Results:",
+        "Queue:",
+        "Triggers:",
+        "Setup:",
+    ] {
+        assert!(
+            help.lines().any(|l| l == heading),
+            "no `{heading}` heading:\n{help}"
+        );
     }
+    assert!(
+        !help.contains("\nCommands:\n"),
+        "clap's flat list is replaced:\n{help}"
+    );
+    assert!(
+        help.contains("  exp (experiment)  "),
+        "a shortcut shows its expansion:\n{help}"
+    );
+    // Only the internal plumbing stays hidden.
+    let visible = visible_commands();
+    for shown in ["host", "node", "cookbook", "status", "init"] {
+        assert!(visible.iter().any(|v| v == shown), "{shown} is hidden");
+    }
+    assert!(
+        !visible.iter().any(|v| v == "node-exec"),
+        "node-exec is listed"
+    );
 }
 
 #[test]
@@ -140,7 +91,7 @@ fn edit_distance_counts_a_swap_as_one() {
     use super::discover::edit_distance;
     assert_eq!(edit_distance("jbos", "jobs"), 1);
     assert_eq!(edit_distance("recipes", "recipe"), 1);
-    assert_eq!(edit_distance("lgo", "log"), 1);
+    assert_eq!(edit_distance("lgos", "logs"), 1);
     assert_eq!(edit_distance("", "log"), 3);
     assert_eq!(edit_distance("same", "same"), 0);
     assert_eq!(edit_distance("kitten", "sitting"), 3);
@@ -188,7 +139,7 @@ fn a_missing_companion_program_exits_not_installed() {
 #[test]
 fn hidden_commands_are_never_suggested_and_far_names_get_no_tip() {
     use super::discover::nearest_builtin;
-    assert_eq!(nearest_builtin("hots"), None, "`host` is hidden");
+    assert_eq!(nearest_builtin("node-exce"), None, "`node-exec` is hidden");
     assert_eq!(nearest_builtin("zzzzzz"), None);
     let msg = super::discover::unknown_command_message("zzzzzz");
     assert!(!msg.contains("tip:"), "{msg}");

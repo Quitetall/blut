@@ -32,7 +32,7 @@ use crate::framework::cache::CacheHandle;
 pub struct SweepRecord {
     /// `ResolvedConfig.fingerprint` of the combo (lowercase hex).
     pub fingerprint: String,
-    /// Job that produced it (for lineage / `blut runs diff`).
+    /// Job that produced it (for lineage / `blut compare`).
     pub job_id: String,
     /// Content hash of the combo's final output artifact (lowercase hex).
     pub final_output_hash: String,

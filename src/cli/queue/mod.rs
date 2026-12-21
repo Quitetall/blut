@@ -20,46 +20,49 @@ mod tick;
 mod trace;
 mod view;
 
-/// `blut queue` subcommands.
+/// `blut queue` subcommands. `tick`, `install-tick` and `prune-jobs` are the
+/// timer's plumbing and stay hidden.
 #[derive(clap::Subcommand, Debug)]
 pub(crate) enum QueueCommand {
-    /// The host queue as a table.
+    /// Show the queue as a table: each job and node, its state and holder.
     Status(status::StatusArgs),
-    /// A live view of the host queue.
+    /// Watch the queue live.
     View(view::ViewArgs),
-    /// When a queued job is likely to start and finish.
+    /// Estimate when a queued job will start and finish.
     Estimate(estimate::EstimateArgs),
-    /// The run-duration history estimates are built from.
+    /// Show the run durations that estimates are built from.
     History(history::HistoryArgs),
-    /// The configured pools and their use.
+    /// Show the configured pools and how much of each is in use.
     Pools(pools::PoolsArgs),
-    /// Remove stale leases and tickets from the host ledger.
+    /// Remove stale leases and tickets from the queue's records.
     Gc(gc::GcArgs),
-    /// The ambient admission rules and their current readings.
+    /// Show the admission rules and what each reads now.
     Rules(rules::RulesArgs),
-    /// The configured remote hosts and their reachability.
+    /// Show the configured remote hosts and whether each is reachable.
     Hosts(hosts::HostsArgs),
-    /// Resume queued and paused jobs after a reboot.
+    /// Restart queued and paused jobs after a reboot.
     Recover(recover::RecoverArgs),
-    /// Install the user systemd oneshot that runs `queue recover` at login.
+    /// Install the login service that runs `queue recover`.
     InstallRecovery(recover::InstallRecoveryArgs),
-    // 0.4 scheduling track, hidden until the release.
-    /// One presence tick now.
+    /// List or forget the memory each recipe step was measured to need.
+    Footprint {
+        #[command(subcommand)]
+        cmd: super::FootprintCommand,
+    },
+    /// Run one presence and admission tick now.
     #[command(hide = true)]
     Tick(tick::TickArgs),
-    /// Write the user timer that runs the presence tick (0.4).
+    /// Write the user timer that runs the tick.
     #[command(hide = true)]
     InstallTick(install_tick::InstallTickArgs),
-    /// Replay a queue trace under another policy (0.4).
-    #[command(hide = true)]
+    /// Replay a recorded queue trace under another policy.
     Simulate(simulate::SimulateArgs),
-    /// Queue traces (0.4).
-    #[command(hide = true)]
+    /// Export the queue's history as a trace for `queue simulate`.
     Trace {
         #[command(subcommand)]
         cmd: trace::TraceCommand,
     },
-    /// Remove job directories past their `--retain` (0.4).
+    /// Remove job directories past their `--retain`.
     #[command(hide = true)]
     PruneJobs(prune_jobs::PruneJobsArgs),
 }
@@ -77,6 +80,7 @@ pub(crate) async fn run(reg: &crate::framework::Catalog, cmd: QueueCommand) -> a
         QueueCommand::Hosts(args) => hosts::run(reg, args).await,
         QueueCommand::Recover(args) => recover::run(reg, args).await,
         QueueCommand::InstallRecovery(args) => recover::install(reg, args).await,
+        QueueCommand::Footprint { cmd } => super::run_footprint_cmd(cmd),
         QueueCommand::Tick(args) => tick::run(reg, args).await,
         QueueCommand::InstallTick(args) => install_tick::run(reg, args).await,
         QueueCommand::Simulate(args) => simulate::run(reg, args).await,

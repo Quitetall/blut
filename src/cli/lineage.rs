@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `blut lineage` — provenance show/freshness/trace/reindex.
+//! `blut lineage` — provenance show/freshness/trace/reindex/resolve.
 //!
 //! Split out of the former single-file `cli.rs`; mounted as a child of
 //! the `cli` module and glob-imported back, so `super::*` (the shared
@@ -11,76 +11,72 @@ use super::*;
 
 #[derive(Subcommand, Debug)]
 pub(super) enum LineageCommand {
-    /// Show a job's ingredient lineage (input→output hashes, cache hits).
+    /// Show a job's inputs and outputs, stage by stage, with cache hits.
     Show {
         /// Job id (or unique prefix).
         id: String,
-        /// Emit as JSON.
+        /// Print it as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Trace a checkpoint's full UPSTREAM provenance by content-hash prefix:
-    /// the git SHA, hardware, and input-hash chain that produced it.
+    /// Trace what produced an output: commit, hardware and input hashes.
     Trace {
-        /// Output content-hash prefix (≥ 6 hex chars recommended).
+        /// Output content-hash prefix (6 or more hex characters is safest).
         hash: String,
-        /// Emit as JSON.
+        /// Print it as JSON.
         #[arg(long)]
         json: bool,
     },
-    // ADR 0099; the restricted-tenant exclusion is ADR 0061.
-    /// Provenance GRAPH: the full transitive upstream DAG of an
-    /// artifact (every input that produced it, recursively). Emits DOT by
-    /// default; `--json` emits typed rows. Clinical/`restricted`-tenant nodes are
-    /// fail-closed excluded from the export.
+    /// Draw every input that led to an artifact, as a Graphviz graph.
+    ///
+    /// Prints DOT by default; `--json` prints typed rows. Nodes of
+    /// restricted tenants are always left out.
     Graph {
-        /// Output content-hash of the leaf artifact (or a unique prefix).
+        /// Content hash of the artifact (or a unique prefix).
         hash: String,
-        /// Emit typed JSON rows instead of Graphviz DOT.
+        /// Print typed JSON rows instead of DOT.
         #[arg(long)]
         json: bool,
     },
-    // ADR 0099.
-    /// Model CARD: a deterministic, content-addressed card for a
-    /// model artifact — its data sources, recipe/config, metrics, and gate
-    /// outcome. Rebuilding on the same lineage yields a byte-identical
-    /// `card_hash`. Clinical/`restricted` data is fail-closed excluded (export).
+    /// Build a model card: data sources, recipe, config, metrics and gates.
+    ///
+    /// The card is content-addressed: the same lineage gives a
+    /// byte-identical `card_hash`. Data of restricted tenants is left out.
     Card {
         /// The model artifact's content hash (or a unique prefix).
         hash: String,
-        /// Emit the typed JSON card instead of the human summary.
+        /// Print the card as JSON.
         #[arg(long)]
         json: bool,
     },
-    // ADR 0099.
-    /// Run DIFF: the symmetric difference of two runs — differing
-    /// recipe, config fingerprint, input hashes, args, gate outcome, and
-    /// headline metrics.
-    Diff {
-        /// First run (job id or unique prefix).
-        run_a: String,
-        /// Second run (job id or unique prefix).
-        run_b: String,
-        /// Emit the typed JSON diff instead of the human summary.
+    /// Resolve a `run://RECIPE/RUN` handle to its job id.
+    Resolve {
+        /// The handle, e.g. `run://train/3`.
+        uri: String,
+        /// The run's tenant.
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        /// Print the lineage row as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Rebuild the lineage index from the job dirs (the DB is a derived index —
-    /// safe to delete + reindex).
+    /// Rebuild the lineage index from the job directories.
+    ///
+    /// The index is derived, so deleting it and rebuilding is safe.
     Reindex,
-    /// FRESHNESS (G): is a job's output stale? Reports code-drift (the engine
-    /// build commit that ran the job vs this binary's — a STALE result means a
-    /// re-run would re-execute, since every stage cache key includes it). With
-    /// `--data-version <v>`, also flags any produced artifact whose recorded
-    /// `data_version` (in its metadata `extra`) differs from `<v>`.
+    /// Check whether a job's output is stale: built by other code or data.
+    ///
+    /// Compares the commit that ran the job with this binary's; a stale
+    /// result would run again, since every cache key includes it. With
+    /// `--data-version`, also flags artifacts recorded with another
+    /// `data_version`.
     Freshness {
         /// Job id (or unique prefix).
         id: String,
-        /// Current data/manifest version to check artifact `extra.data_version`
-        /// against (optional — code-drift is always reported).
+        /// The current data version to check artifacts against.
         #[arg(long)]
         data_version: Option<String>,
-        /// Emit as JSON.
+        /// Print it as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -271,7 +267,7 @@ pub(super) fn run_lineage_cmd(cmd: LineageCommand) -> Result<()> {
         LineageCommand::Trace { hash, json } => run_lineage_trace(&hash, json),
         LineageCommand::Graph { hash, json } => run_lineage_graph(&hash, json),
         LineageCommand::Card { hash, json } => run_lineage_card(&hash, json),
-        LineageCommand::Diff { run_a, run_b, json } => run_lineage_diff(&run_a, &run_b, json),
+        LineageCommand::Resolve { uri, tenant, json } => resolve_run_uri(&uri, &tenant, json),
         LineageCommand::Reindex => run_lineage_reindex(),
         LineageCommand::Freshness {
             id,

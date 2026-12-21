@@ -4,8 +4,8 @@
 //!
 //! Goal: keep a personal model fresh against accumulated
 //! conversation history without the user having to start training by
-//! hand. `blut policy enable` prints a cron line that runs
-//! `blut sensor eval auto-train-policy` every ~30 min; the sensor reads
+//! hand. `blut schedule policy enable` prints a cron line that runs
+//! `blut schedule sensor eval auto-train-policy` every ~30 min; the sensor reads
 //! `train-policy.toml` + the conversation DB + the scheduler lockfile and
 //! exits 0 only when a training run should start.
 //!
@@ -42,7 +42,7 @@ const MAX_SINCE_SECS: u64 = 10 * 365 * 24 * 60 * 60;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TrainPolicy {
-    /// Off by default. User opts in via `blut policy enable`.
+    /// Off by default. User opts in via `blut schedule policy enable`.
     #[serde(default)]
     pub enabled: bool,
 
@@ -190,7 +190,7 @@ pub fn load_at(path: &Path) -> Result<TrainPolicy> {
 
 /// Top-level keys in the policy file at `path` that [`TrainPolicy`] does not
 /// know, sorted. Serde ignores them, so a typo (`cooldown_day = 3`) silently
-/// keeps the default, and `blut policy enable|disable` rewrites the file
+/// keeps the default, and `blut schedule policy enable|disable` rewrites the file
 /// without them. Empty when the file is absent or not a TOML table.
 pub(crate) fn unknown_keys_at(path: &Path) -> Vec<String> {
     let Ok(body) = std::fs::read_to_string(path) else {
@@ -265,7 +265,9 @@ pub fn decide(
     inference_lock_held: bool,
 ) -> Decision {
     if !policy.enabled {
-        return Decision::Skip("auto-trigger disabled (run `blut policy enable` to opt in)".into());
+        return Decision::Skip(
+            "auto-trigger disabled (run `blut schedule policy enable` to opt in)".into(),
+        );
     }
     let (start, end) = match parse_quiet_hours(&policy.quiet_hours) {
         Ok(p) => p,
@@ -720,7 +722,7 @@ mod tests {
     #[test]
     fn unknown_policy_keys_are_reported() {
         // E2E regression: a typo'd key was silently ignored and then dropped by
-        // the next `blut policy enable`.
+        // the next `blut schedule policy enable`.
         let td = tempfile::tempdir().unwrap();
         let path = td.path().join("p.toml");
         assert!(unknown_keys_at(&path).is_empty());

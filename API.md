@@ -250,10 +250,9 @@ export|check` was `blut registry export|check`. The model registry
 (`model_registry`, `blut model`) and the dataset registry keep their names. Until 0.5 the old names stay:
 `framework::Registry`, `framework::cookbook::RegistryError` and
 `cli::check_registry` are `#[deprecated]` aliases of `Catalog`, `CatalogError`
-and `cli::check_catalog`, and `blut registry export|check` is a hidden alias
-that prints one deprecation line on stderr and the same stdout. blut-sdk still
-runs `blut registry export` and reads only its stdout, so it keeps working
-unchanged. The export's JSON (`manifest_version` 1) and `catalog check
+and `cli::check_catalog`. The CLI spelling `blut registry export|check` is
+refused with exit 2, naming `blut catalog`; blut-sdk runs `blut catalog
+export` and reads only its stdout. The export's JSON (`manifest_version` 1) and `catalog check
 --json`'s fields, including `registry_error`, are unchanged.
 
 ## Recipes (`recipes/`) — the named catalog
@@ -296,8 +295,8 @@ A breach names the 1-based physical line and the field, never row contents.
 Codes: `DATA_QUALITY_MIN_ROWS`, `DATA_QUALITY_MAX_ROWS`,
 `DATA_QUALITY_INVALID_JSON` (not JSON, or not UTF-8),
 `DATA_QUALITY_MISSING_FIELD` (absent, or null where null is not allowed),
-`DATA_QUALITY_SCHEMA` (not an object, or a wrong type); `blut errors list`
-shows them and `blut checks report <job>` lists each breach. Without
+`DATA_QUALITY_SCHEMA` (not an object, or a wrong type); `blut catalog errors`
+shows them and `blut results --checks <job>` lists each breach. Without
 `schema` and `required_fields` no line is parsed, so row-count-only args
 behave as they always have. Bad line-check args (an unknown type, an empty or
 repeated field name, an unknown rule key) are refused when the plan is built.
@@ -471,11 +470,11 @@ ceiling, not refused; a class at or below it is honoured; a submitter that
 predates the field gets the ceiling. The class orders and weights work
 inside the worker host's own caps; it cannot raise them.
 
-Cluster membership (0.4 participation, P9; `blut join`, `blut leave` and
+Cluster membership (0.4 participation, P9; `blut cluster join`, `blut cluster leave` and
 `blut cluster` are hidden until the release, feature `p2p`, module
 `blut::p2p::cluster`):
 
-- `blut join ADDR@PUBKEY [--listen HOST:PORT] [--key FILE]
+- `blut cluster join ADDR@PUBKEY [--listen HOST:PORT] [--key FILE]
   [--calibrate-runs N] [--timeout-secs N] [--run]`. `ADDR@PUBKEY` names one
   node of the cluster: its address and the `pubkey` line of `blut p2p keys
   show` there (128 hex, or the 64-hex Ed25519 half). The key pins the node's
@@ -498,7 +497,7 @@ Cluster membership (0.4 participation, P9; `blut join`, `blut leave` and
 - `blut p2p node --cluster` (hidden flag) adds the recorded seed to
   `--seed` and accepts stages from it unless `--coordinator-pubkey` names a
   submitter.
-- `blut leave` undoes exactly what join recorded: it removes the seed if
+- `blut cluster leave` undoes exactly what join recorded: it removes the seed if
   join added it, or puts back the trust join raised (a trust changed since is
   left alone), then removes the membership and the client key. It keeps the
   identity key, and a running worker keeps running until stopped. Leaving
@@ -513,7 +512,7 @@ Cluster membership (0.4 participation, P9; `blut join`, `blut leave` and
   can name an address and key for). Every field has a default, so a newer
   node's advert reads. An advert describes the node and grants nothing.
   Only a member sees it: a peer the node's registry trusts at
-  `node::ADVERT_TRUST` (`registered`, the trust `blut join` gives a seed) or
+  `node::ADVERT_TRUST` (`registered`, the trust `blut cluster join` gives a seed) or
   more, or this machine's own cluster client (`AdvertSource::is_local_client`;
   `LocalAdvert::with_client_key`). Anyone else, an `anonymous` peer that is
   only connected included, gets `NodeAdvert::withheld`: `peer_id`, `pubkey`
@@ -643,16 +642,16 @@ source records, `dataset pin` and `dataset resolve` govern immutable
 catalog projection. The removed top-level `data` command, and the dataset verbs
 (`search`, `rebuild`, `show`, `tag`) under top-level `catalog`, fail with
 their canonical replacement route. Top-level `blut catalog export|check` is
-the cookbook catalog (below), not the dataset catalog. `blut runs compare` compares the two newest
+the cookbook catalog (below), not the dataset catalog. `blut compare --by recipe` compares the two newest
 lineage runs for an explicit `--experiment` campaign and tenant (falling back
-to the recipe name for legacy/default runs), and `blut runs resolve` turns a
+to the recipe name for legacy/default runs), and `blut lineage resolve` turns a
 `run://<recipe>/<run>` handle into its run id. Until 0.4 these were `blut exp
 compare|resolve` and the handle was `experiment://`: the old verbs are hidden
 aliases that print one deprecation line until 0.5, and `experiment://` handles
 resolve on read forever; `exp` itself means champion/challenger experiments
 only. `blut compare <jobA> <jobB>` is the one comparison of two runs by job id:
 launch provenance, outcomes, final metrics with deltas and GPU saturation.
-`blut runs diff` is its hidden alias until 0.5 (one deprecation line on
+`blut compare` is its hidden alias until 0.5 (one deprecation line on
 stderr). `blut results` and `blut hpo run` take `--metric`, else the recipe's
 declared primary metric (`Cookbook::primary_metric`), and fail when there is
 neither. [docs/CLI.md](docs/CLI.md) says which of the similar commands to use
@@ -736,7 +735,7 @@ trial completes with the objective. Trials a policy spawns while the search
 runs (TPE and surrogate suggestions, PBT clones) are written to `hpo.json` as
 they start and are ranked with the initial population.
 
-`blut partition define` persists a finite set from repeatable `--dim
+`blut recipe partition define` persists a finite set from repeatable `--dim
 axis=v1,v2` flags or a WASM-safe `PartitionSpec` JSON (`time`, `categorical`,
 or `multi`; time windows are UTC and use `--partitions START:END`). `partition
 backfill` accepts explicit keys/first-axis values, an inclusive range,
@@ -1111,7 +1110,7 @@ non-exhaustive, with constructors):
 
 ### Pause and resume (#142)
 
-`blut pause <job> [--node N] [--reason TEXT]` and `blut unpause <job> [--node
+`blut pause <job> [--node N] [--reason TEXT]` and `blut resume <job> [--node
 N]`. Pause runs the freezer self-test, writes the pause records and
 then freezes the job's (or the node's) live systemd units; unpause thaws them
 and then removes the records. Neither applies RBAC, like `blut cancel`.

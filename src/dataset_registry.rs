@@ -307,18 +307,23 @@ fn classify_source(source: &DatasetRecord, tenant: &Tenant) -> Result<bool> {
             )));
         }
     }
-    let explicit_clinical = match meta.get("clinical") {
-        None => false,
-        Some(serde_json::Value::Bool(clinical)) => *clinical,
-        Some(other) => {
-            return Err(TrainError::other(format!(
-                "dataset metadata field 'clinical' must be a boolean, got {other}"
-            )));
+    // `restricted` is the neutral spelling; `clinical` is the older key and
+    // still counts.
+    let mut explicit_clinical = false;
+    for key in ["restricted", "clinical"] {
+        match meta.get(key) {
+            None => {}
+            Some(serde_json::Value::Bool(flag)) => explicit_clinical |= *flag,
+            Some(other) => {
+                return Err(TrainError::other(format!(
+                    "dataset metadata field '{key}' must be a boolean, got {other}"
+                )));
+            }
         }
-    };
+    }
     if explicit_clinical && !tenant.is_restricted() {
         return Err(TrainError::other(format!(
-            "dataset pin refused: clinical source cannot enter non-Restricted tenant '{tenant}'"
+            "dataset pin refused: a restricted source cannot enter non-restricted tenant '{tenant}'"
         )));
     }
     Ok(explicit_clinical || tenant.is_restricted())

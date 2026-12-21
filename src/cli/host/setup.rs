@@ -125,6 +125,16 @@ async fn run_boxed(args: SetupArgs) -> anyhow::Result<()> {
     }
 }
 
+/// The plan `blut host setup` prints: computed from this host, writing
+/// nothing. For `blut init`.
+pub(crate) async fn dry_run() -> anyhow::Result<plan::Plan> {
+    let host = host_paths()?;
+    let cfg = crate::config::broker::load()?;
+    let probe = probe::collect(&probe::ProbeInputs::host()).await;
+    let disk = plan::OnDisk::read(&host.unit_dir, &cfg.protect)?;
+    Ok(plan::plan(&probe, &cfg.protect, &disk))
+}
+
 /// Exit 2 when consent was refused for want of a terminal.
 fn usage_if_no_terminal(e: anyhow::Error) -> anyhow::Error {
     if e.downcast_ref::<NoTerminal>().is_some() {

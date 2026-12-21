@@ -12,14 +12,14 @@
 //! trigger flood can never stampede the box, because the same envelope throttles
 //! triggered and human runs identically. This module owns the substrate + the
 //! dedupe + the drive loop; the concrete admission-and-launch dispatcher and the
-//! `blut sensord` daemon that schedules polls live in the CLI/daemon layer.
+//! `blut schedule daemon` daemon that schedules polls live in the CLI/daemon layer.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 use blut_types::trust::DataClass;
 
-/// One declarative trigger binding shared by `blut sensord` and the web
+/// One declarative trigger binding shared by `blut schedule daemon` and the web
 /// sidecar. Keeping ingress authentication and dispatch custody in one file
 /// prevents the listener and daemon from silently disagreeing about tenant or
 /// classification.
@@ -907,7 +907,7 @@ pub fn drive_once(
 
 /// The production dispatcher: probe the box, resolve the plan's footprint, ask
 /// broker admission, and only on `Admit` launch `blut recipe run <plan>`
-/// detached. Held by `blut sensord`. The launch command is injected so the
+/// detached. Held by `blut schedule daemon`. The launch command is injected so the
 /// daemon can point it at the cookbook binary (only it knows the recipes) and a
 /// test can substitute a recorder — the admission decision itself is real.
 pub struct AdmissionDispatcher {

@@ -14,8 +14,140 @@ pub(crate) struct Moved {
     pub(crate) new: &'static [&'static str],
 }
 
-/// Every moved spelling.
-pub(crate) const MOVED: &[Moved] = &[];
+/// Every moved spelling (0.4). `join` and `leave` moved under `cluster`,
+/// which exists only in builds with the `p2p` feature.
+pub(crate) const MOVED: &[Moved] = &[
+    Moved {
+        old: &["log"],
+        new: &["logs"],
+    },
+    Moved {
+        old: &["unpause"],
+        new: &["resume"],
+    },
+    Moved {
+        old: &["runs"],
+        new: &["compare", "--by", "recipe"],
+    },
+    Moved {
+        old: &["runs", "diff"],
+        new: &["compare"],
+    },
+    Moved {
+        old: &["runs", "compare"],
+        new: &["compare", "--by", "recipe"],
+    },
+    Moved {
+        old: &["runs", "resolve"],
+        new: &["lineage", "resolve"],
+    },
+    Moved {
+        old: &["lineage", "diff"],
+        new: &["compare", "--by", "lineage"],
+    },
+    Moved {
+        old: &["exp", "compare"],
+        new: &["compare", "--by", "recipe"],
+    },
+    Moved {
+        old: &["exp", "resolve"],
+        new: &["lineage", "resolve"],
+    },
+    Moved {
+        old: &["experiment", "compare"],
+        new: &["compare", "--by", "recipe"],
+    },
+    Moved {
+        old: &["experiment", "resolve"],
+        new: &["lineage", "resolve"],
+    },
+    Moved {
+        old: &["ledger"],
+        new: &["exp", "ledger"],
+    },
+    Moved {
+        old: &["ledger", "promote"],
+        new: &["exp", "ledger", "mark-canonical"],
+    },
+    Moved {
+        old: &["registry"],
+        new: &["catalog"],
+    },
+    Moved {
+        old: &["errors"],
+        new: &["results", "--errors"],
+    },
+    Moved {
+        old: &["errors", "list"],
+        new: &["catalog", "errors"],
+    },
+    Moved {
+        old: &["errors", "show"],
+        new: &["results", "--errors"],
+    },
+    Moved {
+        old: &["checks"],
+        new: &["results", "--checks"],
+    },
+    Moved {
+        old: &["connectors"],
+        new: &["catalog", "connectors"],
+    },
+    Moved {
+        old: &["partition"],
+        new: &["recipe", "partition"],
+    },
+    Moved {
+        old: &["footprint"],
+        new: &["queue", "footprint"],
+    },
+    Moved {
+        old: &["policy"],
+        new: &["schedule", "policy"],
+    },
+    Moved {
+        old: &["sensor"],
+        new: &["schedule", "sensor"],
+    },
+    Moved {
+        old: &["sensord"],
+        new: &["schedule", "daemon"],
+    },
+    Moved {
+        old: &["sla"],
+        new: &["schedule", "sla"],
+    },
+    Moved {
+        old: &["catalog", "rebuild"],
+        new: &["dataset", "catalog", "rebuild"],
+    },
+    Moved {
+        old: &["catalog", "search"],
+        new: &["dataset", "catalog", "search"],
+    },
+    Moved {
+        old: &["catalog", "show"],
+        new: &["dataset", "catalog", "show"],
+    },
+    Moved {
+        old: &["catalog", "tag"],
+        new: &["dataset", "catalog", "tag"],
+    },
+    Moved {
+        old: &["data"],
+        new: &["dataset", "ingest"],
+    },
+    #[cfg(feature = "p2p")]
+    Moved {
+        old: &["join"],
+        new: &["cluster", "join"],
+    },
+    #[cfg(feature = "p2p")]
+    Moved {
+        old: &["leave"],
+        new: &["cluster", "leave"],
+    },
+];
 
 /// The words of `args` (`args[0]` is the program) after any leading shared
 /// flags, up to the first other option.
@@ -56,8 +188,8 @@ pub(crate) fn refusal(table: &[Moved], args: &[std::ffi::OsString]) -> Option<an
 }
 
 /// What is wrong with `table` against the real command tree: a replacement
-/// that does not parse, an old spelling equal to its new one, or an old
-/// spelling listed twice.
+/// that does not parse, an old spelling that is still a command, an old
+/// spelling equal to its new one, or an old spelling listed twice.
 #[cfg(test)]
 pub(crate) fn check_table(table: &[Moved]) -> Vec<String> {
     use clap::CommandFactory;
@@ -73,6 +205,16 @@ pub(crate) fn check_table(table: &[Moved]) -> Vec<String> {
         }
         if table[..i].iter().any(|m| m.old == moved.old) {
             problems.push(format!("`{old}` is listed twice"));
+        }
+        // An old spelling that is still a command would shadow it.
+        let mut cmd = super::Cli::command();
+        cmd.build();
+        let mut node = Some(&cmd);
+        for word in moved.old {
+            node = node.and_then(|c| c.find_subcommand(word));
+        }
+        if node.is_some() {
+            problems.push(format!("`{old}` is still a command"));
         }
         let mut argv = vec!["blut"];
         argv.extend(moved.new);
@@ -105,6 +247,42 @@ mod tests {
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 
+    /// Every top-level spelling 0.4 removed is refused with exit 2, and the
+    /// message names a replacement that parses.
+    #[test]
+    fn every_removed_0_3_spelling_is_refused() {
+        let mut removed = vec![
+            "log",
+            "unpause",
+            "runs",
+            "ledger",
+            "registry",
+            "errors",
+            "checks",
+            "connectors",
+            "partition",
+            "footprint",
+            "policy",
+            "sensor",
+            "sensord",
+            "sla",
+            "data",
+        ];
+        if cfg!(feature = "p2p") {
+            removed.extend(["join", "leave"]);
+        }
+        for old in removed {
+            let err = refusal(MOVED, &os(&["blut", old, "x"]))
+                .unwrap_or_else(|| panic!("`blut {old}` is not refused"));
+            assert_eq!(super::super::exit_code_of(&err), 2, "{old}");
+            let message = err.to_string();
+            assert!(
+                message.starts_with(&format!("`blut {old}` is now `blut ")),
+                "{message}"
+            );
+        }
+    }
+
     #[test]
     fn the_check_catches_a_planted_bad_entry() {
         let bad = [
@@ -118,7 +296,8 @@ mod tests {
             },
         ];
         let problems = check_table(&bad);
-        assert_eq!(problems.len(), 2, "{problems:?}");
+        // `jobs` moves to itself, and is still a command.
+        assert_eq!(problems.len(), 3, "{problems:?}");
         let good = [Moved {
             old: &["gone"],
             new: &["queue"],

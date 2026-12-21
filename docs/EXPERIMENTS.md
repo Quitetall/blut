@@ -161,7 +161,7 @@ departs from the plan the owner approved, so it was reported to the owner on
 They go in a file beside `run-ledger.jsonl`, not into it as new record kinds.
 
 A reader of the run ledger counts a line whose `kind` it does not know as
-malformed (`read_records`, src/run_ledger.rs). `blut ledger promote` and `gc`
+malformed (`read_records`, src/run_ledger.rs). `blut exp ledger mark-canonical` and `gc`
 refuse to write while any line is malformed (`append_promotion` and
 `append_clear`, src/cli/ledger.rs). Binaries built on older engines share the
 file with newer ones: on 2026-12-10 the LamQuant cookbook pinned 0.2.0-alpha.2
@@ -383,7 +383,7 @@ A spec directory is found in this order:
 
 Planned, and hidden until the release package (D8). Commands that print a result
 take `--json`. The lineage views `blut exp compare` and `blut exp resolve` moved
-to `blut runs compare` and `blut runs resolve` in 0.4, and their handle from
+to `blut compare --by recipe` and `blut lineage resolve` in 0.4, and their handle from
 `experiment://` to `run://`; `exp` means champion/challenger experiments only.
 The old verbs stay as hidden aliases that print one deprecation line until 0.5,
 and `experiment://` handles resolve on read forever.
@@ -1709,7 +1709,7 @@ stderr, through `MetricSink::feed_line` (S4-env's pump calls it once per complet
 line) and keeps what CONTRACT.md §9 says to keep.
 
 **Where a line goes.** A control line or a `BLUT_METRIC` line still goes out as a
-`StageStep`, as written, so `status.jsonl`, `blut log`, the HPO reader, KillOnNaN
+`StageStep`, as written, so `status.jsonl`, `blut logs`, the HPO reader, KillOnNaN
 and the TUI see what they saw; it is also recorded as a metric point when it has
 values. A progress bar (`42/100 [..`) goes out as `StageStep {step, total}`, at
 most once a second per node, and is not recorded: it is progress, so a script

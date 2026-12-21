@@ -313,7 +313,7 @@ fn pause_and_unpause_a_running_plan() {
     wait_for("stage_paused", Duration::from_secs(10), || {
         count(&job_dir, "stage_paused", 0) == 1
     });
-    blut(&["unpause", &job]).expect("unpause the job");
+    blut(&["resume", &job]).expect("unpause the job");
     assert!(
         !shim_dir
             .join(format!("frozen/{}.service", unit_of(0)))
@@ -338,7 +338,7 @@ fn pause_and_unpause_a_running_plan() {
         !shim_dir.join("started-1").exists(),
         "a paused node does not start"
     );
-    blut(&["unpause", &job, "--node", "1"]).expect("unpause node 1");
+    blut(&["resume", &job, "--node", "1"]).expect("unpause node 1");
     wait_for("node 1 to start", Duration::from_secs(10), || {
         shim_dir.join("started-1").exists()
     });

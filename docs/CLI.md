@@ -9,17 +9,17 @@ the longer experiment vocabulary.
 | You want to… | Use | What it reads |
 |---|---|---|
 | see how two runs you name by job id differ | `blut compare <jobA> <jobB> [--all] [--json]` | each job's launch args (`recipe.json`, or `spec.json` for old jobs), its outcome, its final metrics from the metric store with Δ(B−A), and GPU saturation |
-| compare the two newest runs of a recipe or campaign | `blut runs compare <recipe> [--tenant T]` | the lineage index, for that tenant |
+| compare the two newest runs of a recipe or campaign | `blut compare --by recipe <recipe> [--tenant T]` | the lineage index, for that tenant |
 | decide whether an experiment's arm beats its champion | `blut exp verdict <exp> <arm>` | the arm's scorecards on the experiment's benchmark suite, judged under its metric policy |
-| ask whether two configurations differ by more than seed noise, from the run ledger | `blut ledger compare <experiment> <baseline> <candidate> [--metric M]` | `run_ended` metrics in `run-ledger.jsonl`, grouped by config fingerprint |
-| see the lineage difference of two runs (fingerprints, input hashes, gate outcome) | `blut lineage diff <runA> <runB>` | the lineage index |
+| ask whether two configurations differ by more than seed noise, from the run ledger | `blut exp ledger compare <experiment> <baseline> <candidate> [--metric M]` | `run_ended` metrics in `run-ledger.jsonl`, grouped by config fingerprint |
+| see the lineage difference of two runs (fingerprints, input hashes, gate outcome) | `blut compare --by lineage <runA> <runB>` | the lineage index |
 | read one run's best value and trajectory of a metric | `blut results <job> [--metric M]` | the metric store |
 
-`blut compare` is the one command for two runs you name. Before 0.4 its first
-half was `blut runs diff`. That spelling still works until 0.5: it prints
-`` warning: `blut runs diff` is deprecated and will be removed in 0.5; use `blut compare` ``
-on stderr, then gives the same output and exit code. The `--json` object keeps
-the `left`, `right` and `diff` fields `runs diff --json` had, and adds
+`blut compare` is the one command for comparing runs. Before 0.4 its first
+half was `blut runs diff`; that spelling is now refused with exit 2 and a
+message naming `blut compare`. `--by recipe NAME` compares a recipe's two
+latest runs, and `--by lineage A B` the lineage of two runs. The `--json`
+object keeps the `left`, `right` and `diff` fields `runs diff --json` had, and adds
 `metrics` (one `{metric, a, b, delta}` per metric) and `gpu_saturation`.
 
 `blut exp verdict` is different in kind. Two runs can differ by chance, so a

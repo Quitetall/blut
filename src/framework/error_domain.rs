@@ -93,7 +93,7 @@ pub enum FaultOrigin {
 ///
 /// Each cookbook registers its domain with a name and a list of
 /// `(code, description)` pairs. This is metadata — it doesn't affect
-/// execution — but it enables `blut errors list` to show all known
+/// execution — but it enables `blut catalog errors` to show all known
 /// error codes across cookbooks.
 pub trait ErrorDomain: Send + Sync + 'static {
     /// Domain name (e.g. "eagle", "lamquant", "lamu").
@@ -114,7 +114,7 @@ pub trait ErrorDomain: Send + Sync + 'static {
 /// `RecipeDef`. This is what actually travels through
 /// [`crate::framework::cookbook::Cookbook::error_domains`] and
 /// [`crate::framework::cookbook::Catalog::all_error_domains`] for
-/// `blut errors list` (ADR 0072 A4) to enumerate.
+/// `blut catalog errors` (ADR 0072 A4) to enumerate.
 #[derive(Clone, Copy, Debug)]
 pub struct ErrorDomainDef {
     pub name: &'static str,
@@ -122,7 +122,7 @@ pub struct ErrorDomainDef {
 }
 
 /// Emit a cookbook's `pub static ERROR_DOMAIN_DEF: ErrorDomainDef` from its
-/// [`ErrorDomain`] impl, so `blut errors list` can discover it. Mirrors
+/// [`ErrorDomain`] impl, so `blut catalog errors` can discover it. Mirrors
 /// [`macro@crate::register_recipe`]'s shape:
 ///
 /// ```ignore
@@ -137,7 +137,7 @@ pub struct ErrorDomainDef {
 /// A cookbook then lists it from `Cookbook::error_domains()`, e.g.
 /// `&[&errors::ERROR_DOMAIN_DEF]`. As of this writing no cookbook has
 /// called this yet (a later cookbook-side workflow adds the first one) —
-/// `blut errors list` prints "no error domains registered" until then,
+/// `blut catalog errors` prints "no error domains registered" until then,
 /// rather than assuming a catalog exists.
 ///
 /// One error domain per module: like [`macro@crate::register_recipe`],

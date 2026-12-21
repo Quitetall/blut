@@ -101,7 +101,7 @@ reason = "a training process holds the GPU"
 ```
 
 `blut queue status` shows every job and node with the reason it waits, `blut
-queue estimate` when it should finish, and `blut pause` / `blut unpause` freeze
+queue estimate` when it should finish, and `blut pause` / `blut resume` freeze
 and thaw a running job (Linux with systemd). Rules, slices, recovery after a reboot, remote hosts and
 every limit: [General runner](https://github.com/Quitetall/blut/blob/blut-v0.3.0-alpha.2/docs/GENERAL_RUNNER.md).
 
@@ -252,7 +252,7 @@ per capability is tracked in the
 | **DDP multi-node** | `MASTER_ADDR`/`MASTER_PORT`/`NODE_RANK` → torchrun rendezvous; real two-machine NCCL run recorded (cookbook training through Slurm) |
 | **Multi-GPU discovery** | Per-GPU VRAM via nvidia-smi + rocm-smi |
 | **DAG optimizer** | Dead code elimination, critical path scheduling, cache/memory-aware ordering |
-| **Event daemon** | `blut sensord`: file-drop, spool-threshold, and cron triggers → durable dedupe → exact recipe admission acknowledgement |
+| **Event daemon** | `blut schedule daemon`: file-drop, spool-threshold, and cron triggers → durable dedupe → exact recipe admission acknowledgement |
 | **Webhook ingress** | `blut-web`: HMAC-SHA256 signed, timestamp-bounded, content-addressed replay-safe events; Restricted stays local |
 | **Notify sidecar** | `crates/blut-notify`: durable status/SLA tail → declarative rules → Slack, Discord, ntfy, SMTP, or exec; Restricted is node-local |
 

@@ -1224,7 +1224,7 @@ pub fn register(reg: &mut Catalog) {
     reg.register(Box::new(ChecksCookbook));
 }
 
-// ── report (ADR 0091: `blut checks report`) ────────────────────────
+// ── report (ADR 0091: `blut results --checks`) ────────────────────────
 
 /// One data-quality breach replayed from a run's `status.jsonl` — either a
 /// fail-closed BLOCK (a `checks`-domain `StageFailed`) or an advisory WARN (a
@@ -1242,7 +1242,7 @@ pub struct Breach {
 
 impl Breach {
     /// The breach category. Codes prefixed `DATA_QUALITY` fold into
-    /// `"DataQuality"` — the tag `blut checks report | grep DataQuality` matches
+    /// `"DataQuality"` — the tag `blut results --checks | grep DataQuality` matches
     /// (ADR 0091 gate); everything else is `"Assertion"`.
     pub fn category(&self) -> &'static str {
         if self.code.starts_with("DATA_QUALITY") {
@@ -1304,7 +1304,7 @@ pub fn scan_breaches(events: impl IntoIterator<Item = StageEvent>) -> Vec<Breach
 }
 
 /// Replay a job's `status.jsonl` for its checks breaches (the reader
-/// `blut checks report <job>` uses). Tolerant of unparseable lines, exactly like
+/// `blut results --checks <job>` uses). Tolerant of unparseable lines, exactly like
 /// [`crate::framework::lineage::job_failure`].
 pub fn report_job(job: &str) -> anyhow::Result<Vec<Breach>> {
     let id = crate::jobs::resolve_job_id(job).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1315,7 +1315,7 @@ pub fn report_job(job: &str) -> anyhow::Result<Vec<Breach>> {
 }
 
 /// Render breaches as a grep-friendly report. Each line leads with the breach
-/// CATEGORY (`DataQuality` / `Assertion`) so `blut checks report | grep
+/// CATEGORY (`DataQuality` / `Assertion`) so `blut results --checks | grep
 /// DataQuality` finds the data-quality breaches (ADR 0091 gate).
 pub fn render_report(breaches: &[Breach]) -> String {
     if breaches.is_empty() {
@@ -1479,7 +1479,7 @@ mod tests {
         assert_eq!(summary.domain, "checks");
     }
 
-    /// The error domain publishes its data-quality codes for `blut errors list`.
+    /// The error domain publishes its data-quality codes for `blut catalog errors`.
     #[test]
     fn checks_error_domain_lists_codes() {
         let mut reg = Catalog::new();

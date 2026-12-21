@@ -372,7 +372,7 @@ pub fn append_status(job_id: &str, update: &StatusUpdate) -> Result<()> {
 /// update lines, and updates a stage forwarded as a `stage_step` event's
 /// `update` payload. A plan launch only writes the second kind (a trainer
 /// stage relays its trainer's stdout that way), and this read only the first,
-/// so `blut log` printed nothing and `blut jobs` no step or loss for every
+/// so `blut logs` printed nothing and `blut jobs` no step or loss for every
 /// job a recipe ran.
 pub fn read_status(job_id: &str) -> Result<Vec<StatusUpdate>> {
     Ok(read_progress(job_id)?
@@ -1748,7 +1748,7 @@ fn stop_cgroup_leaves(job_id: &str) {
 pub fn resume_blocker(job_id: &str) -> Option<String> {
     if let Some(pid) = live_driver(job_id) {
         if crate::pause::paused_nodes(job_id).is_ok_and(|nodes| !nodes.is_empty()) {
-            return Some(format!("job {job_id} is paused; run blut unpause {job_id}"));
+            return Some(format!("job {job_id} is paused; run blut resume {job_id}"));
         }
         return Some(format!(
             "job {job_id} is still running (blut pid {pid}); wait for it to finish, \
@@ -2151,7 +2151,7 @@ mod tests {
 
     /// A plan launch writes trainer progress only as `stage_step` events (the
     /// trainer stage forwards each `StatusUpdate`), and `read_status` parsed
-    /// only bare update lines: `blut log` printed nothing and `blut jobs` had
+    /// only bare update lines: `blut logs` printed nothing and `blut jobs` had
     /// no step, loss or final loss for any job a recipe ran.
     #[test]
     fn read_status_includes_updates_a_stage_forwarded() {

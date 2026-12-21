@@ -20,12 +20,16 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 
-/// Top-level `about` line. The commands, grouped by task, follow the
-/// generated list as `after_help` ([`discover::command_index`]). The cockpit
-/// lives in the `blut-tui` sidecar crate (ADR 0083 M2): a cookbook binary that
-/// links it opens it on bare invocation; the bare engine reaches it via
-/// `blut tui` (external dispatch).
-const CLI_ABOUT: &str = "BLUT — typed-DAG orchestrator for local ML training.";
+/// Top-level `about` line. The commands, grouped by task, are rendered by
+/// [`discover::grouped_commands`] in place of clap's flat list. The console
+/// lives in the `blut-tui` sidecar crate: a cookbook binary that links it
+/// opens it on bare invocation; the bare engine reaches it via `blut tui`.
+const CLI_ABOUT: &str =
+    "Local-first job runner and ML experiment engine; any machine can join a cluster";
+
+/// The top-level help layout: the grouped commands stand in for clap's flat
+/// `Commands:` list (`{before-help}`), then every option, then the exit table.
+const TOP_HELP_TEMPLATE: &str = "{about-with-newline}\n{usage-heading} {usage}\n\n{before-help}\n\nOptions:\n{options}{after-help}";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -36,7 +40,11 @@ const CLI_ABOUT: &str = "BLUT — typed-DAG orchestrator for local ML training."
     // runtime `warn_if_stale_binary` check.
     version = env!("BLUT_VERSION"),
     about = CLI_ABOUT,
-    after_help = top_after_help()
+    help_template = TOP_HELP_TEMPLATE,
+    before_help = discover::grouped_commands(),
+    after_help = top_after_help(),
+    // Every leaf's `Examples:` block comes from one table (examples.rs).
+    defer = examples::attach,
 )]
 struct Cli {
     #[command(flatten)]
@@ -45,516 +53,380 @@ struct Cli {
     command: Option<Command>,
 }
 
+/// What `blut compare` lines up.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompareBy {
+    /// Two job ids: arguments, outcomes, final metrics and GPU use.
+    Job,
+    /// One recipe: its two newest runs.
+    Recipe,
+    /// Two job ids: recorded inputs, config, arguments and gate outcomes.
+    Lineage,
+}
+
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// List training jobs (running + completed).
+    // ── Daily ──────────────────────────────────────────────────────────
+    /// Run a command or a command DAG file as a queued job.
+    Run(run_cmd::RunArgs),
+    /// List jobs, running and finished.
     Jobs {
         /// Only this job (id or unique prefix).
         #[arg(long, value_name = "ID")]
         id: Option<String>,
-        /// Print the jobs as JSON (for scripts and agents).
+        /// Print the jobs as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// SIGTERM a running training job.
-    Cancel {
+    /// Print a job's output, or follow it as it grows.
+    ///
+    /// Without `--stage`, prints the trainer's progress lines. With
+    /// `--stage`, prints what that stage wrote to stdout and stderr.
+    Logs {
         /// Job id (or unique prefix).
         id: String,
-        /// Grace period before escalating to SIGKILL.
-        #[arg(long, default_value = "10s", value_parser = parse_duration)]
-        grace: Duration,
-    },
-    /// Print a job's output: its trainer progress, or what its stages wrote
-    /// to stdout and stderr.
-    Log {
-        /// Job id (or unique prefix).
-        id: String,
-        /// How many lines to tail (of each stage log). 0 = all.
+        /// How many lines to print from the end (of each stage log). 0 = all.
         #[arg(long, default_value_t = 0)]
         tail: usize,
-        /// Emit JSON lines (for scripts/agents): the trainer's status stream,
-        /// or one object per line of stage output.
+        /// Print JSON lines: the progress stream, or one object per line of
+        /// stage output.
         #[arg(long)]
         json: bool,
-        /// Show this stage's stdout and stderr logs: its node index, stage
-        /// name, label or node id.
+        /// Show this stage's stdout and stderr: its node index, stage name,
+        /// label or node id.
         #[arg(long, value_name = "STAGE")]
         stage: Option<String>,
         /// Keep printing the stage logs as they grow, until the job ends.
         #[arg(long, short = 'f')]
         follow: bool,
     },
-    /// Compare a recipe's two newest runs and resolve `run://<recipe>/<run>`
-    /// handles. Two runs by job id: `blut compare`.
-    Runs {
-        #[command(subcommand)]
-        cmd: RunsCommand,
+    /// Stop a running job: SIGTERM, then SIGKILL after a grace period.
+    Cancel {
+        /// Job id (or unique prefix).
+        id: String,
+        /// How long to wait after SIGTERM before sending SIGKILL.
+        #[arg(long, default_value = "10s", value_parser = parse_duration)]
+        grace: Duration,
     },
-    /// Query the lineage index: per-job view, reproducibility trace, reindex.
-    Lineage {
-        #[command(subcommand)]
-        cmd: LineageCommand,
-    },
-    // ADR 0154.
-    /// The append-only run ledger: list, promote, collect, verify.
-    Ledger {
-        #[command(subcommand)]
-        cmd: LedgerCommand,
-    },
-    // Since v0.20.
-    /// Hyperparameter optimization: adaptive search over a recipe.
-    Hpo {
-        #[command(subcommand)]
-        cmd: HpoCommand,
-    },
-    // ADR 0111.
-    /// The cookbook catalog, read only: the stages and recipes the
-    /// loaded cookbooks offer, with their arg schemas, which `blut-sdk`
-    /// validates a plan against. Not `blut cookbook` (install cookbooks) or
-    /// `blut dataset catalog` (datasets).
-    Catalog {
-        #[command(subcommand)]
-        cmd: catalog_export::CatalogExportCommand,
-    },
-    /// Deprecated alias of `blut catalog` (removed in 0.5).
-    #[command(hide = true)]
-    Registry {
-        #[command(subcommand)]
-        cmd: catalog_export::CatalogExportCommand,
-    },
-    // ADR 0109.
-    /// Multi-objective studies: run trials through the ordinary HPO
-    /// path and report the Pareto front instead of a single winner.
-    Study {
-        #[command(subcommand)]
-        cmd: study::StudyCommand,
-    },
-    // The graph backend, since v0.20.
-    /// Render a job's DAG: per-node status + edges.
-    Dag {
-        /// Job id (defaults to the most recent job).
-        job: Option<String>,
-        /// Emit JSON (the full GraphSnapshot) instead of the text table.
+    /// Pause a job, or one node of it.
+    Pause(pause::PauseArgs),
+    /// Resume a paused job, or one node of it.
+    Resume(pause::ResumeArgs),
+    /// Show the queue, presence, this node, the cluster and running jobs.
+    Status(status::StatusArgs),
+    /// Open the interactive console.
+    ///
+    /// The console lives in the `blut-tui` program: a cookbook binary that
+    /// links it opens it directly; otherwise `blut tui` runs `blut-tui` from
+    /// PATH.
+    ///
+    /// Keys: 0-7 switch the console's tabs, c picks a cookbook, Q the queue,
+    /// E the experiments; J jobs, L log, Y system, H history, B leaderboard,
+    /// C compare, G graph, I lineage, A artifacts, M metrics, P catalog,
+    /// X reset. In a view: up/down or k/j select, Enter opens, r refreshes,
+    /// x cancels the selected job, Esc or b goes back, q quits.
+    Tui {
+        /// Draw every view once off-screen and exit 0 if all of them render.
         #[arg(long, default_value_t = false)]
-        json: bool,
+        check: bool,
     },
-    /// Compare two runs by job id: launch provenance, outcomes, final metrics
-    /// with deltas, GPU saturation.
-    ///
-    /// The one command for two runs you name (it absorbed `blut runs diff`).
-    /// For the two newest runs of a recipe, use `blut runs compare <recipe>`.
-    /// For an experiment's arm against its champion, decided under a metric
-    /// policy, use `blut exp verdict`.
-    Compare {
-        /// First job id (prefix ok).
-        a: String,
-        /// Second job id (prefix ok).
-        b: String,
-        /// Show identical args too (default elides them).
-        #[arg(long)]
-        all: bool,
-        /// Emit JSON (for scripts/agents) instead of the tables.
-        #[arg(long)]
-        json: bool,
-    },
-    // ADR 0156 A3.
-    /// One run's results from the metric store: the best value
-    /// and trajectory of one metric, and the output sidecar path.
-    ///
-    /// The metric is `--metric`, or else the primary metric the recipe's
-    /// cookbook declares; with neither, the command fails and lists the
-    /// metrics the run recorded.
-    Results {
-        /// Job id (prefix ok).
-        job: String,
-        /// Emit machine-readable JSON instead of a human summary.
-        #[arg(long)]
-        json: bool,
-        /// The metric to report the best value and trajectory of. Defaults to
-        /// the recipe's declared primary metric.
-        #[arg(long)]
-        metric: Option<String>,
-        /// Force "best = max" (overrides the cookbook's declared direction and
-        /// the name heuristic). Mutually exclusive with --minimize.
-        #[arg(long, conflicts_with = "minimize")]
-        maximize: bool,
-        /// Force "best = min" (overrides the cookbook's declared direction and
-        /// the name heuristic).
-        #[arg(long)]
-        minimize: bool,
-    },
-    // ADR 0072 A4.
-    /// Error-domain catalog + per-job failure breakdown.
-    Errors {
-        #[command(subcommand)]
-        cmd: ErrorsCommand,
-    },
-    // ADR 0091.
-    /// Data-quality checks: report a run's guardrail breaches.
-    Checks {
-        #[command(subcommand)]
-        cmd: ChecksCommand,
-    },
-    // ADR 0112.
-    /// Ecosystem connectors: list the registered connector stages +
-    /// their typed I/O kinds, and validate the registry.
-    Connectors {
-        #[command(subcommand)]
-        cmd: ConnectorsCommand,
-    },
-    /// Declared, persistent partition key-space over a recipe + per-cell
-    /// backfill (Dagster-class partitions).
-    // Since v0.20 Phase G.
-    Partition {
-        #[command(subcommand)]
-        cmd: PartitionCommand,
-    },
-    /// Inspect materialized artifacts via their sidecars.
-    Artifact {
-        #[command(subcommand)]
-        cmd: ArtifactCommand,
-    },
-    /// Manage recipe schedules (systemd --user timers; no daemon).
-    Schedule {
-        #[command(subcommand)]
-        cmd: ScheduleCommand,
-    },
-    /// Dataset lifecycle: ingest sources, pin/resolve immutable versions, and
-    /// inspect the read-only catalog projection.
-    // ADR 0170.
-    Dataset {
-        #[command(subcommand)]
-        cmd: DatasetCommand,
-    },
-    /// Inspect or modify the auto-trigger policy.
-    Policy {
-        #[command(subcommand)]
-        cmd: PolicyCommand,
-    },
-    /// Recipe catalog. List / show / run named recipes.
+
+    // ── Work ───────────────────────────────────────────────────────────
+    /// List, show, declare and run recipes.
     Recipe {
         #[command(subcommand)]
         cmd: RecipeCommand,
     },
-    /// Plan-level operations: resume a partially-run job.
+    /// Check, run, publish and resume plans.
     Plan {
         #[command(subcommand)]
         cmd: PlanCommand,
     },
-    // ADR 0090.
-    /// Model registry: bind a name + alias to a checkpoint hash and
-    /// move that binding under audit — `model://<name>@<alias>`. Same verbs as
-    /// `plan`.
-    Model {
-        #[command(subcommand)]
-        cmd: ModelCommand,
-    },
-    /// Champion/challenger experiments (docs/EXPERIMENTS.md). Lineage views of
-    /// runs are under `runs`.
+    /// Run champion/challenger experiments and keep the run ledger.
     #[command(name = "exp", visible_alias = "experiment")]
     Experiment {
         #[command(subcommand)]
         cmd: exp::ExpCommand,
     },
-    /// Install and run cookbooks from a manifest.
-    #[command(hide = true)]
+    /// Search a recipe's hyperparameters.
+    Hpo {
+        #[command(subcommand)]
+        cmd: HpoCommand,
+    },
+    /// Search several objectives at once and report the Pareto front.
+    Study {
+        #[command(subcommand)]
+        cmd: study::StudyCommand,
+    },
+    /// Install, list and update cookbooks from a manifest.
     Cookbook(cookbook::CookbookArgs),
-    /// Inspect / prune the BLUT cache.
-    Cache {
+    /// Show what the loaded cookbooks offer: stages, recipes, errors, connectors.
+    Catalog {
         #[command(subcommand)]
-        cmd: CacheCommand,
+        cmd: catalog_export::CatalogExportCommand,
     },
-    // ADR 0046.
-    /// Inspect / heal the resource-footprint calibration store.
-    Footprint {
-        #[command(subcommand)]
-        cmd: FootprintCommand,
-    },
-    // G2.
-    /// Named sensors: observe external state (GPU lock, auto-train
-    /// policy gates) and report a typed READY/SKIP/WAIT outcome.
-    Sensor {
-        #[command(subcommand)]
-        cmd: SensorCommand,
-    },
-    // ADR 0094.
-    /// SLA rules: evaluate `max_runtime` / `deadline` / `freshness`
-    /// over recorded runs and append breaches to `sla.jsonl`. A pure lineage
-    /// read — never mutates a run.
-    Sla {
-        #[command(subcommand)]
-        cmd: SlaCommand,
-    },
-    // ADR 0094.
-    /// Trigger daemon: poll file/spool/cron events, evaluate SLA
-    /// rules, and dispatch bound plans through broker admission (never
-    /// bypassed). `--once` runs a single poll and exits (for smoke/CI).
-    Sensord {
-        /// Trigger bindings file (TOML `[[trigger]]` entries). Default:
-        /// `$BLUT_TRIGGERS or ~/.blut/triggers.toml`.
+
+    // ── Results ────────────────────────────────────────────────────────
+    /// Compare two runs: arguments, outcomes and final metrics.
+    ///
+    /// By job (the default), name two job ids. By recipe, name one recipe:
+    /// its two newest runs are compared. By lineage, name two job ids: the
+    /// difference of their recorded inputs, config, arguments and gate
+    /// outcomes. To judge an experiment's arm against its champion, use
+    /// `blut exp verdict`.
+    Compare {
+        /// Two job ids (prefixes work), or one recipe name with `--by recipe`.
+        #[arg(value_name = "RUN", num_args = 1..=2, required = true)]
+        runs: Vec<String>,
+        /// What to compare.
+        #[arg(long, value_enum, default_value_t = CompareBy::Job)]
+        by: CompareBy,
+        /// Tenant whose runs `--by recipe` reads.
+        #[arg(long, default_value = "default")]
+        tenant: String,
+        /// Show identical arguments too (by default they are left out).
         #[arg(long)]
-        triggers: Option<std::path::PathBuf>,
-        /// Poll once and exit instead of looping.
-        #[arg(long, default_value_t = false)]
-        once: bool,
-        /// Seconds between polls in loop mode.
-        #[arg(long, default_value_t = 15)]
-        interval: u64,
-        /// The CLI binary a fired trigger launches (`<cli> recipe run <plan>`).
-        #[arg(long, default_value = "blut")]
-        cli: std::path::PathBuf,
+        all: bool,
+        /// Print the comparison as JSON.
+        #[arg(long)]
+        json: bool,
     },
-    /// P2P distributed compute: manage identity keys + peers, run as a
-    /// coordinator or a worker peer, and dispatch a dispatchable stage to a
-    /// peer over QUIC (behind the off-by-default `p2p` feature).
+    /// Show one run's metrics, its failure, or its data-quality findings.
+    ///
+    /// By default, the best value and trajectory of one metric: `--metric`,
+    /// or else the primary metric the recipe's cookbook declares. `--errors`
+    /// shows why the run failed; `--checks` shows its data-quality breaches.
+    Results {
+        /// Job id (prefix ok).
+        job: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+        /// The metric to report. Defaults to the recipe's primary metric.
+        #[arg(long, conflicts_with_all = ["errors", "checks"])]
+        metric: Option<String>,
+        /// Treat the largest value as best (overrides the cookbook).
+        #[arg(long, conflicts_with_all = ["minimize", "errors", "checks"])]
+        maximize: bool,
+        /// Treat the smallest value as best (overrides the cookbook).
+        #[arg(long, conflicts_with_all = ["errors", "checks"])]
+        minimize: bool,
+        /// Show the run's failure: where it came from and which stage failed.
+        #[arg(long, conflicts_with = "checks")]
+        errors: bool,
+        /// Show the data-quality breaches (blocked and advisory) of the run.
+        #[arg(long)]
+        checks: bool,
+    },
+    /// Show a job's graph: each node's state and its edges.
+    Dag {
+        /// Job id (defaults to the most recent job).
+        job: Option<String>,
+        /// Print the full graph snapshot as JSON.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Trace where a run's outputs came from, and resolve run handles.
+    Lineage {
+        #[command(subcommand)]
+        cmd: LineageCommand,
+    },
+    /// Name checkpoints and move their aliases, with an audit trail.
+    Model {
+        #[command(subcommand)]
+        cmd: ModelCommand,
+    },
+    /// List and inspect the artifacts a job produced.
+    Artifact {
+        #[command(subcommand)]
+        cmd: ArtifactCommand,
+    },
+    /// Register, pin, resolve and search datasets.
+    Dataset {
+        #[command(subcommand)]
+        cmd: DatasetCommand,
+    },
+
+    // ── Queue ──────────────────────────────────────────────────────────
+    /// Show and manage this host's job queue.
+    Queue {
+        #[command(subcommand)]
+        cmd: queue::QueueCommand,
+    },
+    /// Show and calibrate this machine as a node.
+    Node {
+        #[command(subcommand)]
+        cmd: node::NodeCommand,
+    },
+    /// Join, leave and inspect a cluster of machines.
+    #[cfg(feature = "p2p")]
+    Cluster {
+        #[command(subcommand)]
+        cmd: cluster::ClusterCommand,
+    },
+    /// Set this host up for the queue, and track whether its owner is present.
+    Host {
+        #[command(subcommand)]
+        cmd: host::HostCommand,
+    },
+    /// Run peer-to-peer workers and send stages to them.
     #[cfg(feature = "p2p")]
     P2p {
         #[command(subcommand)]
         cmd: P2pCommand,
     },
-    // ADR 0082 / 0067 T3.1.
-    /// Cloud compute queue — submit a job, get the
-    /// result back, billed on compute. Behind the off-by-default `cloud`
-    /// feature (implies `p2p`).
+    /// Submit jobs to a cloud compute queue and fetch their results.
     #[cfg(feature = "cloud")]
     Cloud {
         #[command(subcommand)]
         cmd: CloudCommand,
     },
-    /// Open the canonical interactive training cockpit (ratatui). The
-    /// single, complete cockpit: recipe launcher + live jobs/log/system
-    /// panels + run history / leaderboard / compare / checkpoints /
-    /// presets / live-metrics / reset views. Keys: ↑↓ select, Enter log,
-    /// c cancel, R recipe picker, J/L/Y/H/B/K/P/M/X switch views, q quit.
-    ///
-    // ADR 0083 M2.
-    /// The cockpit lives in the separate `blut-tui` crate: a
-    /// cookbook binary that links it opens it in-process over the live
-    /// registry; the bare engine execs the `blut-tui` binary from PATH
-    /// (engine-generic views, no cookbook recipes).
-    Tui {
-        /// Headless self-check: build the cockpit + render every view to a test
-        /// backend, exit 0 if all draw non-blank (no raw mode). For CI / smoke.
-        #[arg(long, default_value_t = false)]
-        check: bool,
+
+    // ── Triggers ───────────────────────────────────────────────────────
+    /// Run recipes on timers, sensors, triggers and deadline rules.
+    Schedule {
+        #[command(subcommand)]
+        cmd: ScheduleCommand,
     },
-    /// Report whether the installed binary is behind what is published, and
-    /// optionally perform the upgrade. Asks `cargo info`, which already holds
-    /// your registry configuration.
-    // Not a registry client over HTTP: ADR 0034 keeps network clients out of
-    // the engine.
+
+    // ── Setup ──────────────────────────────────────────────────────────
+    /// Set up blut on this machine: config, node speed and host plan.
+    Init(init::InitArgs),
+    /// Check for a newer blut, and install it with `--yes`.
     Update {
-        /// Only report; never offer to install. With --yes (shared), run the
-        /// upgrade instead of printing the command.
+        /// Only report; never offer to install.
         #[arg(long, conflicts_with = "yes")]
         check: bool,
     },
-    // General runner, #137.
-    /// Run a host command, or a command DAG file, as a plan.
-    Run(run_cmd::RunArgs),
-    // General runner, #138-#145.
-    /// The host queue: status, estimates, pools, admission rules and recovery.
-    Queue {
+    /// Show, prune and count the stage cache.
+    Cache {
         #[command(subcommand)]
-        cmd: queue::QueueCommand,
+        cmd: CacheCommand,
     },
-    // 0.4 scheduling track; hidden until the release.
-    /// This host's setup for the queue, and presence.
-    #[command(hide = true)]
-    Host {
-        #[command(subcommand)]
-        cmd: host::HostCommand,
-    },
-    // 0.4 participation (docs/PARTICIPATION.md, P8); hidden until the release.
-    /// This machine as a node: its identity and calibrated speed.
-    #[command(hide = true)]
-    Node {
-        #[command(subcommand)]
-        cmd: node::NodeCommand,
-    },
-    // 0.4 participation (docs/PARTICIPATION.md, P9); hidden until the release.
-    /// Join a cluster through one of its nodes (`ADDR@PUBKEY`) and serve it
-    /// as a mesh worker.
-    #[cfg(feature = "p2p")]
-    #[command(hide = true)]
-    Join(cluster::JoinArgs),
-    /// Leave the cluster this machine joined.
-    #[cfg(feature = "p2p")]
-    #[command(hide = true)]
-    Leave(cluster::LeaveArgs),
-    /// The cluster this machine joined.
-    #[cfg(feature = "p2p")]
-    #[command(hide = true)]
-    Cluster {
-        #[command(subcommand)]
-        cmd: cluster::ClusterCommand,
-    },
-    // General runner, #142.
-    /// Pause a job, or one node of it.
-    Pause(pause::PauseArgs),
-    // General runner, #142.
-    /// Resume a paused job or node.
-    Unpause(pause::UnpauseArgs),
-    // General runner, #144.
-    /// Run one plan node sent from another host.
-    /// Internal: invoked over SSH, never by hand.
+
+    /// Run one plan node sent from another host. Internal: invoked over SSH.
     #[command(hide = true)]
     NodeExec(node_exec::NodeExecArgs),
-    // A cargo-style EXTERNAL subcommand (ADR 0083): `blut <cmd> …` with no
-    // built-in match execs `blut-<cmd>` from PATH with the remaining args — the
-    // seam by which `blut web`/`blut notify` (and eventually `blut tui`) route
-    // to their SIDECAR binaries the engine never links.
+    // A cargo-style EXTERNAL subcommand: `blut <cmd> …` with no built-in
+    // match execs `blut-<cmd>` from PATH with the remaining args — the seam
+    // by which `blut web`/`blut notify` route to their sidecar binaries.
     #[command(external_subcommand)]
     External(Vec<String>),
 }
 
 #[derive(Subcommand, Debug)]
-enum ConnectorsCommand {
-    /// List the registered connectors (name + typed input→output kinds).
-    List {
-        /// Validate the registry: exit non-zero if any connector declares a
-        /// non-connector I/O kind.
-        #[arg(long)]
-        check: bool,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand, Debug)]
 enum CatalogCommand {
-    /// Re-project the catalog index from the datasets registry + lineage
-    /// (verifies each entry's schema against its source); prints the count.
+    /// Rebuild the dataset catalog from the dataset records and lineage.
+    ///
+    /// Checks each entry's schema against its source and prints the count.
     Rebuild,
-    /// Filter the catalog: `modality: fs: kind: tag: hash:` terms (AND).
+    /// Search the dataset catalog with `key:value` terms (all must match).
+    ///
+    /// Keys: `modality`, `fs`, `kind`, `tag`, `hash`.
     Search {
-        /// e.g. `"modality:eeg fs:256 tag:sleep"`.
+        /// Terms such as `"fs:256 tag:sleep"`.
         query: String,
-        // ADR 0061.
-        /// A cloud-surfaced view — exclude clinical/PHI entries.
+        /// Leave out entries of restricted tenants, as a shared view would.
         #[arg(long)]
         cloud: bool,
+        /// Print the matches as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Show one entry's schema + lineage neighborhood (producing stage +
-    /// downstream consumers) + tags. Fails if the entry's schema has drifted
-    /// from its source manifest.
+    /// Show a dataset's schema, producer, consumers and tags.
+    ///
+    /// Fails if the entry's schema no longer matches its source.
     Show {
         /// Dataset `name` or `name@version`.
         name: String,
+        /// Print the entry as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Append a tag to a dataset (persists across a rebuild).
-    Tag { name: String, tag: String },
-}
-
-#[derive(Subcommand, Debug)]
-enum ChecksCommand {
-    /// Report the data-quality breaches (blocked + advisory) recorded in a
-    /// run's lineage. `blut checks report <job> | grep DataQuality`.
-    Report {
-        /// Job id (or unique prefix).
-        job: String,
-        /// Emit the breaches as a JSON array (for scripts/agents).
-        #[arg(long)]
-        json: bool,
+    /// Add a tag to a dataset (kept across a rebuild).
+    Tag {
+        /// Dataset `name` or `name@version`.
+        name: String,
+        /// The tag to add.
+        tag: String,
     },
 }
 
 #[derive(Subcommand, Debug)]
 enum PlanCommand {
-    /// Re-run a job's plan. Cached stages (under the same job-local
-    /// cache dir) hit immediately, so this picks up from the last
-    /// failed/killed stage with no manual surgery.
+    /// Re-run a job's plan, starting from the stage that failed or stopped.
+    ///
+    /// Stages whose outputs are cached in the job's directory finish at
+    /// once, so the run picks up where it left off.
     Resume {
         /// Job id (or unique prefix).
         id: String,
-        /// Also consult the global cache (--shared-cache semantics).
+        /// Also read the shared cache.
         #[arg(long, default_value_t = false)]
         shared_cache: bool,
-        /// Force all declared async-I/O lanes onto the synchronous Inline
-        /// fallback for this resumed execution.
+        /// Run every asynchronous input/output lane synchronously.
         #[arg(long, default_value_t = false)]
         sync_io: bool,
     },
-    /// Compile a recipe + its args into a Plan and print the ASCII
-    /// DAG render. Does NOT execute. Useful for previewing a
-    /// recipe's shape before committing to a run.
+    /// Compile a recipe into a plan and draw its graph, without running it.
     Inspect {
         /// Recipe name (as listed by `recipe list`).
         name: String,
         /// Recipe args as inline JSON. Defaults to `{}`, as for `recipe run`.
         #[arg(long, default_value = "{}")]
         args: String,
-        /// Print the plan graph as JSON instead of the ASCII render.
+        /// Print the plan graph as JSON instead of drawing it.
         #[arg(long)]
         json: bool,
     },
-    /// Typecheck a `.json` PlanSpec against the compiled-in stages WITHOUT
-    /// publishing it. Runs exactly the check `plan publish` runs — schema
-    /// (`deny_unknown_fields`), stage resolution against this binary's
-    /// cookbooks, and the graph kind-check — then stops. Touches no registry
-    /// database and writes nothing, so it is safe to run in CI or from a
-    /// foreign tool that needs to know whether a spec it generated would be
-    /// accepted. Exit 0 = accepted; non-zero prints the refusal.
+    /// Check a `.json` plan spec against the loaded stages, without running it.
+    ///
+    /// Runs the same checks as `plan publish`: the schema, that every stage
+    /// exists in this binary, and that the graph's kinds fit. Writes nothing,
+    /// so it is safe in CI or from a tool that generates specs. Exit 0 means
+    /// the spec would be accepted.
     Check {
-        /// Path to a `.json` PlanSpec.
+        /// Path to a `.json` plan spec.
         spec: std::path::PathBuf,
-        /// Emit the verdict as a JSON object instead of a text line.
+        /// Print the verdict as JSON.
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// EXECUTE a `.json` PlanSpec: typecheck it, then launch it as a job.
+    /// Check a `.json` plan spec, then run it as a job on this machine.
     ///
-    /// The counterpart to `check`: it runs a plan you can also publish to the
-    /// deployment registry. Runs through the same executor `recipe run` uses
-    /// and prints the job id, so `blut lineage`, `blut log` and `blut dag` all
-    /// work on the result.
-    ///
-    /// LOCAL launches only. `recipe run` takes a `--launcher` and can dispatch
-    /// to Slurm, Ray or k8s; this does not.
-    ///
-    /// A spec can only name stages compiled into this binary, but it chooses
-    /// their ARGS, so running one is as privileged as `recipe run --args`, not
-    /// as cheap as `plan check`.
+    /// Runs through the same executor as `recipe run` and prints the job id,
+    /// so `blut lineage`, `blut logs` and `blut dag` work on the result. Local
+    /// launches only. A spec can only name stages built into this binary, but
+    /// it chooses their arguments, so running one is as privileged as
+    /// `recipe run --args`.
     //
-    // Why it exists: ADR 0085's deployment registry could publish a plan
-    // identity, promote it and roll it back, but nothing could dispatch one.
     // It runs with no `RecipeMarker` (there is no registry recipe to
     // re-compile from, the case `launch_compiled_plan` documents). No
     // `--launcher`: none of those paths has been exercised from a PlanSpec,
-    // and offering an untested flag is worse than not offering one. Dynamic
-    // stage loading is forbidden, so the spec path is trusted as far as any
-    // CLI argument is.
+    // and offering an untested flag is worse than not offering one.
     Run {
-        /// Path to a `.json` PlanSpec.
+        /// Path to a `.json` plan spec.
         spec: std::path::PathBuf,
-        /// Promote outputs to the global cache for future re-use.
+        /// Store outputs in the shared cache for later runs.
         #[arg(long, default_value_t = false)]
         shared_cache: bool,
-        /// Bypass the stage cache READ so every stage runs.
+        /// Ignore cached outputs, so every stage runs.
         #[arg(long = "no-cache", alias = "force", default_value_t = false)]
         no_cache: bool,
-        /// Force async-I/O lanes onto their synchronous fallback.
+        /// Run every asynchronous input/output lane synchronously.
         #[arg(long, default_value_t = false)]
         sync_io: bool,
-        // ADR 0096.
-        /// Tenant that owns the launched job. Every verb defaults
-        /// to `default`, the tenant the quota policy admits out of the box.
+        /// Tenant that owns the job.
         #[arg(long, default_value = "default")]
         tenant: String,
-        /// Validate and compile without running anything: typecheck the spec,
-        /// admit the tenant, confirm the plan compiles, then stop. Answers
-        /// "would this launch?" without spending the machine on finding out.
+        /// Check, admit and compile the plan, then stop without running it.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
         /// General-runner launch options.
         #[command(flatten)]
         launch: launch_options::LaunchFlags,
         /// Why the run is launched, as the run ledger records it: `smoke`,
-        /// `probe` or `campaign`. Hidden until the release (D8).
+        /// `probe` or `campaign`.
         #[arg(
             long,
             hide = true,
@@ -562,52 +434,48 @@ enum PlanCommand {
             value_parser = crate::run_record::parse_intent
         )]
         intent: crate::run_ledger::Intent,
-        /// Print the job id and its final state as JSON, on the last line of
+        /// Print the job id and its final state as JSON on the last line of
         /// stdout. Not with `--dry-run`.
         #[arg(long)]
         json: bool,
     },
-    // ADR 0085.
-    /// Publish a `.json` PlanSpec to the deployment registry:
-    /// typecheck fail-closed, then store an immutable fingerprint-keyed row.
+    /// Store a checked `.json` plan spec in the plan registry, under its hash.
     Publish {
-        /// Path to a `.json` PlanSpec.
+        /// Path to a `.json` plan spec.
         spec: std::path::PathBuf,
-        /// Owning tenant (`restricted` = clinical/PHI). Defaults to `default`,
-        /// the tenant `recipe declare --run` resolves and runs under; records
-        /// published under the former `shared` default need `--tenant shared`.
+        /// Tenant that owns the published plan.
         #[arg(long, default_value = "default")]
         tenant: String,
     },
-    /// Promote a published fingerprint onto a named pointer
-    /// (`registry://plan@<name>`), recording the move in the audit trail.
+    /// Point a named alias (`registry://plan@NAME`) at a published plan.
     Promote {
-        /// The deployment fingerprint to promote, or an unambiguous prefix.
+        /// The published plan's fingerprint, or an unambiguous prefix.
         fingerprint: String,
-        /// Target pointer, e.g. `registry://plan@prod`.
+        /// The alias to move, e.g. `registry://plan@prod`.
         pointer: String,
-        /// Acting tenant — must match the deployment's tenant.
+        /// Acting tenant; must match the plan's tenant.
         #[arg(long, default_value = "default")]
         tenant: String,
     },
-    /// Roll a pointer back one step through its promotion history. Each
-    /// rollback moves one promotion further back (promote A, B, C, then two
-    /// rollbacks land on A); a promotion after a rollback continues from there.
-    /// Refused at the pointer's first promotion.
+    /// Move an alias back one step through its history.
+    ///
+    /// Promote A, B, C, then roll back twice, and the alias is on A again.
+    /// Refused at the alias's first promotion.
     Rollback {
-        /// Pointer, e.g. `registry://plan@prod`.
+        /// The alias, e.g. `registry://plan@prod`.
         pointer: String,
+        /// Acting tenant; must match the plan's tenant.
         #[arg(long, default_value = "default")]
         tenant: String,
     },
-    /// Print a pointer's deployment audit trail, oldest first: time,
-    /// fingerprint, and whether the move was a promote or a rollback.
+    /// Print where an alias has pointed, oldest first.
     History {
-        /// Pointer, e.g. `registry://plan@prod`.
+        /// The alias, e.g. `registry://plan@prod`.
         pointer: String,
+        /// The alias's tenant.
         #[arg(long, default_value = "default")]
         tenant: String,
-        /// Print the trail as JSON.
+        /// Print the history as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -615,103 +483,100 @@ enum PlanCommand {
 
 #[derive(Subcommand, Debug)]
 enum ModelCommand {
-    /// Register a checkpoint hash under a model name (immutable candidate row).
+    /// Register a checkpoint hash under a model name.
     Register {
-        /// The checkpoint sha256 (lowercase 64-hex — as the cache/lineage emits).
+        /// The checkpoint's sha256 (64 lowercase hex characters).
         hash: String,
         /// Model name, e.g. `encoder-v1`.
         name: String,
-        /// Owning tenant (default `default`; `restricted` = clinical/PHI).
+        /// Tenant that owns the model. A restricted tenant's models never leave
+        /// this machine.
         #[arg(long, default_value = "default")]
         tenant: String,
-        /// Freeform provenance note (recipe, run id, …).
+        /// Free-form note on where the checkpoint came from.
         #[arg(long)]
         source: Option<String>,
     },
-    /// Promote a registered hash onto `model://<name>@<alias>`, recording the
-    /// move in the audit trail. Promotion to a GOVERNED alias (default `prod`,
-    /// override `$BLUT_MODEL_GOVERNED_ALIASES`) fail-closes on a governance gate
-    /// (`--gate-cmd` / `$BLUT_MODEL_GATE_CMD`) + `--change-id` — so
-    // ADR 0090.
-    /// `@prod` can never point at an unvetted checkpoint.
+    /// Point `model://NAME@ALIAS` at a registered checkpoint.
+    ///
+    /// Moving a governed alias (default `prod`, or those in
+    /// `$BLUT_MODEL_GOVERNED_ALIASES`) runs a gate command first
+    /// (`--gate-cmd` or `$BLUT_MODEL_GATE_CMD`) with a `--change-id`, and is
+    /// refused unless the gate passes.
     Promote {
-        /// The checkpoint hash to promote.
+        /// The checkpoint hash.
         hash: String,
-        /// Target pointer, e.g. `model://encoder-v1@prod`.
+        /// The alias to move, e.g. `model://encoder-v1@prod`.
         pointer: String,
-        /// Acting tenant — must match the model's tenant.
+        /// Acting tenant; must match the model's tenant.
         #[arg(long, default_value = "default")]
         tenant: String,
-        /// Change-request id for a governed-alias promotion (fed to the gate).
+        /// Change-request id, passed to the gate of a governed alias.
         #[arg(long)]
         change_id: Option<String>,
-        /// Governance gate argv (e.g. `"python …/pccp_gate.py --candidate {hash}
-        /// --model {name} --change-id {change_id}"`). Split on whitespace and run
-        /// with no shell, so it cannot contain quoted arguments or a path with
-        /// spaces; wrap anything more complex in a script. `{hash}`, `{name}`,
-        /// `{alias}` and `{change_id}` are substituted. Falls back to
-        /// `$BLUT_MODEL_GATE_CMD`. Required to promote onto a governed alias.
+        /// Gate command for a governed alias, split on whitespace and run
+        /// without a shell. `{hash}`, `{name}`, `{alias}` and `{change_id}`
+        /// are substituted. Falls back to `$BLUT_MODEL_GATE_CMD`.
         #[arg(long)]
         gate_cmd: Option<String>,
-        /// Hard wall-clock bound for the governance process.
+        /// How long the gate command may run.
         #[arg(long, default_value = "5m", value_parser = parse_duration)]
         gate_timeout: Duration,
     },
-    /// Roll an alias back one step through its promotion history. Each
-    /// rollback moves one promotion further back (promote A, B, C, then two
-    /// rollbacks land on A); a promotion after a rollback continues from there.
+    /// Move an alias back one step through its history.
+    ///
+    /// Promote A, B, C, then roll back twice, and the alias is on A again.
     /// Refused at the alias's first promotion.
     Rollback {
-        /// Pointer, e.g. `model://encoder-v1@prod`.
+        /// The alias, e.g. `model://encoder-v1@prod`.
         pointer: String,
+        /// Acting tenant; must match the model's tenant.
         #[arg(long, default_value = "default")]
         tenant: String,
     },
-    /// Resolve `model://<name>@<alias>` to the checkpoint hash it points at.
+    /// Print the checkpoint hash an alias points at.
     Resolve {
-        /// Pointer, e.g. `model://encoder-v1@prod`.
+        /// The alias, e.g. `model://encoder-v1@prod`.
         pointer: String,
+        /// The alias's tenant.
         #[arg(long, default_value = "default")]
         tenant: String,
         /// Print the hash, the alias class and the checkpoint's status as JSON.
         #[arg(long, hide = true)]
         json: bool,
     },
-    /// Print an alias's audit trail, oldest first: UTC time, checkpoint hash,
-    /// whether the move was a promote or a rollback, and which row is current.
+    /// Print where an alias has pointed, oldest first.
     History {
-        /// Pointer, e.g. `model://encoder-v1@prod`.
+        /// The alias, e.g. `model://encoder-v1@prod`.
         pointer: String,
+        /// The alias's tenant.
         #[arg(long, default_value = "default")]
         tenant: String,
-        /// Print the trail as JSON, with each move's actor, reason and a
-        /// summary of its evidence.
+        /// Print the history as JSON, with each move's actor, reason and
+        /// evidence.
         #[arg(long, hide = true)]
         json: bool,
     },
-    /// List every pointer: model name, alias, checkpoint, when it moved, the
-    /// alias class (governed, champion, arm or open), the checkpoint's status
-    /// and where it came from.
+    /// List every alias: model, alias, checkpoint, when it moved and its class.
     List {
-        /// Only this tenant's pointers.
+        /// Only this tenant's aliases.
         #[arg(long)]
         tenant: Option<String>,
-        /// Only this model name's pointers.
+        /// Only this model name's aliases.
         #[arg(long)]
         name: Option<String>,
-        /// Only the pointers of the model name this experiment owns.
+        /// Only the aliases of the model this experiment owns.
         #[arg(long)]
         experiment: Option<String>,
         /// Print the rows as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Show one checkpoint: its registration, status, origins, the pointers
-    /// at it, its model card's hash and the verdicts that cite it.
+    /// Show one checkpoint: its record, status, aliases and verdicts.
     Show {
-        /// A checkpoint hash, or a pointer such as `model://encoder-v1@champion`.
+        /// A checkpoint hash, or an alias such as `model://encoder-v1@champion`.
         model: String,
-        /// The pointer's tenant.
+        /// The alias's tenant.
         #[arg(long, default_value = "default")]
         tenant: String,
         /// Print it as JSON.
@@ -722,32 +587,31 @@ enum ModelCommand {
 
 #[derive(Subcommand, Debug)]
 enum CacheCommand {
-    /// Show the global cache path + current size.
+    /// Show where the shared cache is and how big it is.
     Show {
         /// Print them as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// LRU-prune the global cache to fit under `max_gb` (or the
-    /// `BLUT_CACHE_MAX_GB` env var, or 50 GiB by default), and delete
-    /// mid-stage checkpoint slots nothing has used for
-    /// `--checkpoint-max-age-hours`. A slot whose stage is running, or whose
-    /// trainer may still be alive, is never deleted.
+    /// Shrink the shared cache to its cap, oldest-used first.
+    ///
+    /// The cap is `--max-gb`, else `$BLUT_CACHE_MAX_GB`, else 50 GiB. Also
+    /// deletes saved stage checkpoints nothing has used for
+    /// `--checkpoint-max-age-hours`; one whose stage may still run is kept.
     Prune {
         /// Cap in GiB. Overrides `BLUT_CACHE_MAX_GB`.
         #[arg(long)]
         max_gb: Option<f64>,
-        /// Delete checkpoint slots unused for this many hours (default one
-        /// week). They hold the progress of stages that failed and were not
-        /// resumed.
+        /// Delete stage checkpoints unused for this many hours (default one
+        /// week).
         #[arg(long, default_value_t = 168)]
         checkpoint_max_age_hours: u64,
     },
-    /// Per-ingredient cache hit/miss tally for a job (from its status.jsonl).
+    /// Count a job's cache hits and misses, stage by stage.
     Stats {
         /// Job id (or unique prefix).
         id: String,
-        /// Emit as JSON.
+        /// Print the counts as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -755,18 +619,17 @@ enum CacheCommand {
 
 #[derive(Subcommand, Debug)]
 enum SensorCommand {
-    /// List the named sensors + their current outcome.
+    /// List the sensors and what each reports now.
     List {
-        /// Emit as JSON.
+        /// Print them as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Evaluate ONE named sensor and print its outcome (exit 0 = READY,
-    /// 1 = SKIP/WAIT) — usable as a cron/daemon gate.
+    /// Check one sensor: exit 0 when it reports READY, 1 for SKIP or WAIT.
     Eval {
-        /// Sensor name (see `blut sensor list`).
+        /// Sensor name (see `blut schedule sensor list`).
         name: String,
-        /// Emit as JSON.
+        /// Print the outcome as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -774,9 +637,10 @@ enum SensorCommand {
 
 #[derive(Subcommand, Debug)]
 enum SlaCommand {
-    /// Evaluate the rule file against recorded runs and append any breaches to
-    /// `sla.jsonl`. Exit 0 with no active breaches; exit 1 while any breach is
-    /// active, including a breach whose durable row already exists.
+    /// Check recorded runs against the deadline rules and record any breach.
+    ///
+    /// Exit 0 when no breach is active; 1 while any breach is active,
+    /// including one recorded earlier.
     Check {
         /// Rule file (TOML `[[rule]]`). Default: `$BLUT_SLA_RULES` or
         /// `~/.blut/sla.toml`.
@@ -786,32 +650,29 @@ enum SlaCommand {
         /// `~/.blut/sla.jsonl`.
         #[arg(long)]
         out: Option<std::path::PathBuf>,
-        /// Emit the breaches as JSON to stdout too.
+        /// Also print the breaches as JSON.
         #[arg(long)]
         json: bool,
     },
 }
 
 #[derive(Subcommand, Debug)]
-enum FootprintCommand {
-    /// List the calibration store: per-key RAM, source (Default/Measured/
-    /// OomCorrected), and sample count.
+pub(crate) enum FootprintCommand {
+    /// List the memory each recipe step was measured to need.
     List {
-        /// Emit as JSON.
+        /// Print them as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Forget a stale calibration entry so admission stops resolving it (the
-    /// SANCTIONED, audited reset for an `OomCorrected` bound that no longer
-    /// reflects reality — e.g. after a memory fix dropped the true peak below
-    /// the recorded OOM cap, which the monotone rank can never demote). Pass an
-    /// exact `<key>` (e.g. `train_model|3|16|2|w`) OR `--recipe <name>`
-    /// to clear every key for a recipe. Admission remains conservative: it then uses the
-    /// conservative Default + the cgroup cap still bounds the next run.
+    /// Forget a measured memory need, so admission uses the default again.
+    ///
+    /// For a need recorded after an out-of-memory kill that no longer holds,
+    /// say after a fix. Pass one exact key, or `--recipe` for every key of a
+    /// recipe.
     Forget {
-        /// Exact flat key to remove (omit when using --recipe).
+        /// Exact key to remove (omit with `--recipe`).
         key: Option<String>,
-        /// Remove ALL keys for this recipe prefix instead of one exact key.
+        /// Remove every key of this recipe instead.
         #[arg(long)]
         recipe: Option<String>,
     },
@@ -819,7 +680,7 @@ enum FootprintCommand {
 
 #[derive(Subcommand, Debug)]
 enum ScheduleCommand {
-    /// List installed blut recipe timers.
+    /// List the installed recipe timers.
     List {
         /// Print them as JSON.
         #[arg(long)]
@@ -827,64 +688,93 @@ enum ScheduleCommand {
     },
     /// Install (or replace) a timer that runs a recipe on a schedule.
     ///
-    /// The unit runs `recipe run` with the flags given here, from the current
-    /// working directory, with the location, policy, interpreter and device
-    /// variables set in this shell (`blut::schedule::ENVIRONMENT_ALLOWLIST`),
-    /// so a firing reproduces the launch you would run by hand. Nothing else
-    /// from the environment is copied: credentials never go in a unit file.
+    /// The timer runs `recipe run` with these flags, from the current
+    /// directory, with this shell's location, interpreter and device
+    /// variables, so a firing matches the launch you would run by hand.
+    /// Nothing else from the environment is copied: credentials never go in
+    /// a unit file.
     Install {
         /// Recipe name (as listed by `recipe list`).
         recipe: String,
         /// systemd `OnCalendar` expression, e.g. "daily", "Mon *-*-* 02:00:00".
-        /// Omit to use the recipe's built-in `SCHEDULE` (if it declares one).
+        /// Omit to use the recipe's own schedule, if it declares one.
         #[arg(long)]
         calendar: Option<String>,
         /// Recipe args as inline JSON. Defaults to `{}`.
         #[arg(long, default_value = "{}")]
         args: String,
-        /// Tenant the scheduled runs are admitted under, as `recipe run
-        /// --tenant`.
+        /// Tenant the scheduled runs are admitted under.
         #[arg(long, default_value = "default")]
         tenant: String,
-        /// Scheduled runs read and write the global shared cache, as `recipe
-        /// run --shared-cache`.
+        /// Scheduled runs read and write the shared cache.
         #[arg(long)]
         shared_cache: bool,
-        /// Scheduled runs bypass the cache, as `recipe run --no-cache`.
+        /// Scheduled runs ignore cached outputs.
         #[arg(long)]
         no_cache: bool,
-        /// Scheduled runs use synchronous training I/O, as `recipe run
-        /// --sync-io`.
+        /// Scheduled runs use synchronous input/output.
         #[arg(long)]
         sync_io: bool,
-        /// Experiment the scheduled runs group under, as `recipe run
-        /// --experiment`.
+        /// Experiment the scheduled runs are grouped under.
         #[arg(long)]
         experiment: Option<String>,
     },
-    /// Remove a recipe's timer + service.
+    /// Remove a recipe's timer and its service.
     Uninstall {
         /// Recipe name.
         recipe: String,
+    },
+    /// Show, enable or disable the auto-run policy.
+    Policy {
+        #[command(subcommand)]
+        cmd: PolicyCommand,
+    },
+    /// List and check sensors: named readiness checks for scheduled runs.
+    Sensor {
+        #[command(subcommand)]
+        cmd: SensorCommand,
+    },
+    /// Check recorded runs against runtime, deadline and freshness rules.
+    Sla {
+        #[command(subcommand)]
+        cmd: SlaCommand,
+    },
+    /// Watch for file, spool and timer events and launch the bound plans.
+    ///
+    /// Each launch goes through the queue's admission. `--once` polls once
+    /// and exits.
+    Daemon {
+        /// Trigger bindings file (TOML `[[trigger]]` entries). Default:
+        /// `$BLUT_TRIGGERS` or `~/.blut/triggers.toml`.
+        #[arg(long)]
+        triggers: Option<std::path::PathBuf>,
+        /// Poll once and exit instead of looping.
+        #[arg(long, default_value_t = false)]
+        once: bool,
+        /// Seconds between polls.
+        #[arg(long, default_value_t = 15)]
+        interval: u64,
+        /// The program a fired trigger launches (`<cli> recipe run <plan>`).
+        #[arg(long, default_value = "blut")]
+        cli: std::path::PathBuf,
     },
 }
 
 #[derive(Subcommand, Debug)]
 enum ArtifactCommand {
-    /// List a job's output artifacts (kind, hash, stage).
+    /// List a job's output artifacts: kind, hash and stage.
     Ls {
         /// Job id (or unique prefix).
         id: String,
-        /// Emit as JSON.
+        /// Print them as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Print the full sidecar of an artifact by content-hash prefix
-    /// (searches all jobs).
+    /// Print an artifact's full record, found by hash prefix in any job.
     Inspect {
-        /// Content-hash prefix (>= 6 hex chars recommended).
+        /// Content-hash prefix (6 or more hex characters is safest).
         hash: String,
-        /// Emit as JSON.
+        /// Print it as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -900,73 +790,82 @@ enum DatasetIngestCommand {
     },
     /// Register a source file under a name.
     Add {
-        /// Registry name (must match [A-Za-z0-9_.-]+).
+        /// Name (letters, digits, `_`, `.` and `-`).
         name: String,
         /// Path to the source file.
         path: PathBuf,
         /// Free-form kind tag stored in the record.
         #[arg(long, default_value = "jsonl")]
         kind: String,
-        /// Example count for a non-JSONL source. Omit to count JSONL lines.
+        /// Example count for a source that is not JSONL. Omit to count lines.
         #[arg(long)]
         n_examples: Option<i64>,
-        /// JSON object stored on the record. `dataset_registry` reads
-        /// `clinical` and `tenant` from it to classify the source, so a
-        /// clinical corpus CANNOT be pinned without this. A `sources` list in
-        /// it declares the sources and their licences (see `--source`).
+        /// JSON object stored on the record. Its `restricted` and `tenant`
+        /// keys classify the source; a restricted source cannot be pinned
+        /// without them. A `sources` list declares sources and licences.
         #[arg(long)]
         metadata: Option<String>,
         /// A source of the dataset and its licence, as ID=LICENCE (an SPDX
-        /// identifier where one exists). Repeat for each source. Stored in the
-        /// metadata's `sources` list; `blut dataset licences` reads it.
+        /// identifier where one exists). Repeat for each source.
         #[arg(long = "source", value_name = "ID=LICENCE")]
         sources: Vec<String>,
     },
-    /// Remove a registered dataset (deletes the registry row only,
-    /// not the JSONL file on disk).
-    Rm { name: String },
-    /// Print metadata for one dataset as JSON.
-    Show { name: String },
+    /// Remove a registered dataset's record (the file on disk is kept).
+    Rm {
+        /// Registered name.
+        name: String,
+    },
+    /// Print one dataset's record as JSON.
+    Show {
+        /// Registered name.
+        name: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 enum DatasetCommand {
-    /// Manage mutable source records: list, add, remove, or show.
+    /// List, add, remove or show registered dataset sources.
     Ingest {
         #[command(subcommand)]
         cmd: DatasetIngestCommand,
     },
-    /// Pin an existing `blut dataset ingest add` source to an immutable URI.
+    /// Pin a registered source to an immutable `dataset://NAME@VERSION`.
     Pin {
-        /// Existing raw dataset-registry name.
+        /// Registered source name.
         source: String,
-        /// Immutable target, e.g. `dataset://tuh@v3`.
+        /// Immutable target, e.g. `dataset://corpus@v3`.
         uri: String,
+        /// Tenant that owns the version.
         #[arg(long, default_value = "default")]
         tenant: String,
     },
-    /// Resolve a version to its hash-verified local path.
+    /// Resolve a pinned version to its local path, checking its hash.
     Resolve {
+        /// The version, e.g. `dataset://corpus@v3`.
         uri: String,
+        /// The version's tenant.
         #[arg(long, default_value = "default")]
         tenant: String,
-        /// Intended placement. Restricted datasets resolve only for `local`.
+        /// Where the data will be used. A restricted dataset resolves only
+        /// for `local`.
         #[arg(long, default_value = "local")]
         launcher: String,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Search and inspect the read-only dataset catalog projection.
+    /// Search and inspect the dataset catalog.
     Catalog {
         #[command(subcommand)]
         cmd: CatalogCommand,
     },
-    /// Show a dataset's declared sources and their licences. With --allow,
-    /// fail unless every source's licence is allowed; a dataset with no
-    /// declared sources always fails, since its licence is unknown.
+    /// Show a dataset's sources and licences; `--allow` fails on any other.
+    ///
+    /// A dataset with no declared sources always fails `--allow`, since its
+    /// licence is unknown.
     #[command(alias = "licenses")]
     Licences {
-        /// Registered name, or a pinned `dataset://<name>@<version>`.
+        /// Registered name, or a pinned `dataset://NAME@VERSION`.
         dataset: String,
         /// An allowed licence (exact match). Repeat for each.
         #[arg(long = "allow", value_name = "LICENCE")]
@@ -974,6 +873,7 @@ enum DatasetCommand {
         /// Tenant a `dataset://` handle resolves under.
         #[arg(long, default_value = "default")]
         tenant: String,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -981,21 +881,19 @@ enum DatasetCommand {
 
 #[derive(Subcommand, Debug)]
 enum PolicyCommand {
-    /// Print the current policy (TOML).
+    /// Print the auto-run policy.
     Show {
         /// Print it as JSON, with the file it was loaded from.
         #[arg(long)]
         json: bool,
     },
-    /// Set enabled=true and write the policy file. Prints a
-    /// suggested cron line on success.
+    /// Turn the auto-run policy on, and print a cron line that uses it.
     Enable,
-    /// Set enabled=false. The policy file is preserved so
-    /// thresholds + cooldowns aren't lost on re-enable.
+    /// Turn the auto-run policy off; its thresholds are kept.
     Disable,
 }
 
-/// What `blut policy enable` tells the operator to put in cron. It used to
+/// What `blut schedule policy enable` tells the operator to put in cron. It used to
 /// print `<exe> auto`, a verb `blut` does not have, so the advertised cron
 /// line failed every 30 minutes into a log nobody reads. The policy is read
 /// by the `auto-train-policy` sensor; `sensor eval` exits 0 only when every
@@ -1004,12 +902,12 @@ fn policy_cron_hint(exe: &str, log_path: &str, policy_override: Option<&str>) ->
     let exe = update::shell_join(&[exe.to_string()]);
     let log = update::shell_join(&[log_path.to_string()]);
     // cron starts with a minimal environment: a policy chosen through
-    // `$LAMU_TRAIN_POLICY` must be named on the line, or the sensor reads the
+    // `$BLUT_TRAIN_POLICY` must be named on the line, or the sensor reads the
     // default policy file instead of the one just enabled.
     let env = policy_override
         .map(|p| {
             format!(
-                "LAMU_TRAIN_POLICY={} ",
+                "BLUT_TRAIN_POLICY={} ",
                 update::shell_join(&[p.to_string()])
             )
         })
@@ -1017,7 +915,7 @@ fn policy_cron_hint(exe: &str, log_path: &str, policy_override: Option<&str>) ->
     format!(
         "# The policy gates the `auto-train-policy` sensor (exit 0 = run now).\n\
          # To act on it every 30 min, add to crontab with your recipe and args:\n\
-         */30 * * * * {env}{exe} sensor eval auto-train-policy >> {log} 2>&1 && \
+         */30 * * * * {env}{exe} schedule sensor eval auto-train-policy >> {log} 2>&1 && \
          {exe} recipe run <RECIPE> --args '<JSON>' >> {log} 2>&1\n"
     )
 }
@@ -1076,7 +974,7 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     crate::human_duration::parse(s)
 }
 
-/// `blut connectors list [--check]` (ADR 0112) — enumerate connector stages +
+/// `blut catalog connectors [--check]` (ADR 0112) — enumerate connector stages +
 /// their typed I/O kinds; `--check` validates the registry (non-zero on a
 /// non-connector kind leaking into an integration graph).
 /// Cargo-style external-subcommand dispatch (ADR 0083): `blut <cmd> <args…>`
@@ -1100,19 +998,6 @@ fn run_external_in(argv: Vec<String>, path: Option<std::ffi::OsString>) -> Resul
     let (name, rest) = argv
         .split_first()
         .ok_or_else(|| anyhow!("empty external subcommand"))?;
-    // `blut catalog` was the dataset catalog's root too; since 0.4 it is the
-    // built-in cookbook catalog, which refuses the dataset verbs itself.
-    if name == "data" {
-        let replacement = "blut dataset ingest";
-        let suffix = if rest.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", rest.join(" "))
-        };
-        return Err(anyhow!(
-            "`blut {name}` was removed by ADR 0170; use `{replacement}{suffix}`"
-        ));
-    }
     // ALLOWLIST the name (cargo's own convention for `cargo-<cmd>`): only
     // `[A-Za-z0-9_-]`. Strictly safer than blocklisting separators — no path
     // component, escape, or platform-specific separator can survive, so the child
@@ -1227,33 +1112,31 @@ fn exit_status_reason(status: &std::process::ExitStatus) -> String {
     "an unknown status".to_string()
 }
 
-fn run_connectors_cmd(cmd: ConnectorsCommand) -> Result<()> {
-    match cmd {
-        ConnectorsCommand::List { check, json } => {
-            let list = crate::connectors::list();
-            if json {
-                emit_json(&list)?;
-            } else {
-                for d in &list {
-                    println!("{:<20} {:<24} → {}", d.name, d.input_kind, d.output_kind);
-                }
-            }
-            if check {
-                let problems = crate::connectors::check();
-                if !problems.is_empty() {
-                    for p in &problems {
-                        eprintln!("connector check FAILED: {p}");
-                    }
-                    return Err(anyhow!(
-                        "{} connector(s) declare a non-connector kind",
-                        problems.len()
-                    ));
-                }
-                eprintln!("connectors: registry healthy ({} connectors)", list.len());
-            }
-            Ok(())
+/// `blut catalog connectors [--check]`: the connector stages and their
+/// typed input and output kinds; `--check` fails on a non-connector kind.
+pub(super) fn run_connectors_list(check: bool, json: bool) -> Result<()> {
+    let list = crate::connectors::list();
+    if json {
+        emit_json(&list)?;
+    } else {
+        for d in &list {
+            println!("{:<20} {:<24} → {}", d.name, d.input_kind, d.output_kind);
         }
     }
+    if check {
+        let problems = crate::connectors::check();
+        if !problems.is_empty() {
+            for p in &problems {
+                eprintln!("connector check FAILED: {p}");
+            }
+            return Err(anyhow!(
+                "{} connector(s) declare a non-connector kind",
+                problems.len()
+            ));
+        }
+        eprintln!("connectors: registry healthy ({} connectors)", list.len());
+    }
+    Ok(())
 }
 
 /// `blut dataset catalog {rebuild,search,show,tag}` (ADRs 0100 and 0170) — a
@@ -1388,21 +1271,16 @@ fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
     }
 }
 
-/// `blut checks report <job>` — replay a run's `status.jsonl` for its
-/// data-quality breaches (blocked + advisory) and print a grep-friendly report
-/// (ADR 0091). `--json` emits the breach array.
-fn run_checks_cmd(cmd: ChecksCommand) -> Result<()> {
-    match cmd {
-        ChecksCommand::Report { job, json } => {
-            let breaches = crate::checks::report_job(&job)?;
-            if json {
-                emit_json(&breaches)?;
-            } else {
-                print!("{}", crate::checks::render_report(&breaches));
-            }
-            Ok(())
-        }
+/// `blut results <job> --checks`: replay a run's `status.jsonl` for its
+/// data-quality breaches (blocked and advisory). `--json` prints the array.
+fn run_checks_report(job: &str, json: bool) -> Result<()> {
+    let breaches = crate::checks::report_job(job)?;
+    if json {
+        emit_json(&breaches)?;
+    } else {
+        print!("{}", crate::checks::render_report(&breaches));
     }
+    Ok(())
 }
 
 /// The uniform `--json` output tail every subcommand shares: pretty-print
@@ -1454,14 +1332,9 @@ fn install_code_identity(reg: &crate::framework::Catalog) {
     }
 }
 
-/// The text under the top-level help: the commands by task, then the exit
-/// codes.
+/// The text under the top-level help: the exit codes.
 fn top_after_help() -> String {
-    format!(
-        "{}\n\n{}",
-        discover::command_index(),
-        exit::exit_table_help().trim_end()
-    )
+    exit::exit_table_help().trim_end().to_string()
 }
 
 /// BLUT CLI entrypoint. The recipe catalog is supplied by the caller as
@@ -1637,48 +1510,56 @@ async fn run_parsed(
     let result = match cli.command {
         Some(Command::Jobs { id, json }) => run_jobs(id.as_deref(), json),
         Some(Command::Cancel { id, grace }) => run_cancel(&id, grace).await,
-        Some(Command::Log {
+        Some(Command::Logs {
             id,
             tail,
             json,
             stage,
             follow,
         }) => run_log(&id, tail, json, stage.as_deref(), follow).await,
-        Some(Command::Runs { cmd }) => run_runs_cmd(cmd),
+        Some(Command::Status(args)) => status::run(&reg, args).await,
+        Some(Command::Init(args)) => init::run(&reg, args, &shared).await,
         Some(Command::Lineage { cmd }) => run_lineage_cmd(cmd),
-        Some(Command::Ledger { cmd }) => run_ledger_cmd(cmd),
         Some(Command::Hpo { cmd }) => run_hpo(&reg, cmd).await.map(|_| ()),
         Some(Command::Study { cmd }) => study::run_study(&reg, cmd).await,
         Some(Command::Catalog { cmd }) => catalog_export::run_catalog(&reg, cmd),
-        Some(Command::Registry { cmd }) => catalog_export::run_deprecated_registry(&reg, cmd),
         Some(Command::Dag { job, json }) => run_dag(job, json),
-        Some(Command::Compare { a, b, all, json }) => run_compare(&a, &b, all, json),
+        Some(Command::Compare {
+            runs,
+            by,
+            tenant,
+            all,
+            json,
+        }) => run_compare_by(by, &runs, &tenant, all, json),
         Some(Command::Results {
             job,
             json,
             metric,
             maximize,
             minimize,
+            errors,
+            checks,
         }) => {
-            // Explicit flags override the name heuristic; clap's conflicts_with
-            // guarantees at most one is set.
-            let force = if maximize {
-                Some(true)
-            } else if minimize {
-                Some(false)
+            if errors {
+                run_errors_show(&job, json)
+            } else if checks {
+                run_checks_report(&job, json)
             } else {
-                None
-            };
-            run_results(&reg, &job, json, metric.as_deref(), force)
+                // Explicit flags override the cookbook; clap's conflicts_with
+                // guarantees at most one is set.
+                let force = if maximize {
+                    Some(true)
+                } else if minimize {
+                    Some(false)
+                } else {
+                    None
+                };
+                run_results(&reg, &job, json, metric.as_deref(), force)
+            }
         }
-        Some(Command::Errors { cmd }) => run_errors(&reg, cmd),
-        Some(Command::Checks { cmd }) => run_checks_cmd(cmd),
-        Some(Command::Connectors { cmd }) => run_connectors_cmd(cmd),
-        Some(Command::Partition { cmd }) => run_partition(&reg, cmd).await,
         Some(Command::Artifact { cmd }) => run_artifact_cmd(cmd),
-        Some(Command::Schedule { cmd }) => run_schedule_cmd(&reg, cmd),
+        Some(Command::Schedule { cmd }) => run_schedule_cmd(&reg, cmd).await,
         Some(Command::Dataset { cmd }) => run_dataset_cmd(cmd),
-        Some(Command::Policy { cmd }) => run_policy(cmd),
         Some(Command::Recipe { cmd }) => {
             let result = run_recipe(&reg, cmd).await;
             if let Err(error) = &result {
@@ -1691,15 +1572,6 @@ async fn run_parsed(
         Some(Command::Experiment { cmd }) => exp::run(&reg, cmd).await,
         Some(Command::Cookbook(args)) => cookbook::run(&reg, args).await,
         Some(Command::Cache { cmd }) => run_cache_cmd(cmd),
-        Some(Command::Footprint { cmd }) => run_footprint_cmd(cmd),
-        Some(Command::Sensor { cmd }) => run_sensor_cmd(cmd),
-        Some(Command::Sla { cmd }) => run_sla_cmd(cmd),
-        Some(Command::Sensord {
-            triggers,
-            once,
-            interval,
-            cli,
-        }) => crate::sensord::run(triggers, once, interval, cli).await,
         #[cfg(feature = "p2p")]
         Some(Command::P2p { cmd }) => run_p2p_cmd(reg, cmd).await,
         #[cfg(feature = "cloud")]
@@ -1712,8 +1584,8 @@ async fn run_parsed(
                     (hook.console)(std::sync::Arc::new(reg)).await
                 }
             }
-            // No in-process cockpit: exec the `blut-tui` sidecar from PATH
-            // (the ADR-0083 dispatch — same seam as any external subcommand).
+            // No in-process console: exec the `blut-tui` sidecar from PATH
+            // (the same seam as any external subcommand).
             None => run_tui_program(check),
         },
         Some(Command::Update { check }) => run_update(check, shared.yes),
@@ -1722,13 +1594,9 @@ async fn run_parsed(
         Some(Command::Host { cmd }) => host::run(&reg, cmd).await,
         Some(Command::Node { cmd }) => node::run(&reg, cmd).await,
         #[cfg(feature = "p2p")]
-        Some(Command::Join(args)) => cluster::join(reg, args).await,
-        #[cfg(feature = "p2p")]
-        Some(Command::Leave(args)) => cluster::leave(args).await,
-        #[cfg(feature = "p2p")]
-        Some(Command::Cluster { cmd }) => cluster::run(cmd).await,
+        Some(Command::Cluster { cmd }) => cluster::run(reg, cmd).await,
         Some(Command::Pause(args)) => pause::pause(args),
-        Some(Command::Unpause(args)) => pause::unpause(args),
+        Some(Command::Resume(args)) => pause::resume(args),
         Some(Command::NodeExec(args)) => node_exec::run(&reg, args).await,
         Some(Command::External(argv)) => run_external(argv),
         // Bare invocation: a binary with an attached cockpit opens it (the
@@ -1795,8 +1663,7 @@ mod external_subcommand_tests {
     //! ADR 0083 — the cargo-style external-subcommand seam. `blut <cmd>` with no
     //! built-in match execs `blut-<cmd>` from PATH. These pin the two
     //! fail-closed guards without needing a real sidecar on PATH.
-    use super::{Cli, Command, run_external};
-    use clap::Parser;
+    use super::run_external;
 
     #[test]
     fn rejects_path_traversal_names() {
@@ -1830,25 +1697,6 @@ mod external_subcommand_tests {
             "{msg}"
         );
     }
-
-    #[test]
-    fn removed_dataset_roots_fail_with_canonical_routes() {
-        // `blut catalog` is the cookbook catalog since 0.4; its dataset verbs
-        // are refused in `catalog_export` (the_dataset_verbs_still_point_...).
-        let parsed = Cli::try_parse_from(["blut", "data", "add", "raw", "recording.edf"])
-            .expect("removed root must reach fail-loud external dispatch");
-        let Command::External(argv) = parsed.command.expect("command must be present") else {
-            panic!("removed dataset root must not remain a built-in command");
-        };
-        let err =
-            run_external(argv).expect_err("removed dataset root must fail before sidecar dispatch");
-        let message = err.to_string();
-        assert!(message.contains("removed by ADR 0170"), "{message}");
-        assert!(
-            message.contains("blut dataset ingest add raw recording.edf"),
-            "{message}"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1863,11 +1711,14 @@ mod policy_cron_hint_tests {
         let hint = policy_cron_hint("/opt/my tools/blut", "/var/log/a b.log", None);
         assert!(!hint.contains(" auto "), "{hint}");
         assert!(
-            hint.contains("'/opt/my tools/blut' sensor eval auto-train-policy"),
+            hint.contains("'/opt/my tools/blut' schedule sensor eval auto-train-policy"),
             "{hint}"
         );
         assert!(hint.contains("'/var/log/a b.log'"), "{hint}");
-        assert!(Cli::try_parse_from(["blut", "sensor", "eval", "auto-train-policy"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["blut", "schedule", "sensor", "eval", "auto-train-policy"])
+                .is_ok()
+        );
         assert!(
             crate::sensor::registry()
                 .iter()
@@ -1875,13 +1726,13 @@ mod policy_cron_hint_tests {
         );
     }
 
-    /// E2E regression: with `$LAMU_TRAIN_POLICY` set, the printed cron line
+    /// E2E regression: with `$BLUT_TRAIN_POLICY` set, the printed cron line
     /// evaluated the DEFAULT policy, because cron does not inherit the variable.
     #[test]
     fn the_cron_line_carries_a_policy_override() {
         let hint = policy_cron_hint("blut", "/l.log", Some("/srv/my policy.toml"));
         assert!(
-            hint.contains("LAMU_TRAIN_POLICY='/srv/my policy.toml' blut sensor eval"),
+            hint.contains("BLUT_TRAIN_POLICY='/srv/my policy.toml' blut schedule sensor eval"),
             "{hint}"
         );
     }
@@ -2240,7 +2091,7 @@ mod registry_completion_cli_tests {
     use std::time::Duration;
 
     #[test]
-    fn dataset_namespace_and_exp_compare_parse_as_builtins() {
+    fn dataset_namespace_and_compare_parse_as_builtins() {
         let ingest = Cli::try_parse_from(["blut", "dataset", "ingest", "list"]).unwrap();
         assert!(matches!(
             ingest.command,
@@ -2256,7 +2107,7 @@ mod registry_completion_cli_tests {
             "dataset",
             "pin",
             "raw",
-            "dataset://tuh@v3",
+            "dataset://corpus@v3",
             "--tenant",
             "research/dev",
         ])
@@ -2265,18 +2116,12 @@ mod registry_completion_cli_tests {
             dataset.command,
             Some(Command::Dataset {
                 cmd: DatasetCommand::Pin { source, uri, tenant }
-            }) if source == "raw" && uri == "dataset://tuh@v3" && tenant == "research/dev"
+            }) if source == "raw" && uri == "dataset://corpus@v3" && tenant == "research/dev"
         ));
 
-        let catalog = Cli::try_parse_from([
-            "blut",
-            "dataset",
-            "catalog",
-            "search",
-            "modality:eeg",
-            "--json",
-        ])
-        .unwrap();
+        let catalog =
+            Cli::try_parse_from(["blut", "dataset", "catalog", "search", "fs:256", "--json"])
+                .unwrap();
         assert!(matches!(
             catalog.command,
             Some(Command::Dataset {
@@ -2287,7 +2132,7 @@ mod registry_completion_cli_tests {
                         json: true
                     }
                 }
-            }) if query == "modality:eeg"
+            }) if query == "fs:256"
         ));
 
         let licences = Cli::try_parse_from([
@@ -2330,37 +2175,20 @@ mod registry_completion_cli_tests {
             }) if sources == ["lichess=CC0-1.0", "book=LicenseRef-pd"]
         ));
 
-        let runs = Cli::try_parse_from([
+        let compare = Cli::try_parse_from([
             "blut",
-            "runs",
             "compare",
-            "codec-train",
+            "--by",
+            "recipe",
+            "train",
             "--tenant",
             "research/dev",
         ])
         .unwrap();
         assert!(matches!(
-            runs.command,
-            Some(Command::Runs {
-                cmd: super::RunsCommand::Compare { name, tenant, json: false }
-            }) if name == "codec-train" && tenant == "research/dev"
-        ));
-
-        // The 0.3 spelling stays as a hidden alias until 0.5.
-        let experiment = Cli::try_parse_from([
-            "blut",
-            "exp",
-            "compare",
-            "codec-train",
-            "--tenant",
-            "research/dev",
-        ])
-        .unwrap();
-        assert!(matches!(
-            experiment.command,
-            Some(Command::Experiment {
-                cmd: super::exp::ExpCommand::Compare { name, tenant, json: false }
-            }) if name == "codec-train" && tenant == "research/dev"
+            compare.command,
+            Some(Command::Compare { runs, by: super::CompareBy::Recipe, tenant, json: false, .. })
+                if runs == ["train"] && tenant == "research/dev"
         ));
 
         let recipe = Cli::try_parse_from([
@@ -2670,7 +2498,7 @@ mod chain_preservation_tests {
 
         // The regression pin: `e` must still be downcastable out of the
         // chain — this is exactly what `print_stage_failure_detail` and
-        // any future `blut errors show`-style tooling rely on.
+        // any future `blut results --errors`-style tooling rely on.
         let found = final_err
             .chain()
             .find_map(|cause| cause.downcast_ref::<StageFailure>())
@@ -3433,8 +3261,9 @@ fn run_sensor_cmd(cmd: SensorCommand) -> Result<()> {
             Ok(())
         }
         SensorCommand::Eval { name, json } => {
-            let s = sensor::find(&name)
-                .ok_or_else(|| anyhow!("unknown sensor '{name}' — see `blut sensor list`"))?;
+            let s = sensor::find(&name).ok_or_else(|| {
+                anyhow!("unknown sensor '{name}' — see `blut schedule sensor list`")
+            })?;
             let o = s.evaluate();
             if json {
                 emit_json(&serde_json::json!({ "name": s.name(), "outcome": o }))?;
@@ -3442,7 +3271,7 @@ fn run_sensor_cmd(cmd: SensorCommand) -> Result<()> {
                 println!("{}: {} {}", s.name(), o.tag(), o.reason());
             }
             // Exit code is the contract: 0 = READY, 1 = SKIP/WAIT — so a
-            // cron/daemon can gate a launch on `blut sensor eval <name>`.
+            // cron/daemon can gate a launch on `blut schedule sensor eval <name>`.
             // The outcome is already printed, so the error is silent.
             if matches!(o, crate::sensor::SensorOutcome::Ready) {
                 Ok(())
@@ -3453,7 +3282,7 @@ fn run_sensor_cmd(cmd: SensorCommand) -> Result<()> {
     }
 }
 
-/// `blut sla check` (ADR 0094) — evaluate the rule file over every recorded run
+/// `blut schedule sla check` (ADR 0094) — evaluate the rule file over every recorded run
 /// and append new breaches to `sla.jsonl`. Exit 1 while any breach is active (a
 /// cron/CI alert gate), even when its durable row already exists.
 fn run_sla_cmd(cmd: SlaCommand) -> Result<()> {
@@ -3501,7 +3330,7 @@ fn dot_blut() -> std::path::PathBuf {
     crate::paths::blut_home()
 }
 
-fn run_footprint_cmd(cmd: FootprintCommand) -> Result<()> {
+pub(crate) fn run_footprint_cmd(cmd: FootprintCommand) -> Result<()> {
     let store = crate::broker::FootprintStore::load();
     let path = crate::config::footprint_store_path();
     match cmd {
@@ -3808,7 +3637,7 @@ fn inspect_target(recs: &[crate::framework::lineage::ArtifactRecord]) -> Inspect
     }
 }
 
-fn run_schedule_cmd(reg: &crate::framework::Catalog, cmd: ScheduleCommand) -> Result<()> {
+async fn run_schedule_cmd(reg: &crate::framework::Catalog, cmd: ScheduleCommand) -> Result<()> {
     use crate::schedule;
     match cmd {
         ScheduleCommand::List { json } => {
@@ -3889,6 +3718,15 @@ fn run_schedule_cmd(reg: &crate::framework::Catalog, cmd: ScheduleCommand) -> Re
             eprintln!("removed timer for {recipe}");
             Ok(())
         }
+        ScheduleCommand::Policy { cmd } => run_policy(cmd),
+        ScheduleCommand::Sensor { cmd } => run_sensor_cmd(cmd),
+        ScheduleCommand::Sla { cmd } => run_sla_cmd(cmd),
+        ScheduleCommand::Daemon {
+            triggers,
+            once,
+            interval,
+            cli,
+        } => crate::sensord::run(triggers, once, interval, cli).await,
     }
 }
 
@@ -4106,7 +3944,7 @@ fn run_policy(cmd: PolicyCommand) -> Result<()> {
                 policy_cron_hint(
                     &exe,
                     &log_path.display().to_string(),
-                    std::env::var("LAMU_TRAIN_POLICY").ok().as_deref(),
+                    crate::paths::env_var("BLUT_TRAIN_POLICY").as_deref(),
                 )
             );
         }
@@ -4406,6 +4244,7 @@ pub use exit::{CliExit, exit_code_of};
 #[allow(unused_imports)] // read by EX-driver, SA-preflight
 pub(crate) use recipe::{PreflightLaunchError, launch_preflight_plan, launch_trial_plan};
 mod host;
+mod init;
 mod launch_admission;
 pub(crate) mod launch_options;
 mod node;
@@ -4415,6 +4254,7 @@ mod plan_resume_spec;
 mod queue;
 mod run_cmd;
 mod stage_logs;
+mod status;
 
 #[cfg(test)]
 mod launcher_refusal_tests;
@@ -4526,8 +4366,11 @@ mod external_exit_code_tests {
     }
 }
 
+mod examples;
 #[cfg(test)]
 mod help_golden_tests;
+#[cfg(test)]
+mod help_lint_tests;
 #[cfg(test)]
 mod pol_compare_tests;
 #[cfg(test)]

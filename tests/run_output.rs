@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! What `blut run` and `blut log` show (0.4 polish, POL-run-output), through
+//! What `blut run` and `blut logs` show (0.4 polish, POL-run-output), through
 //! the public CLI only:
 //!
 //! - `blut run -- COMMAND` copies the command's stdout and stderr to its own
@@ -9,7 +9,7 @@
 //! - BLUT's internal notices (the resource-envelope floor, the lock path,
 //!   where the command was placed) are not on stderr by default, and are
 //!   with `--verbose`;
-//! - `blut log JOB` prints the stage logs of a job without trainer progress,
+//! - `blut logs JOB` prints the stage logs of a job without trainer progress,
 //!   `--stage` picks a stage, `--json` prints one object per line, and
 //!   `--follow` prints a running job's output until it ends.
 //!
@@ -325,32 +325,32 @@ fn verbose_shows_the_internal_notices() {
     assert!(ran.stderr.contains("placed by LocalSystemd"), "{ran:?}");
 }
 
-/// `blut log` of a command job prints its output: raw for one log, headed
+/// `blut logs` of a command job prints its output: raw for one log, headed
 /// for two; `--stage` picks the node by its id; `--json` is one object per
 /// line; `--tail` keeps the last lines.
 #[test]
 fn log_prints_a_command_jobs_stage_output() {
     let host = Host::new();
     let (_, quiet) = host.blut_job(&["run", "--", "echo", "hi"]);
-    let ran = host.blut(&["log", &quiet]);
+    let ran = host.blut(&["logs", &quiet]);
     assert_eq!(ran.code, 0, "{ran:?}");
     assert_eq!(ran.stdout, "hi\n", "{ran:?}");
 
     let (_, both) = host.blut_job(&["run", "--", "sh", "-c", "echo a; echo b; echo oops >&2"]);
-    let ran = host.blut(&["log", &both]);
+    let ran = host.blut(&["logs", &both]);
     assert_eq!(
         ran.stdout,
         "==> 0-command stdout (attempt 1) <==\na\nb\n\n\
          ==> 0-command stderr (attempt 1) <==\noops\n",
         "{ran:?}"
     );
-    let ran = host.blut(&["log", &both, "--stage", "run", "--tail", "1"]);
+    let ran = host.blut(&["logs", &both, "--stage", "run", "--tail", "1"]);
     assert!(
         ran.stdout.contains("\nb\n") && !ran.stdout.contains("\na\n"),
         "{ran:?}"
     );
 
-    let ran = host.blut(&["log", &both, "--json"]);
+    let ran = host.blut(&["logs", &both, "--json"]);
     let lines: Vec<serde_json::Value> = ran
         .stdout
         .lines()
@@ -362,12 +362,12 @@ fn log_prints_a_command_jobs_stage_output() {
         serde_json::json!({"node_idx": 0, "stage": "command", "attempt": 1, "stream": "stderr", "line": "oops"})
     );
 
-    let ran = host.blut(&["log", &both, "--stage", "nope"]);
+    let ran = host.blut(&["logs", &both, "--stage", "nope"]);
     assert_ne!(ran.code, 0, "{ran:?}");
     assert!(ran.stderr.contains("0-command"), "{ran:?}");
 }
 
-/// `blut log --follow` prints a running job's output as it comes and returns
+/// `blut logs --follow` prints a running job's output as it comes and returns
 /// when the job ends.
 #[test]
 fn follow_prints_until_the_job_ends() {
@@ -386,7 +386,7 @@ fn follow_prints_until_the_job_ends() {
         assert!(Instant::now() < deadline, "the run never started");
         std::thread::sleep(Duration::from_millis(20));
     };
-    let followed = host.blut(&["log", "--follow", &job]);
+    let followed = host.blut(&["logs", "--follow", &job]);
     let ran = finish(run, &args);
     assert_eq!(ran.code, 0, "{ran:?}");
     assert_eq!(followed.code, 0, "{followed:?}");

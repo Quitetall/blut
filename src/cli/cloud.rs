@@ -13,10 +13,11 @@ use super::*;
 #[cfg(feature = "cloud")]
 #[derive(Subcommand, Debug)]
 pub(super) enum CloudCommand {
-    /// Turnkey end-to-end smoke: submit the built-in `p2p-echo` stage through the
-    /// cloud queue over an object store, run one worker, and print the
-    /// content-verified output. Proves the whole data plane with NO cloud account.
-    /// Point `--store` at a durable local or network-mounted directory.
+    /// Send one test stage through a cloud queue, run a worker, and check it.
+    ///
+    /// Submits the built-in `p2p-echo` stage over an object store, runs one
+    /// worker and prints the verified output: the whole data path, with no
+    /// cloud account. Point `--store` at a durable or network directory.
     Smoke {
         /// Object store: a local directory (created if absent), or a URL.
         /// Default: a fresh private temporary directory, removed when the
@@ -24,8 +25,8 @@ pub(super) enum CloudCommand {
         ///
         /// `s3://bucket/prefix` reaches AWS S3 or an S3-compatible endpoint
         /// when built with `--features s3`. The endpoint must support
-        /// conditional writes (`If-None-Match: *`): Cloudflare R2 and MinIO do
-        /// (both checked), Backblaze B2 does not.
+        /// conditional writes (`If-None-Match: *`): Cloudflare's and MinIO's do
+        /// (both checked), Backblaze's does not.
         /// Credentials and endpoint come from the environment -- the same
         /// variables the AWS CLI reads -- never from a flag, because an
         /// argument lands in shell history, the process table, and any log that
@@ -36,16 +37,12 @@ pub(super) enum CloudCommand {
         #[arg(long, default_value = "hello cloud")]
         input: String,
     },
-    /// Run a cloud worker: claim the stages that `recipe run --launcher cloud`
-    /// submitted to the queue, run each here (contained like a local stage),
-    /// and record the result. The lease is renewed while a stage runs; a stage
-    /// that is cancelled (`blut cancel`) is stopped. Ctrl-C or SIGTERM stops
-    /// the running stage and hands it back for another worker.
+    /// Run a worker that claims and runs the stages in a cloud queue.
     ///
-    /// A worker only claims stages submitted by the same code: the engine and
-    /// every cookbook at the same build as this binary (the identity cache keys
-    /// carry). It leaves the others and records why, which the submitter
-    /// reports if nobody picks them up.
+    /// Claims the stages `recipe run --launcher cloud` submitted, runs each
+    /// here (contained like a local stage) and records the result. Ctrl-C
+    /// hands the running stage back. A worker claims only stages built from
+    /// the same code as this binary, and records why it left the others.
     Worker {
         /// The queue: `s3://bucket[/prefix]` (a build with `s3`; credentials and
         /// endpoint from the `AWS_*` environment only), `file:///dir`, or a

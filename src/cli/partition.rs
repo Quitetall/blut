@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `blut partition` — partition-set define/list/status/backfill.
+//! `blut recipe partition` — partition-set define/list/status/backfill.
 //!
 //! Split out of the former single-file `cli.rs`; mounted as a child of
 //! the `cli` module and glob-imported back, so `super::*` (the shared
@@ -11,10 +11,11 @@ use super::*;
 
 #[derive(Subcommand, Debug)]
 pub(super) enum PartitionCommand {
-    /// Declare + persist a partition set: `define <recipe> <name> --dim
-    /// corpus=dataset_a,corpus_x --dim fold=0,1,2`.
+    /// Declare a set of partitions of a recipe, one axis per `--dim`.
     Define {
+        /// Recipe name.
         recipe: String,
+        /// Name of the partition set.
         name: String,
         /// One axis per flag: `--dim axis=v1,v2,v3` (repeatable).
         #[arg(long = "dim", value_name = "AXIS=v1,v2", conflicts_with = "spec")]
@@ -26,15 +27,17 @@ pub(super) enum PartitionCommand {
         #[arg(long, value_name = "START:END", requires = "spec")]
         partitions: Option<String>,
     },
-    /// List all defined partition sets.
+    /// List the declared partition sets.
     List {
         /// Print them as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Per-cell lineage-derived status matrix for a set.
+    /// Show which cells of a partition set have run, and which are stale.
     Status {
+        /// Recipe name.
         recipe: String,
+        /// Name of the partition set.
         name: String,
         /// Base recipe args (the fixed part; each cell overlays its axis values).
         #[arg(long, default_value = "{}")]
@@ -46,10 +49,13 @@ pub(super) enum PartitionCommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Run the recipe for every NOT-yet-materialized cell (`--force` = all),
-    /// recording per-cell status. Cells run sequentially.
+    /// Run the recipe for every cell that has not run yet, one at a time.
+    ///
+    /// `--force` runs every cell; `--missing` and `--stale` narrow the set.
     Backfill {
+        /// Recipe name.
         recipe: String,
+        /// Name of the partition set.
         name: String,
         #[arg(long, default_value_t = false)]
         force: bool,

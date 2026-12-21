@@ -161,7 +161,7 @@ fn parse_flags<T: clap::Args + clap::FromArgMatches>(
 pub(crate) struct ExpRef {
     /// The experiment.
     exp: String,
-    /// Its spec directory. Default: found as docs/EXPERIMENTS.md §4 says.
+    /// Its spec directory. Default: found as docs/EXPERIMENTS.md describes.
     #[arg(long)]
     dir: Option<PathBuf>,
     /// The owning tenant.

@@ -5,15 +5,14 @@
 //! Hidden until release. Each subcommand lives in its own file, owned by the
 //! package that implements it; this file only dispatches.
 
-mod presence;
-mod setup;
+pub(super) mod presence;
+pub(super) mod setup;
 mod show;
 
 /// `blut host` subcommands.
 #[derive(clap::Subcommand, Debug)]
 pub(crate) enum HostCommand {
-    /// What this host offers the queue: systemd, cgroups, IO schedulers,
-    /// slices and limits.
+    /// Show what this host offers the queue: systemd, cgroups, slices, limits.
     Show(show::ShowArgs),
     /// Set up the user's systemd manager for the queue classes.
     Setup(setup::SetupArgs),

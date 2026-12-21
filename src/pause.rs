@@ -714,7 +714,7 @@ pub fn pause_job(job_id: &str, node: Option<u32>, reason: Option<String>) -> any
 
 /// Resume job `job_id`, or one node of it: thaw its live systemd units, then
 /// remove the records. A whole-job unpause also resumes what its pause
-/// cascaded to (`unpause_children`), as `blut unpause` does.
+/// cascaded to (`unpause_children`), as `blut resume` does.
 pub fn unpause_job(job_id: &str, node: Option<u32>) -> anyhow::Result<()> {
     unpause_job_report(job_id, node)?;
     if node.is_none() {

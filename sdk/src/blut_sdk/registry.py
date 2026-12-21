@@ -2,9 +2,8 @@
 # Copyright (C) 2026 Brian Lam
 """Client-side validation against the engine's exported catalog manifest.
 
-``blut catalog export`` (``blut registry export`` before engine 0.4, still
-accepted as a hidden alias until 0.5; :meth:`RegistryManifest.from_engine`
-runs that spelling and reads only stdout) prints the live catalog of the
+``blut catalog export`` (``blut registry export`` before engine 0.4;
+:meth:`RegistryManifest.from_engine` runs it and reads only stdout) prints the live catalog of the
 cookbooks the engine loaded; this module turns it into a
 check that rejects an unknown stage or an unknown argument *before* a
 subprocess launch.  The engine re-validates authoritatively on ``recipe
@@ -240,10 +239,10 @@ class RegistryManifest:
 
     @classmethod
     def from_engine(cls, blut: str = "blut", *, timeout: float = 60.0) -> "RegistryManifest":
-        """Load by shelling ``blut registry export`` (the exec-bridge, ADR 0093)."""
+        """Load by shelling ``blut catalog export`` (the exec-bridge, ADR 0093)."""
         try:
             completed = subprocess.run(
-                [blut, "registry", "export"],
+                [blut, "catalog", "export"],
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -256,7 +255,7 @@ class RegistryManifest:
             ) from exc
         if completed.returncode != 0:
             raise ValidationError(
-                f"'{blut} registry export' failed with exit {completed.returncode}: "
+                f"'{blut} catalog export' failed with exit {completed.returncode}: "
                 f"{completed.stderr.strip()[:400]}"
             )
         return cls.from_json(completed.stdout)

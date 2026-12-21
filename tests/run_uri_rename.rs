@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! The 0.4 rename of the lineage run views (POL-rename-exp): `blut exp
-//! compare|resolve` moved to `blut runs compare|resolve` and the handle scheme
-//! from `experiment://` to `run://`.
+//! The 0.4 moves of the lineage run views: `blut exp compare` and `blut runs
+//! compare` are `blut compare --by recipe`, `blut exp resolve` and `blut runs
+//! resolve` are `blut lineage resolve`, and the handle scheme moved from
+//! `experiment://` to `run://`.
 //!
-//! The new forms work; the old verbs still work and print exactly one
-//! deprecation line on stderr naming the new command; the old scheme still
-//! resolves on read, through the CLI and through recipe-arg resolution.
+//! The new forms work; the old verbs are refused with exit 2 naming the new
+//! command; the old scheme still resolves on read, through the CLI and
+//! through recipe-arg resolution.
 //!
 //! Each CLI call runs in a child process (this test binary, re-entered through
 //! `cli_child`) so its stderr can be read, with every store on a tempdir.
@@ -117,12 +118,12 @@ fn deprecation_lines(stderr: &str) -> Vec<&str> {
 }
 
 #[test]
-fn runs_resolve_takes_both_schemes_without_a_warning() {
+fn lineage_resolve_takes_both_schemes_without_a_warning() {
     let sb = sandbox();
     for uri in ["run://campaign-a/run-b", "experiment://campaign-a/run-b"] {
         let (code, out, err) = cli(
             sb.path(),
-            &["blut", "runs", "resolve", uri, "--tenant", TENANT],
+            &["blut", "lineage", "resolve", uri, "--tenant", TENANT],
         );
         assert_eq!(code, 0, "{uri}: {err}");
         assert_eq!(out, "run-b\n", "{uri}");
@@ -133,7 +134,7 @@ fn runs_resolve_takes_both_schemes_without_a_warning() {
         sb.path(),
         &[
             "blut",
-            "runs",
+            "lineage",
             "resolve",
             "run://campaign-a/run-b",
             "--tenant",
@@ -144,11 +145,19 @@ fn runs_resolve_takes_both_schemes_without_a_warning() {
 }
 
 #[test]
-fn runs_compare_names_the_new_scheme() {
+fn compare_by_recipe_names_the_new_scheme() {
     let sb = sandbox();
     let (code, out, err) = cli(
         sb.path(),
-        &["blut", "runs", "compare", "campaign-a", "--tenant", TENANT],
+        &[
+            "blut",
+            "compare",
+            "--by",
+            "recipe",
+            "campaign-a",
+            "--tenant",
+            TENANT,
+        ],
     );
     assert_eq!(code, 0, "{err}");
     assert!(
@@ -163,8 +172,9 @@ fn runs_compare_names_the_new_scheme() {
         sb.path(),
         &[
             "blut",
-            "runs",
             "compare",
+            "--by",
+            "recipe",
             "campaign-a",
             "--tenant",
             TENANT,
@@ -177,36 +187,25 @@ fn runs_compare_names_the_new_scheme() {
     assert_eq!(value["run_b"], "run-b");
 }
 
-/// `exp compare|resolve` and `experiment compare|resolve` still work, print
-/// the same result as the new verb, and warn once, naming the new command.
+/// The old verbs are refused with exit 2, naming the new command.
 #[test]
-fn old_verbs_still_work_and_warn_once() {
+fn old_verbs_are_refused_naming_the_new_command() {
     let sb = sandbox();
-    for top in ["exp", "experiment"] {
-        for (verb, arg) in [
-            ("resolve", "experiment://campaign-a/run-b"),
-            ("resolve", "run://campaign-a/run-b"),
-            ("compare", "campaign-a"),
-        ] {
-            let (code, old_out, err) = cli(
-                sb.path(),
-                &["blut", top, verb, arg, "--tenant", TENANT, "--json"],
-            );
-            assert_eq!(code, 0, "{top} {verb} {arg}: {err}");
-            let (_, new_out, _) = cli(
-                sb.path(),
-                &["blut", "runs", verb, arg, "--tenant", TENANT, "--json"],
-            );
-            assert_eq!(old_out, new_out, "{top} {verb} {arg}");
-            assert_eq!(
-                deprecation_lines(&err),
-                [format!(
-                    "warning: `blut exp {verb}` is deprecated and will be removed in 0.5; \
-                     use `blut runs {verb}`"
-                )],
-                "{top} {verb} {arg}: {err}"
-            );
-        }
+    for (old, new) in [
+        (&["exp", "resolve"][..], "blut lineage resolve"),
+        (&["runs", "resolve"][..], "blut lineage resolve"),
+        (&["exp", "compare"][..], "blut compare --by recipe"),
+        (&["runs", "compare"][..], "blut compare --by recipe"),
+    ] {
+        let mut argv = vec!["blut"];
+        argv.extend(old);
+        argv.extend(["campaign-a", "--tenant", TENANT]);
+        let (code, _, err) = cli(sb.path(), &argv);
+        assert_eq!(code, 2, "{old:?}: {err}");
+        assert!(
+            err.contains(&format!("`blut {}` is now `{new}`", old.join(" "))),
+            "{old:?}: {err}"
+        );
     }
 }
 

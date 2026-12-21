@@ -42,7 +42,7 @@ Load-bearing engine ADRs:
   bridge.
 - **0093** — the read-only web dashboard (SSE over `status.jsonl`) + exec-bridge
   control.
-- **0094** — eventing/triggers/SLA: `blut sensord`, webhook ingress, the
+- **0094** — eventing/triggers/SLA: `blut schedule daemon`, webhook ingress, the
   `blut-notify` sink crate, and declarative SLA rules.
 - **0133** — typed-declaration admission (`Stage::resource_envelope` is the
   admission contract).

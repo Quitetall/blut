@@ -7,7 +7,7 @@
 //! (which MUTATES a running plan). It reconciles the scattered
 //! "should I proceed right now?" checks — the cross-process GPU
 //! scheduler lock, and the auto-train [`policy`](crate::policy) gates —
-//! as NAMED, listable, evaluable observations (`blut sensor list|eval`),
+//! as NAMED, listable, evaluable observations (`blut schedule sensor list|eval`),
 //! so a daemon/cron, the TUI, or an operator can ask a sensor the same
 //! question the same way.
 //!
@@ -60,9 +60,9 @@ impl SensorOutcome {
 
 /// A named, evaluable observation of external state.
 pub trait Sensor: Send + Sync {
-    /// Stable identifier (used by `blut sensor eval <name>`).
+    /// Stable identifier (used by `blut schedule sensor eval <name>`).
     fn name(&self) -> &'static str;
-    /// One-line human description for `blut sensor list`.
+    /// One-line human description for `blut schedule sensor list`.
     fn description(&self) -> &'static str;
     /// Observe + decide. Pure read — a sensor NEVER mutates on-disk state.
     fn evaluate(&self) -> SensorOutcome;

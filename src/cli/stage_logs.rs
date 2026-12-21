@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! What `blut log` shows of a job's stages: the stdout and stderr logs each
+//! What `blut logs` shows of a job's stages: the stdout and stderr logs each
 //! command writes under `<job>/logs/<idx>-<stage>/attempt-<n>/`, the latest
 //! attempt of each stage.
 //!
@@ -220,7 +220,7 @@ fn json_lines(log: &StageLog, bytes: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// What `blut log` prints of `logs`: see the module docs. `None` when every
+/// What `blut logs` prints of `logs`: see the module docs. `None` when every
 /// log is empty.
 pub(super) fn render(logs: &[StageLog], tail: usize, json: bool) -> Result<Option<Vec<u8>>> {
     let mut bodies = Vec::new();
@@ -314,7 +314,7 @@ fn read_from(path: &Path, offset: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// `blut log --follow`: print what the selected logs hold, then what they
+/// `blut logs --follow`: print what the selected logs hold, then what they
 /// gain, until the job ends. A new attempt of a stage is followed from its
 /// start. `tail` applies to what the logs hold when it starts.
 pub(super) async fn follow(
@@ -419,7 +419,7 @@ mod tests {
         String::from_utf8(render(logs, tail, json).unwrap().unwrap()).unwrap()
     }
 
-    /// One log with output prints raw: `blut log` of `blut run -- echo hi`
+    /// One log with output prints raw: `blut logs` of `blut run -- echo hi`
     /// is `hi`.
     #[test]
     fn one_log_prints_raw() {

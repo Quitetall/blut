@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `blut pause` and `blut unpause` (general runner, #142, P142-pause).
+//! `blut pause` and `blut resume` (general runner, #142, P142-pause).
 //!
-//! Like `blut cancel`, a whole-job pause or unpause reaches the job's nested
+//! Like `blut cancel`, a whole-job pause or resume reaches the job's nested
 //! launches (one level down), and neither applies RBAC: they act on this user's own
 //! jobs on this host.
 
@@ -19,9 +19,9 @@ pub(crate) struct PauseArgs {
     pub reason: Option<String>,
 }
 
-/// Arguments of `blut unpause`.
+/// Arguments of `blut resume`.
 #[derive(clap::Args, Debug)]
-pub(crate) struct UnpauseArgs {
+pub(crate) struct ResumeArgs {
     /// The job to resume.
     pub job: String,
     /// Resume only this node.
@@ -51,14 +51,14 @@ fn print_pause(job: &str, report: &crate::pause::PauseReport) {
     for node in &report.unfrozen_running {
         eprintln!(
             "warning: node {node} of {job} runs without a systemd unit to freeze; it keeps \
-             running, and a process it starts waits until `blut unpause {job}`"
+             running, and a process it starts waits until `blut resume {job}`"
         );
     }
 }
 
 /// Print what unpausing `job` did.
 fn print_unpause(job: &str, report: &crate::pause::UnpauseReport) {
-    println!("unpaused {job}: node(s) {}", join(&report.nodes));
+    println!("resumed {job}: node(s) {}", join(&report.nodes));
     if !report.thawed.is_empty() {
         println!("thawed {}", join(&report.thawed));
     }
@@ -85,11 +85,11 @@ pub(crate) fn pause(args: PauseArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Run `blut unpause`: thaw the job's (or one node's) units, then let its
-/// waiting nodes go. A whole-job unpause also resumes the nested launches
+/// Run `blut resume`: thaw the job's (or one node's) units, then let its
+/// waiting nodes go. A whole-job resume also resumes the nested launches
 /// its pause cascaded to; a nested job its own user paused stays paused.
 /// `--node` does not cascade.
-pub(crate) fn unpause(args: UnpauseArgs) -> anyhow::Result<()> {
+pub(crate) fn resume(args: ResumeArgs) -> anyhow::Result<()> {
     let job = crate::jobs::resolve_job_id(&args.job)?;
     let report = crate::pause::unpause_job_report(&job, args.node)?;
     print_unpause(&job, &report);
@@ -105,13 +105,13 @@ pub(crate) fn unpause(args: UnpauseArgs) -> anyhow::Result<()> {
                     if !still.is_empty() {
                         println!(
                             "nested {child} of {job}: node(s) {} stay paused (paused by its own \
-                             user; `blut unpause {child}` resumes them)",
+                             user; `blut resume {child}` resumes them)",
                             join(&still)
                         );
                     }
                 }
                 Err(e) => {
-                    eprintln!("warning: could not unpause {child}, nested under {job}: {e:#}")
+                    eprintln!("warning: could not resume {child}, nested under {job}: {e:#}")
                 }
             }
         }

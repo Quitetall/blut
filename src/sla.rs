@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Brian Lam
 //! SLA rules (ADR 0094) — declarative "this run should finish by T / data must
 //! be no older than N", evaluated as a PURE read over run observations (the
-//! jobs store + lineage timestamps). Charter-clean: `blut sla check` reads and
+//! jobs store + lineage timestamps). Charter-clean: `blut schedule sla check` reads and
 //! writes only `sla.jsonl`; it never mutates a run, opens a socket, or launches
 //! anything. A breach is itself an event the notify sidecar (or a re-trigger)
 //! consumes.
@@ -57,7 +57,7 @@ pub struct RunObservation {
     pub data_age_secs: Option<i64>,
 }
 
-/// One complete SLA evaluation pass, shared by `blut sla check` and sensord.
+/// One complete SLA evaluation pass, shared by `blut schedule sla check` and sensord.
 #[derive(Clone, Debug)]
 pub struct SlaCheckReport {
     pub rule_count: usize,
