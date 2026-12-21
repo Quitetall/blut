@@ -712,6 +712,9 @@ until they move to it.
 | `cache show --json` | `blut.cache/v1` | `path`, `exists`, `size_bytes` when it exists |
 | `policy show --json` | `blut.policy/v1` | `path`, `policy` |
 | `cookbook show --json` | `blut.cookbook/v1` | `kind` (`cookbook` or `node`), `name`; a cookbook's `compiled_in`, `nodes`, `recipes` or `stages`, pin and source; a node's `node` declaration and `args_schema` |
+| `doctor --json` | `blut.doctor/v1` | `ok` (no check failed), `checks[]` (`id`, `status`: `ok`, `warn`, `fail` or `skip`, `summary`, `detail[]`?, `fix`?) |
+| `config path --json` | `blut.config-path/v1` | `path`, `from` (`BLUT_BROKER_CONFIG`, `XDG_CONFIG_HOME` or `default`), `exists` |
+| `config show --json` | `blut.config/v1` | the fields of `blut.config-path/v1`, `valid`, `error`?, `text`?, `config`? (the file's tables as JSON) |
 | `study report --json` | `blut.study-report/v1` | `job_id`, `path` (`pareto.json`), `report` |
 | `run`, `recipe run`, `recipe declare --run`, `plan run`, `cookbook run` with `--json` | `blut.run-result/v1` | `job_id` (absent when no job started), `state` (`done`, `failed`, `cancelled`, `not_started`), `error` (every state but `done`) |
 

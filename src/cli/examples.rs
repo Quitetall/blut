@@ -413,6 +413,23 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
     ),
     ("schedule sla check", &["blut schedule sla check"]),
     ("schedule daemon", &["blut schedule daemon --once"]),
+    ("doctor", &["blut doctor", "blut doctor --json"]),
+    (
+        "config path",
+        &["blut config path", "blut config path --json"],
+    ),
+    (
+        "config show",
+        &["blut config show", "blut config show --json"],
+    ),
+    (
+        "completions",
+        &[
+            "blut completions bash > ~/.local/share/bash-completion/completions/blut",
+            "blut completions zsh > ~/.zfunc/_blut",
+        ],
+    ),
+    ("man", &["blut man ~/.local/share/man/man1"]),
     ("init", &["blut init", "blut init --yes"]),
     ("update", &["blut update", "blut update --check"]),
     ("cache show", &["blut cache show"]),

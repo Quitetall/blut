@@ -40,6 +40,10 @@ Triggers:
 
 Setup:
   init              Set up blut on this machine: config, node speed and host plan
+  doctor            Check this install and print the command that fixes each problem
+  config            Show where the config file (broker.toml) is, and what it holds
+  completions       Print a shell completion script on stdout
+  man               Write a man page for blut and each of its commands into a directory
   update            Check for a newer blut, and install it with `--yes`
   cache             Show, prune and count the stage cache
 

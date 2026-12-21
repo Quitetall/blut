@@ -283,7 +283,11 @@ fn every_example_parses_as_the_command_it_documents() {
     let mut problems = Vec::new();
     for (path, list) in examples::EXAMPLES.iter().filter(|(p, _)| in_this_build(p)) {
         for example in *list {
-            let argv = examples::split(example);
+            // A shell redirection (`> file`) is not an argument.
+            let mut argv = examples::split(example);
+            if let Some(at) = argv.iter().position(|w| w == ">") {
+                argv.truncate(at);
+            }
             let want: Vec<&str> = path.split(' ').collect();
             if argv.first().map(String::as_str) != Some("blut") {
                 problems.push(format!("`{example}` does not start with `blut`"));

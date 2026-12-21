@@ -45,7 +45,18 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
         &["queue", "node", "cluster", "host", "p2p", "cloud"],
     ),
     ("Triggers", &["schedule"]),
-    ("Setup", &["init", "update", "cache"]),
+    (
+        "Setup",
+        &[
+            "init",
+            "doctor",
+            "config",
+            "completions",
+            "man",
+            "update",
+            "cache",
+        ],
+    ),
 ];
 
 /// Commands that exist only in builds with an off-by-default feature.

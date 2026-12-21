@@ -79,6 +79,31 @@ output refuses `--json` (exit 2). Under `--json` an error is one
 way. The exit codes are listed at the end of `blut --help`. The rules behind
 all of this are in [CLI_STANDARD.md](CLI_STANDARD.md).
 
+## Setting up and checking an install
+
+| You want to… | Use |
+|---|---|
+| set up a new machine | `blut init`: writes a commented default `broker.toml` if there is none, calibrates the node if it has no speed yet, and prints the `blut host setup` plan without applying it. It asks at a terminal; `--yes` applies, and a pipe or `--json` (`blut.init/v1`) only prints the plan. Running it again changes nothing |
+| one screen of what is happening | `blut status` (`--json`: `blut.status/v1`): the queue, presence, this node, the cluster and running jobs |
+| find what is wrong with this install, and how to fix it | `blut doctor` (`--json`: `blut.doctor/v1`). It only reads, and exits 1 when a check fails; each problem comes with the command that fixes it |
+| see where the config file is and what it holds | `blut config path`, `blut config show` |
+| tab completion | `blut completions bash\|zsh\|fish\|elvish\|powershell` |
+| man pages | `blut man ~/.local/share/man/man1` |
+| a newer release | `blut update` |
+
+BLUT's one user config file is the host broker config, `broker.toml`:
+`$BLUT_BROKER_CONFIG`, else `$XDG_CONFIG_HOME/blut/broker.toml`, else
+`~/.config/blut/broker.toml`. A key is set by editing it; `blut config show`
+then says whether it still parses.
+
+`blut doctor` checks, in order: that `broker.toml` parses; on Linux, that the
+systemd user manager answers, that the slices `[queue.slices]` maps exist, and,
+with `[presence]` set, that `blut-presence.timer` is installed and enabled;
+that this machine has a node identity and a calibrated speed; that the binary
+was built from its source tree's commit and is the `blut` on `PATH`; that no
+store was left behind by `$BLUT_TRAIN_DATA_DIR`; that the state directories
+have free space; and, in a build with `p2p`, the mesh identity key.
+
 ## A mistyped command
 
 `blut <name>` runs a built-in command, or else a `blut-<name>` program on
