@@ -34,12 +34,25 @@ pub struct Paths {
     pub jobs_dir: PathBuf,
 }
 
+/// `new`, unless it is absent and the pre-0.4 `legacy` exists (the engine's
+/// `blut::paths::store_default` rule).
+fn new_or_legacy(new: PathBuf, legacy: PathBuf) -> PathBuf {
+    let exists = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok();
+    if !exists(&new) && exists(&legacy) {
+        legacy
+    } else {
+        new
+    }
+}
+
 impl Paths {
     /// The engine's rule: `$BLUT_TRAIN_DATA_DIR` (else
-    /// `<data_local>/lamu/train-data`) holds both ledgers; jobs are under
+    /// `<data_local>/blut/train-data`) holds both ledgers; jobs are under
     /// `$BLUT_TRAIN_JOBS_DIR`, else `$BLUT_TRAIN_DATA_DIR/train-jobs`, else
-    /// `<data_local>/lamu/train-jobs`. Each `BLUT_*` name falls back to its
-    /// pre-0.4 `LAMU_*` name when unset or empty.
+    /// `<data_local>/blut/train-jobs`. Each default is the pre-0.4
+    /// `<data_local>/lamu/...` one instead while only that exists. Each
+    /// `BLUT_*` name falls back to its pre-0.4 `LAMU_*` name when unset or
+    /// empty.
     pub fn from_env(
         env: &dyn Fn(&str) -> Option<OsString>,
         data_local: Option<PathBuf>,
@@ -53,20 +66,21 @@ impl Paths {
         };
         let data = match renamed("BLUT_TRAIN_DATA_DIR") {
             Some(dir) => PathBuf::from(dir),
-            None => data_local
-                .clone()
-                .ok_or("no data directory: set $BLUT_TRAIN_DATA_DIR")?
-                .join("lamu")
-                .join("train-data"),
+            None => {
+                let base = data_local
+                    .clone()
+                    .ok_or("no data directory: set $BLUT_TRAIN_DATA_DIR")?;
+                new_or_legacy(base.join("blut/train-data"), base.join("lamu/train-data"))
+            }
         };
         let jobs = match renamed("BLUT_TRAIN_JOBS_DIR") {
             Some(dir) => PathBuf::from(dir),
             None => match renamed("BLUT_TRAIN_DATA_DIR").filter(|d| !d.is_empty()) {
                 Some(root) => PathBuf::from(root).join("train-jobs"),
-                None => data_local
-                    .ok_or("no jobs directory: set $BLUT_TRAIN_JOBS_DIR")?
-                    .join("lamu")
-                    .join("train-jobs"),
+                None => {
+                    let base = data_local.ok_or("no jobs directory: set $BLUT_TRAIN_JOBS_DIR")?;
+                    new_or_legacy(base.join("blut/train-jobs"), base.join("lamu/train-jobs"))
+                }
             },
         };
         Ok(Self {

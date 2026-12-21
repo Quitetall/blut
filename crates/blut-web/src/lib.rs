@@ -13,7 +13,7 @@
 //!   — a constant, not a knob) and the model registry is served for the shared
 //!   tenant only. A Restricted artifact structurally cannot appear in a
 //!   response, whoever asks.
-//! * **Auth**: with a token store (`~/.blut/web-tokens.toml`, the ADR 0095
+//! * **Auth**: with a token store (`$XDG_CONFIG_HOME/blut/web-tokens.toml`, the ADR 0095
 //!   sha256-hashed store), every request needs `Authorization: Bearer <token>`
 //!   resolving to a principal — else 401. Without a store the server refuses
 //!   to bind anything but loopback (dev mode, warned loudly).
@@ -69,7 +69,7 @@ static UI: include_dir::Dir<'_> = include_dir::include_dir!("$OUT_DIR/ui_dist");
 pub struct AppState {
     /// Parsed ADR-0095 token store; `None` = loopback-only dev mode.
     pub tokens: Option<Arc<blut::rbac::TokenStore>>,
-    /// Lineage DB override (tests); `None` = the default `~/.blut` path.
+    /// Lineage DB override (tests); `None` = `lineage.db` in `blut::paths::data_dir`.
     pub lineage_path: Option<PathBuf>,
     /// The CLI binary the exec bridge shells out to. Recipe launches need a
     /// cookbook binary (only it knows the recipes), so operators point this at

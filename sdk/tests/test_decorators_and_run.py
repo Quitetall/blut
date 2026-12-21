@@ -311,3 +311,18 @@ def test_status_path_prefers_blut_train_jobs_dir(tmp_path, monkeypatch):
     assert run.status_path() == new / run.job_id / "status.jsonl"
     monkeypatch.delenv("BLUT_TRAIN_JOBS_DIR")
     assert run.status_path() == old / run.job_id / "status.jsonl"
+
+
+def test_status_path_defaults_to_blut_and_keeps_a_pre_0_4_jobs_dir(tmp_path, monkeypatch):
+    # 0.4: the default is `$XDG_DATA_HOME/blut/train-jobs`; a pre-0.4
+    # `lamu/train-jobs` stays in use while only it exists, as in the engine.
+    for name in ("BLUT_TRAIN_JOBS_DIR", "LAMU_TRAIN_JOBS_DIR", "BLUT_TRAIN_DATA_DIR", "LAMU_TRAIN_DATA_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    run = Run(_spec())
+    run.job_id = "20260101-000000-000000001"
+    assert run.status_path() == tmp_path / "blut/train-jobs" / run.job_id / "status.jsonl"
+    (tmp_path / "lamu/train-jobs").mkdir(parents=True)
+    assert run.status_path() == tmp_path / "lamu/train-jobs" / run.job_id / "status.jsonl"
+    (tmp_path / "blut/train-jobs").mkdir(parents=True)
+    assert run.status_path() == tmp_path / "blut/train-jobs" / run.job_id / "status.jsonl"

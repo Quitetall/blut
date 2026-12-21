@@ -17,28 +17,26 @@ pub use blut_types::cost::{
     BudgetCap, CostRow, Forecast, LOCAL_PROVIDER, Micros, Rollup, forecast, rollup,
 };
 
-/// Default ledger location (`$BLUT_COST_LEDGER` or `~/.blut/cost.jsonl`).
+/// Default ledger location (`$BLUT_COST_LEDGER`, else `$XDG_DATA_HOME/blut/cost.jsonl`).
 pub fn default_ledger_path() -> std::path::PathBuf {
     if let Some(p) = std::env::var_os("BLUT_COST_LEDGER") {
         return std::path::PathBuf::from(p);
     }
-    dot_blut().join("cost.jsonl")
+    store_file(crate::paths::Store::CostLedger, "cost.jsonl")
 }
 
-/// Default cap file (`$BLUT_BUDGET_CAP` or `~/.blut/budget.toml`).
+/// Default cap file (`$BLUT_BUDGET_CAP`, else `$XDG_CONFIG_HOME/blut/budget.toml`).
 pub fn default_cap_path() -> std::path::PathBuf {
     if let Some(p) = std::env::var_os("BLUT_BUDGET_CAP") {
         return std::path::PathBuf::from(p);
     }
-    dot_blut().join("budget.toml")
+    store_file(crate::paths::Store::BudgetCaps, "budget.toml")
 }
 
-/// `~/.blut`. NOTE: `sensord.rs` and `cli/mod.rs` each carry their own private
-/// copy of this; consolidating the three is exactly the kind of ownership
-/// question a module-ownership decision has to settle, so it is left alone here rather than
-/// refactored mid-ADR.
-fn dot_blut() -> std::path::PathBuf {
-    crate::paths::blut_home()
+/// Where `store` is (see [`crate::paths::store_path`]), else a relative
+/// `file` when no base directory is known.
+fn store_file(store: crate::paths::Store, file: &str) -> std::path::PathBuf {
+    crate::paths::store_path(store).unwrap_or_else(|| file.into())
 }
 
 /// One `[cap]` table: a per-tenant ceiling in whole cents.

@@ -100,6 +100,27 @@ class JobState:
         )
 
 
+def _env(name: str) -> str | None:
+    """``$BLUT_<X>``, else its pre-0.4 ``$LAMU_<X>`` (the engine's rule)."""
+    return os.environ.get(name) or os.environ.get("LAMU_" + name.removeprefix("BLUT_")) or None
+
+
+def _jobs_dir() -> Path:
+    """The engine's ``paths::jobs_dir`` default (see ``Run.status_path``)."""
+    explicit = _env("BLUT_TRAIN_JOBS_DIR")
+    if explicit:
+        return Path(explicit)
+    root = _env("BLUT_TRAIN_DATA_DIR")
+    if root:
+        return Path(root) / "train-jobs"
+    xdg = os.environ.get("XDG_DATA_HOME")
+    data = Path(xdg) if xdg else Path.home() / ".local/share"
+    new, old = data / "blut/train-jobs", data / "lamu/train-jobs"
+    if not new.exists() and old.exists():
+        return old
+    return new
+
+
 def _run_cli(blut: str, args: list[str], *, timeout: float) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
@@ -249,15 +270,16 @@ class Run:
 
         Mirrors ``paths::jobs_dir`` — ``$BLUT_TRAIN_JOBS_DIR`` (or its pre-0.4
         name ``$LAMU_TRAIN_JOBS_DIR``) if set, else
-        ``~/.local/share/lamu/train-jobs``.  The engine's own
+        ``$BLUT_TRAIN_DATA_DIR/train-jobs``, else
+        ``$XDG_DATA_HOME/blut/train-jobs`` (``~/.local/share/blut/train-jobs``),
+        or the pre-0.4 ``~/.local/share/lamu/train-jobs`` while only that
+        exists.  The engine's own
         ``paths::job_dir`` *creates* the directory; this deliberately does not,
         because an SDK that conjured an empty job directory would make a typo'd
         id look like a real job with no events yet.
         """
         job_id = self._require_job()
-        base = os.environ.get("BLUT_TRAIN_JOBS_DIR") or os.environ.get("LAMU_TRAIN_JOBS_DIR")
-        root = Path(base) if base else Path.home() / ".local/share/lamu/train-jobs"
-        return root / job_id / "status.jsonl"
+        return _jobs_dir() / job_id / "status.jsonl"
 
     def events(self) -> list[dict[str, Any]]:
         """Every ``StatusUpdate`` written so far (empty if none yet)."""

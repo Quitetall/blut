@@ -78,7 +78,7 @@ pub async fn run(
     let explicitly_configured = triggers.is_some() || from_env.is_some();
     let path = triggers
         .or(from_env)
-        .unwrap_or_else(|| dot_blut().join("triggers.toml"));
+        .unwrap_or_else(|| store_file(crate::paths::Store::Triggers, "triggers.toml"));
     let parsed = match crate::trigger::TriggerConfig::load(&path) {
         Ok(parsed) => parsed,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !explicitly_configured => {
@@ -90,7 +90,7 @@ pub async fn run(
     };
     let sla_rules = std::env::var_os("BLUT_SLA_RULES")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| dot_blut().join("sla.toml"));
+        .unwrap_or_else(|| store_file(crate::paths::Store::SlaRules, "sla.toml"));
     let sla_out = crate::sla::default_sla_path();
     if parsed.trigger.is_empty() && !sla_rules.is_file() {
         println!(
@@ -344,8 +344,9 @@ fn launch_and_wait_for_admission(
     }
 }
 
-fn dot_blut() -> std::path::PathBuf {
-    crate::paths::blut_home()
+/// Where `store` is, else a relative `file` when no base directory is known.
+fn store_file(store: crate::paths::Store, file: &str) -> std::path::PathBuf {
+    crate::paths::store_path(store).unwrap_or_else(|| file.into())
 }
 
 #[cfg(test)]
