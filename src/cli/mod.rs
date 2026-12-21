@@ -349,6 +349,41 @@ enum Command {
         #[arg(long, conflicts_with = "yes")]
         check: bool,
     },
+    /// Check this install and print the command that fixes each problem.
+    ///
+    /// Reads only: the config, the systemd user manager and slices, the
+    /// presence timer, the node identity and calibration, the binary on
+    /// PATH, the stores and free disk space. Exits 1 when a check fails.
+    ///
+    /// Examples:
+    ///   blut doctor
+    ///   blut doctor --json
+    Doctor(doctor::DoctorArgs),
+    /// Show where the config file (broker.toml) is, and what it holds.
+    #[command(after_help = lifecycle::CONFIG_PRECEDENCE)]
+    Config {
+        #[command(subcommand)]
+        cmd: lifecycle::ConfigCommand,
+    },
+    /// Print a shell completion script on stdout.
+    ///
+    /// Examples:
+    ///   blut completions bash > ~/.local/share/bash-completion/completions/blut
+    ///   blut completions zsh > ~/.zfunc/_blut
+    ///   blut completions fish > ~/.config/fish/completions/blut.fish
+    Completions {
+        /// The shell.
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+    /// Write a man page for blut and each of its commands into a directory.
+    ///
+    /// Examples:
+    ///   blut man ~/.local/share/man/man1
+    Man {
+        /// The directory (created if missing).
+        dir: PathBuf,
+    },
     // General runner, #137.
     /// Run a host command, or a command DAG file, as a plan.
     Run(run_cmd::RunArgs),
@@ -1717,6 +1752,10 @@ async fn run_parsed(
             None => run_tui_program(check),
         },
         Some(Command::Update { check }) => run_update(check, shared.yes),
+        Some(Command::Doctor(args)) => doctor::run(args).await,
+        Some(Command::Config { cmd }) => lifecycle::config(cmd),
+        Some(Command::Completions { shell }) => lifecycle::completions(shell),
+        Some(Command::Man { dir }) => lifecycle::man(&dir, shared.quiet),
         Some(Command::Run(args)) => run_cmd::run(&reg, args).await,
         Some(Command::Queue { cmd }) => queue::run(&reg, cmd).await,
         Some(Command::Host { cmd }) => host::run(&reg, cmd).await,
@@ -4405,9 +4444,11 @@ mod shared;
 pub use exit::{CliExit, exit_code_of};
 #[allow(unused_imports)] // read by EX-driver, SA-preflight
 pub(crate) use recipe::{PreflightLaunchError, launch_preflight_plan, launch_trial_plan};
+mod doctor;
 mod host;
 mod launch_admission;
 pub(crate) mod launch_options;
+mod lifecycle;
 mod node;
 mod node_exec;
 mod pause;
