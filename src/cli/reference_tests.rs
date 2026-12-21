@@ -93,7 +93,10 @@ fn reference() -> String {
 #[test]
 fn cli_reference_matches_the_tree() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/CLI.md");
-    let doc = std::fs::read_to_string(path).expect("read docs/CLI.md");
+    // A Windows checkout may turn the file's line ends into CRLF.
+    let doc = std::fs::read_to_string(path)
+        .expect("read docs/CLI.md")
+        .replace("\r\n", "\n");
     let start = doc
         .find(BEGIN)
         .expect("docs/CLI.md has the reference start marker");
