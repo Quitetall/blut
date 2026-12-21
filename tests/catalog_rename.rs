@@ -126,15 +126,16 @@ fn the_registry_spelling_is_refused_naming_catalog() {
         let old: Vec<&str> = ["blut", "registry"].iter().chain(args).copied().collect();
         let (code, out, err) = cli(sb.path(), &old);
         assert_eq!(code, 2, "{old:?}: {err}");
+        // Under --json the refusal is a `blut.error/v1` object (moved.rs
+        // tests its shape); here only the exit code is checked.
+        if args.contains(&"--json") {
+            continue;
+        }
         assert!(
             err.contains("`blut registry` is now `blut catalog`"),
             "{old:?}: {err}"
         );
-        if args.contains(&"--json") {
-            assert!(out.contains("\"blut.error/v1\""), "{old:?}: {out}");
-        } else {
-            assert!(out.trim().is_empty(), "{old:?}: {out}");
-        }
+        assert!(out.trim().is_empty(), "{old:?}: {out}");
     }
 }
 
