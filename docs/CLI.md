@@ -11,7 +11,7 @@ the longer experiment vocabulary.
 | see how two runs you name by job id differ | `blut compare <jobA> <jobB> [--all] [--json]` | each job's launch args (`recipe.json`, or `spec.json` for old jobs), its outcome, its final metrics from the metric store with Δ(B−A), and GPU saturation |
 | compare the two newest runs of a recipe or campaign | `blut compare --by recipe <recipe> [--tenant T]` | the lineage index, for that tenant |
 | decide whether an experiment's arm beats its champion | `blut exp verdict <exp> <arm>` | the arm's scorecards on the experiment's benchmark suite, judged under its metric policy |
-| ask whether two configurations differ by more than seed noise, from the run ledger | `blut exp ledger compare <experiment> <baseline> <candidate> [--metric M]` | `run_ended` metrics in `run-ledger.jsonl`, grouped by config fingerprint |
+| ask whether two configurations differ by more than seed noise, from the run ledger | `blut exp ledger compare <experiment> <baseline> <candidate> --metric M` | `run_ended` metrics in `run-ledger.jsonl`, grouped by config fingerprint |
 | see the lineage difference of two runs (fingerprints, input hashes, gate outcome) | `blut compare --by lineage <runA> <runB>` | the lineage index |
 | read one run's best value and trajectory of a metric | `blut results <job> [--metric M]` | the metric store |
 

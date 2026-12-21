@@ -627,8 +627,8 @@ names resolved only at send time.
 `blut::cli::run(catalog: Catalog).await` — the public entry point
 (`blut::cli::run_from(catalog, args)` takes the command line explicitly). A
 cookbook binary supplies its `Catalog` and delegates the whole CLI to it
-(`recipe`, `jobs`, `log`, `cancel`, `plan`, `cache`, `footprint`, `partition`,
-`schedule`, `sensor`, `policy`, `run`, `queue`, `pause`, …). The cockpit lives in the `crates/blut-tui`
+(`recipe`, `jobs`, `logs`, `cancel`, `plan`, `cache`, `queue footprint`, `recipe partition`,
+`schedule` (with `schedule sensor` and `schedule policy`), `run`, `queue`, `pause`, …). The cockpit lives in the `crates/blut-tui`
 SIDECAR (ADR 0083 M2 — the engine carries no terminal-UI deps): a cookbook
 binary that wants the in-process cockpit calls
 `blut::cli::run_with_tui(reg, Some(blut_tui::hook())).await` instead (bare
@@ -655,7 +655,7 @@ launch provenance, outcomes, final metrics with deltas and GPU saturation.
 stderr). `blut results` and `blut hpo run` take `--metric`, else the recipe's
 declared primary metric (`Cookbook::primary_metric`), and fail when there is
 neither. [docs/CLI.md](docs/CLI.md) says which of the similar commands to use
-(`compare`, `runs compare`, `exp verdict`, `ledger compare`; `hpo`, `study`,
+(`compare`, `compare --by recipe`, `exp verdict`, `exp ledger compare`; `hpo`, `study`,
 `exp arm sweep`). Governed `blut model promote`
 processes run asynchronously under `--gate-timeout` (default five minutes).
 `recipe run`, resumable recipe markers, HPO, declarative TOML, JSON PlanSpecs,
@@ -696,7 +696,7 @@ fields sit beside it. A new field keeps the version; a field removed, renamed
 or given another type bumps the major. An optional field is absent, not
 `null`, when it has no value, and a reader ignores fields it does not know.
 The commands below print it; outputs that predate
-it (`model list`, `ledger`, `lineage`, the `exp` verbs, …) keep their shapes
+it (`model list`, `exp ledger`, `lineage`, the `exp` verbs, …) keep their shapes
 until they move to it.
 
 | Command | Schema | Payload |
@@ -706,11 +706,11 @@ until they move to it.
 | `recipe show --json` | `blut.recipe/v1` | `name`, `category`; a compiled-in recipe `backend`, `input_kinds`, `output_kind`, `description`, `args_schema`; an installed cookbook's `cookbook`, `plan_spec` |
 | `plan inspect --json` | `blut.plan-graph/v1` | `recipe`, `graph` (the `plan.json` structure) |
 | `plan history --json` | `blut.plan-history/v1` | `pointer`, `tenant`, `moves[]` (`moved_at`, `plan_fingerprint`, `kind`) |
-| `partition list --json` | `blut.partitions/v1` | `sets[]` (`recipe`, `name`) |
+| `recipe partition list --json` | `blut.partitions/v1` | `sets[]` (`recipe`, `name`) |
 | `schedule list --json` | `blut.schedules/v1` | `recipes[]` |
 | `dataset ingest list --json` | `blut.datasets/v1` | `datasets[]`, the records `dataset ingest show` prints |
 | `cache show --json` | `blut.cache/v1` | `path`, `exists`, `size_bytes` when it exists |
-| `policy show --json` | `blut.policy/v1` | `path`, `policy` |
+| `schedule policy show --json` | `blut.policy/v1` | `path`, `policy` |
 | `cookbook show --json` | `blut.cookbook/v1` | `kind` (`cookbook` or `node`), `name`; a cookbook's `compiled_in`, `nodes`, `recipes` or `stages`, pin and source; a node's `node` declaration and `args_schema` |
 | `doctor --json` | `blut.doctor/v1` | `ok` (no check failed), `checks[]` (`id`, `status`: `ok`, `warn`, `fail` or `skip`, `summary`, `detail[]`?, `fix`?) |
 | `config path --json` | `blut.config-path/v1` | `path`, `from` (`BLUT_BROKER_CONFIG`, `XDG_CONFIG_HOME` or `default`), `exists` |
@@ -744,7 +744,7 @@ or `multi`; time windows are UTC and use `--partitions START:END`). `partition
 backfill` accepts explicit keys/first-axis values, an inclusive range,
 `--missing`, or `--stale`. Every selected cell is an ordinary broker-admitted
 recipe run with its `PartitionKey` appended to the cache key; unpartitioned
-keys remain byte-identical. `partition status` derives its five-state matrix
+keys remain byte-identical. `recipe partition status` derives its five-state matrix
 from the canonical status log plus the rebuildable lineage SQLite index.
 Restricted policy is evaluated per cell: selecting one refuses before launch
 without blocking unrelated safe selector targets.
@@ -1404,7 +1404,7 @@ platform):
 | `blut_stats::evaluate(set, champion, challenger, declared_comparability, look) -> Result<Evaluation, StatsError>` | The comparison. `Evaluation {metrics, seeds, decision, level, family_size, alpha_effective, rng_seed, resamples, consumes_look, notes}`; an error only when nothing can be compared (a bad policy, a seed or a champion config seed listed twice) |
 | `blut_stats::{SeedEvidence, SeedOutcome, ArmEvidence, ChampionEvidence}` | What it compares: each seed's outcome (`scored`, `early_stopped`, `diverged`, `missing`), scorecard and item tables; the arm's declared seeds, `control` and `family_size`; the champion's checkpoint and one seed per (config fingerprint, seed) |
 | `blut_stats::ItemTable::parse_jsonl` | An items file, checked: sorted unique ids, finite numbers, no negative weight |
-| `blut_stats::seed_permutation(a, b, Alternative, resamples, seed)` | The seed-level permutation test on its own, for `ledger compare` |
+| `blut_stats::seed_permutation(a, b, Alternative, resamples, seed)` | The seed-level permutation test on its own, for `exp ledger compare` |
 | `blut_stats::{paired, seeds, holm, bootstrap, needs, normal, rng, special}` | The parts: the paired sign-flip test, the seed test, Holm, intervals, sample sizes, the normal distribution, the random streams and the `libm` wrappers |
 | `blut_stats::ALGO` | `blut.exp.stats/v1`. Any change to a number it returns bumps it (conflict rule 17) |
 
