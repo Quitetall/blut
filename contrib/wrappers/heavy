@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later. Copyright (C) 2026 Brian Lam.
 # heavy: run a heavy job (cargo build/test, bulk copy, corpus pass) in a slot, so only a few run at once.
-# With blut on PATH and a broker.toml defining the heavy-* pools, the slot is a blut exp ledger lease
+# With blut on PATH and a broker.toml defining the heavy-* pools, the slot is a blut queue lease
 # (`blut run --class ${HEAVY_CLASS:-ci}`); otherwise, or with HEAVY_LEGACY=1, the flock body runs.
 # Pools: 4tb (default) HEAVY_SLOTS (2); wd HEAVY_SLOTS (8); oneoff HEAVY_SLOTS (2), via `oneoff`.
 # HEAVY_SLOTS_NEEDED=N takes N slots through blut. Details: blut's docs/HOST_SCHEDULING.md, S5-shims.

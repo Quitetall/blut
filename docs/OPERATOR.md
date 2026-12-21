@@ -206,7 +206,7 @@ the install and the `kubectl apply` route); the args name `dataset://` or other
 registry handles, which resolve against the submitting machine's registries;
 the file is a `registry://plan@…` pointer; or a flag the cluster run cannot
 honour is set (config mode and sweeps, `--shared-cache`, `--no-cache`,
-`--sync-io`, a non-default `--tenant`, `--experiment`). `hpo`, `partition` and
+`--sync-io`, a non-default `--tenant`, `--experiment`). `hpo`, `recipe partition` and
 `plan resume` refuse `--launcher k8s` outright. Every local launch path also
 refuses a k8s placement, so none can fall back to running on the submitting
 machine.
