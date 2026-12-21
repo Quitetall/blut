@@ -13,13 +13,13 @@ use crate::jobs::JobState;
 const READ_COMMANDS: &[&str] = &[
     "jobs",
     "recipe show",
-    "partition list",
+    "recipe partition list",
     "schedule list",
     "dataset ingest list",
     "plan history",
     "plan inspect",
     "cache show",
-    "policy show",
+    "schedule policy show",
     "cookbook show",
     "study report",
 ];

@@ -1,4 +1,4 @@
-Check the registered cookbooks for kind and naming problems: two cookbooks of one name or one artifact kind, and a stage that consumes a kind no registered stage produces and no cookbook lists in graph_inputs(). Exits 1 on any finding; notes do not fail. For a cookbook's own CI; a normal run does not fail on these
+Check the loaded cookbooks for kind and naming problems
 
 Usage: blut catalog check [OPTIONS]
 
@@ -11,3 +11,6 @@ Global options:
   -q, --quiet         Print only errors and the result
   -v, --verbose       Also print debug notices on stderr (`RUST_LOG` overrides)
       --color <WHEN>  When to use color [default: auto] [possible values: auto, always, never]
+
+Examples:
+  blut catalog check

@@ -1,15 +1,15 @@
-The append-only run ledger: list, promote, collect, verify
+Read and curate the run ledger: tiers, citations, arm comparisons
 
-Usage: blut ledger [OPTIONS] <COMMAND>
+Usage: blut exp ledger [OPTIONS] <COMMAND>
 
 Commands:
-  list     List runs and their effective tier
-  show     Show every record for one run, in write order
-  promote  Promote a run to `canonical`. Appends; never rewrites
-  gc       Collect `scratch` runs, leaving a tombstone per run so citations to a collected run still resolve. Refuses to touch any other tier
-  compare  Compare two configurations on a metric, and refuse to overclaim
-  verify   Structural checks over the ledger: every line parses, every run starts once and ends at most once, and curation records refer to real runs. Exit non-zero listing each problem
-  help     Print this message or the help of the given subcommand(s)
+  list            List recorded runs and their tier: scratch, recorded or canonical
+  show            Show every record of one run, in the order it was written
+  mark-canonical  Mark a run canonical: the run a result cites. Appends; never rewrites
+  gc              Collect scratch runs, leaving a tombstone so citations still resolve
+  compare         Compare two configurations on a metric, and refuse to overclaim
+  verify          Check the ledger's structure, and optionally that citations resolve
+  help            Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help (see more with '--help')

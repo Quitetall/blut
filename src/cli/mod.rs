@@ -29,7 +29,8 @@ const CLI_ABOUT: &str =
 
 /// The top-level help layout: the grouped commands stand in for clap's flat
 /// `Commands:` list (`{before-help}`), then every option, then the exit table.
-const TOP_HELP_TEMPLATE: &str = "{about-with-newline}\n{usage-heading} {usage}\n\n{before-help}\n\nOptions:\n{options}{after-help}";
+const TOP_HELP_TEMPLATE: &str =
+    "{about-with-newline}\n{usage-heading} {usage}\n\n{before-help}Options:\n{options}{after-help}";
 
 #[derive(Parser, Debug)]
 #[command(

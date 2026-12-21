@@ -119,7 +119,10 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
             "blut exp ledger verify --citations citations.json --project acme",
         ],
     ),
-    ("exp init", &["blut exp init"]),
+    (
+        "exp init",
+        &["blut exp init mnist --recipe train --model mnist"],
+    ),
     (
         "exp arm new",
         &["blut exp arm new mnist wide --hypothesis \"a wider layer helps\" --set width=512"],
@@ -155,7 +158,7 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
     (
         "exp submit",
         &[
-            "blut exp submit mnist",
+            "blut exp submit mnist wide",
             "blut exp submit mnist wide --seeds 3",
         ],
     ),
