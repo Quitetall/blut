@@ -64,8 +64,9 @@
 //! stores `$BLUT_TRAIN_DATA_DIR` left behind (set on an existing install, it
 //! points at a new, empty state while the old defaults hold data).
 //! [`migrate`] moves them with one rename each, refusing a move across
-//! filesystems. `blut doctor` drives both; the CLI prints a one-line note at
-//! a terminal when there is something to move ([`note_old_locations`]).
+//! filesystems. `blut doctor` reports the plan with the commands that carry
+//! it out; the CLI prints a one-line note at a terminal when there is
+//! something to move ([`note_old_locations`]).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -388,6 +389,16 @@ pub struct Move {
     pub variable: Option<&'static str>,
 }
 
+impl Move {
+    /// The renames that move the store: a SQLite database's existing
+    /// `-wal`, `-shm` and `-journal` files first, then the store itself.
+    pub fn renames(&self) -> Vec<(PathBuf, PathBuf)> {
+        let mut renames = companions(&self.from, &self.to);
+        renames.push((self.from.clone(), self.to.clone()));
+        renames
+    }
+}
+
 /// A store kept at its pre-0.4 location because another program uses it too.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kept {
@@ -551,8 +562,7 @@ fn migrate_one(m: &Move) -> MoveOutcome {
     }
     // Companions first: a database renamed without its write-ahead log would
     // lose the writes still in the log.
-    let mut renames = companions(&m.from, &m.to);
-    renames.push((m.from.clone(), m.to.clone()));
+    let renames = m.renames();
     for (_, to) in &renames {
         if exists(to) && !clear_empty(to) {
             return refused(format!("{} already exists", to.display()));
@@ -670,7 +680,7 @@ fn old_locations_note(plan: &MigrationPlan) -> Option<String> {
         MoveKind::Stranded => "outside $BLUT_TRAIN_DATA_DIR",
     };
     Some(format!(
-        "blut: note: {} is at {place} ({}){more}; `blut doctor` moves it",
+        "blut: note: {} is at {place} ({}){more}; `blut doctor` shows how to move it",
         first.store.what(),
         first.from.display(),
     ))

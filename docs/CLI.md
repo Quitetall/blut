@@ -99,7 +99,8 @@ systemd user manager answers, that the slices `[queue.slices]` maps exist, and,
 with `[presence]` set, that `blut-presence.timer` is installed and enabled;
 that this machine has a node identity and a calibrated speed; that the binary
 was built from its source tree's commit and is the `blut` on `PATH`; that no
-store was left behind by `$BLUT_TRAIN_DATA_DIR`; that the state directories
+store was left behind by `$BLUT_TRAIN_DATA_DIR`, and that none is still at
+its pre-0.4 location (a warning); that the state directories
 have free space; and, in a build with `p2p`, the mesh identity key.
 
 ## A mistyped command
@@ -173,8 +174,9 @@ Before 0.4 the defaults were `~/.local/share/lamu/train-jobs`,
 `~/.local/share/lamu/conversations.db`, `~/.config/lamu/train-policy.toml` and
 the files in `~/.blut/`. A store whose new location is absent while its old
 one exists stays where it is. At a terminal, BLUT then prints one note per
-command (never on a pipe or under `--json`) pointing at `blut doctor`, which
-moves the stores: one rename each, refused across filesystems with a hint.
+command (never on a pipe or under `--json`) pointing at `blut doctor`, whose
+`stores.legacy` check lists each store with the `mv` commands that move it
+(stop running jobs first; a database moves with its `-wal` file).
 `~/.local/share/lamu/conversations.db` is LAMU's memory database too, so it is
 used in place and never moved. The scheduler lock stays at
 `~/.local/share/lamu/scheduler.lock`, so older binaries still share it.

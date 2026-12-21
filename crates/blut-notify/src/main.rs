@@ -164,7 +164,7 @@ fn state_file(name: &str) -> std::path::PathBuf {
 
 /// `new`, unless it is absent and the pre-0.4 `legacy` exists (the engine's
 /// `blut::paths::store_default` rule: old stores stay in use until
-/// `blut doctor` moves them).
+/// until they are moved; `blut doctor` shows how).
 fn new_or_legacy(new: std::path::PathBuf, legacy: std::path::PathBuf) -> std::path::PathBuf {
     let exists = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok();
     if !exists(&new) && exists(&legacy) {
