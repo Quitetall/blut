@@ -32,7 +32,7 @@ Commands:
   sensor      Named sensors: observe external state (GPU lock, auto-train policy gates) and report a typed READY/SKIP/WAIT outcome
   sla         SLA rules: evaluate `max_runtime` / `deadline` / `freshness` over recorded runs and append breaches to `sla.jsonl`. A pure lineage read — never mutates a run
   sensord     Trigger daemon: poll file/spool/cron events, evaluate SLA rules, and dispatch bound plans through broker admission (never bypassed). `--once` runs a single poll and exits (for smoke/CI)
-  tui         Open the canonical interactive training cockpit (ratatui). The single, complete cockpit: recipe launcher + live jobs/log/system panels + run history / leaderboard / compare / checkpoints / presets / live-metrics / reset views. Keys: ↑↓ select, Enter log, c cancel, R recipe picker, J/L/Y/H/B/K/P/M/X switch views, q quit
+  tui         Open the terminal UI: jobs, logs, queue, experiments, node and runs. Press ? in it for every key
   update      Report whether the installed binary is behind what is published, and optionally perform the upgrade. Asks `cargo info`, which already holds your registry configuration
   run         Run a host command, or a command DAG file, as a plan
   queue       The host queue: status, estimates, pools, admission rules and recovery

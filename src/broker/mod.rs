@@ -79,3 +79,18 @@ pub use footprint::{
 };
 pub use probe::ResourceSnapshot;
 pub use queue_policy::HostConfigRefusal;
+
+/// This host's participation as `blut host show` prints it: the presence
+/// profile in force, its state and trigger, the caps it wants (CPU quota,
+/// MemoryHigh / MemoryMax ...), what is applied, a pending `MemoryMax` and the
+/// number of nodes frozen for presence. `None` while `[presence]` is off and
+/// nothing is applied, or when the broker config does not load.
+///
+/// Read-only: it reads `broker.toml` and the admission state files, creates
+/// nothing and runs no probe, so a viewer (the TUI status bar) can call it
+/// on every refresh.
+pub fn participation_view() -> Option<serde_json::Value> {
+    let cfg = crate::config::broker::load().ok()?;
+    let dir = crate::paths::locate_admission_state_dir().ok();
+    presence_caps::host_view(dir.as_deref(), &cfg, presence::now_unix_ms())
+}

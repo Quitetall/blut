@@ -21,7 +21,8 @@ pub(super) fn draw(f: &mut Frame<'_>, app: &mut App) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(10),   // body
-            Constraint::Length(1), // footer status bar
+            Constraint::Length(1), // presence / caps status bar
+            Constraint::Length(1), // key legend (from the keymap)
         ])
         .split(f.area());
     let body = outer[0];
@@ -50,9 +51,22 @@ pub(super) fn draw(f: &mut Frame<'_>, app: &mut App) {
         View::Reset => draw_reset(f, body, app),
         View::Queue => super::queue_view::draw(f, body, app),
         View::Experiments => super::exp_view::draw(f, body, app),
+        View::Node => {
+            let running = app
+                .jobs
+                .iter()
+                .filter(|j| matches!(j.state, JobState::Running))
+                .count();
+            super::host_status::draw_node(f, body, &app.host, running)
+        }
     }
-    draw_status(f, outer[1], app);
+    f.render_widget(
+        Paragraph::new(super::host_status::status_line(&app.host)),
+        outer[1],
+    );
+    draw_status(f, outer[2], app);
     draw_overlay(f, app);
+    draw_confirms(f, app);
 }
 
 /// Section header for the cockpit menu — a dim-indented heading in the
@@ -135,7 +149,7 @@ pub(super) fn draw_cockpit_body(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     // ── Header strip (title left, version right) ─────────────────────
     let version = format!("blut v{}", env!("CARGO_PKG_VERSION"));
     let header = Paragraph::new(Line::from(vec![
-        Span::styled(" BLUT Training Cockpit", theme::title()),
+        Span::styled(" BLUT Overview", theme::title()),
         Span::raw("  "),
         Span::styled(version, theme::key_label()),
     ]));
@@ -274,8 +288,14 @@ pub(super) fn draw_cockpit_body(f: &mut Frame<'_>, area: Rect, app: &mut App) {
         "Maintenance",
         "prune cache · clear job · forget footprints",
     ));
-    for (k, _, label) in App::builtin_keys() {
-        lines.push(opt_row(Some(*k), label, ""));
+    // The overview's own keys, from the keymap (the same table that handles
+    // them), so this menu cannot drift from what the keys do.
+    for bd in super::keymap::in_force(super::keymap::Ctx::Overview) {
+        if let [KeyCode::Char(k), ..] = bd.keys
+            && !matches!(bd.action, super::keymap::Action::View(_))
+        {
+            lines.push(opt_row(Some(*k), bd.label, ""));
+        }
     }
 
     let menu_para = Paragraph::new(lines).wrap(Wrap { trim: false });
@@ -298,6 +318,28 @@ pub(super) fn centered_rect(area: Rect, pct_w: u16, pct_h: u16) -> Rect {
 pub(super) fn draw_overlay(f: &mut Frame<'_>, app: &App) {
     match &app.overlay {
         Overlay::None => {}
+        Overlay::Help { ctx } => {
+            let rows = super::keymap::help_lines(*ctx, app.console_tabs());
+            let area = centered_rect(f.area(), 60, 80);
+            f.render_widget(ratatui::widgets::Clear, area);
+            let lines: Vec<Line> = rows
+                .into_iter()
+                .map(|(keys, what)| {
+                    Line::from(vec![
+                        Span::styled(format!("  {keys:<8}"), theme::key_hint()),
+                        Span::styled(what, theme::normal()),
+                    ])
+                })
+                .collect();
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(theme::panel_border())
+                .title(Span::styled(
+                    " keys (any key closes) ",
+                    theme::signal_bold(),
+                ));
+            f.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Overlay::CookbookPicker { cursor, items } => {
             let area = centered_rect(f.area(), 56, 44);
             let bg = Block::default()
@@ -512,6 +554,56 @@ pub(super) fn draw_overlay(f: &mut Frame<'_>, app: &App) {
     }
 }
 
+/// A y/N confirm modal centred over `area`: the question, what it does, and
+/// the answer keys. Every destructive action asks through this.
+pub(super) fn draw_confirm_box(f: &mut Frame<'_>, area: Rect, question: &str, effect: &str) {
+    let width = area.width.min(76);
+    let height = area.height.min(7);
+    let popup = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    f.render_widget(ratatui::widgets::Clear, popup);
+    let lines = vec![
+        Line::from(Span::styled(question.to_string(), theme::heading())),
+        Line::from(Span::styled(effect.to_string(), theme::normal())),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("y", theme::key_hint()),
+            Span::styled(" confirms · any other key leaves it as it is", theme::dim()),
+        ]),
+    ];
+    let block = Block::default()
+        .title(Span::styled(" confirm ", theme::title()))
+        .border_style(theme::warning())
+        .borders(Borders::ALL);
+    f.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        popup,
+    );
+}
+
+/// The open job-cancel or Maintenance confirm, as a modal over the frame.
+fn draw_confirms(f: &mut Frame<'_>, app: &App) {
+    if let Some(job) = &app.cancel_confirm {
+        draw_confirm_box(
+            f,
+            f.area(),
+            &format!("Cancel job {job}?"),
+            "Stops the job; its work so far is kept, the rest does not run.",
+        );
+    } else if let Some(action) = app.reset_confirm {
+        draw_confirm_box(
+            f,
+            f.area(),
+            &format!("{}?", action.label()),
+            "This deletes engine state and cannot be undone.",
+        );
+    }
+}
+
 pub(super) fn draw_jobs(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     let items: Vec<ListItem> = if app.jobs.is_empty() {
         vec![ListItem::new(Span::styled(
@@ -668,11 +760,7 @@ pub(super) fn draw_history(f: &mut Frame<'_>, area: Rect, app: &App) {
         lines.push(Line::from(Span::styled(
             format!(
                 "  {:<24} {:<19} {:<10} {:<10} {}",
-                "Recipe",
-                "Job",
-                "Outcome",
-                views::DEFAULT_METRIC,
-                "When"
+                "Recipe", "Job", "Outcome", app.rank_metric.0, "When"
             ),
             theme::dim(),
         )));
@@ -728,7 +816,11 @@ pub(super) fn draw_leaderboard(f: &mut Frame<'_>, area: Rect, app: &App) {
     let mut lines: Vec<Line> = vec![
         view_header("Leaderboard"),
         Line::from(Span::styled(
-            format!("ranked by {} (lower is better)", views::DEFAULT_METRIC),
+            format!(
+                "ranked by {} ({} is better)",
+                app.rank_metric.0,
+                if app.rank_metric.1 { "higher" } else { "lower" }
+            ),
             theme::dim(),
         )),
         Line::from(""),
@@ -737,7 +829,7 @@ pub(super) fn draw_leaderboard(f: &mut Frame<'_>, area: Rect, app: &App) {
         lines.push(Line::from(Span::styled(
             format!(
                 "No runs have recorded a `{}` metric yet.",
-                views::DEFAULT_METRIC
+                app.rank_metric.0
             ),
             theme::dim(),
         )));
@@ -745,11 +837,7 @@ pub(super) fn draw_leaderboard(f: &mut Frame<'_>, area: Rect, app: &App) {
         lines.push(Line::from(Span::styled(
             format!(
                 "  {:<5} {:<24} {:<19} {:<10} {}",
-                "Rank",
-                "Recipe",
-                "Job",
-                views::DEFAULT_METRIC,
-                "When"
+                "Rank", "Recipe", "Job", app.rank_metric.0, "When"
             ),
             theme::dim(),
         )));
@@ -1209,26 +1297,20 @@ pub(super) fn draw_metrics(f: &mut Frame<'_>, area: Rect, app: &App) {
 pub(super) fn draw_reset(f: &mut Frame<'_>, area: Rect, app: &App) {
     let block = Block::default()
         .title(Span::styled(
-            format!(
-                " {} (↑↓ move · Enter confirm (2×) · b back) ",
-                View::Reset.title()
-            ),
+            format!(" {} (↑↓ move · Enter run · b back) ", View::Reset.title()),
             theme::title(),
         ))
         .border_style(theme::dim())
         .borders(Borders::ALL);
     let mut lines: Vec<Line> = vec![view_header("Maintenance"), Line::from("")];
     lines.push(Line::from(Span::styled(
-        "Destructive — each action requires a second Enter to confirm.",
+        "Destructive — each action asks for y in a confirm first.",
         theme::warning(),
     )));
     lines.push(Line::from(""));
     for (i, action) in RESET_ROWS.iter().enumerate() {
         let cursor = i == app.reset_cursor;
-        let armed = app
-            .reset_armed
-            .map(|(ai, t)| ai == i && t.elapsed() < RESET_WINDOW)
-            .unwrap_or(false);
+        let armed = app.reset_confirm == Some(*action);
         let prefix = if cursor { "▶ " } else { "  " };
         let style = if armed {
             theme::error().add_modifier(Modifier::BOLD)
@@ -1237,11 +1319,7 @@ pub(super) fn draw_reset(f: &mut Frame<'_>, area: Rect, app: &App) {
         } else {
             theme::normal()
         };
-        let suffix = if armed {
-            "   ← press Enter again to confirm"
-        } else {
-            ""
-        };
+        let suffix = if armed { "   ← y confirms" } else { "" };
         lines.push(Line::from(vec![
             Span::styled(prefix.to_string(), theme::success()),
             Span::styled(format!("{}{suffix}", action.label()), style),
@@ -1273,29 +1351,9 @@ pub(super) fn truncate(s: &str, max: usize) -> String {
 }
 
 pub(super) fn draw_status(f: &mut Frame<'_>, area: Rect, app: &App) {
-    let base = match app.view {
-        View::Console => {
-            "q quit • r refresh • 0–7 tabs (…/Cache/Recipes/Build) • c open a cookbook TUI • J/L/Y/H/B/C/G/I/A/M/P/X views • Q queue • E experiments"
-        }
-        View::Cockpit => {
-            "q quit • ↑↓ select • Enter log • r refresh • x cancel (y confirms) • R recipe • J/L/Y/H/B/C/G/I/A/M/P/X/Q views • E experiments"
-        }
-        View::Jobs => "↑↓ select • Enter log • x cancel (y confirms) • r refresh • b back • q quit",
-        View::Log => "↑↓ select job • x cancel (y confirms) • r refresh • b back • q quit",
-        View::System => "r refresh • b back • q quit",
-        View::History | View::Leaderboard => {
-            "↑↓ move • m mark • Enter DAG • r refresh • b back • q quit"
-        }
-        View::Compare => "mark runs with m in History/Leaderboard • b back • q quit",
-        View::Dag | View::Lineage | View::Metrics => "r refresh • b back • q quit",
-        View::Artifacts => "↑↓ move • r refresh • b back • q quit",
-        View::Catalog => "↑↓ move • b back • q quit",
-        View::Reset => "↑↓ move • Enter confirm (2×) • b back • q quit",
-        View::Queue => {
-            "↑↓ select • p pause • u unpause • x cancel (y confirms) • a all • r refresh • b back • q quit"
-        }
-        View::Experiments => app.exp.hint(),
-    };
+    // The key legend comes from the keymap: the table the key handler reads.
+    let legend = app.legend();
+    let base = legend.as_str();
     let para = if let Some((msg, _)) = &app.status_msg {
         // Status message segment in the success-tinted bar style, the
         // key-hint base in the standard status-bar style.
@@ -1524,6 +1582,7 @@ mod render_tests {
             View::Reset,
             View::Queue,
             View::Experiments,
+            View::Node,
         ];
         for view in views {
             let mut app = test_app();
@@ -1540,7 +1599,7 @@ mod render_tests {
             // and/or the view_header line.
             let needle = match view {
                 View::Console => "Symmetric mesh",
-                View::Cockpit => "BLUT Training Cockpit",
+                View::Cockpit => "BLUT Overview",
                 View::Jobs => "jobs",
                 View::Log => "log",
                 View::System => "system",
@@ -1555,6 +1614,7 @@ mod render_tests {
                 View::Reset => "Maintenance",
                 View::Queue => "Queue",
                 View::Experiments => "Experiments",
+                View::Node => "single node",
             };
             assert!(
                 text.contains(needle),
@@ -1592,5 +1652,128 @@ mod render_tests {
         super::isolate_datasets_db_for_tests();
         super::check(test_registry())
             .expect("tui --check must render all views + overlays and exit Ok");
+    }
+
+    /// Row `y` of the buffer, trailing spaces cut.
+    fn row(buf: &Buffer, y: u16) -> String {
+        (0..buf.area().width)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn the_legend_on_screen_is_the_keymap_of_every_view() {
+        // The bottom row of every view is exactly the keymap's legend for
+        // the context the key handler uses there: one table drives both.
+        let views = [
+            View::Console,
+            View::Cockpit,
+            View::Jobs,
+            View::Log,
+            View::System,
+            View::History,
+            View::Compare,
+            View::Dag,
+            View::Artifacts,
+            View::Catalog,
+            View::Reset,
+            View::Node,
+            View::Queue,
+            View::Experiments,
+        ];
+        for view in views {
+            let mut app = test_app();
+            app.view = view;
+            let (w, h) = (400, 30);
+            let buf = render_to_test_backend(&mut app, w, h);
+            let want = format!(" {} ", app.legend());
+            assert_eq!(row(&buf, h - 1), want.trim_end(), "{view:?}");
+            let ctx = app.key_ctx();
+            assert_eq!(app.legend(), crate::keymap::legend(ctx, app.console_tabs()));
+        }
+    }
+
+    #[test]
+    fn the_legend_snapshot_of_the_jobs_view() {
+        let mut app = test_app();
+        app.view = View::Jobs;
+        let buf = render_to_test_backend(&mut app, 300, 20);
+        assert_eq!(
+            row(&buf, 19),
+            " b back • ↑↓ move • x cancel job • Enter open log • r refresh • \
+             J/L/Y/H/B/C/G/I/A/M/P/X/N views • Q queue • E experiments • ? keys • q quit"
+        );
+    }
+
+    #[test]
+    fn the_status_bar_shows_the_presence_profile_above_the_legend() {
+        let mut app = test_app();
+        app.view = View::Jobs;
+        let off = render_to_test_backend(&mut app, 120, 20);
+        assert_eq!(
+            row(&off, 18),
+            " presence off · no [presence] in the broker config, no caps applied"
+        );
+        app.host.participation = Some(serde_json::json!({
+            "profile": "present", "state": "present", "source": "live",
+            "wanted": {"CPUQuota": "400%", "MemoryMax": "17179869184"},
+            "frozen": 1, "errors": []
+        }));
+        let on = render_to_test_backend(&mut app, 120, 20);
+        assert_eq!(
+            row(&on, 18),
+            " presence present · profile present · CPUQuota=400% MemoryMax=16G · 1 frozen"
+        );
+    }
+
+    #[test]
+    fn the_overview_is_not_called_a_training_cockpit() {
+        let mut app = test_app();
+        app.view = View::Cockpit;
+        let text = buffer_text(&render_to_test_backend(&mut app, 120, 40));
+        assert!(!text.contains("Cockpit"), "{text}");
+        assert!(text.contains("BLUT Overview"), "{text}");
+    }
+
+    #[test]
+    fn the_help_overlay_lists_the_keymap() {
+        let mut app = test_app();
+        app.view = View::Jobs;
+        app.overlay = Overlay::Help {
+            ctx: crate::keymap::Ctx::Jobs,
+        };
+        let text = buffer_text(&render_to_test_backend(&mut app, 120, 50));
+        for (keys, what) in crate::keymap::help_lines(crate::keymap::Ctx::Jobs, 7) {
+            assert!(text.contains(&keys), "help misses {keys}:\n{text}");
+            assert!(text.contains(&what), "help misses {what}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_cancel_asks_in_a_modal() {
+        let mut app = test_app();
+        app.view = View::Jobs;
+        app.cancel_confirm = Some("20261221-101010-000000001".into());
+        let text = buffer_text(&render_to_test_backend(&mut app, 120, 40));
+        assert!(
+            text.contains("Cancel job 20261221-101010-000000001?"),
+            "{text}"
+        );
+        assert!(text.contains("y confirms"), "{text}");
+    }
+
+    #[test]
+    fn the_leaderboard_ranks_by_the_cookbook_primary_metric() {
+        let mut app = test_app();
+        app.view = View::Leaderboard;
+        app.rank_metric = ("val_acc".into(), true);
+        let text = buffer_text(&render_to_test_backend(&mut app, 120, 40));
+        assert!(
+            text.contains("ranked by val_acc (higher is better)"),
+            "{text}"
+        );
+        assert!(!text.contains("loss"), "{text}");
     }
 }

@@ -400,62 +400,32 @@ impl QueueView {
     }
 }
 
-/// Keys of the Queue view; `true` when the key was handled here.
-///
-/// While a confirm is open it takes every key: `y` or `Y` runs the action,
-/// any other key leaves the job as it is. Otherwise: ↑↓/j/k select, `p`
-/// pause, `u` unpause, `x` (or `c`) cancel (each asks first), `a` toggles finished
-/// jobs, `r` reads the queue again, Esc/`b` go back.
-pub(crate) fn handle_key(app: &mut App, k: KeyEvent) -> bool {
-    if let Some(action) = app.queue.confirm.take() {
-        let line = match k.code {
-            KeyCode::Char('y' | 'Y') => {
-                let started = app.queue.start(action);
-                let done = app.queue.take_outcomes();
-                if done.is_empty() {
-                    started
-                } else {
-                    app.queue.reload();
-                    done.join("; ")
-                }
-            }
-            _ => format!("did not {} {}", action.kind.verb(), action.target()),
-        };
-        app.set_status(line);
-        return true;
-    }
-    match k.code {
-        KeyCode::Esc | KeyCode::Char('b') => {
-            let back = app.queue.back;
-            app.set_view(back);
-        }
-        KeyCode::Up | KeyCode::Char('k') => app.queue.move_cursor(-1),
-        KeyCode::Down | KeyCode::Char('j') => app.queue.move_cursor(1),
-        KeyCode::Char('p') => ask(app, ActionKind::Pause),
-        KeyCode::Char('u') => ask(app, ActionKind::Unpause),
-        // `x` cancels everywhere in the cockpit; `c` stays an alias here,
-        // where it never meant anything else (the y/N guards both).
-        KeyCode::Char('x' | 'c') => ask(app, ActionKind::Cancel),
-        KeyCode::Char('a') => {
-            app.queue.all = !app.queue.all;
-            app.queue.reload();
-            app.set_status(if app.queue.all {
-                "showing finished jobs too"
+/// The answer to an open confirm, which takes every key: `y` or `Y` runs the
+/// action, any other key leaves the job as it is. `false` when no confirm is
+/// open. The view's other keys are in the keymap (`keymap::BINDINGS`).
+pub(crate) fn answer_confirm(app: &mut App, k: KeyEvent) -> bool {
+    let Some(action) = app.queue.confirm.take() else {
+        return false;
+    };
+    let line = match k.code {
+        KeyCode::Char('y' | 'Y') => {
+            let started = app.queue.start(action);
+            let done = app.queue.take_outcomes();
+            if done.is_empty() {
+                started
             } else {
-                "showing live jobs only"
-            });
+                app.queue.reload();
+                done.join("; ")
+            }
         }
-        KeyCode::Char('r') => {
-            app.queue.reload();
-            app.set_status("refreshed");
-        }
-        _ => return false,
-    }
+        _ => format!("did not {} {}", action.kind.verb(), action.target()),
+    };
+    app.set_status(line);
     true
 }
 
 /// Open the confirm for `kind` on the selected row.
-fn ask(app: &mut App, kind: ActionKind) {
+pub(crate) fn ask(app: &mut App, kind: ActionKind) {
     match app.queue.action_on_selected(kind) {
         Some(action) => {
             app.set_status(format!(
@@ -497,10 +467,7 @@ pub(crate) fn draw(f: &mut Frame<'_>, area: Rect, app: &App) {
     let view = &app.queue;
     let block = Block::default()
         .title(Span::styled(
-            format!(
-                " {} (↑↓ select · p pause · u unpause · x cancel · a all · b back) ",
-                View::Queue.title()
-            ),
+            format!(" {} ", View::Queue.title()),
             theme::title(),
         ))
         .border_style(theme::dim())
@@ -643,37 +610,14 @@ fn detail_lines(view: &QueueView) -> Vec<Line<'static>> {
 
 /// The y/N prompt over the view.
 fn draw_confirm(f: &mut Frame<'_>, area: Rect, action: &QueueAction) {
-    let width = area.width.min(76);
-    let height = area.height.min(7);
-    let popup = Rect {
-        x: area.x + area.width.saturating_sub(width) / 2,
-        y: area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    };
-    f.render_widget(Clear, popup);
     let mut verb = action.kind.verb().to_string();
     if let Some(first) = verb.get_mut(0..1) {
         first.make_ascii_uppercase();
     }
-    let lines = vec![
-        Line::from(Span::styled(
-            format!("{verb} {}?", action.target()),
-            theme::heading(),
-        )),
-        Line::from(Span::styled(action.kind.effect(), theme::normal())),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("y", theme::key_hint()),
-            Span::styled(" confirms · any other key leaves it as it is", theme::dim()),
-        ]),
-    ];
-    let block = Block::default()
-        .title(Span::styled(" confirm ", theme::title()))
-        .border_style(theme::warning())
-        .borders(Borders::ALL);
-    f.render_widget(
-        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
-        popup,
+    super::render::draw_confirm_box(
+        f,
+        area,
+        &format!("{verb} {}?", action.target()),
+        action.kind.effect(),
     );
 }

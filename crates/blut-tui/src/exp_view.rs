@@ -41,7 +41,6 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant, SystemTime};
 
-use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -924,16 +923,13 @@ impl ExpView {
         )
     }
 
-    /// The key hint of the status bar.
-    pub(crate) fn hint(&self) -> &'static str {
+    /// The keymap context of the level shown.
+    pub(crate) fn key_ctx(&self) -> crate::keymap::Ctx {
+        use crate::keymap::Ctx;
         match self.level {
-            Level::List => "↑↓ select • Enter board • r refresh • b back • q quit",
-            Level::Board => {
-                "↑↓ select • Enter arm • Q queue • L/G/M log/DAG/metrics • r refresh • b list • q quit"
-            }
-            Level::Detail => {
-                "↑↓ arm • m metric • s seeds/mean • Q queue • L/G/M log/DAG/metrics • r refresh • b board • q quit"
-            }
+            Level::List => Ctx::ExpList,
+            Level::Board => Ctx::ExpBoard,
+            Level::Detail => Ctx::ExpDetail,
         }
     }
 }
@@ -952,70 +948,36 @@ pub(crate) fn open(app: &mut App) {
     app.set_view(View::Experiments);
 }
 
-/// Keys of the Experiments view; `true` when the key was handled here.
-///
-/// ↑↓/j/k select (on the detail: the previous or next arm), Enter opens,
-/// Esc/`b` go up a level, `r` reads again, `m` and `s` switch the chart's
-/// metric and its seeds or mean, `Q` opens the Queue on the selected trial's
-/// job, `L`, `G` and `M` its log, DAG and metrics. Also takes Esc and `b` in
-/// the view `L`, `G` or `M` opened, which come back here.
-pub(crate) fn handle_key(app: &mut App, k: KeyEvent) -> bool {
-    if app.view != View::Experiments {
-        return back_from_jump(app, k);
+/// `s` on the detail: the chart shows every seed, or each side's mean.
+pub(crate) fn toggle_seeds(app: &mut App) {
+    if let Some(d) = app.exp.detail.as_mut() {
+        d.mean = !d.mean;
+        let line = if d.mean {
+            "chart: each side's mean over its seeds"
+        } else {
+            "chart: every seed"
+        };
+        app.set_status(line);
     }
-    match k.code {
-        KeyCode::Esc | KeyCode::Char('b') => up(app),
-        KeyCode::Up | KeyCode::Char('k') => app.exp.move_cursor(-1),
-        KeyCode::Down | KeyCode::Char('j') => app.exp.move_cursor(1),
-        KeyCode::Enter => app.exp.enter(),
-        KeyCode::Char('r') => {
-            app.exp.refresh(true);
-            app.set_status("refreshed");
-        }
-        KeyCode::Char('m') if app.exp.level == Level::Detail => {
-            let line = app.exp.next_metric();
-            app.set_status(line);
-        }
-        KeyCode::Char('s') if app.exp.level == Level::Detail => {
-            if let Some(d) = app.exp.detail.as_mut() {
-                d.mean = !d.mean;
-                let line = if d.mean {
-                    "chart: each side's mean over its seeds"
-                } else {
-                    "chart: every seed"
-                };
-                app.set_status(line);
-            }
-        }
-        KeyCode::Char('Q') => open_queue(app),
-        KeyCode::Char('L') => jump(app, View::Log),
-        KeyCode::Char('G') => jump(app, View::Dag),
-        KeyCode::Char('M') => jump(app, View::Metrics),
-        _ => return false,
-    }
-    true
 }
 
-/// Esc or `b` in the view `L`, `G` or `M` opened: back to this view.
-fn back_from_jump(app: &mut App, k: KeyEvent) -> bool {
+/// Esc or `b` in a view `L`, `G` or `M` opened from here: back to this
+/// view. `false` when the view was not opened from here.
+pub(crate) fn back_from_jump(app: &mut App) -> bool {
     let Some(jumped) = app.exp.jumped else {
         return false;
     };
+    app.exp.jumped = None;
     if jumped != app.view {
-        app.exp.jumped = None;
         return false;
     }
-    if matches!(k.code, KeyCode::Esc | KeyCode::Char('b')) {
-        app.exp.jumped = None;
-        app.set_view(View::Experiments);
-        return true;
-    }
-    false
+    app.set_view(View::Experiments);
+    true
 }
 
 /// Esc or `b`: the detail goes back to the board, the board to the list, the
 /// list to the view the Experiments view was opened from.
-fn up(app: &mut App) {
+pub(crate) fn up(app: &mut App) {
     match app.exp.level {
         Level::Detail => {
             app.exp.level = Level::Board;
@@ -1041,7 +1003,7 @@ fn up(app: &mut App) {
 
 /// `Q`: the Queue view, with the selected trial's job selected (with the
 /// finished jobs shown when it has ended).
-fn open_queue(app: &mut App) {
+pub(crate) fn open_queue(app: &mut App) {
     let job = app.exp.selected_job();
     app.open_queue();
     let Some(job) = job else {
@@ -1074,7 +1036,7 @@ fn open_queue(app: &mut App) {
 }
 
 /// `L`, `G`, `M`: the log, DAG or metrics of the selected trial's job.
-fn jump(app: &mut App, to: View) {
+pub(crate) fn jump(app: &mut App, to: View) {
     let Some(job) = app.exp.selected_job() else {
         app.set_status("select a trial with a job first (Enter opens the board)");
         return;

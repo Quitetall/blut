@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `blut tui` — the interactive training cockpit.
+//! `blut tui` — the terminal UI over the engine's own state.
 //!
-//! A single ratatui surface multiplexed by a `View` enum. The default
-//! `Cockpit` view is a single-column overview (header / running jobs /
-//! resources / recipe menu); the other views are launchers + analytic /
-//! provenance panels, all reading the engine's OWN state — the jobs store,
-//! the lineage DB, the content-addressed cache, and the plan graph (the same
-//! sources as the `jobs` / `log` / `dag` / `lineage` CLI subcommands). There
-//! is no domain knowledge and no separate data model: a panel shows what the
+//! A single ratatui surface multiplexed by a `View` enum. Bare `blut tui`
+//! lands on the engine `Console`; a cookbook's TUI lands on its `Cockpit`
+//! view, shown as the **Overview** (header / running jobs / resources /
+//! recipe menu). The other views are launchers + analytic / provenance
+//! panels, all reading the engine's OWN state — the jobs store, the lineage
+//! DB, the content-addressed cache, and the plan graph (the same sources as
+//! the `jobs` / `log` / `dag` / `lineage` CLI subcommands). There is no
+//! domain knowledge and no separate data model: a panel shows what the
 //! engine recorded for a run, so it works for any cookbook.
 //!
 //! ## Views
@@ -16,7 +17,7 @@
 //!   * `Log`         — the selected job's `status.jsonl` tail
 //!   * `System`      — GPU / MEM / DISK / CPU probe
 //!   * `History`     — every job ⋈ its lineage record (recipe / outcome / metric)
-//!   * `Leaderboard` — runs ranked by the active metric
+//!   * `Leaderboard` — runs ranked by the cookbooks' primary metric (else `loss`)
 //!   * `Compare`     — marked runs side by side (final metrics + GPU sat)
 //!   * `Dag`         — the selected run's plan graph + per-node status
 //!   * `Lineage`     — stage hashes · cache hits/misses · code freshness
@@ -26,28 +27,18 @@
 //!   * `Reset`       — generic maintenance (prune cache / clear job / forget footprints)
 //!   * `Queue`       — this host's queue (`blut queue status`) + pause / unpause / cancel
 //!   * `Experiments` — experiments, their arms and trials, verdicts and curves (read only)
+//!   * `Node`        — this node's identity and speed, and the cluster it is in
 //!
-//! ## Keybindings (cockpit view)
-//!   ↑ / ↓ / j / k   move selection (jobs/list rows)
-//!   Enter           open the selected job's log
-//!   r               refresh jobs + system
-//!   x               cancel the selected job (asks first; `y` confirms). Runs
-//!                   in-process (`blut::cancel_origin::cancel_by_user`) and
-//!                   the status line shows the engine's answer
-//!   c               (console) open a cookbook's TUI
-//!   R               custom-recipe fuzzy picker
-//!   `<recipe hotkey>` launch a recipe (pre-baked defaults for the
-//!                   registered cookbook recipes, schema template else)
-//!   J/L/Y/H/B/C/G/I/A/M/P/X  switch to Jobs / Log / sYstem / History /
-//!                      leaderBoard / Compare / daG / lIneage / Artifacts /
-//!                      Metrics / catalog(P) / maintenance(X) views, from the
-//!                      console and the cockpit alike
-//!   Q               the Queue view (from the console and the cockpit)
-//!   E               the Experiments view (from the console and the cockpit)
-//!   Esc / b         back to the console or cockpit (Esc quits the cockpit)
-//!   q / Ctrl-C      quit
-//! (cockpit + output + file_browser). T1/T2 of the BLUT cockpit track;
-//! U3-U7 + the three-cockpit merge per the training-cockpit directive.
+//! ## Keys
+//! Every key of the main surfaces is one row of [`keymap::BINDINGS`]; the key
+//! handler and the legend on the bottom row both read that table, and `?`
+//! shows all of it. Esc never quits (Ctrl-C and `q` do). Every destructive
+//! action (cancel a job, the Maintenance actions, the Queue's pause / cancel)
+//! asks in a y/N modal first.
+//!
+//! The row above the legend is the status bar: the presence profile in force,
+//! the trigger that chose it, its caps and anything pending or frozen, read
+//! (read-only) the way `blut host show` reads it.
 
 use anyhow::{Context, Result};
 use std::io;
@@ -261,6 +252,8 @@ fn isolate_datasets_db_for_tests() {
 mod builder;
 mod console;
 mod exp_view;
+mod host_status;
+mod keymap;
 mod queue_view;
 mod refresh;
 mod render;
@@ -297,13 +290,15 @@ enum View {
     Queue,
     /// Experiments (EX-tui): list, board and an arm's verdicts and curves.
     Experiments,
+    /// This node and the cluster it is in.
+    Node,
 }
 
 impl View {
     fn title(self) -> &'static str {
         match self {
             View::Console => "BLUT Console",
-            View::Cockpit => "Training Cockpit",
+            View::Cockpit => "Overview",
             View::Jobs => "Jobs",
             View::Log => "Job Log",
             View::System => "System",
@@ -318,6 +313,7 @@ impl View {
             View::Reset => "Maintenance",
             View::Queue => "Queue",
             View::Experiments => "Experiments",
+            View::Node => "Node",
         }
     }
 }
@@ -342,6 +338,11 @@ struct EditorField {
 /// properties, with an optional raw-JSON fallback toggle.
 enum Overlay {
     None,
+    /// The `?` key help: every binding of the context it was opened from,
+    /// from the keymap. Any key closes it.
+    Help {
+        ctx: keymap::Ctx,
+    },
     /// Console cookbook selector: pick a registered cookbook's TUI to open
     /// (or Esc to stay in BLUT). `items` are the detected `(label, about)`
     /// captured at open, in `registry.cookbook_tuis()` order — `cursor` indexes
@@ -395,14 +396,6 @@ struct DatasetChoice {
     kind: String,
     source_path: String,
     n_examples: i64,
-}
-
-#[derive(Clone, Copy)]
-enum BuiltinAction {
-    Refresh,
-    Quit,
-    Cancel,
-    OpenPicker,
 }
 
 /// Auto-refresh cadence for jobs list + system probes.
@@ -466,9 +459,10 @@ struct App {
     /// catalog). `marked` holds the job ids selected for Compare.
     list_cursor: usize,
     marked: Vec<String>,
-    /// Reset view: which destructive action is armed (two-press confirm).
+    /// Reset view: the selected row, and the action waiting for its y/N in
+    /// the confirm modal.
     reset_cursor: usize,
-    reset_armed: Option<(usize, Instant)>,
+    reset_confirm: Option<views::ResetAction>,
     /// The Queue view: its snapshot rows, selection and pending actions.
     queue: queue_view::QueueView,
     /// The Experiments view: its level, what it read and its selection.
@@ -499,6 +493,13 @@ struct App {
     recipe_children: Vec<(String, std::process::Child)>,
     /// The GPU / memory / disk probe a refresh runs (`nvidia-smi`, `df`).
     system_probe: fn() -> system::SystemSnapshot,
+    /// The metric History and the Leaderboard rank by, and whether higher is
+    /// better: the cookbooks' primary metric ([`App::rank_metric_of`]).
+    rank_metric: (String, bool),
+    /// Presence, caps, node and cluster, as the last refresh read them.
+    host: host_status::HostStatus,
+    /// Its reader (read-only); tests keep the default that reads nothing.
+    host_probe: fn() -> host_status::HostStatus,
     /// The background refresh in flight, if any.
     refresh_rx: Option<std::sync::mpsc::Receiver<refresh::Gathered>>,
 }
@@ -507,9 +508,6 @@ struct App {
 fn this_exe() -> std::path::PathBuf {
     std::env::current_exe().unwrap_or_else(|_| "blut".into())
 }
-
-/// Two-press confirm window for the destructive Maintenance actions.
-const RESET_WINDOW: Duration = Duration::from_secs(3);
 
 /// Maintenance-view rows: generic, domain-agnostic destructive actions on
 /// the engine's own state (cache / job dir / footprint store).
@@ -529,7 +527,9 @@ impl App {
         // `registry` and `App` can hold both without a self-referential tie.
         let catalog: Vec<&'static blut::recipes::RecipeDef> = registry.all().collect();
         let ingredients = registry.ingredient_palette();
+        let rank_metric = Self::rank_metric_of(&registry, &catalog);
         Self {
+            rank_metric,
             console: console::ConsoleModel::idle(),
             console_tab: console::ConsoleTab::Home,
             builder: builder::DagBuilder::default(),
@@ -555,7 +555,7 @@ impl App {
             list_cursor: 0,
             marked: Vec::new(),
             reset_cursor: 0,
-            reset_armed: None,
+            reset_confirm: None,
             queue: queue_view::QueueView::new(),
             exp: exp_view::ExpView::new(),
             registry,
@@ -567,6 +567,12 @@ impl App {
             recipe_exe: this_exe,
             recipe_children: Vec::new(),
             system_probe: system::SystemSnapshot::probe,
+            host: host_status::none(),
+            host_probe: if cfg!(test) {
+                host_status::none
+            } else {
+                host_status::read
+            },
             refresh_rx: None,
         }
     }
@@ -583,7 +589,7 @@ impl App {
         self.load_view_data(view, job.as_deref());
         if view == View::Reset {
             self.reset_cursor = 0;
-            self.reset_armed = None;
+            self.reset_confirm = None;
         }
         self.set_status(format!("view: {}", view.title()));
     }
@@ -618,7 +624,7 @@ impl App {
             View::Queue => self.queue.reload(),
             View::Experiments => self.exp.reload(),
             _ => {
-                let data = refresh::read_view_data(view, job, &self.marked);
+                let data = refresh::read_view_data(view, job, &self.marked, &self.rank_metric);
                 self.apply_view_data(data);
             }
         }
@@ -1027,7 +1033,11 @@ impl App {
         // Reserved keys: the cockpit built-ins (q/r/x/R, and c), vi nav (j/k/l), and
         // back-nav (b) — excluded from the recipe-hotkey pool so a recipe can
         // never shadow a navigation key (lowercase + uppercase both reserved).
-        let reserved: &[char] = &['q', 'Q', 'r', 'R', 'c', 'C', 'x', 'j', 'k', 'l', 'b', 'B'];
+        // Plus every character the overview's keymap binds, so a new key in
+        // the table can never be shadowed by a recipe.
+        let mut reserved: Vec<char> =
+            vec!['q', 'Q', 'r', 'R', 'c', 'C', 'x', 'j', 'k', 'l', 'b', 'B'];
+        reserved.extend(keymap::overview_chars());
         let mut pool: Vec<char> = ('1'..='9').collect();
         pool.extend('a'..='z');
         pool.retain(|c| !reserved.contains(c));
@@ -1037,16 +1047,6 @@ impl App {
             menu.push((pool_iter.next(), r));
         }
         menu
-    }
-
-    /// Compact built-in keymap displayed in the status bar.
-    fn builtin_keys() -> &'static [(char, BuiltinAction, &'static str)] {
-        &[
-            ('q', BuiltinAction::Quit, "quit"),
-            ('r', BuiltinAction::Refresh, "refresh"),
-            ('x', BuiltinAction::Cancel, "cancel job (y confirms)"),
-            ('R', BuiltinAction::OpenPicker, "custom recipe"),
-        ]
     }
 
     /// Read the jobs store now (on this thread) and take it in.
@@ -1235,31 +1235,75 @@ impl App {
         }
     }
 
-    /// Fire the armed Reset action (two-press confirm). First press on a
-    /// row arms it + shows a confirm hint; a second Enter within
-    /// [`RESET_WINDOW`] runs the destructive action.
+    /// Enter on a Maintenance row: ask in the confirm modal; `y` there runs
+    /// it ([`Self::run_reset`]).
     fn fire_reset(&mut self) {
-        let idx = self.reset_cursor;
-        let Some(action) = RESET_ROWS.get(idx).copied() else {
+        let Some(action) = RESET_ROWS.get(self.reset_cursor).copied() else {
             return;
         };
-        let armed = self
-            .reset_armed
-            .map(|(i, t)| i == idx && t.elapsed() < RESET_WINDOW)
-            .unwrap_or(false);
-        if armed {
-            self.reset_armed = None;
-            let job = self.current_job_id();
-            let msg = views::reset(action, job.as_deref());
-            self.set_status(msg);
-        } else {
-            self.reset_armed = Some((idx, Instant::now()));
-            self.set_status(format!(
-                "{}: press Enter again within {}s to confirm",
-                action.label(),
-                RESET_WINDOW.as_secs()
-            ));
+        self.reset_confirm = Some(action);
+    }
+
+    /// Run a confirmed Maintenance action.
+    fn run_reset(&mut self, action: views::ResetAction) {
+        let job = self.current_job_id();
+        let msg = views::reset(action, job.as_deref());
+        self.set_status(msg);
+    }
+
+    /// The metric to rank runs by: the primary metric the cookbooks declare
+    /// for their recipes (`Cookbook::primary_metric`), the one most recipes
+    /// share when they differ (ties by name); `loss`, lower better, when no
+    /// cookbook names one. Its direction is the cookbook's metric definition,
+    /// else lower is better.
+    fn rank_metric_of(
+        registry: &blut::framework::Catalog,
+        catalog: &[&'static blut::recipes::RecipeDef],
+    ) -> (String, bool) {
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        for r in catalog {
+            if let Some(m) = registry.primary_metric(r.name) {
+                *counts.entry(m).or_default() += 1;
+            }
         }
+        let metric = counts
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(m, _)| m)
+            .unwrap_or_else(|| views::DEFAULT_METRIC.to_string());
+        let maximize = registry.metric_maximizes(&metric).unwrap_or(false);
+        (metric, maximize)
+    }
+
+    /// Where a key press lands: the view, and the Experiments view's level.
+    fn key_ctx(&self) -> keymap::Ctx {
+        use keymap::Ctx;
+        match self.view {
+            View::Console => Ctx::Console,
+            View::Cockpit => Ctx::Overview,
+            View::Jobs => Ctx::Jobs,
+            View::Log => Ctx::Log,
+            View::System => Ctx::System,
+            View::History | View::Leaderboard => Ctx::Runs,
+            View::Compare => Ctx::Compare,
+            View::Dag | View::Lineage | View::Metrics => Ctx::Panel,
+            View::Artifacts => Ctx::Artifacts,
+            View::Catalog => Ctx::Catalog,
+            View::Reset => Ctx::Reset,
+            View::Node => Ctx::Node,
+            View::Queue => Ctx::Queue,
+            View::Experiments => self.exp.key_ctx(),
+        }
+    }
+
+    /// The number of console tabs shown (the Privacy tab only with data).
+    fn console_tabs(&self) -> usize {
+        console::ConsoleTab::visible(&self.console).len()
+    }
+
+    /// The legend of the status bar, from the keymap.
+    fn legend(&self) -> String {
+        keymap::legend(self.key_ctx(), self.console_tabs())
     }
 }
 
@@ -1548,6 +1592,7 @@ pub fn check(registry: impl Into<std::sync::Arc<blut::framework::Catalog>>) -> R
         View::Reset,
         View::Queue,
         View::Experiments,
+        View::Node,
     ];
     let mut app = App::new(registry);
     app.refresh_jobs();
@@ -1573,7 +1618,7 @@ pub fn check(registry: impl Into<std::sync::Arc<blut::framework::Catalog>>) -> R
     app.view = View::Console;
     let mut tabs_checked = 0usize;
     for d in ['0', '1', '2', '3', '4', '5', '6', '7'] {
-        if let Some(tab) = console::ConsoleTab::from_digit(d) {
+        if let Some(tab) = console::ConsoleTab::from_digit(d, &app.console) {
             app.console_tab = tab;
             term.draw(|f| draw(f, &mut app))
                 .with_context(|| format!("draw console tab {tab:?}"))?;
@@ -1627,7 +1672,20 @@ pub fn check(registry: impl Into<std::sync::Arc<blut::framework::Catalog>>) -> R
         };
         overlays_checked += render_overlay_check(&mut term, &mut app, "DatasetPicker")?;
     }
+    // The key help.
+    app.overlay = Overlay::Help {
+        ctx: keymap::Ctx::Overview,
+    };
+    overlays_checked += render_overlay_check(&mut term, &mut app, "Help")?;
     app.overlay = Overlay::None;
+    // The job-cancel and Maintenance confirm modals.
+    app.cancel_confirm = Some("20261221-000000-000000000".into());
+    overlays_checked += render_overlay_check(&mut term, &mut app, "Cancel(confirm)")?;
+    app.cancel_confirm = None;
+    app.view = View::Reset;
+    app.reset_confirm = RESET_ROWS.first().copied();
+    overlays_checked += render_overlay_check(&mut term, &mut app, "Reset(confirm)")?;
+    app.reset_confirm = None;
     // The Queue view with rows and its y/N confirm, from a built-in sample:
     // the check never reads this host's queue.
     app.view = View::Queue;
@@ -1732,6 +1790,8 @@ fn handle_key(app: &mut App, k: event::KeyEvent) {
         return;
     }
     match &mut app.overlay {
+        // Any key closes the key help.
+        Overlay::Help { .. } => app.overlay = Overlay::None,
         Overlay::CookbookPicker { cursor, items } => match k.code {
             // Esc stays in BLUT (the console is the whole surface).
             KeyCode::Esc => app.overlay = Overlay::None,
@@ -1891,13 +1951,11 @@ fn handle_key(app: &mut App, k: event::KeyEvent) {
     }
 }
 
-/// Key handling for the non-overlay (main) state. Dispatches first on
-/// the active [`View`]: the Cockpit view keeps the original behavior
-/// (jobs nav + recipe hotkeys + view switches); the detail views handle
-/// their own list nav + actions and route Esc/b back to the cockpit.
+/// Key handling for the non-overlay (main) state. An open confirm modal takes
+/// every key first; the Build tab's canvas takes its own; everything else goes
+/// through the keymap ([`keymap::lookup`]), the same table the legend shows.
 fn handle_key_main(app: &mut App, k: event::KeyEvent) {
-    // An open cancel confirm takes every key: `y` cancels, anything else
-    // leaves the job alone.
+    // An open confirm takes every key: `y` does it, anything else leaves it.
     if let Some(job) = app.cancel_confirm.take() {
         if matches!(k.code, KeyCode::Char('y' | 'Y')) {
             app.start_cancel(job);
@@ -1906,21 +1964,20 @@ fn handle_key_main(app: &mut App, k: event::KeyEvent) {
         }
         return;
     }
-    // The Queue view takes its own keys first; while its y/N confirm is open
-    // that is every key.
-    if app.view == View::Queue && queue_view::handle_key(app, k) {
+    if let Some(action) = app.reset_confirm.take() {
+        if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+            app.run_reset(action);
+        } else {
+            app.set_status(format!("did not run: {}", action.label()));
+        }
         return;
     }
-    // So does the Experiments view, and Esc/b of a view its L/G/M opened.
-    if exp_view::handle_key(app, k) {
+    if app.view == View::Queue && queue_view::answer_confirm(app, k) {
         return;
     }
-    // ── View switching (works from any view) ───────────────────────
-    // Capital letters jump straight to a detail view. Chosen so they
-    // don't collide with the lowercase recipe-hotkey pool (1-9,a-z).
-    // On the Build tab, the DAG builder consumes its own keys first (add / wire /
-    // delete / validate / write); anything it ignores (tab digits, `q`) falls
-    // through to the global console keys below.
+    // On the Build tab, the DAG builder consumes its own keys first (add /
+    // wire / delete / validate / write); anything it ignores falls through
+    // to the keymap.
     if !app.cookbook_mode
         && app.view == View::Console
         && app.console_tab == console::ConsoleTab::Build
@@ -1930,155 +1987,109 @@ fn handle_key_main(app: &mut App, k: event::KeyEvent) {
     {
         return;
     }
-    match k.code {
-        // ── BLUT console keys (engine surface) ──────────────────────
-        // 0–7 switch the drill-down tab; `c` opens the cookbook selector
-        // (open a cookbook's TUI, or Esc to stay in BLUT).
-        KeyCode::Char(c @ '0'..='7') if !app.cookbook_mode && app.view == View::Console => {
-            if let Some(t) = console::ConsoleTab::from_digit(c) {
-                app.console_tab = t;
-            }
-            return;
-        }
-        KeyCode::Char('c') if !app.cookbook_mode && app.view == View::Console => {
-            app.open_cookbook_picker();
-            return;
-        }
-        // ── Engine views (both surfaces) ────────────────────────────
-        // Capital letters jump straight to a detail view. Every one of these
-        // reads only the engine's own stores (jobs / lineage / cache / graph),
-        // so the standalone `blut-tui` console reaches them as well as a
-        // cookbook's cockpit; Esc / b return to the surface's home.
-        KeyCode::Char(c) if view_for_key(c).is_some() => {
-            if let Some(view) = view_for_key(c) {
-                app.set_view(view);
-            }
-            return;
-        }
-        // The queue, from the console and the cockpit alike.
-        KeyCode::Char('Q') => return app.open_queue(),
-        // The experiments, likewise.
-        KeyCode::Char('E') => return exp_view::open(app),
-        // Ctrl-C handled by caller; q always quits.
-        KeyCode::Char('q') => {
-            app.quit = true;
-            return;
-        }
-        _ => {}
-    }
-
-    if app.view == View::Cockpit {
-        handle_key_cockpit(app, k);
-    } else {
-        handle_key_detail(app, k);
+    let ctx = app.key_ctx();
+    match keymap::lookup(ctx, &k) {
+        Some(action) => perform(app, ctx, action, k),
+        None if ctx == keymap::Ctx::Overview => launch_recipe_hotkey(app, k),
+        None => {}
     }
 }
 
-/// The detail view a capital letter jumps to, on either surface.
-fn view_for_key(c: char) -> Option<View> {
-    Some(match c {
-        'J' => View::Jobs,
-        'L' => View::Log,
-        'Y' => View::System,
-        'H' => View::History,
-        'B' => View::Leaderboard,
-        'C' => View::Compare,
-        'G' => View::Dag,
-        'I' => View::Lineage,
-        'A' => View::Artifacts,
-        'M' => View::Metrics,
-        'P' => View::Catalog,
-        'X' => View::Reset,
-        _ => return None,
-    })
-}
-
-/// Cockpit-view keys: the original single-column overview behavior.
-fn handle_key_cockpit(app: &mut App, k: event::KeyEvent) {
-    match k.code {
-        // Esc quits from the cockpit (familiar from lml TUI).
-        KeyCode::Esc => app.quit = true,
-        KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
-        KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
-        KeyCode::Enter => {
-            // Enter on the cockpit opens the Log view for the selected
-            // job (revives draw_log) rather than silently refreshing.
-            app.refresh_log();
-            app.set_view(View::Log);
-        }
-        KeyCode::Char(c) => {
-            // Built-ins (reserved chars per `recipe_menu`).
-            let builtin = App::builtin_keys().iter().find(|(k, _, _)| *k == c);
-            if let Some((_, action, _)) = builtin {
-                match action {
-                    BuiltinAction::Refresh => {
-                        app.refresh_all();
-                        app.set_status("refreshed");
-                    }
-                    BuiltinAction::Quit => app.quit = true,
-                    BuiltinAction::Cancel => app.cancel_selected(),
-                    BuiltinAction::OpenPicker => app.open_picker(),
-                }
-                return;
-            }
-            // Recipe hotkeys (auto-assigned per category order). Routes
-            // through the kind-filtered dataset picker (F3/U5) when the recipe
-            // declares input_kinds, else straight to the per-field args editor
-            // (F2) prefilled with pre-baked defaults / the schema template.
-            let menu = App::recipe_menu(&app.catalog);
-            if let Some((_, recipe)) = menu.iter().find(|(k, _)| *k == Some(c)) {
-                app.open_dataset_picker(recipe);
-            }
-        }
-        _ => {}
+/// A recipe's own hotkey on the overview: open its dataset picker (which goes
+/// straight to the args editor when the recipe takes no input).
+fn launch_recipe_hotkey(app: &mut App, k: event::KeyEvent) {
+    let KeyCode::Char(c) = k.code else {
+        return;
+    };
+    let menu = App::recipe_menu(&app.catalog);
+    if let Some((_, recipe)) = menu.iter().find(|(key, _)| *key == Some(c)) {
+        app.open_dataset_picker(recipe);
     }
 }
 
-/// Detail-view keys: list navigation + per-view actions; Esc/b returns
-/// to the cockpit.
-fn handle_key_detail(app: &mut App, k: event::KeyEvent) {
-    match k.code {
-        // The console is its own home: Esc / b there stay put (q quits).
-        KeyCode::Esc | KeyCode::Char('b') if app.view == View::Console => {}
-        KeyCode::Esc | KeyCode::Char('b') => app.set_view(app.home_view()),
-        KeyCode::Up | KeyCode::Char('k') => {
-            if matches!(app.view, View::Jobs | View::Log) {
-                app.move_selection(-1);
-            } else {
-                app.move_list(-1);
-            }
+/// Do what the keymap says `action` does in `ctx`.
+fn perform(app: &mut App, ctx: keymap::Ctx, action: keymap::Action, k: event::KeyEvent) {
+    use keymap::{Action as A, Ctx};
+    let exp = matches!(ctx, Ctx::ExpList | Ctx::ExpBoard | Ctx::ExpDetail);
+    match action {
+        A::Quit => app.quit = true,
+        A::Help => app.overlay = Overlay::Help { ctx },
+        A::Refresh if ctx == Ctx::Queue => {
+            app.queue.reload();
+            app.set_status("refreshed");
         }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if matches!(app.view, View::Jobs | View::Log) {
-                app.move_selection(1);
-            } else {
-                app.move_list(1);
-            }
+        A::Refresh if exp => {
+            app.exp.refresh(true);
+            app.set_status("refreshed");
         }
-        KeyCode::Char('r') => {
+        A::Refresh => {
             app.refresh_all();
             app.set_status("refreshed");
         }
-        KeyCode::Char('x') if matches!(app.view, View::Jobs | View::Log) => {
-            app.cancel_selected();
+        A::Up | A::Down => {
+            let d = if action == A::Up { -1 } else { 1 };
+            match ctx {
+                Ctx::Queue => app.queue.move_cursor(d),
+                _ if exp => app.exp.move_cursor(d),
+                Ctx::Overview | Ctx::Jobs | Ctx::Log => app.move_selection(d),
+                _ => app.move_list(d),
+            }
         }
-        KeyCode::Enter => match app.view {
-            View::Jobs => {
+        A::Back => {
+            if ctx == Ctx::Queue {
+                let back = app.queue.back;
+                app.set_view(back);
+            } else if exp {
+                exp_view::up(app);
+            } else if !exp_view::back_from_jump(app) {
+                app.set_view(app.home_view());
+            }
+        }
+        A::Open => match ctx {
+            _ if exp => app.exp.enter(),
+            Ctx::Overview | Ctx::Jobs => {
                 app.refresh_log();
                 app.set_view(View::Log);
             }
             // Drill from a run into its plan DAG.
-            View::History | View::Leaderboard => app.set_view(View::Dag),
-            View::Reset => app.fire_reset(),
+            Ctx::Runs => app.set_view(View::Dag),
+            Ctx::Reset => app.fire_reset(),
             _ => {}
         },
-        // History / Leaderboard: [m]ark a run for Compare; [space] too.
-        KeyCode::Char('m') | KeyCode::Char(' ')
-            if matches!(app.view, View::History | View::Leaderboard) =>
-        {
-            app.toggle_mark();
+        A::Cancel if ctx == Ctx::Queue => queue_view::ask(app, queue_view::ActionKind::Cancel),
+        A::Cancel => app.cancel_selected(),
+        A::Pause => queue_view::ask(app, queue_view::ActionKind::Pause),
+        A::Unpause => queue_view::ask(app, queue_view::ActionKind::Unpause),
+        A::ToggleAll => {
+            app.queue.all = !app.queue.all;
+            app.queue.reload();
+            app.set_status(if app.queue.all {
+                "showing finished jobs too"
+            } else {
+                "showing live jobs only"
+            });
         }
-        _ => {}
+        A::RecipePicker => app.open_picker(),
+        A::Recipe => launch_recipe_hotkey(app, k),
+        A::CookbookPicker => app.open_cookbook_picker(),
+        A::Tab => {
+            if let KeyCode::Char(c) = k.code
+                && let Some(t) = console::ConsoleTab::from_digit(c, &app.console)
+            {
+                app.console_tab = t;
+            }
+        }
+        A::View(view) => app.set_view(view),
+        A::Queue => app.open_queue(),
+        A::Experiments => exp_view::open(app),
+        A::Mark => app.toggle_mark(),
+        A::ExpMetric => {
+            let line = app.exp.next_metric();
+            app.set_status(line);
+        }
+        A::ExpSeeds => exp_view::toggle_seeds(app),
+        A::ExpQueue => exp_view::open_queue(app),
+        A::ExpJump(view) => exp_view::jump(app, view),
     }
 }
 

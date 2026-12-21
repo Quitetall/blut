@@ -43,16 +43,17 @@ fn console_digit_keys_switch_tabs() {
     assert_eq!(a.console_tab, ConsoleTab::Home);
     handle_key(&mut a, key('2'));
     assert_eq!(a.console_tab, ConsoleTab::Mesh, "2 → Mesh drill-down");
+    // No privacy data on this machine: no Privacy tab, so 4 is Cache.
+    handle_key(&mut a, key('4'));
+    assert_eq!(a.console_tab, ConsoleTab::Cache, "4 → Cache");
     handle_key(&mut a, key('5'));
-    assert_eq!(a.console_tab, ConsoleTab::Cache, "5 → Cache");
+    assert_eq!(a.console_tab, ConsoleTab::Recipes, "5 → Recipes");
     handle_key(&mut a, key('6'));
-    assert_eq!(a.console_tab, ConsoleTab::Recipes, "6 → Recipes");
-    handle_key(&mut a, key('7'));
-    assert_eq!(a.console_tab, ConsoleTab::Build, "7 → Build");
+    assert_eq!(a.console_tab, ConsoleTab::Build, "6 → Build");
     handle_key(&mut a, key('0'));
     assert_eq!(a.console_tab, ConsoleTab::Home, "0 → Home");
-    // A digit outside 0–7 is ignored (stays on Home).
-    handle_key(&mut a, key('9'));
+    // A digit past the last tab is ignored (stays on Home).
+    handle_key(&mut a, key('7'));
     assert_eq!(a.console_tab, ConsoleTab::Home);
 }
 
@@ -689,6 +690,41 @@ fn esc_or_b_returns_detail_view_to_cockpit() {
 }
 
 #[test]
+fn esc_never_quits_the_overview_or_the_console() {
+    // Esc goes back or closes; on a home surface it does nothing.
+    let mut a = app();
+    assert_eq!(a.view, View::Cockpit);
+    handle_key(&mut a, code(KeyCode::Esc));
+    assert!(!a.quit, "Esc on the overview must not quit");
+    assert_eq!(a.view, View::Cockpit);
+    let mut c = App::new(test_registry());
+    assert_eq!(c.view, View::Console);
+    handle_key(&mut c, code(KeyCode::Esc));
+    assert!(!c.quit, "Esc on the console must not quit");
+}
+
+#[test]
+fn question_mark_opens_the_key_help_and_any_key_closes_it() {
+    let mut a = app();
+    handle_key(&mut a, key('?'));
+    assert!(matches!(a.overlay, Overlay::Help { .. }));
+    handle_key(&mut a, key('q'));
+    assert!(matches!(a.overlay, Overlay::None));
+    assert!(!a.quit, "the closing key does nothing else");
+}
+
+#[test]
+fn no_recipe_hotkey_takes_a_key_the_overview_binds() {
+    let bound = crate::keymap::overview_chars();
+    let menu = App::recipe_menu(FIXTURE);
+    for (k, r) in menu {
+        if let Some(k) = k {
+            assert!(!bound.contains(&k), "recipe {} took bound key {k}", r.name);
+        }
+    }
+}
+
+#[test]
 fn invalid_key_is_a_noop_in_cockpit() {
     // A key that is neither a view-switch, built-in, nor recipe
     // hotkey must not change view, overlay, or quit.
@@ -783,4 +819,37 @@ fn picker_down_then_up_stays_in_range_on_empty_query() {
         panic!("expected Picker");
     };
     assert_eq!(*cursor, 0, "Up must saturate at 0");
+}
+
+// ── the leaderboard metric comes from the cookbooks ──
+
+struct Declares;
+impl blut::framework::Cookbook for Declares {
+    fn name(&self) -> &'static str {
+        "declares"
+    }
+    fn recipes(&self) -> &'static [&'static blut::recipes::recipe::RecipeDef] {
+        FIXTURE
+    }
+    fn primary_metric(&self, recipe: &str) -> Option<String> {
+        match recipe {
+            "train_alpha" | "train_beta" => Some("eval.acc".into()),
+            "eval_gamma" => Some("eval.f1".into()),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn the_rank_metric_is_the_primary_metric_most_recipes_declare() {
+    let mut reg = blut::framework::Catalog::new();
+    reg.register(Box::new(Declares));
+    let a = App::new(reg);
+    assert_eq!(a.rank_metric, ("eval.acc".to_string(), false));
+}
+
+#[test]
+fn without_a_primary_metric_the_rank_metric_is_loss() {
+    let a = App::new(test_registry());
+    assert_eq!(a.rank_metric, ("loss".to_string(), false));
 }
