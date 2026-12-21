@@ -1,0 +1,24 @@
+Compare two runs: arguments, outcomes and final metrics
+
+Usage: blut compare [OPTIONS] <RUN>...
+
+Arguments:
+  <RUN>...  Two job ids (prefixes work), or one recipe name with `--by recipe`
+
+Options:
+      --by <BY>          What to compare [default: job] [possible values: job, recipe, lineage]
+      --tenant <TENANT>  Tenant whose runs `--by recipe` reads [default: default]
+      --all              Show identical arguments too (by default they are left out)
+      --json             Print the comparison as JSON
+  -h, --help             Print help (see more with '--help')
+
+Global options:
+  -y, --yes           Apply without asking
+  -q, --quiet         Print only errors and the result
+  -v, --verbose       Also print debug notices on stderr (`RUST_LOG` overrides)
+      --color <WHEN>  When to use color [default: auto] [possible values: auto, always, never]
+
+Examples:
+  blut compare job-7f3a job-8b21
+  blut compare --by recipe train
+  blut compare --by lineage 4e9a 7c1d

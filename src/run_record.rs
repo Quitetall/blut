@@ -624,9 +624,11 @@ pub(crate) mod test_support {
                 .collect()
         }
 
-        /// `blut ledger verify` over the sandbox's ledger.
+        /// `blut exp ledger verify` over the sandbox's ledger.
         pub(crate) async fn verify(&self) {
-            let argv = ["blut", "ledger", "verify"].map(String::from).to_vec();
+            let argv = ["blut", "exp", "ledger", "verify"]
+                .map(String::from)
+                .to_vec();
             crate::cli::run_from(crate::framework::Catalog::new(), argv)
                 .await
                 .expect("ledger verify");

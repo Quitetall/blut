@@ -33,8 +33,7 @@ pub(crate) struct CookbookArgs {
 
 #[derive(clap::Subcommand, Debug)]
 enum CookbookCommand {
-    /// Install the cookbook in a folder: pin a copy of it. Nothing in the
-    /// folder is run.
+    /// Install the cookbook in a folder by pinning a copy. Nothing in it runs.
     Add {
         /// The folder with the `blut-cookbook.toml`.
         dir: PathBuf,

@@ -30,7 +30,7 @@ fn sla_breach_writes_a_row_and_notifies_once_redacted() {
     let sla_path = td.path().join("sla.jsonl");
 
     // A forced max_runtime breach on a RESTRICTED (clinical) run. The producer
-    // (`blut sla check`) writes a PHI-FREE summary — job id + seconds only.
+    // (`blut schedule sla check`) writes a PHI-FREE summary — job id + seconds only.
     let breach = SlaBreach {
         rule: "clinical-cap-1h".into(),
         kind: SlaKind::MaxRuntime,

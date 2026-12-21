@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `blut errors` — ErrorDomain catalogs + per-job failure breakdown (ADR 0072 A4).
+//! `blut catalog errors` (the ErrorDomain catalogs) and `blut results --errors`
+//! (a job's failure breakdown).
 //!
 //! Split out of the former single-file `cli.rs`; mounted as a child of
 //! the `cli` module and glob-imported back, so `super::*` (the shared
@@ -9,41 +10,7 @@
 
 use super::*;
 
-#[derive(Subcommand, Debug)]
-pub(super) enum ErrorsCommand {
-    // ADR 0072 A4.
-    /// List every registered `ErrorDomain` catalog: the
-    /// engine's built-in `checks` domain plus any a cookbook registers via
-    /// `register_error_domain!`. Prints "no error domains registered" when
-    /// there are none.
-    List {
-        /// Emit the catalog as JSON (for scripts/agents).
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show a job's terminal failure: the origin/course/recipe/stage/
-    /// ingredient breakdown, read from the same status.jsonl `blut
-    /// results` reads lineage from. Prints "no failure recorded" for a
-    /// job that succeeded or hasn't run/failed yet.
-    Show {
-        /// Job id (prefix ok).
-        job: String,
-        /// Emit machine-readable JSON instead of a human summary.
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-/// `blut errors list|show` (ADR 0072 A4) dispatch — mirrors `run_recipe`'s
-/// shape over `RecipeCommand`.
-pub(super) fn run_errors(reg: &crate::framework::Catalog, cmd: ErrorsCommand) -> Result<()> {
-    match cmd {
-        ErrorsCommand::List { json } => run_errors_list(reg, json),
-        ErrorsCommand::Show { job, json } => run_errors_show(&job, json),
-    }
-}
-
-/// `blut errors list [--json]`: every registered `ErrorDomain` catalog,
+/// `blut catalog errors [--json]`: every registered `ErrorDomain` catalog,
 /// unioned across the cookbooks in `reg` (mirrors `RecipeCommand::List`'s
 /// composition over `reg.all()`). Cookbooks registering one is a separate,
 /// later workflow — no implementor ships today — so an empty union prints
@@ -87,7 +54,7 @@ pub(super) fn run_errors_list(reg: &crate::framework::Catalog, json: bool) -> Re
     Ok(())
 }
 
-/// `blut errors show <job> [--json]`: a job's terminal failure — the
+/// `blut results <job> --errors [--json]`: a job's terminal failure — the
 /// origin/course/recipe/stage/ingredient breakdown, extracted from
 /// `status.jsonl`'s `StageFailed` event (the SAME source `blut results`
 /// reads lineage from), plus provenance (recipe, outcome) from the lineage
@@ -189,47 +156,52 @@ pub(super) fn run_errors_show(job: &str, json: bool) -> Result<()> {
 
 #[cfg(test)]
 mod errors_cli_tests {
-    //! ADR 0072 A4: `blut errors list` / `blut errors show <job>` — clap
-    //! parsing + the empty-registry "no error domains registered" case
-    //! (no cookbook has called `register_error_domain!` yet). The
-    //! structured origin/course/recipe/stage/ingredient breakdown itself
-    //! is covered at its data source in
+    //! `blut catalog errors` / `blut results <job> --errors`: clap parsing
+    //! and the empty-registry "no error domains registered" case. The
+    //! structured origin/course/recipe/stage/ingredient breakdown itself is
+    //! covered at its data source in
     //! `framework::lineage::tests::job_failure_surfaces_full_structured_breakdown`
     //! — `run_errors_show` is a thin formatter over that.
-    use super::{Cli, Command, ErrorsCommand};
+    use super::{Cli, Command};
     use clap::Parser;
 
-    fn errors_of(argv: &[&str]) -> ErrorsCommand {
-        match Cli::try_parse_from(argv).expect("parse").command {
-            Some(Command::Errors { cmd }) => cmd,
-            other => panic!("expected errors, got {other:?}"),
+    #[test]
+    fn catalog_errors_parses_its_json_flag() {
+        for (argv, want) in [
+            (&["blut", "catalog", "errors"][..], false),
+            (&["blut", "catalog", "errors", "--json"][..], true),
+        ] {
+            match Cli::try_parse_from(argv).expect("parse").command {
+                Some(Command::Catalog {
+                    cmd: super::catalog_export::CatalogExportCommand::Errors { json },
+                }) => assert_eq!(json, want),
+                other => panic!("expected catalog errors, got {other:?}"),
+            }
         }
     }
 
     #[test]
-    fn list_parses_default_json_false() {
-        match errors_of(&["blut", "errors", "list"]) {
-            ErrorsCommand::List { json } => assert!(!json),
-            other => panic!("got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn list_json_flag_parses() {
-        match errors_of(&["blut", "errors", "list", "--json"]) {
-            ErrorsCommand::List { json } => assert!(json),
-            other => panic!("got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn show_requires_job_and_parses_json_flag() {
-        // No job id ⇒ parse error.
-        assert!(Cli::try_parse_from(["blut", "errors", "show"]).is_err());
-        match errors_of(&["blut", "errors", "show", "20260702-000000-abcdef", "--json"]) {
-            ErrorsCommand::Show { job, json } => {
+    fn results_errors_requires_a_job_and_parses_json() {
+        assert!(Cli::try_parse_from(["blut", "results", "--errors"]).is_err());
+        assert!(
+            Cli::try_parse_from(["blut", "results", "j", "--errors", "--metric", "m"]).is_err(),
+            "--errors and --metric are two different reports"
+        );
+        match Cli::try_parse_from([
+            "blut",
+            "results",
+            "20260702-000000-abcdef",
+            "--errors",
+            "--json",
+        ])
+        .expect("parse")
+        .command
+        {
+            Some(Command::Results {
+                job, errors, json, ..
+            }) => {
                 assert_eq!(job, "20260702-000000-abcdef");
-                assert!(json);
+                assert!(errors && json);
             }
             other => panic!("got {other:?}"),
         }

@@ -67,13 +67,12 @@ plans. The builder wires edges at `add` time and never sorts them.
 ## Validating before you submit
 
 ```python
-manifest = RegistryManifest.from_engine("lqt")   # shells `blut registry export`
+manifest = RegistryManifest.from_engine("lqt")   # shells `blut catalog export`
 manifest.validate_plan(plan)
 ```
 
-`blut registry export` is the engine's `blut catalog export` under its 0.3
-name, which the engine accepts until 0.5; it prints one deprecation line on
-stderr, and the SDK reads only stdout.
+It needs engine 0.4 or later: `blut registry export`, the 0.3 spelling, is
+refused. The SDK reads only stdout.
 
 This catches an unknown stage, an unknown argument, and a missing required
 argument before a subprocess starts. The engine still re-validates

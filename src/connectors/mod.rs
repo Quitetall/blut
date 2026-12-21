@@ -247,7 +247,7 @@ impl Stage for ObjectStore {
     }
 }
 
-// ── descriptors + `blut connectors list --check` ───────────────────
+// ── descriptors + `blut catalog connectors --check` ───────────────────
 
 /// A connector's declared identity: name + external tool + typed I/O kinds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

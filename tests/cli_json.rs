@@ -224,7 +224,7 @@ fn read_commands_print_the_envelope() {
     let _sb = Sandbox::new();
     let cases: &[(&[&str], &str, &str)] = &[
         (
-            &["partition", "list", "--json"],
+            &["recipe", "partition", "list", "--json"],
             "blut.partitions/v1",
             "sets",
         ),
@@ -234,7 +234,11 @@ fn read_commands_print_the_envelope() {
             "datasets",
         ),
         (&["cache", "show", "--json"], "blut.cache/v1", "path"),
-        (&["policy", "show", "--json"], "blut.policy/v1", "policy"),
+        (
+            &["schedule", "policy", "show", "--json"],
+            "blut.policy/v1",
+            "policy",
+        ),
         (
             &["plan", "history", "registry://plan@prod", "--json"],
             "blut.plan-history/v1",

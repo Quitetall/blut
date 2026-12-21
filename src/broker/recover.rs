@@ -13,7 +13,7 @@
 //!   node's host ticket is adopted with its place in the queue
 //!   ([`crate::broker::ledger`]);
 //! - **restore-paused**: a node is paused. Its pause record stays, so the
-//!   resumed job holds it at the pause gate until `blut unpause`;
+//!   resumed job holds it at the pause gate until `blut resume`;
 //! - **relaunch**: a node was running and may run again
 //!   ([`StageSemantics::may_rerun`](blut_types::semantics::StageSemantics::may_rerun)).
 //!   It starts again, an ML stage from its newest checkpoint;

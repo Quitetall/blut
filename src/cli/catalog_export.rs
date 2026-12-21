@@ -4,10 +4,10 @@
 //! SDK validates against — and `blut catalog check`, the kind and naming
 //! check a cookbook's CI runs (#175).
 //!
-//! The command was `blut registry` until 0.4. That name stays as a hidden
-//! alias that prints one deprecation line on stderr, removed in 0.5; the SDK
-//! still calls `blut registry export` and reads only stdout. The model
-//! registry (`blut model`) keeps its name.
+//! The command was `blut registry` until 0.4; that spelling is now refused
+//! with a pointer here (`moved.rs`). `catalog errors` and `catalog
+//! connectors` list the error domains and connector stages the cookbooks
+//! register.
 //!
 //! This is the ONLY engine surface that ADR exposes for the SDK, and it is
 //! deliberately read-only: the SDK is a client of the CLI, like a `kubectl`
@@ -41,85 +41,43 @@ use serde::Serialize;
 
 #[derive(Subcommand, Debug)]
 pub(super) enum CatalogExportCommand {
-    /// Print the live recipe catalog as JSON: every registered recipe with its
-    /// args schema and artifact kinds. Consumed by `blut-sdk`.
-    // ADR 0111.
+    /// Print every stage and recipe the cookbooks offer, with arg schemas, as JSON.
+    ///
+    /// The Python SDK reads this to check a plan before submitting it.
     Export {
         /// Pretty-print instead of one dense line.
         #[arg(long, default_value_t = false)]
         pretty: bool,
         /// Accepted for consistency with the other `--json` commands. The
         /// output is always JSON.
-        // ADR 0111 documents `blut registry export --json`.
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Check the registered cookbooks for kind and naming problems: two
-    /// cookbooks of one name or one artifact kind, and a stage that consumes
-    /// a kind no registered stage produces and no cookbook lists in
-    /// graph_inputs(). Exits 1 on any finding; notes do not fail. For a
-    /// cookbook's own CI; a normal run does not fail on these.
+    /// Check the loaded cookbooks for kind and naming problems.
+    ///
+    /// Finds two cookbooks of one name or one artifact kind, and a stage that
+    /// consumes a kind nothing produces. Exits 1 on any finding; notes do not
+    /// fail. Meant for a cookbook's own CI; a normal run ignores these.
     Check {
         /// Print the result as JSON.
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    // Removed by ADR 0170.
-    /// Removed in 0.4: use `blut dataset catalog rebuild`.
-    #[command(hide = true)]
-    Rebuild {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        rest: Vec<String>,
+    /// List the error domains the cookbooks register, with their codes.
+    Errors {
+        /// Print them as JSON.
+        #[arg(long)]
+        json: bool,
     },
-    // Removed by ADR 0170.
-    /// Removed in 0.4: use `blut dataset catalog search`.
-    #[command(hide = true)]
-    Search {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        rest: Vec<String>,
+    /// List the connector stages and the kinds each reads and writes.
+    Connectors {
+        /// Fail if a connector declares a kind that is not a connector kind.
+        #[arg(long)]
+        check: bool,
+        /// Print them as JSON.
+        #[arg(long)]
+        json: bool,
     },
-    // Removed by ADR 0170.
-    /// Removed in 0.4: use `blut dataset catalog show`.
-    #[command(hide = true)]
-    Show {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        rest: Vec<String>,
-    },
-    // Removed by ADR 0170.
-    /// Removed in 0.4: use `blut dataset catalog tag`.
-    #[command(hide = true)]
-    Tag {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        rest: Vec<String>,
-    },
-}
-
-impl CatalogExportCommand {
-    fn verb(&self) -> &'static str {
-        match self {
-            Self::Export { .. } => "export",
-            Self::Check { .. } => "check",
-            Self::Rebuild { .. } => "rebuild",
-            Self::Search { .. } => "search",
-            Self::Show { .. } => "show",
-            Self::Tag { .. } => "tag",
-        }
-    }
-}
-
-/// `blut catalog <verb>` for a verb of the dataset catalog, which ADR 0170 moved
-/// to `blut dataset catalog`. Before 0.4 `blut catalog` was not a command and
-/// these were refused the same way; the cookbook catalog keeps that route.
-fn moved_to_dataset_catalog(verb: &str, rest: &[String]) -> anyhow::Error {
-    let suffix = if rest.is_empty() {
-        String::new()
-    } else {
-        format!(" {}", rest.join(" "))
-    };
-    anyhow::anyhow!(
-        "`blut catalog {verb}` was removed by ADR 0170; use `blut dataset catalog {verb}{suffix}` \
-         (`blut catalog` is the cookbook catalog: export, check)"
-    )
 }
 
 /// The `catalog check` result.
@@ -347,28 +305,10 @@ pub fn check_registry(reg: &crate::framework::Catalog) -> CheckReport {
     check_catalog(reg)
 }
 
-/// The one stderr line `blut registry …` prints before it runs.
-pub(crate) fn deprecation_line(verb: &str) -> String {
-    format!(
-        "warning: `blut registry {verb}` is deprecated and will be removed in 0.5; \
-         use `blut catalog {verb}`"
-    )
-}
-
-/// `blut registry …`, the 0.3 spelling: warn once, then run as `blut catalog`.
-pub(super) fn run_deprecated_registry(
-    reg: &crate::framework::Catalog,
-    cmd: CatalogExportCommand,
-) -> Result<()> {
-    eprintln!("{}", deprecation_line(cmd.verb()));
-    run_catalog(reg, cmd)
-}
-
 pub(super) fn run_catalog(
     reg: &crate::framework::Catalog,
     cmd: CatalogExportCommand,
 ) -> Result<()> {
-    let cmd_verb = cmd.verb();
     match cmd {
         CatalogExportCommand::Export { pretty, json: _ } => {
             let manifest = build_manifest(reg);
@@ -412,10 +352,8 @@ pub(super) fn run_catalog(
             }
             Ok(())
         }
-        CatalogExportCommand::Rebuild { rest }
-        | CatalogExportCommand::Search { rest }
-        | CatalogExportCommand::Show { rest }
-        | CatalogExportCommand::Tag { rest } => Err(moved_to_dataset_catalog(cmd_verb, &rest)),
+        CatalogExportCommand::Errors { json } => super::run_errors_list(reg, json),
+        CatalogExportCommand::Connectors { check, json } => super::run_connectors_list(check, json),
     }
 }
 
@@ -441,65 +379,6 @@ mod tests {
                 cmd: CatalogExportCommand::Export { pretty: true, .. }
             })
         ));
-    }
-
-    #[test]
-    fn the_0_3_registry_spelling_still_parses() {
-        // blut-sdk (frozen, ADR 0111) shells `blut registry export`; the hidden
-        // alias keeps that working until 0.5.
-        let cli = Cli::try_parse_from(["blut", "registry", "export", "--json"]).expect("parse");
-        assert!(matches!(
-            cli.command,
-            Some(Command::Registry {
-                cmd: CatalogExportCommand::Export { json: true, .. }
-            })
-        ));
-        let cli = Cli::try_parse_from(["blut", "registry", "check"]).expect("parse");
-        assert!(matches!(
-            cli.command,
-            Some(Command::Registry {
-                cmd: CatalogExportCommand::Check { json: false }
-            })
-        ));
-        assert_eq!(
-            deprecation_line("export"),
-            "warning: `blut registry export` is deprecated and will be removed in 0.5; \
-             use `blut catalog export`"
-        );
-    }
-
-    #[test]
-    fn the_dataset_verbs_still_point_at_the_dataset_catalog() {
-        // Before 0.4 `blut catalog …` was refused with a route to `blut dataset
-        // catalog` (ADR 0170). The cookbook catalog took the name; the old
-        // dataset verbs must keep that route, not fail as unknown subcommands.
-        let reg = crate::framework::Catalog::new();
-        for (argv, expected) in [
-            (
-                vec!["catalog", "search", "modality:eeg"],
-                "blut dataset catalog search modality:eeg",
-            ),
-            (vec!["catalog", "rebuild"], "blut dataset catalog rebuild"),
-            (
-                vec!["catalog", "show", "tuh@v3", "--json"],
-                "blut dataset catalog show tuh@v3 --json",
-            ),
-            (
-                vec!["catalog", "tag", "tuh@v3", "verified"],
-                "blut dataset catalog tag tuh@v3 verified",
-            ),
-        ] {
-            let cli = Cli::try_parse_from(std::iter::once("blut").chain(argv.iter().copied()))
-                .expect("a dataset verb under `catalog` must parse");
-            let Some(Command::Catalog { cmd }) = cli.command else {
-                panic!("expected the catalog command for {argv:?}");
-            };
-            let message = run_catalog(&reg, cmd)
-                .expect_err("a dataset verb must be refused")
-                .to_string();
-            assert!(message.contains("removed by ADR 0170"), "{message}");
-            assert!(message.contains(expected), "{message}");
-        }
     }
 
     #[test]
@@ -666,9 +545,8 @@ mod tests {
 
     #[test]
     fn catalog_export_accepts_json() {
-        // E2E regression: `blut registry export --json` (the spelling ADR 0111
-        // documents) was rejected as an unexpected argument.
+        // E2E regression: `export --json` was rejected as an unexpected
+        // argument.
         assert!(Cli::try_parse_from(["blut", "catalog", "export", "--json"]).is_ok());
-        assert!(Cli::try_parse_from(["blut", "registry", "export", "--json"]).is_ok());
     }
 }

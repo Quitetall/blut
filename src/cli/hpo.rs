@@ -15,10 +15,10 @@ use super::*;
 // fight clap's derive).
 #[allow(clippy::large_enum_variant)]
 pub(super) enum HpoCommand {
-    /// Run hyperparameter optimization over a recipe: sample trials from a
-    /// search space, run them as parallel nodes in one plan, adaptively
-    /// early-stop the underperformers.
-    // Since v0.20.
+    /// Tune a recipe's hyperparameters: run trials, stop the weak ones early.
+    ///
+    /// Samples trials from a search space, runs them as parallel nodes in one
+    /// plan, and adaptively stops the underperformers.
     Run {
         /// Recipe name (the trial's base; the search space overlays its args).
         name: String,
@@ -100,9 +100,10 @@ pub(super) enum HpoCommand {
         #[arg(long)]
         experiment: Option<String>,
     },
-    /// Leaderboard for an HPO job: per-trial best objective + status, sorted
-    /// best-first. Reconstructed from `<job_dir>/hpo.json` + the durable
-    /// status.jsonl stream, so it works during AND after a run.
+    /// Show a tuning job's trials, best first, with each trial's status.
+    ///
+    /// Read from `<job_dir>/hpo.json` and the job's status stream, so it works
+    /// during a run and after it.
     Show {
         /// Job id (the `blut hpo run` output, or `blut jobs`). Defaults to the
         /// most recent HPO job.
@@ -111,8 +112,7 @@ pub(super) enum HpoCommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Print the winning trial's overlay (the best hyperparameters) for an HPO
-    /// job — ready to paste into `recipe run --args`.
+    /// Print the best trial's hyperparameters, ready for `recipe run --args`.
     Best {
         /// Job id. Defaults to the most recent HPO job.
         job: Option<String>,

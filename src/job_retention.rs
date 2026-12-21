@@ -472,9 +472,9 @@ fn pruned_record_in(state_dir: &Path, job_id: &str) -> Option<PruneRecord> {
 }
 
 /// The `prune` record of `job_id`, when `blut queue prune-jobs` removed its
-/// directory and the record has not rotated away. For `blut log` of a pruned
+/// directory and the record has not rotated away. For `blut logs` of a pruned
 /// job, which lives in a file this package does not own (a follow-up).
-#[allow(dead_code)] // read by `blut log` once it reports pruned jobs
+#[allow(dead_code)] // read by `blut logs` once it reports pruned jobs
 pub(crate) fn pruned_record(job_id: &str) -> Option<PruneRecord> {
     pruned_record_in(&crate::paths::locate_admission_state_dir().ok()?, job_id)
 }

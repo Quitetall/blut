@@ -30,8 +30,10 @@ use crate::hpo::study::{StudySpec, reconstruct_study};
 
 #[derive(Subcommand, Debug)]
 pub(super) enum StudyCommand {
-    /// Run a multi-objective study: sample trials, execute them through the
-    /// ordinary HPO path, and write the Pareto front to `pareto.json`.
+    /// Run a study with several objectives and write its Pareto front.
+    ///
+    /// Samples trials, runs them through the ordinary tuning path, and writes
+    /// the Pareto front to `pareto.json`.
     Run {
         /// Study spec (TOML): objectives, search space, sampler.
         spec: String,
@@ -48,9 +50,10 @@ pub(super) enum StudyCommand {
         #[arg(long, default_value = "local")]
         launcher: String,
     },
-    /// Re-derive `pareto.json` from a finished job without re-running it.
-    /// Useful after amending a spec's objectives, and it is how a study that
-    /// crashed after its trials completed is salvaged.
+    /// Rebuild `pareto.json` from a finished study without running it again.
+    ///
+    /// Useful after changing a spec's objectives, and to save a study that
+    /// crashed after its trials finished.
     Report {
         /// Job id (defaults to the most recent HPO job).
         job: Option<String>,

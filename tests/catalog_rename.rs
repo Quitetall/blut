@@ -5,10 +5,9 @@
 //! `framework::Registry` to `framework::Catalog`. The model registry
 //! (`blut model`) keeps its name.
 //!
-//! The new command works and prints no warning; the old one still works, with
-//! the same stdout (blut-sdk reads `blut registry export`'s stdout), and prints
-//! exactly one deprecation line on stderr naming the new command. The old Rust
-//! names still compile as deprecated aliases.
+//! The new command works and prints no warning; the old spelling is refused
+//! with exit 2 and a message naming the new one (a refusal, not an alias).
+//! The old Rust names still compile as deprecated aliases.
 //!
 //! Each CLI call runs in a child process (this test binary, re-entered through
 //! `cli_child`) so its stderr can be read, with every store on a tempdir.
@@ -121,31 +120,22 @@ fn catalog_export_and_check_work_without_a_warning() {
 }
 
 #[test]
-fn the_registry_spelling_warns_once_and_prints_the_same() {
+fn the_registry_spelling_is_refused_naming_catalog() {
     let sb = sandbox();
-    for args in [
-        &["export"][..],
-        &["export", "--json"][..],
-        &["export", "--pretty"][..],
-        &["check"][..],
-        &["check", "--json"][..],
-    ] {
-        let new: Vec<&str> = ["blut", "catalog"].iter().chain(args).copied().collect();
+    for args in [&["export"][..], &["export", "--json"][..], &["check"][..]] {
         let old: Vec<&str> = ["blut", "registry"].iter().chain(args).copied().collect();
-        let (new_code, new_out, _) = cli(sb.path(), &new);
-        let (old_code, old_out, old_err) = cli(sb.path(), &old);
-        assert_eq!(old_code, new_code, "{old:?}: {old_err}");
-        assert_eq!(old_out, new_out, "{old:?}: stdout must not change");
-        let warnings = deprecation_lines(&old_err);
-        assert_eq!(
-            warnings,
-            vec![format!(
-                "warning: `blut registry {verb}` is deprecated and will be removed in 0.5; \
-                 use `blut catalog {verb}`",
-                verb = args[0]
-            )],
-            "{old:?}: {old_err}"
+        let (code, out, err) = cli(sb.path(), &old);
+        assert_eq!(code, 2, "{old:?}: {err}");
+        // Under --json the refusal is a `blut.error/v1` object (moved.rs
+        // tests its shape); here only the exit code is checked.
+        if args.contains(&"--json") {
+            continue;
+        }
+        assert!(
+            err.contains("`blut registry` is now `blut catalog`"),
+            "{old:?}: {err}"
         );
+        assert!(out.trim().is_empty(), "{old:?}: {out}");
     }
 }
 
@@ -167,10 +157,10 @@ fn top_level_help_lists_catalog_and_hides_registry() {
 #[test]
 fn a_dataset_verb_under_catalog_points_at_the_dataset_catalog() {
     let sb = sandbox();
-    let (code, _, err) = cli(sb.path(), &["blut", "catalog", "search", "modality:eeg"]);
-    assert_ne!(code, 0);
+    let (code, _, err) = cli(sb.path(), &["blut", "catalog", "search", "fs:256"]);
+    assert_eq!(code, 2, "{err}");
     assert!(
-        err.contains("use `blut dataset catalog search modality:eeg`"),
+        err.contains("`blut catalog search` is now `blut dataset catalog search`"),
         "{err}"
     );
 }

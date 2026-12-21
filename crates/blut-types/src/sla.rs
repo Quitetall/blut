@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! SLA breach wire type (ADR 0094) — the record the engine's `blut sla check`
+//! SLA breach wire type (ADR 0094) — the record the engine's `blut schedule sla check`
 //! writes to `sla.jsonl` and the `blut-notify` sidecar reads to route alerts.
 //! Lives in the keystone so producer (engine, lineage-DB reader) and consumer
 //! (notify sidecar) share ONE definition; a schema change breaks both compiles.

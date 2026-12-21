@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! G0 CLI help goldens (blut#146): the rendered `--help` of the top level and
-//! of `plan run`, recorded from unmodified behaviour so a new flag or
+//! CLI help goldens: the rendered `--help` of the top level and of a few
+//! subcommands, recorded from unmodified behaviour so a new flag or
 //! subcommand cannot appear in the visible surface unnoticed. In-crate
 //! because `Cli` is private.
 //!
 //! clap is built without `wrap_help`, so the render does not depend on the
 //! terminal width. The goldens live in `tests/goldens/`; there is no bless
 //! switch, and a mismatch prints the actual text.
-
-use clap::CommandFactory;
-
-use super::Cli;
 
 fn assert_golden(name: &str, golden: &str, actual: &str) {
     let golden = golden.replace("\r\n", "\n");
@@ -29,7 +25,7 @@ fn assert_golden(name: &str, golden: &str, actual: &str) {
 #[cfg(not(feature = "p2p"))]
 #[test]
 fn top_level_help_golden() {
-    let actual = Cli::command().render_help().to_string();
+    let actual = super::command().render_help().to_string();
     assert_golden(
         "help_top.txt",
         include_str!("../../tests/goldens/help_top.txt"),
@@ -39,7 +35,7 @@ fn top_level_help_golden() {
 
 #[test]
 fn plan_run_help_golden() {
-    let mut cli = Cli::command();
+    let mut cli = super::command();
     // Building the tree first gives the subcommand its full `blut plan run`
     // usage line, as `blut plan run --help` prints it.
     cli.build();
@@ -57,18 +53,21 @@ fn plan_run_help_golden() {
     );
 }
 
-// ---- 0.4 experiments goldens (package GOLD) ------------------------------
-// The rendered help of `exp`, `model` and `ledger`, recorded from the 0.3
-// tree, so a 0.4 change to any of them shows up as a reviewed golden diff.
+// ---- experiments goldens -------------------------------------------------
+// The rendered help of `exp`, `model`, `compare` and `exp ledger`, so a
+// change to any of them shows up as a reviewed golden diff.
 
-fn subcommand_help(name: &str) -> String {
-    let mut cli = Cli::command();
+/// The rendered `--help` of the command at `path` (space-separated words).
+fn subcommand_help(path: &str) -> String {
+    let mut cli = super::command();
     cli.build();
-    let mut sub = cli
-        .find_subcommand(name)
-        .unwrap_or_else(|| panic!("`{name}` subcommand"))
-        .clone();
-    sub.render_help().to_string()
+    let mut cmd = &cli;
+    for word in path.split(' ') {
+        cmd = cmd
+            .find_subcommand(word)
+            .unwrap_or_else(|| panic!("`{path}` subcommand"));
+    }
+    cmd.clone().render_help().to_string()
 }
 
 #[test]
@@ -80,14 +79,13 @@ fn exp_help_golden() {
     );
 }
 
-/// `runs` took the lineage views `exp compare|resolve` in 0.4
-/// (POL-rename-exp).
+/// `compare` took `runs`, `runs diff`, `exp compare` and `lineage diff`.
 #[test]
-fn runs_help_golden() {
+fn compare_help_golden() {
     assert_golden(
-        "help_runs.txt",
-        include_str!("../../tests/goldens/help_runs.txt"),
-        &subcommand_help("runs"),
+        "help_compare.txt",
+        include_str!("../../tests/goldens/help_compare.txt"),
+        &subcommand_help("compare"),
     );
 }
 
@@ -103,9 +101,9 @@ fn model_help_golden() {
 #[test]
 fn ledger_help_golden() {
     assert_golden(
-        "help_ledger.txt",
-        include_str!("../../tests/goldens/help_ledger.txt"),
-        &subcommand_help("ledger"),
+        "help_exp_ledger.txt",
+        include_str!("../../tests/goldens/help_exp_ledger.txt"),
+        &subcommand_help("exp ledger"),
     );
 }
 
@@ -113,20 +111,20 @@ fn ledger_help_golden() {
 #[test]
 #[should_panic(expected = "differs from the rendered help")]
 fn help_golden_comparator_rejects_a_reworded_line() {
-    let actual = subcommand_help("ledger");
+    let actual = subcommand_help("exp ledger");
     let reworded = actual.replacen(
         "Compare two configurations",
         "Contrast two configurations",
         1,
     );
     assert_ne!(reworded, actual, "the planted drift must change the text");
-    assert_golden("help_ledger.txt", &reworded, &actual);
+    assert_golden("help_exp_ledger.txt", &reworded, &actual);
 }
 
-/// `catalog check` (#175, `registry check` before 0.4).
+/// `catalog check` (`registry check` before 0.4).
 #[test]
 fn catalog_check_help_golden() {
-    let mut cli = Cli::command();
+    let mut cli = super::command();
     cli.build();
     let mut check = cli
         .find_subcommand("catalog")

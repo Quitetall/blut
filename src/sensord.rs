@@ -66,7 +66,7 @@ fn retention_sweep(binding: &mut Bound, retention_secs: u64) {
     }
 }
 
-/// Run `blut sensord`. `once` drives one deterministic poll for smoke/CI;
+/// Run `blut schedule daemon`. `once` drives one deterministic poll for smoke/CI;
 /// daemon mode sleeps at least one second between polls.
 pub async fn run(
     triggers: Option<std::path::PathBuf>,

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! Cluster membership over the `p2p node` mesh: `blut join`, `blut leave`
+//! Cluster membership over the `p2p node` mesh: `blut cluster join`, `blut cluster leave`
 //! and `blut cluster status` (PARTICIPATION.md P9, ADR 0079).
 //!
-//! **A cluster** is the mesh reachable from one seed node. `blut join` takes
+//! **A cluster** is the mesh reachable from one seed node. `blut cluster join` takes
 //! that node's address and key fingerprint, `ADDR@PUBKEY`, where `PUBKEY` is
 //! the `pubkey` line `blut p2p keys show` prints there (or its first 64 hex
 //! characters, the Ed25519 key). The key pins the seed's TLS identity, so the
@@ -12,7 +12,7 @@
 //!
 //! **Membership** is one file, `<data_dir>/p2p/cluster.json`
 //! ([`Membership`]): the seed, when this machine joined, and what joining
-//! changed in the peer registry, so `blut leave` can undo exactly that.
+//! changed in the peer registry, so `blut cluster leave` can undo exactly that.
 //! `blut p2p node --cluster` reads it, so nobody edits a peer list by hand.
 //!
 //! **Adverts.** Every `p2p node` answers an `AdvertRequest` with a
@@ -41,7 +41,7 @@ pub const MEMBERSHIP_SCHEMA: &str = "blut.cluster/v1";
 /// The file name of the membership record under `<data_dir>/p2p/`.
 pub const MEMBERSHIP_FILE: &str = "cluster.json";
 
-/// The key file `blut join` and `blut cluster status` dial with, under
+/// The key file `blut cluster join` and `blut cluster status` dial with, under
 /// `<data_dir>/p2p/`. It is not the node's identity: a status query must not
 /// take over the connection the node's own worker holds to the same peer.
 pub const CLIENT_KEY_FILE: &str = "cluster-client.key";
@@ -88,7 +88,7 @@ pub struct NodeAdvert {
 impl NodeAdvert {
     /// What a node tells a peer it does not trust: its peer id and its
     /// `pubkey` line (Ed25519 ‖ X25519 public keys; the asker pinned the first
-    /// to dial it, and `blut join` needs the second). No host, code,
+    /// to dial it, and `blut cluster join` needs the second). No host, code,
     /// capacity, profile, speed, load or peers.
     pub fn withheld(keypair: &crate::p2p::crypto::KeyPair) -> Self {
         Self {
@@ -212,7 +212,7 @@ impl AdvertPeer {
     }
 }
 
-/// `<cluster>` as `blut join` takes it: the seed's address and key.
+/// `<cluster>` as `blut cluster join` takes it: the seed's address and key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClusterToken {
     /// `host:port` as given (a name or an IP literal).
@@ -391,7 +391,7 @@ pub fn untrust_seed(
     }
 }
 
-/// The trust `blut join` gives the seed: registered, so this machine may
+/// The trust `blut cluster join` gives the seed: registered, so this machine may
 /// send it public and internal data (never restricted, ADR 0079).
 pub const SEED_TRUST: crate::p2p::trust::TrustLevel = crate::p2p::trust::TrustLevel::Registered;
 
@@ -477,7 +477,7 @@ pub struct LocalAdvert {
 impl LocalAdvert {
     /// Treat the key at `path` (this machine's [`CLIENT_KEY_FILE`]) as this
     /// machine's own cluster client: it sees the full advert. The file is
-    /// read at each request, so a key `blut join` creates later counts.
+    /// read at each request, so a key `blut cluster join` creates later counts.
     pub fn with_client_key(mut self, path: PathBuf) -> Self {
         self.client_key = Some(path);
         self

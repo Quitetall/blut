@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `blut ledger` — read and curate the append-only run ledger (ADR 0154).
+//! `blut exp ledger` — read and curate the append-only run ledger.
 //!
 //! Every mutating subcommand here APPENDS. Nothing rewrites or deletes a line,
 //! because the ledger is the record of what happened, not a view of what is
-//! currently true. `promote` appends a promotion; `gc` appends tombstones. If a
-//! future subcommand needs to remove a line, it is the wrong subcommand.
+//! currently true. `mark-canonical` appends a promotion record; `gc` appends
+//! tombstones. If a future subcommand needs to remove a line, it is the wrong
+//! subcommand.
 
 use anyhow::{Result, anyhow};
 use clap::Subcommand;
@@ -15,78 +16,81 @@ use crate::tenant::Tenant;
 
 #[derive(Subcommand, Debug)]
 pub(super) enum LedgerCommand {
-    /// List runs and their effective tier.
+    /// List recorded runs and their tier: scratch, recorded or canonical.
     List {
         /// Show only this tier (`scratch` | `recorded` | `canonical`).
         #[arg(long)]
         tier: Option<String>,
-        /// Emit as JSON.
+        /// Print them as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Show every record for one run, in write order.
+    /// Show every record of one run, in the order it was written.
     Show {
         /// Run uid (or unique prefix).
         uid: String,
-        /// Emit as JSON.
+        /// Print them as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Promote a run to `canonical`. Appends; never rewrites.
-    Promote {
+    /// Mark a run canonical: the run a result cites. Appends; never rewrites.
+    MarkCanonical {
         /// Run uid (or unique prefix).
         uid: String,
-        /// Why this run is canonical. Required — a promotion without a stated
-        /// reason is not a judgement, it is a click.
+        /// Why this run is canonical. Required: a mark without a reason is
+        /// a click, not a judgement.
         #[arg(long)]
         reason: String,
-        /// Who is promoting. Defaults to $USER.
+        /// Who is marking it. Defaults to $USER.
         #[arg(long)]
         by: Option<String>,
     },
-    /// Collect `scratch` runs, leaving a tombstone per run so citations to a
-    /// collected run still resolve. Refuses to touch any other tier.
+    /// Collect scratch runs, leaving a tombstone so citations still resolve.
+    ///
+    /// Never touches another tier. Without `--commit`, only reports.
     Gc {
-        /// Actually append the tombstones. Without this, only reports.
+        /// Append the tombstones. Without this, only reports.
         #[arg(long)]
         commit: bool,
     },
     /// Compare two configurations on a metric, and refuse to overclaim.
     ///
-    /// Groups runs into ARMS by (experiment, config_fingerprint) and asks
-    /// whether a difference between two arms is larger than the spread you get
-    /// from rerunning the SAME arm with a different seed. With one run per arm
-    /// there is no such spread, and the answer is INDETERMINATE regardless of
-    /// how large the gap looks — which is the case this exists for.
+    /// Groups runs into arms by experiment and config fingerprint, and asks
+    /// whether the gap between two arms is larger than the spread of reruns
+    /// of the same arm with other seeds. With one run per arm there is no
+    /// such spread, and the answer is INDETERMINATE however large the gap.
     Compare {
-        /// Experiment id both arms belong to, e.g. `E1`.
+        /// Experiment id both arms belong to, e.g. `mnist`.
         experiment: String,
-        /// Baseline arm: a config_fingerprint (or unique prefix).
+        /// Baseline arm: a config fingerprint (or unique prefix).
         baseline: String,
-        /// Candidate arm: a config_fingerprint (or unique prefix).
+        /// Candidate arm: a config fingerprint (or unique prefix).
         candidate: String,
-        /// Metric to compare, as recorded in `run_ended.metrics`.
-        #[arg(long, default_value = "best_val_r")]
+        /// Metric to compare, as recorded in the runs' final metrics.
+        #[arg(long)]
         metric: String,
         /// Two-sided significance threshold.
         #[arg(long, default_value_t = 0.05)]
         alpha: f64,
-        /// Emit as JSON.
+        /// Print the comparison as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Structural checks over the ledger: every line parses, every run starts
-    /// once and ends at most once, and curation records refer to real runs.
-    /// Exit non-zero listing each problem.
+    /// Check the ledger's structure, and optionally that citations resolve.
+    ///
+    /// Every line must parse, every run must start once and end at most
+    /// once, and curation records must name real runs. With `--citations`,
+    /// every cited result must match exactly one completed run. Exits 1
+    /// listing each problem.
     Verify {
-        /// Also require every TRUTH_LEDGER §2 citation to resolve to a run.
-        #[arg(long)]
-        require_ledger_rows_resolve: bool,
-        /// Repository root containing docs/TRUTH_LEDGER.md. Defaults to
-        /// $LAMQUANT_META_ROOT, then the nearest ancestor of the current
-        /// directory containing that file.
-        #[arg(long, value_name = "PATH")]
-        truth_ledger_root: Option<std::path::PathBuf>,
+        /// A JSON array of `{"id": ..., "source": ...}` citations; each must
+        /// resolve to exactly one completed run that claims the id and whose
+        /// identity the source names.
+        #[arg(long, value_name = "FILE")]
+        citations: Option<std::path::PathBuf>,
+        /// Only runs of this tenant project may resolve a citation.
+        #[arg(long, value_name = "PROJECT", requires = "citations")]
+        project: Option<String>,
     },
 }
 
@@ -190,7 +194,7 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
                 print!("{}", render_show(&uid, &recs));
             }
         }
-        LedgerCommand::Promote { uid, reason, by } => {
+        LedgerCommand::MarkCanonical { uid, reason, by } => {
             if reason.trim().is_empty() {
                 return Err(anyhow!("--reason must not be blank"));
             }
@@ -199,7 +203,7 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
                 .or_else(|| std::env::var("USER").ok())
                 .ok_or_else(|| anyhow!("cannot determine promoter; pass --by"))?;
             append_promotion(&ledger, &uid, reason, by)?;
-            println!("promoted {uid} -> canonical");
+            println!("marked {uid} canonical");
         }
         LedgerCommand::Gc { commit } => {
             let tiers = ledger.tiers().map_err(|e| anyhow!("{e}"))?;
@@ -317,21 +321,19 @@ pub(super) fn run_ledger_cmd(cmd: LedgerCommand) -> Result<()> {
                 }
             }
         }
-        LedgerCommand::Verify {
-            require_ledger_rows_resolve,
-            truth_ledger_root,
-        } => {
+        LedgerCommand::Verify { citations, project } => {
             let read = ledger.read().map_err(|e| anyhow!("{e}"))?;
             let mut problems = Vec::new();
             if read.malformed > 0 {
                 problems.push(format!("{} malformed line(s)", read.malformed));
             }
             problems.extend(ledger_structure_problems(&read.records));
-            if require_ledger_rows_resolve {
-                problems.extend(unresolved_ledger_rows(
+            if let Some(path) = &citations {
+                problems.extend(unresolved_citations(
                     &read.records,
-                    truth_ledger_root.as_deref(),
-                )?);
+                    &read_citations(path)?,
+                    project.as_deref(),
+                ));
             }
             if let Some(note) = unknown_note(read.unknown) {
                 println!("{note}");
@@ -727,7 +729,7 @@ struct RunSummary {
     promoted_count: usize,
     cleared_count: usize,
     effective_tier: Option<Tier>,
-    is_lamquant: bool,
+    project: Option<String>,
     order_valid: bool,
 }
 
@@ -759,8 +761,7 @@ fn summarize_runs(records: &[Record]) -> std::collections::BTreeMap<&str, RunSum
                     summary.order_valid = false;
                 }
                 summary.start_count += 1;
-                summary.is_lamquant =
-                    Tenant::parse(tenant).is_some_and(|tenant| tenant.project() == "lamquant");
+                summary.project = Tenant::parse(tenant).map(|tenant| tenant.project().to_string());
             }
             Record::RunEnded { tier, .. } => {
                 if summary.start_count != 1 || summary.end_count != 0 || *tier == Tier::Canonical {
@@ -809,8 +810,11 @@ fn ledger_structure_problems(records: &[Record]) -> Vec<String> {
     problems
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct TruthLedgerRow {
+/// One cited result: an id the citing document uses, and the source it
+/// names for it (a job id, run id, or text that mentions one).
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Citation {
     id: String,
     source: String,
 }
@@ -864,39 +868,39 @@ fn identity_matches_source(identity: &crate::run_ledger::RunIdentity, source: &s
             .is_some_and(|value| source_mentions(source, value))
 }
 
-/// Every TRUTH_LEDGER §2 row id claimed by some run, vs the ids the ledger
-/// knows. Reported rather than enforced silently: rows `2.4` and `2.7` are
-/// expected to fail today because they cite `/tmp/eval_april.py` and a
-/// scratchpad script — provenance that cannot be recovered. Surfacing that is
-/// the point (ADR 0154 Consequences).
-fn unresolved_ledger_rows(
+/// Every citation that does not resolve to exactly one completed run that
+/// claims its id and whose identity its source names. With `project`, only
+/// runs of that tenant project count.
+fn unresolved_citations(
     records: &[Record],
-    truth_ledger_root: Option<&std::path::Path>,
-) -> Result<Vec<String>> {
-    let lamquant_runs: std::collections::BTreeSet<_> = summarize_runs(records)
+    citations: &[Citation],
+    project: Option<&str>,
+) -> Vec<String> {
+    let eligible: std::collections::BTreeSet<_> = summarize_runs(records)
         .into_iter()
         .filter_map(|(run_uid, summary)| {
             (summary.start_count == 1
                 && summary.end_count == 1
-                && summary.is_lamquant
+                && summary.project.is_some()
+                && project.is_none_or(|p| summary.project.as_deref() == Some(p))
                 && summary.order_valid)
                 .then_some(run_uid)
         })
         .collect();
 
     let mut out = Vec::new();
-    for row in truth_ledger_rows(truth_ledger_root)? {
+    for citation in citations {
         let matching_runs: std::collections::BTreeSet<_> = records
             .iter()
-            .filter(|record| lamquant_runs.contains(record.run_uid()))
+            .filter(|record| eligible.contains(record.run_uid()))
             .filter_map(|record| match record {
                 Record::RunStarted {
                     run_uid, identity, ..
                 }
                 | Record::RunEnded {
                     run_uid, identity, ..
-                } if identity.ledger_rows.contains(&row.id)
-                    && identity_matches_source(identity, &row.source) =>
+                } if identity.ledger_rows.contains(&citation.id)
+                    && identity_matches_source(identity, &citation.source) =>
                 {
                     Some(run_uid.as_str())
                 }
@@ -905,200 +909,49 @@ fn unresolved_ledger_rows(
             .collect();
         if matching_runs.is_empty() {
             out.push(format!(
-                "TRUTH_LEDGER §2 row {} source {:?} matches no uniquely owned LamQuant ledger run",
-                row.id, row.source
+                "citation {} source {:?} matches no completed run",
+                citation.id, citation.source
             ));
         } else if matching_runs.len() > 1 {
             out.push(format!(
-                "TRUTH_LEDGER §2 row {} source {:?} matches {} LamQuant ledger runs (ambiguous provenance)",
-                row.id,
-                row.source,
+                "citation {} source {:?} matches {} runs (ambiguous provenance)",
+                citation.id,
+                citation.source,
                 matching_runs.len()
             ));
         }
     }
-    Ok(out)
+    out
 }
 
-/// §2 row ids scraped from `docs/TRUTH_LEDGER.md`, matching the composer's rule
-/// (`\d+\.\d+` in the first cell). The explicit verification flag is
-/// fail-closed: absent root or ledger source is missing evidence, not zero rows.
-fn truth_ledger_rows(explicit_root: Option<&std::path::Path>) -> Result<Vec<TruthLedgerRow>> {
-    if let Some(root) = explicit_root {
-        return truth_ledger_rows_at(root);
-    }
-    if let Some(root) = std::env::var_os("LAMQUANT_META_ROOT") {
-        return truth_ledger_rows_at(std::path::Path::new(&root));
-    }
-    let cwd = std::env::current_dir().map_err(|error| anyhow!("cannot read cwd: {error}"))?;
-    for root in cwd.ancestors() {
-        if root.join("docs/TRUTH_LEDGER.md").is_file() {
-            return truth_ledger_rows_at(root);
-        }
-    }
-    Err(anyhow!(
-        "cannot locate docs/TRUTH_LEDGER.md; pass --truth-ledger-root, set LAMQUANT_META_ROOT, or run from the LamQuant tree"
-    ))
-}
-
-fn truth_ledger_rows_at(root: &std::path::Path) -> Result<Vec<TruthLedgerRow>> {
-    if root.as_os_str().is_empty() {
-        return Err(anyhow!("truth ledger root must be non-empty"));
-    }
-    let path = root.join("docs/TRUTH_LEDGER.md");
-    let text = std::fs::read_to_string(&path)
+/// The citations in `path`: a non-empty JSON array of `{id, source}` with
+/// unique, non-empty ids and sources. Fail-closed: a missing or empty file is
+/// missing evidence, not zero citations.
+fn read_citations(path: &std::path::Path) -> Result<Vec<Citation>> {
+    let text = std::fs::read_to_string(path)
         .map_err(|error| anyhow!("cannot read {}: {error}", path.display()))?;
-    let mut out = Vec::new();
-    let mut in_section = false;
-    let mut found_section = false;
-    let mut found_header = false;
-    let mut found_separator = false;
-    let mut header_width = 0;
-    let mut value_column = None;
-    let mut source_column = None;
-    for line in text.lines() {
-        let section_suffix = line.strip_prefix("## §2");
-        if section_suffix.is_some_and(|suffix| {
-            suffix.is_empty() || suffix.chars().next().is_some_and(char::is_whitespace)
-        }) {
-            in_section = true;
-            found_section = true;
-            continue;
+    parse_citations(&text).map_err(|error| anyhow!("{}: {error}", path.display()))
+}
+
+fn parse_citations(text: &str) -> Result<Vec<Citation>> {
+    let citations: Vec<Citation> = serde_json::from_str(text)
+        .map_err(|error| anyhow!("not a JSON array of {{id, source}}: {error}"))?;
+    if citations.is_empty() {
+        return Err(anyhow!("no citations"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for citation in &citations {
+        if citation.id.trim().is_empty() || citation.source.trim().is_empty() {
+            return Err(anyhow!("a citation has an empty id or source"));
         }
-        if in_section && line.starts_with("## ") {
-            break;
-        }
-        if !in_section {
-            continue;
-        }
-        if !line.trim_start().starts_with('|') {
-            if found_header && !out.is_empty() {
-                if line.trim().is_empty() {
-                    break;
-                }
-                return Err(anyhow!(
-                    "{} §2 has non-table content before the provenance table ends",
-                    path.display()
-                ));
-            }
-            continue;
-        }
-        let cells: Vec<_> = line
-            .trim()
-            .trim_matches('|')
-            .split('|')
-            .map(|cell| cell.replace("**", "").trim().to_string())
-            .collect();
-        if !found_header && cells.first().is_some_and(|cell| cell == "#") {
-            let value_columns: Vec<_> = cells
-                .iter()
-                .enumerate()
-                .filter_map(|(index, cell)| (cell == "Value").then_some(index))
-                .collect();
-            let source_columns: Vec<_> = cells
-                .iter()
-                .enumerate()
-                .filter_map(|(index, cell)| (cell == "Run id / source").then_some(index))
-                .collect();
-            let id_columns = cells.iter().filter(|cell| cell.as_str() == "#").count();
-            if id_columns != 1 || value_columns.len() != 1 || source_columns.len() != 1 {
-                return Err(anyhow!(
-                    "{} §2 provenance table requires unique #, Value, and Run id / source columns",
-                    path.display()
-                ));
-            }
-            header_width = cells.len();
-            value_column = value_columns.first().copied();
-            source_column = source_columns.first().copied();
-            found_header = true;
-            continue;
-        }
-        if !found_header {
-            continue;
-        }
-        let is_separator = cells.iter().all(|cell| {
-            !cell.is_empty() && cell.chars().all(|character| matches!(character, '-' | ':'))
-        });
-        if is_separator {
-            if found_separator || !out.is_empty() || cells.len() != header_width {
-                return Err(anyhow!(
-                    "{} §2 has a misplaced or width-mismatched table separator",
-                    path.display()
-                ));
-            }
-            found_separator = true;
-            continue;
-        }
-        if !found_separator {
+        if !seen.insert(citation.id.as_str()) {
             return Err(anyhow!(
-                "{} §2 provenance table has no separator",
-                path.display()
+                "citation {} is listed twice (duplicate)",
+                citation.id
             ));
         }
-        if cells.len() != header_width {
-            return Err(anyhow!(
-                "{} §2 provenance row width does not match its header",
-                path.display()
-            ));
-        }
-        for (name, column) in [("Value", value_column), ("Run id / source", source_column)] {
-            // `is_none_or(empty)` rather than `!is_some_and(!empty)` — same
-            // truth table, and clippy on 1.88 rejects the doubly-negated
-            // form as `nonminimal_bool` under `-D warnings`.
-            if column
-                .and_then(|index| cells.get(index))
-                .is_none_or(|cell| cell.is_empty())
-            {
-                return Err(anyhow!(
-                    "{} §2 provenance row has empty {name}",
-                    path.display()
-                ));
-            }
-        }
-        let source = source_column
-            .and_then(|index| cells.get(index))
-            .expect("validated source column")
-            .clone();
-        let first = cells.first().map(String::as_str).unwrap_or("");
-        if !first.split_once('.').is_some_and(|(a, b)| {
-            !a.is_empty()
-                && !b.is_empty()
-                && a.chars().all(|c| c.is_ascii_digit())
-                && b.chars().all(|c| c.is_ascii_digit())
-        }) {
-            return Err(anyhow!(
-                "{} §2 contains malformed provenance row id {first:?}",
-                path.display()
-            ));
-        }
-        out.push(TruthLedgerRow {
-            id: first.to_string(),
-            source,
-        });
     }
-    if !found_section {
-        return Err(anyhow!("{} has no exact §2 section", path.display()));
-    }
-    if !found_header {
-        return Err(anyhow!(
-            "{} §2 has no provenance table header",
-            path.display()
-        ));
-    }
-    if out.is_empty() {
-        return Err(anyhow!(
-            "{} §2 contains no parseable provenance rows",
-            path.display()
-        ));
-    }
-    let unique: std::collections::BTreeSet<_> = out.iter().map(|row| &row.id).collect();
-    if unique.len() != out.len() {
-        return Err(anyhow!(
-            "{} §2 contains duplicate provenance row ids",
-            path.display()
-        ));
-    }
-    Ok(out)
+    Ok(citations)
 }
 
 #[cfg(test)]
@@ -1107,12 +960,15 @@ mod tests {
     use crate::run_ledger::{Intent, Outcome, RunIdentity, SCHEMA};
     use std::sync::{Arc, Barrier};
 
-    fn write_truth_ledger(root: &std::path::Path, body: &str) {
-        std::fs::create_dir_all(root.join("docs")).unwrap();
-        std::fs::write(root.join("docs/TRUTH_LEDGER.md"), body).unwrap();
+    fn cites(pairs: &[(&str, &str)]) -> Vec<Citation> {
+        pairs
+            .iter()
+            .map(|(id, source)| Citation {
+                id: (*id).into(),
+                source: (*source).into(),
+            })
+            .collect()
     }
-
-    const HEADER: &str = "| # | Value | Run id / source |\n|---|---|---|\n";
 
     fn started(uid: &str, tenant: &str, rows: &[&str]) -> Record {
         Record::run_started(
@@ -1247,192 +1103,101 @@ mod tests {
     }
 
     #[test]
-    fn missing_truth_ledger_source_fails_closed() {
-        let root = tempfile::tempdir().unwrap();
-        let error = truth_ledger_rows_at(root.path()).unwrap_err();
-        assert!(error.to_string().contains("TRUTH_LEDGER.md"));
-
-        let error = truth_ledger_rows_at(std::path::Path::new("")).unwrap_err();
-        assert!(error.to_string().contains("non-empty"));
-    }
-
-    #[test]
-    fn truth_ledger_parser_requires_exact_nonempty_section_two() {
-        for body in [
-            "## §20 — wrong section\n| 2.1 | value |\n",
-            "## §2 — empty section\n| # | value |\n|---|---|\n",
-            "## §2 — missing header\n| 2.1 | value |\n",
-            "## §2 — malformed row\n| # | Value | Run id / source |\n|---|---|---|\n| 2.x | a | run |\n",
-            "## §2 — short row\n| # | Value | Run id / source |\n|---|---|---|\n| 2.1 |\n",
-            "## §2 — empty source\n| # | Value | Run id / source |\n|---|---|---|\n| 2.1 | a | |\n",
-            "## §2 — short separator\n| # | Value | Run id / source |\n|---|\n| 2.1 | a | run |\n",
-            "## §2 — missing leading pipe\n| # | Value | Run id / source |\n|---|---|---|\n| 2.1 | a | run-a |\n2.2 | b | run-b |\n",
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            write_truth_ledger(root.path(), body);
-            assert!(truth_ledger_rows_at(root.path()).is_err());
-        }
-    }
-
-    #[test]
-    fn truth_ledger_parser_reads_rows_only_from_exact_section_two() {
-        let root = tempfile::tempdir().unwrap();
-        write_truth_ledger(
-            root.path(),
-            &format!(
-                "## §2 — provenance\n{HEADER}| 2.1 | a | run-a |\n| **2.2** | b | run-b |\n## §3 — later\n| 3.1 | c |\n"
-            ),
-        );
-        assert_eq!(
-            truth_ledger_rows_at(root.path()).unwrap(),
-            vec![
-                TruthLedgerRow {
-                    id: "2.1".into(),
-                    source: "run-a".into(),
-                },
-                TruthLedgerRow {
-                    id: "2.2".into(),
-                    source: "run-b".into(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn foreign_tenant_cannot_resolve_lamquant_provenance() {
-        let root = tempfile::tempdir().unwrap();
-        write_truth_ledger(
-            root.path(),
-            &format!("## §2 — provenance\n{HEADER}| 2.1 | a | `mine` / `duplicate` |\n"),
-        );
+    fn a_foreign_project_cannot_resolve_a_citation() {
+        let c = cites(&[("2.1", "`mine` / `duplicate`")]);
         let records = vec![started("foreign", "tritium", &["2.1"])];
-        let problems = unresolved_ledger_rows(&records, Some(root.path())).unwrap();
+        let problems = unresolved_citations(&records, &c, Some("acme"));
         assert_eq!(problems.len(), 1);
 
-        let records = vec![
-            started("mine", "lamquant/codec", &["2.1"]),
-            ended("mine", &[]),
-        ];
-        assert!(
-            unresolved_ledger_rows(&records, Some(root.path()))
-                .unwrap()
-                .is_empty()
-        );
+        let records = vec![started("mine", "acme/codec", &["2.1"]), ended("mine", &[])];
+        assert!(unresolved_citations(&records, &c, Some("acme")).is_empty());
 
-        let records = vec![started("invalid", "lamquant/../clinical", &["2.1"])];
-        assert_eq!(
-            unresolved_ledger_rows(&records, Some(root.path()))
-                .unwrap()
-                .len(),
-            1
-        );
+        let records = vec![started("invalid", "acme/../other", &["2.1"])];
+        assert_eq!(unresolved_citations(&records, &c, Some("acme")).len(), 1);
 
         let records = vec![
-            started("duplicate", "lamquant/a", &[]),
-            started("duplicate", "lamquant/b", &["2.1"]),
+            started("duplicate", "acme/a", &[]),
+            started("duplicate", "acme/b", &["2.1"]),
         ];
-        assert_eq!(
-            unresolved_ledger_rows(&records, Some(root.path()))
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(unresolved_citations(&records, &c, Some("acme")).len(), 1);
         assert!(!ledger_structure_problems(&records).is_empty());
     }
 
     #[test]
-    fn truth_ledger_parser_rejects_duplicate_row_ids() {
-        let root = tempfile::tempdir().unwrap();
-        write_truth_ledger(
-            root.path(),
-            &format!("## §2 — provenance\n{HEADER}| 2.1 | a | run-a |\n| 2.1 | b | run-b |\n"),
+    fn citations_are_fail_closed() {
+        assert!(
+            parse_citations("[]").is_err(),
+            "no citations is missing evidence"
         );
-        let error = truth_ledger_rows_at(root.path()).unwrap_err();
-        assert!(error.to_string().contains("duplicate"));
+        assert!(parse_citations("{}").is_err());
+        assert!(parse_citations(r#"[{"id": "1", "source": ""}]"#).is_err());
+        assert!(parse_citations(r#"[{"id": "1", "source": "a", "x": 1}]"#).is_err());
+        let error = parse_citations(r#"[{"id": "1", "source": "a"}, {"id": "1", "source": "b"}]"#)
+            .unwrap_err();
+        assert!(error.to_string().contains("duplicate"), "{error}");
+        assert_eq!(
+            parse_citations(r#"[{"id": "2.1", "source": "run-a"}]"#).unwrap(),
+            cites(&[("2.1", "run-a")])
+        );
+    }
+
+    #[test]
+    fn without_a_project_any_completed_run_resolves_a_citation() {
+        let c = cites(&[("7", "`run-x`")]);
+        let records = vec![started("run-x", "tritium", &["7"]), ended("run-x", &[])];
+        assert!(unresolved_citations(&records, &c, None).is_empty());
+        assert_eq!(unresolved_citations(&records, &c, Some("acme")).len(), 1);
     }
 
     #[test]
     fn duplicate_terminal_records_are_ambiguous() {
-        let root = tempfile::tempdir().unwrap();
-        write_truth_ledger(
-            root.path(),
-            &format!("## §2 — provenance\n{HEADER}| 2.1 | a | duplicate |\n"),
-        );
+        let c = cites(&[("2.1", "duplicate")]);
         let records = vec![
-            started("duplicate", "lamquant", &[]),
+            started("duplicate", "acme", &[]),
             ended("duplicate", &[]),
             ended("duplicate", &["2.1"]),
         ];
         assert!(!ledger_structure_problems(&records).is_empty());
-        assert_eq!(
-            unresolved_ledger_rows(&records, Some(root.path()))
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(unresolved_citations(&records, &c, Some("acme")).len(), 1);
     }
 
     #[test]
     fn ledger_row_claim_must_match_cited_source_identity() {
-        let root = tempfile::tempdir().unwrap();
-        write_truth_ledger(
-            root.path(),
-            &format!("## §2 — provenance\n{HEADER}| 2.4 | a | `/tmp/eval_april.py` |\n"),
-        );
-        let records = vec![started("unrelated-run", "lamquant", &["2.4"])];
+        let c = cites(&[("2.4", "`/tmp/eval_april.py`")]);
+        let records = vec![started("unrelated-run", "acme", &["2.4"])];
         assert_eq!(
-            unresolved_ledger_rows(&records, Some(root.path()))
-                .unwrap()
-                .len(),
+            unresolved_citations(&records, &c, Some("acme")).len(),
             1,
             "a self-declared row backlink cannot replace cited source identity"
         );
 
-        write_truth_ledger(
-            root.path(),
-            &format!("## §2 — provenance\n{HEADER}| 2.4 | a | `wanted-run` |\n"),
-        );
-        let records = vec![started("wanted-run", "lamquant", &["2.4"])];
+        let c = cites(&[("2.4", "`wanted-run`")]);
+        let records = vec![started("wanted-run", "acme", &["2.4"])];
         assert_eq!(
-            unresolved_ledger_rows(&records, Some(root.path()))
-                .unwrap()
-                .len(),
+            unresolved_citations(&records, &c, Some("acme")).len(),
             1,
             "an incomplete run cannot resolve a scientific result"
         );
         let records = vec![
-            started("wanted-run", "lamquant", &["2.4"]),
+            started("wanted-run", "acme", &["2.4"]),
             ended("wanted-run", &[]),
         ];
-        assert!(
-            unresolved_ledger_rows(&records, Some(root.path()))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(unresolved_citations(&records, &c, Some("acme")).is_empty());
     }
 
     #[test]
     fn later_start_cannot_repair_invalid_append_order() {
-        let root = tempfile::tempdir().unwrap();
-        write_truth_ledger(
-            root.path(),
-            &format!("## §2 — provenance\n{HEADER}| 2.1 | a | out-of-order |\n"),
-        );
+        let c = cites(&[("2.1", "out-of-order")]);
         let records = vec![
             ended("out-of-order", &["2.1"]),
-            started("out-of-order", "lamquant", &[]),
+            started("out-of-order", "acme", &[]),
         ];
         assert!(!ledger_structure_problems(&records).is_empty());
-        assert_eq!(
-            unresolved_ledger_rows(&records, Some(root.path()))
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(unresolved_citations(&records, &c, Some("acme")).len(), 1);
 
         for record in [promoted("late"), cleared("late")] {
             assert!(
-                !ledger_structure_problems(&[record, started("late", "lamquant", &[]),]).is_empty()
+                !ledger_structure_problems(&[record, started("late", "acme", &[]),]).is_empty()
             );
         }
     }
@@ -1440,17 +1205,17 @@ mod tests {
     #[test]
     fn curation_requires_completed_compatible_tier() {
         for records in [
-            vec![started("x", "lamquant", &[]), promoted("x")],
-            vec![started("x", "lamquant", &[]), cleared("x")],
-            vec![started("x", "lamquant", &[]), ended("x", &[]), cleared("x")],
+            vec![started("x", "acme", &[]), promoted("x")],
+            vec![started("x", "acme", &[]), cleared("x")],
+            vec![started("x", "acme", &[]), ended("x", &[]), cleared("x")],
             vec![
-                started("x", "lamquant", &[]),
+                started("x", "acme", &[]),
                 ended_at_tier("x", &[], Tier::Scratch),
                 promoted("x"),
                 cleared("x"),
             ],
             vec![
-                started("x", "lamquant", &[]),
+                started("x", "acme", &[]),
                 ended_at_tier("x", &[], Tier::Canonical),
             ],
         ] {
@@ -1458,13 +1223,9 @@ mod tests {
         }
 
         for records in [
+            vec![started("x", "acme", &[]), ended("x", &[]), promoted("x")],
             vec![
-                started("x", "lamquant", &[]),
-                ended("x", &[]),
-                promoted("x"),
-            ],
-            vec![
-                started("x", "lamquant", &[]),
+                started("x", "acme", &[]),
                 ended_at_tier("x", &[], Tier::Scratch),
                 cleared("x"),
             ],
@@ -1486,7 +1247,7 @@ mod tests {
         }
         let mut end = ended(uid, &[]);
         if let (Record::RunEnded { metrics, .. }, Some(v)) = (&mut end, value) {
-            metrics.insert("best_val_r".into(), v);
+            metrics.insert("score".into(), v);
         }
         [start, end]
     }
@@ -1515,21 +1276,21 @@ mod tests {
                 .map(|e| e.to_string())
                 .unwrap_or_default()
         };
-        assert!(err("aaaa", "bbbb", "best_val_r", 2.0).contains("--alpha"));
-        assert!(err("aaaa", "bbbb", "best_val_r", 0.0).contains("--alpha"));
-        assert!(err("aaaa", "zzzz", "best_val_r", 0.05).contains("matches no"));
-        assert!(err("", "bbbb", "best_val_r", 0.05).contains("matches no"));
-        assert!(err("aaa", "bbbb", "best_val_r", 0.05).contains("ambiguous"));
-        assert!(err("aaaa", "aaaa1", "best_val_r", 0.05).contains("same arm"));
-        assert!(err("aaaa", "bbbb", "nosuch", 0.05).contains("best_val_r"));
-        assert!(err("aaaa", "cccc", "best_val_r", 0.05).contains("none ended"));
+        assert!(err("aaaa", "bbbb", "score", 2.0).contains("--alpha"));
+        assert!(err("aaaa", "bbbb", "score", 0.0).contains("--alpha"));
+        assert!(err("aaaa", "zzzz", "score", 0.05).contains("matches no"));
+        assert!(err("", "bbbb", "score", 0.05).contains("matches no"));
+        assert!(err("aaa", "bbbb", "score", 0.05).contains("ambiguous"));
+        assert!(err("aaaa", "aaaa1", "score", 0.05).contains("same arm"));
+        assert!(err("aaaa", "bbbb", "nosuch", 0.05).contains("score"));
+        assert!(err("aaaa", "cccc", "score", 0.05).contains("none ended"));
         assert!(
-            compare_arms(&records, "E9", "aaaa", "bbbb", "best_val_r", 0.05)
+            compare_arms(&records, "E9", "aaaa", "bbbb", "score", 0.05)
                 .unwrap_err()
                 .to_string()
                 .contains("E9")
         );
-        let (b, c) = compare_arms(&records, "E1", "aaaa", "bbbb", "best_val_r", 0.05).unwrap();
+        let (b, c) = compare_arms(&records, "E1", "aaaa", "bbbb", "score", 0.05).unwrap();
         assert_eq!((b.values.len(), c.values.len()), (3, 3));
         assert_eq!(b.label, "aaaa1111");
     }
@@ -1558,7 +1319,7 @@ mod tests {
     fn concurrent_promotions_append_exactly_one_record() {
         let root = tempfile::tempdir().unwrap();
         let ledger = RunLedger::at(root.path().join("ledger.jsonl"));
-        ledger.append(&started("x", "lamquant", &[])).unwrap();
+        ledger.append(&started("x", "acme", &[])).unwrap();
         ledger.append(&ended("x", &[])).unwrap();
 
         let barrier = Arc::new(Barrier::new(3));
@@ -1595,7 +1356,7 @@ mod tests {
     fn curation_rejects_malformed_history_without_appending() {
         let root = tempfile::tempdir().unwrap();
         let ledger = RunLedger::at(root.path().join("ledger.jsonl"));
-        ledger.append(&started("x", "lamquant", &[])).unwrap();
+        ledger.append(&started("x", "acme", &[])).unwrap();
         ledger.append(&ended("x", &[])).unwrap();
         {
             use std::io::Write as _;
@@ -1617,7 +1378,7 @@ mod tests {
     fn curation_accepts_lines_of_an_unknown_kind() {
         let root = tempfile::tempdir().unwrap();
         let ledger = RunLedger::at(root.path().join("ledger.jsonl"));
-        ledger.append(&started("x", "lamquant", &[])).unwrap();
+        ledger.append(&started("x", "acme", &[])).unwrap();
         ledger.append(&ended("x", &[])).unwrap();
         let mut text = std::fs::read_to_string(ledger.path()).unwrap();
         text.push_str("{\"kind\":\"from_the_future\",\"run_uid\":\"x\"}\n");
@@ -1640,7 +1401,7 @@ mod tests {
     fn curation_rejects_unterminated_history_without_appending() {
         let root = tempfile::tempdir().unwrap();
         let ledger = RunLedger::at(root.path().join("ledger.jsonl"));
-        ledger.append(&started("x", "lamquant", &[])).unwrap();
+        ledger.append(&started("x", "acme", &[])).unwrap();
         ledger.append(&ended("x", &[])).unwrap();
         let mut before = std::fs::read(ledger.path()).unwrap();
         assert_eq!(before.pop(), Some(b'\n'));
@@ -1655,7 +1416,7 @@ mod tests {
         for promote_race in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let ledger = RunLedger::at(root.path().join("ledger.jsonl"));
-            ledger.append(&started("x", "lamquant", &[])).unwrap();
+            ledger.append(&started("x", "acme", &[])).unwrap();
             ledger
                 .append(&ended_at_tier("x", &[], Tier::Scratch))
                 .unwrap();

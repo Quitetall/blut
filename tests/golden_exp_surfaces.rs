@@ -5,7 +5,7 @@
 //! is checked in CI.
 //!
 //! * the run-ledger wire (`serialize(deserialize(line))` over every record kind),
-//! * `blut ledger compare --json`,
+//! * `blut exp ledger compare --json`,
 //! * the model card (`CardContent` bytes and `content_hash()`),
 //! * `blut model resolve` / `history` text,
 //! * the on-disk registry and lineage stores, as INPUT fixtures that the
@@ -264,7 +264,15 @@ fn ledger_compare_json_is_unchanged() {
     std::fs::create_dir_all(sb.data_dir()).unwrap();
     std::fs::write(sb.ledger_path(), compare_ledger()).unwrap();
     let out = sb.blut(&[
-        "ledger", "compare", "E-GOLD", "cfg-base", "cfg-cand", "--json",
+        "exp",
+        "ledger",
+        "compare",
+        "E-GOLD",
+        "cfg-base",
+        "cfg-cand",
+        "--metric",
+        "best_val_r",
+        "--json",
     ]);
     assert_golden("ledger_compare_v1.json", &out);
 }
@@ -742,7 +750,15 @@ fn generate_goldens() {
     std::fs::write(
         out.join("ledger_compare_v1.json"),
         sb.blut(&[
-            "ledger", "compare", "E-GOLD", "cfg-base", "cfg-cand", "--json",
+            "exp",
+            "ledger",
+            "compare",
+            "E-GOLD",
+            "cfg-base",
+            "cfg-cand",
+            "--metric",
+            "best_val_r",
+            "--json",
         ]),
     )
     .unwrap();

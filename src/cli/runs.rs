@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `blut runs`/`jobs`/`log`/`cancel`/`dag`/`compare`/`results` — job
-//! inspection and control. `runs compare` and `runs resolve` are the views of
-//! `run://<recipe>/<run>` over lineage; before 0.4 they were `exp compare` and
-//! `exp resolve`, and the URI was `experiment://`.
+//! `blut jobs`/`logs`/`cancel`/`dag`/`compare`/`results` — job inspection
+//! and control. `compare --by recipe` and `lineage resolve` are the views of
+//! `run://<recipe>/<run>` over lineage.
 //!
 //! Split out of the former single-file `cli.rs`; mounted as a child of
 //! the `cli` module and glob-imported back, so `super::*` (the shared
@@ -12,52 +11,39 @@
 
 use super::*;
 
-#[derive(Subcommand, Debug)]
-pub(super) enum RunsCommand {
-    /// Deprecated alias of `blut compare` (removed in 0.5).
-    #[command(hide = true)]
-    Diff {
-        /// First job id (or unique prefix).
-        id1: String,
-        /// Second job id (or unique prefix).
-        id2: String,
-        /// Show identical keys too (default elides them).
-        #[arg(long)]
-        all: bool,
-        /// Emit the comparison as JSON (for scripts/agents).
-        #[arg(long)]
-        json: bool,
-    },
-    /// Compare the two newest runs of a recipe in one tenant.
-    ///
-    /// For two runs you name by job id, use `blut compare <jobA> <jobB>`. For
-    /// arms of an experiment, use `blut exp verdict`.
-    Compare {
-        name: String,
-        #[arg(long, default_value = "default")]
-        tenant: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Resolve `run://<recipe>/<run>` to its tenant-scoped lineage row.
-    Resolve {
-        uri: String,
-        #[arg(long, default_value = "default")]
-        tenant: String,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-/// The one stderr line `blut runs diff` prints before it runs `blut compare`.
-pub(super) fn runs_diff_deprecation_line() -> &'static str {
-    "warning: `blut runs diff` is deprecated and will be removed in 0.5; use `blut compare`"
+/// `blut compare [--by job|recipe|lineage] RUN [RUN]`: the one entry point
+/// for comparing runs. `runs` holds two job ids, or one recipe name with
+/// `--by recipe`.
+pub(super) fn run_compare_by(
+    by: CompareBy,
+    runs: &[String],
+    tenant: &str,
+    all: bool,
+    json: bool,
+) -> Result<()> {
+    match (by, runs) {
+        (CompareBy::Job, [a, b]) => run_compare(a, b, all, json),
+        (CompareBy::Lineage, [a, b]) => run_lineage_diff(a, b, json),
+        (CompareBy::Recipe, [recipe]) => compare_latest_runs(recipe, tenant, json),
+        (CompareBy::Recipe, _) => Err(CliExit::coded(
+            exit::ErrorCode::Usage,
+            "`blut compare --by recipe` takes one recipe name",
+            Some("blut compare --by recipe <RECIPE>".into()),
+            None,
+        )),
+        (_, _) => Err(CliExit::coded(
+            exit::ErrorCode::Usage,
+            "`blut compare` takes two job ids",
+            Some("blut compare <JOB_A> <JOB_B>".into()),
+            None,
+        )),
+    }
 }
 
 /// `blut compare <A> <B>`: two jobs side by side. The launch provenance (recipe
 /// and the args that differ, then each outcome), the final metrics with Δ
 /// (B − A) from the queryable metric store, and GPU saturation when both runs
-/// recorded it. Before 0.4 the provenance half was `blut runs diff`.
+/// recorded it.
 ///
 /// The metric store is a derived index: when it cannot be opened, the
 /// provenance still prints and the panel says why it is missing.
@@ -168,12 +154,10 @@ pub(super) fn run_compare(a: &str, b: &str, all: bool, json: bool) -> Result<()>
 }
 
 /// `blut results <job> [--json] [--metric M]` — one run's results from the
-/// metric store (ADR 0156 A3): best (peak) value + per-step trajectory of one
-/// metric + the produced output's sidecar path (and, when the run reports
-/// them, per-band `*prd` finals). Replaces grepping `BLUT_METRIC` out of raw
-/// logs and `ls -t`-hunting the run CSV. The metric store is a derived,
-/// rebuildable index (ADR 0156 §3) — an un-flushed/just-started job has no rows
-/// yet, so we say "no data yet" rather than erroring.
+/// metric store: best (peak) value + per-step trajectory of one metric, the
+/// run's other final metrics, and the produced output's sidecar path. The
+/// metric store is a derived, rebuildable index — an un-flushed/just-started
+/// job has no rows yet, so we say "no data yet" rather than erroring.
 ///
 /// The metric is `metric`, else the primary metric the job's recipe declares
 /// ([`crate::framework::Cookbook::primary_metric`]). The engine names none of
@@ -195,13 +179,13 @@ pub(super) fn run_results(
 
     // Direction: explicit --maximize/--minimize wins; then the direction a
     // cookbook declares for the metric; else the name heuristic (a
-    // loss/error-shaped name minimizes, anything else maximizes).
+    // loss/error-shaped name minimizes, anything else maximizes). A
+    // domain-specific metric declares its direction in its cookbook.
     let maximize = force_maximize
         .or_else(|| reg.metric_maximizes(metric))
         .unwrap_or_else(|| {
             let lower = metric.to_ascii_lowercase();
-            !(lower.contains("prd")
-                || lower.contains("loss")
+            !(lower.contains("loss")
                 || lower.contains("err")
                 || lower.contains("mae")
                 || lower.contains("rmse")
@@ -215,14 +199,10 @@ pub(super) fn run_results(
         .metric_series(&job_id, metric)
         .map_err(|e| anyhow!("{e}"))?;
     let finals = db.final_metrics(&job_id).map_err(|e| anyhow!("{e}"))?;
-    // per-band PRD: final metrics whose name carries a band prefix + "prd"
-    // (delta_prd / theta_prd / … — emitted by --detail-bands).
-    let per_band: Vec<(String, f64)> = finals
+    // The run's other final metrics, as one generic table.
+    let others: Vec<(String, f64)> = finals
         .iter()
-        .filter(|(k, _)| {
-            let kl = k.to_ascii_lowercase();
-            kl.contains("prd") && kl != "prd" && kl != metric.to_ascii_lowercase()
-        })
+        .filter(|(k, _)| k != metric)
         .cloned()
         .collect();
     let ckpt = db
@@ -237,7 +217,7 @@ pub(super) fn run_results(
             .iter()
             .map(|(s, v)| serde_json::json!({ "step": s, "value": v }))
             .collect();
-        let band_obj: serde_json::Map<String, serde_json::Value> = per_band
+        let finals_obj: serde_json::Map<String, serde_json::Value> = others
             .iter()
             .map(|(k, v)| (k.clone(), serde_json::json!(v)))
             .collect();
@@ -248,7 +228,7 @@ pub(super) fn run_results(
             "has_data": has_data,
             "best": best.map(|(step, value)| serde_json::json!({ "step": step, "value": value })),
             "trajectory": traj,
-            "per_band_prd": band_obj,
+            "final_metrics": finals_obj,
             "ckpt_path": ckpt,
         });
         emit_json(&out)?;
@@ -272,10 +252,11 @@ pub(super) fn run_results(
         // The final stage's artifact sidecar; `blut artifact inspect` reads it.
         println!("output sidecar {p}");
     }
-    if !per_band.is_empty() {
-        println!("\nper-band PRD (final):");
-        for (k, v) in &per_band {
-            println!("  {k:<16} {v:>8.3}");
+    if !others.is_empty() {
+        println!("\nother final metrics:");
+        let width = others.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+        for (k, v) in &others {
+            println!("  {k:<width$}  {v:>10.4}");
         }
     }
     if !series.is_empty() {
@@ -438,7 +419,7 @@ pub(super) fn run_dag(job: Option<String>, json: bool) -> Result<()> {
 /// the lineage index records), else a legacy single-trainer job's output name.
 /// The `jobs` column showed only that output name, which no plan launch has,
 /// so it read `-` for every job a recipe ran.
-fn job_recipe(job: &jobs::JobSummary) -> Option<String> {
+pub(super) fn job_recipe(job: &jobs::JobSummary) -> Option<String> {
     let dir = crate::paths::job_dir(&job.id).ok();
     dir.as_deref()
         .and_then(|dir| RecipeMarker::read_from(dir).ok().map(|marker| marker.name))
@@ -553,22 +534,6 @@ pub(super) fn run_jobs(id: Option<&str>, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run_runs_cmd(cmd: RunsCommand) -> Result<()> {
-    match cmd {
-        RunsCommand::Diff {
-            id1,
-            id2,
-            all,
-            json,
-        } => {
-            eprintln!("{}", runs_diff_deprecation_line());
-            run_compare(&id1, &id2, all, json)
-        }
-        RunsCommand::Compare { name, tenant, json } => compare_latest_runs(&name, &tenant, json),
-        RunsCommand::Resolve { uri, tenant, json } => resolve_run_uri(&uri, &tenant, json),
-    }
-}
-
 fn open_lineage_for(tenant: &str) -> Result<(crate::lineage_db::LineageDb, crate::tenant::Tenant)> {
     let db = crate::lineage_db::LineageDb::open().map_err(|e| anyhow!("{e}"))?;
     let tenant = crate::tenant::Tenant::parse(tenant)
@@ -576,7 +541,7 @@ fn open_lineage_for(tenant: &str) -> Result<(crate::lineage_db::LineageDb, crate
     Ok((db, tenant))
 }
 
-/// `blut runs compare <recipe>`: the two newest runs of a recipe in a tenant.
+/// `blut compare --by recipe <recipe>`: the two newest runs of a recipe in a tenant.
 pub(super) fn compare_latest_runs(name: &str, tenant: &str, json: bool) -> Result<()> {
     let (db, tenant) = open_lineage_for(tenant)?;
     let comparison = crate::experiment_registry::compare_latest(&db, name, &tenant)
@@ -619,7 +584,7 @@ pub(super) fn compare_latest_runs(name: &str, tenant: &str, json: bool) -> Resul
     Ok(())
 }
 
-/// `blut runs resolve <uri>`: `run://` (or the older `experiment://`) to the
+/// `blut lineage resolve <uri>`: `run://` (or the older `experiment://`) to the
 /// job id of its lineage row.
 pub(super) fn resolve_run_uri(uri: &str, tenant: &str, json: bool) -> Result<()> {
     let (db, tenant) = open_lineage_for(tenant)?;
@@ -656,7 +621,7 @@ pub(super) async fn run_cancel(id_query: &str, grace: Duration) -> Result<()> {
     Ok(())
 }
 
-/// What `blut log` says when it has nothing to print: no trainer progress and
+/// What `blut logs` says when it has nothing to print: no trainer progress and
 /// no stage output (`stage`: of the stage `--stage` named). A job whose
 /// stages run in-process records stage events only, and the log printed
 /// nothing at all with exit 0, as if the job had never run. The hint goes to
@@ -676,7 +641,7 @@ fn empty_log_hint(id: &str, stage: bool) -> Result<String> {
     })
 }
 
-/// The trainer progress of a job as `blut log` prints it: [`jobs::render_log`]
+/// The trainer progress of a job as `blut logs` prints it: [`jobs::render_log`]
 /// lines, each prefixed with the stage that forwarded it when more than one
 /// stage did (the trials of an HPO run, say), so interleaved progress stays
 /// attributable. `notes[i]`, when present, is appended to update `i`'s lines.
@@ -788,7 +753,7 @@ fn commit_attempt_paths(
     (progress, notes)
 }
 
-/// `blut log`: a job's trainer progress when it has some, else what its
+/// `blut logs`: a job's trainer progress when it has some, else what its
 /// stages wrote ([`stage_logs`]). `--stage` and `--follow` show the stage
 /// logs of any job.
 pub(super) async fn run_log(
@@ -897,7 +862,7 @@ mod progress_render_tests {
         );
     }
 
-    /// E2E follow-up: `blut log` showed the `.tmp-…` attempt directory a
+    /// E2E follow-up: `blut logs` showed the `.tmp-…` attempt directory a
     /// trainer saved into, which is renamed when the stage commits. A
     /// committed attempt's paths name the committed directory; a path still
     /// in an attempt directory says so.

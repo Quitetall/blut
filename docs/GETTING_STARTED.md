@@ -55,8 +55,8 @@ exits with the command's exit code. Then:
 
 ```bash
 blut jobs                      # every job, newest first
-blut log JOB                   # what the job's stages printed
-blut log JOB --stage 0 -f      # follow one stage's output
+blut logs JOB                   # what the job's stages printed
+blut logs JOB --stage 0 -f      # follow one stage's output
 ```
 
 Things worth adding as you need them:

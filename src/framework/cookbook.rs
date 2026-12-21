@@ -151,7 +151,7 @@ pub trait Cookbook: Send + Sync + 'static {
     /// Error-code catalogs this cookbook registers via
     /// [`crate::register_error_domain!`] (ADR 0072 A4). Default empty —
     /// most cookbooks don't need one, and none does yet (a later
-    /// cookbook-side workflow adds the first one); `blut errors list`
+    /// cookbook-side workflow adds the first one); `blut catalog errors`
     /// prints "no error domains registered" when the union across every
     /// registered cookbook is empty rather than assuming one exists.
     fn error_domains(&self) -> &'static [&'static ErrorDomainDef] {
@@ -699,7 +699,7 @@ impl Catalog {
     /// Every registered `ErrorDomain` catalog, unioned across every
     /// registered cookbook (ADR 0072 A4) — mirrors [`Catalog::all`]'s
     /// composition over `Cookbook::recipes`. Empty until a cookbook calls
-    /// [`crate::register_error_domain!`]; `blut errors list` handles that
+    /// [`crate::register_error_domain!`]; `blut catalog errors` handles that
     /// gracefully rather than assuming a catalog exists.
     pub fn all_error_domains(&self) -> impl Iterator<Item = &'static ErrorDomainDef> + '_ {
         self.cookbooks
@@ -1308,7 +1308,7 @@ pub enum KindFinding {
 }
 
 impl KindFinding {
-    /// Whether this is a note: reported, but `blut registry check` does not
+    /// Whether this is a note: reported, but `blut catalog check` does not
     /// fail on it.
     pub fn is_note(&self) -> bool {
         matches!(self, KindFinding::ForeignPrefix { .. })

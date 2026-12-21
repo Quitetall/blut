@@ -1,70 +1,62 @@
-BLUT — typed-DAG orchestrator for local ML training.
+Local-first job runner and ML experiment engine; any machine can join a cluster
 
 Usage: blut [OPTIONS] [COMMAND]
 
-Commands:
-  jobs         List training jobs (running + completed)
-  cancel       SIGTERM a running training job
-  log          Print a job's output: its trainer progress, or what its stages wrote to stdout and stderr
-  runs         Compare a recipe's two newest runs and resolve `run://<recipe>/<run>` handles. Two runs by job id: `blut compare`
-  lineage      Query the lineage index: per-job view, reproducibility trace, reindex
-  ledger       The append-only run ledger: list, promote, collect, verify
-  hpo          Hyperparameter optimization: adaptive search over a recipe
-  catalog      The cookbook catalog, read only: the stages and recipes the loaded cookbooks offer, with their arg schemas, which `blut-sdk` validates a plan against. Not `blut cookbook` (install cookbooks) or `blut dataset catalog` (datasets)
-  study        Multi-objective studies: run trials through the ordinary HPO path and report the Pareto front instead of a single winner
-  dag          Render a job's DAG: per-node status + edges
-  compare      Compare two runs by job id: launch provenance, outcomes, final metrics with deltas, GPU saturation
-  results      One run's results from the metric store: the best value and trajectory of one metric, and the output sidecar path
-  errors       Error-domain catalog + per-job failure breakdown
-  checks       Data-quality checks: report a run's guardrail breaches
-  connectors   Ecosystem connectors: list the registered connector stages + their typed I/O kinds, and validate the registry
-  partition    Declared, persistent partition key-space over a recipe + per-cell backfill (Dagster-class partitions)
-  artifact     Inspect materialized artifacts via their sidecars
-  schedule     Manage recipe schedules (systemd --user timers; no daemon)
-  dataset      Dataset lifecycle: ingest sources, pin/resolve immutable versions, and inspect the read-only catalog projection
-  policy       Inspect or modify the auto-trigger policy
-  recipe       Recipe catalog. List / show / run named recipes
-  plan         Plan-level operations: resume a partially-run job
-  model        Model registry: bind a name + alias to a checkpoint hash and move that binding under audit — `model://<name>@<alias>`. Same verbs as `plan`
-  exp          Champion/challenger experiments (docs/EXPERIMENTS.md). Lineage views of runs are under `runs` [alias: experiment]
-  cache        Inspect / prune the BLUT cache
-  footprint    Inspect / heal the resource-footprint calibration store
-  sensor       Named sensors: observe external state (GPU lock, auto-train policy gates) and report a typed READY/SKIP/WAIT outcome
-  sla          SLA rules: evaluate `max_runtime` / `deadline` / `freshness` over recorded runs and append breaches to `sla.jsonl`. A pure lineage read — never mutates a run
-  sensord      Trigger daemon: poll file/spool/cron events, evaluate SLA rules, and dispatch bound plans through broker admission (never bypassed). `--once` runs a single poll and exits (for smoke/CI)
-  tui          Open the terminal UI: jobs, logs, queue, experiments, node and runs. Press ? in it for every key
-  update       Report whether the installed binary is behind what is published, and optionally perform the upgrade. Asks `cargo info`, which already holds your registry configuration
-  doctor       Check this install and print the command that fixes each problem
-  config       Show where the config file (broker.toml) is, and what it holds
-  completions  Print a shell completion script on stdout
-  man          Write a man page for blut and each of its commands into a directory
-  run          Run a host command, or a command DAG file, as a plan
-  queue        The host queue: status, estimates, pools, admission rules and recovery
-  pause        Pause a job, or one node of it
-  unpause      Resume a paused job or node
-  help         Print this message or the help of the given subcommand(s)
+Daily:
+  run               Run a command or a command DAG file as a queued job
+  jobs              List jobs, running and finished
+  logs              Print a job's output, or follow it as it grows
+  cancel            Stop a running job: SIGTERM, then SIGKILL after a grace period
+  pause             Pause a job, or one node of it
+  resume            Resume a paused job, or one node of it
+  status            Show the queue, presence, this node, the cluster and running jobs
+  tui               Open the terminal UI: jobs, logs, queue, experiments, node and runs
+
+Work:
+  recipe            List, show, declare and run recipes
+  plan              Check, run, publish and resume plans
+  exp (experiment)  Run champion/challenger experiments and keep the run ledger
+  hpo               Search a recipe's hyperparameters
+  study             Search several objectives at once and report the Pareto front
+  cookbook          Install, list and update cookbooks from a manifest
+  catalog           Show what the loaded cookbooks offer: stages, recipes, errors, connectors
+
+Results:
+  compare           Compare two runs: arguments, outcomes and final metrics
+  results           Show one run's metrics, its failure, or its data-quality findings
+  dag               Show a job's graph: each node's state and its edges
+  lineage           Trace where a run's outputs came from, and resolve run handles
+  model             Name checkpoints and move their aliases, with an audit trail
+  artifact          List and inspect the artifacts a job produced
+  dataset           Register, pin, resolve and search datasets
+
+Queue:
+  queue             Show and manage this host's job queue
+  node              Show and calibrate this machine as a node
+  host              Set this host up for the queue, and track whether its owner is present
+
+Triggers:
+  schedule          Run recipes on timers, sensors, triggers and deadline rules
+
+Setup:
+  init              Set up blut on this machine: config, node speed and host plan
+  doctor            Check this install and print the command that fixes each problem
+  config            Show where the config file (broker.toml) is, and what it holds
+  completions       Print a shell completion script on stdout
+  man               Write a man page for blut and each of its commands into a directory
+  update            Check for a newer blut, and install it with `--yes`
+  cache             Show, prune and count the stage cache
+
+Run `blut <command> --help` for a command's options and examples.
 
 Options:
-  -h, --help     Print help (see more with '--help')
-  -V, --version  Print version
-
-Global options:
       --json          Print one JSON object on stdout, errors included
   -y, --yes           Apply without asking
   -q, --quiet         Print only errors and the result
   -v, --verbose       Also print debug notices on stderr (`RUST_LOG` overrides)
       --color <WHEN>  When to use color [default: auto] [possible values: auto, always, never]
-
-Commands by task:
-  Run work:               recipe, run, plan, queue, pause, unpause, cancel, schedule, policy, partition
-  Watch jobs:             jobs, log, dag, tui
-  Results:                results, compare, runs, lineage, ledger, artifact
-  Experiments and search: exp, hpo, study
-  Models, data and cache: model, dataset, catalog, cache, footprint
-  Checks and triggers:    checks, errors, sla, sensor, sensord, connectors
-  Maintenance:            doctor, config, completions, man, update
-
-Run `blut <command> --help` for a command's options.
+  -h, --help          Print help (see more with '--help')
+  -V, --version       Print version
 
 Exit codes:
   0    ok

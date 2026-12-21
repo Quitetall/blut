@@ -130,16 +130,16 @@ and placement.
   run at join.
 
 **P9. Joining is one command.**
-- `blut join <cluster>` sets up identity and keys, then advertises the node's
+- `blut cluster join <cluster>` sets up identity and keys, then advertises the node's
   capacity, profiles, current profile and speed. From then on the node serves
   as a mesh worker (ADR 0079).
-- `blut leave` and `blut cluster status` complete the set.
+- `blut cluster leave` and `blut cluster status` complete the set.
 - The submitter's queue class travels with the work, which closes the known
   0.3 gap "Queue class on the mesh". Under P4 the worker runs it at the less
   privileged of that class and its own, and never as `interactive`: a remote
   `interactive`, or any class above the worker's, is downgraded, not refused.
 - A node's advert goes only to peers its own registry trusts at `registered`
-  (the trust `blut join` gives a seed) or more, and to its own machine's
+  (the trust `blut cluster join` gives a seed) or more, and to its own machine's
   cluster client. Anyone else learns only its peer id and public keys.
 - A submitter records a stage a peer ran under the peer's node identity only
   when the advert is the authenticated peer's own, the identity is not the
@@ -167,7 +167,7 @@ and placement.
 | PT-PROOF | Evidence on this desktop: (1) a bake-off schedule that runs a frame-time probe under full CI load with the `present` profile, recording frame-time percentiles against an idle baseline; (2) utilisation near 100% under `away`; (3) the trace13 rerun under PT-ADM defaults. Results go in DISTRIBUTED_VALIDATION.md. | PT-CAP | 0.4 |
 | PT-GAME | Interactive triggers (P6): GameMode over D-Bus, fullscreen, named processes, foreign GPU use. Each selects a named profile, and switches back when it ends. | PT-CAP | 0.4 |
 | PT-EST | Per-node estimates (P8): history keyed by node, a calibration run at join, and `queue estimate` per node and profile. | none | 0.5 |
-| PT-JOIN | `blut join`, `blut leave`, `blut cluster status` (P9), over the existing mesh, with no hand-edited peer lists. | PT-EST | 0.5 |
+| PT-JOIN | `blut cluster join`, `blut cluster leave`, `blut cluster status` (P9), over the existing mesh, with no hand-edited peer lists. | PT-EST | 0.5 |
 | PT-PLACE | Cluster placement: pick the node with the earliest estimated finish under its current profile, weighted by data locality. The class travels with `ExecutionRequest`. Fair share across the cluster. | PT-JOIN | 0.5 |
 | PT-GPU | GPU release by checkpoint-and-exit (P7): a preemptible declaration, the signal, the requeue and the resume. Running it on a real GPU needs the owner's go. | PT-CAP | 0.5 |
 | PT-PROOF2 | Two-machine evidence: CI spread across the desktop and a second machine, each under its own profile, against the same CI on one machine. | PT-PLACE | 0.5 |

@@ -11,13 +11,13 @@ use super::*;
 
 #[derive(Subcommand, Debug)]
 pub(super) enum RecipeCommand {
-    /// List the recipe catalog.
+    /// List the recipes the loaded cookbooks offer.
     List {
-        /// Emit the catalog as JSON (for scripts/agents).
+        /// Print them as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Print one recipe's args JSON schema.
+    /// Show one recipe and the JSON schema of its arguments.
     Show {
         /// Recipe name (as listed by `recipe list`).
         name: String,
@@ -25,11 +25,11 @@ pub(super) enum RecipeCommand {
         #[arg(long)]
         json: bool,
     },
-    /// DECLARATIVE recipes (G/C3): compile a `.toml` recipe (a named chain
-    /// of stages-by-name + args) into a runtime-kind-checked plan and render
-    /// its DAG. With NO file, lists the declarative recipes discovered under
-    /// `~/.config/blut/recipes/*.toml` ($BLUT_USER_RECIPES_DIR). Resolves
-    /// stages from the registered cookbooks' `stages_erased()` registries.
+    /// Compile a recipe file into a checked plan and draw it; `--run` runs it.
+    ///
+    /// A recipe file is a `.toml` chain of stages by name, a `.star` script,
+    /// or a `.json` plan spec. With no file, lists the recipe files under
+    /// `~/.config/blut/recipes/` (`$BLUT_USER_RECIPES_DIR`).
     Declare {
         /// Path to a recipe file — `.toml` (linear chain), `.star` (Starlark
         /// script, evaluated by the `blut-dsl` helper binary), or `.json` (a
@@ -39,17 +39,16 @@ pub(super) enum RecipeCommand {
         /// recipes carry their own args; `--args` is rejected for those).
         #[arg(long, default_value = "{}")]
         args: String,
-        /// LAUNCH the recipe: after it compiles + kind-checks, execute it
-        /// end-to-end through the SAME admission-gated, cgroup-contained,
-        /// cache-honouring path as `recipe run`. Without `--run` (default) the
-        /// DAG is only rendered — nothing executes. Requires a `<file>`.
+        /// Run the recipe after it compiles, through the same admission,
+        /// containment and cache as `recipe run`. Without it, the graph is only
+        /// drawn. Requires a file.
         #[arg(long, default_value_t = false)]
         run: bool,
-        /// Promote this run's outputs to the global cache (only with `--run`).
+        /// Store this run's outputs in the shared cache (only with `--run`).
         #[arg(long, default_value_t = false, requires = "run")]
         shared_cache: bool,
-        /// Force-recompute on launch: bypass the stage cache READ so every stage
-        /// runs even with a warm entry (only with `--run`). Alias: `--force`.
+        /// Ignore cached outputs, so every stage runs (only with `--run`).
+        /// Alias: `--force`.
         #[arg(
             long = "no-cache",
             alias = "force",
@@ -57,17 +56,15 @@ pub(super) enum RecipeCommand {
             requires = "run"
         )]
         no_cache: bool,
-        /// Force all declared async-I/O lanes onto their synchronous Inline
-        /// fallback (execution-only; cache identity is unchanged; only with
-        /// `--run`).
+        /// Run every asynchronous input/output lane synchronously (only with
+        /// `--run`; cache keys do not change).
         #[arg(long, default_value_t = false, requires = "run")]
         sync_io: bool,
-        /// Tenant to resolve a `registry://plan@<name>` deploy URI against and,
-        /// with `--run`, to own the launched job.
-        // ADR 0085/0096.
+        /// Tenant to resolve a `registry://plan@NAME` alias against and, with
+        /// `--run`, to own the job.
         #[arg(long, default_value = "default")]
         tenant: String,
-        /// Experiment/campaign name for lineage grouping. Defaults to the recipe
+        /// Experiment name the run is grouped under. Defaults to the recipe
         /// (only with `--run`).
         #[arg(long, requires = "run")]
         experiment: Option<String>,
@@ -88,25 +85,24 @@ pub(super) enum RecipeCommand {
         #[arg(long, requires = "run")]
         json: bool,
     },
-    /// Execute a recipe, or a config-driven sweep over it.
+    /// Run a recipe, or a sweep over its config.
     Run {
         /// Recipe name.
         name: String,
         /// Args as inline JSON. Ignored in config mode (--config-dir).
         #[arg(long, default_value = "{}")]
         args: String,
-        /// Promote this run's outputs to the global cache for
-        /// future re-use. Default: per-job cache only.
+        /// Store this run's outputs in the shared cache for later runs.
+        /// Default: the job's own cache only.
         #[arg(long, default_value_t = false)]
         shared_cache: bool,
-        /// Force-recompute (S4): BYPASS the stage cache READ so every stage runs
-        /// even when a warm cached entry exists. The fresh result is STILL
-        /// written to the cache, so later runs hit again — this is the "force
-        /// recompute" A/B semantic, NOT a cache wipe. Alias: `--force`.
+        /// Ignore cached outputs, so every stage runs. The fresh results are
+        /// still cached, so later runs hit again: this recomputes, it does not
+        /// wipe the cache. Alias: `--force`.
         #[arg(long = "no-cache", alias = "force", default_value_t = false)]
         no_cache: bool,
-        /// Force all declared async-I/O lanes onto their synchronous Inline
-        /// fallback (execution-only; cache identity is unchanged).
+        /// Run every asynchronous input/output lane synchronously (cache keys
+        /// do not change).
         #[arg(long, default_value_t = false)]
         sync_io: bool,
         /// Hydra-style config dir (enables config mode). The composed config's
@@ -133,7 +129,6 @@ pub(super) enum RecipeCommand {
         /// running anything.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
-        // Distributed placement (#3).
         /// Where the stages run: `local` (default) runs broker-gated +
         /// cgroup-contained on THIS box (the memory-admission path); `slurm`/`ray`
         /// submit each train stage to a cluster via the configured launcher
@@ -153,18 +148,16 @@ pub(super) enum RecipeCommand {
         /// `BLUT_CLOUD_PICKUP_SECS` (default 300) fails the run.
         #[arg(long, default_value = "local")]
         launcher: String,
-        // ADR 0096.
-        /// Tenant (`project[/domain]`) whose namespace this run's
-        /// shared cache lives under (default `default` = the flat store). A
-        /// `clinical/*` or `restricted` tenant is a sealed clinical namespace.
+        /// Tenant (`project[/domain]`) whose namespace the run's shared cache
+        /// lives under (default `default`, the flat store). A restricted
+        /// tenant's namespace is sealed: its data never leaves this machine.
         #[arg(long, default_value = "default")]
         tenant: String,
-        /// Experiment/campaign name for lineage grouping. Defaults to the recipe.
+        /// Experiment name the run is grouped under. Defaults to the recipe.
         #[arg(long)]
         experiment: Option<String>,
         /// Why the run is launched, as the run ledger records it: `smoke`,
-        /// `probe` or `campaign`. A campaign is kept by `ledger gc`. Hidden
-        /// until the release (D8).
+        /// `probe` or `campaign`. `exp ledger gc` keeps a campaign.
         #[arg(
             long,
             hide = true,
@@ -178,6 +171,11 @@ pub(super) enum RecipeCommand {
         /// stdout. Not with `--dry-run`, a sweep or `--launcher k8s`.
         #[arg(long)]
         json: bool,
+    },
+    /// Declare a recipe's partitions and backfill them cell by cell.
+    Partition {
+        #[command(subcommand)]
+        cmd: super::PartitionCommand,
     },
 }
 
@@ -212,6 +210,7 @@ async fn run_recipe_cmd(
     cmd: RecipeCommand,
 ) -> Result<Option<String>> {
     match cmd {
+        RecipeCommand::Partition { cmd } => super::run_partition(reg, cmd).await?,
         RecipeCommand::List { json } => {
             // Sort by (category label, name) so the catalog reads
             // top-down like the BLUT Training Cockpit menu (DATA →

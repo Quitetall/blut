@@ -38,7 +38,7 @@
 //! time.
 //!
 //! Every command's output is copied to this process's own stdout and stderr
-//! as it arrives, as well as to the logs (`blut log JOB` reads them again);
+//! as it arrives, as well as to the logs (`blut logs JOB` reads them again);
 //! stdin stays closed. With `--json` both streams are copied to stderr, so
 //! stdout holds only the run result. This holds for a DAG file too.
 //! `--attach`, which turned the copy on before it was the default, is still

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! The `blut pause` / `blut unpause` cascade to nested launches (package
+//! The `blut pause` / `blut resume` cascade to nested launches (package
 //! SCH-FND-3, docs/HOST_SCHEDULING.md section S4-nest).
 //!
 //! A parent job holds a ledger lease; two jobs hold nested leases under it
@@ -10,9 +10,9 @@
 //! thaws and describes. Every command goes through `blut::cli::run_from`.
 //!
 //! - `blut pause PARENT` pauses each nested child with origin `cascade`, and
-//!   `blut unpause PARENT` resumes it; a child its own user paused first
+//!   `blut resume PARENT` resumes it; a child its own user paused first
 //!   keeps its own record and stays paused and frozen.
-//! - `blut pause PARENT --node 0` and `blut unpause PARENT --node 0` do not
+//! - `blut pause PARENT --node 0` and `blut resume PARENT --node 0` do not
 //!   cascade.
 //!
 //! Every case points every state directory, the broker config and the boot
@@ -323,7 +323,7 @@ fn a_cascade_pause_is_resumed_with_its_parent_and_a_users_own_pause_stays() {
     assert!(!sb.frozen("blut-f3-x-1-1"));
     assert_eq!(origin(&f.other), None);
 
-    blut(&["unpause", &f.parent]).expect("unpause parent");
+    blut(&["resume", &f.parent]).expect("unpause parent");
     assert_eq!(origin(&f.parent), None);
     assert_eq!(origin(&f.child), None);
     assert!(!sb.frozen("blut-f3-p-1-1"));
@@ -336,7 +336,7 @@ fn a_cascade_pause_is_resumed_with_its_parent_and_a_users_own_pause_stays() {
     assert!(sb.frozen("blut-f3-o-1-1"));
     assert!(!sb.frozen("blut-f3-x-1-1"));
 
-    blut(&["unpause", &f.own]).expect("unpause own");
+    blut(&["resume", &f.own]).expect("unpause own");
     assert_eq!(origin(&f.own), None);
     assert!(!sb.frozen("blut-f3-o-1-1"));
 }
@@ -353,7 +353,7 @@ fn node_pauses_do_not_cascade() {
         assert_eq!(origin(job), None, "{job}");
         assert!(!sb.frozen(unit), "{unit}");
     }
-    blut(&["unpause", &f.parent, "--node", "0"]).expect("unpause node");
+    blut(&["resume", &f.parent, "--node", "0"]).expect("unpause node");
     assert_eq!(origin(&f.parent), None);
 
     // A whole-job pause cascades; a node unpause resumes only that node.
@@ -362,7 +362,7 @@ fn node_pauses_do_not_cascade() {
         origin(&f.child),
         Some(PauseOrigin::cascade(f.parent.as_str()))
     );
-    blut(&["unpause", &f.parent, "--node", "0"]).expect("unpause node");
+    blut(&["resume", &f.parent, "--node", "0"]).expect("unpause node");
     assert_eq!(origin(&f.parent), None);
     assert_eq!(
         origin(&f.child),

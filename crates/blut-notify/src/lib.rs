@@ -94,7 +94,7 @@ pub fn deliver(
 // ── SLA breaches → notifications (ADR 0094) ─────────────────────────
 
 /// Build a notification envelope from an SLA breach. The breach `summary` is
-/// already PHI-free (redacted at the producer, `blut sla check`), so this is a
+/// already PHI-free (redacted at the producer, `blut schedule sla check`), so this is a
 /// pure field lift — a `restricted` breach carries no patient content into the
 /// envelope, only job id + seconds. An unparseable tenant string falls back to
 /// the default tenant (never a panic on operator data).

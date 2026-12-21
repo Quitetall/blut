@@ -635,7 +635,7 @@ impl FootprintStore {
         self.save()
     }
 
-    /// Sorted snapshot of `(flat_key, entry)` pairs for `blut footprint list`.
+    /// Sorted snapshot of `(flat_key, entry)` pairs for `blut queue footprint list`.
     pub fn entries_snapshot(&self) -> Vec<(String, FootprintEntry)> {
         let mut v: Vec<(String, FootprintEntry)> =
             self.entries.iter().map(|(k, e)| (k.clone(), *e)).collect();
@@ -661,7 +661,7 @@ impl FootprintStore {
     }
 
     /// Forget EVERY entry for a recipe (all `"<recipe>|*"` keys), then persist.
-    /// Returns the count removed. For `blut footprint forget --recipe <name>`
+    /// Returns the count removed. For `blut queue footprint forget --recipe <name>`
     /// after a change that invalidates the whole recipe's calibration.
     pub fn forget_recipe(&mut self, recipe: &str) -> std::io::Result<usize> {
         if recipe.is_empty() {

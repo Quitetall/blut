@@ -95,7 +95,7 @@ pub fn job_lineage(job_id: &str) -> Result<Vec<LineageNode>> {
 /// that fails and still has retries left emits `StageRetrying`, not
 /// `StageFailed` (executor.rs); only an exhausted-retries or non-retried
 /// failure reaches this stream, and it halts the plan — so the LAST
-/// `StageFailed` line in the file is the terminal one. `blut errors show`
+/// `StageFailed` line in the file is the terminal one. `blut results --errors`
 /// (ADR 0072 A4) is the sole consumer.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct JobFailure {
@@ -738,7 +738,7 @@ mod tests {
         assert_eq!(reused.unwrap().into_iter().collect::<Vec<_>>(), [0]);
     }
 
-    /// `blut errors show` on a job that failed and was then resumed to
+    /// `blut results --errors` on a job that failed and was then resumed to
     /// completion reported the first attempt's failure as the terminal one,
     /// next to `outcome : done`.
     #[test]
@@ -795,7 +795,7 @@ mod tests {
         assert_eq!(still_failed.failure.map(|f| f.node_idx), Some(1));
     }
 
-    /// `blut errors show` (ADR 0072 A4) reads exactly this: a terminal
+    /// `blut results --errors` (ADR 0072 A4) reads exactly this: a terminal
     /// `StageFailed` carrying a full `FailureSummary` must surface all 5
     /// breakdown fields (origin/course/recipe/stage/ingredient), and a
     /// preceding `StageRetrying` on the same node must NOT be mistaken
@@ -855,7 +855,7 @@ mod tests {
     /// A job that succeeded (or hasn't run yet) has no `StageFailed`
     /// event at all and every line parses cleanly — `job_failure` must
     /// return `failure: None, parse_errors: 0`, never panic or synthesize
-    /// a failure. `blut errors show` reads this as "no failure recorded".
+    /// a failure. `blut results --errors` reads this as "no failure recorded".
     #[test]
     fn job_failure_none_when_no_failed_event_recorded() {
         let _g = crate::TEST_ENV_LOCK
@@ -903,7 +903,7 @@ mod tests {
     /// `StageFailed` line. Before this fix, `job_failure` silently
     /// `continue`d past the unparseable line and returned `None` —
     /// indistinguishable from a job that actually succeeded. It must now
-    /// surface `parse_errors > 0` so `blut errors show` can tell the
+    /// surface `parse_errors > 0` so `blut results --errors` can tell the
     /// operator the record may be incomplete instead of flatly asserting
     /// "no failure recorded".
     #[test]

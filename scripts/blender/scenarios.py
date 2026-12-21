@@ -942,7 +942,7 @@ def check_pause(obs: dict) -> list:
         check("blut pause succeeds", obs["pause_exit"] == 0, obs["pause_msg"][-300:]),
         check("the paused job stops making progress", obs["frozen_still"]),
         check("other running jobs keep running", obs["others_progress"]),
-        check("blut unpause resumes it", obs["resumed"]),
+        check("blut resume resumes it", obs["resumed"]),
         check("everything finishes", obs["all_done"]),
     ] + ledger_checks(obs["ledger"])
 
@@ -973,7 +973,7 @@ def drive_pause(sb: Sandbox) -> dict:
     t2, o2 = tick(sb, "paused"), tick(sb, "other")
     obs["frozen_still"] = r.returncode == 0 and t2 == t1
     obs["others_progress"] = o2 > o1
-    u = sb.blut_run("unpause", job, timeout=120)
+    u = sb.blut_run("resume", job, timeout=120)
     obs["resumed"] = u.returncode == 0 and sb.wait_for(lambda: tick(sb, "paused") > t2, 10)
     sb.release("all")
     obs["all_done"] = sb.wait_exit(p, 60) == 0 and sb.wait_exit(o, 60) == 0
@@ -982,7 +982,7 @@ def drive_pause(sb: Sandbox) -> dict:
 
 
 scenario("pause", "host",
-         "blut pause freezes a running job under load and only that job; unpause thaws it; the "
+         "blut pause freezes a running job under load and only that job; resume thaws it; the "
          "ledger is clean after",
          check_pause, needs=("systemd-run", "systemctl"))(drive_pause)
 

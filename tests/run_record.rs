@@ -4,7 +4,7 @@
 //! the public CLI:
 //!
 //! - `recipe run`, `plan run`, `hpo run` and both kinds of `plan resume` write
-//!   exactly one `RunStarted` and one `RunEnded` per run, and `blut ledger
+//!   exactly one `RunStarted` and one `RunEnded` per run, and `blut exp ledger
 //!   verify` passes;
 //! - a resume is run `<job>~a<n>`, names the job as its parent, and its
 //!   processes see `BLUT_RUN_UID=<job>~a2` and `BLUT_JOB_ID=<job>`;
@@ -538,7 +538,7 @@ mod launches {
 
         /// `ledger verify` passes, and every line parses as 0.3 read it.
         async fn verify(&self) {
-            blut_with(registry(), &["ledger", "verify"])
+            blut_with(registry(), &["exp", "ledger", "verify"])
                 .await
                 .expect("ledger verify");
             let text = std::fs::read_to_string(self.ledger_path()).unwrap();
@@ -876,7 +876,9 @@ mod launches {
         let cand = fp(&jobs[2]);
         blut_with(
             registry(),
-            &["ledger", "compare", "E1", &base, &cand, "--metric", "acc"],
+            &[
+                "exp", "ledger", "compare", "E1", &base, &cand, "--metric", "acc",
+            ],
         )
         .await
         .unwrap();

@@ -136,7 +136,7 @@ their commit):
 | Temp directories left by test runs | `94524a7` | The lineage, stage-context, run-ledger, executor-partition and p2p-CLI test helpers and one bench hold their guards. Their tests leave 0 entries in a fresh `TMPDIR`; the old lineage helper alone left 12. Whole-suite counts below |
 | 17. TPE suggested a uniform dim's exclusive bound | `0e0d934` | TPE and multivariate TPE keep suggestions in `[low, high)` |
 | 18. `blut-notify` jobs dir ignored `$XDG_DATA_HOME` | `17c48ea` | Follows `blut::paths::jobs_dir`; the SLA log honours `$BLUT_SLA_PATH` |
-| `blut log` showed `.tmp-…` attempt paths | `bea69a0` | A committed attempt's `saved` / `done` paths are shown under `stages/<idx>-<stage>`; a path still in an attempt directory is marked |
+| `blut logs` showed `.tmp-…` attempt paths | `bea69a0` | A committed attempt's `saved` / `done` paths are shown under `stages/<idx>-<stage>`; a path still in an attempt directory is marked |
 | `recipe run --dry-run` said 2.0G for a 256 MiB envelope | `dad25e4` | 2.0G was the legacy whole-GiB estimate with the floor applied to every plan, not what a launch bills; the dry run now reports the launch's footprint and its basis (declared envelope or compatibility floor) |
 | 13. Empty Starlark plan exited 0 | `10bcbe2` | `blut-dsl` refuses a `build(args)` that adds no stage; the engine already refused an empty PlanSpec at compile (now pinned by a test) |
 | 12. `blut-notify` summaries | `d634b51` | Summaries name the event kind, the stage and the error (200 characters); the error is withheld for restricted data on every sink |

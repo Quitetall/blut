@@ -31,10 +31,6 @@ pub(crate) const CONFIG_PRECEDENCE: &str = "The file: $BLUT_BROKER_CONFIG, else 
 #[derive(clap::Subcommand, Debug)]
 pub(crate) enum ConfigCommand {
     /// Print where the config file is, and which setting chose it.
-    ///
-    /// Examples:
-    ///   blut config path
-    ///   blut config path --json
     Path {
         /// Print JSON (schema `blut.config-path/v1`).
         #[arg(long)]
@@ -43,10 +39,6 @@ pub(crate) enum ConfigCommand {
     /// Print the config file, and whether it parses.
     ///
     /// Exits 1 when the file does not parse.
-    ///
-    /// Examples:
-    ///   blut config show
-    ///   blut config show --json
     Show {
         /// Print JSON (schema `blut.config/v1`).
         #[arg(long)]
@@ -66,7 +58,7 @@ pub(crate) fn completions(shell: clap_complete::Shell) -> anyhow::Result<()> {
 /// into `dir`, creating it. Prints each file written, unless `quiet`.
 pub(crate) fn man(dir: &Path, quiet: bool) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    let written = write_man_pages(&Cli::command(), dir)?;
+    let written = write_man_pages(&super::command(), dir)?;
     if !quiet {
         for path in &written {
             println!("{}", path.display());

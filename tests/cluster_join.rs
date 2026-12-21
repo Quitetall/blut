@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `blut join`, `blut cluster status`, `blut leave` on loopback with two
+//! `blut cluster join`, `blut cluster status`, `blut cluster leave` on loopback with two
 //! scratch nodes (PARTICIPATION.md P9).
 //!
 //! Node A is the seed: a plain `blut p2p node`. Node B joins it, runs `blut
@@ -203,6 +203,7 @@ fn a_node_joins_lists_and_leaves_a_cluster_on_loopback() {
     let b_port = free_port();
     let b_listen = format!("127.0.0.1:{b_port}");
     let joined = b.ok(&[
+        "cluster",
         "join",
         &token,
         "--listen",
@@ -256,8 +257,11 @@ fn a_node_joins_lists_and_leaves_a_cluster_on_loopback() {
 
     // A second cluster while a member, and this machine's own key: refused.
     let other = format!("127.0.0.1:1@{}", "11".repeat(32));
-    let (ok, _, err) = b.run(&["join", &other]);
-    assert!(!ok && err.contains("run `blut leave` first"), "{err}");
+    let (ok, _, err) = b.run(&["cluster", "join", &other]);
+    assert!(
+        !ok && err.contains("run `blut cluster leave` first"),
+        "{err}"
+    );
 
     // B serves the cluster; status lists both nodes.
     let worker = b.spawn(
@@ -327,13 +331,13 @@ fn a_node_joins_lists_and_leaves_a_cluster_on_loopback() {
         "{text}"
     );
     assert!(
-        text.contains(&format!("join another machine: blut join {token}")),
+        text.contains(&format!("join another machine: blut cluster join {token}")),
         "{text}"
     );
     drop(worker);
 
     // B leaves: membership, the seed it added and the client key go.
-    let left = b.ok(&["leave"]);
+    let left = b.ok(&["cluster", "leave"]);
     assert!(left.contains("left the cluster of"), "{left}");
     assert!(!b.data().join("p2p/cluster.json").exists());
     assert!(!b.data().join("p2p/cluster-client.key").exists());
@@ -349,13 +353,13 @@ fn a_node_joins_lists_and_leaves_a_cluster_on_loopback() {
     let (ok, _, err) = b.run(&["cluster", "status"]);
     assert!(!ok && err.contains("not in a cluster"), "{err}");
     assert!(
-        b.ok(&["leave"]).contains("not in a cluster"),
+        b.ok(&["cluster", "leave"]).contains("not in a cluster"),
         "leave is idempotent"
     );
 
     // A machine cannot join through its own key.
     let a_self = format!("127.0.0.1:{a_port}@{a_pubkey}");
-    let (ok, _, err) = a.run(&["join", &a_self]);
+    let (ok, _, err) = a.run(&["cluster", "join", &a_self]);
     assert!(!ok && err.contains("this machine's own key"), "{err}");
     drop(seed);
 }

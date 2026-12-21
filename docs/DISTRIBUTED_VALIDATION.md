@@ -263,15 +263,15 @@ cluster:
 blut p2p keys show
 
 # on the machine that joins
-blut join 192.0.2.10:9320@<that pubkey line>
-blut p2p node --cluster          # or `blut join … --run`, or the printed user unit
+blut cluster join 192.0.2.10:9320@<that pubkey line>
+blut p2p node --cluster          # or `blut cluster join … --run`, or the printed user unit
 
 # on any member
 blut cluster status              # every node: profile, speed, load
-blut leave                       # undo the join
+blut cluster leave                       # undo the join
 ```
 
-`blut join` creates the identity if needed, pins the seed's key, gives it
+`blut cluster join` creates the identity if needed, pins the seed's key, gives it
 `registered` trust, calibrates this node's speed if it has none, and records
 the membership in `<data_dir>/p2p/cluster.json`. It prints a systemd user unit
 for the worker but installs nothing. Checked on loopback with two scratch

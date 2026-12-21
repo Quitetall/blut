@@ -5,8 +5,7 @@
 //! - `blut compare <A> <B>` is the one comparison of two runs by job id: the
 //!   provenance diff that was `blut runs diff`, then the final metrics with
 //!   deltas, then GPU saturation.
-//! - `blut runs diff` is a hidden alias: one deprecation line on stderr, then
-//!   the same stdout and exit code as `blut compare`.
+//! - `blut runs diff` is refused with exit 2, naming `blut compare`.
 //! - `blut results` and `blut hpo run` name no metric of their own: the metric
 //!   is `--metric`, else the recipe's declared primary metric
 //!   (`Cookbook::primary_metric`), and its direction comes from the cookbook's
@@ -28,8 +27,6 @@ const CHILD_ARGS_ENV: &str = "BLUT_POL_COMPARE_TEST_CLI_ARGS";
 const CHILD_COOKBOOK_ENV: &str = "BLUT_POL_COMPARE_TEST_COOKBOOK";
 const BEGIN: &str = "POL-COMPARE-CLI-BEGIN";
 const END: &str = "POL-COMPARE-CLI-END";
-const DEPRECATION: &str =
-    "warning: `blut runs diff` is deprecated and will be removed in 0.5; use `blut compare`";
 
 /// A cookbook that declares `demo`'s primary metric as `wer`, lower is
 /// better. The name heuristic would call `wer` higher-is-better, so a result
@@ -236,35 +233,29 @@ fn compare_json_keeps_the_runs_diff_fields_and_adds_metrics() {
 }
 
 #[test]
-fn runs_diff_is_a_deprecated_alias_of_compare() {
+fn runs_diff_is_refused_naming_compare() {
     let sb = sandbox();
     for extra in [&[][..], &["--json"][..], &["--all"][..]] {
-        let mut new = vec!["blut", "compare", "job-a", "job-b"];
-        new.extend_from_slice(extra);
         let mut old = vec!["blut", "runs", "diff", "job-a", "job-b"];
         old.extend_from_slice(extra);
-        let (new_code, new_out, new_err) = cli(sb.path(), &new);
-        let (old_code, old_out, old_err) = cli(sb.path(), &old);
-        assert_eq!(new_code, 0, "{new_err}");
-        assert_eq!(old_code, new_code, "{extra:?}: {old_err}");
-        assert_eq!(old_out, new_out, "{extra:?}");
-        assert!(deprecation_lines(&new_err).is_empty(), "{new_err}");
-        assert_eq!(deprecation_lines(&old_err), vec![DEPRECATION], "{extra:?}");
+        let (code, _, err) = cli(sb.path(), &old);
+        assert_eq!(code, 2, "{extra:?}: {err}");
+        assert!(
+            err.contains("`blut runs diff` is now `blut compare`"),
+            "{extra:?}: {err}"
+        );
     }
-    // A job that does not exist fails the same way through both spellings.
-    let (new_code, _, _) = cli(sb.path(), &["blut", "compare", "job-a", "nosuch"]);
-    let (old_code, _, _) = cli(sb.path(), &["blut", "runs", "diff", "job-a", "nosuch"]);
-    assert_ne!(new_code, 0);
-    assert_eq!(old_code, new_code);
 }
 
 #[test]
-fn runs_help_hides_diff() {
+fn compare_by_lineage_and_recipe_take_their_own_arity() {
     let sb = sandbox();
-    let (code, out, _) = cli(sb.path(), &["blut", "runs", "--help"]);
-    assert_eq!(code, 0);
-    assert!(!out.contains("diff"), "{out}");
-    assert!(out.contains("`blut compare`"), "{out}");
+    let (code, _, err) = cli(sb.path(), &["blut", "compare", "--by", "recipe", "a", "b"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("takes one recipe name"), "{err}");
+    let (code, _, err) = cli(sb.path(), &["blut", "compare", "job-a"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("takes two job ids"), "{err}");
 }
 
 #[test]

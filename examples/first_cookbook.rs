@@ -112,7 +112,7 @@ impl Stage for Increment {
     // sizes it, and the engine AUTO-TUNES any dimension you declare a cost
     // term for — you enumerate the coefficients and ceilings, the engine owns
     // the search. The calibration dimensions key the measured-peak store
-    // (`blut footprint list`): a launch resolves this estimate against a
+    // (`blut queue footprint list`): a launch resolves this estimate against a
     // measured peak recorded under the same key, with an OOM-aware self-heal.
     // The engine reads that store but does not fill it for you: a cookbook
     // runner that measures its child's peak records it

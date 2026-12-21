@@ -100,7 +100,7 @@ fn refused(errors: ArmErrors) -> anyhow::Error {
 pub(crate) struct Target {
     /// The experiment.
     exp: String,
-    /// Its spec directory. Default: found as docs/EXPERIMENTS.md §4 says.
+    /// Its spec directory. Default: found as docs/EXPERIMENTS.md describes.
     #[arg(long)]
     dir: Option<PathBuf>,
     /// The owning tenant.

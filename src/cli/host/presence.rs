@@ -306,7 +306,7 @@ fn describe_caps(caps: &CapacityConfig) -> Vec<String> {
     parts
 }
 
-fn describe_profile(profile: &PresenceProfile) -> String {
+pub(crate) fn describe_profile(profile: &PresenceProfile) -> String {
     if profile.classes.is_empty() {
         return "caps nothing".to_string();
     }

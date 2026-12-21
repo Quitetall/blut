@@ -80,7 +80,7 @@ pub enum DeclarativeError {
     NoStages { recipe: String },
     #[error(
         "declarative recipe '{recipe}': stage '{stage}' is not in any registered \
-         cookbook (see `blut registry export`)"
+         cookbook (see `blut catalog export`)"
     )]
     UnknownStage { recipe: String, stage: String },
     /// A plan-build failure (the runtime kind-chain check).

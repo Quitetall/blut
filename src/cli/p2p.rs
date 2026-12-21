@@ -15,13 +15,15 @@ use super::*;
 // Parsed once per process; `Node` carries every mesh flag.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum P2pCommand {
-    /// Identity key management (Ed25519 + X25519).
+    /// Create and show this machine's peer identity key.
     Keys {
         #[command(subcommand)]
         cmd: P2pKeysCommand,
     },
-    /// Run as a COORDINATOR: bind a QUIC server, accept peers, hold the
-    /// registry. Peers connect to this address. Runs until Ctrl-C.
+    /// Run a coordinator that accepts worker peers, until Ctrl-C.
+    ///
+    /// Binds a QUIC server and holds the peer registry; workers connect to
+    /// this address. `p2p node` does both roles in one process.
     Serve {
         /// Listen address (host:port). 0.0.0.0:9320 by default.
         #[arg(long, default_value = "0.0.0.0:9320")]
@@ -29,35 +31,31 @@ pub(super) enum P2pCommand {
         /// Identity key file (defaults to the standard p2p key path).
         #[arg(long)]
         key: Option<std::path::PathBuf>,
-        // ADR 0067 · T2.3.
-        /// Turnkey smoke test: instead of the long-running
-        /// coordinator, accept ONE worker and dispatch this built-in stage to it
-        /// over the full data plane (bundle → blob → remote run → verify), print
-        /// the verified output, then exit. Use `p2p-echo` for connectivity.
+        /// Smoke test: accept one worker, send it this built-in stage over the
+        /// full data path, print the verified output and exit. Use `p2p-echo`
+        /// for connectivity.
         #[arg(long)]
         smoke_stage: Option<String>,
         /// Text payload for `--smoke-stage` (default: "hello p2p world").
         #[arg(long)]
         smoke_input: Option<String>,
     },
-    /// Run as a worker PEER: connect to a coordinator and execute dispatched
-    /// stages until the connection closes.
+    /// Run a worker that runs a coordinator's stages until it disconnects.
     Connect {
         /// Coordinator address (host:port).
         coordinator: String,
-        /// The coordinator's public key (hex, 64 bytes = Ed25519 ‖ X25519) —
-        /// required to verify dispatched tasks + seal results. Get it from
-        /// `blut p2p keys show` on the coordinator.
+        /// The coordinator's public key (the `pubkey` line, hex), which
+        /// verifies its tasks and seals the results. `blut p2p keys show` on
+        /// the coordinator prints it.
         #[arg(long)]
         coordinator_pubkey: String,
         /// Identity key file (defaults to the standard p2p key path).
         #[arg(long)]
         key: Option<std::path::PathBuf>,
     },
-    // ADR 0079.
-    /// Run a symmetric MESH NODE: one process that is a QUIC server,
-    /// a worker, and an optional scheduler at once. Supersedes the role-locked
-    /// `serve` (coordinator) / `connect` (worker) split. Runs until Ctrl-C.
+    /// Run a mesh node: server, worker and scheduler in one, until Ctrl-C.
+    ///
+    /// Replaces the separate `serve` (coordinator) and `connect` (worker).
     Node {
         /// Listen address (host:port). 0.0.0.0:9320 by default.
         #[arg(long, default_value = "0.0.0.0:9320")]
@@ -71,8 +69,8 @@ pub(super) enum P2pCommand {
         /// Don't dispatch tasks to peers (a worker-only node, e.g. a k8s pool).
         #[arg(long, default_value_t = false)]
         no_scheduler: bool,
-        /// Accept legacy peers that present no client cert (the A1 escape hatch,
-        /// one transition release).
+        /// Accept older peers that present no client certificate (for one
+        /// transition release).
         #[arg(long, default_value_t = false)]
         allow_legacy_peers: bool,
         /// Run REAL dispatched stages (not just the smoke echo): the pubkey (hex,
@@ -152,13 +150,13 @@ pub(super) enum P2pCommand {
         /// fetch, in seconds.
         #[arg(long, default_value_t = 600)]
         timeout_secs: u64,
-        /// Serve the cluster this machine joined with `blut join`: dial its
-        /// seed and run the stages it submits (its key is the default
-        /// `--coordinator-pubkey`). Hidden until the 0.4 release.
-        #[arg(long, hide = true, default_value_t = false)]
+        /// Serve the cluster this machine joined with `blut cluster join`: dial
+        /// its seed and run the stages it submits (its key is the default
+        /// `--coordinator-pubkey`).
+        #[arg(long, default_value_t = false)]
         cluster: bool,
     },
-    /// Peer registry: list / set-trust / remove.
+    /// List, trust and remove known peers.
     Peers {
         #[command(subcommand)]
         cmd: P2pPeersCommand,
@@ -168,16 +166,18 @@ pub(super) enum P2pCommand {
 #[cfg(feature = "p2p")]
 #[derive(Subcommand, Debug)]
 pub(super) enum P2pKeysCommand {
-    /// Generate a fresh identity keypair (refuses to overwrite an existing one).
+    /// Create an identity key pair; an existing one is kept unless `--force`.
     Generate {
+        /// Key file (defaults to the standard peer key path).
         #[arg(long)]
         key: Option<std::path::PathBuf>,
         /// Overwrite an existing key file.
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Print this node's public key (hex) + PeerId. Share the pubkey with peers.
+    /// Print this machine's public key and peer id, to share with peers.
     Show {
+        /// Key file (defaults to the standard peer key path).
         #[arg(long)]
         key: Option<std::path::PathBuf>,
     },
@@ -186,12 +186,13 @@ pub(super) enum P2pKeysCommand {
 #[cfg(feature = "p2p")]
 #[derive(Subcommand, Debug)]
 pub(super) enum P2pPeersCommand {
-    /// List known peers (id, trust, reputation, capabilities).
+    /// List known peers: id, trust, reputation and capabilities.
     List {
+        /// Print them as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Set a peer's trust level (anonymous | registered | trusted).
+    /// Set a peer's trust: anonymous, registered or trusted.
     Trust {
         /// Peer id (hex, or unique prefix), or the peer's whole `pubkey` line
         /// from `blut p2p keys show` (128 hex), which also adds a peer this
@@ -537,7 +538,7 @@ fn unbind(pid: &crate::p2p::peer::PeerId) {
     }
 }
 
-/// `p2p node --cluster`: add the seed `blut join` recorded to `seeds`, and
+/// `p2p node --cluster`: add the seed `blut cluster join` recorded to `seeds`, and
 /// accept stages from it unless `--coordinator-pubkey` names a submitter.
 #[cfg(feature = "p2p")]
 fn with_membership(
@@ -547,7 +548,9 @@ fn with_membership(
     let membership = crate::p2p::cluster::read_membership(&paths::data_dir()?)
         .map_err(|e| anyhow!("{e}"))?
         .ok_or_else(|| {
-            anyhow!("--cluster: this machine is not in a cluster (run `blut join ADDR@PUBKEY`)")
+            anyhow!(
+                "--cluster: this machine is not in a cluster (run `blut cluster join ADDR@PUBKEY`)"
+            )
         })?;
     if !seeds.contains(&membership.seed) {
         seeds.push(membership.seed.clone());

@@ -131,7 +131,7 @@ pub trait AdvertSource: Send + Sync {
 }
 
 /// The registry trust a peer needs for this node's full advert: the trust
-/// `blut join` gives a cluster's seed ([`crate::p2p::cluster::SEED_TRUST`]),
+/// `blut cluster join` gives a cluster's seed ([`crate::p2p::cluster::SEED_TRUST`]),
 /// the first level an operator grants on purpose. A connecting peer is
 /// registered `Anonymous` by the handshake alone, so `Anonymous` means only
 /// "connected".
@@ -624,7 +624,7 @@ impl MeshNode {
     /// ([`AdvertSource::is_local_client`]). Anyone else gets
     /// [`NodeAdvert::withheld`](crate::p2p::cluster::NodeAdvert::withheld):
     /// this node's peer id and public keys, which the asker pinned to dial it
-    /// and which `blut join` needs, and nothing about its host, capacity,
+    /// and which `blut cluster join` needs, and nothing about its host, capacity,
     /// profile, load or peers.
     async fn advert_for(&self, asker: &PeerId) -> Result<crate::p2p::cluster::NodeAdvert, String> {
         let source = self
@@ -2304,7 +2304,7 @@ mod tests {
         );
     }
 
-    /// A peer the registry trusts at `registered` (what `blut join` gives a
+    /// A peer the registry trusts at `registered` (what `blut cluster join` gives a
     /// cluster's seed) or more gets the full advert, with S's other peers;
     /// lowered back to `anonymous`, it gets nothing again.
     #[tokio::test]

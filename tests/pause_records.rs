@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! `blut pause`, `blut unpause` and their records (#142, P142-pause), through
+//! `blut pause`, `blut resume` and their records (#142, P142-pause), through
 //! the public CLI with a `systemctl` shim ($BLUT_SYSTEMCTL,
 //! tests/fixtures/pause/systemctl-shim.sh): the records, which units are
 //! frozen and thawed, the thaw before `blut cancel` stops a paused job, the
@@ -214,7 +214,7 @@ async fn unpause_thaws_and_clears() {
     let sandbox = Sandbox::new();
     let job = sandbox.running_job();
     blut(&["pause", &job]).await.expect("pause");
-    blut(&["unpause", &job]).await.expect("unpause");
+    blut(&["resume", &job]).await.expect("unpause");
     assert!(blut::pause::paused_nodes(&job).unwrap().is_empty());
     assert!(
         !sandbox
@@ -230,7 +230,7 @@ async fn unpause_thaws_and_clears() {
         assert!(froze < thawed, "{calls:#?}");
         assert!(!sandbox.shim(&format!("frozen/{unit}.service")).exists());
     }
-    let err = blut(&["unpause", &job])
+    let err = blut(&["resume", &job])
         .await
         .expect_err("nothing left to unpause");
     assert!(err.to_string().contains("is not paused"), "{err:#}");
@@ -241,7 +241,7 @@ async fn unpause_node_leaves_the_other_nodes_paused() {
     let sandbox = Sandbox::new();
     let job = sandbox.running_job();
     blut(&["pause", &job]).await.expect("pause");
-    blut(&["unpause", &job, "--node", "0"])
+    blut(&["resume", &job, "--node", "0"])
         .await
         .expect("unpause node 0");
     assert_eq!(blut::pause::paused_nodes(&job).unwrap(), vec![1]);
@@ -325,7 +325,7 @@ async fn paused_nodes_drive_the_paused_job_state() {
     // `blut jobs --json` prints these rows.
     assert_eq!(serde_json::to_value(&summary).unwrap()["state"], "paused");
     blut(&["jobs", "--json"]).await.expect("blut jobs --json");
-    blut(&["unpause", &job]).await.expect("unpause");
+    blut(&["resume", &job]).await.expect("unpause");
     assert_eq!(job_state(&job), JobState::Running);
 }
 
@@ -340,7 +340,7 @@ async fn plan_resume_of_a_paused_live_job_says_unpause() {
         .await
         .expect_err("a paused live job is not resumed");
     assert!(
-        format!("{err:#}").contains(&format!("job {job} is paused; run blut unpause {job}")),
+        format!("{err:#}").contains(&format!("job {job} is paused; run blut resume {job}")),
         "{err:#}"
     );
 }
@@ -359,7 +359,7 @@ async fn pause_and_unpause_need_no_identity() {
     }
     let paused = blut(&["pause", &job]).await;
     let record = blut::pause::read_pause(&job, 0);
-    let unpaused = blut(&["unpause", &job]).await;
+    let unpaused = blut(&["resume", &job]).await;
     for (key, value) in saved {
         if let Some(value) = value {
             // SAFETY: as above.

@@ -44,7 +44,7 @@ Two words from older releases are still public types, and nothing else:
 
 | Term | Definition | Where |
 |---|---|---|
-| **Job** | One launch: a `blut run`, `recipe run` or `plan run`, with its own id and directory of state, logs and outputs. A job runs one plan. | `<jobs dir>/<job id>/`; `blut jobs`, `blut log`, `blut cancel`, `blut pause` |
+| **Job** | One launch: a `blut run`, `recipe run` or `plan run`, with its own id and directory of state, logs and outputs. A job runs one plan. | `<jobs dir>/<job id>/`; `blut jobs`, `blut logs`, `blut cancel`, `blut pause` |
 | **Run** | A training or evaluation run as a record: what ran, with which config and code, and how it ended. A recipe, plan or trial job writes one to the run ledger; a bare `blut run` writes none. `run://<recipe>/<run>` names one in the lineage index (`experiment://` before 0.4). | `run_ledger` (`run-ledger.jsonl`); `blut runs`, `blut ledger`, `blut compare` |
 | **Pool** | A named set of slots in `broker.toml` (`[pools.<name>] slots = N`). A node that names a pool waits for a free slot. Use one for anything scarcer than CPU and RAM: a licence, a build lock, a device. | `--pool NAME`, `--needs pool=NAME`; `blut queue pools` |
 | **Class** | How urgent a launch is to the host queue: `interactive`, `ci` or `batch`. It sets the order in which waiting nodes are admitted and, with `[queue.slices]` and `[queue.class.<class>]`, the systemd slice and unit settings a node runs under. Default: `interactive` at a terminal, else `batch`. | `--class`; `[queue]` in `broker.toml`; docs/GENERAL_RUNNER.md, docs/HOST_SCHEDULING.md |

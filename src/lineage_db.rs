@@ -1396,7 +1396,7 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("get_run {job_id}: {e}")))
     }
 
-    /// All recorded runs (newest started first). Used by `blut sla check` (ADR
+    /// All recorded runs (newest started first). Used by `blut schedule sla check` (ADR
     /// 0094) to evaluate SLA rules over every run's timing — a pure read.
     pub fn all_runs(&self) -> Result<Vec<RunRow>> {
         let mut stmt = self
@@ -2664,7 +2664,7 @@ mod tests {
         assert_eq!(db.code_freshness(legacy).unwrap(), CodeFreshness::Unknown);
     }
 
-    /// `blut sla check` evaluated "0 run(s)" forever: no run row ever carried
+    /// `blut schedule sla check` evaluated "0 run(s)" forever: no run row ever carried
     /// a start time, so every run was skipped. A finished run that exceeded a
     /// `max_runtime_secs` bound must now breach.
     #[test]
