@@ -313,7 +313,7 @@ fn installed_origin() -> Result<(Origin, Vec<String>)> {
     Ok((origin, flags))
 }
 
-/// `blut update` — report, and on `--yes` perform, an upgrade of the binary
+/// `blut update` — report, and on `--yes` (or a yes at the prompt) perform, an upgrade of the binary
 /// cargo's install ledger records (not necessarily the one running). Exit
 /// status 0 means a verdict was reached, "behind" included; non-zero means no
 /// verdict could be reached or the upgrade failed.
@@ -354,7 +354,20 @@ pub(super) fn run_update(check_only: bool, assume_yes: bool) -> Result<()> {
                 Verdict::Behind { latest } => {
                     let argv = upgrade_argv(pkg, &latest, &flags);
                     println!("{pkg} {version} is installed; {latest} is published.");
-                    if check_only || !assume_yes {
+                    use super::shared::{self, Confirm};
+                    let apply = !check_only
+                        && match shared::confirm(
+                            assume_yes,
+                            shared::current().json,
+                            shared::interactive(),
+                        ) {
+                            Confirm::Apply => true,
+                            Confirm::Ask => {
+                                shared::ask(&format!("Run `{}` now?", shell_join(&argv)))?
+                            }
+                            Confirm::PlanOnly => false,
+                        };
+                    if !apply {
                         println!("Update with:\n  {}", shell_join(&argv));
                         if !check_only {
                             println!("Or re-run with --yes to do it now.");
@@ -498,21 +511,16 @@ mod update_tests {
         // `Update` sits before the `external_subcommand` catch-all, which would
         // otherwise try to exec a `blut-update` binary from PATH.
         let cli = Cli::try_parse_from(["blut", "update", "--check"]).expect("update parses");
-        assert!(matches!(
-            cli.command,
-            Some(Command::Update {
-                check: true,
-                yes: false
-            })
-        ));
+        assert!(matches!(cli.command, Some(Command::Update { check: true })));
         let cli = Cli::try_parse_from(["blut", "update", "--yes"]).expect("update --yes parses");
         assert!(matches!(
             cli.command,
-            Some(Command::Update {
-                check: false,
-                yes: true
-            })
+            Some(Command::Update { check: false })
         ));
+        assert!(cli.shared.yes, "the shared --yes");
+        let cli = Cli::try_parse_from(["blut", "update", "-y"]).expect("update -y parses");
+        assert!(cli.shared.yes);
+        assert!(Cli::try_parse_from(["blut", "update", "--check", "--yes"]).is_err());
     }
 
     #[test]

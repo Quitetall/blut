@@ -7,7 +7,6 @@ Arguments:
 
 Options:
       --shared-cache     Promote outputs to the global cache for future re-use
-  -v, --verbose          Also print BLUT's debug notices on stderr (`RUST_LOG` overrides)
       --no-cache         Bypass the stage cache READ so every stage runs
       --sync-io          Force async-I/O lanes onto their synchronous fallback
       --tenant <TENANT>  Tenant that owns the launched job. Every verb defaults to `default`, the tenant the quota policy admits out of the box [default: default]
@@ -20,3 +19,9 @@ Options:
       --fail-fast        Stop the plan at the first failed node (the default, except for a `blut run` DAG file)
       --json             Print the job id and its final state as JSON, on the last line of stdout. Not with `--dry-run`
   -h, --help             Print help (see more with '--help')
+
+Global options:
+  -y, --yes           Apply without asking
+  -q, --quiet         Print only errors and the result
+  -v, --verbose       Also print debug notices on stderr (`RUST_LOG` overrides)
+      --color <WHEN>  When to use color [default: auto] [possible values: auto, always, never]

@@ -71,6 +71,14 @@ The commands that list or show state, and the commands that run a job, take
 A job's training fields (`last_step`, `last_loss`, `final_loss`) are absent
 when the job reports none, as for a shell command.
 
+`--json` is a shared flag, as are `-y/--yes`, `-q/--quiet`, `-v/--verbose` and
+`--color`: each goes before or after the command name. A command with no JSON
+output refuses `--json` (exit 2). Under `--json` an error is one
+`blut.error/v1` object on stdout, `{"schema", "code", "message", "hint"?,
+"remedy"?}`, argument errors included; `blut: error: …` goes to stderr either
+way. The exit codes are listed at the end of `blut --help`. The rules behind
+all of this are in [CLI_STANDARD.md](CLI_STANDARD.md).
+
 ## A mistyped command
 
 `blut <name>` runs a built-in command, or else a `blut-<name>` program on
@@ -80,7 +88,7 @@ nearest built-in command when one is a likely typo:
 
 ```
 $ blut jbos
-unknown subcommand `jbos`
+blut: error: unknown subcommand `jbos`
 
   tip: a similar command exists: `blut jobs`
 

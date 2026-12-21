@@ -43,8 +43,8 @@ use super::ledger::ExpLedgerRead;
 use super::spec::{self, SpecSearch};
 use super::unit::{self, SpawnResult};
 use crate::cli::CliExit;
-/// Exit code of a usage or spec error (`cli::exit::EXIT_USAGE`).
-const EXIT_USAGE: i32 = 2;
+// Exit code of a usage or spec error.
+use crate::cli::exit::EXIT_USAGE;
 use crate::framework::Catalog;
 use crate::model_registry::{self as mr, ChampionState, ModelOrigin};
 
@@ -1876,7 +1876,10 @@ pub async fn champion_train(
         };
         let record = super::preflight::run(reg, exp, BOOTSTRAP_ARM, req).await?;
         if matches!(record.outcome, PreflightOutcome::Failed) {
-            return Err(CliExit::new(1, preflight_findings(BOOTSTRAP_ARM, &record)));
+            return Err(CliExit::new(
+                crate::cli::exit::EXIT_FAILED,
+                preflight_findings(BOOTSTRAP_ARM, &record),
+            ));
         }
     }
     // Read again: the preflight's estimate decides the seeds.

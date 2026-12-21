@@ -36,15 +36,11 @@ const CLI_ABOUT: &str = "BLUT — typed-DAG orchestrator for local ML training."
     // runtime `warn_if_stale_binary` check.
     version = env!("BLUT_VERSION"),
     about = CLI_ABOUT,
-    after_help = discover::command_index()
+    after_help = top_after_help()
 )]
 struct Cli {
-    /// Also print BLUT's debug notices on stderr (`RUST_LOG` overrides).
-    ///
-    /// The notices say where each command was placed, which lock a launch
-    /// holds and which admission floor it was billed.
-    #[arg(short = 'v', long, global = true)]
-    verbose: bool,
+    #[command(flatten)]
+    shared: shared::SharedFlags,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -348,12 +344,10 @@ enum Command {
     // Not a registry client over HTTP: ADR 0034 keeps network clients out of
     // the engine.
     Update {
-        /// Only report; never offer to install.
+        /// Only report; never offer to install. With --yes (shared), run the
+        /// upgrade instead of printing the command.
         #[arg(long, conflicts_with = "yes")]
         check: bool,
-        /// Run the upgrade instead of printing the command.
-        #[arg(long)]
-        yes: bool,
     },
     // General runner, #137.
     /// Run a host command, or a command DAG file, as a plan.
@@ -1135,10 +1129,13 @@ fn run_external_in(argv: Vec<String>, path: Option<std::ffi::OsString>) -> Resul
     }
     let bin = format!("blut-{name}");
     let Some(program) = discover::find_on_path(&bin, path) else {
-        return Err(CliExit::new(
-            exit::EXIT_USAGE,
-            discover::unknown_command_message(name),
-        ));
+        // A known companion program that is not installed is not a typo.
+        let code = if discover::companion_crate(name).is_some() {
+            exit::EXIT_NOT_INSTALLED
+        } else {
+            exit::EXIT_USAGE
+        };
+        return Err(CliExit::new(code, discover::unknown_command_message(name)));
     };
     run_sidecar(name, &bin, &program, rest)
 }
@@ -1148,10 +1145,13 @@ fn run_external_in(argv: Vec<String>, path: Option<std::ffi::OsString>) -> Resul
 fn run_tui_program(check: bool) -> Result<()> {
     let bin = "blut-tui";
     let Some(program) = discover::find_on_path(bin, std::env::var_os("PATH")) else {
-        return Err(anyhow!(
-            "`blut tui` opens the cockpit from the `{bin}` program, which is not on \
-             PATH; install it with `cargo install {bin}`, or use a cookbook binary, \
-             which opens it directly"
+        return Err(CliExit::new(
+            exit::EXIT_NOT_INSTALLED,
+            format!(
+                "`blut tui` opens the cockpit from the `{bin}` program, which is not on \
+                 PATH; install it with `cargo install {bin}`, or use a cookbook binary, \
+                 which opens it directly"
+            ),
         ));
     };
     let args = if check {
@@ -1414,6 +1414,7 @@ pub(super) fn emit_json<T: serde::Serialize>(value: &T) -> Result<()> {
         "{}",
         serde_json::to_string_pretty(value).map_err(|e| anyhow!("serialize --json output: {e}"))?
     );
+    error_report::note_stdout_json();
     Ok(())
 }
 
@@ -1453,15 +1454,26 @@ fn install_code_identity(reg: &crate::framework::Catalog) {
     }
 }
 
+/// The text under the top-level help: the commands by task, then the exit
+/// codes.
+fn top_after_help() -> String {
+    format!(
+        "{}\n\n{}",
+        discover::command_index(),
+        exit::exit_table_help().trim_end()
+    )
+}
+
 /// BLUT CLI entrypoint. The recipe catalog is supplied by the caller as
 /// a composed [`crate::framework::cookbook::Catalog`] (the binary — in a cookbook crate — registers
 /// the cookbooks it ships and passes them here). This is the library seam that
 /// keeps the engine domain-agnostic; the engine crate itself has no binary.
 /// No cockpit attached — `blut tui` execs the `blut-tui` sidecar from PATH.
 ///
-/// An error that carries a [`CliExit`] (a usage error, a node the host did not
-/// admit) is printed here and the process exits with its code; every other
-/// error is returned unchanged.
+/// An error is printed here (docs/CLI_STANDARD.md, "Errors") and the process
+/// exits with its code: `blut: error: <what>` and any `hint:` on stderr, and
+/// under `--json` also a `blut.error/v1` object on stdout. Only success
+/// returns.
 pub async fn run(reg: crate::framework::Catalog) -> Result<()> {
     run_with_tui(reg, None).await
 }
@@ -1470,11 +1482,20 @@ pub async fn run(reg: crate::framework::Catalog) -> Result<()> {
 pub async fn run_with_tui(reg: crate::framework::Catalog, tui: Option<TuiHook>) -> Result<()> {
     let result = run_parsed(reg, tui, None).await;
     // run_parsed has returned, so every drop inside it has run.
-    if let Err(err) = &result
-        && let Some(code) = exit::cli_exit_in(err)
-    {
-        eprintln!("Error: {err:?}");
-        std::process::exit(code);
+    if let Err(err) = &result {
+        let report = error_report::render(err, shared::current().json || error_report::json_argv());
+        if let Some(stdout) = &report.stdout {
+            println!("{stdout}");
+        }
+        if let Some(stderr) = &report.stderr {
+            match stderr.strip_prefix("blut: error:") {
+                Some(rest) if shared::color_stderr() => {
+                    eprint!("blut: \x1b[1;31merror:\x1b[0m{rest}")
+                }
+                _ => eprint!("{stderr}"),
+            }
+        }
+        std::process::exit(exit_code_of(err));
     }
     result
 }
@@ -1500,14 +1521,82 @@ where
     .await
 }
 
+/// Parse `args` (`args[0]` is the program): `Ok(None)` when clap printed
+/// help or the version. A parse error is a usage error, and `--json` given to
+/// a command without JSON output is refused.
+fn parse_cli(args: &[std::ffi::OsString]) -> Result<Option<Cli>> {
+    use clap::error::ErrorKind;
+    use clap::{CommandFactory, FromArgMatches};
+    let mut command = Cli::command().color(shared::color_in_argv(args).clap());
+    let matches = match command.try_get_matches_from_mut(args) {
+        Ok(matches) => matches,
+        Err(error) => {
+            return match error.kind() {
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                    error.print().ok();
+                    Ok(None)
+                }
+                _ => Err(error_report::usage(&error)),
+            };
+        }
+    };
+    let cli = Cli::from_arg_matches(&matches).map_err(|e| error_report::usage(&e))?;
+    if cli.shared.json
+        && let Some(path) = without_json(&command, &matches)
+    {
+        let shown = if path.is_empty() {
+            "blut".to_string()
+        } else {
+            format!("blut {path}")
+        };
+        return Err(CliExit::coded(
+            exit::ErrorCode::JsonUnsupported,
+            format!("`{shown}` has no --json output"),
+            Some(format!("{shown} --help")),
+            None,
+        ));
+    }
+    Ok(Some(cli))
+}
+
+/// The command path of `matches` when no command on it declares its own
+/// `--json` (the shared flag alone is not JSON output), else `None`.
+/// `command` must be built, as parsing leaves it.
+fn without_json(command: &clap::Command, matches: &clap::ArgMatches) -> Option<String> {
+    let own_json = |cmd: &clap::Command| {
+        cmd.get_arguments()
+            .any(|a| a.get_id() == "json" && !a.is_global_set())
+    };
+    let mut path = Vec::new();
+    let (mut cmd, mut m) = (command, matches);
+    loop {
+        if own_json(cmd) {
+            return None;
+        }
+        let Some((name, sub_matches)) = m.subcommand() else {
+            break;
+        };
+        path.push(name.to_string());
+        match cmd.find_subcommand(name) {
+            Some(sub) => (cmd, m) = (sub, sub_matches),
+            // An external program: its own flags come after its name.
+            None => break,
+        }
+    }
+    Some(path.join(" "))
+}
+
 async fn run_parsed(
     reg: crate::framework::Catalog,
     tui: Option<TuiHook>,
     args: Option<Vec<std::ffi::OsString>>,
 ) -> Result<()> {
     init_tracing();
-    warn_if_stale_binary();
-    crate::paths::warn_stranded_stores();
+    let args: Vec<std::ffi::OsString> = args.unwrap_or_else(|| std::env::args_os().collect());
+    error_report::set_json_argv(shared::json_in_argv(&args));
+    if let Some(refusal) = moved::refusal(moved::MOVED, &args) {
+        return Err(refusal);
+    }
     // The engine owns the built-in `checks` cookbook (ADR 0091): augment the
     // caller's registry so `check_jsonl`/`assert` + the `checks` error domain are
     // available to every binary (like `p2p-smoke` for the p2p path).
@@ -1530,24 +1619,20 @@ async fn run_parsed(
         ));
     }
     install_code_identity(&reg);
-    let cli = match args {
-        Some(args) => match Cli::try_parse_from(args) {
-            Ok(cli) => cli,
-            Err(error) => {
-                use clap::error::ErrorKind;
-                return match error.kind() {
-                    ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
-                        error.print().ok();
-                        Ok(())
-                    }
-                    _ => Err(CliExit::new(exit::EXIT_USAGE, error.render())),
-                };
-            }
-        },
-        None => Cli::parse(),
+    let cli = match parse_cli(&args) {
+        Ok(Some(cli)) => cli,
+        // --help or --version, printed.
+        Ok(None) => return Ok(()),
+        Err(error) => return Err(error),
     };
-    if cli.verbose {
+    let shared = cli.shared.clone();
+    shared::set_current(&shared);
+    if shared.verbose {
         verbose_tracing();
+    }
+    if !shared.quiet {
+        warn_if_stale_binary();
+        crate::paths::warn_stranded_stores();
     }
     let result = match cli.command {
         Some(Command::Jobs { id, json }) => run_jobs(id.as_deref(), json),
@@ -1631,7 +1716,7 @@ async fn run_parsed(
             // (the ADR-0083 dispatch — same seam as any external subcommand).
             None => run_tui_program(check),
         },
-        Some(Command::Update { check, yes }) => run_update(check, yes),
+        Some(Command::Update { check }) => run_update(check, shared.yes),
         Some(Command::Run(args)) => run_cmd::run(&reg, args).await,
         Some(Command::Queue { cmd }) => queue::run(&reg, cmd).await,
         Some(Command::Host { cmd }) => host::run(&reg, cmd).await,
@@ -3358,12 +3443,11 @@ fn run_sensor_cmd(cmd: SensorCommand) -> Result<()> {
             }
             // Exit code is the contract: 0 = READY, 1 = SKIP/WAIT — so a
             // cron/daemon can gate a launch on `blut sensor eval <name>`.
-            // We already printed the outcome, so a bare non-zero exit (not
-            // an Err — which would print an ugly "Error:" line) is right.
+            // The outcome is already printed, so the error is silent.
             if matches!(o, crate::sensor::SensorOutcome::Ready) {
                 Ok(())
             } else {
-                std::process::exit(1);
+                Err(CliExit::silent(exit::EXIT_FAILED))
             }
         }
     }
@@ -3404,7 +3488,8 @@ fn run_sla_cmd(cmd: SlaCommand) -> Result<()> {
                 );
             }
             if !report.breaches.is_empty() {
-                std::process::exit(1);
+                // The breaches are already printed.
+                return Err(CliExit::silent(exit::EXIT_FAILED));
             }
             Ok(())
         }
@@ -4310,10 +4395,13 @@ mod stale;
 mod study;
 use stale::*;
 mod cookbook;
-mod exit;
+mod error_report;
+pub(crate) mod exit;
 mod exp;
 mod json_out;
 mod model;
+mod moved;
+mod shared;
 pub use exit::{CliExit, exit_code_of};
 #[allow(unused_imports)] // read by EX-driver, SA-preflight
 pub(crate) use recipe::{PreflightLaunchError, launch_preflight_plan, launch_trial_plan};

@@ -104,7 +104,7 @@ fn a_run_result_names_the_job_and_how_it_ended() {
         source: crate::framework::PlanError::Cancelled,
     });
     assert_eq!(format!("{ended}"), "plan execution failed");
-    let wrapped = super::exit::CliExit::wrap(130, ended);
+    let wrapped = super::exit::CliExit::wrap(super::exit::EXIT_INTERRUPTED, ended);
     let cancelled = RunResult::of(&Err(wrapped));
     assert_eq!(cancelled.job_id.as_deref(), Some("j1"));
     assert_eq!(cancelled.state, "cancelled");

@@ -175,6 +175,17 @@ fn a_typo_names_the_nearest_builtin_not_a_sidecar() {
 }
 
 #[test]
+fn a_missing_companion_program_exits_not_installed() {
+    let err = super::run_external_in(vec!["web".to_string()], Some(std::ffi::OsString::new()))
+        .expect_err("blut-web is not on an empty PATH");
+    assert_eq!(
+        super::exit::exit_code_of(&err),
+        super::exit::EXIT_NOT_INSTALLED
+    );
+    assert!(err.to_string().contains("cargo install blut-web"), "{err}");
+}
+
+#[test]
 fn hidden_commands_are_never_suggested_and_far_names_get_no_tip() {
     use super::discover::nearest_builtin;
     assert_eq!(nearest_builtin("hots"), None, "`host` is hidden");

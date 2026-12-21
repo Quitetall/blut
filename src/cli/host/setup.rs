@@ -78,7 +78,10 @@ async fn run_boxed(args: SetupArgs) -> anyhow::Result<()> {
             print!("{}", render_undone(&undone));
         }
         return match undone {
-            Undone::Declined => Err(CliExit::new(1, "not undone: `yes` was not typed")),
+            Undone::Declined => Err(CliExit::new(
+                crate::cli::exit::EXIT_FAILED,
+                "not undone: `yes` was not typed",
+            )),
             _ => Ok(()),
         };
     }
@@ -114,7 +117,10 @@ async fn run_boxed(args: SetupArgs) -> anyhow::Result<()> {
         print!("{}", render_applied(&applied, &plan_sha256));
     }
     match applied {
-        Applied::Declined => Err(CliExit::new(1, "not applied: `yes` was not typed")),
+        Applied::Declined => Err(CliExit::new(
+            crate::cli::exit::EXIT_FAILED,
+            "not applied: `yes` was not typed",
+        )),
         _ => Ok(()),
     }
 }

@@ -84,8 +84,8 @@ const ORPHAN_GRACE: Duration = Duration::from_secs(10);
 /// RAM is grown by this factor, as num / den, after an own-limit OOM.
 const RAM_GROWTH: (u64, u64) = (3, 2);
 
-/// `EX_TEMPFAIL`: the host had no room.
-const EXIT_TEMPFAIL: i32 = 75;
+// `EX_TEMPFAIL`: the host had no room.
+use crate::cli::exit::EXIT_NOT_ADMITTED as EXIT_TEMPFAIL;
 
 // ── the entry points ────────────────────────────────────────────────
 

@@ -112,7 +112,10 @@ pub(crate) async fn run(_reg: &crate::framework::Catalog, args: RulesArgs) -> an
     }
     if args.eval && !report.admitted() {
         let holds: Vec<String> = report.holds().iter().map(ToString::to_string).collect();
-        return Err(CliExit::new(1, holds.join("; ")));
+        return Err(CliExit::new(
+            crate::cli::exit::EXIT_FAILED,
+            holds.join("; "),
+        ));
     }
     Ok(())
 }

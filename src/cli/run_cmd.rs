@@ -64,8 +64,8 @@ use crate::framework::plan_spec::{PLAN_SPEC_VERSION, PlanSpec, SpecNode};
 use crate::framework::stage::Stage;
 use crate::jobs::JobState;
 
-/// Exit code of a run stopped by `blut cancel` or Ctrl-C.
-pub(crate) const EXIT_CANCELLED: i32 = 130;
+// Exit code of a run stopped by `blut cancel` or Ctrl-C.
+pub(crate) use super::exit::EXIT_INTERRUPTED as EXIT_CANCELLED;
 
 /// The node id of the single-command form's one node.
 const SINGLE_NODE_ID: &str = "run";
