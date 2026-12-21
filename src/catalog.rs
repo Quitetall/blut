@@ -75,17 +75,15 @@ pub fn project(record: &DatasetRecord, lineage: &LineageDb) -> Result<CatalogEnt
         .as_deref()
         .and_then(|m| serde_json::from_str(m).ok())
         .unwrap_or(serde_json::Value::Null);
-    // Clinical: a restricted tenant tag, or an explicit `clinical: true`.
+    // Restricted: a restricted tenant tag, or `restricted`/`clinical: true`.
+    // Fail closed: a malformed (non-boolean) marker counts as restricted.
     let clinical = meta
         .get("tenant")
         .and_then(|t| t.as_str())
         .and_then(crate::tenant::Tenant::parse)
         .map(|t| t.is_restricted())
         .unwrap_or(false)
-        || meta
-            .get("clinical")
-            .and_then(|c| c.as_bool())
-            .unwrap_or(false);
+        || crate::dataset_registry::metadata_restricted_flag(&meta).unwrap_or(true);
     let (name, version) = match record.name.split_once('@') {
         Some((n, v)) => (n.to_string(), Some(v.to_string())),
         None => (
@@ -388,6 +386,32 @@ mod tests {
         let cloud = search(&entries, |_| vec![], &q, true);
         assert_eq!(cloud.len(), 1);
         assert!(cloud.iter().all(|e| !e.clinical));
+    }
+
+    #[test]
+    fn restricted_flag_hides_from_cloud_view() {
+        let (db, _td) = lineage();
+        let mut restricted = eeg_meta(256.0);
+        restricted["restricted"] = serde_json::json!(true);
+        let mut malformed = eeg_meta(256.0);
+        malformed["restricted"] = serde_json::json!("yes");
+        let mut clinical_num = eeg_meta(256.0);
+        clinical_num["clinical"] = serde_json::json!(1);
+        let mut explicit_false = eeg_meta(256.0);
+        explicit_false["restricted"] = serde_json::json!(false);
+        let entries = vec![
+            project(&rec("ok@v1", "abir", "aa", explicit_false), &db).unwrap(),
+            project(&rec("r@v1", "abir", "bb", restricted), &db).unwrap(),
+            project(&rec("m@v1", "abir", "cc", malformed), &db).unwrap(),
+            project(&rec("c@v1", "abir", "dd", clinical_num), &db).unwrap(),
+        ];
+        assert!(!entries[0].clinical);
+        assert!(entries[1].clinical && entries[2].clinical && entries[3].clinical);
+        let q = CatalogQuery::parse("modality:eeg").unwrap();
+        assert_eq!(search(&entries, |_| vec![], &q, false).len(), 4);
+        let cloud = search(&entries, |_| vec![], &q, true);
+        assert_eq!(cloud.len(), 1);
+        assert_eq!(cloud[0].name, "ok");
     }
 
     #[test]
