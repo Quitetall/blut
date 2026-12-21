@@ -350,7 +350,7 @@ pub fn decide_slot(
 ///
 /// `$BLUT_CHECKPOINTS_DIR` when set; otherwise a sibling of the jobs directory
 /// named `<jobs-dir-name>-checkpoints` (for the default jobs directory,
-/// `…/lamu/train-jobs-checkpoints`). It sits outside every job directory so a
+/// `…/blut/train-jobs-checkpoints`). It sits outside every job directory so a
 /// requeued run, which is a new job, finds the slot its predecessor used.
 pub fn checkpoints_root(job_dir: &Path) -> PathBuf {
     if let Some(p) = std::env::var_os(ENV_CHECKPOINTS_ROOT).filter(|v| !v.is_empty()) {

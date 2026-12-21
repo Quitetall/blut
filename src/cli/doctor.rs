@@ -163,10 +163,9 @@ async fn gather() -> Vec<Check> {
         super::stale::detect_stale_binary(),
     ));
     checks.push(path_binary_check().await);
-    checks.push(stores_check(
-        crate::paths::state_root(),
-        &crate::paths::stranded_stores(),
-    ));
+    let plan = crate::paths::migration_plan();
+    checks.push(stores_check(crate::paths::state_root(), &plan));
+    checks.push(legacy_stores_check(&plan));
     checks.push(disk_check(&state_dirs(), &|p: &Path| {
         crate::broker::probe::disk_free_gib(p)
     }));
@@ -580,22 +579,20 @@ pub(crate) fn path_binary_verdict(
 }
 
 /// `stores.stranded`: no store was left behind by `$BLUT_TRAIN_DATA_DIR`.
-pub(crate) fn stores_check(
-    root: Option<PathBuf>,
-    stranded: &[crate::paths::StrandedStore],
-) -> Check {
+pub(crate) fn stores_check(root: Option<PathBuf>, plan: &crate::paths::MigrationPlan) -> Check {
     const ID: &str = "stores.stranded";
-    // TODO(cli-paths): when the PATHS package's migration plan lands (the
-    // move of the default stores from `~/.local/share/lamu/train-*` to the
-    // `blut` directories), list each legacy store it would move here, as a
-    // warning whose fix is its migrate command.
+    let stranded: Vec<&crate::paths::Move> = plan
+        .moves
+        .iter()
+        .filter(|m| m.kind == crate::paths::MoveKind::Stranded)
+        .collect();
     if stranded.is_empty() {
         return Check::new(ID, Status::Ok, "no store left behind");
     }
     let root = root.map_or_else(String::new, |r| format!(" ({})", r.display()));
     let assignments: Vec<String> = stranded
         .iter()
-        .map(|s| format!("{}={}", s.variable, s.old.display()))
+        .filter_map(|m| m.variable.map(|v| format!("{v}={}", m.from.display())))
         .collect();
     Check::new(
         ID,
@@ -609,12 +606,68 @@ pub(crate) fn stores_check(
     .detail(
         stranded
             .iter()
-            .map(|s| format!("{}: {}", s.store, s.old.display()))
+            .map(|m| format!("{}: {}", m.store.what(), m.from.display()))
             .collect(),
     )
     .fix(format!(
         "export {}, or move the data under $BLUT_TRAIN_DATA_DIR",
         assignments.join(" ")
+    ))
+}
+
+/// `stores.legacy`: no store is still at its pre-0.4 location (BLUT keeps
+/// using one there until it is moved). A warning; the fix is the renames
+/// that move each store, a database with its write-ahead log.
+pub(crate) fn legacy_stores_check(plan: &crate::paths::MigrationPlan) -> Check {
+    const ID: &str = "stores.legacy";
+    let legacy: Vec<&crate::paths::Move> = plan
+        .moves
+        .iter()
+        .filter(|m| m.kind == crate::paths::MoveKind::Legacy)
+        .collect();
+    let kept = plan
+        .kept
+        .iter()
+        .map(|k| format!("{}: {} ({})", k.store.what(), k.at.display(), k.reason));
+    if legacy.is_empty() {
+        let check = Check::new(ID, Status::Ok, "every store is at its 0.4 location");
+        return check.detail(kept.collect());
+    }
+    let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
+    let mut commands = Vec::new();
+    for m in &legacy {
+        if let Some(parent) = m.to.parent() {
+            commands.push(format!("mkdir -p {}", quote(parent)));
+        }
+        for (from, to) in m.renames() {
+            commands.push(format!("mv -n {} {}", quote(&from), quote(&to)));
+        }
+    }
+    Check::new(
+        ID,
+        Status::Warn,
+        format!(
+            "{} store(s) are still at their pre-0.4 locations, which BLUT keeps using",
+            legacy.len()
+        ),
+    )
+    .detail(
+        legacy
+            .iter()
+            .map(|m| {
+                format!(
+                    "{}: {} -> {}",
+                    m.store.what(),
+                    m.from.display(),
+                    m.to.display()
+                )
+            })
+            .chain(kept)
+            .collect(),
+    )
+    .fix(format!(
+        "with no blut job running: {}",
+        commands.join(" && ")
     ))
 }
 
@@ -879,15 +932,53 @@ mod tests {
 
     #[test]
     fn stranded_stores_fail_with_the_variables_that_point_back() {
-        assert_eq!(stores_check(None, &[]).status, Status::Ok);
-        let stranded = [crate::paths::StrandedStore {
-            store: "jobs",
-            variable: "BLUT_TRAIN_JOBS_DIR",
-            old: PathBuf::from("/old/jobs"),
-        }];
-        let check = stores_check(Some(PathBuf::from("/root")), &stranded);
+        use crate::paths::{MigrationPlan, Move, MoveKind, Store};
+        let empty = MigrationPlan::default();
+        assert_eq!(stores_check(None, &empty).status, Status::Ok);
+        let plan = MigrationPlan {
+            moves: vec![Move {
+                store: Store::Jobs,
+                kind: MoveKind::Stranded,
+                from: PathBuf::from("/old/jobs"),
+                to: PathBuf::from("/root/train-jobs"),
+                variable: Some("BLUT_TRAIN_JOBS_DIR"),
+            }],
+            kept: vec![],
+        };
+        let check = stores_check(Some(PathBuf::from("/root")), &plan);
         assert_eq!(check.status, Status::Fail);
         assert!(check.fix.unwrap().contains("BLUT_TRAIN_JOBS_DIR=/old/jobs"));
+        // A stranded store is not a legacy one.
+        assert_eq!(legacy_stores_check(&plan).status, Status::Ok);
+    }
+
+    #[test]
+    fn legacy_stores_warn_with_the_renames_that_move_them() {
+        use crate::paths::{MigrationPlan, Move, MoveKind, Store};
+        assert_eq!(
+            legacy_stores_check(&MigrationPlan::default()).status,
+            Status::Ok
+        );
+        let plan = MigrationPlan {
+            moves: vec![Move {
+                store: Store::Jobs,
+                kind: MoveKind::Legacy,
+                from: PathBuf::from("/h/.local/share/lamu/train-jobs"),
+                to: PathBuf::from("/h/.local/share/blut/train-jobs"),
+                variable: Some("BLUT_TRAIN_JOBS_DIR"),
+            }],
+            kept: vec![],
+        };
+        let check = legacy_stores_check(&plan);
+        assert_eq!(check.status, Status::Warn);
+        let fix = check.fix.unwrap();
+        assert!(
+            fix.contains(
+                "mv -n '/h/.local/share/lamu/train-jobs' '/h/.local/share/blut/train-jobs'"
+            ),
+            "{fix}"
+        );
+        assert_eq!(stores_check(None, &plan).status, Status::Ok);
     }
 
     #[test]

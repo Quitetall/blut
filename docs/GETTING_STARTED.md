@@ -40,7 +40,7 @@ through it. Do this when your stages are Rust code; a Python or command-line
 project does not need it (step 3).
 
 Where state goes: jobs, the run ledger and the caches live under
-`$BLUT_TRAIN_DATA_DIR` (by default `~/.local/share/lamu/train-data` on Linux).
+`$BLUT_TRAIN_DATA_DIR` (by default `~/.local/share/blut/train-data` on Linux).
 Set it to a scratch folder to try things without touching your real state.
 
 ## 2. Run a script: `blut run`

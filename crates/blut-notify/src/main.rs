@@ -79,7 +79,7 @@ fn main() -> Result<()> {
         let ledger = cli.ledger.unwrap_or_else(default_ledger_path);
         let cursor = cli
             .cursor
-            .unwrap_or_else(|| dot_blut().join("notify-cursors.json"));
+            .unwrap_or_else(|| state_file("notify-cursors.json"));
         let mut notifier = blut_notify::tailer::Notifier::open(config, cursor)
             .map_err(|error| anyhow!(error))?
             .include_error_text(cli.include_error_text)
@@ -142,13 +142,36 @@ fn state_root_from(env: &Env<'_>) -> Option<std::path::PathBuf> {
 /// the process environment.
 type Env<'a> = dyn Fn(&str) -> Option<std::ffi::OsString> + 'a;
 
-fn dot_blut() -> std::path::PathBuf {
-    state_root().unwrap_or_else(|| {
-        std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default()
-            .join(".blut")
-    })
+/// BLUT's state file `name`: under `$BLUT_TRAIN_DATA_DIR` when set, else
+/// `$XDG_STATE_HOME/blut/<name>` (`~/.local/state/blut/<name>`), or the
+/// pre-0.4 `~/.blut/<name>` while only that exists (the engine's
+/// `blut::paths::store_path` rule).
+fn state_file(name: &str) -> std::path::PathBuf {
+    if let Some(root) = state_root() {
+        return root.join(name);
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local").join("state"));
+    new_or_legacy(state.join("blut").join(name), home.join(".blut").join(name))
+}
+
+/// `new`, unless it is absent and the pre-0.4 `legacy` exists (the engine's
+/// `blut::paths::store_default` rule: old stores stay in use until
+/// until they are moved; `blut doctor` shows how).
+fn new_or_legacy(new: std::path::PathBuf, legacy: std::path::PathBuf) -> std::path::PathBuf {
+    let exists = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok();
+    if !exists(&new) && exists(&legacy) {
+        legacy
+    } else {
+        new
+    }
 }
 
 /// The SLA log the engine writes: `$BLUT_SLA_PATH`, else `sla.jsonl` in the
@@ -156,7 +179,7 @@ fn dot_blut() -> std::path::PathBuf {
 fn default_sla_path() -> std::path::PathBuf {
     std::env::var_os("BLUT_SLA_PATH")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| dot_blut().join("sla.jsonl"))
+        .unwrap_or_else(|| state_file("sla.jsonl"))
 }
 
 fn default_ledger_path() -> std::path::PathBuf {
@@ -165,17 +188,16 @@ fn default_ledger_path() -> std::path::PathBuf {
 
 /// The engine's `blut::paths::exp_ledger_path` rule: `exp-ledger.jsonl` in
 /// the data dir, which is `$BLUT_TRAIN_DATA_DIR` (or `$LAMU_TRAIN_DATA_DIR`)
-/// when it is set, else `<data_local>/lamu/train-data`. Unlike the jobs dir,
+/// when it is set, else `<data_local>/blut/train-data` (or the pre-0.4
+/// `<data_local>/lamu/train-data` while only that exists). Unlike the jobs dir,
 /// the engine's data dir takes a set-but-empty variable as given (a relative
 /// `exp-ledger.jsonl`), and so does this.
 fn ledger_path_from(env: &Env<'_>, data_local: Option<std::path::PathBuf>) -> std::path::PathBuf {
     renamed(env, "BLUT_TRAIN_DATA_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            data_local
-                .unwrap_or_else(|| std::path::PathBuf::from(".local/share"))
-                .join("lamu")
-                .join("train-data")
+            let base = data_local.unwrap_or_else(|| std::path::PathBuf::from(".local/share"));
+            new_or_legacy(base.join("blut/train-data"), base.join("lamu/train-data"))
         })
         .join("exp-ledger.jsonl")
 }
@@ -185,7 +207,8 @@ fn default_jobs_dir() -> std::path::PathBuf {
 }
 
 /// The engine's `blut::paths::jobs_dir` rule: `$BLUT_TRAIN_JOBS_DIR`, else
-/// `$BLUT_TRAIN_DATA_DIR/train-jobs`, else `<data_local>/lamu/train-jobs`
+/// `$BLUT_TRAIN_DATA_DIR/train-jobs`, else `<data_local>/blut/train-jobs`, or
+/// the pre-0.4 `<data_local>/lamu/train-jobs` while only that exists
 /// (each `BLUT_*` name falls back to its `LAMU_*` name),
 /// where `data_local` is `dirs::data_local_dir()` (`$XDG_DATA_HOME` when set,
 /// else `~/.local/share` on Linux). It used to be `$HOME/.local/share/...`
@@ -196,10 +219,8 @@ fn jobs_dir_from(env: &Env<'_>, data_local: Option<std::path::PathBuf>) -> std::
         .map(std::path::PathBuf::from)
         .or_else(|| state_root_from(env).map(|root| root.join("train-jobs")))
         .unwrap_or_else(|| {
-            data_local
-                .unwrap_or_else(|| std::path::PathBuf::from(".local/share"))
-                .join("lamu")
-                .join("train-jobs")
+            let base = data_local.unwrap_or_else(|| std::path::PathBuf::from(".local/share"));
+            new_or_legacy(base.join("blut/train-jobs"), base.join("lamu/train-jobs"))
         })
 }
 
@@ -224,7 +245,7 @@ mod tests {
         let xdg = Some(PathBuf::from("/xdg/data"));
         assert_eq!(
             jobs_dir_from(&env(&[]), xdg.clone()),
-            PathBuf::from("/xdg/data/lamu/train-jobs"),
+            PathBuf::from("/xdg/data/blut/train-jobs"),
             "the data-local dir ($XDG_DATA_HOME) decides by default"
         );
         assert_eq!(
@@ -233,7 +254,7 @@ mod tests {
         );
         assert_eq!(
             jobs_dir_from(&env(&[("LAMU_TRAIN_DATA_DIR", "")]), xdg.clone()),
-            PathBuf::from("/xdg/data/lamu/train-jobs"),
+            PathBuf::from("/xdg/data/blut/train-jobs"),
             "an empty root is unset"
         );
         assert_eq!(
@@ -245,6 +266,25 @@ mod tests {
                 xdg
             ),
             PathBuf::from("/jobs")
+        );
+    }
+
+    /// 0.4 moved the defaults under `blut/`; a pre-0.4 store stays in use
+    /// while the new one is absent, as in the engine.
+    #[test]
+    fn a_pre_0_4_jobs_dir_stays_in_use_until_moved() {
+        let td = tempfile::tempdir().unwrap();
+        let data = td.path().to_path_buf();
+        std::fs::create_dir_all(data.join("lamu/train-jobs")).unwrap();
+        assert_eq!(
+            jobs_dir_from(&env(&[]), Some(data.clone())),
+            data.join("lamu/train-jobs")
+        );
+        std::fs::create_dir_all(data.join("blut/train-jobs")).unwrap();
+        assert_eq!(
+            jobs_dir_from(&env(&[]), Some(data.clone())),
+            data.join("blut/train-jobs"),
+            "the new location wins once it exists"
         );
     }
 
@@ -285,7 +325,7 @@ mod tests {
         let xdg = Some(PathBuf::from("/xdg/data"));
         assert_eq!(
             ledger_path_from(&env(&[]), xdg.clone()),
-            PathBuf::from("/xdg/data/lamu/train-data/exp-ledger.jsonl")
+            PathBuf::from("/xdg/data/blut/train-data/exp-ledger.jsonl")
         );
         assert_eq!(
             ledger_path_from(&env(&[("LAMU_TRAIN_DATA_DIR", "/root")]), xdg.clone()),
@@ -293,7 +333,7 @@ mod tests {
         );
         assert_eq!(
             ledger_path_from(&env(&[("LAMU_TRAIN_JOBS_DIR", "/jobs")]), xdg),
-            PathBuf::from("/xdg/data/lamu/train-data/exp-ledger.jsonl"),
+            PathBuf::from("/xdg/data/blut/train-data/exp-ledger.jsonl"),
             "the jobs dir does not move the ledger"
         );
         assert_eq!(

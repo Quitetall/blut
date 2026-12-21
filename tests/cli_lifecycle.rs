@@ -170,6 +170,7 @@ fn doctor_on_a_fresh_install_passes_and_writes_nothing() {
         "binary.stale",
         "binary.path",
         "stores.stranded",
+        "stores.legacy",
         "disk",
     ] {
         let c = check(&report, id);

@@ -131,10 +131,12 @@ run is not tried again for that sink.
 ## Paths
 
 The sidecar reads the engine's files where the engine writes them:
-`$LAMU_TRAIN_DATA_DIR` (else `~/.local/share/lamu/train-data`) for the two
-ledgers, and `$LAMU_TRAIN_JOBS_DIR` (else `$LAMU_TRAIN_DATA_DIR/train-jobs`,
-else `~/.local/share/lamu/train-jobs`) for job directories. Run it with the
-same environment as the engine.
+`$BLUT_TRAIN_DATA_DIR` (else `~/.local/share/blut/train-data`) for the two
+ledgers, and `$BLUT_TRAIN_JOBS_DIR` (else `$BLUT_TRAIN_DATA_DIR/train-jobs`,
+else `~/.local/share/blut/train-jobs`) for job directories; a pre-0.4
+`~/.local/share/lamu/...` directory is read while the new one is absent (see
+CLI.md, "Where BLUT keeps its files"). Run it with the same environment as the
+engine.
 
 ## W&B and Trackio
 

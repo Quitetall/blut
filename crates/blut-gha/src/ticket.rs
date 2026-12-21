@@ -233,7 +233,18 @@ impl Host {
         let jobs_dir = renamed("BLUT_TRAIN_JOBS_DIR")
             .map(PathBuf::from)
             .or_else(|| renamed("BLUT_TRAIN_DATA_DIR").map(|d| PathBuf::from(d).join("train-jobs")))
-            .unwrap_or_else(|| data_home.join("lamu").join("train-jobs"));
+            .unwrap_or_else(|| {
+                // The engine's default, or the pre-0.4 one while only that
+                // exists (`blut::paths::store_default`).
+                let new = data_home.join("blut").join("train-jobs");
+                let legacy = data_home.join("lamu").join("train-jobs");
+                let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+                if !exists(&new) && exists(&legacy) {
+                    legacy
+                } else {
+                    new
+                }
+            });
         let self_exe =
             std::env::current_exe().map_err(|e| format!("cannot find this binary's path: {e}"))?;
         Ok(Self {

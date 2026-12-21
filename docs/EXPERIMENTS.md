@@ -342,7 +342,7 @@ own advice never uses up the error budget.
 
 ## 4. Files
 
-`<data>` is `$LAMU_TRAIN_DATA_DIR`, else `~/.local/share/lamu/train-data`.
+`<data>` is `$BLUT_TRAIN_DATA_DIR`, else `~/.local/share/blut/train-data`.
 
 ```text
 <spec dir>/
@@ -366,7 +366,7 @@ own advice never uses up the error budget.
 
 | Store | Change |
 |---|---|
-| `registry.db` (`$BLUT_REGISTRY_DB`, else `registry.db` under `$LAMU_TRAIN_DATA_DIR` when that is set, else `~/.blut/registry.db`) | New tables for model origins and for the experiment that owns a model name; nullable actor, reason and evidence on history rows |
+| `registry.db` (`$BLUT_REGISTRY_DB`, else `registry.db` under `$LAMU_TRAIN_DATA_DIR` when that is set, else `~/.local/share/blut/registry.db`) | New tables for model origins and for the experiment that owns a model name; nullable actor, reason and evidence on history rows |
 | `lineage.db` | A new params table |
 | `track.toml` (`$BLUT_TRACK_CONFIG`, else the XDG config directory) | Tracker mirrors and their routes. Never part of `broker.toml` |
 
