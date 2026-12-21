@@ -83,7 +83,6 @@ pub(super) fn key(policy: &Policy, t: &Waiting, ctx: &OrderCtx<'_>) -> Objective
 
 /// The alignment `A` of `t` in parts per million: 0 when it does not fit
 /// what the leases of `ctx` leave free.
-#[allow(dead_code)] // read by S3-hybrid's pack term, `A / max A`
 pub(super) fn alignment(t: &Waiting, ctx: &OrderCtx<'_>) -> u64 {
     fit(&t.needs, ctx).unwrap_or(0)
 }

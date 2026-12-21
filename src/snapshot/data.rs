@@ -21,7 +21,6 @@ use sha2::{Digest, Sha256};
 const PROGRESS_FROM: u64 = 1 << 30;
 
 /// Pin `path`, which is relative to `root`, absolute, or starts with `~/`.
-#[allow(dead_code)] // read by SA-script, SA-score
 pub(crate) fn pin(root: &Path, path: &str) -> anyhow::Result<DataPin> {
     let (written, full) = resolve(root, path)?;
     let (sha256, bytes) = digest(&full)?;
@@ -29,7 +28,6 @@ pub(crate) fn pin(root: &Path, path: &str) -> anyhow::Result<DataPin> {
 }
 
 /// The file `pin` names, when its content is still what was pinned.
-#[allow(dead_code)] // read by SA-node
 pub(crate) fn locate(root: &Path, pin: &DataPin) -> anyhow::Result<PathBuf> {
     let (_, full) = resolve(root, &pin.path)?;
     let (sha256, _) = digest(&full)?;

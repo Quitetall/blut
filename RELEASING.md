@@ -220,6 +220,8 @@ recorded it, so for each release: rent a machine taken in full, check out the
 release commit, run `--save` then `compare` there, and commit the baseline it
 wrote. Hash the tree `compare` ran on and check it equals the commit's tree, so
 the commit you publish is the one that passed. Do not delete the check.
+[docs/BENCH_RESULTS.md](docs/BENCH_RESULTS.md) is the benchmark ledger: how
+to run the script, the committed baselines and past trials.
 
 Until 2026-10-20 the comparison could not fail either. Criterion prints
 "Performance has regressed" and still exits 0. `compare` now ends with

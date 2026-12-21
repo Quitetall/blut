@@ -23,8 +23,9 @@ struct Cli {
     #[arg(long)]
     sla: Option<std::path::PathBuf>,
     /// The experiment ledger to tail for `source = "ledger"` rules. Default:
-    /// where the engine writes it, `$LAMU_TRAIN_DATA_DIR/exp-ledger.jsonl`,
-    /// else `<data_local_dir>/lamu/train-data/exp-ledger.jsonl`.
+    /// where the engine writes it, `$BLUT_TRAIN_DATA_DIR/exp-ledger.jsonl`
+    /// (or `$LAMU_TRAIN_DATA_DIR`), else
+    /// `<data_local_dir>/blut/train-data/exp-ledger.jsonl`.
     #[arg(long)]
     ledger: Option<std::path::PathBuf>,
     #[arg(long)]

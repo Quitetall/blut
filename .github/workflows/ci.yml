@@ -922,10 +922,11 @@ jobs:
     #
     # WHY THE UNIT SUITES AND NOT THE CHECKERS THEMSELVES, stated so nobody
     # reads this job as broader than it is. `check_blut_release_state.py`
-    # asserts against a 1.0 release that does not exist yet -- the catalog
-    # names `blut-reapi`, which is not a crate here, and every version is
-    # 0.2.0-alpha.1 -- so running it bare in CI would produce a permanently red
-    # lane that nobody could act on. It runs for real in release.yml's `gate`
+    # asserts against a 1.0 release that does not exist yet -- it requires
+    # every crate in docs/release/blut-1.0/release.toml at version 1.0.0 with
+    # `=1.0.0` path pins, and the crates are still 0.x alphas -- so running it
+    # bare in CI would report BLOCKED on every run, a permanently red lane that
+    # nobody could act on. It runs for real in release.yml's `gate`
     # job, which is the only place it CAN pass, and where it must.
     # `check_blut_i4_evidence.py` needs a signed bundle and two other
     # repositories' checkouts, which exist only during a real I4 campaign.

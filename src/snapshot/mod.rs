@@ -13,7 +13,6 @@ pub(crate) mod env;
 pub(crate) mod script;
 
 /// The directory of the snapshot store.
-#[allow(dead_code)] // read by SA-snapshot
 pub(crate) fn store_root() -> crate::error::Result<std::path::PathBuf> {
     crate::paths::code_store_dir()
 }

@@ -34,9 +34,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 /// The environment variable naming the `ssh` program.
 pub(crate) const SSH_PROGRAM_ENV: &str = "BLUT_SSH_PROGRAM";
-/// The environment variable naming the `rsync` program for [`ProcessTransport::sync_up`].
-pub(crate) const RSYNC_PROGRAM_ENV: &str = "BLUT_RSYNC_PROGRAM";
-
 /// The options every ssh call carries: never prompt, and never start or reuse
 /// a resident master connection.
 pub(crate) const SSH_OPTIONS: [&str; 6] = [
@@ -192,15 +189,6 @@ pub(crate) struct ProcessTransport {
     program: PathBuf,
 }
 
-/// How [`ProcessTransport::sync_up`] copies files.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SyncTool {
-    /// `rsync -a`, this program.
-    Rsync(PathBuf),
-    /// `scp -rp`, this program.
-    Scp(PathBuf),
-}
-
 impl ProcessTransport {
     /// `$BLUT_SSH_PROGRAM` when set and not empty, else `ssh`.
     pub(crate) fn from_env() -> Self {
@@ -241,107 +229,6 @@ impl ProcessTransport {
         args.push(quote_argv(argv));
         Ok(args)
     }
-
-    /// Which tool [`sync_up`](Self::sync_up) uses here: `$BLUT_RSYNC_PROGRAM`
-    /// when set, else `rsync` when it is on `PATH`, else `scp`.
-    pub(crate) fn sync_tool() -> SyncTool {
-        if let Some(program) = std::env::var_os(RSYNC_PROGRAM_ENV).filter(|v| !v.is_empty()) {
-            return SyncTool::Rsync(PathBuf::from(program));
-        }
-        match which::which("rsync") {
-            Ok(_) => SyncTool::Rsync(PathBuf::from("rsync")),
-            Err(_) => SyncTool::Scp(PathBuf::from("scp")),
-        }
-    }
-
-    /// The program and arguments that copy `paths` into `remote_dir` on
-    /// `target` with `tool`. `remote_dir` is limited to characters no shell
-    /// treats specially, so neither rsync nor scp needs to quote it.
-    pub(crate) fn sync_up_command(
-        &self,
-        tool: &SyncTool,
-        target: &SshTarget,
-        paths: &[PathBuf],
-        remote_dir: &str,
-    ) -> Result<(PathBuf, Vec<String>)> {
-        if paths.is_empty() {
-            bail!("nothing to copy to {}", target.host);
-        }
-        check_remote_dir(remote_dir)?;
-        let destination = format!(
-            "{}:{}/",
-            target.destination()?,
-            remote_dir.trim_end_matches('/')
-        );
-        let local: Vec<String> = paths
-            .iter()
-            .map(|path| {
-                path.to_str()
-                    .map(str::to_string)
-                    .with_context(|| format!("local path {} is not valid UTF-8", path.display()))
-            })
-            .collect::<Result<_>>()?;
-        let ssh = self
-            .program
-            .to_str()
-            .with_context(|| format!("ssh program {} is not UTF-8", self.program.display()))?;
-        match tool {
-            SyncTool::Rsync(program) => {
-                // rsync splits `-e` on whitespace and honours single quotes.
-                let mut shell = vec![quote(ssh)];
-                shell.extend(SSH_OPTIONS.iter().map(|s| s.to_string()));
-                shell.extend(
-                    connection_args(target, "-p")?
-                        .iter()
-                        .map(|word| quote(word)),
-                );
-                let mut args = vec!["-a".to_string(), "-e".to_string(), shell.join(" ")];
-                args.push("--".to_string());
-                args.extend(local);
-                args.push(destination);
-                Ok((program.clone(), args))
-            }
-            SyncTool::Scp(program) => {
-                let mut args: Vec<String> = SSH_OPTIONS.iter().map(|s| s.to_string()).collect();
-                args.extend(connection_args(target, "-P")?);
-                args.extend(["-r", "-p", "-S", ssh, "--"].map(str::to_string));
-                args.extend(local);
-                args.push(destination);
-                Ok((program.clone(), args))
-            }
-        }
-    }
-
-    /// Copy `paths` (files or directories) into `remote_dir` on `target`.
-    /// Nothing calls it yet: placement leaves files where they are.
-    #[allow(dead_code)]
-    pub(crate) async fn sync_up(
-        &self,
-        target: &SshTarget,
-        paths: &[PathBuf],
-        remote_dir: &str,
-    ) -> Result<()> {
-        let (program, args) =
-            self.sync_up_command(&Self::sync_tool(), target, paths, remote_dir)?;
-        tracing::debug!(program = %program.display(), host = %target.host, remote_dir, "ssh sync_up");
-        let output = tokio::process::Command::new(&program)
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
-            .with_context(|| format!("start {}", program.display()))?;
-        if !output.status.success() {
-            bail!(
-                "{} to {}:{remote_dir} failed ({}): {}",
-                program.display(),
-                target.host,
-                output.status,
-                tail(&String::from_utf8_lossy(&output.stderr), 2048)
-            );
-        }
-        Ok(())
-    }
 }
 
 /// `[<port_flag> PORT] [-i IDENTITY]`.
@@ -359,17 +246,6 @@ fn connection_args(target: &SshTarget, port_flag: &str) -> Result<Vec<String>> {
         args.push(path.to_string());
     }
     Ok(args)
-}
-
-fn check_remote_dir(dir: &str) -> Result<()> {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "._-/~+@=,".contains(c);
-    if dir.is_empty() || dir.starts_with('-') || !dir.chars().all(plain) {
-        bail!(
-            "remote directory '{}' must be a plain path (letters, digits and ._-/~+@=,)",
-            dir.escape_debug()
-        );
-    }
-    Ok(())
 }
 
 /// The last `max` bytes of `text` (on a character boundary), trimmed.
@@ -720,95 +596,6 @@ mod tests {
         assert_eq!(quote("it's"), "'it'\\''s'");
         assert_eq!(quote("$HOME `x` \"y\" *"), "'$HOME `x` \"y\" *'");
         assert_eq!(quote_argv(&argv(&["a b", "c"])), "'a b' 'c'");
-    }
-
-    #[test]
-    fn sync_up_command_golden() {
-        let target = SshTarget::new("gpu-box")
-            .with_user("me")
-            .with_port(2222)
-            .with_identity("/k/id key");
-        let transport = ProcessTransport::with_program("/usr/bin/ssh");
-        let paths = vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b dir")];
-        let (program, args) = transport
-            .sync_up_command(
-                &SyncTool::Rsync(PathBuf::from("rsync")),
-                &target,
-                &paths,
-                "work/in",
-            )
-            .unwrap();
-        assert_eq!(program, PathBuf::from("rsync"));
-        assert_eq!(
-            args,
-            argv(&[
-                "-a",
-                "-e",
-                "'/usr/bin/ssh' -o BatchMode=yes -o ControlMaster=no -o ControlPersist=no '-p' '2222' '-i' '/k/id key'",
-                "--",
-                "/tmp/a",
-                "/tmp/b dir",
-                "me@gpu-box:work/in/",
-            ])
-        );
-        let (program, args) = transport
-            .sync_up_command(
-                &SyncTool::Scp(PathBuf::from("scp")),
-                &target,
-                &paths,
-                "work/in/",
-            )
-            .unwrap();
-        assert_eq!(program, PathBuf::from("scp"));
-        assert_eq!(
-            args,
-            argv(&[
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ControlMaster=no",
-                "-o",
-                "ControlPersist=no",
-                "-P",
-                "2222",
-                "-i",
-                "/k/id key",
-                "-r",
-                "-p",
-                "-S",
-                "/usr/bin/ssh",
-                "--",
-                "/tmp/a",
-                "/tmp/b dir",
-                "me@gpu-box:work/in/",
-            ])
-        );
-        for bad in ["", "-x", "a b", "a;b", "$(x)", "a'b"] {
-            assert!(
-                transport
-                    .sync_up_command(&SyncTool::Scp(PathBuf::from("scp")), &target, &paths, bad)
-                    .is_err(),
-                "{bad:?} should be refused"
-            );
-        }
-    }
-
-    #[test]
-    fn sync_tool_prefers_the_override() {
-        let _g = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let prev = std::env::var_os(RSYNC_PROGRAM_ENV);
-        // SAFETY: TEST_ENV_LOCK serializes env mutation; restored below.
-        unsafe { std::env::set_var(RSYNC_PROGRAM_ENV, "/fake/rsync") };
-        let tool = ProcessTransport::sync_tool();
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var(RSYNC_PROGRAM_ENV, v),
-                None => std::env::remove_var(RSYNC_PROGRAM_ENV),
-            }
-        }
-        assert_eq!(tool, SyncTool::Rsync(PathBuf::from("/fake/rsync")));
     }
 
     #[test]

@@ -61,8 +61,8 @@ impl Method {
 pub enum DatasetSource {
     /// A JSONL file already on disk.
     JsonlPath { path: PathBuf },
-    /// Pull conversations from `lamu-mcp` SQLite memory; everything at
-    /// or after `since_ts` (UNIX seconds) is included. The dump is
+    /// Pull conversations from LAMU's `conversations.db` memory
+    /// database; everything at or after `since_ts` (UNIX seconds) is included. The dump is
     /// materialized to a JSONL path before training.
     Conversations { since_ts: i64 },
     /// A dataset previously registered in the datasets table by name.

@@ -3,10 +3,10 @@
 //! Minimal model registry for BLUT.
 //!
 //! After a successful training run, `register_model` writes here
-//! so subsequent `blut` invocations + LAMU (when integrated) can
-//! discover the new model. YAML format identical to LAMU's
-//! `lamu_core::registry` so the two can share a registry file by
-//! pointing `$BLUT_REGISTRY_PATH` at LAMU's `models.yaml`.
+//! so subsequent `blut` invocations, and any program that reads the
+//! same file, can discover the new model. The YAML format matches
+//! LAMU's model registry, so the two can share one file by pointing
+//! `$BLUT_REGISTRY_PATH` at LAMU's `models.yaml`.
 //!
 //! Atomic writes via tmp+rename so a crash mid-write never
 //! corrupts the file.
