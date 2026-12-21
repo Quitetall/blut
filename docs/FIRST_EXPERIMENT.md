@@ -192,12 +192,12 @@ model    model://digits@champion
 path     model-path://digits@champion
 hash     a29f84f252a4d6c22d239e41a4a5c44f925c95e0044bd09d14b356c6fd8dbba0
 status   champion
-location /home/you/.local/share/lamu/train-jobs/20261218-063431-855107875/stages/0-node/out
+location /home/you/.local/share/blut/train-jobs/20261218-063431-855107875/stages/0-node/out
 host     myhost
-file     /home/you/.local/share/lamu/train-jobs/20261218-063431-855107875/stages/0-node/out
-code     /home/you/.local/share/lamu/train-data/code/aa8aa34328124cc38743971990e17fd1c8475e8cbed29a81ff7cc9ccd46b392a/tree
+file     /home/you/.local/share/blut/train-jobs/20261218-063431-855107875/stages/0-node/out
+code     /home/you/.local/share/blut/train-data/code/aa8aa34328124cc38743971990e17fd1c8475e8cbed29a81ff7cc9ccd46b392a/tree
 python   /home/you/digits/.venv/bin/python
-load     cd '/home/you/.local/share/lamu/train-data/code/aa8aa34328124cc38743971990e17fd1c8475e8cbed29a81ff7cc9ccd46b392a/tree' && PYTHONPATH='.' '/home/you/digits/.venv/bin/python' -c 'from train_v2 import load_model; model = load_model("/home/you/.local/share/lamu/train-jobs/20261218-063431-855107875/stages/0-node/out")'
+load     cd '/home/you/.local/share/blut/train-data/code/aa8aa34328124cc38743971990e17fd1c8475e8cbed29a81ff7cc9ccd46b392a/tree' && PYTHONPATH='.' '/home/you/digits/.venv/bin/python' -c 'from train_v2 import load_model; model = load_model("/home/you/.local/share/blut/train-jobs/20261218-063431-855107875/stages/0-node/out")'
 ```
 
 `load` is a line for a plain shell: it needs no BLUT. The next arm without

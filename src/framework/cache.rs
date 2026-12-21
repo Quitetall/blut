@@ -6,7 +6,7 @@
 //! identity match a previous run's cached output. Per-job by
 //! default; the
 //! `--shared-cache` flag (commit 5) flips lookup to the global
-//! cache at `~/.local/share/lamu/train-cache/` first, then job-local.
+//! cache at `~/.cache/blut/train-cache/` first, then job-local.
 //!
 //! Cache key formula:
 //!
@@ -204,7 +204,9 @@ impl CacheHandle {
         }
     }
 
-    /// Default global cache location: `$XDG_DATA_HOME/lamu/train-cache/`.
+    /// Default global cache location: `$XDG_CACHE_HOME/blut/train-cache/`
+    /// (or the pre-0.4 `$XDG_DATA_HOME/lamu/train-cache/` while only that
+    /// exists).
     /// Override with `$BLUT_TRAIN_CACHE_DIR` (or `$LAMU_TRAIN_CACHE_DIR`).
     pub fn default_global_path() -> Option<PathBuf> {
         if let Some(p) = crate::paths::env_var_os("BLUT_TRAIN_CACHE_DIR") {
@@ -213,7 +215,7 @@ impl CacheHandle {
         if let Some(p) = crate::paths::under_state_root("train-cache") {
             return Some(p);
         }
-        dirs::data_local_dir().map(|d| d.join("lamu").join("train-cache"))
+        crate::paths::store_default(crate::paths::Store::StageCache)
     }
 
     /// Compute the cache key for a stage invocation.

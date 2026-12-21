@@ -15,7 +15,7 @@ struct Args {
     #[arg(long, default_value = "127.0.0.1:7838")]
     bind: std::net::SocketAddr,
     /// Path to the ADR-0095 token store (`web-tokens.toml`). Defaults to
-    /// `~/.blut/web-tokens.toml` when present.
+    /// `$XDG_CONFIG_HOME/blut/web-tokens.toml` when present.
     #[arg(long)]
     tokens: Option<std::path::PathBuf>,
     /// CLI binary the exec bridge shells out to for mutations. Recipe
@@ -24,11 +24,11 @@ struct Args {
     #[arg(long, default_value = "blut")]
     cli: std::path::PathBuf,
     /// The rbac audit log every mutation is enforced against (allow AND deny
-    /// rows, written before dispatch). Default: `~/.blut/audit.jsonl`.
+    /// rows, written before dispatch). Default: `$XDG_STATE_HOME/blut/audit.jsonl`.
     #[arg(long)]
     audit: Option<std::path::PathBuf>,
     /// Shared ADR-0094 trigger bindings. Defaults to `$BLUT_TRIGGERS` or
-    /// `~/.blut/triggers.toml`; an absent default disables webhook routes.
+    /// `$XDG_CONFIG_HOME/blut/triggers.toml`; an absent default disables webhook routes.
     #[arg(long)]
     triggers: Option<std::path::PathBuf>,
 }
@@ -43,9 +43,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
 
     let token_path = args.tokens.clone().or_else(|| {
-        dirs_path()
-            .map(|d| d.join("web-tokens.toml"))
-            .filter(|p| p.exists())
+        blut::paths::store_path(blut::paths::Store::WebTokens).filter(|p| p.exists())
     });
     let tokens = match token_path {
         Some(p) => {
@@ -66,15 +64,17 @@ async fn main() -> Result<()> {
             }
             tracing::warn!(
                 "no token store — serving UNAUTHENTICATED on loopback only \
-                 (create ~/.blut/web-tokens.toml to enable auth)"
+                 (create {} to enable auth)",
+                blut::paths::store_path(blut::paths::Store::WebTokens)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "a token store".into())
             );
             None
         }
     };
 
     let audit_path = args.audit.unwrap_or_else(|| {
-        dirs_path()
-            .map(|d| d.join("audit.jsonl"))
+        blut::paths::store_path(blut::paths::Store::WebAudit)
             .unwrap_or_else(|| std::path::PathBuf::from("audit.jsonl"))
     });
     let trigger_from_env = std::env::var_os("BLUT_TRIGGERS").map(std::path::PathBuf::from);
@@ -83,7 +83,7 @@ async fn main() -> Result<()> {
         .triggers
         .clone()
         .or(trigger_from_env)
-        .or_else(|| dirs_path().map(|dir| dir.join("triggers.toml")));
+        .or_else(|| blut::paths::store_path(blut::paths::Store::Triggers));
     let triggers = match trigger_path {
         Some(path) if path.exists() => blut::trigger::TriggerConfig::load(&path)
             .with_context(|| format!("load trigger bindings {}", path.display()))?,
@@ -105,13 +105,4 @@ async fn main() -> Result<()> {
     tracing::info!("blut-web serving read-only views on http://{}", args.bind);
     axum::serve(listener, app).await.context("serve")?;
     Ok(())
-}
-
-/// BLUT's state directory: `$BLUT_TRAIN_DATA_DIR` when set (a separate
-/// install), else `~/.blut` — the same rule as `blut::paths::blut_home`.
-fn dirs_path() -> Option<std::path::PathBuf> {
-    if blut::paths::state_root().is_some() || std::env::var_os("HOME").is_some() {
-        return Some(blut::paths::blut_home());
-    }
-    None
 }

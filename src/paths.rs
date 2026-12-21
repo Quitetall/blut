@@ -3,10 +3,9 @@
 //! Resolve runtime paths for the trainer subprocess + per-job state.
 //!
 //! Resolution policy is keep-it-discoverable: every input has an env
-//! var the user can override. Defaults match a conventional local
-//! layout (`~/local-llm/.venv` for python, `<crate>/python/` for the
-//! bundled trainer.py during dev, XDG `data_local_dir/lamu/` for
-//! everything else).
+//! var the user can override. Stores default to the XDG base directories
+//! under `blut/` (data `$XDG_DATA_HOME/blut`, config `$XDG_CONFIG_HOME/blut`,
+//! state `$XDG_STATE_HOME/blut`, cache `$XDG_CACHE_HOME/blut`).
 //!
 //! # `BLUT_*` names, `LAMU_*` fallbacks
 //!
@@ -16,54 +15,57 @@
 //! `BLUT_*` one is unset or empty ([`env_var_os`]). docs/CLI.md lists them.
 //! Below, `$BLUT_TRAIN_DATA_DIR` stands for either name.
 //!
-//! # One root for a separate install: `$BLUT_TRAIN_DATA_DIR`
+//! # Where each store is
 //!
-//! When `$BLUT_TRAIN_DATA_DIR` is set, it is the root of ALL of a user's
-//! BLUT state ([`state_root`]), so two values of it are two independent
-//! installs. Each store resolves, in order:
+//! Each store ([`Store`]) resolves, in order:
 //!
-//! 1. its own explicit variable, if set (unchanged, e.g. `$BLUT_REGISTRY_DB`);
-//! 2. `$BLUT_TRAIN_DATA_DIR/<name>` (the table below);
-//! 3. its historical default under `$HOME` / XDG.
+//! 1. its own explicit variable, if set (e.g. `$BLUT_REGISTRY_DB`);
+//! 2. `$BLUT_TRAIN_DATA_DIR/<name>` when that is set (a separate install:
+//!    two values of it are two independent installs);
+//! 3. its default ([`store_default`]): the new location below, unless that
+//!    is absent and the pre-0.4 location exists, which then stays in use.
 //!
-//! With `$BLUT_TRAIN_DATA_DIR` unset, every path is exactly what it was.
-//!
-//! | Store | Explicit variable | Under the root | Default |
-//! |---|---|---|---|
-//! | jobs | `BLUT_TRAIN_JOBS_DIR` | `train-jobs/` | `~/.local/share/lamu/train-jobs/` |
-//! | global stage cache | `BLUT_TRAIN_CACHE_DIR` | `train-cache/` | `~/.local/share/lamu/train-cache/` |
-//! | model + plan registry | `BLUT_REGISTRY_DB` | `registry.db` | `~/.blut/registry.db` |
-//! | dataset catalog tags | `BLUT_CATALOG_DB` | `catalog.db` | `~/.blut/catalog.db` |
-//! | datasets (shared with LAMU memory) | `BLUT_MEMORY_DB` | `conversations.db` | `~/.local/share/lamu/conversations.db` |
-//! | auto-train policy | `BLUT_TRAIN_POLICY` | `train-policy.toml` | `~/.config/lamu/train-policy.toml` |
-//! | footprint calibration | `BLUT_FOOTPRINT_PATH` | `footprints.json` | `~/.config/blut/footprints.json` |
-//! | backend registry config | `BLUT_REGISTRY_PATH` | `registry.yaml` | `~/.config/blut/registry.yaml` |
-//! | partitions | `BLUT_PARTITIONS_DIR` | `partitions/` | `~/.config/blut/partitions/` |
-//! | tenant quotas | `BLUT_TENANTS_CONFIG` | `tenants.toml` | `~/.config/blut/tenants.toml` |
-//! | declarative recipes | `BLUT_USER_RECIPES_DIR` | `recipes/` | `~/.config/blut/recipes/` |
-//! | `~/.blut` files (SLA, cost, budget, triggers, events) | per file | the root itself | `~/.blut/` |
-//! | experiment records ([`exp_ledger_path`]) | none | `exp-ledger.jsonl` | `~/.local/share/lamu/train-data/exp-ledger.jsonl` |
-//! | experiment state ([`exp_state_dir`]) | `BLUT_EXP_STATE_DIR` | `exp/` | `~/.local/share/lamu/train-data/exp/` |
-//! | code snapshots ([`code_store_dir`]) | `BLUT_CODE_DIR` | `code/` | `~/.local/share/lamu/train-data/code/` |
-//! | installed cookbooks ([`cookbooks_file`]) | `BLUT_COOKBOOKS_FILE` | `cookbooks.json` | `~/.local/share/lamu/train-data/cookbooks.json` |
-//! | host admission state ([`admission_state_dir`]) | `BLUT_ADMISSION_DIR` | not moved | `$XDG_STATE_HOME/blut/admission/` or `~/.local/state/blut/admission/` (Windows: `%LOCALAPPDATA%\blut\admission\`) |
-//! | host broker config ([`broker_config_path`]) | `BLUT_BROKER_CONFIG` | not moved | `$XDG_CONFIG_HOME/blut/broker.toml` or `~/.config/blut/broker.toml` |
+//! | Store | Explicit variable | Under the root | Default | Pre-0.4 default |
+//! |---|---|---|---|---|
+//! | jobs | `BLUT_TRAIN_JOBS_DIR` | `train-jobs/` | data `train-jobs/` | `~/.local/share/lamu/train-jobs/` |
+//! | stage checkpoints | `BLUT_CHECKPOINTS_DIR` | beside the jobs | data `train-jobs-checkpoints/` | `~/.local/share/lamu/train-jobs-checkpoints/` |
+//! | global stage cache | `BLUT_TRAIN_CACHE_DIR` | `train-cache/` | cache `train-cache/` | `~/.local/share/lamu/train-cache/` |
+//! | training data, ledgers, lineage ([`data_dir`]) | `BLUT_TRAIN_DATA_DIR` | the root itself | data `train-data/` | `~/.local/share/lamu/train-data/` |
+//! | model + plan registry | `BLUT_REGISTRY_DB` | `registry.db` | data `registry.db` | `~/.blut/registry.db` |
+//! | dataset catalog tags | `BLUT_CATALOG_DB` | `catalog.db` | data `catalog.db` | `~/.blut/catalog.db` |
+//! | datasets | `BLUT_MEMORY_DB` | `conversations.db` | data `datasets.db` | `~/.local/share/lamu/conversations.db` (shared with LAMU, never moved) |
+//! | auto-train policy | `BLUT_TRAIN_POLICY` | `train-policy.toml` | config `train-policy.toml` | `~/.config/lamu/train-policy.toml` |
+//! | footprint calibration | `BLUT_FOOTPRINT_PATH` | `footprints.json` | config `footprints.json` | same |
+//! | backend registry config | `BLUT_REGISTRY_PATH` | `registry.yaml` | config `registry.yaml` | same |
+//! | partitions | `BLUT_PARTITIONS_DIR` | `partitions/` | config `partitions/` | same |
+//! | tenant quotas | `BLUT_TENANTS_CONFIG` | `tenants.toml` | config `tenants.toml` | same |
+//! | declarative recipes | `BLUT_USER_RECIPES_DIR` | `recipes/` | config `recipes/` | same |
+//! | SLA log, SLA rules | `BLUT_SLA_PATH`, `BLUT_SLA_RULES` | `sla.jsonl`, `sla.toml` | state `sla.jsonl`, config `sla.toml` | `~/.blut/` |
+//! | cost ledger, budget caps | `BLUT_COST_LEDGER`, `BLUT_BUDGET_CAP` | `cost.jsonl`, `budget.toml` | data `cost.jsonl`, config `budget.toml` | `~/.blut/` |
+//! | trigger bindings, events | `BLUT_TRIGGERS`, `BLUT_EVENTS_DIR` | `triggers.toml`, `events/` | config `triggers.toml`, state `events/` | `~/.blut/` |
+//! | web tokens, web audit, notifier cursors | flags of the sidecars | `web-tokens.toml`, `audit.jsonl`, `notify-cursors.json` | config, state, state | `~/.blut/` |
+//! | experiment state ([`exp_state_dir`]) | `BLUT_EXP_STATE_DIR` | `exp/` | in the training data | |
+//! | code snapshots ([`code_store_dir`]) | `BLUT_CODE_DIR` | `code/` | in the training data | |
+//! | installed cookbooks ([`cookbooks_file`]) | `BLUT_COOKBOOKS_FILE` | `cookbooks.json` | in the training data | |
+//! | host admission state ([`admission_state_dir`]) | `BLUT_ADMISSION_DIR` | not moved | `$XDG_STATE_HOME/blut/admission/` or `~/.local/state/blut/admission/` (Windows: `%LOCALAPPDATA%\blut\admission\`) | same |
+//! | host broker config ([`broker_config_path`]) | `BLUT_BROKER_CONFIG` | not moved | `$XDG_CONFIG_HOME/blut/broker.toml` or `~/.config/blut/broker.toml` | same |
 //!
 //! Not moved: the scheduler lock (it arbitrates the GPU between every
-//! process on the machine, so separate installs must still see one lock),
-//! the host admission state and broker config (one host, one admission
-//! ledger, whichever install a process belongs to; never `$XDG_RUNTIME_DIR`,
-//! so queued work survives a logout),
-//! the systemd timer units of `blut schedule` (systemd reads only
-//! `~/.config/systemd/user`), and the materialized training data, which
-//! already lived in `$BLUT_TRAIN_DATA_DIR`.
+//! process on the machine, including older binaries, so it stays at
+//! `~/.local/share/lamu/scheduler.lock`), the host admission state and
+//! broker config (one host, one admission ledger, whichever install a
+//! process belongs to; never `$XDG_RUNTIME_DIR`, so queued work survives a
+//! logout), and the systemd timer units of `blut schedule` (systemd reads
+//! only `~/.config/systemd/user`).
 //!
-//! Setting the variable on an existing install points it at a new, empty
-//! state; set the per-store variables to keep using the old stores. The CLI
-//! warns once per invocation when that has happened ([`stranded_stores`]):
-//! a store whose own variable is unset, that is empty under the root, and
-//! whose old default location holds data is named with the variable that
-//! points back at it.
+//! # Moving old stores
+//!
+//! [`migration_plan`] lists the stores still at a pre-0.4 location, and the
+//! stores `$BLUT_TRAIN_DATA_DIR` left behind (set on an existing install, it
+//! points at a new, empty state while the old defaults hold data).
+//! [`migrate`] moves them with one rename each, refusing a move across
+//! filesystems. `blut doctor` drives both; the CLI prints a one-line note at
+//! a terminal when there is something to move ([`note_old_locations`]).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -152,111 +154,451 @@ pub fn under_state_root(name: &str) -> Option<PathBuf> {
     state_root().map(|root| root.join(name))
 }
 
-/// A store left behind by `$LAMU_TRAIN_DATA_DIR`: its own variable is unset,
-/// it is empty under the root, and its old default location holds data.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StrandedStore {
-    /// What the store holds, e.g. `jobs` or `model + plan registry`.
-    pub store: &'static str,
-    /// The store's own variable; set it to [`old`](Self::old) to keep the data.
-    pub variable: &'static str,
-    /// The old default location, which holds data.
-    pub old: PathBuf,
+/// One of BLUT's stores: a directory or file with a default location (see
+/// the module table).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Store {
+    /// Per-job state, one directory per job.
+    Jobs,
+    /// Stage checkpoint slots, beside the jobs directory.
+    Checkpoints,
+    /// The global stage cache.
+    StageCache,
+    /// Materialized training data, the ledgers and the lineage index.
+    TrainData,
+    /// The model and plan registry.
+    Registry,
+    /// Dataset catalog tags.
+    Catalog,
+    /// The dataset registry.
+    Datasets,
+    /// The auto-train policy.
+    TrainPolicy,
+    /// Footprint calibration.
+    Footprints,
+    /// The backend registry config.
+    BackendRegistry,
+    /// Partitions.
+    Partitions,
+    /// Tenant quotas.
+    Tenants,
+    /// Declarative recipes.
+    Recipes,
+    /// The SLA breach log.
+    SlaLog,
+    /// SLA rules.
+    SlaRules,
+    /// The cost ledger.
+    CostLedger,
+    /// Budget caps.
+    BudgetCaps,
+    /// Trigger bindings.
+    Triggers,
+    /// Trigger event spools.
+    Events,
+    /// `blut-web`'s token store.
+    WebTokens,
+    /// `blut-web`'s audit log.
+    WebAudit,
+    /// `blut-notify`'s cursors.
+    NotifyCursors,
 }
 
-/// Where an old default lives, relative to one of the user's base directories.
-#[derive(Clone, Copy)]
+/// A base directory a default lives under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Base {
     /// `$HOME`.
     Home,
     /// `dirs::data_local_dir()` (`$XDG_DATA_HOME`, `~/.local/share`).
-    DataLocal,
+    Data,
     /// `dirs::config_dir()` (`$XDG_CONFIG_HOME`, `~/.config`).
     Config,
+    /// `$XDG_STATE_HOME`, `~/.local/state` (Windows: the data directory).
+    State,
+    /// `dirs::cache_dir()` (`$XDG_CACHE_HOME`, `~/.cache`).
+    Cache,
 }
 
-/// Every store `$LAMU_TRAIN_DATA_DIR` roots (the module table): what it is, its
-/// own variables (the first is the one to suggest), its name under the root,
-/// and its old default as a base directory plus a relative path.
-#[rustfmt::skip]
-const ROOTED_STORES: &[(&str, &[&str], &str, Base, &str)] = &[
-    ("jobs", &["BLUT_TRAIN_JOBS_DIR", "LAMU_TRAIN_JOBS_DIR"], "train-jobs", Base::DataLocal, "lamu/train-jobs"),
-    ("global stage cache", &["BLUT_TRAIN_CACHE_DIR", "LAMU_TRAIN_CACHE_DIR"], "train-cache", Base::DataLocal, "lamu/train-cache"),
-    ("model + plan registry", &["BLUT_REGISTRY_DB"], "registry.db", Base::Home, ".blut/registry.db"),
-    ("dataset catalog tags", &["BLUT_CATALOG_DB"], "catalog.db", Base::Home, ".blut/catalog.db"),
-    ("datasets", &["BLUT_MEMORY_DB", "LAMU_MEMORY_DB"], "conversations.db", Base::DataLocal, "lamu/conversations.db"),
-    ("auto-train policy", &["BLUT_TRAIN_POLICY", "LAMU_TRAIN_POLICY"], "train-policy.toml", Base::Config, "lamu/train-policy.toml"),
-    ("footprint calibration", &["BLUT_FOOTPRINT_PATH"], "footprints.json", Base::Config, "blut/footprints.json"),
-    ("backend registry config", &["BLUT_REGISTRY_PATH", "LAMU_REGISTRY_PATH"], "registry.yaml", Base::Config, "blut/registry.yaml"),
-    ("partitions", &["BLUT_PARTITIONS_DIR"], "partitions", Base::Config, "blut/partitions"),
-    ("tenant quotas", &["BLUT_TENANTS_CONFIG"], "tenants.toml", Base::Config, "blut/tenants.toml"),
-    ("declarative recipes", &["BLUT_USER_RECIPES_DIR"], "recipes", Base::Config, "blut/recipes"),
-    ("SLA log", &["BLUT_SLA_PATH"], "sla.jsonl", Base::Home, ".blut/sla.jsonl"),
-    ("SLA rules", &["BLUT_SLA_RULES"], "sla.toml", Base::Home, ".blut/sla.toml"),
-    ("cost ledger", &["BLUT_COST_LEDGER"], "cost.jsonl", Base::Home, ".blut/cost.jsonl"),
-    ("budget caps", &["BLUT_BUDGET_CAP"], "budget.toml", Base::Home, ".blut/budget.toml"),
-    ("trigger bindings", &["BLUT_TRIGGERS"], "triggers.toml", Base::Home, ".blut/triggers.toml"),
-    ("trigger events", &["BLUT_EVENTS_DIR"], "events", Base::Home, ".blut/events"),
-];
-
-/// The stores `$LAMU_TRAIN_DATA_DIR` left behind (see [`StrandedStore`]);
-/// empty when the variable is unset. An install that set the variable before
-/// it rooted every store (it used to hold only materialized training data)
-/// otherwise sees empty jobs and registries with no hint of where they went.
-pub fn stranded_stores() -> Vec<StrandedStore> {
-    stranded_stores_in(
-        &|name| std::env::var_os(name),
-        dirs::home_dir().as_deref(),
-        dirs::data_local_dir().as_deref(),
-        dirs::config_dir().as_deref(),
-    )
+/// The user's base directories, resolved once. `None` where unknown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bases {
+    pub home: Option<PathBuf>,
+    pub data: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+    pub state: Option<PathBuf>,
+    pub cache: Option<PathBuf>,
 }
 
-/// [`stranded_stores`] over an explicit environment and base directories, so
-/// it is testable without touching the process environment.
-fn stranded_stores_in(
-    env: &dyn Fn(&str) -> Option<OsString>,
-    home: Option<&Path>,
-    data_local: Option<&Path>,
-    config: Option<&Path>,
-) -> Vec<StrandedStore> {
-    let Some(root) = env_source_in(env, "BLUT_TRAIN_DATA_DIR")
-        .map(|(_, v)| v)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for &(store, variables, under_root, base, rel) in ROOTED_STORES {
-        if variables.iter().any(|v| env(v).is_some()) {
-            continue; // the store's own variable decides; the root does not apply
-        }
-        let base = match base {
-            Base::Home => home,
-            Base::DataLocal => data_local,
-            Base::Config => config,
-        };
-        let Some(old) = base.map(|b| b.join(rel)) else {
-            continue;
-        };
-        let new = root.join(under_root);
-        if old != new && holds_data(&old) && !holds_data(&new) {
-            out.push(StrandedStore {
-                store,
-                variable: variables[0],
-                old,
-            });
+impl Bases {
+    /// The process's base directories (`$XDG_*` first, then the platform's
+    /// conventional ones).
+    pub fn from_env() -> Self {
+        Self {
+            home: dirs::home_dir(),
+            data: dirs::data_local_dir(),
+            config: dirs::config_dir(),
+            state: default_state_base(),
+            cache: dirs::cache_dir(),
         }
     }
-    out
+
+    fn get(&self, base: Base) -> Option<&Path> {
+        match base {
+            Base::Home => self.home.as_deref(),
+            Base::Data => self.data.as_deref(),
+            Base::Config => self.config.as_deref(),
+            Base::State => self.state.as_deref(),
+            Base::Cache => self.cache.as_deref(),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn default_state_base() -> Option<PathBuf> {
+    dirs::data_local_dir()
+}
+
+#[cfg(not(windows))]
+fn default_state_base() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("state")))
+}
+
+/// One row of [`STORES`].
+struct Spec {
+    store: Store,
+    /// What the store holds, as the CLI names it.
+    what: &'static str,
+    /// The store's own variables (the first is the one to suggest). When any
+    /// is set, the store is wherever it says and is never migrated.
+    variables: &'static [&'static str],
+    /// Its name under `$BLUT_TRAIN_DATA_DIR`, when that roots it.
+    under_root: Option<&'static str>,
+    /// Its default.
+    new: (Base, &'static str),
+    /// Where it lived before 0.4, when that differs.
+    legacy: Option<(Base, &'static str)>,
+    /// The legacy location belongs to another program too (LAMU's memory
+    /// database), so it is used in place but never moved.
+    shared: bool,
+}
+
+#[rustfmt::skip]
+const STORES: &[Spec] = &[
+    Spec { store: Store::Jobs, what: "jobs", variables: &["BLUT_TRAIN_JOBS_DIR", "LAMU_TRAIN_JOBS_DIR"], under_root: Some("train-jobs"), new: (Base::Data, "blut/train-jobs"), legacy: Some((Base::Data, "lamu/train-jobs")), shared: false },
+    Spec { store: Store::Checkpoints, what: "stage checkpoints", variables: &["BLUT_CHECKPOINTS_DIR", "BLUT_TRAIN_JOBS_DIR", "LAMU_TRAIN_JOBS_DIR"], under_root: None, new: (Base::Data, "blut/train-jobs-checkpoints"), legacy: Some((Base::Data, "lamu/train-jobs-checkpoints")), shared: false },
+    Spec { store: Store::StageCache, what: "global stage cache", variables: &["BLUT_TRAIN_CACHE_DIR", "LAMU_TRAIN_CACHE_DIR"], under_root: Some("train-cache"), new: (Base::Cache, "blut/train-cache"), legacy: Some((Base::Data, "lamu/train-cache")), shared: false },
+    Spec { store: Store::TrainData, what: "training data and ledgers", variables: &["BLUT_TRAIN_DATA_DIR", "LAMU_TRAIN_DATA_DIR"], under_root: None, new: (Base::Data, "blut/train-data"), legacy: Some((Base::Data, "lamu/train-data")), shared: false },
+    Spec { store: Store::Registry, what: "model + plan registry", variables: &["BLUT_REGISTRY_DB"], under_root: Some("registry.db"), new: (Base::Data, "blut/registry.db"), legacy: Some((Base::Home, ".blut/registry.db")), shared: false },
+    Spec { store: Store::Catalog, what: "dataset catalog tags", variables: &["BLUT_CATALOG_DB"], under_root: Some("catalog.db"), new: (Base::Data, "blut/catalog.db"), legacy: Some((Base::Home, ".blut/catalog.db")), shared: false },
+    Spec { store: Store::Datasets, what: "datasets", variables: &["BLUT_MEMORY_DB", "LAMU_MEMORY_DB"], under_root: Some("conversations.db"), new: (Base::Data, "blut/datasets.db"), legacy: Some((Base::Data, "lamu/conversations.db")), shared: true },
+    Spec { store: Store::TrainPolicy, what: "auto-train policy", variables: &["BLUT_TRAIN_POLICY", "LAMU_TRAIN_POLICY"], under_root: Some("train-policy.toml"), new: (Base::Config, "blut/train-policy.toml"), legacy: Some((Base::Config, "lamu/train-policy.toml")), shared: false },
+    Spec { store: Store::Footprints, what: "footprint calibration", variables: &["BLUT_FOOTPRINT_PATH"], under_root: Some("footprints.json"), new: (Base::Config, "blut/footprints.json"), legacy: None, shared: false },
+    Spec { store: Store::BackendRegistry, what: "backend registry config", variables: &["BLUT_REGISTRY_PATH", "LAMU_REGISTRY_PATH"], under_root: Some("registry.yaml"), new: (Base::Config, "blut/registry.yaml"), legacy: None, shared: false },
+    Spec { store: Store::Partitions, what: "partitions", variables: &["BLUT_PARTITIONS_DIR"], under_root: Some("partitions"), new: (Base::Config, "blut/partitions"), legacy: None, shared: false },
+    Spec { store: Store::Tenants, what: "tenant quotas", variables: &["BLUT_TENANTS_CONFIG"], under_root: Some("tenants.toml"), new: (Base::Config, "blut/tenants.toml"), legacy: None, shared: false },
+    Spec { store: Store::Recipes, what: "declarative recipes", variables: &["BLUT_USER_RECIPES_DIR"], under_root: Some("recipes"), new: (Base::Config, "blut/recipes"), legacy: None, shared: false },
+    Spec { store: Store::SlaLog, what: "SLA log", variables: &["BLUT_SLA_PATH"], under_root: Some("sla.jsonl"), new: (Base::State, "blut/sla.jsonl"), legacy: Some((Base::Home, ".blut/sla.jsonl")), shared: false },
+    Spec { store: Store::SlaRules, what: "SLA rules", variables: &["BLUT_SLA_RULES"], under_root: Some("sla.toml"), new: (Base::Config, "blut/sla.toml"), legacy: Some((Base::Home, ".blut/sla.toml")), shared: false },
+    Spec { store: Store::CostLedger, what: "cost ledger", variables: &["BLUT_COST_LEDGER"], under_root: Some("cost.jsonl"), new: (Base::Data, "blut/cost.jsonl"), legacy: Some((Base::Home, ".blut/cost.jsonl")), shared: false },
+    Spec { store: Store::BudgetCaps, what: "budget caps", variables: &["BLUT_BUDGET_CAP"], under_root: Some("budget.toml"), new: (Base::Config, "blut/budget.toml"), legacy: Some((Base::Home, ".blut/budget.toml")), shared: false },
+    Spec { store: Store::Triggers, what: "trigger bindings", variables: &["BLUT_TRIGGERS"], under_root: Some("triggers.toml"), new: (Base::Config, "blut/triggers.toml"), legacy: Some((Base::Home, ".blut/triggers.toml")), shared: false },
+    Spec { store: Store::Events, what: "trigger events", variables: &["BLUT_EVENTS_DIR"], under_root: Some("events"), new: (Base::State, "blut/events"), legacy: Some((Base::Home, ".blut/events")), shared: false },
+    Spec { store: Store::WebTokens, what: "web token store", variables: &[], under_root: Some("web-tokens.toml"), new: (Base::Config, "blut/web-tokens.toml"), legacy: Some((Base::Home, ".blut/web-tokens.toml")), shared: false },
+    Spec { store: Store::WebAudit, what: "web audit log", variables: &[], under_root: Some("audit.jsonl"), new: (Base::State, "blut/audit.jsonl"), legacy: Some((Base::Home, ".blut/audit.jsonl")), shared: false },
+    Spec { store: Store::NotifyCursors, what: "notifier cursors", variables: &[], under_root: Some("notify-cursors.json"), new: (Base::State, "blut/notify-cursors.json"), legacy: Some((Base::Home, ".blut/notify-cursors.json")), shared: false },
+];
+
+fn spec(store: Store) -> &'static Spec {
+    STORES
+        .iter()
+        .find(|s| s.store == store)
+        .expect("every Store has a row in STORES")
+}
+
+impl Store {
+    /// What the store holds, as the CLI names it.
+    pub fn what(self) -> &'static str {
+        spec(self).what
+    }
+}
+
+/// Whether anything is at `path` (a dangling link counts).
+fn exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// The default of `store` over `bases`, and whether it is the pre-0.4 one:
+/// the new location, unless it is absent and the old one exists.
+fn resolve_default(spec: &Spec, bases: &Bases) -> Option<(PathBuf, bool)> {
+    let new = bases.get(spec.new.0).map(|b| b.join(spec.new.1));
+    if let Some((base, rel)) = spec.legacy
+        && let Some(old) = bases.get(base).map(|b| b.join(rel))
+        && !new.as_deref().is_some_and(exists)
+        && exists(&old)
+    {
+        return Some((old, true));
+    }
+    new.map(|new| (new, false))
+}
+
+/// The default location of `store`, ignoring its variables and
+/// `$BLUT_TRAIN_DATA_DIR`: the new location (module table), unless that is
+/// absent and the pre-0.4 one exists, which is then kept in use until
+/// [`migrate`] moves it. `None` when the base directory is unknown.
+pub fn store_default(store: Store) -> Option<PathBuf> {
+    resolve_default(spec(store), &Bases::from_env()).map(|(p, _)| p)
+}
+
+/// Where `store` is when its own variable is unset:
+/// `$BLUT_TRAIN_DATA_DIR/<name>` when the root is set and roots it, else
+/// [`store_default`].
+pub fn store_path(store: Store) -> Option<PathBuf> {
+    let spec = spec(store);
+    if let Some(name) = spec.under_root
+        && let Some(root) = state_root()
+    {
+        return Some(root.join(name));
+    }
+    store_default(store)
+}
+
+/// Why a store is in a [`MigrationPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveKind {
+    /// It is still at its pre-0.4 default and the new one is absent.
+    Legacy,
+    /// `$BLUT_TRAIN_DATA_DIR` roots it, it is empty there, and its default
+    /// location holds data (the root was set on an existing install).
+    Stranded,
+}
+
+/// One store to move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Move {
+    pub store: Store,
+    pub kind: MoveKind,
+    pub from: PathBuf,
+    pub to: PathBuf,
+    /// The store's own variable: setting it to `from` keeps the data in place
+    /// instead (`None` for stores without one).
+    pub variable: Option<&'static str>,
+}
+
+/// A store kept at its pre-0.4 location because another program uses it too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    pub store: Store,
+    pub at: PathBuf,
+    pub variable: Option<&'static str>,
+    pub reason: &'static str,
+}
+
+/// Why a [`Kept`] store is not moved.
+const SHARED_REASON: &str = "LAMU uses this file too, so it is not moved";
+
+/// What [`migrate`] would do: the stores to move and those kept in place.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MigrationPlan {
+    pub moves: Vec<Move>,
+    pub kept: Vec<Kept>,
+}
+
+impl MigrationPlan {
+    /// Whether there is nothing to move.
+    pub fn is_empty(&self) -> bool {
+        self.moves.is_empty()
+    }
+}
+
+/// The stores at old locations, for `blut doctor`/`blut init` to show and
+/// [`migrate`] to move. Reads the filesystem; changes nothing.
+pub fn migration_plan() -> MigrationPlan {
+    migration_plan_in(&|name| std::env::var_os(name), &Bases::from_env())
+}
+
+/// [`migration_plan`] over an explicit environment and base directories.
+pub fn migration_plan_in(env: &dyn Fn(&str) -> Option<OsString>, bases: &Bases) -> MigrationPlan {
+    let root = env_source_in(env, "BLUT_TRAIN_DATA_DIR")
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut plan = MigrationPlan::default();
+    for spec in STORES {
+        if spec.variables.iter().any(|v| env(v).is_some()) {
+            continue; // the store's own variable decides
+        }
+        let variable = spec.variables.first().copied();
+        match (&root, spec.under_root) {
+            (Some(root), Some(name)) => {
+                let Some((default, is_legacy)) = resolve_default(spec, bases) else {
+                    continue;
+                };
+                let to = root.join(name);
+                if default != to && holds_data(&default) && !holds_data(&to) {
+                    if spec.shared && is_legacy {
+                        plan.kept.push(Kept {
+                            store: spec.store,
+                            at: default,
+                            variable,
+                            reason: SHARED_REASON,
+                        });
+                        continue;
+                    }
+                    plan.moves.push(Move {
+                        store: spec.store,
+                        kind: MoveKind::Stranded,
+                        from: default,
+                        to,
+                        variable,
+                    });
+                }
+            }
+            // The root holds this store some other way (or is the store).
+            (Some(_), None) => {}
+            (None, _) => {
+                let Some((from, true)) = resolve_default(spec, bases) else {
+                    continue;
+                };
+                if spec.shared {
+                    plan.kept.push(Kept {
+                        store: spec.store,
+                        at: from,
+                        variable,
+                        reason: SHARED_REASON,
+                    });
+                    continue;
+                }
+                let Some(to) = bases.get(spec.new.0).map(|b| b.join(spec.new.1)) else {
+                    continue;
+                };
+                plan.moves.push(Move {
+                    store: spec.store,
+                    kind: MoveKind::Legacy,
+                    from,
+                    to,
+                    variable,
+                });
+            }
+        }
+    }
+    plan
+}
+
+/// What [`migrate`] did with one [`Move`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveOutcome {
+    /// Renamed into place.
+    Moved,
+    /// Not moved, and why; `hint` is what to do instead.
+    Refused { reason: String, hint: String },
+}
+
+/// Move every store of `plan`, each with one `rename` (a SQLite database
+/// with its `-wal`, `-shm` and `-journal` files). A store on another
+/// filesystem than its target is refused with a hint, never copied; so is a
+/// target that already holds something (an empty directory or empty file
+/// left by an earlier command is replaced). Call it only when no BLUT
+/// process is running: a job writing into a store that moves would lose
+/// writes. Returns one outcome per move, in order.
+pub fn migrate(plan: &MigrationPlan) -> Vec<(Move, MoveOutcome)> {
+    plan.moves
+        .iter()
+        .map(|m| (m.clone(), migrate_one(m)))
+        .collect()
+}
+
+fn keep_hint(m: &Move) -> String {
+    match m.variable {
+        Some(var) => format!(
+            "move {} to {} by hand, or set {var}={} to keep it where it is",
+            m.from.display(),
+            m.to.display(),
+            m.from.display()
+        ),
+        None => format!("move {} to {} by hand", m.from.display(), m.to.display()),
+    }
+}
+
+/// The `-wal`, `-shm` and `-journal` files of a SQLite database at `from`
+/// that exist, each with where it goes beside `to`.
+fn companions(from: &Path, to: &Path) -> Vec<(PathBuf, PathBuf)> {
+    if from.extension().is_none_or(|e| e != "db") {
+        return Vec::new();
+    }
+    let with = |p: &Path, suffix: &str| {
+        let mut s = p.as_os_str().to_owned();
+        s.push(suffix);
+        PathBuf::from(s)
+    };
+    ["-wal", "-shm", "-journal"]
+        .iter()
+        .map(|suffix| (with(from, suffix), with(to, suffix)))
+        .filter(|(f, _)| exists(f))
+        .collect()
+}
+
+fn migrate_one(m: &Move) -> MoveOutcome {
+    let refused = |reason: String| MoveOutcome::Refused {
+        reason,
+        hint: keep_hint(m),
+    };
+    if !exists(&m.from) {
+        return refused(format!("{} no longer exists", m.from.display()));
+    }
+    // Companions first: a database renamed without its write-ahead log would
+    // lose the writes still in the log.
+    let mut renames = companions(&m.from, &m.to);
+    renames.push((m.from.clone(), m.to.clone()));
+    for (_, to) in &renames {
+        if exists(to) && !clear_empty(to) {
+            return refused(format!("{} already exists", to.display()));
+        }
+    }
+    if let Some(parent) = m.to.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        return refused(format!("cannot create {}: {e}", parent.display()));
+    }
+    for (i, (from, to)) in renames.iter().enumerate() {
+        if let Err(e) = std::fs::rename(from, to) {
+            // Put back what moved, so the store is whole in one place.
+            for (back_from, back_to) in renames[..i].iter().rev() {
+                let _ = std::fs::rename(back_to, back_from);
+            }
+            let reason = if e.kind() == std::io::ErrorKind::CrossesDevices {
+                format!(
+                    "{} and {} are on different filesystems",
+                    from.display(),
+                    to.display()
+                )
+            } else {
+                format!("cannot move {}: {e}", from.display())
+            };
+            return refused(reason);
+        }
+    }
+    MoveOutcome::Moved
+}
+
+/// Remove `path` when it is an empty directory or an empty file; whether it
+/// is gone.
+fn clear_empty(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir(path).is_ok(),
+        Ok(meta) if meta.is_file() && meta.len() == 0 => std::fs::remove_file(path).is_ok(),
+        Ok(_) => false,
+        Err(_) => true,
+    }
 }
 
 /// Whether `path` holds user data: a directory with a file somewhere in its
 /// first few levels, a SQLite database with a row in any table, or any other
 /// non-empty file. A database created by an earlier command but never
-/// written to is empty, so the warning does not stop the first time a
-/// command opens the new store.
+/// written to is empty.
 fn holds_data(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -314,55 +656,41 @@ fn sqlite_has_rows(path: &Path) -> Option<bool> {
     Some(false)
 }
 
-/// The warning [`warn_stranded_stores`] prints, or `None` when nothing is
-/// stranded.
-fn stranded_stores_warning(root: &Path, stranded: &[StrandedStore]) -> Option<String> {
-    if stranded.is_empty() {
-        return None;
-    }
-    let mut msg = format!(
-        "$BLUT_TRAIN_DATA_DIR ({}) is the root of every BLUT store, and these stores \
-         are empty under it while their old default locations hold data. To keep \
-         using that data, set:",
-        root.display()
-    );
-    for s in stranded {
-        msg.push_str(&format!(
-            "\n  {}={}  ({})",
-            s.variable,
-            s.old.display(),
-            s.store
-        ));
-    }
-    msg.push_str("\nor move the data under $BLUT_TRAIN_DATA_DIR.");
-    Some(msg)
+/// The one-line note [`note_old_locations`] prints, or `None` when nothing
+/// is to move.
+fn old_locations_note(plan: &MigrationPlan) -> Option<String> {
+    let first = plan.moves.first()?;
+    let more = match plan.moves.len() - 1 {
+        0 => String::new(),
+        1 => ", and 1 more store".to_string(),
+        n => format!(", and {n} more stores"),
+    };
+    let place = match first.kind {
+        MoveKind::Legacy => "its pre-0.4 location",
+        MoveKind::Stranded => "outside $BLUT_TRAIN_DATA_DIR",
+    };
+    Some(format!(
+        "blut: note: {} is at {place} ({}){more}; `blut doctor` moves it",
+        first.store.what(),
+        first.from.display(),
+    ))
 }
 
-/// Warn, once per process, about stores `$LAMU_TRAIN_DATA_DIR` left behind
-/// (see [`stranded_stores`]). `blut::cli::run` calls it at startup; the
-/// warning goes to the tracing subscriber (stderr for the CLI).
-pub fn warn_stranded_stores() {
+/// Print, once per process, a one-line note on stderr when a store is at an
+/// old location ([`migration_plan`]), pointing at `blut doctor`. Only at a
+/// terminal: `blut::cli::run` calls it at startup, except under `--json` or
+/// `--quiet`.
+pub fn note_old_locations() {
+    use std::io::IsTerminal as _;
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let Some(root) = state_root() else {
+        if !std::io::stderr().is_terminal() {
             return;
-        };
-        if let Some(msg) = stranded_stores_warning(&root, &stranded_stores()) {
-            tracing::warn!("{msg}");
+        }
+        if let Some(note) = old_locations_note(&migration_plan()) {
+            eprintln!("{note}");
         }
     });
-}
-
-/// The directory of BLUT's own state files (SLA log, cost ledger, budget,
-/// trigger bindings and events): `$LAMU_TRAIN_DATA_DIR` when set, else
-/// `$HOME/.blut`.
-pub fn blut_home() -> PathBuf {
-    state_root().unwrap_or_else(|| {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join(".blut")
-    })
 }
 
 /// The host admission ledger's state directory (general runner, #138), created
@@ -444,7 +772,8 @@ pub fn broker_config_path() -> Option<PathBuf> {
 
 /// Directory holding all per-job state. One subdir per job id.
 ///
-/// Default: `~/.local/share/lamu/train-jobs/`
+/// Default: `$XDG_DATA_HOME/blut/train-jobs/` (or the pre-0.4
+/// `~/.local/share/lamu/train-jobs/` while only that exists)
 /// Override: `$BLUT_TRAIN_JOBS_DIR`, else `$BLUT_TRAIN_DATA_DIR/train-jobs/`
 /// (each falls back to its `LAMU_*` name).
 pub fn jobs_dir() -> Result<PathBuf> {
@@ -456,10 +785,8 @@ pub fn jobs_dir() -> Result<PathBuf> {
     {
         return Ok(root.join("train-jobs"));
     }
-    let base = dirs::data_local_dir().ok_or_else(|| {
-        TrainError::other("data_local_dir() unavailable; set $BLUT_TRAIN_JOBS_DIR")
-    })?;
-    Ok(base.join("lamu").join("train-jobs"))
+    store_default(Store::Jobs)
+        .ok_or_else(|| TrainError::other("data_local_dir() unavailable; set $BLUT_TRAIN_JOBS_DIR"))
 }
 
 /// A directory override whose paths end up inside JSON (artifact handles,
@@ -494,16 +821,15 @@ pub fn job_dir(job_id: &str) -> Result<PathBuf> {
 
 /// Materialized JSONL data dir for `--from-conversations` etc.
 ///
-/// Default: `~/.local/share/lamu/train-data/`
+/// Default: `$XDG_DATA_HOME/blut/train-data/` (or the pre-0.4
+/// `~/.local/share/lamu/train-data/` while only that exists)
 /// Override: `$BLUT_TRAIN_DATA_DIR` (or `$LAMU_TRAIN_DATA_DIR`)
 pub fn data_dir() -> Result<PathBuf> {
     if let Some(p) = utf8_path_env("BLUT_TRAIN_DATA_DIR")? {
         return Ok(p);
     }
-    let base = dirs::data_local_dir().ok_or_else(|| {
-        TrainError::other("data_local_dir() unavailable; set $BLUT_TRAIN_DATA_DIR")
-    })?;
-    Ok(base.join("lamu").join("train-data"))
+    store_default(Store::TrainData)
+        .ok_or_else(|| TrainError::other("data_local_dir() unavailable; set $BLUT_TRAIN_DATA_DIR"))
 }
 
 /// `$<name>` when it is set, else `<data dir>/<file>`.
@@ -892,7 +1218,12 @@ mod tests {
             std::env::remove_var("LAMU_TRAIN_JOBS_DIR");
         }
         let p = jobs_dir().unwrap();
-        assert!(p.ends_with("lamu/train-jobs") || p.to_string_lossy().contains("lamu"));
+        // The new default, or the pre-0.4 one on a machine that still has it.
+        assert!(
+            p.ends_with("blut/train-jobs") || p.ends_with("lamu/train-jobs"),
+            "{}",
+            p.display()
+        );
         unsafe {
             if let Some(v) = prev {
                 std::env::set_var("LAMU_TRAIN_JOBS_DIR", v);
@@ -964,13 +1295,163 @@ mod tests {
         );
     }
 
+    /// Base directories under `dir`, as on Linux with every `$XDG_*` set.
+    fn bases_in(dir: &Path) -> Bases {
+        Bases {
+            home: Some(dir.join("home")),
+            data: Some(dir.join("data")),
+            config: Some(dir.join("config")),
+            state: Some(dir.join("state")),
+            cache: Some(dir.join("cache")),
+        }
+    }
+
+    fn env_of(
+        pairs: &'static [(&'static str, &'static str)],
+        root: Option<PathBuf>,
+    ) -> impl Fn(&str) -> Option<OsString> {
+        move |name: &str| -> Option<OsString> {
+            if name == "LAMU_TRAIN_DATA_DIR" {
+                return root.clone().map(PathBuf::into_os_string);
+            }
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.into())
+        }
+    }
+
+    #[test]
+    fn every_store_has_exactly_one_row() {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        for spec in STORES {
+            assert!(seen.insert(spec.store), "{:?} twice", spec.store);
+            assert!(spec.new.1.starts_with("blut/"), "{:?}", spec.store);
+        }
+        // `spec` panics on a store without a row.
+        for store in [Store::Jobs, Store::NotifyCursors, Store::Datasets] {
+            let _ = store.what();
+        }
+    }
+
+    /// 0.4 moved the defaults to XDG locations under `blut/`. A pre-0.4
+    /// store stays in use while the new location is absent; the plan names
+    /// it, `migrate` moves it, and the new location wins from then on.
+    #[test]
+    fn a_pre_0_4_store_stays_in_use_until_migrated() {
+        let td = tempfile::tempdir().unwrap();
+        let bases = bases_in(td.path());
+        let none = env_of(&[], None);
+        let jobs = spec(Store::Jobs);
+        let new = td.path().join("data/blut/train-jobs");
+        let old = td.path().join("data/lamu/train-jobs");
+
+        // Fresh: the new location, nothing to move.
+        assert_eq!(resolve_default(jobs, &bases), Some((new.clone(), false)));
+        assert!(migration_plan_in(&none, &bases).is_empty());
+
+        std::fs::create_dir_all(old.join("job-1")).unwrap();
+        std::fs::write(old.join("job-1/status.jsonl"), "{}\n").unwrap();
+        assert_eq!(resolve_default(jobs, &bases), Some((old.clone(), true)));
+        let plan = migration_plan_in(&none, &bases);
+        assert_eq!(
+            plan.moves,
+            vec![Move {
+                store: Store::Jobs,
+                kind: MoveKind::Legacy,
+                from: old.clone(),
+                to: new.clone(),
+                variable: Some("BLUT_TRAIN_JOBS_DIR"),
+            }]
+        );
+        let note = old_locations_note(&plan).unwrap();
+        assert!(note.contains("blut doctor"), "{note}");
+        assert!(note.contains(&old.display().to_string()), "{note}");
+
+        // A store's own variable decides: nothing to move.
+        let pinned = env_of(&[("LAMU_TRAIN_JOBS_DIR", "/elsewhere")], None);
+        assert!(migration_plan_in(&pinned, &bases).is_empty());
+
+        let done = migrate(&plan);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].1, MoveOutcome::Moved);
+        assert!(new.join("job-1/status.jsonl").is_file());
+        assert!(!old.exists());
+        assert_eq!(resolve_default(jobs, &bases), Some((new, false)));
+        assert!(migration_plan_in(&none, &bases).is_empty());
+        assert!(old_locations_note(&migration_plan_in(&none, &bases)).is_none());
+    }
+
+    /// The new location exists as well: it wins, and the old one is left
+    /// alone (never merged).
+    #[test]
+    fn the_new_location_wins_once_it_exists() {
+        let td = tempfile::tempdir().unwrap();
+        let bases = bases_in(td.path());
+        std::fs::create_dir_all(td.path().join("home/.blut")).unwrap();
+        std::fs::write(td.path().join("home/.blut/sla.toml"), "old").unwrap();
+        std::fs::create_dir_all(td.path().join("config/blut")).unwrap();
+        std::fs::write(td.path().join("config/blut/sla.toml"), "new").unwrap();
+        assert_eq!(
+            resolve_default(spec(Store::SlaRules), &bases),
+            Some((td.path().join("config/blut/sla.toml"), false))
+        );
+        assert!(migration_plan_in(&env_of(&[], None), &bases).is_empty());
+    }
+
+    /// A SQLite database moves with its write-ahead log; a target that holds
+    /// something is refused with a hint naming the variable, and nothing
+    /// moves.
+    #[test]
+    fn migrate_moves_a_database_with_its_log_and_refuses_an_occupied_target() {
+        let td = tempfile::tempdir().unwrap();
+        let from = td.path().join("old/registry.db");
+        let to = td.path().join("new/registry.db");
+        std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+        std::fs::write(&from, "db").unwrap();
+        std::fs::write(td.path().join("old/registry.db-wal"), "wal").unwrap();
+        let m = Move {
+            store: Store::Registry,
+            kind: MoveKind::Legacy,
+            from: from.clone(),
+            to: to.clone(),
+            variable: Some("BLUT_REGISTRY_DB"),
+        };
+        let plan = MigrationPlan {
+            moves: vec![m.clone()],
+            kept: vec![],
+        };
+
+        // Occupied: refused, nothing moved.
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(td.path().join("new/registry.db-wal"), "other").unwrap();
+        let MoveOutcome::Refused { reason, hint } = &migrate(&plan)[0].1 else {
+            panic!("an occupied target must be refused");
+        };
+        assert!(reason.contains("already exists"), "{reason}");
+        assert!(hint.contains("BLUT_REGISTRY_DB="), "{hint}");
+        assert!(from.is_file() && td.path().join("old/registry.db-wal").is_file());
+
+        // An empty leftover is replaced.
+        std::fs::write(td.path().join("new/registry.db-wal"), "").unwrap();
+        assert_eq!(migrate(&plan)[0].1, MoveOutcome::Moved);
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "db");
+        assert_eq!(
+            std::fs::read_to_string(td.path().join("new/registry.db-wal")).unwrap(),
+            "wal"
+        );
+        assert!(!from.exists());
+    }
+
     /// E2E follow-up: an install that already set `$LAMU_TRAIN_DATA_DIR`
     /// saw empty jobs and registries once the variable rooted every store,
-    /// with no warning. The stores left behind are named with the variable
-    /// that points back at them.
+    /// with no word. The stores left behind are in the plan, with the
+    /// variable that points back at them.
     #[test]
     fn stores_left_behind_by_the_state_root_are_named() {
         let td = tempfile::tempdir().unwrap();
+        let bases = bases_in(td.path());
         let (home, data, config, root) = (
             td.path().join("home"),
             td.path().join("data"),
@@ -994,72 +1475,58 @@ mod tests {
         empty.execute_batch("CREATE TABLE t (x);").unwrap();
         drop(empty);
 
-        let vars = |pairs: &'static [(&'static str, &'static str)], root: PathBuf| {
-            move |name: &str| -> Option<OsString> {
-                if name == "LAMU_TRAIN_DATA_DIR" {
-                    return Some(root.clone().into_os_string());
-                }
-                pairs
-                    .iter()
-                    .find(|(k, _)| *k == name)
-                    .map(|(_, v)| v.into())
-            }
-        };
-        let found = |env: &dyn Fn(&str) -> Option<OsString>| {
-            stranded_stores_in(env, Some(&home), Some(&data), Some(&config))
+        let stranded = |env: &dyn Fn(&str) -> Option<OsString>| -> Vec<(&'static str, PathBuf)> {
+            migration_plan_in(env, &bases)
+                .moves
+                .into_iter()
+                .inspect(|m| assert_eq!(m.kind, MoveKind::Stranded))
+                .map(|m| (m.variable.unwrap(), m.from))
+                .collect()
         };
 
-        let got = found(&vars(&[], root.clone()));
-        let named: Vec<(&str, &Path)> = got.iter().map(|s| (s.variable, s.old.as_path())).collect();
+        let got = stranded(&env_of(&[], Some(root.clone())));
         assert_eq!(
-            named,
+            got,
             vec![
-                (
-                    "BLUT_TRAIN_JOBS_DIR",
-                    data.join("lamu/train-jobs").as_path()
-                ),
-                ("BLUT_REGISTRY_DB", home.join(".blut/registry.db").as_path()),
-                (
-                    "BLUT_TRAIN_POLICY",
-                    config.join("lamu/train-policy.toml").as_path()
-                ),
+                ("BLUT_TRAIN_JOBS_DIR", data.join("lamu/train-jobs")),
+                ("BLUT_REGISTRY_DB", home.join(".blut/registry.db")),
+                ("BLUT_TRAIN_POLICY", config.join("lamu/train-policy.toml")),
             ]
         );
-        let msg = stranded_stores_warning(&root, &got).unwrap();
+        let note = old_locations_note(&migration_plan_in(&env_of(&[], Some(root.clone())), &bases))
+            .unwrap();
         assert!(
-            msg.contains(&format!(
-                "BLUT_REGISTRY_DB={}",
-                home.join(".blut/registry.db").display()
-            )),
-            "{msg}"
+            note.contains("BLUT_TRAIN_DATA_DIR") && note.contains("2 more"),
+            "{note}"
         );
 
-        // A store's own variable decides for it.
-        let got = found(&vars(
+        // A store's own variable decides for it...
+        let got = stranded(&env_of(
             &[("LAMU_TRAIN_JOBS_DIR", "/elsewhere")],
-            root.clone(),
+            Some(root.clone()),
         ));
-        assert!(got.iter().all(|s| s.store != "jobs"), "{got:?}");
+        assert!(
+            got.iter().all(|(v, _)| *v != "BLUT_TRAIN_JOBS_DIR"),
+            "{got:?}"
+        );
         // ...under either of its names.
-        let got = found(&vars(
+        let got = stranded(&env_of(
             &[("BLUT_TRAIN_JOBS_DIR", "/elsewhere")],
-            root.clone(),
+            Some(root.clone()),
         ));
-        assert!(got.iter().all(|s| s.store != "jobs"), "{got:?}");
+        assert!(
+            got.iter().all(|(v, _)| *v != "BLUT_TRAIN_JOBS_DIR"),
+            "{got:?}"
+        );
 
         // A store already in use under the root is not stranded.
         std::fs::write(root.join("train-policy.toml"), "y = 2\n").unwrap();
         let reg = rusqlite::Connection::open(root.join("registry.db")).unwrap();
         reg.execute("INSERT INTO t VALUES (2)", []).unwrap();
         drop(reg);
-        let got = found(&vars(&[], root.clone()));
-        let named: Vec<&str> = got.iter().map(|s| s.variable).collect();
+        let got = stranded(&env_of(&[], Some(root.clone())));
+        let named: Vec<&str> = got.iter().map(|(v, _)| *v).collect();
         assert_eq!(named, vec!["BLUT_TRAIN_JOBS_DIR"]);
-
-        // Unset: nothing to say.
-        let unset = |_: &str| -> Option<OsString> { None };
-        assert!(found(&unset).is_empty());
-        assert!(stranded_stores_warning(&root, &[]).is_none());
     }
 
     /// A non-UTF-8 jobs dir was read with `env::var(..).ok()`, so it was
