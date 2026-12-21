@@ -461,7 +461,6 @@ enum PlanCommand {
         /// `probe` or `campaign`.
         #[arg(
             long,
-            hide = true,
             default_value = "probe",
             value_parser = crate::run_record::parse_intent
         )]
@@ -592,7 +591,7 @@ enum ModelCommand {
         #[arg(long, default_value = "default")]
         tenant: String,
         /// Print the hash, the alias class and the checkpoint's status as JSON.
-        #[arg(long, hide = true)]
+        #[arg(long)]
         json: bool,
     },
     /// Print where an alias has pointed, oldest first.
@@ -604,7 +603,7 @@ enum ModelCommand {
         tenant: String,
         /// Print the history as JSON, with each move's actor, reason and
         /// evidence.
-        #[arg(long, hide = true)]
+        #[arg(long)]
         json: bool,
     },
     /// List every alias: model, alias, checkpoint, when it moved and its class.
@@ -4658,6 +4657,8 @@ mod help_lint_tests;
 mod pol_compare_tests;
 #[cfg(test)]
 mod pol_discover_tests;
+#[cfg(test)]
+mod reference_tests;
 
 mod discover;
 #[cfg(test)]

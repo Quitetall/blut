@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
 //! `blut cluster join`, `blut cluster leave`, `blut cluster status` (0.4 participation, P9,
-//! docs/PARTICIPATION.md). Hidden until the release. Behind the `p2p`
+//! docs/PARTICIPATION.md). Behind the `p2p`
 //! feature; the mesh is ADR 0079's, and [`crate::p2p::cluster`] holds the
 //! membership record and adverts.
 //!

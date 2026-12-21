@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Brian Lam
 //! `blut model …`: the ADR-0090 model registry. Moved here from `cli/mod.rs`
 //! by package EX-model-cli, which adds `list`, `show` and `--json` on
-//! `resolve` and `history` (all hidden until the 0.4 release).
+//! `resolve` and `history`.
 //!
 //! Text output of `resolve` and `history` is unchanged (GOLD's
 //! `model_resolve_history_v1.txt`); the experiment facts (alias class, status,

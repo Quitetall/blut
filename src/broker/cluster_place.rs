@@ -12,7 +12,7 @@
 //! - `launch = "auto"` placement over SSH hosts (`broker::placement`), from
 //!   the per-node run history, among the hosts whose own admission takes the
 //!   node now;
-//! - `blut queue estimate --place` (hidden), which prints the table.
+//! - `blut queue estimate --place`, which prints the table.
 //!
 //! **The estimate of one node** is `start + transfer + run × stretch`:
 //!

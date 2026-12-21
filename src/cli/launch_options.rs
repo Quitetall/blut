@@ -52,48 +52,46 @@ pub struct LaunchFlags {
     /// `blut run` DAG file).
     #[arg(long)]
     pub fail_fast: bool,
-    /// The 0.4 scheduling track's flags, hidden until release. Boxed: the
+    /// The scheduling flags (docs/HOST_SCHEDULING.md). Boxed: the
     /// subcommand enums that flatten these flags stay small.
     #[command(flatten)]
     pub sched: Box<SchedLaunchFlags>,
 }
 
-/// The hidden launch flags of the 0.4 scheduling track
+/// The scheduling launch flags
 /// (docs/HOST_SCHEDULING.md).
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct SchedLaunchFlags {
-    // 0.4 scheduling track, hidden until the release.
     /// Priority within the class, -8..=8; higher runs first.
     #[arg(
         long,
         value_name = "N",
-        hide = true,
         allow_negative_numbers = true,
         value_parser = clap::value_parser!(i8).range(-8..=8)
     )]
     pub priority: Option<i8>,
     /// The project the work is accounted to (default: the launch
     /// repository).
-    #[arg(long, value_name = "NAME", hide = true)]
+    #[arg(long, value_name = "NAME")]
     pub project: Option<String>,
     /// Supersede key: a later generation of it replaces this job.
-    #[arg(long, value_name = "KEY", hide = true)]
+    #[arg(long, value_name = "KEY")]
     pub supersede: Option<String>,
     /// The git ref the superseding work builds.
-    #[arg(long, value_name = "REF", hide = true, requires = "supersede")]
+    #[arg(long, value_name = "REF", requires = "supersede")]
     pub supersede_ref: Option<String>,
     /// The generation of the supersede key.
-    #[arg(long, value_name = "N", hide = true, requires = "supersede")]
+    #[arg(long, value_name = "N", requires = "supersede")]
     pub generation: Option<u64>,
     /// The nodes may be frozen while the owner is present (batch only; a
     /// promise that they hold no lock another job waits on).
-    #[arg(long, hide = true)]
+    #[arg(long)]
     pub freezable: bool,
     /// Start only after this job has finished (repeatable).
-    #[arg(long = "after", value_name = "JOB", hide = true)]
+    #[arg(long = "after", value_name = "JOB")]
     pub after: Vec<String>,
     /// Keep the job directory this long after the job finishes.
-    #[arg(long, value_name = "DURATION", hide = true)]
+    #[arg(long, value_name = "DURATION")]
     pub retain: Option<String>,
 }
 
@@ -517,7 +515,7 @@ impl LaunchOptions {
     }
 }
 
-/// The ticket metadata the hidden 0.4 flags ask for.
+/// The ticket metadata the scheduling flags ask for.
 fn ticket_meta_of(flags: &SchedLaunchFlags) -> Result<TicketMeta> {
     let mut meta = TicketMeta::new()
         .with_freezable(flags.freezable)
@@ -988,7 +986,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hidden_flags_fill_the_ticket_metadata_and_persist() {
+    fn the_scheduling_flags_fill_the_ticket_metadata_and_persist() {
         let dir = tempfile::tempdir().unwrap();
         let options = LaunchOptions::from_flags(
             &parse(&[
@@ -1038,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn bad_hidden_flags_are_usage_errors() {
+    fn bad_scheduling_flags_are_usage_errors() {
         for args in [
             &["--priority", "9"][..],
             &["--priority", "-9"][..],

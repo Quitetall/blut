@@ -6,7 +6,7 @@
 //! reads every rule's metric and prints the reading, the effective limit and
 //! the verdict; `--eval` exits 0 when a node of `--class` would be admitted
 //! now and 1 when a rule holds it, so a script can ask before starting work.
-//! The hidden `--pool NAME` and `--gpu` describe that node's needs, for the
+//! `--pool NAME` and `--gpu` describe that node's needs, for the
 //! rules' `pools` and `needs` filters.
 //!
 //! Live readings go through the host-wide readings cache. This is one of the
@@ -47,10 +47,10 @@ pub(crate) struct RulesArgs {
     readings: Option<PathBuf>,
     /// Check a node that needs a slot of this pool (repeatable), for the
     /// rules' `pools` filter.
-    #[arg(long = "pool", value_name = "NAME", hide = true)]
+    #[arg(long = "pool", value_name = "NAME")]
     pools: Vec<String>,
     /// Check a node that needs a GPU, for the rules' `needs` filter.
-    #[arg(long, hide = true)]
+    #[arg(long)]
     gpu: bool,
 }
 

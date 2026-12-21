@@ -160,7 +160,6 @@ pub(super) enum RecipeCommand {
         /// `probe` or `campaign`. `exp ledger gc` keeps a campaign.
         #[arg(
             long,
-            hide = true,
             default_value = "probe",
             value_parser = crate::run_record::parse_intent
         )]

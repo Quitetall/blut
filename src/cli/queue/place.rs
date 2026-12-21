@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
 //! `blut queue estimate --place WORKLOAD` (0.4 participation, P8 and P9,
-//! PT-PLACE; hidden until the release): which node of the cluster a job of
+//! PT-PLACE): which node of the cluster a job of
 //! WORKLOAD would be placed on, and why.
 //!
 //! The nodes are this machine and, with `--nodes FILE` (what `blut cluster

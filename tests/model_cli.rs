@@ -818,12 +818,12 @@ fn resolving_an_unverified_arm_warns_on_stderr() {
     );
 }
 
-// ── 6. visible verbs, hidden flags ──────────────────────────────────
+// ── 6. visible verbs and flags ──────────────────────────────────
 
-/// `model list` and `model show` are listed since POL-discover; the `--json`
-/// of `resolve` and `history` stays hidden until the release.
+/// `model list` and `model show` are listed, and so is the `--json` of
+/// `resolve` and `history`, among each verb's own flags.
 #[test]
-fn list_and_show_are_listed_and_the_new_flags_are_hidden() {
+fn list_and_show_are_listed_and_the_json_flags_are_visible() {
     let _sb = Sandbox::new();
     let (code, out, err) = cli(&["model", "--help"]);
     assert_eq!(code, 0, "{err}");
@@ -839,6 +839,6 @@ fn list_and_show_are_listed_and_the_new_flags_are_hidden() {
         // The shared `--json` is listed under "Global options"; the verb's
         // own flags are above it.
         let own = out.split("Global options:").next().unwrap_or(&out);
-        assert!(!own.contains("--json"), "{verb}:\n{out}");
+        assert!(own.contains("--json"), "{verb}:\n{out}");
     }
 }

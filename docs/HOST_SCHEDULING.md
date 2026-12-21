@@ -8,8 +8,9 @@ systemd settings, presence (is the owner at the machine?) and opt-in
 freezing, nested launches, job-directory retention, and the GitHub Actions
 sidecar `blut-gha`.
 
-Everything here is hidden until 0.4.0-alpha.1 is released: no flag, key or
-command below is in the help, and all of it may change. With no new
+Everything here is new in 0.4.0-alpha.1 and may still change; the flags and
+commands are in `blut --help`, except `queue tick`, `queue install-tick` and
+`queue prune-jobs`, which are the timer's plumbing. With no new
 configuration the queue keeps 0.3's order and policy: fifo, conservative
 backfill, no `[presence]`, no `[protect]`, supersede off, nothing freezable,
 nothing pruned. Two defaults differ from 0.3 (owner decision 2026-12-19,

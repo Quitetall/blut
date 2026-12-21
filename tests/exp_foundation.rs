@@ -1233,10 +1233,10 @@ fn a_registry_finds_what_its_cookbooks_offer() {
     assert!(reg.experiment_hints("c_train").is_none());
 }
 
-// ── the hidden commands ─────────────────────────────────────────────
+// ── the experiment commands ─────────────────────────────────────────────
 
-/// Every verb this package registered. Each is hidden until 0.4 is released.
-const HIDDEN: &[&[&str]] = &[
+/// Every verb this package registered.
+const VERBS: &[&[&str]] = &[
     &["init"],
     &["arm", "new"],
     &["arm", "list"],
@@ -1281,9 +1281,9 @@ const HIDDEN: &[&[&str]] = &[
 /// documented exit codes. What it prints is its package's business.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn every_hidden_verb_parses_and_exits_cleanly() {
+async fn every_verb_parses_and_exits_cleanly() {
     let _sandbox = Sandbox::new();
-    let verbs: Vec<Vec<&str>> = HIDDEN
+    let verbs: Vec<Vec<&str>> = VERBS
         .iter()
         .map(|verb| ["exp"].iter().chain(verb.iter()).copied().collect())
         .chain([vec!["cookbook"]])

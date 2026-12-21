@@ -14,6 +14,10 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
             "blut run -- python train.py",
             "blut run --class batch --label nightly -- make test",
             "blut run jobs.toml",
+            "blut run --env-pass HF_HOME --env-pass-prefix WANDB_ -- python train.py",
+            "blut run --priority 4 --project vision --after job-7f3a --retain 7d -- make bench",
+            "blut run --supersede ci:test@main --supersede-ref main --generation 12 --freezable -- make test",
+            "blut run --attach --log-max-bytes 16M --shared-cache -- make build",
         ],
     ),
     ("jobs", &["blut jobs", "blut jobs --id job-7f3a --json"]),
@@ -57,6 +61,7 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
             "blut recipe run train",
             "blut recipe run train --set lr=0.01 --set epochs=3",
             "blut recipe run train --sweep lr=0.1,0.01 --dry-run",
+            "blut recipe run train --intent campaign",
         ],
     ),
     (
@@ -80,6 +85,7 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
         &[
             "blut plan run plan.toml",
             "blut plan run plan.toml --dry-run",
+            "blut plan run plan.toml --intent smoke --after job-7f3a",
         ],
     ),
     ("plan publish", &["blut plan publish plan.toml"]),
@@ -279,8 +285,20 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
         "model rollback",
         &["blut model rollback model://mnist@prod"],
     ),
-    ("model resolve", &["blut model resolve model://mnist@prod"]),
-    ("model history", &["blut model history model://mnist@prod"]),
+    (
+        "model resolve",
+        &[
+            "blut model resolve model://mnist@prod",
+            "blut model resolve model://mnist@prod --json",
+        ],
+    ),
+    (
+        "model history",
+        &[
+            "blut model history model://mnist@prod",
+            "blut model history model://mnist@prod --json",
+        ],
+    ),
     (
         "model list",
         &["blut model list", "blut model list --name mnist"],
@@ -325,11 +343,25 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
         "queue view",
         &["blut queue view", "blut queue view --follow"],
     ),
-    ("queue estimate", &["blut queue estimate --job job-7f3a"]),
+    (
+        "queue estimate",
+        &[
+            "blut queue estimate --job job-7f3a",
+            "blut queue estimate --node local",
+            "blut queue estimate --place train --cpu 4 --ram-gib 16 --gpus 1 --class batch",
+            "blut queue estimate --place train --input-bytes 2000000000 --input-on NODE --nodes nodes.json",
+        ],
+    ),
     ("queue history", &["blut queue history"]),
     ("queue pools", &["blut queue pools"]),
     ("queue gc", &["blut queue gc --dry-run"]),
-    ("queue rules", &["blut queue rules --explain"]),
+    (
+        "queue rules",
+        &[
+            "blut queue rules --explain",
+            "blut queue rules --eval --class batch --pool gpu --gpu",
+        ],
+    ),
     (
         "queue hosts",
         &["blut queue hosts", "blut queue hosts --probe"],

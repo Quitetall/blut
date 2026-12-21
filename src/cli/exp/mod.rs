@@ -36,61 +36,45 @@ pub(crate) enum ExpCommand {
         cmd: super::LedgerCommand,
     },
     /// Declare an experiment.
-    #[command(hide = true)]
     Init(init::InitArgs),
     /// Make and manage arms.
-    #[command(hide = true)]
     Arm {
         #[command(subcommand)]
         cmd: arm::ArmCommand,
     },
     /// Queue the trials of arms.
-    #[command(hide = true)]
     Submit(submit::SubmitArgs),
     /// Approve queued trials.
-    #[command(hide = true)]
     Approve(submit::ApproveArgs),
     /// Cancel queued and running trials.
-    #[command(hide = true)]
     Cancel(submit::CancelArgs),
     /// Start no new trials.
-    #[command(hide = true)]
     Pause(submit::PauseArgs),
     /// Start trials again.
-    #[command(hide = true)]
     Unpause(submit::UnpauseArgs),
     /// Drive trials that lost their driver.
-    #[command(hide = true)]
     Resume(submit::ResumeArgs),
     /// Plan and run one trial.
-    #[command(hide = true)]
     Trial {
         #[command(subcommand)]
         cmd: trial::TrialCommand,
     },
     /// Set and show the champion.
-    #[command(hide = true)]
     Champion {
         #[command(subcommand)]
         cmd: champion::ChampionCommand,
     },
     /// Show how to use an arm's model, or the champion.
-    #[command(hide = true)]
     Use(alias::UseArgs),
     /// Make an arm the champion.
-    #[command(hide = true)]
     Promote(alias::PromoteArgs),
     /// Reject an arm after its verdict.
-    #[command(hide = true)]
     Reject(alias::RejectArgs),
     /// Go back to the previous champion.
-    #[command(hide = true)]
     Rollback(alias::RollbackArgs),
     /// Record champion moves made outside `blut exp`.
-    #[command(hide = true)]
     Reconcile(alias::ReconcileArgs),
     /// Print the model card of an arm or the champion.
-    #[command(hide = true)]
     Card(alias::CardArgs),
     /// Print or recompute an arm's verdict.
     ///
@@ -98,28 +82,20 @@ pub(crate) enum ExpCommand {
     /// experiment's benchmark suite, decided under its metric policy. To look
     /// at two runs by job id, use `blut compare`; for a recipe's two newest
     /// runs, `blut compare --by recipe`.
-    #[command(hide = true)]
     Verdict(verdict::VerdictArgs),
     /// Record the scorecard of an eval job.
-    #[command(hide = true)]
     Score(verdict::ScoreArgs),
     /// Show an experiment: its champion, its arms and their verdicts.
-    #[command(hide = true)]
     Board(board::BoardArgs),
     /// List experiments.
-    #[command(hide = true)]
     List(board::ListArgs),
     /// Print the training curves of an arm beside the champion's.
-    #[command(hide = true)]
     Curves(board::CurvesArgs),
     /// Record where a tracker mirrors a run.
-    #[command(hide = true)]
     Link(link::LinkArgs),
     /// Follow live trials.
-    #[command(hide = true)]
     Watch(watch::WatchArgs),
     /// Take a script from file to verdict in one command.
-    #[command(hide = true)]
     Try(try_arm::TryArgs),
 }
 

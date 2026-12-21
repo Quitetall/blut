@@ -8,7 +8,7 @@ is the decision record for that work. The federated ADR log is frozen
 docs/adr/ is edited.
 
 Status: landed for 0.4.0-alpha.1, which is not yet released; the new commands
-are hidden from `blut --help` until it is. Nothing described in sections 2 to 9
+are visible in `blut --help` (D8). Nothing described in sections 2 to 9
 is in a 0.3 release. The packages of section 8 have merged, apart from the
 release itself; ROADMAP.md gives each one's status and what is still owed on a
 real host. The charter amendments in section 1 are in force, and CI enforces
@@ -242,10 +242,13 @@ Older binaries share these files, so every change is additive:
 
 0, 1, 2, 3, 75 and 130, as listed in section 6.
 
-### D8. Hidden until the release package
+### D8. Hidden until the release package (done)
 
-Every new command, flag and help change is hidden until REL unhides them
-together. Until then the help text does not change.
+Every new command, flag and help change was hidden until the release package
+unhid them together. Done on 2026-12-21 (owner decision): every 0.4 command
+and flag is visible. Only internal plumbing stays hidden: `node-exec`,
+`queue tick`, `queue install-tick` and `queue prune-jobs`. A test holds the
+hidden surface to that list.
 
 ### D9. Actor and approval
 
@@ -381,11 +384,11 @@ A spec directory is found in this order:
 
 ## 5. CLI
 
-Planned, and hidden until the release package (D8). Commands that print a result
+Commands that print a result
 take `--json`. The lineage views `blut exp compare` and `blut exp resolve` moved
 to `blut compare --by recipe` and `blut lineage resolve` in 0.4, and their handle from
 `experiment://` to `run://`; `exp` means champion/challenger experiments only.
-The old verbs stay as hidden aliases that print one deprecation line until 0.5,
+The old verbs are refused with exit 2 and a message naming the new spelling,
 and `experiment://` handles resolve on read forever.
 
 ```text
@@ -961,7 +964,7 @@ Nothing else in the run ledger changed: no new kind, and every new field is opti
 
 A launch is a run when its run facts carry an intent (`recipe run` and `plan run` set
 `--intent`, `probe` by default; `hpo run` sets `probe`) or the role `train`.
-`--intent smoke|probe|campaign` is hidden until REL (D8).
+`--intent smoke|probe|campaign` is visible (D8).
 
 **What a record holds**
 
@@ -1207,7 +1210,7 @@ that can be promoted) beside the champion's scorecard on the same suite, else it
 newest. It is comparable when both exist with one suite and equal comparability
 keys; every difference is listed.
 
-**CLI** (hidden; every command takes `--json`):
+**CLI** (every command takes `--json`):
 
 ```text
 blut exp board <exp> [--tenant T] [--format text|md] [--follow [--interval 2s]] [--all-revisions]
@@ -1476,7 +1479,7 @@ per-item scores are copied into a store of their own.
 | `exp::items_store::{store, read, path}` | `<exp state dir>/items/<tenant>/<sha256>.jsonl`, written once, read-only, its digest checked on every read |
 | `exp::verdict::{evaluate, missing, record_if_complete, recompute, latest_recorded}` | The verdict on an arm now, the scorecards it still needs, appending it once complete, and computing a recorded one again |
 | `EvalReport::{new, scorecard_block}` | A report without a struct literal, and its `blut.scorecard` block |
-| `blut exp verdict`, `blut exp score` (hidden) | The CLI |
+| `blut exp verdict`, `blut exp score` | The CLI |
 
 **A scorecard.** `from_eval_job` reads the job's `trial.json`: it must be an
 `eval` or `champion_eval` job and name its subject (D4). The suite is that of
@@ -1606,7 +1609,7 @@ result as before (GOLD `ledger_compare_v1.json`).
 
 `exp::arms` resolves an arm, `exp::parent` finds what it starts from and
 `exp::diff` says what differs. `blut exp arm new|list|show|diff|check|kill|park|
-revive|rebase` (hidden) are their verbs.
+revive|rebase` are their verbs.
 
 **Parents.** `[parent] reference` is one of:
 
@@ -1762,8 +1765,7 @@ EX-runrec's `RunEnded.metrics`.
 `blut model` lives in `cli/model.rs`. It reads the registry through
 EX-alias-core's API (`list_pointers`, `history_records`, `origins`,
 `name_owner`, `classify_alias`) and the experiment ledger through
-`exp::aliases::model_status`; it writes nothing new. Every verb and flag below
-is hidden until the release.
+`exp::aliases::model_status`; it writes nothing new.
 
 | Command | Prints |
 |---|---|
@@ -1882,7 +1884,7 @@ Without a `registry.db` it does nothing and creates nothing.
 
 The registry is opened read-only for this; without one nothing is protected.
 
-**CLI** (hidden, D8; each takes `--json` and `--tenant`):
+**CLI** (each takes `--json` and `--tenant`):
 
 ```text
 blut exp use <exp> [<arm>] [--seed N] [--path]
@@ -1964,7 +1966,7 @@ checkpoint (`invocation_keys`), and `launch_trial_plan`'s shared cache makes
 them hits.
 
 `blut exp trial plan <exp> <trial> [--role train|eval|champion-eval] [--json]`
-(hidden) prints a plan, reading the trial as a driver does: its newest
+prints a plan, reading the trial as a driver does: its newest
 `trial_queued` line, the `arm_created` line of its config fingerprint and the
 suite pins of the declaration of its suite hash. Exit 2 when the trial, the
 arm or the checkpoint is not there.
@@ -2274,7 +2276,7 @@ starts the next attempt.
 ### EX-sweep: sweeps
 
 `exp::generate` turns the HPO samplers into a generator of arms; `blut exp arm
-sweep` and `blut exp arm import` (hidden) are its verbs. A sweep writes arm files
+sweep` and `blut exp arm import` are its verbs. A sweep writes arm files
 only: each arm is registered, trained and judged like any other, by `exp submit`
 and `exp verdict`.
 
@@ -2399,7 +2401,7 @@ off-box sink. A sink is local only for a loopback address. A tenant that does
 not parse, or is not in canonical form, is restricted. A refused (run, sink) is
 neither opened nor linked, and is not tried again.
 
-**`blut exp link`** (engine, hidden): appends `TrackerLinked` under the ledger
+**`blut exp link`** (engine; the sidecar calls it): appends `TrackerLinked` under the ledger
 lock (`ExpLedger::update`). The same (tenant, root run, sink, external id) is a
 no-op, so a resumed attempt does not add a line; another external id for the
 same (tenant, root run, sink) is refused (exit 1). Bad names are usage errors
@@ -2987,7 +2989,7 @@ Exit 2 is a command line the helper cannot read.
 ### SA-diagnose: findings and watch
 
 `exp::diagnose` explains a run from the files its job already has, and
-`blut exp watch` (hidden until REL) prints it while the run goes on. Nothing here
+`blut exp watch` prints it while the run goes on. Nothing here
 changes a run: `KillOnNaN`, the early-stopping rules and retries stay where they
 are, and the watch only reads.
 
@@ -3156,7 +3158,7 @@ empty virtual environment, run for real on the CPU without containment.
 
 ### CF-catalog: installed cookbooks
 
-`blut cookbook` (hidden until the release) installs cookbooks, shows them beside
+`blut cookbook` installs cookbooks, shows them beside
 the compiled ones, checks that they work without BLUT, and runs their nodes.
 
 - **Installing pins a copy.** `blut cookbook add <dir> [--python P]` reads the

@@ -361,3 +361,129 @@ fn the_checks_catch_planted_violations() {
         ["blut", "recipe", "run", "train", "--args", r#"{"lr": 0.1}"#]
     );
 }
+
+/// The only commands that stay out of `--help`: internal plumbing a person
+/// never types (docs/CLI_STANDARD.md). Everything else is visible.
+const HIDDEN_PLUMBING: &[&str] = &[
+    "node-exec",
+    "queue tick",
+    "queue install-tick",
+    "queue prune-jobs",
+];
+
+/// Every hidden command and hidden argument under `cmd`, by path.
+fn hidden_surface(cmd: &clap::Command) -> Vec<String> {
+    let mut nodes = vec![Node {
+        path: String::new(),
+        cmd,
+    }];
+    walk(cmd, "", &mut nodes);
+    let mut out = Vec::new();
+    for node in &nodes {
+        if node.cmd.is_hide_set() {
+            out.push(node.path.clone());
+        }
+        for arg in node.cmd.get_arguments().filter(|a| a.is_hide_set()) {
+            out.push(
+                format!("{} --{}", node.path, arg.get_id())
+                    .trim()
+                    .to_string(),
+            );
+        }
+    }
+    out
+}
+
+#[test]
+fn only_the_plumbing_is_hidden() {
+    let cli = built();
+    let mut hidden = hidden_surface(&cli);
+    hidden.sort();
+    let mut want: Vec<String> = HIDDEN_PLUMBING.iter().map(|s| s.to_string()).collect();
+    want.sort();
+    assert_eq!(hidden, want, "the hidden surface changed");
+    // The check sees a planted hidden command and a planted hidden flag.
+    let planted = clap::Command::new("t")
+        .subcommand(clap::Command::new("a").hide(true))
+        .subcommand(clap::Command::new("b").arg(clap::Arg::new("x").long("x").hide(true)));
+    assert_eq!(hidden_surface(&planted), ["a", "b --x"]);
+}
+
+/// The commands and flags that were hidden until this release, each shown
+/// in an example of its command, so a reader sees how to use it.
+const NEWLY_VISIBLE_FLAGS: &[(&str, &[&str])] = &[
+    (
+        "run",
+        &[
+            "--priority",
+            "--project",
+            "--supersede",
+            "--supersede-ref",
+            "--generation",
+            "--freezable",
+            "--after",
+            "--retain",
+            "--env-pass",
+            "--env-pass-prefix",
+            "--attach",
+            "--label",
+            "--log-max-bytes",
+            "--shared-cache",
+        ],
+    ),
+    ("recipe run", &["--intent"]),
+    ("plan run", &["--intent", "--after"]),
+    ("model resolve", &["--json"]),
+    ("model history", &["--json"]),
+    (
+        "queue estimate",
+        &[
+            "--node",
+            "--place",
+            "--cpu",
+            "--ram-gib",
+            "--gpus",
+            "--class",
+            "--input-bytes",
+            "--input-on",
+            "--nodes",
+        ],
+    ),
+    ("queue rules", &["--pool", "--gpu"]),
+];
+
+/// The flags of `NEWLY_VISIBLE_FLAGS` that no example of their command uses.
+fn flags_without_example(table: &[(&str, &[&str])]) -> Vec<String> {
+    let mut missing = Vec::new();
+    for (path, flags) in table {
+        let list = examples::EXAMPLES
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, e)| *e)
+            .unwrap_or_default();
+        for flag in *flags {
+            let used = list
+                .iter()
+                .any(|e| examples::split(e).iter().any(|w| w == flag));
+            if !used {
+                missing.push(format!("`blut {path} {flag}`"));
+            }
+        }
+    }
+    missing
+}
+
+#[test]
+fn every_newly_visible_flag_has_an_example() {
+    let missing = flags_without_example(NEWLY_VISIBLE_FLAGS);
+    assert!(
+        missing.is_empty(),
+        "no example uses:\n{}",
+        missing.join("\n")
+    );
+    // And a flag no example uses is caught.
+    assert_eq!(
+        flags_without_example(&[("run", &["--no-such-flag"])]),
+        ["`blut run --no-such-flag`"]
+    );
+}

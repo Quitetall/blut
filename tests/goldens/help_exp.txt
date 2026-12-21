@@ -3,8 +3,32 @@ Run champion/challenger experiments and keep the run ledger
 Usage: blut exp [OPTIONS] <COMMAND>
 
 Commands:
-  ledger  Read and curate the run ledger: tiers, citations, arm comparisons
-  help    Print this message or the help of the given subcommand(s)
+  ledger     Read and curate the run ledger: tiers, citations, arm comparisons
+  init       Declare an experiment
+  arm        Make and manage arms
+  submit     Queue the trials of arms
+  approve    Approve queued trials
+  cancel     Cancel queued and running trials
+  pause      Start no new trials
+  unpause    Start trials again
+  resume     Drive trials that lost their driver
+  trial      Plan and run one trial
+  champion   Set and show the champion
+  use        Show how to use an arm's model, or the champion
+  promote    Make an arm the champion
+  reject     Reject an arm after its verdict
+  rollback   Go back to the previous champion
+  reconcile  Record champion moves made outside `blut exp`
+  card       Print the model card of an arm or the champion
+  verdict    Print or recompute an arm's verdict
+  score      Record the scorecard of an eval job
+  board      Show an experiment: its champion, its arms and their verdicts
+  list       List experiments
+  curves     Print the training curves of an arm beside the champion's
+  link       Record where a tracker mirrors a run
+  watch      Follow live trials
+  try        Take a script from file to verdict in one command
+  help       Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help  Print help (see more with '--help')

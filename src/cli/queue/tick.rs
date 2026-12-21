@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Brian Lam
 //! `blut queue tick`: one presence tick now (read presence, freeze or thaw
 //! the `--freezable` nodes; docs/HOST_SCHEDULING.md, S2c-tick-freeze). The
-//! backstop timer (`blut queue install-tick`) runs it. Hidden until release.
+//! backstop timer (`blut queue install-tick`) runs it. Hidden: it is
+//! the timer's plumbing.
 //!
 //! It is the only tick that honours the test seams (`$BLUT_LOGINCTL`,
 //! `$BLUT_PROC_PRESSURE`, `$BLUT_CGROUP_ROOT`): a state it reads through one

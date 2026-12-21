@@ -269,3 +269,204 @@ command (never on a pipe or under `--json`) pointing at `blut doctor`, whose
 `~/.local/share/lamu/conversations.db` is LAMU's memory database too, so it is
 used in place and never moved. The scheduler lock stays at
 `~/.local/share/lamu/scheduler.lock`, so older binaries still share it.
+
+## Command reference
+
+Every visible command, what it does and its flags, generated from the command
+tree. `blut <command> --help` has the full text and examples.
+
+<!-- BEGIN generated: command reference (src/cli/reference_tests.rs) -->
+
+Flags on every command: `--json` `--yes` `--quiet` `--verbose` `--color`.
+
+Behind a cargo feature, and not listed here: `blut cluster`, `blut p2p`, `blut cloud`.
+
+| Command | What it does | Flags and arguments |
+|---|---|---|
+| `blut run` | Run a command or a command DAG file as a queued job | `--needs` `--class` `--pool` `--wait` `--keep-going` `--fail-fast` `--priority` `--project` `--supersede` `--supersede-ref` `--generation` `--freezable` `--after` `--retain` `--dry-run` `--json` `--env-pass` `--env-pass-prefix` `--attach` `--label` `--log-max-bytes` `--shared-cache` `<FILE>` `<COMMAND>` |
+| `blut jobs` | List jobs, running and finished | `--id` `--json` |
+| `blut logs` | Print a job's output, or follow it as it grows | `<ID>` `--tail` `--json` `--stage` `--follow` |
+| `blut cancel` | Stop a running job: SIGTERM, then SIGKILL after a grace period | `<ID>` `--grace` `--json` |
+| `blut pause` | Pause a job, or one node of it | `<JOB>` `--node` `--reason` `--json` |
+| `blut resume` | Resume a paused job, or one node of it | `<JOB>` `--node` `--json` |
+| `blut status` | Show the queue, presence, this node, the cluster and running jobs | `--json` |
+| `blut tui` | Open the terminal UI: jobs, logs, queue, experiments, node and runs | `--check` |
+| `blut recipe` | List, show, declare and run recipes |  |
+| `blut recipe list` | List the recipes the loaded cookbooks offer | `--json` |
+| `blut recipe show` | Show one recipe and the JSON schema of its arguments | `<NAME>` `--json` |
+| `blut recipe declare` | Compile a recipe file into a checked plan and draw it; `--run` runs it | `<FILE>` `--args` `--run` `--shared-cache` `--no-cache` `--sync-io` `--tenant` `--experiment` `--launcher` `--p2p-seed` `--p2p-key` `--p2p-listen` `--p2p-advertise` `--p2p-peer-wait` `--json` |
+| `blut recipe run` | Run a recipe, or a sweep over its config | `<NAME>` `--args` `--shared-cache` `--no-cache` `--sync-io` `--config-dir` `--config-name` `--config-key` `--set` `--sweep` `--dry-run` `--launcher` `--tenant` `--experiment` `--intent` `--p2p-seed` `--p2p-key` `--p2p-listen` `--p2p-advertise` `--p2p-peer-wait` `--json` |
+| `blut recipe partition` | Declare a recipe's partitions and backfill them cell by cell |  |
+| `blut recipe partition define` | Declare a set of partitions of a recipe, one axis per `--dim` | `<RECIPE>` `<NAME>` `--dim` `--spec` `--partitions` `--json` |
+| `blut recipe partition list` | List the declared partition sets | `--json` |
+| `blut recipe partition status` | Show which cells of a partition set have run, and which are stale | `<RECIPE>` `<NAME>` `--args` `--launcher` `--tenant` `--json` |
+| `blut recipe partition backfill` | Run the recipe for every cell that has not run yet, one at a time | `<RECIPE>` `<NAME>` `--force` `--missing` `--stale` `--partitions` `--args` `--launcher` `--tenant` `--sync-io` `--json` |
+| `blut plan` | Check, run, publish and resume plans |  |
+| `blut plan resume` | Re-run a job's plan, starting from the stage that failed or stopped | `<ID>` `--shared-cache` `--sync-io` `--json` |
+| `blut plan inspect` | Compile a recipe into a plan and draw its graph, without running it | `<NAME>` `--args` `--json` |
+| `blut plan check` | Check a `.json` plan spec against the loaded stages, without running it | `<SPEC>` `--json` |
+| `blut plan run` | Check a `.json` plan spec, then run it as a job on this machine | `<SPEC>` `--shared-cache` `--no-cache` `--sync-io` `--tenant` `--dry-run` `--needs` `--class` `--pool` `--wait` `--keep-going` `--fail-fast` `--priority` `--project` `--supersede` `--supersede-ref` `--generation` `--freezable` `--after` `--retain` `--intent` `--json` |
+| `blut plan publish` | Store a checked `.json` plan spec in the plan registry, under its hash | `<SPEC>` `--tenant` `--json` |
+| `blut plan promote` | Point a named alias (`registry://plan@NAME`) at a published plan | `<FINGERPRINT>` `<POINTER>` `--tenant` `--json` |
+| `blut plan rollback` | Move an alias back one step through its history | `<POINTER>` `--tenant` `--json` |
+| `blut plan history` | Print where an alias has pointed, oldest first | `<POINTER>` `--tenant` `--json` |
+| `blut exp` | Run champion/challenger experiments and keep the run ledger |  |
+| `blut exp ledger` | Read and curate the run ledger: tiers, citations, arm comparisons |  |
+| `blut exp ledger list` | List recorded runs and their tier: scratch, recorded or canonical | `--tier` `--json` |
+| `blut exp ledger show` | Show every record of one run, in the order it was written | `<UID>` `--json` |
+| `blut exp ledger mark-canonical` | Mark a run canonical: the run a result cites. Appends; never rewrites | `<UID>` `--reason` `--by` `--json` |
+| `blut exp ledger gc` | Collect scratch runs, leaving a tombstone so citations still resolve | `--commit` `--json` |
+| `blut exp ledger compare` | Compare two configurations on a metric, and refuse to overclaim | `<EXPERIMENT>` `<BASELINE>` `<CANDIDATE>` `--metric` `--alpha` `--json` |
+| `blut exp ledger verify` | Check the ledger's structure, and optionally that citations resolve | `--citations` `--project` `--json` |
+| `blut exp init` | Declare an experiment | `<EXP>` `--recipe` `--model` `--model-stage` `--suite` `--suite-recipe` `--model-arg` `--script` `--score` `--metric` `--dir` `--tenant` `--offline` `--json` `<PROGRAM ARGS>` |
+| `blut exp arm` | Make and manage arms |  |
+| `blut exp arm new` | Make an arm | `<ARGS>` |
+| `blut exp arm list` | List the arms of an experiment | `<ARGS>` |
+| `blut exp arm show` | Show one arm | `<ARGS>` |
+| `blut exp arm diff` | Show what an arm changes | `<ARGS>` |
+| `blut exp arm check` | Check an arm before it is submitted | `<ARGS>` |
+| `blut exp arm kill` | Close an arm for good | `<ARGS>` |
+| `blut exp arm park` | Set an arm aside | `<ARGS>` |
+| `blut exp arm revive` | Open a closed arm again | `<ARGS>` |
+| `blut exp arm rebase` | Make the arm again from the current champion | `<ARGS>` |
+| `blut exp arm sweep` | Make arms with an HPO sampler | `<ARGS>` |
+| `blut exp arm import` | Make an arm from a trial of an HPO job | `<ARGS>` |
+| `blut exp submit` | Queue the trials of arms | `<EXP>` `<ARMS>` `--seeds` `--foreground` `--rerun` `--reason` `--no-preflight` `--no-follow` `--follow` `--tenant` `--json` |
+| `blut exp approve` | Approve queued trials | `<EXP>` `<TRIALS>` `--all` `--foreground` `--tenant` `--json` |
+| `blut exp cancel` | Cancel queued and running trials | `<EXP>` `<ARM>` `--tenant` `--json` |
+| `blut exp pause` | Start no new trials | `<EXP>` `<ARM>` `--tenant` `--json` |
+| `blut exp unpause` | Start trials again | `<EXP>` `<ARM>` `--tenant` `--json` |
+| `blut exp resume` | Drive trials that lost their driver | `<EXP>` `--all` `--foreground` `--tenant` `--json` |
+| `blut exp trial` | Plan and run one trial |  |
+| `blut exp trial plan` | Print the plans of a trial | `<EXP>` `<TRIAL>` `--role` `--tenant` `--dir` `--json` |
+| `blut exp trial run` | Run a trial to its end | `<EXP>` `<TRIAL>` `--tenant` `--foreground` |
+| `blut exp champion` | Set and show the champion |  |
+| `blut exp champion set` | Set the first champion | `<EXP>` `<REFERENCE>` `--train` `--reason` `--seeds` `--no-preflight` `--foreground` `--no-wait` `--json` `--tenant` |
+| `blut exp champion rescore` | Score the champion on the suite as it is now | `<EXP>` `--foreground` `--no-wait` `--json` `--tenant` |
+| `blut exp champion replicate` | Train more seeds of the champion's config | `<EXP>` `--seeds` `--foreground` `--no-wait` `--json` `--tenant` |
+| `blut exp champion show` | Show the champion and its history | `<EXP>` `--tenant` `--json` |
+| `blut exp use` | Show how to use an arm's model, or the champion | `<EXP>` `<ARM>` `--seed` `--path` `--tenant` `--json` |
+| `blut exp promote` | Make an arm the champion | `<EXP>` `<ARM>` `--reason` `--override` `--tenant` `--json` |
+| `blut exp reject` | Reject an arm after its verdict | `<EXP>` `<ARM>` `--reason` `--tenant` `--json` |
+| `blut exp rollback` | Go back to the previous champion | `<EXP>` `--reason` `--tenant` `--json` |
+| `blut exp reconcile` | Record champion moves made outside `blut exp` | `<EXP>` `--tenant` `--json` |
+| `blut exp card` | Print the model card of an arm or the champion | `<EXP>` `<ARM>` `--seed` `--tenant` `--json` |
+| `blut exp verdict` | Print or recompute an arm's verdict | `<EXP>` `<ARM>` `--tenant` `--json` `--md` `--recompute` `--changed-only` |
+| `blut exp score` | Record the scorecard of an eval job | `<EXP>` `--job` `--json` |
+| `blut exp board` | Show an experiment: its champion, its arms and their verdicts | `<EXP>` `--tenant` `--json` `--format` `--follow` `--interval` `--all-revisions` |
+| `blut exp list` | List experiments | `--tenant` `--json` |
+| `blut exp curves` | Print the training curves of an arm beside the champion's | `<EXP>` `<ARM>` `--metric` `--tenant` `--json` `--all-revisions` |
+| `blut exp link` | Record where a tracker mirrors a run | `--run-uid` `--root-run-uid` `--sink` `--sink-kind` `--external-id` `--url` `--experiment` `--tenant` `--json` |
+| `blut exp watch` | Follow live trials | `<EXP>` `<ARMS>` `--tenant` `--interval` |
+| `blut exp try` | Take a script from file to verdict in one command | `<FILE>` `--exp` `--name` `--why` `--set` `--seeds` `--foreground` `--no-follow` `--run-secs` `--tenant` |
+| `blut hpo` | Search a recipe's hyperparameters |  |
+| `blut hpo run` | Tune a recipe's hyperparameters: run trials, stop the weak ones early | `<NAME>` `--args` `--space` `--param` `--algo` `--metric` `--mode` `--objectives` `--max-trials` `--seed` `--metric-budget-key` `--eta` `--min-budget` `--max-budget` `--grace` `--percentile` `--shared-cache` `--launcher` `--sync-io` `--tenant` `--experiment` `--json` |
+| `blut hpo show` | Show a tuning job's trials, best first, with each trial's status | `<JOB>` `--json` |
+| `blut hpo best` | Print the best trial's hyperparameters, ready for `recipe run --args` | `<JOB>` `--json` |
+| `blut study` | Search several objectives at once and report the Pareto front |  |
+| `blut study run` | Run a study with several objectives and write its Pareto front | `<SPEC>` `--args` `--max-trials` `--tenant` `--launcher` `--json` |
+| `blut study report` | Rebuild `pareto.json` from a finished study without running it again | `<JOB>` `--spec` `--json` |
+| `blut cookbook` | Install, list and update cookbooks from a manifest |  |
+| `blut cookbook add` | Install the cookbook in a folder by pinning a copy. Nothing in it runs | `<DIR>` `--python` `--json` |
+| `blut cookbook update` | Pin the folder a cookbook was added from again, showing what changed | `<NAME>` `--json` |
+| `blut cookbook remove` | Remove an installed cookbook. Its pinned copy stays, for the jobs that ran it | `<NAME>` `--json` |
+| `blut cookbook list` | List the installed cookbooks and those compiled in | `--json` |
+| `blut cookbook show` | Show a cookbook or a node (`<cookbook>.<node>`) | `<ID>` `--shell` `--json` |
+| `blut cookbook check` | Check that a cookbook works without BLUT. Exits 1 on any error | `<DIR>` `--run` `--json` |
+| `blut cookbook run` | Launch one node of an installed cookbook | `<ID>` `--in` `--set` `--dry-run` `--no-cache` `--tenant` `--json` |
+| `blut catalog` | Show what the loaded cookbooks offer: stages, recipes, errors, connectors |  |
+| `blut catalog export` | Print every stage and recipe the cookbooks offer, with arg schemas, as JSON | `--pretty` `--json` |
+| `blut catalog check` | Check the loaded cookbooks for kind and naming problems | `--json` |
+| `blut catalog errors` | List the error domains the cookbooks register, with their codes | `--json` |
+| `blut catalog connectors` | List the connector stages and the kinds each reads and writes | `--check` `--json` |
+| `blut compare` | Compare two runs: arguments, outcomes and final metrics | `<RUN>` `--by` `--tenant` `--all` `--json` |
+| `blut results` | Show one run's metrics, its failure, or its data-quality findings | `<JOB>` `--json` `--metric` `--maximize` `--minimize` `--errors` `--checks` |
+| `blut dag` | Show a job's graph: each node's state and its edges | `<JOB>` `--json` |
+| `blut lineage` | Trace where a run's outputs came from, and resolve run handles |  |
+| `blut lineage show` | Show a job's inputs and outputs, stage by stage, with cache hits | `<ID>` `--json` |
+| `blut lineage trace` | Trace what produced an output: commit, hardware and input hashes | `<HASH>` `--json` |
+| `blut lineage graph` | Draw every input that led to an artifact, as a Graphviz graph | `<HASH>` `--json` |
+| `blut lineage card` | Build a model card: data sources, recipe, config, metrics and gates | `<HASH>` `--json` |
+| `blut lineage resolve` | Resolve a `run://RECIPE/RUN` handle to its job id | `<URI>` `--tenant` `--json` |
+| `blut lineage reindex` | Rebuild the lineage index from the job directories | `--json` |
+| `blut lineage freshness` | Check whether a job's output is stale: built by other code or data | `<ID>` `--data-version` `--json` |
+| `blut model` | Name checkpoints and move their aliases, with an audit trail |  |
+| `blut model register` | Register a checkpoint hash under a model name | `<HASH>` `<NAME>` `--tenant` `--source` `--json` |
+| `blut model promote` | Point `model://NAME@ALIAS` at a registered checkpoint | `<HASH>` `<POINTER>` `--tenant` `--change-id` `--gate-cmd` `--gate-timeout` `--json` |
+| `blut model rollback` | Move an alias back one step through its history | `<POINTER>` `--tenant` `--json` |
+| `blut model resolve` | Print the checkpoint hash an alias points at | `<POINTER>` `--tenant` `--json` |
+| `blut model history` | Print where an alias has pointed, oldest first | `<POINTER>` `--tenant` `--json` |
+| `blut model list` | List every alias: model, alias, checkpoint, when it moved and its class | `--tenant` `--name` `--experiment` `--json` |
+| `blut model show` | Show one checkpoint: its record, status, aliases and verdicts | `<MODEL>` `--tenant` `--json` |
+| `blut artifact` | List and inspect the artifacts a job produced |  |
+| `blut artifact ls` | List a job's output artifacts: kind, hash and stage | `<ID>` `--json` |
+| `blut artifact inspect` | Print an artifact's full record, found by hash prefix in any job | `<HASH>` `--json` |
+| `blut dataset` | Register, pin, resolve and search datasets |  |
+| `blut dataset ingest` | List, add, remove or show registered dataset sources |  |
+| `blut dataset ingest list` | List registered datasets, newest first | `--json` |
+| `blut dataset ingest add` | Register a source file under a name | `<NAME>` `<PATH>` `--kind` `--n-examples` `--metadata` `--source` `--json` |
+| `blut dataset ingest rm` | Remove a registered dataset's record (the file on disk is kept) | `<NAME>` `--json` |
+| `blut dataset ingest show` | Print one dataset's record as JSON | `<NAME>` `--json` |
+| `blut dataset pin` | Pin a registered source to an immutable `dataset://NAME@VERSION` | `<SOURCE>` `<URI>` `--tenant` `--json` |
+| `blut dataset resolve` | Resolve a pinned version to its local path, checking its hash | `<URI>` `--tenant` `--launcher` `--json` |
+| `blut dataset catalog` | Search and inspect the dataset catalog |  |
+| `blut dataset catalog rebuild` | Rebuild the dataset catalog from the dataset records and lineage | `--json` |
+| `blut dataset catalog search` | Search the dataset catalog with `key:value` terms (all must match) | `<QUERY>` `--cloud` `--json` |
+| `blut dataset catalog show` | Show a dataset's schema, producer, consumers and tags | `<NAME>` `--json` |
+| `blut dataset catalog tag` | Add a tag to a dataset (kept across a rebuild) | `<NAME>` `<TAG>` `--json` |
+| `blut dataset licences` | Show a dataset's sources and licences; `--allow` fails on any other | `<DATASET>` `--allow` `--tenant` `--json` |
+| `blut queue` | Show and manage this host's job queue |  |
+| `blut queue status` | Show the queue as a table: each job and node, its state and holder | `--json` `--all` `--job` |
+| `blut queue view` | Watch the queue live | `--follow` `--interval` |
+| `blut queue estimate` | Estimate when a queued job will start and finish | `--json` `--job` `--node` `--place` `--cpu` `--ram-gib` `--gpus` `--class` `--input-bytes` `--input-on` `--nodes` |
+| `blut queue history` | Show the run durations that estimates are built from | `--repo` `--workload` `--json` `--rebuild` |
+| `blut queue pools` | Show the configured pools and how much of each is in use | `--json` |
+| `blut queue gc` | Remove stale leases and tickets from the queue's records | `--dry-run` `--json` |
+| `blut queue rules` | Show the admission rules and what each reads now | `--explain` `--eval` `--all` `--class` `--json` `--readings` `--pool` `--gpu` |
+| `blut queue hosts` | Show the configured remote hosts and whether each is reachable | `--probe` `--needs` `--class` `--json` |
+| `blut queue recover` | Restart queued and paused jobs after a reboot | `--dry-run` `--json` |
+| `blut queue install-recovery` | Install the login service that runs `queue recover` | `--json` |
+| `blut queue footprint` | List or forget the memory each recipe step was measured to need |  |
+| `blut queue footprint list` | List the memory each recipe step was measured to need | `--json` |
+| `blut queue footprint forget` | Forget a measured memory need, so admission uses the default again | `<KEY>` `--recipe` `--json` |
+| `blut queue simulate` | Replay a recorded queue trace under another policy | `--trace` `--policy` `--config` `--compare` `--estimates` `--poll-ms` `--json` `--out` `--schedule` |
+| `blut queue trace` | Export the queue's history as a trace for `queue simulate` |  |
+| `blut queue trace export` | Export the queue's events and the jobs' status logs as a trace | `--since` `--until` `--capacity` `--out` |
+| `blut node` | Show and calibrate this machine as a node |  |
+| `blut node show` | This machine's node identity and calibrated speed | `--json` |
+| `blut node calibrate` | Measure this node's relative CPU speed with a short fixed benchmark | `--json` `--runs` |
+| `blut host` | Set this host up for the queue, and track whether its owner is present |  |
+| `blut host show` | Show what this host offers the queue: systemd, cgroups, slices, limits | `--json` |
+| `blut host setup` | Set up the user's systemd manager for the queue classes | `--apply` `--undo` `--json` |
+| `blut host presence` | Whether the owner is at the machine |  |
+| `blut host presence show` | Presence now, and why | `--explain` `--json` `--readings` |
+| `blut host presence set` | Override presence for a while | `<STATE>` `--for` `--reason` `--json` |
+| `blut host presence clear` | Drop the override | `--json` |
+| `blut schedule` | Run recipes on timers, sensors, triggers and deadline rules |  |
+| `blut schedule list` | List the installed recipe timers | `--json` |
+| `blut schedule install` | Install (or replace) a timer that runs a recipe on a schedule | `<RECIPE>` `--calendar` `--args` `--tenant` `--shared-cache` `--no-cache` `--sync-io` `--experiment` `--json` |
+| `blut schedule uninstall` | Remove a recipe's timer and its service | `<RECIPE>` `--json` |
+| `blut schedule policy` | Show, enable or disable the auto-run policy |  |
+| `blut schedule policy show` | Print the auto-run policy | `--json` |
+| `blut schedule policy enable` | Turn the auto-run policy on, and print a cron line that uses it | `--json` |
+| `blut schedule policy disable` | Turn the auto-run policy off; its thresholds are kept | `--json` |
+| `blut schedule sensor` | List and check sensors: named readiness checks for scheduled runs |  |
+| `blut schedule sensor list` | List the sensors and what each reports now | `--json` |
+| `blut schedule sensor eval` | Check one sensor: exit 0 when it reports READY, 1 for SKIP or WAIT | `<NAME>` `--json` |
+| `blut schedule sla` | Check recorded runs against runtime, deadline and freshness rules |  |
+| `blut schedule sla check` | Check recorded runs against the deadline rules and record any breach | `--rules` `--out` `--json` |
+| `blut schedule daemon` | Watch for file, spool and timer events and launch the bound plans | `--triggers` `--once` `--interval` `--cli` |
+| `blut init` | Set up blut on this machine: config, node speed and host plan | `--json` |
+| `blut update` | Check for a newer blut, and install it with `--yes` | `--check` `--json` |
+| `blut doctor` | Check this install and print the command that fixes each problem | `--json` |
+| `blut config` | Show where the config file (broker.toml) is, and what it holds |  |
+| `blut config path` | Print where the config file is, and which setting chose it | `--json` |
+| `blut config show` | Print the config file, and whether it parses | `--json` |
+| `blut completions` | Print a shell completion script on stdout | `<SHELL>` |
+| `blut man` | Write a man page for blut and each of its commands into a directory | `<DIR>` |
+| `blut cache` | Show, prune and count the stage cache |  |
+| `blut cache show` | Show where the shared cache is and how big it is | `--json` |
+| `blut cache prune` | Shrink the shared cache to its cap, oldest-used first | `--max-gb` `--checkpoint-max-age-hours` `--json` |
+| `blut cache stats` | Count a job's cache hits and misses, stage by stage | `<ID>` `--json` |
+
+<!-- END generated: command reference -->

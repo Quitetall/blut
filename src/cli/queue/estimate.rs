@@ -10,14 +10,14 @@
 //! with `blut queue status`. Read-only, except that the first per-node
 //! estimate on a machine records its node identity.
 //!
-//! `--node local|ID` (0.4 participation, P8, hidden until the release)
+//! `--node local|ID` (participation, docs/PARTICIPATION.md P8)
 //! estimates every duration for one node: its own run history, else every
 //! node's scaled by calibrated speeds (`broker::history::estimate_detail`).
 //! The output then names the node, its speed and, for this machine, the
 //! presence profile in force, and each node row says where its estimate
 //! came from.
 //!
-//! `--place WORKLOAD` (0.4 participation, PT-PLACE, hidden) shows instead
+//! `--place WORKLOAD` (participation, PT-PLACE) shows instead
 //! which node of the cluster a job of WORKLOAD would be placed on and why
 //! (`super::place`).
 
@@ -44,34 +44,34 @@ pub(crate) struct EstimateArgs {
     #[arg(long, value_name = "ID")]
     pub job: Option<String>,
     /// Estimate durations for one node: `local` (this machine) or a node
-    /// identity (0.4).
-    #[arg(long, value_name = "NODE", hide = true, conflicts_with = "place")]
+    /// identity.
+    #[arg(long, value_name = "NODE", conflicts_with = "place")]
     pub node: Option<String>,
     /// Show which node of the cluster a job of WORKLOAD would run on, and
-    /// why: earliest estimated finish under each node's profile (0.4).
-    #[arg(long, value_name = "WORKLOAD", hide = true, conflicts_with = "job")]
+    /// why: earliest estimated finish under each node's profile.
+    #[arg(long, value_name = "WORKLOAD", conflicts_with = "job")]
     pub place: Option<String>,
     /// `--place`: the cores it needs (default 1).
-    #[arg(long, value_name = "CORES", hide = true, requires = "place")]
+    #[arg(long, value_name = "CORES", requires = "place")]
     pub cpu: Option<f64>,
     /// `--place`: the RAM it needs, GiB (default 0).
-    #[arg(long, value_name = "GIB", hide = true, requires = "place")]
+    #[arg(long, value_name = "GIB", requires = "place")]
     pub ram_gib: Option<f64>,
     /// `--place`: the GPUs it needs (default 0).
-    #[arg(long, value_name = "N", hide = true, requires = "place")]
+    #[arg(long, value_name = "N", requires = "place")]
     pub gpus: Option<u32>,
     /// `--place`: its queue class (default batch).
-    #[arg(long, value_name = "CLASS", hide = true, requires = "place")]
+    #[arg(long, value_name = "CLASS", requires = "place")]
     pub class: Option<blut_types::admission::QueueClass>,
     /// `--place`: the size of its input, bytes (default 0).
-    #[arg(long, value_name = "BYTES", hide = true, requires = "place")]
+    #[arg(long, value_name = "BYTES", requires = "place")]
     pub input_bytes: Option<u64>,
     /// `--place`: a node that already holds its input (repeatable).
-    #[arg(long, value_name = "NODE", hide = true, requires = "place")]
+    #[arg(long, value_name = "NODE", requires = "place")]
     pub input_on: Vec<String>,
     /// `--place`: the cluster's nodes, as `blut cluster status --json`
     /// prints them (default: ask the cluster this machine joined).
-    #[arg(long, value_name = "FILE", hide = true, requires = "place")]
+    #[arg(long, value_name = "FILE", requires = "place")]
     pub nodes: Option<std::path::PathBuf>,
 }
 
