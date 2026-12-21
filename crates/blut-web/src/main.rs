@@ -42,9 +42,10 @@ async fn main() -> Result<()> {
         .init();
     let args = Args::parse();
 
-    let token_path = args.tokens.clone().or_else(|| {
-        blut::paths::store_path(blut::paths::Store::WebTokens).filter(|p| p.exists())
-    });
+    let token_path = args
+        .tokens
+        .clone()
+        .or_else(|| blut::paths::store_path(blut::paths::Store::WebTokens).filter(|p| p.exists()));
     let tokens = match token_path {
         Some(p) => {
             let text = std::fs::read_to_string(&p)
