@@ -239,8 +239,8 @@ impl std::error::Error for CliExit {
     }
 }
 
-/// The exit code `err` asks for: the first [`CliExit`] in its chain, else
-/// [`EXIT_FAILED`].
+/// The exit code `err` asks for: the first [`CliExit`] in its chain, else 1
+/// (failed).
 pub fn exit_code_of(err: &anyhow::Error) -> i32 {
     find(err).map_or(EXIT_FAILED, CliExit::code)
 }
