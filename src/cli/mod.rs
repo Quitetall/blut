@@ -321,14 +321,11 @@ enum Command {
         #[command(subcommand)]
         cmd: CloudCommand,
     },
-    /// Open the canonical interactive training cockpit (ratatui). The
-    /// single, complete cockpit: recipe launcher + live jobs/log/system
-    /// panels + run history / leaderboard / compare / checkpoints /
-    /// presets / live-metrics / reset views. Keys: ↑↓ select, Enter log,
-    /// c cancel, R recipe picker, J/L/Y/H/B/K/P/M/X switch views, q quit.
+    /// Open the terminal UI: jobs, logs, queue, experiments, node and runs.
+    /// Press ? in it for every key.
     ///
     // ADR 0083 M2.
-    /// The cockpit lives in the separate `blut-tui` crate: a
+    /// The terminal UI lives in the separate `blut-tui` crate: a
     /// cookbook binary that links it opens it in-process over the live
     /// registry; the bare engine execs the `blut-tui` binary from PATH
     /// (engine-generic views, no cookbook recipes).

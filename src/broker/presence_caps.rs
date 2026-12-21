@@ -591,6 +591,7 @@ pub(crate) fn host_view(
     };
     let state = eff.as_ref().map(|e| e.state);
     let source = eff.as_ref().map(|e| e.source.clone()).unwrap_or_default();
+    let frozen = eff.as_ref().map_or(0, |e| e.frozen);
     let (profile, wanted_now) = match &eff {
         Some(eff) => {
             let (name, profile) = eff.profile(pcfg);
@@ -612,6 +613,7 @@ pub(crate) fn host_view(
         "memory_current": applied.as_ref().and_then(|a| a.memory_current),
         "errors": applied.as_ref().map(|a| a.errors.clone()).unwrap_or_default(),
         "applied_at_unix_ms": applied.as_ref().map(|a| a.at_unix_ms),
+        "frozen": frozen,
     });
     if let Some(t) = eff.as_ref().and_then(|e| e.trigger.as_ref()) {
         view["trigger"] = json!({
