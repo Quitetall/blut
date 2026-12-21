@@ -4,7 +4,7 @@
 //!
 //! [`gather`] does every blocking read a refresh needs (the jobs store, the
 //! selected job's `status.jsonl`, the `nvidia-smi` / `df` probes, the broker
-//! snapshot, the lineage DB behind the active view, the queue and the
+//! snapshot, presence and the node (read-only), the lineage DB behind the active view, the queue and the
 //! experiment ledger) from a [`Request`] that owns everything it reads with.
 //! [`App::apply_gathered`] then swaps the results in on the UI thread. The run
 //! loop starts a gather on a blocking thread every [`super::REFRESH_TICK`] and
@@ -15,7 +15,7 @@
 //! changed since (another view, another job, another experiment level) wins:
 //! the stale part is dropped and the next tick reads it again.
 
-use super::{App, MAX_LOG_LINES, View, console, exp_view, queue_view, system, views};
+use super::{App, MAX_LOG_LINES, View, console, exp_view, host_status, queue_view, system, views};
 use blut::jobs::{self, JobSummary};
 
 /// What a refresh reads with, captured on the UI thread.
@@ -33,6 +33,10 @@ pub(crate) struct Request {
     exp: Option<exp_view::ExpView>,
     /// The GPU / memory / disk probe.
     probe: fn() -> system::SystemSnapshot,
+    /// The presence / node / cluster reader (read-only).
+    host: fn() -> host_status::HostStatus,
+    /// The metric History and the Leaderboard rank by, and its direction.
+    metric: (String, bool),
 }
 
 /// One view's data, read off the UI thread.
@@ -58,6 +62,8 @@ pub(crate) struct Gathered {
     jobs: Result<Vec<JobSummary>, String>,
     console: console::ConsoleModel,
     system: system::SystemSnapshot,
+    /// Presence, caps, node and cluster.
+    host: host_status::HostStatus,
     /// The selected job's log: its id and lines; `None` with no selection.
     log: Option<(String, Vec<String>)>,
     data: ViewData,
@@ -122,10 +128,15 @@ pub(crate) fn console_model(jobs: &[JobSummary]) -> console::ConsoleModel {
 
 /// The data of `view` for `job`, for the views whose data is a plain read.
 /// The Queue and the Experiments keep their own state and read themselves.
-pub(crate) fn read_view_data(view: View, job: Option<&str>, marked: &[String]) -> ViewData {
+pub(crate) fn read_view_data(
+    view: View,
+    job: Option<&str>,
+    marked: &[String],
+    metric: &(String, bool),
+) -> ViewData {
     match view {
-        View::History => ViewData::Runs(views::run_history(views::DEFAULT_METRIC)),
-        View::Leaderboard => ViewData::Runs(views::leaderboard(views::DEFAULT_METRIC, false)),
+        View::History => ViewData::Runs(views::run_history(&metric.0)),
+        View::Leaderboard => ViewData::Runs(views::leaderboard(&metric.0, metric.1)),
         View::Compare => ViewData::Compare(views::compare(marked)),
         View::Artifacts => ViewData::Artifacts(job.map(views::artifacts_for).unwrap_or_default()),
         View::Dag => ViewData::Dag(job.and_then(views::dag_for)),
@@ -155,8 +166,9 @@ pub(crate) fn gather(req: Request) -> Gathered {
         exp.reload();
         ViewData::Exp(Box::new(exp))
     } else {
-        read_view_data(req.view, req.job.as_deref(), &req.marked)
+        read_view_data(req.view, req.job.as_deref(), &req.marked, &req.metric)
     };
+    let host = (req.host)();
     Gathered {
         view: req.view,
         job: req.job,
@@ -166,6 +178,7 @@ pub(crate) fn gather(req: Request) -> Gathered {
         jobs,
         console,
         system,
+        host,
         log,
         data,
     }
@@ -182,6 +195,8 @@ impl App {
             queue: (self.view == View::Queue).then_some((self.queue.source, self.queue.all)),
             exp: (self.view == View::Experiments).then(|| self.exp.clone()),
             probe: self.system_probe,
+            host: self.host_probe,
+            metric: self.rank_metric.clone(),
         }
     }
 
@@ -233,6 +248,7 @@ impl App {
         self.apply_jobs(g.jobs);
         self.console = g.console;
         self.system = g.system;
+        self.host = g.host;
         let selected_job = self
             .selected
             .selected()

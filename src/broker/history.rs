@@ -426,9 +426,9 @@ struct SpeedsFile {
 }
 
 /// The calibrated speeds on record, by node identity. A missing file has
-/// none.
+/// none. A read creates nothing: a missing history directory reads as empty.
 pub fn read_speeds() -> Result<BTreeMap<String, NodeSpeed>> {
-    read_speeds_in(&history_dir()?)
+    read_speeds_in(&crate::paths::locate_admission_state_dir()?.join(HISTORY_DIR))
 }
 
 /// [`read_speeds`] without creating the history directory: a missing one

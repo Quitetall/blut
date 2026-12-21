@@ -22,6 +22,7 @@ const ALL_VIEWS: &[View] = &[
     View::Catalog,
     View::Reset,
     View::Experiments,
+    View::Node,
 ];
 
 fn job(id: &str, state: JobState) -> JobSummary {
@@ -165,9 +166,18 @@ fn populated_app() -> App {
     app
 }
 
-fn render(app: &mut App, w: u16, h: u16) {
+fn render(app: &mut App, w: u16, h: u16) -> String {
     let mut term = Terminal::new(ratatui::backend::TestBackend::new(w, h)).expect("test terminal");
     term.draw(|f| draw(f, app)).expect("draw must not panic");
+    let buf = term.backend().buffer().clone();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[test]
@@ -283,18 +293,26 @@ fn key_sequences_across_views_do_not_panic() {
 }
 
 #[test]
-fn reset_arms_but_a_single_enter_never_fires() {
-    // On the Maintenance view a single Enter only ARMS the action (sets the
-    // confirm window); it must not run the destructive op. We assert the
-    // armed state is set and never send the confirming second Enter.
+fn reset_asks_in_a_modal_and_only_y_runs_it() {
+    // On the Maintenance view Enter only opens the confirm modal; it must not
+    // run the destructive op. Any key but `y` closes it without running.
     let mut app = populated_app();
     app.set_view(View::Reset);
     handle_key(
         &mut app,
         event::KeyEvent::new(event::KeyCode::Enter, event::KeyModifiers::NONE),
     );
-    assert!(app.reset_armed.is_some(), "first Enter must arm, not fire");
-    render(&mut app, 80, 24);
+    assert!(app.reset_confirm.is_some(), "Enter must ask, not run");
+    let text = render(&mut app, 80, 24);
+    assert!(text.contains("confirm"), "the modal shows:\n{text}");
+    assert!(text.contains("y confirms"), "{text}");
+    handle_key(
+        &mut app,
+        event::KeyEvent::new(event::KeyCode::Esc, event::KeyModifiers::NONE),
+    );
+    assert!(app.reset_confirm.is_none(), "Esc declines");
+    assert!(!app.quit, "and does not quit");
+    assert_eq!(app.view, View::Reset, "the declining key does nothing else");
 }
 
 #[test]

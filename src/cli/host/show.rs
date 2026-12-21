@@ -188,13 +188,7 @@ pub(crate) fn setup_findings(manifest: &Path) -> Vec<Finding> {
 /// The participation view of this host, when `[presence]` is configured or
 /// caps are applied. Reads `broker.toml` and the admission state files only.
 fn participation_view() -> Option<serde_json::Value> {
-    let cfg = crate::config::broker::load().ok()?;
-    let dir = crate::paths::locate_admission_state_dir().ok();
-    crate::broker::presence_caps::host_view(
-        dir.as_deref(),
-        &cfg,
-        crate::broker::presence::now_unix_ms(),
-    )
+    crate::broker::participation_view()
 }
 
 /// The participation section of the table form.

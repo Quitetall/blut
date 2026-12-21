@@ -63,9 +63,19 @@ impl ConsoleTab {
             ConsoleTab::Build => "Build",
         }
     }
-    /// Map a `0`–`7` digit to a tab, else `None`.
-    pub(crate) fn from_digit(c: char) -> Option<ConsoleTab> {
+    /// The tabs shown for `m`, in order: the Privacy tab only when there is
+    /// a privacy ledger or a restricted corpus to show.
+    pub(crate) fn visible(m: &ConsoleModel) -> Vec<ConsoleTab> {
         Self::ALL
+            .iter()
+            .copied()
+            .filter(|t| *t != ConsoleTab::Privacy || m.has_privacy())
+            .collect()
+    }
+
+    /// Map a digit to the tab shown at that position, else `None`.
+    pub(crate) fn from_digit(c: char, m: &ConsoleModel) -> Option<ConsoleTab> {
+        Self::visible(m)
             .get((c as u8).wrapping_sub(b'0') as usize)
             .copied()
     }
@@ -161,6 +171,20 @@ pub struct ConsoleModel {
 }
 
 impl ConsoleModel {
+    /// Whether there is privacy data to show: a corpus with an ε budget (from
+    /// the privacy ledger) or a restricted corpus. Without it the console
+    /// shows no Privacy tab, panel or strip cell.
+    pub fn has_privacy(&self) -> bool {
+        !self.corpora.is_empty()
+    }
+
+    /// Whether a clinical (restricted) corpus is configured, or the
+    /// governance gate refused something: only then the console shows the
+    /// clinical hard-block footer.
+    pub fn has_clinical(&self) -> bool {
+        self.corpora.iter().any(|c| c.restricted) || self.gov_violations > 0
+    }
+
     /// The model before any loader has data: no run, no peers, no budgets.
     /// This is what the console starts from, so every panel shows only what
     /// the loaders actually found on this machine.
@@ -665,12 +689,19 @@ pub fn draw_console(
             Constraint::Length(3), // status strip
             Constraint::Length(1), // tab bar
             Constraint::Min(8),    // body (home or drill-down)
-            Constraint::Length(1), // governance footer
+            // The clinical footer only when a clinical corpus is configured.
+            Constraint::Length(u16::from(m.has_clinical())),
         ])
         .split(area);
+    // A tab that is not shown (Privacy without data) draws Home.
+    let tab = if ConsoleTab::visible(m).contains(&tab) {
+        tab
+    } else {
+        ConsoleTab::Home
+    };
 
     draw_strip(f, rows[0], m);
-    draw_tabbar(f, rows[1], tab);
+    draw_tabbar(f, rows[1], tab, m);
     let body = rows[2];
     match tab {
         ConsoleTab::Home => {
@@ -689,12 +720,15 @@ pub fn draw_console(
         ConsoleTab::Recipes => draw_recipes(f, body, catalog),
         ConsoleTab::Build => super::builder::draw_build(f, body, builder, palette),
     }
-    draw_gov(f, rows[3], m);
+    if m.has_clinical() {
+        draw_gov(f, rows[3], m);
+    }
 }
 
-fn draw_tabbar(f: &mut Frame<'_>, area: Rect, active: ConsoleTab) {
+fn draw_tabbar(f: &mut Frame<'_>, area: Rect, active: ConsoleTab, m: &ConsoleModel) {
     let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
-    for (i, t) in ConsoleTab::ALL.iter().enumerate() {
+    let tabs = ConsoleTab::visible(m);
+    for (i, t) in tabs.iter().enumerate() {
         if i > 0 {
             spans.push(Span::styled(" · ", theme::panel_border()));
         }
@@ -705,15 +739,24 @@ fn draw_tabbar(f: &mut Frame<'_>, area: Rect, active: ConsoleTab) {
             spans.push(Span::styled(cell, theme::label()));
         }
     }
-    spans.push(Span::styled("   (0–5 switch)", theme::panel_border()));
+    spans.push(Span::styled(
+        format!("   (0–{} switch)", tabs.len().saturating_sub(1)),
+        theme::panel_border(),
+    ));
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn draw_strip(f: &mut Frame<'_>, area: Rect, m: &ConsoleModel) {
-    let cells = Layout::default()
+    // The PRIVACY cell only when there is privacy data to show.
+    let privacy = m.has_privacy();
+    let n: u32 = if privacy { 6 } else { 5 };
+    let all = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Ratio(1, 6); 6])
+        .constraints(vec![Constraint::Ratio(1, n); n as usize])
         .split(area);
+    // Index the cells as if all six were there; without privacy, cell 2 is
+    // never drawn and 3.. move one left.
+    let cell_at = |i: usize| -> Rect { if privacy || i < 2 { all[i] } else { all[i - 1] } };
 
     let (phase_txt, phase_style) = match m.phase {
         Phase::Running => ("Running", theme::signal_bold()),
@@ -752,7 +795,7 @@ fn draw_strip(f: &mut Frame<'_>, area: Rect, m: &ConsoleModel) {
             vec![Span::styled(phase_txt, phase_style)],
             &format!("{}/{} stages", m.stages_done, m.stages_total),
         ),
-        cells[0],
+        cell_at(0),
     );
     f.render_widget(
         cell(
@@ -763,19 +806,21 @@ fn draw_strip(f: &mut Frame<'_>, area: Rect, m: &ConsoleModel) {
             ],
             &format!("{ready} ready"),
         ),
-        cells[1],
+        cell_at(1),
     );
-    f.render_widget(
-        cell(
-            "PRIVACY ε",
-            vec![
-                Span::styled(format!("{eps_rem:.1}"), theme::metric()),
-                Span::styled(format!(" / {eps_budget:.0}"), theme::label()),
-            ],
-            "remaining",
-        ),
-        cells[2],
-    );
+    if privacy {
+        f.render_widget(
+            cell(
+                "PRIVACY ε",
+                vec![
+                    Span::styled(format!("{eps_rem:.1}"), theme::metric()),
+                    Span::styled(format!(" / {eps_budget:.0}"), theme::label()),
+                ],
+                "remaining",
+            ),
+            cell_at(2),
+        );
+    }
     f.render_widget(
         cell(
             "CACHE",
@@ -785,7 +830,7 @@ fn draw_strip(f: &mut Frame<'_>, area: Rect, m: &ConsoleModel) {
             ],
             &format!("{} MiB/s", m.cache_mibs),
         ),
-        cells[3],
+        cell_at(3),
     );
     f.render_widget(
         cell(
@@ -796,7 +841,7 @@ fn draw_strip(f: &mut Frame<'_>, area: Rect, m: &ConsoleModel) {
             ],
             "memory-admission",
         ),
-        cells[4],
+        cell_at(4),
     );
     let blocks_style = if m.gov_violations == 0 {
         theme::verified()
@@ -809,7 +854,7 @@ fn draw_strip(f: &mut Frame<'_>, area: Rect, m: &ConsoleModel) {
             Line::from(Span::styled(m.gov_violations.to_string(), blocks_style)),
             Line::from(Span::styled("fail-closed", theme::panel_border())),
         ]),
-        cells[5],
+        cell_at(5),
     );
 }
 
@@ -860,19 +905,18 @@ fn draw_plan(f: &mut Frame<'_>, area: Rect, m: &ConsoleModel) {
 }
 
 fn draw_instruments(f: &mut Frame<'_>, area: Rect, m: &ConsoleModel) {
+    let privacy = m.has_privacy();
+    let n: u32 = if privacy { 4 } else { 3 };
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Ratio(1, 4),
-            Constraint::Ratio(1, 4),
-            Constraint::Ratio(1, 4),
-            Constraint::Ratio(1, 4),
-        ])
+        .constraints(vec![Constraint::Ratio(1, n); n as usize])
         .split(area);
     draw_mesh(f, cols[0], m);
     draw_broker(f, cols[1], m);
-    draw_privacy(f, cols[2], m);
-    draw_cache(f, cols[3], m);
+    if privacy {
+        draw_privacy(f, cols[2], m);
+    }
+    draw_cache(f, cols[n as usize - 1], m);
 }
 
 fn draw_mesh(f: &mut Frame<'_>, area: Rect, m: &ConsoleModel) {
@@ -1320,14 +1364,78 @@ mod tests {
     }
 
     #[test]
-    fn from_digit_maps_0_to_5() {
-        assert_eq!(ConsoleTab::from_digit('0'), Some(ConsoleTab::Home));
-        assert_eq!(ConsoleTab::from_digit('2'), Some(ConsoleTab::Mesh));
-        assert_eq!(ConsoleTab::from_digit('5'), Some(ConsoleTab::Cache));
-        assert_eq!(ConsoleTab::from_digit('6'), Some(ConsoleTab::Recipes));
-        assert_eq!(ConsoleTab::from_digit('7'), Some(ConsoleTab::Build));
-        assert_eq!(ConsoleTab::from_digit('8'), None);
-        assert_eq!(ConsoleTab::from_digit('x'), None);
+    fn from_digit_maps_the_tabs_shown() {
+        // With privacy data: all eight tabs, 0–7.
+        let m = ConsoleModel::demo();
+        assert_eq!(ConsoleTab::from_digit('0', &m), Some(ConsoleTab::Home));
+        assert_eq!(ConsoleTab::from_digit('2', &m), Some(ConsoleTab::Mesh));
+        assert_eq!(ConsoleTab::from_digit('4', &m), Some(ConsoleTab::Privacy));
+        assert_eq!(ConsoleTab::from_digit('5', &m), Some(ConsoleTab::Cache));
+        assert_eq!(ConsoleTab::from_digit('7', &m), Some(ConsoleTab::Build));
+        assert_eq!(ConsoleTab::from_digit('8', &m), None);
+        assert_eq!(ConsoleTab::from_digit('x', &m), None);
+        // Without: no Privacy tab, 0–6, and the digits close up.
+        let idle = ConsoleModel::idle();
+        assert_eq!(ConsoleTab::visible(&idle).len(), 7);
+        assert_eq!(ConsoleTab::from_digit('4', &idle), Some(ConsoleTab::Cache));
+        assert_eq!(ConsoleTab::from_digit('6', &idle), Some(ConsoleTab::Build));
+        assert_eq!(ConsoleTab::from_digit('7', &idle), None);
+    }
+
+    fn screen(m: &ConsoleModel, tab: ConsoleTab) -> String {
+        let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        term.draw(|f| {
+            draw_console(
+                f,
+                f.area(),
+                m,
+                tab,
+                &super::super::builder::DagBuilder::default(),
+                &[],
+                &[],
+            )
+        })
+        .unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn privacy_and_clinical_appear_only_with_their_data() {
+        let _theme = crate::theme::test_lock();
+        theme::detect("always", "unicode");
+        // Nothing configured: no Privacy tab, panel or cell, no clinical footer.
+        let idle = screen(&ConsoleModel::idle(), ConsoleTab::Home);
+        assert!(!idle.contains("Privacy"), "{idle}");
+        assert!(!idle.contains("PRIVACY"), "{idle}");
+        assert!(!idle.contains("CLINICAL"), "{idle}");
+        assert!(idle.contains("(0–6 switch)"), "{idle}");
+        // A privacy budget, no restricted corpus: privacy shows, clinical not.
+        let mut eps = ConsoleModel::idle();
+        eps.corpora.push(CorpusBudget {
+            name: "public-eeg".into(),
+            eps_spent: 1.0,
+            eps_budget: 10.0,
+            restricted: false,
+        });
+        let s = screen(&eps, ConsoleTab::Home);
+        assert!(s.contains("4 Privacy"), "{s}");
+        assert!(s.contains("PRIVACY"), "{s}");
+        assert!(!s.contains("CLINICAL"), "{s}");
+        // A restricted corpus: the clinical footer too.
+        let demo = screen(&ConsoleModel::demo(), ConsoleTab::Home);
+        assert!(demo.contains("CLINICAL HARD-BLOCK"), "{demo}");
+        // A Privacy tab asked for without data draws Home.
+        let fallback = screen(&ConsoleModel::idle(), ConsoleTab::Privacy);
+        assert!(fallback.contains("Plan"), "{fallback}");
+        theme::detect("auto", "auto");
     }
 
     #[test]

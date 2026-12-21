@@ -113,17 +113,11 @@ enum Command {
     Resume(pause::ResumeArgs),
     /// Show the queue, presence, this node, the cluster and running jobs.
     Status(status::StatusArgs),
-    /// Open the interactive console.
+    /// Open the terminal UI: jobs, logs, queue, experiments, node and runs.
     ///
-    /// The console lives in the `blut-tui` program: a cookbook binary that
-    /// links it opens it directly; otherwise `blut tui` runs `blut-tui` from
-    /// PATH.
-    ///
-    /// Keys: 0-7 switch the console's tabs, c picks a cookbook, Q the queue,
-    /// E the experiments; J jobs, L log, Y system, H history, B leaderboard,
-    /// C compare, G graph, I lineage, A artifacts, M metrics, P catalog,
-    /// X reset. In a view: up/down or k/j select, Enter opens, r refreshes,
-    /// x cancels the selected job, Esc or b goes back, q quits.
+    /// The terminal UI lives in the `blut-tui` program: a cookbook binary
+    /// that links it opens it directly; otherwise `blut tui` runs `blut-tui`
+    /// from PATH. Press ? in it for every key.
     Tui {
         /// Draw every view once off-screen and exit 0 if all of them render.
         #[arg(long, default_value_t = false)]

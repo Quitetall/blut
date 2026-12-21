@@ -10,7 +10,7 @@ Daily:
   pause             Pause a job, or one node of it
   resume            Resume a paused job, or one node of it
   status            Show the queue, presence, this node, the cluster and running jobs
-  tui               Open the interactive console
+  tui               Open the terminal UI: jobs, logs, queue, experiments, node and runs
 
 Work:
   recipe            List, show, declare and run recipes

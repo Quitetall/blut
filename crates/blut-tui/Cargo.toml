@@ -23,7 +23,7 @@ rust-version = "1.100"
 publish = ["crates-io"]
 authors = ["Brian Lam"]
 license = "AGPL-3.0-or-later"
-description = "BLUT interactive cockpit — ratatui console over the engine's jobs/lineage/cache/graph stores (ADR 0083)."
+description = "BLUT terminal UI — a ratatui console over the engine's jobs, lineage, cache, graph and queue stores."
 repository = "https://github.com/Quitetall/blut"
 
 [[bin]]

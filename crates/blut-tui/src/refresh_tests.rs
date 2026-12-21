@@ -55,6 +55,7 @@ fn gathered(view: View, jobs: Vec<JobSummary>, log: Option<&str>, data: ViewData
         jobs: Ok(jobs),
         console: console::ConsoleModel::idle(),
         system: marked_probe(),
+        host: crate::host_status::none(),
         log: log.map(|id| (id.to_string(), vec![format!("log of {id}")])),
         data,
     }
