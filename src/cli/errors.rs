@@ -156,8 +156,8 @@ pub(super) fn run_errors_show(job: &str, json: bool) -> Result<()> {
 
 #[cfg(test)]
 mod errors_cli_tests {
-    //! `blut catalog errors` / `blut results <job> --errors` — clap parsing
-    //! + the empty-registry "no error domains registered" case. The
+    //! `blut catalog errors` / `blut results <job> --errors`: clap parsing
+    //! and the empty-registry "no error domains registered" case. The
     //! structured origin/course/recipe/stage/ingredient breakdown itself is
     //! covered at its data source in
     //! `framework::lineage::tests::job_failure_surfaces_full_structured_breakdown`

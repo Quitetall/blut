@@ -49,6 +49,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
 ];
 
 /// Commands that exist only in builds with an off-by-default feature.
+#[cfg(test)]
 pub(super) const FEATURE_GATED: &[&str] = &["cluster", "p2p", "cloud"];
 
 /// The top-level command tree, without the help text that lists it (the

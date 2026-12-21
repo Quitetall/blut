@@ -418,6 +418,7 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
 ];
 
 /// Commands that need no example: internal plumbing nobody runs by hand.
+#[cfg(test)]
 pub(super) const NO_EXAMPLE: &[&str] = &["node-exec"];
 
 /// The examples of the command at `path`, if the table has them.
