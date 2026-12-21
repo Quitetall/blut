@@ -512,7 +512,7 @@ mod tests {
                         // in_force drops such a key from the legend.
                         let earlier = BINDINGS
                             .iter()
-                            .take_while(|x| !std::ptr::eq(*x, *bd))
+                            .take_while(|x| !std::ptr::eq(*x, bd))
                             .any(|x| x.on.has(ctx) && x.keys.contains(k));
                         assert!(earlier, "{ctx:?}: {k:?} shows {:?}", bd.action);
                     }

@@ -22,6 +22,7 @@ use crate::theme;
 
 /// One peer this node knows of.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(not(feature = "p2p"), allow(dead_code))]
 pub(crate) struct PeerRow {
     pub id: String,
     pub trust: String,
@@ -34,6 +35,7 @@ pub(crate) struct PeerRow {
 
 /// The cluster this node is in.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(not(feature = "p2p"), allow(dead_code))]
 pub(crate) enum Cluster {
     /// Built without the mesh (`p2p` feature off).
     #[default]
