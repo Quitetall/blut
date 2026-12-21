@@ -658,7 +658,7 @@ impl Catalog {
     }
 
     /// Check that every kind a registered stage consumes has a source
-    /// ([`KindTable::check`] over [`Catalog::kind_table`]). `blut registry
+    /// ([`KindTable::check`] over [`Catalog::kind_table`]). `blut catalog
     /// check` reports these; a normal run does not fail on them.
     pub fn check_kinds(&self) -> Vec<KindFinding> {
         self.kind_table().check()

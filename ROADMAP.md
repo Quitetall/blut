@@ -67,7 +67,7 @@ Cloud dispatch runs on it: `recipe run --launcher cloud` and `recipe declare
 through a durable queue on the bucket, validated on R2 with workers as separate
 processes on one host. `blut cancel` and `plan resume` work with the submitter
 gone. Still missing: workers on separate hosts, a GPU stage, a large artifact,
-`hpo`/`study`/`partition` on the cloud launcher, and retention of finished jobs.
+`hpo`/`study`/`recipe partition` on the cloud launcher, and retention of finished jobs.
 
 **4. A benchmark baseline that exists.** Done. The `release-0.2` baseline is
 committed, recorded at the release commit on a rented machine taken in full,

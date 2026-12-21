@@ -246,7 +246,7 @@ blut recipe run <name> --args '...' --launcher p2p --p2p-seed <one peer>
 - **Trust from the command line:** `blut p2p peers trust` takes a whole
   `pubkey` line, which also adds a peer this machine has only dialed or
   learned by gossip.
-- **Other run commands:** `hpo`, `study`, `partition` and `plan resume` still
+- **Other run commands:** `hpo`, `study`, `recipe partition` and `plan resume` still
   refuse `--launcher p2p`.
 - **Queue class:** the submitter's `--class` travels signed with each stage,
   and the worker's host admits and runs it in that class, capped at the

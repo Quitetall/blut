@@ -1597,7 +1597,7 @@ not exist. `exp score <exp> --job J [--json]` records an eval job's scorecard
 and says whether it was recorded, there already, or a conflict (exit 0 for all
 three: linking is not a failure).
 
-**`ledger compare`.** `run_ledger::compare` returns `Indeterminate` when a
+**`exp ledger compare`.** `run_ledger::compare` returns `Indeterminate` when a
 value is not finite. A NaN compared false with everything, so no permutation
 counted as extreme and the p-value came out 0. Finite input gives the same
 result as before (GOLD `ledger_compare_v1.json`).

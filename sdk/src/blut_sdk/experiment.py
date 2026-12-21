@@ -56,7 +56,7 @@ EXIT_NOT_COMPARABLE = 3
 #: engine adds then ends a wait early and is reported verbatim, instead of
 #: making ``wait`` run to its timeout. ``awaiting_approval`` and ``paused``
 #: are here because the trial has not run; they need a person
-#: (``blut exp approve`` or ``unpause``), and a wait on them times out.
+#: (``blut exp approve`` or ``blut resume``), and a wait on them times out.
 UNFINISHED_TRIAL_STATES = frozenset(
     {"awaiting_approval", "queued", "held", "paused", "running", "scoring"}
 )

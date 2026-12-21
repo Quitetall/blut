@@ -20,7 +20,7 @@ get one in one of two ways.
 
 **The engine CLI, with no cookbook of your own.** `examples/blut_cli.rs` is the
 whole program, three lines over an empty catalog. It has every engine command:
-`run`, `plan`, `jobs`, `log`, `queue`, `cookbook`, `exp` and the rest.
+`run`, `plan`, `jobs`, `logs`, `queue`, `cookbook`, `exp` and the rest.
 
 ```bash
 git clone https://github.com/Quitetall/blut && cd blut
