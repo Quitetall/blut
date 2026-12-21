@@ -126,7 +126,8 @@ deferred_args! {
 
 /// The commands of the verbs whose flags parse only when they run, as
 /// `blut exp arm <verb>` parses them, for tests that walk every command.
-#[cfg(test)]
+// Only the Unix-only json_schema_tests walk uses it.
+#[cfg(all(test, unix))]
 pub(super) fn deferred_commands() -> Vec<clap::Command> {
     use clap::Args as _;
     vec![

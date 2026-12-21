@@ -97,6 +97,9 @@ Breaking maps the old spellings.
   `run_ledger::Record`, `LedgerRead` and `registry_args::ResolvedHandles` are
   `#[non_exhaustive]` (#181); `ExecutionRequest` and `p2p::TaskManifest` gain
   `queue_class`, and `MeshFrame` gains `AdvertRequest` and `Advert` (#297);
+  `paths::blut_home`, `paths::stranded_stores`, `paths::warn_stranded_stores`
+  and `paths::StrandedStore` are gone: `paths::store_default`/`store_path`
+  and `paths::migration_plan`/`migrate` replace them (#301);
   the other exempted changes are listed per work package in that file.
 - The Python SDK's `Run.submit()` needs a 0.4 `blut` (#274).
 

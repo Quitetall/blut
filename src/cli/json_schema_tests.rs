@@ -1183,6 +1183,13 @@ impl Sandbox {
         if let Some(path) = std::env::var_os("PATH") {
             env.push(("PATH", path));
         }
+        // Under `cargo llvm-cov` the child writes its profile where the
+        // parent's goes. Without it the child falls back to
+        // `default_*.profraw` in its working directory, the project an
+        // `exp arm` command snapshots, and the snapshot goes over its limit.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            env.push(("LLVM_PROFILE_FILE", profile));
+        }
         env
     }
 

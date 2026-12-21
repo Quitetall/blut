@@ -55,7 +55,8 @@ deferred_args! {
 
 /// The commands of `exp arm sweep` and `exp arm import`, as they parse when
 /// they run, for tests that walk every command.
-#[cfg(test)]
+// Only the Unix-only json_schema_tests walk uses it.
+#[cfg(all(test, unix))]
 pub(super) fn deferred_commands() -> Vec<clap::Command> {
     use clap::Args as _;
     vec![

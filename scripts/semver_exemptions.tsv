@@ -124,3 +124,11 @@ blut	0.3.0-alpha.1	constructible_struct_adds_field	field ExecutionRequest.queue_
 blut	0.3.0-alpha.1	constructible_struct_adds_field	field TaskManifest.queue_class
 blut	0.3.0-alpha.1	enum_variant_added	variant MeshFrame:AdvertRequest
 blut	0.3.0-alpha.1	enum_variant_added	variant MeshFrame:Advert
+
+# PATHS (default stores at XDG blut locations, #301): `blut_home()` and the
+# stranded-store warning gave way to `store_default`/`store_path` and
+# `migration_plan`/`migrate`.
+blut	0.3.0-alpha.1	function_missing	function blut::paths::blut_home
+blut	0.3.0-alpha.1	function_missing	function blut::paths::stranded_stores
+blut	0.3.0-alpha.1	function_missing	function blut::paths::warn_stranded_stores
+blut	0.3.0-alpha.1	struct_missing	struct blut::paths::StrandedStore
