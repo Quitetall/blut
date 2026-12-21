@@ -43,8 +43,6 @@ const TOP_HELP_TEMPLATE: &str = "{about-with-newline}\n{usage-heading} {usage}\n
     help_template = TOP_HELP_TEMPLATE,
     before_help = discover::grouped_commands(),
     after_help = top_after_help(),
-    // Every leaf's `Examples:` block comes from one table (examples.rs).
-    defer = examples::attach,
 )]
 struct Cli {
     #[command(flatten)]
@@ -1394,13 +1392,20 @@ where
     .await
 }
 
+/// The whole command tree as `blut` parses it: [`Cli`] with every leaf's
+/// `Examples:` block attached from one table (`examples.rs`).
+pub(crate) fn command() -> clap::Command {
+    use clap::CommandFactory;
+    examples::attach(Cli::command())
+}
+
 /// Parse `args` (`args[0]` is the program): `Ok(None)` when clap printed
 /// help or the version. A parse error is a usage error, and `--json` given to
 /// a command without JSON output is refused.
 fn parse_cli(args: &[std::ffi::OsString]) -> Result<Option<Cli>> {
+    use clap::FromArgMatches;
     use clap::error::ErrorKind;
-    use clap::{CommandFactory, FromArgMatches};
-    let mut command = Cli::command().color(shared::color_in_argv(args).clap());
+    let mut command = command().color(shared::color_in_argv(args).clap());
     let matches = match command.try_get_matches_from_mut(args) {
         Ok(matches) => matches,
         Err(error) => {
@@ -1605,8 +1610,7 @@ async fn run_parsed(
         None => match &tui {
             Some(hook) => (hook.console)(std::sync::Arc::new(reg)).await,
             None => {
-                use clap::CommandFactory;
-                Cli::command().print_help().ok();
+                command().print_help().ok();
                 println!(
                     "\n(the interactive cockpit lives in the `blut-tui` sidecar — run \
                      `blut tui`, or use a cookbook binary, which opens it directly.)"

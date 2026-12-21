@@ -210,7 +210,7 @@ async fn run_recipe_cmd(
     cmd: RecipeCommand,
 ) -> Result<Option<String>> {
     match cmd {
-        RecipeCommand::Partition { cmd } => super::run_partition(reg, cmd).await.map(|()| None),
+        RecipeCommand::Partition { cmd } => super::run_partition(reg, cmd).await?,
         RecipeCommand::List { json } => {
             // Sort by (category label, name) so the catalog reads
             // top-down like the BLUT Training Cockpit menu (DATA →

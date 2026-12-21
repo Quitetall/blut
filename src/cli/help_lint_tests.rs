@@ -11,9 +11,6 @@
 //! Each check is a plain function over text, and a planted violation of each
 //! kind must be caught, so a check that has gone blind fails too.
 
-use clap::CommandFactory;
-
-use super::Cli;
 use super::examples;
 
 /// Domain terms of one project that the engine's help must not use. Matched
@@ -154,7 +151,7 @@ fn walk<'a>(cmd: &'a clap::Command, path: &str, out: &mut Vec<Node<'a>>) {
 }
 
 fn built() -> clap::Command {
-    let mut cli = Cli::command();
+    let mut cli = super::command();
     cli.build();
     cli
 }
@@ -235,7 +232,8 @@ fn every_about_is_one_short_line() {
 /// with it.
 fn in_this_build(path: &str) -> bool {
     let top = path.split(' ').next().unwrap_or_default();
-    !super::discover::FEATURE_GATED.contains(&top) || Cli::command().find_subcommand(top).is_some()
+    !super::discover::FEATURE_GATED.contains(&top)
+        || super::command().find_subcommand(top).is_some()
 }
 
 #[test]
@@ -301,7 +299,7 @@ fn every_example_parses_as_the_command_it_documents() {
             if words != want {
                 problems.push(format!("`{example}` is listed under `{path}`"));
             }
-            match Cli::command().try_get_matches_from(&argv) {
+            match super::command().try_get_matches_from(&argv) {
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::DisplayHelp => {}
                 Err(e) => problems.push(format!(

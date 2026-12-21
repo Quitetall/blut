@@ -9,10 +9,6 @@
 //! terminal width. The goldens live in `tests/goldens/`; there is no bless
 //! switch, and a mismatch prints the actual text.
 
-use clap::CommandFactory;
-
-use super::Cli;
-
 fn assert_golden(name: &str, golden: &str, actual: &str) {
     let golden = golden.replace("\r\n", "\n");
     assert!(
@@ -29,7 +25,7 @@ fn assert_golden(name: &str, golden: &str, actual: &str) {
 #[cfg(not(feature = "p2p"))]
 #[test]
 fn top_level_help_golden() {
-    let actual = Cli::command().render_help().to_string();
+    let actual = super::command().render_help().to_string();
     assert_golden(
         "help_top.txt",
         include_str!("../../tests/goldens/help_top.txt"),
@@ -39,7 +35,7 @@ fn top_level_help_golden() {
 
 #[test]
 fn plan_run_help_golden() {
-    let mut cli = Cli::command();
+    let mut cli = super::command();
     // Building the tree first gives the subcommand its full `blut plan run`
     // usage line, as `blut plan run --help` prints it.
     cli.build();
@@ -63,7 +59,7 @@ fn plan_run_help_golden() {
 
 /// The rendered `--help` of the command at `path` (space-separated words).
 fn subcommand_help(path: &str) -> String {
-    let mut cli = Cli::command();
+    let mut cli = super::command();
     cli.build();
     let mut cmd = &cli;
     for word in path.split(' ') {
@@ -128,7 +124,7 @@ fn help_golden_comparator_rejects_a_reworded_line() {
 /// `catalog check` (`registry check` before 0.4).
 #[test]
 fn catalog_check_help_golden() {
-    let mut cli = Cli::command();
+    let mut cli = super::command();
     cli.build();
     let mut check = cli
         .find_subcommand("catalog")

@@ -735,7 +735,10 @@ mod define_validation_tests {
 
 #[cfg(test)]
 mod cell_override_and_truncate_tests {
-    use super::{Cli, Command, Parser, PartitionCommand, apply_cell_overrides, truncate_for_col};
+    use super::{
+        Cli, Command, Parser, PartitionCommand, RecipeCommand, apply_cell_overrides,
+        truncate_for_col,
+    };
     use serde_json::json;
 
     #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -1055,6 +1058,7 @@ mod cell_override_and_truncate_tests {
         assert!(
             Cli::try_parse_from([
                 "blut",
+                "recipe",
                 "partition",
                 "backfill",
                 "recipe",
@@ -1067,6 +1071,7 @@ mod cell_override_and_truncate_tests {
         assert!(
             Cli::try_parse_from([
                 "blut",
+                "recipe",
                 "partition",
                 "backfill",
                 "recipe",
@@ -1080,6 +1085,7 @@ mod cell_override_and_truncate_tests {
         assert!(
             Cli::try_parse_from([
                 "blut",
+                "recipe",
                 "partition",
                 "backfill",
                 "recipe",
@@ -1093,6 +1099,7 @@ mod cell_override_and_truncate_tests {
         assert!(
             Cli::try_parse_from([
                 "blut",
+                "recipe",
                 "partition",
                 "backfill",
                 "recipe",
@@ -1108,8 +1115,11 @@ mod cell_override_and_truncate_tests {
     fn partition_backfill_sync_io_is_explicit_and_defaults_false() {
         fn sync_io_of(argv: &[&str]) -> bool {
             match Cli::try_parse_from(argv).expect("parse").command {
-                Some(Command::Partition {
-                    cmd: PartitionCommand::Backfill { sync_io, .. },
+                Some(Command::Recipe {
+                    cmd:
+                        RecipeCommand::Partition {
+                            cmd: PartitionCommand::Backfill { sync_io, .. },
+                        },
                 }) => sync_io,
                 other => panic!("expected partition backfill, got {other:?}"),
             }
@@ -1117,6 +1127,7 @@ mod cell_override_and_truncate_tests {
 
         assert!(!sync_io_of(&[
             "blut",
+            "recipe",
             "partition",
             "backfill",
             "recipe",
@@ -1124,6 +1135,7 @@ mod cell_override_and_truncate_tests {
         ]));
         assert!(sync_io_of(&[
             "blut",
+            "recipe",
             "partition",
             "backfill",
             "recipe",
