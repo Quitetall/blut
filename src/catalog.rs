@@ -231,7 +231,7 @@ CREATE TABLE IF NOT EXISTS catalog_tags (
     PRIMARY KEY (name, tag)
 );";
 
-/// Path to the catalog tags store (`~/.blut/catalog.db`; `$BLUT_CATALOG_DB`
+/// Path to the catalog tags store (`~/.local/share/blut/catalog.db`; `$BLUT_CATALOG_DB`
 /// override, else `$LAMU_TRAIN_DATA_DIR/catalog.db`).
 pub fn catalog_db_path() -> Result<std::path::PathBuf> {
     if let Some(p) = std::env::var_os("BLUT_CATALOG_DB") {
@@ -244,14 +244,15 @@ pub fn catalog_db_path() -> Result<std::path::PathBuf> {
         })?;
         return Ok(root.join("catalog.db"));
     }
-    let dir = dirs::home_dir()
-        .ok_or_else(|| TrainError::other("home_dir() unavailable; set $BLUT_CATALOG_DB"))?
-        .join(".blut");
-    std::fs::create_dir_all(&dir).map_err(|e| TrainError::Io {
-        path: dir.clone(),
-        source: e,
-    })?;
-    Ok(dir.join("catalog.db"))
+    let path = crate::paths::store_default(crate::paths::Store::Catalog)
+        .ok_or_else(|| TrainError::other("data directory unknown; set $BLUT_CATALOG_DB"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| TrainError::Io {
+            path: dir.to_path_buf(),
+            source: e,
+        })?;
+    }
+    Ok(path)
 }
 
 /// Project the whole catalog index from the datasets registry + lineage DB (the

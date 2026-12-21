@@ -956,13 +956,15 @@ impl Dispatcher for AdmissionDispatcher {
 }
 
 /// Resolve the default spool root for a trigger's file-drop directory
-/// (`$BLUT_EVENTS_DIR` or `~/.blut/events/<trigger>`). The webhook ingress in
+/// (`$BLUT_EVENTS_DIR`, else `$XDG_STATE_HOME/blut/events`, plus `/<trigger>`). The webhook ingress in
 /// `blut-web` writes here; the daemon watches it.
 pub fn spool_dir(trigger: &str) -> PathBuf {
     if let Some(root) = std::env::var_os("BLUT_EVENTS_DIR") {
         return PathBuf::from(root).join(trigger);
     }
-    crate::paths::blut_home().join("events").join(trigger)
+    crate::paths::store_path(crate::paths::Store::Events)
+        .unwrap_or_else(|| "events".into())
+        .join(trigger)
 }
 
 /// Path of the daemon's dedupe log for a trigger (beside the spool root).

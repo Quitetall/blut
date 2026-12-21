@@ -291,7 +291,7 @@ enum Command {
     /// bypassed). `--once` runs a single poll and exits (for smoke/CI).
     Sensord {
         /// Trigger bindings file (TOML `[[trigger]]` entries). Default:
-        /// `$BLUT_TRIGGERS or ~/.blut/triggers.toml`.
+        /// `$BLUT_TRIGGERS`, else `triggers.toml` in BLUT's config directory.
         #[arg(long)]
         triggers: Option<std::path::PathBuf>,
         /// Poll once and exit instead of looping.
@@ -813,12 +813,12 @@ enum SlaCommand {
     /// `sla.jsonl`. Exit 0 with no active breaches; exit 1 while any breach is
     /// active, including a breach whose durable row already exists.
     Check {
-        /// Rule file (TOML `[[rule]]`). Default: `$BLUT_SLA_RULES` or
-        /// `~/.blut/sla.toml`.
+        /// Rule file (TOML `[[rule]]`). Default: `$BLUT_SLA_RULES`, else
+        /// `sla.toml` in BLUT's config directory.
         #[arg(long)]
         rules: Option<std::path::PathBuf>,
-        /// Where to append breaches. Default: `$BLUT_SLA_PATH` or
-        /// `~/.blut/sla.jsonl`.
+        /// Where to append breaches. Default: `$BLUT_SLA_PATH`, else
+        /// `sla.jsonl` in BLUT's state directory.
         #[arg(long)]
         out: Option<std::path::PathBuf>,
         /// Emit the breaches as JSON to stdout too.
@@ -1667,7 +1667,9 @@ async fn run_parsed(
     }
     if !shared.quiet {
         warn_if_stale_binary();
-        crate::paths::warn_stranded_stores();
+        if !shared.json && !error_report::json_argv() {
+            crate::paths::note_old_locations();
+        }
     }
     let result = match cli.command {
         Some(Command::Jobs { id, json }) => run_jobs(id.as_deref(), json),
@@ -3500,9 +3502,10 @@ fn run_sla_cmd(cmd: SlaCommand) -> Result<()> {
         SlaCommand::Check { rules, out, json } => {
             let from_env = std::env::var_os("BLUT_SLA_RULES").map(std::path::PathBuf::from);
             let explicit = rules.is_some() || from_env.is_some();
-            let rules_path = rules
-                .or(from_env)
-                .unwrap_or_else(|| dot_blut().join("sla.toml"));
+            let rules_path = rules.or(from_env).unwrap_or_else(|| {
+                crate::paths::store_path(crate::paths::Store::SlaRules)
+                    .unwrap_or_else(|| "sla.toml".into())
+            });
             // A rule file you named that is not there is a typo, not "no
             // rules": it used to report 0 breaches and exit 0.
             if explicit && !rules_path.is_file() {
@@ -3533,11 +3536,6 @@ fn run_sla_cmd(cmd: SlaCommand) -> Result<()> {
             Ok(())
         }
     }
-}
-
-/// `~/.blut` — the operator state root shared by triggers/sla/secrets configs.
-fn dot_blut() -> std::path::PathBuf {
-    crate::paths::blut_home()
 }
 
 fn run_footprint_cmd(cmd: FootprintCommand) -> Result<()> {
@@ -4135,11 +4133,16 @@ fn run_policy(cmd: PolicyCommand) -> Result<()> {
             // resolve the log path to an absolute string before
             // printing. Falls back to /tmp if XDG resolution fails.
             let log_path = crate::paths::under_state_root("train-auto.log").unwrap_or_else(|| {
-                dirs::data_local_dir()
+                crate::paths::Bases::from_env()
+                    .state
                     .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
-                    .join("lamu")
+                    .join("blut")
                     .join("train-auto.log")
             });
+            // cron's `>>` does not create the directory.
+            if let Some(dir) = log_path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
             print!(
                 "{}",
                 policy_cron_hint(

@@ -25,7 +25,7 @@
 //! All "exit cleanly" returns are `Decision::Skip(reason)`. Only
 //! `Decision::Run` triggers an actual spawn.
 //!
-//! Persistence: `~/.config/lamu/train-policy.toml` (override via
+//! Persistence: `~/.config/blut/train-policy.toml` (override via
 //! `$LAMU_TRAIN_POLICY`). Atomic writes via tmp + rename so a
 //! crashed update never corrupts the file.
 
@@ -164,10 +164,8 @@ pub fn policy_path() -> Result<PathBuf> {
     if let Some(p) = crate::paths::under_state_root("train-policy.toml") {
         return Ok(p);
     }
-    let dir = dirs::config_dir()
-        .ok_or_else(|| TrainError::other("config_dir() unavailable; set $BLUT_TRAIN_POLICY"))?
-        .join("lamu");
-    Ok(dir.join("train-policy.toml"))
+    crate::paths::store_default(crate::paths::Store::TrainPolicy)
+        .ok_or_else(|| TrainError::other("config_dir() unavailable; set $BLUT_TRAIN_POLICY"))
 }
 
 /// Read the policy from disk. Returns Default when the file

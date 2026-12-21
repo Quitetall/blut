@@ -449,12 +449,12 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Default sla.jsonl location (`$BLUT_SLA_PATH` or `~/.blut/sla.jsonl`).
+/// Default sla.jsonl location (`$BLUT_SLA_PATH`, else `$XDG_STATE_HOME/blut/sla.jsonl`).
 pub fn default_sla_path() -> std::path::PathBuf {
     if let Some(p) = std::env::var_os("BLUT_SLA_PATH") {
         return std::path::PathBuf::from(p);
     }
-    crate::paths::blut_home().join("sla.jsonl")
+    crate::paths::store_path(crate::paths::Store::SlaLog).unwrap_or_else(|| "sla.jsonl".into())
 }
 
 #[cfg(test)]

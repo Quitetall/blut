@@ -78,7 +78,7 @@ pub struct HistoryEntry {
     pub moved_at: i64,
 }
 
-/// Path to the deployment registry DB (`~/.blut/registry.db`).
+/// Path to the deployment registry DB (`~/.local/share/blut/registry.db`).
 /// `$BLUT_REGISTRY_DB` overrides it (tests, alternate homes), else
 /// `$LAMU_TRAIN_DATA_DIR/registry.db` (see [`crate::paths`]).
 pub fn registry_db_path() -> Result<std::path::PathBuf> {
@@ -92,14 +92,15 @@ pub fn registry_db_path() -> Result<std::path::PathBuf> {
         })?;
         return Ok(root.join("registry.db"));
     }
-    let dir = dirs::home_dir()
-        .ok_or_else(|| TrainError::other("home_dir() unavailable; set $BLUT_REGISTRY_DB"))?
-        .join(".blut");
-    std::fs::create_dir_all(&dir).map_err(|e| TrainError::Io {
-        path: dir.clone(),
-        source: e,
-    })?;
-    Ok(dir.join("registry.db"))
+    let path = crate::paths::store_default(crate::paths::Store::Registry)
+        .ok_or_else(|| TrainError::other("data directory unknown; set $BLUT_REGISTRY_DB"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| TrainError::Io {
+            path: dir.to_path_buf(),
+            source: e,
+        })?;
+    }
+    Ok(path)
 }
 
 /// Open (create-if-absent) the registry DB. Read+write, WAL.

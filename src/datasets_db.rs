@@ -111,7 +111,9 @@ pub fn count_jsonl_examples(path: &Path) -> Result<i64> {
     Ok(n)
 }
 
-/// Path to the datasets registry — same file LAMU's memory uses.
+/// Path to the datasets registry: `$XDG_DATA_HOME/blut/datasets.db`, or
+/// LAMU's memory database (`~/.local/share/lamu/conversations.db`) while
+/// only that exists, as before 0.4.
 /// Override via `$BLUT_MEMORY_DB` or `$LAMU_MEMORY_DB` (matches
 /// `conversations::memory_db_path`).
 pub fn registry_path() -> Result<PathBuf> {
@@ -125,14 +127,15 @@ pub fn registry_path() -> Result<PathBuf> {
         })?;
         return Ok(root.join("conversations.db"));
     }
-    let dir = dirs::data_local_dir()
-        .ok_or_else(|| TrainError::other("data_local_dir() unavailable; set $BLUT_MEMORY_DB"))?
-        .join("lamu");
-    std::fs::create_dir_all(&dir).map_err(|e| TrainError::Io {
-        path: dir.clone(),
-        source: e,
-    })?;
-    Ok(dir.join("conversations.db"))
+    let path = crate::paths::store_default(crate::paths::Store::Datasets)
+        .ok_or_else(|| TrainError::other("data_local_dir() unavailable; set $BLUT_MEMORY_DB"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| TrainError::Io {
+            path: dir.to_path_buf(),
+            source: e,
+        })?;
+    }
+    Ok(path)
 }
 
 /// Open the datasets table (creates it idempotently). Read+write.

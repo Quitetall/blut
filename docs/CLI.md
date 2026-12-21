@@ -99,7 +99,8 @@ systemd user manager answers, that the slices `[queue.slices]` maps exist, and,
 with `[presence]` set, that `blut-presence.timer` is installed and enabled;
 that this machine has a node identity and a calibrated speed; that the binary
 was built from its source tree's commit and is the `blut` on `PATH`; that no
-store was left behind by `$BLUT_TRAIN_DATA_DIR`; that the state directories
+store was left behind by `$BLUT_TRAIN_DATA_DIR`, and that none is still at
+its pre-0.4 location (a warning); that the state directories
 have free space; and, in a build with `p2p`, the mesh identity key.
 
 ## A mistyped command
@@ -125,7 +126,8 @@ are never suggested.
 
 Before 0.4 some variables had only a `LAMU_*` name. Each now has a `BLUT_*`
 name. When both are set, the `BLUT_*` name wins. The `LAMU_*` name is read only
-when the `BLUT_*` one is unset or empty, so existing setups keep working.
+when the `BLUT_*` one is unset or empty, so existing setups keep working. The
+`LAMU_*` fallbacks stay for the 0.4 releases.
 
 | `BLUT_*` name (preferred) | `LAMU_*` fallback | What it sets |
 |---|---|---|
@@ -151,3 +153,30 @@ that it copies into a timer unit. The engine's list is
 The `blut-notify`, `blut-track` and `blut-gha` programs follow the same rule
 for the jobs and data directories, and the Python `blut-sdk` for the jobs
 directory.
+
+## Where BLUT keeps its files
+
+Since 0.4 every store defaults to an XDG base directory, under `blut/`:
+
+| Base | Variable | Default on Linux | Holds |
+|---|---|---|---|
+| data | `XDG_DATA_HOME` | `~/.local/share/blut/` | `train-jobs/`, `train-jobs-checkpoints/`, `train-data/` (ledgers, lineage, experiments, code snapshots, installed cookbooks), `registry.db`, `catalog.db`, `datasets.db`, `cost.jsonl` |
+| config | `XDG_CONFIG_HOME` | `~/.config/blut/` | `train-policy.toml`, `footprints.json`, `registry.yaml`, `partitions/`, `tenants.toml`, `recipes/`, `sla.toml`, `budget.toml`, `triggers.toml`, `web-tokens.toml`, `broker.toml` |
+| state | `XDG_STATE_HOME` | `~/.local/state/blut/` | `sla.jsonl`, `events/`, `audit.jsonl`, `notify-cursors.json`, `admission/`, `train-auto.log` |
+| cache | `XDG_CACHE_HOME` | `~/.cache/blut/` | `train-cache/` |
+
+On macOS and Windows the bases are the platform's own folders. Each store's
+own variable (`BLUT_TRAIN_JOBS_DIR`, `BLUT_REGISTRY_DB`, ...) still wins, and
+`BLUT_TRAIN_DATA_DIR` still puts every store under one root.
+
+Before 0.4 the defaults were `~/.local/share/lamu/train-jobs`,
+`~/.local/share/lamu/train-cache`, `~/.local/share/lamu/train-data`,
+`~/.local/share/lamu/conversations.db`, `~/.config/lamu/train-policy.toml` and
+the files in `~/.blut/`. A store whose new location is absent while its old
+one exists stays where it is. At a terminal, BLUT then prints one note per
+command (never on a pipe or under `--json`) pointing at `blut doctor`, whose
+`stores.legacy` check lists each store with the `mv` commands that move it
+(stop running jobs first; a database moves with its `-wal` file).
+`~/.local/share/lamu/conversations.db` is LAMU's memory database too, so it is
+used in place and never moved. The scheduler lock stays at
+`~/.local/share/lamu/scheduler.lock`, so older binaries still share it.
