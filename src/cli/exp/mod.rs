@@ -101,7 +101,8 @@ pub(crate) enum ExpCommand {
 
 /// The `blut exp arm` verbs whose flags parse only when they run, each as a
 /// command named after its verb, for tests that walk every command.
-#[cfg(test)]
+// Only the Unix-only json_schema_tests walk uses it.
+#[cfg(all(test, unix))]
 pub(crate) fn deferred_arm_commands() -> Vec<clap::Command> {
     let mut commands = arm::deferred_commands();
     commands.extend(arm_sweep::deferred_commands());

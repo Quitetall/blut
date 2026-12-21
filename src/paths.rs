@@ -1354,8 +1354,10 @@ mod tests {
         let bases = bases_in(td.path());
         let none = env_of(&[], None);
         let jobs = spec(Store::Jobs);
-        let new = td.path().join("data/blut/train-jobs");
-        let old = td.path().join("data/lamu/train-jobs");
+        // Joined as the code joins them, so the note's path has the same
+        // separators on Windows.
+        let new = td.path().join("data").join("blut/train-jobs");
+        let old = td.path().join("data").join("lamu/train-jobs");
 
         // Fresh: the new location, nothing to move.
         assert_eq!(resolve_default(jobs, &bases), Some((new.clone(), false)));

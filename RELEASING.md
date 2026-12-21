@@ -1,6 +1,7 @@
 # BLUT Release Procedure
 
-Public preview train: `blut-types` → `blut-notify` → `blut` → `blut-dsl`, then
+Public preview train: `blut-types` → `blut-stats` → `blut-notify` → `blut` →
+`blut-dsl`, then
 `blut-operator` and `blut-tui`, which are published last only so they never
 hold up the engine chain.
 `blut-types` is the single chain ROOT (no in-repo path deps); `blut-notify` and
@@ -137,6 +138,11 @@ Each publish is irreversible. Confirm package contents before removing
 # Re-run exact-SHA CI now; root and DSL tarball verification cannot resolve
 # their exact owner dependencies until the preceding package is indexed.
 
+cargo publish --dry-run --locked -p blut-stats
+cargo publish --locked -p blut-stats
+# Wait until crates.io resolves blut-stats (new in 0.4.0-alpha.1): the root
+# package depends on it at the exact preview version.
+
 cargo publish --dry-run --locked -p blut-notify
 cargo publish --locked -p blut-notify
 # Wait until crates.io resolves blut-notify; the root package's
@@ -171,9 +177,9 @@ Then verify from an empty directory and clean Cargo home:
 ```bash
 cargo new --lib blut-consumer
 cd blut-consumer
-cargo add blut@=0.3.0-alpha.2
+cargo add blut@=0.4.0-alpha.1
 cargo check
-cargo install blut-dsl --version =0.3.0-alpha.2
+cargo install blut-dsl --version =0.4.0-alpha.1
 ```
 
 ## Tagging

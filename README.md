@@ -5,13 +5,18 @@
 [![CI](https://github.com/Quitetall/blut/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Quitetall/blut/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/blut.svg)](https://crates.io/crates/blut)
 [![docs.rs](https://img.shields.io/docsrs/blut)](https://docs.rs/blut)
-[![MSRV](https://img.shields.io/badge/rustc-1.88+-blue.svg)](#minimum-supported-rust-version)
+[![MSRV](https://img.shields.io/badge/rustc-1.100+-blue.svg)](#minimum-supported-rust-version)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
 
-A **semantic compiler for ML pipelines.** You declare what each node *means* —
-how deterministic it is, what effects it has, whether it may produce gaps — and
-BLUT kind-checks the graph, fuses what is safe to fuse, lowers it to an
-execution realm, and then **runs it under the semantics you declared.**
+**Local-first job runner and ML experiment engine; any machine can join a
+cluster.**
+
+BLUT runs your commands, scripts and typed pipelines on the machines you have,
+under one queue with caching, containment and admission. It trains a change
+against your current model and tells you whether it is better. Underneath is a
+semantic compiler: you declare what each node *means* (how deterministic it
+is, what effects it has, whether it may produce gaps) and BLUT
+**runs it under the semantics you declared.**
 
 The name is the design goal, hedges included. Not *sound* — soundness is a
 strong word and this is alpha software. **Basically less unsound**: every
@@ -32,28 +37,68 @@ Use it as a dependency:
 
 ```toml
 [dependencies]
-blut = "=0.3.0-alpha.2"
+blut = "=0.4.0-alpha.1"
 ```
 
 Two binaries do install directly, both published:
 
 ```bash
-cargo install blut-dsl --version =0.3.0-alpha.2   # .star → PlanSpec front-end
-cargo install blut-tui --version =0.3.0-alpha.2   # the terminal cockpit
+cargo install blut-dsl --version =0.4.0-alpha.1   # .star → PlanSpec front-end
+cargo install blut-tui --version =0.4.0-alpha.1   # the terminal cockpit
 ```
 
 ## Quickstart
 
-One command, no cookbook of your own, from a clone of this repository. It builds
-a two-stage typed DAG, runs it cold, then re-runs it to show the content-
-addressed cache serving the second run:
+Build the engine's own command line (no cookbook of your own needed) and put it
+on your `PATH` as `blut`. The `p2p` feature adds `blut cluster`:
 
 ```bash
 git clone https://github.com/Quitetall/blut && cd blut
-cargo run --locked --example first_cookbook
+cargo build --locked --release --example blut_cli --features p2p
+cp target/release/examples/blut_cli ~/.local/bin/blut
+cargo install --locked --path crates/blut-tui   # for `blut tui`
+```
+
+Then, on a new machine:
+
+```bash
+blut init                       # shows the first-run plan: config, node speed, host setup
+blut init --yes                 # applies it; running it again changes nothing
+blut status                     # the queue, presence, this node, the cluster, running jobs
+blut run -- python train.py     # any command, under the host queue; exits with its code
+blut exp try train_v2.py        # train a changed script against the champion, get a verdict
+blut tui                        # the terminal console over all of it
+```
+
+`blut exp try` needs an experiment first (`blut exp init`);
+[Getting started](docs/GETTING_STARTED.md) goes from a script to `blut run`, a
+recipe and a first experiment. `blut --help` lists every command by task, and
+`blut doctor` checks the install and prints the command that fixes each
+problem.
+
+To see the typed-DAG cache without installing anything:
+
+```bash
+cargo run --locked --example first_cookbook   # runs a two-stage DAG cold, then from cache
 ```
 
 CI runs this same command on every push, so it is never allowed to rot.
+
+## Share a machine, join a cluster
+
+BLUT is meant to run on the machines people use. A presence profile says how
+much of a machine BLUT may take: `present` while you are at it (for example
+10–40% CPU, a memory cap, no GPU), `away` when you are not (no cap).
+Triggers such as a game in GameMode, a fullscreen window or a named process
+switch profiles on their own. The caps are live OS limits on BLUT's systemd
+slice, not advice, and a preemptible training stage hands its GPU back by
+checkpointing and exiting, then resumes when the GPU is free again.
+
+`blut cluster join ADDR@PUBKEY` joins another machine's cluster over the
+encrypted p2p mesh. Each node advertises its profile, measured speed and load,
+and a stage goes to the node that should finish it first. `blut cluster status`
+shows every node. Design and status:
+[docs/PARTICIPATION.md](docs/PARTICIPATION.md).
 
 ## Run any host command
 
@@ -103,7 +148,7 @@ reason = "a training process holds the GPU"
 `blut queue status` shows every job and node with the reason it waits, `blut
 queue estimate` when it should finish, and `blut pause` / `blut resume` freeze
 and thaw a running job (Linux with systemd). Rules, slices, recovery after a reboot, remote hosts and
-every limit: [General runner](https://github.com/Quitetall/blut/blob/blut-v0.3.0-alpha.2/docs/GENERAL_RUNNER.md).
+every limit: [General runner](https://github.com/Quitetall/blut/blob/blut-v0.4.0-alpha.1/docs/GENERAL_RUNNER.md).
 
 ## What BLUT is
 
@@ -214,7 +259,7 @@ let result = ParallelExecutor::execute(plan.into_compiled(), ctx).await?;
 
 ## Key features
 
-### v0.3.0-alpha.2 — current development preview ([CHANGELOG](CHANGELOG.md))
+### v0.4.0-alpha.1 — current development preview ([CHANGELOG](CHANGELOG.md))
 
 | Feature | What |
 |---------|------|
@@ -231,6 +276,11 @@ let result = ParallelExecutor::execute(plan.into_compiled(), ctx).await?;
 | **TUI cockpit** | the `crates/blut-tui` sidecar (ADR 0083): in-process via `blut_tui::hook()` in a cookbook binary, or `blut tui` execs the `blut-tui` binary |
 | **Multi-tenancy** | tenant-scoped cache/registry/lineage/privacy, RAM sub-envelopes, Restricted node-local custody |
 | **Registries** | governed `model://`, immutable `dataset://`, and lineage-backed `run://` handles resolved in recipe args |
+| **Experiments** | champion vs challenger: `blut exp try` trains an arm, scores both on the same items and gives a promote / reject / indeterminate verdict with the evidence ([EXPERIMENTS.md](docs/EXPERIMENTS.md)) |
+| **Host scheduling** | priorities, projects, supersede, `--after` holds, backfill and fair share across every launch on the host ([HOST_SCHEDULING.md](docs/HOST_SCHEDULING.md)) |
+| **Participation** | presence profiles as live CPU, memory, IO and GPU caps; triggers; GPU release by checkpoint-and-exit |
+| **Clusters** | `blut cluster join` over the p2p mesh; placement by earliest estimated finish |
+| **Command line** | one standard ([CLI_STANDARD.md](docs/CLI_STANDARD.md)): task-grouped help with examples, `--json` with a schema everywhere, one exit-code table, `status`, `init`, `doctor`, completions and man pages |
 
 Registry handles are resolved before typed cookbook/declarative args compile,
 and resumable jobs retain the original handles so datasets are hash-revalidated
@@ -242,7 +292,7 @@ former default.
 
 Landed in the development tree, but not yet cut as a release. Validation status
 per capability is tracked in the
-[distributed-validation ledger](https://github.com/Quitetall/blut/blob/blut-v0.3.0-alpha.2/docs/DISTRIBUTED_VALIDATION.md):
+[distributed-validation ledger](https://github.com/Quitetall/blut/blob/blut-v0.4.0-alpha.1/docs/DISTRIBUTED_VALIDATION.md):
 
 | Feature | What |
 |---------|------|
@@ -359,9 +409,9 @@ as an optional fallback.
 
 ## Status
 
-**Source version: 0.4.0-alpha.1**, in development: the experiments and host
-scheduling work in [ROADMAP.md](ROADMAP.md), all of it in `blut --help`.
-The latest release is 0.3.0-alpha.2. Releases go to crates.io and are tagged here. Each
+**Version: 0.4.0-alpha.1**, a development preview: experiments, host
+scheduling, participation and the rebuilt command line ([CHANGELOG](CHANGELOG.md),
+[ROADMAP.md](ROADMAP.md)). Releases go to crates.io and are tagged here. Each
 published crate has a `<crate>-v<version>` tag and a GitHub release pointing at
 the exact commit it was built from, recovered from the published tarball's own
 `.cargo_vcs_info.json`.
@@ -372,7 +422,7 @@ records what they were.
 
 **Experimental:** P2P module, DDP launch wiring, and DAG optimizer remain under
 active validation; per-rung status lives in the
-[distributed-validation ledger](https://github.com/Quitetall/blut/blob/blut-v0.3.0-alpha.2/docs/DISTRIBUTED_VALIDATION.md).
+[distributed-validation ledger](https://github.com/Quitetall/blut/blob/blut-v0.4.0-alpha.1/docs/DISTRIBUTED_VALIDATION.md).
 
 Engine integration and property tests run in CI; exact counts live in CI, not
 this README. The standalone fuzz workspace is not yet CI-gated. The deprecated
@@ -415,7 +465,7 @@ A **commercial license** is available from the maintainer on request.
 - [Glossary](docs/GLOSSARY.md)
 - [API reference](API.md)
 - [Roadmap](ROADMAP.md) — what 1.0 needs, stated as missing evidence
-- [Validation status](https://github.com/Quitetall/blut/blob/blut-v0.3.0-alpha.2/docs/DISTRIBUTED_VALIDATION.md)
+- [Validation status](https://github.com/Quitetall/blut/blob/blut-v0.4.0-alpha.1/docs/DISTRIBUTED_VALIDATION.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
 - [Release procedure](RELEASING.md)
