@@ -76,8 +76,10 @@ pub(crate) enum ClusterCommand {
     Join(JoinArgs),
     /// Leave the cluster this machine joined.
     Leave(LeaveArgs),
-    /// Show the cluster's nodes: profile, speed and load; nodes known only
-    /// by gossip are marked indirect, with their advert's age.
+    /// Show the cluster's nodes: profile, speed and load.
+    ///
+    /// Nodes known only by gossip are marked indirect, with their advert's
+    /// age.
     Status(StatusArgs),
 }
 
