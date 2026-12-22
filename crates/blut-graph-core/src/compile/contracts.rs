@@ -6,8 +6,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::model::{
-    CompiledPortContract, KernelDescriptor, Layout, NodeDescriptor, PortDescriptor, StateContract,
-    StateScope,
+    CompiledPortContract, FidelityContract, Graph, KernelDescriptor, Layout, NodeDescriptor,
+    PolicyContract, PortDescriptor, ProofContract, StateContract, StateScope,
 };
 
 pub(super) fn normalize_contract(
@@ -103,6 +103,95 @@ pub(crate) fn valid_state_contract(state: &StateContract) -> bool {
     }
 }
 
+/// What a value reaching an input port is known to carry: the proofs and policy
+/// labels it holds and the fidelity contract it was produced under.
+///
+/// An edge-bound port receives its producer's declared contract
+/// ([`ProvidedContract::port`]); an invocation-bound port, and a feedback
+/// edge's port while the edge still delivers its initial value, receive a value
+/// no node produced, which carries exactly what the graph's own contract says
+/// ([`ProvidedContract::invocation`]). All are judged by one predicate,
+/// [`contract_authorizes`], so the bindings cannot drift apart.
+struct ProvidedContract<'a> {
+    proofs: &'a [String],
+    policy: &'a [String],
+    fidelity: &'a FidelityContract,
+}
+
+/// The fidelity contract of a value bound at invocation. The graph declares no
+/// fidelity for the values it receives, and the semantic pass starts them at
+/// full fidelity (`u16::MAX`, nothing lost); this says the same thing in a
+/// port's terms. A graph-level input fidelity, if one is ever added, belongs
+/// here.
+static INVOCATION_FIDELITY: FidelityContract = FidelityContract {
+    minimum_input: u16::MAX,
+    maximum_loss: 0,
+};
+
+impl<'a> ProvidedContract<'a> {
+    /// The contract a producing port declares.
+    fn port(
+        proof: &'a ProofContract,
+        policy: &'a PolicyContract,
+        fidelity: &'a FidelityContract,
+    ) -> Self {
+        Self {
+            proofs: &proof.provides,
+            policy: &policy.adds,
+            fidelity,
+        }
+    }
+
+    /// The contract of a value no node produced (bound at invocation, or a
+    /// feedback edge's initial value): the graph's required proofs and policy,
+    /// which are what every such value is assumed to carry, and full fidelity.
+    fn invocation(graph: &'a Graph) -> Self {
+        Self {
+            proofs: &graph.required_proofs,
+            policy: &graph.policy,
+            fidelity: &INVOCATION_FIDELITY,
+        }
+    }
+}
+
+/// The authorization half of an input port's contract: every proof and every
+/// policy label the port requires is provided, and the provided fidelity
+/// contract is no weaker than the one the port accepts. Every binding of an
+/// input port, whether by edge, feedback edge or invocation, at compile time or
+/// on decode, goes through this predicate.
+fn contract_authorizes(
+    provided: &ProvidedContract<'_>,
+    proof: &ProofContract,
+    policy: &PolicyContract,
+    fidelity: &FidelityContract,
+) -> bool {
+    proof
+        .requires
+        .iter()
+        .all(|required| provided.proofs.contains(required))
+        && policy
+            .requires
+            .iter()
+            .all(|required| provided.policy.contains(required))
+        && provided.fidelity.maximum_loss <= fidelity.maximum_loss
+        && provided.fidelity.minimum_input >= fidelity.minimum_input
+}
+
+/// Whether an input port's requirements are met by the graph's contract, for a
+/// value no node produced: one bound at invocation, or the initial value a
+/// feedback edge delivers before its delay fills. This is the authorization
+/// half of [`port_contract_satisfies`], with the graph standing in for the
+/// producer: the structural half (type, domain, extent, lease) has no producer
+/// to compare against, because such a value is shaped by this port.
+pub(super) fn invocation_contract_satisfies(graph: &Graph, input: &PortDescriptor) -> bool {
+    contract_authorizes(
+        &ProvidedContract::invocation(graph),
+        &input.proof,
+        &input.policy,
+        &input.fidelity,
+    )
+}
+
 pub(super) fn port_contract_satisfies(output: &PortDescriptor, input: &PortDescriptor) -> bool {
     output.semantic_type == input.semantic_type
         && output.domain == input.domain
@@ -118,18 +207,12 @@ pub(super) fn port_contract_satisfies(output: &PortDescriptor, input: &PortDescr
             .all(|(actual, maximum)| actual <= maximum)
         && (!output.extent.ragged || input.extent.ragged)
         && (!output.extent.sparse || input.extent.sparse)
-        && input
-            .proof
-            .requires
-            .iter()
-            .all(|required| output.proof.provides.contains(required))
-        && input
-            .policy
-            .requires
-            .iter()
-            .all(|required| output.policy.adds.contains(required))
-        && output.fidelity.maximum_loss <= input.fidelity.maximum_loss
-        && output.fidelity.minimum_input >= input.fidelity.minimum_input
+        && contract_authorizes(
+            &ProvidedContract::port(&output.proof, &output.policy, &output.fidelity),
+            &input.proof,
+            &input.policy,
+            &input.fidelity,
+        )
         && output.lease == input.lease
 }
 
@@ -152,18 +235,12 @@ pub(crate) fn compiled_port_contract_satisfies(
             .all(|(actual, maximum)| actual <= maximum)
         && (!output.extent.ragged || input.extent.ragged)
         && (!output.extent.sparse || input.extent.sparse)
-        && input
-            .proof
-            .requires
-            .iter()
-            .all(|required| output.proof.provides.contains(required))
-        && input
-            .policy
-            .requires
-            .iter()
-            .all(|required| output.policy.adds.contains(required))
-        && output.fidelity.maximum_loss <= input.fidelity.maximum_loss
-        && output.fidelity.minimum_input >= input.fidelity.minimum_input
+        && contract_authorizes(
+            &ProvidedContract::port(&output.proof, &output.policy, &output.fidelity),
+            &input.proof,
+            &input.policy,
+            &input.fidelity,
+        )
         && output.lease == input.lease
 }
 
@@ -289,4 +366,70 @@ pub(super) fn fused_layouts_compatible(
             .iter()
             .any(|layout| kernel.output_layouts.contains(layout))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::{String, ToString};
+    use alloc::vec;
+
+    use super::{invocation_contract_satisfies, port_contract_satisfies};
+    use crate::compile::test_support::fixture;
+    use crate::model::{FidelityContract, PortDescriptor};
+
+    fn names(name: &str) -> alloc::vec::Vec<String> {
+        vec![name.to_string()]
+    }
+
+    /// Each of the proof, policy and fidelity clauses refuses on its own, and
+    /// refuses an edge's producer and the graph contract of an invocation
+    /// binding alike.
+    #[test]
+    fn edge_and_invocation_bindings_are_judged_by_one_predicate() {
+        let mut input = PortDescriptor::opaque("in", "sample.block", 64);
+        input.proof.requires = names("signed");
+        input.policy.requires = names("phi-cleared");
+        input.fidelity = FidelityContract {
+            minimum_input: 100,
+            maximum_loss: 10,
+        };
+        let mut output = PortDescriptor::opaque("out", "sample.block", 64);
+        output.proof.provides = names("signed");
+        output.policy.adds = names("phi-cleared");
+        output.fidelity = input.fidelity.clone();
+        let (_, mut graph) = fixture(false);
+        graph.required_proofs = names("signed");
+        graph.policy = names("phi-cleared");
+        assert!(port_contract_satisfies(&output, &input));
+        assert!(invocation_contract_satisfies(&graph, &input));
+
+        let mut unproven = output.clone();
+        unproven.proof.provides.clear();
+        assert!(!port_contract_satisfies(&unproven, &input));
+        let mut unproven_graph = graph.clone();
+        unproven_graph.required_proofs.clear();
+        assert!(!invocation_contract_satisfies(&unproven_graph, &input));
+
+        let mut ungranted = output.clone();
+        ungranted.policy.adds.clear();
+        assert!(!port_contract_satisfies(&ungranted, &input));
+        let mut ungranted_graph = graph.clone();
+        ungranted_graph.policy.clear();
+        assert!(!invocation_contract_satisfies(&ungranted_graph, &input));
+
+        let mut lossier = output.clone();
+        lossier.fidelity.maximum_loss = 11;
+        assert!(!port_contract_satisfies(&lossier, &input));
+        let mut weaker = output.clone();
+        weaker.fidelity.minimum_input = 99;
+        assert!(!port_contract_satisfies(&weaker, &input));
+        // The graph declares no input fidelity: a value bound at invocation is
+        // taken at full fidelity, as the semantic pass takes it, so the
+        // strictest fidelity a port can ask for is met.
+        input.fidelity = FidelityContract {
+            minimum_input: u16::MAX,
+            maximum_loss: 0,
+        };
+        assert!(invocation_contract_satisfies(&graph, &input));
+    }
 }

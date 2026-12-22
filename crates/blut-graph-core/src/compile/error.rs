@@ -41,8 +41,15 @@ pub enum CompileError {
     InvalidGraphContract,
     InvalidState(NodeId),
     InvalidSession,
+    /// A feedback edge into this port is malformed, its source port does not
+    /// satisfy the port's contract, or its initial value (`Zeroed` or
+    /// `ContentId`), which no node produced, requires a proof, policy label or
+    /// fidelity that the graph's contract does not provide.
     InvalidFeedback(NodeId, String),
     PortContractMismatch(NodeId, String, NodeId, String),
+    /// An input port bound at invocation requires a proof, policy label or
+    /// fidelity that the graph's contract does not provide.
+    InvocationContractMismatch(NodeId, String),
     UnknownSubgraph(crate::SubgraphId),
     InvalidSubgraph(crate::SubgraphId),
     SubgraphDepthExceeded,

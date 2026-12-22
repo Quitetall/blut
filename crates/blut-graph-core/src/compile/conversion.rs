@@ -110,9 +110,9 @@ mod tests {
     use alloc::vec::Vec;
 
     use crate::compile::test_support::{NoTransactions, fixture};
-    use crate::compile::{CompileError, Compiler};
+    use crate::compile::{CompileError, CompileLimits, Compiler, KernelRegistry};
     use crate::model::{
-        CompiledNode, Determinism, Edge, ExecutionRealm, ImplementationId, KernelDescriptor,
+        CompiledNode, Determinism, Edge, ExecutionRealm, Graph, ImplementationId, KernelDescriptor,
         KernelId, Layout, NodeId, OutputBinding, PortRef, ResourceEnvelope, Target,
     };
 
@@ -135,6 +135,95 @@ mod tests {
             determinism: Determinism::BitExact,
             lowering: format!("convert-{from:?}-{to:?}"),
         }
+    }
+
+    /// source -> process needs one ChannelMajor -> TimeMajor conversion,
+    /// whose search visits two states; source -> sink needs none.
+    fn converting_fixture() -> (KernelRegistry, Graph) {
+        let (mut registry, mut graph) = fixture(false);
+        graph
+            .edges
+            .retain(|edge| !(edge.from.node == NodeId(1) && edge.to.node == NodeId(2)));
+        graph.edges.push(Edge {
+            from: PortRef {
+                node: NodeId(0),
+                port: "out".to_string(),
+            },
+            to: PortRef {
+                node: NodeId(2),
+                port: "in".to_string(),
+            },
+        });
+        for (name, input, layout) in [
+            ("source", false, Layout::ChannelMajor),
+            ("process", true, Layout::TimeMajor),
+            ("sink", true, Layout::ChannelMajor),
+        ] {
+            let descriptor = registry
+                .descriptors
+                .get_mut(&(name.to_string(), 1))
+                .unwrap();
+            let ports = if input {
+                &mut descriptor.inputs
+            } else {
+                &mut descriptor.outputs
+            };
+            ports[0].layouts = vec![layout];
+        }
+        registry
+            .kernels
+            .get_mut(&KernelId(0))
+            .unwrap()
+            .output_layouts = vec![Layout::ChannelMajor];
+        registry
+            .kernels
+            .get_mut(&KernelId(3))
+            .unwrap()
+            .input_layouts = vec![Layout::TimeMajor];
+        registry
+            .kernels
+            .get_mut(&KernelId(6))
+            .unwrap()
+            .input_layouts = vec![Layout::ChannelMajor];
+        registry
+            .register_kernel(conversion_kernel(
+                210,
+                Layout::ChannelMajor,
+                Layout::TimeMajor,
+            ))
+            .unwrap();
+        (registry, graph)
+    }
+
+    #[test]
+    fn conversion_budget_is_spent_across_the_whole_compile() {
+        let (mut registry, graph) = converting_fixture();
+        let compile = |registry: &KernelRegistry, max_conversion_states| {
+            Compiler::new(registry, ExecutionRealm::HostStream)
+                .with_limits(CompileLimits {
+                    max_conversion_states,
+                    ..CompileLimits::default()
+                })
+                .compile(&graph)
+        };
+        // One kernel assignment, one lowering, one two-state route.
+        assert!(compile(&registry, 2).is_ok());
+        assert_eq!(
+            compile(&registry, 1),
+            Err(CompileError::SearchLimitExceeded)
+        );
+
+        // A second sink kernel doubles the assignments, and each assignment's
+        // lowering searches the same route again. The budget does not reset.
+        let mut second_sink = registry.kernels[&KernelId(6)].clone();
+        second_sink.id = KernelId(300);
+        second_sink.implementation_id = ImplementationId([30; 32]);
+        registry.register_kernel(second_sink).unwrap();
+        assert_eq!(
+            compile(&registry, 3),
+            Err(CompileError::SearchLimitExceeded)
+        );
+        assert!(compile(&registry, 4).is_ok());
     }
 
     #[test]

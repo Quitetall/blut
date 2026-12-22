@@ -302,9 +302,10 @@ impl core::fmt::Debug for Layout {
 /// shape below with extra steps.
 ///
 /// Construction is deliberately permissive — an empty token is representable and
-/// is rejected by [`crate::compile`]'s port-contract validation, exactly as the
-/// empty `Unknown("")` was. Validity is the compiler's judgement, not the
-/// constructor's.
+/// is rejected by the port-contract validation in
+/// [`KernelRegistry::register_descriptor`](crate::KernelRegistry::register_descriptor),
+/// exactly as the empty `Unknown("")` was. Validity is the compiler's
+/// judgement, not the constructor's.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DomainToken(String);
@@ -682,11 +683,18 @@ pub struct Graph {
     pub feedback: Vec<FeedbackEdge>,
     /// External values accepted by this graph invocation. Every entry names a
     /// concrete descriptor input port; declarations are canonicalized by the
-    /// compiler and may not overlap an edge binding.
+    /// compiler and may not overlap an edge binding. A value bound here
+    /// carries only the graph's contract (`required_proofs`, `policy`), so the
+    /// port's own proof and policy requirements must be among them, exactly as
+    /// an edge's producer must provide them.
     #[serde(default)]
     pub invocation_inputs: Vec<PortRef>,
     pub required_capabilities: Vec<Capability>,
+    /// Proofs every value entering the graph, at a source node, an invocation
+    /// input or a feedback edge's initial value, is taken to carry.
     pub required_proofs: Vec<String>,
+    /// Policy labels every value entering the graph, at a source node, an
+    /// invocation input or a feedback edge's initial value, is taken to carry.
     pub policy: Vec<String>,
     pub minimum_fidelity: u16,
     pub session: Option<SessionContract>,
@@ -851,8 +859,13 @@ pub struct CompiledPlan {
     pub feedback: Vec<FeedbackPlan>,
     /// Canonical port table addressed by `InputBinding::Invocation`.
     pub invocation_ports: Vec<PortRef>,
+    /// Proofs every value the plan returns (every `OutputBinding::Terminal`
+    /// output) carries.
     pub propagated_proofs: Vec<String>,
+    /// Policy labels that apply to the values the plan returns: the union
+    /// over its terminal outputs.
     pub propagated_policy: Vec<String>,
+    /// The weakest fidelity among the values the plan returns.
     pub resulting_fidelity: u16,
     /// Peak invocation memory: live buffers, kernel workspaces/scratch, and
     /// invocation-scoped state. Session/durable state and feedback history are
