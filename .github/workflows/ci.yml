@@ -108,7 +108,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: root-default
-          save-if: true # TEMP for the warm-cache measurement; main-only before merge
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Charter enforcement (ADR 0034): the engine must not reimplement
       # delegated concerns (HTTP servers, GPU monitoring, plotting, log-agg,
@@ -153,6 +153,13 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --workspace --all-features --no-deps
 
+      # Before the tarball step: `cargo package` builds the packaged engine in
+      # this target/ and leaves the workspace engine's build-script record
+      # stale ("the rerun-if-changed instructions changed"), so run after it
+      # the example rebuilt the engine (~47 s) for nothing.
+      - name: In-tree public example smoke
+        run: cargo run --locked --example first_cookbook
+
       - name: Staged public package surface and tarballs
         run: |
           cargo package --locked --list > /tmp/blut-package.txt
@@ -181,9 +188,6 @@ jobs:
           else
             echo "::notice::blut-dsl tarball verification awaits blut $ver indexing; rerun this exact SHA after publishing blut"
           fi
-
-      - name: In-tree public example smoke
-        run: cargo run --locked --example first_cookbook
 
 
   engine-features:
@@ -243,7 +247,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: root-p2p-cloud
-          save-if: true # TEMP for the warm-cache measurement; main-only before merge
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # P2P distributed compute is off-by-default; without an explicit gate
       # the entire src/p2p tree (and the executor's #[cfg(feature = "p2p")]
@@ -336,7 +340,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: sidecars
-          save-if: true # TEMP for the warm-cache measurement; main-only before merge
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             . -> target
             crates/blut-dsl -> target
@@ -527,7 +531,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: blut-dsl-release
-          save-if: true # TEMP for the warm-cache measurement; main-only before merge
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: crates/blut-dsl -> target
 
       # Build the Starlark front-end so the gate compares against TODAY's
@@ -600,7 +604,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: operator
-          save-if: true # TEMP for the warm-cache measurement; main-only before merge
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: crates/blut-operator -> target
       - name: Gate the operator
         working-directory: crates/blut-operator
@@ -811,7 +815,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: blut-types-wasm32
-          save-if: true # TEMP for the warm-cache measurement; main-only before merge
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check blut-types on wasm32-unknown-unknown
         run: cargo check --locked -p blut-types --target wasm32-unknown-unknown
       - name: blut-types host tests
@@ -863,7 +867,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: cargo-deny
-          save-if: true # TEMP for the warm-cache measurement; main-only before merge
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-targets: false
       - name: Install cargo-deny
         run: cargo install cargo-deny --version 0.20.2 --locked
