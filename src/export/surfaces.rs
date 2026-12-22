@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! The surface registry (docs/EXPORT_BOUNDARY.md §5.4): every CLI command,
+//! every web route and every off-box primitive, each classified. A test
+//! holds each table to the code in both directions (a new command, route or
+//! primitive fails until it is classified; an entry that names nothing
+//! fails too), and every [`ExportSurface`] has a driver in the export
+//! matrix (`crates/blut-web/tests/export_matrix.rs`), which matches the enum
+//! without a wildcard, so a new surface does not compile until it is tested.
+//!
+//! Not a public API: hidden from the docs and from the semver gate.
+
+/// A view that leaves the machine. Each passes
+/// [`super::ExportBoundary`] and is driven by the export matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExportSurface {
+    CliLineageGraph,
+    CliLineageCard,
+    CliLineageTrace,
+    CliCatalogSearchCloud,
+    CliExpCard,
+    WebLineageGraph,
+    WebLineageCard,
+    WebLineageDiff,
+    WebModelPointer,
+    WebExp,
+    WebJobs,
+    WebJobStatus,
+    WebJobEvents,
+    WebQueue,
+    WebCancel,
+    WebRun,
+    WebCost,
+}
+
+/// Every [`ExportSurface`], once.
+pub const EXPORT_SURFACES: &[ExportSurface] = &[
+    ExportSurface::CliLineageGraph,
+    ExportSurface::CliLineageCard,
+    ExportSurface::CliLineageTrace,
+    ExportSurface::CliCatalogSearchCloud,
+    ExportSurface::CliExpCard,
+    ExportSurface::WebLineageGraph,
+    ExportSurface::WebLineageCard,
+    ExportSurface::WebLineageDiff,
+    ExportSurface::WebModelPointer,
+    ExportSurface::WebExp,
+    ExportSurface::WebJobs,
+    ExportSurface::WebJobStatus,
+    ExportSurface::WebJobEvents,
+    ExportSurface::WebQueue,
+    ExportSurface::WebCancel,
+    ExportSurface::WebRun,
+    ExportSurface::WebCost,
+];
+
+/// How a command, route or primitive is classified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// It leaves the machine: it passes the boundary and the matrix drives it.
+    Export(ExportSurface),
+    /// A local view for the box owner, trusted with every tenant (why).
+    Local(&'static str),
+    /// It reads no tenant data (why).
+    NoTenantData(&'static str),
+    /// Bytes leave the box by dispatch, not by a view: gated by the run's
+    /// custody at launch, not by this predicate (what gates it today).
+    Custody(&'static str),
+}
+
+use Class::{Custody, Export, Local, NoTenantData};
+use ExportSurface as S;
+
+const LOCAL: Class = Local("a local view of this box, for its owner");
+const WRITE: Class = Local("a local write or control verb; prints only what it was given");
+const DISPATCH: Class = Custody("dispatch: bytes leave by launch custody (EGRESS), not by a view");
+const ENGINE: Class = NoTenantData("engine, host or cookbook state; no tenant data");
+
+/// Every leaf command of `blut`, by the words after `blut`, plus the flags
+/// that turn a local view into an export (`dataset catalog search --cloud`).
+pub const CLI_COMMANDS: &[(&str, Class)] = &[
+    ("run", WRITE),
+    ("jobs", LOCAL),
+    ("logs", LOCAL),
+    ("cancel", WRITE),
+    ("pause", WRITE),
+    ("resume", WRITE),
+    ("status", LOCAL),
+    ("tui", LOCAL),
+    ("recipe list", ENGINE),
+    ("recipe show", ENGINE),
+    ("recipe declare", WRITE),
+    ("recipe run", WRITE),
+    ("recipe partition define", WRITE),
+    ("recipe partition list", LOCAL),
+    ("recipe partition status", LOCAL),
+    ("recipe partition backfill", WRITE),
+    ("plan resume", WRITE),
+    ("plan inspect", LOCAL),
+    ("plan check", ENGINE),
+    ("plan run", WRITE),
+    ("plan publish", WRITE),
+    ("plan promote", WRITE),
+    ("plan rollback", WRITE),
+    ("plan history", LOCAL),
+    ("exp ledger list", LOCAL),
+    ("exp ledger show", LOCAL),
+    ("exp ledger mark-canonical", WRITE),
+    ("exp ledger gc", WRITE),
+    ("exp ledger compare", LOCAL),
+    ("exp ledger verify", LOCAL),
+    ("exp init", WRITE),
+    ("exp arm new", WRITE),
+    ("exp arm list", LOCAL),
+    ("exp arm show", LOCAL),
+    ("exp arm diff", LOCAL),
+    ("exp arm check", LOCAL),
+    ("exp arm kill", WRITE),
+    ("exp arm park", WRITE),
+    ("exp arm revive", WRITE),
+    ("exp arm rebase", WRITE),
+    ("exp arm sweep", WRITE),
+    ("exp arm import", WRITE),
+    ("exp submit", WRITE),
+    ("exp approve", WRITE),
+    ("exp cancel", WRITE),
+    ("exp pause", WRITE),
+    ("exp unpause", WRITE),
+    ("exp resume", WRITE),
+    ("exp trial plan", LOCAL),
+    ("exp trial run", WRITE),
+    ("exp champion set", WRITE),
+    ("exp champion rescore", WRITE),
+    ("exp champion replicate", WRITE),
+    ("exp champion show", LOCAL),
+    ("exp use", LOCAL),
+    ("exp promote", WRITE),
+    ("exp reject", WRITE),
+    ("exp rollback", WRITE),
+    ("exp reconcile", WRITE),
+    ("exp card", Export(S::CliExpCard)),
+    ("exp verdict", WRITE),
+    ("exp score", WRITE),
+    ("exp board", LOCAL),
+    ("exp list", LOCAL),
+    ("exp curves", LOCAL),
+    ("exp link", DISPATCH),
+    ("exp watch", LOCAL),
+    ("exp try", WRITE),
+    ("hpo run", WRITE),
+    ("hpo show", LOCAL),
+    ("hpo best", LOCAL),
+    ("study run", WRITE),
+    ("study report", LOCAL),
+    ("cookbook add", WRITE),
+    ("cookbook update", WRITE),
+    ("cookbook remove", WRITE),
+    ("cookbook list", ENGINE),
+    ("cookbook show", ENGINE),
+    ("cookbook check", ENGINE),
+    ("cookbook run", WRITE),
+    ("catalog export", ENGINE),
+    ("catalog check", ENGINE),
+    ("catalog errors", ENGINE),
+    ("catalog connectors", ENGINE),
+    ("compare", LOCAL),
+    ("results", LOCAL),
+    ("dag", LOCAL),
+    ("lineage show", LOCAL),
+    ("lineage trace", Export(S::CliLineageTrace)),
+    ("lineage graph", Export(S::CliLineageGraph)),
+    ("lineage card", Export(S::CliLineageCard)),
+    ("lineage resolve", LOCAL),
+    ("lineage reindex", WRITE),
+    ("lineage freshness", LOCAL),
+    ("model register", WRITE),
+    ("model promote", WRITE),
+    ("model rollback", WRITE),
+    ("model resolve", LOCAL),
+    ("model history", LOCAL),
+    ("model list", LOCAL),
+    ("model show", LOCAL),
+    ("artifact ls", LOCAL),
+    ("artifact inspect", LOCAL),
+    ("dataset ingest list", LOCAL),
+    ("dataset ingest add", WRITE),
+    ("dataset ingest rm", WRITE),
+    ("dataset ingest show", LOCAL),
+    ("dataset pin", WRITE),
+    ("dataset resolve", LOCAL),
+    ("dataset catalog rebuild", LOCAL),
+    ("dataset catalog search", LOCAL),
+    (
+        "dataset catalog search --cloud",
+        Export(S::CliCatalogSearchCloud),
+    ),
+    ("dataset catalog show", LOCAL),
+    ("dataset catalog tag", WRITE),
+    ("dataset licences", LOCAL),
+    ("queue status", LOCAL),
+    ("queue view", LOCAL),
+    ("queue estimate", LOCAL),
+    ("queue history", LOCAL),
+    ("queue pools", LOCAL),
+    ("queue gc", WRITE),
+    ("queue rules", ENGINE),
+    ("queue hosts", LOCAL),
+    ("queue recover", WRITE),
+    ("queue install-recovery", WRITE),
+    ("queue footprint list", LOCAL),
+    ("queue footprint forget", WRITE),
+    ("queue tick", WRITE),
+    ("queue install-tick", WRITE),
+    ("queue simulate", LOCAL),
+    ("queue trace export", LOCAL),
+    ("queue prune-jobs", WRITE),
+    ("node show", ENGINE),
+    ("node calibrate", WRITE),
+    ("node-exec", DISPATCH),
+    ("cluster join", DISPATCH),
+    ("cluster leave", DISPATCH),
+    ("cluster status", LOCAL),
+    ("host show", ENGINE),
+    ("host setup", WRITE),
+    ("host presence show", ENGINE),
+    ("host presence set", WRITE),
+    ("host presence clear", WRITE),
+    ("p2p keys generate", WRITE),
+    ("p2p keys show", ENGINE),
+    ("p2p serve", DISPATCH),
+    ("p2p connect", DISPATCH),
+    ("p2p node", DISPATCH),
+    ("p2p peers list", ENGINE),
+    ("p2p peers trust", WRITE),
+    ("p2p peers remove", WRITE),
+    ("cloud smoke", DISPATCH),
+    ("cloud worker", DISPATCH),
+    ("cloud queue", DISPATCH),
+    ("schedule list", LOCAL),
+    ("schedule install", WRITE),
+    ("schedule uninstall", WRITE),
+    ("schedule policy show", LOCAL),
+    ("schedule policy enable", WRITE),
+    ("schedule policy disable", WRITE),
+    ("schedule sensor list", LOCAL),
+    ("schedule sensor eval", LOCAL),
+    ("schedule sla check", LOCAL),
+    ("schedule daemon", DISPATCH),
+    ("doctor", ENGINE),
+    ("config path", ENGINE),
+    ("config show", ENGINE),
+    ("completions", ENGINE),
+    ("man", ENGINE),
+    ("init", WRITE),
+    ("update", ENGINE),
+    ("cache show", LOCAL),
+    ("cache prune", WRITE),
+    ("cache stats", LOCAL),
+];
+
+/// Every route of the web sidecar (`crates/blut-web/src`), by its path.
+pub const WEB_ROUTES: &[(&str, Class)] = &[
+    ("/api/jobs", Export(S::WebJobs)),
+    ("/api/jobs/{id}/status", Export(S::WebJobStatus)),
+    ("/api/jobs/{id}/events", Export(S::WebJobEvents)),
+    ("/api/jobs/{id}/cancel", Export(S::WebCancel)),
+    (
+        "/api/events/{trigger}",
+        NoTenantData("webhook ingress: spools a signed event, names no tenant data"),
+    ),
+    (
+        "/events/{trigger}",
+        NoTenantData("webhook ingress: spools a signed event, names no tenant data"),
+    ),
+    ("/api/cost", Export(S::WebCost)),
+    ("/api/lineage/graph/{hash}", Export(S::WebLineageGraph)),
+    ("/api/lineage/card/{hash}", Export(S::WebLineageCard)),
+    ("/api/lineage/diff/{a}/{b}", Export(S::WebLineageDiff)),
+    ("/api/models/{name}/{alias}", Export(S::WebModelPointer)),
+    ("/api/queue", Export(S::WebQueue)),
+    ("/api/exp", Export(S::WebExp)),
+    ("/api/exp/{exp}", Export(S::WebExp)),
+    ("/api/exp/{exp}/runs", Export(S::WebExp)),
+    ("/api/exp/{exp}/arms/{arm}/curves", Export(S::WebExp)),
+    ("/api/exp/{exp}/arms/{arm}/scorecard", Export(S::WebExp)),
+    ("/api/exp/{exp}/verdicts", Export(S::WebExp)),
+    ("/healthz", NoTenantData("liveness")),
+    ("/", NoTenantData("the static dashboard shell")),
+    (
+        "/queue",
+        NoTenantData("a static page; its data is /api/queue"),
+    ),
+    ("/exp", NoTenantData("a static page; its data is /api/exp")),
+    ("/plan", NoTenantData("the static plan editor page")),
+    ("/{*path}", NoTenantData("embedded static assets")),
+    (
+        "/api/gui/session",
+        NoTenantData("the GUI's per-launch session token"),
+    ),
+    (
+        "/api/plan/files",
+        NoTenantData("plan files of the editor workspace"),
+    ),
+    (
+        "/api/plan/file",
+        NoTenantData("plan files of the editor workspace"),
+    ),
+    (
+        "/api/plan/apply",
+        NoTenantData("plan files of the editor workspace"),
+    ),
+    (
+        "/api/plan/check",
+        NoTenantData("checks a workspace plan against the stage catalog"),
+    ),
+    (
+        "/api/plan/catalog",
+        NoTenantData("the stage catalog, no tenant data"),
+    ),
+    (
+        "/api/plan/star",
+        NoTenantData("plan files of the editor workspace"),
+    ),
+    (
+        "/api/plan/run",
+        NoTenantData("a stub; a run would launch through the launch custody"),
+    ),
+    (
+        "/api/plan/runs/{launch}",
+        NoTenantData("a stub; a run log would pass the boundary as a job"),
+    ),
+    (
+        "/api/comfy/import",
+        NoTenantData("converts a workflow file; no tenant data"),
+    ),
+    (
+        "/api/comfy/export",
+        NoTenantData("converts a workflow file; no tenant data"),
+    ),
+    ("/api/gui/{*rest}", NoTenantData("the GUI is off")),
+    ("/api/plan/{*rest}", NoTenantData("the GUI is off")),
+    ("/api/comfy/{*rest}", NoTenantData("the GUI is off")),
+];
+
+/// Every off-box primitive, by the file that calls it and the call, and
+/// what gates it. Held to the source by a scan for the primitives: a new
+/// call site fails until it is listed. Launch custody (one `RunCustody`
+/// computed by the boundary at launch, docs/EXPORT_BOUNDARY.md §2.8) is owed
+/// to every `Custody` entry that says so.
+pub const EGRESS: &[(&str, &str, Class)] = &[
+    (
+        "crates/blut-web/src/lib.rs",
+        "Command::new(&state.cli)",
+        Custody(
+            "the exec bridge: a launch's args pass the boundary's launch check; a cancel names \
+             only a job the boundary allows; no CLI output is relayed",
+        ),
+    ),
+    (
+        "src/cli/cloud.rs",
+        "CloudSubmitter",
+        Custody(
+            "cloud dispatch refuses a restricted tenant; launch custody over its reads is owed",
+        ),
+    ),
+    (
+        "src/cloud/submitter.rs",
+        "CloudSubmitter",
+        Custody(
+            "cloud dispatch refuses a restricted tenant; launch custody over its reads is owed",
+        ),
+    ),
+    (
+        "src/framework/cache.rs",
+        ".put_if_absent(",
+        Custody("remote stage-cache write-through, attached for any tenant; custody is owed"),
+    ),
+    (
+        "src/framework/store_backend.rs",
+        ".put_if_absent(",
+        Custody("the object store the remote stage cache writes through; custody is owed"),
+    ),
+    (
+        "src/p2p/peer_exec.rs",
+        "send_blob(",
+        Custody("p2p dispatch refuses Remote{Restricted} stages; custody over reads is owed"),
+    ),
+    (
+        "src/p2p/peer_exec.rs",
+        "send_task(",
+        Custody("p2p dispatch refuses Remote{Restricted} stages; custody over reads is owed"),
+    ),
+];

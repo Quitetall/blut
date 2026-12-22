@@ -233,6 +233,10 @@ async fn submit_and_follow(
 
     let manifest = render_plan(&settings, &plan, &namespace, &source, &job_id);
     let job_dir = crate::paths::job_dir(&job_id)?;
+    // Every job directory carries its tenant: the export boundary withholds
+    // a job minted without one (docs/EXPORT_BOUNDARY.md, D5).
+    crate::jobs::write_tenant(&job_id, &crate::tenant::Tenant::default())
+        .with_context(|| format!("write the tenant of {job_id}"))?;
     crate::jobs::write_state(&job_id, JobState::Running)
         .with_context(|| format!("write Running state for {job_id}"))?;
     start_cluster_run(&job_id, label, &source, run_facts.as_deref())?;

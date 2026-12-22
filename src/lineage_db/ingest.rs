@@ -68,6 +68,26 @@ pub fn ingest_job(job_id: &str, recipe: &str, outcome: &str) -> Result<()> {
             produced_unix: Some(rec.meta.produced_at_unix_secs as i64),
         })?;
         db.mark_artifact_reused(job_id, stage_idx as i64, reused.contains(&stage_idx))?;
+        // The hash bridge: each file of the artifact by its plain SHA-256,
+        // the domain the dataset registry keys records by. A sidecar written
+        // before sidecars recorded them is bridged from the files still in
+        // its stage directory; a cache hit's artifact is in the cache, and
+        // the job that produced it records them.
+        let files = match &rec.meta.files {
+            Some(files) => Some(
+                files
+                    .iter()
+                    .map(|f| super::FileDigestRow::new(f.rel.clone(), f.sha256.clone()))
+                    .collect(),
+            ),
+            None => rec
+                .sidecar_path
+                .parent()
+                .and_then(super::bridge::hash_stage_files),
+        };
+        if let Some(files) = files {
+            db.record_artifact_digests(&content_id.to_hex(), &files)?;
+        }
     }
     let mut stages: std::collections::BTreeMap<i64, String> = std::collections::BTreeMap::new();
     for node in crate::framework::lineage::job_lineage(job_id)?.into_iter() {
@@ -102,6 +122,12 @@ pub fn ingest_job(job_id: &str, recipe: &str, outcome: &str) -> Result<()> {
         stages.entry(i64::from(node_idx)).or_insert(stage);
     }
     db.record_node_stages(job_id, &stages.into_iter().collect::<Vec<_>>())?;
+    // What the run read, for the export boundary's taint rule. A job whose
+    // records cannot be read stays unscanned, and the boundary withholds it.
+    if let Some(reads) = super::bridge::scan_job_reads(&job_dir) {
+        let tenant_marked = job_dir.join("tenant").is_file();
+        db.record_run_scan(job_id, tenant_marked, &reads)?;
+    }
     Ok(())
 }
 

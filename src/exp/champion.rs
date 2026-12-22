@@ -1115,35 +1115,51 @@ pub fn alias_of(arm: Option<&str>, seed: Option<u64>) -> String {
 
 /// The model card of the checkpoint that `alias` of `exp`'s model points at,
 /// with its experiment section: the arm and seed it came from, its scorecard
-/// on the experiment's suite, and the verdicts on its arm. The run part comes
-/// from the lineage index, through the job of the checkpoint's origin
-/// (`model_origins.job_id`), and only when the index holds that job's run
-/// in the experiment's tenant. `pointers` lists every alias that points at it
-/// now; they are not part of `card_hash`. A checkpoint with no arm and seed
-/// (set by bare hash) gets no experiment section.
+/// on the experiment's suite, and the verdicts on its arm. `pointers` lists
+/// every alias that points at it now; they are not part of `card_hash`. A
+/// checkpoint with no arm and seed (set by bare hash) gets no experiment
+/// section.
+///
+/// An export: the experiment, the checkpoint and the run part pass the
+/// export boundary ([`crate::export::ExportBoundary`]). An experiment the
+/// boundary withholds reads as no experiment, and a checkpoint it withholds
+/// as an alias that points at nothing. The run part is the lineage card of
+/// the checkpoint, or else the run of its origin job
+/// (`model_origins.job_id`) when the boundary allows that job and the index
+/// holds its run in the experiment's tenant.
 pub fn card(src: &Sources, tenant: Option<&str>, exp: &str, alias: &str) -> Result<ModelCard> {
     let read = read_ledger(src)?;
-    let declared = find(&read, tenant, exp)?;
-    if !crate::run_ledger::exportable(&declared.tenant) {
-        return Err(refused(format!(
-            "experiment '{exp}' is in a restricted tenant: its model card is never exported"
-        )));
-    }
+    let lineage = match crate::lineage_db::LineageDb::open_read_only_at(&src.lineage_db)? {
+        Some(db) => db,
+        None => crate::lineage_db::LineageDb::empty()?,
+    };
+    let mut stores = crate::export::Stores::from_env()?;
+    stores.lineage = src.lineage_db.clone();
+    stores.models = src.registry_db.clone();
+    stores.jobs = src.jobs_dir.clone();
+    let boundary = crate::export::ExportBoundary::open(&lineage, &stores)?;
+    let declared = find_exported(&boundary, &read, tenant, exp)?;
     let f = Folded::of(&read, declared);
-    let registry = mr::open_read_only(&src.registry_db)?.ok_or_else(|| {
-        not_found(format!(
-            "there is no registry at {}",
-            src.registry_db.display()
-        ))
-    })?;
     let (t, model) = (declared.tenant.as_str(), declared.model.as_str());
-    let hash = mr::resolve_pointer(&registry, t, model, alias)?
-        .ok_or_else(|| not_found(format!("model://{model}@{alias} points at nothing")))?;
+    let points_at_nothing = || not_found(format!("model://{model}@{alias} points at nothing"));
+    let registry = mr::open_read_only(&src.registry_db)?.ok_or_else(points_at_nothing)?;
+    let hash = mr::resolve_pointer(&registry, t, model, alias)?.ok_or_else(points_at_nothing)?;
+    if !boundary.allows(crate::export::Subject::Model {
+        tenant: t,
+        hash: &hash,
+    })? {
+        return Err(points_at_nothing());
+    }
     let origin = mr::origins(&registry, &hash)?
         .into_iter()
         .rev()
         .find(|o| o.experiment.as_deref() == Some(exp));
-    let mut content = lineage_content(src, t, &hash, origin.as_ref().map(|o| o.job_id.as_str()))?;
+    let mut content = lineage_content(
+        &boundary,
+        t,
+        &hash,
+        origin.as_ref().map(|o| o.job_id.as_str()),
+    )?;
     let (arm, seed) = match &origin {
         Some(o) => (o.arm.clone(), o.seed),
         None => {
@@ -1168,38 +1184,60 @@ pub fn card(src: &Sources, tenant: Option<&str>, exp: &str, alias: &str) -> Resu
     Ok(card)
 }
 
-/// The lineage part of a card: [`crate::lineage_db::LineageDb::model_card`],
-/// with the run of `job`, the checkpoint's origin, when the index names
-/// another producer or the export withholds the model. An export, as
-/// `blut lineage card` is: this host's dataset registry judges the raw data
-/// sources.
-///
-/// `job` comes from the model registry, not through the export boundary, so
-/// it counts only when the index holds its run in `tenant`, the
-/// experiment's. A job with no run in the index (or no index), with a run in
-/// another tenant, or with a tenant that does not parse is left out, with
-/// every detail of its run: a restricted run's recipe, config, gate outcome
-/// and metrics went into an exported card this way.
+/// The declaration of `exp` an export may show: [`find`] among the
+/// experiments the boundary allows, so neither an error nor a tenant list
+/// names a withheld one.
+fn find_exported<'a>(
+    boundary: &crate::export::ExportBoundary<'_>,
+    read: &'a ExpLedgerRead,
+    tenant: Option<&str>,
+    exp: &str,
+) -> Result<&'a ExperimentDeclared> {
+    let wanted = tenant.map(crate::exp::spec::tenant_key);
+    let mut found = Vec::new();
+    for d in declarations(read) {
+        if d.experiment == exp
+            && wanted.as_ref().is_none_or(|t| *t == d.tenant)
+            && boundary.allows(crate::export::Subject::Experiment { tenant: &d.tenant })?
+        {
+            found.push(d);
+        }
+    }
+    match found.as_slice() {
+        [one] => Ok(one),
+        [] => Err(not_found(format!(
+            "no experiment '{exp}'. Run `blut exp list` to see the experiments"
+        ))),
+        many => Err(not_found(format!(
+            "experiment '{exp}' is in the tenants {}; pass --tenant",
+            many.iter()
+                .map(|d| d.tenant.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// The lineage part of a card: the lineage card of `hash` through the
+/// boundary, or, when the index has none, the run of `job`, the
+/// checkpoint's origin. `job` comes from the model registry, so it counts
+/// only when the boundary allows it and the index holds its run in
+/// `tenant`, the experiment's. A checkpoint no index knows gets a card that
+/// names only its hash: the boundary judged that hash already.
 fn lineage_content(
-    src: &Sources,
+    boundary: &crate::export::ExportBoundary<'_>,
     tenant: &str,
     hash: &str,
     job: Option<&str>,
 ) -> Result<CardContent> {
-    let Some(db) = crate::lineage_db::LineageDb::open_read_only_at(&src.lineage_db)? else {
-        // No index: nothing shows which tenant the origin job ran in.
-        return Ok(CardContent::new(hash));
-    };
-    let datasets = crate::datasets_db::open_read_only()?;
-    let withholds =
-        |sha256: &str| crate::dataset_registry::export_withholds(datasets.as_ref(), sha256);
+    let db = boundary.lineage();
     let mut content = db
-        .model_card(hash, crate::lineage_db::Visibility::Export(&withholds))?
+        .model_card(hash, crate::lineage_db::Visibility::Export(boundary))?
         .map(|card| card.content)
         .unwrap_or_else(|| CardContent::new(hash));
     if let Some(job) = job
         && content.job_id.as_deref() != Some(job)
-        && let Some(run) = db.get_run(job)?
+        && let Some(run) = boundary.run(job)?
         && same_tenant(&run.tenant, tenant)
     {
         let mut metrics = db.final_metrics(job)?;

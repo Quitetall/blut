@@ -239,23 +239,69 @@ pub fn check(dataset: &str, sources: Option<&[SourceLicence]>, allowed: &[String
 /// Walks the provenance graph. Every node whose bytes are a registered
 /// dataset with declared sources contributes its sources (as
 /// `<dataset>/<source id>`) under their licences, so the result is the union of
-/// every declaration upstream. An input with no recorded inputs of its own that
+/// every declaration upstream. A node's bytes are the registry's when a record
+/// holds the content id itself or one of the node's files (the hash bridge,
+/// docs/EXPORT_BOUNDARY.md). An input with no recorded inputs of its own that
 /// is reached without passing a declaration is listed in `undeclared`: nothing
 /// says what licence it is under (the artifact itself, when it has no recorded
 /// inputs and no declaration). A declaration covers what lies upstream of it, since
 /// whoever registered the derived dataset declared its sources.
 ///
-/// `exclude_restricted` walks the graph as an export ([`Visibility::Export`]),
-/// with `datasets` judging the raw data sources.
+/// Under [`Visibility::Export`] the graph is the export's, and a record's
+/// declaration counts only when the boundary allows the record; the
+/// boundary's registry snapshot is read, not `datasets`.
 pub fn upstream_licences(
     lineage: &LineageDb,
     datasets: &Connection,
     hash: &str,
-    exclude_restricted: bool,
+    visibility: Visibility<'_>,
 ) -> Result<CardLicences> {
-    let withholds =
-        |sha256: &str| crate::dataset_registry::export_withholds(Some(datasets), sha256);
-    let graph = lineage.graph_upstream(hash, visibility(&withholds, exclude_restricted))?;
+    let graph = lineage.graph_upstream(hash, visibility)?;
+    licences_over(&graph, &|node: &str| {
+        records_of(lineage, datasets, node, visibility)
+    })
+}
+
+/// The records whose declarations count for the node `node`.
+fn records_of(
+    lineage: &LineageDb,
+    datasets: &Connection,
+    node: &str,
+    visibility: Visibility<'_>,
+) -> Result<Vec<crate::datasets_db::DatasetRecord>> {
+    match visibility {
+        Visibility::All => {
+            let mut shas = vec![node.to_string()];
+            if lineage.bridge_present()? {
+                shas.extend(lineage.file_digests(node)?.into_iter().flatten());
+            }
+            let mut out: Vec<crate::datasets_db::DatasetRecord> = Vec::new();
+            for sha in shas {
+                for record in crate::datasets_db::list_by_sha256(datasets, &sha)? {
+                    if !out.iter().any(|r| r.id == record.id) {
+                        out.push(record);
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Visibility::Export(boundary) => {
+            let mut out = Vec::new();
+            for record in boundary.records_of_content(node)? {
+                if boundary.allows(crate::export::Subject::Dataset(&record))? {
+                    out.push(record);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// The licences declared over `graph`, each node's records from `records_of`.
+fn licences_over(
+    graph: &crate::lineage_report::ProvenanceGraph,
+    records_of: &dyn Fn(&str) -> Result<Vec<crate::datasets_db::DatasetRecord>>,
+) -> Result<CardLicences> {
     let mut inputs: HashMap<&str, Vec<&str>> = HashMap::new();
     for (from, to) in &graph.edges {
         inputs.entry(to.as_str()).or_default().push(from.as_str());
@@ -265,7 +311,7 @@ pub fn upstream_licences(
     // bytes under different names; each one's declaration counts.
     let mut declared: HashMap<&str, Vec<(String, SourceLicence)>> = HashMap::new();
     for node in &graph.nodes {
-        for record in crate::datasets_db::list_by_sha256(datasets, &node.content_hash)? {
+        for record in records_of(&node.content_hash)? {
             if let Some(sources) = from_metadata(record.metadata.as_deref())? {
                 declared
                     .entry(node.content_hash.as_str())
@@ -313,38 +359,50 @@ pub fn upstream_licences(
 }
 
 /// The model card of `hash` ([`LineageDb::model_card`]) with the licences
-/// declared upstream of it ([`upstream_licences`]). `exclude_restricted` as
-/// there.
+/// declared upstream of it ([`upstream_licences`]), through `visibility`.
+/// The one builder of a licensed card: `blut lineage card` and the web card
+/// both use it (through [`crate::export::ExportBoundary::card`]).
 pub fn model_card_with_licences(
     lineage: &LineageDb,
     datasets: &Connection,
     hash: &str,
-    exclude_restricted: bool,
+    visibility: Visibility<'_>,
 ) -> Result<Option<LicensedModelCard>> {
-    let withholds =
-        |sha256: &str| crate::dataset_registry::export_withholds(Some(datasets), sha256);
-    let Some(card) = lineage.model_card(hash, visibility(&withholds, exclude_restricted))? else {
+    let Some(card) = lineage.model_card(hash, visibility)? else {
         return Ok(None);
     };
-    let licences = upstream_licences(
-        lineage,
-        datasets,
-        &card.content.model_hash,
-        exclude_restricted,
-    )?;
+    let licences = upstream_licences(lineage, datasets, &card.content.model_hash, visibility)?;
     Ok(Some(LicensedModelCard::new(card, licences)))
 }
 
-/// An export judged by `withholds` when `exclude_restricted`, else everything.
-fn visibility<'a>(
-    withholds: &'a dyn Fn(&str) -> Result<bool>,
-    exclude_restricted: bool,
-) -> Visibility<'a> {
-    if exclude_restricted {
-        Visibility::Export(withholds)
-    } else {
-        Visibility::All
-    }
+/// The licensed card of `hash` under an export, whose boundary holds the
+/// registry it reads.
+pub(crate) fn licensed_card(
+    lineage: &LineageDb,
+    hash: &str,
+    visibility: Visibility<'_>,
+) -> Result<Option<LicensedModelCard>> {
+    let Some(card) = lineage.model_card(hash, visibility)? else {
+        return Ok(None);
+    };
+    let graph = lineage.graph_upstream(&card.content.model_hash, visibility)?;
+    let licences = match visibility {
+        Visibility::Export(boundary) => licences_over(&graph, &|node: &str| {
+            let mut out = Vec::new();
+            for record in boundary.records_of_content(node)? {
+                if boundary.allows(crate::export::Subject::Dataset(&record))? {
+                    out.push(record);
+                }
+            }
+            Ok(out)
+        })?,
+        Visibility::All => {
+            return Err(TrainError::other(
+                "a licensed card without an export boundary needs the dataset registry",
+            ));
+        }
+    };
+    Ok(Some(LicensedModelCard::new(card, licences)))
 }
 
 #[cfg(test)]

@@ -8,10 +8,55 @@ impl LineageDb {
     /// The symmetric difference of two runs (ADR 0099): only the recipe /
     /// config-fingerprint / input-hash / argument / gate-outcome / metric fields
     /// that DIFFER. Errors if either run is unknown or persisted args are
-    /// malformed. This generic export refuses cross-tenant and Restricted runs;
-    /// tenant-scoped engine views use the private `run_diff_for_tenant` seam.
-    pub fn run_diff(&self, a: &str, b: &str) -> Result<crate::lineage_report::RunDiff> {
-        self.run_diff_scoped(a, b, None)
+    /// malformed, and refuses runs of different tenants.
+    ///
+    /// Under [`Visibility::All`] (a local view) it also refuses Restricted
+    /// runs, which only the exact-tenant seam (`run_diff_for_tenant`)
+    /// compares. Under [`Visibility::Export`] both runs must pass the
+    /// boundary, every refusal reads `unknown run`, the input hashes are
+    /// those the boundary shows, and each argument value passes through
+    /// [`crate::export::ExportBoundary::redact`].
+    pub fn run_diff(
+        &self,
+        a: &str,
+        b: &str,
+        visibility: Visibility<'_>,
+    ) -> Result<crate::lineage_report::RunDiff> {
+        visibility.check(self)?;
+        match visibility {
+            Visibility::All => self.run_diff_scoped(a, b, None),
+            Visibility::Export(boundary) => {
+                let unknown = || TrainError::other("run diff: unknown run");
+                if !boundary.allows(crate::export::Subject::Job(a))?
+                    || !boundary.allows(crate::export::Subject::Job(b))?
+                {
+                    return Err(unknown());
+                }
+                if self.get_run(a)?.is_none() || self.get_run(b)?.is_none() {
+                    return Err(unknown());
+                }
+                let mut diff = self.run_diff_scoped(a, b, None).map_err(|_| unknown())?;
+                if let Some((x, y)) = diff.input_hashes.take() {
+                    let shown = |hashes: Vec<String>| -> Result<Vec<String>> {
+                        let mut out = Vec::new();
+                        for hash in hashes {
+                            if visibility.shows_hash(&hash)? {
+                                out.push(hash);
+                            }
+                        }
+                        Ok(out)
+                    };
+                    let (x, y) = (shown(x)?, shown(y)?);
+                    diff.input_hashes = (x != y).then_some((x, y));
+                }
+                for delta in &mut diff.arg_deltas {
+                    for value in [&mut delta.a, &mut delta.b].into_iter().flatten() {
+                        boundary.redact(value)?;
+                    }
+                }
+                Ok(diff)
+            }
+        }
     }
 
     /// Tenant-authorized comparison for the experiment registry. Restricted

@@ -56,6 +56,7 @@ pub mod datasets_db;
 pub mod error;
 pub mod exp;
 pub mod experiment_registry;
+pub mod export;
 pub mod framework;
 pub(crate) mod fslock;
 pub mod host_identity;

@@ -7,13 +7,15 @@
 //! data/args/metrics/gate-outcome sections; (3) `run_diff` reports exactly the
 //! seeded recipe/config/gate/metric deltas and nothing else. Clinical/
 //! `restricted`-tenant rows are fail-closed excluded from every export
-//! (ADR 0061), and a set tenant is never downgraded on re-ingest.
+//! (ADR 0061), with every run that read them (docs/EXPORT_BOUNDARY.md, D1),
+//! and a set tenant is never downgraded on re-ingest.
 //!
 //! The last section runs the commands themselves (`blut lineage trace|graph|
 //! card <prefix>` and `blut dataset catalog search --cloud`) against a
 //! sandboxed index that holds restricted artifacts, so what is tested is the
 //! view each command chooses, not one a test builds.
 
+use blut::export::{ExportBoundary, Stores};
 use blut::lineage_db::{ArtifactRow, EdgeRow, LineageDb, MetricRow, RunRow, Visibility};
 
 /// A 64-hex content hash built by repeating `c`.
@@ -21,9 +23,9 @@ fn h(c: char) -> String {
     c.to_string().repeat(64)
 }
 
-/// The export check of an empty dataset registry: only the runs decide.
-fn nothing_registered(_: &str) -> blut::error::Result<bool> {
-    Ok(false)
+/// The export boundary over `db`, in the data directory `td` (no registry).
+fn boundary<'a>(db: &'a LineageDb, td: &tempfile::TempDir) -> ExportBoundary<'a> {
+    ExportBoundary::open(db, &Stores::under(td.path())).unwrap()
 }
 
 fn run(job: &str, tenant: &str) -> RunRow {
@@ -59,8 +61,9 @@ fn edge(job: &str, to_idx: i64, input: &str, output: &str) -> EdgeRow {
 
 /// Fixture:  src ─► mid ─► leaf  (research tenant)
 ///                    clin ─────►┘  (a clinical run's artifact, an input of
-///                                   the research run's leaf stage)
-fn fixture() -> (LineageDb, tempfile::TempDir, String) {
+///                                   the research run's leaf stage, when
+///                                   `clinical_input`)
+fn fixture_with(clinical_input: bool) -> (LineageDb, tempfile::TempDir, String) {
     let td = tempfile::tempdir().unwrap();
     let db = LineageDb::open_at(td.path().join("lineage.db")).unwrap();
 
@@ -70,6 +73,10 @@ fn fixture() -> (LineageDb, tempfile::TempDir, String) {
     research_run.recipe = "train_joint".into();
     db.record_run(&research_run).unwrap();
     db.record_run(&run("job_c", "clinical/prod")).unwrap();
+    // Both were scanned at ingest and read nothing else.
+    for job in ["job_r", "job_c"] {
+        db.record_run_scan(job, true, &[]).unwrap();
+    }
 
     db.record_artifact(&artifact("job_r", 0, "gen", &src))
         .unwrap();
@@ -82,12 +89,17 @@ fn fixture() -> (LineageDb, tempfile::TempDir, String) {
 
     db.record_edge(&edge("job_r", 1, &src, &mid)).unwrap();
     db.record_edge(&edge("job_r", 2, &mid, &leaf)).unwrap();
-    // Clinical input! The research run recorded the edge: an edge the
-    // clinical run recorded would make it a producer of the leaf, and the
-    // export would withhold the leaf itself.
-    db.record_edge(&edge("job_r", 2, &clin, &leaf)).unwrap();
+    if clinical_input {
+        // Clinical input! The research run recorded the edge, so it read
+        // clinical-only bytes: the export withholds the run (D1).
+        db.record_edge(&edge("job_r", 2, &clin, &leaf)).unwrap();
+    }
 
     (db, td, leaf)
+}
+
+fn fixture() -> (LineageDb, tempfile::TempDir, String) {
+    fixture_with(true)
 }
 
 #[test]
@@ -122,8 +134,8 @@ fn final_metric(job: &str, name: &str, value: f64) -> MetricRow {
 }
 
 #[test]
-fn card_is_deterministic_and_excludes_clinical_data() {
-    let (db, _td, leaf) = fixture();
+fn card_is_deterministic_and_a_clinical_input_withholds_it() {
+    let (db, td, leaf) = fixture_with(false);
     // Enrich the research run with args + gate outcome + a headline metric.
     let mut r = run("job_r", "research/dev");
     r.recipe = "train_joint".into();
@@ -133,8 +145,9 @@ fn card_is_deterministic_and_excludes_clinical_data() {
     db.record_metrics(&[final_metric("job_r", "val_r", 0.87)])
         .unwrap();
 
+    let b = boundary(&db, &td);
     let card = db
-        .model_card(&leaf, Visibility::Export(&nothing_registered))
+        .model_card(&leaf, Visibility::Export(&b))
         .unwrap()
         .unwrap();
     // All four sections populate: data + args + metrics + gate outcome.
@@ -142,23 +155,23 @@ fn card_is_deterministic_and_excludes_clinical_data() {
     assert_eq!(card.content.config_fingerprint.as_deref(), Some("cfg123"));
     assert_eq!(card.content.gate_outcome.as_deref(), Some("PASS"));
     assert_eq!(card.content.metrics, vec![("val_r".to_string(), 0.87)]);
-    // The clinical data source is excluded from the export; the research one is in.
-    assert!(
-        card.content.data_sources.contains(&h('a')),
-        "research source present"
-    );
-    assert!(
-        !card.content.data_sources.contains(&h('d')),
-        "clinical data source must be excluded from the card"
-    );
+    assert_eq!(card.content.data_sources, [h('a')]);
     // Content-addressed determinism: a rebuild on the same rows is byte-identical.
     let again = db
-        .model_card(&leaf, Visibility::Export(&nothing_registered))
+        .model_card(&leaf, Visibility::Export(&boundary(&db, &td)))
         .unwrap()
         .unwrap();
     assert_eq!(card.card_hash, again.card_hash);
     assert!(!card.card_hash.is_empty());
     assert!(card.verify(), "card_hash must verify against its content");
+
+    // The run read clinical-only bytes: its model has no exported card.
+    db.record_edge(&edge("job_r", 2, &h('d'), &leaf)).unwrap();
+    assert!(
+        db.model_card(&leaf, Visibility::Export(&boundary(&db, &td)))
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -187,7 +200,7 @@ fn diff_reports_exactly_the_seeded_deltas() {
     ])
     .unwrap();
 
-    let d = db.run_diff("run_a", "run_b").unwrap();
+    let d = db.run_diff("run_a", "run_b", Visibility::All).unwrap();
     assert!(d.recipe.is_none(), "identical recipe ⇒ no recipe delta");
     assert_eq!(
         d.config_fingerprint,
@@ -233,39 +246,40 @@ fn generic_run_diff_refuses_cross_tenant_and_restricted_exports() {
     db.record_run(&run("clinical_b", "clinical/prod")).unwrap();
 
     assert!(
-        db.run_diff("research_a", "clinical_a").is_err(),
+        db.run_diff("research_a", "clinical_a", Visibility::All)
+            .is_err(),
         "generic diffs may not cross tenant boundaries"
     );
     assert!(
-        db.run_diff("clinical_a", "clinical_b").is_err(),
+        db.run_diff("clinical_a", "clinical_b", Visibility::All)
+            .is_err(),
         "generic diffs may not export Restricted args or input hashes"
     );
-    assert!(db.run_diff("research_a", "research_b").is_ok());
+    assert!(
+        db.run_diff("research_a", "research_b", Visibility::All)
+            .is_ok()
+    );
 }
 
 #[test]
 fn clinical_node_never_in_exported_graph() {
-    let (db, _td, leaf) = fixture();
-    // WITH the export boundary (ADR 0061): the clinical node AND its edge are gone.
-    let g = db
-        .graph_upstream(&leaf, Visibility::Export(&nothing_registered))
-        .unwrap();
-    let hashes: Vec<&str> = g.nodes.iter().map(|n| n.content_hash.as_str()).collect();
-    assert!(
-        !hashes.contains(&h('d').as_str()),
-        "clinical artifact must be excluded from the export"
-    );
-    assert_eq!(hashes.len(), 3, "only the research chain src→mid→leaf");
-    assert!(
-        !g.edges.iter().any(|(f, _)| *f == h('d')),
-        "no edge from the clinical node may survive the export"
-    );
-    // The DOT export contains no clinical hash and is deterministic.
+    let (db, td, leaf) = fixture();
+    // WITH the export boundary (ADR 0061): the clinical node, its edge, and
+    // the research run that read it are gone.
+    let b = boundary(&db, &td);
+    let g = db.graph_upstream(&leaf, Visibility::Export(&b)).unwrap();
+    assert!(g.nodes.is_empty() && g.edges.is_empty(), "{g:?}");
     let dot = g.to_dot();
     assert!(!dot.contains(&h('d')[..12]));
+    // Without the clinical input the research chain is exported whole, and
+    // its DOT is deterministic.
+    let (db, td, leaf) = fixture_with(false);
+    let b = boundary(&db, &td);
+    let g = db.graph_upstream(&leaf, Visibility::Export(&b)).unwrap();
+    assert_eq!(g.nodes.len(), 3, "the research chain src→mid→leaf");
     assert_eq!(
-        dot,
-        db.graph_upstream(&leaf, Visibility::Export(&nothing_registered))
+        g.to_dot(),
+        db.graph_upstream(&leaf, Visibility::Export(&boundary(&db, &td)))
             .unwrap()
             .to_dot()
     );
@@ -362,9 +376,14 @@ fn sandbox() -> tempfile::TempDir {
         std::fs::create_dir_all(sb.path().join(sub)).unwrap();
     }
     let db = LineageDb::open_at(sb.path().join("data").join("lineage.db")).unwrap();
-    db.record_run(&run("job-open", "research/dev")).unwrap();
-    db.record_run(&run("job-open2", "research/dev")).unwrap();
-    db.record_run(&run("job-clin", "clinical/prod")).unwrap();
+    for (job, tenant) in [
+        ("job-open", "research/dev"),
+        ("job-open2", "research/dev"),
+        ("job-clin", "clinical/prod"),
+    ] {
+        db.record_run(&run(job, tenant)).unwrap();
+        db.record_run_scan(job, true, &[]).unwrap();
+    }
     for (job, stage, hash, at) in [
         ("job-open", "train", hx("abd", '0'), 10),
         ("job-clin", "phi-stage", hx("abd", '1'), 20),
@@ -377,6 +396,7 @@ fn sandbox() -> tempfile::TempDir {
         let mut row = artifact(job, at, stage, &hash);
         row.produced_unix = Some(at);
         db.record_artifact(&row).unwrap();
+        db.record_artifact_digests(&hash, &[]).unwrap();
     }
     sb
 }
@@ -418,7 +438,7 @@ fn lineage_trace_counts_and_picks_only_exportable_artifacts() {
 
     let (code, out, err) = cli(root, &["blut", "lineage", "trace", "abe", "--json"]);
     assert_eq!(code, 0, "{out}\n{err}");
-    assert!(err.contains("note: 2 artifacts match 'abe'"), "{err}");
+    assert!(err.contains("note: 2 exportable artifacts match"), "{err}");
     assert_eq!(
         json(&out)["steps"][0]["artifact"]["content_hash"],
         hx("abe", '1')
@@ -427,10 +447,7 @@ fn lineage_trace_counts_and_picks_only_exportable_artifacts() {
 
     let (code, out, err) = cli(root, &["blut", "lineage", "trace", "abd1", "--json"]);
     assert_ne!(code, 0, "{out}\n{err}");
-    assert!(
-        err.contains("no indexed artifact with content-hash prefix 'abd1'"),
-        "{err}"
-    );
+    assert!(err.contains("no exportable artifact matches"), "{err}");
     names_nothing_restricted(&out, &err);
 }
 
@@ -451,7 +468,7 @@ fn lineage_graph_resolves_a_prefix_among_exportable_artifacts() {
 
     let (code, out, err) = cli(root, &["blut", "lineage", "graph", "abe", "--json"]);
     assert_ne!(code, 0, "{out}\n{err}");
-    assert!(err.contains("2 indexed artifacts match"), "{err}");
+    assert!(err.contains("2 exportable artifacts match"), "{err}");
     names_nothing_restricted(&out, &err);
 }
 
@@ -468,7 +485,7 @@ fn lineage_card_resolves_a_prefix_among_exportable_artifacts() {
 
     let (code, out, err) = cli(root, &["blut", "lineage", "card", "abe", "--json"]);
     assert_ne!(code, 0, "{out}\n{err}");
-    assert!(err.contains("2 indexed artifacts match"), "{err}");
+    assert!(err.contains("2 exportable artifacts match"), "{err}");
     names_nothing_restricted(&out, &err);
 }
 
@@ -481,20 +498,30 @@ fn catalog_search_cloud_lists_only_what_an_export_shows() {
     let sb = sandbox();
     let root = sb.path();
     let data = root.join("data");
-    let (tuh, mixed) = (hx("ca", '0'), hx("cb", '0'));
+    // Content ids, and the SHA-256 of each one's file (the hash bridge): the
+    // registry names the files, lineage the content ids.
+    let (tuh_cid, mixed_cid) = (hx("ca", '0'), hx("cb", '0'));
+    let (tuh, mixed) = (hx("fa", '0'), hx("fb", '0'));
     let (open_out, clin_out) = (hx("0be", '0'), hx("c11", '0'));
     {
         let db = LineageDb::open_at(data.join("lineage.db")).unwrap();
-        db.record_artifact(&artifact("job-open", 50, "ingest", &tuh))
+        db.record_artifact(&artifact("job-open", 50, "ingest", &tuh_cid))
             .unwrap();
-        db.record_edge(&edge("job-open", 1, &tuh, &open_out))
+        db.record_edge(&edge("job-open", 1, &tuh_cid, &open_out))
             .unwrap();
-        db.record_edge(&edge("job-clin", 1, &tuh, &clin_out))
+        db.record_edge(&edge("job-clin", 1, &tuh_cid, &clin_out))
             .unwrap();
-        db.record_artifact(&artifact("job-open", 51, "ingest", &mixed))
+        db.record_artifact(&artifact("job-open", 51, "ingest", &mixed_cid))
             .unwrap();
-        db.record_artifact(&artifact("job-clin", 52, "phi-stage", &mixed))
+        db.record_artifact(&artifact("job-clin", 52, "phi-stage", &mixed_cid))
             .unwrap();
+        for (cid, file) in [(&tuh_cid, &tuh), (&mixed_cid, &mixed)] {
+            db.record_artifact_digests(cid, &[blut::lineage_db::FileDigestRow::new("f", file)])
+                .unwrap();
+        }
+        for out in [&open_out, &clin_out] {
+            db.record_artifact_digests(out, &[]).unwrap();
+        }
     }
     let registry = blut::datasets_db::open_at(&data.join("conversations.db")).unwrap();
     let eeg = serde_json::json!({ "modality": "eeg", "fs": 256 }).to_string();
@@ -559,6 +586,7 @@ fn catalog_search_cloud_lists_only_what_an_export_shows() {
         clin_out.as_str(),
         pinned.as_str(),
         mixed.as_str(),
+        mixed_cid.as_str(),
         "phi-stage",
     ] {
         assert!(!out.contains(hidden), "{hidden} in a cloud view: {out}");

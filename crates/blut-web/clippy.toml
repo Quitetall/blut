@@ -1,0 +1,13 @@
+# The web sidecar is an export surface (docs/EXPORT_BOUNDARY.md): what it
+# serves passes `blut::export::ExportBoundary`. These readers do not, so a
+# call to one fails clippy before it fails the export matrix's source scan.
+disallowed-methods = [
+    { path = "blut::lineage_db::LineageDb::consumers_of", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::producing_stage", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::inputs_for_output", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::find_artifacts", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::get_run", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::all_runs", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::lineage_db::LineageDb::input_hashes_for_run", reason = "local-only lineage reader; export views go through blut::export::ExportBoundary" },
+    { path = "blut::jobs::read_tenant", reason = "one tenant source of several; ask blut::export::ExportBoundary::allows(Subject::Job)" },
+]

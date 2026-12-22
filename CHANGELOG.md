@@ -16,13 +16,29 @@ depend on this crate.
   them names it, usually `profile: None`. Status lines without it still parse.
 - **`LineageDb::graph_upstream` and `LineageDb::model_card` take a
   `Visibility` in place of `exclude_restricted: bool`.** `Visibility::All` is
-  the old `false`. `Visibility::Export` is the old `true` and carries the check
-  that judges raw data sources, usually
-  `|h| dataset_registry::export_withholds(registry, h)` over the datasets
-  registry (`datasets_db::open_read_only`).
-- **`catalog::project` takes a `Visibility` and `catalog::build_index` a
-  `cloud_surfaced` flag.** `Visibility::All` and `false` are the old
-  behaviour.
+  the old `false`. `Visibility::Export(&boundary)` is the old `true`; it
+  carries a `blut::export::ExportBoundary` built over the same index
+  (`ExportBoundary::open(&db, &Stores::from_env()?)`), and a view refuses a
+  boundary built over another index.
+- **`LineageDb::trace` and `LineageDb::run_diff` take a `Visibility`.**
+  `trace(hash, Visibility::All)` walks every artifact and no longer refuses a
+  restricted one; `Visibility::Export` ends the chain, silently, at the first
+  artifact the boundary withholds. `run_diff(a, b, Visibility::All)` keeps the
+  old refusals; under `Visibility::Export` both runs must pass the boundary
+  and every refusal reads `unknown run` (recorded in
+  `scripts/semver_exemptions.tsv`).
+- **`catalog::project` and `catalog::build_index` take a `Visibility`.**
+  `Visibility::All` is the old behaviour. Under `Visibility::Export`
+  `build_index` holds only the entries the boundary allows, and `project`
+  refuses a record the boundary withholds instead of marking it `clinical`.
+- **`dataset_sources::upstream_licences` and `model_card_with_licences` take
+  a `Visibility` in place of `exclude_restricted: bool`.**
+- **`ArtifactMetadata` gains `files`**, each file of the artifact by its
+  plain SHA-256 (`FileDigest`), `None` when unknown. Code that builds it uses
+  `ArtifactMetadata::new` or `legacy`, which leave it `None` (recorded in
+  `scripts/semver_exemptions.tsv`).
+- **`dataset_registry::export_withholds` and `LineageDb::shows` are removed**
+  (unreleased): `ExportBoundary::allows` is the one predicate.
 - **`rbac::Action` gains `PlanEdit`** (the 0.5 GUI's editor writes, see
   Added). `Action` is not `#[non_exhaustive]`, so an exhaustive `match` on it
   needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
@@ -257,6 +273,44 @@ depend on this crate.
   is tested with no lineage index at all.
 
 ### Security
+- **One fail-closed export boundary for every surface that leaves the box
+  (`blut::export::ExportBoundary`, docs/EXPORT_BOUNDARY.md).** Restricted
+  data leaked through one export path after another, each fixed on its own.
+  Every export now asks one predicate, `allows`, which asks every authority
+  every time: each run that produced the bytes (artifact rows and edge
+  writers) and its tenant in the lineage index, its job directory's tenant
+  marker and the run ledger, which must agree; the run's argument markers;
+  what the run read (pinned dataset digests, models, other runs, absolute
+  paths and 64-hex arguments, scanned from its job directory) and its edge
+  inputs, so a run that read clinical data is withheld with its outputs; the
+  dataset registry, through a new hash bridge (each artifact's file SHA-256s,
+  recorded in its sidecar and the index); and the model registry. Unknown
+  and withheld read alike on every surface, an error refuses the whole view
+  with one fixed text, and no view counts what it withholds. The CLI
+  (`lineage graph|card|trace`, `dataset catalog search --cloud`, `exp
+  card`) and every web route (lineage graph, card and diff, jobs, status,
+  events, queue, cancel, run, model pointers, experiments, cost) go through
+  it. Leaks this closes: the catalog listed a consumer of an entry's bytes
+  that the registry withholds (an open run's output registered and pinned
+  into a clinical tenant); a produced artifact the registry marks
+  restricted was shown in graph and card exports, since the registry was
+  asked only about bytes no run produced, and lineage and the registry name
+  bytes in different hash domains, so it never matched at all; an open run
+  that read a clinical-only artifact or a restricted registered file was
+  exported with its outputs; `lineage graph` told a withheld full hash from
+  an unknown one; `lineage card` opened the registry read-write; the
+  catalog's `tag:` query matched another record's tags; `exp card` exported
+  a withheld champion's hash, and named every tenant that declares an
+  experiment; web job routes answered `job is not exportable` for a
+  restricted job and `no such job` for a missing one; the web cancel relayed
+  the CLI's output and was authorised against `default`; the web cost view
+  counted the withheld rows; the board relayed the engine's queue error;
+  the web launch did not check its arguments; and a job with a tenant
+  marker the lineage index contradicts was exported. A surface matrix
+  (`crates/blut-web/tests/export_matrix.rs`) runs every export surface
+  against every leak shape in two worlds and requires identical answers
+  with no restricted identifier; a new CLI command, web route or off-box
+  call fails a test until it is classified.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send

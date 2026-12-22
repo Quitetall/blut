@@ -45,6 +45,33 @@ pub(crate) fn emit<T: Serialize>(schema: &str, body: T) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// [`emit`] for an export (docs/EXPORT_BOUNDARY.md §2.7): the output passes
+/// [`crate::export::ExportBoundary::redact_json_text`] before it is printed.
+/// Every export command prints its `--json` through this, never [`emit`].
+pub(crate) fn emit_export<T: Serialize>(
+    boundary: &crate::export::ExportBoundary<'_>,
+    schema: &str,
+    body: T,
+) -> anyhow::Result<()> {
+    let text = pretty(schema, body)?;
+    let text = boundary
+        .redact_json_text(&text)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!("{text}");
+    super::error_report::note_stdout_json();
+    Ok(())
+}
+
+/// [`emit_list`] for an export ([`emit_export`]).
+pub(crate) fn emit_list_export<T: Serialize>(
+    boundary: &crate::export::ExportBoundary<'_>,
+    schema: &str,
+    key: &str,
+    items: T,
+) -> anyhow::Result<()> {
+    emit_export(boundary, schema, keyed(key, items))
+}
+
 /// Pretty-print `value`, a type that carries its own `schema` field, on
 /// stdout, its fields in the type's order. A value without a `blut.` schema
 /// is an error, not output.

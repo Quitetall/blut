@@ -26,13 +26,11 @@ use std::sync::LazyLock;
 
 use crate::pages::{Page, Scripts};
 use crate::{err, exp_render};
-use axum::Json;
 use axum::extract::{Path as AxPath, Query};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use blut::exp::view::{self, Sources, ViewOptions};
 use blut_types::experiment::is_valid_exp_name;
-use serde::Serialize;
 
 /// The 404 of an experiment the web does not show.
 const NO_EXPERIMENT: &str = "no such experiment";
@@ -88,8 +86,9 @@ fn options_of(tenant: Option<&str>) -> Option<ViewOptions> {
     match tenant {
         None => Some(ViewOptions::export()),
         Some(raw) => blut::tenant::Tenant::parse(raw)
-            .filter(|t| !t.is_restricted())
-            .map(|t| ViewOptions::export().for_tenant(t.to_string())),
+            .map(|t| t.to_string())
+            .filter(|t| blut::export::tenant_allowed(t))
+            .map(|t| ViewOptions::export().for_tenant(t)),
     }
 }
 
@@ -113,24 +112,109 @@ fn checked(
     Ok((format, opts))
 }
 
-/// Run `read` over this host's stores on a blocking thread: the views read
-/// the ledger, the host queue, the lineage index and the registry.
-async fn read<T, F>(read: F) -> Result<T, Box<Response>>
-where
-    F: FnOnce(&Sources) -> blut::error::Result<T> + Send + 'static,
-    T: Send + 'static,
-{
-    match tokio::task::spawn_blocking(move || Sources::from_env().and_then(|src| read(&src))).await
-    {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(e)) => Err(Box::new(err(StatusCode::INTERNAL_SERVER_ERROR, e))),
-        Err(e) => Err(Box::new(err(StatusCode::INTERNAL_SERVER_ERROR, e))),
+/// What a view's value loses before it leaves the box, beyond the
+/// boundary's redaction of every identifier it withholds.
+trait Exported {
+    fn export(&mut self, boundary: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()>;
+}
+
+impl Exported for blut_types::experiment::view::ExpList {
+    fn export(&mut self, _: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
+        // No count of what was withheld leaves the box (D7).
+        self.withheld_restricted = 0;
+        Ok(())
     }
 }
 
-/// `value`'s JSON form.
-fn json<T: Serialize>(value: &T) -> Response {
-    ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+impl Exported for blut_types::experiment::view::ExpBoard {
+    fn export(&mut self, _: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
+        // The engine's text names whatever it failed on.
+        if self.queue_error.is_some() {
+            self.queue_error = Some("the host queue could not be read".into());
+        }
+        Ok(())
+    }
+}
+
+impl Exported for blut_types::experiment::view::CurveSet {
+    fn export(&mut self, boundary: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
+        // A curve is the metrics of one job: only a job the boundary allows.
+        let mut kept = Vec::new();
+        for series in self.series.drain(..) {
+            if boundary.allows(blut::export::Subject::Job(&series.job_id))? {
+                kept.push(series);
+            }
+        }
+        self.series = kept;
+        Ok(())
+    }
+}
+
+impl Exported for blut_types::experiment::view::ScorecardDiff {
+    fn export(&mut self, _: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
+        Ok(())
+    }
+}
+
+impl Exported for blut_types::experiment::view::VerdictHistory {
+    fn export(&mut self, _: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
+        Ok(())
+    }
+}
+
+/// Read a view over this host's stores on a blocking thread (the views read
+/// the ledger, the host queue, the lineage index and the registry), pass it
+/// through the export boundary ([`Exported`], then the boundary's redaction
+/// or scrub), and serve it in `format`. `None` from `read` is `absent`'s
+/// 404; a refusal is the one fixed refusal.
+async fn serve<T, F>(
+    format: Format,
+    absent: &'static str,
+    read: F,
+    json_of: fn(&T) -> serde_json::Result<String>,
+    html_of: fn(&T) -> String,
+) -> Response
+where
+    F: FnOnce(&Sources) -> blut::error::Result<Option<T>> + Send + 'static,
+    T: Exported + Send + 'static,
+{
+    let done = tokio::task::spawn_blocking(move || -> blut::error::Result<Option<String>> {
+        let src = Sources::from_env()?;
+        let Some(mut value) = read(&src)? else {
+            return Ok(None);
+        };
+        let stores = blut::export::Stores::from_env()?;
+        crate::with_boundary(&stores, |b| {
+            value.export(b)?;
+            Ok(Some(match format {
+                Format::Json => b.redact_json_text(
+                    &json_of(&value).map_err(|e| blut::error::TrainError::other(e.to_string()))?,
+                )?,
+                Format::Html => b.scrub(&html_of(&value))?,
+            }))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(Some(body))) => match format {
+            Format::Json => json_text(body),
+            Format::Html => fragment(body),
+        },
+        Ok(Ok(None)) => err(StatusCode::NOT_FOUND, absent),
+        _ => crate::refused(),
+    }
+}
+
+/// A JSON body already serialized.
+fn json_text(body: String) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 /// An HTML fragment.
@@ -147,14 +231,6 @@ fn fragment(html: String) -> Response {
         .into_response()
 }
 
-/// `value` as JSON, or as the fragment `html` makes of it.
-fn respond<T: Serialize>(value: &T, format: Format, html: impl FnOnce(&T) -> String) -> Response {
-    match format {
-        Format::Json => json(value),
-        Format::Html => fragment(html(value)),
-    }
-}
-
 /// `GET /api/exp`: every experiment the web shows.
 pub(crate) async fn api_list(Query(q): Query<ViewQuery>) -> Response {
     let (format, opts) = match checked(&[], q.format.as_deref(), q.tenant.as_deref(), NO_EXPERIMENT)
@@ -162,10 +238,14 @@ pub(crate) async fn api_list(Query(q): Query<ViewQuery>) -> Response {
         Ok(checked) => checked,
         Err(response) => return *response,
     };
-    match read(move |src| view::list(src, &opts)).await {
-        Ok(list) => respond(&list, format, exp_render::list_html),
-        Err(response) => *response,
-    }
+    serve(
+        format,
+        NO_EXPERIMENT,
+        move |src| view::list(src, &opts).map(Some),
+        serde_json::to_string,
+        exp_render::list_html,
+    )
+    .await
 }
 
 /// `GET /api/exp/{exp}`: the board (`blut exp board --json`).
@@ -179,11 +259,14 @@ pub(crate) async fn api_board(AxPath(exp): AxPath<String>, Query(q): Query<ViewQ
         Ok(checked) => checked,
         Err(response) => return *response,
     };
-    match read(move |src| view::board(src, &exp, &opts)).await {
-        Ok(Some(board)) => respond(&board, format, exp_render::board_html),
-        Ok(None) => err(StatusCode::NOT_FOUND, NO_EXPERIMENT),
-        Err(response) => *response,
-    }
+    serve(
+        format,
+        NO_EXPERIMENT,
+        move |src| view::board(src, &exp, &opts),
+        serde_json::to_string,
+        exp_render::board_html,
+    )
+    .await
 }
 
 /// `GET /api/exp/{exp}/runs`: the board's arms and their trials.
@@ -197,14 +280,14 @@ pub(crate) async fn api_runs(AxPath(exp): AxPath<String>, Query(q): Query<ViewQu
         Ok(checked) => checked,
         Err(response) => return *response,
     };
-    match read(move |src| view::board(src, &exp, &opts)).await {
-        Ok(Some(board)) => match format {
-            Format::Json => json(&board.arms),
-            Format::Html => fragment(exp_render::runs_html(&board)),
-        },
-        Ok(None) => err(StatusCode::NOT_FOUND, NO_EXPERIMENT),
-        Err(response) => *response,
-    }
+    serve(
+        format,
+        NO_EXPERIMENT,
+        move |src| view::board(src, &exp, &opts),
+        |board| serde_json::to_string(&board.arms),
+        exp_render::runs_html,
+    )
+    .await
 }
 
 /// `GET /api/exp/{exp}/arms/{arm}/curves`: the arm's training curves beside
@@ -230,11 +313,14 @@ pub(crate) async fn api_curves(
         return err(StatusCode::BAD_REQUEST, "invalid metric name");
     }
     let metric = q.metric;
-    match read(move |src| view::curves(src, &exp, &arm, metric.as_deref(), &opts)).await {
-        Ok(Some(curves)) => respond(&curves, format, exp_render::curves_html),
-        Ok(None) => err(StatusCode::NOT_FOUND, NO_ARM),
-        Err(response) => *response,
-    }
+    serve(
+        format,
+        NO_ARM,
+        move |src| view::curves(src, &exp, &arm, metric.as_deref(), &opts),
+        serde_json::to_string,
+        exp_render::curves_html,
+    )
+    .await
 }
 
 /// `GET /api/exp/{exp}/arms/{arm}/scorecard`: the arm's scorecard beside
@@ -252,11 +338,14 @@ pub(crate) async fn api_scorecard(
         Ok(checked) => checked,
         Err(response) => return *response,
     };
-    match read(move |src| view::scorecard_diff(src, &exp, &arm, &opts)).await {
-        Ok(Some(diff)) => respond(&diff, format, exp_render::scorecard_html),
-        Ok(None) => err(StatusCode::NOT_FOUND, NO_ARM),
-        Err(response) => *response,
-    }
+    serve(
+        format,
+        NO_ARM,
+        move |src| view::scorecard_diff(src, &exp, &arm, &opts),
+        serde_json::to_string,
+        exp_render::scorecard_html,
+    )
+    .await
 }
 
 /// `GET /api/exp/{exp}/verdicts`: every verdict and champion move.
@@ -273,11 +362,14 @@ pub(crate) async fn api_verdicts(
         Ok(checked) => checked,
         Err(response) => return *response,
     };
-    match read(move |src| view::verdicts(src, &exp, &opts)).await {
-        Ok(Some(history)) => respond(&history, format, exp_render::verdicts_html),
-        Ok(None) => err(StatusCode::NOT_FOUND, NO_EXPERIMENT),
-        Err(response) => *response,
-    }
+    serve(
+        format,
+        NO_EXPERIMENT,
+        move |src| view::verdicts(src, &exp, &opts),
+        serde_json::to_string,
+        exp_render::verdicts_html,
+    )
+    .await
 }
 
 // ── the page ────────────────────────────────────────────────────────

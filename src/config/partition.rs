@@ -192,36 +192,8 @@ pub fn partition_args_are_restricted(
     args: &serde_json::Value,
     tenant: &crate::tenant::Tenant,
 ) -> bool {
-    if tenant.is_restricted() {
-        return true;
-    }
-    let mut pending = vec![args];
-    while let Some(value) = pending.pop() {
-        match value {
-            serde_json::Value::Object(object) => {
-                for (key, value) in object {
-                    let key = key.to_ascii_lowercase();
-                    if (key == "restricted" && value.as_bool() == Some(true))
-                        || (matches!(
-                            key.as_str(),
-                            "classification" | "data_class" | "security_class" | "access_class"
-                        ) && value.as_str().is_some_and(|class| {
-                            matches!(
-                                class.to_ascii_lowercase().as_str(),
-                                "restricted" | "clinical" | "phi"
-                            )
-                        }))
-                    {
-                        return true;
-                    }
-                    pending.push(value);
-                }
-            }
-            serde_json::Value::Array(values) => pending.extend(values),
-            _ => {}
-        }
-    }
-    false
+    // One marker rule for partition cells and the export boundary.
+    tenant.is_restricted() || crate::export::args_marked(args)
 }
 
 /// Stable identity used by the lineage matrix to decide whether the inputs a

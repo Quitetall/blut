@@ -1274,6 +1274,8 @@ mod launcher_refusal_tests;
 
 mod examples;
 #[cfg(test)]
+mod export_surface_tests;
+#[cfg(test)]
 mod help_golden_tests;
 #[cfg(test)]
 mod help_lint_tests;

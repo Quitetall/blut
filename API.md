@@ -608,6 +608,7 @@ refuses to wire a stage tagged for a different backend.
 | `dataset_registry` | immutable tenant-scoped `dataset://name@version` bindings with live hash verification |
 | `model_registry` | governed `model://name@alias` checkpoint pointers with append-only history |
 | `experiment_registry` | tenant-scoped `run://recipe/run` lineage views and latest-run comparison (`experiment://` still resolves on read) |
+| `export` | the one fail-closed export boundary: `ExportBoundary::allows` judges every hash, job, dataset, model and tenant an export names; the export views (`graph`, `card`, `trace`, `diff`, `catalog`) and `Stores::from_env` (docs/EXPORT_BOUNDARY.md) |
 | `registry_args` | recursive registry-URI resolution before recipe args are typed/deserialized |
 | `sensor`, `sensord`, `trigger`, `schedule`, `policy` | readiness sensors; file/spool/cron event dispatch with durable dedupe + exact admission acknowledgement; systemd schedules; auto-retrain policy |
 | `sla` | max-runtime, deadline, and fail-closed measured artifact-freshness rules; deduplicated `sla.jsonl` breaches |

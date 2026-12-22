@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TrainError};
 
+pub(crate) mod bridge;
 mod diff;
 mod graph;
 mod ingest;
@@ -40,6 +41,7 @@ mod partition;
 mod record;
 mod rows;
 
+pub use bridge::{FileDigestRow, ReadKind, RunRead};
 pub(crate) use diff::*;
 pub use graph::Visibility;
 pub use ingest::*;
@@ -179,6 +181,37 @@ CREATE TABLE IF NOT EXISTS node_stages (
     stage     TEXT NOT NULL,
     PRIMARY KEY (job_id, node_idx)
 );
+-- Additive (the export boundary's hash bridge, docs/EXPORT_BOUNDARY.md), no
+-- version bump: a bump makes every older binary refuse the db. The plain
+-- SHA-256 of each file of an artifact, the domain the dataset registry keys
+-- records by, beside the artifact's content id. A content id is in
+-- `artifact_digests_known` once its file list is known, which may be empty.
+CREATE TABLE IF NOT EXISTS artifact_digests (
+    content_hash TEXT NOT NULL,
+    rel          TEXT NOT NULL,
+    file_sha256  TEXT NOT NULL,
+    PRIMARY KEY (content_hash, rel)
+);
+CREATE INDEX IF NOT EXISTS idx_digests_sha ON artifact_digests(file_sha256);
+CREATE TABLE IF NOT EXISTS artifact_digests_known (
+    content_hash TEXT PRIMARY KEY
+);
+-- What each indexed run read, scanned from its job directory at ingest:
+-- pinned dataset digests, model hashes, run ids, absolute paths and 64-hex
+-- argument leaves. A run with no `run_custody` row was never scanned.
+CREATE TABLE IF NOT EXISTS run_custody (
+    job_id        TEXT PRIMARY KEY,
+    scanned       INTEGER NOT NULL,
+    tenant_marked INTEGER NOT NULL,
+    data_class    TEXT
+);
+CREATE TABLE IF NOT EXISTS run_reads (
+    job_id TEXT NOT NULL,
+    kind   TEXT NOT NULL,
+    value  TEXT NOT NULL,
+    PRIMARY KEY (job_id, kind, value)
+);
+CREATE INDEX IF NOT EXISTS idx_reads_value ON run_reads(kind, value);
 ";
 
 fn table_has_column(conn: &Connection, table: &str, expected: &str) -> Result<bool> {
@@ -371,6 +404,13 @@ impl LineageDb {
         Ok(Self { conn })
     }
 
+    /// An empty index in memory: what an export judges against when this host
+    /// has no lineage index (nothing was produced, so only the registries
+    /// speak).
+    pub fn empty() -> Result<Self> {
+        Self::open_at(":memory:")
+    }
+
     /// Open the index at `path` for reading. `None` when there is no file; it is
     /// never created and never migrated. A newer schema is refused, as by
     /// [`open_at`](Self::open_at), and so is a db that still holds hashes in
@@ -401,6 +441,10 @@ impl LineageDb {
     }
 
     /// A run's provenance row by job id.
+    ///
+    /// Unfiltered, so a local view: export code reaches it only through
+    /// [`crate::export::ExportBoundary`], which judges what it returns
+    /// (docs/EXPORT_BOUNDARY.md).
     pub fn get_run(&self, job_id: &str) -> Result<Option<RunRow>> {
         self.conn
             .query_row(
@@ -416,6 +460,10 @@ impl LineageDb {
 
     /// All recorded runs (newest started first). Used by `blut schedule sla check` (ADR
     /// 0094) to evaluate SLA rules over every run's timing — a pure read.
+    ///
+    /// Unfiltered, so a local view: export code reaches it only through
+    /// [`crate::export::ExportBoundary`], which judges what it returns
+    /// (docs/EXPORT_BOUNDARY.md).
     pub fn all_runs(&self) -> Result<Vec<RunRow>> {
         let mut stmt = self
             .conn
@@ -464,6 +512,10 @@ impl LineageDb {
 
     /// Sorted unique input identities recorded for a run. Each input hash folds
     /// parent and data-source content identity per the lineage-edge contract.
+    ///
+    /// Unfiltered, so a local view: export code reaches it only through
+    /// [`crate::export::ExportBoundary`], which judges what it returns
+    /// (docs/EXPORT_BOUNDARY.md).
     pub fn input_hashes_for_run(&self, job_id: &str) -> Result<Vec<String>> {
         let mut stmt = self
             .conn

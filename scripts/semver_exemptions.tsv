@@ -142,3 +142,11 @@ blut	0.3.0-alpha.1	function_parameter_count_changed	blut::catalog::project now t
 # GUI-DESIGN (the 0.5 GUI, docs/GUI.md): `rbac::Action` gains `PlanEdit`, the
 # editor's workspace writes, audited as `plan_edit`.
 blut	0.3.0-alpha.1	enum_variant_added	variant Action:PlanEdit
+
+# EXPORT-BOUNDARY (one fail-closed export predicate, ExportBoundary): lineage
+# trace and run diff take the boundary; sidecars record file digests
+# (CHANGELOG, Breaking). The method lint's item ends in a comma, like the
+# function lint's above; its counts include `self`.
+blut	0.3.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::trace now takes 3 parameters instead of 2,
+blut	0.3.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::run_diff now takes 4 parameters instead of 3,
+blut	0.3.0-alpha.1	constructible_struct_adds_field	field ArtifactMetadata.files

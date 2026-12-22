@@ -58,8 +58,8 @@ pub mod track;
 pub mod upstream;
 
 pub use artifact::{
-    Artifact, ArtifactContentId, ArtifactMetadata, BranchDecision, ContentHash, InvocationKey,
-    ListOf,
+    Artifact, ArtifactContentId, ArtifactMetadata, BranchDecision, ContentHash, FileDigest,
+    InvocationKey, ListOf,
 };
 pub use artifact_store::{
     ARTIFACT_FORMAT_VERSION, ArtifactManifest, ArtifactRole, ArtifactStoreError, StoredArtifact,

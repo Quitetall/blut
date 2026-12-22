@@ -870,6 +870,10 @@ fn lineage_artifact(sb: &Sandbox, job: &str, hash: &str) {
         produced_unix: Some(10),
     })
     .unwrap();
+    // Scanned at ingest, with a known file list: the export boundary judges
+    // the run clean and the checkpoint exportable.
+    db.record_run_scan(job, true, &[]).unwrap();
+    db.record_artifact_digests(hash, &[]).unwrap();
 }
 
 #[test]
@@ -1211,21 +1215,23 @@ fn the_experiment_section_changes_the_card_hash_and_pointers_do_not() {
     assert_eq!(printed["experiment"]["arm"], json!("conv"));
 }
 
-/// When the export withholds a checkpoint's lineage, its card falls back to
-/// the checkpoint's origin job from the model registry. Nothing checked that
+/// When the index has no card for a checkpoint, its card falls back to the
+/// checkpoint's origin job from the model registry. Nothing checked that
 /// job's run was in the experiment's tenant, so a clinical run's recipe,
 /// config, gate outcome and metrics went into an exported card. The origin
-/// job now counts only when the index holds its run in the experiment's
-/// tenant; otherwise the card leaves out the job and its run. With no index
-/// at all nothing shows the job's tenant, so the card leaves it out too.
+/// job now counts only when the export boundary allows it and the index
+/// holds its run in the experiment's tenant; otherwise the card leaves out
+/// the job and its run. With no index at all nothing shows the job's tenant,
+/// so the card leaves it out too. A checkpoint the boundary withholds has no
+/// exported card at all: its alias reads as pointing at nothing.
 #[test]
 fn a_card_takes_its_origin_job_only_from_the_experiments_tenant() {
     // (the origin job's run tenant, whether it holds the checkpoint's
     // artifact row, whether a lineage index exists, whether the card shows
     // that run)
     for (tenant, artifact, index, shown) in [
-        // A restricted run: the export withholds the checkpoint itself.
-        (Some("clinical/prod"), true, true, false),
+        // (A restricted run that produced the checkpoint withholds the card:
+        // below.)
         (Some("clinical/prod"), false, true, false),
         (Some("research/other"), false, true, false),
         (Some("a/b/c"), false, true, false),
@@ -1263,6 +1269,7 @@ fn a_card_takes_its_origin_job_only_from_the_experiments_tenant() {
                 wall_unix: None,
             }])
             .unwrap();
+            db.record_run_scan("job-conv-s7", true, &[]).unwrap();
         }
         if let (Some(db), true) = (&db, artifact) {
             db.record_artifact(&ArtifactRow {
@@ -1306,6 +1313,43 @@ fn a_card_takes_its_origin_job_only_from_the_experiments_tenant() {
             "{case}"
         );
     }
+
+    // A restricted run produced the checkpoint: no card, and the refusal
+    // reads as for an alias that points at nothing.
+    let sb = Sandbox::new();
+    sb.append(declared(PromotionPolicy::Approve, SUITE));
+    let (a, b) = (h('a'), h('b'));
+    bootstrap_base(&sb, &a);
+    arm(&sb, "conv", false, None);
+    trained(&sb, "conv", 7, 0, &b);
+    let db = LineageDb::open_at(sb.root().join("data").join("lineage.db")).unwrap();
+    db.record_run(&RunRow {
+        job_id: "job-conv-s7".into(),
+        recipe: "secret-recipe".into(),
+        tenant: "clinical/prod".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    db.record_artifact(&ArtifactRow {
+        job_id: "job-conv-s7".into(),
+        stage_idx: 0,
+        stage_name: "train".into(),
+        content_hash: b.clone(),
+        kind: "test.checkpoint".into(),
+        schema_ver: 1,
+        sidecar_path: None,
+        produced_unix: Some(10),
+    })
+    .unwrap();
+    drop(db);
+    let error = champion::card(&sb.src(), None, EXP, "arm.conv")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("points at nothing"), "{error}");
+    assert!(
+        !error.contains("secret") && !error.contains("clinical"),
+        "{error}"
+    );
 }
 
 #[test]

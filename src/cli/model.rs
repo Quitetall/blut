@@ -633,13 +633,16 @@ fn show(
         .map_err(|e| anyhow!("{e}"))?
     {
         Some(db) => {
-            // The card `blut lineage card` exports: the registry judges raw sources.
-            let datasets = crate::datasets_db::open_read_only().map_err(|e| anyhow!("{e}"))?;
-            let withholds =
-                |sha256: &str| crate::dataset_registry::export_withholds(datasets.as_ref(), sha256);
-            db.model_card(hash, crate::lineage_db::Visibility::Export(&withholds))
-                .map_err(|e| anyhow!("{e}"))?
-                .map(|card| card.card_hash)
+            // The hash of the card `blut lineage card` exports: the same
+            // builder, through the same boundary.
+            let mut stores = crate::export::Stores::from_env().map_err(|e| anyhow!("{e}"))?;
+            stores.lineage = lineage_db.to_path_buf();
+            let boundary =
+                crate::export::ExportBoundary::open(&db, &stores).map_err(|e| anyhow!("{e}"))?;
+            match boundary.card(hash).map_err(|e| anyhow!("{e}"))? {
+                crate::export::Found::Shown(card) => Some(card.card.card_hash),
+                _ => None,
+            }
         }
         None => None,
     };

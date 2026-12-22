@@ -118,6 +118,11 @@ impl Sandbox {
             _lock: lock,
         };
         copy_tree(&fixtures().join("jobs"), &sb.root().join("jobs"));
+        // Each job carries its tenant, as every launch writes it: the export
+        // boundary withholds a job no record gives a tenant.
+        for job in [J1, J3, J7] {
+            std::fs::write(sb.root().join("jobs").join(job).join("tenant"), TENANT).unwrap();
+        }
         std::fs::copy(
             fixtures().join("exp-ledger.jsonl"),
             sb.root().join("data").join("exp-ledger.jsonl"),
@@ -163,6 +168,25 @@ impl Sandbox {
             let rows = blut::framework::lineage::fold_metrics_at(&sb.root().join("jobs").join(job))
                 .unwrap();
             lineage.record_metrics(&rows).unwrap();
+        }
+        // The trial jobs whose directories are gone, indexed in the
+        // experiment's tenant: the export boundary names a job only when a
+        // record gives its tenant.
+        for job in [
+            "20261201-100300-000000005",
+            "20261201-100400-000000006",
+            "20261201-101100-000000002",
+            "20261201-101200-000000004",
+        ] {
+            lineage
+                .record_run(&blut::lineage_db::RunRow {
+                    job_id: job.into(),
+                    recipe: "train_digits".into(),
+                    tenant: TENANT.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            lineage.record_run_scan(job, true, &[]).unwrap();
         }
         sb
     }
@@ -338,10 +362,11 @@ async fn the_json_is_the_engine_view_and_its_golden() {
     // The list, the curves, the scorecard diff and the verdicts, which no
     // clock changes: the engine's views as they are.
     let list = get_json("/api/exp").await;
-    assert_eq!(
-        list,
-        serde_json::to_value(view::list(&src, &export).unwrap()).unwrap()
-    );
+    let mut engine_list = view::list(&src, &export).unwrap();
+    assert_eq!(engine_list.withheld_restricted, 2, "ward and odd");
+    // No count of what was withheld leaves the box.
+    engine_list.withheld_restricted = 0;
+    assert_eq!(list, serde_json::to_value(&engine_list).unwrap());
     let names: Vec<&str> = list["experiments"]
         .as_array()
         .unwrap()
@@ -349,7 +374,7 @@ async fn the_json_is_the_engine_view_and_its_golden() {
         .map(|e| e["experiment"].as_str().unwrap())
         .collect();
     assert_eq!(names, [EXP]);
-    assert_eq!(list["withheld_restricted"], 2, "ward and odd");
+    assert_eq!(list["withheld_restricted"], 0, "no count leaves the box");
 
     let curves = get_json("/api/exp/digits/arms/ctrl/curves").await;
     let engine = view::curves(&src, EXP, "ctrl", None, &export)
@@ -541,10 +566,8 @@ async fn the_fragments_show_the_fixture() {
         list.contains("<a data-nav href=\"/exp?e=digits&amp;tenant=default\">digits</a>"),
         "{list}"
     );
-    assert!(
-        list.contains("2 experiments of restricted tenants withheld"),
-        "{list}"
-    );
+    // No count of what is withheld leaves the box.
+    assert!(!list.contains("withheld"), "{list}");
 
     let board = get_ok("/api/exp/digits?format=html").await;
     for needle in [
