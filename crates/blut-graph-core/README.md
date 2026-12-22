@@ -73,10 +73,11 @@ Effects distinguish prepare/commit transactions, idempotent work, and
 explicitly weaker at-most-once or at-least-once execution. Invocation-bound
 idempotency keys and partial failure receipts make retries auditable.
 External invocation values bind canonical named input ports; zero-input source
-nodes cannot receive undeclared data. An invocation value carries only the
-graph's own proof and policy contract, so an invocation-bound port is held to
-the same proof, policy and fidelity predicate as an edge-bound one, with the
-graph contract in the producer's place. Nodes that permit partial output must
+nodes cannot receive undeclared data. An invocation value, like the initial
+value a feedback edge delivers before its delay fills, carries only the graph's
+own proof and policy contract, so such a port is held to the same proof, policy
+and fidelity predicate as an edge-bound one, with the graph contract in the
+producer's place. Nodes that permit partial output must
 declare `ExplicitGaps` and emit structured, domain-checked gap receipts.
 
 For firmware, `AuthorizedPlan::mcu_arena_requirements` validates the supported
@@ -150,9 +151,9 @@ can be verified by someone with no access to its source repository.
 is **breaking** because graphs that compiled under 0.3.0 can now be refused, and
 because the API gains a field and an error variant. The wire does not move:
 BGP3 is unchanged, and `tests/wire_stability.rs` still pins every realm's
-`graph_id`, `plan_id` and bytes. A graph with no invocation inputs and no
-feedback edges, whose 0.3.0 compile stayed inside the search limits, keeps its
-`PlanId`.
+`graph_id`, `plan_id` and bytes. A graph with no invocation inputs, no feedback
+edges and no node that leaves an output unbound beside one bound by an edge,
+whose 0.3.0 compile stayed inside the search limits, keeps its `PlanId`.
 
 - **Invocation-bound ports are checked.** An input port listed in
   `Graph::invocation_inputs` receives a value from outside the graph, which
@@ -161,20 +162,36 @@ feedback edges, whose 0.3.0 compile stayed inside the search limits, keeps its
   predicate an edge's producer is judged by. 0.3.0 checked nothing here. A
   refused graph fails with the new `CompileError::InvocationContractMismatch`;
   add the requirement to the graph's contract if its callers really do
-  establish it. `KernelRegistry::materialize_subgraph` now puts the outer input
-  ports' requirements into the reference graph's contract, so reference graphs
-  of subgraphs with port-level requirements still compile.
+  establish it. A feedback edge whose `DelayInitial` is `Zeroed` or `ContentId`
+  delivers a value no node produced until its delay fills, so its target port
+  is held to the graph's contract the same way (refused as `InvalidFeedback`),
+  as well as to the feedback source's port contract.
+  `KernelRegistry::materialize_subgraph` now puts into the reference graph's
+  contract the proof and policy requirements that every outer input port
+  shares, besides the outer node's own: those held of every value entering the
+  subgraph. A requirement of only some outer ports is not assumed, since a
+  graph has one contract for all of its invocation inputs and one port's
+  guarantee says nothing about its siblings' values; an interface port that
+  requires it makes the reference graph fail with
+  `InvocationContractMismatch`.
 - **The semantic pass is exact for invocation inputs and feedback.** A node
   with an invocation-bound input also meets the graph's contract, where 0.3.0
   took only its edge predecessors and so credited the invocation value with
-  proofs only the edge carried. Feedback edges now carry proofs and fidelity:
+  proofs only the edge carried. A node fed by a feedback edge with an initial
+  value meets the graph's contract too, since that value is none of its
+  producers'. Feedback edges now carry proofs and fidelity:
   a cycle closed by feedback is solved to its fixed point, so a proof
   invalidated round the loop is missing on every trip, and any loss on the loop
   drives its fidelity to zero, the only bound that holds for every invocation.
   Feedback still adds no policy labels, which is the stricter reading. Graphs
   that now fail do so with `ProofMissing` or `FidelityInsufficient`, and a
   passing graph may report fewer `propagated_proofs` or a lower
-  `resulting_fidelity` than before.
+  `resulting_fidelity` than before. `propagated_proofs` now holds of every
+  value the plan returns: a node joins the plan's contract when any of its
+  outputs is unbound by an edge (an `OutputBinding::Terminal`), not only when
+  it has no edge successor. 0.3.0 could report a proof that a returned value
+  never carried, because a later node provided it; such plans now report
+  fewer proofs, and their `PlanId` changes with them.
 - **Search budgets are compile-wide.** `CompileLimits::max_conversion_states`
   is spent across the whole `compile` call, not reset for each candidate
   lowering, and the new `CompileLimits::max_region_states` bounds the semantic

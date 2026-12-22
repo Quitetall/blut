@@ -311,9 +311,14 @@ impl<'a> Compiler<'a> {
             })?;
             let output = find_port(&from.outputs, feedback.from.node, &feedback.from.port)?;
             let input = find_port(&to.inputs, feedback.to.node, &feedback.to.port)?;
+            // Until the delay fills, the port receives the edge's initial
+            // value (zeroed, or a blob named by content id), which no node
+            // produced. Like a value bound at invocation it carries only the
+            // graph's contract, and is judged by the same predicate.
+            let initial_value = !matches!(&feedback.delay.initial, crate::DelayInitial::Absent);
             if feedback.delay.invocations == 0
-                || (matches!(&feedback.delay.initial, crate::DelayInitial::Absent)
-                    && !input.optional)
+                || (!initial_value && !input.optional)
+                || (initial_value && !invocation_contract_satisfies(graph, input))
                 || !port_contract_satisfies(output, input)
                 || output.max_bytes > input.max_bytes
                 || !bound.insert(feedback.to.clone())

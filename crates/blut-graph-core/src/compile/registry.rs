@@ -274,12 +274,16 @@ impl KernelRegistry {
     /// callers compile it normally with fusion enabled or disabled.
     ///
     /// The interface inputs become the reference graph's invocation inputs,
-    /// and its contract is what the outer node's inputs were guaranteed to
-    /// carry: the outer node's own proof and policy requirements, plus each
-    /// outer input port's, which the outer edge (or the outer graph's contract,
-    /// for an invocation-bound port) discharged. A graph has one contract for
-    /// all of its invocation inputs, so one port's requirement is assumed for
-    /// every interface input of the reference graph.
+    /// and its contract is what every one of the outer node's input values
+    /// was guaranteed to carry: the outer node's own proof and policy
+    /// requirements, plus the requirements that every outer input port shares,
+    /// which the outer edge (or the outer graph's contract, for an
+    /// invocation-bound port) discharged. A graph has one contract for all of
+    /// its invocation inputs, so a requirement of only some ports is not
+    /// assumed: it vouches for that port's value, not for its siblings'. An
+    /// interface port that requires more than every outer input port shares is
+    /// therefore refused (`InvocationContractMismatch`) when the reference
+    /// graph is compiled.
     pub fn materialize_subgraph(
         &self,
         instance: &crate::NodeInstance,
@@ -371,12 +375,20 @@ impl KernelRegistry {
             .collect::<Vec<_>>();
         required_capabilities.sort_unstable();
         required_capabilities.dedup();
+        // What every input port requires: the intersection over the ports,
+        // and nothing for a node without inputs.
+        let shared = |requires: fn(&crate::PortDescriptor) -> &Vec<String>| {
+            let mut ports = descriptor.inputs.iter();
+            let mut shared = ports.next().map(requires).cloned().unwrap_or_default();
+            for port in ports {
+                shared.retain(|name| requires(port).contains(name));
+            }
+            shared
+        };
         let mut required_proofs = descriptor.proof.requires.clone();
+        required_proofs.extend(shared(|port| &port.proof.requires));
         let mut policy = descriptor.policy.requires.clone();
-        for port in &descriptor.inputs {
-            required_proofs.extend(port.proof.requires.iter().cloned());
-            policy.extend(port.policy.requires.iter().cloned());
-        }
+        policy.extend(shared(|port| &port.policy.requires));
         required_proofs.sort_unstable();
         required_proofs.dedup();
         policy.sort_unstable();
@@ -410,13 +422,14 @@ impl KernelRegistry {
     /// between two ports. The graph's own contract (its required proofs and
     /// policy) is not in the plan, so two checks the compiler makes against it
     /// rest on the trusted `PlanId` instead, which binds the plan's `GraphId`
-    /// and through it that contract: an invocation-bound input port's
-    /// requirements against the graph contract, and the proof, policy and
+    /// and through it that contract: the requirements of an invocation-bound
+    /// input port, and of a feedback edge's port while the edge delivers its
+    /// initial value, against the graph contract; and the proof, policy and
     /// fidelity propagation over edges, invocation inputs and feedback. Trust a
     /// `PlanId` only from a compiler that makes them; graph-core up to 0.3.0
-    /// did not check invocation-bound ports, joined an invocation-bound node's
-    /// edge inputs without the graph contract, and ignored feedback in the
-    /// semantic pass.
+    /// did not check invocation-bound ports or feedback initial values, joined
+    /// an invocation-bound node's edge inputs without the graph contract, and
+    /// ignored feedback in the semantic pass.
     pub fn decode_authorized_plan(
         &self,
         bytes: &[u8],

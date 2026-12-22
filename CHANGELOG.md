@@ -164,9 +164,14 @@ depend on this crate.
   port bound at invocation was never checked: its proof and policy
   requirements now must be in the graph's contract, judged by the predicate
   edges use, or the compile fails with `CompileError::InvocationContractMismatch`.
+  The same holds for a feedback edge's `Zeroed` or `ContentId` initial value
+  (`InvalidFeedback`), and a subgraph's reference graph now assumes only the
+  requirements every outer input port shares, not their union.
   The semantic pass dropped the graph's contract at a node mixing edge and
-  invocation inputs, and ignored feedback edges, so a proof or fidelity the
-  value had lost could still satisfy a requirement; both are now exact.
+  invocation inputs or fed a feedback initial value, and ignored feedback
+  edges, so a proof or fidelity the value had lost could still satisfy a
+  requirement; both are now exact. A plan's `propagated_proofs` now covers
+  every output it returns, not only those of nodes without an edge successor.
   `max_conversion_states` was reset for every candidate lowering and region
   candidates were held all at once, so a large graph could exhaust memory at
   compile time; both budgets, and the new `max_region_states`, are now spent

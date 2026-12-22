@@ -690,11 +690,11 @@ pub struct Graph {
     #[serde(default)]
     pub invocation_inputs: Vec<PortRef>,
     pub required_capabilities: Vec<Capability>,
-    /// Proofs every value entering the graph, at a source node or an
-    /// invocation input, is taken to carry.
+    /// Proofs every value entering the graph, at a source node, an invocation
+    /// input or a feedback edge's initial value, is taken to carry.
     pub required_proofs: Vec<String>,
-    /// Policy labels every value entering the graph, at a source node or an
-    /// invocation input, is taken to carry.
+    /// Policy labels every value entering the graph, at a source node, an
+    /// invocation input or a feedback edge's initial value, is taken to carry.
     pub policy: Vec<String>,
     pub minimum_fidelity: u16,
     pub session: Option<SessionContract>,
@@ -859,8 +859,13 @@ pub struct CompiledPlan {
     pub feedback: Vec<FeedbackPlan>,
     /// Canonical port table addressed by `InputBinding::Invocation`.
     pub invocation_ports: Vec<PortRef>,
+    /// Proofs every value the plan returns (every `OutputBinding::Terminal`
+    /// output) carries.
     pub propagated_proofs: Vec<String>,
+    /// Policy labels that apply to the values the plan returns: the union
+    /// over its terminal outputs.
     pub propagated_policy: Vec<String>,
+    /// The weakest fidelity among the values the plan returns.
     pub resulting_fidelity: u16,
     /// Peak invocation memory: live buffers, kernel workspaces/scratch, and
     /// invocation-scoped state. Session/durable state and feedback history are

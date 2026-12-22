@@ -107,10 +107,11 @@ pub(crate) fn valid_state_contract(state: &StateContract) -> bool {
 /// labels it holds and the fidelity contract it was produced under.
 ///
 /// An edge-bound port receives its producer's declared contract
-/// ([`ProvidedContract::port`]); an invocation-bound port receives a value from
-/// outside the graph, which carries exactly what the graph's own contract says
-/// ([`ProvidedContract::invocation`]). Both are judged by one predicate,
-/// [`contract_authorizes`], so the two bindings cannot drift apart.
+/// ([`ProvidedContract::port`]); an invocation-bound port, and a feedback
+/// edge's port while the edge still delivers its initial value, receive a value
+/// no node produced, which carries exactly what the graph's own contract says
+/// ([`ProvidedContract::invocation`]). All are judged by one predicate,
+/// [`contract_authorizes`], so the bindings cannot drift apart.
 struct ProvidedContract<'a> {
     proofs: &'a [String],
     policy: &'a [String],
@@ -141,9 +142,9 @@ impl<'a> ProvidedContract<'a> {
         }
     }
 
-    /// The contract of a value bound at invocation: the graph's required
-    /// proofs and policy, which are what every external value is assumed to
-    /// carry, and full fidelity.
+    /// The contract of a value no node produced (bound at invocation, or a
+    /// feedback edge's initial value): the graph's required proofs and policy,
+    /// which are what every such value is assumed to carry, and full fidelity.
     fn invocation(graph: &'a Graph) -> Self {
         Self {
             proofs: &graph.required_proofs,
@@ -176,11 +177,12 @@ fn contract_authorizes(
         && provided.fidelity.minimum_input >= fidelity.minimum_input
 }
 
-/// Whether an invocation-bound input port's requirements are met by the
-/// graph's contract. This is the authorization half of
-/// [`port_contract_satisfies`], with the graph standing in for the producer:
-/// the structural half (type, domain, extent, lease) has no producer to compare
-/// against, because the caller's value is shaped by this port.
+/// Whether an input port's requirements are met by the graph's contract, for a
+/// value no node produced: one bound at invocation, or the initial value a
+/// feedback edge delivers before its delay fills. This is the authorization
+/// half of [`port_contract_satisfies`], with the graph standing in for the
+/// producer: the structural half (type, domain, extent, lease) has no producer
+/// to compare against, because such a value is shaped by this port.
 pub(super) fn invocation_contract_satisfies(graph: &Graph, input: &PortDescriptor) -> bool {
     contract_authorizes(
         &ProvidedContract::invocation(graph),

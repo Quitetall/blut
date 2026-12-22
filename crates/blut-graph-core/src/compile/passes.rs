@@ -105,9 +105,11 @@ struct Sources {
     /// ([`State::meet_feedback`]).
     feedback: BTreeMap<NodeId, Vec<NodeId>>,
     /// Nodes that also receive the graph's own contract (`initial`): those
-    /// with no edge predecessor, which originate values, and those with an
-    /// input bound at invocation, which receive a value from outside the graph
-    /// that carries only what the graph's contract says.
+    /// with no edge predecessor, which originate values; those with an input
+    /// bound at invocation, which receive a value from outside the graph; and
+    /// those fed by a feedback edge with an initial value, which they receive
+    /// until the delay fills. A value no node produced carries only what the
+    /// graph's contract says.
     from_initial: BTreeSet<NodeId>,
 }
 
@@ -127,6 +129,7 @@ pub(super) fn propagate_contracts(
         from_initial: BTreeSet::new(),
     };
     let mut has_successor = BTreeSet::new();
+    let mut connected_outputs = BTreeSet::new();
     for edge in &graph.edges {
         sources
             .edges
@@ -134,6 +137,7 @@ pub(super) fn propagate_contracts(
             .or_default()
             .push(edge.from.node);
         has_successor.insert(edge.from.node);
+        connected_outputs.insert((edge.from.node, edge.from.port.as_str()));
     }
     for edge in &graph.feedback {
         sources
@@ -155,6 +159,13 @@ pub(super) fn propagate_contracts(
         .copied()
         .filter(|id| !sources.edges.contains_key(id))
         .chain(graph.invocation_inputs.iter().map(|port| port.node))
+        .chain(
+            graph
+                .feedback
+                .iter()
+                .filter(|edge| !matches!(edge.delay.initial, crate::DelayInitial::Absent))
+                .map(|edge| edge.to.node),
+        )
         .collect();
 
     // Input and output states of every node. A component of the graph whose
@@ -219,7 +230,17 @@ pub(super) fn propagate_contracts(
             return Err(CompileError::FidelityInsufficient(*id));
         }
     }
-    let mut terminals = order.iter().filter(|id| !has_successor.contains(id));
+    // The plan's contract is what holds of every value it returns: a node's
+    // output not bound by an edge is returned to the caller, whether or not
+    // its other outputs feed further nodes. Nodes with no edge successor are
+    // joined as before, outputs or not.
+    let mut terminals = order.iter().filter(|id| {
+        !has_successor.contains(id)
+            || descriptors[*id]
+                .outputs
+                .iter()
+                .any(|port| !connected_outputs.contains(&(**id, port.name.as_str())))
+    });
     let first = *terminals.next().expect("non-empty graph has a terminal");
     let mut result = outputs[&first].clone();
     for terminal in terminals {
@@ -466,11 +487,12 @@ fn solve_cycle(
 
 #[cfg(test)]
 mod tests {
+    use alloc::collections::BTreeMap;
     use alloc::string::{String, ToString};
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use crate::compile::test_support::fixture;
+    use crate::compile::test_support::{NoTransactions, SemanticKernels, fixture};
     use crate::compile::{CompileError, Compiler, KernelRegistry};
     use crate::model::{Edge, ExecutionRealm, Graph, NodeId, PortDescriptor, PortRef};
 
@@ -631,6 +653,161 @@ mod tests {
         assert_eq!(
             Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
             Err(CompileError::FidelityInsufficient(NodeId(0)))
+        );
+    }
+
+    /// `source -> process -> sink` along edges and `sink.out` fed back into
+    /// `process.history` under `initial`. `source` and `sink` provide "fresh"
+    /// on every value they produce, and `sink.out` adds the label "cleared".
+    fn fresh_loop(initial: crate::DelayInitial) -> (KernelRegistry, Graph) {
+        let (mut registry, mut graph) = fixture(false);
+        feed_back(&mut registry, &mut graph, NodeId(2), NodeId(1), "process");
+        graph.feedback[0].delay.initial = initial;
+        for name in ["source", "sink"] {
+            let produced = descriptor(&mut registry, name);
+            produced.proof.provides.push("fresh".to_string());
+            produced.outputs[0].proof.provides.push("fresh".to_string());
+        }
+        descriptor(&mut registry, "sink").outputs[0]
+            .policy
+            .adds
+            .push("cleared".to_string());
+        (registry, graph)
+    }
+
+    /// The initial values a feedback edge can deliver before its delay fills:
+    /// values no node produced.
+    const PRESET_INITIAL: [crate::DelayInitial; 2] = [
+        crate::DelayInitial::Zeroed,
+        crate::DelayInitial::ContentId([7; 32]),
+    ];
+
+    #[test]
+    fn a_feedback_initial_value_is_authorized_like_an_invocation_input() {
+        type Require = fn(&mut PortDescriptor);
+        type Grant = fn(&mut Graph);
+        let cases: [(Require, Grant); 2] = [
+            (
+                |port| port.proof.requires.push("fresh".to_string()),
+                |graph| graph.required_proofs = strings(&["fresh"]),
+            ),
+            (
+                |port| port.policy.requires.push("cleared".to_string()),
+                |graph| graph.policy = strings(&["cleared"]),
+            ),
+        ];
+        for (require, grant) in cases {
+            for initial in PRESET_INITIAL {
+                let (mut registry, mut graph) = fresh_loop(initial);
+                require(&mut descriptor(&mut registry, "process").inputs[1]);
+                // `sink.out` meets the requirement, but on the first invocation
+                // `history` holds a value `sink` never produced.
+                assert_eq!(
+                    Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
+                    Err(CompileError::InvalidFeedback(
+                        NodeId(1),
+                        "history".to_string()
+                    ))
+                );
+                // Bound at invocation, the same port is refused the same way.
+                let mut invoked = graph.clone();
+                invoked.feedback.clear();
+                invoked.invocation_inputs = vec![PortRef {
+                    node: NodeId(1),
+                    port: "history".to_string(),
+                }];
+                assert_eq!(
+                    Compiler::new(&registry, ExecutionRealm::HostStream).compile(&invoked),
+                    Err(CompileError::InvocationContractMismatch(
+                        NodeId(1),
+                        "history".to_string()
+                    ))
+                );
+                // A graph contract that grants it authorizes both.
+                grant(&mut graph);
+                grant(&mut invoked);
+                for granted in [&graph, &invoked] {
+                    assert!(
+                        Compiler::new(&registry, ExecutionRealm::HostStream)
+                            .compile(granted)
+                            .is_ok()
+                    );
+                }
+            }
+            // With no initial value nothing arrives before the delay fills, so
+            // only `sink.out` reaches `history`.
+            let (mut registry, graph) = fresh_loop(crate::DelayInitial::Absent);
+            require(&mut descriptor(&mut registry, "process").inputs[1]);
+            assert!(
+                Compiler::new(&registry, ExecutionRealm::HostStream)
+                    .compile(&graph)
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn a_feedback_initial_value_carries_only_the_graph_contract() {
+        for initial in PRESET_INITIAL {
+            let (mut registry, mut graph) = fresh_loop(initial);
+            descriptor(&mut registry, "process")
+                .proof
+                .requires
+                .push("fresh".to_string());
+            // `source` and `sink` both produce "fresh" values, but the value
+            // `history` holds on the first invocation is neither.
+            assert_eq!(
+                Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
+                Err(CompileError::ProofMissing(NodeId(1), "fresh".to_string()))
+            );
+            graph.required_proofs = strings(&["fresh"]);
+            assert!(
+                Compiler::new(&registry, ExecutionRealm::HostStream)
+                    .compile(&graph)
+                    .is_ok()
+            );
+        }
+        let (mut registry, graph) = fresh_loop(crate::DelayInitial::Absent);
+        descriptor(&mut registry, "process")
+            .proof
+            .requires
+            .push("fresh".to_string());
+        assert!(
+            Compiler::new(&registry, ExecutionRealm::HostStream)
+                .compile(&graph)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn every_terminal_output_joins_the_propagated_contract() {
+        let (mut registry, graph) = fixture(false);
+        descriptor(&mut registry, "process")
+            .outputs
+            .push(PortDescriptor::opaque("aux", "sample.block", 64));
+        let plan = Compiler::new(&registry, ExecutionRealm::HostStream)
+            .compile(&graph)
+            .unwrap();
+        // `process.aux` is returned to the caller beside `sink.out`, and it
+        // never passed through `sink`.
+        let step = plan
+            .nodes
+            .iter()
+            .find(|step| step.semantic_nodes.last() == Some(&NodeId(1)))
+            .unwrap();
+        let aux = step.output_ports.iter().position(|port| port == "aux");
+        assert_eq!(
+            aux.map(|index| step.output_bindings[index]),
+            Some(crate::OutputBinding::Terminal)
+        );
+        let result = crate::PlanExecutor::new(&mut SemanticKernels, &mut NoTransactions)
+            .execute(&plan, [4; 32], BTreeMap::new())
+            .unwrap();
+        assert!(result.terminal_values.contains_key(&NodeId(1)));
+        assert!(result.terminal_values.contains_key(&NodeId(2)));
+        assert_eq!(
+            plan.propagated_proofs,
+            strings(&["process.verified", "source.verified"])
         );
     }
 
