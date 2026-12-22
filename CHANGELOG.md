@@ -248,6 +248,13 @@ depend on this crate.
   unreachable server 75 (try again later) and a timeout 1. The table is public
   as `blut::cli::EXIT_*` and `blut::cli::EXIT_TABLE`, and the sidecar takes
   its codes from there.
+- **Tests now hold the export boundary where the commands choose it.**
+  `blut lineage trace`, `graph` and `card` with a hash prefix and
+  `blut dataset catalog search --cloud` run against an index holding
+  restricted artifacts (a command that chose `Visibility::All`, or a local
+  catalog, passed every test before); the cloud catalog is tested with a
+  judgement that fails and with every producer exportable; and `blut exp card`
+  is tested with no lineage index at all.
 
 ### Security
 - **The plan editor accepts its loopback host names only from this machine
@@ -274,6 +281,14 @@ depend on this crate.
   no other ticking BLUT holds; `blut queue tick` runs for them while
   `[presence]` is off; and `blut host show` lists every BLUT drop-in this
   state directory does not hold (`others`).
+- **`blut dataset catalog search --cloud` no longer lists an entry whose
+  bytes a lineage export withholds.** It left out an entry only when that
+  record's own metadata was restricted, and listed the name, hash and schema
+  of bytes pinned into a restricted tenant (how `dataset ingest`ed data
+  becomes clinical), held by another, restricted record, or produced by a
+  restricted run, all of which `blut lineage graph` withholds. Such an entry
+  is now `clinical` in a cloud view and left out, with no producing stage or
+  consumers; a registry or index that cannot judge the bytes withholds them.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 

@@ -1216,29 +1216,35 @@ fn the_experiment_section_changes_the_card_hash_and_pointers_do_not() {
 /// job's run was in the experiment's tenant, so a clinical run's recipe,
 /// config, gate outcome and metrics went into an exported card. The origin
 /// job now counts only when the index holds its run in the experiment's
-/// tenant; otherwise the card leaves out the job and its run.
+/// tenant; otherwise the card leaves out the job and its run. With no index
+/// at all nothing shows the job's tenant, so the card leaves it out too.
 #[test]
 fn a_card_takes_its_origin_job_only_from_the_experiments_tenant() {
     // (the origin job's run tenant, whether it holds the checkpoint's
-    // artifact row, whether the card shows that run)
-    for (tenant, artifact, shown) in [
+    // artifact row, whether a lineage index exists, whether the card shows
+    // that run)
+    for (tenant, artifact, index, shown) in [
         // A restricted run: the export withholds the checkpoint itself.
-        (Some("clinical/prod"), true, false),
-        (Some("clinical/prod"), false, false),
-        (Some("research/other"), false, false),
-        (Some("a/b/c"), false, false),
-        (None, false, false),
-        (Some(T), false, true),
+        (Some("clinical/prod"), true, true, false),
+        (Some("clinical/prod"), false, true, false),
+        (Some("research/other"), false, true, false),
+        (Some("a/b/c"), false, true, false),
+        // An index without the job's run.
+        (None, false, true, false),
+        // No index at all.
+        (None, false, false, false),
+        (Some(T), false, true, true),
     ] {
-        let case = format!("{tenant:?} artifact={artifact}");
+        let case = format!("{tenant:?} artifact={artifact} index={index}");
         let sb = Sandbox::new();
         sb.append(declared(PromotionPolicy::Approve, SUITE));
         let (a, b) = (h('a'), h('b'));
         bootstrap_base(&sb, &a);
         arm(&sb, "conv", false, None);
         trained(&sb, "conv", 7, 0, &b); // origin job `job-conv-s7`
-        let db = LineageDb::open_at(sb.root().join("data").join("lineage.db")).unwrap();
-        if let Some(tenant) = tenant {
+        let lineage_db = sb.root().join("data").join("lineage.db");
+        let db = index.then(|| LineageDb::open_at(&lineage_db).unwrap());
+        if let (Some(db), Some(tenant)) = (&db, tenant) {
             db.record_run(&RunRow {
                 job_id: "job-conv-s7".into(),
                 recipe: "secret-recipe".into(),
@@ -1258,7 +1264,7 @@ fn a_card_takes_its_origin_job_only_from_the_experiments_tenant() {
             }])
             .unwrap();
         }
-        if artifact {
+        if let (Some(db), true) = (&db, artifact) {
             db.record_artifact(&ArtifactRow {
                 job_id: "job-conv-s7".into(),
                 stage_idx: 0,
@@ -1272,6 +1278,7 @@ fn a_card_takes_its_origin_job_only_from_the_experiments_tenant() {
             .unwrap();
         }
         drop(db);
+        assert_eq!(lineage_db.exists(), index, "{case}");
 
         let card = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
         assert!(card.verify(), "{case}");
