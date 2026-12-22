@@ -1,0 +1,109 @@
+{
+  "name": "branches",
+  "nodes": [
+    {
+      "stage": "demo.load",
+      "args": {
+        "path": "data/x"
+      }
+    },
+    {
+      "stage": "demo.decide",
+      "args": {}
+    },
+    {
+      "stage": "demo.train",
+      "args": {
+        "epochs": 3
+      }
+    },
+    {
+      "stage": "demo.skip",
+      "args": null
+    },
+    {
+      "stage": "demo.merge",
+      "args": null
+    }
+  ],
+  "edges": [
+    [
+      0,
+      1
+    ],
+    [
+      0,
+      2
+    ],
+    [
+      0,
+      3
+    ],
+    [
+      2,
+      4
+    ],
+    [
+      3,
+      4
+    ]
+  ],
+  "expansions": [
+    {
+      "parent": 0,
+      "template": {
+        "name": "per-shard",
+        "nodes": [
+          {
+            "stage": "demo.score",
+            "args": {
+              "k": 5
+            }
+          }
+        ],
+        "edges": [],
+        "expansions": [],
+        "version": 1
+      },
+      "label": "fan"
+    },
+    {
+      "parent": 4,
+      "template": {
+        "name": "per-row",
+        "nodes": [
+          {
+            "stage": "demo.a",
+            "args": null
+          },
+          {
+            "stage": "demo.b",
+            "args": null
+          }
+        ],
+        "edges": [
+          [
+            0,
+            1
+          ]
+        ],
+        "expansions": [],
+        "version": 1
+      },
+      "label": null
+    }
+  ],
+  "condition_gates": [
+    {
+      "condition": 1,
+      "target": 2,
+      "when": true
+    },
+    {
+      "condition": 1,
+      "target": 3,
+      "when": false
+    }
+  ],
+  "version": 1
+}

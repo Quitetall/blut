@@ -19,9 +19,10 @@ use serde::{Deserialize, Serialize};
 /// Its arguments are [`ComfyPromptArgs`].
 pub const COMFY_STAGE: &str = "comfy.prompt";
 
-/// The largest file the editor reads or writes. A request body is capped at
-/// the same size (axum's default limit), so a file the editor opened can
-/// always be saved again.
+/// The largest file the editor reads or writes. The editor's routes read a
+/// request body of up to twice this plus 64 KiB, because a file sent back as
+/// a JSON string grows by at most twice its length; so a file the editor
+/// opened can always be saved again.
 pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 /// A file's version as the editor saw it: the path it was named by, and the

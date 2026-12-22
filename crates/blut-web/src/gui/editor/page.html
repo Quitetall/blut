@@ -8,44 +8,990 @@
 /*blut:nav-css*/
 body { font-family: monospace; background: #101418; color: #cfd8dc; margin: 0; }
 .page { padding: 1em 1.5em; }
-h1 { font-size: 1.2em; margin: 0 0 0.6em; }
-#error { color: #ef9a9a; min-height: 1.2em; }
-#status { color: #90a4ae; }
+header { display: flex; gap: 1em; align-items: baseline; flex-wrap: wrap; }
+h1 { font-size: 1.2em; margin: 0; }
+h2 { font-size: 1em; margin: 1em 0 0.4em; color: #90a4ae; font-weight: normal; }
+a { color: #4fc3f7; }
+button, select, input, textarea { background: #1b2228; color: #cfd8dc; border: 1px solid #37474f; font: inherit; padding: 0.2em 0.5em; }
+button { cursor: pointer; }
+button:hover:enabled, button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { border-color: #4fc3f7; outline: none; }
+button:disabled { color: #546e7a; cursor: default; }
+button[aria-pressed="true"] { border-color: #80cbc4; color: #80cbc4; }
+#error { color: #ef9a9a; min-height: 1.2em; white-space: pre-line; }
+.note, .empty { color: #90a4ae; }
+.ok { color: #81c784; }
+.bad { color: #ef9a9a; }
+.banner { color: #ffb74d; border: 1px solid #ffb74d; padding: 0.4em 0.8em; margin: 0.5em 0; }
+.columns { display: grid; grid-template-columns: 17em minmax(0, 1fr); gap: 1.5em; }
+#files { list-style: none; padding: 0; margin: 0.4em 0; max-height: 60vh; overflow: auto; }
+#files button { border: none; background: none; color: #4fc3f7; padding: 0.1em 0; text-align: left; word-break: break-all; }
+#files button.current { color: #80cbc4; font-weight: bold; }
+.bar { display: flex; gap: 0.6em; align-items: center; flex-wrap: wrap; margin: 0.4em 0; }
+.sep { color: #37474f; }
+.work { display: grid; grid-template-columns: minmax(0, 1fr) 24em; gap: 1em; align-items: start; }
+#graph-box { overflow: auto; border: 1px solid #263238; max-height: 70vh; background: #0d1117; }
+svg text { fill: #cfd8dc; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+svg .node { cursor: pointer; }
+svg .node rect { fill: #1b2228; stroke: #4fc3f7; }
+svg .node rect.stack { fill: #141a1f; stroke: #37474f; }
+svg .node.selected rect.box { stroke: #80cbc4; stroke-width: 2.5; }
+svg .node:focus { outline: none; }
+svg .node:focus rect.box { stroke: #ffb74d; stroke-width: 2.5; }
+svg .node text.args { fill: #90a4ae; }
+svg .node text.badges { fill: #ffb74d; }
+svg path.edge { stroke: #607d8b; fill: none; stroke-width: 1.5; }
+svg path.gate { stroke: #ffb74d; fill: none; stroke-width: 1.5; stroke-dasharray: 5 4; }
+svg text.edge-label { fill: #90a4ae; font-size: 11px; }
+svg text.gate-label { fill: #ffb74d; font-size: 11px; }
+svg marker path { fill: #607d8b; }
+svg marker.gate path { fill: #ffb74d; }
+#panel { position: sticky; top: 0.5em; }
+#panel label { display: block; margin: 0.5em 0 0.1em; color: #90a4ae; }
+#panel label.inline { display: flex; gap: 0.4em; align-items: center; }
+#panel input[type="text"], #panel input[type="number"], #panel textarea, #panel select { width: 100%; box-sizing: border-box; }
+#panel textarea { min-height: 2.6em; }
+#node-args { min-height: 9em; }
+table { border-collapse: collapse; margin: 0.3em 0 1em; }
+th, td { text-align: left; padding: 0.15em 0.9em 0.15em 0; vertical-align: top; }
+thead th { color: #90a4ae; font-weight: normal; border-bottom: 1px solid #37474f; }
+td.args { max-width: 34em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+td.actions { white-space: nowrap; }
+td.actions button { padding: 0 0.4em; }
+#raw { width: 100%; box-sizing: border-box; min-height: 60vh; white-space: pre; tab-size: 2; }
+#diagnostics { padding-left: 1.2em; }
+#diagnostics li.error { color: #ef9a9a; }
+#diagnostics li.warning { color: #ffb74d; }
+pre { white-space: pre-wrap; word-break: break-word; background: #0d1117; border: 1px solid #263238; padding: 0.5em; max-height: 30em; overflow: auto; }
 </style>
 </head>
 <body>
 <!--blut:nav-->
 <div class="page">
-<h1>plan editor</h1>
-<p id="status">checking the editor...</p>
-<p id="error"></p>
+<header>
+  <h1>plan editor</h1>
+  <span id="session" class="note">checking the editor...</span>
+</header>
+<p id="error" role="alert"></p>
+<div class="columns">
+<aside>
+  <h2>workspace</h2>
+  <div class="bar">
+    <input id="filter" type="search" placeholder="filter files" aria-label="filter files">
+    <button id="refresh" type="button">refresh</button>
+  </div>
+  <ul id="files" aria-label="workspace files"></ul>
+  <p id="files-note" class="note"></p>
+  <h2>new plan</h2>
+  <div class="bar">
+    <input id="new-path" type="text" placeholder="dir/name.json" aria-label="path of the new plan">
+    <button id="new" type="button">new</button>
+  </div>
+</aside>
+<main>
+  <div class="bar">
+    <strong id="path">no file open</strong>
+    <span id="version" class="note"></span>
+    <span id="kind" class="note"></span>
+    <span id="dirty"></span>
+  </div>
+  <div class="bar" role="toolbar" aria-label="editor actions">
+    <button id="view-graph" type="button" aria-pressed="true">graph</button>
+    <button id="view-raw" type="button" aria-pressed="false">raw JSON</button>
+    <span class="sep">|</span>
+    <button id="check" type="button">check</button>
+    <button id="save" type="button">save</button>
+    <input id="save-as-path" type="text" placeholder="dir/name.json" aria-label="save as path">
+    <button id="save-as" type="button">save as</button>
+    <span class="sep">|</span>
+    <button id="run" type="button">run</button>
+    <label><input id="dry-run" type="checkbox"> dry run</label>
+    <span class="sep">|</span>
+    <button id="star" type="button">evaluate .star</button>
+    <button id="import" type="button">import ComfyUI</button>
+    <button id="export" type="button">export to ComfyUI</button>
+  </div>
+  <p id="saved-note" class="note"></p>
+  <p id="banner" class="banner" hidden></p>
+  <section id="graph-view">
+    <div class="work">
+      <div>
+        <div id="graph-box"><svg id="graph" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="the plan's graph; the tables below list the same nodes and edges"></svg></div>
+        <p id="graph-note" class="note"></p>
+        <h2>plan</h2>
+        <div class="bar">
+          <label for="plan-name">name</label>
+          <input id="plan-name" type="text" spellcheck="false">
+          <button id="rename" type="button">rename</button>
+        </div>
+        <h2>nodes</h2>
+        <table id="nodes"><thead><tr><th>#</th><th>stage</th><th>args</th><th>knobs</th><th></th></tr></thead><tbody></tbody></table>
+        <h2>edges <span class="note">(their order is the order a merge node takes its inputs in)</span></h2>
+        <table id="edges"><thead><tr><th>#</th><th>from</th><th>to</th><th></th></tr></thead><tbody></tbody></table>
+        <div class="bar">
+          <label for="edge-from">from</label><select id="edge-from"></select>
+          <label for="edge-to">to</label><select id="edge-to"></select>
+          <button id="edge-add" type="button">add edge</button>
+        </div>
+        <h2>condition gates <span class="note">(edited in the raw view)</span></h2>
+        <table id="gates"><thead><tr><th>#</th><th>condition</th><th>target</th><th>runs when</th></tr></thead><tbody></tbody></table>
+        <h2>expansions <span class="note">(edited in the raw view)</span></h2>
+        <table id="expansions"><thead><tr><th>#</th><th>over node</th><th>label</th><th>template</th></tr></thead><tbody></tbody></table>
+      </div>
+      <div id="panel" role="group" aria-labelledby="panel-title">
+        <h2 id="panel-title">new node</h2>
+        <label for="node-stage">stage</label>
+        <input id="node-stage" type="text" list="stages" autocomplete="off" spellcheck="false">
+        <datalist id="stages"></datalist>
+        <span id="stage-kinds" class="note"></span>
+        <label for="node-args">args (JSON)</label>
+        <textarea id="node-args" spellcheck="false"></textarea>
+        <label for="node-retry">retry (JSON; empty: the stage's own)</label>
+        <textarea id="node-retry" spellcheck="false"></textarea>
+        <label for="node-timeout">timeout (JSON; empty: the stage's own)</label>
+        <textarea id="node-timeout" spellcheck="false"></textarea>
+        <label for="node-priority">priority (a whole number; empty: neutral)</label>
+        <input id="node-priority" type="number" step="1">
+        <label class="inline"><input id="node-pure" type="checkbox"> pure (may run speculatively)</label>
+        <label for="node-needs">needs (JSON; empty: none)</label>
+        <textarea id="node-needs" spellcheck="false"></textarea>
+        <label for="node-launch">launch (local, ssh:h1,h2, p2p or auto; empty: unset)</label>
+        <input id="node-launch" type="text" spellcheck="false">
+        <label for="node-cache">cache</label>
+        <select id="node-cache"><option value="">unset</option><option value="auto">auto</option><option value="never">never</option></select>
+        <div class="bar">
+          <button id="node-set" type="button">apply to node</button>
+          <button id="node-add" type="button">add as a new node</button>
+          <button id="node-clear" type="button">clear</button>
+        </div>
+      </div>
+    </div>
+  </section>
+  <section id="raw-view" hidden>
+    <textarea id="raw" spellcheck="false" aria-label="the file's text"></textarea>
+  </section>
+  <h2>diagnostics</h2>
+  <ul id="diagnostics"></ul>
+  <h2>check</h2>
+  <div id="check-out" class="note">not checked</div>
+  <h2>run</h2>
+  <div id="run-out" class="note">not run</div>
+  <section id="export-box" hidden>
+    <h2>ComfyUI prompt</h2>
+    <pre id="export-text"></pre>
+    <div class="bar">
+      <input id="export-path" type="text" placeholder="dir/name.json" aria-label="path to save the prompt as">
+      <button id="export-save" type="button">save the prompt as</button>
+    </div>
+  </section>
+</main>
+</div>
 </div>
 <script>
 "use strict";
 //blut:token-js
-// The editor's seam page (docs/GUI.md): it only asks the server who the
-// token is. Package gui-editor replaces it with the editor.
-const status = document.getElementById("status");
-const error = document.getElementById("error");
-async function session() {
+// The plan editor (docs/GUI.md §3). The page holds no data until it asks:
+// every read and write is a token-gated /api call. Every string a file or
+// the server supplies goes onto the page as text (textContent, or an SVG
+// attribute the page names itself), never parsed as markup.
+//
+// The buffer (`st.text`) is the bytes Save writes: what was typed in the
+// raw view, or the server's canonical text after a graph edit. A node's
+// args travel as the exact JSON text the server gave or the user typed,
+// never through JSON.parse and back, which would round a large integer.
+const SVG = "http://www.w3.org/2000/svg";
+const KNOBS = ["retry", "timeout", "priority", "pure", "needs", "launch", "cache"];
+const DRAW_LIMIT = 300;
+const COL = 272, ROW = 92, BOX_W = 196, BOX_H = 64, PAD = 24;
+
+const $ = (id) => document.getElementById(id);
+
+const st = {
+  file: null,          // {path, sha256 (null: not saved yet), writable, kind}
+  saved: null,         // the text of the file's version, or null
+  text: "",            // the buffer
+  canonical: true,     // whether the buffer is its plan's canonical text
+  plan: null,          // {spec, layout, node_args} of the buffer, when it parses
+  diagnostics: [],
+  notes: [],
+  view: "graph",
+  selected: null,      // the node the panel edits
+  stages: new Map(),   // catalog stage name -> its manifest entry
+  reformatAccepted: false,
+  parseTimer: null,
+  parseGen: 0,
+  runTimer: null,
+  rawShown: null,      // the text last put into the raw view
+  exported: null,
+};
+
+// ── small helpers ─────────────────────────────────────────────────────
+
+function el(tag, attrs, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v; else e.setAttribute(k, v);
+  }
+  for (const c of children) e.append(c instanceof Node ? c : String(c));
+  return e;
+}
+
+function svgEl(tag, attrs, text) {
+  const e = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, String(v));
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function button(label, onClick, disabled) {
+  const b = el("button", { type: "button" }, label);
+  b.disabled = !!disabled;
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+function clip(text, n) {
+  return text.length > n ? text.slice(0, n - 1) + "…" : text;
+}
+
+// Pretty JSON from serde, on one line (it puts newlines only between tokens).
+function oneLine(text) {
+  return text.replace(/\n\s*/g, "");
+}
+
+function showError(text) {
+  $("error").textContent = text || "";
+}
+
+async function api(method, path, body) {
   const headers = {};
   if (token.value) headers["Authorization"] = "Bearer " + token.value;
+  const init = { method: method, headers: headers, cache: "no-store" };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = typeof body === "string" ? body : JSON.stringify(body);
+  }
+  let res;
   try {
-    const res = await fetch("/api/gui/session", { headers: headers, cache: "no-store" });
-    const body = await res.json();
-    if (res.ok) {
-      status.textContent = "editor on: workspace " + body.workspace + ", acting as " + body.principal;
-      error.textContent = "";
-    } else {
-      status.textContent = "";
-      error.textContent = "HTTP " + res.status + " " + (body.error || "");
-    }
+    res = await fetch(path, init);
   } catch (e) {
-    error.textContent = String(e);
+    return { ok: false, status: 0, data: { error: String(e) } };
+  }
+  let data = null;
+  try { data = await res.json(); } catch (_) { data = null; }
+  return { ok: res.ok, status: res.status, data: data };
+}
+
+function failure(r, what) {
+  const msg = r.data && r.data.error ? r.data.error : "no message";
+  return what + ": " + (r.status ? "HTTP " + r.status + " " : "") + msg;
+}
+
+function dirty() {
+  return !!st.file && st.text !== st.saved;
+}
+
+function nodeName(i) {
+  const n = st.plan && st.plan.spec.nodes[i];
+  return "#" + i + (n ? " " + n.stage : " (no such node)");
+}
+
+// ── session, files, catalog ───────────────────────────────────────────
+
+async function session() {
+  const r = await api("GET", "/api/gui/session");
+  if (!r.ok) {
+    $("session").textContent = "";
+    showError(failure(r, "the editor"));
+    return;
+  }
+  showError("");
+  $("session").textContent = "workspace " + r.data.workspace + ", acting as " +
+    r.data.principal + " (" + r.data.role + ")";
+  await Promise.all([listFiles(), loadCatalog()]);
+}
+
+let files = [];
+
+async function listFiles() {
+  const r = await api("GET", "/api/plan/files");
+  if (!r.ok) {
+    showError(failure(r, "listing the workspace"));
+    return;
+  }
+  files = r.data.files;
+  $("files-note").textContent = files.length + " file" + (files.length === 1 ? "" : "s") +
+    (r.data.truncated ? "; the listing stopped at its limit" : "");
+  drawFiles();
+}
+
+function drawFiles() {
+  const q = $("filter").value.trim().toLowerCase();
+  const items = files
+    .filter((f) => !q || f.path.toLowerCase().includes(q))
+    .map((f) => {
+      const b = button(f.path, () => openFile(f.path));
+      b.title = f.bytes + " bytes";
+      if (st.file && st.file.path === f.path) b.className = "current";
+      return el("li", {}, b);
+    });
+  $("files").replaceChildren(...items);
+}
+
+async function loadCatalog() {
+  const r = await api("GET", "/api/plan/catalog");
+  st.stages = new Map();
+  if (r.ok) {
+    for (const s of r.data.stages || []) st.stages.set(s.name, s);
+  } else {
+    $("stage-kinds").textContent = failure(r, "the stage catalog");
+  }
+  const names = [...st.stages.keys()].sort();
+  $("stages").replaceChildren(...names.map((name) => el("option", { value: name })));
+  if (r.ok) showStageKinds();
+}
+
+function showStageKinds() {
+  if (!st.stages.size) return;
+  const name = $("node-stage").value.trim();
+  const s = st.stages.get(name);
+  $("stage-kinds").textContent = !name ? "" : s
+    ? s.input_kind + " → " + s.output_kind + (s.element_kind ? " (a list of " + s.element_kind + ")" : "")
+    : "not a stage of the catalog";
+}
+
+// ── opening and parsing ───────────────────────────────────────────────
+
+function discardOk() {
+  return !dirty() || confirm("Discard the unsaved changes to " + st.file.path + "?");
+}
+
+async function openFile(path) {
+  if (!discardOk()) return;
+  const r = await api("GET", "/api/plan/file?path=" + encodeURIComponent(path));
+  if (!r.ok) {
+    showError(failure(r, "opening " + path));
+    return;
+  }
+  showError("");
+  const o = r.data;
+  st.file = { path: o.version.path, sha256: o.version.sha256, writable: o.writable, kind: o.kind };
+  st.saved = o.text;
+  st.text = o.text;
+  st.canonical = o.canonical !== false;
+  st.plan = o.plan || null;
+  st.diagnostics = o.diagnostics || [];
+  st.notes = [];
+  st.reformatAccepted = false;
+  $("save-as-path").value = o.version.path;
+  $("saved-note").textContent = "";
+  $("check-out").textContent = "not checked";
+  selectNode(null);
+  setView(st.plan ? st.view : "raw");
+  draw();
+}
+
+// A buffer that is not a file yet (a new plan, an evaluated script, an
+// imported workflow): Save creates `path`.
+function loadNewBuffer(path, text, notes) {
+  st.file = { path: path, sha256: null, writable: true, kind: "plan_spec" };
+  st.saved = null;
+  st.text = text;
+  st.canonical = true;
+  st.plan = null;
+  st.diagnostics = [];
+  st.notes = notes || [];
+  st.reformatAccepted = true; // nothing on disk to reformat
+  $("save-as-path").value = path;
+  $("saved-note").textContent = "not saved yet: save writes " + path;
+  $("check-out").textContent = "not checked";
+  selectNode(null);
+  parseBuffer().then(() => setView("graph"));
+}
+
+// The structural check: parse and lay out the buffer, keeping its bytes.
+async function parseBuffer() {
+  const mine = ++st.parseGen;
+  const r = await api("POST", "/api/plan/apply", { text: st.text, ops: [] });
+  if (mine !== st.parseGen) return;
+  if (r.ok) {
+    st.plan = r.data.plan;
+    st.canonical = r.data.canonical;
+    st.diagnostics = r.data.diagnostics;
+  } else if (r.status === 422) {
+    st.plan = null;
+    st.diagnostics = (r.data && r.data.diagnostics) ||
+      [{ severity: "error", message: r.data ? r.data.error : "not a plan" }];
+  } else {
+    showError(failure(r, "reading the buffer"));
+    return;
+  }
+  draw();
+}
+
+function scheduleParse() {
+  clearTimeout(st.parseTimer);
+  st.parseTimer = setTimeout(parseBuffer, 300);
+}
+
+// ── graph edits ───────────────────────────────────────────────────────
+
+// Apply edits, given as JSON texts, to the buffer. The buffer becomes the
+// edited plan's canonical text.
+async function edit(opTexts) {
+  if (!st.file || !st.file.writable || !st.plan) return;
+  if (!st.canonical && !st.reformatAccepted) {
+    const ok = confirm("This file is not laid out the way the editor writes plans. " +
+      "After a graph edit, Save rewrites the whole file as pretty JSON in field order: " +
+      "its whitespace and key order are not kept. Edit it in the raw view to keep them. Continue?");
+    if (!ok) return;
+    st.reformatAccepted = true;
+  }
+  const body = '{"text":' + JSON.stringify(st.text) + ',"ops":[' + opTexts.join(",") + "]}";
+  const r = await api("POST", "/api/plan/apply", body);
+  if (!r.ok) {
+    showError(failure(r, "the edit"));
+    if (r.data && r.data.diagnostics) {
+      st.diagnostics = r.data.diagnostics;
+      st.notes = [];
+      drawDiagnostics();
+    }
+    return;
+  }
+  showError("");
+  st.parseGen++;
+  st.text = r.data.text;
+  st.canonical = true;
+  st.plan = r.data.plan;
+  st.diagnostics = r.data.diagnostics;
+  st.notes = r.data.notes;
+  draw();
+}
+
+const op = (o) => JSON.stringify(o);
+
+// A JSON value typed in a panel field, checked and kept as its text.
+function jsonField(id, name) {
+  const text = $(id).value.trim();
+  if (!text) return null;
+  try {
+    JSON.parse(text);
+  } catch (e) {
+    throw new Error(name + " is not JSON: " + e.message);
+  }
+  return text;
+}
+
+// The panel's node as JSON text (see jsonField for why it is text).
+function panelNode() {
+  const stage = $("node-stage").value.trim();
+  if (!stage) throw new Error("name the node's stage");
+  const parts = ['"stage":' + JSON.stringify(stage)];
+  const args = jsonField("node-args", "args");
+  parts.push('"args":' + (args === null ? "null" : args));
+  for (const k of ["retry", "timeout", "needs"]) {
+    const v = jsonField("node-" + k, k);
+    if (v !== null && v !== "null") parts.push(JSON.stringify(k) + ":" + v);
+  }
+  const p = $("node-priority").value.trim();
+  if (p) {
+    const n = Number(p);
+    if (!Number.isInteger(n)) throw new Error("priority must be a whole number");
+    parts.push('"priority":' + n);
+  }
+  if ($("node-pure").checked) parts.push('"pure":true');
+  const launch = $("node-launch").value.trim();
+  if (launch) parts.push('"launch":' + JSON.stringify(launch));
+  const cache = $("node-cache").value;
+  if (cache) parts.push('"cache":' + JSON.stringify(cache));
+  return "{" + parts.join(",") + "}";
+}
+
+function fromPanel(make) {
+  let node;
+  try {
+    node = panelNode();
+  } catch (e) {
+    showError(e.message);
+    return;
+  }
+  edit([make(node)]);
+}
+
+function selectNode(i) {
+  const n = i === null || !st.plan ? null : st.plan.spec.nodes[i];
+  st.selected = n ? i : null;
+  $("panel-title").textContent = n ? "node " + i : "new node";
+  $("node-stage").value = n ? n.stage : "";
+  $("node-args").value = n ? st.plan.node_args[i] : "{}";
+  for (const k of ["retry", "timeout", "needs"]) {
+    $("node-" + k).value = n && n[k] !== undefined && n[k] !== null ? JSON.stringify(n[k], null, 2) : "";
+  }
+  $("node-priority").value = n && Number.isInteger(n.priority) ? String(n.priority) : "";
+  $("node-pure").checked = !!(n && n.pure);
+  $("node-launch").value = n && n.launch ? String(n.launch) : "";
+  $("node-cache").value = n && n.cache ? String(n.cache) : "";
+  showStageKinds();
+  drawButtons();
+  drawGraph();
+}
+
+// ── check, save, run, ComfyUI, .star ──────────────────────────────────
+
+async function checkPlan() {
+  const out = $("check-out");
+  out.replaceChildren(el("span", { class: "note" }, "asking the CLI..."));
+  const r = await api("POST", "/api/plan/check", { text: st.text });
+  if (!r.ok) {
+    out.replaceChildren(el("span", { class: "bad" }, failure(r, "the check")));
+    return;
+  }
+  const v = r.data.verdict || {};
+  const parts = [];
+  if (v.accepted === true) {
+    parts.push(el("div", { class: "ok" }, "accepted: " + v.name + " (" + v.nodes + " nodes, " +
+      v.edges + " edges), fingerprint " + v.fingerprint));
+  } else {
+    parts.push(el("div", { class: "bad" }, "refused: " + (v.error || "see below")));
+  }
+  if (v.recipes_registered === 0) {
+    parts.push(el("div", { class: "note" }, "The CLI has no cookbooks, so it knows no stage. " +
+      "Start blut-web with --cli naming your cookbook's binary."));
+  }
+  parts.push(el("div", { class: "note" }, "exit " + (r.data.exit_code === null ? "by a signal" : r.data.exit_code)));
+  parts.push(el("pre", {}, JSON.stringify(v, null, 2)));
+  if (r.data.stderr) parts.push(el("pre", {}, r.data.stderr));
+  out.replaceChildren(...parts);
+}
+
+async function save(asPath) {
+  if (!st.file) return;
+  const path = asPath || st.file.path;
+  const body = { path: path, text: st.text };
+  // Replace the version read, unless this creates a file.
+  if (st.file.sha256 && path === st.file.path) body.base_sha256 = st.file.sha256;
+  const r = await api("PUT", "/api/plan/file", body);
+  if (!r.ok) {
+    let why = failure(r, "saving " + path);
+    if (r.status === 409) {
+      why += body.base_sha256
+        ? "\nThe file changed on disk. Save as another path, or reopen it (your changes are lost)."
+        : "\nA file is already there: save as another path, or open it first.";
+    }
+    showError(why);
+    return;
+  }
+  showError("");
+  st.file = { path: r.data.version.path, sha256: r.data.version.sha256, writable: true, kind: r.data.kind };
+  st.saved = st.text;
+  if (typeof r.data.canonical === "boolean") st.canonical = r.data.canonical;
+  st.reformatAccepted = false;
+  $("save-as-path").value = st.file.path;
+  $("saved-note").textContent = r.data.written
+    ? "saved " + st.file.path + " (version " + st.file.sha256.slice(0, 12) + ")"
+    : "nothing to write: " + st.file.path + " already holds these bytes";
+  await listFiles();
+  draw();
+}
+
+async function runPlan() {
+  if (!st.file || !st.file.sha256 || dirty()) {
+    showError("Save the plan first: a run runs the saved version.");
+    return;
+  }
+  const dry = $("dry-run").checked;
+  const out = $("run-out");
+  out.replaceChildren(el("span", { class: "note" }, dry ? "dry run..." : "starting..."));
+  const r = await api("POST", "/api/plan/run", { path: st.file.path, sha256: st.file.sha256, dry_run: dry });
+  if (r.status === 202 && r.data && r.data.launch_id) {
+    pollRun(r.data.launch_id);
+  } else if (r.ok) {
+    out.replaceChildren(el("pre", {}, JSON.stringify(r.data, null, 2)));
+  } else {
+    out.replaceChildren(el("span", { class: "bad" }, failure(r, dry ? "the dry run" : "the run")));
   }
 }
-session();
+
+async function pollRun(launch) {
+  clearTimeout(st.runTimer);
+  const out = $("run-out");
+  const r = await api("GET", "/api/plan/runs/" + encodeURIComponent(launch));
+  if (!r.ok) {
+    out.replaceChildren(el("span", { class: "bad" }, failure(r, "the run " + launch)));
+    return;
+  }
+  const s = r.data;
+  const parts = [el("div", {}, "launch " + s.launch_id + ": " + s.state +
+    (Number.isInteger(s.exit_code) ? ", exit " + s.exit_code : ""))];
+  if (s.job_id) parts.push(el("div", {}, "job " + s.job_id + ", in ", el("a", { href: "/queue" }, "the queue")));
+  if (s.log_tail && s.log_tail.length) parts.push(el("pre", {}, s.log_tail.join("\n")));
+  out.replaceChildren(...parts);
+  if (s.state !== "exited") st.runTimer = setTimeout(pollRun, 1500, launch);
+}
+
+function sibling(path, oldExt, newExt) {
+  return path.endsWith(oldExt) ? path.slice(0, -oldExt.length) + newExt : path + newExt;
+}
+
+async function evalStar() {
+  if (!discardOk()) return;
+  const r = await api("POST", "/api/plan/star", { path: st.file.path });
+  if (!r.ok) {
+    showError(failure(r, "evaluating " + st.file.path));
+    st.diagnostics = (r.data && r.data.diagnostics) || [];
+    st.notes = [];
+    drawDiagnostics();
+    return;
+  }
+  showError("");
+  loadNewBuffer(sibling(st.file.path, ".star", ".json"), r.data.text, []);
+}
+
+async function importComfy() {
+  if (!discardOk()) return;
+  const r = await api("POST", "/api/comfy/import", { path: st.file.path });
+  if (!r.ok) {
+    showError(failure(r, "importing " + st.file.path));
+    st.diagnostics = (r.data && r.data.diagnostics) || [];
+    st.notes = [];
+    drawDiagnostics();
+    return;
+  }
+  showError("");
+  loadNewBuffer(sibling(st.file.path, ".json", ".plan.json"), r.data.text, r.data.warnings || []);
+}
+
+async function exportComfy() {
+  // The buffer is spliced in as it is, so no number passes through JSON.parse.
+  const r = await api("POST", "/api/comfy/export", '{"spec":' + st.text + "}");
+  if (!r.ok) {
+    showError(failure(r, "the ComfyUI export"));
+    st.diagnostics = (r.data && r.data.diagnostics) || [];
+    st.notes = [];
+    drawDiagnostics();
+    return;
+  }
+  showError("");
+  st.exported = r.data.text;
+  $("export-text").textContent = r.data.text;
+  $("export-path").value = sibling(st.file.path.replace(/\.plan\.json$/, ".json"), ".json", ".prompt.json");
+  $("export-box").hidden = false;
+}
+
+async function saveExport() {
+  const path = $("export-path").value.trim();
+  if (!st.exported || !path) return;
+  const r = await api("PUT", "/api/plan/file", { path: path, text: st.exported });
+  if (!r.ok) {
+    showError(failure(r, "saving " + path) + (r.status === 409 ? "\nA file is already there." : ""));
+    return;
+  }
+  showError("");
+  $("saved-note").textContent = "saved the prompt as " + r.data.version.path;
+  await listFiles();
+}
+
+async function newPlan() {
+  const path = $("new-path").value.trim();
+  if (!path.endsWith(".json")) {
+    showError("A new plan's path ends in .json.");
+    return;
+  }
+  if (!discardOk()) return;
+  const name = path.split("/").pop().replace(/(\.plan)?\.json$/, "");
+  // The server writes the canonical text of an empty plan with this name.
+  const r = await api("POST", "/api/plan/apply", {
+    text: '{"name":"","nodes":[]}',
+    ops: [{ op: "set_name", name: name }],
+  });
+  if (!r.ok) {
+    showError(failure(r, "a new plan"));
+    return;
+  }
+  loadNewBuffer(path, r.data.text, []);
+}
+
+// ── drawing ───────────────────────────────────────────────────────────
+
+function setView(v) {
+  if (v === "graph" && st.view === "raw") {
+    clearTimeout(st.parseTimer);
+    parseBuffer();
+  }
+  st.view = v;
+  $("graph-view").hidden = v !== "graph";
+  $("raw-view").hidden = v !== "raw";
+  $("view-graph").setAttribute("aria-pressed", String(v === "graph"));
+  $("view-raw").setAttribute("aria-pressed", String(v === "raw"));
+}
+
+function draw() {
+  drawStatus();
+  drawButtons();
+  drawFiles();
+  drawDiagnostics();
+  drawGraph();
+  drawTables();
+  if (st.text !== st.rawShown) {
+    $("raw").value = st.text;
+    st.rawShown = st.text;
+  }
+  $("raw").readOnly = !(st.file && st.file.writable);
+}
+
+function drawStatus() {
+  const f = st.file;
+  $("path").textContent = f ? f.path : "no file open";
+  $("version").textContent = !f ? "" : f.sha256 ? "version " + f.sha256.slice(0, 12) : "not saved yet";
+  $("kind").textContent = f ? f.kind.replace("_", " ") : "";
+  $("dirty").textContent = dirty() ? "unsaved changes" : "";
+  $("dirty").className = dirty() ? "bad" : "";
+  const banner = $("banner");
+  let text = "";
+  if (f && f.kind === "starlark") {
+    text = "A .star script is read-only here. Evaluate it to see the plan it builds, then save that as .json.";
+  } else if (f && (f.kind === "comfy_ui" || f.kind === "comfy_api")) {
+    text = "A ComfyUI workflow. Import it as a plan with one comfy.prompt node.";
+  } else if (f && f.writable && st.plan && !st.canonical) {
+    text = "This file is not laid out the way the editor writes plans. Saving from the raw view keeps " +
+      "its bytes; after a graph edit, Save rewrites it as pretty JSON in field order.";
+  }
+  banner.textContent = text;
+  banner.hidden = !text;
+}
+
+function drawButtons() {
+  const f = st.file;
+  const kind = f ? f.kind : null;
+  const editable = !!(f && f.writable && st.plan);
+  $("view-graph").disabled = !st.plan;
+  $("check").disabled = !f || kind === "starlark";
+  $("save").disabled = !(f && f.writable);
+  $("save-as").disabled = !(f && f.writable);
+  $("run").disabled = !(f && f.sha256 && st.plan && !dirty());
+  $("star").disabled = kind !== "starlark";
+  $("import").disabled = !(f && f.sha256 && (kind === "comfy_ui" || kind === "comfy_api"));
+  $("export").disabled = !st.plan;
+  $("node-set").disabled = !editable || st.selected === null;
+  $("node-add").disabled = !editable;
+  $("edge-add").disabled = !editable || st.plan.spec.nodes.length < 2;
+  $("rename").disabled = !editable;
+}
+
+function drawDiagnostics() {
+  const items = st.diagnostics.concat(st.notes).map((d) => {
+    const where = [];
+    if (Number.isInteger(d.node)) where.push("node " + d.node);
+    if (d.field) where.push(d.field);
+    return el("li", { class: d.severity === "warning" ? "warning" : "error" },
+      d.severity + (where.length ? " [" + where.join(", ") + "]" : "") + ": " + d.message);
+  });
+  if (!items.length) {
+    items.push(el("li", { class: "note" }, st.plan
+      ? "no structural problem (Check asks the CLI whether the plan will run)"
+      : "none"));
+  }
+  $("diagnostics").replaceChildren(...items);
+}
+
+function knobsOf(n, i) {
+  const out = KNOBS.filter((k) => n[k] !== undefined && n[k] !== null && n[k] !== false);
+  const maps = (st.plan.spec.expansions || []).filter((m) => m.parent === i).length;
+  if (maps) out.push("map×" + maps);
+  return out;
+}
+
+function drawGraph() {
+  const g = $("graph");
+  const note = $("graph-note");
+  if (!st.plan) {
+    g.replaceChildren();
+    g.setAttribute("width", "0");
+    g.setAttribute("height", "0");
+    note.textContent = st.file ? "No graph: the text is not a plan. The diagnostics say why." : "Open a file, or start a new plan.";
+    return;
+  }
+  const spec = st.plan.spec;
+  const lay = st.plan.layout;
+  const count = spec.nodes.length;
+  if (count > DRAW_LIMIT) {
+    g.replaceChildren();
+    g.setAttribute("width", "0");
+    g.setAttribute("height", "0");
+    note.textContent = count + " nodes are too many to draw; the tables below list them.";
+    return;
+  }
+  note.textContent = count ? "" : "No nodes yet: add one with the node panel.";
+  const width = Math.max(lay.columns * COL + PAD, 240);
+  const height = Math.max(lay.rows * ROW + PAD, 120);
+  g.setAttribute("width", width);
+  g.setAttribute("height", height);
+  g.setAttribute("viewBox", "0 0 " + width + " " + height);
+
+  const defs = svgEl("defs");
+  for (const [id, cls] of [["arrow", "edge"], ["arrow-gate", "gate"]]) {
+    const m = svgEl("marker", { id: id, class: cls, viewBox: "0 0 10 10", refX: 10, refY: 5,
+      markerWidth: 7, markerHeight: 7, orient: "auto" });
+    m.append(svgEl("path", { d: "M0,0 L10,5 L0,10 z" }));
+    defs.append(m);
+  }
+  const at = (i) => ({ x: PAD + lay.nodes[i].rank * COL, y: PAD + lay.nodes[i].row * ROW });
+  const ok = (i) => Number.isInteger(i) && i >= 0 && i < count;
+  const links = svgEl("g");
+  const seen = new Map();
+  const link = (from, to, cls, label) => {
+    const key = from + ">" + to;
+    const nth = seen.get(key) || 0;
+    seen.set(key, nth + 1);
+    const a = at(from), b = at(to);
+    const x1 = a.x + BOX_W, y1 = a.y + BOX_H / 2, x2 = b.x, y2 = b.y + BOX_H / 2;
+    const mid = (x1 + x2) / 2;
+    links.append(svgEl("path", {
+      class: cls,
+      d: "M" + x1 + "," + y1 + " C" + mid + "," + y1 + " " + mid + "," + y2 + " " + x2 + "," + y2,
+      "marker-end": "url(#" + (cls === "gate" ? "arrow-gate" : "arrow") + ")",
+    }));
+    links.append(svgEl("text", { class: cls + "-label", x: mid, y: (y1 + y2) / 2 - 4 + 12 * nth,
+      "text-anchor": "middle" }, label));
+  };
+  spec.edges.forEach(([from, to], k) => {
+    if (ok(from) && ok(to) && from !== to) link(from, to, "edge", "#" + k);
+  });
+  (spec.condition_gates || []).forEach((gate, k) => {
+    if (ok(gate.condition) && ok(gate.target) && gate.condition !== gate.target) {
+      link(gate.condition, gate.target, "gate", "if " + gate.when);
+    }
+  });
+
+  const boxes = svgEl("g");
+  spec.nodes.forEach((n, i) => {
+    const p = at(i);
+    const box = svgEl("g", {
+      class: "node" + (st.selected === i ? " selected" : ""),
+      transform: "translate(" + p.x + "," + p.y + ")",
+      tabindex: 0,
+      role: "button",
+      "aria-label": "node " + i + ", stage " + n.stage,
+    });
+    const knobs = knobsOf(n, i);
+    if (knobs.some((k) => k.startsWith("map"))) {
+      box.append(svgEl("rect", { class: "stack", x: 5, y: 5, width: BOX_W, height: BOX_H, rx: 4 }));
+    }
+    box.append(svgEl("rect", { class: "box", width: BOX_W, height: BOX_H, rx: 4 }));
+    box.append(svgEl("text", { x: 8, y: 18 }, clip("#" + i + " " + n.stage, 27)));
+    box.append(svgEl("text", { class: "args", x: 8, y: 36 }, clip(oneLine(st.plan.node_args[i]), 29)));
+    if (knobs.length) box.append(svgEl("text", { class: "badges", x: 8, y: 54 }, clip(knobs.join(" "), 29)));
+    box.append(svgEl("title", {}, n.stage + "\n" + st.plan.node_args[i]));
+    box.addEventListener("click", () => selectNode(i));
+    box.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        selectNode(i);
+      }
+    });
+    boxes.append(box);
+  });
+  g.replaceChildren(defs, links, boxes);
+}
+
+function drawTables() {
+  const spec = st.plan ? st.plan.spec : null;
+  const editable = !!(spec && st.file && st.file.writable);
+  $("plan-name").value = spec ? spec.name : "";
+
+  const nodes = spec ? spec.nodes.map((n, i) => el("tr", {},
+    el("td", {}, String(i)),
+    el("td", {}, n.stage),
+    el("td", { class: "args", title: st.plan.node_args[i] }, oneLine(st.plan.node_args[i])),
+    el("td", {}, knobsOf(n, i).join(" ")),
+    el("td", { class: "actions" },
+      button("edit", () => selectNode(i)),
+      button("remove", () => {
+        if (confirm("Remove node " + i + " (" + n.stage + ") and the edges and gates that name it?")) {
+          edit([op({ op: "remove_node", index: i })]);
+        }
+      }, !editable)))) : [];
+  $("nodes").tBodies[0].replaceChildren(...nodes);
+
+  const last = spec ? spec.edges.length - 1 : -1;
+  const edges = spec ? spec.edges.map(([from, to], k) => el("tr", {},
+    el("td", {}, String(k)),
+    el("td", {}, nodeName(from)),
+    el("td", {}, nodeName(to)),
+    el("td", { class: "actions" },
+      button("up", () => edit([op({ op: "move_edge", index: k, position: k - 1 })]), !editable || k === 0),
+      button("down", () => edit([op({ op: "move_edge", index: k, position: k + 1 })]), !editable || k === last),
+      button("remove", () => edit([op({ op: "remove_edge", index: k })]), !editable)))) : [];
+  $("edges").tBodies[0].replaceChildren(...edges);
+
+  for (const id of ["edge-from", "edge-to"]) {
+    const sel = $(id);
+    const keep = sel.value;
+    sel.replaceChildren(...(spec ? spec.nodes.map((n, i) => el("option", { value: String(i) }, nodeName(i))) : []));
+    if (keep && spec && Number(keep) < spec.nodes.length) sel.value = keep;
+  }
+
+  const gates = spec ? (spec.condition_gates || []).map((g, k) => el("tr", {},
+    el("td", {}, String(k)),
+    el("td", {}, nodeName(g.condition)),
+    el("td", {}, nodeName(g.target)),
+    el("td", {}, "the condition says " + g.when))) : [];
+  $("gates").tBodies[0].replaceChildren(...gates);
+
+  const maps = spec ? (spec.expansions || []).map((m, k) => el("tr", {},
+    el("td", {}, String(k)),
+    el("td", {}, nodeName(m.parent)),
+    el("td", {}, m.label || ""),
+    el("td", {}, m.template.name + " (" + m.template.nodes.length + " node" +
+      (m.template.nodes.length === 1 ? "" : "s") + ")"))) : [];
+  $("expansions").tBodies[0].replaceChildren(...maps);
+}
+
+// ── wiring ────────────────────────────────────────────────────────────
+
+$("refresh").addEventListener("click", listFiles);
+$("filter").addEventListener("input", drawFiles);
+$("new").addEventListener("click", newPlan);
+$("view-graph").addEventListener("click", () => setView("graph"));
+$("view-raw").addEventListener("click", () => setView("raw"));
+$("check").addEventListener("click", checkPlan);
+$("save").addEventListener("click", () => save());
+$("save-as").addEventListener("click", () => {
+  const path = $("save-as-path").value.trim();
+  if (path) save(path);
+});
+$("run").addEventListener("click", runPlan);
+$("star").addEventListener("click", evalStar);
+$("import").addEventListener("click", importComfy);
+$("export").addEventListener("click", exportComfy);
+$("export-save").addEventListener("click", saveExport);
+$("node-stage").addEventListener("input", showStageKinds);
+$("node-stage").addEventListener("change", showStageKinds);
+$("node-set").addEventListener("click", () => {
+  if (st.selected !== null) {
+    const i = st.selected;
+    fromPanel((node) => '{"op":"set_node","index":' + i + ',"node":' + node + "}");
+  }
+});
+$("node-add").addEventListener("click", () => fromPanel((node) => '{"op":"add_node","node":' + node + "}"));
+$("node-clear").addEventListener("click", () => selectNode(null));
+$("edge-add").addEventListener("click", () => {
+  const from = Number($("edge-from").value), to = Number($("edge-to").value);
+  edit([op({ op: "add_edge", from: from, to: to })]);
+});
+$("rename").addEventListener("click", () => edit([op({ op: "set_name", name: $("plan-name").value })]));
+$("raw").addEventListener("input", () => {
+  st.text = $("raw").value;
+  st.rawShown = st.text;
+  drawStatus();
+  drawButtons();
+  scheduleParse();
+});
+window.addEventListener("beforeunload", (ev) => {
+  if (dirty()) ev.preventDefault();
+});
 token.addEventListener("change", session);
+draw();
+session();
 </script>
 </body>
 </html>

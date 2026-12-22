@@ -580,7 +580,20 @@ still gets no HTTP server.
 Status: designed ([`docs/GUI.md`](docs/GUI.md)); the routes, the guard and the
 workspace seam are in place. By package:
 
-- **gui-editor:** open.
+- **gui-editor: landed.** `blut-web --workspace DIR` serves the editor at
+  `/plan`. It opens the workspace's PlanSpec `.json` files in a graph view
+  (SVG, laid out the same way every time on the server, with the nodes, edges,
+  gates and expansions also in tables) and a raw JSON view. A node panel picks
+  stages from `<cli> catalog export`. Graph edits are typed operations the
+  server applies (`set_name`, `add_node`, `set_node`, `remove_node`,
+  `add_edge`, `remove_edge`, `move_edge`). Check runs `<cli> plan check`, so
+  its verdict is the one `blut plan check` gives. Save writes only over the
+  version that was read (409 otherwise), writes nothing when the bytes are
+  unchanged, and is audited as `plan_edit` (a viewer token can open and check
+  but not save). `.star` scripts open read-only and are evaluated by
+  `blut-dsl`. The Run, Import and Export buttons call the gui-run and
+  gui-comfy routes. Following a run's event stream on the page is not built;
+  the page polls the launch's status and links to `/queue`.
 - **gui-run:** landed. `POST /api/plan/run` copies the checked version of a
   workspace file to a private snapshot and runs `<cli> plan run SNAPSHOT
   --json --tenant default` detached, through the CLI's own typecheck, quota,

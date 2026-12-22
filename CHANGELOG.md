@@ -134,6 +134,20 @@ depend on this crate.
   and the editor's unsafe start-up options are refused before anything is
   bound. Every page takes the launch token from the URL's `#token=` fragment
   into the token box and clears the fragment.
+- **The plan editor in `blut-web` (0.5 GUI, package gui-editor).** With
+  `--workspace DIR`, the `/plan` page opens, edits, checks and saves PlanSpec
+  `.json` files in that directory: a graph view laid out the same way every
+  time, tables of the same nodes and edges, a node panel fed by
+  `<cli> catalog export --json`, and the raw JSON. Graph edits are typed
+  operations applied on the server (`POST /api/plan/apply`); Check runs
+  `<cli> plan check FILE --json` on a private scratch copy and shows its
+  verdict as it is. Save (`PUT /api/plan/file`) needs the version that was
+  read (409 otherwise), writes nothing when the bytes are unchanged, and is
+  authorized and audited as `plan_edit`, so a viewer token can open and check
+  but not save. A plan saved from the graph view is pretty JSON in field order,
+  which reads back to the same bytes; a hand-written file keeps its bytes until
+  its first graph edit. `.star` scripts open read-only and are evaluated by
+  `blut-dsl` out of process (`POST /api/plan/star`).
 
 ### Fixed
 - **A sub-plan a seeded run spawns is bound to the run's seed.**

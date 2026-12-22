@@ -1,0 +1,1006 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! The plan editor over HTTP (package gui-editor, docs/GUI.md §3 and §6).
+//!
+//! Every request goes through the real router and guard, as the page sends
+//! it. The CLI and `blut-dsl` are fakes: shell scripts that record their
+//! argv and a copy of the file they were handed, and print a recorded
+//! answer. No cookbook, no GPU and no real run is involved.
+//!
+//! The fixture plans in tests/goldens/gui_plan_*.json set every node knob,
+//! expansions (with templates) and condition gates; they are written in the
+//! editor's canonical form, which must be a fixpoint. tests/goldens/
+//! gui_layout.json is the layout of tests/goldens/gui_layout_plan.json
+//! (`regenerate_layout_golden` rewrites it, for an intended change only).
+
+use std::path::{Path, PathBuf};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use blut_web::gui::security::LaunchToken;
+use blut_web::gui::{GuiConfig, GuiState};
+use serde_json::{Value, json};
+use tower::util::ServiceExt;
+
+const HEX: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+const HOST: &str = "127.0.0.1:7838";
+const VIEWER: &str = "viewer-secret";
+const OPERATOR: &str = "operator-secret";
+const LAYOUT_GOLDEN: &str = "tests/goldens/gui_layout.json";
+
+fn golden(name: &str) -> String {
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/goldens")
+            .join(name),
+    )
+    .unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+/// The fixture plans that must be canonical fixpoints.
+const FIXTURES: &[&str] = &[
+    "gui_plan_knobs.json",
+    "gui_plan_graph.json",
+    "gui_layout_plan.json",
+];
+
+/// A workspace, a state dir beside it, and fake tools.
+struct Fx {
+    dir: tempfile::TempDir,
+    ws: PathBuf,
+    audit: PathBuf,
+    cli: PathBuf,
+    dsl: PathBuf,
+    store: bool,
+}
+
+impl Fx {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(ws.join("plans")).unwrap();
+        let tools = dir.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let audit = dir.path().join("state").join("audit.jsonl");
+        let fx = Self {
+            cli: tools.join("fake-blut"),
+            dsl: tools.join("fake-blut-dsl"),
+            dir,
+            ws,
+            audit,
+            store: false,
+        };
+        fx.fake_tools(&json!({"accepted": true}), 0);
+        fx
+    }
+
+    fn with_store(mut self) -> Self {
+        self.store = true;
+        self
+    }
+
+    fn tools(&self) -> PathBuf {
+        self.dir.path().join("tools")
+    }
+
+    /// (Re)write the fake CLI and `blut-dsl`. The CLI's `plan check` prints
+    /// `verdict` and exits `code`; its `catalog export` prints a one-stage
+    /// catalog. The dsl prints a plan, or refuses a script holding `fail`.
+    fn fake_tools(&self, verdict: &Value, code: i32) {
+        let t = self.tools();
+        std::fs::write(t.join("verdict.json"), verdict.to_string()).unwrap();
+        std::fs::write(
+            t.join("catalog.json"),
+            json!({"schema": "blut.catalog/v1", "manifest_version": 1, "stages": [
+                {"name": "demo.make", "input_kind": "unit", "output_kind": "demo.a", "args_schema": {}}
+            ], "recipes": []})
+            .to_string(),
+        )
+        .unwrap();
+        let d = t.display();
+        let cli = format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+             plan)\n\
+               printf '%s\\n' \"$@\" > '{d}/check-argv'\n\
+               cp \"$3\" '{d}/check-seen'\n\
+               cat '{d}/verdict.json'\n\
+               echo 'a note on stderr' >&2\n\
+               exit {code} ;;\n\
+             catalog)\n\
+               printf '%s\\n' \"$@\" > '{d}/catalog-argv'\n\
+               cat '{d}/catalog.json' ;;\n\
+             *) exit 2 ;;\n\
+             esac\n"
+        );
+        let dsl = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > '{d}/dsl-argv'\n\
+             if grep -q fail \"$1\"; then echo \"error: $1:1: no build\" >&2; exit 1; fi\n\
+             printf '%s' '{{\"name\":\"from-star\",\"nodes\":[{{\"stage\":\"demo.make\",\"args\":{{\"n\":18446744073709551615}}}}],\"edges\":[]}}'\n"
+        );
+        for (path, text) in [(&self.cli, cli), (&self.dsl, dsl)] {
+            std::fs::write(path, text).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        self.audit.parent().unwrap().join("web-gui")
+    }
+
+    fn app(&self) -> axum::Router {
+        let tokens = self.store.then(|| {
+            std::sync::Arc::new(
+                blut::rbac::TokenStore::parse(&format!(
+                    "[[token]]\nid=\"viewer-1\"\nhash=\"{}\"\nrole=\"viewer\"\ntenant=\"default\"\n\
+                     [[token]]\nid=\"operator-1\"\nhash=\"{}\"\nrole=\"operator\"\ntenant=\"default\"\n",
+                    blut::rbac::hash_token(VIEWER),
+                    blut::rbac::hash_token(OPERATOR),
+                ))
+                .unwrap(),
+            )
+        });
+        let state = blut_web::AppState {
+            tokens,
+            lineage_path: None,
+            cli: self.cli.clone(),
+            audit_path: self.audit.clone(),
+            triggers: Default::default(),
+        };
+        let gui = GuiState::new(
+            &state,
+            GuiConfig {
+                workspace: self.ws.clone(),
+                bind: HOST.parse().unwrap(),
+                allow_remote: false,
+                public_origin: None,
+                dsl: self.dsl.clone(),
+            },
+            LaunchToken::from_hex(HEX).unwrap(),
+        )
+        .unwrap();
+        blut_web::build_app(state, Some(gui))
+    }
+
+    fn put_file(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.ws.join(rel);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn audit_rows(&self) -> Vec<Value> {
+        std::fs::read_to_string(&self.audit)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+}
+
+/// Percent-encode a query value.
+fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Send a request as the page does: this server's host and origin, and
+/// `bearer` (the launch token when `None`).
+async fn send(
+    app: axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<String>,
+    bearer: Option<&str>,
+) -> (StatusCode, Value) {
+    let auth = format!("Bearer {}", bearer.unwrap_or(HEX));
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", HOST)
+        .header("origin", "http://127.0.0.1:7838")
+        .header("sec-fetch-site", "same-origin")
+        .header(header::AUTHORIZATION, auth);
+    let req = match body {
+        Some(b) => req
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(b)),
+        None => req.body(Body::empty()),
+    }
+    .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 64 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn open(fx: &Fx, rel: &str) -> (StatusCode, Value) {
+    send(
+        fx.app(),
+        "GET",
+        &format!("/api/plan/file?path={}", enc(rel)),
+        None,
+        None,
+    )
+    .await
+}
+
+async fn save(
+    fx: &Fx,
+    rel: &str,
+    text: &str,
+    base: Option<&str>,
+    bearer: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut body = json!({"path": rel, "text": text});
+    if let Some(base) = base {
+        body["base_sha256"] = json!(base);
+    }
+    send(
+        fx.app(),
+        "PUT",
+        "/api/plan/file",
+        Some(body.to_string()),
+        bearer,
+    )
+    .await
+}
+
+async fn apply(fx: &Fx, text: &str, ops: Value) -> (StatusCode, Value) {
+    send(
+        fx.app(),
+        "POST",
+        "/api/plan/apply",
+        Some(json!({"text": text, "ops": ops}).to_string()),
+        None,
+    )
+    .await
+}
+
+/// What identifies a file's bytes on disk beyond them: a rewrite changes
+/// the inode (rename over) or the modification time.
+fn stamp(path: &Path) -> (u64, std::time::SystemTime) {
+    let meta = std::fs::metadata(path).unwrap();
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let ino = 0;
+    (ino, meta.modified().unwrap())
+}
+
+#[tokio::test]
+async fn open_then_save_unchanged_writes_nothing_for_canonical_and_hand_written_files() {
+    let fx = Fx::new();
+    let canonical = golden("gui_plan_knobs.json");
+    // Written by hand: keys out of order, tabs, no trailing newline.
+    let hand = "{ \"version\": 1, \"edges\": [[0,1]],\n\t\"nodes\": [ {\"args\": {\"b\": 2, \"a\": 1.0}, \"stage\": \"x\"},\n\t{\"stage\": \"y\"} ],\n\"name\": \"hand\" }";
+    for (rel, bytes, is_canonical) in [
+        ("plans/canonical.json", canonical.as_str(), true),
+        ("plans/hand.json", hand, false),
+    ] {
+        let path = fx.put_file(rel, bytes.as_bytes());
+        let before = stamp(&path);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let (status, opened) = open(&fx, rel).await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        assert_eq!(opened["text"], bytes);
+        assert_eq!(opened["kind"], "plan_spec");
+        assert_eq!(opened["writable"], true);
+        assert_eq!(opened["canonical"], is_canonical, "{rel}");
+        assert_eq!(opened["diagnostics"], json!([]), "{rel}");
+        let sha = opened["version"]["sha256"].as_str().unwrap().to_string();
+
+        // The raw view saves the bytes it holds: nothing is written.
+        let (status, saved) =
+            save(&fx, rel, opened["text"].as_str().unwrap(), Some(&sha), None).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["written"], false, "{rel}");
+        assert_eq!(saved["version"]["sha256"], sha.as_str());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        assert_eq!(stamp(&path), before, "{rel} was rewritten");
+
+        // The graph view saves canonical text. For a canonical file that is
+        // its own bytes, so nothing is written either; a hand-written file
+        // would be reformatted, which the page says before it happens.
+        let (status, parsed) = apply(&fx, bytes, json!([])).await;
+        assert_eq!(status, StatusCode::OK, "{parsed}");
+        assert_eq!(parsed["canonical"], is_canonical);
+        if is_canonical {
+            assert_eq!(parsed["text"], bytes);
+            let (_, saved) =
+                save(&fx, rel, parsed["text"].as_str().unwrap(), Some(&sha), None).await;
+            assert_eq!(saved["written"], false);
+            assert_eq!(stamp(&path), before);
+        } else {
+            assert_ne!(parsed["text"], bytes);
+            assert_eq!(
+                blut_web::gui::types::is_canonical(parsed["text"].as_str().unwrap()),
+                Some(true)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn fixture_plans_are_canonical_fixpoints() {
+    let fx = Fx::new();
+    for name in FIXTURES {
+        let text = golden(name);
+        assert_eq!(
+            blut_web::gui::types::is_canonical(&text),
+            Some(true),
+            "{name} is not in canonical form"
+        );
+        let rel = format!("plans/{name}");
+        fx.put_file(&rel, text.as_bytes());
+        let (status, opened) = open(&fx, &rel).await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        assert_eq!(opened["canonical"], true, "{name}");
+        assert_eq!(opened["diagnostics"], json!([]), "{name}");
+        // parse -> render gives the same bytes.
+        let (status, parsed) = apply(&fx, &text, json!([])).await;
+        assert_eq!(status, StatusCode::OK, "{parsed}");
+        assert_eq!(parsed["text"].as_str().unwrap(), text, "{name} moved");
+    }
+    // The every-knob plan sets every knob, and an integer past 2^53 and a
+    // float with a zero fraction keep their exact text for the node panel.
+    let (_, opened) = open(&fx, "plans/gui_plan_knobs.json").await;
+    let node = &opened["plan"]["spec"]["nodes"][0];
+    for knob in [
+        "retry", "timeout", "priority", "pure", "needs", "launch", "cache",
+    ] {
+        assert!(!node[knob].is_null(), "the fixture sets {knob}");
+    }
+    let args = opened["plan"]["node_args"][0].as_str().unwrap();
+    assert!(args.contains("\"seed\": 18446744073709551615"), "{args}");
+    assert!(args.contains("\"ratio\": 1.0"), "{args}");
+    // And the graph plan has expansions (a template with an edge) and gates.
+    let (_, opened) = open(&fx, "plans/gui_plan_graph.json").await;
+    assert_eq!(
+        opened["plan"]["spec"]["expansions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        opened["plan"]["spec"]["condition_gates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn remove_node_renumbers_edges_and_gates() {
+    let fx = Fx::new();
+    let text = golden("gui_plan_graph.json");
+    // Node 2 (demo.train) is fed by 0, feeds 4, and gate 0 targets it.
+    let (status, edited) = apply(&fx, &text, json!([{"op": "remove_node", "index": 2}])).await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    let spec = &edited["plan"]["spec"];
+    let stages: Vec<&str> = spec["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["stage"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        stages,
+        ["demo.load", "demo.decide", "demo.skip", "demo.merge"]
+    );
+    assert_eq!(spec["edges"], json!([[0, 1], [0, 2], [2, 3]]));
+    assert_eq!(
+        spec["condition_gates"],
+        json!([{"condition": 1, "target": 2, "when": false}])
+    );
+    let parents: Vec<&Value> = spec["expansions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| &m["parent"])
+        .collect();
+    assert_eq!(parents, [&json!(0), &json!(3)]);
+    let removed: Vec<&str> = edited["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["field"].as_str().unwrap())
+        .collect();
+    assert_eq!(removed, ["edges[1]", "edges[3]", "condition_gates[0]"]);
+    assert_eq!(edited["diagnostics"], json!([]));
+    assert_eq!(
+        blut_web::gui::types::is_canonical(edited["text"].as_str().unwrap()),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn removing_an_expansion_parent_is_refused() {
+    let fx = Fx::new();
+    let text = golden("gui_plan_graph.json");
+    let (status, why) = apply(&fx, &text, json!([{"op": "remove_node", "index": 0}])).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{why}");
+    let d = &why["diagnostics"][0];
+    assert_eq!(d["severity"], "error");
+    assert_eq!(d["node"], 0);
+    assert_eq!(d["field"], "expansions[0].parent");
+    assert!(d["message"].as_str().unwrap().contains("'fan'"), "{d}");
+    // A later edit in the same list is not applied either.
+    let (status, _) = apply(
+        &fx,
+        &text,
+        json!([{"op": "set_name", "name": "x"}, {"op": "remove_node", "index": 4}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn move_edge_keeps_the_tuple_order_through_a_save() {
+    let fx = Fx::new();
+    let merge = json!({"name": "merge", "nodes": [
+        {"stage": "a"}, {"stage": "b"}, {"stage": "c"}, {"stage": "join"}
+    ], "edges": [[0, 3], [1, 3], [2, 3]]})
+    .to_string();
+    let (status, edited) = apply(
+        &fx,
+        &merge,
+        json!([{"op": "move_edge", "index": 2, "position": 0}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(
+        edited["plan"]["spec"]["edges"],
+        json!([[2, 3], [0, 3], [1, 3]])
+    );
+    // Saved and reopened, the order is the same.
+    let text = edited["text"].as_str().unwrap();
+    let (status, saved) = save(&fx, "plans/merge.json", text, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["written"], true);
+    assert_eq!(saved["canonical"], true);
+    let (_, opened) = open(&fx, "plans/merge.json").await;
+    assert_eq!(
+        opened["plan"]["spec"]["edges"],
+        json!([[2, 3], [0, 3], [1, 3]])
+    );
+    assert_eq!(opened["canonical"], true);
+
+    // Unknown operations and fields are refused, not ignored.
+    for ops in [
+        json!([{"op": "teleport"}]),
+        json!([{"op": "move_edge", "index": 0, "position": 1, "and": 2}]),
+        json!([{"op": "add_node", "node": {"stage": "x", "colour": "red"}}]),
+    ] {
+        let (status, _) = apply(&fx, &merge, ops.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{ops}");
+    }
+}
+
+#[tokio::test]
+async fn a_stale_version_gives_409_and_the_file_is_untouched() {
+    let fx = Fx::new();
+    let path = fx.put_file("plans/p.json", b"{\"name\":\"p\",\"nodes\":[]}\n");
+    let (_, opened) = open(&fx, "plans/p.json").await;
+    let sha = opened["version"]["sha256"].as_str().unwrap().to_string();
+    // Someone else changes the file.
+    std::fs::write(&path, b"{\"name\":\"theirs\",\"nodes\":[]}\n").unwrap();
+    let (status, why) = save(
+        &fx,
+        "plans/p.json",
+        "{\"name\":\"mine\",\"nodes\":[]}",
+        Some(&sha),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{why}");
+    assert!(
+        why["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed since it was read"),
+        "{why}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"{\"name\":\"theirs\",\"nodes\":[]}\n"
+    );
+    // Creating over an existing file is stale too.
+    let (status, _) = save(&fx, "plans/p.json", "{}", None, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"{\"name\":\"theirs\",\"nodes\":[]}\n"
+    );
+}
+
+#[tokio::test]
+async fn save_takes_any_json_and_refuses_text_that_is_not() {
+    let fx = Fx::new();
+    // A plan still being written: JSON, not yet a PlanSpec.
+    let (status, saved) = save(&fx, "plans/wip.json", "{\"name\": \"wip\"}", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["written"], true);
+    assert!(!saved["diagnostics"].as_array().unwrap().is_empty());
+    let (status, why) = save(&fx, "plans/bad.json", "{\"name\": ", None, None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{why}");
+    assert!(!fx.ws.join("plans/bad.json").exists());
+    // `.star` is read-only.
+    let (status, _) = save(&fx, "plans/s.star", "{}", None, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!fx.ws.join("plans/s.star").exists());
+}
+
+#[tokio::test]
+async fn a_file_near_the_limit_can_be_saved_back() {
+    // JSON-escaping a file full of quotes nearly doubles it, past axum's
+    // default 2 MiB body limit; the editor's own limit allows for that.
+    let fx = Fx::new();
+    let quotes = "\\\"".repeat(700_000);
+    let text =
+        format!("{{\"name\":\"big\",\"nodes\":[{{\"stage\":\"s\",\"args\":\"{quotes}\"}}]}}");
+    assert!(text.len() < blut_web::gui::types::MAX_FILE_BYTES);
+    assert!(json!({"text": text}).to_string().len() > 2 * 1024 * 1024);
+    fx.put_file("plans/big.json", text.as_bytes());
+    let (status, opened) = open(&fx, "plans/big.json").await;
+    assert_eq!(status, StatusCode::OK);
+    let sha = opened["version"]["sha256"].as_str().unwrap().to_string();
+    let (status, saved) = save(&fx, "plans/big.json", &text, Some(&sha), None).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["written"], false);
+}
+
+#[tokio::test]
+async fn check_runs_the_cli_on_a_private_scratch_copy() {
+    let fx = Fx::new();
+    let verdict = json!({"schema": "blut.plan-check/v1", "accepted": false,
+        "spec": "whatever", "error": "stage 'nope' is not in any registered cookbook",
+        "recipes_registered": 3});
+    fx.fake_tools(&verdict, 1);
+    let text = "{\"name\":\"buffer\",\"nodes\":[{\"stage\":\"nope\"}]}";
+    let (status, checked) = send(
+        fx.app(),
+        "POST",
+        "/api/plan/check",
+        Some(json!({"text": text}).to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    // The verdict is passed through as the CLI printed it.
+    assert_eq!(checked["verdict"], verdict);
+    assert_eq!(checked["exit_code"], 1);
+    assert_eq!(checked["stderr"], "a note on stderr\n");
+
+    let argv = std::fs::read_to_string(fx.tools().join("check-argv")).unwrap();
+    let argv: Vec<&str> = argv.lines().collect();
+    assert_eq!(argv.len(), 4, "{argv:?}");
+    assert_eq!(&argv[..2], ["plan", "check"]);
+    assert_eq!(argv[3], "--json");
+    let scratch = Path::new(argv[2]);
+    assert!(scratch.starts_with(fx.state_dir()), "{scratch:?}");
+    assert!(!scratch.starts_with(&fx.ws));
+    // The CLI saw the buffer, and the scratch file is gone.
+    assert_eq!(
+        std::fs::read_to_string(fx.tools().join("check-seen")).unwrap(),
+        text
+    );
+    assert!(!scratch.exists(), "the scratch file was left behind");
+    // Nothing was written into the workspace.
+    let names: Vec<_> = std::fs::read_dir(fx.ws.join("plans")).unwrap().collect();
+    assert!(names.is_empty());
+
+    // A CLI that prints no verdict is an error, not an empty verdict.
+    std::fs::write(fx.tools().join("verdict.json"), "not json").unwrap();
+    let (status, why) = send(
+        fx.app(),
+        "POST",
+        "/api/plan/check",
+        Some(json!({"text": text}).to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{why}");
+    assert!(
+        why["error"].as_str().unwrap().contains("a note on stderr"),
+        "{why}"
+    );
+}
+
+#[tokio::test]
+async fn the_catalog_is_the_clis_export() {
+    let fx = Fx::new();
+    let (status, catalog) = send(fx.app(), "GET", "/api/plan/catalog", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+    assert_eq!(catalog["stages"][0]["name"], "demo.make");
+    let argv = std::fs::read_to_string(fx.tools().join("catalog-argv")).unwrap();
+    assert_eq!(
+        argv.lines().collect::<Vec<_>>(),
+        ["catalog", "export", "--json"]
+    );
+}
+
+#[tokio::test]
+async fn a_star_script_is_evaluated_out_of_process_and_stays_read_only() {
+    let fx = Fx::new();
+    fx.put_file(
+        "plans/s.star",
+        b"def build(args):\n    add(\"demo.make\")\n",
+    );
+    let (status, opened) = open(&fx, "plans/s.star").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(opened["kind"], "starlark");
+    assert_eq!(opened["writable"], false);
+    assert!(opened.get("plan").is_none());
+
+    let (status, evaluated) = send(
+        fx.app(),
+        "POST",
+        "/api/plan/star",
+        Some(json!({"path": "plans/s.star"}).to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{evaluated}");
+    assert_eq!(evaluated["version"]["sha256"], opened["version"]["sha256"]);
+    let text = evaluated["text"].as_str().unwrap();
+    assert_eq!(blut_web::gui::types::is_canonical(text), Some(true));
+    assert!(text.contains("18446744073709551615"), "{text}");
+    let argv = std::fs::read_to_string(fx.tools().join("dsl-argv")).unwrap();
+    let argv: Vec<&str> = argv.lines().collect();
+    assert_eq!(&argv[1..], ["--args", "{}"]);
+    assert!(Path::new(argv[0]).starts_with(fx.state_dir()));
+    assert!(!Path::new(argv[0]).exists());
+
+    // "Save as JSON" is an ordinary create.
+    let (status, saved) = save(&fx, "plans/s.json", text, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    // A refusal names the script by its workspace path.
+    fx.put_file("plans/bad.star", b"fail\n");
+    let (status, why) = send(
+        fx.app(),
+        "POST",
+        "/api/plan/star",
+        Some(json!({"path": "plans/bad.star"}).to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{why}");
+    let message = why["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("error: plans/bad.star:1: no build"),
+        "{message}"
+    );
+    // Only `.star` files are evaluated.
+    let (status, _) = send(
+        fx.app(),
+        "POST",
+        "/api/plan/star",
+        Some(json!({"path": "plans/s.json"}).to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn paths_that_leave_the_workspace_are_refused_for_open_and_save() {
+    let fx = Fx::new();
+    let outside = fx.dir.path().join("secret.json");
+    std::fs::write(&outside, b"{\"k\":1}").unwrap();
+    std::os::unix::fs::symlink(&outside, fx.ws.join("plans/escape.json")).unwrap();
+    std::os::unix::fs::symlink(fx.dir.path(), fx.ws.join("up")).unwrap();
+    let absolute = outside.display().to_string();
+    let cases: [(&str, StatusCode); 5] = [
+        ("../secret.json", StatusCode::BAD_REQUEST),
+        ("plans/../../secret.json", StatusCode::BAD_REQUEST),
+        (&absolute, StatusCode::BAD_REQUEST),
+        ("plans/escape.json", StatusCode::FORBIDDEN),
+        ("up/secret.json", StatusCode::FORBIDDEN),
+    ];
+    for (rel, want) in &cases {
+        let (status, why) = open(&fx, rel).await;
+        assert_eq!(status, *want, "open {rel}: {why}");
+        assert!(why["text"].is_null(), "open {rel} leaked the file");
+    }
+    // Writes are refused the same way: through a link, out of the
+    // workspace, or by an absolute path. Nothing outside changes.
+    for (rel, _) in &cases {
+        let (status, why) = save(&fx, rel, "{\"pwned\":true}", None, None).await;
+        assert!(
+            status == StatusCode::BAD_REQUEST
+                || status == StatusCode::FORBIDDEN
+                || status == StatusCode::NOT_FOUND,
+            "save {rel}: {status} {why}"
+        );
+    }
+    assert_eq!(std::fs::read(&outside).unwrap(), b"{\"k\":1}");
+    let around: Vec<_> = std::fs::read_dir(fx.dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(!around.iter().any(|n| n.ends_with(".tmp")), "{around:?}");
+    assert!(around.contains(&"secret.json".to_string()));
+}
+
+#[tokio::test]
+async fn a_viewer_can_open_and_check_but_not_save_and_the_denial_is_audited() {
+    let fx = Fx::new().with_store();
+    let path = fx.put_file("plans/p.json", b"{\"name\":\"p\",\"nodes\":[]}\n");
+    let (status, opened) = send(
+        fx.app(),
+        "GET",
+        "/api/plan/file?path=plans%2Fp.json",
+        None,
+        Some(VIEWER),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let sha = opened["version"]["sha256"].as_str().unwrap().to_string();
+    let (status, _) = send(
+        fx.app(),
+        "POST",
+        "/api/plan/check",
+        Some(json!({"text": "{}"}).to_string()),
+        Some(VIEWER),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, why) = save(
+        &fx,
+        "plans/p.json",
+        "{\"name\":\"q\",\"nodes\":[]}",
+        Some(&sha),
+        Some(VIEWER),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{why}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"{\"name\":\"p\",\"nodes\":[]}\n"
+    );
+    let rows = fx.audit_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["allowed"], false);
+    assert_eq!(rows[0]["actor"], "viewer-1");
+    assert_eq!(rows[0]["action"], "plan_edit");
+    assert_eq!(rows[0]["tenant"], "default");
+
+    // The denial comes before the body is read: even a malformed body is a
+    // 403 for a viewer, and is audited.
+    let (status, _) = send(
+        fx.app(),
+        "PUT",
+        "/api/plan/file",
+        Some("{".into()),
+        Some(VIEWER),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(fx.audit_rows().len(), 2);
+
+    // An operator store token and the launch token may save; each is
+    // audited as itself.
+    let (status, saved) = save(
+        &fx,
+        "plans/p.json",
+        "{\"name\":\"q\",\"nodes\":[]}",
+        Some(&sha),
+        Some(OPERATOR),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let new_sha = saved["version"]["sha256"].as_str().unwrap().to_string();
+    let (status, _) = save(
+        &fx,
+        "plans/p.json",
+        "{\"name\":\"r\",\"nodes\":[]}",
+        Some(&new_sha),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = fx.audit_rows();
+    let allowed: Vec<(&Value, &Value)> = rows[2..]
+        .iter()
+        .map(|r| (&r["actor"], &r["allowed"]))
+        .collect();
+    assert_eq!(
+        allowed,
+        [
+            (&json!("operator-1"), &json!(true)),
+            (&json!("gui-launch"), &json!(true))
+        ]
+    );
+    assert!(rows.iter().all(|r| r["action"] == "plan_edit"));
+}
+
+#[tokio::test]
+async fn the_listing_names_the_files_the_editor_opens() {
+    let fx = Fx::new();
+    fx.put_file("plans/a.json", b"{}");
+    fx.put_file("plans/b.star", b"");
+    fx.put_file("notes.txt", b"x");
+    let (status, listing) = send(fx.app(), "GET", "/api/plan/files", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    let paths: Vec<&str> = listing["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["plans/a.json", "plans/b.star"]);
+}
+
+#[tokio::test]
+async fn structural_problems_are_reported_on_every_edit() {
+    let fx = Fx::new();
+    let (status, why) = apply(&fx, "{\"name\":\"x\",\"nodes\":[],\"colour\":1}", json!([])).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        why["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field `colour`"),
+        "{why}"
+    );
+    let (status, edited) = apply(
+        &fx,
+        "{\"name\":\"x\",\"nodes\":[{\"stage\":\"a\"}],\"edges\":[[0,4]]}",
+        json!([{"op": "add_node", "node": {"stage": ""}}]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    let fields: Vec<&str> = edited["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["field"].as_str().unwrap())
+        .collect();
+    assert_eq!(fields, ["stage", "edges[0]"]);
+    assert_eq!(edited["diagnostics"][0]["node"], 1);
+}
+
+#[tokio::test]
+async fn the_layout_is_its_golden() {
+    let fx = Fx::new();
+    let text = golden("gui_layout_plan.json");
+    let (status, parsed) = apply(&fx, &text, json!([])).await;
+    assert_eq!(status, StatusCode::OK, "{parsed}");
+    let want: Value = serde_json::from_str(&golden("gui_layout.json")).unwrap();
+    assert_eq!(
+        parsed["plan"]["layout"], want,
+        "the layout moved; regenerate {LAYOUT_GOLDEN} only if that is intended"
+    );
+    // Opened from disk, the same plan is drawn the same way.
+    fx.put_file("plans/l.json", text.as_bytes());
+    let (_, opened) = open(&fx, "plans/l.json").await;
+    assert_eq!(opened["plan"]["layout"], want);
+}
+
+/// Write the layout golden. Run by hand, and only for an intended change.
+#[tokio::test]
+#[ignore = "writes tests/goldens/gui_layout.json"]
+async fn regenerate_layout_golden() {
+    let fx = Fx::new();
+    let (_, parsed) = apply(&fx, &golden("gui_layout_plan.json"), json!([])).await;
+    let mut text = serde_json::to_string_pretty(&parsed["plan"]["layout"]).unwrap();
+    text.push('\n');
+    std::fs::write(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(LAYOUT_GOLDEN),
+        text,
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_page_passes_the_shared_policy_and_builds_no_html_from_strings() {
+    use sha2::{Digest as _, Sha256};
+    let fx = Fx::new();
+    let res = fx
+        .app()
+        .oneshot(Request::get("/plan").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let csp = res.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let html = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), 4 << 20)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    // One inline script, allowed by its hash and nothing else.
+    let start = html.find("<script>").unwrap() + "<script>".len();
+    let end = html[start..].find("</script>").unwrap() + start;
+    let script = &html[start..end];
+    let hash = {
+        let digest = Sha256::digest(script.as_bytes());
+        // The same standard base64 the policy uses.
+        let mut b64 = String::new();
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for c in digest.chunks(3) {
+            let n = (u32::from(c[0]) << 16)
+                | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*c.get(2).unwrap_or(&0));
+            for i in 0..4 {
+                b64.push(if i <= c.len() {
+                    char::from(A[((n >> (18 - 6 * i)) & 63) as usize])
+                } else {
+                    '='
+                });
+            }
+        }
+        b64
+    };
+    assert!(
+        csp.contains(&format!("script-src 'sha256-{hash}';")),
+        "{csp}"
+    );
+    assert!(!csp.contains("unsafe"), "{csp}");
+    assert_eq!(html.matches("<script").count(), 1);
+    for banned in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        " style=",
+        " onclick=",
+        "localStorage",
+        "sessionStorage",
+    ] {
+        assert!(!html.contains(banned), "the page contains {banned}");
+    }
+    // The views and actions docs/GUI.md §3 names are there.
+    for id in [
+        "id=\"graph\"",
+        "id=\"raw\"",
+        "id=\"panel\"",
+        "id=\"nodes\"",
+        "id=\"edges\"",
+        "id=\"gates\"",
+        "id=\"expansions\"",
+        "id=\"check\"",
+        "id=\"save\"",
+        "id=\"run\"",
+        "id=\"import\"",
+        "id=\"export\"",
+        "id=\"star\"",
+    ] {
+        assert!(html.contains(id), "the page has no {id}");
+    }
+    // It calls the other packages' routes by their seam paths.
+    for route in [
+        "/api/plan/run",
+        "/api/plan/runs/",
+        "/api/comfy/import",
+        "/api/comfy/export",
+    ] {
+        assert!(script.contains(route), "the page does not call {route}");
+    }
+}

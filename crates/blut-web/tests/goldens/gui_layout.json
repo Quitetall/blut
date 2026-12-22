@@ -1,0 +1,46 @@
+{
+  "columns": 6,
+  "rows": 3,
+  "nodes": [
+    {
+      "rank": 0,
+      "row": 0
+    },
+    {
+      "rank": 0,
+      "row": 1
+    },
+    {
+      "rank": 1,
+      "row": 0
+    },
+    {
+      "rank": 1,
+      "row": 2
+    },
+    {
+      "rank": 2,
+      "row": 0
+    },
+    {
+      "rank": 3,
+      "row": 0
+    },
+    {
+      "rank": 3,
+      "row": 1
+    },
+    {
+      "rank": 4,
+      "row": 0
+    },
+    {
+      "rank": 5,
+      "row": 0
+    },
+    {
+      "rank": 1,
+      "row": 1
+    }
+  ]
+}
