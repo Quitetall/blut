@@ -320,10 +320,11 @@ depend on this crate.
 ### Security
 - **Accepting a rotated p2p key by hand needs a fingerprint read on that
   machine, pins the key inputs are sealed to, and is offered only for a
-  hand-over the node's own key signed.** Three holes in the by-hand path of key
-  rotation (PARTICIPATION.md P11), none in a release. (1) `blut cluster
-  status`, `blut doctor` and the `accept` JSON field printed `blut p2p peers
-  rotate` with the new key's fingerprint filled in, so running the command
+  hand-over the node's own key signed, while its key keeps its trust.**
+  Four holes in the by-hand path of key rotation (PARTICIPATION.md P11),
+  none in a release. (1) `blut cluster status`, `blut doctor` and the
+  `accept` JSON field printed `blut p2p peers rotate` with the new key's
+  fingerprint filled in, so running the command
   as printed passed the check meant to prove the owner read it on the
   machine; the command now ends `--fingerprint <fingerprint read on that
   machine>`, says to run `blut p2p keys show` there, and no output (text or
@@ -350,7 +351,14 @@ depend on this crate.
   at `registered` or more; a forged, malformed or broken chain, a chain
   signed only by other keys, and an advert are informational, whatever the
   key's trust. `rotation::names_known_key` is removed, and
-  `KeyConflict::assess` takes the refused chain in place of a flag.
+  `KeyConflict::assess` takes the refused chain in place of a flag. (4) A
+  record was shown as offered as it was stored, so after the owner lowered
+  the refused key (`blut p2p peers trust`) or removed it, `cluster status`
+  and `doctor` still printed the command that hands it the node until it
+  presented again, or forever. `rotation::read_conflicts` now takes the
+  registry and checks each record against it (`KeyConflict::as_now`): it is
+  offered only while the registry holds the key at `registered` or more
+  with the recorded pubkey line.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send

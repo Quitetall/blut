@@ -974,9 +974,10 @@ fn check_key_names_what_is_refused() {
 #[test]
 fn conflicts_are_kept_once_per_key_and_cleared() {
     let dir = tempfile::tempdir().unwrap();
+    let reg = registry(dir.path());
     let path = conflicts_path(&dir.path().join("peers.json"));
     assert_eq!(path, dir.path().join(CONFLICTS_FILE));
-    assert!(read_conflicts(&path).unwrap().is_empty());
+    assert!(read_conflicts(&path, &reg).unwrap().is_empty());
     let first = KeyConflict::new("node-desk", "aaaa", "bbbb", "first");
     record_conflict(&path, first.clone()).unwrap();
     record_conflict(
@@ -984,7 +985,7 @@ fn conflicts_are_kept_once_per_key_and_cleared() {
         KeyConflict::new("node-desk", "aaaa", "bbbb", "second"),
     )
     .unwrap();
-    let got = read_conflicts(&path).unwrap();
+    let got = read_conflicts(&path, &reg).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].reason, "second");
     assert_eq!(got[0].first_seen, first.first_seen);
@@ -996,11 +997,11 @@ fn conflicts_are_kept_once_per_key_and_cleared() {
         )
         .unwrap();
     }
-    assert_eq!(read_conflicts(&path).unwrap().len(), MAX_CONFLICTS);
+    assert_eq!(read_conflicts(&path, &reg).unwrap().len(), MAX_CONFLICTS);
     let cleared = clear_conflicts(&path, |c| c.claimed == "cccc").unwrap();
     assert!(cleared > 0);
     assert!(
-        read_conflicts(&path)
+        read_conflicts(&path, &reg)
             .unwrap()
             .iter()
             .all(|c| c.claimed != "cccc")
@@ -1208,6 +1209,64 @@ fn only_a_registered_presenter_is_offered_a_command() {
     }
 }
 
+/// Review of K2: a recorded offer was shown as stored, so lowering or
+/// removing its key (`blut p2p peers trust`, `peers remove`) left the
+/// command that hands it the node in `cluster status` and `doctor` until
+/// the key presented again, or forever. Read back, a record is offered only
+/// while the registry holds its key at `registered` or more with the line
+/// recorded; reading changes nothing on disk.
+#[test]
+fn a_recorded_offer_is_checked_against_the_registry_when_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = conflicts_path(&dir.path().join("peers.json"));
+    let (a, member, other) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&member, TrustLevel::Registered));
+    let offered = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        id(&a).to_string(),
+        id(&member).to_string(),
+        "a fork",
+        &[KeyRotation::create(&a, &member, "node-desk", 1, now())],
+    );
+    assert!(offered.offered());
+    record_conflict(&path, offered).unwrap();
+    let read = |reg: &PeerRegistry| {
+        let mut got = read_conflicts(&path, reg).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        got.remove(0)
+    };
+    assert!(read(&reg).offered());
+    // Lowered below `registered`: informational, no line, no command.
+    assert!(reg.set_trust(&id(&member), TrustLevel::Anonymous));
+    let lowered = read(&reg);
+    assert_eq!(lowered.pubkey, None, "{lowered:?}");
+    assert_eq!(lowered.accept_command(), None);
+    assert!(lowered.how_to_accept().starts_with("informational"));
+    // Raised again, with the line recorded: offered again.
+    assert!(reg.set_trust(&id(&member), TrustLevel::Trusted));
+    assert!(read(&reg).offered());
+    // The same Ed25519 key registered with another X25519 key.
+    let mut rekeyed = registry(&dir.path().join("rekeyed"));
+    rekeyed.upsert(PeerInfo::new(
+        member.verifying,
+        other.x25519_public,
+        TrustLevel::Trusted,
+        PeerCapabilities::default(),
+    ));
+    assert!(!read(&rekeyed).offered());
+    // Removed.
+    assert!(reg.remove(&id(&member)));
+    assert!(!read(&reg).offered());
+    // Reading wrote nothing: the record on disk keeps what was assessed.
+    assert!(read_recorded(&path).unwrap()[0].pubkey.is_some());
+}
+
 /// One record per node and presenter however often it presents; the store
 /// holds at most `MAX_CONFLICTS`, and a flood of informational records
 /// from strangers cycling keys does not push out an offered one; a node
@@ -1240,7 +1299,7 @@ fn conflicts_are_deduplicated_and_bounded() {
         again.pubkey = offered.pubkey.clone();
         record_conflict(&path, again).unwrap();
     }
-    let got = read_conflicts(&path).unwrap();
+    let got = read_conflicts(&path, &reg).unwrap();
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].reason, "seen 9");
     assert_eq!(got[0].first_seen, offered.first_seen);
@@ -1257,7 +1316,7 @@ fn conflicts_are_deduplicated_and_bounded() {
         )
         .unwrap();
     }
-    let got = read_conflicts(&path).unwrap();
+    let got = read_conflicts(&path, &reg).unwrap();
     assert_eq!(got.len(), MAX_CONFLICTS);
     assert!(
         got.iter()
@@ -1276,7 +1335,7 @@ fn conflicts_are_deduplicated_and_bounded() {
         KeyConflict::new("node-long", "aaaa", "bbbb", "r".repeat(10 * MAX_REASON)),
     )
     .unwrap();
-    let long = read_conflicts(&path)
+    let long = read_conflicts(&path, &reg)
         .unwrap()
         .into_iter()
         .find(|c| c.node == "node-long")

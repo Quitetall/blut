@@ -881,7 +881,7 @@ fn a_new_key_for_a_bound_node_is_refused_and_recorded() {
     let conflicts = crate::p2p::rotation::conflicts_path(&path);
     assert!(!book.bind("node-lab", &squatter_id, false));
     assert!(
-        crate::p2p::rotation::read_conflicts(&conflicts)
+        crate::p2p::rotation::read_conflicts(&conflicts, &registry)
             .unwrap()
             .is_empty(),
         "an untrusted peer naming an unbound node is no key conflict"
@@ -891,7 +891,7 @@ fn a_new_key_for_a_bound_node_is_refused_and_recorded() {
         !book.bind("node-desk", &squatter_id, true),
         "a trusted squatter cannot take a bound node"
     );
-    let recorded = crate::p2p::rotation::read_conflicts(&conflicts).unwrap();
+    let recorded = crate::p2p::rotation::read_conflicts(&conflicts, &registry).unwrap();
     assert_eq!(recorded.len(), 1, "{recorded:?}");
     assert_eq!(recorded[0].node, "node-desk");
     assert_eq!(recorded[0].bound, owner_id);
@@ -903,7 +903,7 @@ fn a_new_key_for_a_bound_node_is_refused_and_recorded() {
     // An anonymous key: recorded, informational, no command naming it.
     let stranger_id = PeerId::from_pubkey(&stranger.verifying).to_string();
     assert!(!book.bind("node-desk", &stranger_id, true));
-    let recorded = crate::p2p::rotation::read_conflicts(&conflicts).unwrap();
+    let recorded = crate::p2p::rotation::read_conflicts(&conflicts, &registry).unwrap();
     let informational = recorded
         .iter()
         .find(|c| c.claimed == stranger_id)
@@ -920,7 +920,7 @@ fn a_new_key_for_a_bound_node_is_refused_and_recorded() {
             .any(|node| node.contains('\u{1b}'))
     );
     assert_eq!(
-        crate::p2p::rotation::read_conflicts(&conflicts)
+        crate::p2p::rotation::read_conflicts(&conflicts, &registry)
             .unwrap()
             .len(),
         2

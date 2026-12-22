@@ -62,7 +62,8 @@ impl Seed {
     }
 
     fn conflicts(&self) -> Vec<KeyConflict> {
-        read_conflicts(&conflicts_path(&self.dir.path().join("peers.json"))).unwrap()
+        let registry = self.on_disk();
+        read_conflicts(&conflicts_path(registry.path()), &registry).unwrap()
     }
 
     async fn trust(&self, kp: &KeyPair) -> Option<TrustLevel> {

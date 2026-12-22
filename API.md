@@ -568,7 +568,12 @@ Cluster membership (0.4 participation, P9; `blut cluster join`, `blut cluster le
   &chain, claimed, bound)`: the chain verifies, ends at `claimed`, and one
   of its statements is signed by `bound` or by a key retired here into it.
   `KeyConflict::new` (a key that brought no statement, such as an advert) is
-  informational. `PeerInfo::pubkey_line()` is a key's `pubkey` line.
+  informational. `rotation::read_conflicts(&path, &registry)` reads the
+  records back through `KeyConflict::as_now(&registry)`: one stays offered
+  only while the registry holds its key at `OFFER_TRUST` or more with the
+  recorded line, and reads back informational once the key was lowered,
+  removed or re-registered with another line. `PeerInfo::pubkey_line()` is
+  a key's `pubkey` line.
 - Peer text (`p2p::peer_text`): `valid_node_name` / `check_node_name` (1 to
   64 of `A-Z a-z 0-9 - _ .`), `check_free_text(text, max)` (no control or
   text-direction character, at most `max` bytes; `MAX_FREE_TEXT` is 256),

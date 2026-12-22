@@ -37,13 +37,14 @@
 //! into that one), and this machine's registry holds the presenter at
 //! [`OFFER_TRUST`] or more, do they print the command that accepts it by
 //! hand ([`KeyConflict::accept_command`], `blut p2p peers rotate
-//! --fingerprint`). The command leaves the fingerprint out: the owner reads
-//! it on the machine itself (`blut p2p keys show`), so copying the command
-//! cannot stand in for that. Any other refusal is informational, a chain
-//! anyone could write (forged, malformed, broken), one signed only by other
-//! keys and a new key with no statement at all (an advert) included: no
-//! peer, member or stranger, can make this machine suggest handing it a
-//! node its key never signed over.
+//! --fingerprint`), and only while the registry still holds it so: a record
+//! is checked again each time it is read ([`read_conflicts`]). The command
+//! leaves the fingerprint out: the owner reads it on the machine itself
+//! (`blut p2p keys show`), so copying the command cannot stand in for that.
+//! Any other refusal is informational, a chain anyone could write (forged,
+//! malformed, broken), one signed only by other keys and a new key with no
+//! statement at all (an advert) included: no peer, member or stranger, can
+//! make this machine suggest handing it a node its key never signed over.
 //!
 //! **The fingerprint** ([`key_fingerprint`]) covers both halves of a key's
 //! `pubkey` line, the Ed25519 key and the X25519 key inputs are sealed to,
@@ -939,10 +940,12 @@ fn in_lineage_of(registry: &PeerRegistry, mut key: PeerId, bound: &str) -> bool 
 /// ([`accept_command`](Self::accept_command)), only when its refused chain
 /// is a hand-over the node's own key signed ([`signed_by_bound`]) and this
 /// machine's registry holds the refused key at [`OFFER_TRUST`] or more
-/// ([`KeyConflict::assess`]). The line then comes from the registry, never
-/// from the peer. Any other record is informational: shown, with no command
-/// that names the peer's key. A new key advertising a node with no
-/// statement at all is recorded informational ([`KeyConflict::new`]).
+/// ([`KeyConflict::assess`]), and only for as long as it still does with
+/// the same line ([`KeyConflict::as_now`], applied by [`read_conflicts`]).
+/// The line then comes from the registry, never from the peer. Any other
+/// record is informational: shown, with no command that names the peer's
+/// key. A new key advertising a node with no statement at all is recorded
+/// informational ([`KeyConflict::new`]).
 ///
 /// **No fingerprint.** Neither the command nor anything else a record shows
 /// carries the key's fingerprint: the owner reads it on the machine itself
@@ -1009,6 +1012,25 @@ impl KeyConflict {
             conflict.pubkey = Some(info.pubkey_line());
         }
         conflict
+    }
+
+    /// This record as `registry` stands now: still offered only while the
+    /// registry holds the refused key at [`OFFER_TRUST`] or more with the
+    /// `pubkey` line recorded; informational (the line dropped) once the key
+    /// was lowered, removed, retired or registered with another line. A
+    /// record is assessed when it is recorded ([`assess`](Self::assess)) and
+    /// read back through this ([`read_conflicts`]), so what is shown never
+    /// outlives the trust it was offered on.
+    pub fn as_now(mut self, registry: &PeerRegistry) -> Self {
+        let still_offered = self.pubkey.as_deref().is_some_and(|line| {
+            registry.get_shown(&self.claimed).is_some_and(|info| {
+                info.trust.level() >= OFFER_TRUST.level() && info.pubkey_line() == line
+            })
+        });
+        if !still_offered {
+            self.pubkey = None;
+        }
+        self
     }
 
     /// The refused key's `pubkey` line, when the conflict is offered: a whole
@@ -1091,8 +1113,27 @@ pub fn conflicts_path(registry_path: &Path) -> PathBuf {
     registry_path.with_file_name(CONFLICTS_FILE)
 }
 
-/// The conflicts recorded at `path`; none when it is absent. Writes nothing.
-pub fn read_conflicts(path: &Path) -> Result<Vec<KeyConflict>, TrainError> {
+/// The conflicts recorded at `path`, each as `registry` stands now
+/// ([`KeyConflict::as_now`]); none when the file is absent. Writes nothing.
+///
+/// What `blut cluster status` and `blut doctor` show: a record is offered
+/// only while `registry` still holds its refused key at [`OFFER_TRUST`] or
+/// more with the very `pubkey` line recorded, so lowering the key
+/// (`blut p2p peers trust`), removing it, or its rotation or retirement
+/// withdraws the command at once, without waiting for the key to present
+/// again.
+pub fn read_conflicts(
+    path: &Path,
+    registry: &PeerRegistry,
+) -> Result<Vec<KeyConflict>, TrainError> {
+    Ok(read_recorded(path)?
+        .into_iter()
+        .map(|conflict| conflict.as_now(registry))
+        .collect())
+}
+
+/// The conflicts recorded at `path`, as written; none when it is absent.
+fn read_recorded(path: &Path) -> Result<Vec<KeyConflict>, TrainError> {
     let body = match std::fs::read(path) {
         Ok(body) => body,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1133,7 +1174,7 @@ fn edit_conflicts<T>(
         path: lock_path.clone(),
         source,
     })?;
-    let mut conflicts = read_conflicts(path)?;
+    let mut conflicts = read_recorded(path)?;
     let before = conflicts.clone();
     let out = edit(&mut conflicts);
     if conflicts != before {

@@ -260,7 +260,7 @@ lower the old key on each of them before the new one could rebind.
   answered without error, changes nothing and is not recorded.
 - **Accepting a refused key by hand.** `blut cluster status` and `blut
   doctor` (`p2p.rotation`) list every refused key. Whether they offer the
-  command that accepts it depends on who presented it:
+  command that accepts it depends on what was presented, and by whom:
   - **Offered:** the refused chain is a hand-over the node's own key
     signed, and the refused key is in this machine's registry at
     `registered` or more (the owner trusted it). A hand-over the node's key
@@ -274,7 +274,11 @@ lower the old key on each of them before the new one could rebind.
     The pubkey line comes from this machine's registry, never from the
     peer's message. Neither the listing nor `--json` gives the fingerprint,
     so running the command as printed cannot pass for reading it on the
-    machine.
+    machine. A record stays offered only while the registry holds the key
+    so. It is checked again each time it is listed
+    (`rotation::read_conflicts`): lowering the key below `registered`
+    (`blut p2p peers trust`), removing it (`blut p2p peers remove`), or its
+    registration under another pubkey line withdraws the command at once.
   - **Informational:** any other refusal: an anonymous or unknown key; a
     chain that does not verify (forged, malformed or broken), whatever keys
     it names; a valid chain signed only by other keys than the node's (a
