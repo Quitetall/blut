@@ -4,24 +4,53 @@
 //! conversions as the GUI routes for a person at a shell, and `run`, the
 //! program behind the `comfy.prompt` cookbook node.
 //!
-//! Exit codes of `run`: 0 the prompt finished and its outputs were fetched;
-//! 1 ComfyUI reported an execution error; 2 a usage error (and, until
-//! gui-comfy lands, every command); 3 ComfyUI refused the prompt (HTTP 400,
-//! its node errors printed); 4 the server could not be reached or answered
-//! outside the protocol; 124 the timeout passed (the prompt is interrupted
-//! first); 130 cancelled.
+//! Exit codes, each a code of BLUT's one table (docs/CLI_STANDARD.md §5,
+//! `blut::cli::EXIT_TABLE`), so a caller reads them as it reads `blut`'s:
+//! 0 the prompt finished and its outputs were fetched; 1 ComfyUI reported an
+//! execution error, the server answered outside the protocol, or the timeout
+//! passed (the prompt is interrupted first); 2 a usage error, or ComfyUI
+//! refused the prompt (HTTP 400, its node errors printed), and until
+//! gui-comfy lands every command; 75 the server could not be reached, try
+//! again later; 130 cancelled.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use blut::cli as table;
+
+/// `code`, a code of the engine's exit table, as a process exit status.
+const fn status(code: i32) -> u8 {
+    match code {
+        0..=255 => code as u8,
+        _ => panic!("an exit status is 0 to 255"),
+    }
+}
+
+/// The prompt finished and its outputs were fetched.
+pub const EXIT_OK: u8 = status(table::EXIT_OK);
+/// ComfyUI reported an execution error, or answered outside the protocol.
+pub const EXIT_FAILED: u8 = status(table::EXIT_FAILED);
 /// Usage error.
-pub const EXIT_USAGE: u8 = 2;
-/// ComfyUI refused the prompt.
-pub const EXIT_REFUSED: u8 = 3;
-/// The server could not be reached.
-pub const EXIT_UNREACHABLE: u8 = 4;
-/// The timeout passed.
-pub const EXIT_TIMEOUT: u8 = 124;
+pub const EXIT_USAGE: u8 = status(table::EXIT_USAGE);
+/// ComfyUI refused the prompt: a refusal, which retrying does not change.
+pub const EXIT_REFUSED: u8 = status(table::EXIT_USAGE);
+/// The server could not be reached: temporarily unavailable, try again later.
+pub const EXIT_UNREACHABLE: u8 = status(table::EXIT_NOT_ADMITTED);
+/// The timeout passed: the command failed (the message says it timed out).
+pub const EXIT_TIMEOUT: u8 = status(table::EXIT_FAILED);
+/// Cancelled.
+pub const EXIT_CANCELLED: u8 = status(table::EXIT_INTERRUPTED);
+
+/// Every exit of `blut-web comfy`, with what it means here.
+pub const EXITS: &[(u8, &str)] = &[
+    (EXIT_OK, "the prompt finished and its outputs were fetched"),
+    (EXIT_FAILED, "ComfyUI reported an execution error"),
+    (EXIT_USAGE, "usage error"),
+    (EXIT_REFUSED, "ComfyUI refused the prompt"),
+    (EXIT_UNREACHABLE, "the server could not be reached"),
+    (EXIT_TIMEOUT, "the timeout passed"),
+    (EXIT_CANCELLED, "cancelled"),
+];
 
 /// `blut-web comfy` subcommands.
 #[derive(clap::Subcommand, Debug)]
@@ -80,4 +109,30 @@ pub async fn main(cmd: ComfyCommand) -> ExitCode {
     };
     eprintln!("blut-web comfy {name}: not implemented yet (package gui-comfy, docs/GUI.md)");
     ExitCode::from(EXIT_USAGE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// docs/CLI_STANDARD.md §5: one table. No exit of `blut-web comfy` means
+    /// something the table does not say (3 is "not ready", not "refused";
+    /// there is no 4 or 124).
+    #[test]
+    fn every_exit_is_a_code_of_the_one_table() {
+        for (code, meaning) in EXITS {
+            assert!(
+                table::EXIT_TABLE
+                    .iter()
+                    .any(|(c, _)| *c == i32::from(*code)),
+                "exit {code} ({meaning}) is not in blut's exit table"
+            );
+        }
+        // Retrying a refused prompt cannot help; retrying an unreachable
+        // server may.
+        assert_eq!(i32::from(EXIT_REFUSED), table::EXIT_USAGE);
+        assert_eq!(i32::from(EXIT_UNREACHABLE), table::EXIT_NOT_ADMITTED);
+        assert_eq!(i32::from(EXIT_TIMEOUT), table::EXIT_FAILED);
+        assert_eq!(i32::from(EXIT_CANCELLED), table::EXIT_INTERRUPTED);
+    }
 }

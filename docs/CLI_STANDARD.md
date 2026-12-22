@@ -73,7 +73,9 @@ unrecoverable data loss, in addition to `--yes`.
 ## 5. Exit codes
 
 One table, in one source file, printed under the top-level `--help`. No
-other code names an exit code by number.
+other code names an exit code by number. BLUT's table is public as
+`blut::cli::EXIT_*`, so a sidecar binary adopts it by exiting with those
+constants (`blut-web comfy` does).
 
 | Code | Meaning |
 |---|---|

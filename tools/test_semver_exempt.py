@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Tests for the published-API gate's exemptions: scripts/semver_exempt.py and
+scripts/semver_exemptions.tsv.
+
+cargo-semver-checks runs only in the slow tier (scripts/semver_checks.sh), so a
+break that CHANGELOG.md records but the exemptions do not surfaced only when a
+release was tagged. These tests feed the checker logs in cargo-semver-checks'
+own output format, with each lint's item as its template prints it, so a
+missing or misspelled row fails here, in the fast tier.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CHECKER = ROOT / "scripts" / "semver_exempt.py"
+EXEMPTIONS = ROOT / "scripts" / "semver_exemptions.tsv"
+
+
+def failure_log(findings: list[tuple[str, str]]) -> str:
+    """A failed cargo-semver-checks run reporting `findings`, each a (lint,
+    "Failed in" line) pair, the line as the lint's template prints it."""
+    lines = [
+        "     Parsing blut v0.4.0-alpha.1 (current)",
+        "     Parsing blut v0.3.0-alpha.1 (baseline)",
+        "    Checking blut v0.3.0-alpha.1 -> v0.4.0-alpha.1 (minor change)",
+    ]
+    lints: dict[str, list[str]] = {}
+    for lint, line in findings:
+        lints.setdefault(lint, []).append(line)
+    for lint, failed_in in lints.items():
+        lines += [
+            "",
+            f"--- failure {lint}: a planted description ---",
+            "",
+            "Description:",
+            "A publicly-visible item changed.",
+            "        ref: https://doc.rust-lang.org/cargo/reference/semver.html",
+            f"       impl: https://github.com/obi1kenobi/cargo-semver-checks/tree/v0.50.0/src/lints/{lint}.ron",
+            "",
+            "Failed in:",
+        ]
+        lines += [f"  {line}" for line in failed_in]
+    lines += [
+        "",
+        f"     Summary semver requires new major version: {len(lints)} major and 0 minor checks failed",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def check(
+    findings: list[tuple[str, str]], exemptions: Path = EXEMPTIONS
+) -> subprocess.CompletedProcess[str]:
+    """Run the checker for blut at 0.3.0-alpha.1 on a log of `findings`."""
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "semver.log"
+        log.write_text(failure_log(findings), encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, str(CHECKER), "blut", "0.3.0-alpha.1", str(log), str(exemptions)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+
+# The `blut` breaks CHANGELOG.md records under Unreleased that
+# cargo-semver-checks reports against 0.3.0-alpha.1. Breaks of items that did
+# not exist at 0.3.0-alpha.1 (StageEvent::StageAdmitted, StagePlaced) and
+# parameter type changes at the same count (LineageDb::graph_upstream,
+# model_card) are not findings.
+UNRELEASED_BREAKS = [
+    (
+        "function_parameter_count_changed",
+        "blut::catalog::project now takes 3 parameters instead of 2, in /src/blut/src/catalog.rs:77",
+    ),
+    (
+        "function_parameter_count_changed",
+        "blut::catalog::build_index now takes 3 parameters instead of 2, in /src/blut/src/catalog.rs:278",
+    ),
+    ("enum_variant_added", "variant Action:PlanEdit in /src/blut/src/rbac.rs:40"),
+]
+
+
+class SemverExemptTest(unittest.TestCase):
+    def test_the_recorded_breaks_of_the_unreleased_cycle_are_exempt(self) -> None:
+        result = check(UNRELEASED_BREAKS)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("NOT EXEMPT", result.stdout)
+
+    def test_an_unrecorded_break_fails_the_gate(self) -> None:
+        planted = (
+            "function_parameter_count_changed",
+            "blut::catalog::planted now takes 2 parameters instead of 1, in /src/blut/src/catalog.rs:1",
+        )
+        result = check(UNRELEASED_BREAKS + [planted])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(
+            "blut::catalog::planted now takes 2 parameters instead of 1,: NOT EXEMPT",
+            result.stdout,
+        )
+
+    def test_a_parameter_count_row_needs_its_trailing_comma(self) -> None:
+        finding = [UNRELEASED_BREAKS[0]]
+        with tempfile.TemporaryDirectory() as tmp:
+            for item, code in (
+                ("blut::catalog::project now takes 3 parameters instead of 2,", 0),
+                ("blut::catalog::project now takes 3 parameters instead of 2", 1),
+            ):
+                with self.subTest(item=item):
+                    tsv = Path(tmp) / "exemptions.tsv"
+                    tsv.write_text(
+                        f"blut\t0.3.0-alpha.1\tfunction_parameter_count_changed\t{item}\n",
+                        encoding="utf-8",
+                    )
+                    result = check(finding, tsv)
+                    self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+
+    def test_every_row_has_four_fields(self) -> None:
+        for n, row in enumerate(EXEMPTIONS.read_text(encoding="utf-8").splitlines(), 1):
+            if row.startswith("#") or not row.strip():
+                continue
+            with self.subTest(line=n):
+                self.assertEqual(len(row.split("\t")), 4, row)
+
+
+if __name__ == "__main__":
+    unittest.main()
