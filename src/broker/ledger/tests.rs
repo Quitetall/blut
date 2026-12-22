@@ -3,10 +3,12 @@
 use super::*;
 use std::time::Duration;
 
+#[cfg(unix)]
 use blut_types::queue::Estimate;
 use blut_types::sched::LeaseParentRef;
 
 use super::entry::lock_held;
+#[cfg(unix)]
 use super::lease::RELEASE_HOOK;
 use super::lock::LEDGER_DEPTH;
 

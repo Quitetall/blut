@@ -508,6 +508,7 @@ struct Smoke {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::checks::module_origins;
     use super::smoke::{StopAfter, run_secs};
     use super::smoke_checks::{classify_opens, estimate, fill_vram, item_problems};

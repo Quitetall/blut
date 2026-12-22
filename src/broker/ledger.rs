@@ -765,7 +765,9 @@ impl HostAdmission for Ledger {
 #[cfg(test)]
 use self::entry::{append_line, write_json_atomic_with};
 #[cfg(test)]
-use blut_types::{admission::QueueClass, sched::TicketMeta};
+use blut_types::admission::QueueClass;
+#[cfg(all(test, unix))]
+use blut_types::sched::TicketMeta;
 #[cfg(test)]
 use std::fs::OpenOptions;
 #[cfg(test)]
