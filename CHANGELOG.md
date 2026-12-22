@@ -20,6 +20,9 @@ depend on this crate.
 - **`catalog::project` takes a `Visibility` and `catalog::build_index` a
   `cloud_surfaced` flag.** `Visibility::All` and `false` are the old
   behaviour.
+- **`rbac::Action` gains `PlanEdit`** (the 0.5 GUI's editor writes, see
+  Added). `Action` is not `#[non_exhaustive]`, so an exhaustive `match` on it
+  needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
 
 ### Added
 - **Seeded stages: `Determinism::Seeded`, `CompiledPlan::with_seed` and

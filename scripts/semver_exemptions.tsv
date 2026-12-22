@@ -132,3 +132,7 @@ blut	0.3.0-alpha.1	function_missing	function blut::paths::blut_home
 blut	0.3.0-alpha.1	function_missing	function blut::paths::stranded_stores
 blut	0.3.0-alpha.1	function_missing	function blut::paths::warn_stranded_stores
 blut	0.3.0-alpha.1	struct_missing	struct blut::paths::StrandedStore
+
+# GUI-DESIGN (the 0.5 GUI, docs/GUI.md): `rbac::Action` gains `PlanEdit`, the
+# editor's workspace writes, audited as `plan_edit`.
+blut	0.3.0-alpha.1	enum_variant_added	variant Action:PlanEdit
