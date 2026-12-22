@@ -23,6 +23,9 @@ depend on this crate.
 - **`catalog::project` takes a `Visibility` and `catalog::build_index` a
   `cloud_surfaced` flag.** `Visibility::All` and `false` are the old
   behaviour.
+- **`rbac::Action` gains `PlanEdit`** (the 0.5 GUI's editor writes, see
+  Added). `Action` is not `#[non_exhaustive]`, so an exhaustive `match` on it
+  needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
 
 ### Added
 - **Seeded stages: `Determinism::Seeded`, `CompiledPlan::with_seed` and
@@ -61,6 +64,13 @@ depend on this crate.
   at most 64 bytes. The first ingest after the upgrade writes
   `"profile": "unknown"` into every older line of `durations.jsonl`, once. The
   profile name `unknown` is reserved.
+- **The 0.5 GUI: design and seams ([docs/GUI.md](docs/GUI.md)).** `blut-web
+  --workspace DIR` turns on the plan editor's routes behind their own guard:
+  loopback by default, a per-launch token (written to a 0600 file, printed
+  only to a terminal), Host, Origin and fetch-metadata checks against DNS
+  rebinding and CSRF, and files confined to the workspace. Each route answers
+  501 until its package (gui-editor, gui-run, gui-comfy) lands.
+  `rbac::Action::PlanEdit` (operator) audits an editor write as `plan_edit`.
 
 ### Fixed
 - **`blut lineage trace <prefix>` no longer reveals restricted artifacts.** It

@@ -576,7 +576,9 @@ experiment pages of 0.4. It would open, check, save and run the same PlanSpec
 files as the CLI, and import, export or delegate ComfyUI workflows. The engine
 still gets no HTTP server.
 
-Status: not started
+Status: designed ([`docs/GUI.md`](docs/GUI.md)); the routes, the guard and the
+workspace seam are in place, and the three packages (gui-editor, gui-run,
+gui-comfy) are open.
 
 ## Explicitly not planned
 
