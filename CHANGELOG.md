@@ -92,9 +92,53 @@ depend on this crate.
   `systemctl --user daemon-reload`; each tick reconciles the slice's drop-ins
   and `systemctl show` with the profile in force, and a lift removes the
   drop-in. The owner's `set-property` drop-ins (`50-<Property>.conf`) are
-  never touched: they beat BLUT's cap and are reported (`foreign`). The
-  bake-off's `run.sh` lifts BLUT's caps before and after each arm and refuses
-  a run while the run's slices carry `set-property` caps.
+  never touched (BLUT 0.4's aside, below): they beat BLUT's cap and are
+  reported (`foreign`). The bake-off's `run.sh` lifts BLUT's caps before and
+  after each arm and refuses a run while the run's slices carry
+  `set-property` caps.
+- **A failed or missed reload can no longer put a `MemoryMax` below usage in
+  force.** Whether a `ram` cap was lowered was judged against BLUT's
+  `MemoryMax` drop-in on disk, which a failed `daemon-reload` (or a tick
+  killed between its write and its reload) leaves unloaded; the next tick
+  saw the cap as already set, skipped the `MemoryCurrent` check and reloaded
+  it into force under the slice's usage, OOM-killing work there. It is now
+  judged against the `MemoryMax` the slice shows; above the cap `MemoryMax`
+  waits (`pending_memory_max`, freezing batch work), and an unloaded
+  `MemoryMax` drop-in the slice does not fit under is lifted before the
+  reload.
+- **Two BLUTs capping one slice no longer take turns rewriting it.** Each
+  participation drop-in now names the admission state directory that wrote
+  it, and `participation.json` holds a lease (`lease_until_unix_ms`, three
+  ticks, at least 30 s) that each tick renews. A tick leaves alone the
+  drop-ins of another BLUT that still ticks, reports them (`others`) and, on
+  the slice it would cap, applies nothing and reports the conflict, where
+  both used to rewrite the slice and reload the user manager on every tick.
+  The bake-off's `run.sh` lifts caps only on the run's own slices, never
+  those another ticking blut holds, and refuses a run (exit 3) while
+  `blut-presence.timer` or `.service` is active or another ticking blut
+  holds caps on the run's slices.
+- **Every drop-in that beats a participation cap is reported, whatever its
+  directory.** `foreign` looked only for `50-<Property>.conf` in the runtime
+  control directory, and missed `systemctl --user set-property` without
+  `--runtime` (`$XDG_CONFIG_HOME/systemd/user.control`) and the owner's
+  `override.conf`. It now lists every drop-in the manager loaded for the
+  slice (`DropInPaths`) that sorts after BLUT's and sets a capped property.
+  The bake-off's `run.sh` refuses such a drop-in in either control
+  directory.
+- **Caps BLUT 0.4.0-alpha.1 left are lifted on upgrade.** 0.4 capped with
+  `systemctl --user set-property --runtime` and lifted with
+  `MemoryHigh=infinity` or an empty `CPUQuota=`; those `50-<Property>.conf`
+  files beat the new drop-ins, so after an upgrade the slice stayed uncapped
+  (or capped, with `[presence]` off) and the owner's own limits stayed
+  overridden until reboot. The first tick of a state directory whose
+  `participation.json` is 0.4's now removes, on the slice it names, each such
+  file that assigns 0.4's recorded cap or its reset value, and reloads.
+  docs/HOST_SCHEDULING.md (Upgrading from 0.4) says how to remove the ones
+  0.4 forgot.
+- **`blut queue tick --json` keeps `participation.set`.** It had been
+  renamed to `changes` under the same `blut.queue-tick/v1`. `set` is back,
+  holding the drop-ins written (`<slice> <Property>=<value>`), beside
+  `changes`, which adds the lifts and the reload.
 - **Security: lineage export (`graph_upstream`/`model_card` with
   `exclude_restricted`) now fails closed for runs whose tenant cannot be
   parsed and drops restricted dataset sources that have no producing run.**
@@ -158,6 +202,21 @@ depend on this crate.
 - **Lockfiles no longer pin the yanked serde 1.0.229.** serde, serde_core and
   serde_derive move to 1.0.230 in the root `Cargo.lock` and in the lockfile of
   every sidecar workspace and `fuzz/`; nothing else changes.
+
+### Security
+- **Participation caps another BLUT left are lifted whatever this BLUT
+  configures.** A tick lifted leftover caps only when its own config capped
+  the same slice: with `[presence]` off, `blut queue tick` returned at once
+  ("presence is off") unless its own state directory had a record, and with
+  no capping profile, or caps on another slice, the leftovers were never
+  read. Caps a killed scratch BLUT left (a bake-off arm that died before its
+  exit trap) therefore stayed on `ci.slice`, `MemoryMax=6G` and a CPU quota
+  included, until reboot, throttling and OOM-killing the owner's CI there,
+  and `blut host show` showed nothing. Each tick now scans the runtime
+  control directory and lifts, on every slice, the drop-ins of BLUT's that
+  no other ticking BLUT holds; `blut queue tick` runs for them while
+  `[presence]` is off; and `blut host show` lists every BLUT drop-in this
+  state directory does not hold (`others`).
 
 ## [0.4.0-alpha.1] — 2026-12-21
 

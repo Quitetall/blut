@@ -8,9 +8,11 @@
 # touches, and hands every other call to the presence tick's shim beside it.
 #
 # A slice's properties are its unit file (base/<slice>), then every drop-in
-# in $XDG_RUNTIME_DIR/systemd/user.control/<slice>.d/*.conf in file-name
-# order, the last assignment winning and an empty one resetting, as read at
-# the last load: the first call about the slice (the manager's start), then
+# in $XDG_RUNTIME_DIR/systemd/user.control/<slice>.d/*.conf and in the
+# persistent control directory ($XDG_CONFIG_HOME/systemd/user.control, where
+# `set-property` without --runtime writes) in file-name order, whatever the
+# directory, the last assignment winning and an empty one resetting, as read
+# at the last load: the first call about the slice (the manager's start), then
 # each daemon-reload. `set-property --runtime` writes 50-<Property>.conf
 # there and applies the value at once, as systemd does. State lives in
 # $BLUT_SHIM_DIR:
@@ -26,6 +28,7 @@
 set -u
 dir="${BLUT_SHIM_DIR:?BLUT_SHIM_DIR is not set}"
 control="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}/systemd/user.control"
+persistent="${XDG_CONFIG_HOME:?XDG_CONFIG_HOME is not set}/systemd/user.control"
 
 verb="" props="" operands="" runtime=0 expect_p=0
 for arg in "$@"; do
@@ -53,12 +56,15 @@ esac
 mkdir -p "$dir/base" "$dir/live" "$dir/loaded"
 printf '%s|%s\n' "$verb" "$*" >>"$dir/calls.log"
 
-# The drop-ins of SLICE, in the order the manager reads them.
+# The drop-ins of SLICE, in the order the manager reads them: by file name,
+# whatever the directory.
 dropins() {
-  [ -d "$control/$1.d" ] || return 0
-  LC_ALL=C ls -1 "$control/$1.d" | grep '\.conf$' | while read -r name; do
-    echo "$control/$1.d/$name"
-  done
+  for d in "$persistent" "$control"; do
+    [ -d "$d/$1.d" ] || continue
+    LC_ALL=C ls -1 "$d/$1.d" | grep '\.conf$' | while read -r name; do
+      printf '%s/%s\n' "$name" "$d/$1.d/$name"
+    done
+  done | LC_ALL=C sort -t / -k 1,1 | cut -d / -f 2-
 }
 
 # Each drop-in of SLICE and its checksum.
