@@ -1,0 +1,874 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! The ComfyUI client behind `blut-web comfy run` and `object-info`
+//! (docs/GUI.md §5, "Delegate"). Plain HTTP/1.1 over hyper, which axum
+//! already pulls in: no TLS stack (Q6) and no second HTTP library. Only the
+//! `comfy` commands use it; no web route calls ComfyUI, so the server never
+//! opens a request to an address a client chose.
+//!
+//! [`run`] submits one API-format prompt and waits for it:
+//!
+//! 1. `POST /prompt {prompt, client_id}`. A 400 is ComfyUI refusing the
+//!    prompt: its node errors are the failure ([`RunError::Refused`]).
+//! 2. `GET /history/{prompt_id}`, after 0.1 s and then at doubling intervals
+//!    up to 2 s, until `status.completed` is true, or `status_str` is `error`
+//!    ([`RunError::Execution`]).
+//! 3. `GET /view?filename&subfolder&type` for each output file, into
+//!    `<out>/<node id>/<file name>`. The server is not trusted for names:
+//!    every node must be one of the prompt's and every file name a plain base
+//!    name, all checked before the first file is fetched.
+//! 4. `<out>/comfy-result.json` ([`RESULT_SCHEMA`]): the server, the prompt
+//!    id, and each file with its size and SHA-256.
+//!
+//! When the timeout passes, or the process is told to stop, a prompt still
+//! queued is deleted from the queue and a running one is interrupted
+//! (`POST /interrupt` naming it). Text from the server is escaped wherever it
+//! is printed.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::body::Bytes;
+use hyper::{Method, Request, StatusCode, Uri, header};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncWriteExt as _;
+use tokio::time::Instant;
+
+use super::convert::is_plain_name;
+
+/// The schema of `comfy-result.json`.
+pub const RESULT_SCHEMA: &str = "blut.comfy-result/v1";
+/// The file [`run`] writes into its output directory.
+pub const RESULT_FILE: &str = "comfy-result.json";
+
+/// How long a connection may take to open.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one JSON request may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long each step of stopping a prompt may take.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// The first wait before asking for the prompt's history, and the longest.
+const FIRST_POLL: Duration = Duration::from_millis(100);
+const LONGEST_POLL: Duration = Duration::from_secs(2);
+/// The largest JSON answer read (`/history` echoes the prompt; a full
+/// `/object_info` is a few MiB).
+const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
+/// The largest output file fetched.
+const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+// ── the server's address ────────────────────────────────────────────
+
+/// A ComfyUI server: `http://HOST[:PORT]`, with nothing after the address
+/// but an optional `/`. Plain HTTP only (docs/GUI.md §7, Q6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerUrl {
+    authority: String,
+}
+
+impl ServerUrl {
+    /// Read `text`, or say what is wrong with it.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let bad = |why: &str| Err(format!("server {text:?}: {why}"));
+        if text.starts_with("https://") {
+            return bad(
+                "https is not supported: ComfyUI is reached over plain HTTP on this machine or \
+                 a LAN; use a tunnel to reach it from further away (docs/GUI.md §7, Q6)",
+            );
+        }
+        let Some(rest) = text.strip_prefix("http://") else {
+            return bad("expected http://HOST[:PORT]");
+        };
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.is_empty()
+            || authority
+                .chars()
+                .any(|c| matches!(c, '/' | '?' | '#' | '@') || c.is_whitespace() || c.is_control())
+        {
+            return bad(
+                "expected http://HOST[:PORT], with no path, query, user name or space in it",
+            );
+        }
+        let parsed: hyper::http::uri::Authority = match authority.parse() {
+            Ok(parsed) => parsed,
+            Err(_) => return bad("expected http://HOST[:PORT]"),
+        };
+        // A `:` after the host (and after an IPv6 literal's `]`) must start a
+        // port that parses.
+        let after_host = authority
+            .rfind(']')
+            .map_or(authority, |i| &authority[i + 1..]);
+        if parsed.host().is_empty() || (after_host.contains(':') && parsed.port_u16().is_none()) {
+            return bad("expected http://HOST[:PORT]");
+        }
+        if parsed.port_u16() == Some(0) {
+            return bad("port 0 is not a server's port");
+        }
+        Ok(Self {
+            authority: authority.to_string(),
+        })
+    }
+
+    fn uri(&self, path_and_query: &str) -> Result<Uri, RunError> {
+        format!("http://{}{path_and_query}", self.authority)
+            .parse()
+            .map_err(|e| RunError::Usage(format!("cannot make a request URI: {e}")))
+    }
+}
+
+impl std::fmt::Display for ServerUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "http://{}", self.authority)
+    }
+}
+
+/// `text` percent-encoded for a URL's path segment or query value: every
+/// byte but the unreserved ones (RFC 3986 §2.3).
+pub fn encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// `text` from the server, escaped for a terminal or a log: control
+/// characters, quotes and backslashes are written as escapes, and long text
+/// is cut.
+fn shown(text: &str) -> String {
+    let escaped: String = text.escape_debug().collect();
+    match escaped.char_indices().nth(2000) {
+        Some((cut, _)) => format!("{}…", &escaped[..cut]),
+        None => escaped,
+    }
+}
+
+/// A JSON value from the server as one escaped line.
+fn shown_json(value: &Value) -> String {
+    match value {
+        Value::String(s) => shown(s),
+        other => shown(&serde_json::to_string(other).unwrap_or_default()),
+    }
+}
+
+// ── failures ────────────────────────────────────────────────────────
+
+/// Why [`run`] (or [`object_info`]) did not finish. Every message already
+/// escapes what the server said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunError {
+    /// The request itself is wrong (exit 2).
+    Usage(String),
+    /// ComfyUI refused the prompt with HTTP 400; its node errors (exit 3).
+    Refused(String),
+    /// ComfyUI ran the prompt and reported an error (exit 1).
+    Execution(String),
+    /// The server could not be reached (exit 4).
+    Unreachable(String),
+    /// The server answered outside the protocol, or named an output that is
+    /// refused (exit 4).
+    Protocol(String),
+    /// The outputs could not be written here (exit 1).
+    Local(String),
+    /// The timeout passed; `stopped` says whether the prompt was then
+    /// deleted from the queue or interrupted (exit 124).
+    Timeout { stopped: bool },
+    /// The process was told to stop (exit 130).
+    Cancelled,
+}
+
+impl RunError {
+    /// The exit code `blut-web comfy run` ends with.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            RunError::Usage(_) => super::cli::EXIT_USAGE,
+            RunError::Refused(_) => super::cli::EXIT_REFUSED,
+            RunError::Execution(_) | RunError::Local(_) => super::cli::EXIT_FAILED,
+            RunError::Unreachable(_) | RunError::Protocol(_) => super::cli::EXIT_UNREACHABLE,
+            RunError::Timeout { .. } => super::cli::EXIT_TIMEOUT,
+            RunError::Cancelled => super::cli::EXIT_CANCELLED,
+        }
+    }
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::Usage(why) => write!(f, "{why}"),
+            RunError::Refused(errors) => write!(f, "ComfyUI refused the prompt:\n{errors}"),
+            RunError::Execution(why) => write!(f, "ComfyUI reported an error: {why}"),
+            RunError::Unreachable(why) => write!(f, "cannot reach the ComfyUI server: {why}"),
+            RunError::Protocol(why) => write!(f, "unexpected answer from the server: {why}"),
+            RunError::Local(why) => write!(f, "cannot write the outputs: {why}"),
+            RunError::Timeout { stopped: true } => {
+                f.write_str("the timeout passed; the prompt was stopped on the server")
+            }
+            RunError::Timeout { stopped: false } => f.write_str("the timeout passed"),
+            RunError::Cancelled => f.write_str("cancelled; the prompt was stopped on the server"),
+        }
+    }
+}
+
+impl std::error::Error for RunError {}
+
+fn local(context: &str, path: &Path, e: std::io::Error) -> RunError {
+    RunError::Local(format!("{context} {}: {e}", path.display()))
+}
+
+// ── HTTP ────────────────────────────────────────────────────────────
+
+/// One server, over one connection pool.
+struct Http {
+    server: ServerUrl,
+    client: Client<HttpConnector, Full<Bytes>>,
+}
+
+impl Http {
+    fn new(server: &ServerUrl) -> Self {
+        let mut connector = HttpConnector::new();
+        connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        Self {
+            server: server.clone(),
+            client: Client::builder(TokioExecutor::new()).build(connector),
+        }
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, RunError> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(self.server.uri(path)?);
+        let body = match body {
+            Some(json) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Full::new(Bytes::from(serde_json::to_vec(json).unwrap_or_default()))
+            }
+            None => Full::new(Bytes::new()),
+        };
+        let request = request
+            .body(body)
+            .map_err(|e| RunError::Usage(format!("cannot make the request: {e}")))?;
+        self.client.request(request).await.map_err(|e| {
+            if e.is_connect() {
+                RunError::Unreachable(format!("{}: {}", self.server, error_chain(&e)))
+            } else {
+                RunError::Protocol(format!("{path}: {}", error_chain(&e)))
+            }
+        })
+    }
+
+    /// A JSON request; the status and the answer (`Value::Null` when the
+    /// body is empty).
+    async fn json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(StatusCode, Value), RunError> {
+        let exchange = async {
+            let response = self.send(method, path, body).await?;
+            let status = response.status();
+            let bytes = Limited::new(response.into_body(), MAX_JSON_BYTES)
+                .collect()
+                .await
+                .map_err(|e| RunError::Protocol(format!("{path}: reading the answer: {e}")))?
+                .to_bytes();
+            if bytes.iter().all(u8::is_ascii_whitespace) {
+                return Ok((status, Value::Null));
+            }
+            let value = serde_json::from_slice(&bytes).map_err(|e| {
+                RunError::Protocol(format!(
+                    "{path}: HTTP {status}, and the answer is not JSON: {e}"
+                ))
+            })?;
+            Ok((status, value))
+        };
+        tokio::time::timeout(REQUEST_TIMEOUT, exchange)
+            .await
+            .map_err(|_| {
+                RunError::Protocol(format!(
+                    "{path}: no answer within {}s",
+                    REQUEST_TIMEOUT.as_secs()
+                ))
+            })?
+    }
+
+    /// Fetch `path` into the new file `to`; its size and SHA-256.
+    async fn download(&self, path: &str, to: &Path) -> Result<(u64, String), RunError> {
+        let response = self.send(Method::GET, path, None).await?;
+        let status = response.status();
+        if status != StatusCode::OK {
+            return Err(RunError::Protocol(format!(
+                "{path}: HTTP {status} for an output file"
+            )));
+        }
+        // A new file only: never through a link, never over another output.
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)
+            .await
+            .map_err(|e| local("create", to, e))?;
+        let mut body = response.into_body();
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+        while let Some(frame) = body.frame().await {
+            let frame =
+                frame.map_err(|e| RunError::Protocol(format!("{path}: reading the file: {e}")))?;
+            if let Ok(data) = frame.into_data() {
+                total += data.len() as u64;
+                if total > MAX_FILE_BYTES {
+                    return Err(RunError::Protocol(format!(
+                        "{path}: the file is over the {MAX_FILE_BYTES}-byte limit"
+                    )));
+                }
+                hasher.update(&data);
+                file.write_all(&data)
+                    .await
+                    .map_err(|e| local("write", to, e))?;
+            }
+        }
+        file.flush().await.map_err(|e| local("write", to, e))?;
+        file.sync_all().await.map_err(|e| local("sync", to, e))?;
+        Ok((total, faster_hex::hex_string(&hasher.finalize())))
+    }
+}
+
+/// An error and its causes, on one line.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+// ── run ─────────────────────────────────────────────────────────────
+
+/// What [`run`] is asked to do.
+#[derive(Debug, Clone)]
+pub struct RunRequest {
+    pub server: ServerUrl,
+    /// The API-format prompt.
+    pub prompt: Value,
+    /// How long the whole run may take: submitting, waiting and fetching.
+    pub timeout: Duration,
+    /// The directory the outputs and [`RESULT_FILE`] go to. Created if it
+    /// does not exist.
+    pub out: PathBuf,
+}
+
+/// One output file, as `comfy-result.json` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FetchedFile {
+    /// The prompt node that wrote it.
+    pub node: String,
+    /// Its name on the server, which is also its name here.
+    pub filename: String,
+    /// Where the server keeps it, relative to its `type` folder.
+    pub subfolder: String,
+    /// `output`, `temp` or `input`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Where it is, relative to the output directory: `<node>/<filename>`.
+    pub path: String,
+    pub bytes: u64,
+    /// Lower-case hex SHA-256 of its bytes.
+    pub sha256: String,
+}
+
+/// `comfy-result.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunResult {
+    /// [`RESULT_SCHEMA`].
+    pub schema: String,
+    pub server: String,
+    pub prompt_id: String,
+    pub files: Vec<FetchedFile>,
+}
+
+/// Submit `request.prompt` to `request.server`, wait for it, and fetch its
+/// outputs (see the module documentation). `cancel` finishing means the
+/// process was told to stop: the prompt is stopped on the server and the run
+/// ends with [`RunError::Cancelled`].
+pub async fn run(
+    request: &RunRequest,
+    cancel: impl Future<Output = ()>,
+) -> Result<RunResult, RunError> {
+    let deadline = Instant::now() + request.timeout;
+    let Some(nodes) = request.prompt.as_object().filter(|n| !n.is_empty()) else {
+        return Err(RunError::Usage(
+            "the prompt must be a JSON object of node id to node, with at least one node".into(),
+        ));
+    };
+    if let Some(bad) = nodes.keys().find(|id| !is_plain_name(id)) {
+        return Err(RunError::Usage(format!(
+            "prompt node id {bad:?} is not a plain name; it would name an output folder"
+        )));
+    }
+    let http = Http::new(&request.server);
+    let mut cancel = std::pin::pin!(cancel);
+
+    // 1. Submit. A timeout or a stop before the server named the prompt has
+    // nothing to stop: the id is not known.
+    let prompt_id = tokio::select! {
+        submitted = submit(&http, &request.prompt) => submitted?,
+        () = tokio::time::sleep_until(deadline) => return Err(RunError::Timeout { stopped: false }),
+        () = &mut cancel => return Err(RunError::Cancelled),
+    };
+    eprintln!("blut-web comfy run: queued prompt {}", shown(&prompt_id));
+
+    // 2. Wait.
+    let entry = tokio::select! {
+        done = wait(&http, &prompt_id) => done?,
+        () = tokio::time::sleep_until(deadline) => {
+            let stopped = stop(&http, &prompt_id).await;
+            return Err(RunError::Timeout { stopped });
+        }
+        () = &mut cancel => {
+            stop(&http, &prompt_id).await;
+            return Err(RunError::Cancelled);
+        }
+    };
+
+    // 3. Fetch. The prompt is done, so there is nothing left to stop.
+    let files = tokio::select! {
+        fetched = fetch(&http, nodes, &entry, &request.out) => fetched?,
+        () = tokio::time::sleep_until(deadline) => return Err(RunError::Timeout { stopped: false }),
+        () = &mut cancel => return Err(RunError::Cancelled),
+    };
+
+    // 4. Record.
+    let result = RunResult {
+        schema: RESULT_SCHEMA.to_string(),
+        server: request.server.to_string(),
+        prompt_id,
+        files,
+    };
+    write_result(&request.out, &result)?;
+    Ok(result)
+}
+
+/// `POST /prompt`; the prompt id.
+async fn submit(http: &Http, prompt: &Value) -> Result<String, RunError> {
+    let mut id = [0u8; 16];
+    getrandom::getrandom(&mut id).map_err(|e| RunError::Local(format!("make a client id: {e}")))?;
+    let body = json!({"prompt": prompt, "client_id": faster_hex::hex_string(&id)});
+    let (status, answer) = http.json(Method::POST, "/prompt", Some(&body)).await?;
+    if status == StatusCode::BAD_REQUEST {
+        return Err(RunError::Refused(node_errors(&answer)));
+    }
+    if status != StatusCode::OK {
+        return Err(RunError::Protocol(format!(
+            "/prompt: HTTP {status}: {}",
+            shown_json(&answer)
+        )));
+    }
+    if let Some(errors) = answer.get("node_errors").and_then(Value::as_object)
+        && !errors.is_empty()
+    {
+        // Queued, but some outputs were left out as invalid.
+        eprintln!(
+            "blut-web comfy run: ComfyUI queued the prompt without some outputs:\n{}",
+            node_errors(&answer)
+        );
+    }
+    match answer.get("prompt_id").and_then(Value::as_str) {
+        Some(id) if !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control) => {
+            Ok(id.to_string())
+        }
+        _ => Err(RunError::Protocol(format!(
+            "/prompt: no usable prompt_id in {}",
+            shown_json(&answer)
+        ))),
+    }
+}
+
+/// ComfyUI's validation errors, one line each, escaped.
+fn node_errors(answer: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(error) = answer.get("error") {
+        let message = error.get("message").map(shown_json).unwrap_or_default();
+        let details = error.get("details").map(shown_json).unwrap_or_default();
+        lines.push(if details.is_empty() {
+            message
+        } else {
+            format!("{message}: {details}")
+        });
+    }
+    if let Some(nodes) = answer.get("node_errors").and_then(Value::as_object) {
+        for (node, report) in nodes {
+            let class = report.get("class_type").map(shown_json).unwrap_or_default();
+            for error in report
+                .get("errors")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let message = error.get("message").map(shown_json).unwrap_or_default();
+                let details = error.get("details").map(shown_json).unwrap_or_default();
+                lines.push(format!(
+                    "  node {} ({class}): {message}{}",
+                    shown(node),
+                    if details.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {details}")
+                    }
+                ));
+            }
+        }
+    }
+    if lines.is_empty() {
+        lines.push(shown_json(answer));
+    }
+    lines.join("\n")
+}
+
+/// Poll `/history/{id}` until the prompt completes; its history entry.
+async fn wait(http: &Http, prompt_id: &str) -> Result<Value, RunError> {
+    let path = format!("/history/{}", encode(prompt_id));
+    let mut delay = FIRST_POLL;
+    loop {
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(LONGEST_POLL);
+        let (status, answer) = http.json(Method::GET, &path, None).await?;
+        if status != StatusCode::OK {
+            return Err(RunError::Protocol(format!(
+                "{path}: HTTP {status}: {}",
+                shown_json(&answer)
+            )));
+        }
+        let Some(entry) = answer.get(prompt_id) else {
+            continue; // Still queued or running.
+        };
+        let state = entry.get("status");
+        if state
+            .and_then(|s| s.get("status_str"))
+            .and_then(Value::as_str)
+            == Some("error")
+        {
+            return Err(RunError::Execution(execution_error(entry)));
+        }
+        if state
+            .and_then(|s| s.get("completed"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return Ok(entry.clone());
+        }
+    }
+}
+
+/// What a failed history entry says went wrong, escaped.
+fn execution_error(entry: &Value) -> String {
+    let messages = entry
+        .get("status")
+        .and_then(|s| s.get("messages"))
+        .and_then(Value::as_array);
+    for message in messages.into_iter().flatten() {
+        let (Some(kind), Some(data)) = (message.get(0).and_then(Value::as_str), message.get(1))
+        else {
+            continue;
+        };
+        match kind {
+            "execution_error" => {
+                let field = |key: &str| data.get(key).map(shown_json).unwrap_or_default();
+                return format!(
+                    "node {} ({}): {}: {}",
+                    field("node_id"),
+                    field("node_type"),
+                    field("exception_type"),
+                    field("exception_message")
+                );
+            }
+            "execution_interrupted" => {
+                return "the prompt was interrupted on the server".to_string();
+            }
+            _ => {}
+        }
+    }
+    "the prompt's status is error".to_string()
+}
+
+/// Stop the prompt `id`: delete it from the queue while it waits, interrupt
+/// it while it runs (naming it, so another prompt is never interrupted).
+/// When the queue cannot be read, interrupt naming it. Whether a stop was
+/// sent and accepted. Failures are reported and otherwise ignored: the run
+/// is ending anyway.
+async fn stop(http: &Http, prompt_id: &str) -> bool {
+    let in_list = |queue: &Value, list: &str| {
+        queue
+            .get(list)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|item| item.get(1).and_then(Value::as_str) == Some(prompt_id))
+    };
+    let queue = tokio::time::timeout(STOP_TIMEOUT, http.json(Method::GET, "/queue", None)).await;
+    let (path, body) = match queue {
+        Ok(Ok((StatusCode::OK, queue))) if in_list(&queue, "queue_pending") => {
+            ("/queue", json!({"delete": [prompt_id]}))
+        }
+        Ok(Ok((StatusCode::OK, queue))) if !in_list(&queue, "queue_running") => {
+            // Neither waiting nor running: it has just ended.
+            return false;
+        }
+        _ => ("/interrupt", json!({"prompt_id": prompt_id})),
+    };
+    match tokio::time::timeout(STOP_TIMEOUT, http.json(Method::POST, path, Some(&body))).await {
+        Ok(Ok((StatusCode::OK, _))) => true,
+        Ok(Ok((status, _))) => {
+            eprintln!("blut-web comfy run: POST {path} answered HTTP {status}");
+            false
+        }
+        Ok(Err(e)) => {
+            eprintln!("blut-web comfy run: POST {path}: {e}");
+            false
+        }
+        Err(_) => {
+            eprintln!("blut-web comfy run: POST {path}: no answer");
+            false
+        }
+    }
+}
+
+/// One output the server reported.
+struct Output {
+    node: String,
+    filename: String,
+    subfolder: String,
+    kind: String,
+}
+
+/// The output files a history entry lists, checked: every node is one of
+/// the prompt's, every file name a plain base name, and no two files of a
+/// node share a name.
+fn outputs(nodes: &serde_json::Map<String, Value>, entry: &Value) -> Result<Vec<Output>, RunError> {
+    let mut found: Vec<Output> = Vec::new();
+    let Some(by_node) = entry.get("outputs") else {
+        return Ok(found);
+    };
+    let Some(by_node) = by_node.as_object() else {
+        return Err(RunError::Protocol(format!(
+            "the history's outputs are not an object: {}",
+            shown_json(by_node)
+        )));
+    };
+    for (node, lists) in by_node {
+        if !nodes.contains_key(node) {
+            return Err(RunError::Protocol(format!(
+                "the server reported outputs of node {}, which is not in the prompt",
+                shown(node)
+            )));
+        }
+        // Each list (`images`, `gifs`, `audio`, …) holds file descriptions;
+        // anything else (text, flags) is not a file.
+        for item in lists
+            .as_object()
+            .into_iter()
+            .flat_map(|o| o.values())
+            .filter_map(Value::as_array)
+            .flatten()
+        {
+            let Some(filename) = item.get("filename").and_then(Value::as_str) else {
+                continue;
+            };
+            if !is_plain_name(filename) {
+                return Err(RunError::Protocol(format!(
+                    "the server named an output of node {} \"{}\", which is not a plain file \
+                     name; refused",
+                    shown(node),
+                    shown(filename)
+                )));
+            }
+            if found
+                .iter()
+                .any(|o| o.node == *node && o.filename == filename)
+            {
+                return Err(RunError::Protocol(format!(
+                    "two outputs of node {} are both named \"{}\"",
+                    shown(node),
+                    shown(filename)
+                )));
+            }
+            let text = |key: &str, default: &str| {
+                item.get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or(default)
+                    .to_string()
+            };
+            found.push(Output {
+                node: node.clone(),
+                filename: filename.to_string(),
+                subfolder: text("subfolder", ""),
+                kind: text("type", "output"),
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// Fetch every output file into `out`.
+async fn fetch(
+    http: &Http,
+    nodes: &serde_json::Map<String, Value>,
+    entry: &Value,
+    out: &Path,
+) -> Result<Vec<FetchedFile>, RunError> {
+    let wanted = outputs(nodes, entry)?;
+    tokio::fs::create_dir_all(out)
+        .await
+        .map_err(|e| local("create", out, e))?;
+    let mut files = Vec::with_capacity(wanted.len());
+    for output in wanted {
+        let dir = out.join(&output.node);
+        if !dir.is_dir() {
+            tokio::fs::create_dir(&dir)
+                .await
+                .map_err(|e| local("create", &dir, e))?;
+        }
+        let query = format!(
+            "/view?filename={}&subfolder={}&type={}",
+            encode(&output.filename),
+            encode(&output.subfolder),
+            encode(&output.kind)
+        );
+        let (bytes, sha256) = http.download(&query, &dir.join(&output.filename)).await?;
+        files.push(FetchedFile {
+            path: format!("{}/{}", output.node, output.filename),
+            node: output.node,
+            filename: output.filename,
+            subfolder: output.subfolder,
+            kind: output.kind,
+            bytes,
+            sha256,
+        });
+    }
+    Ok(files)
+}
+
+/// Write `result` to `<out>/comfy-result.json`, atomically.
+fn write_result(out: &Path, result: &RunResult) -> Result<(), RunError> {
+    std::fs::create_dir_all(out).map_err(|e| local("create", out, e))?;
+    let mut text = serde_json::to_string_pretty(result).expect("a run result serializes");
+    text.push('\n');
+    let target = out.join(RESULT_FILE);
+    let temp = out.join(format!(".{RESULT_FILE}.tmp"));
+    std::fs::write(&temp, text).map_err(|e| local("write", &temp, e))?;
+    std::fs::rename(&temp, &target).map_err(|e| local("rename", &target, e))
+}
+
+/// `GET /object_info`: the server's node definitions.
+pub async fn object_info(server: &ServerUrl) -> Result<Value, RunError> {
+    let http = Http::new(server);
+    let (status, answer) = http.json(Method::GET, "/object_info", None).await?;
+    if status != StatusCode::OK || !answer.is_object() {
+        return Err(RunError::Protocol(format!(
+            "/object_info: HTTP {status}, not an object of node definitions"
+        )));
+    }
+    Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_urls() {
+        for good in [
+            "http://127.0.0.1:8188",
+            "http://127.0.0.1:8188/",
+            "http://localhost",
+            "http://gpu-box.lan:8188",
+            "http://[::1]:8188",
+        ] {
+            let url = ServerUrl::parse(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+            assert_eq!(url.to_string(), good.trim_end_matches('/'));
+        }
+        for bad in [
+            "https://gpu-box:8188",
+            "127.0.0.1:8188",
+            "http://",
+            "http:///x",
+            "http://host:8188/api",
+            "http://host:8188?x=1",
+            "http://user@host:8188",
+            "http://host:99999",
+            "http://host:0",
+            "http://host:",
+            "http://ho st:8188",
+            "ftp://host",
+        ] {
+            assert!(ServerUrl::parse(bad).is_err(), "{bad} was accepted");
+        }
+        let https = ServerUrl::parse("https://x").unwrap_err();
+        assert!(https.contains("Q6"), "{https}");
+    }
+
+    #[test]
+    fn encoding_keeps_only_unreserved_bytes() {
+        assert_eq!(encode("ComfyUI_00001_.png"), "ComfyUI_00001_.png");
+        assert_eq!(encode("a b&c=d/../é"), "a%20b%26c%3Dd%2F..%2F%C3%A9");
+        assert_eq!(encode(""), "");
+    }
+
+    #[test]
+    fn server_text_is_escaped() {
+        assert_eq!(shown("ok"), "ok");
+        assert_eq!(shown("a\u{1b}[2Jb\nc\u{9b}"), "a\\u{1b}[2Jb\\nc\\u{9b}");
+        assert!(shown(&"x".repeat(5000)).ends_with('…'));
+    }
+
+    #[test]
+    fn node_errors_name_each_node_and_escape_it() {
+        let answer = json!({
+            "error": {"type": "prompt_outputs_failed_validation", "message": "Prompt outputs failed validation", "details": ""},
+            "node_errors": {"4": {"errors": [{"type": "value_not_in_list",
+                "message": "Value not in list", "details": "ckpt_name: 'x\u{1b}[31m.safetensors' not in []",
+                "extra_info": {}}], "dependent_outputs": ["9"], "class_type": "CheckpointLoaderSimple"}}
+        });
+        let text = node_errors(&answer);
+        assert!(
+            text.starts_with("Prompt outputs failed validation"),
+            "{text}"
+        );
+        assert!(
+            text.contains("node 4 (CheckpointLoaderSimple): Value not in list: ckpt_name"),
+            "{text}"
+        );
+        assert!(!text.contains('\u{1b}'), "{text}");
+    }
+
+    #[test]
+    fn exit_codes() {
+        assert_eq!(RunError::Usage(String::new()).exit_code(), 2);
+        assert_eq!(RunError::Refused(String::new()).exit_code(), 3);
+        assert_eq!(RunError::Execution(String::new()).exit_code(), 1);
+        assert_eq!(RunError::Local(String::new()).exit_code(), 1);
+        assert_eq!(RunError::Unreachable(String::new()).exit_code(), 4);
+        assert_eq!(RunError::Protocol(String::new()).exit_code(), 4);
+        assert_eq!(RunError::Timeout { stopped: true }.exit_code(), 124);
+        assert_eq!(RunError::Cancelled.exit_code(), 130);
+    }
+}

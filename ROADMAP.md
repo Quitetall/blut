@@ -577,8 +577,18 @@ files as the CLI, and import, export or delegate ComfyUI workflows. The engine
 still gets no HTTP server.
 
 Status: designed ([`docs/GUI.md`](docs/GUI.md)); the routes, the guard and the
-workspace seam are in place, and the three packages (gui-editor, gui-run,
-gui-comfy) are open.
+workspace seam are in place. By package:
+
+- **gui-editor:** open.
+- **gui-run:** open.
+- **gui-comfy:** landed. `POST /api/comfy/import` and `blut-web comfy import`
+  turn a ComfyUI workflow (API format, or UI format of version 0.4 or 1) into
+  a one-node `comfy.prompt` plan; `POST /api/comfy/export` and `blut-web comfy
+  export` give the prompt back or refuse with every problem named. `blut-web
+  comfy run` delegates the prompt to a ComfyUI server as the program of the
+  `comfy` manifest cookbook (`crates/blut-web/cookbooks/comfy`). It is tested
+  against a fake in-process ComfyUI only: a run against a real ComfyUI server
+  and GPU is still owed.
 
 ## Explicitly not planned
 

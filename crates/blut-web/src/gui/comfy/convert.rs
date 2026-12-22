@@ -1,0 +1,1328 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! ComfyUI workflows to and from PlanSpecs (docs/GUI.md §5). Nothing here
+//! does I/O: the routes and `blut-web comfy` read the files and hand over
+//! their bytes.
+//!
+//! A ComfyUI prompt is one BLUT node, [`COMFY_STAGE`], whose `prompt`
+//! argument is the API-format prompt (Q8: never one BLUT node per ComfyUI
+//! node). [`import`] makes that one-node plan from a workflow in either
+//! format; [`export`] gives the prompt back, or refuses with one
+//! [`Diagnostic`] per thing a prompt cannot express, all at once.
+//!
+//! The UI format (what the ComfyUI editor saves: `nodes` and `links`, links
+//! as arrays in version 0.4 and as objects in version 1) is converted to the
+//! API format (what `POST /prompt` takes) as the editor does when it queues a
+//! prompt:
+//!
+//! - **Widget values.** A node's `widgets_values` are named by the inputs
+//!   that carry a `widget.name` (newer editors list every widget there), or
+//!   else by a saved `/object_info` ([`ObjectInfo`]). The editor saves a
+//!   `control_after_generate` value (`fixed`, `randomize`, …) after a seed and
+//!   an upload value after an upload widget; those are skipped. A linked input
+//!   replaces the widget value of the same name.
+//! - **UI-only nodes.** A `Reroute` is followed to the node that feeds it, a
+//!   `PrimitiveNode`'s value is written into each input it feeds, `Note` and
+//!   `MarkdownNote` are dropped, and a muted node (mode 2) is dropped with a
+//!   warning, together with every input it fed (ComfyUI drops those too).
+//! - **Refused, naming the node:** widget values that cannot be named, a
+//!   bypassed node (mode 4), a subgraph and a group node.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+
+use blut::framework::plan_spec::{PLAN_SPEC_VERSION, PlanSpec, SpecNode};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value};
+
+use super::client::ServerUrl;
+use crate::gui::types::{
+    COMFY_STAGE, ComfyFormat, ComfyPromptArgs, Diagnostic, Exported, FileKind, Imported,
+    canonical_text, sniff,
+};
+
+/// The largest prompt, as compact JSON, that an import accepts. The prompt
+/// reaches `blut-web comfy run` as one command-line argument, and Linux caps
+/// one argument at 128 KiB (docs/GUI.md §7, Q7).
+pub const MAX_PROMPT_BYTES: usize = 120 * 1024;
+
+/// The server an imported plan delegates to unless told otherwise.
+pub const DEFAULT_SERVER: &str = "http://127.0.0.1:8188";
+
+/// Seconds an imported plan waits for its prompt (the `comfy` cookbook's
+/// default for `timeout`).
+pub const DEFAULT_TIMEOUT: u64 = 3600;
+
+/// The values the editor saves after a widget with `control_after_generate`.
+const CONTROL_VALUES: &[&str] = &["fixed", "increment", "decrement", "randomize"];
+/// Node classes that only annotate the canvas.
+const NOTE_CLASSES: &[&str] = &["Note", "MarkdownNote"];
+const REROUTE: &str = "Reroute";
+const PRIMITIVE: &str = "PrimitiveNode";
+/// LiteGraph's "never": the node is muted.
+const MODE_MUTED: u64 = 2;
+/// ComfyUI's bypass: the node passes its inputs through.
+const MODE_BYPASS: u64 = 4;
+/// The arguments of a [`COMFY_STAGE`] node.
+const PROMPT_ARGS: &[&str] = &["prompt", "server", "timeout"];
+
+/// Whether `name` is a plain base name: not empty, not `.` or `..`, and free
+/// of `/`, `\` and control characters. Node ids name output folders and the
+/// server names output files, so both must be plain names.
+pub fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c.is_control())
+}
+
+// ── import ──────────────────────────────────────────────────────────
+
+/// The one-node PlanSpec that delegates the ComfyUI workflow in `bytes` (the
+/// file `path`, UI or API format) to `server` (default [`DEFAULT_SERVER`]).
+/// `info` names the widget values of a UI-format workflow that does not name
+/// them itself. Every problem is reported at once.
+pub fn import(
+    path: &str,
+    bytes: &[u8],
+    info: Option<&ObjectInfo>,
+    server: Option<&str>,
+) -> Result<Imported, Vec<Diagnostic>> {
+    let server = ServerUrl::parse(server.unwrap_or(DEFAULT_SERVER))
+        .map_err(|why| vec![Diagnostic::error(why).at_field("server")])?;
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|e| vec![Diagnostic::error(format!("the file is not JSON: {e}"))])?;
+    let (source_format, prompt, warnings) = match sniff(path, bytes) {
+        FileKind::ComfyUi => {
+            let (prompt, warnings) = ui_to_api(&value, info)?;
+            (ComfyFormat::Ui, prompt, warnings)
+        }
+        FileKind::ComfyApi => (
+            ComfyFormat::Api,
+            value.as_object().cloned().unwrap_or_default(),
+            Vec::new(),
+        ),
+        FileKind::PlanSpec => {
+            return Err(vec![Diagnostic::error(
+                "this file is a PlanSpec already: open it in the editor, or export it",
+            )]);
+        }
+        _ => {
+            return Err(vec![Diagnostic::error(
+                "not a ComfyUI workflow: expected the UI format (`nodes` and `links`) or the \
+                 API format (an object of nodes, each with a `class_type`)",
+            )]);
+        }
+    };
+    let prompt = Value::Object(prompt);
+    let mut errors: Vec<Diagnostic> = check_prompt(&prompt)
+        .into_iter()
+        .map(Problem::in_workflow)
+        .collect();
+    let size = compact_len(&prompt);
+    if size > MAX_PROMPT_BYTES {
+        errors.push(Diagnostic::error(format!(
+            "the prompt is {size} bytes as compact JSON, over the {MAX_PROMPT_BYTES}-byte limit: \
+             it reaches the ComfyUI client as one command-line argument, and Linux caps one at \
+             128 KiB (docs/GUI.md §7, Q7)"
+        )));
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let args = ComfyPromptArgs {
+        server: server.to_string(),
+        prompt,
+        timeout: DEFAULT_TIMEOUT,
+    };
+    let args = serde_json::to_value(&args).expect("the comfy.prompt arguments serialize");
+    let spec = PlanSpec {
+        name: plan_name(path),
+        nodes: vec![SpecNode::new(COMFY_STAGE, args)],
+        edges: Vec::new(),
+        expansions: Vec::new(),
+        condition_gates: Vec::new(),
+        version: PLAN_SPEC_VERSION,
+    };
+    let text = canonical_text(&spec);
+    Ok(Imported {
+        source_format,
+        spec,
+        text,
+        warnings,
+    })
+}
+
+/// The plan's name: the file's name without its directory and `.json`.
+fn plan_name(path: &str) -> String {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let stem = file.strip_suffix(".json").unwrap_or(file);
+    if stem.is_empty() {
+        "comfy".to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+fn compact_len(value: &Value) -> usize {
+    serde_json::to_string(value).map(|s| s.len()).unwrap_or(0)
+}
+
+// ── export ──────────────────────────────────────────────────────────
+
+/// The API-format prompt of `spec`, which must be exactly one
+/// [`COMFY_STAGE`] node with no BLUT knob set; otherwise one diagnostic per
+/// thing a prompt cannot express.
+pub fn export(spec: &PlanSpec) -> Result<Exported, Vec<Diagnostic>> {
+    let mut errors = Vec::new();
+
+    // The plan: any field beyond one node is something ComfyUI cannot hold.
+    // Read from the serialized plan, so a field added to PlanSpec later is
+    // refused by name too and never dropped.
+    let plan = serde_json::to_value(spec).expect("a PlanSpec serializes");
+    for (field, value) in plan.as_object().into_iter().flatten() {
+        match field.as_str() {
+            "name" | "nodes" | "version" => {}
+            _ if value.is_null() || value.as_array().is_some_and(Vec::is_empty) => {}
+            _ => {
+                let count = value.as_array().map_or(1, Vec::len);
+                errors.push(
+                    Diagnostic::error(format!(
+                        "`{field}` is not empty ({count}); a single ComfyUI prompt has none"
+                    ))
+                    .at_field(field.clone()),
+                );
+            }
+        }
+    }
+    match spec.nodes.len() {
+        1 => {}
+        0 => errors.push(
+            Diagnostic::error(format!(
+                "the plan has no node; a ComfyUI prompt is exactly one {COMFY_STAGE} node"
+            ))
+            .at_field("nodes"),
+        ),
+        n => errors.push(
+            Diagnostic::error(format!(
+                "the plan has {n} nodes; ComfyUI runs one prompt, which is exactly one \
+                 {COMFY_STAGE} node"
+            ))
+            .at_field("nodes"),
+        ),
+    }
+
+    let mut prompt = None;
+    for (i, node) in spec.nodes.iter().enumerate() {
+        let at = i as u64;
+        if node.stage != COMFY_STAGE {
+            errors.push(
+                Diagnostic::error(format!(
+                    "node {i} is stage {:?}, not {COMFY_STAGE}; ComfyUI cannot run it",
+                    node.stage
+                ))
+                .at_node(at)
+                .at_field("stage"),
+            );
+            continue;
+        }
+        // The knobs, read the same way: every serialized field beyond the
+        // stage and its arguments is a knob that is set.
+        let fields = serde_json::to_value(node).expect("a node serializes");
+        for field in fields.as_object().into_iter().flat_map(|o| o.keys()) {
+            if field != "stage" && field != "args" {
+                errors.push(
+                    Diagnostic::error(format!(
+                        "node {i} sets `{field}`, which ComfyUI has no equivalent for; remove \
+                         it to export (nothing is dropped silently)"
+                    ))
+                    .at_node(at)
+                    .at_field(field.clone()),
+                );
+            }
+        }
+        match prompt_arg(&node.args) {
+            Ok(found) => {
+                for problem in check_prompt(found) {
+                    errors.push(problem.in_plan(at));
+                }
+                prompt = Some(found.clone());
+            }
+            Err(problems) => {
+                errors.extend(problems.into_iter().map(|d| d.at_node(at)));
+            }
+        }
+    }
+    match prompt {
+        Some(prompt) if errors.is_empty() => {
+            let mut text =
+                serde_json::to_string_pretty(&prompt).expect("a JSON value serializes to JSON");
+            text.push('\n');
+            Ok(Exported { prompt, text })
+        }
+        _ => Err(errors),
+    }
+}
+
+/// The `prompt` argument of a [`COMFY_STAGE`] node's `args`.
+fn prompt_arg(args: &Value) -> Result<&Value, Vec<Diagnostic>> {
+    let Some(object) = args.as_object() else {
+        return Err(vec![
+            Diagnostic::error(format!(
+                "the arguments are not an object holding `prompt`: {}",
+                short(args)
+            ))
+            .at_field("args"),
+        ]);
+    };
+    let mut errors: Vec<Diagnostic> = object
+        .keys()
+        .filter(|k| !PROMPT_ARGS.contains(&k.as_str()))
+        .map(|k| {
+            Diagnostic::error(format!(
+                "`{k}` is not an argument of {COMFY_STAGE} ({}); remove it to export",
+                PROMPT_ARGS.join(", ")
+            ))
+            .at_field(format!("args.{k}"))
+        })
+        .collect();
+    let prompt = object.get("prompt");
+    if prompt.is_none() {
+        errors.push(
+            Diagnostic::error(format!("{COMFY_STAGE} needs its `prompt` argument"))
+                .at_field("args.prompt"),
+        );
+    }
+    match prompt {
+        Some(prompt) if errors.is_empty() => Ok(prompt),
+        _ => Err(errors),
+    }
+}
+
+/// `value` as compact JSON, cut short for a message.
+fn short(value: &Value) -> String {
+    let text = serde_json::to_string(value).unwrap_or_default();
+    match text.char_indices().nth(80) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text,
+    }
+}
+
+// ── the API format ──────────────────────────────────────────────────
+
+/// One problem with an API-format prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Problem {
+    /// The prompt's node id, when the problem is in one node.
+    node: Option<String>,
+    /// The field inside that node, such as `inputs.seed`.
+    field: Option<String>,
+    message: String,
+}
+
+impl Problem {
+    /// As a diagnostic about an imported workflow: pinned to the ComfyUI
+    /// node's id when it is a number.
+    fn in_workflow(self) -> Diagnostic {
+        let mut d = Diagnostic::error(match &self.node {
+            Some(id) => format!("ComfyUI node {id:?}: {}", self.message),
+            None => self.message,
+        });
+        if let Some(id) = self.node.as_deref().and_then(|id| id.parse::<u64>().ok()) {
+            d = d.at_node(id);
+        }
+        if let Some(field) = self.field {
+            d = d.at_field(field);
+        }
+        d
+    }
+
+    /// As a diagnostic about the `prompt` argument of plan node `index`.
+    fn in_plan(self, index: u64) -> Diagnostic {
+        let message = match &self.node {
+            Some(id) => format!("prompt node {id:?}: {}", self.message),
+            None => format!("the prompt: {}", self.message),
+        };
+        let field = match &self.field {
+            Some(field) => format!("args.prompt.{field}"),
+            None => "args.prompt".to_string(),
+        };
+        Diagnostic::error(message).at_node(index).at_field(field)
+    }
+}
+
+/// Whether `value` is how a prompt writes a link: `["node id", slot]`.
+fn is_link(value: &Value) -> bool {
+    matches!(value.as_array().map(Vec::as_slice), Some([Value::String(_), slot]) if slot.is_u64())
+}
+
+/// Everything wrong with an API-format prompt's shape: it must be an object
+/// of nodes, each with a plain-name id, a `class_type` and an object of
+/// `inputs`, whose links name nodes of the prompt. The values themselves are
+/// ComfyUI's to judge.
+fn check_prompt(prompt: &Value) -> Vec<Problem> {
+    let problem = |node: Option<&str>, field: Option<&str>, message: String| Problem {
+        node: node.map(str::to_string),
+        field: field.map(str::to_string),
+        message,
+    };
+    let Some(nodes) = prompt.as_object() else {
+        return vec![problem(
+            None,
+            None,
+            format!(
+                "an API-format prompt is an object of node id to node, not {}",
+                short(prompt)
+            ),
+        )];
+    };
+    if nodes.is_empty() {
+        return vec![problem(None, None, "the prompt has no node".to_string())];
+    }
+    let mut problems = Vec::new();
+    for (id, node) in nodes {
+        if !is_plain_name(id) {
+            problems.push(problem(
+                Some(id),
+                None,
+                "the node id is not a plain name (no `/`, `\\`, `..` or control character): \
+                 it names the folder the node's outputs are fetched into"
+                    .to_string(),
+            ));
+        }
+        let Some(node) = node.as_object() else {
+            problems.push(problem(
+                Some(id),
+                None,
+                format!("a node is an object, not {}", short(node)),
+            ));
+            continue;
+        };
+        match node.get("class_type") {
+            Some(Value::String(class)) if !class.is_empty() => {}
+            _ => problems.push(problem(
+                Some(id),
+                Some("class_type"),
+                "the node has no `class_type`".to_string(),
+            )),
+        }
+        let Some(inputs) = node.get("inputs").and_then(Value::as_object) else {
+            problems.push(problem(
+                Some(id),
+                Some("inputs"),
+                "the node has no object of `inputs`".to_string(),
+            ));
+            continue;
+        };
+        for (name, value) in inputs {
+            if is_link(value) {
+                let from = value[0].as_str().unwrap_or_default();
+                if !nodes.contains_key(from) {
+                    problems.push(problem(
+                        Some(id),
+                        Some(&format!("inputs.{name}")),
+                        format!("the input links to node {from:?}, which is not in the prompt"),
+                    ));
+                }
+            }
+        }
+    }
+    problems
+}
+
+// ── /object_info ────────────────────────────────────────────────────
+
+/// A saved `/object_info` (`blut-web comfy object-info`): a ComfyUI server's
+/// node definitions, as far as naming widget values needs them. Each class
+/// keeps the order of its widgets, from `input_order` when the server gives
+/// one and else from the order of the file's own keys.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectInfo {
+    classes: HashMap<String, ClassInfo>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ClassInfo {
+    display_name: Option<String>,
+    widgets: Vec<Widget>,
+}
+
+/// One widget of a node, in the order its value is saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Widget {
+    name: String,
+    after: After,
+}
+
+/// A value the editor saves after a widget's own, that is not an input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    Nothing,
+    /// `control_after_generate`: `fixed`, `increment`, `decrement` or
+    /// `randomize`.
+    Control,
+    /// The upload button of an `image_upload` (or other `*_upload`) widget.
+    Upload,
+}
+
+impl ObjectInfo {
+    /// Read a saved `/object_info`. A class whose definition is not in the
+    /// expected shape simply names no widget.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let root: Ordered =
+            serde_json::from_slice(bytes).map_err(|e| format!("the file is not JSON: {e}"))?;
+        let Ordered::Object(classes) = root else {
+            return Err("a saved /object_info is a JSON object of node class to definition".into());
+        };
+        Ok(Self {
+            classes: classes
+                .iter()
+                .map(|(class, def)| (class.clone(), ClassInfo::from_def(def)))
+                .collect(),
+        })
+    }
+
+    /// How many node classes it describes.
+    pub fn len(&self) -> usize {
+        self.classes.len()
+    }
+
+    /// Whether it describes no class.
+    pub fn is_empty(&self) -> bool {
+        self.classes.is_empty()
+    }
+
+    /// The widget names of `class`, in order, when it describes the class.
+    pub fn widget_names(&self, class: &str) -> Option<Vec<&str>> {
+        self.classes
+            .get(class)
+            .map(|c| c.widgets.iter().map(|w| w.name.as_str()).collect())
+    }
+}
+
+impl ClassInfo {
+    fn from_def(def: &Ordered) -> Self {
+        let display_name = def
+            .get("display_name")
+            .and_then(Ordered::as_str)
+            .map(str::to_string);
+        let order = def.get("input_order").map(Ordered::to_value);
+        let mut widgets = Vec::new();
+        for section in ["required", "optional"] {
+            let specs: Vec<(&str, Value)> = def
+                .get("input")
+                .and_then(|i| i.get(section))
+                .map(|s| {
+                    s.entries()
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.to_value()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let names: Vec<&str> = match order
+                .as_ref()
+                .and_then(|o| o.get(section))
+                .and_then(Value::as_array)
+            {
+                Some(list) => list.iter().filter_map(Value::as_str).collect(),
+                None => specs.iter().map(|(k, _)| *k).collect(),
+            };
+            for name in names {
+                let spec = specs.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
+                if let Some(after) = spec.and_then(widget_kind) {
+                    widgets.push(Widget {
+                        name: name.to_string(),
+                        after,
+                    });
+                }
+            }
+        }
+        Self {
+            display_name,
+            widgets,
+        }
+    }
+}
+
+/// Whether the input definition `[type, options]` is a widget, and what the
+/// editor saves after its value. A type in capitals other than the widget
+/// types (`MODEL`, `LATENT`, …) is a socket, and so is a widget type with
+/// `forceInput`.
+fn widget_kind(spec: &Value) -> Option<After> {
+    let ty = spec.get(0)?;
+    let options = spec.get(1).and_then(Value::as_object);
+    let flag = |key: &str| options.and_then(|o| o.get(key)).and_then(Value::as_bool) == Some(true);
+    let widget = match ty {
+        Value::Array(_) => true,
+        Value::String(t) => {
+            matches!(t.as_str(), "INT" | "FLOAT" | "STRING" | "BOOLEAN" | "COMBO")
+                && !flag("forceInput")
+        }
+        _ => false,
+    };
+    if !widget {
+        return None;
+    }
+    let upload = options.is_some_and(|o| {
+        o.iter()
+            .any(|(k, v)| k.ends_with("_upload") && v.as_bool() == Some(true))
+    });
+    Some(
+        if flag("control_after_generate") || ty.as_str() == Some("INT") {
+            After::Control
+        } else if upload {
+            After::Upload
+        } else {
+            After::Nothing
+        },
+    )
+}
+
+/// `values` named by `widgets`, skipping the pseudo-values the editor saves
+/// after some widgets. `None` unless every value is accounted for.
+///
+/// A pseudo-value is skipped only while there are more values than widgets
+/// and the next value has its shape, so an INT whose control the definition
+/// does not declare (older servers add one to every seed) is handled, and a
+/// value is never dropped when the counts already match.
+fn name_values(widgets: &[Widget], values: &[Value]) -> Option<Vec<(String, Value)>> {
+    let mut extra = values.len().checked_sub(widgets.len())?;
+    let mut named = Vec::with_capacity(widgets.len());
+    let mut at = 0;
+    for widget in widgets {
+        named.push((widget.name.clone(), values.get(at)?.clone()));
+        at += 1;
+        let next = values.get(at);
+        let skip = extra > 0
+            && match widget.after {
+                After::Control => next
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| CONTROL_VALUES.contains(&v)),
+                After::Upload => next.is_some_and(Value::is_string),
+                After::Nothing => false,
+            };
+        if skip {
+            at += 1;
+            extra -= 1;
+        }
+    }
+    (at == values.len()).then_some(named)
+}
+
+// ── the UI format ───────────────────────────────────────────────────
+
+/// What a UI node becomes in the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// A node ComfyUI runs.
+    Real,
+    Reroute,
+    Primitive,
+    Note,
+    Muted,
+    Bypassed,
+    Subgraph,
+    Group,
+}
+
+/// One node of a UI-format workflow.
+struct UiNode<'a> {
+    id: u64,
+    class: &'a str,
+    mode: u64,
+    title: Option<&'a str>,
+    raw: &'a Map<String, Value>,
+}
+
+impl<'a> UiNode<'a> {
+    fn parse(raw: &'a Value) -> Result<Self, String> {
+        let Some(raw) = raw.as_object() else {
+            return Err(format!("a node is an object, not {}", short(raw)));
+        };
+        let id = match raw.get("id") {
+            Some(Value::Number(n)) => n.as_u64(),
+            Some(Value::String(s)) => s.parse().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| "the node's `id` is not a non-negative whole number".to_string())?;
+        let class = raw
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("node {id} has no `type`"))?;
+        Ok(Self {
+            id,
+            class,
+            mode: raw.get("mode").and_then(Value::as_u64).unwrap_or(0),
+            title: raw.get("title").and_then(Value::as_str),
+            raw,
+        })
+    }
+
+    fn role(&self, subgraphs: &BTreeSet<&str>) -> Role {
+        if NOTE_CLASSES.contains(&self.class) {
+            Role::Note
+        } else if self.class == REROUTE {
+            Role::Reroute
+        } else if self.class == PRIMITIVE {
+            Role::Primitive
+        } else if self.mode == MODE_MUTED {
+            Role::Muted
+        } else if self.mode == MODE_BYPASS {
+            Role::Bypassed
+        } else if subgraphs.contains(self.class) {
+            Role::Subgraph
+        } else if self.class.starts_with("workflow>") || self.class.starts_with("workflow/") {
+            Role::Group
+        } else {
+            Role::Real
+        }
+    }
+
+    fn inputs(&self) -> &'a [Value] {
+        self.raw
+            .get("inputs")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn widgets_values(&self) -> Option<&'a Value> {
+        self.raw.get("widgets_values").filter(|v| !v.is_null())
+    }
+
+    /// The widgets the node's own inputs name (`widget.name`), in order.
+    fn named_widgets(&self) -> Vec<Widget> {
+        self.inputs()
+            .iter()
+            .filter_map(|input| {
+                let name = input.get("widget")?.get("name")?.as_str()?;
+                let int = input.get("type").and_then(Value::as_str) == Some("INT");
+                Some(Widget {
+                    name: name.to_string(),
+                    after: if int { After::Control } else { After::Nothing },
+                })
+            })
+            .collect()
+    }
+
+    /// The node's class, quoted and escaped, for a message.
+    fn what(&self) -> String {
+        format!("{:?}", self.class)
+    }
+
+    fn error(&self, message: impl fmt::Display) -> Diagnostic {
+        Diagnostic::error(format!(
+            "ComfyUI node {} ({}): {message}",
+            self.id,
+            self.what()
+        ))
+        .at_node(self.id)
+    }
+
+    fn warning(&self, message: impl fmt::Display) -> Diagnostic {
+        Diagnostic::warning(format!(
+            "ComfyUI node {} ({}): {message}",
+            self.id,
+            self.what()
+        ))
+        .at_node(self.id)
+    }
+}
+
+/// Where a linked input's value comes from.
+enum Source {
+    /// Output `slot` of node `id`.
+    Link(u64, u64),
+    /// A primitive's value, written in place.
+    Value(Value),
+    /// A muted node: the input is left out.
+    Muted(u64),
+    /// A node that is refused on its own; it is reported there.
+    Refused,
+}
+
+/// A UI-format workflow, indexed.
+struct Ui<'a> {
+    nodes: BTreeMap<u64, (UiNode<'a>, Role)>,
+    /// Link id → (origin node, origin slot).
+    links: HashMap<u64, (u64, u64)>,
+}
+
+/// One link of either version: `[id, origin, slot, target, slot, type]`
+/// (0.4) or `{id, origin_id, origin_slot, …}` (1).
+fn parse_link(raw: &Value) -> Result<(u64, u64, u64), String> {
+    let field = |array_at: usize, key: &str| match raw {
+        Value::Array(a) => a.get(array_at).and_then(Value::as_u64),
+        Value::Object(o) => o.get(key).and_then(Value::as_u64),
+        _ => None,
+    };
+    match (
+        field(0, "id"),
+        field(1, "origin_id"),
+        field(2, "origin_slot"),
+    ) {
+        (Some(id), Some(origin), Some(slot)) => Ok((id, origin, slot)),
+        _ => Err(format!(
+            "not a link: expected [id, origin, slot, target, slot, type] or an object with \
+             id, origin_id and origin_slot, got {}",
+            short(raw)
+        )),
+    }
+}
+
+/// An API-format prompt, and the warnings about how it was made.
+pub type Converted = (Map<String, Value>, Vec<Diagnostic>);
+
+/// Convert a UI-format workflow to an API-format prompt, as the ComfyUI
+/// editor does when it queues one (see the module documentation). Returns
+/// the prompt and the warnings, or every error.
+pub fn ui_to_api(
+    workflow: &Value,
+    info: Option<&ObjectInfo>,
+) -> Result<Converted, Vec<Diagnostic>> {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let (Some(raw_nodes), Some(raw_links)) = (
+        workflow.get("nodes").and_then(Value::as_array),
+        workflow.get("links").and_then(Value::as_array),
+    ) else {
+        return Err(vec![Diagnostic::error(
+            "a UI-format workflow is an object with a `nodes` and a `links` array",
+        )]);
+    };
+    let subgraphs: BTreeSet<&str> = workflow
+        .get("definitions")
+        .and_then(|d| d.get("subgraphs"))
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|s| s.get("id").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut ui = Ui {
+        nodes: BTreeMap::new(),
+        links: HashMap::new(),
+    };
+    for (i, raw) in raw_nodes.iter().enumerate() {
+        match UiNode::parse(raw) {
+            Ok(node) => {
+                let id = node.id;
+                let role = node.role(&subgraphs);
+                if ui.nodes.insert(id, (node, role)).is_some() {
+                    errors
+                        .push(Diagnostic::error(format!("two nodes have the id {id}")).at_node(id));
+                }
+            }
+            Err(why) => errors.push(Diagnostic::error(format!("nodes[{i}]: {why}"))),
+        }
+    }
+    for (i, raw) in raw_links.iter().enumerate() {
+        match parse_link(raw) {
+            Ok((id, origin, slot)) => {
+                ui.links.insert(id, (origin, slot));
+            }
+            Err(why) => errors.push(Diagnostic::error(format!("links[{i}]: {why}"))),
+        }
+    }
+
+    let mut prompt = Map::new();
+    for (node, role) in ui.nodes.values() {
+        match role {
+            Role::Reroute | Role::Primitive => {}
+            Role::Note => warnings.push(node.warning("a note is not part of the prompt; dropped")),
+            Role::Muted => warnings.push(node.warning(
+                "the node is muted (mode 2), so it is dropped, as ComfyUI drops it, with every \
+                 input it feeds",
+            )),
+            Role::Bypassed => errors.push(node.error(
+                "the node is bypassed (mode 4), which a prompt cannot express; turn it on or \
+                 remove it in ComfyUI, then save the workflow again",
+            )),
+            Role::Subgraph => errors.push(node.error(
+                "the node is a subgraph, which cannot be imported yet; unpack it in ComfyUI, \
+                 then save the workflow again",
+            )),
+            Role::Group => errors.push(node.error(
+                "the node is a group node, which cannot be imported; convert it back to nodes \
+                 in ComfyUI, then save the workflow again",
+            )),
+            Role::Real => match ui.convert(node, info, &mut warnings) {
+                Ok(converted) => {
+                    prompt.insert(node.id.to_string(), converted);
+                }
+                Err(mut problems) => errors.append(&mut problems),
+            },
+        }
+    }
+    if errors.is_empty() {
+        Ok((prompt, warnings))
+    } else {
+        Err(errors)
+    }
+}
+
+impl<'a> Ui<'a> {
+    /// The API-format node for `node`.
+    fn convert(
+        &self,
+        node: &UiNode<'a>,
+        info: Option<&ObjectInfo>,
+        warnings: &mut Vec<Diagnostic>,
+    ) -> Result<Value, Vec<Diagnostic>> {
+        let mut errors = Vec::new();
+        let mut inputs = Map::new();
+        match self.widget_values(node, info, warnings) {
+            Ok(named) => inputs.extend(named),
+            Err(d) => errors.push(d),
+        }
+        for input in node.inputs() {
+            let link = match input.get("link") {
+                None | Some(Value::Null) => continue,
+                Some(link) => link.as_u64(),
+            };
+            let Some(name) = input.get("name").and_then(Value::as_str) else {
+                errors.push(node.error("an input has no `name`").at_field("inputs"));
+                continue;
+            };
+            let Some(link) = link else {
+                errors.push(
+                    node.error(format!("input {name:?}: its `link` is not a link id"))
+                        .at_field(format!("inputs.{name}")),
+                );
+                continue;
+            };
+            match self.resolve(node, name, link) {
+                Ok(Source::Link(from, slot)) => {
+                    inputs.insert(
+                        name.to_string(),
+                        Value::Array(vec![Value::String(from.to_string()), Value::from(slot)]),
+                    );
+                }
+                Ok(Source::Value(value)) => {
+                    inputs.insert(name.to_string(), value);
+                }
+                Ok(Source::Muted(from)) => {
+                    inputs.remove(name);
+                    warnings.push(
+                        node.warning(format!(
+                            "input {name:?} comes from muted node {from}, so it is left out"
+                        ))
+                        .at_field(format!("inputs.{name}")),
+                    );
+                }
+                Ok(Source::Refused) => {}
+                Err(d) => errors.push(d),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let mut out = Map::new();
+        out.insert("inputs".into(), Value::Object(inputs));
+        out.insert("class_type".into(), Value::String(node.class.to_string()));
+        let title = node.title.map(str::to_string).or_else(|| {
+            info.and_then(|i| i.classes.get(node.class))
+                .and_then(|c| c.display_name.clone())
+        });
+        if let Some(title) = title {
+            let mut meta = Map::new();
+            meta.insert("title".into(), Value::String(title));
+            out.insert("_meta".into(), Value::Object(meta));
+        }
+        Ok(Value::Object(out))
+    }
+
+    /// The node's widget values, by name.
+    fn widget_values(
+        &self,
+        node: &UiNode<'a>,
+        info: Option<&ObjectInfo>,
+        warnings: &mut Vec<Diagnostic>,
+    ) -> Result<Vec<(String, Value)>, Diagnostic> {
+        let from_info = info.and_then(|i| i.classes.get(node.class));
+        match node.widgets_values() {
+            None => Ok(Vec::new()),
+            Some(Value::Array(values)) if values.is_empty() => Ok(Vec::new()),
+            Some(Value::Array(values)) => {
+                if let Some(named) = name_values(&node.named_widgets(), values) {
+                    return Ok(named);
+                }
+                if let Some(named) = from_info.and_then(|c| name_values(&c.widgets, values)) {
+                    return Ok(named);
+                }
+                let why = match (info, from_info) {
+                    (None, _) => "the node does not name its widgets, and no saved /object_info \
+                                  was given"
+                        .to_string(),
+                    (Some(_), None) => format!(
+                        "the node does not name its widgets, and the saved /object_info does \
+                         not describe class {}",
+                        node.what()
+                    ),
+                    (Some(_), Some(class)) => format!(
+                        "the node does not name its widgets, and the saved /object_info gives \
+                         class {} {} widgets",
+                        node.what(),
+                        class.widgets.len()
+                    ),
+                };
+                Err(node
+                    .error(format!(
+                        "its {} widget values cannot be named: {why}. Save the server's node \
+                         definitions with `blut-web comfy object-info --server URL > \
+                         object_info.json` and import with them",
+                        values.len()
+                    ))
+                    .at_field("widgets_values"))
+            }
+            // Some custom nodes save their widget values by name.
+            Some(Value::Object(by_name)) => {
+                let mut known: BTreeSet<String> =
+                    node.named_widgets().into_iter().map(|w| w.name).collect();
+                if let Some(class) = from_info {
+                    known.extend(class.widgets.iter().map(|w| w.name.clone()));
+                }
+                let mut named = Vec::new();
+                for (name, value) in by_name {
+                    if known.is_empty() || known.contains(name) {
+                        named.push((name.clone(), value.clone()));
+                    } else {
+                        warnings.push(
+                            node.warning(format!(
+                                "saved value {name:?} is not one of its widgets; dropped"
+                            ))
+                            .at_field(format!("widgets_values.{name}")),
+                        );
+                    }
+                }
+                Ok(named)
+            }
+            Some(other) => Err(node
+                .error(format!(
+                    "`widgets_values` is neither a list nor an object: {}",
+                    short(other)
+                ))
+                .at_field("widgets_values")),
+        }
+    }
+
+    /// Where the input `name` of `node`, fed by link `link`, comes from:
+    /// through any number of reroutes, to a real node or a primitive.
+    fn resolve(&self, node: &UiNode<'a>, name: &str, link: u64) -> Result<Source, Diagnostic> {
+        let field = format!("inputs.{name}");
+        let mut link = link;
+        // A chain longer than the node count is a loop.
+        for _ in 0..=self.nodes.len() {
+            let Some(&(origin, slot)) = self.links.get(&link) else {
+                return Err(node
+                    .error(format!(
+                        "input {name:?} uses link {link}, which is not in the workflow's links"
+                    ))
+                    .at_field(field));
+            };
+            let Some((from, role)) = self.nodes.get(&origin) else {
+                return Err(node
+                    .error(format!(
+                        "input {name:?} comes from node {origin}, which is not in the workflow"
+                    ))
+                    .at_field(field));
+            };
+            match role {
+                Role::Real => return Ok(Source::Link(origin, slot)),
+                Role::Muted => return Ok(Source::Muted(origin)),
+                Role::Bypassed | Role::Subgraph | Role::Group => return Ok(Source::Refused),
+                Role::Note => {
+                    return Err(node
+                        .error(format!(
+                            "input {name:?} comes from a note (node {origin}), which has no \
+                             output"
+                        ))
+                        .at_field(field));
+                }
+                Role::Primitive => {
+                    let value = from
+                        .widgets_values()
+                        .and_then(|v| v.get(0))
+                        .cloned()
+                        .ok_or_else(|| {
+                            from.error(format!(
+                                "the primitive has no value to give input {name:?} of node {}",
+                                node.id
+                            ))
+                        })?;
+                    return Ok(Source::Value(value));
+                }
+                Role::Reroute => {
+                    let upstream = from
+                        .inputs()
+                        .first()
+                        .and_then(|i| i.get("link"))
+                        .and_then(Value::as_u64);
+                    match upstream {
+                        Some(next) => link = next,
+                        None => {
+                            return Err(from.error(format!(
+                                "the reroute feeding input {name:?} of node {} is not connected \
+                                 to anything",
+                                node.id
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Err(node
+            .error(format!("input {name:?} goes through a loop of reroutes"))
+            .at_field(field))
+    }
+}
+
+// ── an order-keeping JSON reader ────────────────────────────────────
+
+/// A JSON value whose objects keep their keys in the file's order.
+/// `serde_json::Value` sorts them, and an `/object_info` from a server that
+/// predates `input_order` gives the widget order only by the order of its
+/// keys.
+#[derive(Debug, Clone)]
+enum Ordered {
+    Object(Vec<(String, Ordered)>),
+    Other(Value),
+}
+
+impl Ordered {
+    fn get(&self, key: &str) -> Option<&Ordered> {
+        self.entries()
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+    fn entries(&self) -> &[(String, Ordered)] {
+        match self {
+            Ordered::Object(entries) => entries,
+            Ordered::Other(_) => &[],
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Ordered::Other(Value::String(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        match self {
+            Ordered::Object(entries) => Value::Object(
+                entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.to_value()))
+                    .collect(),
+            ),
+            Ordered::Other(value) => value.clone(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Ordered {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(OrderedVisitor)
+    }
+}
+
+struct OrderedVisitor;
+
+impl<'de> Visitor<'de> for OrderedVisitor {
+    type Value = Ordered;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Ordered, E> {
+        Ok(Ordered::Other(Value::Bool(v)))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Ordered, E> {
+        Ok(Ordered::Other(Value::from(v)))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Ordered, E> {
+        Ok(Ordered::Other(Value::from(v)))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Ordered, E> {
+        Ok(Ordered::Other(Value::from(v)))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Ordered, E> {
+        Ok(Ordered::Other(Value::String(v.to_string())))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Ordered, E> {
+        Ok(Ordered::Other(Value::String(v)))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Ordered, E> {
+        Ok(Ordered::Other(Value::Null))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Ordered, E> {
+        Ok(Ordered::Other(Value::Null))
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Ordered, D::Error> {
+        Ordered::deserialize(deserializer)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Ordered, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element::<Ordered>()? {
+            items.push(item.to_value());
+        }
+        Ok(Ordered::Other(Value::Array(items)))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Ordered, A::Error> {
+        let mut entries = Vec::new();
+        while let Some((key, value)) = map.next_entry::<String, Ordered>()? {
+            entries.push((key, value));
+        }
+        Ok(Ordered::Object(entries))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn widgets(spec: &[(&str, After)]) -> Vec<Widget> {
+        spec.iter()
+            .map(|(name, after)| Widget {
+                name: name.to_string(),
+                after: *after,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn plain_names() {
+        for good in ["9", "12:3", "ComfyUI_00001_.png", ".hidden", "a b.png"] {
+            assert!(is_plain_name(good), "{good}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x.png",
+            "a/b",
+            "a\\b",
+            "x\u{1b}[2J",
+            "nul\0",
+        ] {
+            assert!(!is_plain_name(bad), "{bad:?}");
+        }
+        assert!(!is_plain_name(&"x".repeat(256)));
+    }
+
+    #[test]
+    fn a_control_value_is_skipped_only_when_there_is_one_too_many() {
+        let ws = widgets(&[("seed", After::Control), ("steps", After::Control)]);
+        assert_eq!(
+            name_values(&ws, &[json!(5), json!("randomize"), json!(20)]),
+            Some(vec![("seed".into(), json!(5)), ("steps".into(), json!(20))])
+        );
+        // The counts match: nothing is skipped, even a value shaped like one.
+        let ws2 = widgets(&[("seed", After::Control), ("mode", After::Nothing)]);
+        assert_eq!(
+            name_values(&ws2, &[json!(5), json!("fixed")]),
+            Some(vec![
+                ("seed".into(), json!(5)),
+                ("mode".into(), json!("fixed"))
+            ])
+        );
+        // Too few or too many values: unnamed.
+        assert_eq!(name_values(&ws, &[json!(5)]), None);
+        assert_eq!(name_values(&ws2, &[json!(5), json!("x"), json!("y")]), None);
+        // An upload value after an upload widget.
+        let ws3 = widgets(&[("image", After::Upload)]);
+        assert_eq!(
+            name_values(&ws3, &[json!("cat.png"), json!("image")]),
+            Some(vec![("image".into(), json!("cat.png"))])
+        );
+    }
+
+    #[test]
+    fn object_info_keeps_the_file_order_without_input_order() {
+        // Keys out of alphabetical order, no input_order (an older server).
+        let text = br#"{
+          "Old": {"input": {"required": {
+             "zeta": ["INT", {"default": 0}],
+             "model": ["MODEL"],
+             "alpha": [["a", "b"], {}],
+             "forced": ["FLOAT", {"forceInput": true}]
+          }, "optional": {"beta": ["BOOLEAN", {"default": true}]}},
+          "display_name": "Old Node"},
+          "New": {"input": {"required": {"b": ["STRING", {}], "a": ["COMBO", {"options": ["x"]}]}},
+                  "input_order": {"required": ["a", "b"]}}
+        }"#;
+        let info = ObjectInfo::parse(text).unwrap();
+        assert_eq!(info.len(), 2);
+        assert_eq!(info.widget_names("Old").unwrap(), ["zeta", "alpha", "beta"]);
+        assert_eq!(info.widget_names("New").unwrap(), ["a", "b"]);
+        assert_eq!(info.widget_names("Missing"), None);
+        assert!(ObjectInfo::parse(b"[1]").is_err());
+        assert!(ObjectInfo::parse(b"{nope").is_err());
+    }
+
+    #[test]
+    fn widget_kinds() {
+        assert_eq!(widget_kind(&json!(["MODEL"])), None);
+        assert_eq!(widget_kind(&json!(["INT", {"forceInput": true}])), None);
+        assert_eq!(widget_kind(&json!(["INT", {}])), Some(After::Control));
+        assert_eq!(
+            widget_kind(&json!([["a"], {"control_after_generate": true}])),
+            Some(After::Control)
+        );
+        assert_eq!(
+            widget_kind(&json!([["a.png"], {"image_upload": true}])),
+            Some(After::Upload)
+        );
+        assert_eq!(widget_kind(&json!(["STRING", {}])), Some(After::Nothing));
+    }
+
+    #[test]
+    fn a_link_to_a_missing_node_and_a_bad_id_are_problems() {
+        let prompt = json!({
+            "1": {"class_type": "A", "inputs": {"x": ["2", 0], "y": ["1", 0], "list": ["a", "b"]}},
+            "../2": {"class_type": "B", "inputs": {}},
+            "3": {"inputs": {}},
+            "4": 5
+        });
+        let problems = check_prompt(&prompt);
+        let text: Vec<String> = problems
+            .iter()
+            .map(|p| format!("{:?} {:?} {}", p.node, p.field, p.message))
+            .collect();
+        assert_eq!(problems.len(), 4, "{text:#?}");
+        assert!(text.iter().any(|t| t.contains("inputs.x")), "{text:#?}");
+        assert!(text.iter().any(|t| t.contains("\"../2\"")), "{text:#?}");
+        assert!(text.iter().any(|t| t.contains("class_type")), "{text:#?}");
+        assert!(text.iter().any(|t| t.contains("\"4\"")), "{text:#?}");
+        assert_eq!(check_prompt(&json!({})).len(), 1);
+        assert_eq!(check_prompt(&json!([1])).len(), 1);
+    }
+
+    #[test]
+    fn plan_names() {
+        assert_eq!(plan_name("flows/txt2img.api.json"), "txt2img.api");
+        assert_eq!(plan_name("wf"), "wf");
+        assert_eq!(plan_name("dir/.json"), "comfy");
+    }
+}

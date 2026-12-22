@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# The `comfy` cookbook (docs/GUI.md §5): one ComfyUI prompt is one BLUT node.
+# Its program is `blut-web comfy run`, which submits the prompt to a ComfyUI
+# server, waits for it and fetches the outputs; the GPU work is ComfyUI's.
+# Install it with `blut cookbook add crates/blut-web/cookbooks/comfy`, with
+# `blut-web` on PATH. Without BLUT the same program runs from a shell:
+#   blut-web comfy run --server http://127.0.0.1:8188 \
+#     --prompt "$(cat prompt.json)" --timeout 3600 --out outputs
+schema = "blut.cookbook/v0.1"
+name = "comfy"
+version = "0.1.0"
+about = "Delegate a ComfyUI prompt to a ComfyUI server"
+
+[[node]]
+id = "prompt"
+about = "Run one API-format prompt on a ComfyUI server and fetch its outputs"
+run = ["blut-web", "comfy", "run", "{args}", "--out", "{out.outputs}"]
+needs = "cpu=1,ram=256M"
+
+[node.args]
+server = { type = "str", default = "http://127.0.0.1:8188", about = "http://HOST[:PORT] of the ComfyUI server" }
+prompt = { type = "json", about = "the API-format prompt, inline so that it is part of the cache key" }
+timeout = { type = "int", default = 3600, min = 1, about = "seconds the prompt may take, outputs fetched" }
+
+[node.out]
+outputs = "comfy.outputs"

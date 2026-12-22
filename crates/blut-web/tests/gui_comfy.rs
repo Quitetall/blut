@@ -1,0 +1,1323 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! gui-comfy (docs/GUI.md §5 and §6): ComfyUI import, export and delegation.
+//!
+//! The fixtures in tests/fixtures/comfy are hand-written in the shapes
+//! ComfyUI saves: one text-to-image workflow as an API-format prompt, as a
+//! UI workflow of version 0.4 (array links, widgets named only by a saved
+//! `/object_info`, a reroute, a primitive, a note and a muted node) and as a
+//! UI workflow of version 1 (object links, every widget named by its input,
+//! a reroute and a markdown note), plus that `/object_info`.
+//!
+//! Delegation runs the real `blut-web comfy run` binary against a fake
+//! ComfyUI: an axum server in this process that implements `/prompt`,
+//! `/history/{id}`, `/view`, `/queue`, `/interrupt` and `/object_info` with
+//! scripted outcomes. No real ComfyUI and no GPU are used.
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path as AxPath, Query, State};
+use axum::http::{Method, Request, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use blut::framework::plan_spec::{ConditionGateSpec, MapSpec, PlanSpec, SpecNode};
+use blut::framework::{RetryPolicy, StageTimeout};
+use blut_types::admission::{CachePolicy, NodeLaunch, ResourceNeeds};
+use blut_web::gui::comfy::cli::ComfyCommand;
+use blut_web::gui::comfy::client::{RESULT_FILE, RESULT_SCHEMA, RunResult};
+use blut_web::gui::comfy::convert::{self, DEFAULT_SERVER, DEFAULT_TIMEOUT, ObjectInfo};
+use blut_web::gui::security::LaunchToken;
+use blut_web::gui::types::{
+    COMFY_STAGE, ComfyFormat, ComfyPromptArgs, Diagnostic, Exported, Imported, Severity,
+    canonical_text, is_canonical,
+};
+use blut_web::gui::{GuiConfig, GuiState};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tower::util::ServiceExt;
+
+const BIN: &str = env!("CARGO_BIN_EXE_blut-web");
+const API: &str = "txt2img.api.json";
+const UI_04: &str = "txt2img.ui-0.4.json";
+const UI_1: &str = "txt2img.ui-1.json";
+const OBJECT_INFO: &str = "object_info.json";
+
+fn fixture_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/comfy")
+        .join(name)
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(fixture_path(name)).unwrap()
+}
+
+fn fixture_json(name: &str) -> Value {
+    serde_json::from_slice(&fixture(name)).unwrap()
+}
+
+fn object_info() -> ObjectInfo {
+    ObjectInfo::parse(&fixture(OBJECT_INFO)).unwrap()
+}
+
+fn cookbook_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("cookbooks/comfy")
+}
+
+fn import(name: &str, info: Option<&ObjectInfo>) -> Imported {
+    convert::import(name, &fixture(name), info, None)
+        .unwrap_or_else(|problems| panic!("{name}: {problems:#?}"))
+}
+
+fn prompt_of(imported: &Imported) -> &Value {
+    &imported.spec.nodes[0].args["prompt"]
+}
+
+/// `prompt` without each node's `_meta`, which holds only the node's title.
+/// ComfyUI ignores it when it runs a prompt, and a UI workflow names a title
+/// only when it was changed: the server's display names come from
+/// `/object_info`.
+fn without_meta(prompt: &Value) -> Value {
+    let mut prompt = prompt.clone();
+    for node in prompt.as_object_mut().unwrap().values_mut() {
+        node.as_object_mut().unwrap().remove("_meta");
+    }
+    prompt
+}
+
+/// Whether `problems` has an error at `node` and `field` whose message
+/// contains `text`.
+fn has(problems: &[Diagnostic], node: Option<u64>, field: Option<&str>, text: &str) -> bool {
+    problems
+        .iter()
+        .any(|d| d.node == node && d.field.as_deref() == field && d.message.contains(text))
+}
+
+// ── conversion ──────────────────────────────────────────────────────
+
+#[test]
+fn the_api_fixture_imports_as_it_is_into_one_comfy_prompt_node() {
+    let imported = import(API, None);
+    assert_eq!(imported.source_format, ComfyFormat::Api);
+    assert!(imported.warnings.is_empty(), "{:#?}", imported.warnings);
+    let spec = &imported.spec;
+    assert_eq!(spec.name, "txt2img.api");
+    assert_eq!(spec.nodes.len(), 1);
+    assert!(spec.edges.is_empty() && spec.expansions.is_empty());
+    assert!(spec.condition_gates.is_empty());
+    assert_eq!(spec.nodes[0].stage, COMFY_STAGE);
+    let args: ComfyPromptArgs = serde_json::from_value(spec.nodes[0].args.clone()).unwrap();
+    assert_eq!(args.server, DEFAULT_SERVER);
+    assert_eq!(args.timeout, DEFAULT_TIMEOUT);
+    assert_eq!(args.prompt, fixture_json(API));
+    // The text is the editor's canonical form, ready to save.
+    assert_eq!(imported.text, canonical_text(spec));
+    assert_eq!(is_canonical(&imported.text), Some(true));
+}
+
+#[test]
+fn the_ui_0_4_workflow_converts_to_the_api_fixture() {
+    let imported = import(UI_04, Some(&object_info()));
+    assert_eq!(imported.source_format, ComfyFormat::Ui);
+    // Exactly, titles included: the custom one from the workflow, the rest
+    // from the saved /object_info's display names.
+    assert_eq!(prompt_of(&imported), &fixture_json(API));
+    // The note and the muted preview were dropped, each with a warning.
+    let warnings = &imported.warnings;
+    assert_eq!(warnings.len(), 2, "{warnings:#?}");
+    assert!(warnings.iter().all(|w| w.severity == Severity::Warning));
+    assert!(has(warnings, Some(12), None, "note"), "{warnings:#?}");
+    assert!(has(warnings, Some(13), None, "muted"), "{warnings:#?}");
+}
+
+#[test]
+fn the_ui_1_workflow_converts_to_the_api_fixture() {
+    // Every widget is named by its input: no /object_info is needed.
+    let imported = import(UI_1, None);
+    assert_eq!(imported.source_format, ComfyFormat::Ui);
+    let prompt = prompt_of(&imported);
+    assert_eq!(without_meta(prompt), without_meta(&fixture_json(API)));
+    // Without /object_info, only the title the workflow sets is known.
+    assert_eq!(prompt["6"]["_meta"]["title"], "Positive Prompt");
+    assert!(prompt["3"].get("_meta").is_none());
+    // With it, the prompt is the API fixture exactly.
+    let with_info = import(UI_1, Some(&object_info()));
+    assert_eq!(prompt_of(&with_info), &fixture_json(API));
+    assert_eq!(imported.warnings.len(), 1, "{:#?}", imported.warnings);
+    assert!(has(&imported.warnings, Some(12), None, "note"));
+}
+
+#[test]
+fn import_then_export_is_value_equal() {
+    let info = object_info();
+    for name in [API, UI_04, UI_1] {
+        let imported = import(name, Some(&info));
+        let exported = convert::export(&imported.spec)
+            .unwrap_or_else(|problems| panic!("{name}: {problems:#?}"));
+        assert_eq!(&exported.prompt, prompt_of(&imported), "{name}");
+        assert_eq!(exported.prompt, fixture_json(API), "{name}");
+        // The text is the same value, pretty, with one trailing newline.
+        assert!(exported.text.ends_with("}\n") && !exported.text.ends_with("\n\n"));
+        let reread: Value = serde_json::from_str(&exported.text).unwrap();
+        assert_eq!(reread, exported.prompt, "{name}");
+        // And through the saved text of the plan.
+        let saved: PlanSpec = serde_json::from_str(&imported.text).unwrap();
+        assert_eq!(convert::export(&saved).unwrap(), exported, "{name}");
+    }
+}
+
+#[test]
+fn export_refuses_with_every_problem_named() {
+    let prompt = fixture_json(API);
+    let mut first = SpecNode::new(
+        COMFY_STAGE,
+        json!({"prompt": prompt, "server": DEFAULT_SERVER, "timeout": 60, "seed": 1}),
+    );
+    first.retry = Some(RetryPolicy::transient(3, Duration::from_secs(2)));
+    first.timeout = Some(StageTimeout {
+        soft: Some(Duration::from_secs(5)),
+        hard: None,
+    });
+    first.priority = Some(5);
+    first.pure = true;
+    first.needs = Some("gpu=1".parse::<ResourceNeeds>().unwrap());
+    first.launch = Some(NodeLaunch::Local);
+    first.cache = Some(CachePolicy::Never);
+    let template: PlanSpec =
+        serde_json::from_value(json!({"name": "each", "nodes": [{"stage": "score"}]})).unwrap();
+    let spec = PlanSpec {
+        name: "mixed".into(),
+        nodes: vec![
+            first,
+            SpecNode::new("command", json!({"argv": ["true"]})),
+            SpecNode::new(COMFY_STAGE, json!({"server": DEFAULT_SERVER})),
+        ],
+        edges: vec![(0, 1)],
+        expansions: vec![MapSpec {
+            parent: 0,
+            template,
+            label: None,
+        }],
+        condition_gates: vec![ConditionGateSpec {
+            condition: 0,
+            target: 1,
+            when: true,
+        }],
+        version: 1,
+    };
+    let problems = convert::export(&spec).unwrap_err();
+    let expected: &[(Option<u64>, Option<&str>, &str)] = &[
+        (None, Some("nodes"), "3 nodes"),
+        (None, Some("edges"), "is not empty (1)"),
+        (None, Some("expansions"), "is not empty (1)"),
+        (None, Some("condition_gates"), "is not empty (1)"),
+        (Some(0), Some("retry"), "no equivalent"),
+        (Some(0), Some("timeout"), "no equivalent"),
+        (Some(0), Some("priority"), "no equivalent"),
+        (Some(0), Some("pure"), "no equivalent"),
+        (Some(0), Some("needs"), "no equivalent"),
+        (Some(0), Some("launch"), "no equivalent"),
+        (Some(0), Some("cache"), "no equivalent"),
+        (Some(0), Some("args.seed"), "not an argument"),
+        (Some(1), Some("stage"), "\"command\""),
+        (Some(2), Some("args.prompt"), "needs its `prompt`"),
+    ];
+    for (node, field, text) in expected {
+        assert!(
+            has(&problems, *node, *field, text),
+            "missing {node:?} {field:?} {text:?} in {problems:#?}"
+        );
+    }
+    assert_eq!(problems.len(), expected.len(), "{problems:#?}");
+    assert!(problems.iter().all(|d| d.severity == Severity::Error));
+
+    // A prompt that is not a prompt is named inside the argument.
+    let mut broken = prompt.clone();
+    broken["3"]["inputs"]["model"] = json!(["44", 0]);
+    let spec: PlanSpec = serde_json::from_value(json!({
+        "name": "broken", "nodes": [{"stage": "comfy.prompt", "args": {"prompt": broken}}]
+    }))
+    .unwrap();
+    let problems = convert::export(&spec).unwrap_err();
+    assert!(
+        has(
+            &problems,
+            Some(0),
+            Some("args.prompt.inputs.model"),
+            "\"44\""
+        ),
+        "{problems:#?}"
+    );
+}
+
+#[test]
+fn a_ui_workflow_that_cannot_be_expressed_is_refused_naming_each_node() {
+    let mut workflow = fixture_json(UI_1);
+    let nodes = workflow["nodes"].as_array_mut().unwrap();
+    // Bypass the negative prompt.
+    for node in nodes.iter_mut() {
+        if node["id"] == 7 {
+            node["mode"] = json!(4);
+        }
+    }
+    // A group node and a subgraph.
+    nodes.push(
+        json!({"id": 20, "type": "workflow>Upscale", "mode": 0, "inputs": [], "outputs": [],
+                      "properties": {}, "widgets_values": []}),
+    );
+    nodes.push(
+        json!({"id": 21, "type": "3f2a9c4e-1b7d-4c8e-a0f5-6d2e8b9c1a37", "mode": 0,
+                      "inputs": [], "outputs": [], "properties": {}, "widgets_values": []}),
+    );
+    workflow["definitions"] = json!({"subgraphs": [{"id": "3f2a9c4e-1b7d-4c8e-a0f5-6d2e8b9c1a37",
+        "name": "Hires fix", "nodes": [], "links": [], "inputs": [], "outputs": []}]});
+    let bytes = serde_json::to_vec(&workflow).unwrap();
+    let problems = convert::import("wf.json", &bytes, None, None).unwrap_err();
+    assert!(
+        has(&problems, Some(7), None, "bypassed (mode 4)"),
+        "{problems:#?}"
+    );
+    assert!(
+        has(&problems, Some(20), None, "group node"),
+        "{problems:#?}"
+    );
+    assert!(has(&problems, Some(21), None, "subgraph"), "{problems:#?}");
+    assert_eq!(problems.len(), 3, "{problems:#?}");
+
+    // Widgets that cannot be named: the 0.4 workflow without /object_info.
+    let problems = convert::import(UI_04, &fixture(UI_04), None, None).unwrap_err();
+    for id in [3, 4, 5, 6, 7, 9] {
+        assert!(
+            has(
+                &problems,
+                Some(id),
+                Some("widgets_values"),
+                "cannot be named"
+            ),
+            "node {id}: {problems:#?}"
+        );
+    }
+    assert!(
+        problems[0].message.contains("blut-web comfy object-info"),
+        "{problems:#?}"
+    );
+    // An /object_info that does not describe the class says so.
+    let partial = ObjectInfo::parse(br#"{"KSampler": {"input": {"required": {}}}}"#).unwrap();
+    let problems = convert::import(UI_04, &fixture(UI_04), Some(&partial), None).unwrap_err();
+    assert!(
+        has(
+            &problems,
+            Some(4),
+            Some("widgets_values"),
+            "does not describe class \"CheckpointLoaderSimple\""
+        ),
+        "{problems:#?}"
+    );
+    assert!(
+        has(
+            &problems,
+            Some(3),
+            Some("widgets_values"),
+            "gives class \"KSampler\" 0 widgets"
+        ),
+        "{problems:#?}"
+    );
+}
+
+#[test]
+fn a_muted_node_is_dropped_with_every_input_it_feeds() {
+    let mut workflow = fixture_json(UI_1);
+    for node in workflow["nodes"].as_array_mut().unwrap() {
+        if node["id"] == 7 {
+            node["mode"] = json!(2);
+        }
+    }
+    let bytes = serde_json::to_vec(&workflow).unwrap();
+    let imported = convert::import("wf.json", &bytes, None, None).unwrap();
+    let prompt = prompt_of(&imported);
+    assert!(prompt.get("7").is_none());
+    assert!(
+        prompt["3"]["inputs"].get("negative").is_none(),
+        "{prompt:#}"
+    );
+    assert!(prompt["3"]["inputs"].get("positive").is_some());
+    let warnings = &imported.warnings;
+    assert!(has(warnings, Some(7), None, "muted"), "{warnings:#?}");
+    assert!(
+        has(warnings, Some(3), Some("inputs.negative"), "muted node 7"),
+        "{warnings:#?}"
+    );
+}
+
+#[test]
+fn an_oversized_prompt_a_plan_and_other_json_are_refused() {
+    let mut prompt = fixture_json(API);
+    prompt["6"]["inputs"]["text"] = json!("x".repeat(130 * 1024));
+    let bytes = serde_json::to_vec(&prompt).unwrap();
+    let problems = convert::import("big.json", &bytes, None, None).unwrap_err();
+    assert!(has(&problems, None, None, "Q7"), "{problems:#?}");
+
+    let plan = canonical_text(&import(API, None).spec);
+    let problems = convert::import("plan.json", plan.as_bytes(), None, None).unwrap_err();
+    assert!(
+        has(&problems, None, None, "PlanSpec already"),
+        "{problems:#?}"
+    );
+
+    let problems = convert::import("o.json", br#"{"a": 1}"#, None, None).unwrap_err();
+    assert!(
+        has(&problems, None, None, "not a ComfyUI workflow"),
+        "{problems:#?}"
+    );
+
+    let problems =
+        convert::import(API, &fixture(API), None, Some("https://gpu-box:8188")).unwrap_err();
+    assert!(has(&problems, None, Some("server"), "Q6"), "{problems:#?}");
+
+    // A node id that would name a folder outside the output directory.
+    let bad = json!({"../9": {"class_type": "SaveImage", "inputs": {}}});
+    let problems =
+        convert::import("bad.json", &serde_json::to_vec(&bad).unwrap(), None, None).unwrap_err();
+    assert!(
+        has(&problems, None, None, "not a plain name"),
+        "{problems:#?}"
+    );
+}
+
+// ── the routes ──────────────────────────────────────────────────────
+
+const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const HOST: &str = "127.0.0.1:7838";
+
+struct Web {
+    _dir: tempfile::TempDir,
+    app: Router,
+}
+
+fn web() -> Web {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(workspace.join("flows")).unwrap();
+    for name in [API, UI_04, UI_1] {
+        std::fs::copy(fixture_path(name), workspace.join("flows").join(name)).unwrap();
+    }
+    std::fs::copy(fixture_path(OBJECT_INFO), workspace.join(OBJECT_INFO)).unwrap();
+    let state = blut_web::AppState {
+        tokens: None,
+        lineage_path: None,
+        cli: PathBuf::from("/bin/false"),
+        audit_path: dir.path().join("state").join("audit.jsonl"),
+        triggers: Default::default(),
+    };
+    let gui = GuiState::new(
+        &state,
+        GuiConfig {
+            workspace,
+            bind: HOST.parse().unwrap(),
+            allow_remote: false,
+            public_origin: None,
+            dsl: PathBuf::from("blut-dsl"),
+        },
+        LaunchToken::from_hex(HEX).unwrap(),
+    )
+    .unwrap();
+    Web {
+        app: blut_web::build_app(state, Some(gui)),
+        _dir: dir,
+    }
+}
+
+async fn call(web: &Web, uri: &str, body: &str) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("host", HOST)
+        .header("origin", "http://127.0.0.1:7838")
+        .header("sec-fetch-site", "same-origin")
+        .header(header::AUTHORIZATION, format!("Bearer {HEX}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = web.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn the_import_route_reads_the_workspace_and_returns_the_plan() {
+    let web = web();
+    let body = json!({"path": "flows/txt2img.ui-0.4.json", "object_info": OBJECT_INFO,
+                      "server": "http://gpu-box.lan:8188"});
+    let (status, answer) = call(&web, "/api/comfy/import", &body.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{answer:#}");
+    let imported: Imported = serde_json::from_value(answer).unwrap();
+    assert_eq!(imported.source_format, ComfyFormat::Ui);
+    assert_eq!(
+        imported.spec.nodes[0].args["server"],
+        "http://gpu-box.lan:8188"
+    );
+    assert_eq!(prompt_of(&imported), &fixture_json(API));
+    assert_eq!(imported.text, canonical_text(&imported.spec));
+    assert_eq!(imported.warnings.len(), 2);
+
+    // Refusals: every problem at once, as diagnostics.
+    let body = json!({"path": "flows/txt2img.ui-0.4.json"});
+    let (status, answer) = call(&web, "/api/comfy/import", &body.to_string()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer:#}");
+    assert_eq!(
+        answer["diagnostics"].as_array().unwrap().len(),
+        6,
+        "{answer:#}"
+    );
+    let body = json!({"path": "flows/txt2img.api.json", "server": "https://x"});
+    let (status, answer) = call(&web, "/api/comfy/import", &body.to_string()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer:#}");
+    assert_eq!(answer["diagnostics"][0]["field"], "server");
+
+    // Files stay in the workspace.
+    for (path, want) in [
+        ("../outside.json", StatusCode::BAD_REQUEST),
+        ("/etc/passwd.json", StatusCode::BAD_REQUEST),
+        ("flows/missing.json", StatusCode::NOT_FOUND),
+    ] {
+        let body = json!({"path": path});
+        let (status, answer) = call(&web, "/api/comfy/import", &body.to_string()).await;
+        assert_eq!(status, want, "{path}: {answer:#}");
+        assert!(answer["error"].is_string(), "{answer:#}");
+    }
+    let body = json!({"path": "flows/txt2img.ui-0.4.json", "object_info": "../oi.json"});
+    let (status, _) = call(&web, "/api/comfy/import", &body.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A body that is not an import request.
+    let (status, answer) = call(&web, "/api/comfy/import", r#"{"path": 5}"#).await;
+    assert!(status.is_client_error(), "{status}");
+    assert!(answer["error"].is_string(), "{answer:#}");
+    let (status, _) = call(&web, "/api/comfy/import", r#"{"path": "a.json", "x": 1}"#).await;
+    assert!(status.is_client_error(), "{status}");
+}
+
+#[tokio::test]
+async fn the_export_route_returns_the_prompt_or_every_refusal() {
+    let web = web();
+    let spec = import(API, None).spec;
+    let (status, answer) = call(
+        &web,
+        "/api/comfy/export",
+        &json!({"spec": spec}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer:#}");
+    let exported: Exported = serde_json::from_value(answer).unwrap();
+    assert_eq!(exported.prompt, fixture_json(API));
+
+    let mut two = spec.clone();
+    two.nodes.push(two.nodes[0].clone());
+    two.nodes[1].priority = Some(1);
+    let (status, answer) = call(&web, "/api/comfy/export", &json!({"spec": two}).to_string()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer:#}");
+    let problems: Vec<Diagnostic> = serde_json::from_value(answer["diagnostics"].clone()).unwrap();
+    assert!(
+        has(&problems, None, Some("nodes"), "2 nodes"),
+        "{problems:#?}"
+    );
+    assert!(
+        has(&problems, Some(1), Some("priority"), "no equivalent"),
+        "{problems:#?}"
+    );
+    assert_eq!(problems.len(), 2, "{problems:#?}");
+
+    let (status, answer) = call(&web, "/api/comfy/export", "{}").await;
+    assert!(status.is_client_error(), "{status}");
+    assert!(answer["error"].is_string(), "{answer:#}");
+}
+
+// ── the commands ────────────────────────────────────────────────────
+
+struct Ran {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn blut_web(args: &[&std::ffi::OsStr]) -> Ran {
+    let out = std::process::Command::new(BIN)
+        .args(args)
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    Ran {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+fn os(text: &str) -> OsString {
+    OsString::from(text)
+}
+
+#[test]
+fn comfy_import_and_export_print_what_the_routes_return() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = blut_web(&[
+        &os("comfy"),
+        &os("import"),
+        fixture_path(UI_04).as_os_str(),
+        &os("--object-info"),
+        fixture_path(OBJECT_INFO).as_os_str(),
+    ]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    let imported = import(UI_04, Some(&object_info()));
+    assert_eq!(ran.stdout, imported.text);
+    assert_eq!(ran.stderr.matches("warning:").count(), 2, "{}", ran.stderr);
+
+    let plan = dir.path().join("plan.json");
+    std::fs::write(&plan, &ran.stdout).unwrap();
+    let ran = blut_web(&[&os("comfy"), &os("export"), plan.as_os_str()]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert_eq!(
+        serde_json::from_str::<Value>(&ran.stdout).unwrap(),
+        fixture_json(API)
+    );
+
+    // Refused: exit 1 and every problem.
+    let ran = blut_web(&[&os("comfy"), &os("import"), fixture_path(UI_04).as_os_str()]);
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert!(ran.stderr.contains("refused, 6 problems"), "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains("error: node 3, widgets_values:"),
+        "{}",
+        ran.stderr
+    );
+    assert!(ran.stdout.is_empty());
+    let mut spec = imported.spec.clone();
+    spec.nodes[0].pure = true;
+    std::fs::write(&plan, canonical_text(&spec)).unwrap();
+    let ran = blut_web(&[&os("comfy"), &os("export"), plan.as_os_str()]);
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains("error: node 0, pure:"),
+        "{}",
+        ran.stderr
+    );
+
+    // Usage: a file that cannot be read, a bad server.
+    let ran = blut_web(&[&os("comfy"), &os("import"), &os("/nonexistent/wf.json")]);
+    assert_eq!(ran.code, Some(2), "{}", ran.stderr);
+    let ran = blut_web(&[
+        &os("comfy"),
+        &os("run"),
+        &os("--server"),
+        &os("https://gpu-box:8188"),
+        &os("--prompt"),
+        &os("{}"),
+        &os("--out"),
+        dir.path().join("out").as_os_str(),
+    ]);
+    assert_eq!(ran.code, Some(2), "{}", ran.stderr);
+}
+
+// ── a fake ComfyUI ──────────────────────────────────────────────────
+
+const PROMPT_ID: &str = "4f8c1b2e-7d3a-4e9b-a1c5-0d6e2f9b8a71";
+
+/// What the fake does with the prompt it is sent.
+#[derive(Clone)]
+enum Script {
+    /// `/history` is empty `pending` times, then the prompt has `outputs`.
+    Success { pending: usize, outputs: Value },
+    /// `POST /prompt` answers 400 with this body.
+    Refuse(Value),
+    /// The prompt fails on its second poll.
+    ExecError,
+    /// The prompt never finishes; `/queue` shows it waiting (`queued`) or
+    /// running.
+    Hang { queued: bool },
+}
+
+#[derive(Default, Debug)]
+struct Seen {
+    prompts: Vec<Value>,
+    polls: usize,
+    views: Vec<BTreeMap<String, String>>,
+    interrupts: Vec<Value>,
+    queue_posts: Vec<Value>,
+}
+
+struct Fake {
+    script: Script,
+    files: BTreeMap<String, Vec<u8>>,
+    seen: Mutex<Seen>,
+}
+
+impl Fake {
+    fn new(script: Script) -> Arc<Self> {
+        Arc::new(Self {
+            script,
+            files: BTreeMap::from([
+                ("lighthouse_00001_.png".to_string(), b"\x89PNG one".to_vec()),
+                ("lighthouse_00002_.png".to_string(), b"\x89PNG two".to_vec()),
+            ]),
+            seen: Mutex::new(Seen::default()),
+        })
+    }
+
+    fn seen<T>(&self, f: impl FnOnce(&Seen) -> T) -> T {
+        f(&self.seen.lock().unwrap())
+    }
+}
+
+async fn fake_prompt(
+    State(fake): State<Arc<Fake>>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    fake.seen.lock().unwrap().prompts.push(body);
+    match &fake.script {
+        Script::Refuse(answer) => {
+            (StatusCode::BAD_REQUEST, axum::Json(answer.clone())).into_response()
+        }
+        _ => axum::Json(json!({"prompt_id": PROMPT_ID, "number": 7, "node_errors": {}}))
+            .into_response(),
+    }
+}
+
+fn history_entry(outputs: Value, status: Value) -> Value {
+    json!({PROMPT_ID: {
+        "prompt": [7, PROMPT_ID, fixture_json(API), {"client_id": "c"}, ["9"]],
+        "outputs": outputs,
+        "status": status,
+        "meta": {"9": {"node_id": "9", "display_node": "9", "parent_node": null, "real_node_id": "9"}}
+    }})
+}
+
+async fn fake_history(State(fake): State<Arc<Fake>>, AxPath(id): AxPath<String>) -> Response {
+    let polls = {
+        let mut seen = fake.seen.lock().unwrap();
+        seen.polls += 1;
+        seen.polls
+    };
+    if id != PROMPT_ID {
+        return axum::Json(json!({})).into_response();
+    }
+    let answer = match &fake.script {
+        Script::Success { pending, outputs } if polls > *pending => history_entry(
+            outputs.clone(),
+            json!({"status_str": "success", "completed": true, "messages": [
+                ["execution_start", {"prompt_id": PROMPT_ID, "timestamp": 1766400000000u64}],
+                ["execution_success", {"prompt_id": PROMPT_ID, "timestamp": 1766400004000u64}]]}),
+        ),
+        Script::ExecError if polls > 1 => history_entry(
+            json!({}),
+            json!({"status_str": "error", "completed": false, "messages": [
+                ["execution_start", {"prompt_id": PROMPT_ID, "timestamp": 1766400000000u64}],
+                ["execution_error", {"prompt_id": PROMPT_ID, "node_id": "3", "node_type": "KSampler",
+                  "executed": ["4", "5", "6", "7"], "exception_message": "CUDA out of memory.\u{1b}[31m",
+                  "exception_type": "torch.OutOfMemoryError", "traceback": [], "current_inputs": {},
+                  "current_outputs": {}, "timestamp": 1766400001000u64}]]}),
+        ),
+        _ => json!({}),
+    };
+    axum::Json(answer).into_response()
+}
+
+async fn fake_view(
+    State(fake): State<Arc<Fake>>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    let file = query
+        .get("filename")
+        .and_then(|f| fake.files.get(f))
+        .cloned();
+    fake.seen.lock().unwrap().views.push(query);
+    match file {
+        Some(bytes) => (StatusCode::OK, bytes).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn fake_interrupt(
+    State(fake): State<Arc<Fake>>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    fake.seen.lock().unwrap().interrupts.push(body);
+    StatusCode::OK.into_response()
+}
+
+async fn fake_queue(State(fake): State<Arc<Fake>>) -> Response {
+    let entry = json!([7, PROMPT_ID, {}, {"client_id": "c"}, ["9"]]);
+    let answer = match fake.script {
+        Script::Hang { queued: true } => json!({"queue_running": [], "queue_pending": [entry]}),
+        Script::Hang { queued: false } => json!({"queue_running": [entry], "queue_pending": []}),
+        _ => json!({"queue_running": [], "queue_pending": []}),
+    };
+    axum::Json(answer).into_response()
+}
+
+async fn fake_queue_post(
+    State(fake): State<Arc<Fake>>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    fake.seen.lock().unwrap().queue_posts.push(body);
+    StatusCode::OK.into_response()
+}
+
+async fn fake_object_info() -> Response {
+    axum::Json(fixture_json(OBJECT_INFO)).into_response()
+}
+
+/// Serve `fake` on a free loopback port; its `http://` address.
+async fn serve(fake: Arc<Fake>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/prompt", post(fake_prompt))
+        .route("/history/{id}", get(fake_history))
+        .route("/view", get(fake_view))
+        .route("/interrupt", post(fake_interrupt))
+        .route("/queue", get(fake_queue).post(fake_queue_post))
+        .route("/object_info", get(fake_object_info))
+        .with_state(fake);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{address}")
+}
+
+/// `blut-web ARGS…`, waited for (at most 60 s) while this runtime keeps
+/// serving the fake.
+async fn run_bin(args: Vec<OsString>) -> Ran {
+    let child = tokio::process::Command::new(BIN)
+        .args(&args)
+        .env_remove("RUST_LOG")
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(60), child)
+        .await
+        .expect("blut-web comfy run finishes within 60 s")
+        .unwrap();
+    Ran {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+fn run_args(server: &str, prompt: &Value, timeout: u64, out: &Path) -> Vec<OsString> {
+    vec![
+        os("comfy"),
+        os("run"),
+        os("--server"),
+        os(server),
+        os("--prompt"),
+        os(&prompt.to_string()),
+        os("--timeout"),
+        os(&timeout.to_string()),
+        os("--out"),
+        out.as_os_str().to_os_string(),
+    ]
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The outputs the fake reports for the API fixture's SaveImage node.
+fn two_images() -> Value {
+    json!({"9": {"images": [
+        {"filename": "lighthouse_00001_.png", "subfolder": "", "type": "output"},
+        {"filename": "lighthouse_00002_.png", "subfolder": "lighthouse runs/a&b", "type": "output"}
+    ]}})
+}
+
+#[tokio::test]
+async fn success_after_two_polls_fetches_every_file_with_its_sha256() {
+    let fake = Fake::new(Script::Success {
+        pending: 1,
+        outputs: two_images(),
+    });
+    let server = serve(fake.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("outputs");
+    let prompt = fixture_json(API);
+    let ran = run_bin(run_args(&server, &prompt, 60, &out)).await;
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert!(ran.stdout.contains("2 file(s)"), "{}", ran.stdout);
+
+    // It sent the prompt as it is, with a client id, and polled twice.
+    fake.seen(|seen| {
+        assert_eq!(seen.prompts.len(), 1);
+        assert_eq!(seen.prompts[0]["prompt"], prompt);
+        assert!(
+            seen.prompts[0]["client_id"]
+                .as_str()
+                .is_some_and(|c| c.len() == 32)
+        );
+        assert_eq!(seen.polls, 2);
+        assert_eq!(seen.views.len(), 2);
+        let second = &seen.views[1];
+        assert_eq!(second["filename"], "lighthouse_00002_.png");
+        assert_eq!(second["subfolder"], "lighthouse runs/a&b");
+        assert_eq!(second["type"], "output");
+        assert!(seen.interrupts.is_empty() && seen.queue_posts.is_empty());
+    });
+
+    // The files, and the record of them.
+    let result: RunResult =
+        serde_json::from_slice(&std::fs::read(out.join(RESULT_FILE)).unwrap()).unwrap();
+    assert_eq!(result.schema, RESULT_SCHEMA);
+    assert_eq!(result.server, server);
+    assert_eq!(result.prompt_id, PROMPT_ID);
+    assert_eq!(result.files.len(), 2);
+    for (file, name) in result
+        .files
+        .iter()
+        .zip(["lighthouse_00001_.png", "lighthouse_00002_.png"])
+    {
+        let bytes = std::fs::read(out.join("9").join(name)).unwrap();
+        assert_eq!(bytes, fake.files[name]);
+        assert_eq!(file.node, "9");
+        assert_eq!(file.filename, name);
+        assert_eq!(file.path, format!("9/{name}"));
+        assert_eq!(file.bytes, bytes.len() as u64);
+        assert_eq!(file.sha256, sha256(&bytes));
+    }
+    assert_eq!(result.files[1].subfolder, "lighthouse runs/a&b");
+}
+
+#[tokio::test]
+async fn a_refused_prompt_exits_3_with_the_node_errors() {
+    let fake = Fake::new(Script::Refuse(json!({
+        "error": {"type": "prompt_outputs_failed_validation",
+                  "message": "Prompt outputs failed validation", "details": "", "extra_info": {}},
+        "node_errors": {"4": {"errors": [{"type": "value_not_in_list", "message": "Value not in list",
+            "details": "ckpt_name: 'sd15\u{1b}[2J.safetensors' not in ['v1-5-pruned-emaonly-fp16.safetensors']",
+            "extra_info": {"input_name": "ckpt_name"}}],
+            "dependent_outputs": ["9"], "class_type": "CheckpointLoaderSimple"}}
+    })));
+    let server = serve(fake.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ran = run_bin(run_args(
+        &server,
+        &fixture_json(API),
+        60,
+        &dir.path().join("o"),
+    ))
+    .await;
+    assert_eq!(ran.code, Some(3), "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains("Prompt outputs failed validation"),
+        "{}",
+        ran.stderr
+    );
+    assert!(
+        ran.stderr
+            .contains("node 4 (CheckpointLoaderSimple): Value not in list: ckpt_name"),
+        "{}",
+        ran.stderr
+    );
+    // What the server said is escaped, never passed to the terminal raw.
+    assert!(!ran.stderr.contains('\u{1b}'), "{}", ran.stderr);
+    assert!(ran.stderr.contains("\\u{1b}[2J"), "{}", ran.stderr);
+    assert_eq!(fake.seen(|s| s.polls), 0);
+    assert!(!dir.path().join("o").exists());
+}
+
+#[tokio::test]
+async fn an_execution_error_exits_1() {
+    let fake = Fake::new(Script::ExecError);
+    let server = serve(fake.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ran = run_bin(run_args(
+        &server,
+        &fixture_json(API),
+        60,
+        &dir.path().join("o"),
+    ))
+    .await;
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert!(
+        ran.stderr
+            .contains("node 3 (KSampler): torch.OutOfMemoryError: CUDA out of memory."),
+        "{}",
+        ran.stderr
+    );
+    assert!(!ran.stderr.contains('\u{1b}'), "{}", ran.stderr);
+    assert_eq!(fake.seen(|s| s.views.len()), 0);
+    assert!(!dir.path().join("o").join(RESULT_FILE).exists());
+}
+
+#[tokio::test]
+async fn an_output_name_from_the_server_that_is_not_a_plain_name_is_refused() {
+    for (outputs, says) in [
+        (
+            json!({"9": {"images": [
+                {"filename": "lighthouse_00001_.png", "subfolder": "", "type": "output"},
+                {"filename": "../../escape.png", "subfolder": "", "type": "output"}]}}),
+            "not a plain file name",
+        ),
+        (
+            json!({"../99": {"images": [{"filename": "x.png", "subfolder": "", "type": "output"}]}}),
+            "not in the prompt",
+        ),
+    ] {
+        let fake = Fake::new(Script::Success {
+            pending: 0,
+            outputs,
+        });
+        let server = serve(fake.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("a").join("b").join("outputs");
+        let ran = run_bin(run_args(&server, &fixture_json(API), 60, &out)).await;
+        assert_eq!(ran.code, Some(4), "{}", ran.stderr);
+        assert!(ran.stderr.contains(says), "{}", ran.stderr);
+        // Checked before anything was fetched or written.
+        assert_eq!(fake.seen(|s| s.views.len()), 0);
+        assert!(!out.exists());
+        assert!(!dir.path().join("a").join("escape.png").exists());
+        assert!(!dir.path().join("escape.png").exists());
+    }
+}
+
+#[tokio::test]
+async fn a_timeout_stops_the_prompt_and_exits_124() {
+    // Running: interrupted, by its id.
+    let fake = Fake::new(Script::Hang { queued: false });
+    let server = serve(fake.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = std::time::Instant::now();
+    let ran = run_bin(run_args(
+        &server,
+        &fixture_json(API),
+        1,
+        &dir.path().join("o"),
+    ))
+    .await;
+    assert_eq!(ran.code, Some(124), "{}", ran.stderr);
+    assert!(started.elapsed() < Duration::from_secs(20));
+    fake.seen(|seen| {
+        assert!(seen.polls >= 1);
+        assert_eq!(seen.interrupts, vec![json!({"prompt_id": PROMPT_ID})]);
+        assert!(seen.queue_posts.is_empty());
+    });
+
+    // Still queued: deleted from the queue, and nothing else interrupted.
+    let fake = Fake::new(Script::Hang { queued: true });
+    let server = serve(fake.clone()).await;
+    let ran = run_bin(run_args(
+        &server,
+        &fixture_json(API),
+        1,
+        &dir.path().join("p"),
+    ))
+    .await;
+    assert_eq!(ran.code, Some(124), "{}", ran.stderr);
+    fake.seen(|seen| {
+        assert!(seen.interrupts.is_empty());
+        assert_eq!(seen.queue_posts, vec![json!({"delete": [PROMPT_ID]})]);
+    });
+}
+
+#[tokio::test]
+async fn sigterm_stops_the_prompt_and_exits_130() {
+    let fake = Fake::new(Script::Hang { queued: false });
+    let server = serve(fake.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let child = tokio::process::Command::new(BIN)
+        .args(run_args(
+            &server,
+            &fixture_json(API),
+            600,
+            &dir.path().join("o"),
+        ))
+        .env_remove("RUST_LOG")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    // Wait until it is polling: the prompt is queued and has an id.
+    let polling = async {
+        while fake.seen(|s| s.polls) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), polling)
+        .await
+        .expect("the run polls");
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let out = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .expect("it exits after SIGTERM")
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "{stderr}");
+    assert!(stderr.contains("cancelled"), "{stderr}");
+    assert_eq!(
+        fake.seen(|s| s.interrupts.clone()),
+        vec![json!({"prompt_id": PROMPT_ID})]
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_server_exits_4() {
+    // A port that was free a moment ago and has no listener now.
+    let address = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ran = run_bin(run_args(
+        &format!("http://{address}"),
+        &fixture_json(API),
+        60,
+        &dir.path().join("o"),
+    ))
+    .await;
+    assert_eq!(ran.code, Some(4), "{}", ran.stderr);
+    assert!(ran.stderr.contains("cannot reach"), "{}", ran.stderr);
+}
+
+#[tokio::test]
+async fn object_info_prints_the_servers_node_definitions() {
+    let fake = Fake::new(Script::ExecError);
+    let server = serve(fake).await;
+    let ran = run_bin(vec![
+        os("comfy"),
+        os("object-info"),
+        os("--server"),
+        os(&server),
+    ])
+    .await;
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    let printed: Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(printed, fixture_json(OBJECT_INFO));
+    // What it printed names the 0.4 workflow's widgets.
+    let info = ObjectInfo::parse(ran.stdout.as_bytes()).unwrap();
+    assert_eq!(
+        info.widget_names("KSampler").unwrap(),
+        [
+            "seed",
+            "steps",
+            "cfg",
+            "sampler_name",
+            "scheduler",
+            "denoise"
+        ]
+    );
+}
+
+// ── the cookbook ────────────────────────────────────────────────────
+
+#[test]
+fn the_cookbook_manifest_loads_with_no_findings_and_declares_the_stage() {
+    let loaded = blut::cookbooks::manifest::load_checked(&cookbook_dir())
+        .unwrap_or_else(|errors| panic!("{errors}"));
+    assert!(loaded.warnings.is_empty(), "{:#?}", loaded.warnings);
+    let manifest = &loaded.manifest;
+    assert_eq!(manifest.nodes.len(), 1);
+    let node = &manifest.nodes[0];
+    assert_eq!(format!("{}.{}", manifest.name, node.id), COMFY_STAGE);
+    assert_eq!(node.outputs["outputs"].kind, "comfy.outputs");
+    assert!(node.inputs.is_empty());
+    // Its arguments are ComfyPromptArgs, with the import's defaults.
+    let args = serde_json::to_value(ComfyPromptArgs {
+        server: String::new(),
+        prompt: json!({}),
+        timeout: 0,
+    })
+    .unwrap();
+    let declared: Vec<&String> = node.args.keys().collect();
+    let fields: Vec<&String> = args.as_object().unwrap().keys().collect();
+    assert_eq!(declared, fields);
+    assert_eq!(node.args["server"].default, Some(json!(DEFAULT_SERVER)));
+    assert_eq!(node.args["timeout"].default, Some(json!(DEFAULT_TIMEOUT)));
+    assert_eq!(node.args["prompt"].default, None, "the prompt is required");
+}
+
+#[derive(clap::Parser, Debug)]
+struct WebCli {
+    #[command(subcommand)]
+    command: Top,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum Top {
+    Comfy {
+        #[command(subcommand)]
+        cmd: ComfyCommand,
+    },
+}
+
+#[tokio::test]
+async fn the_argv_the_cookbook_makes_is_the_one_comfy_run_parses_and_runs() {
+    use clap::Parser as _;
+    let fake = Fake::new(Script::Success {
+        pending: 1,
+        outputs: two_images(),
+    });
+    let server = serve(fake.clone()).await;
+    let imported =
+        convert::import(UI_1, &fixture(UI_1), Some(&object_info()), Some(&server)).unwrap();
+
+    // The command line the cookbook's rules make from the imported node.
+    let loaded = blut::cookbooks::manifest::load_checked(&cookbook_dir()).unwrap();
+    let decl = &loaded.manifest.nodes[0];
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let outputs = BTreeMap::from([("outputs".to_string(), out_dir.join("outputs"))]);
+    let args = imported.spec.nodes[0].args.as_object().unwrap().clone();
+    let bindings = blut::cookbooks::argv::Bindings::new(&args, &decl.args, dir.path(), &out_dir)
+        .with_outputs(&outputs);
+    let argv = blut::cookbooks::argv::render(&decl.run, decl.call.as_deref(), &bindings).unwrap();
+    assert_eq!(argv[..3], ["blut-web", "comfy", "run"]);
+
+    // It parses as `comfy run`, with every value intact.
+    let parsed = WebCli::try_parse_from(&argv).unwrap_or_else(|e| panic!("{e}\n{argv:?}"));
+    let Top::Comfy {
+        cmd:
+            ComfyCommand::Run {
+                server: parsed_server,
+                prompt,
+                timeout,
+                out,
+            },
+    } = parsed.command
+    else {
+        panic!("not `comfy run`: {argv:?}");
+    };
+    assert_eq!(parsed_server, server);
+    assert_eq!(
+        serde_json::from_str::<Value>(&prompt).unwrap(),
+        args["prompt"]
+    );
+    assert_eq!(timeout, DEFAULT_TIMEOUT);
+    assert_eq!(out, out_dir.join("outputs"));
+
+    // And the program runs it.
+    let ran = run_bin(argv[1..].iter().map(OsString::from).collect()).await;
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    let result: RunResult =
+        serde_json::from_slice(&std::fs::read(out_dir.join("outputs").join(RESULT_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(result.files.len(), 2);
+    assert_eq!(
+        fake.seen(|s| s.prompts[0]["prompt"].clone()),
+        args["prompt"]
+    );
+}
+
+/// Set in the child that [`an_imported_plan_compiles_against_a_catalog_with_the_cookbook`]
+/// runs: the sandbox folder.
+const CATALOG_CHILD: &str = "BLUT_WEB_GUI_COMFY_CATALOG_CHILD";
+
+/// Every BLUT state folder inside `root`, so that installing a cookbook
+/// touches nothing of this machine's.
+fn state_env(root: &Path) -> Vec<(&'static str, OsString)> {
+    vec![
+        ("HOME", root.join("home").into()),
+        ("XDG_DATA_HOME", root.join("xdg-data").into()),
+        ("XDG_CACHE_HOME", root.join("xdg-cache").into()),
+        ("XDG_CONFIG_HOME", root.join("xdg-config").into()),
+        ("XDG_STATE_HOME", root.join("xdg-state").into()),
+        ("LAMU_TRAIN_DATA_DIR", root.join("data").into()),
+        ("LAMU_TRAIN_JOBS_DIR", root.join("jobs").into()),
+        ("LAMU_TRAIN_CACHE_DIR", root.join("global-cache").into()),
+        ("BLUT_REGISTRY_DB", root.join("registry.db").into()),
+        ("BLUT_CODE_DIR", root.join("code").into()),
+        ("BLUT_COOKBOOKS_FILE", root.join("cookbooks.json").into()),
+        ("BLUT_BROKER_CONFIG", root.join("absent-broker.toml").into()),
+        ("BLUT_NO_CONTAIN", "1".into()),
+    ]
+}
+
+#[test]
+fn an_imported_plan_compiles_against_a_catalog_with_the_cookbook() {
+    // Installing a cookbook writes BLUT's state; the child process gets
+    // every state folder in a sandbox, so this process's environment is
+    // never changed.
+    let dir = tempfile::tempdir().unwrap();
+    for sub in ["home", "data", "jobs"] {
+        std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "catalog_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CATALOG_CHILD, dir.path())
+        .envs(state_env(dir.path()))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("CATALOG-CHILD-OK 3"), "stdout:\n{stdout}");
+}
+
+/// The child half of the test above: a no-op unless [`CATALOG_CHILD`] is set.
+#[test]
+fn catalog_child() {
+    use blut::cookbooks::install::{self, ManifestCookbook};
+    use blut::framework::cookbook::Catalog;
+    let Some(root) = std::env::var_os(CATALOG_CHILD) else {
+        return;
+    };
+    let source = PathBuf::from(root).join("src").join("comfy");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::copy(
+        cookbook_dir().join("blut-cookbook.toml"),
+        source.join("blut-cookbook.toml"),
+    )
+    .unwrap();
+    let added = install::add(&source, None, &[]).unwrap();
+    let cookbook = ManifestCookbook::load(&added.entry).unwrap();
+    let mut catalog = Catalog::new();
+    blut::commands::register(&mut catalog);
+    catalog.register_manifest(cookbook);
+
+    let info = object_info();
+    let mut compiled = 0;
+    for name in [API, UI_04, UI_1] {
+        let spec = import(name, Some(&info)).spec;
+        spec.compile(&catalog)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        // It lowers to the engine's own node stage, running `blut-web comfy
+        // run` with the prompt as one argument.
+        let lowered = blut::cookbooks::lower::lower_for_check(&spec, &catalog).unwrap();
+        assert_eq!(lowered.nodes[0].stage, "node", "{name}");
+        let args = &lowered.nodes[0].args;
+        assert_eq!(args["run"][0], "blut-web", "{name}: {args:#}");
+        assert_eq!(args["args"]["prompt"], fixture_json(API), "{name}");
+        compiled += 1;
+    }
+    // A plan with a stage no cookbook has does not compile: the check above
+    // is not vacuous.
+    let mut wrong = import(API, Some(&info)).spec;
+    wrong.nodes[0].stage = "comfy.nope".into();
+    assert!(wrong.compile(&catalog).is_err());
+    println!("CATALOG-CHILD-OK {compiled}");
+}
