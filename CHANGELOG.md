@@ -19,6 +19,14 @@ depend on this crate.
   (`--wait`). It now holds on `free_ram` within `--wait`, probing every 5
   seconds, and exits 75 when the wait ends. A footprint the box can never fit
   is still refused at once. Found by the recorded trace13 bakeoff (p11 to p13).
+- **The engine is no longer rebuilt by every cargo command in a fresh clone.**
+  The build script asked Cargo to watch git files that need not exist
+  (`packed-refs` is absent from a fresh or shallow clone, `logs/HEAD` without
+  reflogs, a branch's loose ref once it is packed), and Cargo counts a missing
+  watched file as changed, so the script re-ran and `blut`, with everything
+  linking it, recompiled on every build, test, clippy or doc run. It now
+  watches only files that exist, and a packed branch through its directory;
+  the embedded commit still follows every HEAD move.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 
