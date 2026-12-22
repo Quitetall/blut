@@ -76,14 +76,9 @@ pub fn project(record: &DatasetRecord, lineage: &LineageDb) -> Result<CatalogEnt
         .and_then(|m| serde_json::from_str(m).ok())
         .unwrap_or(serde_json::Value::Null);
     // Restricted: a restricted tenant tag, or `restricted`/`clinical: true`.
-    // Fail closed: a malformed (non-boolean) marker counts as restricted.
-    let clinical = meta
-        .get("tenant")
-        .and_then(|t| t.as_str())
-        .and_then(crate::tenant::Tenant::parse)
-        .map(|t| t.is_restricted())
-        .unwrap_or(false)
-        || crate::dataset_registry::metadata_restricted_flag(&meta).unwrap_or(true);
+    // Fail closed: metadata that cannot be classified (not JSON, a tenant tag
+    // that does not parse, a non-boolean marker) counts as restricted.
+    let clinical = crate::dataset_registry::metadata_restricted(record.metadata.as_deref());
     let (name, version) = match record.name.split_once('@') {
         Some((n, v)) => (n.to_string(), Some(v.to_string())),
         None => (
@@ -412,6 +407,29 @@ mod tests {
         let cloud = search(&entries, |_| vec![], &q, true);
         assert_eq!(cloud.len(), 1);
         assert_eq!(cloud[0].name, "ok");
+    }
+
+    /// Metadata the catalog cannot classify counted as unrestricted: JSON that
+    /// does not parse, or a tenant tag that is not a tenant.
+    #[test]
+    fn unclassifiable_metadata_hides_from_cloud_view() {
+        let (db, _td) = lineage();
+        let mut not_json = rec("j@v1", "abir", "aa", eeg_meta(256.0));
+        not_json.metadata = Some("{\"modality\": \"eeg\"".into());
+        let mut bad_tag = eeg_meta(256.0);
+        bad_tag["tenant"] = serde_json::json!("a/b/c");
+        let mut number_tag = eeg_meta(256.0);
+        number_tag["tenant"] = serde_json::json!(7);
+        let mut research = eeg_meta(256.0);
+        research["tenant"] = serde_json::json!("research/dev");
+        let entries = [
+            project(&not_json, &db).unwrap(),
+            project(&rec("t@v1", "abir", "bb", bad_tag), &db).unwrap(),
+            project(&rec("n@v1", "abir", "cc", number_tag), &db).unwrap(),
+            project(&rec("ok@v1", "abir", "dd", research), &db).unwrap(),
+        ];
+        assert!(entries[0].clinical && entries[1].clinical && entries[2].clinical);
+        assert!(!entries[3].clinical);
     }
 
     #[test]

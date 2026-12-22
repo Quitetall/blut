@@ -35,7 +35,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TrainError};
-use crate::lineage_db::LineageDb;
+use crate::lineage_db::{LineageDb, Visibility};
 use crate::lineage_report::{CardLicence, CardLicences, LicensedModelCard};
 
 /// The metadata key holding a dataset's declared sources.
@@ -244,13 +244,18 @@ pub fn check(dataset: &str, sources: Option<&[SourceLicence]>, allowed: &[String
 /// says what licence it is under (the artifact itself, when it has no recorded
 /// inputs and no declaration). A declaration covers what lies upstream of it, since
 /// whoever registered the derived dataset declared its sources.
+///
+/// `exclude_restricted` walks the graph as an export ([`Visibility::Export`]),
+/// with `datasets` judging the raw data sources.
 pub fn upstream_licences(
     lineage: &LineageDb,
     datasets: &Connection,
     hash: &str,
     exclude_restricted: bool,
 ) -> Result<CardLicences> {
-    let graph = lineage.graph_upstream(hash, exclude_restricted)?;
+    let withholds =
+        |sha256: &str| crate::dataset_registry::export_withholds(Some(datasets), sha256);
+    let graph = lineage.graph_upstream(hash, visibility(&withholds, exclude_restricted))?;
     let mut inputs: HashMap<&str, Vec<&str>> = HashMap::new();
     for (from, to) in &graph.edges {
         inputs.entry(to.as_str()).or_default().push(from.as_str());
@@ -308,14 +313,17 @@ pub fn upstream_licences(
 }
 
 /// The model card of `hash` ([`LineageDb::model_card`]) with the licences
-/// declared upstream of it ([`upstream_licences`]).
+/// declared upstream of it ([`upstream_licences`]). `exclude_restricted` as
+/// there.
 pub fn model_card_with_licences(
     lineage: &LineageDb,
     datasets: &Connection,
     hash: &str,
     exclude_restricted: bool,
 ) -> Result<Option<LicensedModelCard>> {
-    let Some(card) = lineage.model_card(hash, exclude_restricted)? else {
+    let withholds =
+        |sha256: &str| crate::dataset_registry::export_withholds(Some(datasets), sha256);
+    let Some(card) = lineage.model_card(hash, visibility(&withholds, exclude_restricted))? else {
         return Ok(None);
     };
     let licences = upstream_licences(
@@ -325,6 +333,18 @@ pub fn model_card_with_licences(
         exclude_restricted,
     )?;
     Ok(Some(LicensedModelCard::new(card, licences)))
+}
+
+/// An export judged by `withholds` when `exclude_restricted`, else everything.
+fn visibility<'a>(
+    withholds: &'a dyn Fn(&str) -> Result<bool>,
+    exclude_restricted: bool,
+) -> Visibility<'a> {
+    if exclude_restricted {
+        Visibility::Export(withholds)
+    } else {
+        Visibility::All
+    }
 }
 
 #[cfg(test)]

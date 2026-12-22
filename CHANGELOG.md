@@ -10,7 +10,30 @@ depend on this crate.
 
 ## [Unreleased]
 
+### Breaking
+- **`LineageDb::graph_upstream` and `LineageDb::model_card` take a
+  `Visibility` in place of `exclude_restricted: bool`.** `Visibility::All` is
+  the old `false`. `Visibility::Export` is the old `true` and carries the check
+  that judges raw data sources, usually
+  `|h| dataset_registry::export_withholds(registry, h)` over the datasets
+  registry (`datasets_db::open_read_only`).
+
 ### Fixed
+- **Security: lineage export (`graph_upstream`/`model_card` with
+  `exclude_restricted`) now fails closed for runs whose tenant cannot be
+  parsed and drops restricted dataset sources that have no producing run.**
+  The export kept an artifact whose run's tenant did not parse, with
+  everything upstream of it, and every raw data source, restricted or not.
+  It now withholds an artifact whose run is restricted, has a tenant that does
+  not parse or is missing from the index, and asks the dataset registry about
+  bytes no indexed run produced: a record marked restricted (a restricted
+  tenant tag, `restricted` or `clinical: true`), one whose metadata cannot be
+  classified, or bytes pinned into a restricted tenant are withheld. This
+  covers `blut lineage graph` and `card`, the card hash `blut model show`
+  prints, `blut exp card`, and the blut-web lineage routes. The cloud-surfaced
+  catalog now also hides a dataset whose metadata is not valid JSON or whose
+  tenant tag does not parse, and an SLA breach of a run whose tenant does not
+  parse is `Restricted`.
 - **A launch on the host queue waits for free RAM instead of failing.**
   `blut run`, `plan run` and trials on a host with `broker.toml` refused a job
   with exit 1 ("effective RAM ceiling 0.000 GiB ... below the executor's 1 GiB

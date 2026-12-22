@@ -400,9 +400,10 @@ pub fn check_paths(
 
 /// Build a [`RunObservation`] from a lineage run row (`None` if the run has no
 /// start time — SLA timing is undefined without it, never a false breach). The
-/// data class is derived from the tenant: a `restricted` tenant ⇒ `Restricted`,
-/// else `Internal`. The DB-aware wrapper below supplies the measured artifact
-/// freshness; this pure base leaves it unmeasured.
+/// data class is derived from the tenant: a `restricted` tenant, or one that
+/// does not parse, ⇒ `Restricted` (fail closed), else `Internal`. The
+/// DB-aware wrapper below supplies the measured artifact freshness; this pure
+/// base leaves it unmeasured.
 pub fn observation_from_run(run: &crate::lineage_db::RunRow) -> Option<RunObservation> {
     let started = run.started_unix?;
     let tenant = if run.tenant.is_empty() {
@@ -410,7 +411,7 @@ pub fn observation_from_run(run: &crate::lineage_db::RunRow) -> Option<RunObserv
     } else {
         run.tenant.as_str()
     };
-    let data_class = if crate::tenant::Tenant::parse(tenant).is_some_and(|t| t.is_restricted()) {
+    let data_class = if crate::tenant::Tenant::parse(tenant).is_none_or(|t| t.is_restricted()) {
         DataClass::Restricted
     } else {
         DataClass::Internal
@@ -460,6 +461,27 @@ pub fn default_sla_path() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A breach row's data class decides whether a notifier may send it on.
+    /// A tenant that does not parse was `Internal`.
+    #[test]
+    fn a_run_whose_tenant_does_not_parse_is_restricted() {
+        let class = |tenant: &str| {
+            observation_from_run(&crate::lineage_db::RunRow {
+                job_id: "j".into(),
+                recipe: "r".into(),
+                tenant: tenant.into(),
+                started_unix: Some(1),
+                ..Default::default()
+            })
+            .unwrap()
+            .data_class
+        };
+        assert_eq!(class("a/b/c"), DataClass::Restricted);
+        assert_eq!(class("clinical/prod"), DataClass::Restricted);
+        assert_eq!(class("research/dev"), DataClass::Internal);
+        assert_eq!(class(""), DataClass::Internal);
+    }
 
     fn obs(
         recipe: &str,

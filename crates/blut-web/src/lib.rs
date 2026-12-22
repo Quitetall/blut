@@ -8,11 +8,11 @@
 //! shares), the model registry, and the dataset catalog.
 //!
 //! Custody posture (fail-closed, ADR 0061/0095):
-//! * **The web is an EXPORT surface**: every lineage/catalog read passes
-//!   `exclude_restricted = true` unconditionally ([`EXPORT_EXCLUDES_RESTRICTED`]
-//!   — a constant, not a knob) and the model registry is served for the shared
-//!   tenant only. A Restricted artifact structurally cannot appear in a
-//!   response, whoever asks.
+//! * **The web is an EXPORT surface**: every lineage read passes the export
+//!   boundary unconditionally ([`export_visibility`] — one function, not a
+//!   knob), with this host's dataset registry judging the raw data sources,
+//!   and the model registry is served for the shared tenant only. A Restricted
+//!   artifact structurally cannot appear in a response, whoever asks.
 //! * **Auth**: with a token store (`$XDG_CONFIG_HOME/blut/web-tokens.toml`, the ADR 0095
 //!   sha256-hashed store), every request needs `Authorization: Bearer <token>`
 //!   resolving to a principal — else 401. Without a store the server refuses
@@ -39,10 +39,15 @@ mod exp_render;
 mod pages;
 mod queue;
 
-/// The web surface is an EXPORT: restricted/clinical rows are excluded from
-/// every response, unconditionally. This is a constant so "make it
-/// configurable" has to touch — and justify itself against — ADR 0061 here.
-pub const EXPORT_EXCLUDES_RESTRICTED: bool = true;
+/// The web surface is an EXPORT: every lineage read passes the boundary
+/// (ADR 0061), unconditionally, with `withholds` judging the raw data sources.
+/// One function, not a knob, so "make it configurable" has to touch — and
+/// justify itself against — ADR 0061 here.
+pub fn export_visibility(
+    withholds: &dyn Fn(&str) -> blut::error::Result<bool>,
+) -> blut::lineage_db::Visibility<'_> {
+    blut::lineage_db::Visibility::Export(withholds)
+}
 
 /// Hard cap on `?tail=` for status streams (bounded responses, no file slurp).
 const STATUS_TAIL_CAP: usize = 1000;
@@ -317,7 +322,13 @@ async fn lineage_graph(
         Ok(None) => return err(StatusCode::NOT_FOUND, "unknown artifact"),
         Err(r) => return r,
     };
-    match db.graph_upstream(&hash, EXPORT_EXCLUDES_RESTRICTED) {
+    let datasets = match blut::datasets_db::open_read_only() {
+        Ok(datasets) => datasets,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let withholds =
+        |sha256: &str| blut::dataset_registry::export_withholds(datasets.as_ref(), sha256);
+    match db.graph_upstream(&hash, export_visibility(&withholds)) {
         // An unknown hash comes back as a bare, un-indexed root with no edges —
         // serve 404, not an empty-looking graph.
         Ok(graph)
@@ -343,7 +354,13 @@ async fn lineage_card(State(state): State<AppState>, AxPath(hash): AxPath<String
         Ok(None) => return err(StatusCode::NOT_FOUND, "no card for artifact"),
         Err(r) => return r,
     };
-    match db.model_card(&hash, EXPORT_EXCLUDES_RESTRICTED) {
+    let datasets = match blut::datasets_db::open_read_only() {
+        Ok(datasets) => datasets,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let withholds =
+        |sha256: &str| blut::dataset_registry::export_withholds(datasets.as_ref(), sha256);
+    match db.model_card(&hash, export_visibility(&withholds)) {
         Ok(Some(card)) => Json(card).into_response(),
         Ok(None) => err(StatusCode::NOT_FOUND, "no card for artifact"),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -904,13 +921,14 @@ mod tests {
     }
 
     #[test]
-    fn export_excludes_restricted_is_a_constant_true() {
+    fn every_lineage_read_is_an_export() {
         // ADR 0061 tripwire: making this configurable must consciously edit
         // this test and argue with the clinical hard-block.
-        #[allow(clippy::assertions_on_constants)]
-        {
-            assert!(EXPORT_EXCLUDES_RESTRICTED);
-        }
+        let withholds = |_: &str| -> blut::error::Result<bool> { Ok(false) };
+        assert!(matches!(
+            export_visibility(&withholds),
+            blut::lineage_db::Visibility::Export(_)
+        ));
     }
 
     #[tokio::test]
