@@ -297,3 +297,58 @@ fn try_lock_ledger_gives_up_when_the_lock_stays_held() {
     });
     assert!(got.unwrap());
 }
+
+/// PT-EST: a lease names the participation profile in force when the node
+/// was admitted, so the run history keys the run by it; without
+/// `[presence]` it names none.
+#[cfg(unix)]
+#[test]
+fn a_lease_names_the_profile_it_was_admitted_under() {
+    let presence = "[presence]\ntick_secs = 10\n\
+                    [presence.profiles.present]\nclasses = [\"batch\"]\ncpu = \"50%\"\n";
+    let sb = Sandbox::new(&format!("{LIC_HOST}\n{presence}"));
+    let ledger = sb.ledger();
+    // No presence.json: unknown, which runs the `present` profile.
+    let HostVerdict::Admit(lease) = ledger.try_admit(&query("a", "cpu=1", QueueClass::Batch), &[])
+    else {
+        panic!("admitted");
+    };
+    assert_eq!(lease.profile.as_deref(), Some("present"));
+    drop(lease);
+
+    // An away override: the next admission is under `away`.
+    let now = now_ms();
+    std::fs::create_dir_all(sb.dir.path().join("admission")).unwrap();
+    std::fs::write(
+        sb.dir
+            .path()
+            .join("admission")
+            .join("presence_override.json"),
+        serde_json::json!({
+            "schema": "blut.presence-override/v1",
+            "state": "away",
+            "set_unix_ms": now,
+            "until_unix_ms": now + 600_000,
+            "by": "test",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let HostVerdict::Admit(lease) = ledger.try_admit(&query("b", "cpu=1", QueueClass::Batch), &[])
+    else {
+        panic!("admitted");
+    };
+    assert_eq!(lease.profile.as_deref(), Some("away"));
+    drop(lease);
+    drop(ledger);
+    drop(sb);
+
+    let plain = Sandbox::new(LIC_HOST);
+    let HostVerdict::Admit(lease) = plain
+        .ledger()
+        .try_admit(&query("c", "cpu=1", QueueClass::Batch), &[])
+    else {
+        panic!("admitted");
+    };
+    assert_eq!(lease.profile, None, "no [presence], no profile");
+}

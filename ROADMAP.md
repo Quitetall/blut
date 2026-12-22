@@ -508,7 +508,7 @@ still owed before the release.
 - **PT-CAP** Participation profiles as live caps on BLUT's slice, switched by presence. Status: landed (#282).
 - **PT-PROOF** Frame-time probe under CI load at the `present` profile, utilisation when away, and the trace13 rerun. Status: landed as a harness (#280); the recorded runs are owed.
 - **PT-GAME** Interactive triggers (GameMode, fullscreen, named processes, foreign GPU use). Status: landed (#287).
-- **PT-EST** Per-node estimates, a calibration run at join, `queue estimate --node`. Status: landed (#284); history is not yet keyed by profile, and `blut node calibrate` on the owner's desktop needs the owner's go.
+- **PT-EST** Per-node estimates, a calibration run at join, `queue estimate --node`. Status: landed (#284). History is keyed by node and profile, with `unknown` as the fallback for runs from before profiles were recorded. `blut node calibrate` on the owner's desktop needs the owner's go.
 - **PT-JOIN** `blut cluster join`, `blut cluster leave`, `blut cluster status`; the queue class travels with the work. Status: landed (#286, security fixes #288).
 - **PT-PLACE** Placement by earliest estimated finish under each node's profile (`blut queue estimate --place`). Status: landed (#289).
 - **PT-GPU** GPU release by checkpoint-and-exit. Status: landed (#283); tested end to end with a fake GPU only.

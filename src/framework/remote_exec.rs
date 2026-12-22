@@ -668,12 +668,16 @@ fn localize(event: StageEvent, node_idx: u32, host: &str) -> Option<StageEvent> 
             stage_name,
             waited_ms,
             grant,
+            profile,
             ..
         } => StageAdmitted {
             node_idx,
             stage_name,
             waited_ms,
             grant,
+            // The host's own text: kept only when it is a profile name the
+            // run history may file the run under (PT-EST).
+            profile: profile.filter(|p| crate::broker::history::accepted_profile(p).is_some()),
         },
         StagePaused {
             stage_name, reason, ..
@@ -746,6 +750,37 @@ mod tests {
             ),
             Some(StageEvent::StageStep { node_idx: 4, .. })
         ));
+    }
+
+    /// PT-EST: an SSH host's `stage_admitted` names the profile it admitted
+    /// the node under, and the run history files the run under it. The text
+    /// is the host's, so only a profile name passes.
+    #[test]
+    fn a_forwarded_admission_keeps_only_a_profile_name() {
+        let admitted = |profile: &str| match localize(
+            StageEvent::StageAdmitted {
+                node_idx: 0,
+                stage_name: "s".into(),
+                waited_ms: 3,
+                grant: None,
+                profile: Some(profile.to_string()),
+            },
+            5,
+            "h",
+        ) {
+            Some(StageEvent::StageAdmitted {
+                node_idx: 5,
+                waited_ms: 3,
+                profile,
+                ..
+            }) => profile,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(admitted("away").as_deref(), Some("away"));
+        assert_eq!(admitted("game_2").as_deref(), Some("game_2"));
+        for bad in ["", "Away", "\u{1b}[2Jaway", "a\nb", &"x".repeat(65)] {
+            assert_eq!(admitted(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

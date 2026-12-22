@@ -653,6 +653,7 @@ pub(super) async fn acquire_admission(
                                 waited_ms: u64::try_from(asked.elapsed().as_millis())
                                     .unwrap_or(u64::MAX),
                                 grant: None,
+                                profile: None,
                             });
                         }
                         lease.released = Some(env.admission_notify.clone());
@@ -858,6 +859,7 @@ impl HostAsk {
                     stage_name: stage_name.to_string(),
                     waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
                     grant: lease.grant.clone(),
+                    profile: lease.profile.clone(),
                 });
                 Ok(HostAnswer::Admit(lease))
             }

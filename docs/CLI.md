@@ -418,7 +418,7 @@ Behind a cargo feature, and not listed here: `blut cluster`, `blut p2p`, `blut c
 | `blut queue` | Show and manage this host's job queue |  |
 | `blut queue status` | Show the queue as a table: each job and node, its state and holder | `--json` `--all` `--job` |
 | `blut queue view` | Watch the queue live | `--follow` `--interval` |
-| `blut queue estimate` | Estimate when a queued job will start and finish | `--json` `--job` `--node` `--place` `--cpu` `--ram-gib` `--gpus` `--class` `--input-bytes` `--input-on` `--nodes` |
+| `blut queue estimate` | Estimate when a queued job will start and finish | `--json` `--job` `--node` `--profile` `--place` `--cpu` `--ram-gib` `--gpus` `--class` `--input-bytes` `--input-on` `--nodes` |
 | `blut queue history` | Show the run durations that estimates are built from | `--repo` `--workload` `--json` `--rebuild` |
 | `blut queue pools` | Show the configured pools and how much of each is in use | `--json` |
 | `blut queue gc` | Remove stale leases and tickets from the queue's records | `--dry-run` `--json` |
