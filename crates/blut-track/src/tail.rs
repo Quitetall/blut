@@ -260,7 +260,17 @@ impl Poller {
         if !plain_uid(root) {
             return Err(Abort::Error("the run uid is not a plain name".into()));
         }
-        let custody = Custody::of_tenant(&run.tenant);
+        // The tenant, and the custody the engine recorded at launch: a run
+        // that read restricted data stays on the box whatever its tenant.
+        let custody = if run.job_id.is_empty()
+            || run.job_id.starts_with('.')
+            || run.job_id.contains(['/', '\\', '\0'])
+        {
+            // A job id that names no job directory: its custody is unknown.
+            Custody::of_tenant(&run.tenant).restricted()
+        } else {
+            Custody::of_tenant(&run.tenant).with_job_marker(&self.paths.jobs_dir.join(&run.job_id))
+        };
         let tenant = canonical_tenant(&run.tenant);
         let sink = self
             .sinks

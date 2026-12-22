@@ -112,26 +112,49 @@ fn checked(
     Ok((format, opts))
 }
 
-/// What a view's value loses before it leaves the box, beyond the
-/// boundary's redaction of every identifier it withholds.
-trait Exported {
+/// What a view's value loses before it leaves the box: what each view
+/// carries that the boundary must judge, then the boundary's redaction of
+/// the whole value ([`blut::export::ExportBoundary::redact_typed`]), so the
+/// JSON form and the HTML fragment are drawn from the same redacted value.
+/// A champion, a verdict's champion, a scorecard's models and a champion
+/// move that the boundary withholds read `[withheld]`, in full and as the
+/// 12-character prefix a fragment prints; so does a trial's job.
+trait Exported: Sized {
     fn export(&mut self, boundary: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()>;
 }
 
 impl Exported for blut_types::experiment::view::ExpList {
-    fn export(&mut self, _: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
+    fn export(&mut self, boundary: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
         // No count of what was withheld leaves the box (D7).
         self.withheld_restricted = 0;
+        *self = boundary.redact_typed(self)?;
         Ok(())
     }
 }
 
 impl Exported for blut_types::experiment::view::ExpBoard {
-    fn export(&mut self, _: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
+    fn export(&mut self, boundary: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
         // The engine's text names whatever it failed on.
         if self.queue_error.is_some() {
             self.queue_error = Some("the host queue could not be read".into());
         }
+        // A trial's queue position ranks the waiting work the boundary
+        // shows (D7).
+        let ranks = crate::visible_ranks(boundary)?;
+        for arm in &mut self.arms {
+            for trial in &mut arm.trials {
+                if trial.queue_position.is_some() {
+                    trial.queue_position = trial.job_id.as_ref().and_then(|job| {
+                        ranks
+                            .iter()
+                            .filter(|((j, _), _)| j == job)
+                            .map(|(_, rank)| *rank)
+                            .min()
+                    });
+                }
+            }
+        }
+        *self = boundary.redact_typed(self)?;
         Ok(())
     }
 }
@@ -146,18 +169,21 @@ impl Exported for blut_types::experiment::view::CurveSet {
             }
         }
         self.series = kept;
+        *self = boundary.redact_typed(self)?;
         Ok(())
     }
 }
 
 impl Exported for blut_types::experiment::view::ScorecardDiff {
-    fn export(&mut self, _: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
+    fn export(&mut self, boundary: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
+        *self = boundary.redact_typed(self)?;
         Ok(())
     }
 }
 
 impl Exported for blut_types::experiment::view::VerdictHistory {
-    fn export(&mut self, _: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
+    fn export(&mut self, boundary: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
+        *self = boundary.redact_typed(self)?;
         Ok(())
     }
 }

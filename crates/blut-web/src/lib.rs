@@ -83,14 +83,18 @@ pub fn with_boundary<T>(
     view(&boundary)
 }
 
-/// [`with_boundary`] for a handler: a refusal is [`refused`].
-#[allow(clippy::result_large_err)] // an axum Response IS the error surface here
-fn exported<T>(
+/// [`with_boundary`] for a handler, on a blocking thread (a boundary reads
+/// the registries and the index and judges what the view names; none of
+/// that belongs on the async runtime): a refusal is [`refused`].
+async fn exported<T: Send + 'static>(
     state: &AppState,
-    view: impl FnOnce(&blut::export::ExportBoundary<'_>) -> blut::error::Result<T>,
+    view: impl FnOnce(&blut::export::ExportBoundary<'_>) -> blut::error::Result<T> + Send + 'static,
 ) -> Result<T, Response> {
     let stores = stores(state)?;
-    with_boundary(&stores, view).map_err(|_| refused())
+    match tokio::task::spawn_blocking(move || with_boundary(&stores, view)).await {
+        Ok(Ok(value)) => Ok(value),
+        _ => Err(refused()),
+    }
 }
 
 /// `value` as JSON, through the boundary's redaction.
@@ -116,6 +120,23 @@ fn export_text(
 ) -> blut::error::Result<Response> {
     let text = boundary.scrub(text)?;
     Ok(([(axum::http::header::CONTENT_TYPE, content_type)], text).into_response())
+}
+
+/// The rank of each waiting node of this host's queue among the waiting
+/// nodes of the jobs the boundary allows (the first is 1): an exported queue
+/// position, which counts no withheld job (D7).
+pub(crate) fn visible_ranks(
+    b: &blut::export::ExportBoundary<'_>,
+) -> blut::error::Result<std::collections::HashMap<(String, u32), u32>> {
+    let mut ranks = std::collections::HashMap::new();
+    let mut rank = 0u32;
+    for (job, node) in blut::queue::waiting_order()? {
+        if b.allows(blut::export::Subject::Job(&job))? {
+            rank += 1;
+            ranks.insert((job, node), rank);
+        }
+    }
+    Ok(ranks)
 }
 
 /// One 404 text per kind of thing, for what is unknown and what is withheld.
@@ -229,27 +250,29 @@ async fn healthz() -> Json<serde_json::Value> {
 /// Whether the export boundary allows the job `id`: refused (400) when the
 /// id could not name a job directory, a 404 when the job is unknown or
 /// withheld.
-#[allow(clippy::result_large_err)] // an axum Response IS the error surface here
-pub(crate) fn exportable_job(state: &AppState, id: &str) -> Result<PathBuf, Response> {
+pub(crate) async fn exportable_job(state: &AppState, id: &str) -> Result<PathBuf, Response> {
     if !valid_name(id) {
         return Err(err(StatusCode::BAD_REQUEST, "invalid job id"));
     }
-    let stores = stores(state)?;
-    let dir = stores.jobs.join(id);
-    let allowed = with_boundary(&stores, |b| b.allows(blut::export::Subject::Job(id)))
-        .map_err(|_| refused())?;
+    let dir = stores(state)?.jobs.join(id);
+    let job = id.to_string();
+    let allowed = exported(state, move |b| b.allows(blut::export::Subject::Job(&job))).await?;
     if !allowed || !dir.is_dir() {
         return Err(err(StatusCode::NOT_FOUND, NO_SUCH_JOB));
     }
     Ok(dir)
 }
 
-/// Whether a status line says it carries restricted data
-/// (`"data_class": "restricted"`): such a line never leaves the box.
+/// Whether a status line says it carries restricted data: a `data_class`
+/// that is `Restricted`, or that names no class (fail closed). `Public` and
+/// `Internal` may leave the box, as `custody_allows_off_box` rules.
 fn restricted_line(line: &serde_json::Value) -> bool {
-    line.get("data_class")
-        .and_then(|v| v.as_str())
-        .is_some_and(|class| !class.eq_ignore_ascii_case("internal"))
+    line.get("data_class").is_some_and(|class| {
+        class
+            .as_str()
+            .map(blut_types::trust::DataClass::from_marker)
+            .is_none_or(|class| class == blut_types::trust::DataClass::Restricted)
+    })
 }
 
 async fn jobs(State(state): State<AppState>) -> Response {
@@ -262,7 +285,8 @@ async fn jobs(State(state): State<AppState>) -> Response {
             }
         }
         export_json(b, &kept)
-    });
+    })
+    .await;
     listed.unwrap_or_else(|response| response)
 }
 
@@ -276,7 +300,7 @@ async fn job_status(
     AxPath(id): AxPath<String>,
     Query(q): Query<TailQuery>,
 ) -> Response {
-    let dir = match exportable_job(&state, &id) {
+    let dir = match exportable_job(&state, &id).await {
         Ok(d) => d,
         Err(response) => return response,
     };
@@ -294,9 +318,10 @@ async fn job_status(
         .take(n)
         .collect();
     let lines: Vec<_> = lines.into_iter().rev().collect();
-    exported(&state, |b| {
+    exported(&state, move |b| {
         export_json(b, &serde_json::json!({ "job": id, "events": lines }))
     })
+    .await
     .unwrap_or_else(|response| response)
 }
 
@@ -305,7 +330,7 @@ async fn job_status(
 /// `text/event-stream` `data:` frames. Purely a reader — it opens no write path
 /// into the engine; the client dropping the connection drops the stream.
 async fn job_events(State(state): State<AppState>, AxPath(id): AxPath<String>) -> Response {
-    let dir = match exportable_job(&state, &id) {
+    let dir = match exportable_job(&state, &id).await {
         Ok(d) => d,
         Err(response) => return response,
     };
@@ -366,30 +391,39 @@ async fn job_events(State(state): State<AppState>, AxPath(id): AxPath<String>) -
                                 }
                             }
                             // Every batch is judged by a boundary built for it,
-                            // from the stores as they are now: a job withheld
-                            // since the stream began ends it. The boundary is
-                            // dropped before anything is yielded.
+                            // from the stores as they are now, on a blocking
+                            // thread: a job withheld since the stream began
+                            // ends it. The boundary is dropped before anything
+                            // is yielded.
                             let judged = if complete.is_empty() {
                                 Ok(Vec::new())
                             } else {
-                                with_boundary(&stores, |b| {
-                                    if !b.allows(blut::export::Subject::Job(&id))? {
-                                        return Ok(None);
-                                    }
-                                    let mut out = Vec::new();
-                                    for line in &complete {
-                                        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-                                            continue;
-                                        };
-                                        if restricted_line(&value) {
-                                            continue;
+                                let (stores, id) = (stores.clone(), id.clone());
+                                let batch = tokio::task::spawn_blocking(move || {
+                                    with_boundary(&stores, |b| {
+                                        if !b.allows(blut::export::Subject::Job(&id))? {
+                                            return Ok(None);
                                         }
-                                        out.push(b.redact_json_text(line)?);
-                                    }
-                                    Ok(Some(out))
+                                        let mut out = Vec::new();
+                                        for line in &complete {
+                                            let Ok(value) =
+                                                serde_json::from_str::<serde_json::Value>(line)
+                                            else {
+                                                continue;
+                                            };
+                                            if restricted_line(&value) {
+                                                continue;
+                                            }
+                                            out.push(b.redact_json_text(line)?);
+                                        }
+                                        Ok(Some(out))
+                                    })
                                 })
-                                .map(|lines| lines.ok_or(()))
-                                .unwrap_or(Err(()))
+                                .await;
+                                match batch {
+                                    Ok(Ok(Some(lines))) => Ok(lines),
+                                    _ => Err(()),
+                                }
                             };
                             match judged {
                                 Ok(lines) => {
@@ -430,7 +464,7 @@ async fn lineage_graph(
     AxPath(hash): AxPath<String>,
     Query(q): Query<GraphQuery>,
 ) -> Response {
-    exported(&state, |b| {
+    exported(&state, move |b| {
         Ok(match b.graph(&hash)? {
             blut::export::Found::Shown(graph) => match q.format.as_deref() {
                 Some("dot") => export_text(b, &graph.to_dot(), "text/plain; charset=utf-8")?,
@@ -439,18 +473,20 @@ async fn lineage_graph(
             _ => err(StatusCode::NOT_FOUND, UNKNOWN_ARTIFACT),
         })
     })
+    .await
     .unwrap_or_else(|response| response)
 }
 
 /// `GET /api/lineage/card/{hash}`: the card `blut lineage card` exports,
 /// licences included (one builder, [`blut::export::ExportBoundary::card`]).
 async fn lineage_card(State(state): State<AppState>, AxPath(hash): AxPath<String>) -> Response {
-    exported(&state, |b| {
+    exported(&state, move |b| {
         Ok(match b.card(&hash)? {
             blut::export::Found::Shown(card) => export_json(b, &card)?,
             _ => err(StatusCode::NOT_FOUND, UNKNOWN_ARTIFACT),
         })
     })
+    .await
     .unwrap_or_else(|response| response)
 }
 
@@ -458,12 +494,13 @@ async fn lineage_diff(
     State(state): State<AppState>,
     AxPath((a, b_id)): AxPath<(String, String)>,
 ) -> Response {
-    exported(&state, |b| {
+    exported(&state, move |b| {
         Ok(match b.diff(&a, &b_id)? {
             blut::export::Found::Shown(diff) => export_json(b, &diff)?,
             _ => err(StatusCode::NOT_FOUND, UNKNOWN_RUN),
         })
     })
+    .await
     .unwrap_or_else(|response| response)
 }
 
@@ -494,7 +531,7 @@ async fn model_pointer(
     let Ok(stores) = stores(&state) else {
         return refused();
     };
-    let shown = with_boundary(&stores, |b| {
+    let shown = exported(&state, move |b| {
         if !b.allows(blut::export::Subject::Tenant(&tenant))? {
             return Ok(None);
         }
@@ -539,11 +576,12 @@ async fn model_pointer(
             }),
         )
         .map(Some)
-    });
+    })
+    .await;
     match shown {
         Ok(Some(response)) => response,
         Ok(None) => err(StatusCode::NOT_FOUND, NO_SUCH_POINTER),
-        Err(_) => refused(),
+        Err(response) => response,
     }
 }
 
@@ -555,13 +593,15 @@ async fn model_pointer(
 /// Custody: this is an EXPORT surface, so a row is summed only when the
 /// export boundary allows its tenant and, when the row names a job, that
 /// job. Nothing says how many rows were left out. The rollup ARITHMETIC comes
-/// from `blut_types::cost`, the identical implementation the engine's budget
-/// guard uses, so the dashboard can never disagree with the number a job was
-/// refused over.
+/// from `blut_types::cost`, the implementation the engine's budget guard
+/// uses, but over the rows an export may show: where the boundary withholds
+/// a job of an open tenant (a run that read restricted data, or one it
+/// cannot judge), the dashboard's total for that tenant is below the spend
+/// the guard (ADR 0098) counts, which includes it.
 async fn cost_report(State(state): State<AppState>, Query(q): Query<CostQuery>) -> Response {
-    let ledger = blut::cost::default_ledger_path();
-    let rows = blut::cost::read_ledger(&ledger);
-    exported(&state, |b| {
+    exported(&state, move |b| {
+        let ledger = blut::cost::default_ledger_path();
+        let rows = blut::cost::read_ledger(&ledger);
         let mut exportable = Vec::new();
         for row in rows {
             let names_job = blut::export::looks_like_job_id(&row.run_id);
@@ -590,6 +630,7 @@ async fn cost_report(State(state): State<AppState>, Query(q): Query<CostQuery>) 
             }),
         )
     })
+    .await
     .unwrap_or_else(|response| response)
 }
 
@@ -823,7 +864,8 @@ async fn run_recipe(
     // The launch custody: a launch from the web runs in `default`, and may
     // not carry a restriction marker or read restricted data (an argument
     // naming a restricted record's path or bytes, or a withheld run).
-    match exported(&state, |b| b.launch_restricted(&args)) {
+    let judged = args.clone();
+    match exported(&state, move |b| b.launch_restricted(&judged)).await {
         Ok(false) => {}
         Ok(true) => {
             return err(
@@ -909,7 +951,9 @@ async fn cancel_job(
     // The job is resolved here, among the jobs the boundary allows: its id,
     // or a prefix of exactly one. The CLI's own matching would see the
     // withheld jobs too, and its errors name them.
-    let resolved = exported(&state, |b| {
+    let wanted = id.clone();
+    let resolved = exported(&state, move |b| {
+        let id = wanted;
         let mut matches = Vec::new();
         for job in blut::jobs::list_jobs()? {
             if (job.id == id || job.id.starts_with(&id))
@@ -928,7 +972,8 @@ async fn cancel_job(
             _ => None,
         };
         Ok((matches, tenant))
-    });
+    })
+    .await;
     let (job, target) = match resolved {
         Ok((matches, Some(tenant))) if matches.len() == 1 => {
             (matches.into_iter().next().unwrap_or_default(), tenant)

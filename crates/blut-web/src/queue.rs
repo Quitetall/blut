@@ -12,10 +12,13 @@
 //! - The web is an export surface: a job the export boundary withholds is
 //!   left out of the response, as from `GET /api/jobs`, and `job=` never
 //!   matches one (no such job is a 404, a prefix of several exportable jobs a
-//!   400). What is left passes the boundary's redaction, so a hold naming a
-//!   withheld job (`after:`) or a restricted project does not name it. Pool
-//!   usage is aggregate counts and stays. An engine error is the one fixed
-//!   refusal text.
+//!   400). A node's queue position is its rank among the waiting nodes the
+//!   boundary shows, and a queue hold says what is ahead without counting it
+//!   (D7). What is left passes the boundary's redaction, which replaces a
+//!   withheld job inside a hold's text (`after:<job>`, `waits for job
+//!   <job>`) and a restricted project. Pool usage is aggregate capacity and
+//!   stays (D7, an owner decision). An engine error is the one fixed refusal
+//!   text.
 //! - `GET /queue` is a static page with no data in it, served like the
 //!   dashboard shell with the nav, token box and content security policy
 //!   every page shares ([`crate::pages`]). Its script reads the text form
@@ -118,6 +121,15 @@ fn read_exported(
         }
     }
     snap.jobs = kept;
+    // Positions rank the waiting nodes the boundary shows (D7).
+    let ranks = crate::visible_ranks(b)?;
+    for job in &mut snap.jobs {
+        for node in &mut job.nodes {
+            if node.queue_position.is_some() {
+                node.queue_position = ranks.get(&(job.job_id.clone(), node.idx)).copied();
+            }
+        }
+    }
     respond(b, &snap, format).map(Ok)
 }
 

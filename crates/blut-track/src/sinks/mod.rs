@@ -98,6 +98,25 @@ impl Custody {
         Self { tenant, class }
     }
 
+    /// This custody, Restricted when the run's job directory `job_dir`
+    /// records a Restricted custody (`blut_types::trust::CUSTODY_MARKER`):
+    /// what the engine's export boundary judged its launch to read. A
+    /// marker that cannot be read is Restricted; no marker changes nothing.
+    pub fn with_job_marker(mut self, job_dir: &Path) -> Self {
+        match std::fs::read_to_string(job_dir.join(blut_types::trust::CUSTODY_MARKER)) {
+            Ok(marker) => self.class = self.class.stricter(DataClass::from_marker(&marker)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => self.class = DataClass::Restricted,
+        }
+        self
+    }
+
+    /// This custody, Restricted.
+    pub fn restricted(mut self) -> Self {
+        self.class = DataClass::Restricted;
+        self
+    }
+
     /// Whether this run may leave the machine.
     pub fn allows_off_box(&self) -> bool {
         self.tenant

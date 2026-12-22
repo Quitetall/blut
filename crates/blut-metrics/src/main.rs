@@ -54,8 +54,13 @@ async fn main() -> Result<()> {
             loop {
                 let mut fresh = MetricStore::new();
                 for path in &paths {
+                    // A job whose custody keeps it on the box is not scraped
+                    // (docs/EXPORT_BOUNDARY.md §2.8).
+                    if !blut_metrics::status_exportable(path) {
+                        continue;
+                    }
                     if let Ok(text) = std::fs::read_to_string(path) {
-                        for line in text.lines() {
+                        for line in text.lines().filter(|l| blut_metrics::line_exportable(l)) {
                             fresh.ingest_line(line);
                         }
                     }
