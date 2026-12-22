@@ -21,6 +21,29 @@ depend on this crate.
   `cloud_surfaced` flag.** `Visibility::All` and `false` are the old
   behaviour.
 
+### Added
+- **Seeded stages: `Determinism::Seeded`, `CompiledPlan::with_seed` and
+  `StageContext::seed`.** A stage that declares `Seeded` (with
+  `DETERMINISTIC = true`) is handed the seed its run is bound to, and the
+  executor appends that seed to the stage's cache key after the partition: two
+  seeds are two cache entries, the same seed hits, and the plan's other nodes
+  keep their keys. A plan never bound keys its seeded nodes exactly as before.
+  A seeded node with a bound seed stays on the launching machine: SSH, p2p and
+  cloud placement keep it local, because their wires do not carry the seed.
+  `blut_types::semantics::Determinism` was already `#[non_exhaustive]`, so the
+  new variant is not a breaking change; `Determinism::is_reproducible` and
+  `is_seeded` come with it.
+- **Semantic graphs run on the executor (`crates/blut-semantic`).**
+  `blut_semantic::projection` is the one total mapping from graph-core's
+  determinism, effect and partiality onto `blut_types::semantics`
+  (`Transactional` stays refused, `ExplicitGaps` becomes `Partial`, `Seeded`
+  stays seeded); the adapter now requires each step's stage to declare exactly
+  that projection, in place of its old determinism check and its blanket
+  refusal of non-pure effects and explicit gaps. `compile_durable_plan` is
+  what a cookbook recipe's `compile_fn` calls, and `blut recipe run` runs the
+  result; `crates/blut-semantic/tests/launch.rs` launches a CPU-only toy graph
+  that way.
+
 ### Fixed
 - **`blut lineage trace <prefix>` no longer reveals restricted artifacts.** It
   counted every match in "N artifacts match", picked the newest even when it

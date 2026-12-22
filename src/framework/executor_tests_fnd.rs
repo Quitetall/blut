@@ -387,6 +387,7 @@ fn empty_cache_extras_keep_the_node_cache_key() {
         &canon,
         &node_code_sha(node.stage.as_ref()),
         node.partition.as_ref(),
+        node.seed,
     );
     assert_eq!(rekeyed, node_cache_key(node, input_hash));
 
@@ -401,6 +402,7 @@ fn empty_cache_extras_keep_the_node_cache_key() {
         &extended,
         &node_code_sha(node.stage.as_ref()),
         node.partition.as_ref(),
+        node.seed,
     );
     assert_ne!(changed, node_cache_key(node, input_hash));
 }

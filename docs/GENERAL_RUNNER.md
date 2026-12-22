@@ -780,6 +780,15 @@ args. A deterministic node passes on the content hash of its output instead,
 so when it reruns and produces the same bytes its downstream nodes stay
 cached.
 
+A seeded node (its stage declares `Determinism::Seeded`) is also keyed on the
+seed its plan is bound to with `CompiledPlan::with_seed`, appended after the
+partition, and its stage reads that seed from `StageContext::seed`. Two seeds
+are two entries; the plan's unseeded nodes keep their keys. A seeded node
+passes on its output's content hash, as a deterministic node does. A plan
+bound to no seed gives its seeded nodes no seed and no seed in their keys.
+A seeded node with a bound seed is never placed on another machine: the SSH,
+p2p and cloud wires carry its args and input but not its seed.
+
 The extras are resolved again once the node is admitted, just before its
 program starts, and once more when the program has ended (#179). An input
 edited while the node waited in the queue gives it the new content's key:

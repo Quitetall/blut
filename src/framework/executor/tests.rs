@@ -36,6 +36,7 @@ mod lifecycle;
 mod parallel_exec;
 mod retry;
 mod runtime_spawn;
+mod seeded;
 
 use atomic_outputs::*;
 use cache_key::*;

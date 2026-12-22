@@ -208,6 +208,14 @@ pub struct StageContext {
     /// Where the lines of this stage's trainer go, and the variables the engine
     /// sets for its processes. Inert unless the launch sets it.
     pub track: crate::framework::track::MetricSink,
+    /// The seed this invocation runs with, for a stage that declares
+    /// [`Determinism::Seeded`](blut_types::semantics::Determinism::Seeded):
+    /// the plan's [`with_seed`](crate::framework::CompiledPlan::with_seed)
+    /// value, which is also part of the stage's cache key. `None` when the
+    /// run bound no seed (the key then has none either), in which case a
+    /// seeded stage uses a fixed seed of its own so its output stays a function
+    /// of its key. Always `None` for other stages.
+    pub seed: Option<u64>,
 }
 
 impl StageContext {
@@ -251,6 +259,7 @@ impl StageContext {
             needs: None,
             class: blut_types::admission::QueueClass::Interactive,
             track: crate::framework::track::MetricSink::for_test(),
+            seed: None,
         }
     }
 
@@ -292,6 +301,7 @@ impl StageContext {
             needs: None,
             class: blut_types::admission::QueueClass::Interactive,
             track: crate::framework::track::MetricSink::default(),
+            seed: None,
         }
     }
 

@@ -337,6 +337,7 @@ pub(super) async fn run_pipeline_parent(
             pipeline_emitter: None,
             control: child.node.control.clone(),
             partition: child.node.partition.clone(),
+            seed: child.node.seed,
         };
         let scratch_root = env.job_dir.join(".pipeline").join(format!(
             "{parent_id}-{index}-{}",

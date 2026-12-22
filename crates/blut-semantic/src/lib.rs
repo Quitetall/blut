@@ -1,27 +1,42 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Fail-closed bridge from an authorized semantic physical plan into BLUT's
 //! durable DAG executor.
+//!
+//! [`adapt_durable_plan`] turns an [`AuthorizedPlan`] into an ordinary BLUT
+//! [`CompiledPlan`], checking every step's semantics against the stage that
+//! implements it through the one mapping in [`projection`].
+//! [`compile_durable_plan`] adds the graph-core compile in front and a seed
+//! behind, which is what a cookbook recipe calls: its `compile_fn` returns the
+//! durable plan, and `blut recipe run` runs it through the executor like any
+//! other recipe.
+
+pub mod projection;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use blut_graph_core::{
-    AuthorizedPlan, Determinism, Effect, ExecutionRealm, ImplementationId, Partiality, StepId,
+    AuthorizedPlan, Effect, ExecutionRealm, Graph, ImplementationId, KernelRegistry, StepId,
 };
 
 use blut::framework::plan::CompiledPlan;
 use blut::framework::stage::StageDyn;
+use blut_types::semantics::StageSemantics;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DurablePlanError {
     #[error("semantic plan targets {0:?}, not the BLUT durable realm")]
     WrongRealm(ExecutionRealm),
+    #[error("semantic graph does not compile for the BLUT durable realm: {0}")]
+    Compile(blut_graph_core::CompileError),
     #[error("durable resolver rejected physical step {step:?}: {message}")]
     Resolve { step: StepId, message: String },
-    #[error(
-        "step {step:?} has a deterministic semantic contract but a nondeterministic BLUT stage"
-    )]
-    Determinism { step: StepId },
+    #[error("step {step:?} projects to {semantic:?}, but its BLUT stage declares {declared:?}")]
+    Semantics {
+        step: StepId,
+        semantic: StageSemantics,
+        declared: StageSemantics,
+    },
     #[error(
         "step {step:?} retry contract differs: semantic={semantic_attempts}, BLUT={blut_attempts}"
     )]
@@ -46,8 +61,6 @@ pub enum DurablePlanError {
     InvocationInput { step: StepId, input: u32 },
     #[error("BLUT adapter cannot preserve {effect:?} effects for step {step:?}")]
     UnsupportedEffect { step: StepId, effect: Effect },
-    #[error("BLUT adapter cannot represent explicit gaps from step {step:?}")]
-    PartialOutput { step: StepId },
     #[error("BLUT's legacy stage seam cannot provide {scope:?} state for step {step:?}")]
     UnsupportedState {
         step: StepId,
@@ -66,6 +79,13 @@ pub enum DurablePlanError {
     Policy { step: StepId },
     #[error(transparent)]
     Plan(#[from] blut::framework::error::PlanError),
+}
+
+/// A semantic recipe's compile failure, as the catalog reports it.
+impl From<DurablePlanError> for blut::framework::RecipeError {
+    fn from(error: DurablePlanError) -> Self {
+        Self::CompileFailed(error.to_string())
+    }
 }
 
 pub struct ResolvedDurableStep {
@@ -110,6 +130,14 @@ impl DurableAdaptedPlan {
 
     pub fn durable_plan(&self) -> &CompiledPlan {
         &self.durable
+    }
+
+    /// Bind the run to `seed`: every step whose semantics project to
+    /// [`Seeded`](blut_types::semantics::Determinism::Seeded) runs with it
+    /// and is cached under it ([`CompiledPlan::with_seed`]).
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.durable = self.durable.with_seed(seed);
+        self
     }
 
     #[allow(
@@ -170,15 +198,11 @@ pub fn adapt_durable_plan(
                 feedback,
             });
         }
-        if step.effect != Effect::Pure {
-            return Err(DurablePlanError::UnsupportedEffect {
+        let projected = projection::project(step.determinism, step.effect, step.partiality)
+            .map_err(|effect| DurablePlanError::UnsupportedEffect {
                 step: step.id,
-                effect: step.effect,
-            });
-        }
-        if step.partiality != Partiality::Atomic {
-            return Err(DurablePlanError::PartialOutput { step: step.id });
-        }
+                effect,
+            })?;
         if step.state.scope != blut_graph_core::StateScope::Stateless {
             return Err(DurablePlanError::UnsupportedState {
                 step: step.id,
@@ -208,8 +232,16 @@ pub fn adapt_durable_plan(
         if rechecked_policy != expected_policy {
             return Err(DurablePlanError::Policy { step: step.id });
         }
-        if step.determinism != Determinism::Nondeterministic && !resolved.stage.deterministic() {
-            return Err(DurablePlanError::Determinism { step: step.id });
+        // The stage must declare exactly what the step projects to: the
+        // optimizer, durable resume and the cache act on the stage's own
+        // declaration, so any difference would be silently dropped.
+        let declared = resolved.stage.semantics_erased(&resolved.args);
+        if declared != projected {
+            return Err(DurablePlanError::Semantics {
+                step: step.id,
+                semantic: projected,
+                declared,
+            });
         }
         let semantic_attempts = u32::from(step.retry_limit) + 1;
         let blut_attempts = resolved.stage.retry().max_attempts;
@@ -294,6 +326,29 @@ pub fn adapt_durable_plan(
     });
     let durable = CompiledPlan::from_erased_graph(name, recipe_args, nodes, edges)?;
     Ok(DurableAdaptedPlan { semantic, durable })
+}
+
+/// Compile `graph` for the BLUT durable realm against the trusted `registry`,
+/// adapt it through `resolver` ([`adapt_durable_plan`]), and bind `seed` when
+/// one is given ([`DurableAdaptedPlan::with_seed`]). A cookbook recipe's
+/// `compile_fn` calls this and returns
+/// [`durable_plan`](DurableAdaptedPlan::durable_plan)'s plan.
+pub fn compile_durable_plan(
+    name: impl Into<String>,
+    recipe_args: serde_json::Value,
+    graph: &Graph,
+    registry: &KernelRegistry,
+    resolver: &dyn DurableStepResolver,
+    seed: Option<u64>,
+) -> Result<DurableAdaptedPlan, DurablePlanError> {
+    let semantic = blut_graph_core::Compiler::new(registry, ExecutionRealm::BlutDurable)
+        .compile(graph)
+        .map_err(DurablePlanError::Compile)?;
+    let adapted = adapt_durable_plan(name, recipe_args, semantic, resolver)?;
+    Ok(match seed {
+        Some(seed) => adapted.with_seed(seed),
+        None => adapted,
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -410,7 +465,70 @@ mod tests {
         }
     }
 
-    fn descriptor(name: &str, input: bool) -> NodeDescriptor {
+    /// The semantic contract every node of a test plan declares.
+    #[derive(Clone, Copy)]
+    struct Contract {
+        determinism: Determinism,
+        effect: Effect,
+        partiality: blut_graph_core::Partiality,
+    }
+
+    const PURE: Contract = Contract {
+        determinism: Determinism::BitExact,
+        effect: Effect::Pure,
+        partiality: blut_graph_core::Partiality::Atomic,
+    };
+
+    /// A stage that declares whatever semantics it is built with (always a
+    /// reproducible determinism, so `DETERMINISTIC = true` stays truthful).
+    struct Declared(StageSemantics);
+
+    #[async_trait::async_trait]
+    impl Stage for Declared {
+        const NAME: &'static str = "semantic_declared";
+        const SCHEMA: u32 = 1;
+        const RESOURCES: &'static [Resource] = &[];
+        const MEMORY_GIB: u32 = 1;
+        type Input = ();
+        type Output = ();
+        type Args = ();
+
+        async fn run(
+            &self,
+            _ctx: &StageContext,
+            _input: Self::Input,
+            _args: &Self::Args,
+        ) -> Result<Self::Output, StageError> {
+            Ok(())
+        }
+
+        fn semantics(&self, _args: &()) -> StageSemantics {
+            self.0
+        }
+    }
+
+    /// Binds every step to a [`Declared`] stage that declares `self.0`.
+    struct DeclaringResolver(StageSemantics);
+
+    impl DurableStepResolver for DeclaringResolver {
+        fn resolve(
+            &self,
+            step: &blut_graph_core::CompiledNode,
+        ) -> Result<ResolvedDurableStep, String> {
+            Ok(ResolvedDurableStep {
+                stage: Arc::new(Declared(self.0)),
+                args: serde_json::json!(null),
+                contract: DurableStepContract {
+                    implementation_id: step.implementation_id,
+                    effect: step.effect,
+                    state: step.state.clone(),
+                    rechecked_policy: vec![],
+                },
+            })
+        }
+    }
+
+    fn descriptor_with(name: &str, input: bool, contract: Contract) -> NodeDescriptor {
         let port = PortDescriptor {
             name: if input { "in" } else { "out" }.into(),
             semantic_type: "abir.block".into(),
@@ -434,7 +552,7 @@ mod tests {
             capabilities: vec![Capability("abir".into())],
             targets: vec![Target::BlutDurable, Target::Host],
             resources: ResourceEnvelope::bounded(0, 0, 1),
-            determinism: Determinism::BitExact,
+            determinism: contract.determinism,
             config: blut_graph_core::ConfigSchema::default(),
             state: blut_graph_core::StateContract::stateless(),
             subgraph: None,
@@ -451,17 +569,28 @@ mod tests {
                 minimum_input: 0,
                 maximum_loss: 0,
             },
-            partiality: blut_graph_core::Partiality::Atomic,
-            failure: blut_graph_core::FailureContract { domains: vec![] },
-            effect: Effect::Pure,
+            partiality: contract.partiality,
+            // Explicit gaps must name the failure domains they report.
+            failure: blut_graph_core::FailureContract {
+                domains: if contract.partiality == blut_graph_core::Partiality::ExplicitGaps {
+                    vec!["test.gap".into()]
+                } else {
+                    vec![]
+                },
+            },
+            effect: contract.effect,
             retry_limit: 0,
         }
     }
 
     fn plan_with_feedback(realm: ExecutionRealm, feedback: bool) -> AuthorizedPlan {
+        plan_with(realm, feedback, PURE)
+    }
+
+    fn plan_with(realm: ExecutionRealm, feedback: bool, contract: Contract) -> AuthorizedPlan {
         let mut registry = KernelRegistry::default();
         for (index, name) in ["source", "sink"].into_iter().enumerate() {
-            let mut descriptor = descriptor(name, index != 0);
+            let mut descriptor = descriptor_with(name, index != 0, contract);
             if feedback && index == 0 {
                 let mut history = PortDescriptor::opaque("history", "abir.block", 64);
                 history.optional = true;
@@ -482,7 +611,7 @@ mod tests {
                     input_layouts: vec![Layout::Canonical],
                     output_layouts: vec![Layout::Canonical],
                     resources: ResourceEnvelope::bounded(0, 0, 1),
-                    determinism: Determinism::BitExact,
+                    determinism: contract.determinism,
                     lowering: "durable-test".into(),
                 })
                 .unwrap();
@@ -621,5 +750,139 @@ mod tests {
             ),
             Err(DurablePlanError::FeedbackInput { .. })
         ));
+    }
+
+    #[test]
+    fn every_projectable_contract_is_accepted_when_the_stage_declares_its_projection() {
+        let contracts = [
+            PURE,
+            Contract {
+                determinism: Determinism::NumericallyEquivalent,
+                effect: Effect::Idempotent,
+                partiality: blut_graph_core::Partiality::Atomic,
+            },
+            Contract {
+                determinism: Determinism::Seeded,
+                effect: Effect::AtLeastOnce,
+                partiality: blut_graph_core::Partiality::Atomic,
+            },
+            Contract {
+                determinism: Determinism::BitExact,
+                effect: Effect::AtMostOnce,
+                partiality: blut_graph_core::Partiality::ExplicitGaps,
+            },
+        ];
+        for contract in contracts {
+            let semantic = plan_with(ExecutionRealm::BlutDurable, false, contract);
+            let expected =
+                projection::project(contract.determinism, contract.effect, contract.partiality)
+                    .unwrap();
+            let adapted = adapt_durable_plan(
+                "semantic",
+                serde_json::json!({}),
+                semantic,
+                &DeclaringResolver(expected),
+            )
+            .unwrap_or_else(|error| panic!("{expected:?}: {error}"));
+            assert_eq!(adapted.durable_plan().n_nodes(), 2, "{expected:?}");
+        }
+    }
+
+    #[test]
+    fn a_stage_that_declares_other_semantics_is_refused() {
+        // A seeded step bound to a legacy deterministic stage: the stage
+        // would be cached without its seed.
+        let seeded = Contract {
+            determinism: Determinism::Seeded,
+            ..PURE
+        };
+        match adapt_durable_plan(
+            "semantic",
+            serde_json::json!({}),
+            plan_with(ExecutionRealm::BlutDurable, false, seeded),
+            &Resolver,
+        ) {
+            Err(DurablePlanError::Semantics {
+                semantic, declared, ..
+            }) => {
+                assert_eq!(
+                    semantic.determinism,
+                    blut_types::semantics::Determinism::Seeded
+                );
+                assert_eq!(
+                    declared.determinism,
+                    blut_types::semantics::Determinism::Deterministic
+                );
+            }
+            Err(other) => panic!("expected a semantics mismatch, got {other}"),
+            Ok(_) => panic!("expected a semantics mismatch, got a plan"),
+        }
+        // Explicit gaps need a stage that declares a partial result.
+        let gaps = Contract {
+            partiality: blut_graph_core::Partiality::ExplicitGaps,
+            ..PURE
+        };
+        assert!(matches!(
+            adapt_durable_plan(
+                "semantic",
+                serde_json::json!({}),
+                plan_with(ExecutionRealm::BlutDurable, false, gaps),
+                &Resolver,
+            ),
+            Err(DurablePlanError::Semantics { .. })
+        ));
+    }
+
+    #[test]
+    fn transactional_steps_stay_refused() {
+        let transactional = Contract {
+            effect: Effect::Transactional,
+            ..PURE
+        };
+        assert!(matches!(
+            adapt_durable_plan(
+                "semantic",
+                serde_json::json!({}),
+                plan_with(ExecutionRealm::BlutDurable, false, transactional),
+                &Resolver,
+            ),
+            Err(DurablePlanError::UnsupportedEffect {
+                effect: Effect::Transactional,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_seed_binds_the_seeded_steps_only() {
+        let seeded = Contract {
+            determinism: Determinism::Seeded,
+            ..PURE
+        };
+        let declared =
+            projection::project(seeded.determinism, seeded.effect, seeded.partiality).unwrap();
+        let adapted = adapt_durable_plan(
+            "semantic",
+            serde_json::json!({}),
+            plan_with(ExecutionRealm::BlutDurable, false, seeded),
+            &DeclaringResolver(declared),
+        )
+        .unwrap();
+        assert!(adapted.durable_plan().seeds().is_empty(), "unbound");
+        let bound = adapted.with_seed(9);
+        assert_eq!(bound.durable_plan().seeds(), vec![(0, 9), (1, 9)]);
+
+        let plain = adapt_durable_plan(
+            "semantic",
+            serde_json::json!({}),
+            plan(ExecutionRealm::BlutDurable),
+            &Resolver,
+        )
+        .unwrap()
+        .with_seed(9);
+        assert!(
+            plain.durable_plan().seeds().is_empty(),
+            "a deterministic step takes no seed"
+        );
     }
 }

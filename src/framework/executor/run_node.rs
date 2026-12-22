@@ -198,6 +198,8 @@ pub(super) async fn run_node_with_admission(
                     Some("its tenant is restricted, and restricted data never leaves this machine")
                 } else if env.training_io_node(task.node_id).is_some() {
                     Some("it uses this machine's admitted training I/O")
+                } else if task.seed.is_some() {
+                    Some(SEEDED_STAYS_LOCAL)
                 } else {
                     None
                 };
@@ -458,6 +460,7 @@ pub(super) async fn run_node_with_admission(
                 &tmp_stage_dir,
                 env.status.broadcast_sender(),
             ),
+            seed: task.seed,
         };
 
         // ── Auto-resume on retry (S3 / P7) ──────────────────────────
