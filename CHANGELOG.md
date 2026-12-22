@@ -75,6 +75,22 @@ depend on this crate.
   rebinding and CSRF, and files confined to the workspace. Each route answers
   501 until its package (gui-editor, gui-run, gui-comfy) lands.
   `rbac::Action::PlanEdit` (operator) audits an editor write as `plan_edit`.
+- **ComfyUI in the GUI (package gui-comfy, docs/GUI.md §5).** `POST
+  /api/comfy/import` and `blut-web comfy import` turn a ComfyUI workflow into
+  a one-node plan whose stage is `comfy.prompt`. The workflow can be in the API
+  format or the UI format (version 0.4 or 1). Widget values are named from the
+  workflow or from a saved `/object_info` (`blut-web comfy object-info`).
+  Reroutes and primitives are resolved, notes are dropped, and a muted node is
+  dropped with a warning. A bypassed node, a subgraph, a group node and an
+  unnamed widget are refused, naming the node. `POST /api/comfy/export` and
+  `blut-web comfy export` give the prompt back, or refuse with one diagnostic
+  for each extra node, edge, gate and set knob. `blut-web comfy run` is the
+  program of the new `comfy` manifest cookbook. It submits the prompt to a
+  ComfyUI server over plain HTTP, polls its history and fetches each output
+  file, accepting only plain file names. It writes `comfy-result.json` with
+  every file's SHA-256. On a timeout (exit 1, saying it timed out) or SIGTERM
+  (exit 130) it deletes the prompt from the queue, or interrupts it by id if
+  it is running. Its exit codes are those of BLUT's one table.
 
 ### Fixed
 - **A sub-plan a seeded run spawns is bound to the run's seed.**

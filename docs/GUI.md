@@ -274,13 +274,17 @@ is ComfyUI's.
 4. Write `comfy-result.json` with the server, the prompt id, and each file with
    its SHA-256.
 
-If the timeout passes, it sends `POST /interrupt` and exits 1, saying it timed
-out. A server that cannot be reached exits 75 (try again later); one that
-answers outside the protocol exits 1. Every exit code is one of BLUT's table
-(docs/CLI_STANDARD.md §5), taken from `blut::cli`, never a number of its own.
-The client is plain HTTP/1.1 over hyper, which axum
-already depends on (§7, Q6). The web routes never call ComfyUI, so the page
-opens no server-side request to an address a client chose.
+If the timeout passes, it stops the prompt and exits 1, saying it timed out:
+it reads `GET /queue`, deletes the prompt from the queue if it is still
+waiting (interrupting would stop whichever prompt runs), and sends
+`POST /interrupt {prompt_id}` if it is running or the queue cannot be read.
+SIGTERM stops it the same way, with exit code 130. A server that cannot be
+reached exits 75 (try again later); one that answers outside the protocol
+exits 1. Every exit code is one of BLUT's table (docs/CLI_STANDARD.md §5),
+taken from `blut::cli`, never a number of its own. The client is plain
+HTTP/1.1 over hyper, which axum already depends on (§7, Q6). The web routes
+never call ComfyUI, so the page opens no server-side request to an address a
+client chose.
 `blut-web comfy object-info --server URL` saves the node definitions a UI-format
 import may need.
 

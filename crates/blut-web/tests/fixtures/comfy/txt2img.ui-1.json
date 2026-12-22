@@ -1,0 +1,211 @@
+{
+  "id": "5c1d8a52-0f3e-4b8f-9b8e-2f1f6c0d7a41",
+  "revision": 0,
+  "version": 1,
+  "state": {
+    "lastGroupId": 1,
+    "lastNodeId": 12,
+    "lastLinkId": 10,
+    "lastRerouteId": 1
+  },
+  "nodes": [
+    {
+      "id": 4,
+      "type": "CheckpointLoaderSimple",
+      "pos": [26, 474],
+      "size": [315, 98],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [
+        {"localized_name": "ckpt_name", "name": "ckpt_name", "type": "COMBO", "widget": {"name": "ckpt_name"}, "link": null}
+      ],
+      "outputs": [
+        {"localized_name": "MODEL", "name": "MODEL", "type": "MODEL", "links": [1]},
+        {"localized_name": "CLIP", "name": "CLIP", "type": "CLIP", "links": [3, 5]},
+        {"localized_name": "VAE", "name": "VAE", "type": "VAE", "links": [8]}
+      ],
+      "properties": {"cnr_id": "comfy-core", "ver": "0.3.66", "Node name for S&R": "CheckpointLoaderSimple"},
+      "widgets_values": ["v1-5-pruned-emaonly-fp16.safetensors"]
+    },
+    {
+      "id": 6,
+      "type": "CLIPTextEncode",
+      "pos": [415, 186],
+      "size": [422.84503173828125, 164.31304931640625],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {"localized_name": "clip", "name": "clip", "type": "CLIP", "link": 3},
+        {"localized_name": "text", "name": "text", "type": "STRING", "widget": {"name": "text"}, "link": null}
+      ],
+      "outputs": [
+        {"localized_name": "CONDITIONING", "name": "CONDITIONING", "type": "CONDITIONING", "links": [4]}
+      ],
+      "title": "Positive Prompt",
+      "properties": {"cnr_id": "comfy-core", "ver": "0.3.66", "Node name for S&R": "CLIPTextEncode"},
+      "widgets_values": ["a lighthouse on a sea cliff at dusk, volumetric light, oil painting"],
+      "color": "#232",
+      "bgcolor": "#353"
+    },
+    {
+      "id": 7,
+      "type": "CLIPTextEncode",
+      "pos": [413, 389],
+      "size": [425.27801513671875, 180.6060791015625],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {"localized_name": "clip", "name": "clip", "type": "CLIP", "link": 5},
+        {"localized_name": "text", "name": "text", "type": "STRING", "widget": {"name": "text"}, "link": null}
+      ],
+      "outputs": [
+        {"localized_name": "CONDITIONING", "name": "CONDITIONING", "type": "CONDITIONING", "links": [6]}
+      ],
+      "properties": {"cnr_id": "comfy-core", "ver": "0.3.66", "Node name for S&R": "CLIPTextEncode"},
+      "widgets_values": ["blurry, watermark, text, lowres"]
+    },
+    {
+      "id": 5,
+      "type": "EmptyLatentImage",
+      "pos": [473, 609],
+      "size": [315, 106],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {"localized_name": "width", "name": "width", "type": "INT", "widget": {"name": "width"}, "link": null},
+        {"localized_name": "height", "name": "height", "type": "INT", "widget": {"name": "height"}, "link": null},
+        {"localized_name": "batch_size", "name": "batch_size", "type": "INT", "widget": {"name": "batch_size"}, "link": null}
+      ],
+      "outputs": [
+        {"localized_name": "LATENT", "name": "LATENT", "type": "LATENT", "links": [2]}
+      ],
+      "properties": {"cnr_id": "comfy-core", "ver": "0.3.66", "Node name for S&R": "EmptyLatentImage"},
+      "widgets_values": [512, 768, 1]
+    },
+    {
+      "id": 3,
+      "type": "KSampler",
+      "pos": [863, 186],
+      "size": [315, 262],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {"localized_name": "model", "name": "model", "type": "MODEL", "link": 1},
+        {"localized_name": "positive", "name": "positive", "type": "CONDITIONING", "link": 4},
+        {"localized_name": "negative", "name": "negative", "type": "CONDITIONING", "link": 6},
+        {"localized_name": "latent_image", "name": "latent_image", "type": "LATENT", "link": 2},
+        {"localized_name": "seed", "name": "seed", "type": "INT", "widget": {"name": "seed"}, "link": null},
+        {"localized_name": "steps", "name": "steps", "type": "INT", "widget": {"name": "steps"}, "link": null},
+        {"localized_name": "cfg", "name": "cfg", "type": "FLOAT", "widget": {"name": "cfg"}, "link": null},
+        {"localized_name": "sampler_name", "name": "sampler_name", "type": "COMBO", "widget": {"name": "sampler_name"}, "link": null},
+        {"localized_name": "scheduler", "name": "scheduler", "type": "COMBO", "widget": {"name": "scheduler"}, "link": null},
+        {"localized_name": "denoise", "name": "denoise", "type": "FLOAT", "widget": {"name": "denoise"}, "link": null}
+      ],
+      "outputs": [
+        {"localized_name": "LATENT", "name": "LATENT", "type": "LATENT", "links": [7]}
+      ],
+      "properties": {"cnr_id": "comfy-core", "ver": "0.3.66", "Node name for S&R": "KSampler"},
+      "widgets_values": [156680208700286, "randomize", 25, 7.5, "euler_ancestral", "karras", 1]
+    },
+    {
+      "id": 8,
+      "type": "VAEDecode",
+      "pos": [1209, 188],
+      "size": [210, 46],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {"localized_name": "samples", "name": "samples", "type": "LATENT", "link": 7},
+        {"localized_name": "vae", "name": "vae", "type": "VAE", "link": 10}
+      ],
+      "outputs": [
+        {"localized_name": "IMAGE", "name": "IMAGE", "type": "IMAGE", "links": [9]}
+      ],
+      "properties": {"cnr_id": "comfy-core", "ver": "0.3.66", "Node name for S&R": "VAEDecode"},
+      "widgets_values": []
+    },
+    {
+      "id": 9,
+      "type": "SaveImage",
+      "pos": [1451, 189],
+      "size": [210, 270],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {"localized_name": "images", "name": "images", "type": "IMAGE", "link": 9},
+        {"localized_name": "filename_prefix", "name": "filename_prefix", "type": "STRING", "widget": {"name": "filename_prefix"}, "link": null}
+      ],
+      "outputs": [],
+      "properties": {"cnr_id": "comfy-core", "ver": "0.3.66"},
+      "widgets_values": ["lighthouse"]
+    },
+    {
+      "id": 10,
+      "type": "Reroute",
+      "pos": [1040, 520],
+      "size": [75, 26],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {"name": "", "type": "*", "link": 8}
+      ],
+      "outputs": [
+        {"name": "", "type": "VAE", "links": [10]}
+      ],
+      "properties": {"showOutputText": false, "horizontal": false}
+    },
+    {
+      "id": 12,
+      "type": "MarkdownNote",
+      "pos": [26, 186],
+      "size": [360, 160],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": ["## Lighthouse\n\nSD 1.5 at 512x768. The sampler draws a new seed each time the workflow is queued."],
+      "color": "#432",
+      "bgcolor": "#653"
+    }
+  ],
+  "links": [
+    {"id": 1, "origin_id": 4, "origin_slot": 0, "target_id": 3, "target_slot": 0, "type": "MODEL"},
+    {"id": 2, "origin_id": 5, "origin_slot": 0, "target_id": 3, "target_slot": 3, "type": "LATENT"},
+    {"id": 3, "origin_id": 4, "origin_slot": 1, "target_id": 6, "target_slot": 0, "type": "CLIP"},
+    {"id": 4, "origin_id": 6, "origin_slot": 0, "target_id": 3, "target_slot": 1, "type": "CONDITIONING"},
+    {"id": 5, "origin_id": 4, "origin_slot": 1, "target_id": 7, "target_slot": 0, "type": "CLIP"},
+    {"id": 6, "origin_id": 7, "origin_slot": 0, "target_id": 3, "target_slot": 2, "type": "CONDITIONING"},
+    {"id": 7, "origin_id": 3, "origin_slot": 0, "target_id": 8, "target_slot": 0, "type": "LATENT"},
+    {"id": 8, "origin_id": 4, "origin_slot": 2, "target_id": 10, "target_slot": 0, "type": "VAE"},
+    {"id": 9, "origin_id": 8, "origin_slot": 0, "target_id": 9, "target_slot": 0, "type": "IMAGE", "parentId": 1},
+    {"id": 10, "origin_id": 10, "origin_slot": 0, "target_id": 8, "target_slot": 1, "type": "VAE"}
+  ],
+  "reroutes": [
+    {"id": 1, "pos": [1430, 150], "linkIds": [9]}
+  ],
+  "groups": [
+    {"id": 1, "title": "Sampling", "bounding": [403, 112, 790, 620], "color": "#3f789e", "font_size": 24, "flags": {}}
+  ],
+  "config": {},
+  "extra": {
+    "ds": {"scale": 0.8264462809917354, "offset": [118.4, 42.7]},
+    "frontendVersion": "1.28.7"
+  },
+  "models": [
+    {
+      "name": "v1-5-pruned-emaonly-fp16.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/stable-diffusion-v1-5-archive/resolve/main/v1-5-pruned-emaonly-fp16.safetensors?download=true",
+      "directory": "checkpoints"
+    }
+  ]
+}
