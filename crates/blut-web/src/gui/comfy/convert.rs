@@ -32,12 +32,19 @@
 //! that is enforced while it is built, not after: each value is measured
 //! before it is copied into the prompt, by counting the bytes its JSON would
 //! have without writing them. A primitive's value fed to thousands of inputs
-//! is refused at the limit, never copied thousands of times first. A name
-//! from the file (a node's class or id) is cut short where a message repeats
-//! it, so messages do not copy it once per problem either.
+//! is refused at the limit, never copied thousands of times first. A prompt
+//! is measured before its nodes are checked, so one over the limit makes no
+//! message per node. A name from the file (a node's class or id) is cut
+//! short where a message repeats it, so messages do not copy it once per
+//! problem either.
+//!
+//! **Time** goes with the size of the files, however they are shaped: each
+//! link is followed through its reroutes once, whatever number of inputs it
+//! feeds, and a saved `/object_info`'s names are looked up by hash, once per
+//! class, never by a scan per input, per node or per name.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io;
 
@@ -132,16 +139,19 @@ pub fn import(
         }
     };
     let prompt = Value::Object(prompt);
-    let mut errors: Vec<Diagnostic> = check_prompt(&prompt)
+    // Measured first, by counting bytes without writing them, and refused
+    // before anything else is made from it: `check_prompt` makes a message
+    // for every bad node and input, and a file many times over the limit
+    // holds many. (The count can pass the file's size: `1e9` is written back
+    // as `1000000000.0`.)
+    let size = compact_len(&prompt, usize::MAX).unwrap_or(usize::MAX);
+    if size > MAX_PROMPT_BYTES {
+        return Err(vec![too_big(Some(size))]);
+    }
+    let errors: Vec<Diagnostic> = check_prompt(&prompt)
         .into_iter()
         .map(Problem::in_workflow)
         .collect();
-    // Counted, not written out: the prompt is no larger than the file (API
-    // format) or than the budget the conversion kept (UI format).
-    let size = compact_len(&prompt, usize::MAX).unwrap_or(usize::MAX);
-    if size > MAX_PROMPT_BYTES {
-        errors.push(too_big(Some(size)));
-    }
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -354,10 +364,18 @@ pub fn export(spec: &PlanSpec) -> Result<Exported, Vec<Diagnostic>> {
         }
         match prompt_arg(&node.args) {
             Ok(found) => {
-                for problem in check_prompt(found) {
-                    errors.push(problem.in_plan(at));
+                // Measured before it is checked, as on import: a prompt over
+                // the limit could not run (it travels as one argument), and
+                // checking it would make a message per bad node and input.
+                let size = compact_len(found, usize::MAX).unwrap_or(usize::MAX);
+                if size > MAX_PROMPT_BYTES {
+                    errors.push(too_big(Some(size)).at_node(at).at_field("args.prompt"));
+                } else {
+                    for problem in check_prompt(found) {
+                        errors.push(problem.in_plan(at));
+                    }
+                    prompt = Some(found.clone());
                 }
-                prompt = Some(found.clone());
             }
             Err(problems) => {
                 errors.extend(problems.into_iter().map(|d| d.at_node(at)));
@@ -471,6 +489,9 @@ fn is_link(value: &Value) -> bool {
 /// of nodes, each with a plain-name id, a `class_type` and an object of
 /// `inputs`, whose links name nodes of the prompt. The values themselves are
 /// ComfyUI's to judge.
+///
+/// Its problems grow with the prompt, so it is given only a prompt within
+/// [`MAX_PROMPT_BYTES`]: [`import`] and [`export`] measure first.
 fn check_prompt(prompt: &Value) -> Vec<Problem> {
     // The node id is cut short: a node with a long id and many inputs would
     // otherwise copy the id into every problem.
@@ -558,6 +579,9 @@ pub struct ObjectInfo {
 struct ClassInfo {
     display_name: Option<String>,
     widgets: Vec<Widget>,
+    /// The widgets' names, made once per class: a workflow may hold many
+    /// nodes of a class with many widgets, and each node looks names up.
+    names: HashSet<String>,
 }
 
 /// One widget of a node, in the order its value is saved.
@@ -632,6 +656,13 @@ impl ClassInfo {
                         .collect()
                 })
                 .unwrap_or_default();
+            // Each name is looked up by hash, not by a scan of the specs, so
+            // a class with many inputs costs time in proportion to its size.
+            // The first spec of a name is the one used, as a scan finds it.
+            let mut by_name: HashMap<&str, &Value> = HashMap::with_capacity(specs.len());
+            for (k, v) in &specs {
+                by_name.entry(*k).or_insert(v);
+            }
             let names: Vec<&str> = match order
                 .as_ref()
                 .and_then(|o| o.get(section))
@@ -641,8 +672,7 @@ impl ClassInfo {
                 None => specs.iter().map(|(k, _)| *k).collect(),
             };
             for name in names {
-                let spec = specs.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
-                if let Some(after) = spec.and_then(widget_kind) {
+                if let Some(after) = by_name.get(name).and_then(|spec| widget_kind(spec)) {
                     widgets.push(Widget {
                         name: name.to_string(),
                         after,
@@ -650,9 +680,11 @@ impl ClassInfo {
                 }
             }
         }
+        let names = widgets.iter().map(|w| w.name.clone()).collect();
         Self {
             display_name,
             widgets,
+            names,
         }
     }
 }
@@ -862,8 +894,88 @@ enum Source<'a> {
 /// A UI-format workflow, indexed.
 struct Ui<'a> {
     nodes: BTreeMap<u64, (UiNode<'a>, Role)>,
-    /// Link id → (origin node, origin slot).
-    links: HashMap<u64, (u64, u64)>,
+    /// Link id → where it ends ([`follow_links`]). A link that is not here is
+    /// not in the workflow's links.
+    ends: HashMap<u64, End>,
+}
+
+/// Where a link leads, through any number of reroutes. It is the same for
+/// every input the link feeds, so each link is followed once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Output `slot` of a node ComfyUI runs: `(node, slot)`.
+    Real(u64, u64),
+    /// A primitive, whose value the input takes.
+    Primitive(u64),
+    /// A muted node: the input is left out.
+    Muted(u64),
+    /// A node that is refused on its own; it is reported there.
+    Refused,
+    /// A link that is not in the workflow's links.
+    NoLink(u64),
+    /// A node that is not in the workflow.
+    NoNode(u64),
+    /// A note, which has no output.
+    Note(u64),
+    /// A reroute that nothing feeds.
+    Unconnected(u64),
+    /// A loop of reroutes.
+    Loop,
+}
+
+/// Where each of `links` ends. Each link is followed once: a chain that
+/// meets a link already followed takes its end, and a loop is known by a link
+/// met twice in one chain. The time goes with the number of links, however
+/// many inputs share a chain of reroutes or a loop.
+fn follow_links(
+    nodes: &BTreeMap<u64, (UiNode<'_>, Role)>,
+    links: &HashMap<u64, (u64, u64)>,
+) -> HashMap<u64, End> {
+    let mut ends: HashMap<u64, End> = HashMap::with_capacity(links.len());
+    let mut chain = Vec::new();
+    let mut in_chain = HashSet::new();
+    for &start in links.keys() {
+        chain.clear();
+        in_chain.clear();
+        let mut link = start;
+        let end = loop {
+            if let Some(&end) = ends.get(&link) {
+                break end;
+            }
+            if !in_chain.insert(link) {
+                break End::Loop;
+            }
+            chain.push(link);
+            let Some(&(origin, slot)) = links.get(&link) else {
+                break End::NoLink(link);
+            };
+            let Some((from, role)) = nodes.get(&origin) else {
+                break End::NoNode(origin);
+            };
+            match role {
+                Role::Real => break End::Real(origin, slot),
+                Role::Primitive => break End::Primitive(origin),
+                Role::Muted => break End::Muted(origin),
+                Role::Bypassed | Role::Subgraph | Role::Group => break End::Refused,
+                Role::Note => break End::Note(origin),
+                Role::Reroute => {
+                    let upstream = from
+                        .inputs()
+                        .first()
+                        .and_then(|i| i.get("link"))
+                        .and_then(Value::as_u64);
+                    match upstream {
+                        Some(next) => link = next,
+                        None => break End::Unconnected(origin),
+                    }
+                }
+            }
+        };
+        for &link in &chain {
+            ends.insert(link, end);
+        }
+    }
+    ends
 }
 
 /// One link of either version: `[id, origin, slot, target, slot, type]`
@@ -919,16 +1031,13 @@ pub fn ui_to_api(
         })
         .unwrap_or_default();
 
-    let mut ui = Ui {
-        nodes: BTreeMap::new(),
-        links: HashMap::new(),
-    };
+    let mut nodes = BTreeMap::new();
     for (i, raw) in raw_nodes.iter().enumerate() {
         match UiNode::parse(raw) {
             Ok(node) => {
                 let id = node.id;
                 let role = node.role(&subgraphs);
-                if ui.nodes.insert(id, (node, role)).is_some() {
+                if nodes.insert(id, (node, role)).is_some() {
                     errors
                         .push(Diagnostic::error(format!("two nodes have the id {id}")).at_node(id));
                 }
@@ -936,14 +1045,17 @@ pub fn ui_to_api(
             Err(why) => errors.push(Diagnostic::error(format!("nodes[{i}]: {why}"))),
         }
     }
+    let mut links = HashMap::new();
     for (i, raw) in raw_links.iter().enumerate() {
         match parse_link(raw) {
             Ok((id, origin, slot)) => {
-                ui.links.insert(id, (origin, slot));
+                links.insert(id, (origin, slot));
             }
             Err(why) => errors.push(Diagnostic::error(format!("links[{i}]: {why}"))),
         }
     }
+    let ends = follow_links(&nodes, &links);
+    let ui = Ui { nodes, ends };
 
     let mut prompt = Map::new();
     let mut budget = Budget::new();
@@ -1152,16 +1264,19 @@ impl<'a> Ui<'a> {
                     ))
                     .at_field("widgets_values"))
             }
-            // Some custom nodes save their widget values by name.
+            // Some custom nodes save their widget values by name. The class's
+            // names are a set made once per class, never per node: the time
+            // goes with the node's own inputs and values.
             Some(Value::Object(by_name)) => {
                 let own = node.named_widgets();
-                let mut known: BTreeSet<&str> = own.iter().map(|w| w.name.as_str()).collect();
-                if let Some(class) = from_info {
-                    known.extend(class.widgets.iter().map(|w| w.name.as_str()));
-                }
+                let own: HashSet<&str> = own.iter().map(|w| w.name.as_str()).collect();
+                let class = from_info.map(|c| &c.names);
+                let any_known = !own.is_empty() || class.is_some_and(|names| !names.is_empty());
                 let mut named = Vec::new();
                 for (name, value) in by_name {
-                    if known.is_empty() || known.contains(name.as_str()) {
+                    let known = own.contains(name.as_str())
+                        || class.is_some_and(|names| names.contains(name.as_str()));
+                    if !any_known || known {
                         named.push((Cow::Borrowed(name.as_str()), value));
                     } else {
                         warnings.push(
@@ -1184,72 +1299,51 @@ impl<'a> Ui<'a> {
     }
 
     /// Where the input `name` of `node`, fed by link `link`, comes from:
-    /// through any number of reroutes, to a real node or a primitive.
+    /// through any number of reroutes, to a real node or a primitive. The
+    /// link was followed once, for every input it feeds ([`follow_links`]).
     fn resolve(&self, node: &UiNode<'a>, name: &str, link: u64) -> Result<Source<'a>, Diagnostic> {
-        let field = format!("inputs.{name}");
-        let mut link = link;
-        // A chain longer than the node count is a loop.
-        for _ in 0..=self.nodes.len() {
-            let Some(&(origin, slot)) = self.links.get(&link) else {
-                return Err(node
-                    .error(format!(
-                        "input {name:?} uses link {link}, which is not in the workflow's links"
-                    ))
-                    .at_field(field));
-            };
-            let Some((from, role)) = self.nodes.get(&origin) else {
-                return Err(node
-                    .error(format!(
-                        "input {name:?} comes from node {origin}, which is not in the workflow"
-                    ))
-                    .at_field(field));
-            };
-            match role {
-                Role::Real => return Ok(Source::Link(origin, slot)),
-                Role::Muted => return Ok(Source::Muted(origin)),
-                Role::Bypassed | Role::Subgraph | Role::Group => return Ok(Source::Refused),
-                Role::Note => {
-                    return Err(node
-                        .error(format!(
-                            "input {name:?} comes from a note (node {origin}), which has no \
-                             output"
+        let field = || format!("inputs.{name}");
+        // A node an end names is one of `nodes`: it was found there.
+        let at = |id: u64| &self.nodes.get(&id).expect("an end names a node it found").0;
+        match self.ends.get(&link).copied().unwrap_or(End::NoLink(link)) {
+            End::Real(origin, slot) => Ok(Source::Link(origin, slot)),
+            End::Muted(origin) => Ok(Source::Muted(origin)),
+            End::Refused => Ok(Source::Refused),
+            End::Primitive(origin) => {
+                let from = at(origin);
+                from.widgets_values()
+                    .and_then(|v| v.get(0))
+                    .map(Source::Value)
+                    .ok_or_else(|| {
+                        from.error(format!(
+                            "the primitive has no value to give input {name:?} of node {}",
+                            node.id
                         ))
-                        .at_field(field));
-                }
-                Role::Primitive => {
-                    let value = from
-                        .widgets_values()
-                        .and_then(|v| v.get(0))
-                        .ok_or_else(|| {
-                            from.error(format!(
-                                "the primitive has no value to give input {name:?} of node {}",
-                                node.id
-                            ))
-                        })?;
-                    return Ok(Source::Value(value));
-                }
-                Role::Reroute => {
-                    let upstream = from
-                        .inputs()
-                        .first()
-                        .and_then(|i| i.get("link"))
-                        .and_then(Value::as_u64);
-                    match upstream {
-                        Some(next) => link = next,
-                        None => {
-                            return Err(from.error(format!(
-                                "the reroute feeding input {name:?} of node {} is not connected \
-                                 to anything",
-                                node.id
-                            )));
-                        }
-                    }
-                }
+                    })
             }
+            End::NoLink(missing) => Err(node
+                .error(format!(
+                    "input {name:?} uses link {missing}, which is not in the workflow's links"
+                ))
+                .at_field(field())),
+            End::NoNode(origin) => Err(node
+                .error(format!(
+                    "input {name:?} comes from node {origin}, which is not in the workflow"
+                ))
+                .at_field(field())),
+            End::Note(origin) => Err(node
+                .error(format!(
+                    "input {name:?} comes from a note (node {origin}), which has no output"
+                ))
+                .at_field(field())),
+            End::Unconnected(reroute) => Err(at(reroute).error(format!(
+                "the reroute feeding input {name:?} of node {} is not connected to anything",
+                node.id
+            ))),
+            End::Loop => Err(node
+                .error(format!("input {name:?} goes through a loop of reroutes"))
+                .at_field(field())),
         }
-        Err(node
-            .error(format!("input {name:?} goes through a loop of reroutes"))
-            .at_field(field))
     }
 }
 
@@ -1510,6 +1604,60 @@ mod tests {
         let errors = ui_to_api(&fan_out(5), None).unwrap_err();
         assert_eq!(errors.len(), 1, "{errors:#?}");
         assert!(errors[0].message.contains("Q7"), "{errors:#?}");
+    }
+
+    /// Each link's end, through reroutes: a chain to a real node, a primitive,
+    /// a note, a muted node, a link or a node that is not there, a reroute
+    /// that nothing feeds, and a loop, which every link into it shares.
+    #[test]
+    fn links_are_followed_through_reroutes_to_their_ends() {
+        let raw = [
+            json!({"id": 1, "type": "Real"}),
+            json!({"id": 2, "type": "Reroute", "inputs": [{"link": 1}]}),
+            json!({"id": 3, "type": "Reroute", "inputs": [{"link": 2}]}),
+            json!({"id": 4, "type": "PrimitiveNode", "widgets_values": [5]}),
+            json!({"id": 5, "type": "Note"}),
+            json!({"id": 6, "type": "Reroute", "inputs": [{"link": 99}]}),
+            json!({"id": 7, "type": "Reroute"}),
+            json!({"id": 8, "type": "Reroute", "inputs": [{"link": 9}]}),
+            json!({"id": 9, "type": "Reroute", "inputs": [{"link": 8}]}),
+            json!({"id": 10, "type": "Real", "mode": 2}),
+            json!({"id": 11, "type": "Real", "mode": 4}),
+            json!({"id": 12, "type": "Reroute", "inputs": [{"link": 8}]}),
+        ];
+        let subgraphs = BTreeSet::new();
+        let nodes: BTreeMap<u64, (UiNode<'_>, Role)> = raw
+            .iter()
+            .map(|r| {
+                let node = UiNode::parse(r).unwrap();
+                let role = node.role(&subgraphs);
+                (node.id, (node, role))
+            })
+            .collect();
+        // Link n leaves node n, except link 10 (from a node that is not
+        // there) and link 13 (slot 1 of muted node 10).
+        let mut links: HashMap<u64, (u64, u64)> = (1..=12).map(|n| (n, (n, 0))).collect();
+        links.insert(10, (77, 0));
+        links.insert(13, (10, 1));
+        links.insert(14, (11, 0));
+        let ends = follow_links(&nodes, &links);
+        for (link, end) in [
+            (1, End::Real(1, 0)),
+            (2, End::Real(1, 0)),
+            (3, End::Real(1, 0)),
+            (4, End::Primitive(4)),
+            (5, End::Note(5)),
+            (6, End::NoLink(99)),
+            (7, End::Unconnected(7)),
+            (8, End::Loop),
+            (9, End::Loop),
+            (10, End::NoNode(77)),
+            (12, End::Loop),
+            (13, End::Muted(10)),
+            (14, End::Refused),
+        ] {
+            assert_eq!(ends.get(&link), Some(&end), "link {link}");
+        }
     }
 
     #[test]

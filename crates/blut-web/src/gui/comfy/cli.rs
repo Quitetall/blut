@@ -24,7 +24,9 @@
 //! A problem names what the file holds (an input's name, an argument's, a
 //! field serde did not expect), so every line printed for one goes through
 //! [`printable`]: a file cannot move the cursor, recolour or clear the
-//! terminal, or forge a line.
+//! terminal, or forge a line. The JSON `import`, `export` and `object-info`
+//! print holds the file's or the server's strings, so it goes through
+//! [`printable_json`], which writes the same characters as JSON escapes.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -215,7 +217,7 @@ fn import(workflow: &Path, object_info: Option<&Path>, server: &str) -> u8 {
     match convert::import(&name, &bytes, info.as_ref(), Some(server)) {
         Ok(imported) => {
             report("import", &imported.warnings);
-            print!("{}", imported.text);
+            print!("{}", printable_json(&imported.text));
             EXIT_OK
         }
         Err(problems) => refused("import", &problems),
@@ -238,7 +240,7 @@ fn export(path: &Path) -> u8 {
     };
     match convert::export(&spec) {
         Ok(exported) => {
-            print!("{}", exported.text);
+            print!("{}", printable_json(&exported.text));
             EXIT_OK
         }
         Err(problems) => refused("export", &problems),
@@ -252,10 +254,8 @@ async fn object_info(server: &str) -> u8 {
     };
     match client::object_info(&server).await {
         Ok(info) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&info).expect("a JSON value serializes")
-            );
+            let text = serde_json::to_string_pretty(&info).expect("a JSON value serializes");
+            println!("{}", printable_json(&text));
             EXIT_OK
         }
         Err(e) => {
@@ -323,6 +323,33 @@ pub fn printable(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `text`, JSON that serde_json wrote, for a terminal: each [unsafe
+/// character](is_unsafe) but the newline is written as the JSON escape
+/// `\uXXXX`, so the text parses to the same value. serde_json escapes only
+/// the controls below U+0020, the quote and the backslash, and leaves the
+/// rest of a string as it is (U+009B, the 8-bit CSI, and the text-direction
+/// overrides among them). Outside its strings it writes no unsafe character
+/// but the newlines of pretty printing, and inside them it escapes every
+/// newline, so each other unsafe character is inside a string, where the
+/// escape means the same character. Every unsafe character is below
+/// U+10000, so one `\uXXXX` writes it. Borrowed when there is nothing to
+/// escape.
+pub fn printable_json(text: &str) -> Cow<'_, str> {
+    let escape = |c: char| c != '\n' && is_unsafe(c);
+    if !text.chars().any(escape) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        if escape(c) {
+            let _ = write!(out, "\\u{:04x}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// `d` on one line, such as `error: node 3, inputs.seed: …`. The field and
 /// the message carry text from the file, so both are made [`printable`].
 pub fn line(d: &Diagnostic) -> String {
@@ -365,9 +392,8 @@ fn refused(command: &str, problems: &[Diagnostic]) -> u8 {
 mod tests {
     use super::*;
 
-    /// docs/CLI_STANDARD.md §5: one table. No exit of `blut-web comfy` means
-    /// something the table does not say (3 is "not ready", not "refused";
-    /// there is no 4 or 124).
+    /// A problem's field and message carry names from the file: each
+    /// control or text-direction character in them is printed escaped.
     #[test]
     fn a_diagnostic_line_escapes_what_the_file_put_in_it() {
         let d = Diagnostic::error("`k\u{1b}[2J` is not an argument \"q\"\u{202e}")
@@ -392,6 +418,36 @@ mod tests {
         assert_eq!(printable("a\u{9b}b\u{2028}"), "a\\u{9b}b\\u{2028}");
     }
 
+    /// JSON printed on stdout keeps its newlines and its meaning: every
+    /// other unsafe character, which serde_json leaves in its strings, is
+    /// written as a JSON escape, so the text parses to the same value.
+    #[test]
+    fn printed_json_escapes_what_serde_json_leaves_and_means_the_same() {
+        let value = serde_json::json!({
+            "a\u{9b}2J\u{202e}B": ["\u{1b}[31m", "\u{200b}\u{2028}\u{7f}\u{feff}\u{61c}"],
+            "plain": "é \" \\ \n"
+        });
+        for text in [
+            serde_json::to_string_pretty(&value).unwrap(),
+            serde_json::to_string(&value).unwrap(),
+        ] {
+            let shown = printable_json(&text);
+            assert!(
+                !shown.chars().any(|c| c != '\n' && is_unsafe(c)),
+                "{shown:?}"
+            );
+            assert!(shown.contains("a\\u009b2J\\u202eB"), "{shown}");
+            let again: serde_json::Value = serde_json::from_str(&shown).unwrap();
+            assert_eq!(again, value);
+        }
+        // Nothing to escape: the text as it is, newlines included.
+        let plain = serde_json::to_string_pretty(&serde_json::json!({"a": "é"})).unwrap();
+        assert!(matches!(printable_json(&plain), Cow::Borrowed(t) if t == plain));
+    }
+
+    /// docs/CLI_STANDARD.md §5: one table. No exit of `blut-web comfy` means
+    /// something the table does not say (3 is "not ready", not "refused";
+    /// there is no 4 or 124).
     #[test]
     fn every_exit_is_a_code_of_the_one_table() {
         for (code, meaning) in EXITS {

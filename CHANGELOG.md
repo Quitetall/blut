@@ -323,6 +323,25 @@ depend on this crate.
   the file (an input's, an argument's, a field serde did not expect) raw on
   stderr, so a file could write terminal escapes; each control or
   text-direction character is now printed as `\u{..}`.
+- **A ComfyUI import takes time in proportion to its files, and nothing from
+  a file or a server reaches the terminal raw (blut-web GUI).** An input was
+  followed through reroutes once per input, to the length of the node list,
+  so a loop of two reroutes feeding many inputs took time quadratic in the
+  file; a node saving its widget values by name rebuilt its class's name
+  set from the saved `/object_info`, once per node; and reading an
+  `/object_info` scanned a class's inputs once per name. Each link is now
+  followed once, the names are a set made once per class, and the inputs are
+  looked up by hash, in `POST /api/comfy/import` and `blut-web comfy import`
+  alike. An API-format prompt over the 120 KiB limit made a message for every
+  bad node and input before its size was checked, each message larger than
+  the bytes that caused it; it is now measured first and refused for its
+  size alone,
+  and `export` measures the prompt it is given the same way. The JSON
+  `comfy import`, `export` and `object-info` print on stdout held an 8-bit
+  CSI or a text-direction override from the file or the server as it was
+  (serde_json escapes only the controls below U+0020); each is now a JSON
+  escape, and the text parses to the same value. A file name from the server
+  in a `comfy run` write error is escaped too.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send

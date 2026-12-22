@@ -255,8 +255,14 @@ impl std::fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
+/// A failure to write `path` here. Its file name is the server's (a plain
+/// name may still hold a text-direction override or a zero-width
+/// character), so the path is [`shown`] like all text from the server.
 fn local(context: &str, path: &Path, e: std::io::Error) -> RunError {
-    RunError::Local(format!("{context} {}: {e}", path.display()))
+    RunError::Local(format!(
+        "{context} {}: {e}",
+        shown(&path.display().to_string())
+    ))
 }
 
 // ── HTTP ────────────────────────────────────────────────────────────
