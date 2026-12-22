@@ -228,6 +228,20 @@ fn render_participation(p: &serde_json::Value) -> String {
         _ => String::new(),
     };
     let _ = writeln!(out, "  applied  {}{applied_by}", props(&p["applied"]));
+    if p["live"].as_object().is_some_and(|m| !m.is_empty()) {
+        let _ = writeln!(out, "  in force {}", props(&p["live"]));
+    }
+    if p["reload_pending"].as_bool() == Some(true) {
+        let _ = writeln!(
+            out,
+            "  pending  a daemon-reload: BLUT's drop-ins are not all in force yet"
+        );
+    }
+    if let Some(foreign) = p["foreign"].as_array() {
+        for f in foreign {
+            let _ = writeln!(out, "  foreign  {} (not BLUT's; beats its cap)", text(f));
+        }
+    }
     if let Some(cap) = p["pending_memory_max"].as_u64() {
         let current = p["memory_current"]
             .as_u64()

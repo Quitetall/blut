@@ -75,8 +75,10 @@ and placement.
 - A participation cap is applied to the slice that holds all of BLUT's work, so
   the kernel enforces it: `CPUQuota=`, `MemoryHigh=`/`MemoryMax=`, `IOWeight=`,
   and GPU device access.
-- It is applied with `systemctl --user set-property --runtime`, and changes live
-  without restarting anything.
+- It is applied as BLUT's own runtime drop-ins on that slice and a
+  `systemctl --user daemon-reload`, and changes live without restarting
+  anything. Lifting a cap removes BLUT's drop-in, so the owner's own limits
+  on the slice come back (docs/HOST_SCHEDULING.md, PT-CAP).
 - A cap is never an admission reservation. The kernel shares what is left inside
   the cap, by the per-class weights that already exist (S1a).
 
@@ -163,7 +165,7 @@ and placement.
 | Package | What | Depends on | Release |
 |---|---|---|---|
 | PT-ADM | Configurable admission: `[queue.admission]` CPU and RAM switches, globally and per class. Default off, and `cpu_quota_from_needs` defaults to false. GPU and pools stay gated. | none | 0.4 |
-| PT-CAP | Participation profiles as live caps on BLUT's slice: profile syntax (`cpu = "40%"` or `"10-40%"`, `ram`, `io`, `gpu`), applied with `set-property --runtime`. The presence envelope's CPU and RAM caps move here; only `gpu` stays an admission cap. Memory-cap lowering follows P5: `MemoryHigh`, then freeze, then `MemoryMax`. `blut host show` reports the profile in force. | PT-ADM | 0.4 |
+| PT-CAP | Participation profiles as live caps on BLUT's slice: profile syntax (`cpu = "40%"` or `"10-40%"`, `ram`, `io`, `gpu`), applied as BLUT's runtime drop-ins. The presence envelope's CPU and RAM caps move here; only `gpu` stays an admission cap. Memory-cap lowering follows P5: `MemoryHigh`, then freeze, then `MemoryMax`. `blut host show` reports the profile in force. | PT-ADM | 0.4 |
 | PT-PROOF | Evidence on this desktop: (1) a bake-off schedule that runs a frame-time probe under full CI load with the `present` profile, recording frame-time percentiles against an idle baseline; (2) utilisation near 100% under `away`; (3) the trace13 rerun under PT-ADM defaults. Results go in DISTRIBUTED_VALIDATION.md. | PT-CAP | 0.4 |
 | PT-GAME | Interactive triggers (P6): GameMode over D-Bus, fullscreen, named processes, foreign GPU use. Each selects a named profile, and switches back when it ends. | PT-CAP | 0.4 |
 | PT-EST | Per-node estimates (P8): history keyed by node, a calibration run at join, and `queue estimate` per node and profile. | none | 0.5 |

@@ -1902,11 +1902,11 @@ adds to its own block.
 |---|---|
 | `config::broker::presence::{SliceCaps, CpuShare, CpuCeiling, SIBLING_CPU_WEIGHT}` | A profile's `cpu` (`"40%"`, `"10-40%"`, CPUs), `ram`, `io`; `PresenceProfile.slice_caps`; `CpuShare::quota_pct(cpus)`, `floor_weight()` |
 | `PresenceConfig.slice` (`[presence] slice`) | The slice the caps go on; default: the common parent of the capped classes' `[queue.slices]` |
-| The presence tick | Applies the profile in force with `systemctl --user set-property --runtime` (`$BLUT_SYSTEMCTL` in tests): `CPUQuota`, `CPUWeight`, `IOWeight`, `MemoryHigh`, then `MemoryMax` once usage fits; freezes batch work (`resource = "memory"`) while it does not |
-| `<admission_state_dir>/participation.json` (`blut.participation/v1`) | What is applied |
-| `events.jsonl`: `presence_caps` (`profile`, `slice`, `from`, `to`, `pending_memory_max`); `presence_freeze.resource`; `presence_thaw` reason `uncapped` | What changed |
-| `blut.queue-tick/v1` `participation` | `profile`, `slice`, `wanted`, `applied`, `set`, `pending_memory_max`, `memory_current`, `errors` |
-| `blut host show` Participation section, `blut.host/v1` `participation` | The profile in force, slice, wanted and applied properties; `participation.slice` warning when the slice cannot be derived |
+| The presence tick | Reconciles the live slice with the profile in force: BLUT's own drop-ins `$XDG_RUNTIME_DIR/systemd/user.control/<slice>.d/40-blut-participation-<Property>.conf` (`CPUQuota`, `CPUWeight`, `IOWeight`, `MemoryHigh`, then `MemoryMax` once usage fits), written or removed, then one `systemctl --user daemon-reload` (`$BLUT_SYSTEMCTL` in tests); a lift removes the drop-in, never writes `infinity`; freezes batch work (`resource = "memory"`) while usage does not fit |
+| `<admission_state_dir>/participation.json` (`blut.participation/v1`) | The last tick: BLUT's drop-ins (`properties`), `live`, `foreign`, `reload_pending`, errors; names the slice to lift from when the target moves |
+| `events.jsonl`: `presence_caps` (`profile`, `slice`, `from`, `to`, `changes`, `pending_memory_max`); `presence_freeze.resource`; `presence_thaw` reason `uncapped` | What changed |
+| `blut.queue-tick/v1` `participation` | `profile`, `slice`, `wanted`, `applied`, `changes`, `pending_memory_max`, `memory_current`, `live`, `foreign`, `reload_pending`, `errors` |
+| `blut host show` Participation section, `blut.host/v1` `participation` | The profile in force, slice, wanted, applied and in-force properties, `foreign` drop-ins, a pending reload; `participation.slice` warning when the slice cannot be derived |
 <!-- PT-CAP:end -->
 
 <!-- PT-GAME:begin -->
