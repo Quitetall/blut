@@ -15,9 +15,9 @@
 //!
 //! Every route sits behind [`super::security::guard`]. Opening, checking and
 //! evaluating need any admitted principal; saving calls
-//! `rbac::enforce(PlanEdit)` first, so a viewer token can read and check but
-//! not write, and the allow or deny row is in `audit.jsonl` before the file
-//! is touched.
+//! [`security::enforce`] with `PlanEdit` first (as a run does with `Run`),
+//! so a viewer token can read and check but not write, and the allow or deny
+//! row is in `audit.jsonl` before the file is touched.
 //!
 //! Save keeps bytes stable (docs/GUI.md §3): the editor sends the bytes to
 //! write, which are the typed bytes from the raw view and
@@ -35,7 +35,7 @@ use axum::response::{IntoResponse, Response};
 use blut::framework::plan_spec::PlanSpec;
 use serde::{Deserialize, Serialize};
 
-use super::security::GuiPrincipal;
+use super::security::{self, GuiPrincipal};
 use super::types::{self, Diagnostic, FileKind, FileVersion, MAX_FILE_BYTES};
 use super::{ApiError, GuiState, workspace};
 use crate::pages::{Page, Scripts};
@@ -95,32 +95,6 @@ async fn json_body<T: serde::de::DeserializeOwned>(request: Request) -> Result<T
             format!("bad request body: {e}"),
         )
     })
-}
-
-/// Authorize `action` for `principal` against the `default` tenant, writing
-/// the allow or deny row to the audit log first (`rbac::enforce`; a failed
-/// audit write is a deny).
-fn authorize(
-    gui: &GuiState,
-    principal: &blut::rbac::Principal,
-    action: blut::rbac::Action,
-) -> Result<(), ApiError> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let decision = blut::rbac::enforce(
-        Some(principal),
-        action,
-        &blut::tenant::Tenant::default(),
-        &gui.audit_path,
-        now,
-    );
-    if decision.allowed {
-        Ok(())
-    } else {
-        Err(ApiError::new(StatusCode::FORBIDDEN, decision.reason))
-    }
 }
 
 /// A plan as the editor shows it.
@@ -297,7 +271,7 @@ pub(crate) async fn save_file(
     request: Request,
 ) -> Result<Response, ApiError> {
     // Authorize (and audit) before the body is even read.
-    authorize(&gui, &principal, blut::rbac::Action::PlanEdit)?;
+    security::enforce(&gui, &principal, blut::rbac::Action::PlanEdit)?;
     let req: SaveRequest = json_body(request).await?;
     if let Err(e) = serde_json::from_str::<serde::de::IgnoredAny>(&req.text) {
         return Err(ApiError::new(

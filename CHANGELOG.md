@@ -143,8 +143,9 @@ depend on this crate.
   `<cli> plan check FILE --json` on a private scratch copy and shows its
   verdict as it is. Save (`PUT /api/plan/file`) needs the version that was
   read (409 otherwise), writes nothing when the bytes are unchanged, and is
-  authorized and audited as `plan_edit`, so a viewer token can open and check
-  but not save. A plan saved from the graph view is pretty JSON in field order,
+  authorized and audited as `plan_edit` by the check a run makes as `run`
+  (`gui::security::enforce`), so a viewer token can open and check but not
+  save. A plan saved from the graph view is pretty JSON in field order,
   which reads back to the same bytes; a hand-written file keeps its bytes until
   its first graph edit. `.star` scripts open read-only and are evaluated by
   `blut-dsl` out of process (`POST /api/plan/star`).
