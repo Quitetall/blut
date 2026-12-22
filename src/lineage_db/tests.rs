@@ -1122,3 +1122,118 @@ fn final_metrics_for_nodes_reads_only_the_named_nodes() {
         "the job-wide aggregate mixes trials"
     );
 }
+
+/// A db written before ingest lowercased hashes may hold a restricted run's
+/// artifact and edge rows in capitals. `producers_of` matches lowercased
+/// hashes with `=`, so it missed them, and the export judged the bytes by the
+/// unrestricted run alone: it showed them and the unrestricted run's input.
+/// Opening the db for writing lowercases those rows; a read-only open refuses
+/// the db until then.
+#[test]
+fn reopening_a_legacy_db_lowercases_its_hashes_so_the_export_withholds_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lineage.db");
+    {
+        let db = LineageDb::open_at(&path).unwrap();
+        db.record_run(&run_in("job-open", "research/dev")).unwrap();
+        db.record_run(&run_in("job-clinical", "clinical/prod"))
+            .unwrap();
+        db.record_run(&run_in("job-model", "research/dev")).unwrap();
+        db.record_artifact(&art("job-open", 2, "shared")).unwrap();
+        db.record_edge(&edge("job-open", 2, "open-input", "shared"))
+            .unwrap();
+        db.record_artifact(&art("job-model", 1, "model")).unwrap();
+        db.record_edge(&edge("job-model", 1, "shared", "model"))
+            .unwrap();
+        // As a binary from before ingest lowercased hashes wrote them: the
+        // clinical run's rows, and the model's edge a second time.
+        db.conn
+            .execute_batch(
+                "INSERT INTO artifacts (job_id, stage_idx, stage_name, content_hash, kind, schema_ver)
+                    VALUES ('job-clinical', 2, 's2', 'SHARED', 'ckpt', 1);
+                 INSERT INTO lineage_edges (job_id, to_idx, input_hash, output_hash)
+                    VALUES ('job-clinical', 2, 'CLINICAL-RECORDING', 'SHARED');
+                 INSERT INTO lineage_edges (job_id, to_idx, input_hash, output_hash)
+                    VALUES ('job-model', 1, 'Shared', 'MODEL');",
+            )
+            .unwrap();
+    }
+    let refused = LineageDb::open_read_only_at(&path)
+        .err()
+        .expect("a read-only open refuses hashes in capitals");
+    assert!(
+        refused.to_string().contains("open it once for writing"),
+        "{refused}"
+    );
+
+    let exported = |db: &LineageDb| -> Vec<String> {
+        let graph = db
+            .graph_upstream("model", Visibility::Export(&nothing_registered))
+            .unwrap();
+        let mut seen: Vec<String> = graph.nodes.into_iter().map(|n| n.content_hash).collect();
+        seen.extend(graph.edges.into_iter().flat_map(|(a, b)| [a, b]));
+        seen.sort();
+        seen.dedup();
+        seen
+    };
+    let db = LineageDb::open_at(&path).unwrap();
+    assert_eq!(exported(&db), ["model"]);
+    let refused = db.trace("shared").unwrap_err().to_string();
+    assert!(refused.contains("Restricted provenance"), "{refused}");
+    let count = |sql: &str| -> i64 { db.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(
+        count("SELECT COUNT(*) FROM lineage_edges WHERE job_id = 'job-model'"),
+        1,
+        "the edge stored twice is kept once"
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM artifacts WHERE content_hash <> lower(content_hash)")
+            + count(
+                "SELECT COUNT(*) FROM lineage_edges
+             WHERE input_hash <> lower(input_hash) OR output_hash <> lower(output_hash)"
+            ),
+        0
+    );
+    drop(db);
+    // Migrated, a read-only open reads it, and withholds the same.
+    let db = LineageDb::open_read_only_at(&path).unwrap().unwrap();
+    assert_eq!(exported(&db), ["model"]);
+    // A second open finds nothing to do.
+    drop(db);
+    LineageDb::open_at(&path).unwrap();
+}
+
+/// Two legacy edges of one job into one node whose input hashes differ only
+/// in case collide once lowercased. With different outputs neither can be
+/// dropped (each is a run's claim to have produced bytes), so the db is
+/// refused, unchanged, with the way to rebuild it.
+#[test]
+fn a_legacy_edge_that_lowercases_onto_another_output_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lineage.db");
+    {
+        let db = LineageDb::open_at(&path).unwrap();
+        db.record_edge(&edge("job", 1, "input", "out-a")).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO lineage_edges (job_id, to_idx, input_hash, output_hash)
+                 VALUES ('job', 1, 'INPUT', 'OUT-B')",
+                [],
+            )
+            .unwrap();
+    }
+    let error = LineageDb::open_at(&path).err().expect("refused");
+    assert!(
+        error.to_string().contains("blut lineage reindex"),
+        "{error}"
+    );
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let legacy: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM lineage_edges WHERE input_hash = 'INPUT'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy, 1, "the refused migration changed nothing");
+}

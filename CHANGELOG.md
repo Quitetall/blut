@@ -17,6 +17,9 @@ depend on this crate.
   that judges raw data sources, usually
   `|h| dataset_registry::export_withholds(registry, h)` over the datasets
   registry (`datasets_db::open_read_only`).
+- **`catalog::project` takes a `Visibility` and `catalog::build_index` a
+  `cloud_surfaced` flag.** `Visibility::All` and `false` are the old
+  behaviour.
 
 ### Fixed
 - **Security: lineage export (`graph_upstream`/`model_card` with
@@ -48,6 +51,21 @@ depend on this crate.
   the same way, and every lookup on these walks lowercases the hash. This
   covers `blut lineage graph`, `card` and `trace`, the card hash
   `blut model show` prints, `blut exp card`, and the blut-web lineage routes.
+- **Security: four more paths past the export boundary are closed.**
+  `blut dataset catalog search --cloud` listed every consumer of an
+  unrestricted dataset and the stage that produced it, naming restricted
+  runs' outputs and stages; both now pass the export rule, and a judgement
+  that fails leaves the hash out. `blut lineage graph` and `card` listed up to
+  three matches of an ambiguous hash prefix, restricted ones included, and
+  printed the full hash of a prefix's only restricted match; they now resolve
+  a prefix among exportable artifacts only. A lineage db written before
+  ingest lowercased hashes could hold a restricted run's rows in capitals,
+  which the export never saw; opening it for writing now lowercases them (an
+  edge that would collide with a different output refuses the db, which
+  `blut lineage reindex` rebuilds), and a read-only open refuses it until
+  then. `blut exp card` filled a card whose lineage the export withheld from
+  the checkpoint's origin job without checking that job's run was in the
+  experiment's tenant; it now leaves the job out unless its run is.
 - **A launch on the host queue waits for free RAM instead of failing.**
   `blut run`, `plan run` and trials on a host with `broker.toml` refused a job
   with exit 1 ("effective RAM ceiling 0.000 GiB ... below the executor's 1 GiB

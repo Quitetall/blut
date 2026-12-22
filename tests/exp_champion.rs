@@ -34,7 +34,7 @@ use blut::framework::cache::CacheHandle;
 use blut::framework::error::StageError;
 use blut::framework::resource::Resource;
 use blut::framework::stage::{ErasedArtifact, Stage, StageContext};
-use blut::lineage_db::{ArtifactRow, LineageDb, RunRow};
+use blut::lineage_db::{ArtifactRow, LineageDb, MetricRow, RunRow};
 use blut::model_registry::{self as mr, ChampionEvidence, ModelOrigin};
 use blut_types::cookbook::{InstalledCookbook, InstalledCookbooks};
 use blut_types::experiment::{
@@ -1209,6 +1209,96 @@ fn the_experiment_section_changes_the_card_hash_and_pointers_do_not() {
     let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(printed["card_hash"], json!(card.card_hash));
     assert_eq!(printed["experiment"]["arm"], json!("conv"));
+}
+
+/// When the export withholds a checkpoint's lineage, its card falls back to
+/// the checkpoint's origin job from the model registry. Nothing checked that
+/// job's run was in the experiment's tenant, so a clinical run's recipe,
+/// config, gate outcome and metrics went into an exported card. The origin
+/// job now counts only when the index holds its run in the experiment's
+/// tenant; otherwise the card leaves out the job and its run.
+#[test]
+fn a_card_takes_its_origin_job_only_from_the_experiments_tenant() {
+    // (the origin job's run tenant, whether it holds the checkpoint's
+    // artifact row, whether the card shows that run)
+    for (tenant, artifact, shown) in [
+        // A restricted run: the export withholds the checkpoint itself.
+        (Some("clinical/prod"), true, false),
+        (Some("clinical/prod"), false, false),
+        (Some("research/other"), false, false),
+        (Some("a/b/c"), false, false),
+        (None, false, false),
+        (Some(T), false, true),
+    ] {
+        let case = format!("{tenant:?} artifact={artifact}");
+        let sb = Sandbox::new();
+        sb.append(declared(PromotionPolicy::Approve, SUITE));
+        let (a, b) = (h('a'), h('b'));
+        bootstrap_base(&sb, &a);
+        arm(&sb, "conv", false, None);
+        trained(&sb, "conv", 7, 0, &b); // origin job `job-conv-s7`
+        let db = LineageDb::open_at(sb.root().join("data").join("lineage.db")).unwrap();
+        if let Some(tenant) = tenant {
+            db.record_run(&RunRow {
+                job_id: "job-conv-s7".into(),
+                recipe: "secret-recipe".into(),
+                config_fingerprint: Some("sha256:secret-config".into()),
+                outcome: Some("secret-outcome".into()),
+                tenant: tenant.into(),
+                ..Default::default()
+            })
+            .unwrap();
+            db.record_metrics(&[MetricRow {
+                job_id: "job-conv-s7".into(),
+                node_idx: 0,
+                step: -1,
+                metric: "secret_metric".into(),
+                value: 0.5,
+                wall_unix: None,
+            }])
+            .unwrap();
+        }
+        if artifact {
+            db.record_artifact(&ArtifactRow {
+                job_id: "job-conv-s7".into(),
+                stage_idx: 0,
+                stage_name: "train".into(),
+                content_hash: b.clone(),
+                kind: "test.checkpoint".into(),
+                schema_ver: 1,
+                sidecar_path: None,
+                produced_unix: Some(10),
+            })
+            .unwrap();
+        }
+        drop(db);
+
+        let card = champion::card(&sb.src(), None, EXP, "arm.conv").unwrap();
+        assert!(card.verify(), "{case}");
+        let printed = serde_json::to_string(&card).unwrap() + &card.render();
+        if shown {
+            assert_eq!(
+                card.content.job_id.as_deref(),
+                Some("job-conv-s7"),
+                "{case}"
+            );
+            assert_eq!(
+                card.content.recipe.as_deref(),
+                Some("secret-recipe"),
+                "{case}"
+            );
+            assert!(printed.contains("secret_metric"), "{case}: {printed}");
+        } else {
+            assert!(!printed.contains("secret"), "{case}: {printed}");
+            assert_eq!(card.content.job_id, None, "{case}");
+        }
+        // The experiment section does not come from the run.
+        assert_eq!(
+            card.content.experiment.map(|e| (e.arm, e.seed)),
+            Some(("conv".to_string(), 7)),
+            "{case}"
+        );
+    }
 }
 
 #[test]

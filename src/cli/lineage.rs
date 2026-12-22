@@ -135,15 +135,37 @@ pub(super) fn run_lineage(id_query: &str, json: bool) -> Result<()> {
 /// Resolve a content-hash prefix to the one indexed hash it names. `graph`
 /// and `card` took only the full hash and reported a prefix (which `trace`
 /// accepts) as an unknown artifact.
-fn resolve_indexed_hash(db: &crate::lineage_db::LineageDb, prefix: &str) -> Result<String> {
-    let mut hashes: Vec<String> = db
+///
+/// Only the artifacts `visibility` shows are candidates. Under
+/// [`Visibility::Export`](crate::lineage_db::Visibility::Export) an artifact
+/// the export boundary withholds is neither listed, counted nor resolved
+/// to: an ambiguous prefix names only exportable matches, and a prefix that
+/// matches only withheld artifacts reads as unknown, so no error names a
+/// restricted hash. The error listed up to three matches, restricted ones
+/// included, and a prefix with one restricted match resolved to its full
+/// hash, which the caller's "no exportable lineage" error then printed.
+/// Listing the exportable matches keeps the error useful (the hashes to pick
+/// from), where a bare count of every match would still tell an export
+/// reader that restricted artifacts with that prefix exist.
+fn resolve_indexed_hash(
+    db: &crate::lineage_db::LineageDb,
+    prefix: &str,
+    visibility: crate::lineage_db::Visibility<'_>,
+) -> Result<String> {
+    let mut matches: Vec<String> = db
         .find_artifacts(prefix)
         .map_err(|e| anyhow!("{e}"))?
         .into_iter()
         .map(|a| a.content_hash)
         .collect();
-    hashes.sort_unstable();
-    hashes.dedup();
+    matches.sort_unstable();
+    matches.dedup();
+    let mut hashes = Vec::with_capacity(matches.len());
+    for hash in matches {
+        if db.shows(&hash, visibility).map_err(|e| anyhow!("{e}"))? {
+            hashes.push(hash);
+        }
+    }
     match hashes.as_slice() {
         [one] => Ok(one.clone()),
         // Unknown: keep the input so the caller's "unknown artifact" error
@@ -164,13 +186,14 @@ fn resolve_indexed_hash(db: &crate::lineage_db::LineageDb, prefix: &str) -> Resu
 
 pub(super) fn run_lineage_graph(hash: &str, json: bool) -> Result<()> {
     let db = crate::lineage_db::LineageDb::open().map_err(|e| anyhow!("{e}"))?;
-    let hash = &resolve_indexed_hash(&db, hash)?;
     // An export: the dataset registry judges the raw data sources.
     let datasets = crate::datasets_db::open_read_only().map_err(|e| anyhow!("{e}"))?;
     let withholds =
         |sha256: &str| crate::dataset_registry::export_withholds(datasets.as_ref(), sha256);
+    let export = crate::lineage_db::Visibility::Export(&withholds);
+    let hash = &resolve_indexed_hash(&db, hash, export)?;
     let graph = db
-        .graph_upstream(hash, crate::lineage_db::Visibility::Export(&withholds))
+        .graph_upstream(hash, export)
         .map_err(|e| anyhow!("{e}"))?;
     if graph.nodes.is_empty() {
         return Err(anyhow!(
@@ -196,8 +219,10 @@ pub(super) fn run_lineage_graph(hash: &str, json: bool) -> Result<()> {
 /// An EXPORT — clinical/`restricted` data is fail-closed excluded.
 pub(super) fn run_lineage_card(hash: &str, json: bool) -> Result<()> {
     let db = crate::lineage_db::LineageDb::open().map_err(|e| anyhow!("{e}"))?;
-    let hash = &resolve_indexed_hash(&db, hash)?;
     let datasets = crate::datasets_db::open().map_err(|e| anyhow!("{e}"))?;
+    let withholds =
+        |sha256: &str| crate::dataset_registry::export_withholds(Some(&datasets), sha256);
+    let hash = &resolve_indexed_hash(&db, hash, crate::lineage_db::Visibility::Export(&withholds))?;
     let card = crate::dataset_sources::model_card_with_licences(&db, &datasets, hash, true)
         .map_err(|e| anyhow!("{e}"))?
         .ok_or_else(|| {
@@ -581,5 +606,83 @@ mod lineage_diff_render_tests {
         assert!(rendered.contains("input-a → input-b"));
         assert!(rendered.contains("$/lr"));
         assert!(rendered.contains("0.01 → 0.02"));
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::resolve_indexed_hash;
+    use crate::lineage_db::{ArtifactRow, LineageDb, RunRow, Visibility};
+
+    /// A 64-hex hash: `prefix`, then `fill` repeated.
+    fn hash(prefix: &str, fill: char) -> String {
+        format!("{prefix}{}", fill.to_string().repeat(64 - prefix.len()))
+    }
+
+    /// An ambiguous prefix listed up to three matching hashes, restricted
+    /// artifacts included, on `lineage graph` and `lineage card`, which are
+    /// exports; one restricted match resolved to its full hash, which the
+    /// "no exportable lineage" error then printed.
+    #[test]
+    fn an_export_prefix_never_names_a_withheld_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LineageDb::open_at(dir.path().join("lineage.db")).unwrap();
+        for (job, tenant) in [
+            ("job-open", "research/dev"),
+            ("job-clinical", "clinical/prod"),
+        ] {
+            db.record_run(&RunRow {
+                job_id: job.into(),
+                recipe: "r".into(),
+                tenant: tenant.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let restricted = [hash("abc", '0'), hash("abc", '1'), hash("abd", '0')];
+        let open = [hash("abc", '2'), hash("abc", '3'), hash("abd", '1')];
+        for (job, hashes) in [("job-clinical", &restricted), ("job-open", &open)] {
+            for (idx, content_hash) in hashes.iter().enumerate() {
+                db.record_artifact(&ArtifactRow {
+                    job_id: job.into(),
+                    stage_idx: idx as i64,
+                    stage_name: "s".into(),
+                    content_hash: content_hash.clone(),
+                    kind: "ckpt".into(),
+                    schema_ver: 1,
+                    sidecar_path: None,
+                    produced_unix: Some(1),
+                })
+                .unwrap();
+            }
+        }
+        let nothing_registered = |_: &str| Ok(false);
+        let export = Visibility::Export(&nothing_registered);
+        let short = |h: &String| h[..16].to_string();
+
+        let error = resolve_indexed_hash(&db, "abc", export)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("2 indexed artifacts match"), "{error}");
+        for shown in &open[..2] {
+            assert!(error.contains(&short(shown)), "{error}");
+        }
+        for hidden in &restricted {
+            assert!(!error.contains(&short(hidden)), "{error}");
+        }
+        // One exportable match among restricted ones is the one.
+        assert_eq!(resolve_indexed_hash(&db, "abd", export).unwrap(), open[2]);
+        // Only restricted matches: unknown, the prefix as typed.
+        assert_eq!(resolve_indexed_hash(&db, "abc0", export).unwrap(), "abc0");
+        assert_eq!(
+            resolve_indexed_hash(&db, &restricted[0], export).unwrap(),
+            restricted[0],
+            "the full hash the caller typed is no news to them"
+        );
+        // A local view still sees every match.
+        let error = resolve_indexed_hash(&db, "abc", Visibility::All)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("4 indexed artifacts match"), "{error}");
     }
 }
