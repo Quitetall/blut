@@ -227,6 +227,7 @@ impl MeshNode {
                 Err(message) => (MeshFrame::Error { message }, None),
             },
             MeshFrame::AdvertGossip(adverts) => (self.handle_adverts(peer, adverts).await, None),
+            MeshFrame::KeyRotation { chain } => (self.handle_key_rotation(peer, chain).await, None),
             MeshFrame::Status { host, event } => {
                 if let Some(hub) = self.status_hub.lock().unwrap().as_ref() {
                     hub.ingest_remote(host, *event);

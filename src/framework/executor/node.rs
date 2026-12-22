@@ -243,6 +243,9 @@ pub(super) struct NodeTask {
     pub(super) control: crate::framework::plan::NodeControl,
     /// The node's partition, for re-keying after cache extras.
     pub(super) partition: Option<blut_types::partition::PartitionKey>,
+    /// The node's bound seed (`PlanNode::seed`): part of its key, and handed
+    /// to the stage as `StageContext::seed`.
+    pub(super) seed: Option<u64>,
 }
 
 /// A node's result, fed back to the coordinator to advance scheduling.

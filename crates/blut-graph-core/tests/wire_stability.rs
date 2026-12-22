@@ -2,13 +2,14 @@
 
 //! The wire, pinned to literals.
 //!
-//! Every other assertion in this crate is RELATIONAL, and `compile.rs` says so
-//! of itself: "nothing pins one (every assertion in this crate is relational)".
+//! Every other assertion in this crate is RELATIONAL, and `compile/identity.rs`
+//! says so of itself: "nothing pins one (every assertion in this crate is
+//! relational)".
 //! A relational test survives any change that moves every identity together,
 //! which is exactly what a change to the realm / target / layout vocabulary
 //! does. Those three types' ordinals are not an implementation detail. They are
 //! folded into `graph_id` and `plan_id` through seven little-endian `put_u32`
-//! sites in `compile.rs`, and they reach the BGP3 bytes as postcard variant
+//! sites in `compile/identity.rs`, and they reach the BGP3 bytes as postcard variant
 //! indices. `Debug` is on the same footing, because `KernelDescriptor::lowering`
 //! is conventionally built as `format!("{target:?}")` and that STRING is hashed.
 //!

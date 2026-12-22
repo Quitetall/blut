@@ -145,6 +145,7 @@ when a new command is in none of its tables.
 | `node show`, `node calibrate` | `blut.node/v1` |
 | `cluster status`, `cluster leave` (`p2p` builds) | `blut.cluster-status/v1`, `blut.cluster-leave-result/v1` |
 | `p2p keys generate`, `p2p keys show`, `p2p peers list` (`p2p` builds) | `blut.peer-key/v1`, `blut.peers/v1` |
+| `p2p keys rotate`, `p2p peers rotate` (`p2p` builds) | `blut.key-rotation/v1`, `blut.key-rotation-accepted/v1` |
 | `host show` | `blut.host/v1` |
 | `host setup` | `blut.host-setup-plan/v1`; `--apply`, `blut.host-setup-apply/v1`; `--undo`, `blut.host-setup-undo/v1` |
 | `host presence show`, `set`, `clear` | `blut.presence-show/v1`, `blut.presence-set-result/v1`, `blut.presence-clear-result/v1` |
@@ -418,7 +419,7 @@ Behind a cargo feature, and not listed here: `blut cluster`, `blut p2p`, `blut c
 | `blut queue` | Show and manage this host's job queue |  |
 | `blut queue status` | Show the queue as a table: each job and node, its state and holder | `--json` `--all` `--job` |
 | `blut queue view` | Watch the queue live | `--follow` `--interval` |
-| `blut queue estimate` | Estimate when a queued job will start and finish | `--json` `--job` `--node` `--place` `--cpu` `--ram-gib` `--gpus` `--class` `--input-bytes` `--input-on` `--nodes` |
+| `blut queue estimate` | Estimate when a queued job will start and finish | `--json` `--job` `--node` `--profile` `--place` `--cpu` `--ram-gib` `--gpus` `--class` `--input-bytes` `--input-on` `--nodes` |
 | `blut queue history` | Show the run durations that estimates are built from | `--repo` `--workload` `--json` `--rebuild` |
 | `blut queue pools` | Show the configured pools and how much of each is in use | `--json` |
 | `blut queue gc` | Remove stale leases and tickets from the queue's records | `--dry-run` `--json` |

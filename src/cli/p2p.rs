@@ -193,6 +193,20 @@ pub(super) enum P2pKeysCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Replace the identity key with a new one, signed over by the old one.
+    ///
+    /// The old key signs a statement handing this machine's node identity to
+    /// the new key, kept beside the key file. Restarted, `blut p2p node`
+    /// presents it to every peer it connects to, and a peer that knew the old
+    /// key gives the new one its trust and node and retires the old one.
+    Rotate {
+        /// Key file (defaults to the standard peer key path).
+        #[arg(long)]
+        key: Option<std::path::PathBuf>,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[cfg(feature = "p2p")]
@@ -219,6 +233,29 @@ pub(super) enum P2pPeersCommand {
     Remove {
         /// Peer id (hex, or unique prefix).
         id: String,
+    },
+    /// Accept a node's new key by hand, as if its old key had signed it over.
+    ///
+    /// The new key takes the old key's trust and node bindings, and the old
+    /// key is retired. `blut cluster status` and `blut doctor` print this
+    /// command for a refused new key that this machine's registry holds at
+    /// `registered` or more. Read the new key's fingerprint on the machine
+    /// itself (`blut p2p keys show`) and give it with `--fingerprint`: a key
+    /// whose fingerprint does not match is refused. Run it while this
+    /// machine's `p2p node` is stopped, or restart the node after.
+    Rotate {
+        /// The old key: peer id (hex, or unique prefix).
+        old: String,
+        /// The new key: its whole `pubkey` line from `blut p2p keys show`
+        /// (128 hex), or the peer id (or unique prefix) of a registered peer.
+        new: String,
+        /// The new key's whole fingerprint (64 hex), as `blut p2p keys show`
+        /// prints it on that machine. Required, and it must match.
+        #[arg(long)]
+        fingerprint: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -348,14 +385,16 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
                         "blut.peer-key/v1",
                         serde_json::json!({
                             "peer_id": pid.to_string(),
+                            "fingerprint": pid.fingerprint(),
                             "pubkey": p2p_pubkey_hex(&kp),
                             "key_file": path,
                         }),
                     );
                 }
                 println!("identity written to {}", path.display());
-                println!("peer id   {pid}");
-                println!("pubkey    {}", p2p_pubkey_hex(&kp));
+                println!("peer id      {pid}");
+                println!("fingerprint  {}", pid.fingerprint());
+                println!("pubkey       {}", p2p_pubkey_hex(&kp));
                 Ok(())
             }
             P2pKeysCommand::Show { key, json } => {
@@ -367,17 +406,23 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
                         "blut.peer-key/v1",
                         serde_json::json!({
                             "peer_id": pid.to_string(),
+                            "fingerprint": pid.fingerprint(),
                             "pubkey": p2p_pubkey_hex(&kp),
                             "key_file": path,
                         }),
                     );
                 }
-                println!("peer id   {pid}");
-                println!("pubkey    {}", p2p_pubkey_hex(&kp));
+                println!("peer id      {pid}");
+                println!("fingerprint  {}", pid.fingerprint());
+                println!("pubkey       {}", p2p_pubkey_hex(&kp));
                 println!(
                     "(share the pubkey with peers: `blut p2p connect <coord> --coordinator-pubkey <hex>`)"
                 );
                 Ok(())
+            }
+            P2pKeysCommand::Rotate { key, json } => {
+                let path = key.map(Ok).unwrap_or_else(default_key_path)?;
+                rotate_identity_key(&path, json)
             }
         },
         P2pCommand::Serve {
@@ -431,6 +476,12 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
         } => {
             let path = key.map(Ok).unwrap_or_else(default_key_path)?;
             let kp = std::sync::Arc::new(load_keypair(&path)?);
+            // Presented to every peer this node connects to (P11).
+            let key_rotations =
+                crate::p2p::rotation::presented_chain(&path, &kp).unwrap_or_else(|e| {
+                    eprintln!("warning: {e}");
+                    Vec::new()
+                });
             let (seeds, coordinator_pubkey) = if cluster {
                 with_membership(seeds, coordinator_pubkey)?
             } else {
@@ -472,6 +523,7 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
                 shared_store,
                 max_object_bytes: max_object_mb.max(1).saturating_mul(1024 * 1024),
                 dispatch,
+                key_rotations,
             };
             run_p2p_node(reg, opts, kp).await
         }
@@ -511,9 +563,28 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
                                 p.tasks_failed
                             );
                         }
+                        for (id, r) in registry.retired_keys() {
+                            println!(
+                                "{}  retired: rotated to {} (node {}, generation {})",
+                                id.short(),
+                                r.successor.short(),
+                                if r.node.is_empty() {
+                                    "-".into()
+                                } else {
+                                    crate::p2p::peer_text::escape(&r.node)
+                                },
+                                r.seq
+                            );
+                        }
                     }
                     Ok(())
                 }
+                P2pPeersCommand::Rotate {
+                    old,
+                    new,
+                    fingerprint,
+                    json,
+                } => rotate_peer_by_hand(&mut registry, &old, &new, &fingerprint, json),
                 P2pPeersCommand::Trust { id, level } => {
                     let lvl = parse_trust(&level)?;
                     let pid = match resolve_peer_id(&registry, &id) {
@@ -521,6 +592,16 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
                         Err(_) if id.trim().len() == 128 => {
                             let info = peer_from_pubkey_line(id.trim(), lvl)?;
                             let pid = info.id.clone();
+                            if let Some(r) = registry.retired(&pid) {
+                                return Err(anyhow!(
+                                    "{} was retired by a key rotation to {}; to accept it again, \
+                                     run `blut p2p peers rotate {} {}`",
+                                    pid.short(),
+                                    r.successor.short(),
+                                    r.successor,
+                                    id.trim()
+                                ));
+                            }
                             if registry.get(&pid).is_none() {
                                 registry.upsert(info);
                                 println!("added {}", pid.short());
@@ -556,6 +637,152 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
             }
         }
     }
+}
+
+/// `blut p2p keys rotate`: a new identity key, signed over by the old one
+/// for this machine's node identity (PARTICIPATION.md P11). The membership
+/// `blut cluster join` recorded follows the new key.
+#[cfg(feature = "p2p")]
+fn rotate_identity_key(path: &std::path::Path, json: bool) -> Result<()> {
+    if !path.is_file() {
+        return Err(anyhow!(
+            "no identity key at {} to rotate (run `blut p2p keys generate`)",
+            path.display()
+        ));
+    }
+    let node = crate::broker::node_identity::local().map_err(|e| anyhow!("node identity: {e}"))?;
+    let rotated = crate::p2p::rotation::rotate_key_file(path, &node.id, jiff::Timestamp::now())
+        .map_err(|e| anyhow!("rotate {}: {e}", path.display()))?;
+    let data_dir = paths::data_dir()?;
+    let old_hex = faster_hex::hex_string(&rotated.statement.old_key);
+    if let Some(mut m) =
+        crate::p2p::cluster::read_membership(&data_dir).map_err(|e| anyhow!("{e}"))?
+        && m.pubkey.as_deref() == Some(old_hex.as_str())
+    {
+        m.peer_id = rotated.new.to_string();
+        m.pubkey = Some(faster_hex::hex_string(&rotated.statement.new_key));
+        crate::p2p::cluster::write_membership(&data_dir, &m).map_err(|e| anyhow!("{e}"))?;
+    }
+    if json {
+        return json_out::emit(
+            "blut.key-rotation/v1",
+            serde_json::json!({
+                "node": rotated.statement.node,
+                "old_peer_id": rotated.old.to_string(),
+                "peer_id": rotated.new.to_string(),
+                "fingerprint": rotated.new.fingerprint(),
+                "pubkey": rotated.new_pubkey_line,
+                "generation": rotated.statement.seq,
+                "key_file": path,
+                "chain_file": rotated.chain_path,
+                "restarted": rotated.restarted,
+                "resumed": rotated.resumed,
+            }),
+        );
+    }
+    if rotated.resumed {
+        println!("finished an interrupted rotation");
+    }
+    if rotated.restarted {
+        println!(
+            "note: {} did not end at this key (it was replaced without a rotation), so a new \
+             chain starts here; peers that only knew an older key must accept this one by hand",
+            rotated.chain_path.display()
+        );
+    }
+    println!("node         {}", rotated.statement.node);
+    println!("old peer     {} (retired once peers accept)", rotated.old);
+    println!("peer id      {}", rotated.new);
+    println!("fingerprint  {}", rotated.new.fingerprint());
+    println!("pubkey       {}", rotated.new_pubkey_line);
+    println!(
+        "rotation     generation {} in {}",
+        rotated.statement.seq,
+        rotated.chain_path.display()
+    );
+    println!(
+        "Restart `blut p2p node` so it serves with the new key. Each peer that knew the old key \
+         checks the signed statement when this node connects, gives the new key its trust and \
+         node, and retires the old key. A peer that refuses it shows it in `blut cluster status` \
+         and `blut doctor`; its owner accepts it by hand with `blut p2p peers rotate`, giving \
+         the fingerprint above."
+    );
+    Ok(())
+}
+
+/// `blut p2p peers rotate OLD NEW`: the owner accepts a new key by hand
+/// (PARTICIPATION.md P11).
+#[cfg(feature = "p2p")]
+fn rotate_peer_by_hand(
+    registry: &mut crate::p2p::registry::PeerRegistry,
+    old: &str,
+    new: &str,
+    fingerprint: &str,
+    json: bool,
+) -> Result<()> {
+    use crate::p2p::rotation;
+    let old_id = p2p_cli::resolve_peer_id(registry, old)?;
+    let new = new.trim();
+    let new_info = match p2p_cli::resolve_peer_id(registry, new) {
+        Ok(id) => registry
+            .get(&id)
+            .cloned()
+            .expect("resolved in the registry"),
+        Err(_) if new.len() == 128 => {
+            peer_from_pubkey_line(new, crate::p2p::trust::TrustLevel::Anonymous)?
+        }
+        Err(e) => {
+            return Err(anyhow!(
+                "{e}: give the new key's whole `pubkey` line (128 hex, `blut p2p keys show` on \
+                 that machine)"
+            ));
+        }
+    };
+    let bindings = rotation::HistoryBindings::default();
+    let accepted = rotation::accept_by_hand(
+        registry,
+        &old_id,
+        new_info,
+        fingerprint,
+        Some(&bindings),
+        jiff::Timestamp::now(),
+    )
+    .map_err(|e| anyhow!("{e}"))?;
+    registry.save().map_err(|e| anyhow!("save registry: {e}"))?;
+    let conflicts = rotation::conflicts_path(registry.path());
+    let (old_shown, new_shown) = (old_id.to_string(), accepted.current.to_string());
+    if let Err(e) = rotation::clear_conflicts(&conflicts, |c| {
+        c.claimed == new_shown || (c.bound == old_shown && c.node == accepted.node)
+    }) {
+        eprintln!("warning: {e}");
+    }
+    if json {
+        return json_out::emit(
+            "blut.key-rotation-accepted/v1",
+            serde_json::json!({
+                "node": accepted.node,
+                "retired": old_id.to_string(),
+                "peer_id": accepted.current.to_string(),
+                "trust": accepted.trust.label(),
+            }),
+        );
+    }
+    println!(
+        "{} now holds {}'s trust ({}){}; {} is retired",
+        accepted.current.short(),
+        old_id.short(),
+        accepted.trust.label(),
+        if accepted.node.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " and node {}",
+                crate::p2p::peer_text::escape(&accepted.node)
+            )
+        },
+        old_id.short()
+    );
+    Ok(())
 }
 
 /// Drop the node identities `pid` is bound to in the run history, so

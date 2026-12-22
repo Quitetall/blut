@@ -532,6 +532,7 @@ fn dummy_node(id: NodeId) -> PlanNode {
         priority: None,
         pure: false,
         partition: None,
+        seed: None,
         control: Default::default(),
     }
 }
@@ -553,6 +554,7 @@ fn make_compiled_plan(n: usize, edges: Vec<(NodeId, NodeId)>) -> CompiledPlan {
         fused_subchains: Vec::new(),
         speculation_candidates: Vec::new(),
         condition_gates: Vec::new(),
+        seed: None,
     }
 }
 

@@ -87,8 +87,8 @@ fn text(r: &TickReport) -> String {
             p.profile,
             p.slice.as_deref().unwrap_or("no slice")
         );
-        for call in &p.set {
-            let _ = writeln!(out, "{prefix}set-property {call}");
+        for change in &p.changes {
+            let _ = writeln!(out, "{prefix}caps: {change}");
         }
         if let Some(cap) = p.pending_memory_max {
             let _ = writeln!(
@@ -97,6 +97,9 @@ fn text(r: &TickReport) -> String {
                 p.memory_current
                     .map_or_else(|| "?".to_string(), |c| c.to_string())
             );
+        }
+        for f in &p.foreign {
+            let _ = writeln!(out, "{prefix}not BLUT's, beats its cap: {f}");
         }
         for e in &p.errors {
             let _ = writeln!(out, "error: {e}");

@@ -529,8 +529,42 @@ Cluster membership (0.4 participation, P9; `blut cluster join`, `blut cluster le
   withheld` when the node does not trust this machine's cluster client, or
   `unreachable` with why). Then it prints the token another machine joins
   with. `--json` prints `{"schema": "blut.cluster-status/v1", "seed",
-  "join"?, "nodes": [{peer_id, addr?, seed, local, advert?, error?}]}`. It
-  fails when the seed does not answer or this machine is in no cluster.
+  "join"?, "nodes": [{peer_id, addr?, seed, local, advert?, error?}],
+  "key_conflicts"?: [{node, bound, claimed, pubkey?, reason, first_seen,
+  last_seen, fingerprint, accept}]}` (`fingerprint` and `accept` are `null`
+  for an informational refusal). It fails when the seed does not answer or
+  this machine is in no cluster. Under the table it lists each new key
+  refused for a node known here (no valid rotation statement); for a key
+  the registry holds at `registered` or more (`rotation::OFFER_TRUST`) it
+  gives the key's whole fingerprint to confirm on the machine itself and the
+  command that accepts it by hand, `blut p2p peers rotate <old> <new>
+  --fingerprint <64 hex>`. Every string a node supplied is escaped
+  (`p2p::peer_text::escape`).
+- Key rotation (PARTICIPATION.md P11): `blut p2p keys rotate [--key F]
+  [--json]` replaces the key and appends a statement signed by the old key
+  to the chain beside it (`<key>.rotations.json`, `p2p::rotation`).
+  `MeshNode::set_key_rotations(chain)` presents it to each peer on connect;
+  `MeshNode::set_node_bindings(Arc<dyn NodeBindings>)` names the bindings an
+  accepted rotation moves (`HistoryBindings` in production). The one check
+  for a node identity seen with a key is `rotation::check_key(&registry,
+  &bindings, node, peer)` or `MeshNode::check_node_key(node, peer).await`:
+  `Unbound`, `Current`, `Retired { successor, seq }` or `Conflict { bound }`.
+  `rotation::apply(&mut registry, plan, now)` is all or nothing and returns
+  `Err(Superseded)` rather than replace another rotation's retirement;
+  `rotation::accept_by_hand(&mut registry, &old, new, fingerprint, bindings,
+  now)` needs the new key's `PeerId::fingerprint()` (64 hex). A refusal is a
+  `KeyConflict`: `KeyConflict::assess(&registry, node, bound, claimed,
+  reason, named_known_key)` offers it (`pubkey` from the registry,
+  `accept_command()`, `fingerprint()`) only at `OFFER_TRUST` or more;
+  `KeyConflict::new` is informational. `PeerInfo::pubkey_line()` is a key's
+  `pubkey` line.
+- Peer text (`p2p::peer_text`): `valid_node_name` / `check_node_name` (1 to
+  64 of `A-Z a-z 0-9 - _ .`), `check_free_text(text, max)` (no control or
+  text-direction character, at most `max` bytes; `MAX_FREE_TEXT` is 256),
+  `is_unsafe(char)` and `escape(text) -> Cow<str>` (`\u{..}` for each unsafe
+  character; idempotent). `KeyRotation::verify` and the handshake
+  (`PeerCapabilities::check_text`) use them; print and log peer strings
+  through `escape`.
 
 Outcomes count in the submitter's peer registry (`MeshNode::record_peer_outcome`:
 completed and failed tasks, local reputation), which is saved off the async
@@ -943,11 +977,13 @@ that hold nodes back (docs/GENERAL_RUNNER.md, Rules).
 Duration history (P141-history). Every node of a finished job that ran to
 an end leaves one `blut_types::history::DurationSample` (non-exhaustive;
 `DurationSample::new(job_id, node_idx, stage, outcome, elapsed_ms,
-finished_unix_ms)` and `with_label`, `with_repo`, `with_host`, `with_class`,
-`with_needs`, `with_queued_ms`): the repository, the workload (the node's
-label, else its stage name), stage, label, host, queue class, declared
-needs, `elapsed_ms`, `queued_ms`, `outcome` (`SampleOutcome::{Done, Failed,
-Cancelled}`), `finished_unix_ms`, `job_id` and `node_idx`.
+finished_unix_ms)` and `with_label`, `with_repo`, `with_host`, `with_node`,
+`with_profile`, `with_class`, `with_needs`, `with_queued_ms`): the
+repository, the workload (the node's label, else its stage name), stage,
+label, host, node, participation `profile` (always written;
+`UNKNOWN_PROFILE`, `"unknown"`, when none was recorded), queue class,
+declared needs, `elapsed_ms`, `queued_ms`, `outcome` (`SampleOutcome::{Done,
+Failed, Cancelled}`), `finished_unix_ms`, `job_id` and `node_idx`.
 
 The status log is the only data path. Elapsed runs from the node's
 `stage_admitted` (its `stage_begin` when the host queue did not admit it) to
@@ -1005,6 +1041,23 @@ commands are hidden until the release):
   (`EstimateBasis::Node`), else every node's samples, each scaled by its
   node's speed over this node's when both are calibrated
   (`EstimateBasis::Calibrated`), else as recorded (`EstimateBasis::AllNodes`).
+- Per profile (P5, P8). A sample's `profile` is the participation profile in
+  force on its node when the node was admitted: the ledger names it on the
+  lease (`HostLease::profile`) and on `stage_admitted` (`profile`, here or
+  forwarded from an SSH host), and a mesh placement on `stage_placed`
+  (`ExecutionPlacement::profile`, from the peer's own advert); without one
+  it is `unknown`. A profile from another machine (the SSH host's line, the
+  advert) is kept only when it is a profile name of at most 64 bytes. `EstimateKey::with_profile(profile)` (with a node) counts
+  the node's own samples under that profile (`EstimateBasis::Node`), else
+  under `unknown` (`EstimateBasis::UnknownProfile`), else under every profile
+  (`EstimateBasis::AnyProfile`), else every node's as above; profiles are not
+  matched across nodes. Lines written before profiles were recorded read as
+  `unknown`, and the first ingest after the upgrade writes `"profile":
+  "unknown"` into them, once (`history/watermark.json` records
+  `profiles_migrated`). Compaction keeps the newest samples per repository,
+  workload, node and profile. `broker::estimate::NodeDiskHistory::with_profile`
+  estimates a node under a profile. The profile name `unknown` is reserved in
+  `[presence.profiles]`.
   A key without a node estimates exactly as before. `NodeContext::origin`
   places samples from before node identities: no host, or this machine's host
   name, is this node; another host is that host. `estimate_node_detail(key)`
@@ -1020,12 +1073,13 @@ commands are hidden until the release):
 - `blut node show [--json]` prints the identity, host and speed; `blut node
   calibrate [--runs N] [--json]` measures and records the speed. Both print
   `{"schema": "blut.node/v1", "node", "host", "speed"?}`.
-- `blut queue estimate --node local|ID` simulates with every duration
-  estimated for that node (`broker::estimate::NodeDiskHistory`). The text
-  starts with a `node …` line (this machine, the `[presence]` profile in
-  force, the speed) and each node row ends with its basis; `--json` adds
-  `"node": {id, local, speed?, profile?}` and a `basis` on each
-  `NodeEstimate`. Without `--node` the output is unchanged.
+- `blut queue estimate --node local|ID [--profile NAME]` simulates with
+  every duration estimated for that node (`broker::estimate::NodeDiskHistory`)
+  under one profile: `--profile`, else this machine's `[presence]` profile in
+  force, else (another node) every profile. The text starts with a `node …`
+  line (this machine, the profile, the speed) and each node row ends with its
+  basis; `--json` adds `"node": {id, local, speed?, profile?}` and a `basis`
+  on each `NodeEstimate`. Without `--node` the output is unchanged.
 
 Behaviour change: `provenance.json` records `repo` at launch: the remote URL
 of the launch directory's git toplevel (`origin`, else the first remote) with
@@ -1902,11 +1956,11 @@ adds to its own block.
 |---|---|
 | `config::broker::presence::{SliceCaps, CpuShare, CpuCeiling, SIBLING_CPU_WEIGHT}` | A profile's `cpu` (`"40%"`, `"10-40%"`, CPUs), `ram`, `io`; `PresenceProfile.slice_caps`; `CpuShare::quota_pct(cpus)`, `floor_weight()` |
 | `PresenceConfig.slice` (`[presence] slice`) | The slice the caps go on; default: the common parent of the capped classes' `[queue.slices]` |
-| The presence tick | Applies the profile in force with `systemctl --user set-property --runtime` (`$BLUT_SYSTEMCTL` in tests): `CPUQuota`, `CPUWeight`, `IOWeight`, `MemoryHigh`, then `MemoryMax` once usage fits; freezes batch work (`resource = "memory"`) while it does not |
-| `<admission_state_dir>/participation.json` (`blut.participation/v1`) | What is applied |
-| `events.jsonl`: `presence_caps` (`profile`, `slice`, `from`, `to`, `pending_memory_max`); `presence_freeze.resource`; `presence_thaw` reason `uncapped` | What changed |
-| `blut.queue-tick/v1` `participation` | `profile`, `slice`, `wanted`, `applied`, `set`, `pending_memory_max`, `memory_current`, `errors` |
-| `blut host show` Participation section, `blut.host/v1` `participation` | The profile in force, slice, wanted and applied properties; `participation.slice` warning when the slice cannot be derived |
+| The presence tick | Reconciles the live slices with the profile in force: BLUT's own drop-ins `$XDG_RUNTIME_DIR/systemd/user.control/<slice>.d/40-blut-participation-<Property>.conf` (`CPUQuota`, `CPUWeight`, `IOWeight`, `MemoryHigh`, then `MemoryMax` once usage fits under the limit the slice shows), each naming its owner state directory, written or removed, then one `systemctl --user daemon-reload` (`$BLUT_SYSTEMCTL` in tests); a lift removes the drop-in, never writes `infinity`; drop-ins on other slices that no ticking BLUT holds are lifted, with `[presence]` on or off; another ticking BLUT's are left and reported; BLUT 0.4's `set-property` drop-ins on the slice its record names are lifted once; freezes batch work (`resource = "memory"`) while usage does not fit |
+| `<admission_state_dir>/participation.json` (`blut.participation/v1`) | The last tick: BLUT's drop-ins (`properties`), `live`, `foreign`, `others`, `reload_pending`, errors, `lease_until_unix_ms` (how long this state directory holds its drop-ins); names the slice to lift from when the target moves |
+| `events.jsonl`: `presence_caps` (`profile`, `slice`, `from`, `to`, `changes`, `pending_memory_max`); `presence_freeze.resource`; `presence_thaw` reason `uncapped` | What changed |
+| `blut.queue-tick/v1` `participation` | `profile`, `slice`, `wanted`, `applied`, `changes`, `set` (the writes of `changes`, as 0.4 named them), `pending_memory_max`, `memory_current`, `live`, `foreign`, `others`, `reload_pending`, `errors` |
+| `blut host show` Participation section, `blut.host/v1` `participation` | The profile in force, slice, wanted, applied and in-force properties, `foreign` drop-ins, `others` (BLUT drop-ins this state directory does not hold), a pending reload; `participation.slice` warning when the slice cannot be derived. Shown while `[presence]` is configured, caps are applied, or a BLUT drop-in is on any slice |
 <!-- PT-CAP:end -->
 
 <!-- PT-GAME:begin -->

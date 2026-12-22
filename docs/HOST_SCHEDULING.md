@@ -989,11 +989,12 @@ person's pause is kept.
 
 Decided in docs/PARTICIPATION.md (P1, P2, P4, P5). A presence profile's
 `cpu`, `ram` and `io` are operating-system limits on the slice that holds
-BLUT's work, applied live by the presence tick with `systemctl --user
-set-property --runtime`, so the kernel enforces them and nothing restarts.
+BLUT's work, applied live by the presence tick as BLUT's own runtime
+drop-ins on that slice and one `systemctl --user daemon-reload`, so the
+kernel enforces them and nothing restarts.
 They are never admission resources: only `gpu` stays an admission cap (the
-envelope above). With no caps configured nothing is called or written, and
-BLUT is not limited (P1).
+envelope above). With no caps configured and no drop-in of BLUT's left to
+lift, nothing is called or written, and BLUT is not limited (P1).
 
 **Syntax.** The profiles stay `[presence.profiles.present|away]`: presence
 already picks the profile in force (an override included), a node's caps
@@ -1050,26 +1051,115 @@ desktop, and a slice that holds the `interactive` slice would cap interactive
 work; both are reported (in the tick's errors, `participation.json` and a
 `participation.slice` warning of `blut host show`) and nothing is set.
 
-**Each tick** (`broker::presence_caps::tick_caps`, after the state step) takes
-the profile of the effective state (a valid override wins), and sets only what
-differs from `participation.json`:
+**BLUT's drop-ins.** Each capped property is one file of BLUT's own,
+`<slice>.d/40-blut-participation-<Property>.conf` in the user manager's
+runtime control directory (`$XDG_RUNTIME_DIR/systemd/user.control`, where
+`systemctl --user set-property --runtime` writes too), holding a header that
+names its owner (`# Owner: "<admission state directory>"`), `[Slice]` and
+the one assignment. The files are the record of what BLUT applied: any BLUT
+process sees them, whatever its state directory, and like a runtime
+property they go at reboot. Lifting a cap removes its file and reloads, so
+the slice falls back to the owner's own configuration (its unit file and
+drop-ins): BLUT never writes `infinity` or an empty reset, never runs
+`set-property`, and never touches a file it did not name, save once for
+those BLUT 0.4 left (below). Until 2026-12-22
+BLUT set caps with `set-property --runtime` and lifted them by writing
+`infinity` or an empty value, which overrides the owner's own limits (such
+as `MemoryHigh=40G` in `ci.slice`'s unit file); and caps applied from
+another state directory were never lifted: the 2026-12-20 participation
+bake-off's `away` runs found `ci.slice` still capped at 12.8 cores, the
+`present` runs' cap.
 
-1. `CPUQuota`, `CPUWeight`, `IOWeight`: set, or reset to the default (an
-   empty value) when the profile has none.
-2. Memory, raised or removed: `MemoryMax` first, then `MemoryHigh` (`infinity`
-   when removed).
-3. Memory, lowered: `MemoryHigh` first, so the kernel reclaims and throttles.
-   Then the slice's `MemoryCurrent` is read (`[not set]`, a slice holding
-   nothing, is 0). At or below the cap, `MemoryMax` is set. Above it,
-   `MemoryMax` waits (`pending_memory_max`), and the tick freezes one
-   `--freezable` batch node, by the S2c victim rules, with a presence pause of
-   `resource = "memory"`; the next tick tries again. A switch never sets
-   `MemoryMax` below what the slice uses, so it never OOM-kills.
+**Owners.** A BLUT holds its drop-ins while it ticks: its
+`participation.json` names the slice and the property under a lease,
+`lease_until_unix_ms`, three ticks (at least 30 s) past each tick, which the
+next tick renews. Another state directory leaves a held drop-in alone and
+reports it (`others`, `<slice> <Property>=<value> (<owner>)`); on the slice
+it would cap itself it applies nothing, lifts its own drop-ins there and
+reports the conflict in its errors, so two BLUTs capping one slice never
+take turns rewriting it and reloading the manager. A drop-in whose owner no
+longer ticks (its lease ran out, or its state is gone) or that names no
+owner (written before 2026-12-22) is anyone's to lift or take over.
 
-A failed call is reported and retried at the next tick. A new slice (changed
-`slice` or `[queue.slices]`) has every property reset on the old one first.
-`[presence]` turned off, or a profile without caps, resets everything set,
-and with nothing left applied `participation.json` is removed.
+**Precedence.** systemd reads drop-ins in file-name order across its
+directories, the last assignment winning. `40-` sorts before
+`50-<Property>.conf`, the name `set-property` gives (with `--runtime` in the
+runtime control directory, without it in `$XDG_CONFIG_HOME/systemd/
+user.control`), so the owner's own `set-property` on a capped property beats
+BLUT's cap and stays in force across BLUT's reloads; so does any
+later-sorting drop-in of the owner's, such as `systemctl edit`'s
+`override.conf`. BLUT's cap beats the slice's unit file. Every drop-in the
+manager loaded for the slice (`DropInPaths`, whatever its directory) that
+sorts after BLUT's drop-in of a capped property and sets that property is
+reported (`foreign`), and so is every cap the slice does not show after the
+reload; neither makes BLUT reload again.
+
+**Upgrading from 0.4.** BLUT 0.4.0-alpha.1 capped with `set-property
+--runtime`, leaving `50-<Property>.conf` in the runtime control directory
+(a lift wrote `MemoryHigh=infinity`, `MemoryMax=infinity` or an empty
+`CPUQuota=`, `CPUWeight=`, `IOWeight=`); they beat BLUT's drop-ins and the
+owner's unit file. The first tick of a state directory whose
+`participation.json` is 0.4's (no lease, no `live`) removes, on the slice it
+names, each such file that holds `[Slice]` and one assignment of 0.4's
+recorded cap there or of 0.4's reset value, and reloads, `[presence]` on or
+off (`changes`: `<slice> <Property> lifted (BLUT 0.4's set-property
+drop-in)`). Every other `50-<Property>.conf` is the owner's and stays.
+Leftovers 0.4 forgot (its record was removed once nothing was applied, as
+when `[presence]` was turned off) stay too, reported as `foreign` on the
+target slice; remove them with `rm
+$XDG_RUNTIME_DIR/systemd/user.control/<slice>.d/50-{CPUQuota,CPUWeight,IOWeight,MemoryHigh,MemoryMax}.conf`
+(those that are not yours) and `systemctl --user daemon-reload`, or reboot.
+
+**Each tick** (`broker::presence_caps::tick_caps`, after the state step)
+takes the profile of the effective state (a valid override wins) and
+reconciles the live slices, not a state file:
+
+0. On every slice but the target with drop-ins of BLUT's (a scan of the
+   runtime control directory), the previous target first, it lifts each one
+   no other ticking BLUT holds. A previous target it cannot clear keeps the
+   tick from capping the new one until a later tick.
+1. It reads `systemctl --user show` of the slice (`CPUQuotaPerSecUSec`,
+   `CPUWeight`, `IOWeight`, `MemoryHigh`, `MemoryMax`, `MemoryCurrent`,
+   `DropInPaths`, `NeedDaemonReload`) and BLUT's drop-ins on it.
+2. It writes the drop-in of each property the profile wants that is
+   missing or different, and removes each BLUT drop-in the profile does not
+   want. Raising or removing a `ram` cap changes `MemoryHigh` and
+   `MemoryMax` at one reload.
+3. Lowering memory: `MemoryHigh` at once, so the kernel reclaims and
+   throttles. A cap is lowered when it is below the `MemoryMax` the slice
+   shows (not BLUT's drop-in on disk, which a failed reload, or a process
+   that died before its reload, leaves unloaded). `MemoryMax` only when the
+   slice's `MemoryCurrent` (`[not set]`, a slice holding nothing, is 0) is
+   at or below the cap. Above it, `MemoryMax` waits (`pending_memory_max`),
+   BLUT's `MemoryMax` drop-in stays only when it is the limit in force or
+   the slice fits under it (otherwise it is lifted, so the next reload cannot
+   put it in force), and the tick freezes one `--freezable` batch node, by the S2c
+   victim rules, with a presence pause of `resource = "memory"`; the next
+   tick tries again. A switch never sets `MemoryMax` below what the slice
+   uses, so it never OOM-kills; neither does a reload a failed one owed.
+4. It reloads once when a drop-in changed, a reload failed before
+   (`reload_pending`), or the manager reports `NeedDaemonReload=yes` and has
+   not loaded BLUT's drop-ins as they are (one in `DropInPaths` is gone, one
+   on disk is not there, or the slice does not show a cap): a process that
+   died between its write and its reload is caught up. Without
+   `NeedDaemonReload` (a manager that does not read this control directory,
+   another `$XDG_RUNTIME_DIR`) it does not reload again; step 5 reports it.
+5. It reads the slice again and reports each cap of BLUT's the slice does
+   not show.
+
+So caps left by another state directory that no longer ticks, or by a
+process whose state is gone, are lifted like any other, on any slice: by a
+tick with `[presence]` off (`blut queue tick` runs while the control
+directory holds such a drop-in, even with nothing else to do), with no caps
+configured, or with caps on another slice. A steady profile costs one
+`systemctl show` and writes nothing. A failed write, removal or reload is
+reported and retried at the next tick. A new slice (changed `slice` or
+`[queue.slices]`) has BLUT's drop-ins on the old one lifted first.
+`[presence]` turned off, or a profile without caps, lifts everything BLUT
+set, and with nothing left applied `participation.json` is removed. More
+than one BLUT capping the same slice (two state directories ticking at once)
+is not supported: the first to hold it keeps it, and the other reports the
+conflict (Owners, above).
 
 **Freezes for memory.** P5 (2026-12-19) adds memory to what may freeze, after
 owner decision 1 of 2026-12-10 allowed only session CPU pressure; only for a
@@ -1080,25 +1170,38 @@ profile in force has no `ram` cap, or when it is overdue (`max_freeze_secs`);
 the CPU-pressure thaws (away, calm) leave it alone.
 
 **Files and events.** `participation.json` (`blut.participation/v1`, in the
-admission state directory): the profile and slice applied, each property and
-its value, `pending_memory_max`, `memory_current`, the last errors and the
-time. `presence_caps` in `events.jsonl` when the applied properties change
-(`profile`, `slice`, `from`, `to`, `pending_memory_max`). `presence_freeze`
-carries `resource` (`cpu` or `memory`). `blut queue tick --json` has a
-`participation` object (`profile`, `slice`, `wanted`, `applied`, `set` (the
-calls, or on `--dry-run` the calls it would make), `pending_memory_max`,
-`memory_current`, `errors`).
+admission state directory) reports the last tick: the profile and slice,
+`properties` (BLUT's drop-ins and their values), `pending_memory_max`,
+`memory_current`, `live` (the capped properties as `systemctl show` printed
+them), `foreign`, `others`, `reload_pending`, the errors, the time and
+`lease_until_unix_ms`. `presence_caps`
+in `events.jsonl` when a drop-in was written or removed (`profile`, `slice`,
+`from`, `to`, `changes`, `pending_memory_max`). `presence_freeze` carries
+`resource` (`cpu` or `memory`). `blut queue tick --json` has a
+`participation` object (`profile`, `slice`, `wanted`, `applied`, `changes`
+(`<slice> <Property>=<value>` a drop-in written, `<slice> <Property> lifted`
+one removed, `daemon-reload`; on `--dry-run` what it would do, having read
+the slice and changed nothing), `set` (the writes of `changes`, the field
+0.4 named its `set-property` calls), `pending_memory_max`, `memory_current`,
+`live`, `foreign`, `others`, `reload_pending`, `errors`).
 
 **`blut host show`** prints a Participation section (and `--json` a
-`participation` object) while `[presence]` is configured or caps are applied:
-the profile in force and its state and source, the slice, what the profile
-wants, what is applied and by which profile, a pending `MemoryMax` and the
-last errors. It reads files only.
+`participation` object) while `[presence]` is configured, caps are applied,
+or the runtime control directory holds a drop-in of BLUT's: the profile in
+force and its state and source, the slice, what the profile wants, what is
+applied and by which profile, what the slice showed (`in force`), a pending
+reload or `MemoryMax`, `foreign` drop-ins, `others` (each BLUT drop-in this
+state directory does not hold: another ticking BLUT's, or a leftover the
+next tick lifts) and the last errors. It reads files only.
 
 **Tests.** tests/participation_caps.rs drives `blut queue tick` and `blut
-host show` with a `$BLUT_SYSTEMCTL` stand-in
-(tests/fixtures/participation/systemctl-shim.sh) that logs `set-property`
-and answers `MemoryCurrent`; the user's systemd manager is never called.
+host show` with `$XDG_RUNTIME_DIR` in a temp dir and a `$BLUT_SYSTEMCTL`
+stand-in (tests/fixtures/participation/systemctl-shim.sh) that models the
+user manager: a slice's unit file, the drop-ins in the runtime and the
+persistent control directories, `set-property --runtime`, `daemon-reload`
+and `show`. The unit tests in `broker::presence_caps` run `converge` and
+`tick_caps` against a fake manager over temp control directories. The
+user's systemd manager is never called.
 <!-- PT-CAP:end -->
 
 <!-- PT-GAME:begin -->

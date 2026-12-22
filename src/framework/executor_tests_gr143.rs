@@ -112,6 +112,7 @@ fn key_with(
         &extend_canon_args(&node.canon_args, extras),
         &node_code_sha(node.stage.as_ref()),
         node.partition.as_ref(),
+        node.seed,
     )
 }
 
@@ -128,6 +129,7 @@ fn downstream_key(plan: &CompiledPlan, extras: &NodeCacheExtras, output: &Tag) -
         up.stage.schema(),
         input_hash,
         &extend_canon_args(&up.canon_args, extras),
+        up.seed,
     );
     let logical_outputs = HashMap::from([(up.id, logical)]);
     let down_input = gather_input_hash(down.id, &[up.id], &logical_outputs).unwrap();

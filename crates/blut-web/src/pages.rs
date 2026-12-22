@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
 //! The HTML pages of the web sidecar: the dashboard (`/`), the queue
-//! (`/queue`) and the experiments (`/exp`). They share three things:
+//! (`/queue`), the experiments (`/exp`) and the plan editor (`/plan`). They
+//! share three things:
 //!
-//! - **One nav** ([`NAV_HTML`]) linking the three pages, with the one bearer
+//! - **One nav** ([`NAV_HTML`]) linking the pages, with the one bearer
 //!   token box. A page template marks where it goes with `<!--blut:nav-->`,
 //!   its style sheet with `/*blut:nav-css*/` and its script with
 //!   `//blut:token-js`.
@@ -36,6 +37,7 @@ pub(crate) const NAV_HTML: &str = r#"<nav class="blut-nav">
   <a href="/">dashboard</a>
   <a href="/queue">queue</a>
   <a href="/exp">experiments</a>
+  <a href="/plan">editor</a>
   <span class="blut-nav-spacer"></span>
   <input id="token" type="password" placeholder="bearer token (optional on loopback; Enter applies)" autocomplete="off" aria-label="bearer token">
 </nav>"#;

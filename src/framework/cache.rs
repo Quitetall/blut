@@ -265,6 +265,7 @@ impl CacheHandle {
             canon.as_bytes(),
             code_sha,
             partition,
+            None,
         )
     }
 
@@ -286,9 +287,14 @@ impl CacheHandle {
             canon_args,
             code_sha,
             None,
+            None,
         )
     }
 
+    /// The executor's node key: [`Self::key_for_canon_bytes`], then the
+    /// partition (ADR 0101), then a seeded node's bound seed
+    /// (`CompiledPlan::with_seed`). Each suffix is domain-separated and only
+    /// written when present, so `None, None` is the legacy key byte for byte.
     pub(crate) fn key_for_canon_bytes_partitioned(
         stage_name: &str,
         stage_schema: u32,
@@ -296,6 +302,7 @@ impl CacheHandle {
         canon_args: &[u8],
         code_sha: &[u8],
         partition: Option<&blut_types::partition::PartitionKey>,
+        seed: Option<u64>,
     ) -> InvocationKey {
         // v1→v2 (S4): `code_sha` (build git hash + the stage's script content
         // hash) now keys the cache, so editing a kernel with identical args
@@ -323,6 +330,11 @@ impl CacheHandle {
             hasher.update(b"partition");
             hasher.update((canonical.len() as u64).to_le_bytes());
             hasher.update(canonical.as_bytes());
+        }
+        if let Some(seed) = seed {
+            hasher.update([0u8]);
+            hasher.update(b"seed");
+            hasher.update(seed.to_le_bytes());
         }
         let arr: [u8; 32] = hasher.finalize().into();
         InvocationKey::from_digest(ContentHash(arr))

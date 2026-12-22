@@ -696,6 +696,46 @@ fn a_placement_names_the_peers_host_and_node() {
     assert_eq!(placement_of(&id, Some(&withheld), Some("node-me")), bare);
 }
 
+/// PT-EST: a placement names the profile the peer's own advert says is in
+/// force, so the history files the run under it. The advert is the peer's
+/// text: only a profile name counts, and a spoofed advert names none.
+#[test]
+fn a_placement_names_the_peers_profile_only_as_a_profile_name() {
+    let id = PeerId::from_pubkey(&KeyPair::generate().verifying);
+    let advert = |profile: Option<&str>| crate::p2p::cluster::NodeAdvert {
+        node: "node-desk".into(),
+        host: "desk".into(),
+        peer_id: id.to_string(),
+        profile: profile.map(str::to_string),
+        ..Default::default()
+    };
+    let p = placement_of(&id, Some(&advert(Some("away"))), Some("node-me"));
+    assert_eq!(p.profile.as_deref(), Some("away"));
+    assert_eq!(p.node.as_deref(), Some("node-desk"));
+    assert_eq!(
+        placement_of(&id, Some(&advert(None)), Some("node-me")).profile,
+        None
+    );
+    for bad in ["", "Away", "away\u{1b}[31m", "a b", &"g".repeat(65)] {
+        let p = placement_of(&id, Some(&advert(Some(bad))), Some("node-me"));
+        assert_eq!(p.profile, None, "{bad:?}");
+        assert_eq!(
+            p.node.as_deref(),
+            Some("node-desk"),
+            "the node still counts"
+        );
+    }
+    let other = PeerId::from_pubkey(&KeyPair::generate().verifying);
+    let spoofed = crate::p2p::cluster::NodeAdvert {
+        peer_id: other.to_string(),
+        ..advert(Some("away"))
+    };
+    assert_eq!(
+        placement_of(&id, Some(&spoofed), Some("node-me")).profile,
+        None
+    );
+}
+
 /// An advert relayed or forged for another peer id names no node: only
 /// the authenticated peer's own advert counts.
 #[test]
@@ -796,6 +836,101 @@ fn a_stale_trust_snapshot_cannot_bind_after_the_peer_is_lowered() {
     assert!(
         !book.bind("node-desk", &peer, true),
         "the snapshot said trusted, the registry on disk does not"
+    );
+}
+
+/// A second key advertising a node bound to another key, with no rotation
+/// statement, is refused, and the refusal is recorded (PARTICIPATION.md
+/// P11): with the command that accepts the key by hand, and its whole
+/// fingerprint, when the registry holds the key at `registered`;
+/// informational, with no command, when it holds it lower. A merely
+/// untrusted peer naming an unbound node, or a node identity that is not a
+/// node name, is refused without a record.
+#[test]
+fn a_new_key_for_a_bound_node_is_refused_and_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peers.json");
+    let (owner, squatter, stranger) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let mut registry = PeerRegistry::load(&path).unwrap();
+    for (key, trust) in [
+        (&owner, TrustLevel::Registered),
+        (&squatter, TrustLevel::Registered),
+        (&stranger, TrustLevel::Anonymous),
+    ] {
+        registry.upsert(PeerInfo::new(
+            key.verifying,
+            key.x25519_public,
+            trust,
+            PeerCapabilities::default(),
+        ));
+    }
+    registry.save().unwrap();
+    let book = HistoryNodeBook {
+        local_id: None,
+        history: Some(dir.path().to_path_buf()),
+        registry: Some(path.clone()),
+    };
+    let (owner_id, squatter_id) = (
+        PeerId::from_pubkey(&owner.verifying).to_string(),
+        PeerId::from_pubkey(&squatter.verifying).to_string(),
+    );
+    let conflicts = crate::p2p::rotation::conflicts_path(&path);
+    assert!(!book.bind("node-lab", &squatter_id, false));
+    assert!(
+        crate::p2p::rotation::read_conflicts(&conflicts)
+            .unwrap()
+            .is_empty(),
+        "an untrusted peer naming an unbound node is no key conflict"
+    );
+    assert!(book.bind("node-desk", &owner_id, true));
+    assert!(
+        !book.bind("node-desk", &squatter_id, true),
+        "a trusted squatter cannot take a bound node"
+    );
+    let recorded = crate::p2p::rotation::read_conflicts(&conflicts).unwrap();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].node, "node-desk");
+    assert_eq!(recorded[0].bound, owner_id);
+    assert_eq!(recorded[0].claimed, squatter_id);
+    let squatter_info = registry
+        .get(&PeerId::from_pubkey(&squatter.verifying))
+        .unwrap();
+    assert_eq!(
+        recorded[0].accept_command(),
+        Some(format!(
+            "blut p2p peers rotate {owner_id} {} --fingerprint {}",
+            squatter_info.pubkey_line(),
+            squatter_info.id.fingerprint()
+        ))
+    );
+    // An anonymous key: recorded, informational, no command naming it.
+    let stranger_id = PeerId::from_pubkey(&stranger.verifying).to_string();
+    assert!(!book.bind("node-desk", &stranger_id, true));
+    let recorded = crate::p2p::rotation::read_conflicts(&conflicts).unwrap();
+    let informational = recorded
+        .iter()
+        .find(|c| c.claimed == stranger_id)
+        .expect("the stranger's claim is recorded");
+    assert_eq!(informational.accept_command(), None);
+    assert!(informational.pubkey.is_none());
+    // A node identity that is not a node name: not bound, not recorded.
+    assert!(!book.bind("node-desk\u{1b}[2J", &owner_id, true));
+    assert!(!book.bind("node-desk\u{1b}[2J", &squatter_id, true));
+    assert!(
+        !crate::broker::history::read_node_bindings_in(dir.path())
+            .unwrap()
+            .keys()
+            .any(|node| node.contains('\u{1b}'))
+    );
+    assert_eq!(
+        crate::p2p::rotation::read_conflicts(&conflicts)
+            .unwrap()
+            .len(),
+        2
     );
 }
 

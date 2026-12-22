@@ -1,0 +1,751 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The compiler: graph validation, kernel selection and the global search over
+//! physical plans.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
+use super::contracts::{descriptor_layouts_compatible, port_contract_satisfies};
+use super::error::CompileError;
+use super::feedback::{align_feedback_layouts, feedback_physical_compatible, lower_feedback};
+use super::identity::{hash_graph, hash_plan};
+use super::lower::{PhysicalLowering, PhysicalSearchLimits, lower_physical_plan};
+use super::passes::{propagate_contracts, topological_order};
+use super::registry::KernelRegistry;
+use super::subgraph::{validate_subgraph_lowering, validate_subgraph_path};
+use crate::model::{
+    AuthorizedPlan, BufferPlan, CompiledNode, CompiledPlan, ExecutionRealm, Graph, GraphId,
+    KernelDescriptor, KernelId, NodeDescriptor, NodeId, NodeTypeRef, PlanId, PortDescriptor,
+    StateScope, Target,
+};
+
+pub struct Compiler<'a> {
+    registry: &'a KernelRegistry,
+    realm: ExecutionRealm,
+    max_peak_bytes: u64,
+    fuse: bool,
+    limits: CompileLimits,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompileLimits {
+    pub max_search_states: usize,
+    pub max_conversion_states: usize,
+    pub max_semantic_nodes: usize,
+    pub max_steps: usize,
+    pub max_buffers: usize,
+    pub max_subgraph_depth: usize,
+    pub max_subgraph_entries: usize,
+    pub max_feedback_edges: usize,
+    pub max_persistent_state_bytes: u64,
+}
+
+pub(super) type LoweredCandidate = (
+    u64,
+    usize,
+    Vec<KernelId>,
+    Vec<CompiledNode>,
+    Vec<BufferPlan>,
+);
+
+impl Default for CompileLimits {
+    fn default() -> Self {
+        Self {
+            max_search_states: 65_536,
+            max_conversion_states: 65_536,
+            max_semantic_nodes: 65_536,
+            max_steps: 65_536,
+            max_buffers: 262_144,
+            max_subgraph_depth: 16,
+            max_subgraph_entries: 65_536,
+            max_feedback_edges: 65_536,
+            max_persistent_state_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+impl<'a> Compiler<'a> {
+    pub const fn new(registry: &'a KernelRegistry, realm: ExecutionRealm) -> Self {
+        Self {
+            registry,
+            realm,
+            max_peak_bytes: u64::MAX,
+            fuse: true,
+            limits: CompileLimits {
+                max_search_states: 65_536,
+                max_conversion_states: 65_536,
+                max_semantic_nodes: 65_536,
+                max_steps: 65_536,
+                max_buffers: 262_144,
+                max_subgraph_depth: 16,
+                max_subgraph_entries: 65_536,
+                max_feedback_edges: 65_536,
+                max_persistent_state_bytes: 64 * 1024 * 1024,
+            },
+        }
+    }
+
+    pub const fn with_memory_limit(mut self, bytes: u64) -> Self {
+        self.max_peak_bytes = bytes;
+        self
+    }
+
+    pub const fn with_fusion(mut self, enabled: bool) -> Self {
+        self.fuse = enabled;
+        self
+    }
+
+    pub const fn with_limits(mut self, limits: CompileLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn compile(&self, graph: &Graph) -> Result<AuthorizedPlan, CompileError> {
+        if graph.version != 3 {
+            return Err(CompileError::UnsupportedGraphVersion(graph.version));
+        }
+        if graph.nodes.is_empty() {
+            return Err(CompileError::EmptyGraph);
+        }
+        if graph
+            .required_proofs
+            .iter()
+            .chain(&graph.policy)
+            .any(|name| name.is_empty())
+            || graph
+                .required_capabilities
+                .iter()
+                .any(|capability| capability.0.is_empty())
+        {
+            return Err(CompileError::InvalidGraphContract);
+        }
+        if graph.nodes.len() > self.limits.max_semantic_nodes {
+            return Err(CompileError::CompileLimitExceeded);
+        }
+
+        let mut normalized_graph = graph.clone();
+        let mut seen_nodes = BTreeSet::new();
+        for node in &normalized_graph.nodes {
+            if !seen_nodes.insert(node.id) {
+                return Err(CompileError::DuplicateNode(node.id));
+            }
+        }
+
+        let mut descriptors = BTreeMap::new();
+        let target = self.realm.target();
+        let required_caps: BTreeSet<_> = graph.required_capabilities.iter().collect();
+        for node in &normalized_graph.nodes {
+            let key = (node.descriptor.clone(), node.descriptor_version);
+            let descriptor = self
+                .registry
+                .descriptors
+                .get(&key)
+                .ok_or_else(|| CompileError::UnknownDescriptor(key.0.clone(), key.1))?;
+            if !descriptor.targets.contains(&target) {
+                return Err(CompileError::TargetUnsupported(node.id, target));
+            }
+            if descriptor.retry_limit > 0
+                && matches!(descriptor.effect, crate::model::Effect::AtMostOnce)
+            {
+                return Err(CompileError::UnsafeRetry(node.id));
+            }
+            if matches!(
+                descriptor.state.scope,
+                StateScope::Session | StateScope::Durable
+            ) && normalized_graph.session.is_none()
+            {
+                return Err(CompileError::InvalidState(node.id));
+            }
+            if let Some(lowering) = &descriptor.subgraph {
+                validate_subgraph_path(
+                    &self.registry.subgraphs,
+                    lowering.subgraph,
+                    self.limits.max_subgraph_depth,
+                    self.limits.max_subgraph_entries,
+                )?;
+                validate_subgraph_lowering(
+                    descriptor,
+                    lowering,
+                    &self.registry.subgraphs,
+                    &self.registry.descriptors,
+                )?;
+            }
+            for capability in &descriptor.capabilities {
+                if !required_caps.contains(capability) {
+                    return Err(CompileError::CapabilityMissing(capability.0.clone()));
+                }
+            }
+            descriptors.insert(node.id, descriptor);
+        }
+        for node in &mut normalized_graph.nodes {
+            node.config = descriptors[&node.id]
+                .config
+                .canonicalize(&node.config)
+                .map_err(|error| CompileError::InvalidConfig(node.id, error))?;
+        }
+        if normalized_graph.session.as_ref().is_some_and(|session| {
+            session.namespace.is_empty()
+                || session.max_concurrent_sessions == 0
+                || session.max_idle_millis == 0
+        }) {
+            return Err(CompileError::InvalidSession);
+        }
+        if !normalized_graph.feedback.is_empty() && normalized_graph.session.is_none() {
+            return Err(CompileError::InvalidSession);
+        }
+        let mut nodes = BTreeMap::new();
+        for node in &normalized_graph.nodes {
+            nodes.insert(node.id, node);
+        }
+        let supplied_caps: BTreeSet<_> = descriptors
+            .values()
+            .flat_map(|descriptor| descriptor.capabilities.iter())
+            .collect();
+        if let Some(extra) = required_caps.difference(&supplied_caps).next() {
+            return Err(CompileError::CapabilityUnsupported(extra.0.clone()));
+        }
+
+        let invocation_ports = self.verify_edges(&normalized_graph, &descriptors)?;
+        let order = topological_order(&normalized_graph)?;
+        let (proofs, policy, fidelity) =
+            propagate_contracts(&normalized_graph, &order, &descriptors)?;
+        let (mut compiled_nodes, buffers, peak_bytes) =
+            self.select_and_lower(&normalized_graph, &order, &nodes, &descriptors, target)?;
+        let (feedback, feedback_bytes) = lower_feedback(
+            &normalized_graph,
+            &mut compiled_nodes,
+            self.limits.max_feedback_edges,
+        )?;
+        let node_state_bytes = compiled_nodes
+            .iter()
+            .filter(|node| matches!(node.state.scope, StateScope::Session | StateScope::Durable))
+            .try_fold(0u64, |total, node| {
+                total
+                    .checked_add(node.state.max_bytes)
+                    .ok_or(CompileError::ResourceOverflow)
+            })?;
+        let persistent_state_bytes = node_state_bytes
+            .checked_add(feedback_bytes)
+            .ok_or(CompileError::ResourceOverflow)?;
+        if persistent_state_bytes > self.limits.max_persistent_state_bytes {
+            return Err(CompileError::ResourceOverflow);
+        }
+        let graph_id = GraphId(hash_graph(&normalized_graph, &descriptors));
+        let mut plan = CompiledPlan {
+            schema_version: 3,
+            graph_id,
+            plan_id: PlanId([0; 32]),
+            realm: self.realm,
+            order,
+            nodes: compiled_nodes,
+            buffers,
+            feedback,
+            invocation_ports,
+            propagated_proofs: proofs,
+            propagated_policy: policy,
+            resulting_fidelity: fidelity,
+            peak_bytes,
+            persistent_state_bytes,
+            session: normalized_graph.session.clone(),
+        };
+        plan.plan_id = PlanId(hash_plan(&plan));
+        Ok(AuthorizedPlan::new(plan))
+    }
+
+    fn verify_edges(
+        &self,
+        graph: &Graph,
+        descriptors: &BTreeMap<NodeId, &NodeDescriptor>,
+    ) -> Result<Vec<crate::model::PortRef>, CompileError> {
+        let mut bound = BTreeSet::new();
+        for edge in &graph.edges {
+            let from = descriptors
+                .get(&edge.from.node)
+                .ok_or_else(|| CompileError::UnknownPort(edge.from.node, edge.from.port.clone()))?;
+            let to = descriptors
+                .get(&edge.to.node)
+                .ok_or_else(|| CompileError::UnknownPort(edge.to.node, edge.to.port.clone()))?;
+            let output = find_port(&from.outputs, edge.from.node, &edge.from.port)?;
+            let input = find_port(&to.inputs, edge.to.node, &edge.to.port)?;
+            if output.max_bytes == 0 {
+                return Err(CompileError::InvalidPortSize(
+                    edge.from.node,
+                    edge.from.port.clone(),
+                ));
+            }
+            if output.semantic_type != input.semantic_type {
+                return Err(CompileError::TypeMismatch(
+                    output.semantic_type.clone(),
+                    input.semantic_type.clone(),
+                ));
+            }
+            if !port_contract_satisfies(output, input) {
+                return Err(CompileError::PortContractMismatch(
+                    edge.from.node,
+                    edge.from.port.clone(),
+                    edge.to.node,
+                    edge.to.port.clone(),
+                ));
+            }
+            if !bound.insert(edge.to.clone()) {
+                return Err(CompileError::DuplicateInput(
+                    edge.to.node,
+                    edge.to.port.clone(),
+                ));
+            }
+        }
+        for feedback in &graph.feedback {
+            let from = descriptors.get(&feedback.from.node).ok_or_else(|| {
+                CompileError::UnknownPort(feedback.from.node, feedback.from.port.clone())
+            })?;
+            let to = descriptors.get(&feedback.to.node).ok_or_else(|| {
+                CompileError::UnknownPort(feedback.to.node, feedback.to.port.clone())
+            })?;
+            let output = find_port(&from.outputs, feedback.from.node, &feedback.from.port)?;
+            let input = find_port(&to.inputs, feedback.to.node, &feedback.to.port)?;
+            if feedback.delay.invocations == 0
+                || (matches!(&feedback.delay.initial, crate::DelayInitial::Absent)
+                    && !input.optional)
+                || !port_contract_satisfies(output, input)
+                || output.max_bytes > input.max_bytes
+                || !bound.insert(feedback.to.clone())
+            {
+                return Err(CompileError::InvalidFeedback(
+                    feedback.to.node,
+                    feedback.to.port.clone(),
+                ));
+            }
+        }
+        let mut invocation_ports = graph.invocation_inputs.clone();
+        invocation_ports.sort_unstable();
+        for pair in invocation_ports.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(CompileError::DuplicateInvocation(
+                    pair[0].node,
+                    pair[0].port.clone(),
+                ));
+            }
+        }
+        for invocation in &invocation_ports {
+            let descriptor = descriptors.get(&invocation.node).ok_or_else(|| {
+                CompileError::UnknownPort(invocation.node, invocation.port.clone())
+            })?;
+            find_port(&descriptor.inputs, invocation.node, &invocation.port)?;
+            if bound.contains(invocation) {
+                return Err(CompileError::DuplicateInput(
+                    invocation.node,
+                    invocation.port.clone(),
+                ));
+            }
+        }
+        let invocation_set: BTreeSet<_> = invocation_ports.iter().cloned().collect();
+        for (node_id, descriptor) in descriptors {
+            for input in descriptor.inputs.iter().filter(|port| !port.optional) {
+                let port_ref = crate::model::PortRef {
+                    node: *node_id,
+                    port: input.name.clone(),
+                };
+                if !bound.contains(&port_ref) && !invocation_set.contains(&port_ref) {
+                    return Err(CompileError::MissingInput(*node_id, input.name.clone()));
+                }
+            }
+        }
+        Ok(invocation_ports)
+    }
+
+    fn kernel_candidates(
+        &self,
+        order: &[NodeId],
+        nodes: &BTreeMap<NodeId, &crate::model::NodeInstance>,
+        target: Target,
+    ) -> Result<BTreeMap<NodeId, Vec<&KernelDescriptor>>, CompileError> {
+        let mut candidates = BTreeMap::new();
+        for node_id in order {
+            let node = nodes[node_id];
+            let mut node_candidates: Vec<_> = self
+                .registry
+                .kernels
+                .values()
+                .filter(|kernel| {
+                    kernel.implements.as_slice()
+                        == [NodeTypeRef {
+                            type_name: node.descriptor.clone(),
+                            version: node.descriptor_version,
+                        }]
+                        && kernel.target == target
+                        && kernel.determinism
+                            <= self.registry.descriptors
+                                [&(node.descriptor.clone(), node.descriptor_version)]
+                                .determinism
+                        && descriptor_layouts_compatible(
+                            self.registry
+                                .descriptors
+                                .get(&(node.descriptor.clone(), node.descriptor_version))
+                                .expect("descriptor was verified"),
+                            kernel,
+                        )
+                })
+                .collect();
+            node_candidates.sort_by_key(|kernel| {
+                (
+                    kernel.resources.peak_bytes,
+                    kernel.resources.scratch_bytes,
+                    kernel.implementation_id,
+                    kernel.id,
+                )
+            });
+            if node_candidates.is_empty() {
+                return Err(CompileError::KernelUnavailable(*node_id, target));
+            }
+            candidates.insert(*node_id, node_candidates);
+        }
+        Ok(candidates)
+    }
+
+    fn select_and_lower(
+        &self,
+        graph: &Graph,
+        order: &[NodeId],
+        instances: &BTreeMap<NodeId, &crate::model::NodeInstance>,
+        descriptors: &BTreeMap<NodeId, &NodeDescriptor>,
+        target: Target,
+    ) -> Result<(Vec<CompiledNode>, Vec<BufferPlan>, u64), CompileError> {
+        let candidates = self.kernel_candidates(order, instances, target)?;
+        let assignment_count = order.iter().try_fold(1usize, |count, node| {
+            let count = count
+                .checked_mul(candidates[node].len())
+                .ok_or(CompileError::SearchLimitExceeded)?;
+            if count > self.limits.max_search_states {
+                return Err(CompileError::SearchLimitExceeded);
+            }
+            Ok(count)
+        })?;
+        let region_limit = self
+            .limits
+            .max_search_states
+            .checked_div(assignment_count)
+            .filter(|limit| *limit > 0)
+            .ok_or(CompileError::SearchLimitExceeded)?;
+
+        let mut best: Option<LoweredCandidate> = None;
+        let mut saw_layout_failure = false;
+        let mut saw_feedback_failure = false;
+        let mut saw_resource_failure = false;
+        for ordinal in 0..assignment_count {
+            let mut remainder = ordinal;
+            let mut selected = alloc::vec![0usize; order.len()];
+            for (index, node) in order.iter().enumerate().rev() {
+                selected[index] = remainder % candidates[node].len();
+                remainder /= candidates[node].len();
+            }
+            let assignment: BTreeMap<_, _> = order
+                .iter()
+                .enumerate()
+                .map(|(index, node)| (*node, candidates[node][selected[index]]))
+                .collect();
+            match lower_physical_plan(
+                PhysicalLowering {
+                    graph,
+                    order,
+                    descriptors,
+                    kernels: &assignment,
+                    registry: self.registry,
+                    target,
+                },
+                self.fuse,
+                PhysicalSearchLimits {
+                    region_candidates: region_limit,
+                    conversion_states: self.limits.max_conversion_states,
+                    max_peak_bytes: self.max_peak_bytes,
+                    max_steps: self.limits.max_steps,
+                    max_buffers: self.limits.max_buffers,
+                },
+            ) {
+                Ok((mut nodes, buffers, peak))
+                    if peak <= self.max_peak_bytes
+                        && nodes.len() <= self.limits.max_steps
+                        && buffers.len() <= self.limits.max_buffers =>
+                {
+                    if !align_feedback_layouts(graph, descriptors, self.registry, &mut nodes)? {
+                        saw_feedback_failure = true;
+                        continue;
+                    }
+                    if !feedback_physical_compatible(graph, &nodes)? {
+                        saw_feedback_failure = true;
+                        continue;
+                    }
+                    let implementation_order = nodes.iter().map(|node| node.kernel).collect();
+                    let score = (peak, nodes.len(), implementation_order);
+                    if best
+                        .as_ref()
+                        .is_none_or(|current| score < (current.0, current.1, current.2.clone()))
+                    {
+                        best = Some((score.0, score.1, score.2, nodes, buffers));
+                    }
+                }
+                Ok((nodes, buffers, _))
+                    if nodes.len() > self.limits.max_steps
+                        || buffers.len() > self.limits.max_buffers =>
+                {
+                    return Err(CompileError::CompileLimitExceeded);
+                }
+                Ok(_) | Err(CompileError::ResourceOverflow) => saw_resource_failure = true,
+                Err(CompileError::LayoutUnavailable(..)) => saw_layout_failure = true,
+                Err(error) => return Err(error),
+            }
+        }
+        match best {
+            Some((peak, _, _, nodes, buffers)) => Ok((nodes, buffers, peak)),
+            None if saw_feedback_failure => {
+                let feedback = graph.feedback.first().expect("failure requires feedback");
+                Err(CompileError::InvalidFeedback(
+                    feedback.to.node,
+                    feedback.to.port.clone(),
+                ))
+            }
+            None if saw_resource_failure => Err(CompileError::ResourceOverflow),
+            None if saw_layout_failure => Err(CompileError::LayoutUnavailable(
+                *order.first().expect("non-empty graph"),
+                "physical-lowering".to_string(),
+            )),
+            None => Err(CompileError::KernelUnavailable(
+                *order.first().expect("non-empty graph"),
+                target,
+            )),
+        }
+    }
+}
+
+fn find_port<'a>(
+    ports: &'a [PortDescriptor],
+    node: NodeId,
+    name: &str,
+) -> Result<&'a PortDescriptor, CompileError> {
+    ports
+        .iter()
+        .find(|port| port.name == name)
+        .ok_or_else(|| CompileError::UnknownPort(node, name.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::collections::BTreeMap;
+    use alloc::string::{String, ToString};
+    use alloc::vec;
+
+    use super::{CompileLimits, Compiler};
+    use crate::compile::CompileError;
+    use crate::compile::test_support::{NoTransactions, SemanticKernels, fixture};
+    use crate::model::{
+        Capability, Determinism, ExecutionRealm, ImplementationId, KernelDescriptor, KernelId,
+        Layout, NodeId, NodeTypeRef, PortDescriptor, PortRef, ResourceEnvelope, Target,
+    };
+
+    #[test]
+    fn semantic_graph_rejects_empty_proof_and_policy_names() {
+        let (registry, mut graph) = fixture(false);
+        graph.required_proofs.push(String::new());
+        assert_eq!(
+            Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
+            Err(CompileError::InvalidGraphContract)
+        );
+
+        graph.required_proofs.clear();
+        graph.policy.push(String::new());
+        assert_eq!(
+            Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
+            Err(CompileError::InvalidGraphContract)
+        );
+
+        graph.policy.clear();
+        graph.required_capabilities.push(Capability(String::new()));
+        assert_eq!(
+            Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
+            Err(CompileError::InvalidGraphContract)
+        );
+    }
+
+    #[test]
+    fn instance_configuration_reaches_the_selected_physical_step() {
+        let (registry, mut graph) = fixture(false);
+        graph.nodes[1].config.insert(
+            "gain".to_string(),
+            crate::ConfigValue::Text("2".to_string()),
+        );
+        let plan = Compiler::new(&registry, ExecutionRealm::HostStream)
+            .compile(&graph)
+            .unwrap();
+        assert_eq!(plan.nodes[0].semantic_nodes, vec![NodeId(0), NodeId(1)]);
+        assert_eq!(
+            plan.nodes[0].semantic_configs[1]["gain"],
+            crate::ConfigValue::Text("2".into())
+        );
+    }
+
+    #[test]
+    fn weaker_kernel_determinism_cannot_satisfy_a_bit_exact_node() {
+        let (mut registry, graph) = fixture(false);
+        registry.kernels.get_mut(&KernelId(0)).unwrap().determinism =
+            Determinism::NumericallyEquivalent;
+        assert_eq!(
+            Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
+            Err(CompileError::KernelUnavailable(NodeId(0), Target::Host))
+        );
+    }
+
+    #[test]
+    fn invocation_values_bind_only_declared_typed_ports() {
+        let (mut registry, mut graph) = fixture(false);
+        registry
+            .descriptors
+            .get_mut(&("source".to_string(), 1))
+            .unwrap()
+            .inputs = vec![PortDescriptor {
+            name: "seed".to_string(),
+            semantic_type: "sample.block".to_string(),
+            optional: false,
+            layouts: vec![Layout::Canonical],
+            max_bytes: 64,
+            ..PortDescriptor::opaque("seed", "sample.block", 64)
+        }];
+        let seed = PortRef {
+            node: NodeId(0),
+            port: "seed".to_string(),
+        };
+        graph.invocation_inputs = vec![seed.clone()];
+        let plan = Compiler::new(&registry, ExecutionRealm::HostStream)
+            .compile(&graph)
+            .unwrap();
+        assert_eq!(plan.invocation_ports, vec![seed.clone()]);
+        assert_eq!(plan.nodes[0].input_ports, vec!["seed"]);
+        assert_eq!(
+            plan.nodes[0].input_bindings,
+            vec![crate::InputBinding::Invocation(0)]
+        );
+
+        let mut kernels = SemanticKernels;
+        let mut transactions = NoTransactions;
+        let mut values = BTreeMap::new();
+        values.insert(seed, 5);
+        let result = crate::PlanExecutor::new(&mut kernels, &mut transactions)
+            .execute(&plan, [4; 32], values)
+            .unwrap();
+        assert_eq!(result.terminal_values[&NodeId(2)], vec![27]);
+    }
+
+    #[test]
+    fn hard_step_limit_is_applied_during_global_plan_search() {
+        let (mut registry, graph) = fixture(false);
+        registry.kernels.get_mut(&KernelId(100)).unwrap().resources =
+            ResourceEnvelope::bounded(1024, 0, 1);
+        let plan = Compiler::new(&registry, ExecutionRealm::HostStream)
+            .with_limits(CompileLimits {
+                max_steps: 2,
+                ..CompileLimits::default()
+            })
+            .compile(&graph)
+            .unwrap();
+        assert_eq!(plan.nodes.len(), 2);
+        assert_eq!(plan.nodes[0].kernel, KernelId(100));
+    }
+
+    #[test]
+    fn connected_zero_sized_output_is_rejected() {
+        let (mut registry, graph) = fixture(false);
+        registry
+            .descriptors
+            .get_mut(&("source".to_string(), 1))
+            .unwrap()
+            .outputs[0]
+            .max_bytes = 0;
+        assert!(matches!(
+            Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
+            Err(CompileError::InvalidPortSize(NodeId(0), _))
+        ));
+    }
+
+    #[test]
+    fn physical_search_chooses_a_feasible_non_greedy_kernel_assignment() {
+        let (mut registry, graph) = fixture(false);
+        let source_descriptor = registry
+            .descriptors
+            .get_mut(&("source".to_string(), 1))
+            .unwrap();
+        source_descriptor.outputs[0].layouts = vec![Layout::Canonical, Layout::TimeMajor];
+        let process_descriptor = registry
+            .descriptors
+            .get_mut(&("process".to_string(), 1))
+            .unwrap();
+        process_descriptor.inputs[0].layouts = vec![Layout::Canonical, Layout::TimeMajor];
+        registry
+            .kernels
+            .get_mut(&KernelId(0))
+            .unwrap()
+            .output_layouts = vec![Layout::Canonical];
+        registry
+            .kernels
+            .get_mut(&KernelId(3))
+            .unwrap()
+            .input_layouts = vec![Layout::TimeMajor];
+        registry
+            .register_kernel(KernelDescriptor {
+                id: KernelId(200),
+                implements: vec![NodeTypeRef {
+                    type_name: "source".to_string(),
+                    version: 1,
+                }],
+                implementation_id: ImplementationId([200; 32]),
+                conversion: None,
+                target: Target::Host,
+                input_layouts: vec![Layout::Canonical],
+                output_layouts: vec![Layout::TimeMajor],
+                resources: ResourceEnvelope::bounded(65, 0, 1),
+                determinism: Determinism::BitExact,
+                lowering: "feasible-source".to_string(),
+            })
+            .unwrap();
+
+        let plan = Compiler::new(&registry, ExecutionRealm::HostStream)
+            .with_fusion(false)
+            .compile(&graph)
+            .unwrap();
+        assert_eq!(plan.nodes[0].kernel, KernelId(200));
+        assert_eq!(plan.buffers[0].layout, Layout::TimeMajor);
+    }
+
+    #[test]
+    fn physical_search_limit_fails_closed() {
+        let (registry, graph) = fixture(false);
+        assert_eq!(
+            Compiler::new(&registry, ExecutionRealm::HostStream)
+                .with_limits(CompileLimits {
+                    max_search_states: 1,
+                    ..CompileLimits::default()
+                })
+                .compile(&graph),
+            Err(CompileError::SearchLimitExceeded)
+        );
+    }
+
+    #[test]
+    fn per_port_domain_contract_mismatch_fails_before_kernel_selection() {
+        let (mut registry, graph) = fixture(false);
+        registry
+            .descriptors
+            .get_mut(&("process".into(), 1))
+            .unwrap()
+            .inputs[0]
+            .domain
+            .root = crate::DomainToken::new("recording");
+        assert!(matches!(
+            Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
+            Err(CompileError::PortContractMismatch(
+                NodeId(0),
+                _,
+                NodeId(1),
+                _
+            ))
+        ));
+    }
+}

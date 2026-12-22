@@ -11,6 +11,9 @@ depend on this crate.
 ## [Unreleased]
 
 ### Breaking
+- **`StageEvent::StageAdmitted` and `StageEvent::StagePlaced` gain a
+  `profile` field** (the participation profile, PT-EST). Code that builds
+  them names it, usually `profile: None`. Status lines without it still parse.
 - **`LineageDb::graph_upstream` and `LineageDb::model_card` take a
   `Visibility` in place of `exclude_restricted: bool`.** `Visibility::All` is
   the old `false`. `Visibility::Export` is the old `true` and carries the check
@@ -20,8 +23,104 @@ depend on this crate.
 - **`catalog::project` takes a `Visibility` and `catalog::build_index` a
   `cloud_surfaced` flag.** `Visibility::All` and `false` are the old
   behaviour.
+- **`rbac::Action` gains `PlanEdit`** (the 0.5 GUI's editor writes, see
+  Added). `Action` is not `#[non_exhaustive]`, so an exhaustive `match` on it
+  needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
 
 ### Added
+- **Seeded stages: `Determinism::Seeded`, `CompiledPlan::with_seed` and
+  `StageContext::seed`.** A stage that declares `Seeded` (with
+  `DETERMINISTIC = true`) is handed the seed its run is bound to, and the
+  executor appends that seed to the stage's cache key after the partition: two
+  seeds are two cache entries, the same seed hits, and the plan's other nodes
+  keep their keys. A plan never bound keys its seeded nodes exactly as before.
+  A seeded node with a bound seed never leaves the launching machine, because
+  the SSH, p2p and cloud wires do not carry the seed: under `launch = "auto"`
+  or an unpinned p2p dispatch it runs here, and under `launch = "ssh:..."`,
+  `launch = "p2p"` or `--launcher cloud`, which promise another machine, the
+  node fails rather than run anywhere without its seed.
+  `blut_types::semantics::Determinism` was already `#[non_exhaustive]`, so the
+  new variant is not a breaking change; `Determinism::is_reproducible` and
+  `is_seeded` come with it.
+- **Semantic graphs run on the executor (`crates/blut-semantic`).**
+  `blut_semantic::projection` is the one total mapping from graph-core's
+  determinism, effect and partiality onto `blut_types::semantics`
+  (`Transactional` stays refused, `ExplicitGaps` becomes `Partial`, `Seeded`
+  stays seeded); the adapter now requires each step's stage to declare exactly
+  that projection, and a `DETERMINISTIC` that agrees with it, in place of its
+  old one-way determinism check and its blanket refusal of non-pure effects
+  and explicit gaps. `compile_durable_plan` is
+  what a cookbook recipe's `compile_fn` calls, and `blut recipe run` runs the
+  result; `crates/blut-semantic/tests/launch.rs` launches a CPU-only toy graph
+  that way.
+- **Run history keyed by participation profile** (PT-EST,
+  docs/PARTICIPATION.md P8). Each sample records the profile in force on its
+  node when it was admitted: the ledger names it on `stage_admitted`, and a
+  mesh placement on `stage_placed` from the peer's advert. A node's estimate
+  under a profile uses its runs under that profile. With too few, it falls
+  back to its runs under `unknown` (history from before profiles), then its
+  runs under every profile, then every node's (bases `unknown_profile` and
+  `any_profile` are new). `blut queue estimate --node local` estimates under
+  the profile in force, and the new `--profile NAME` names another. Placement
+  (`--place`, the mesh, `launch = "auto"`) estimates each node under its
+  current profile. A profile another machine names (an SSH host's
+  `stage_admitted`, a peer's advert) is kept only when it is a profile name of
+  at most 64 bytes. The first ingest after the upgrade writes
+  `"profile": "unknown"` into every older line of `durations.jsonl`, once. The
+  profile name `unknown` is reserved.
+- **The 0.5 GUI: design and seams ([docs/GUI.md](docs/GUI.md)).** `blut-web
+  --workspace DIR` turns on the plan editor's routes behind their own guard:
+  loopback by default, a per-launch token (written to a 0600 file, printed
+  only to a terminal), Host, Origin and fetch-metadata checks against DNS
+  rebinding and CSRF, and files confined to the workspace. Each route answers
+  501 until its package (gui-editor, gui-run, gui-comfy) lands.
+  `rbac::Action::PlanEdit` (operator) audits an editor write as `plan_edit`.
+- **ComfyUI in the GUI (package gui-comfy, docs/GUI.md §5).** `POST
+  /api/comfy/import` and `blut-web comfy import` turn a ComfyUI workflow into
+  a one-node plan whose stage is `comfy.prompt`. The workflow can be in the API
+  format or the UI format (version 0.4 or 1). Widget values are named from the
+  workflow or from a saved `/object_info` (`blut-web comfy object-info`).
+  Reroutes and primitives are resolved, notes are dropped, and a muted node is
+  dropped with a warning. A bypassed node, a subgraph, a group node and an
+  unnamed widget are refused, naming the node. `POST /api/comfy/export` and
+  `blut-web comfy export` give the prompt back, or refuse with one diagnostic
+  for each extra node, edge, gate and set knob. `blut-web comfy run` is the
+  program of the new `comfy` manifest cookbook. It submits the prompt to a
+  ComfyUI server over plain HTTP, polls its history and fetches each output
+  file, accepting only plain file names. It writes `comfy-result.json` with
+  every file's SHA-256. On a timeout (exit 1, saying it timed out) or SIGTERM
+  (exit 130) it deletes the prompt from the queue, or interrupts it by id if
+  it is running. Its exit codes are those of BLUT's one table.
+- **Key rotation detected automatically (PARTICIPATION.md P11).** `blut p2p
+  keys rotate` replaces the mesh key and signs a statement, with the old key
+  and countersigned by the new one, that hands the node identity on; the
+  chain is kept beside the key file. A restarted `p2p node` presents it to
+  every peer it connects to (`MeshFrame::KeyRotation`). A peer that knew an
+  old key in the chain gives the new key its trust, reputation and node
+  bindings, and retires the old key (`PeerRegistry::retired`): a retired key
+  is never registered again, its later statements are refused, and no
+  statement rewrites its retirement (a chain through a key retired by
+  another rotation is refused, and `PeerRegistry::retire` will not replace a
+  record that names another successor). A forged, replayed or forked
+  statement, a squatter's chain, or a new key advertising a known node with
+  no statement is refused and recorded (`key_conflicts.json`, one record per
+  node and key, at most 64). `blut cluster status` and `blut doctor`
+  (`p2p.rotation`) list each refusal; only for a key this machine's registry
+  holds at `registered` or more, whose statement named a key known here, do
+  they offer the command that accepts it by hand, the new `blut p2p peers
+  rotate <old> <new> --fingerprint <64 hex>`, and say to confirm that
+  fingerprint on the machine itself; every other refusal is informational.
+  `peers rotate` refuses a fingerprint that is not the new key's whole one.
+  `blut p2p keys show`, `generate` and `rotate` print the key's fingerprint
+  (`fingerprint` in `--json`). `p2p::rotation::check_key` (and
+  `MeshNode::check_node_key`) is the one check for a node identity seen with
+  a key.
+- **`p2p::peer_text`: the one module for text a peer supplies.**
+  `valid_node_name` (1 to 64 of `A-Z a-z 0-9 - _ .`), `check_free_text`
+  (bounded, no control or text-direction character) and `escape` (the display
+  form, `\u{..}` for each such character). A rotation statement's node
+  identity must be a node name (`KeyRotation::verify`), and so must a node
+  bound from a worker's placement.
 - **Gossip of adverts: `blut cluster status` lists the nodes the seed is not
   connected to** (PARTICIPATION.md P9, 0.5). A `p2p node` with gossip
   running signs its advert with its mesh key, with a generation and an
@@ -43,12 +142,90 @@ depend on this crate.
   `MeshNode::gossiped_adverts`, `cluster::merge_gossiped`.
 
 ### Fixed
+- **A sub-plan a seeded run spawns is bound to the run's seed.**
+  `CompiledPlan::with_seed` bound the plan's nodes and map templates only, so
+  a seeded stage in a sub-plan a control policy spawned at run time (HPO, PBT,
+  TPE) ran with `StageContext::seed = None` and was keyed with no seed: every
+  seed shared its cache entry. The plan now keeps the seed it was bound to,
+  and the executor binds a spawned sub-plan's unbound seeded nodes to it; a
+  sub-plan the policy bound to a seed of its own keeps that seed. The run's
+  seed is part of `execution_fingerprint` even when none of its own nodes is
+  seeded.
+- **One seed's downstream entries no longer serve another when a seeded stage
+  declares `DETERMINISTIC = false`.** The executor keys a nondeterministic
+  node's downstream on a fingerprint that held no seed, and only debug builds
+  assert that a stage's `SEMANTICS` and `DETERMINISTIC` agree, so in a release
+  build two seeds ran such a stage twice but shared everything after it. The
+  fingerprint now holds the node's bound seed (no change for a node with
+  none), and the semantic adapter refuses a step whose stage's `DETERMINISTIC`
+  disagrees with its projected determinism (`DurablePlanError::Determinism`),
+  in every build.
 - **`blut lineage trace <prefix>` no longer reveals restricted artifacts.** It
   counted every match in "N artifacts match", picked the newest even when it
   was restricted, and refused with the full hash. It now resolves as `lineage
   graph` and `card` do: only exportable matches are counted or chosen, and a
   prefix that matches only withheld artifacts reads as unknown, echoing the
   prefix as typed.
+- **Participation caps are lifted whatever state directory set them, and a
+  lift restores the owner's own limits.** The presence tick compared only
+  with `participation.json` in its own state directory, so caps applied from
+  another one (the 2026-12-20 bake-off's `present` runs) stayed on
+  `ci.slice` through the `away` runs; and a lift wrote `MemoryHigh=infinity`
+  (or an empty `CPUWeight=`) with `set-property --runtime`, which overrides
+  the owner's own limits, such as `MemoryHigh=40G` in `ci.slice`'s unit
+  file. Each cap is now BLUT's own runtime drop-in,
+  `<slice>.d/40-blut-participation-<Property>.conf` in
+  `$XDG_RUNTIME_DIR/systemd/user.control`, put in force by one
+  `systemctl --user daemon-reload`; each tick reconciles the slice's drop-ins
+  and `systemctl show` with the profile in force, and a lift removes the
+  drop-in. The owner's `set-property` drop-ins (`50-<Property>.conf`) are
+  never touched (BLUT 0.4's aside, below): they beat BLUT's cap and are
+  reported (`foreign`). The bake-off's `run.sh` lifts BLUT's caps before and
+  after each arm and refuses a run while the run's slices carry
+  `set-property` caps.
+- **A failed or missed reload can no longer put a `MemoryMax` below usage in
+  force.** Whether a `ram` cap was lowered was judged against BLUT's
+  `MemoryMax` drop-in on disk, which a failed `daemon-reload` (or a tick
+  killed between its write and its reload) leaves unloaded; the next tick
+  saw the cap as already set, skipped the `MemoryCurrent` check and reloaded
+  it into force under the slice's usage, OOM-killing work there. It is now
+  judged against the `MemoryMax` the slice shows; above the cap `MemoryMax`
+  waits (`pending_memory_max`, freezing batch work), and an unloaded
+  `MemoryMax` drop-in the slice does not fit under is lifted before the
+  reload.
+- **Two BLUTs capping one slice no longer take turns rewriting it.** Each
+  participation drop-in now names the admission state directory that wrote
+  it, and `participation.json` holds a lease (`lease_until_unix_ms`, three
+  ticks, at least 30 s) that each tick renews. A tick leaves alone the
+  drop-ins of another BLUT that still ticks, reports them (`others`) and, on
+  the slice it would cap, applies nothing and reports the conflict, where
+  both used to rewrite the slice and reload the user manager on every tick.
+  The bake-off's `run.sh` lifts caps only on the run's own slices, never
+  those another ticking blut holds, and refuses a run (exit 3) while
+  `blut-presence.timer` or `.service` is active or another ticking blut
+  holds caps on the run's slices.
+- **Every drop-in that beats a participation cap is reported, whatever its
+  directory.** `foreign` looked only for `50-<Property>.conf` in the runtime
+  control directory, and missed `systemctl --user set-property` without
+  `--runtime` (`$XDG_CONFIG_HOME/systemd/user.control`) and the owner's
+  `override.conf`. It now lists every drop-in the manager loaded for the
+  slice (`DropInPaths`) that sorts after BLUT's and sets a capped property.
+  The bake-off's `run.sh` refuses such a drop-in in either control
+  directory.
+- **Caps BLUT 0.4.0-alpha.1 left are lifted on upgrade.** 0.4 capped with
+  `systemctl --user set-property --runtime` and lifted with
+  `MemoryHigh=infinity` or an empty `CPUQuota=`; those `50-<Property>.conf`
+  files beat the new drop-ins, so after an upgrade the slice stayed uncapped
+  (or capped, with `[presence]` off) and the owner's own limits stayed
+  overridden until reboot. The first tick of a state directory whose
+  `participation.json` is 0.4's now removes, on the slice it names, each such
+  file that assigns 0.4's recorded cap or its reset value, and reloads.
+  docs/HOST_SCHEDULING.md (Upgrading from 0.4) says how to remove the ones
+  0.4 forgot.
+- **`blut queue tick --json` keeps `participation.set`.** It had been
+  renamed to `changes` under the same `blut.queue-tick/v1`. `set` is back,
+  holding the drop-ins written (`<slice> <Property>=<value>`), beside
+  `changes`, which adds the lifts and the reload.
 - **Security: lineage export (`graph_upstream`/`model_card` with
   `exclude_restricted`) now fails closed for runs whose tenant cannot be
   parsed and drops restricted dataset sources that have no producing run.**
@@ -112,6 +289,80 @@ depend on this crate.
 - **Lockfiles no longer pin the yanked serde 1.0.229.** serde, serde_core and
   serde_derive move to 1.0.230 in the root `Cargo.lock` and in the lockfile of
   every sidecar workspace and `fuzz/`; nothing else changes.
+- **Two saves of one file version no longer both succeed (blut-web GUI).**
+  `gui::workspace::Workspace::write` checked the version it was given and
+  then renamed over the file, with nothing holding the two together, so
+  concurrent saves naming one version (two editor tabs, or two servers on one
+  workspace) all answered "written" and every save but the last was lost, and
+  two creates of one new file overwrote each other. The check and the rename
+  now run under a per-workspace lock and an advisory lock of the target's
+  directory, and a new file is linked into place, which never replaces a file
+  that appeared meanwhile: of concurrent writes of one version, one is
+  written and the others are stale (409).
+- **The published-API gate records the `catalog::project` and
+  `catalog::build_index` breaks.** Both gained a parameter (see Breaking), but
+  `scripts/semver_exemptions.tsv` listed only `Action::PlanEdit`, so the slow
+  tier's `semver-compat` job would have failed the next release on
+  `function_parameter_count_changed`. `tools/test_semver_exempt.py` now feeds
+  `scripts/semver_exempt.py` the Unreleased breaks in cargo-semver-checks'
+  output format, in the fast tier.
+- **`blut-web comfy` exits by BLUT's one exit-code table**
+  (docs/CLI_STANDARD.md §5). It had codes of its own: 3 for a refused prompt
+  (3 is "not ready" in the table), and 4 for an unreachable server and 124 for
+  a timeout, neither of them in the table. A refused prompt now exits 2, an
+  unreachable server 75 (try again later) and a timeout 1. The table is public
+  as `blut::cli::EXIT_*` and `blut::cli::EXIT_TABLE`, and the sidecar takes
+  its codes from there.
+- **Tests now hold the export boundary where the commands choose it.**
+  `blut lineage trace`, `graph` and `card` with a hash prefix and
+  `blut dataset catalog search --cloud` run against an index holding
+  restricted artifacts (a command that chose `Visibility::All`, or a local
+  catalog, passed every test before); the cloud catalog is tested with a
+  judgement that fails and with every producer exportable; and `blut exp card`
+  is tested with no lineage index at all.
+
+### Security
+- **The plan editor accepts its loopback host names only from this machine
+  (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
+  --allow-remote-gui`), a client on another machine could send
+  `Host: localhost:PORT` over plain HTTP and pass the Host, Origin and
+  fetch-metadata checks, so its token, sent in clear text, was all that was
+  checked. The guard now reads the connection's peer address, which
+  `blut_web::serve` records, and refuses a loopback name from any other
+  peer. docs/GUI.md no longer says the Host check refuses all plain HTTP: a
+  client that is not a browser can still send the public name to a bind that
+  is not loopback, so blut-web warns at start-up in that case. A loopback
+  bind behind a TLS proxy on the same machine refuses plain HTTP outright.
+- **Participation caps another BLUT left are lifted whatever this BLUT
+  configures.** A tick lifted leftover caps only when its own config capped
+  the same slice: with `[presence]` off, `blut queue tick` returned at once
+  ("presence is off") unless its own state directory had a record, and with
+  no capping profile, or caps on another slice, the leftovers were never
+  read. Caps a killed scratch BLUT left (a bake-off arm that died before its
+  exit trap) therefore stayed on `ci.slice`, `MemoryMax=6G` and a CPU quota
+  included, until reboot, throttling and OOM-killing the owner's CI there,
+  and `blut host show` showed nothing. Each tick now scans the runtime
+  control directory and lifts, on every slice, the drop-ins of BLUT's that
+  no other ticking BLUT holds; `blut queue tick` runs for them while
+  `[presence]` is off; and `blut host show` lists every BLUT drop-in this
+  state directory does not hold (`others`).
+- **`blut dataset catalog search --cloud` no longer lists an entry whose
+  bytes a lineage export withholds.** It left out an entry only when that
+  record's own metadata was restricted, and listed the name, hash and schema
+  of bytes pinned into a restricted tenant (how `dataset ingest`ed data
+  becomes clinical), held by another, restricted record, or produced by a
+  restricted run, all of which `blut lineage graph` withholds. Such an entry
+  is now `clinical` in a cloud view and left out, with no producing stage or
+  consumers; a registry or index that cannot judge the bytes withholds them.
+- **A peer can no longer write to the terminal or forge log lines through
+  `blut cluster status` or the p2p handshake.** `cluster status` printed a
+  node's advertised node name, host, profile and error message as sent, so
+  an ANSI escape or a newline in them reached the terminal; it now shows
+  each control or text-direction character as `\u{..}`
+  (`p2p::peer_text::escape`), as do `blut doctor`, `blut p2p peers list` and
+  the mesh node's key-rotation and node-binding logs. A handshake whose GPU
+  model is longer than 256 bytes or holds such a character is refused, so
+  it never reaches the peer registry.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 

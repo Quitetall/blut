@@ -443,8 +443,11 @@ pub(crate) fn tick(
     if !enabled
         && !dir.join(pause::PAUSE_DIR).is_dir()
         && !dir.join(super::presence_caps::CAPS_FILE).is_file()
+        && !super::presence_caps::has_strays(&dir, presence::now_unix_ms())
     {
-        // Off, and nothing it could have frozen: touch nothing.
+        // Off, nothing it could have frozen, and no cap of BLUT's to lift
+        // (another state directory's, or one whose state is gone): touch
+        // nothing.
         return Ok(TickReport::skipped(opts.dry_run, "presence is off"));
     }
     std::fs::create_dir_all(&dir)?;
@@ -468,7 +471,7 @@ pub(crate) fn tick(
             None,
             None,
             opts.dry_run,
-            &mut super::presence_caps::Systemctl,
+            &mut super::presence_caps::UserManager::from_env(),
             now,
         );
         if !opts.dry_run {
@@ -513,7 +516,7 @@ pub(crate) fn tick(
         Some(in_force),
         trigger.as_deref(),
         opts.dry_run,
-        &mut super::presence_caps::Systemctl,
+        &mut super::presence_caps::UserManager::from_env(),
         now,
     );
     let memory_over = report

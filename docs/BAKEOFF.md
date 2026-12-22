@@ -194,6 +194,26 @@ queue tick` every 10 s in a transient unit, as the installed timer would.
 After phase L it clears the override. Nothing outside the run's scratch state
 is written by the harness; the caps themselves are blut's (PT-CAP).
 
+**Caps between arms.** blut's caps are its own runtime drop-ins
+(`$XDG_RUNTIME_DIR/systemd/user.control/<slice>.d/40-blut-participation-*.conf`,
+each naming the state directory that wrote it) and outlive a run's scratch
+state: the 2026-12-20 `away` runs ran under the `present` runs' caps. So
+`run.sh` removes such drop-ins on the slices arm B's broker.toml runs work
+in or caps (`sched_cap_slices`: `[queue.slices]`, `[presence] slice` and
+their parents; `ci.slice` here), with one `systemctl --user daemon-reload`
+when there were any, before and after each arm (W included) and on exit.
+Drop-ins on other slices, and those another blut that still ticks holds
+(PT-CAP Owners), are never touched. The run is refused (exit 3) while
+`blut-presence.timer` or `blut-presence.service` is active (the installed
+blut's ticks would cap, freeze and thaw beside the run's), while another
+ticking blut holds caps on those slices, or while those slices have, in the
+runtime or the persistent control directory
+(`$XDG_CONFIG_HOME/systemd/user.control`, where `set-property` without
+`--runtime` writes), a drop-in that sorts after blut's and sets a capped
+property (`50-CPUQuota.conf`, `50-MemoryHigh.conf`, an `override.conf`, …).
+Such a drop-in is the owner's, or an older blut's, and would decide the caps
+in both arms. `--dry-run` prints both.
+
 **Judging.** `participation.py` reads the run, not the configuration:
 
 - the profile was in force: every phase-L sample shows presence forced to

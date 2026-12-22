@@ -23,6 +23,10 @@
 //!   shell out to the CLI — one enforcement path for human and API, never a
 //!   reach into engine internals (ADR 0083 §4). Without a token store every
 //!   mutation is anonymous ⇒ denied (viewer-only), even on loopback.
+//! * **The plan editor (0.5, [`gui`], docs/GUI.md)**: off unless the server
+//!   is started with `--workspace`. Its routes sit behind their own guard
+//!   (host, origin, the per-launch token or a store token); it writes only
+//!   inside the workspace and checks and runs plans through the same CLI.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,6 +40,7 @@ use axum::{Json, Router};
 
 mod exp;
 mod exp_render;
+pub mod gui;
 mod pages;
 mod queue;
 
@@ -881,8 +886,31 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(ui_index))
         .route("/queue", get(queue::page))
         .route("/exp", get(exp::page))
+        .route("/plan", get(gui::editor::page))
         .route("/{*path}", get(ui_asset))
         .with_state(state)
+}
+
+/// The whole server: [`build_router`]'s read side and exec bridge, plus the
+/// 0.5 GUI routes when `gui` is given (`--workspace`), or the routes that
+/// say the GUI is off (docs/GUI.md).
+pub fn build_app(state: AppState, gui: Option<gui::GuiState>) -> Router {
+    let app = build_router(state);
+    match gui {
+        Some(gui) => app.merge(gui::router(Arc::new(gui))),
+        None => app.merge(gui::off_router()),
+    }
+}
+
+/// Serve `app` on `listener`, recording each connection's peer address for
+/// the GUI guard, which accepts a loopback host name only from a loopback
+/// peer (docs/GUI.md §2).
+pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
 }
 
 #[cfg(test)]

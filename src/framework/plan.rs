@@ -126,6 +126,13 @@ pub(crate) struct PlanNode {
     /// metadata: the executor appends it to the cache key after every legacy
     /// cache-key input. `None` therefore preserves the exact pre-partition key.
     pub partition: Option<blut_types::partition::PartitionKey>,
+    /// The seed a seeded stage runs with ([`CompiledPlan::with_seed`]). Set
+    /// only on nodes whose stage declares
+    /// [`Determinism::Seeded`](blut_types::semantics::Determinism::Seeded).
+    /// Data identity, like `partition`: the executor appends it to the cache
+    /// key after the partition and hands it to the stage as
+    /// `StageContext::seed`. `None` emits no key bytes.
+    pub seed: Option<u64>,
     /// General-runner node controls (#138, #143, #144): host needs, launch
     /// placement and cache policy. Execution metadata only: never a cache-key
     /// input and never hashed into the plan identity.
@@ -171,6 +178,7 @@ impl std::fmt::Debug for PlanNode {
             .field("args", &self.args)
             .field("pure", &self.pure)
             .field("partition", &self.partition)
+            .field("seed", &self.seed)
             .field("control", &self.control)
             .finish()
     }
@@ -268,6 +276,7 @@ impl<B: TrainingBackend> Plan<(), B> {
             priority: None,
             pure: false,
             partition: None,
+            seed: None,
             control: Default::default(),
         });
         // Graph input: provide () as the input artifact.
@@ -357,6 +366,7 @@ impl<O: Artifact, B: TrainingBackend> Plan<O, B> {
             priority: None,
             pure: false,
             partition: None,
+            seed: None,
             control: Default::default(),
         });
         // Edge from each previous leading node to this one. For
@@ -443,6 +453,7 @@ impl<O: Artifact, B: TrainingBackend> Plan<O, B> {
             priority: None,
             pure: false,
             partition: None,
+            seed: None,
             control: Default::default(),
         });
         let r_id = self.nodes.len() as NodeId;
@@ -460,6 +471,7 @@ impl<O: Artifact, B: TrainingBackend> Plan<O, B> {
             priority: None,
             pure: false,
             partition: None,
+            seed: None,
             control: Default::default(),
         });
         for &from in &self.leading {
@@ -523,6 +535,7 @@ impl<O: Artifact, B: TrainingBackend> Plan<O, B> {
                 priority: None,
                 pure: false,
                 partition: None,
+                seed: None,
                 control: Default::default(),
             });
             for &from in &self.leading {
@@ -564,6 +577,7 @@ impl<A1: Artifact, A2: Artifact, B: TrainingBackend> Plan<(A1, A2), B> {
             priority: None,
             pure: false,
             partition: None,
+            seed: None,
             control: Default::default(),
         });
         for &from in &self.leading {
@@ -603,6 +617,7 @@ impl<A1: Artifact, A2: Artifact, A3: Artifact, B: TrainingBackend> Plan<(A1, A2,
             priority: None,
             pure: false,
             partition: None,
+            seed: None,
             control: Default::default(),
         });
         for &from in &self.leading {
@@ -656,6 +671,7 @@ impl<B: TrainingBackend> Plan<(), B> {
             fused_subchains: Vec::new(),
             speculation_candidates: Vec::new(),
             condition_gates: Vec::new(),
+            seed: None,
         }
     }
 }

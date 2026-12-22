@@ -195,6 +195,12 @@ pub enum StageEvent {
         waited_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         grant: Option<blut_types::admission::NodeResources>,
+        /// The participation profile in force on the admitting host
+        /// (docs/PARTICIPATION.md P5), when it has `[presence]`: the run
+        /// history keys the node's run by it (PT-EST). Absent from older
+        /// records.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
     /// The node was paused (general runner, #142).
     StagePaused {
@@ -229,6 +235,11 @@ pub enum StageEvent {
         /// Absent from older records.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         node: Option<String>,
+        /// The participation profile in force on that node, when the
+        /// placement knows it (a mesh peer's own advert names it). Absent
+        /// from older records.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
 }
 

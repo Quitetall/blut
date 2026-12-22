@@ -34,6 +34,17 @@
 //! node identities are read as before: one with no host, or with this
 //! machine's host name, is this node's; one with another host is that
 //! host's. A key without a node estimates exactly as before.
+//!
+//! Per profile (P5, P8): a sample records the participation profile in
+//! force on its node when the node was admitted (`profile`): the local
+//! ledger names it on `stage_admitted`, a host reached over SSH on the
+//! `stage_admitted` it sends back, and a mesh placement on `stage_placed`
+//! (the peer's own advert). A sample with none, including every line written
+//! before profiles were recorded, has [`UNKNOWN_PROFILE`]; the first ingest
+//! after the upgrade writes it into those lines (`migrate_profiles`). A
+//! key with a node and a profile ([`EstimateKey::with_profile`]) estimates
+//! from the node's runs under that profile, else under `unknown`, else under
+//! every profile, else from every node as above ([`estimate_detail`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, Read, Seek, Write};
@@ -43,7 +54,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use blut_types::admission::QueueClass;
 use blut_types::history::{
-    DEFAULT_MIN_SAMPLES, DurationSample, EstimateBasis, NodeSpeed, SampleOutcome,
+    DEFAULT_MIN_SAMPLES, DurationSample, EstimateBasis, NodeSpeed, SampleOutcome, UNKNOWN_PROFILE,
 };
 use blut_types::queue::Estimate;
 use serde::{Deserialize, Serialize};
@@ -80,6 +91,21 @@ const RESCAN_OVERLAP_MS: u64 = 60_000;
 const WATERMARK_SCHEMA: &str = "blut.history-watermark/v1";
 /// The job's launch record (`cli::launch_options::LAUNCH_FILE`).
 const LAUNCH_FILE: &str = "launch.json";
+/// The longest participation profile name a run is filed under.
+const MAX_PROFILE_LEN: usize = 64;
+
+/// `profile` when a run may be filed under it: a profile name as
+/// `[presence.profiles]` names are (lowercase letters, digits, `-` and `_`),
+/// at most 64 bytes. Another machine names the profile its run was admitted
+/// or placed under (an SSH host's forwarded `stage_admitted`, a mesh peer's
+/// advert), so this is checked where that text enters: anything else is
+/// dropped there and the run is filed under [`UNKNOWN_PROFILE`]. What passes
+/// is plain ASCII and needs no escaping where it is shown.
+pub(crate) fn accepted_profile(profile: &str) -> Option<&str> {
+    (profile.len() <= MAX_PROFILE_LEN
+        && crate::config::broker::presence::valid_profile_name(profile))
+    .then_some(profile)
+}
 
 /// What a duration estimate is keyed on.
 #[non_exhaustive]
@@ -92,6 +118,9 @@ pub struct EstimateKey {
     /// The node (machine identity, or the host name of an old sample) the
     /// estimate is for; `None` estimates over every node's samples.
     pub node: Option<String>,
+    /// The participation profile the estimate is for, with a node: that
+    /// node's runs under it count first. `None` counts every profile.
+    pub profile: Option<String>,
 }
 
 impl EstimateKey {
@@ -101,12 +130,20 @@ impl EstimateKey {
             repo,
             workload: workload.into(),
             node: None,
+            profile: None,
         }
     }
 
     /// The same key on `node` only.
     pub fn with_node(mut self, node: impl Into<String>) -> Self {
         self.node = Some(node.into());
+        self
+    }
+
+    /// The same key under participation profile `profile` (with a node; a
+    /// key without one ignores it).
+    pub fn with_profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = Some(profile.into());
         self
     }
 }
@@ -288,11 +325,18 @@ pub fn estimate_from(samples: &[DurationSample], key: &EstimateKey) -> Estimate 
 ///
 /// Without a node, every sample of the key counts (the repository falling
 /// back to samples recorded without one). With a node, its own samples
-/// ([`NodeContext::origin`]) count first ([`EstimateBasis::Node`]). When
-/// they are too few, every node's samples count, each scaled by its node's
-/// speed over this node's when both are calibrated
+/// ([`NodeContext::origin`]) count first ([`EstimateBasis::Node`]). With a
+/// profile as well, the node's own samples count in three steps, each taken
+/// only when the one before has too few: those under the profile
+/// ([`EstimateBasis::Node`]), those under [`UNKNOWN_PROFILE`]
+/// ([`EstimateBasis::UnknownProfile`]: from before profiles were recorded)
+/// and those under every profile ([`EstimateBasis::AnyProfile`]). When the
+/// node's own are too few, every node's samples count, each scaled by its
+/// node's speed over this node's when both are calibrated
 /// ([`EstimateBasis::Calibrated`] if any was), else as recorded
-/// ([`EstimateBasis::AllNodes`]).
+/// ([`EstimateBasis::AllNodes`]). Profiles are not matched across nodes:
+/// each node names its own (P4), so `present` on one is not `present` on
+/// another.
 pub fn estimate_detail(
     samples: &[DurationSample],
     key: &EstimateKey,
@@ -304,17 +348,28 @@ pub fn estimate_detail(
             basis: None,
         };
     };
-    let own: Vec<DurationSample> = samples
-        .iter()
-        .filter(|s| ctx.origin(s) == Some(node))
-        .cloned()
-        .collect();
-    let estimate = any_node_estimate(&own, key);
-    if matches!(estimate, Estimate::Known { .. }) {
-        return DetailedEstimate {
-            estimate,
-            basis: Some(EstimateBasis::Node),
-        };
+    let own = |s: &DurationSample| ctx.origin(s) == Some(node);
+    let mut steps: Vec<(Option<&str>, EstimateBasis)> = Vec::new();
+    match key.profile.as_deref() {
+        None => steps.push((None, EstimateBasis::Node)),
+        Some(profile) => {
+            steps.push((Some(profile), EstimateBasis::Node));
+            if profile != UNKNOWN_PROFILE {
+                steps.push((Some(UNKNOWN_PROFILE), EstimateBasis::UnknownProfile));
+            }
+            steps.push((None, EstimateBasis::AnyProfile));
+        }
+    }
+    for (profile, basis) in steps {
+        let estimate = estimate_where(samples, key, |s| {
+            own(s) && profile.is_none_or(|p| s.profile == p)
+        });
+        if matches!(estimate, Estimate::Known { .. }) {
+            return DetailedEstimate {
+                estimate,
+                basis: Some(basis),
+            };
+        }
     }
     let target = ctx.speed(Some(node));
     let mut scaled_any = false;
@@ -357,9 +412,20 @@ fn scale_ms(ms: u64, factor: f64) -> u64 {
 /// The estimate of `key`'s repository and workload over `samples`, any
 /// node.
 fn any_node_estimate(samples: &[DurationSample], key: &EstimateKey) -> Estimate {
-    let done = key_done(samples, key.repo.as_deref(), &key.workload);
+    estimate_where(samples, key, |_| true)
+}
+
+/// The estimate of `key`'s repository and workload over the samples that
+/// `keep` accepts, the repository falling back to samples recorded without
+/// one.
+fn estimate_where(
+    samples: &[DurationSample],
+    key: &EstimateKey,
+    keep: impl Fn(&DurationSample) -> bool,
+) -> Estimate {
+    let done = key_done(samples, key.repo.as_deref(), &key.workload, &keep);
     if done.is_empty() && key.repo.is_some() {
-        return window_estimate(key_done(samples, None, &key.workload));
+        return window_estimate(key_done(samples, None, &key.workload, &keep));
     }
     window_estimate(done)
 }
@@ -371,18 +437,22 @@ pub(crate) fn key_estimate(
     repo: Option<&str>,
     workload: &str,
 ) -> Estimate {
-    window_estimate(key_done(samples, repo, workload))
+    window_estimate(key_done(samples, repo, workload, &|_| true))
 }
 
 fn key_done<'a>(
     samples: &'a [DurationSample],
     repo: Option<&str>,
     workload: &str,
+    keep: &dyn Fn(&DurationSample) -> bool,
 ) -> Vec<&'a DurationSample> {
     samples
         .iter()
         .filter(|s| {
-            s.outcome == SampleOutcome::Done && s.workload == workload && s.repo.as_deref() == repo
+            s.outcome == SampleOutcome::Done
+                && s.workload == workload
+                && s.repo.as_deref() == repo
+                && keep(s)
         })
         .collect()
 }
@@ -473,8 +543,10 @@ fn record_speed_in(dir: &Path, speed: NodeSpeed) -> Result<()> {
 // ── ingest ──────────────────────────────────────────────────────────────
 
 fn ingest_into(jobs_dir: &Path, dir: &Path) -> Result<usize> {
-    // Cheap check first: no lock and no history read when nothing finished.
-    if scan(jobs_dir, &Watermark::read(dir))?.is_empty() {
+    // Cheap check first: no lock and no history read when nothing finished
+    // and nothing is left to migrate.
+    let watermark = Watermark::read(dir);
+    if !watermark.needs_migration(dir) && scan(jobs_dir, &watermark)?.is_empty() {
         return Ok(0);
     }
     let _lock = lock(dir)?;
@@ -486,14 +558,30 @@ fn lock(dir: &Path) -> Result<crate::fslock::Guard> {
     crate::fslock::lock_path(&path).map_err(|source| TrainError::Io { path, source })
 }
 
-/// The ingest proper; the caller holds the history lock.
+/// The ingest proper; the caller holds the history lock. History from
+/// before profiles were recorded is migrated first ([`migrate_profiles`]).
 fn ingest_locked(jobs_dir: &Path, dir: &Path, mut watermark: Watermark) -> Result<usize> {
     let started = now_unix_ms();
+    let path = dir.join(DURATIONS_FILE);
+    let migrating = watermark.needs_migration(dir);
+    if migrating {
+        let migrated = migrate_profiles(&path)?;
+        if migrated > 0 {
+            tracing::info!(
+                "duration history: {migrated} sample(s) from before profiles were recorded \
+                 now have the `{UNKNOWN_PROFILE}` profile"
+            );
+        }
+    }
+    watermark.profiles_migrated = true;
     let jobs = scan(jobs_dir, &watermark)?;
     if jobs.is_empty() {
+        if migrating {
+            watermark.schema = WATERMARK_SCHEMA.to_string();
+            watermark.write(dir)?;
+        }
         return Ok(0);
     }
-    let path = dir.join(DURATIONS_FILE);
     let ids: BTreeSet<&str> = jobs.iter().map(|job| job.id.as_str()).collect();
     let mut recorded = recorded_keys(&path, &ids)?;
     let local_node = super::node_identity::local_id();
@@ -592,6 +680,10 @@ struct Watermark {
     /// modification time (unix ms) of their `state` file.
     #[serde(default)]
     seen: BTreeMap<String, u64>,
+    /// Whether the history's lines from before profiles were recorded have
+    /// been given the `unknown` profile ([`migrate_profiles`]).
+    #[serde(default)]
+    profiles_migrated: bool,
 }
 
 impl Watermark {
@@ -607,6 +699,12 @@ impl Watermark {
             tracing::warn!("{}: {e}; rescanning every job", path.display());
             Self::default()
         })
+    }
+
+    /// Whether the history in `dir` may still hold lines from before
+    /// profiles were recorded. A missing history has none.
+    fn needs_migration(&self, dir: &Path) -> bool {
+        !self.profiles_migrated && dir.join(DURATIONS_FILE).exists()
     }
 
     /// Jobs whose state last changed at or before this are done with.
@@ -645,6 +743,36 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+/// Give every line of the history at `path` written before profiles were
+/// recorded (a sample with no `profile`) the [`UNKNOWN_PROFILE`] profile,
+/// replacing the file atomically. Lines that name a profile, and lines that
+/// do not parse as a sample, are kept as they are. Returns how many lines
+/// changed; with none, the file is not rewritten. A missing file has none.
+/// The caller holds the lock.
+pub(crate) fn migrate_profiles(path: &Path) -> Result<usize> {
+    let mut body = Vec::new();
+    let mut migrated = 0usize;
+    for_each_line(path, |line| {
+        let old = serde_json::from_slice::<Value>(line)
+            .ok()
+            .filter(|v| v.is_object() && v.get("profile").is_none())
+            .and_then(|_| serde_json::from_slice::<DurationSample>(line).ok())
+            .and_then(|sample| serde_json::to_vec(&sample).ok());
+        match old {
+            Some(rewritten) => {
+                migrated += 1;
+                body.extend_from_slice(&rewritten);
+            }
+            None => body.extend_from_slice(line),
+        }
+        body.push(b'\n');
+    })?;
+    if migrated > 0 {
+        write_atomic(path, &body)?;
+    }
+    Ok(migrated)
 }
 
 /// Bind node identity `node` to the authenticated mesh peer `peer` (its
@@ -690,6 +818,54 @@ fn write_bindings(path: &Path, bindings: &BTreeMap<String, String>) -> Result<()
     let body = serde_json::to_vec_pretty(bindings)
         .map_err(|e| TrainError::other(format!("serialize {NODE_PEERS_FILE}: {e}")))?;
     write_atomic(path, &body)
+}
+
+/// Every node identity bound to a mesh peer, with the peer holding it
+/// ([`bind_node_peer`]).
+pub fn read_node_bindings() -> Result<BTreeMap<String, String>> {
+    read_node_bindings_in(&history_dir()?)
+}
+
+/// Move every node binding held by a peer in `from` to `to`, after a key
+/// rotation (PARTICIPATION.md P11): the node's samples stay with the node
+/// under its new key. `false`, and nothing changes, when `node` (if not
+/// empty) is held by a peer that is neither in `from` nor `to`. Under the
+/// history lock.
+pub fn transfer_node_bindings(node: &str, from: &[String], to: &str) -> Result<bool> {
+    transfer_node_bindings_in(&history_dir()?, node, from, to)
+}
+
+pub(crate) fn read_node_bindings_in(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let _lock = lock(dir)?;
+    read_bindings(&dir.join(NODE_PEERS_FILE))
+}
+
+pub(crate) fn transfer_node_bindings_in(
+    dir: &Path,
+    node: &str,
+    from: &[String],
+    to: &str,
+) -> Result<bool> {
+    let _lock = lock(dir)?;
+    let path = dir.join(NODE_PEERS_FILE);
+    let mut bindings = read_bindings(&path)?;
+    if let Some(holder) = bindings.get(node)
+        && holder != to
+        && !from.contains(holder)
+    {
+        return Ok(false);
+    }
+    let mut moved = 0usize;
+    for holder in bindings.values_mut() {
+        if from.contains(holder) {
+            *holder = to.to_string();
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        write_bindings(&path, &bindings)?;
+    }
+    Ok(true)
 }
 
 pub(crate) fn unbind_peer_in(dir: &Path, peer: &str) -> Result<usize> {
@@ -840,8 +1016,9 @@ fn to_lines(samples: &[DurationSample]) -> Result<Vec<u8>> {
 }
 
 /// When `path` is larger than `above` bytes, keep only the `per_key` most
-/// recent samples (by end time) of each repository, workload and node, in file
-/// order, and replace the file atomically. The caller holds the lock.
+/// recent samples (by end time) of each repository, workload, node and
+/// profile, in file order, and replace the file atomically. The caller holds
+/// the lock.
 fn compact_if_above(path: &Path, above: u64, per_key: usize) -> Result<bool> {
     let len = match std::fs::metadata(path) {
         Ok(meta) => meta.len(),
@@ -861,8 +1038,8 @@ fn compact_if_above(path: &Path, above: u64, per_key: usize) -> Result<bool> {
     Ok(true)
 }
 
-/// A sample's key: repository, workload and node.
-type KeyRef<'a> = (Option<&'a str>, &'a str, Option<&'a str>);
+/// A sample's key: repository, workload, node and profile.
+type KeyRef<'a> = (Option<&'a str>, &'a str, Option<&'a str>, &'a str);
 
 fn compact(samples: Vec<DurationSample>, per_key: usize) -> Vec<DurationSample> {
     let mut by_key: HashMap<KeyRef<'_>, Vec<(u64, usize)>> = HashMap::new();
@@ -872,6 +1049,7 @@ fn compact(samples: Vec<DurationSample>, per_key: usize) -> Vec<DurationSample> 
                 sample.repo.as_deref(),
                 sample.workload.as_str(),
                 sample.node.as_deref(),
+                sample.profile.as_str(),
             ))
             .or_default()
             .push((sample.finished_unix_ms, i));
@@ -893,7 +1071,9 @@ fn compact(samples: Vec<DurationSample>, per_key: usize) -> Vec<DurationSample> 
 // ── one job ─────────────────────────────────────────────────────────────
 
 /// The samples of one finished job. A job without `plan.json` gives none.
-/// A node that ran here (not placed on another host) records `local_node`.
+/// A node that ran here (not placed on another host) records `local_node`;
+/// every node records the profile its last attempt was admitted or placed
+/// under, when a status line names one.
 fn job_samples(
     job_dir: &Path,
     job_id: &str,
@@ -960,6 +1140,9 @@ fn job_samples(
         {
             sample = sample.with_node(node);
         }
+        if let Some(profile) = &extra.profile {
+            sample = sample.with_profile(profile);
+        }
         if let Some(class) = launch.class {
             sample = sample.with_class(class);
         }
@@ -998,12 +1181,15 @@ impl LaunchFacts {
     }
 }
 
-/// What `fold_job` does not keep: the admission wait and the paused time of
-/// each node's last attempt.
+/// What `fold_job` does not keep: the admission wait, the paused time and
+/// the participation profile of each node's last attempt.
 #[derive(Debug, Default, Clone)]
 struct NodeExtras {
     waited_ms: Option<u64>,
     paused_ms: u64,
+    /// The profile of the last `stage_admitted` (the ledger's, here or on an
+    /// SSH host) or `stage_placed` (a mesh peer's advert) that names one.
+    profile: Option<String>,
     closed: Closed,
 }
 
@@ -1040,6 +1226,14 @@ fn fold_extras(lines: &[String], n_nodes: usize) -> Vec<NodeExtras> {
             continue;
         }
         let field = |name| event.get(name).and_then(Value::as_u64);
+        if matches!(kind, "stage_admitted" | "stage_placed")
+            && let Some(profile) = event
+                .get("profile")
+                .and_then(Value::as_str)
+                .and_then(accepted_profile)
+        {
+            node.profile = Some(profile.to_string());
+        }
         match kind {
             // A begin while still open is a re-run of a node whose driver
             // died: its run starts over.
@@ -1488,6 +1682,251 @@ mod tests {
             "other peers' bindings stay"
         );
         assert_eq!(unbind_peer_in(dir.path(), "nobody").unwrap(), 0);
+    }
+
+    /// A rotation moves the old key's bindings to the new key, and refuses
+    /// (changing nothing) when the node is held by a key outside it.
+    #[test]
+    fn a_rotation_moves_the_old_keys_bindings_to_the_new_key() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "key-a", &|| true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-gpu", "other", &|| true).unwrap());
+        let from = ["key-a".to_string()];
+        assert!(
+            !transfer_node_bindings_in(dir.path(), "node-gpu", &from, "key-b").unwrap(),
+            "node-gpu is held by a key outside the rotation"
+        );
+        assert_eq!(
+            read_node_bindings_in(dir.path()).unwrap()["node-desk"],
+            "key-a"
+        );
+        assert!(transfer_node_bindings_in(dir.path(), "node-desk", &from, "key-b").unwrap());
+        let bindings = read_node_bindings_in(dir.path()).unwrap();
+        assert_eq!(bindings["node-desk"], "key-b");
+        assert_eq!(bindings["node-gpu"], "other", "other peers' bindings stay");
+        // The new key keeps the node; the old one cannot claim it back.
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "key-b", &|| true).unwrap());
+        assert!(!bind_node_peer_in(dir.path(), "node-desk", "key-a", &|| true).unwrap());
+        // An unbound node, or one already held by the new key, is no refusal.
+        assert!(transfer_node_bindings_in(dir.path(), "node-new", &from, "key-b").unwrap());
+        assert!(transfer_node_bindings_in(dir.path(), "node-desk", &from, "key-b").unwrap());
+    }
+
+    /// `node`'s run of `ms` under `profile`, ending at `end`.
+    fn under(job: &str, node: &str, profile: &str, ms: u64, end: u64) -> DurationSample {
+        on(job, node, ms, end).with_profile(profile)
+    }
+
+    fn under_profile(
+        samples: &[DurationSample],
+        node: &str,
+        profile: &str,
+        ctx: &NodeContext,
+    ) -> DetailedEstimate {
+        let key = EstimateKey::new(None, "w")
+            .with_node(node)
+            .with_profile(profile);
+        estimate_detail(samples, &key, ctx)
+    }
+
+    /// PT-EST by profile: a node's estimate under `present` uses its runs
+    /// under `present`, and under `away` its runs under `away`, where the
+    /// estimate over every profile mixes them.
+    #[test]
+    fn estimates_differ_by_profile() {
+        let samples = vec![
+            under("p1", "desk", "present", 40_000, 1),
+            under("a1", "desk", "away", 10_000, 2),
+            under("p2", "desk", "present", 40_000, 3),
+            under("a2", "desk", "away", 10_000, 4),
+            under("p3", "desk", "present", 40_000, 5),
+            under("a3", "desk", "away", 10_000, 6),
+        ];
+        let ctx = NodeContext::new();
+        let present = under_profile(&samples, "desk", "present", &ctx);
+        assert_eq!(present.estimate, Estimate::known(3, 40_000, 40_000, None));
+        assert_eq!(present.basis, Some(EstimateBasis::Node));
+        let away = under_profile(&samples, "desk", "away", &ctx);
+        assert_eq!(away.estimate, Estimate::known(3, 10_000, 10_000, None));
+        assert_eq!(away.basis, Some(EstimateBasis::Node));
+        // Without a profile every run of the node counts, as before.
+        let any = detail(&samples, "desk", &ctx);
+        assert_eq!(any.estimate, Estimate::known(6, 10_000, 40_000, None));
+        assert_eq!(any.basis, Some(EstimateBasis::Node));
+    }
+
+    /// A profile with too few runs of its own falls back to the node's runs
+    /// under `unknown` (history from before profiles were recorded), then
+    /// to its runs under every profile, then to every node's.
+    #[test]
+    fn a_profile_without_history_falls_back_to_unknown_then_every_profile() {
+        let ctx = NodeContext::new();
+        let mut samples = vec![
+            under("p1", "desk", "present", 40_000, 1),
+            under("u1", "desk", UNKNOWN_PROFILE, 20_000, 2),
+            under("u2", "desk", UNKNOWN_PROFILE, 20_000, 3),
+            under("u3", "desk", UNKNOWN_PROFILE, 20_000, 4),
+            under("a1", "desk", "away", 10_000, 5),
+            under("a2", "desk", "away", 10_000, 6),
+            under("a3", "desk", "away", 10_000, 7),
+            under("l1", "laptop", "present", 90_000, 8),
+            under("l2", "laptop", "present", 90_000, 9),
+            under("l3", "laptop", "present", 90_000, 10),
+        ];
+        // One `present` run is too few: the `unknown` runs stand in, not the
+        // `away` ones and not another node's `present` ones.
+        let present = under_profile(&samples, "desk", "present", &ctx);
+        assert_eq!(present.basis, Some(EstimateBasis::UnknownProfile));
+        assert_eq!(present.estimate, Estimate::known(3, 20_000, 20_000, None));
+        // A profile no run was recorded under (a trigger's named one) too.
+        let game = under_profile(&samples, "desk", "game", &ctx);
+        assert_eq!(game.basis, Some(EstimateBasis::UnknownProfile));
+
+        // Without `unknown` runs: every profile of this node.
+        samples.retain(|s| s.profile != UNKNOWN_PROFILE);
+        let present = under_profile(&samples, "desk", "present", &ctx);
+        assert_eq!(present.basis, Some(EstimateBasis::AnyProfile));
+        assert_eq!(present.estimate, Estimate::known(4, 10_000, 40_000, None));
+
+        // Enough runs of its own under the profile win again.
+        samples.push(under("p2", "desk", "present", 40_000, 11));
+        samples.push(under("p3", "desk", "present", 40_000, 12));
+        let present = under_profile(&samples, "desk", "present", &ctx);
+        assert_eq!(present.basis, Some(EstimateBasis::Node));
+        assert_eq!(present.estimate, Estimate::known(3, 40_000, 40_000, None));
+
+        // A node with no runs at all borrows every node's, every profile.
+        let new = under_profile(&samples, "new-box", "present", &ctx);
+        assert_eq!(new.basis, Some(EstimateBasis::AllNodes));
+        // `unknown` asked for directly is the node's own runs under it.
+        let samples = vec![
+            under("u1", "desk", UNKNOWN_PROFILE, 20_000, 1),
+            under("u2", "desk", UNKNOWN_PROFILE, 20_000, 2),
+            under("u3", "desk", UNKNOWN_PROFILE, 20_000, 3),
+        ];
+        let unknown = under_profile(&samples, "desk", UNKNOWN_PROFILE, &ctx);
+        assert_eq!(unknown.basis, Some(EstimateBasis::Node));
+    }
+
+    /// The history from before profiles: lines without `profile` read as
+    /// `unknown`, and the migration writes it into exactly those lines,
+    /// once, keeping lines that name one or do not parse.
+    #[test]
+    fn migration_gives_old_lines_the_unknown_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DURATIONS_FILE);
+        assert_eq!(migrate_profiles(&path).unwrap(), 0, "no file, nothing");
+        assert!(!path.exists(), "a missing history is not created");
+        let old = r#"{"workload":"w","stage":"s","node":"desk","elapsed_ms":5,"outcome":"done","finished_unix_ms":9,"job_id":"old","node_idx":0}"#;
+        let new = serde_json::to_string(&under("new", "desk", "away", 7, 10)).unwrap();
+        let junk = r#"{"workload":"cut"#;
+        std::fs::write(&path, format!("{old}\n{new}\n{junk}\n")).unwrap();
+        let before = read_samples_at(&path).unwrap();
+        assert_eq!(before[0].profile, UNKNOWN_PROFILE, "read as unknown");
+
+        assert_eq!(migrate_profiles(&path).unwrap(), 1);
+        let body = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 3, "{body}");
+        assert!(lines[0].contains(r#""profile":"unknown""#), "{body}");
+        assert_eq!(lines[1], new, "a line with a profile is kept as it is");
+        assert_eq!(lines[2], junk, "a line that does not parse is kept");
+        assert_eq!(read_samples_at(&path).unwrap(), before, "same samples");
+
+        let migrated = std::fs::read(&path).unwrap();
+        assert_eq!(migrate_profiles(&path).unwrap(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), migrated, "idempotent");
+    }
+
+    /// A profile another machine names is filed only when it is a profile
+    /// name of at most 64 bytes; a status line naming anything else gives
+    /// the run no profile (`unknown`).
+    #[test]
+    fn only_a_profile_name_is_filed() {
+        let longest = "p".repeat(MAX_PROFILE_LEN);
+        for good in ["present", "away", "game_2", "x-y", longest.as_str()] {
+            assert_eq!(accepted_profile(good), Some(good));
+        }
+        let too_long = "p".repeat(MAX_PROFILE_LEN + 1);
+        for bad in ["", "Away", "a b", "x/y", "\u{1b}[31mred", "é", &too_long] {
+            assert_eq!(accepted_profile(bad), None, "{bad:?}");
+        }
+        let lines = vec![
+            line("stage_begin", 0, ""),
+            line(
+                "stage_admitted",
+                0,
+                r#","waited_ms":1,"profile":"Away\u001b[0m""#,
+            ),
+            line("stage_end", 0, ""),
+            line("stage_begin", 1, ""),
+            line("stage_placed", 1, r#","target":"p2p","profile":"""#),
+            line("stage_end", 1, ""),
+        ];
+        let extras = fold_extras(&lines, 2);
+        assert_eq!(extras[0].profile, None);
+        assert_eq!(extras[1].profile, None);
+    }
+
+    #[test]
+    fn compaction_keeps_the_newest_per_profile() {
+        let samples = vec![
+            under("a", "x", "present", 1, 30),
+            under("b", "x", "away", 1, 10),
+            under("c", "x", "present", 1, 20),
+        ];
+        let kept: Vec<String> = compact(samples, 1).into_iter().map(|s| s.job_id).collect();
+        assert_eq!(kept, ["a", "b"]);
+    }
+
+    /// A run records the profile its node was admitted (`stage_admitted`,
+    /// here or forwarded from an SSH host) or placed (`stage_placed`, a mesh
+    /// peer's advert) under; a re-run starts over.
+    #[test]
+    fn the_profile_comes_from_the_admission_or_placement_of_the_last_attempt() {
+        let lines = vec![
+            line("stage_begin", 0, ""),
+            line("stage_admitted", 0, r#","waited_ms":1,"profile":"present""#),
+            line("stage_end", 0, ""),
+            line("stage_begin", 1, ""),
+            line(
+                "stage_placed",
+                1,
+                r#","target":"p2p","node":"peer-desk","profile":"away""#,
+            ),
+            line("stage_end", 1, ""),
+            line("stage_begin", 2, ""),
+            line("stage_admitted", 2, r#","waited_ms":1,"profile":"present""#),
+            line("stage_failed", 2, r#","error":"boom""#),
+            line("stage_begin", 2, ""),
+            line("stage_admitted", 2, r#","waited_ms":1"#),
+            line("stage_end", 2, ""),
+        ];
+        let extras = fold_extras(&lines, 3);
+        assert_eq!(extras[0].profile.as_deref(), Some("present"));
+        assert_eq!(extras[1].profile.as_deref(), Some("away"));
+        assert_eq!(extras[2].profile, None, "the re-run named none");
+
+        // Through to the sample of a finished job.
+        let job = placed_job(None);
+        let status = job.path().join("status.jsonl");
+        let body = std::fs::read_to_string(&status).unwrap().replace(
+            "\n{\"kind\":\"stage_end\"",
+            &format!(
+                "\n{}\n{{\"kind\":\"stage_end\"",
+                line(
+                    "stage_admitted",
+                    0,
+                    r#","waited_ms":0,"profile":"away","at_ms":1000"#
+                )
+            ),
+        );
+        std::fs::write(&status, body).unwrap();
+        let samples = job_samples(job.path(), "j", Some("node-local")).unwrap();
+        assert_eq!(samples[0].profile, "away", "{samples:?}");
+        let plain = placed_job(None);
+        let samples = job_samples(plain.path(), "j", Some("node-local")).unwrap();
+        assert_eq!(samples[0].profile, UNKNOWN_PROFILE, "none recorded");
     }
 
     #[test]

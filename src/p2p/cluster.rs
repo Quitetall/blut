@@ -893,13 +893,17 @@ pub async fn ask(
 }
 
 /// The `blut cluster status` table.
+///
+/// Every string a node told about itself (node, host, profile) and every
+/// error it answered with is escaped ([`crate::p2p::peer_text::escape`]).
 pub fn status_text(rows: &[StatusRow]) -> String {
+    use crate::p2p::peer_text::escape;
     let mut out = format!(
         "{:<12} {:<22} {:<22} {:<9} {:>6} {:>6} {:>5} {:>10} {:>6}  {}\n",
         "PEER", "NODE", "HOST", "PROFILE", "SPEED", "LOAD1", "CPUS", "RAM FREE", "TASKS", "ROLE"
     );
     for row in rows {
-        let short: String = row.peer_id.chars().take(12).collect();
+        let short: String = escape(&row.peer_id).chars().take(12).collect();
         let mut role = Vec::new();
         if row.seed {
             role.push("seed");
@@ -934,9 +938,9 @@ pub fn status_text(rows: &[StatusRow]) -> String {
                 out.push_str(&format!(
                     "{:<12} {:<22} {:<22} {:<9} {:>6} {:>6.2} {:>5} {:>10} {:>6}  {}\n",
                     short,
-                    trunc(&a.node, 22),
-                    trunc(&a.host, 22),
-                    a.profile.as_deref().unwrap_or("-"),
+                    trunc(&escape(&a.node), 22),
+                    trunc(&escape(&a.host), 22),
+                    escape(a.profile.as_deref().unwrap_or("-")),
                     a.speed
                         .map_or_else(|| "-".to_string(), |s| format!("{s:.2}")),
                     a.load.load1,
@@ -952,7 +956,7 @@ pub fn status_text(rows: &[StatusRow]) -> String {
                     "{short:<12} {}  {}: {}\n",
                     row.addr.map_or_else(|| "?".to_string(), |a| a.to_string()),
                     role.join(", "),
-                    error.as_deref().unwrap_or("no answer"),
+                    escape(error.as_deref().unwrap_or("no answer")),
                 ));
             }
         }
@@ -1414,5 +1418,52 @@ mod tests {
         assert_eq!(back.relayed, advert.relayed);
         let plain = serde_json::to_value(named("near")).unwrap();
         assert!(plain.get("relayed").is_none(), "{plain}");
+    }
+
+    /// What a node says about itself never reaches the terminal raw: an
+    /// ANSI escape or a newline in its node, host, profile or error is
+    /// shown escaped, one row a node.
+    #[test]
+    fn the_status_table_escapes_what_a_node_says() {
+        let advert = NodeAdvert {
+            node: "peer\u{1b}[2J".into(),
+            peer_id: "0123456789abcdef".into(),
+            host: "desk\nfedcba98 forged row".into(),
+            profile: Some("pres\u{9b}31m".into()),
+            ..NodeAdvert::default()
+        };
+        let rows = [
+            StatusRow {
+                peer_id: advert.peer_id.clone(),
+                addr: Some("127.0.0.1:9320".parse().unwrap()),
+                seed: true,
+                local: false,
+                advert: Some(advert),
+                error: None,
+                indirect: false,
+                via: None,
+                age_secs: None,
+            },
+            StatusRow {
+                peer_id: "fedcba9876543210".into(),
+                addr: Some("127.0.0.1:9321".parse().unwrap()),
+                seed: false,
+                local: false,
+                advert: None,
+                error: Some("refused\r\u{1b}]0;title\u{7}".into()),
+                indirect: false,
+                via: None,
+                age_secs: None,
+            },
+        ];
+        let text = status_text(&rows);
+        assert_eq!(text.lines().count(), 3, "{text:?}");
+        assert!(
+            !text
+                .chars()
+                .any(|c| c != '\n' && crate::p2p::peer_text::is_unsafe(c)),
+            "{text:?}"
+        );
+        assert!(text.contains("peer\\u{1b}[2J"), "{text:?}");
     }
 }

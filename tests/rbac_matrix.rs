@@ -30,6 +30,7 @@ fn capability_matrix_holds_exactly() {
         (Action::Run, false, true, true, false),
         (Action::Cancel, false, true, true, false),
         (Action::Retry, false, true, true, false),
+        (Action::PlanEdit, false, true, true, false),
         (Action::PlanPromote, false, false, true, false),
         (Action::PlanRollback, false, false, true, false),
         (Action::SecretSet, false, false, true, false),
@@ -125,4 +126,23 @@ fn every_attempt_allow_or_deny_is_audited() {
     );
     assert!(body.contains("\"allowed\":false"));
     assert!(body.contains("clinical/prod"));
+}
+
+/// The editor's file writes (docs/GUI.md) are their own action on the audit
+/// record: `plan_edit`, an operator mutation, never logged as `run`.
+#[test]
+fn plan_edit_is_an_operator_mutation_audited_by_its_own_name() {
+    assert_eq!(
+        serde_json::to_string(&Action::PlanEdit).unwrap(),
+        "\"plan_edit\""
+    );
+    assert!(Action::PlanEdit.is_mutation());
+    assert_eq!(Action::PlanEdit.required_role(), Role::Operator);
+    let td = tempfile::tempdir().unwrap();
+    let audit = td.path().join("audit.jsonl");
+    let research = Tenant::parse("research/dev").unwrap();
+    let viewer = prin("v", Role::Viewer, "research/dev");
+    assert!(!enforce(Some(&viewer), Action::PlanEdit, &research, &audit, 7).allowed);
+    let body = std::fs::read_to_string(&audit).unwrap();
+    assert!(body.contains("\"action\":\"plan_edit\""), "{body}");
 }

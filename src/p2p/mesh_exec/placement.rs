@@ -62,6 +62,16 @@ impl NodeBook for HistoryNodeBook {
     }
 
     fn bind(&self, node: &str, peer: &str, trusted: bool) -> bool {
+        // A worker's node identity is peer text: only a node name is bound
+        // (`p2p::peer_text`); anything else leaves the placement anonymous.
+        if !crate::p2p::peer_text::valid_node_name(node) {
+            tracing::warn!(
+                "node binding of {}: refused, {}",
+                crate::p2p::peer_text::escape(node),
+                crate::p2p::peer_text::NODE_NAME_RULE
+            );
+            return false;
+        }
         // The snapshot from this process's start and the registry on disk,
         // read under the history lock, must both trust the peer.
         let registry = self.registry.as_deref();
@@ -70,20 +80,79 @@ impl NodeBook for HistoryNodeBook {
             Some(dir) => crate::broker::history::bind_node_peer_in(dir, node, peer, &trusted_now),
             None => crate::broker::history::bind_node_peer(node, peer, &trusted_now),
         };
-        bound.unwrap_or_else(|e| {
-            tracing::warn!("node binding of {node}: {e}");
+        let bound = bound.unwrap_or_else(|e| {
+            tracing::warn!(
+                "node binding of {}: {}",
+                crate::p2p::peer_text::escape(node),
+                crate::p2p::peer_text::escape(&e.to_string())
+            );
             false
-        })
+        });
+        if !bound {
+            self.note_refused_key(node, peer);
+        }
+        bound
+    }
+}
+
+impl HistoryNodeBook {
+    /// `peer` advertised `node`, and the binding was refused: when the node
+    /// is bound here to another key, or `peer` is a retired key, record the
+    /// refused key beside the registry, so `blut cluster status` and `blut
+    /// doctor` show it (PARTICIPATION.md P11), with the command that accepts
+    /// it by hand only when the registry holds `peer` at
+    /// [`OFFER_TRUST`](crate::p2p::rotation::OFFER_TRUST) or more. A peer
+    /// that is merely untrusted, naming an unbound node, is not recorded,
+    /// and neither is a node identity that is not a node name.
+    fn note_refused_key(&self, node: &str, peer: &str) {
+        let Some(registry_path) = self.registry.as_deref() else {
+            return;
+        };
+        if !crate::p2p::peer_text::valid_node_name(node) {
+            return;
+        }
+        let bindings = match &self.history {
+            Some(dir) => crate::broker::history::read_node_bindings_in(dir),
+            None => crate::broker::history::read_node_bindings(),
+        };
+        let (Ok(bindings), Ok(registry)) = (
+            bindings,
+            crate::p2p::registry::PeerRegistry::load(registry_path),
+        ) else {
+            return;
+        };
+        use crate::p2p::rotation::{KeyCheck, KeyConflict, check_key};
+        let (bound, reason) = match check_key(&registry, &bindings, node, peer) {
+            KeyCheck::Conflict { bound } => (
+                bound,
+                "it advertised the node with no rotation statement signed by the key the node \
+                 is bound to"
+                    .to_string(),
+            ),
+            KeyCheck::Retired { successor, seq } => (
+                bindings
+                    .get(node)
+                    .cloned()
+                    .unwrap_or_else(|| successor.to_string()),
+                format!("a key retired here by rotation {seq} to {successor}"),
+            ),
+            _ => return,
+        };
+        let conflict = KeyConflict::assess(&registry, node, bound, peer, reason, true);
+        let path = crate::p2p::rotation::conflicts_path(registry_path);
+        if let Err(e) = crate::p2p::rotation::record_conflict(&path, conflict) {
+            tracing::warn!("node binding of {node}: {e}");
+        }
     }
 }
 
 /// Where a stage runs when peer `id` takes it: target `p2p`. Its advert's
-/// host and node identity count only when the advert is the peer's own
-/// (its `peer_id` is the authenticated `id` of the connection) and the node
-/// is not `local_node`, this machine's identity; otherwise the host is the
-/// peer's short id and no node is named, so the run is never counted as
-/// this machine's or as another node's. [`bound`] then checks that no other
-/// peer holds the node.
+/// host, node identity and profile in force count only when the advert is
+/// the peer's own (its `peer_id` is the authenticated `id` of the
+/// connection) and the node is not `local_node`, this machine's identity;
+/// otherwise the host is the peer's short id and no node is named, so the
+/// run is never counted as this machine's or as another node's. [`bound`]
+/// then checks that no other peer holds the node.
 pub(super) fn placement_of(
     id: &PeerId,
     advert: Option<&crate::p2p::cluster::NodeAdvert>,
@@ -98,9 +167,19 @@ pub(super) fn placement_of(
             let host = Some(advert.host.as_str())
                 .filter(|h| !h.is_empty())
                 .map_or_else(|| id.short(), str::to_string);
-            ExecutionPlacement::new("p2p")
+            let placement = ExecutionPlacement::new("p2p")
                 .with_host(host)
-                .with_node(node)
+                .with_node(node);
+            // The history keys the run by the profile the peer runs it under
+            // (PT-EST); the peer's text counts only as a profile name.
+            match advert
+                .profile
+                .as_deref()
+                .and_then(crate::broker::history::accepted_profile)
+            {
+                Some(profile) => placement.with_profile(profile),
+                None => placement,
+            }
         }
         _ => anonymous(id),
     }

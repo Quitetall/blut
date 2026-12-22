@@ -1246,6 +1246,12 @@ mod model;
 mod moved;
 mod shared;
 pub use exit::{CliExit, exit_code_of};
+// The one exit-code table (docs/CLI_STANDARD.md, "Exit codes"), public for
+// the sidecar binaries, which exit by it too.
+pub use exit::{
+    EXIT_FAILED, EXIT_INTERRUPTED, EXIT_NOT_ADMITTED, EXIT_NOT_COMPARABLE, EXIT_NOT_INSTALLED,
+    EXIT_OK, EXIT_TABLE, EXIT_USAGE,
+};
 #[allow(unused_imports)] // read by EX-driver, SA-preflight
 pub(crate) use recipe::{PreflightLaunchError, launch_preflight_plan, launch_trial_plan};
 mod doctor;

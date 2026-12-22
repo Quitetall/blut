@@ -894,6 +894,25 @@ const CASES: &[Case] = &[
         Expect::Ok("blut.peer-key/v1"),
     ),
     (
+        "p2p keys rotate",
+        &["p2p", "keys", "rotate", "--key", "{dir}/peer.key", "--json"],
+        Expect::Ok("blut.key-rotation/v1"),
+    ),
+    (
+        "p2p peers rotate",
+        &[
+            "p2p",
+            "peers",
+            "rotate",
+            "00ff",
+            "ff00",
+            "--fingerprint",
+            "00",
+            "--json",
+        ],
+        Expect::Fails,
+    ),
+    (
         "p2p peers list",
         &["p2p", "peers", "list", "--json"],
         Expect::Ok("blut.peers/v1"),

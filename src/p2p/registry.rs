@@ -21,6 +21,37 @@ pub struct PeerRegistry {
     peers: HashMap<PeerId, PeerInfo>,
     #[serde(skip)]
     path: PathBuf,
+    /// Keys retired by an accepted key rotation ([`crate::p2p::rotation`]):
+    /// never registered again, and never the old key of another rotation.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    retired: HashMap<PeerId, RetiredKey>,
+}
+
+/// A key an accepted rotation retired (PARTICIPATION.md P11): which node it
+/// spoke for, the key that replaced it and the rotation's generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredKey {
+    /// The node identity the key spoke for, when known.
+    #[serde(default)]
+    pub node: String,
+    /// The key that replaced it.
+    pub successor: PeerId,
+    /// The rotation's generation ([`KeyRotation::seq`]); 0 for a rotation
+    /// accepted by hand (`blut p2p peers rotate`).
+    ///
+    /// [`KeyRotation::seq`]: crate::p2p::rotation::KeyRotation::seq
+    pub seq: u64,
+    /// When this registry retired it.
+    pub retired_at: jiff::Timestamp,
+}
+
+impl RetiredKey {
+    /// Whether this record is the one a rotation to `successor` at
+    /// generation `seq` leaves: the same successor and generation. A key
+    /// retired by hand (generation 0) matches any generation.
+    pub fn retired_by(&self, successor: &PeerId, seq: u64) -> bool {
+        self.successor == *successor && (self.seq == 0 || self.seq == seq)
+    }
 }
 
 impl PeerRegistry {
@@ -41,6 +72,7 @@ impl PeerRegistry {
             Ok(Self {
                 peers: HashMap::new(),
                 path: path.to_path_buf(),
+                retired: HashMap::new(),
             })
         }
     }
@@ -90,8 +122,14 @@ impl PeerRegistry {
     }
 
     /// Add or update a peer. If the peer already exists, updates its
-    /// capabilities and last_seen but preserves trust and reputation.
+    /// capabilities and last_seen but preserves trust and reputation. A key
+    /// retired by a rotation is not registered again (a handshake or a task
+    /// outcome from it changes nothing); only accepting it by hand
+    /// (`blut p2p peers rotate`) brings it back.
     pub fn upsert(&mut self, info: PeerInfo) {
+        if self.retired.contains_key(&info.id) {
+            return;
+        }
         if let Some(existing) = self.peers.get_mut(&info.id) {
             existing.capabilities = info.capabilities;
             existing.last_seen = jiff::Timestamp::now();
@@ -101,8 +139,14 @@ impl PeerRegistry {
     }
 
     /// Add a new peer. Fails if the peer already exists (use `upsert` to
-    /// update).
+    /// update), or if a key rotation retired it.
     pub fn add(&mut self, info: PeerInfo) -> Result<(), TrainError> {
+        if let Some(r) = self.retired.get(&info.id) {
+            return Err(TrainError::other(format!(
+                "peer {} was retired by a key rotation to {}",
+                info.id, r.successor
+            )));
+        }
         if self.peers.contains_key(&info.id) {
             return Err(TrainError::other(format!(
                 "peer {} already registered",
@@ -208,6 +252,72 @@ impl PeerRegistry {
         Ok(subject.trust)
     }
 
+    /// The file this registry loads from and saves to.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Why `id` is retired, if an accepted rotation retired it.
+    pub fn retired(&self, id: &PeerId) -> Option<&RetiredKey> {
+        self.retired.get(id)
+    }
+
+    /// The retired key whose display id (as adverts and node bindings name a
+    /// peer, [`PeerId`]'s `Display`) is `shown`.
+    pub fn retired_shown(&self, shown: &str) -> Option<(&PeerId, &RetiredKey)> {
+        self.retired.iter().find(|(id, _)| id.to_string() == shown)
+    }
+
+    /// Every retired key.
+    pub fn retired_keys(&self) -> impl Iterator<Item = (&PeerId, &RetiredKey)> {
+        self.retired.iter()
+    }
+
+    /// The peer whose display id ([`PeerId`]'s `Display`, as adverts and
+    /// node bindings name a peer) is `shown`.
+    pub fn get_shown(&self, shown: &str) -> Option<&PeerInfo> {
+        self.peers.values().find(|p| p.id.to_string() == shown)
+    }
+
+    /// Retire `id`: drop it from the peers and record why. A key already
+    /// retired keeps its record when `why` names the same successor, and is
+    /// refused, changing nothing, when it names another: an accepted
+    /// rotation never rewrites another rotation's record. The refusal gives
+    /// back the record kept. Only the owner replaces a record
+    /// ([`retire_by_hand`](Self::retire_by_hand)).
+    pub(crate) fn retire(&mut self, id: &PeerId, why: RetiredKey) -> Result<(), RetiredKey> {
+        match self.retired.get(id) {
+            Some(kept) if kept.successor != why.successor => Err(kept.clone()),
+            Some(_) => {
+                self.peers.remove(id);
+                Ok(())
+            }
+            None => {
+                self.peers.remove(id);
+                self.retired.insert(id.clone(), why);
+                Ok(())
+            }
+        }
+    }
+
+    /// Retire `id` by the owner's hand (`blut p2p peers rotate`): drop it
+    /// from the peers and record why, replacing any record it had.
+    pub(crate) fn retire_by_hand(&mut self, id: &PeerId, why: RetiredKey) {
+        self.peers.remove(id);
+        self.retired.insert(id.clone(), why);
+    }
+
+    /// Forget that `id` was retired (the owner accepted it again by hand).
+    pub(crate) fn unretire(&mut self, id: &PeerId) -> bool {
+        self.retired.remove(id).is_some()
+    }
+
+    /// Put `info` in place of whatever entry its id has, trust and
+    /// reputation included (a rotation hands them to the new key).
+    pub(crate) fn replace(&mut self, info: PeerInfo) {
+        self.peers.insert(info.id.clone(), info);
+    }
+
     /// Number of registered peers.
     pub fn len(&self) -> usize {
         self.peers.len()
@@ -248,6 +358,7 @@ mod tests {
         PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         }
     }
 
@@ -330,6 +441,7 @@ mod tests {
         let mut reg = PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         };
         let peer = make_peer(TrustLevel::Anonymous);
         let id = peer.id.clone();
@@ -343,6 +455,7 @@ mod tests {
         let mut reg = PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         };
         let peer = make_peer(TrustLevel::Anonymous);
         reg.add(peer.clone()).unwrap();
@@ -354,6 +467,7 @@ mod tests {
         let mut reg = PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         };
         let mut peer = make_peer(TrustLevel::Anonymous);
         let id = peer.id.clone();
@@ -372,6 +486,7 @@ mod tests {
         let mut reg = PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         };
         let peer = make_peer(TrustLevel::Registered);
         let id = peer.id.clone();
@@ -386,6 +501,7 @@ mod tests {
         let mut reg = PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         };
         reg.add(make_peer(TrustLevel::Anonymous)).unwrap();
         reg.add(make_peer(TrustLevel::Registered)).unwrap();
@@ -401,6 +517,7 @@ mod tests {
         let mut reg = PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         };
         let mut peer = make_peer(TrustLevel::Registered);
         peer.capabilities.cpu_cores = 16;
@@ -424,6 +541,7 @@ mod tests {
         let mut reg = PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         };
         let peer = make_peer(TrustLevel::Anonymous);
         let id = peer.id.clone();
@@ -469,5 +587,59 @@ mod tests {
         assert_eq!(p.tasks_completed, 2);
         assert_eq!(p.tasks_failed, 1);
         assert!((p.success_rate() - 2.0 / 3.0).abs() < 1e-10);
+    }
+
+    /// A retirement record is never overwritten by a rotation that names
+    /// another successor (PARTICIPATION.md P11): the attempt is refused and
+    /// changes nothing. The same successor keeps the first record. Only the
+    /// owner's hand-accept replaces it, and a retired key cannot be added
+    /// back.
+    #[test]
+    fn a_retirement_record_is_not_overwritten() {
+        let mut reg = PeerRegistry {
+            peers: HashMap::new(),
+            path: PathBuf::new(),
+            retired: HashMap::new(),
+        };
+        let (old, first, other) = (
+            make_peer(TrustLevel::Registered),
+            make_peer(TrustLevel::Anonymous),
+            make_peer(TrustLevel::Anonymous),
+        );
+        reg.add(old.clone()).unwrap();
+        let record = |successor: &PeerInfo, seq, at| RetiredKey {
+            node: "node-desk".into(),
+            successor: successor.id.clone(),
+            seq,
+            retired_at: jiff::Timestamp::from_second(at).unwrap(),
+        };
+        let kept = record(&first, 2, 100);
+        reg.retire(&old.id, kept.clone()).unwrap();
+        assert!(reg.get(&old.id).is_none());
+
+        // Another successor: refused, the record stays.
+        assert_eq!(
+            reg.retire(&old.id, record(&other, 7, 200)),
+            Err(kept.clone())
+        );
+        assert_eq!(reg.retired(&old.id), Some(&kept));
+        // The same successor: no error, the first record stays.
+        reg.retire(&old.id, record(&first, 2, 300)).unwrap();
+        assert_eq!(reg.retired(&old.id), Some(&kept));
+        assert!(kept.retired_by(&first.id, 2) && !kept.retired_by(&first.id, 3));
+        assert!(!kept.retired_by(&other.id, 2));
+        assert!(
+            record(&first, 0, 1).retired_by(&first.id, 9),
+            "by hand: any generation"
+        );
+
+        // A retired key is not added back.
+        assert!(reg.add(old.clone()).is_err());
+        assert!(reg.get(&old.id).is_none());
+
+        // The owner's hand replaces it.
+        let by_hand = record(&other, 0, 400);
+        reg.retire_by_hand(&old.id, by_hand.clone());
+        assert_eq!(reg.retired(&old.id), Some(&by_hand));
     }
 }
