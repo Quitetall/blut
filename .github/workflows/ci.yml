@@ -39,6 +39,15 @@ jobs:
     # parallel; each keeps its own cache key so they do not overwrite each other.
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Lean CI builds, set here and not in Cargo.toml, so local builds keep full
+    # debuginfo. Line tables still give file:line in panics and backtraces, and
+    # no test reads debuginfo; incremental state is never reused between runs.
+    # Both shrink target/: less to link, to store and to cache. Job-level, so
+    # the slow tier and the coverage job are unaffected.
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
@@ -73,16 +82,33 @@ jobs:
           toolchain: 1.100.1
           components: clippy, rustfmt
 
-      - name: Cache cargo registry + git + target
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # nextest runs every test in its own process, all binaries in one pool,
+      # where `cargo test` runs one binary after another: the suite spent most
+      # of its ~9 minutes waiting on a few slow binaries. It runs no doctests,
+      # so `cargo test --doc` follows it. Installed before the cache step so
+      # the cache does not carry the binary.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-cargo-core-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-core-
+          tool: cargo-nextest@0.9.154
+          fallback: none
+
+      # Dependency cache. Swatinem/rust-cache keeps the registry and the
+      # COMPILED DEPENDENCIES in target/ and drops this repository's own crates
+      # before saving: a fresh checkout gives every source file a new mtime, so
+      # Cargo would rebuild cached copies of them anyway. One entry per feature
+      # set or workspace (`shared-key`), so jobs never overwrite each other's.
+      # Only main saves (pushes, the nightly, dispatches on main); pull
+      # requests restore main's entry, and one that changes dependencies
+      # rebuilds only what moved. The repository cache is capped at 10 GB:
+      # when every pull request saved full target/ directories (~20 GB a run),
+      # each evicted main's entries and every restore missed. A failed job
+      # saves nothing.
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: root-default
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Charter enforcement (ADR 0034): the engine must not reimplement
       # delegated concerns (HTTP servers, GPU monitoring, plotting, log-agg,
@@ -103,8 +129,16 @@ jobs:
       - name: Clippy (deny warnings)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      # nextest, then what it cannot run. `wrappers_shim` is a `harness = false`
+      # binary whose `main` runs its cases whatever the arguments, so it cannot
+      # answer nextest's `--list`; a `binary_id` filter skips the binary before
+      # listing, and `cargo test` runs it as it always has. Doctests last.
+      # --no-fail-fast: report every failing test, not only the first.
       - name: Test
-        run: cargo test --locked --workspace
+        run: |
+          cargo nextest run --locked --workspace --no-fail-fast -E 'not binary_id(blut::wrappers_shim)'
+          cargo test --locked --test wrappers_shim
+          cargo test --locked --workspace --doc
 
       # S7-blender (docs/BLENDER.md): the ci-tier robustness scenarios against
       # the engine CLI this job just built (target/debug/examples/blut_cli),
@@ -118,6 +152,13 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --workspace --all-features --no-deps
+
+      # Before the tarball step: `cargo package` builds the packaged engine in
+      # this target/ and leaves the workspace engine's build-script record
+      # stale ("the rerun-if-changed instructions changed"), so run after it
+      # the example rebuilt the engine (~47 s) for nothing.
+      - name: In-tree public example smoke
+        run: cargo run --locked --example first_cookbook
 
       - name: Staged public package surface and tarballs
         run: |
@@ -148,9 +189,6 @@ jobs:
             echo "::notice::blut-dsl tarball verification awaits blut $ver indexing; rerun this exact SHA after publishing blut"
           fi
 
-      - name: In-tree public example smoke
-        run: cargo run --locked --example first_cookbook
-
 
   engine-features:
     name: engine · p2p + cloud features
@@ -159,6 +197,11 @@ jobs:
     # parallel; each keeps its own cache key so they do not overwrite each other.
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Lean CI builds: see build-test-lint.
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
@@ -193,45 +236,52 @@ jobs:
           toolchain: 1.100.1
           components: clippy, rustfmt
 
-      - name: Cache cargo registry + git + target
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # nextest and the dependency cache: see build-test-lint.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-cargo-features-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-features-
+          tool: cargo-nextest@0.9.154
+          fallback: none
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: root-p2p-cloud
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # P2P distributed compute is off-by-default; without an explicit gate
       # the entire src/p2p tree (and the executor's #[cfg(feature = "p2p")]
-      # dispatch path) never compiles in CI and rots silently.
+      # dispatch path) never compiles in CI and rots silently. The tests run
+      # as in build-test-lint: nextest, `wrappers_shim` under `cargo test`,
+      # then the doctests.
       - name: Clippy + test the p2p feature
         run: |
           cargo clippy --locked -p blut --features p2p --all-targets -- -D warnings
-          cargo test --locked -p blut --features p2p
+          cargo nextest run --locked -p blut --features p2p --no-fail-fast -E 'not binary_id(blut::wrappers_shim)'
+          cargo test --locked -p blut --features p2p --test wrappers_shim
+          cargo test --locked -p blut --features p2p --doc
 
       # The cloud compute queue (ADR 0082) is off-by-default and implies p2p.
       # Gate clippy + the cloud tests (incl. the end-to-end loopback proof in
       # tests/cloud_integration.rs — local-fs object store, no cloud account)
-      # so the src/cloud tree can't rot.
+      # so the src/cloud tree can't rot. One nextest run covers what were two
+      # `cargo test` runs: the library tests whose name contains `cloud`
+      # (`test()` matches substrings, as libtest's filter does) and every test
+      # in cloud_integration.
+      #
+      # AUDIT 2026-07: every feature is gated INDIVIDUALLY, but a real
+      # cookbook binary unifies them. Cargo feature unification can break
+      # combinations that each pass alone (the `serde_json/arbitrary_precision`
+      # class the Cargo.toml warns about), so the FULL union is linted once:
+      # `cloud` is the complete set post-TUI-extraction (`cloud` implies `p2p`
+      # + the object-store deps; the cockpit lives in crates/blut-tui now), so
+      # this step's clippy line is that lint. A separate step ran the identical
+      # command again until 2026-12-22.
       - name: Clippy + test the cloud feature
         run: |
           cargo clippy --locked -p blut --features cloud --all-targets -- -D warnings
-          cargo test --locked -p blut --features cloud --lib cloud
-          cargo test --locked -p blut --features cloud --test cloud_integration
-
-      # AUDIT 2026-07: every feature above is gated INDIVIDUALLY, but a real
-      # cookbook binary unifies them. Cargo feature unification can break
-      # combinations that each pass alone (the `serde_json/arbitrary_precision`
-      # class the Cargo.toml warns about), so lint the FULL union once —
-      # `cloud` is the complete set post-TUI-extraction (`cloud` implies `p2p`
-      # + the object-store deps; the cockpit lives in crates/blut-tui now).
-      # Clippy implies a full type-check; the per-feature jobs above already
-      # run the tests.
-      - name: Clippy the combined feature union (cloud ⊇ p2p)
-        run: cargo clippy --locked -p blut --features cloud --all-targets -- -D warnings
+          cargo nextest run --locked -p blut --features cloud --no-fail-fast \
+            --lib --test cloud_integration -E 'test(cloud) or binary_id(blut::cloud_integration)'
 
   sidecars:
     name: sidecar workspaces · build · lint · test
@@ -240,6 +290,11 @@ jobs:
     # parallel; each keeps its own cache key so they do not overwrite each other.
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Lean CI builds: see build-test-lint.
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
@@ -274,16 +329,29 @@ jobs:
           toolchain: 1.100.1
           components: clippy, rustfmt
 
-      - name: Cache cargo registry + git + target
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The dependency cache (see build-test-lint), one entry holding every
+      # workspace this job builds, each with its own target/. The engine is a
+      # path dependency of most of them, outside their roots, so the cache
+      # keeps it as a dependency; Cargo rebuilds it all the same, since the
+      # checkout is newer. These tests run for ~15 s in all, so they stay on
+      # `cargo test`: nextest would add a doctest pass per workspace and save
+      # nothing.
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-cargo-sidecars-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-sidecars-
+          shared-key: sidecars
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            crates/blut-dsl -> target
+            crates/blut-gha -> target
+            crates/blut-web -> target
+            crates/blut-web/ui -> target
+            crates/blut-metrics -> target
+            crates/blut-semantic -> target
+            crates/blut-tui -> target
+            crates/blut-track -> target
+            crates/blut-store-s3 -> target
 
       # crates/blut-dsl is a STANDALONE workspace (path-deps on the engine).
       # It links `starlark` — and its `serde_json/arbitrary_precision` feature
@@ -458,6 +526,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable action
         with:
           toolchain: stable
+      # The dependency cache: see build-test-lint.
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: blut-dsl-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: crates/blut-dsl -> target
 
       # Build the Starlark front-end so the gate compares against TODAY's
       # blut-dsl, not only the checked-in golden. Without it the gate still
@@ -510,6 +585,11 @@ jobs:
     name: operator · MSRV
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # Lean CI builds: see build-test-lint.
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
@@ -519,6 +599,13 @@ jobs:
         with:
           toolchain: 1.100.1
           components: clippy, rustfmt
+      # The dependency cache: see build-test-lint.
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: operator
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: crates/blut-operator -> target
       - name: Gate the operator
         working-directory: crates/blut-operator
         run: |
@@ -709,6 +796,11 @@ jobs:
     # browser UI can't depend on it. This job is the fail-closed guard: a PR that
     # adds a non-wasm dependency to blut-types breaks the `wasm32-unknown-unknown`
     # check here before it can reach main.
+    # Lean CI builds: see build-test-lint.
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
@@ -718,16 +810,12 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: wasm32-unknown-unknown
-      - name: Cache cargo registry + git + target
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The dependency cache: see build-test-lint.
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-cargo-wasm-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-wasm-
+          shared-key: blut-types-wasm32
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check blut-types on wasm32-unknown-unknown
         run: cargo check --locked -p blut-types --target wasm32-unknown-unknown
       - name: blut-types host tests
@@ -772,6 +860,15 @@ jobs:
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable action
         with:
           toolchain: 1.100.1
+      # This job builds nothing; the cache carries the registry and the
+      # cargo-deny binary with cargo's install record, so a restored binary is
+      # "already installed" and is not compiled again. See build-test-lint.
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: cargo-deny
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-targets: false
       - name: Install cargo-deny
         run: cargo install cargo-deny --version 0.20.2 --locked
       - name: Dependency policy

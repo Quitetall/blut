@@ -70,15 +70,28 @@ fn main() {
     // Resolve the REAL HEAD + index paths via `git rev-parse --git-path` so this
     // works for a SUBMODULE or worktree (where `.git` is a file pointer, not a
     // dir) — blut is a submodule, so a naive `.git/HEAD` would never exist.
-    let watch = |rel: Option<String>| {
-        if let Some(p) = rel {
-            let path = Path::new(&p);
-            let abs = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                PathBuf::from(&manifest).join(path)
-            };
-            println!("cargo:rerun-if-changed={}", abs.display());
+    let resolve = |p: String| {
+        let path = PathBuf::from(p);
+        if path.is_absolute() {
+            path
+        } else {
+            PathBuf::from(&manifest).join(path)
+        }
+    };
+    let watch = |path: &Path| println!("cargo:rerun-if-changed={}", path.display());
+    // Only paths that exist, as for IDENTITY_SCOPE below: Cargo counts a
+    // missing rerun-if-changed path as changed on EVERY build, so this script
+    // re-ran and the crate, and everything linking it, recompiled on every
+    // cargo command. A fresh or shallow clone has no `packed-refs` (every CI
+    // checkout: each cargo step rebuilt the engine), a repository without
+    // reflogs has no `logs/HEAD`. Skipping them misses no HEAD move: every
+    // move writes HEAD or a loose branch ref, and a branch with no loose ref
+    // is watched through its directory below.
+    let watch_existing = |rel: Option<String>| {
+        if let Some(abs) = rel.map(resolve)
+            && abs.exists()
+        {
+            watch(&abs);
         }
     };
     // Re-stamp on any HEAD movement. SUBTLE (the stamp-lag bug): a `git commit`
@@ -109,14 +122,19 @@ fn main() {
             println!("cargo:rerun-if-changed={}", p.display());
         }
     }
-    watch(git(&["rev-parse", "--git-path", "HEAD"]));
-    watch(git(&["rev-parse", "--git-path", "logs/HEAD"]));
-    watch(git(&["rev-parse", "--git-path", "packed-refs"]));
+    watch_existing(git(&["rev-parse", "--git-path", "HEAD"]));
+    watch_existing(git(&["rev-parse", "--git-path", "logs/HEAD"]));
+    watch_existing(git(&["rev-parse", "--git-path", "packed-refs"]));
     // The loose branch ref HEAD points at (None on a detached HEAD — the HEAD
     // watch above covers that case). `symbolic-ref --quiet` prints the full ref
     // name (`refs/heads/<branch>`) or exits non-zero ⇒ git() returns None.
     if let Some(branch_ref) = git(&["symbolic-ref", "--quiet", "HEAD"]) {
-        watch(git(&["rev-parse", "--git-path", branch_ref.as_str()]));
+        match git(&["rev-parse", "--git-path", branch_ref.as_str()]).map(resolve) {
+            Some(loose) if loose.exists() => watch(&loose),
+            // A packed branch has no loose ref until the next commit writes
+            // one; watch the directory that commit writes it under.
+            _ => watch_existing(git(&["rev-parse", "--git-path", "refs/heads"])),
+        }
     }
 }
 
