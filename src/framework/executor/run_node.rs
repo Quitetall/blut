@@ -765,8 +765,9 @@ pub(super) async fn run_node_with_admission(
                 .execution_adapter
                 .as_ref()
                 .expect("remote request requires execution adapter");
-            // Where the adapter placed it (a mesh peer names its host and
-            // node), so the history attributes the run to that node (PT-EST).
+            // Where the adapter placed it (a mesh peer names its host, node
+            // and profile), so the history attributes the run to that node
+            // and profile (PT-EST).
             let placed_status = env.status.clone();
             let placed_stage = stage_name.clone();
             let mut on_placed = move |p: &ExecutionPlacement| {
@@ -776,6 +777,7 @@ pub(super) async fn run_node_with_admission(
                     target: p.target.clone(),
                     host: p.host.clone(),
                     node: p.node.clone(),
+                    profile: p.profile.clone(),
                 });
             };
             let result = drive_execution_placed(
@@ -1416,6 +1418,7 @@ pub(super) async fn run_node_with_admission(
             task.stage.schema(),
             task.input_hash,
             &task.canon_args,
+            task.seed,
         )
     };
     Ok(NodeOutcome {

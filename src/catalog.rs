@@ -11,7 +11,8 @@
 //! `lineage_db`), free-form tags, and a clinical flag. Because every field is
 //! derived, the index rebuilds from scratch; tags persist across a rebuild.
 //! Clinical/PHI entries (ADR 0061) are excluded from any cloud-surfaced view,
-//! and in such a view the lineage neighborhood passes the export boundary.
+//! as is any entry whose bytes the export boundary withholds, and in such a
+//! view the lineage neighborhood of the others passes the export boundary.
 
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
@@ -58,7 +59,10 @@ pub struct CatalogEntry {
     pub kind: String,
     pub hash: String,
     pub schema: Schema,
-    /// Clinical/PHI (ADR 0061) — excluded from any cloud-surfaced view.
+    /// Clinical/PHI (ADR 0061) — excluded from any cloud-surfaced view. Set
+    /// by the record's own metadata and, in a cloud-surfaced view
+    /// ([`Visibility::Export`]), when the export boundary withholds the
+    /// entry's bytes ([`project`]).
     pub clinical: bool,
     /// The stage that produced this artifact (lineage neighborhood).
     pub produced_by: Option<String>,
@@ -69,11 +73,20 @@ pub struct CatalogEntry {
 
 /// Project a catalog entry from a dataset record + the lineage DB. Schema comes
 /// from the ABIR manifest (`metadata`); the lineage neighborhood from the
-/// dataset's content hash, through `visibility`. Under
-/// [`Visibility::Export`] (a cloud-surfaced view) the producing stage and
-/// each consumer are judged as `blut lineage graph` judges them: a hash the
-/// export boundary withholds is left out, and so is one whose judgement
-/// fails, so an error never shows one.
+/// dataset's content hash, through `visibility`.
+///
+/// Under [`Visibility::Export`] (a cloud-surfaced view) the entry's own bytes
+/// are judged first. They are withheld when `blut lineage graph` would
+/// withhold them (a run that produced them is restricted, has a tenant that
+/// does not parse or is missing from the index; bytes no run produced go to
+/// the registry), and when the registry withholds them even though an
+/// indexed run produced them (another record holding them is restricted, or
+/// a pin bound them into a restricted tenant), since the entry names the
+/// registry's record. A withheld entry is `clinical`, which [`search`]
+/// leaves out of a cloud view, and keeps no neighborhood. Of an entry that
+/// is shown, the producing stage and each consumer are judged as the graph
+/// judges them. A judgement that fails withholds what it judged, so an
+/// error never shows a hash.
 pub fn project(
     record: &DatasetRecord,
     lineage: &LineageDb,
@@ -84,10 +97,25 @@ pub fn project(
         .as_deref()
         .and_then(|m| serde_json::from_str(m).ok())
         .unwrap_or(serde_json::Value::Null);
+    let shown = |hash: &str| matches!(lineage.shows(hash, visibility), Ok(true));
+    // The entry's own bytes. The cloud view kept an entry whose bytes the
+    // export withheld (pinned into a restricted tenant, held by another,
+    // restricted record, or produced by a restricted run) and showed its
+    // name, hash and schema.
+    let withheld = match visibility {
+        Visibility::All => false,
+        Visibility::Export(registry_withholds) => {
+            !matches!(
+                registry_withholds_record(registry_withholds, &record.sha256),
+                Ok(false)
+            ) || !shown(&record.sha256)
+        }
+    };
     // Restricted: a restricted tenant tag, or `restricted`/`clinical: true`.
     // Fail closed: metadata that cannot be classified (not JSON, a tenant tag
     // that does not parse, a non-boolean marker) counts as restricted.
-    let clinical = crate::dataset_registry::metadata_restricted(record.metadata.as_deref());
+    let clinical =
+        crate::dataset_registry::metadata_restricted(record.metadata.as_deref()) || withheld;
     let (name, version) = match record.name.split_once('@') {
         Some((n, v)) => (n.to_string(), Some(v.to_string())),
         None => (
@@ -97,19 +125,19 @@ pub fn project(
                 .map(String::from),
         ),
     };
-    let shown = |hash: &str| matches!(lineage.shows(hash, visibility), Ok(true));
-    // The stage of the newest run that produced the bytes: withheld when any
-    // run that produced them is (a restricted run's stage would show).
-    let produced_by = if shown(&record.sha256) {
-        lineage.producing_stage(&record.sha256)?
+    // Withheld bytes keep no neighborhood: the graph drops every edge that
+    // touches them. Otherwise the stage of the newest run that produced the
+    // bytes (every such run passed the boundary), and the consumers it shows.
+    let (produced_by, consumers) = if withheld {
+        (None, Vec::new())
     } else {
-        None
+        let consumers = lineage
+            .consumers_of(&record.sha256)?
+            .into_iter()
+            .filter(|consumer| shown(consumer))
+            .collect();
+        (lineage.producing_stage(&record.sha256)?, consumers)
     };
-    let consumers = lineage
-        .consumers_of(&record.sha256)?
-        .into_iter()
-        .filter(|consumer| shown(consumer))
-        .collect();
     Ok(CatalogEntry {
         name,
         version,
@@ -121,6 +149,17 @@ pub fn project(
         consumers,
         ingest_unix: record.created_at,
     })
+}
+
+/// Whether `registry_withholds` withholds a record's bytes `sha256`, asked
+/// under the spelling the record stores and, when that differs, the
+/// lowercase one the graph asks under.
+fn registry_withholds_record(
+    registry_withholds: &dyn Fn(&str) -> Result<bool>,
+    sha256: &str,
+) -> Result<bool> {
+    let lower = sha256.to_lowercase();
+    Ok(registry_withholds(sha256)? || (lower != sha256 && registry_withholds(&lower)?))
 }
 
 /// A materialized entry must still AGREE with its live source (the dataset's
@@ -272,9 +311,11 @@ pub fn catalog_db_path() -> Result<std::path::PathBuf> {
 
 /// Project the whole catalog index from the datasets registry + lineage DB (the
 /// `rebuild` projection). Entries are derived; only tags persist.
-/// `cloud_surfaced` = a view that may leave the box (ADR 0061): each entry's
-/// lineage neighborhood passes the export boundary ([`project`]), with
-/// `datasets` judging the raw data sources, as `blut lineage graph` does.
+/// `cloud_surfaced` = a view that may leave the box (ADR 0061): each entry,
+/// and the lineage neighborhood of each entry that is shown, passes the
+/// export boundary ([`project`]), with `datasets` judging the raw data
+/// sources, as `blut lineage graph` does. A withheld entry comes back
+/// `clinical`, for [`search`] to leave out.
 pub fn build_index(
     datasets: &Connection,
     lineage: &LineageDb,
@@ -574,41 +615,54 @@ mod tests {
         assert_eq!(e.consumers, vec!["bb".to_string()]);
     }
 
+    fn run_in(db: &LineageDb, job: &str, tenant: &str) {
+        db.record_run(&crate::lineage_db::RunRow {
+            job_id: job.into(),
+            recipe: "r".into(),
+            tenant: tenant.into(),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    /// `job` produced `hash` at `at`, which is also the stage's index (a
+    /// job holds one artifact per stage).
+    fn produced(db: &LineageDb, job: &str, stage: &str, hash: &str, at: i64) {
+        db.record_artifact(&crate::lineage_db::ArtifactRow {
+            job_id: job.into(),
+            stage_idx: at,
+            stage_name: stage.into(),
+            content_hash: hash.into(),
+            kind: "abir".into(),
+            schema_ver: 1,
+            sidecar_path: None,
+            produced_unix: Some(at),
+        })
+        .unwrap();
+    }
+
+    fn consumed(db: &LineageDb, job: &str, input: &str, output: &str) {
+        db.record_edge(&crate::lineage_db::EdgeRow {
+            job_id: job.into(),
+            to_idx: 1,
+            input_hash: input.into(),
+            output_hash: output.into(),
+        })
+        .unwrap();
+    }
+
     /// A cloud view kept the whole lineage neighborhood of an unrestricted
     /// dataset, so it named what restricted runs made of it: the hashes of
-    /// their outputs, and the stage of a restricted run that produced the
-    /// dataset's own bytes. Both now pass the export boundary.
+    /// their outputs. The consumers now pass the export boundary; the stage
+    /// that produced the bytes still shows when every run that produced them
+    /// passes it.
     #[test]
     fn cloud_view_shows_only_the_exportable_neighborhood() {
-        use crate::lineage_db::{ArtifactRow, EdgeRow, RunRow};
         let (db, _td) = lineage();
-        for (job, tenant) in [
-            ("job-open", "research/dev"),
-            ("job-clinical", "clinical/prod"),
-            ("job-badtenant", "a/b/c"),
-        ] {
-            db.record_run(&RunRow {
-                job_id: job.into(),
-                recipe: "r".into(),
-                tenant: tenant.into(),
-                ..Default::default()
-            })
-            .unwrap();
-        }
-        // The dataset's bytes: produced by an open run and, later, a clinical one.
-        for (job, stage, at) in [("job-open", "ingest", 1), ("job-clinical", "phi-ingest", 2)] {
-            db.record_artifact(&ArtifactRow {
-                job_id: job.into(),
-                stage_idx: 0,
-                stage_name: stage.into(),
-                content_hash: "aa".into(),
-                kind: "abir".into(),
-                schema_ver: 1,
-                sidecar_path: None,
-                produced_unix: Some(at),
-            })
-            .unwrap();
-        }
+        run_in(&db, "job-open", "research/dev");
+        run_in(&db, "job-clinical", "clinical/prod");
+        run_in(&db, "job-badtenant", "a/b/c");
+        produced(&db, "job-open", "ingest", "aa", 1);
         // Its consumers. `job-orphan` has no run in the index.
         for (job, output) in [
             ("job-open", "open-out"),
@@ -616,35 +670,180 @@ mod tests {
             ("job-orphan", "orphan-out"),
             ("job-badtenant", "badtenant-out"),
         ] {
-            db.record_edge(&EdgeRow {
-                job_id: job.into(),
-                to_idx: 1,
-                input_hash: "aa".into(),
-                output_hash: output.into(),
-            })
-            .unwrap();
+            consumed(&db, job, "aa", output);
         }
         let td = tempfile::tempdir().unwrap();
         let datasets = crate::datasets_db::open_at(&td.path().join("datasets.db")).unwrap();
         crate::datasets_db::add(&datasets, &rec("tuh@v3", "abir", "aa", eeg_meta(256.0))).unwrap();
 
         let local = build_index(&datasets, &db, false).unwrap();
-        assert_eq!(local[0].produced_by.as_deref(), Some("phi-ingest"));
+        assert_eq!(local[0].produced_by.as_deref(), Some("ingest"));
         assert_eq!(
             local[0].consumers,
             ["badtenant-out", "open-out", "orphan-out", "phi-out"]
         );
 
         let cloud = build_index(&datasets, &db, true).unwrap();
-        assert!(!cloud[0].clinical, "the dataset itself is unrestricted");
-        assert_eq!(cloud[0].produced_by, None);
+        assert!(!cloud[0].clinical, "the dataset itself is exportable");
+        assert_eq!(cloud[0].produced_by.as_deref(), Some("ingest"));
         assert_eq!(cloud[0].consumers, ["open-out"]);
         let q = CatalogQuery::parse("modality:eeg").unwrap();
         let hits = search(&cloud, |_| vec![], &q, true);
         assert_eq!(hits.len(), 1);
         let shown = serde_json::to_string(&hits).unwrap();
-        for hidden in ["phi-ingest", "phi-out", "orphan-out", "badtenant-out"] {
+        for hidden in ["phi-out", "orphan-out", "badtenant-out"] {
             assert!(!shown.contains(hidden), "{hidden} in a cloud view: {shown}");
         }
+    }
+
+    /// A cloud view judged an entry only by its own record's metadata, so it
+    /// listed the name, hash and schema of bytes `blut lineage graph`
+    /// withholds: bytes pinned into a restricted tenant, bytes another,
+    /// restricted record holds, and bytes a restricted run produced. Each
+    /// such entry is now left out.
+    #[test]
+    fn cloud_view_leaves_out_an_entry_whose_bytes_the_export_withholds() {
+        let (db, _td) = lineage();
+        run_in(&db, "job-open", "research/dev");
+        run_in(&db, "job-clinical", "clinical/prod");
+        let td = tempfile::tempdir().unwrap();
+        let datasets = crate::datasets_db::open_at(&td.path().join("datasets.db")).unwrap();
+        let add = |record: &DatasetRecord| crate::datasets_db::add(&datasets, record).unwrap();
+
+        // Exportable: an open run produced it, and its consumer is open.
+        add(&rec("open@v1", "abir", "open-bytes", eeg_meta(256.0)));
+        produced(&db, "job-open", "ingest", "open-bytes", 1);
+        consumed(&db, "job-open", "open-bytes", "open-out");
+        // A clinical run produced the same bytes as an open one.
+        add(&rec("mixed@v1", "abir", "mixed-bytes", eeg_meta(256.0)));
+        produced(&db, "job-open", "ingest", "mixed-bytes", 2);
+        produced(&db, "job-clinical", "phi-ingest", "mixed-bytes", 3);
+        consumed(&db, "job-open", "mixed-bytes", "mixed-out");
+        // Two records of the same bytes, one restricted; an open run made them.
+        add(&rec("twin-open@v1", "abir", "twin-bytes", eeg_meta(256.0)));
+        let mut restricted = eeg_meta(256.0);
+        restricted["restricted"] = serde_json::json!(true);
+        add(&rec("twin-restricted@v1", "abir", "twin-bytes", restricted));
+        produced(&db, "job-open", "ingest", "twin-bytes", 4);
+        consumed(&db, "job-open", "twin-bytes", "twin-out");
+        // A raw source with unrestricted metadata, pinned into a clinical
+        // tenant: `dataset ingest` has no tenant flag, so this is how data
+        // becomes clinical.
+        let file = td.path().join("pinned.jsonl");
+        std::fs::write(&file, "{\"x\":1}\n").unwrap();
+        let mut pinned = rec(
+            "pinned",
+            "jsonl",
+            &crate::datasets_db::compute_file_sha256(&file).unwrap(),
+            serde_json::json!({ "modality": "eeg", "fs": 256 }),
+        );
+        pinned.source_path = file;
+        add(&pinned);
+        let clinical = crate::tenant::Tenant::parse("clinical/prod").unwrap();
+        let binding =
+            crate::dataset_registry::pin(&datasets, "pinned", "dataset://pinned@v1", &clinical, 1)
+                .unwrap();
+        assert!(binding.clinical);
+
+        let q = CatalogQuery::parse("modality:eeg").unwrap();
+        let local = build_index(&datasets, &db, false).unwrap();
+        let listed = |entries: &[CatalogEntry], cloud: bool| -> Vec<String> {
+            let mut names: Vec<String> = search(entries, |_| vec![], &q, cloud)
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            listed(&local, false),
+            ["mixed", "open", "pinned", "twin-open", "twin-restricted"],
+            "a local view lists every record"
+        );
+        assert!(!local.iter().find(|e| e.name == "pinned").unwrap().clinical);
+
+        let cloud = build_index(&datasets, &db, true).unwrap();
+        assert_eq!(listed(&cloud, true), ["open"]);
+        for entry in cloud.iter().filter(|e| e.name != "open") {
+            assert!(entry.clinical, "{}", entry.name);
+            assert_eq!(entry.produced_by, None, "{}", entry.name);
+            assert!(entry.consumers.is_empty(), "{}", entry.name);
+        }
+        let open = cloud.iter().find(|e| e.name == "open").unwrap();
+        assert_eq!(open.produced_by.as_deref(), Some("ingest"));
+        assert_eq!(open.consumers, ["open-out"]);
+        let shown = serde_json::to_string(&search(&cloud, |_| vec![], &q, true)).unwrap();
+        for hidden in ["mixed", "twin", "pinned", pinned.sha256.as_str()] {
+            assert!(!shown.contains(hidden), "{hidden} in a cloud view: {shown}");
+        }
+    }
+
+    /// A registry that cannot judge the entry's bytes withholds them, with
+    /// the stage that produced them and every consumer: an error never shows
+    /// a hash.
+    #[test]
+    fn a_registry_error_leaves_the_entry_out_of_a_cloud_view() {
+        let (db, _td) = lineage();
+        run_in(&db, "job-open", "research/dev");
+        produced(&db, "job-open", "ingest", "aa", 1);
+        consumed(&db, "job-open", "aa", "open-out");
+        let record = rec("tuh@v3", "abir", "aa", eeg_meta(256.0));
+
+        let open = |_: &str| -> Result<bool> { Ok(false) };
+        let entry = project(&record, &db, Visibility::Export(&open)).unwrap();
+        assert!(!entry.clinical);
+        assert_eq!(entry.produced_by.as_deref(), Some("ingest"));
+        assert_eq!(entry.consumers, ["open-out"]);
+
+        let broken = |_: &str| -> Result<bool> { Err(TrainError::other("registry unreadable")) };
+        let entry = project(&record, &db, Visibility::Export(&broken)).unwrap();
+        assert!(
+            entry.clinical,
+            "an entry the registry cannot judge is withheld"
+        );
+        assert_eq!(entry.produced_by, None);
+        assert!(entry.consumers.is_empty(), "{:?}", entry.consumers);
+    }
+
+    /// A lineage index that cannot judge a hash (here, its runs table is
+    /// gone) withholds that hash: the entry's own bytes with its producing
+    /// stage, or a consumer.
+    #[test]
+    fn a_lineage_error_withholds_what_it_judged() {
+        let (db, td) = lineage();
+        run_in(&db, "job-open", "research/dev");
+        // `made`: an open run produced it. `raw`: no run did; the registry
+        // judges it. Each has a consumer an open run made.
+        produced(&db, "job-open", "ingest", "made", 1);
+        consumed(&db, "job-open", "made", "made-out");
+        consumed(&db, "job-open", "raw", "raw-out");
+        let made = rec("made@v1", "abir", "made", eeg_meta(256.0));
+        let raw = rec("raw@v1", "abir", "raw", eeg_meta(256.0));
+        let open = |_: &str| -> Result<bool> { Ok(false) };
+
+        let entry = project(&made, &db, Visibility::Export(&open)).unwrap();
+        assert_eq!(
+            (entry.clinical, entry.produced_by.as_deref()),
+            (false, Some("ingest"))
+        );
+        assert_eq!(entry.consumers, ["made-out"]);
+        let entry = project(&raw, &db, Visibility::Export(&open)).unwrap();
+        assert_eq!(entry.consumers, ["raw-out"]);
+
+        Connection::open(td.path().join("l.db"))
+            .unwrap()
+            .execute_batch("ALTER TABLE runs RENAME TO runs_unreadable")
+            .unwrap();
+        let entry = project(&made, &db, Visibility::Export(&open)).unwrap();
+        assert!(entry.clinical, "bytes whose producer cannot be judged");
+        assert_eq!(entry.produced_by, None);
+        assert!(entry.consumers.is_empty(), "{:?}", entry.consumers);
+        let entry = project(&raw, &db, Visibility::Export(&open)).unwrap();
+        assert!(!entry.clinical, "the registry judged the raw bytes");
+        assert!(
+            entry.consumers.is_empty(),
+            "a consumer whose run cannot be judged: {:?}",
+            entry.consumers
+        );
     }
 }

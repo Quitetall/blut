@@ -17,13 +17,16 @@
 #
 # blut's participation caps (docs/HOST_SCHEDULING.md, PT-CAP) are blut's own
 # runtime drop-ins, <slice>.d/40-blut-participation-<Property>.conf in the
-# user manager's runtime control directory, and outlive a run's scratch
-# state. So every arm starts and ends with none: they are removed before and
-# after each arm (and on exit), with one `systemctl --user daemon-reload`
-# when there were any, and the run is refused (exit 3) while a slice arm B
-# runs work in or caps has a set-property drop-in of a capped property
-# (50-<Property>.conf, the owner's or left by an older blut): it would beat
-# blut's caps in both arms.
+# user manager's runtime control directory, each naming the state directory
+# that wrote it, and outlive a run's scratch state. So every arm starts and
+# ends with none on the run's slices: they are removed before and after each
+# arm (and on exit), with one `systemctl --user daemon-reload` when there
+# were any. The run is refused (exit 3) while blut's presence timer or
+# service runs, while another blut that still ticks holds caps on a slice
+# arm B runs work in or caps, or while such a slice has a drop-in that sorts
+# after blut's and sets a capped property (the owner's set-property, with or
+# without --runtime, or one an older blut left): each would decide the caps
+# in both arms. Drop-ins on other slices are never touched.
 #
 # A participation schedule (one with a `profile`, docs/BAKEOFF.md
 # "Participation") runs arm B only, forces blut's presence to the profile in
@@ -38,9 +41,9 @@
 #
 # Exit codes: 0 the verdict is BETTER (participation: PASS); 1 WORSE or NO
 # DIFFERENCE (FAIL); 2 usage, missing --yes, or an incomplete run; 3 the host
-# is not quiet, short of disk, or has runtime caps on the run's slices that
-# are not blut's. A --smoke run exits 0 when the plumbing worked; it is never
-# a verdict.
+# is not quiet, short of disk, runs blut's presence timer, or has caps on the
+# run's slices that are not this run's. A --smoke run exits 0 when the
+# plumbing worked; it is never a verdict.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -49,12 +52,14 @@ SYSTEMD_RUN=${BLUT_BAKEOFF_SYSTEMD_RUN:-systemd-run}
 SYSTEMCTL=${BLUT_BAKEOFF_SYSTEMCTL:-systemctl}
 PY=${BLUT_BAKEOFF_PYTHON:-python3}
 # The user manager's runtime control directory, where blut's participation
-# drop-ins and set-property --runtime's live.
+# drop-ins and set-property --runtime's live, and its persistent one, where
+# set-property without --runtime writes.
 CONTROL=${BLUT_BAKEOFF_CONTROL_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/user.control}
+PCONTROL=${BLUT_BAKEOFF_PERSISTENT_CONTROL_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user.control}
 CAP_PROPS="CPUQuota CPUWeight IOWeight MemoryHigh MemoryMax"
 
 usage() {
-  sed -n '3,43p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '3,46p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
 
 Usage: run.sh --schedule FILE --out DIR --blut PATH --yes [options]
@@ -81,7 +86,8 @@ Options:
 Environment: BLUT_BAKEOFF_SYSTEMD_RUN, BLUT_BAKEOFF_SYSTEMCTL and
 BLUT_BAKEOFF_PYTHON replace the programs it runs; BLUT_BAKEOFF_CONTROL_DIR
 the user manager's runtime control directory
-($XDG_RUNTIME_DIR/systemd/user.control).
+($XDG_RUNTIME_DIR/systemd/user.control), BLUT_BAKEOFF_PERSISTENT_CONTROL_DIR
+its persistent one ($XDG_CONFIG_HOME/systemd/user.control).
 EOF
 }
 
@@ -131,13 +137,40 @@ work=/tmp/blut-bakeoff-$id
 info=$("$PY" "$here/bakeoff.py" info --jobs "$jobs" --schedule "$schedule") || exit 2
 eval "$info"
 
-# reset_caps WHEN: remove every blut participation drop-in (PT-CAP) on any
-# slice and reload the user manager once, so no arm starts or ends under
-# another run's caps. Nothing to remove: nothing is called.
+# Not `date +%s%3N`: uutils date drops %3N's leading zeros (see stamp.sh).
+now_ms() { local t=${EPOCHREALTIME/[.,]/}; echo "${t%???}"; }
+
+# blut_owner FILE: the state directory a blut participation drop-in names
+# (`# Owner: "<dir>"`); nothing for one that names none.
+blut_owner() { sed -n 's/^# Owner: "\(.*\)"$/\1/p' "$1" | head -n 1; }
+
+# held_elsewhere FILE SLICE: FILE, a blut participation drop-in on SLICE, is
+# held by a blut outside this run that still ticks: its participation.json
+# names SLICE under a lease that has not run out.
+held_elsewhere() {
+  local owner rec lease slice
+  owner=$(blut_owner "$1")
+  [ -n "$owner" ] || return 1
+  case "$owner/" in "$work"/*) return 1 ;; esac
+  rec=$owner/participation.json
+  [ -f "$rec" ] || return 1
+  lease=$(sed -n 's/^ *"lease_until_unix_ms": *\([0-9]*\).*/\1/p' "$rec" | head -n 1)
+  slice=$(sed -n 's/^ *"slice": *"\([^"]*\)".*/\1/p' "$rec" | head -n 1)
+  [ "$slice" = "$2" ] && [ "${lease:-0}" -gt "$(now_ms)" ]
+}
+
+# reset_caps WHEN: remove blut's participation drop-ins (PT-CAP) on the
+# run's slices, but those another blut that still ticks holds (check_caps
+# refuses them), and reload the user manager once, so no arm starts or ends
+# under another run's caps. Other slices are not the run's and are never
+# touched. Nothing to remove: nothing is called.
 reset_caps() {
-  local f found=()
-  for f in "$CONTROL"/*.slice.d/40-blut-participation-*.conf; do
-    [ -e "$f" ] && found+=("$f")
+  local s f found=()
+  for s in $sched_cap_slices; do
+    for f in "$CONTROL/$s.d"/40-blut-participation-*.conf; do
+      [ -e "$f" ] || continue
+      held_elsewhere "$f" "$s" || found+=("$f")
+    done
   done
   [ "${#found[@]}" -gt 0 ] || return 0
   say "$1: lifting blut's participation caps left in force: ${found[*]#"$CONTROL"/}"
@@ -145,20 +178,54 @@ reset_caps() {
   "$SYSTEMCTL" --user daemon-reload
 }
 
-# check_caps WHEN: refuse (exit 3) while a slice of the run has a
-# set-property drop-in of a capped property: it sorts after blut's caps, so
-# it would decide the caps in both arms.
+# check_caps WHEN: refuse (exit 3) while a slice of the run has, in the
+# runtime or the persistent control directory, a drop-in that sorts after
+# blut's and sets a capped property, or a blut drop-in another blut that
+# still ticks holds: either would decide the caps in both arms.
 check_caps() {
-  local s p bad=()
+  local LC_ALL=C s d f name p bad=() held=()
   for s in $sched_cap_slices; do
-    for p in $CAP_PROPS; do
-      [ -e "$CONTROL/$s.d/50-$p.conf" ] && bad+=("$CONTROL/$s.d/50-$p.conf")
+    for d in "$CONTROL" "$PCONTROL"; do
+      for f in "$d/$s.d"/*.conf; do
+        [ -e "$f" ] || continue
+        name=${f##*/}
+        case "$name" in
+          40-blut-participation-*)
+            held_elsewhere "$f" "$s" && held+=("$f")
+            continue
+            ;;
+        esac
+        for p in $CAP_PROPS; do
+          if [[ "$name" > "40-blut-participation-$p.conf" ]] && grep -q "^[[:space:]]*$p=" "$f"; then
+            bad+=("$f")
+            break
+          fi
+        done
+      done
     done
   done
+  if [ "${#held[@]}" -gt 0 ]; then
+    say "$1: refused: another blut that still ticks holds caps on the run's slices: ${held[*]}"
+    say "stop its presence tick (or turn its [presence] off) and let it lift them, then run again"
+    exit 3
+  fi
   [ "${#bad[@]}" = 0 ] && return 0
-  say "$1: refused: runtime drop-ins that are not blut's set caps on the run's slices: ${bad[*]}"
+  say "$1: refused: drop-ins that are not blut's set caps on the run's slices: ${bad[*]}"
   say "they are yours, or an older blut's set-property left them; if they are not yours, remove them and run: $SYSTEMCTL --user daemon-reload"
   exit 3
+}
+
+# check_presence_timer WHEN: refuse (exit 3) while the installed blut's
+# presence timer or service runs: its ticks would cap, freeze and thaw
+# beside the run's.
+check_presence_timer() {
+  local u
+  for u in blut-presence.timer blut-presence.service; do
+    if "$SYSTEMCTL" --user is-active --quiet "$u"; then
+      say "$1: refused: $u is active; stop it for the run (systemctl --user stop blut-presence.timer)"
+      exit 3
+    fi
+  done
 }
 
 # arms ORDER REP: the arms of one repetition, in order (only the schedule's).
@@ -184,8 +251,8 @@ if [ "$dry_run" = 1 ]; then
     echo "  arm B: ${_n[0]} alone; arm C: placement '$sched_placement' over every node (loopback nodes through loopback-ssh.sh); judged by cluster.py"
   fi
   [ "$warm" = 1 ] && echo "  warm-up: one unrecorded pass through arm W first"
-  echo "  before and after each arm, and on exit: rm $CONTROL/*.slice.d/40-blut-participation-*.conf, then $SYSTEMCTL --user daemon-reload if there were any"
-  echo "  refused (exit 3) while any of $(for s in $sched_cap_slices; do printf '%s ' "$CONTROL/$s.d/50-{${CAP_PROPS// /,}}.conf"; done)exists"
+  echo "  before and after each arm, and on exit: rm $(for s in $sched_cap_slices; do printf '%s ' "$CONTROL/$s.d/40-blut-participation-*.conf"; done)(but another ticking blut's), then $SYSTEMCTL --user daemon-reload if there were any"
+  echo "  refused (exit 3) while blut-presence.timer or .service is active, another ticking blut holds caps there, or any of $(for s in $sched_cap_slices; do printf '%s ' "{$CONTROL,$PCONTROL}/$s.d/*.conf"; done)sorts after blut's and sets one of ${CAP_PROPS// /, }"
   "$PY" "$here/bakeoff.py" plan --jobs "$jobs" --schedule "$schedule" --work "$work"
   exit $?
 fi
@@ -246,13 +313,12 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+check_presence_timer preflight
 check_caps preflight
 reset_caps preflight
 
 "$PY" "$here/bakeoff.py" prepare --jobs "$jobs" --schedule "$schedule"
 
-# Not `date +%s%3N`: uutils date drops %3N's leading zeros (see stamp.sh).
-now_ms() { local t=${EPOCHREALTIME/[.,]/}; echo "${t%???}"; }
 phase() { # NAME KIND START END
   printf '{"schema":"blut.resp-phase/v1","phase":"%s","kind":"%s","gate":true,"start_unix_ms":%s,"end_unix_ms":%s,"flips":[],"aborted":null}\n' \
     "$1" "$2" "$3" "$4" >>"$rd/phases.jsonl"
@@ -263,6 +329,7 @@ one_run() {
   local rep=$1 arm=$2 tag="r$1$2"
   rd=$work/r$rep-$arm
   local state=$rd/state unit_tag=$id$tag
+  check_presence_timer "$tag"
   reset_caps "$tag"
   check_caps "$tag"
   mkdir -p "$rd" "$state"

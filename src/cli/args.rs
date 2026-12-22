@@ -305,7 +305,8 @@ pub(super) enum CatalogCommand {
     Search {
         /// Terms such as `"fs:256 tag:sleep"`.
         query: String,
-        /// Leave out entries of restricted tenants, as a shared view would.
+        /// Leave out restricted entries, and every hash a lineage export
+        /// withholds, as a shared view would.
         #[arg(long)]
         cloud: bool,
         /// Print the matches as JSON.

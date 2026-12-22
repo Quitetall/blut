@@ -271,7 +271,7 @@ async fn auto_prefers_this_host_then_the_first_host_that_admits() {
 struct Runs(Vec<(&'static str, u64)>);
 
 impl crate::broker::cluster_place::RunEstimator for Runs {
-    fn run_ms(&self, _workload: &str, node: &str) -> Option<(u64, String)> {
+    fn run_ms(&self, _workload: &str, node: &str, _: Option<&str>) -> Option<(u64, String)> {
         self.0
             .iter()
             .find(|(n, _)| *n == node)
@@ -296,6 +296,7 @@ fn ranking(
     crate::broker::placement::AutoRanking::estimate(
         work,
         "here",
+        None,
         &probe.hosts(),
         &Runs(runs.to_vec()),
         &|_| None,
@@ -360,6 +361,65 @@ async fn auto_with_history_skips_a_host_whose_own_admission_holds() {
         Decision::Placed(Placement::Local, None)
     );
     assert!(probe.asked().is_empty());
+}
+
+/// Run estimates by node and profile: this host takes 10 s while away and
+/// 90 s under its `present` caps; SSH host `box` takes 30 s.
+struct ProfileRuns;
+
+impl crate::broker::cluster_place::RunEstimator for ProfileRuns {
+    fn run_ms(&self, _workload: &str, node: &str, profile: Option<&str>) -> Option<(u64, String)> {
+        let ms = match (node, profile) {
+            ("here", Some("away")) => 10_000,
+            ("here", Some("present")) => 90_000,
+            // A host is estimated over every profile.
+            ("box", None) => 30_000,
+            other => panic!("unexpected estimate {other:?}"),
+        };
+        Some((ms, "node".to_string()))
+    }
+}
+
+/// PT-EST through `launch = "auto"`: this host is estimated under its
+/// profile in force, so it keeps the node while away and passes it to the
+/// faster host while present.
+#[tokio::test]
+async fn auto_estimates_this_host_under_its_profile_in_force() {
+    let rank = |probe: &ScriptedProbe, profile: &str| {
+        let work = crate::broker::cluster_place::Work {
+            workload: "compile".into(),
+            class: QueueClass::Batch,
+            needs: crate::broker::cluster_place::PlaceNeeds {
+                cpu_cores: 1.0,
+                ram_bytes: 0,
+                gpus: 0,
+            },
+            input_bytes: 0,
+        };
+        crate::broker::placement::AutoRanking::estimate(
+            work,
+            "here",
+            Some(profile),
+            &probe.hosts(),
+            &ProfileRuns,
+            &|_| None,
+        )
+    };
+    let probe = ScriptedProbe::new(&[("box", Script::Admit)]);
+    let away = rank(&probe, "away");
+    assert_eq!(
+        decide_ranked(&probe, true, &away).await,
+        Decision::Placed(Placement::Local, None)
+    );
+    assert!(probe.asked().is_empty(), "nothing finishes earlier");
+
+    let probe = ScriptedProbe::new(&[("box", Script::Admit)]);
+    let present = rank(&probe, "present");
+    assert_eq!(
+        decide_ranked(&probe, true, &present).await,
+        Decision::Placed(Placement::Ssh(SshTarget::new("box")), None)
+    );
+    assert_eq!(probe.asked(), ["box"]);
 }
 
 #[tokio::test]
@@ -790,6 +850,29 @@ impl Stage for Secret {
     }
 }
 
+/// `()` → where it ran. Seeded, so a bound seed keeps it on this machine:
+/// the SSH wire does not carry the seed.
+struct SeededWhere;
+#[async_trait]
+impl Stage for SeededWhere {
+    const NAME: &'static str = "gr144.seeded_where";
+    const SCHEMA: u32 = 1;
+    const RESOURCES: &'static [Resource] = &[Resource::Cpu];
+    const DETERMINISTIC: bool = true;
+    const SEMANTICS: Option<blut_types::semantics::StageSemantics> =
+        Some(blut_types::semantics::StageSemantics::new(
+            blut_types::semantics::Determinism::Seeded,
+            blut_types::semantics::Effect::Pure,
+            blut_types::semantics::Partiality::Atomic,
+        ));
+    type Input = ();
+    type Output = Note;
+    type Args = TextArgs;
+    async fn run(&self, ctx: &StageContext, _: (), args: &TextArgs) -> Result<Note, StageError> {
+        Ok(Note(here(ctx, &args.text)))
+    }
+}
+
 static WAIT_STARTED: AtomicBool = AtomicBool::new(false);
 /// Set when a [`Wait`] saw its cancel and returned, rather than being dropped.
 static WAIT_STOPPED: AtomicBool = AtomicBool::new(false);
@@ -827,6 +910,7 @@ impl Cookbook for RouteCookbook {
             ("gr144.append", || Arc::new(Append)),
             ("gr144.secret", || Arc::new(Secret)),
             ("gr144.wait", || Arc::new(Wait)),
+            ("gr144.seeded_where", || Arc::new(SeededWhere)),
         ];
         S
     }
@@ -1155,6 +1239,49 @@ async fn an_ssh_node_that_cannot_go_there_fails_and_auto_keeps_it_here() {
     assert_eq!(placed.len(), 1);
     assert_eq!(placed[0]["target"], "local");
     assert!(transport.spawned().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seeded_node_is_never_placed_on_an_ssh_host() {
+    let sandbox = Sandbox::new();
+    let transport = sandbox.host(None);
+    let seeded = |launch: NodeLaunch| {
+        let mut plan = compile(vec![(Arc::new(SeededWhere), text("s"))], vec![]).with_seed(5);
+        assert_eq!(plan.seeds(), vec![(0, 5)]);
+        plan.nodes[0].control.launch = Some(launch);
+        plan
+    };
+
+    // An explicit host fails the node, naming the seed: the SSH run would
+    // not carry it. Nothing is sent, not even a probe.
+    let job = sandbox.job("job-gr144-seeded-ssh");
+    let (result, lines) = run(
+        seeded(ssh(&["gpu"])),
+        context(&job, Some(remote(&transport))),
+    )
+    .await;
+    assert!(result.is_err(), "{lines:?}");
+    let error = failure(&lines, 0);
+    assert!(
+        error.contains("has launch ssh:gpu") && error.contains("it is seeded"),
+        "{error}"
+    );
+    assert!(transport.spawned().is_empty(), "nothing was sent anywhere");
+
+    // auto keeps it here even when this host has no CPU permit free, which
+    // sends an unseeded node to the host that admits it
+    // (`auto_runs_here_when_this_host_admits_and_on_a_host_when_it_does_not`):
+    // it waits here for a permit until the plan's deadline.
+    let job = sandbox.job("job-gr144-seeded-auto");
+    let ctx = context(&job, Some(remote(&transport)))
+        .with_resource_limit(Resource::Cpu, 0)
+        .with_deadline(Duration::from_secs(1));
+    let (result, lines) = run(seeded(NodeLaunch::Auto), ctx).await;
+    assert!(result.is_err(), "it never had a permit here");
+    let placed = of_kind(&lines, "stage_placed");
+    assert_eq!(placed.len(), 1, "{lines:?}");
+    assert_eq!(placed[0]["target"], "local");
+    assert!(transport.spawned().is_empty(), "no host was asked");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -508,7 +508,7 @@ still owed before the release.
 - **PT-CAP** Participation profiles as live caps on BLUT's slice, switched by presence. Status: landed (#282).
 - **PT-PROOF** Frame-time probe under CI load at the `present` profile, utilisation when away, and the trace13 rerun. Status: landed as a harness (#280); the recorded runs are owed.
 - **PT-GAME** Interactive triggers (GameMode, fullscreen, named processes, foreign GPU use). Status: landed (#287).
-- **PT-EST** Per-node estimates, a calibration run at join, `queue estimate --node`. Status: landed (#284); history is not yet keyed by profile, and `blut node calibrate` on the owner's desktop needs the owner's go.
+- **PT-EST** Per-node estimates, a calibration run at join, `queue estimate --node`. Status: landed (#284). History is keyed by node and profile, with `unknown` as the fallback for runs from before profiles were recorded. `blut node calibrate` on the owner's desktop needs the owner's go.
 - **PT-JOIN** `blut cluster join`, `blut cluster leave`, `blut cluster status`; the queue class travels with the work. Status: landed (#286, security fixes #288).
 - **PT-PLACE** Placement by earliest estimated finish under each node's profile (`blut queue estimate --place`). Status: landed (#289).
 - **PT-GPU** GPU release by checkpoint-and-exit. Status: landed (#283); tested end to end with a fake GPU only.
@@ -552,10 +552,11 @@ and a stage whose declared semantics are not the projection of its step's.
   each seeded stage as `StageContext::seed` and appends it to that stage's
   cache key, so two seeds are two cache entries and the same seed hits. Other
   stages keep their keys. The enum was already `#[non_exhaustive]`, so the
-  variant is not a breaking change. Limits: a seeded node stays on the machine
-  that launched it, because the SSH, p2p and cloud wires do not carry the seed,
-  and a sub-plan a running plan spawns is not bound to its plan's seed.
-  Status: landed.
+  variant is not a breaking change. A sub-plan a running plan spawns is bound
+  to the run's seed unless its policy bound it to its own. Limit: a seeded
+  node stays on the machine that launched it, because the SSH, p2p and cloud
+  wires do not carry the seed; a placement that promises another machine
+  (`ssh:`, `p2p`, `--launcher cloud`) fails the node. Status: landed.
 - **A launch path.** A cookbook recipe's `compile_fn` calls
   `blut_semantic::compile_durable_plan` (graph-core compile, adapt, bind the
   seed) and returns the durable plan; `blut recipe run` runs it through the
@@ -591,11 +592,18 @@ workspace seam are in place. By package:
   unchanged, and is audited as `plan_edit` (a viewer token can open and check
   but not save). `.star` scripts open read-only and are evaluated by
   `blut-dsl`. The Run, Import and Export buttons call the gui-run and
-  gui-comfy routes, and work once those packages land. Following a run's
+  gui-comfy routes; Run works once gui-run lands. Following a run's
   event stream on the page is not built; the page polls the launch's status
   and links to `/queue`.
 - **gui-run:** open.
-- **gui-comfy:** open.
+- **gui-comfy:** landed. `POST /api/comfy/import` and `blut-web comfy import`
+  turn a ComfyUI workflow (API format, or UI format of version 0.4 or 1) into
+  a one-node `comfy.prompt` plan; `POST /api/comfy/export` and `blut-web comfy
+  export` give the prompt back or refuse with every problem named. `blut-web
+  comfy run` delegates the prompt to a ComfyUI server as the program of the
+  `comfy` manifest cookbook (`crates/blut-web/cookbooks/comfy`). It is tested
+  against a fake in-process ComfyUI only: a run against a real ComfyUI server
+  and GPU is still owed.
 
 ## Explicitly not planned
 

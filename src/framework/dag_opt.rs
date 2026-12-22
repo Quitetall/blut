@@ -454,6 +454,7 @@ fn eliminate_dead_code(plan: CompiledPlan) -> CompiledPlan {
         fused_subchains: Vec::new(),
         speculation_candidates: Vec::new(),
         condition_gates: new_condition_gates,
+        seed: plan.seed,
     }
 }
 
@@ -691,6 +692,7 @@ mod tests {
             fused_subchains: Vec::new(),
             speculation_candidates: Vec::new(),
             condition_gates: Vec::new(),
+            seed: None,
         }
     }
 

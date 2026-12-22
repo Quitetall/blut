@@ -703,6 +703,9 @@ pub(super) fn publish_speculative_inner(
         .stage
         .output_content_hash(&output)
         .unwrap_or_else(|| content_hash_from_erased(&output));
+    // Speculation and the pipeline lane take deterministic stages only
+    // (`dag_opt`), whose logical hash is their output's content address, so
+    // no seed enters it.
     let logical = compute_logical_output_hash(
         prepared.stage.as_ref(),
         &output,
@@ -711,6 +714,7 @@ pub(super) fn publish_speculative_inner(
         prepared.stage.schema(),
         prepared.input_hash,
         &prepared.canon_args,
+        None,
     );
     let (content_id, stored) = match capture(
         prepared.stage.as_ref(),

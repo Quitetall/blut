@@ -10,7 +10,21 @@
 //!    of the names this server answers to: the loopback names of the port it
 //!    is bound to, plus the `--public-origin` when remote use is turned on.
 //!    A page that rebinds its own DNS name to 127.0.0.1 sends its own name
-//!    and is refused before anything else is looked at.
+//!    and is refused before anything else is looked at. A loopback name is
+//!    accepted only from a loopback peer: on a wildcard bind
+//!    (`0.0.0.0`, `::`) a client on another machine that sends
+//!    `Host: localhost:PORT` is refused. The peer is the connection's
+//!    address ([`serve`](crate::serve) records it); where it is unknown,
+//!    only a loopback bind, which no other machine can reach, accepts a
+//!    loopback name.
+//!
+//!    The check does not see the transport. A browser on another machine
+//!    that opens the raw address over plain HTTP is refused (the raw address
+//!    is not a name of this server), but a client that is not a browser can
+//!    send the public name over plain HTTP to a bind that is not loopback,
+//!    and then only its token decides. Only a loopback bind behind a TLS
+//!    proxy on the same machine refuses plain HTTP outright;
+//!    [`Access::plain_http_warning`] says so at start-up otherwise.
 //! 2. **Fetch metadata.** A browser's `Sec-Fetch-Site` must be
 //!    `same-origin` or `none`. Another site, or another port on localhost
 //!    (`same-site`), is refused.
@@ -36,7 +50,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, FromRequestParts as _, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -126,9 +140,22 @@ impl Refused {
 pub struct Access {
     token: LaunchToken,
     hosts: Vec<String>,
+    /// The loopback names among `hosts`, accepted only from a loopback peer.
+    loopback_hosts: Vec<String>,
+    /// The bind address is loopback, so every peer is on this machine.
+    loopback_bind: bool,
+    /// Remote use is on and the bind is not loopback: a client can reach the
+    /// GUI over plain HTTP, past the TLS proxy.
+    plain_http: Option<SocketAddr>,
     origins: Vec<String>,
     launch_base: String,
     store: Option<Arc<TokenStore>>,
+}
+
+/// Whether `ip` is this machine, an IPv4 loopback peer of a dual-stack
+/// socket (`::ffff:127.0.0.1`) included.
+fn is_loopback(ip: std::net::IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
 }
 
 /// The authority of an `https://host[:port]` origin, lower-cased, without a
@@ -202,6 +229,7 @@ impl Access {
             hosts.extend(with_port(&numeric));
             hosts.extend(with_port("localhost"));
         }
+        let loopback_hosts = hosts.clone();
         let mut origins: Vec<String> = hosts.iter().map(|h| format!("http://{h}")).collect();
         let launch_base = match &public {
             Some(authority) => {
@@ -220,9 +248,27 @@ impl Access {
         Ok(Self {
             token,
             hosts,
+            loopback_hosts,
+            loopback_bind: ip.is_loopback(),
+            plain_http: (cfg.allow_remote && !ip.is_loopback()).then_some(cfg.bind),
             origins,
             launch_base,
             store,
+        })
+    }
+
+    /// What the operator should know at start-up: with remote use on and a
+    /// bind that is not loopback, a client that is not a browser can use the
+    /// GUI over plain HTTP with a token (see the module documentation).
+    /// `None` on a loopback bind.
+    pub fn plain_http_warning(&self) -> Option<String> {
+        self.plain_http.map(|bind| {
+            format!(
+                "the editor listens on {bind} without TLS: a client that holds a token can \
+                 use it over plain HTTP, past the --public-origin proxy. Bind a loopback \
+                 address behind a TLS proxy on this machine to refuse that \
+                 (docs/GUI.md §2, item 7)"
+            )
         })
     }
 
@@ -248,10 +294,23 @@ impl Access {
         &self.origins
     }
 
-    /// Admit a request to a GUI route, or say why not. See the module
-    /// documentation for the order of the checks.
+    /// Admit a request whose peer address is unknown: [`Access::admit_from`]
+    /// with no peer.
     pub fn admit(
         &self,
+        authority: Option<&str>,
+        headers: &HeaderMap,
+    ) -> Result<Principal, Refused> {
+        self.admit_from(None, authority, headers)
+    }
+
+    /// Admit a request to a GUI route from `peer`, or say why not. See the
+    /// module documentation for the order of the checks. A loopback host
+    /// name needs a loopback `peer`, or a loopback bind when the peer is
+    /// unknown.
+    pub fn admit_from(
+        &self,
+        peer: Option<SocketAddr>,
         authority: Option<&str>,
         headers: &HeaderMap,
     ) -> Result<Principal, Refused> {
@@ -260,10 +319,20 @@ impl Access {
             .and_then(|v| v.to_str().ok())
             .or(authority)
             .map(str::to_ascii_lowercase);
-        if !host.is_some_and(|h| self.hosts.contains(&h)) {
+        let Some(host) = host.filter(|h| self.hosts.contains(h)) else {
             return Err(Refused::new(
                 StatusCode::FORBIDDEN,
                 "this server does not answer to that host name",
+            ));
+        };
+        let local_peer = match peer {
+            Some(peer) => is_loopback(peer.ip()),
+            None => self.loopback_bind,
+        };
+        if self.loopback_hosts.contains(&host) && !local_peer {
+            return Err(Refused::new(
+                StatusCode::FORBIDDEN,
+                "this server answers to its loopback names only from this machine",
             ));
         }
         if let Some(site) = headers.get("sec-fetch-site")
@@ -316,11 +385,22 @@ impl Access {
 #[derive(Debug, Clone)]
 pub struct GuiPrincipal(pub Principal);
 
-/// The middleware on every GUI route: admit (see [`Access::admit`]), hand
-/// the route its [`GuiPrincipal`], and mark the answer `no-store`.
-pub async fn guard(State(gui): State<Arc<GuiState>>, mut request: Request, next: Next) -> Response {
+/// The middleware on every GUI route: admit (see [`Access::admit_from`]),
+/// hand the route its [`GuiPrincipal`], and mark the answer `no-store`. The
+/// peer is the connection's address, which [`serve`](crate::serve) records.
+pub async fn guard(State(gui): State<Arc<GuiState>>, request: Request, next: Next) -> Response {
+    let (mut parts, body) = request.into_parts();
+    // axum's own extractor: the connection's address, or a test's
+    // `MockConnectInfo`.
+    let peer = ConnectInfo::<SocketAddr>::from_request_parts(&mut parts, &())
+        .await
+        .ok()
+        .map(|ConnectInfo(peer)| peer);
+    let mut request = Request::from_parts(parts, body);
     let authority = request.uri().authority().map(|a| a.as_str().to_string());
-    let admitted = gui.access.admit(authority.as_deref(), request.headers());
+    let admitted = gui
+        .access
+        .admit_from(peer, authority.as_deref(), request.headers());
     let mut response = match admitted {
         Ok(principal) => {
             request.extensions_mut().insert(GuiPrincipal(principal));
@@ -534,6 +614,93 @@ mod tests {
             as_(Some(&format!("Bearer {HEX}"))).unwrap().token_id,
             LAUNCH_PRINCIPAL
         );
+    }
+
+    /// docs/GUI.md §2 item 7: on a wildcard bind a client on another machine
+    /// cannot get in over plain HTTP by naming the loopback host.
+    #[test]
+    fn loopback_names_need_a_loopback_peer_on_a_wildcard_bind() {
+        let lan = SocketAddr::from(([192, 168, 1, 9], 50000));
+        for (bind, local_peer) in [
+            ("0.0.0.0:7838", "127.0.0.1:50000"),
+            ("[::]:7838", "[::1]:50000"),
+            // An IPv4 client of a dual-stack socket.
+            ("[::]:7838", "[::ffff:127.0.0.1]:50000"),
+        ] {
+            let access = Access::new(
+                &AccessConfig {
+                    bind: bind.parse().unwrap(),
+                    allow_remote: true,
+                    public_origin: Some("https://gui.example".into()),
+                },
+                Some(store()),
+                LaunchToken::from_hex(HEX).unwrap(),
+            )
+            .unwrap();
+            let local_peer: SocketAddr = local_peer.parse().unwrap();
+            let with = |peer: Option<SocketAddr>, host: &str| {
+                access.admit_from(
+                    peer,
+                    None,
+                    &headers(&[("host", host), ("authorization", "Bearer store-secret")]),
+                )
+            };
+            for name in &access.hosts()[..2] {
+                let refused = with(Some(lan), name).unwrap_err();
+                assert_eq!(refused.status, StatusCode::FORBIDDEN, "{bind} {name}");
+                assert!(refused.reason.contains("loopback"), "{refused:?}");
+                // A peer the server did not record is not taken for local.
+                assert!(with(None, name).is_err(), "{bind} {name}");
+                assert_eq!(
+                    access
+                        .admit(None, &headers(&[("host", name)]))
+                        .unwrap_err()
+                        .status,
+                    StatusCode::FORBIDDEN
+                );
+                assert_eq!(with(Some(local_peer), name).unwrap().token_id, "op");
+            }
+            // The public name is the proxy's, from wherever the proxy runs.
+            assert!(with(Some(lan), "gui.example").is_ok(), "{bind}");
+            assert!(with(Some(local_peer), "gui.example").is_ok(), "{bind}");
+        }
+        // On a loopback bind only this machine can connect: an unknown peer
+        // is local.
+        let access = Access::new(&local(7838), None, LaunchToken::from_hex(HEX).unwrap()).unwrap();
+        let bearer = format!("Bearer {HEX}");
+        assert!(
+            access
+                .admit_from(
+                    None,
+                    None,
+                    &headers(&[("host", "localhost:7838"), ("authorization", &bearer)])
+                )
+                .is_ok()
+        );
+    }
+
+    /// The operator is told when the Host check cannot refuse plain HTTP: a
+    /// bind that is not loopback with remote use on.
+    #[test]
+    fn a_remote_gui_off_loopback_warns_that_plain_http_reaches_it() {
+        let token = || LaunchToken::from_hex(HEX).unwrap();
+        let remote = |bind: &str| AccessConfig {
+            bind: bind.parse().unwrap(),
+            allow_remote: true,
+            public_origin: Some("https://gui.example".into()),
+        };
+        let quiet = Access::new(&local(7838), None, token()).unwrap();
+        assert_eq!(quiet.plain_http_warning(), None);
+        let proxied = Access::new(&remote("127.0.0.1:7838"), Some(store()), token()).unwrap();
+        assert_eq!(proxied.plain_http_warning(), None);
+        for bind in ["0.0.0.0:7838", "192.168.1.5:7838"] {
+            let access = Access::new(&remote(bind), Some(store()), token()).unwrap();
+            let warning = access.plain_http_warning().expect(bind);
+            assert!(
+                warning.contains(bind) && warning.contains("plain HTTP"),
+                "{warning}"
+            );
+        }
     }
 
     #[test]

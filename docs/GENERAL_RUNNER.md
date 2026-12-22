@@ -177,10 +177,11 @@ missing file means no host admission. Unknown keys are an error.
 ## 10. Events
 
 New `StageEvent` variants, all on the lossless lane: `stage_held` (holds),
-`stage_admitted` (waited_ms, grant), `stage_paused` (reason), `stage_resumed`
+`stage_admitted` (waited_ms, grant, and the participation profile in force
+when the host has `[presence]`), `stage_paused` (reason), `stage_resumed`
 (paused_ms), `stage_upstream_failed` (upstream_idx) and `stage_placed`
-(target, host, and the machine's node identity when the placement knows
-it). `stage_skipped` gains an optional `tier`. Every status line
+(target, host, and the machine's node identity and profile in force when the
+placement knows them). `stage_skipped` gains an optional `tier`. Every status line
 the writer emits carries `at_ms` (unix milliseconds); a forwarded remote line
 keeps its own.
 
@@ -765,6 +766,14 @@ seconds of a fixed, deterministic, single-thread CPU workload. Samples from
 before node identities are still read, as this machine's when they name no
 other host.
 
+Per profile (0.4, docs/PARTICIPATION.md P8): a sample also records the
+participation profile in force on its node when the node was admitted
+(`profile`; `unknown` when none was recorded). An estimate for a node under a
+profile counts that node's runs under it first, then its runs under
+`unknown`, then its runs under every profile, then every node's as above.
+Lines from before profiles were recorded read as `unknown`, and the first
+ingest after the upgrade writes it into them, once.
+
 ### Cache
 
 A node's cache key is `sha256(stage name, schema, input hash, code identity,
@@ -786,8 +795,17 @@ partition, and its stage reads that seed from `StageContext::seed`. Two seeds
 are two entries; the plan's unseeded nodes keep their keys. A seeded node
 passes on its output's content hash, as a deterministic node does. A plan
 bound to no seed gives its seeded nodes no seed and no seed in their keys.
+A sub-plan the run spawns (a control policy's `Spawn`: HPO, PBT, TPE) is bound
+to the run's seed too, unless the policy bound it to a seed of its own. A
+stage that declares `Seeded` must also declare `DETERMINISTIC = true`; should
+one not, the executor still folds its seed into the fingerprint it passes
+downstream, and the semantic adapter refuses it.
+
 A seeded node with a bound seed is never placed on another machine: the SSH,
-p2p and cloud wires carry its args and input but not its seed.
+p2p and cloud wires carry its args and input but not its seed. Under
+`launch = "auto"` or an unpinned p2p dispatch it runs here. Under
+`launch = "ssh:..."`, `launch = "p2p"` or `--launcher cloud`, which promise
+another machine, the node fails rather than run anywhere without its seed.
 
 The extras are resolved again once the node is admitted, just before its
 program starts, and once more when the program has ended (#179). An input
@@ -1032,9 +1050,10 @@ cannot be sent yet. The remote host checks restricted data again itself.
 The executor emits `stage_placed` with `target: "ssh"` and the host's
 configured name when a node goes to a host, and with `target: "local"` when
 `auto` keeps it here. A stage the mesh adapter (`--launcher p2p`) runs on a
-peer emits `stage_placed` with `target: "p2p"`, the peer's host and its node
-identity from its advert, so the submitter's duration history records the
-run as that node's (PT-EST) rather than its own. The advert counts only when
+peer emits `stage_placed` with `target: "p2p"`, the peer's host, its node
+identity and its profile in force from its advert, so the submitter's
+duration history records the run as that node's, under that profile (PT-EST),
+rather than its own. The advert counts only when
 its `peer_id` is the authenticated peer of the connection, its node is not
 this machine's own identity, and no other peer holds that node: the first
 peer that runs a stage under a node identity is bound to it

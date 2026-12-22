@@ -8,6 +8,11 @@
 //! seeded recipe/config/gate/metric deltas and nothing else. Clinical/
 //! `restricted`-tenant rows are fail-closed excluded from every export
 //! (ADR 0061), and a set tenant is never downgraded on re-ingest.
+//!
+//! The last section runs the commands themselves (`blut lineage trace|graph|
+//! card <prefix>` and `blut dataset catalog search --cloud`) against a
+//! sandboxed index that holds restricted artifacts, so what is tested is the
+//! view each command chooses, not one a test builds.
 
 use blut::lineage_db::{ArtifactRow, EdgeRow, LineageDb, MetricRow, RunRow, Visibility};
 
@@ -264,4 +269,299 @@ fn clinical_node_never_in_exported_graph() {
             .unwrap()
             .to_dot()
     );
+}
+
+// ── The commands at the export boundary ─────────────────────────────
+
+const CHILD_ARGS_ENV: &str = "BLUT_LINEAGE_EXPORT_TEST_CLI_ARGS";
+const BEGIN: &str = "LINEAGE-EXPORT-CLI-BEGIN";
+const END: &str = "LINEAGE-EXPORT-CLI-END";
+
+/// The child process: run the CLI with the arguments in `CHILD_ARGS_ENV`,
+/// between two marker lines. A no-op in a normal test run.
+#[test]
+fn cli_child() {
+    let Ok(args) = std::env::var(CHILD_ARGS_ENV) else {
+        return;
+    };
+    let args: Vec<String> = serde_json::from_str(&args).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    println!("\n{BEGIN}");
+    let result = rt.block_on(blut::cli::run_from(blut::framework::Catalog::new(), args));
+    println!("{END}");
+    if let Err(error) = result {
+        eprintln!("child error: {error:#}");
+        std::process::exit(blut::cli::exit_code_of(&error));
+    }
+}
+
+/// Run `args` in a child process whose every store is under `root`, with
+/// nothing of this process's environment but `PATH`: its exit code, what it
+/// printed between the markers, and its stderr.
+fn cli(root: &std::path::Path, args: &[&str]) -> (i32, String, String) {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "cli_child", "--nocapture", "--test-threads=1"])
+        .env_clear()
+        .env(CHILD_ARGS_ENV, serde_json::to_string(args).unwrap())
+        .env("BLUT_TRAIN_DATA_DIR", root.join("data"))
+        .env("BLUT_BROKER_CONFIG", root.join("absent-broker.toml"))
+        .env("BLUT_SYSTEMCTL", root.join("no-systemctl"))
+        .env("BLUT_SYSTEMD_RUN", root.join("no-systemd-run"))
+        .env("BLUT_NO_CONTAIN", "1")
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("NO_COLOR", "1")
+        .env("HOME", root.join("home"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("XDG_DATA_HOME", root.join("xdg-data"))
+        .env("XDG_CACHE_HOME", root.join("xdg-cache"))
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+        .env("XDG_STATE_HOME", root.join("xdg-state"))
+        .env("XDG_RUNTIME_DIR", root.join("xdg-runtime"))
+        .current_dir(root)
+        .stdin(std::process::Stdio::null());
+    for inherited in ["PATH", "LLVM_PROFILE_FILE"] {
+        if let Some(value) = std::env::var_os(inherited) {
+            cmd.env(inherited, value);
+        }
+    }
+    let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let body = stdout
+        .split_once(&format!("\n{BEGIN}\n"))
+        .and_then(|(_, rest)| rest.split_once(&format!("{END}\n")))
+        .map(|(body, _)| body.to_string())
+        .unwrap_or_else(|| format!("(no markers)\n{stdout}"));
+    let stderr = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    (out.status.code().unwrap_or(-1), body, stderr)
+}
+
+/// A 64-hex content hash: `prefix`, then `fill` repeated.
+fn hx(prefix: &str, fill: char) -> String {
+    let mut hash = prefix.to_string();
+    while hash.len() < 64 {
+        hash.push(fill);
+    }
+    hash
+}
+
+/// The artifacts of the restricted run, each sharing a prefix with an
+/// exportable one: `abd` has one exportable match, `abe` two.
+fn restricted_hashes() -> [String; 3] {
+    [hx("abd", '1'), hx("abd", '2'), hx("abe", '2')]
+}
+
+/// A sandbox whose lineage index holds artifacts of two research runs and of
+/// a clinical one, the clinical ones newest, under the prefixes `abd` and
+/// `abe`.
+fn sandbox() -> tempfile::TempDir {
+    let sb = tempfile::tempdir().unwrap();
+    for sub in ["data", "home", "tmp"] {
+        std::fs::create_dir_all(sb.path().join(sub)).unwrap();
+    }
+    let db = LineageDb::open_at(sb.path().join("data").join("lineage.db")).unwrap();
+    db.record_run(&run("job-open", "research/dev")).unwrap();
+    db.record_run(&run("job-open2", "research/dev")).unwrap();
+    db.record_run(&run("job-clin", "clinical/prod")).unwrap();
+    for (job, stage, hash, at) in [
+        ("job-open", "train", hx("abd", '0'), 10),
+        ("job-clin", "phi-stage", hx("abd", '1'), 20),
+        ("job-clin", "phi-stage", hx("abd", '2'), 30),
+        ("job-open", "train", hx("abe", '0'), 11),
+        ("job-open2", "train", hx("abe", '1'), 12),
+        ("job-clin", "phi-stage", hx("abe", '2'), 40),
+    ] {
+        // A job holds one artifact per stage: `at` is the stage's index too.
+        let mut row = artifact(job, at, stage, &hash);
+        row.produced_unix = Some(at);
+        db.record_artifact(&row).unwrap();
+    }
+    sb
+}
+
+/// Nothing a command printed names a restricted artifact, its stage or its
+/// run.
+fn names_nothing_restricted(out: &str, err: &str) {
+    for text in [out, err] {
+        for hash in restricted_hashes() {
+            assert!(!text.contains(&hash[..16]), "{hash} named:\n{text}");
+        }
+        for name in ["phi-stage", "job-clin"] {
+            assert!(!text.contains(name), "{name} named:\n{text}");
+        }
+    }
+}
+
+fn json(out: &str) -> serde_json::Value {
+    serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("{e}: {out}"))
+}
+
+/// `lineage trace <prefix>` counted every match in "N artifacts match" and
+/// traced the newest, restricted or not. It counts and picks among the
+/// exportable matches, and a prefix only restricted artifacts match reads as
+/// unknown.
+#[test]
+fn lineage_trace_counts_and_picks_only_exportable_artifacts() {
+    let sb = sandbox();
+    let root = sb.path();
+
+    let (code, out, err) = cli(root, &["blut", "lineage", "trace", "abd", "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(
+        json(&out)["steps"][0]["artifact"]["content_hash"],
+        hx("abd", '0')
+    );
+    assert!(!err.contains("artifacts match"), "{err}");
+    names_nothing_restricted(&out, &err);
+
+    let (code, out, err) = cli(root, &["blut", "lineage", "trace", "abe", "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(err.contains("note: 2 artifacts match 'abe'"), "{err}");
+    assert_eq!(
+        json(&out)["steps"][0]["artifact"]["content_hash"],
+        hx("abe", '1')
+    );
+    names_nothing_restricted(&out, &err);
+
+    let (code, out, err) = cli(root, &["blut", "lineage", "trace", "abd1", "--json"]);
+    assert_ne!(code, 0, "{out}\n{err}");
+    assert!(
+        err.contains("no indexed artifact with content-hash prefix 'abd1'"),
+        "{err}"
+    );
+    names_nothing_restricted(&out, &err);
+}
+
+/// `lineage graph <prefix>` resolves among exportable artifacts only: one
+/// exportable match is the graph's root, and an ambiguous prefix lists only
+/// exportable matches.
+#[test]
+fn lineage_graph_resolves_a_prefix_among_exportable_artifacts() {
+    let sb = sandbox();
+    let root = sb.path();
+
+    let (code, out, err) = cli(root, &["blut", "lineage", "graph", "abd", "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let graph = json(&out);
+    assert_eq!(graph["root"], hx("abd", '0'));
+    assert_eq!(graph["nodes"].as_array().map(Vec::len), Some(1), "{graph}");
+    names_nothing_restricted(&out, &err);
+
+    let (code, out, err) = cli(root, &["blut", "lineage", "graph", "abe", "--json"]);
+    assert_ne!(code, 0, "{out}\n{err}");
+    assert!(err.contains("2 indexed artifacts match"), "{err}");
+    names_nothing_restricted(&out, &err);
+}
+
+/// `lineage card <prefix>` resolves as `graph` does.
+#[test]
+fn lineage_card_resolves_a_prefix_among_exportable_artifacts() {
+    let sb = sandbox();
+    let root = sb.path();
+
+    let (code, out, err) = cli(root, &["blut", "lineage", "card", "abd", "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(json(&out)["model_hash"], hx("abd", '0'), "{out}");
+    names_nothing_restricted(&out, &err);
+
+    let (code, out, err) = cli(root, &["blut", "lineage", "card", "abe", "--json"]);
+    assert_ne!(code, 0, "{out}\n{err}");
+    assert!(err.contains("2 indexed artifacts match"), "{err}");
+    names_nothing_restricted(&out, &err);
+}
+
+/// `dataset catalog search --cloud` leaves out every entry whose bytes the
+/// export withholds (pinned into a clinical tenant, or produced by a
+/// clinical run) and, of the entries it lists, every consumer the export
+/// withholds. The local view lists all of them, so the seeds are real.
+#[test]
+fn catalog_search_cloud_lists_only_what_an_export_shows() {
+    let sb = sandbox();
+    let root = sb.path();
+    let data = root.join("data");
+    let (tuh, mixed) = (hx("ca", '0'), hx("cb", '0'));
+    let (open_out, clin_out) = (hx("0be", '0'), hx("c11", '0'));
+    {
+        let db = LineageDb::open_at(data.join("lineage.db")).unwrap();
+        db.record_artifact(&artifact("job-open", 50, "ingest", &tuh))
+            .unwrap();
+        db.record_edge(&edge("job-open", 1, &tuh, &open_out))
+            .unwrap();
+        db.record_edge(&edge("job-clin", 1, &tuh, &clin_out))
+            .unwrap();
+        db.record_artifact(&artifact("job-open", 51, "ingest", &mixed))
+            .unwrap();
+        db.record_artifact(&artifact("job-clin", 52, "phi-stage", &mixed))
+            .unwrap();
+    }
+    let registry = blut::datasets_db::open_at(&data.join("conversations.db")).unwrap();
+    let eeg = serde_json::json!({ "modality": "eeg", "fs": 256 }).to_string();
+    let record =
+        |name: &str, sha256: &str, source: std::path::PathBuf| blut::datasets_db::DatasetRecord {
+            id: name.to_string(),
+            name: name.to_string(),
+            kind: "jsonl".into(),
+            source_path: source,
+            sha256: sha256.to_string(),
+            n_examples: 1,
+            n_tokens: None,
+            created_at: 1,
+            metadata: Some(eeg.clone()),
+        };
+    let file = root.join("pinned.jsonl");
+    std::fs::write(&file, "{\"x\":1}\n").unwrap();
+    let pinned = blut::datasets_db::compute_file_sha256(&file).unwrap();
+    for rec in [
+        record("tuh@v3", &tuh, root.join("x")),
+        record("mixed@v1", &mixed, root.join("x")),
+        record("pinned", &pinned, file),
+    ] {
+        blut::datasets_db::add(&registry, &rec).unwrap();
+    }
+    let clinical = blut::tenant::Tenant::parse("clinical/prod").unwrap();
+    blut::dataset_registry::pin(&registry, "pinned", "dataset://pinned@v1", &clinical, 1).unwrap();
+    drop(registry);
+    let names = |hits: &serde_json::Value| -> Vec<String> {
+        let mut names: Vec<String> = hits["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let search = [
+        "blut",
+        "dataset",
+        "catalog",
+        "search",
+        "modality:eeg",
+        "--json",
+    ];
+    let (code, out, err) = cli(root, &search);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let local = json(&out);
+    assert_eq!(names(&local), ["mixed", "pinned", "tuh"], "{local}");
+    assert!(out.contains(&clin_out), "{local}");
+
+    let (code, out, err) = cli(root, &[&search[..], &["--cloud"][..]].concat());
+    assert_eq!(code, 0, "{out}\n{err}");
+    let cloud = json(&out);
+    assert_eq!(names(&cloud), ["tuh"], "{cloud}");
+    let hit = &cloud["hits"][0];
+    assert_eq!(hit["consumers"], serde_json::json!([open_out]), "{cloud}");
+    assert_eq!(hit["produced_by"], "ingest", "{cloud}");
+    for hidden in [
+        clin_out.as_str(),
+        pinned.as_str(),
+        mixed.as_str(),
+        "phi-stage",
+    ] {
+        assert!(!out.contains(hidden), "{hidden} in a cloud view: {out}");
+        assert!(!err.contains(hidden), "{hidden} in a cloud view: {err}");
+    }
 }

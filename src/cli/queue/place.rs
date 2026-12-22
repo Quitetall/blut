@@ -7,7 +7,9 @@
 //! The nodes are this machine and, with `--nodes FILE` (what `blut cluster
 //! status --json` prints, schema `blut.cluster-status/v1`) or, when this
 //! machine joined a cluster, the live adverts of its nodes (`p2p` builds).
-//! Each node's run estimate comes from the run history by node (PT-EST);
+//! Each node's run estimate comes from the run history by node and by the
+//! profile in force there (PT-EST): this machine's from its `[presence]`, a
+//! peer's from its advert;
 //! [`crate::broker::cluster_place::choose`] picks the earliest estimated
 //! finish under each node's profile in force and says why. The table marks
 //! the choice, lists every node's finish, run, stretch, input move and
@@ -98,8 +100,9 @@ pub(crate) async fn run(args: &EstimateArgs, workload: &str) -> anyhow::Result<(
     Ok(())
 }
 
-/// Give each node its run estimate and whether it holds the input, then
-/// choose. `unreachable` nodes are listed as passed over.
+/// Give each node its run estimate under its profile in force and whether
+/// it holds the input, then choose. `unreachable` nodes are listed as
+/// passed over.
 fn decide(
     work: &Work,
     local: NodeView,
@@ -112,7 +115,7 @@ fn decide(
     nodes.push(local);
     nodes.extend(others);
     for node in &mut nodes {
-        node.run = estimator.run_ms(&work.workload, &node.id);
+        node.run = estimator.run_ms(&work.workload, &node.id, node.profile.as_deref());
         node.holds_input |= input_on
             .iter()
             .any(|name| *name == node.id || node.label.starts_with(name.as_str()));
@@ -245,7 +248,7 @@ mod tests {
     struct Runs(Vec<(&'static str, u64)>);
 
     impl RunEstimator for Runs {
-        fn run_ms(&self, _workload: &str, node: &str) -> Option<(u64, String)> {
+        fn run_ms(&self, _workload: &str, node: &str, _: Option<&str>) -> Option<(u64, String)> {
             self.0
                 .iter()
                 .find(|(n, _)| *n == node)
@@ -312,6 +315,66 @@ mod tests {
             &runs,
         );
         assert_eq!(choice.chosen.as_deref(), Some("peer-a"));
+    }
+
+    /// PT-EST by profile, through placement: this machine runs `compile`
+    /// in 10 s while away and 90 s under its `present` caps; the laptop
+    /// (no `[presence]`) takes 30 s. Each node is estimated under its
+    /// profile in force, so this machine wins while away and loses while
+    /// present. Its runs under both profiles together give a median of
+    /// 10 s, which would pick it in both.
+    #[test]
+    fn placement_estimates_each_node_under_its_current_profile() {
+        use blut_types::history::{DurationSample, SampleOutcome};
+        let run = |job: String, node: &str, ms: u64, end: u64| {
+            DurationSample::new(job, 0, "command", SampleOutcome::Done, ms, end)
+                .with_label("compile")
+                .with_node(node)
+        };
+        let mut samples = Vec::new();
+        for i in 0..3u64 {
+            samples.push(run(format!("a{i}"), "host-here", 10_000, i).with_profile("away"));
+            samples.push(run(format!("p{i}"), "host-here", 90_000, 10 + i).with_profile("present"));
+            samples.push(run(format!("l{i}"), "laptop", 30_000, 20 + i));
+        }
+        let estimator = HistoryEstimator::over(samples, crate::broker::history::NodeContext::new());
+        let mut laptop = NodeView::new("laptop");
+        laptop.cpus = 16;
+        let place = |profile: Option<&str>| {
+            let mut local = here();
+            local.profile = profile.map(str::to_string);
+            decide(
+                &work(1.0),
+                local,
+                vec![laptop.clone()],
+                vec![],
+                &[],
+                &estimator,
+            )
+        };
+
+        let away = place(Some("away"));
+        assert_eq!(away.chosen.as_deref(), Some("host-here"), "{away:?}");
+        assert_eq!(away.ranked[0].run_ms, 10_000);
+        assert_eq!(away.ranked[0].basis, "node");
+
+        let present = place(Some("present"));
+        assert_eq!(present.chosen.as_deref(), Some("laptop"), "{present:?}");
+        let here_row = present
+            .ranked
+            .iter()
+            .find(|s| s.node == "host-here")
+            .unwrap();
+        assert_eq!(here_row.run_ms, 90_000);
+        assert_eq!(here_row.profile.as_deref(), Some("present"));
+        let text = cluster_place::choice_text(&work(1.0), &present);
+        assert!(text.contains("present"), "{text}");
+
+        // A profile with no runs of its own: the machine's runs under every
+        // profile (no `unknown` ones here), and the basis says so.
+        let game = place(Some("game"));
+        let here_row = game.ranked.iter().find(|s| s.node == "host-here").unwrap();
+        assert_eq!(here_row.basis, "any_profile");
     }
 
     #[test]

@@ -6,7 +6,8 @@
 //! [`DurationSample`] per node that ran to an end, and appends them to
 //! `<admission_state_dir>/history/durations.jsonl`, one JSON object per line
 //! (docs/GENERAL_RUNNER.md, "Admission state directory"). Estimates group
-//! the samples by repository and workload.
+//! the samples by repository and workload, and per-node estimates also by
+//! node and participation profile (docs/PARTICIPATION.md P8).
 //!
 //! wasm32-safe: no filesystem, clocks or threads.
 
@@ -17,6 +18,16 @@ use crate::admission::{QueueClass, ResourceNeeds};
 
 /// Past runs needed before a node gets a duration estimate.
 pub const DEFAULT_MIN_SAMPLES: u32 = 3;
+
+/// The profile of a sample recorded under no known participation profile: a
+/// sample from before profiles were recorded (a line without `profile` reads
+/// as this), or one from a node without `[presence]`. Estimates for a profile
+/// with too little history of its own fall back to it.
+pub const UNKNOWN_PROFILE: &str = "unknown";
+
+fn unknown_profile() -> String {
+    UNKNOWN_PROFILE.to_string()
+}
 
 /// How a sampled node ended.
 #[non_exhaustive]
@@ -76,6 +87,12 @@ pub struct DurationSample {
     /// identities, and nodes placed on another host, have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    /// The participation profile (docs/PARTICIPATION.md P5) in force on that
+    /// node when the node was admitted: `present`, `away` or a named profile.
+    /// [`UNKNOWN_PROFILE`] when none was recorded; a line written before
+    /// profiles were recorded reads as it.
+    #[serde(default = "unknown_profile")]
+    pub profile: String,
     /// The queue class the job was launched in, when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<QueueClass>,
@@ -104,7 +121,8 @@ impl DurationSample {
     /// A sample of node `node_idx` of `job_id`, a `stage` node that ended
     /// with `outcome` at `finished_unix_ms` after running `elapsed_ms`. Its
     /// workload is the stage name until [`with_label`](Self::with_label)
-    /// gives it a label.
+    /// gives it a label, and its profile [`UNKNOWN_PROFILE`] until
+    /// [`with_profile`](Self::with_profile) names one.
     pub fn new(
         job_id: impl Into<String>,
         node_idx: u32,
@@ -121,6 +139,7 @@ impl DurationSample {
             label: None,
             host: None,
             node: None,
+            profile: unknown_profile(),
             class: None,
             needs: None,
             elapsed_ms,
@@ -158,6 +177,12 @@ impl DurationSample {
         self
     }
 
+    /// Set the participation profile it ran under.
+    pub fn with_profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = profile.into();
+        self
+    }
+
     /// Set the queue class.
     pub fn with_class(mut self, class: QueueClass) -> Self {
         self.class = Some(class);
@@ -178,12 +203,25 @@ impl DurationSample {
 }
 
 /// Where a per-node duration estimate came from (P8).
+///
+/// For an estimate under a profile, the node's own runs count in this order:
+/// those under that profile ([`Node`](Self::Node)), those under
+/// [`UNKNOWN_PROFILE`] ([`UnknownProfile`](Self::UnknownProfile)), those
+/// under every profile ([`AnyProfile`](Self::AnyProfile)); then every node's
+/// runs ([`Calibrated`](Self::Calibrated), [`AllNodes`](Self::AllNodes)).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EstimateBasis {
-    /// The node's own past runs of the workload.
+    /// The node's own past runs of the workload: under the profile asked
+    /// for, when the estimate names one.
     Node,
+    /// The node's own runs recorded under [`UNKNOWN_PROFILE`] (from before
+    /// profiles were recorded): too few under the profile asked for.
+    UnknownProfile,
+    /// The node's own runs under every profile: too few under the profile
+    /// asked for and under [`UNKNOWN_PROFILE`].
+    AnyProfile,
     /// Every node's runs, each scaled by its node's calibrated speed
     /// relative to this node's: the node has too few runs of its own.
     Calibrated,
@@ -197,6 +235,8 @@ impl EstimateBasis {
     pub fn as_str(self) -> &'static str {
         match self {
             EstimateBasis::Node => "node",
+            EstimateBasis::UnknownProfile => "unknown_profile",
+            EstimateBasis::AnyProfile => "any_profile",
             EstimateBasis::Calibrated => "calibrated",
             EstimateBasis::AllNodes => "all_nodes",
         }
@@ -275,13 +315,14 @@ mod tests {
         let line = serde_json::to_string(&bare).unwrap();
         assert_eq!(
             line,
-            r#"{"workload":"fit","stage":"fit","elapsed_ms":1500,"outcome":"failed","finished_unix_ms":99,"job_id":"j1","node_idx":2}"#
+            r#"{"workload":"fit","stage":"fit","profile":"unknown","elapsed_ms":1500,"outcome":"failed","finished_unix_ms":99,"job_id":"j1","node_idx":2}"#
         );
         let full = bare
             .with_label("fit small")
             .with_repo("https://example.org/r.git")
             .with_host("box")
             .with_node("host-0123456789abcdef")
+            .with_profile("present")
             .with_class(QueueClass::Ci)
             .with_needs(ResourceNeeds::new().with_cpu_millis(2000))
             .with_queued_ms(7);
@@ -291,6 +332,7 @@ mod tests {
         assert!(line.contains(r#""class":"ci""#), "{line}");
         assert!(line.contains(r#""queued_ms":7"#), "{line}");
         assert!(line.contains(r#""node":"host-0123456789abcdef""#), "{line}");
+        assert!(line.contains(r#""profile":"present""#), "{line}");
     }
 
     #[test]
@@ -299,12 +341,15 @@ mod tests {
         let sample: DurationSample = serde_json::from_str(old).unwrap();
         assert_eq!(sample.node, None);
         assert_eq!(sample.host.as_deref(), Some("box"));
+        assert_eq!(sample.profile, UNKNOWN_PROFILE, "a line without a profile");
     }
 
     #[test]
     fn history_basis_names() {
         for (basis, name) in [
             (EstimateBasis::Node, "node"),
+            (EstimateBasis::UnknownProfile, "unknown_profile"),
+            (EstimateBasis::AnyProfile, "any_profile"),
             (EstimateBasis::Calibrated, "calibrated"),
             (EstimateBasis::AllNodes, "all_nodes"),
         ] {

@@ -567,6 +567,7 @@ mod tests {
                 stage_name: "a".into(),
                 waited_ms: 5,
                 grant: Some(NodeResources::new().with_gpu_devices(vec![1])),
+                profile: None,
             },
             16,
         );
@@ -633,6 +634,7 @@ mod tests {
                 target: "ssh".into(),
                 host: Some("worker-1".into()),
                 node: None,
+                profile: None,
             },
             8,
         );

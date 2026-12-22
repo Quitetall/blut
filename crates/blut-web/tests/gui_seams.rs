@@ -40,7 +40,9 @@ const ROUTES: &[(&str, &str, Option<&str>)] = &[
         Some(r#"{"path":"plan.json","sha256":"00"}"#),
     ),
     ("GET", "/api/plan/runs/launch-1", None),
-    ("POST", "/api/comfy/import", Some(r#"{"path":"wf.json"}"#)),
+    // An existing file: a missing one answers 404, which reads here as an
+    // unrouted path. (A plan is refused as a workflow, with 422.)
+    ("POST", "/api/comfy/import", Some(r#"{"path":"plan.json"}"#)),
     ("POST", "/api/comfy/export", Some("{}")),
 ];
 

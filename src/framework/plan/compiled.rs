@@ -46,6 +46,11 @@ pub struct CompiledPlan {
     /// Boolean control dependencies. They participate in topological ordering
     /// and plan identity, but never in typed input gathering or node cache keys.
     pub(crate) condition_gates: Vec<CompiledConditionGate>,
+    /// The seed [`Self::with_seed`] bound this run to; `None` when unbound.
+    /// The executor binds a sub-plan the run spawns to it
+    /// ([`Self::with_inherited_seed`]), so a seeded node that exists only at
+    /// run time is bound as a static or map-template node is.
+    pub(crate) seed: Option<u64>,
 }
 
 /// One compiled runtime fan-out (ADR 0078). Attached to a [`CompiledPlan`];
@@ -97,6 +102,10 @@ impl CompiledTemplate {
             fused_subchains: Vec::new(),
             speculation_candidates: Vec::new(),
             condition_gates: Vec::new(),
+            // The template's seeded nodes were bound with the plan that owns
+            // it; the executor binds the instance to the run's seed as it
+            // binds every spawned sub-plan.
+            seed: None,
         }
     }
 }
@@ -169,6 +178,12 @@ impl CompiledPlan {
         for node in &self.nodes {
             add_node(&mut hasher, node);
         }
+        // The run's seed also binds the sub-plans it spawns, which the nodes
+        // above do not show. An unbound plan adds no bytes.
+        if let Some(seed) = self.seed {
+            hasher.update(b"blut.plan.seed.v1");
+            hasher.update(seed.to_le_bytes());
+        }
         for edge in &self.edges {
             hasher.update(edge.from.to_le_bytes());
             hasher.update(edge.to.to_le_bytes());
@@ -222,26 +237,44 @@ impl CompiledPlan {
     /// partition: two seeds are two cache entries and the same seed hits. Other
     /// nodes are left alone, so their keys do not change with the seed. A plan
     /// never bound keys its seeded nodes with no seed bytes at all.
+    ///
+    /// A sub-plan the run spawns (a control policy's `Spawn`: HPO, PBT, TPE) is
+    /// bound to `seed` too, unless the policy bound it to a seed of its own.
     pub fn with_seed(mut self, seed: u64) -> Self {
-        fn bind(node: &mut PlanNode, seed: u64) {
-            if node
-                .stage
-                .semantics_erased(&node.args)
-                .determinism
-                .is_seeded()
+        self.bind_seeded_nodes(seed, true);
+        self.seed = Some(seed);
+        self
+    }
+
+    /// Bind the seeded nodes this plan has not bound yet, map templates
+    /// included, to `seed`; a node already bound keeps its seed. The executor
+    /// applies this to a sub-plan a run spawns, with the run's seed, so a
+    /// policy that built its sub-plan unbound gets the run's seed and one
+    /// that bound its own keeps it.
+    pub(crate) fn with_inherited_seed(mut self, seed: u64) -> Self {
+        self.bind_seeded_nodes(seed, false);
+        self
+    }
+
+    fn bind_seeded_nodes(&mut self, seed: u64, rebind: bool) {
+        let bind = |node: &mut PlanNode| {
+            if (rebind || node.seed.is_none())
+                && node
+                    .stage
+                    .semantics_erased(&node.args)
+                    .determinism
+                    .is_seeded()
             {
                 node.seed = Some(seed);
             }
-        }
-        for node in &mut self.nodes {
-            bind(node, seed);
-        }
+        };
+        self.nodes.iter_mut().for_each(bind);
         for expansion in &mut self.expansions {
-            for node in &mut Arc::make_mut(&mut expansion.template).nodes {
-                bind(node, seed);
-            }
+            Arc::make_mut(&mut expansion.template)
+                .nodes
+                .iter_mut()
+                .for_each(bind);
         }
-        self
     }
 
     /// The seed each seeded node was bound to by [`Self::with_seed`], as
@@ -544,6 +577,13 @@ impl CompiledPlan {
         base_args: serde_json::Value,
         components: Vec<CompiledPlan>,
     ) -> (CompiledPlan, Vec<NodeId>) {
+        // Components bound to one seed make a run bound to it. Components
+        // bound to different seeds (or some to none) have no one seed to hand
+        // a spawned sub-plan; each component's nodes keep their own.
+        let seed = components
+            .first()
+            .and_then(|first| first.seed)
+            .filter(|seed| components.iter().all(|comp| comp.seed == Some(*seed)));
         let mut nodes: Vec<PlanNode> = Vec::new();
         let mut edges: Vec<PlanEdge> = Vec::new();
         let mut condition_gates: Vec<CompiledConditionGate> = Vec::new();
@@ -596,6 +636,7 @@ impl CompiledPlan {
                 fused_subchains: Vec::new(),
                 speculation_candidates: Vec::new(),
                 condition_gates,
+                seed,
             },
             node_offsets,
         )
@@ -702,6 +743,7 @@ impl CompiledPlan {
             fused_subchains: Vec::new(),
             speculation_candidates: Vec::new(),
             condition_gates: Vec::new(),
+            seed: None,
         })
     }
 
@@ -889,6 +931,7 @@ impl CompiledPlan {
             fused_subchains: Vec::new(),
             speculation_candidates: Vec::new(),
             condition_gates: Vec::new(),
+            seed: None,
         };
         // Reject cycles (reuses the Kahn walk + `PlanError::Cycle`).
         plan.topo_order()?;
@@ -1052,6 +1095,7 @@ impl CompiledPlan {
             fused_subchains: Vec::new(),
             speculation_candidates: Vec::new(),
             condition_gates: Vec::new(),
+            seed: None,
         };
         probe.topo_order()?;
         Ok(CompiledTemplate {

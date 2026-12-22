@@ -19,6 +19,12 @@
 //! - A write names the version it replaces (the SHA-256 the editor read) or
 //!   that it creates a new file, and is refused as stale otherwise. Writing
 //!   the bytes a file already holds writes nothing.
+//! - The version check and the rename are one step. Writers in this process
+//!   queue on one lock; writers in other processes (two servers on one
+//!   workspace) queue on an advisory lock of the target's directory, where
+//!   the file system has one. A new file is linked into place, which fails
+//!   rather than replace a file that appeared meanwhile. Of two writes of
+//!   one version, one succeeds and the other is stale.
 //!
 //! Out of scope: a local user who can already write inside the workspace can
 //! race a check against a rename. The threat here is a web page, not a
@@ -27,6 +33,7 @@
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use axum::http::StatusCode;
 use sha2::{Digest as _, Sha256};
@@ -126,11 +133,10 @@ fn version(path: &str, bytes: &[u8]) -> FileVersion {
     }
 }
 
-/// Write `bytes` to the new file `tmp` (with `perms`, when replacing a file),
-/// flush it, and rename it over `target`.
-fn replace_atomically(
+/// Write `bytes` to the new file `tmp` (with `perms`, when replacing a file)
+/// and flush it.
+fn write_temp(
     tmp: &Path,
-    target: &Path,
     bytes: &[u8],
     perms: Option<std::fs::Permissions>,
 ) -> std::io::Result<()> {
@@ -142,16 +148,78 @@ fn replace_atomically(
         file.set_permissions(perms)?;
     }
     file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(tmp, target)?;
-    // Make the rename durable; a failure here leaves the new file in place,
-    // which is what the caller asked for.
-    if let Some(dir) = target.parent()
-        && let Ok(dir) = std::fs::File::open(dir)
-    {
+    file.sync_all()
+}
+
+/// Give the file `tmp` the name `target` only if no file has it: a hard link
+/// fails with `AlreadyExists` where a rename would replace. On a file system
+/// without hard links it falls back to a rename; the version check, made
+/// under the write locks, found no file there.
+fn link_new(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(tmp, target) {
+        Ok(()) => {
+            // The file has its name; a leftover temporary name is harmless.
+            let _ = std::fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            std::fs::rename(tmp, target)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Make a new name in `dir` durable. A failure leaves the new file in place,
+/// which is what the caller asked for.
+fn sync_dir(dir: &Path) {
+    if let Ok(dir) = std::fs::File::open(dir) {
         let _ = dir.sync_all();
     }
-    Ok(())
+}
+
+/// An exclusive advisory lock on the directory `dir`, held until the file is
+/// dropped, so writers in other processes queue behind this one. `None` where
+/// the platform or the file system has no such lock (Windows, some network
+/// file systems): there only this process's writers are serialized, which
+/// the module's scope allows (a local user is not the threat).
+fn lock_dir(dir: &Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        let file = std::fs::File::open(dir).ok()?;
+        file.lock().ok().map(|()| file)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// What is at `target` now: the target itself, never what a link points at.
+/// The version, the bytes and the permissions of a regular file; `None` for
+/// no file.
+fn current_at(
+    target: &Path,
+    rel: &str,
+) -> Result<Option<(FileVersion, Vec<u8>, std::fs::Permissions)>, Refusal> {
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(Refusal::Outside),
+        Ok(meta) if !meta.is_file() => Err(Refusal::NotAFile),
+        Ok(meta) => {
+            if meta.len() > MAX_FILE_BYTES as u64 {
+                return Err(Refusal::TooLarge(meta.len()));
+            }
+            let old = std::fs::read(target).map_err(io)?;
+            Ok(Some((version(rel, &old), old, meta.permissions())))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io(e)),
+    }
 }
 
 /// The extension of `rel`, if it is one of `allowed`.
@@ -229,6 +297,9 @@ pub struct Listing {
 pub struct Workspace {
     root: PathBuf,
     tmp_counter: AtomicU64,
+    /// Held from a write's version check to its rename, so two writes in
+    /// this process cannot both pass the check.
+    writing: Mutex<()>,
 }
 
 impl Workspace {
@@ -245,6 +316,7 @@ impl Workspace {
         Ok(Self {
             root,
             tmp_counter: AtomicU64::new(0),
+            writing: Mutex::new(()),
         })
     }
 
@@ -291,6 +363,11 @@ impl Workspace {
     /// creating the file when `base` is `None`. Returns the new version and
     /// whether anything was written (`false`: the file already held these
     /// bytes).
+    ///
+    /// The check of `base` and the rename are one step (see the module
+    /// documentation): of concurrent writes naming one version, exactly one
+    /// succeeds and the rest are [`Refusal::Stale`]. It blocks while another
+    /// write holds the locks; call it from a blocking task.
     pub fn write(
         &self,
         rel: &str,
@@ -323,20 +400,11 @@ impl Workspace {
             return Err(Refusal::NotFound);
         }
         let target = parent.join(name);
-        // What is there now: the target itself, never what a link points at.
-        let current = match std::fs::symlink_metadata(&target) {
-            Ok(meta) if meta.file_type().is_symlink() => return Err(Refusal::Outside),
-            Ok(meta) if !meta.is_file() => return Err(Refusal::NotAFile),
-            Ok(meta) => {
-                if meta.len() > MAX_FILE_BYTES as u64 {
-                    return Err(Refusal::TooLarge(meta.len()));
-                }
-                let old = std::fs::read(&target).map_err(io)?;
-                Some((version(rel, &old), old, meta.permissions()))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(io(e)),
-        };
+        // From here to the rename, no other writer of this file runs: this
+        // process's wait on `writing`, other processes' on the directory.
+        let _in_process = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let _across_processes = lock_dir(&parent);
+        let current = current_at(&target, rel)?;
         match (&current, base) {
             (Some((v, _, _)), Some(base)) if v.sha256 == base => {}
             (None, None) => {}
@@ -355,11 +423,27 @@ impl Workspace {
         let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".{name}.blut-web-{}-{n}.tmp", std::process::id()));
         let perms = current.as_ref().map(|(_, _, perms)| perms.clone());
-        let written = replace_atomically(&tmp, &target, bytes, perms);
-        if let Err(e) = written {
+        if let Err(e) = write_temp(&tmp, bytes, perms) {
             let _ = std::fs::remove_file(&tmp);
             return Err(io(e));
         }
+        let placed = match &current {
+            Some(_) => std::fs::rename(&tmp, &target),
+            None => link_new(&tmp, &target),
+        };
+        if let Err(e) = placed {
+            let _ = std::fs::remove_file(&tmp);
+            if current.is_none() && e.kind() == std::io::ErrorKind::AlreadyExists {
+                // A writer that takes no lock created the file after the
+                // check; it is not overwritten.
+                let now = current_at(&target, rel).ok().flatten();
+                return Err(Refusal::Stale {
+                    current: now.map(|(v, _, _)| v),
+                });
+            }
+            return Err(io(e));
+        }
+        sync_dir(&parent);
         Ok((new, true))
     }
 
@@ -545,6 +629,119 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    /// One racing writer's bytes and what its write returned.
+    type Outcome = (Vec<u8>, Result<(FileVersion, bool), Refusal>);
+
+    /// `writers` threads, released together, each write `rel` with `base`
+    /// through `spaces[i % spaces.len()]`, each its own bytes (unique to the
+    /// round, so none is a no-op save). Returns the result of each, by
+    /// writer.
+    fn race(
+        spaces: &[&Workspace],
+        writers: usize,
+        round: usize,
+        rel: &str,
+        base: Option<&str>,
+    ) -> Vec<Outcome> {
+        let start = std::sync::Barrier::new(writers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..writers)
+                .map(|i| {
+                    let (ws, start) = (spaces[i % spaces.len()], &start);
+                    s.spawn(move || {
+                        let bytes = format!("{{\"round\":{round},\"writer\":{i}}}").into_bytes();
+                        start.wait();
+                        let result = ws.write(rel, &bytes, base);
+                        (bytes, result)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    }
+
+    /// Of `results`, exactly one wrote, every other is stale and names the
+    /// winner's version, and the file holds the winner's bytes.
+    fn exactly_one_won(ws: &Workspace, rel: &str, round: usize, results: &[Outcome]) {
+        let won: Vec<_> = results
+            .iter()
+            .filter_map(|(bytes, r)| match r {
+                Ok((v, true)) => Some((bytes, v)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(won.len(), 1, "round {round}: {results:?}");
+        let (bytes, v) = won[0];
+        for (_, r) in results {
+            match r {
+                Ok((_, true)) => {}
+                Err(Refusal::Stale { current }) => {
+                    assert_eq!(current.as_ref(), Some(v), "round {round}");
+                }
+                other => panic!("round {round}: {other:?}"),
+            }
+        }
+        assert_eq!(&ws.read(rel).unwrap().0, bytes, "round {round}");
+    }
+
+    /// Two saves of one version: one wins, the other gets 409 (GUI.md §2
+    /// item 5), never two "written" answers with one save lost. Two
+    /// `Workspace`s on one root stand for two servers, which share no
+    /// in-process lock.
+    #[test]
+    fn concurrent_writes_of_one_version_let_exactly_one_through() {
+        let (_td, ws) = ws();
+        let other = Workspace::open(ws.root()).unwrap();
+        for spaces in [vec![&ws], vec![&ws, &other]] {
+            for round in 0..40 {
+                let (_, v) = ws.read("plans/a.json").unwrap();
+                let results = race(&spaces, 8, round, "plans/a.json", Some(&v.sha256));
+                exactly_one_won(&ws, "plans/a.json", round, &results);
+            }
+        }
+    }
+
+    /// Two creates of one new file: one creates it, the other is stale and
+    /// does not overwrite it.
+    #[test]
+    fn concurrent_creates_of_one_file_let_exactly_one_through() {
+        let (_td, ws) = ws();
+        let other = Workspace::open(ws.root()).unwrap();
+        for (n, spaces) in [vec![&ws], vec![&ws, &other]].into_iter().enumerate() {
+            for round in 0..40 {
+                let rel = format!("plans/new-{n}-{round}.json");
+                let results = race(&spaces, 8, round, &rel, None);
+                exactly_one_won(&ws, &rel, round, &results);
+            }
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(ws.root().join("plans"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// A file that appears between the check and the link (a writer that
+    /// takes no lock) is not replaced: the create is stale.
+    #[test]
+    fn a_create_never_replaces_a_file_that_appeared() {
+        let (_td, ws) = ws();
+        let tmp = ws.root().join("plans/.x.tmp");
+        let target = ws.root().join("plans/x.json");
+        std::fs::write(&tmp, b"mine").unwrap();
+        std::fs::write(&target, b"theirs").unwrap();
+        assert_eq!(
+            link_new(&tmp, &target).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+        std::fs::remove_file(&target).unwrap();
+        link_new(&tmp, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"mine");
+        assert!(!tmp.exists(), "the temporary name is gone");
     }
 
     #[test]

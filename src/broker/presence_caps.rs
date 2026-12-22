@@ -12,29 +12,52 @@
 //! user.control`, where `systemctl --user set-property --runtime` writes
 //! too), put in force by `systemctl --user daemon-reload`. The files are the
 //! record of what BLUT applied: any BLUT process sees them, whatever its
-//! state directory, and like a runtime property they go at reboot. Lifting a
-//! cap removes its file, so the slice falls back to the owner's own
-//! configuration (its unit file and drop-ins). BLUT never writes `infinity`
-//! or an empty reset, never runs `set-property`, and never touches a file it
-//! did not name.
+//! state directory, and like a runtime property they go at reboot. Each
+//! names its owner, the admission state directory of the BLUT that wrote it
+//! (`# Owner:`). Lifting a cap removes its file, so the slice falls back to
+//! the owner's own configuration (its unit file and drop-ins). BLUT never
+//! writes `infinity` or an empty reset, never runs `set-property`, and never
+//! touches a file it did not name, save once for the drop-ins BLUT 0.4 left
+//! (below).
 //!
-//! **Precedence.** systemd reads drop-ins in file-name order, the last
-//! assignment winning. `40-` sorts before `50-<Property>.conf`, the name
-//! `set-property` gives, so the owner's own `set-property --runtime` on a
-//! capped property beats BLUT's cap and stays in force across BLUT's reloads.
-//! Such a drop-in is reported (`foreign`), and so is any cap the slice does
-//! not show after the reload. BLUT's cap beats the slice's unit file.
+//! **Owners.** A BLUT holds its drop-ins while it ticks: its
+//! `participation.json` names the slice and the property, under a lease of
+//! three ticks (at least 30 s) that each tick renews. Another state
+//! directory leaves a held drop-in alone and reports it (`others`); on the
+//! slice it would cap, it applies nothing and reports the conflict, so two
+//! BLUTs never take turns rewriting one slice. A drop-in whose owner no
+//! longer ticks (its lease ran out, its state is gone) or that names no
+//! owner is anyone's to lift or take over.
 //!
-//! **Each tick** ([`tick_caps`]) reconciles the live slice, not a state
-//! file. It reads BLUT's drop-ins on the target slice and `systemctl --user
-//! show` (the properties, `MemoryCurrent`, `DropInPaths`, `NeedDaemonReload`),
-//! writes and removes drop-ins until they are what the profile in force
-//! wants, reloads once when a file changed or the manager has not loaded
-//! them as they are, and checks that the slice then shows BLUT's values.
-//! Caps left by another state directory, or by a process whose state is
-//! gone, are lifted the same way. `participation.json` (in the admission
-//! state directory) reports the last tick and names the slice, so that a
-//! changed target has BLUT's drop-ins lifted from the old slice first.
+//! **Precedence.** systemd reads drop-ins in file-name order across its
+//! directories, the last assignment winning. `40-` sorts before
+//! `50-<Property>.conf`, the name `set-property` gives (with `--runtime` in
+//! this directory, without it in `$XDG_CONFIG_HOME/systemd/user.control`),
+//! so the owner's own `set-property` on a capped property beats BLUT's cap
+//! and stays in force across BLUT's reloads, and so does a later-sorting
+//! drop-in of the owner's (`override.conf`). Every loaded drop-in
+//! (`DropInPaths`) that sorts after BLUT's and assigns a capped property is
+//! reported (`foreign`), and so is any cap the slice does not show after the
+//! reload. BLUT's cap beats the slice's unit file.
+//!
+//! **Each tick** ([`tick_caps`]) reconciles the live slices, not a state
+//! file. It lifts BLUT's drop-ins on every other slice that no ticking BLUT
+//! holds, the previous target first. On the target it reads BLUT's drop-ins
+//! and `systemctl --user show` (the properties, `MemoryCurrent`,
+//! `DropInPaths`, `NeedDaemonReload`), writes and removes drop-ins until
+//! they are what the profile in force wants, reloads once when a file
+//! changed or the manager has not loaded them as they are, and checks that
+//! the slice then shows BLUT's values. So caps left by another state
+//! directory, or by a process whose state is gone, are lifted on any slice,
+//! with `[presence]` on or off. `participation.json` (in the admission state
+//! directory) reports the last tick, names the slice and holds the lease.
+//!
+//! **BLUT 0.4** capped with `set-property --runtime`, which left
+//! `50-<Property>.conf` in the runtime control directory, a lift writing
+//! `infinity` or an empty value; they beat BLUT's drop-ins. The first tick
+//! of a state directory whose `participation.json` is 0.4's removes those
+//! on the slice it names that assign 0.4's cap there or its reset, and
+//! nothing else.
 //!
 //! - `cpu`: `CPUQuota=` (the ceiling), and `CPUWeight=` for the floor of a
 //!   range ([`CpuShare::floor_weight`], best effort).
@@ -43,13 +66,16 @@
 //!   Raising or removing a cap changes both at one reload. Lowering one
 //!   never kills: `MemoryHigh=` at once, so the kernel reclaims and
 //!   throttles; `MemoryMax=` only once the slice's `MemoryCurrent` is at or
-//!   below the cap. Until then the cap is pending, and the tick freezes
-//!   batch work (S2c) to get there.
+//!   below the cap. "Lowering" is against the `MemoryMax` the slice shows,
+//!   not against a drop-in on disk, which a failed or missed reload may not
+//!   have loaded. Until then the cap is pending, a `MemoryMax=` drop-in that
+//!   would kill is not kept for the next reload, and the tick freezes batch
+//!   work (S2c) to get there.
 //!
-//! A profile without caps lifts every cap BLUT set on the slice, and so does
-//! turning `[presence]` off. With no caps configured and nothing applied
-//! before, nothing is called and nothing is written: the default does not
-//! limit (P1).
+//! A profile without caps lifts every cap BLUT set, and so does turning
+//! `[presence]` off. With no caps configured, nothing applied before and no
+//! drop-in of BLUT's to lift, nothing is called and nothing is written: the
+//! default does not limit (P1).
 //!
 //! The slice is `[presence] slice` when set, else the common slice of the
 //! capped classes' `[queue.slices]` targets (`blut-ci.slice` and
@@ -77,6 +103,11 @@ pub(crate) const CAPS_SCHEMA: &str = "blut.participation/v1";
 pub(crate) const EVENT_PRESENCE_CAPS: &str = "presence_caps";
 /// The file-name prefix of BLUT's drop-ins: `<prefix><Property>.conf`.
 pub(crate) const DROP_IN_PREFIX: &str = "40-blut-participation-";
+/// The header line of a BLUT drop-in that names its owner, the admission
+/// state directory as a JSON string.
+const OWNER_LINE: &str = "# Owner: ";
+/// The shortest lease of a ticking BLUT's drop-ins ([`lease_ms`]).
+const LEASE_FLOOR_MS: u64 = 30_000;
 /// The bound of one `systemctl show`.
 const CALL: Duration = Duration::from_secs(5);
 /// The bound of one `systemctl --user daemon-reload`.
@@ -137,6 +168,30 @@ pub(crate) fn wanted(caps: &SliceCaps, cpus: u32) -> BTreeMap<String, String> {
 /// Whether any profile of `cfg` sets a participation cap.
 pub(crate) fn configured(cfg: &PresenceConfig) -> bool {
     cfg.is_enabled() && cfg.profiles().any(|(_, p)| !p.slice_caps.is_empty())
+}
+
+/// How long a tick holds BLUT's drop-ins: three ticks (when `presence.json`
+/// reads as unknown, too), at least [`LEASE_FLOOR_MS`].
+pub(crate) fn lease_ms(cfg: &PresenceConfig) -> u64 {
+    cfg.tick_secs.saturating_mul(3_000).max(LEASE_FLOOR_MS)
+}
+
+/// What BLUT 0.4 set to lift a cap: `infinity` for memory, empty for the
+/// rest.
+fn reset_value_0_4(property: &str) -> &'static str {
+    match property {
+        MEMORY_HIGH | MEMORY_MAX => "infinity",
+        _ => "",
+    }
+}
+
+/// The owner a drop-in of `dir` names: the directory, canonical when it
+/// exists.
+pub(crate) fn owner_of(dir: &Path) -> String {
+    std::fs::canonicalize(dir)
+        .unwrap_or_else(|_| dir.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The stem of a slice name and its ancestors, outermost first:
@@ -261,12 +316,38 @@ fn assigned<'a>(text: &'a str, property: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
-/// BLUT's drop-ins on `slice` under `control`: each property and the value
-/// its file assigns. None there is an empty map.
+/// The owner a BLUT drop-in's text names (`# Owner: "<dir>"`).
+fn owner_named(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(OWNER_LINE))
+        .and_then(|json| serde_json::from_str::<String>(json.trim()).ok())
+        .filter(|owner| !owner.is_empty())
+}
+
+/// One of BLUT's drop-ins on a slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DropIn {
+    /// What it assigns its property.
+    pub(crate) value: String,
+    /// The admission state directory of the BLUT that wrote it; `None` for
+    /// one written before drop-ins named their owner.
+    pub(crate) owner: Option<String>,
+}
+
+/// The value of each drop-in.
+fn values(drop_ins: &BTreeMap<String, DropIn>) -> BTreeMap<String, String> {
+    drop_ins
+        .iter()
+        .map(|(p, d)| (p.clone(), d.value.clone()))
+        .collect()
+}
+
+/// BLUT's drop-ins on `slice` under `control`: each property, the value its
+/// file assigns and its owner. None there is an empty map.
 pub(crate) fn read_drop_ins(
     control: &Path,
     slice: &str,
-) -> Result<BTreeMap<String, String>, String> {
+) -> Result<BTreeMap<String, DropIn>, String> {
     let dir = slice_dir(control, slice)?;
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -285,29 +366,81 @@ pub(crate) fn read_drop_ins(
             std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
         out.insert(
             property.to_string(),
-            assigned(&text, property).unwrap_or_default().to_string(),
+            DropIn {
+                value: assigned(&text, property).unwrap_or_default().to_string(),
+                owner: owner_named(&text),
+            },
         );
     }
     Ok(out)
 }
 
-/// Write BLUT's drop-in assigning `property=value` on `slice`: a temp file
-/// beside it (not `*.conf`, so the manager never reads it), then a rename.
+/// The slices under `control` with BLUT's drop-ins. No control directory is
+/// none.
+pub(crate) fn capped_slices(control: &Path) -> Result<BTreeSet<String>, String> {
+    let entries = match std::fs::read_dir(control) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(format!("read {}: {e}", control.display())),
+    };
+    let mut out = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read {}: {e}", control.display()))?;
+        let name = entry.file_name();
+        let Some(slice) = name.to_str().and_then(|n| n.strip_suffix(".d")) else {
+            continue;
+        };
+        if slice_dir(control, slice).is_err() {
+            continue;
+        }
+        if !read_drop_ins(control, slice)?.is_empty() {
+            out.insert(slice.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// The BLUT that holds `drop` (BLUT's drop-in of `property` on `slice`),
+/// when it is not `me`: its owner, while that owner's `participation.json`
+/// lists the property on the slice under a lease that has not run out.
+/// `None`: the drop-in is `me`'s, names no owner, or its owner no longer
+/// ticks, so anyone may lift it or take it over.
+pub(crate) fn holder<'a>(
+    drop: &'a DropIn,
+    slice: &str,
+    property: &str,
+    me: &str,
+    now_ms: u64,
+) -> Option<&'a str> {
+    let owner = drop.owner.as_deref().filter(|owner| *owner != me)?;
+    let record = load(Path::new(owner))?;
+    (record.slice.as_deref() == Some(slice)
+        && record.lease_until_unix_ms > now_ms
+        && record.properties.contains_key(property))
+    .then_some(owner)
+}
+
+/// Write BLUT's drop-in assigning `property=value` on `slice`, naming
+/// `owner`: a temp file beside it (not `*.conf`, so the manager never reads
+/// it), then a rename.
 pub(crate) fn write_drop_in(
     control: &Path,
     slice: &str,
     property: &str,
     value: &str,
+    owner: &str,
 ) -> Result<(), String> {
     let dir = slice_dir(control, slice)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let name = drop_in_name(property);
     let path = dir.join(&name);
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let owner = serde_json::to_string(owner).map_err(|e| format!("owner {owner:?}: {e}"))?;
     let body = format!(
         "# Written by BLUT's presence tick (PT-CAP, docs/HOST_SCHEDULING.md): the\n\
          # participation cap of the profile in force. BLUT removes this file when\n\
          # the profile no longer caps {property}. Do not edit.\n\
+         {OWNER_LINE}{owner}\n\
          [Slice]\n{property}={value}\n"
     );
     std::fs::write(&tmp, body)
@@ -329,26 +462,74 @@ pub(crate) fn remove_drop_in(control: &Path, slice: &str, property: &str) -> Res
     }
 }
 
-/// The `set-property --runtime` drop-ins of the capped properties on
-/// `slice` (`50-<Property>.conf`), each as `<file>: <Property>=<value>`.
-/// They are the owner's, or were left by a BLUT that set caps with
-/// `set-property`; BLUT never removes them, and each beats BLUT's cap.
-pub(crate) fn foreign_drop_ins(control: &Path, slice: &str) -> Vec<String> {
-    let Ok(dir) = slice_dir(control, slice) else {
+/// The drop-ins the manager loaded for a slice (`live`'s `DropInPaths`, in
+/// every directory) that sort after BLUT's drop-in of a capped property and
+/// assign it, each as `<file>: <Property>=<value>`. They are the owner's
+/// (`set-property` with or without `--runtime`, `systemctl edit`), or were
+/// left by BLUT 0.4; each beats BLUT's cap.
+pub(crate) fn foreign_drop_ins(live: &Live) -> Vec<String> {
+    let Some(paths) = live.values.get("DropInPaths") else {
         return Vec::new();
+    };
+    let mut out = Vec::new();
+    for path in paths.split_whitespace().map(Path::new) {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if blut_property(name).is_some() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for property in PROPERTIES {
+            if name > drop_in_name(property).as_str()
+                && let Some(value) = assigned(&text, property)
+            {
+                out.push(format!("{}: {property}={value}", path.display()));
+            }
+        }
+    }
+    out
+}
+
+/// The `set-property --runtime` drop-ins (`50-<Property>.conf`) of the
+/// capped properties on `slice` under `control` that hold `[Slice]` and that
+/// one assignment, as BLUT 0.4 wrote them: each property and its value.
+pub(crate) fn set_property_drop_ins(control: &Path, slice: &str) -> BTreeMap<String, String> {
+    let Ok(dir) = slice_dir(control, slice) else {
+        return BTreeMap::new();
     };
     PROPERTIES
         .iter()
         .filter_map(|property| {
-            let path = dir.join(format!("50-{property}.conf"));
-            let text = std::fs::read_to_string(&path).ok()?;
-            Some(format!(
-                "{}: {property}={}",
-                path.display(),
-                assigned(&text, property).unwrap_or_default()
-            ))
+            let text = std::fs::read_to_string(dir.join(format!("50-{property}.conf"))).ok()?;
+            let mut lines = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !(l.is_empty() || l.starts_with(['#', ';']) || *l == "[Slice]"));
+            let value = lines.next()?.strip_prefix(*property)?.strip_prefix('=')?;
+            lines
+                .next()
+                .is_none()
+                .then(|| (property.to_string(), value.trim().to_string()))
         })
         .collect()
+}
+
+/// Remove the `set-property` drop-in of `property` on `slice` under
+/// `control`; one already gone is no error.
+pub(crate) fn remove_set_property_drop_in(
+    control: &Path,
+    slice: &str,
+    property: &str,
+) -> Result<(), String> {
+    let path = slice_dir(control, slice)?.join(format!("50-{property}.conf"));
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {}: {e}", path.display())),
+    }
 }
 
 // ── The live slice ──────────────────────────────────────────────────────
@@ -530,6 +711,10 @@ pub(crate) struct Applied {
     /// [`foreign_drop_ins`] of the slice.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) foreign: Vec<String>,
+    /// BLUT drop-ins another BLUT holds ([`holder`]), left in force:
+    /// `<slice> <Property>=<value> (<owner>)`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) others: Vec<String>,
     /// A daemon-reload failed: BLUT's drop-ins are not all in force, and the
     /// next tick reloads.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -538,6 +723,17 @@ pub(crate) struct Applied {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) errors: Vec<String>,
     pub(crate) at_unix_ms: u64,
+    /// Until when this state directory holds its drop-ins ([`lease_ms`]
+    /// after the tick). Absent (0) in a record BLUT 0.4 wrote.
+    pub(crate) lease_until_unix_ms: u64,
+}
+
+impl Applied {
+    /// A record of BLUT 0.4, which capped with `set-property --runtime`:
+    /// no lease, no `live`, and the slice it capped.
+    fn written_by_0_4(&self) -> bool {
+        self.lease_until_unix_ms == 0 && self.live.is_empty() && self.slice.is_some()
+    }
 }
 
 /// `participation.json` of `dir`, when there is a readable one.
@@ -566,15 +762,27 @@ fn store(dir: &Path, applied: &Applied) -> anyhow::Result<()> {
 /// in tests. BLUT's drop-ins are files in its control directory; the
 /// manager is asked to reload and to show a slice.
 pub(crate) trait SliceControl {
+    /// The slices with BLUT's drop-ins ([`capped_slices`]).
+    fn capped_slices(&mut self) -> Result<BTreeSet<String>, String>;
     /// BLUT's drop-ins on `slice` ([`read_drop_ins`]).
-    fn drop_ins(&mut self, slice: &str) -> Result<BTreeMap<String, String>, String>;
-    /// The `set-property` drop-ins of the capped properties on `slice`
-    /// ([`foreign_drop_ins`]).
-    fn foreign(&mut self, slice: &str) -> Vec<String>;
-    /// Write BLUT's drop-in assigning `property=value` on `slice`.
-    fn write(&mut self, slice: &str, property: &str, value: &str) -> Result<(), String>;
+    fn drop_ins(&mut self, slice: &str) -> Result<BTreeMap<String, DropIn>, String>;
+    /// The `set-property --runtime` drop-ins of the capped properties on
+    /// `slice` ([`set_property_drop_ins`]).
+    fn set_property_drop_ins(&mut self, slice: &str) -> BTreeMap<String, String>;
+    /// Write BLUT's drop-in assigning `property=value` on `slice`, naming
+    /// `owner`.
+    fn write(
+        &mut self,
+        slice: &str,
+        property: &str,
+        value: &str,
+        owner: &str,
+    ) -> Result<(), String>;
     /// Remove BLUT's drop-in of `property` on `slice`.
     fn remove(&mut self, slice: &str, property: &str) -> Result<(), String>;
+    /// Remove the `set-property` drop-in of `property` on `slice` (BLUT
+    /// 0.4's, once).
+    fn remove_set_property(&mut self, slice: &str, property: &str) -> Result<(), String>;
     /// `systemctl --user daemon-reload`.
     fn reload(&mut self) -> Result<(), String>;
     /// `systemctl --user show` of `slice` ([`SHOWN`]).
@@ -600,22 +808,36 @@ impl UserManager {
 }
 
 impl SliceControl for UserManager {
-    fn drop_ins(&mut self, slice: &str) -> Result<BTreeMap<String, String>, String> {
+    fn capped_slices(&mut self) -> Result<BTreeSet<String>, String> {
+        capped_slices(self.control()?)
+    }
+
+    fn drop_ins(&mut self, slice: &str) -> Result<BTreeMap<String, DropIn>, String> {
         read_drop_ins(self.control()?, slice)
     }
 
-    fn foreign(&mut self, slice: &str) -> Vec<String> {
+    fn set_property_drop_ins(&mut self, slice: &str) -> BTreeMap<String, String> {
         self.control()
-            .map(|control| foreign_drop_ins(control, slice))
+            .map(|control| set_property_drop_ins(control, slice))
             .unwrap_or_default()
     }
 
-    fn write(&mut self, slice: &str, property: &str, value: &str) -> Result<(), String> {
-        write_drop_in(self.control()?, slice, property, value)
+    fn write(
+        &mut self,
+        slice: &str,
+        property: &str,
+        value: &str,
+        owner: &str,
+    ) -> Result<(), String> {
+        write_drop_in(self.control()?, slice, property, value, owner)
     }
 
     fn remove(&mut self, slice: &str, property: &str) -> Result<(), String> {
         remove_drop_in(self.control()?, slice, property)
+    }
+
+    fn remove_set_property(&mut self, slice: &str, property: &str) -> Result<(), String> {
+        remove_set_property_drop_in(self.control()?, slice, property)
     }
 
     fn reload(&mut self) -> Result<(), String> {
@@ -658,9 +880,15 @@ pub(crate) struct CapsReport {
     pub(crate) applied: BTreeMap<String, String>,
     /// The changes made, in order (or that would be made, on a dry run):
     /// `<slice> <Property>=<value>` a drop-in written, `<slice> <Property>
-    /// lifted` one removed, and `daemon-reload`.
+    /// lifted` one removed (`<slice> <Property> lifted (BLUT 0.4's
+    /// set-property drop-in)` one of 0.4's), and `daemon-reload`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) changes: Vec<String>,
+    /// The drop-ins written, `<slice> <Property>=<value>`: the writes of
+    /// `changes`, under the name 0.4 gave the properties it set
+    /// (`blut.queue-tick/v1`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) set: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pending_memory_max: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -671,6 +899,9 @@ pub(crate) struct CapsReport {
     /// [`foreign_drop_ins`] of the slice.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) foreign: Vec<String>,
+    /// [`Applied::others`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) others: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) reload_pending: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -685,6 +916,17 @@ impl CapsReport {
     }
 }
 
+/// One tick of a state directory, as [`converge`] sees it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Tick<'a> {
+    /// The owner its drop-ins name ([`owner_of`] the admission state
+    /// directory).
+    pub(crate) me: &'a str,
+    /// Read the drop-ins and the slice; write, remove and reload nothing.
+    pub(crate) dry_run: bool,
+    pub(crate) now_ms: u64,
+}
+
 /// What one [`converge`] did.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Converged {
@@ -692,6 +934,8 @@ pub(crate) struct Converged {
     pub(crate) next: Applied,
     /// [`CapsReport::changes`].
     pub(crate) changes: Vec<String>,
+    /// [`CapsReport::set`].
+    pub(crate) set: Vec<String>,
     /// BLUT's drop-ins on the target before it.
     pub(crate) before: BTreeMap<String, String>,
     /// A drop-in was written or removed (on a dry run: would be).
@@ -699,14 +943,15 @@ pub(crate) struct Converged {
 }
 
 impl Converged {
-    /// Lift every BLUT drop-in on `old`, a slice no longer the target; what
-    /// is left there.
+    /// Lift every BLUT drop-in on `old`, a slice not the target, that no
+    /// other ticking BLUT holds; what is left there of the lifts that
+    /// failed (`recorded` when the drop-ins cannot be read).
     fn lift_all(
         &mut self,
         ctl: &mut dyn SliceControl,
         old: &str,
         recorded: &BTreeMap<String, String>,
-        dry_run: bool,
+        t: &Tick<'_>,
     ) -> BTreeMap<String, String> {
         let on_disk = match ctl.drop_ins(old) {
             Ok(on_disk) => on_disk,
@@ -717,11 +962,23 @@ impl Converged {
                 return recorded.clone();
             }
         };
-        let mut left = on_disk.clone();
-        for property in on_disk.keys() {
-            self.lift(ctl, old, property, &mut left, dry_run);
+        let mut left = BTreeMap::new();
+        for (property, drop) in &on_disk {
+            if let Some(owner) = holder(drop, old, property, t.me, t.now_ms) {
+                self.held(old, property, drop, owner);
+                continue;
+            }
+            left.insert(property.clone(), drop.value.clone());
+            self.lift(ctl, old, property, &mut left, t.dry_run);
         }
         left
+    }
+
+    /// Report a drop-in another BLUT holds.
+    fn held(&mut self, slice: &str, property: &str, drop: &DropIn, owner: &str) {
+        self.next
+            .others
+            .push(format!("{slice} {property}={} ({owner})", drop.value));
     }
 
     /// Write BLUT's drop-in of `property` on `slice`, recording it in
@@ -733,13 +990,15 @@ impl Converged {
         property: &str,
         value: &str,
         applied: &mut BTreeMap<String, String>,
-        dry_run: bool,
+        t: &Tick<'_>,
     ) {
-        self.changes.push(format!("{slice} {property}={value}"));
-        let done = if dry_run {
+        let change = format!("{slice} {property}={value}");
+        self.changes.push(change.clone());
+        self.set.push(change);
+        let done = if t.dry_run {
             Ok(())
         } else {
-            ctl.write(slice, property, value)
+            ctl.write(slice, property, value, t.me)
         };
         match done {
             Ok(()) => {
@@ -781,6 +1040,34 @@ impl Converged {
         }
     }
 
+    /// Remove the `set-property --runtime` drop-ins BLUT 0.4 left on
+    /// `slice`, the one its record (`prev`) names: those that assign the
+    /// cap it recorded there or the value it lifted a cap with. Every other
+    /// `50-<Property>.conf` is the owner's and stays.
+    fn lift_0_4(&mut self, ctl: &mut dyn SliceControl, prev: &Applied, slice: &str, dry_run: bool) {
+        for (property, value) in ctl.set_property_drop_ins(slice) {
+            let ours = prev.properties.get(&property) == Some(&value)
+                || value == reset_value_0_4(&property);
+            if !ours {
+                continue;
+            }
+            self.changes.push(format!(
+                "{slice} {property} lifted (BLUT 0.4's set-property drop-in)"
+            ));
+            let done = if dry_run {
+                Ok(())
+            } else {
+                ctl.remove_set_property(slice, &property)
+            };
+            match done {
+                Ok(()) => self.changed = true,
+                Err(e) => self.next.errors.push(format!(
+                    "lift BLUT 0.4's {property}={value} on {slice}: {e}"
+                )),
+            }
+        }
+    }
+
     /// Reload when a drop-in changed, a reload failed before, or the
     /// manager has not loaded BLUT's drop-ins as they are (`stale`). True
     /// when it reloaded.
@@ -813,7 +1100,12 @@ impl Converged {
 
 /// The drop-ins `wanted` comes to on a slice with `on_disk` and `live`:
 /// every property as wanted, except a lowered `MemoryMax`, which waits
-/// (the one on disk, if any, stays) until the slice's `MemoryCurrent` fits.
+/// until the slice's `MemoryCurrent` fits. "Lowered" is against the
+/// `MemoryMax` the slice shows: a drop-in on disk may not be loaded (a
+/// reload failed, or a process died before its reload), and the next
+/// reload would put it in force. While the cap waits, BLUT's `MemoryMax` on
+/// disk stays only when it is the limit in force or the slice fits under
+/// it; otherwise it is lifted, so no reload sets a limit below usage.
 fn desired(
     wanted: &BTreeMap<String, String>,
     on_disk: &BTreeMap<String, String>,
@@ -821,72 +1113,100 @@ fn desired(
     next: &mut Applied,
 ) -> BTreeMap<String, String> {
     let mut out = wanted.clone();
-    let parse = |v: Option<&String>| v.and_then(|v| v.parse::<u64>().ok());
-    let Some(cap) = parse(wanted.get(MEMORY_MAX)) else {
+    let parse = |v: Option<&str>| v.and_then(|v| v.trim().parse::<u64>().ok());
+    let Some(cap) = parse(wanted.get(MEMORY_MAX).map(String::as_str)) else {
         return out;
     };
-    if parse(on_disk.get(MEMORY_MAX)).is_some_and(|have| cap >= have) {
+    let limit = live.and_then(|l| parse(l.get(MEMORY_MAX)));
+    if limit.is_some_and(|limit| cap >= limit) {
         // Raised: never below what the slice could already use.
         return out;
     }
-    let fits = match live.map(Live::memory_current) {
+    let current = match live.map(Live::memory_current) {
         Some(Ok(current)) => {
             next.memory_current = Some(current);
-            current <= cap
+            Some(current)
         }
         Some(Err(e)) => {
             next.errors.push(format!("read MemoryCurrent: {e}"));
-            false
+            None
         }
         // The show failed, and said so.
-        None => false,
+        None => None,
     };
-    if !fits {
-        next.pending_memory_max = Some(cap);
-        match on_disk.get(MEMORY_MAX) {
-            Some(old) => out.insert(MEMORY_MAX.to_string(), old.clone()),
-            None => out.remove(MEMORY_MAX),
-        };
+    if current.is_some_and(|current| current <= cap) {
+        return out;
     }
+    next.pending_memory_max = Some(cap);
+    let keep = on_disk.get(MEMORY_MAX).filter(|old| {
+        parse(Some(old.as_str()))
+            .is_some_and(|old| limit == Some(old) || current.is_some_and(|current| current <= old))
+    });
+    match keep {
+        Some(old) => out.insert(MEMORY_MAX.to_string(), old.clone()),
+        None => out.remove(MEMORY_MAX),
+    };
     out
 }
 
 /// Bring BLUT's drop-ins to `wanted` on `target` with `ctl`, whatever
-/// `prev` says: the order of the module docs. `prev` only names a slice
-/// whose drop-ins to lift when the target moved, and a reload owed. A dry
-/// run reads the drop-ins and the slice, and writes, removes and reloads
-/// nothing; its changes are what it would do.
+/// `prev` says: the order of the module docs. Every other slice with BLUT's
+/// drop-ins has those no ticking BLUT holds lifted, `prev`'s slice (the
+/// previous target) first; `prev` also says whether a reload is owed and
+/// whether BLUT 0.4's drop-ins are to be lifted. A dry run reads the
+/// drop-ins and the slice, and writes, removes and reloads nothing; its
+/// changes are what it would do.
 pub(crate) fn converge(
     prev: &Applied,
     profile: &str,
     target: Option<&str>,
     wanted: &BTreeMap<String, String>,
     ctl: &mut dyn SliceControl,
-    dry_run: bool,
-    now_ms: u64,
+    t: &Tick<'_>,
 ) -> Converged {
     let mut c = Converged {
         next: Applied {
             schema: CAPS_SCHEMA.to_string(),
             profile: profile.to_string(),
-            at_unix_ms: now_ms,
+            at_unix_ms: t.now_ms,
             ..Applied::default()
         },
         ..Converged::default()
     };
-    // A slice no longer the target: lift BLUT's drop-ins there first.
-    if let Some(old) = prev.slice.as_deref().filter(|old| Some(*old) != target) {
-        let left = c.lift_all(ctl, old, &prev.properties, dry_run);
-        if !left.is_empty() {
+    if prev.written_by_0_4()
+        && let Some(slice) = prev.slice.as_deref()
+    {
+        c.lift_0_4(ctl, prev, slice, t.dry_run);
+    }
+    // The previous target first, then every other slice with BLUT's
+    // drop-ins.
+    let mut elsewhere: Vec<String> = prev.slice.iter().cloned().collect();
+    match ctl.capped_slices() {
+        Ok(slices) => elsewhere.extend(
+            slices
+                .into_iter()
+                .filter(|s| Some(s) != prev.slice.as_ref()),
+        ),
+        Err(e) => c.next.errors.push(format!("find BLUT's drop-ins: {e}")),
+    }
+    for old in elsewhere.iter().filter(|s| Some(s.as_str()) != target) {
+        let previous = prev.slice.as_deref() == Some(old.as_str());
+        let recorded = if previous {
+            prev.properties.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let left = c.lift_all(ctl, old, &recorded, t);
+        if previous && !left.is_empty() {
             // Kept, to be lifted at the next tick.
-            c.next.slice = Some(old.to_string());
+            c.next.slice = Some(old.clone());
             c.next.properties = left;
-            c.reload(prev, ctl, false, dry_run);
+            c.reload(prev, ctl, false, t.dry_run);
             return c;
         }
     }
     let Some(slice) = target else {
-        c.reload(prev, ctl, false, dry_run);
+        c.reload(prev, ctl, false, t.dry_run);
         return c;
     };
     c.next.slice = Some(slice.to_string());
@@ -897,31 +1217,63 @@ pub(crate) fn converge(
             None
         }
     };
-    c.next.foreign = ctl.foreign(slice);
     let on_disk = match ctl.drop_ins(slice) {
         Ok(on_disk) => on_disk,
         Err(e) => {
             c.next
                 .errors
                 .push(format!("read BLUT's drop-ins on {slice}: {e}"));
-            c.reload(prev, ctl, false, dry_run);
+            c.reload(prev, ctl, false, t.dry_run);
             return c;
         }
     };
-    c.before = on_disk.clone();
-    let desired = desired(wanted, &on_disk, live.as_ref(), &mut c.next);
-    let mut applied = on_disk.clone();
+    c.before = values(&on_disk);
+    // Another BLUT that still ticks holds the slice: leave it its caps, and
+    // take none, rather than rewrite the slice on every tick of either.
+    let holders: BTreeSet<&str> = on_disk
+        .iter()
+        .filter_map(|(property, drop)| holder(drop, slice, property, t.me, t.now_ms))
+        .collect();
+    if !holders.is_empty() {
+        let mut left = BTreeMap::new();
+        for (property, drop) in &on_disk {
+            if let Some(owner) = holder(drop, slice, property, t.me, t.now_ms) {
+                c.held(slice, property, drop, owner);
+            } else {
+                left.insert(property.clone(), drop.value.clone());
+                c.lift(ctl, slice, property, &mut left, t.dry_run);
+            }
+        }
+        c.next.errors.push(format!(
+            "{slice} is capped by another BLUT that still ticks (state directory {}): its caps \
+             stay and this one's are not applied; two BLUTs capping one slice is not supported",
+            holders.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+        c.next.properties = left;
+        c.reload(prev, ctl, false, t.dry_run);
+        if let Some(live) = &live {
+            c.next.live = live.caps();
+            c.next.foreign = foreign_drop_ins(live);
+        }
+        return c;
+    }
+    let desired = desired(wanted, &c.before, live.as_ref(), &mut c.next);
+    let mut applied = c.before.clone();
     for (property, value) in &desired {
-        if on_disk.get(property) != Some(value) {
-            c.write(ctl, slice, property, value, &mut applied, dry_run);
+        // A drop-in of another owner, or of none, is taken over.
+        let mine = on_disk
+            .get(property)
+            .is_some_and(|d| d.value == *value && d.owner.as_deref() == Some(t.me));
+        if !mine {
+            c.write(ctl, slice, property, value, &mut applied, t);
         }
     }
     for property in on_disk.keys().filter(|p| !desired.contains_key(*p)) {
-        c.lift(ctl, slice, property, &mut applied, dry_run);
+        c.lift(ctl, slice, property, &mut applied, t.dry_run);
     }
     c.next.properties = applied;
-    let stale = live.as_ref().is_some_and(|l| l.stale(&on_disk));
-    let reloaded = c.reload(prev, ctl, stale, dry_run);
+    let stale = live.as_ref().is_some_and(|l| l.stale(&c.before));
+    let reloaded = c.reload(prev, ctl, stale, t.dry_run);
     let after = if reloaded {
         match ctl.show(slice) {
             Ok(live) => Some(live),
@@ -937,7 +1289,8 @@ pub(crate) fn converge(
         return c;
     };
     c.next.live = after.caps();
-    if dry_run || c.next.reload_pending {
+    c.next.foreign = foreign_drop_ins(&after);
+    if t.dry_run || c.next.reload_pending {
         return c;
     }
     // Each cap BLUT applied must be in force.
@@ -966,13 +1319,37 @@ pub(crate) fn converge(
     c
 }
 
+/// Whether a drop-in of BLUT's sits on some slice that no other ticking
+/// BLUT holds: one to lift. Reads files only.
+fn strays(ctl: &mut dyn SliceControl, me: &str, now_ms: u64) -> bool {
+    let Ok(slices) = ctl.capped_slices() else {
+        return false;
+    };
+    slices.iter().any(|slice| {
+        ctl.drop_ins(slice).is_ok_and(|on_disk| {
+            on_disk
+                .iter()
+                .any(|(property, drop)| holder(drop, slice, property, me, now_ms).is_none())
+        })
+    })
+}
+
+/// Whether BLUT's runtime control directory holds a drop-in of BLUT's that
+/// the BLUT of `dir` would lift: the presence tick runs for it even while
+/// `[presence]` is off. Reads files only.
+pub(crate) fn has_strays(dir: &Path, now_ms: u64) -> bool {
+    let me = owner_of(dir);
+    strays(&mut UserManager::from_env(), &me, now_ms)
+}
+
 /// The participation caps of one tick: the profile of `state`, or the one
 /// an active `trigger` selects (PT-GAME), (`None` while `[presence]` is off)
-/// converged on the target slice ([`converge`]), written to [`CAPS_FILE`],
-/// with a [`EVENT_PRESENCE_CAPS`] event when a drop-in changed. `None` when
-/// there is nothing to do: no caps configured and none applied. A dry run
-/// reads the drop-ins and the slice but changes nothing; its `changes` are
-/// what it would do.
+/// converged on the target slice ([`converge`]), written to [`CAPS_FILE`]
+/// under a new lease, with a [`EVENT_PRESENCE_CAPS`] event when a drop-in
+/// changed. `None` when there is nothing to do: no caps configured, none
+/// applied, no record of BLUT 0.4, and no drop-in of BLUT's on any slice
+/// that another ticking BLUT does not hold. A dry run reads the drop-ins
+/// and the slice but changes nothing; its `changes` are what it would do.
 pub(crate) fn tick_caps(
     dir: &Path,
     cfg: &BrokerConfig,
@@ -983,12 +1360,14 @@ pub(crate) fn tick_caps(
     now_ms: u64,
 ) -> Option<CapsReport> {
     let prev = load(dir);
+    let me = owner_of(dir);
     let pcfg = &cfg.presence;
     let enabled = state.is_some() && configured(pcfg);
     if !enabled
         && prev
             .as_ref()
-            .is_none_or(|p| p.properties.is_empty() && !p.reload_pending)
+            .is_none_or(|p| p.properties.is_empty() && !p.reload_pending && !p.written_by_0_4())
+        && !strays(ctl, &me, now_ms)
     {
         if prev.is_some() && !dry_run {
             let _ = std::fs::remove_file(dir.join(CAPS_FILE));
@@ -1013,8 +1392,14 @@ pub(crate) fn tick_caps(
         _ => ("off", BTreeMap::new(), None, None),
     };
 
-    let c = converge(&prev, name, target.as_deref(), &want, ctl, dry_run, now_ms);
+    let tick = Tick {
+        me: &me,
+        dry_run,
+        now_ms,
+    };
+    let c = converge(&prev, name, target.as_deref(), &want, ctl, &tick);
     let mut next = c.next;
+    next.lease_until_unix_ms = now_ms.saturating_add(lease_ms(pcfg));
     if let Some(e) = slice_error {
         next.errors.insert(0, format!("participation slice: {e}"));
     }
@@ -1024,10 +1409,12 @@ pub(crate) fn tick_caps(
         wanted: want,
         applied: next.properties.clone(),
         changes: c.changes.clone(),
+        set: c.set.clone(),
         pending_memory_max: next.pending_memory_max,
         memory_current: next.memory_current,
         live: next.live.clone(),
         foreign: next.foreign.clone(),
+        others: next.others.clone(),
         reload_pending: next.reload_pending,
         errors: next.errors.clone(),
     };
@@ -1062,9 +1449,43 @@ pub(crate) fn tick_caps(
 
 // ── What `blut host show` prints ────────────────────────────────────────
 
+/// Every drop-in of BLUT's in `control` that is not one `applied` (the
+/// record of the state directory `me`) holds: another BLUT's, as
+/// `<slice> <Property>=<value> (held by <owner>, which still ticks)`, or a
+/// leftover the next tick lifts, as `<slice> <Property>=<value> (left by
+/// <owner>; the next tick lifts it)`.
+fn others_on_host(control: &Path, me: &str, applied: Option<&Applied>, now_ms: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    for slice in capped_slices(control).unwrap_or_default() {
+        for (property, drop) in read_drop_ins(control, &slice).unwrap_or_default() {
+            let mine = drop.owner.as_deref() == Some(me)
+                && applied.is_some_and(|a| {
+                    a.slice.as_deref() == Some(slice.as_str())
+                        && a.properties.contains_key(&property)
+                });
+            if mine {
+                continue;
+            }
+            let who = match holder(&drop, &slice, &property, me, now_ms) {
+                Some(owner) => format!("held by {owner}, which still ticks"),
+                None => format!(
+                    "left by {}; the next tick lifts it",
+                    drop.owner
+                        .as_deref()
+                        .unwrap_or("a BLUT that named no owner")
+                ),
+            };
+            out.push(format!("{slice} {property}={} ({who})", drop.value));
+        }
+    }
+    out
+}
+
 /// The participation part of `blut host show`: the profile in force, the
-/// slice, what it wants and what is applied. `None` while `[presence]` is
-/// off and nothing is applied. Reads files only.
+/// slice, what it wants and what is applied, and BLUT drop-ins this state
+/// directory does not hold (`others`). `None` while `[presence]` is off,
+/// nothing is applied and no BLUT drop-in is on any slice. Reads files
+/// only.
 pub(crate) fn host_view(
     dir: Option<&Path>,
     cfg: &BrokerConfig,
@@ -1072,7 +1493,11 @@ pub(crate) fn host_view(
 ) -> Option<serde_json::Value> {
     let applied = dir.and_then(load);
     let pcfg = &cfg.presence;
-    if !pcfg.is_enabled() && applied.is_none() {
+    let me = dir.map(owner_of).unwrap_or_default();
+    let others = control_dir()
+        .map(|control| others_on_host(&control, &me, applied.as_ref(), now_ms))
+        .unwrap_or_default();
+    if !pcfg.is_enabled() && applied.is_none() && others.is_empty() {
         return None;
     }
     let eff = match dir {
@@ -1103,6 +1528,7 @@ pub(crate) fn host_view(
         "memory_current": applied.as_ref().and_then(|a| a.memory_current),
         "live": applied.as_ref().map(|a| &a.live),
         "foreign": applied.as_ref().map(|a| a.foreign.clone()).unwrap_or_default(),
+        "others": others,
         "reload_pending": applied.as_ref().is_some_and(|a| a.reload_pending),
         "errors": applied.as_ref().map(|a| a.errors.clone()).unwrap_or_default(),
         "applied_at_unix_ms": applied.as_ref().map(|a| a.at_unix_ms),
@@ -1130,12 +1556,16 @@ mod tests {
     /// file with its text.
     type Loaded = (BTreeMap<String, String>, Vec<(String, String)>);
 
-    /// The user manager as far as PT-CAP sees it, over a temp control
-    /// directory: a slice's properties are its unit file (`base`), then the
-    /// drop-ins in the control directory in file-name order, as read at the
-    /// last load (the first call about the slice, then each reload).
+    /// The user manager as far as PT-CAP sees it, over a temp runtime
+    /// control directory and a persistent one: a slice's properties are its
+    /// unit file (`base`), then the drop-ins of both directories in
+    /// file-name order, as read at the last load (the first call about the
+    /// slice, then each reload). `me` is the state directory that ticks.
     struct Fake {
         control: tempfile::TempDir,
+        persistent: tempfile::TempDir,
+        state: tempfile::TempDir,
+        me: String,
         base: BTreeMap<String, String>,
         /// What the last load read, per slice.
         loaded: BTreeMap<String, Loaded>,
@@ -1148,8 +1578,12 @@ mod tests {
 
     impl Fake {
         fn new() -> Self {
+            let state = tempfile::tempdir().unwrap();
             Self {
                 control: tempfile::tempdir().unwrap(),
+                persistent: tempfile::tempdir().unwrap(),
+                me: owner_of(state.path()),
+                state,
                 base: BTreeMap::new(),
                 loaded: BTreeMap::new(),
                 memory: 0,
@@ -1163,27 +1597,31 @@ mod tests {
             self.control.path()
         }
 
-        /// The drop-ins of `slice`, in the order the manager reads them.
+        /// The drop-ins of `slice`, in the order the manager reads them:
+        /// by file name, whatever their directory.
         fn files(&self, slice: &str) -> Vec<(String, String)> {
-            if self.blind {
-                return Vec::new();
+            let mut dirs = vec![self.persistent.path()];
+            if !self.blind {
+                dirs.push(self.control());
             }
-            let dir = self.control().join(format!("{slice}.d"));
-            let mut out: Vec<(String, String)> = std::fs::read_dir(&dir)
-                .map(|entries| {
-                    entries
-                        .filter_map(Result::ok)
-                        .map(|e| e.path())
-                        .filter(|p| p.extension().is_some_and(|x| x == "conf"))
-                        .map(|p| {
-                            let text = std::fs::read_to_string(&p).unwrap();
-                            (p.display().to_string(), text)
-                        })
-                        .collect()
+            let mut out: Vec<(String, String, String)> = dirs
+                .into_iter()
+                .flat_map(|dir| {
+                    std::fs::read_dir(dir.join(format!("{slice}.d")))
+                        .map(|entries| entries.filter_map(Result::ok).map(|e| e.path()).collect())
+                        .unwrap_or_else(|_| Vec::new())
                 })
-                .unwrap_or_default();
+                .filter(|p| p.extension().is_some_and(|x| x == "conf"))
+                .map(|p| {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                    (name, p.display().to_string(), text)
+                })
+                .collect();
             out.sort();
-            out
+            out.into_iter()
+                .map(|(_, path, text)| (path, text))
+                .collect()
         }
 
         fn load(&mut self, slice: &str) {
@@ -1220,6 +1658,14 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(name), text).unwrap();
         }
+
+        /// A file the owner put in the persistent control directory
+        /// (`systemctl --user set-property` without `--runtime`).
+        fn persistent_drop_in(&self, slice: &str, name: &str, text: &str) {
+            let dir = self.persistent.path().join(format!("{slice}.d"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), text).unwrap();
+        }
     }
 
     /// `usec` as `systemctl show` prints a timespan.
@@ -1249,22 +1695,38 @@ mod tests {
     }
 
     impl SliceControl for Fake {
-        fn drop_ins(&mut self, slice: &str) -> Result<BTreeMap<String, String>, String> {
+        fn capped_slices(&mut self) -> Result<BTreeSet<String>, String> {
+            capped_slices(self.control())
+        }
+
+        fn drop_ins(&mut self, slice: &str) -> Result<BTreeMap<String, DropIn>, String> {
             read_drop_ins(self.control(), slice)
         }
 
-        fn foreign(&mut self, slice: &str) -> Vec<String> {
-            foreign_drop_ins(self.control(), slice)
+        fn set_property_drop_ins(&mut self, slice: &str) -> BTreeMap<String, String> {
+            set_property_drop_ins(self.control(), slice)
         }
 
-        fn write(&mut self, slice: &str, property: &str, value: &str) -> Result<(), String> {
+        fn write(
+            &mut self,
+            slice: &str,
+            property: &str,
+            value: &str,
+            owner: &str,
+        ) -> Result<(), String> {
             self.calls.push(format!("write {slice} {property}={value}"));
-            write_drop_in(self.control(), slice, property, value)
+            write_drop_in(self.control(), slice, property, value, owner)
         }
 
         fn remove(&mut self, slice: &str, property: &str) -> Result<(), String> {
             self.calls.push(format!("remove {slice} {property}"));
             remove_drop_in(self.control(), slice, property)
+        }
+
+        fn remove_set_property(&mut self, slice: &str, property: &str) -> Result<(), String> {
+            self.calls
+                .push(format!("remove {slice} 50-{property}.conf"));
+            remove_set_property_drop_in(self.control(), slice, property)
         }
 
         fn reload(&mut self) -> Result<(), String> {
@@ -1325,12 +1787,27 @@ mod tests {
     }
 
     fn tick(fake: &mut Fake, prev: &Applied, want: &BTreeMap<String, String>) -> Converged {
-        converge(prev, "p", Some("b.slice"), want, fake, false, 1)
+        tick_on(fake, prev, Some("b.slice"), want)
     }
 
-    /// Every value BLUT wrote to a drop-in, by file name.
+    fn tick_on(
+        fake: &mut Fake,
+        prev: &Applied,
+        target: Option<&str>,
+        want: &BTreeMap<String, String>,
+    ) -> Converged {
+        let me = fake.me.clone();
+        let t = Tick {
+            me: &me,
+            dry_run: false,
+            now_ms: 1,
+        };
+        converge(prev, "p", target, want, fake, &t)
+    }
+
+    /// Every value BLUT wrote to a drop-in, by property.
     fn written(fake: &Fake, slice: &str) -> BTreeMap<String, String> {
-        read_drop_ins(fake.control(), slice).unwrap()
+        values(&read_drop_ins(fake.control(), slice).unwrap())
     }
 
     #[test]
@@ -1370,7 +1847,7 @@ mod tests {
         }
         let control = tempfile::tempdir().unwrap();
         for bad in ["../x.slice", "a/b.slice", ".slice", "x.service"] {
-            assert!(write_drop_in(control.path(), bad, "CPUQuota", "1%").is_err());
+            assert!(write_drop_in(control.path(), bad, "CPUQuota", "1%", "/s").is_err());
         }
     }
 
@@ -1595,7 +2072,7 @@ mod tests {
         let want = BTreeMap::from([("IOWeight".to_string(), "20".to_string())]);
         let mut fake = Fake::new();
         fake.in_force("b.slice");
-        write_drop_in(fake.control(), "b.slice", "IOWeight", "20").unwrap();
+        write_drop_in(fake.control(), "b.slice", "IOWeight", "20", &fake.me).unwrap();
         let c = tick(&mut fake, &Applied::default(), &want);
         assert_eq!(c.changes, ["daemon-reload"]);
         assert_eq!(fake.in_force("b.slice")["IOWeight"], "20");
@@ -1627,7 +2104,7 @@ mod tests {
         let want = BTreeMap::from([("CPUQuota".to_string(), "100%".to_string())]);
         let a = tick(&mut fake, &Applied::default(), &want);
         let want = BTreeMap::from([("CPUQuota".to_string(), "200%".to_string())]);
-        let b = converge(&a.next, "p", Some("new.slice"), &want, &mut fake, false, 2);
+        let b = tick_on(&mut fake, &a.next, Some("new.slice"), &want);
         assert_eq!(
             b.changes,
             [
@@ -1645,14 +2122,19 @@ mod tests {
     fn a_dry_run_changes_nothing() {
         let want = wanted(&present(), 4);
         let mut fake = Fake::new();
+        let me = fake.me.clone();
+        let t = Tick {
+            me: &me,
+            dry_run: true,
+            now_ms: 1,
+        };
         let c = converge(
             &Applied::default(),
             "p",
             Some("b.slice"),
             &want,
             &mut fake,
-            true,
-            1,
+            &t,
         );
         assert!(c.changes.contains(&"b.slice IOWeight=50".to_string()));
         assert_eq!(c.changes.last().map(String::as_str), Some("daemon-reload"));
@@ -1689,5 +2171,397 @@ mod tests {
         assert!(target_slice(&c).unwrap_err().contains("interactive"));
         // No caps, no slice.
         assert_eq!(target_slice(&BrokerConfig::default()).unwrap(), None);
+    }
+
+    /// The state directory of another BLUT, ticking until `lease` (ms)
+    /// with `properties` on `slice`; `None` leaves it without a record, as
+    /// one whose state is gone.
+    fn other_blut(
+        slice: &str,
+        properties: &BTreeMap<String, String>,
+        lease: Option<u64>,
+    ) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(lease) = lease {
+            let record = Applied {
+                profile: "present".into(),
+                slice: Some(slice.into()),
+                properties: properties.clone(),
+                lease_until_unix_ms: lease,
+                ..Applied::default()
+            };
+            store(dir.path(), &record).unwrap();
+        }
+        let owner = owner_of(dir.path());
+        (dir, owner)
+    }
+
+    /// Write `properties` on `slice` as `owner`'s drop-ins, loaded by the
+    /// manager (in force).
+    fn left_by(fake: &mut Fake, owner: &str, slice: &str, properties: &BTreeMap<String, String>) {
+        for (p, v) in properties {
+            write_drop_in(fake.control(), slice, p, v, owner).unwrap();
+        }
+        fake.load(slice);
+    }
+
+    /// cor-1: whether a `MemoryMax` is lowered is judged against the limit
+    /// the slice shows, not against a drop-in the manager never loaded: a
+    /// failed reload, or a process that died before its reload, must not
+    /// put a cap below usage in force at the next reload.
+    #[test]
+    fn an_unloaded_memory_max_is_never_put_in_force_below_usage() {
+        let want = wanted(&SliceCaps::new().with_ram_bytes(Some(4 * G)), 4);
+
+        // The reload of a 4G cap failed; then the slice grew to 9G.
+        let mut fake = Fake::new();
+        fake.memory = 3 * G;
+        fake.fail_reload = true;
+        let a = tick(&mut fake, &Applied::default(), &want);
+        assert!(a.next.reload_pending);
+        assert_eq!(written(&fake, "b.slice")["MemoryMax"], (4 * G).to_string());
+        assert_eq!(fake.in_force("b.slice").get("MemoryMax"), None);
+        fake.fail_reload = false;
+        fake.memory = 9 * G;
+        let b = tick(&mut fake, &a.next, &want);
+        assert_eq!(b.next.pending_memory_max, Some(4 * G), "{:?}", b.changes);
+        assert_eq!(b.next.memory_current, Some(9 * G));
+        assert!(b.changes.contains(&"b.slice MemoryMax lifted".to_string()));
+        let now = fake.in_force("b.slice");
+        assert_eq!(now.get("MemoryMax"), None, "never below usage: {now:?}");
+        assert_eq!(now["MemoryHigh"], memory_high(4 * G).to_string());
+        // Usage fell: MemoryMax now.
+        fake.memory = 3 * G;
+        let c = tick(&mut fake, &b.next, &want);
+        assert_eq!(c.next.pending_memory_max, None);
+        assert_eq!(fake.in_force("b.slice")["MemoryMax"], (4 * G).to_string());
+
+        // A process wrote both drop-ins and died before its reload.
+        let mut fake = Fake::new();
+        fake.in_force("b.slice");
+        let me = fake.me.clone();
+        let high = memory_high(4 * G).to_string();
+        write_drop_in(fake.control(), "b.slice", "MemoryHigh", &high, &me).unwrap();
+        write_drop_in(
+            fake.control(),
+            "b.slice",
+            "MemoryMax",
+            &(4 * G).to_string(),
+            &me,
+        )
+        .unwrap();
+        fake.memory = 9 * G;
+        let d = tick(&mut fake, &Applied::default(), &want);
+        assert_eq!(d.next.pending_memory_max, Some(4 * G), "{:?}", d.changes);
+        assert_eq!(fake.in_force("b.slice").get("MemoryMax"), None);
+        assert_eq!(fake.in_force("b.slice")["MemoryHigh"], high);
+
+        // A MemoryMax of BLUT's in force stays while a lower one waits.
+        let mut fake = Fake::new();
+        fake.memory = 5 * G;
+        let six = wanted(&SliceCaps::new().with_ram_bytes(Some(6 * G)), 4);
+        let e = tick(&mut fake, &Applied::default(), &six);
+        let f = tick(&mut fake, &e.next, &want);
+        assert_eq!(f.next.pending_memory_max, Some(4 * G));
+        assert_eq!(fake.in_force("b.slice")["MemoryMax"], (6 * G).to_string());
+    }
+
+    /// sec-2, cor-2, api-4, tst-1: caps another state directory left (its
+    /// state gone, or its lease run out) are lifted by a tick with
+    /// `[presence]` off, with no caps configured, or with caps on another
+    /// slice.
+    #[test]
+    fn leftover_caps_are_lifted_whatever_this_state_dir_configures() {
+        let present_caps = wanted(&present(), 4);
+        let cases: [(&str, BrokerConfig, Option<PresenceState>, Option<u64>); 4] = [
+            ("presence off", BrokerConfig::default(), None, None),
+            (
+                "no caps",
+                cfg("[presence]\nslice = \"b.slice\"\n"),
+                Some(PresenceState::Present),
+                None,
+            ),
+            (
+                "caps on another slice",
+                cfg(
+                    "[presence]\nslice = \"c.slice\"\n[presence.profiles.present]\nclasses = [\"ci\"]\ncpu = 2\n",
+                ),
+                Some(PresenceState::Present),
+                None,
+            ),
+            // Its lease ran out: it no longer ticks.
+            ("lease run out", BrokerConfig::default(), None, Some(1)),
+        ];
+        for (what, config, state, lease) in cases {
+            let mut fake = Fake::new();
+            let (_other, owner) = other_blut("b.slice", &present_caps, lease);
+            left_by(&mut fake, &owner, "b.slice", &present_caps);
+            assert_eq!(fake.in_force("b.slice").len(), 5, "{what}");
+            let dir = fake.state.path().to_path_buf();
+            let report = tick_caps(&dir, &config, state, None, false, &mut fake, 2)
+                .unwrap_or_else(|| panic!("{what}: nothing done"));
+            assert!(written(&fake, "b.slice").is_empty(), "{what}");
+            assert!(
+                fake.in_force("b.slice").is_empty(),
+                "{what}: {:?}",
+                fake.in_force("b.slice")
+            );
+            assert!(
+                report
+                    .changes
+                    .contains(&"b.slice CPUQuota lifted".to_string()),
+                "{what}: {:?}",
+                report.changes
+            );
+            assert!(report.errors.is_empty(), "{what}: {:?}", report.errors);
+        }
+        // With nothing of BLUT's anywhere, nothing is called (P1).
+        let mut fake = Fake::new();
+        let dir = fake.state.path().to_path_buf();
+        assert!(
+            tick_caps(
+                &dir,
+                &BrokerConfig::default(),
+                None,
+                None,
+                false,
+                &mut fake,
+                2
+            )
+            .is_none()
+        );
+        assert!(fake.calls.is_empty(), "{:?}", fake.calls);
+    }
+
+    /// os-3: another BLUT that still ticks holds its caps. This state
+    /// directory leaves them in force and reports them, on the slice it
+    /// would cap (applying nothing, so the two never take turns rewriting
+    /// it) and on any other; once the other's lease runs out they are
+    /// lifted or taken over.
+    #[test]
+    fn caps_another_ticking_blut_holds_are_left_alone() {
+        let io = BTreeMap::from([("IOWeight".to_string(), "20".to_string())]);
+        let mut fake = Fake::new();
+        let (_other, owner) = other_blut("b.slice", &io, Some(100));
+        left_by(&mut fake, &owner, "b.slice", &io);
+        let want = wanted(&present(), 4);
+        let a = tick(&mut fake, &Applied::default(), &want);
+        assert_eq!(
+            written(&fake, "b.slice"),
+            io,
+            "left as the other BLUT wrote it"
+        );
+        assert_eq!(
+            fake.calls,
+            ["show b.slice"],
+            "nothing written, nothing reloaded"
+        );
+        assert!(a.next.properties.is_empty());
+        assert_eq!(a.next.others, [format!("b.slice IOWeight=20 ({owner})")]);
+        assert!(
+            a.next
+                .errors
+                .iter()
+                .any(|e| e.contains("another BLUT that still ticks") && e.contains(&owner)),
+            "{:?}",
+            a.next.errors
+        );
+
+        // Not the target, and nothing wanted: left too.
+        fake.calls.clear();
+        let b = tick_on(&mut fake, &a.next, Some("c.slice"), &BTreeMap::new());
+        assert_eq!(written(&fake, "b.slice"), io);
+        assert_eq!(b.next.others, a.next.others);
+        assert!(
+            fake.calls.iter().all(|c| !c.contains("b.slice")),
+            "{:?}",
+            fake.calls
+        );
+
+        // Its lease ran out: taken over, as this one wants.
+        let me = fake.me.clone();
+        let late = Tick {
+            me: &me,
+            dry_run: false,
+            now_ms: 101,
+        };
+        let c = converge(
+            &Applied::default(),
+            "p",
+            Some("b.slice"),
+            &want,
+            &mut fake,
+            &late,
+        );
+        assert_eq!(written(&fake, "b.slice"), want);
+        assert!(
+            c.next.others.is_empty() && c.next.errors.is_empty(),
+            "{:?}",
+            c.next
+        );
+        let drops = read_drop_ins(fake.control(), "b.slice").unwrap();
+        assert!(
+            drops
+                .values()
+                .all(|d| d.owner.as_deref() == Some(me.as_str()))
+        );
+    }
+
+    /// os-2: a drop-in that beats BLUT's cap is reported whatever its
+    /// directory: here `set-property` without `--runtime`, in the
+    /// persistent control directory, and the owner's `override.conf`.
+    #[test]
+    fn every_later_drop_in_that_beats_a_cap_is_foreign() {
+        let mut fake = Fake::new();
+        fake.persistent_drop_in(
+            "b.slice",
+            "50-MemoryHigh.conf",
+            &format!("[Slice]\nMemoryHigh={}\n", 40 * G),
+        );
+        // Sorts before BLUT's: BLUT's cap wins, nothing to report.
+        fake.persistent_drop_in("b.slice", "10-early.conf", "[Slice]\nMemoryHigh=1\n");
+        fake.owner_drop_in("b.slice", "override.conf", "[Slice]\nCPUQuota=50%\n");
+        let want = wanted(&present(), 4);
+        let a = tick(&mut fake, &Applied::default(), &want);
+        let now = fake.in_force("b.slice");
+        assert_eq!(now["MemoryHigh"], (40 * G).to_string(), "the owner's wins");
+        assert_eq!(now["CPUQuota"], "50%");
+        assert_eq!(a.next.foreign.len(), 2, "{:?}", a.next.foreign);
+        assert!(
+            a.next.foreign.iter().any(|f| f
+                .starts_with(&fake.persistent.path().display().to_string())
+                && f.ends_with(&format!("50-MemoryHigh.conf: MemoryHigh={}", 40 * G))),
+            "{:?}",
+            a.next.foreign
+        );
+        assert!(
+            a.next
+                .foreign
+                .iter()
+                .any(|f| f.ends_with("override.conf: CPUQuota=50%")),
+            "{:?}",
+            a.next.foreign
+        );
+    }
+
+    /// A `set-property --runtime` drop-in as systemd (and BLUT 0.4) writes
+    /// one.
+    fn set_property(property: &str, value: &str) -> String {
+        format!(
+            "# This is a drop-in unit file extension, created via \"systemctl set-property\"\n\
+             # or an equivalent operation. Do not edit.\n[Slice]\n{property}={value}\n"
+        )
+    }
+
+    /// api-3: BLUT 0.4 capped with `set-property --runtime`, lifting with
+    /// `infinity` or an empty value. Its drop-ins on the slice its record
+    /// names are lifted once, with `[presence]` off too; the owner's stay.
+    #[test]
+    fn blut_0_4_set_property_drop_ins_are_lifted_once() {
+        let mut fake = Fake::new();
+        let cap = set_property("CPUQuota", "1280%");
+        fake.owner_drop_in("b.slice", "50-CPUQuota.conf", &cap);
+        fake.owner_drop_in(
+            "b.slice",
+            "50-MemoryHigh.conf",
+            &set_property("MemoryHigh", "infinity"),
+        );
+        fake.owner_drop_in(
+            "b.slice",
+            "50-CPUWeight.conf",
+            &set_property("CPUWeight", ""),
+        );
+        let owners = set_property("IOWeight", "80");
+        fake.owner_drop_in("b.slice", "50-IOWeight.conf", &owners);
+        fake.owner_drop_in(
+            "c.slice",
+            "50-CPUWeight.conf",
+            &set_property("CPUWeight", ""),
+        );
+        fake.load("b.slice");
+        assert_eq!(fake.in_force("b.slice")["CPUQuota"], "1280%");
+        // participation.json as 0.4 wrote it.
+        let dir = fake.state.path().to_path_buf();
+        std::fs::write(
+            dir.join(CAPS_FILE),
+            r#"{"schema":"blut.participation/v1","profile":"present","slice":"b.slice",
+               "properties":{"CPUQuota":"1280%"},"at_unix_ms":5}"#,
+        )
+        .unwrap();
+        assert!(load(&dir).unwrap().written_by_0_4());
+
+        let report = tick_caps(
+            &dir,
+            &BrokerConfig::default(),
+            None,
+            None,
+            false,
+            &mut fake,
+            9,
+        )
+        .expect("0.4's caps lifted");
+        let left: Vec<String> = std::fs::read_dir(fake.control().join("b.slice.d"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["50-IOWeight.conf"], "only the owner's stays");
+        assert!(
+            fake.control().join("c.slice.d/50-CPUWeight.conf").exists(),
+            "not its slice"
+        );
+        assert_eq!(
+            fake.in_force("b.slice"),
+            BTreeMap::from([("IOWeight".into(), "80".into())])
+        );
+        assert!(
+            report
+                .changes
+                .contains(&"b.slice CPUQuota lifted (BLUT 0.4's set-property drop-in)".to_string()),
+            "{:?}",
+            report.changes
+        );
+        assert!(load(&dir).is_none(), "nothing left applied");
+        // Once: no 0.4 record any more, nothing more to do.
+        fake.calls.clear();
+        assert!(
+            tick_caps(
+                &dir,
+                &BrokerConfig::default(),
+                None,
+                None,
+                false,
+                &mut fake,
+                10
+            )
+            .is_none()
+        );
+        assert!(fake.calls.is_empty());
+    }
+
+    /// api-2: `blut.queue-tick/v1` keeps 0.4's `set` (the drop-ins written)
+    /// beside `changes`.
+    #[test]
+    fn the_tick_report_keeps_set_beside_changes() {
+        let mut fake = Fake::new();
+        let config = cfg(
+            "[presence]\nslice = \"b.slice\"\n[presence.profiles.present]\nclasses = [\"ci\"]\nio = 20\n",
+        );
+        let dir = fake.state.path().to_path_buf();
+        let report = tick_caps(
+            &dir,
+            &config,
+            Some(PresenceState::Present),
+            None,
+            false,
+            &mut fake,
+            1,
+        )
+        .unwrap();
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["set"], serde_json::json!(["b.slice IOWeight=20"]));
+        assert_eq!(
+            json["changes"],
+            serde_json::json!(["b.slice IOWeight=20", "daemon-reload"])
+        );
     }
 }

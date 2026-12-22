@@ -105,6 +105,8 @@ impl ParallelExecutor {
             .flat_map(|group| group.node_ids.iter().skip(1).copied())
             .collect();
 
+        // The seed the run is bound to; every sub-plan it spawns is bound to it.
+        let run_seed = plan.seed;
         // `mut`: runtime `Spawn` (PBT/TPE) extends the topo order at runtime.
         let mut order = plan.topo_order()?; // also the cycle check
         let view = plan.exec_view();
@@ -370,6 +372,7 @@ impl ParallelExecutor {
                         delta,
                         resolved_training_io,
                         inherited_partition,
+                        run_seed,
                         &env,
                         env.memory_budget_gib,
                         orig_n,
