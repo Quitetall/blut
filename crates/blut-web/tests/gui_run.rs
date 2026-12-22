@@ -6,11 +6,14 @@
 //! `--dry-run`, waited for), and `GET /api/plan/runs/{launch}` reports the
 //! job id the CLI printed and the exit code its waiter recorded.
 //!
-//! The CLI is resolved once, at start-up, to an absolute path outside the
+//! The CLI is resolved once, at start-up, to its canonical path outside the
 //! workspace (docs/GUI.md §2, item 8): a run started from the workspace never
-//! picks a `blut` there, whether `--cli` is a relative path or a bare name
-//! found through a relative `PATH` entry, and the binary refuses a `--cli`
-//! it cannot resolve or that lies in the workspace before it binds anything.
+//! picks a `blut` there, whether `--cli` is a relative path, a bare name
+//! found through a relative `PATH` entry or a symlink chain retargeted later,
+//! and the binary refuses a `--cli` it cannot resolve or that lies in the
+//! workspace before it binds anything. The exec bridge starts the same file.
+//! A run finds nothing through a relative search-list entry either, and is
+//! handed its snapshot by an absolute path, whatever `--audit` is.
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -103,6 +106,8 @@ fn fake_cli() -> &'static Path {
 
 struct Fixture {
     _dir: tempfile::TempDir,
+    /// The audit log's own directory, when it is not in the fixture dir.
+    _audit_dir: Option<tempfile::TempDir>,
     /// The fixture dir: the fake CLI's files.
     root: PathBuf,
     workspace: PathBuf,
@@ -144,13 +149,26 @@ fn store() -> blut::rbac::TokenStore {
 }
 
 fn fixture_with(cli: Option<&Path>, tokens: Option<blut::rbac::TokenStore>) -> Fixture {
+    fixture_audit(cli, tokens, None)
+}
+
+/// [`fixture_with`], with the audit log at `audit` (its directory, and the
+/// path to give) instead of `<fixture>/state/audit.jsonl`.
+fn fixture_audit(
+    cli: Option<&Path>,
+    tokens: Option<blut::rbac::TokenStore>,
+    audit: Option<(tempfile::TempDir, PathBuf)>,
+) -> Fixture {
     let fake = fake_cli();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let workspace = root.join("ws");
     std::fs::create_dir_all(workspace.join("plans")).unwrap();
     std::fs::write(workspace.join("plans/p.json"), PLAN).unwrap();
-    let audit = root.join("state").join("audit.jsonl");
+    let (audit_dir, audit) = match audit {
+        Some((dir, path)) => (Some(dir), path),
+        None => (None, root.join("state").join("audit.jsonl")),
+    };
     let state = blut_web::AppState {
         tokens: tokens.map(std::sync::Arc::new),
         lineage_path: None,
@@ -173,6 +191,7 @@ fn fixture_with(cli: Option<&Path>, tokens: Option<blut::rbac::TokenStore>) -> F
     let app = blut_web::build_app(state, Some(gui));
     Fixture {
         _dir: dir,
+        _audit_dir: audit_dir,
         root,
         workspace,
         audit,
@@ -562,6 +581,65 @@ async fn a_status_names_only_launches_that_exist() {
     }
 }
 
+/// `path`, absolute, named from this process's working directory: below
+/// it when it is, else through `..` up to the root.
+fn relative_from_here(path: &Path) -> PathBuf {
+    let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+    if let Ok(below) = path.strip_prefix(&here) {
+        return below.to_path_buf();
+    }
+    let up: PathBuf = here.components().skip(1).map(|_| "..").collect();
+    up.join(path.strip_prefix("/").unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relative_audit_path_still_hands_the_cli_the_snapshot_by_its_absolute_path() {
+    // The audit log, and so the state dir, named relative to this process's
+    // directory (under the target dir, which is below it, when it is). The
+    // CLI runs in the workspace: a relative snapshot path would be looked
+    // for there.
+    let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let audit_dir = tempfile::tempdir_in(&tmp).unwrap();
+    let state = audit_dir.path().canonicalize().unwrap().join("state");
+    let audit = relative_from_here(&state.join("audit.jsonl"));
+    assert!(audit.is_relative(), "{}", audit.display());
+    let fx = fixture_audit(None, None, Some((audit_dir, audit)));
+    let snapshot_of = |launch: &str| {
+        state
+            .join("web-gui/runs")
+            .join(format!("{launch}.planspec.json"))
+    };
+
+    let (status, body) = run(
+        &fx,
+        json!({"path": "plans/p.json", "sha256": plan_sha(), "dry_run": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let launch = body["launch_id"].as_str().unwrap();
+    assert_eq!(
+        fx.file("argv").unwrap(),
+        format!(
+            "plan\nrun\n{}\n--dry-run\n--tenant\ndefault\n",
+            snapshot_of(launch).display()
+        )
+    );
+
+    // A real run reads the snapshot it was handed, from the workspace.
+    std::fs::write(fx.root.join("release"), "").unwrap();
+    let (status, body) = run(&fx, json!({"path": "plans/p.json", "sha256": plan_sha()})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let launch = body["launch_id"].as_str().unwrap().to_string();
+    let end = wait_for(&fx, &launch, |b| b.get("exit_code").is_some()).await;
+    assert_eq!(end["exit_code"], 0, "{end}");
+    assert_eq!(
+        fx.file("argv").unwrap().lines().nth(2).unwrap(),
+        snapshot_of(&launch).to_str().unwrap()
+    );
+    assert_eq!(fx.file("snapshot-seen").unwrap(), PLAN);
+}
+
 // ── the CLI and blut-dsl are resolved at start-up ──────────────────────
 
 /// A GUI on `fx`'s workspace with `cli` and `dsl`, or why it refused.
@@ -614,12 +692,7 @@ fn a_cli_or_dsl_inside_the_workspace_is_refused() {
     // The control: the same GUI with both outside starts, with the CLI as
     // an absolute path.
     let gui = gui_with(&fx, fake_cli(), &dsl).unwrap();
-    assert!(gui.cli.is_absolute(), "{}", gui.cli.display());
-    assert_eq!(gui.cli.file_name(), fake_cli().file_name());
-    assert_eq!(
-        gui.cli.canonicalize().unwrap(),
-        fake_cli().canonicalize().unwrap()
-    );
+    assert_eq!(gui.cli, fake_cli().canonicalize().unwrap());
 }
 
 #[cfg(unix)]
@@ -653,14 +726,15 @@ fn a_cli_that_does_not_resolve_is_refused() {
 
 /// The real `blut-web`, started in `start` with `args`, with its own
 /// config, state and data dirs under `home` (nothing of the user's is read
-/// or written) and its audit log, and so its state dir, in `home/state`.
+/// or written) and its audit log, and so its state dir, in `home/state`
+/// unless `args` gives an `--audit`.
 fn binary(home: &Path, start: &Path, args: &[&std::ffi::OsStr]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_blut-web"));
-    cmd.current_dir(start)
-        .args(args)
-        .arg("--audit")
-        .arg(home.join("state/audit.jsonl"))
-        .env("HOME", home)
+    cmd.current_dir(start).args(args);
+    if !args.iter().any(|a| *a == "--audit") {
+        cmd.arg("--audit").arg(home.join("state/audit.jsonl"));
+    }
+    cmd.env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_STATE_HOME", home.join("xdg-state"))
         .env("XDG_DATA_HOME", home.join("data"))
@@ -685,11 +759,15 @@ impl Drop for Server {
 /// A home for the binary: `start` (where it is started), `ws` (the
 /// workspace, with `plan.json`) and `abs`, each holding a `blut` that says
 /// which one it is, the workspace's at the same relative path, `bin/blut`,
-/// as the start directory's.
+/// as the start directory's. `tokens.toml` holds the operator token
+/// [`OPERATOR`], for the exec bridge.
 struct Home {
     _dir: tempfile::TempDir,
     root: PathBuf,
 }
+
+/// The operator token in every [`Home`]'s `tokens.toml`.
+const OPERATOR: &str = "home-operator-secret";
 
 impl Home {
     fn new() -> Self {
@@ -700,12 +778,32 @@ impl Home {
         executable(&root.join("start/bin/blut"), "#!/bin/sh\necho RAN-START\n");
         executable(&root.join("ws/bin/blut"), "#!/bin/sh\necho RAN-WORKSPACE\n");
         executable(&root.join("abs/blut"), "#!/bin/sh\necho RAN-ABSOLUTE\n");
+        std::fs::write(
+            root.join("tokens.toml"),
+            format!(
+                "[[token]]\nid=\"op\"\nhash=\"{}\"\nrole=\"operator\"\ntenant=\"default\"\n",
+                blut::rbac::hash_token(OPERATOR)
+            ),
+        )
+        .unwrap();
         Self { _dir: dir, root }
     }
 
     /// `blut-web --workspace ws --bind 127.0.0.1:0` plus `args`, started
     /// in `start` with `PATH` set to `path` (or this process's).
     fn serve(&self, args: &[&str], path: Option<&std::ffi::OsStr>) -> (Server, u16, String) {
+        let env: Vec<(&str, &std::ffi::OsStr)> = path.map(|p| ("PATH", p)).into_iter().collect();
+        self.serve_with(args, &env, &self.root.join("state/web-gui"))
+    }
+
+    /// [`Home::serve`], with `env` set for the server and its state dir at
+    /// `gui_dir` (where the launch URL is written).
+    fn serve_with(
+        &self,
+        args: &[&str],
+        env: &[(&str, &std::ffi::OsStr)],
+        gui_dir: &Path,
+    ) -> (Server, u16, String) {
         let ws = self.root.join("ws");
         let mut argv: Vec<&std::ffi::OsStr> = vec![
             "--workspace".as_ref(),
@@ -715,9 +813,7 @@ impl Home {
         ];
         argv.extend(args.iter().map(|a| std::ffi::OsStr::new(*a)));
         let mut cmd = binary(&self.root, &self.root.join("start"), &argv);
-        if let Some(path) = path {
-            cmd.env("PATH", path);
-        }
+        cmd.envs(env.iter().copied());
         let stderr = self.root.join("stderr");
         let server = Server(
             cmd.stdout(Stdio::null())
@@ -726,7 +822,6 @@ impl Home {
                 .unwrap(),
         );
         // stderr is not a terminal: the launch URL is only in its file.
-        let gui_dir = self.root.join("state/web-gui");
         let deadline = Instant::now() + Duration::from_secs(60);
         let url = loop {
             let found = gui_dir.read_dir().ok().and_then(|d| {
@@ -766,18 +861,17 @@ impl Home {
     }
 }
 
-/// A dry run of `plan.json` on the server at `port`, over a real socket:
-/// the lines the CLI printed.
-fn dry_run_output(port: u16, token: &str) -> Vec<String> {
-    let body = json!({"path": "plan.json", "sha256": sha256_hex(PLAN.as_bytes()), "dry_run": true})
-        .to_string();
+/// `POST path` with the JSON `body` on the server at `port`, over a real
+/// socket, as `token`: the status line's code and the JSON answer.
+fn post(port: u16, path: &str, token: &str, body: &Value) -> (u16, Value) {
+    let body = body.to_string();
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();
     write!(
         stream,
-        "POST /api/plan/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
          Authorization: Bearer {token}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -785,9 +879,21 @@ fn dry_run_output(port: u16, token: &str) -> Vec<String> {
     .unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
-    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let code = answer
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|rest| rest.get(..3))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("{answer}"));
     let (_, json) = answer.split_once("\r\n\r\n").unwrap();
-    let status: Value = serde_json::from_str(json).unwrap();
+    (code, serde_json::from_str(json).unwrap_or(Value::Null))
+}
+
+/// A dry run of `plan.json` on the server at `port`, over a real socket:
+/// the lines the CLI printed.
+fn dry_run_output(port: u16, token: &str) -> Vec<String> {
+    let body = json!({"path": "plan.json", "sha256": sha256_hex(PLAN.as_bytes()), "dry_run": true});
+    let (code, status) = post(port, "/api/plan/run", token, &body);
+    assert_eq!(code, 200, "{status}");
     assert_eq!(status["exit_code"], 0, "{status}");
     status["log_tail"]
         .as_array()
@@ -842,6 +948,171 @@ fn a_bare_cli_is_never_found_through_a_relative_path_entry() {
     let (_server, port, token) = home.serve(&["--cli", "blut"], Some(path.as_os_str()));
     let printed = dry_run_output(port, &token);
     assert_eq!(printed, ["RAN-ABSOLUTE"], "{printed:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_finds_no_program_library_or_module_through_a_relative_search_entry() {
+    // The CLI, outside the workspace, starts a bare `helper` and prints its
+    // library and module search lists. The server's PATH, LD_LIBRARY_PATH
+    // and PYTHONPATH each hold a relative or an empty entry, and the
+    // workspace, where a run starts, has a `bin/helper`.
+    let home = Home::new();
+    let root = &home.root;
+    executable(
+        &root.join("ws/bin/helper"),
+        "#!/bin/sh\necho RAN-WORKSPACE-HELPER\n",
+    );
+    executable(
+        &root.join("abs/helper"),
+        "#!/bin/sh\necho RAN-ABSOLUTE-HELPER\n",
+    );
+    let cli = root.join("cli/blut");
+    executable(
+        &cli,
+        "#!/bin/sh\nhelper\necho \"LD=${LD_LIBRARY_PATH-unset}\"\necho \"PY=${PYTHONPATH-unset}\"\n",
+    );
+    let path = std::env::join_paths([
+        PathBuf::from("bin"),
+        PathBuf::new(),
+        root.join("abs"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ])
+    .unwrap();
+    let lib =
+        std::env::join_paths([PathBuf::from("lib"), PathBuf::new(), root.join("abs/lib")]).unwrap();
+    let py = std::ffi::OsString::from("py:.");
+    let (_server, port, token) = home.serve_with(
+        &["--cli", cli.to_str().unwrap()],
+        &[
+            ("PATH", path.as_os_str()),
+            ("LD_LIBRARY_PATH", lib.as_os_str()),
+            ("PYTHONPATH", py.as_os_str()),
+        ],
+        &root.join("state/web-gui"),
+    );
+    // Each list keeps its absolute entries; one with none is not set.
+    let printed = dry_run_output(port, &token);
+    assert_eq!(
+        printed,
+        [
+            "RAN-ABSOLUTE-HELPER".to_string(),
+            format!("LD={}", root.join("abs/lib").display()),
+            "PY=unset".to_string(),
+        ],
+        "{printed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_relative_audit_path_still_hands_the_cli_a_snapshot_it_can_read() {
+    // `--audit state/audit.jsonl`, from the start directory: the state dir,
+    // and the snapshot in it, are there, not in the workspace the CLI runs
+    // in.
+    let home = Home::new();
+    let cli = home.root.join("cli/blut");
+    executable(
+        &cli,
+        "#!/bin/sh\ncase \"$3\" in /*) echo ABSOLUTE ;; *) echo RELATIVE ;; esac\n\
+         if [ -r \"$3\" ]; then echo SNAPSHOT-READ; else echo SNAPSHOT-MISSING; fi\n",
+    );
+    let (_server, port, token) = home.serve_with(
+        &[
+            "--cli",
+            cli.to_str().unwrap(),
+            "--audit",
+            "state/audit.jsonl",
+        ],
+        &[],
+        &home.root.join("start/state/web-gui"),
+    );
+    let printed = dry_run_output(port, &token);
+    assert_eq!(printed, ["ABSOLUTE", "SNAPSHOT-READ"], "{printed:?}");
+}
+
+/// `POST /api/jobs/j1/cancel` through the exec bridge, as [`OPERATOR`]:
+/// what the CLI printed. Cancel runs the CLI and waits for it.
+fn bridge_cancel(port: u16) -> String {
+    let (code, answer) = post(port, "/api/jobs/j1/cancel", OPERATOR, &json!({}));
+    assert_eq!(code, 200, "{answer}");
+    answer["stdout"].as_str().unwrap().to_string()
+}
+
+/// `POST /api/jobs {"recipe": "r"}` through the exec bridge, as
+/// [`OPERATOR`]: what the CLI, started detached, wrote to its log.
+fn bridge_launch(port: u16) -> String {
+    let (code, answer) = post(port, "/api/jobs", OPERATOR, &json!({"recipe": "r"}));
+    assert_eq!(code, 202, "{answer}");
+    let log = PathBuf::from(answer["log"].as_str().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.ends_with('\n') {
+            return text;
+        }
+        assert!(Instant::now() < deadline, "{} stayed empty", log.display());
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_retargeted_after_start_up_changes_nothing_that_runs() {
+    use std::os::unix::fs::symlink;
+    // `--cli opt-bin/blut`, a link to a link in the workspace, which leads
+    // out again to `abs/blut`.
+    let home = Home::new();
+    let root = &home.root;
+    std::fs::create_dir_all(root.join("ws/tools")).unwrap();
+    std::fs::create_dir_all(root.join("opt-bin")).unwrap();
+    symlink(root.join("abs/blut"), root.join("ws/tools/blut")).unwrap();
+    symlink(root.join("ws/tools/blut"), root.join("opt-bin/blut")).unwrap();
+    let cli = root.join("opt-bin/blut");
+    let tokens = root.join("tokens.toml");
+    let (_server, port, token) = home.serve(
+        &[
+            "--cli",
+            cli.to_str().unwrap(),
+            "--tokens",
+            tokens.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(dry_run_output(port, &token), ["RAN-ABSOLUTE"]);
+    // The link in the workspace is pointed at the workspace's own `blut`.
+    // A run, and the exec bridge, still start the file found at start-up.
+    std::fs::remove_file(root.join("ws/tools/blut")).unwrap();
+    symlink(root.join("ws/bin/blut"), root.join("ws/tools/blut")).unwrap();
+    assert_eq!(dry_run_output(port, &token), ["RAN-ABSOLUTE"]);
+    assert_eq!(bridge_cancel(port), "RAN-ABSOLUTE\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_exec_bridge_starts_the_cli_resolved_at_start_up() {
+    // `--cli blut` with `PATH=bin:<abs>:/usr/bin:/bin` resolves to
+    // `<abs>/blut` at start-up. Started by the name given, the bridge (no
+    // working directory of its own) would find the start directory's
+    // `bin/blut` through the relative entry instead.
+    let home = Home::new();
+    let path = std::env::join_paths([
+        PathBuf::from("bin"),
+        home.root.join("abs"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ])
+    .unwrap();
+    let tokens = home.root.join("tokens.toml");
+    let (_server, port, token) = home.serve(
+        &["--cli", "blut", "--tokens", tokens.to_str().unwrap()],
+        Some(path.as_os_str()),
+    );
+    // The GUI, a cancel and a recipe launch: one file.
+    assert_eq!(dry_run_output(port, &token), ["RAN-ABSOLUTE"]);
+    assert_eq!(bridge_cancel(port), "RAN-ABSOLUTE\n");
+    assert_eq!(bridge_launch(port), "RAN-ABSOLUTE\n");
 }
 
 /// A port held by this test on loopback for as long as the listener lives.

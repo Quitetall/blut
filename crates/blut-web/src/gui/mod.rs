@@ -71,9 +71,10 @@ pub struct GuiState {
     pub access: security::Access,
     /// The CLI every check and run shells out to (`--cli`, as the exec
     /// bridge uses it): it must be the binary whose cookbooks the plans name.
-    /// Absolute and outside the workspace ([`programs`]).
+    /// Canonical (every symlink followed at start-up) and outside the
+    /// workspace ([`programs`]).
     pub cli: PathBuf,
-    /// The `blut-dsl` binary: absolute and outside the workspace, or, when
+    /// The `blut-dsl` binary: canonical and outside the workspace, or, when
     /// it was not found at start-up, the bare name given, which
     /// [`crate::program::command`] refuses to start.
     pub dsl: PathBuf,
@@ -81,7 +82,7 @@ pub struct GuiState {
     pub audit_path: PathBuf,
     /// A private directory (0700) beside the audit log for this server's
     /// own files: the launch URL, run snapshots and logs, check scratch.
-    /// Never inside the workspace.
+    /// Canonical, and never inside the workspace.
     pub state_dir: PathBuf,
 }
 
@@ -115,11 +116,14 @@ impl GuiState {
             .parent()
             .map(|d| d.join("web-gui"))
             .unwrap_or_else(|| PathBuf::from("web-gui"));
-        private_dir(&state_dir).map_err(|e| format!("state dir {}: {e}", state_dir.display()))?;
-        if state_dir
-            .canonicalize()
-            .is_ok_and(|d| d.starts_with(workspace.root()))
-        {
+        // Canonical, so every path under it (a run's snapshot, which the CLI
+        // is handed with the workspace as its working directory) names the
+        // same file in any directory: a relative `--audit` would otherwise
+        // send the CLI to a path inside the workspace.
+        let state_dir = private_dir(&state_dir)
+            .and_then(|()| state_dir.canonicalize())
+            .map_err(|e| format!("state dir {}: {e}", state_dir.display()))?;
+        if state_dir.starts_with(workspace.root()) {
             return Err(format!(
                 "the state dir {} is inside the workspace; keep the audit log out of it",
                 state_dir.display()
@@ -140,9 +144,9 @@ impl GuiState {
 /// [`programs`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Programs {
-    /// The CLI, absolute.
+    /// The CLI, canonical.
     pub cli: PathBuf,
-    /// `blut-dsl`, absolute; or the bare name given, when it was not found.
+    /// `blut-dsl`, canonical; or the bare name given, when it was not found.
     pub dsl: PathBuf,
     /// Why `blut-dsl` was not found, when it was not: `.star` files are not
     /// evaluated until it is installed and blut-web restarted.
@@ -157,8 +161,9 @@ pub struct Programs {
 /// - a `dsl` that does not resolve is refused when it is a path; a bare name
 ///   (the default `blut-dsl`, installed separately) is kept, with why, in
 ///   [`Programs::dsl_missing`];
-/// - either one is refused when it, or the file a symlink there leads to,
-///   lies inside the workspace, which the editor writes to.
+/// - either one is refused when the file it leads to lies inside the
+///   workspace, which the editor writes to. That file is what starts, so a
+///   symlink on the way, in the workspace or not, decides nothing later.
 pub fn programs(root: &Path, cli: &Path, dsl: &Path) -> Result<Programs, String> {
     let outside = |flag: &str, program: PathBuf| {
         if crate::program::inside(&program, root) {

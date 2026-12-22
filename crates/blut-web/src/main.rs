@@ -50,10 +50,10 @@ struct Serve {
     tokens: Option<std::path::PathBuf>,
     /// CLI binary the exec bridge shells out to for mutations. Recipe
     /// launches need a cookbook binary (only it knows the recipes) — point
-    /// this at yours (e.g. `--cli lqt`). Resolved once at start-up: a path
-    /// from the directory blut-web starts in, a bare name on PATH (absolute
-    /// entries only). With --workspace it must resolve, outside the
-    /// workspace.
+    /// this at yours (e.g. `--cli lqt`). Resolved once at start-up to the
+    /// file it names, symlinks followed: a path from the directory blut-web
+    /// starts in, a bare name on PATH (absolute entries only). With
+    /// --workspace it must resolve, outside the workspace.
     #[arg(long, default_value = "blut")]
     cli: std::path::PathBuf,
     /// The rbac audit log every mutation is enforced against (allow AND deny

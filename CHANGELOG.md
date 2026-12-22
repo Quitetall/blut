@@ -330,6 +330,21 @@ depend on this crate.
   directly or through a symlink. `--dsl` is held to the same rule, except
   that a bare `blut-dsl` that is not installed is a warning. Without the
   GUI, a `--cli` that does not resolve stays a warning.
+- **Nothing a plan editor run looks up is found in the workspace (blut-web
+  GUI).** Three gaps were left after `--cli` was resolved at start-up. The
+  CLI was resolved to its directory, canonical, with its own name kept, so
+  a symlink chain that passed through the workspace was followed again on
+  every run: pointing that link at a workspace file changed what ran. The
+  CLI inherited blut-web's `PATH`, so a program it started by name (the
+  engine starts `systemctl` and `systemd-run`) was found through an empty
+  or relative entry in the workspace, where a run starts. And a relative
+  `--audit` left the state dir relative, so the CLI was handed a snapshot
+  path it looked for in the workspace. Now `--cli` and `--dsl` resolve to
+  the file itself, every symlink followed once at start-up, and the exec
+  bridge starts that same file. A program the GUI starts gets `PATH`,
+  `LD_LIBRARY_PATH` and `PYTHONPATH` with their absolute entries only (a
+  list with none left is unset). The state dir is canonicalized at
+  start-up, so every path a run is handed is absolute.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send

@@ -15,14 +15,17 @@
 //! - a bare name (`blut`) is looked up in the absolute directories of `PATH`,
 //!   in order; an empty or relative entry is skipped;
 //! - what it names must be an executable regular file (an `x` bit on Unix);
-//! - the answer is that file's directory, canonicalized, joined with its file
-//!   name as given. A symlink there stays the name that is started, so a tool
-//!   sees the name it was installed as; [`inside`] checks both the link and
-//!   the file it leads to.
+//! - the answer is that file, canonical: every symlink on the way, the last
+//!   one included, is followed once, here. What starts later is that file,
+//!   whatever a link in the chain is pointed at after start-up. The program
+//!   sees the canonical path as its `argv[0]`.
 //!
-//! [`command`] starts only an absolute path.
+//! [`command`] starts only an absolute path, and hands it the search lists
+//! of this process's environment ([`SEARCH_PATHS`]) cut to their absolute
+//! entries: a program started in the workspace never finds a program,
+//! library or module there through an entry that is relative to it.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 /// `program`, resolved from `cwd` and the `PATH` value `path_var` (see the
@@ -40,7 +43,7 @@ pub fn resolve(program: &Path, cwd: &Path, path_var: Option<&OsStr>) -> Result<P
         }
         let candidate = cwd.join(program);
         executable(&candidate).map_err(|why| format!("{}: {why}", candidate.display()))?;
-        return absolute(&candidate);
+        return canonical(&candidate);
     }
     let dirs: Vec<PathBuf> = path_var
         .map(|p| std::env::split_paths(p).collect())
@@ -49,7 +52,7 @@ pub fn resolve(program: &Path, cwd: &Path, path_var: Option<&OsStr>) -> Result<P
         for name in names(program.as_os_str()) {
             let candidate = dir.join(name);
             if executable(&candidate).is_ok() {
-                return absolute(&candidate);
+                return canonical(&candidate);
             }
         }
     }
@@ -68,15 +71,56 @@ pub fn resolve_here(program: &Path) -> Result<PathBuf, String> {
 }
 
 /// Whether `program`, or the file a symlink there leads to, lies under
-/// `root`, which must be canonical.
+/// `root`, which must be canonical. A path [`resolve`] answered is canonical
+/// already; the second check covers a path that is not.
 pub fn inside(program: &Path, root: &Path) -> bool {
     program.starts_with(root)
         || std::fs::canonicalize(program).is_ok_and(|real| real.starts_with(root))
 }
 
+/// The environment variables that list directories a program searches for
+/// another program (`PATH`), a shared library (`LD_LIBRARY_PATH`) or a
+/// Python module (`PYTHONPATH`). An empty or relative entry in any of them
+/// is found from the working directory of the process that reads it.
+pub const SEARCH_PATHS: [&str; 3] = ["PATH", "LD_LIBRARY_PATH", "PYTHONPATH"];
+
+/// The absolute entries of `list` (in `PATH` form), in order; `None` when
+/// none is left. An empty entry (the working directory) and a relative one
+/// are dropped.
+pub fn absolute_entries(list: &OsStr) -> Option<OsString> {
+    let kept: Vec<PathBuf> = std::env::split_paths(list)
+        .filter(|dir| dir.is_absolute())
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    std::env::join_paths(kept).ok()
+}
+
+/// What [`command`] changes in the environment a child inherits, given the
+/// value `get` reads for each of [`SEARCH_PATHS`]: a list with a relative or
+/// empty entry is set to its absolute entries, or removed when it has none
+/// (an empty `PATH` would mean the working directory). A list that is
+/// already absolute, or not set, is left alone.
+pub fn search_path_overrides(
+    get: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(&'static str, Option<OsString>)> {
+    SEARCH_PATHS
+        .iter()
+        .filter_map(|&var| {
+            let value = get(var)?;
+            let kept = absolute_entries(&value);
+            (kept.as_deref() != Some(value.as_os_str())).then_some((var, kept))
+        })
+        .collect()
+}
+
 /// A command for `program`, which must be absolute: a path [`resolve`]
 /// answered. Anything else is refused with `NotFound`, never looked up in
-/// `PATH` or taken against a working directory.
+/// `PATH` or taken against a working directory. The child inherits this
+/// process's environment with [`SEARCH_PATHS`] cut to their absolute
+/// entries ([`search_path_overrides`]), so a working directory set on the
+/// command (the workspace, for a run) decides nothing the child looks up.
 pub fn command(program: &Path) -> std::io::Result<std::process::Command> {
     if !program.is_absolute() {
         return Err(std::io::Error::new(
@@ -87,7 +131,14 @@ pub fn command(program: &Path) -> std::io::Result<std::process::Command> {
             ),
         ));
     }
-    Ok(std::process::Command::new(program))
+    let mut cmd = std::process::Command::new(program);
+    for (var, value) in search_path_overrides(|var| std::env::var_os(var)) {
+        match value {
+            Some(value) => cmd.env(var, value),
+            None => cmd.env_remove(var),
+        };
+    }
+    Ok(cmd)
 }
 
 /// Whether `program` is a bare name, looked up in `PATH`: not empty and
@@ -136,13 +187,9 @@ fn executable(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `candidate`'s canonical directory joined with its file name.
-fn absolute(candidate: &Path) -> Result<PathBuf, String> {
-    let (Some(dir), Some(name)) = (candidate.parent(), candidate.file_name()) else {
-        return Err(format!("{} names no file", candidate.display()));
-    };
-    let dir = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    Ok(dir.join(name))
+/// `candidate`, canonical: the file it names, every symlink followed.
+fn canonical(candidate: &Path) -> Result<PathBuf, String> {
+    std::fs::canonicalize(candidate).map_err(|e| format!("{}: {e}", candidate.display()))
 }
 
 #[cfg(all(test, unix))]
@@ -155,6 +202,22 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, format!("#!/bin/sh\necho {marker}\n")).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// What `program`, started by [`command`], prints. A script written a
+    /// moment ago can fail to start while another test's fork still holds
+    /// it open (ETXTBSY): that is retried.
+    fn run(program: &Path) -> String {
+        for _ in 0..50 {
+            match command(program).unwrap().output() {
+                Ok(out) => return String::from_utf8_lossy(&out.stdout).into_owned(),
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("{}: {e}", program.display()),
+            }
+        }
+        panic!("{} stayed busy", program.display())
     }
 
     fn root() -> (tempfile::TempDir, PathBuf) {
@@ -241,20 +304,77 @@ mod tests {
     }
 
     #[test]
-    fn a_symlink_keeps_its_name_and_inside_follows_it() {
+    fn a_symlink_resolves_to_the_file_it_leads_to_and_inside_follows_it() {
         let (_dir, root) = root();
         let ws = root.join("ws");
         exe(&ws.join("blut"), "workspace");
         std::fs::create_dir_all(root.join("bin")).unwrap();
         std::os::unix::fs::symlink(ws.join("blut"), root.join("bin/blut")).unwrap();
-        // The directory is canonicalized, the file name kept.
+        // A symlinked directory and a symlinked file, both followed.
         std::os::unix::fs::symlink(root.join("bin"), root.join("linked-bin")).unwrap();
         let found = resolve(Path::new("linked-bin/blut"), &root, None).unwrap();
-        assert_eq!(found, root.join("bin/blut"));
-        // Outside by its name, inside by the file it leads to.
+        assert_eq!(found, ws.join("blut"));
         assert!(inside(&found, &ws));
-        assert!(inside(&ws.join("blut"), &ws));
+        // A path that is not canonical is checked by the file it leads to.
+        assert!(inside(&root.join("bin/blut"), &ws));
         assert!(!inside(&root.join("bin/blut"), &root.join("elsewhere")));
+    }
+
+    #[test]
+    fn a_symlink_chain_is_followed_once_and_a_later_retarget_changes_nothing() {
+        use std::os::unix::fs::symlink;
+        // opt-bin/blut -> ws/tools/blut -> real/blut: through the workspace
+        // and out again.
+        let (_dir, root) = root();
+        exe(&root.join("real/blut"), "real");
+        exe(&root.join("ws/evil"), "workspace");
+        std::fs::create_dir_all(root.join("ws/tools")).unwrap();
+        std::fs::create_dir_all(root.join("opt-bin")).unwrap();
+        symlink(root.join("real/blut"), root.join("ws/tools/blut")).unwrap();
+        symlink(root.join("ws/tools/blut"), root.join("opt-bin/blut")).unwrap();
+        let found = resolve(Path::new("opt-bin/blut"), &root, None).unwrap();
+        assert_eq!(found, root.join("real/blut"));
+        assert!(!inside(&found, &root.join("ws")));
+        // The link in the workspace is pointed elsewhere: what was resolved
+        // still names the real file, and starts it.
+        std::fs::remove_file(root.join("ws/tools/blut")).unwrap();
+        symlink(root.join("ws/evil"), root.join("ws/tools/blut")).unwrap();
+        assert_eq!(run(&found), "real\n");
+        // Resolved again, the same name leads into the workspace now.
+        let again = resolve(Path::new("opt-bin/blut"), &root, None).unwrap();
+        assert_eq!(again, root.join("ws/evil"));
+    }
+
+    #[test]
+    fn a_search_list_keeps_only_its_absolute_entries() {
+        let os = |s: &str| OsString::from(s);
+        assert_eq!(
+            absolute_entries(&os("bin::/abs:.:/usr/bin:")),
+            Some(os("/abs:/usr/bin"))
+        );
+        assert_eq!(absolute_entries(&os("/abs")), Some(os("/abs")));
+        // Nothing absolute: nothing at all, never an empty list.
+        assert_eq!(absolute_entries(&os("")), None);
+        assert_eq!(absolute_entries(&os("bin:.:")), None);
+
+        // The overrides: a list with a relative entry is cut, one with
+        // nothing absolute is removed, an absolute or unset one is left.
+        let env = |var: &str| match var {
+            "PATH" => Some(os("bin:/abs:/usr/bin")),
+            "LD_LIBRARY_PATH" => Some(os(":lib")),
+            "PYTHONPATH" => Some(os("/py")),
+            _ => None,
+        };
+        assert_eq!(
+            search_path_overrides(env),
+            [
+                ("PATH", Some(os("/abs:/usr/bin"))),
+                ("LD_LIBRARY_PATH", None)
+            ]
+        );
+        assert!(search_path_overrides(|_| None).is_empty());
+        let env = |var: &str| (var == "PYTHONPATH").then(|| os("py"));
+        assert_eq!(search_path_overrides(env), [("PYTHONPATH", None)]);
     }
 
     #[test]
