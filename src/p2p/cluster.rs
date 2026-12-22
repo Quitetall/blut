@@ -24,7 +24,14 @@
 //! [`NodeAdvert::withheld`]: the node's peer id and public keys only.
 //! Adverts describe; they grant nothing. A node's profiles and caps are
 //! set in its own `broker.toml` (P4), and no advert can change them.
+//!
+//! **Gossip of adverts** ([`crate::p2p::advert_gossip`]). Members also push
+//! each other their signed adverts and relay the ones they verified, and a
+//! member's advert carries them ([`NodeAdvert::relayed`]). [`status`]
+//! verifies them again and lists the nodes it learns only that way as
+//! `indirect` ([`merge_gossiped`]).
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -83,6 +90,11 @@ pub struct NodeAdvert {
     /// peer it trusts ([`crate::p2p::node::ADVERT_TRUST`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub withheld: bool,
+    /// Other nodes' signed adverts this node verified and relays (gossip of
+    /// adverts, [`crate::p2p::advert_gossip`]). Only in a direct answer to a
+    /// member; never inside a signed advert. The asker verifies each again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub relayed: Vec<crate::p2p::advert_gossip::SignedAdvert>,
 }
 
 impl NodeAdvert {
@@ -550,6 +562,7 @@ impl crate::p2p::node::AdvertSource for LocalAdvert {
             load: NodeLoad::new(load1(), mem_available_bytes(), running),
             peers: Vec::new(),
             withheld: false,
+            relayed: Vec::new(),
         }
     }
 
@@ -606,6 +619,38 @@ pub struct StatusRow {
     pub advert: Option<NodeAdvert>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The advert came by gossip, relayed by `via`, not from the node
+    /// itself: it was not asked directly, or did not answer, or withheld
+    /// its details from this machine.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub indirect: bool,
+    /// The node that relayed an indirect advert (short peer id).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// Seconds since the node signed an indirect advert.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_secs: Option<u64>,
+}
+
+impl StatusRow {
+    fn direct(peer_id: String, addr: SocketAddr, seed: bool, local: bool) -> Self {
+        Self {
+            peer_id,
+            addr: Some(addr),
+            seed,
+            local,
+            advert: None,
+            error: None,
+            indirect: false,
+            via: None,
+            age_secs: None,
+        }
+    }
+
+    /// Whether the node answered with its full advert itself.
+    fn answered_in_full(&self) -> bool {
+        !self.indirect && self.advert.as_ref().is_some_and(|a| !a.withheld)
+    }
 }
 
 /// Ask the seed, then every peer it names, for their adverts, through
@@ -614,7 +659,11 @@ pub struct StatusRow {
 /// where this machine's own mesh worker listens and its Ed25519 key, asked
 /// too, because a seed that does not trust this machine names no peers
 /// ([`NodeAdvert::withheld`]). Each dial and request is bounded by `timeout`.
-/// Rows are the seed first, then by peer id.
+///
+/// The adverts each node relays (gossip, [`crate::p2p::advert_gossip`]) are
+/// verified here again and fill in the rest ([`merge_gossiped`]): a node no
+/// one asked becomes an `indirect` row, and so does one that did not answer
+/// or withheld its details. Rows are the seed first, then by peer id.
 pub async fn status(
     client: &crate::p2p::node::MeshNode,
     seed_addr: SocketAddr,
@@ -624,7 +673,7 @@ pub async fn status(
     timeout: std::time::Duration,
 ) -> Result<Vec<StatusRow>, TrainError> {
     let seed_id = PeerId::from_pubkey(&verifying(&seed_key)?);
-    let seed_advert = ask(client, seed_addr, seed_key, timeout)
+    let mut seed_advert = ask(client, seed_addr, seed_key, timeout)
         .await
         .map_err(|e| TrainError::other(format!("seed {seed_addr}: {e}")))?;
     let mut others: Vec<AdvertPeer> = seed_advert
@@ -641,14 +690,20 @@ pub async fn status(
     }
     others.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
     others.dedup_by(|a, b| a.peer_id == b.peer_id);
-    let mut rows = vec![StatusRow {
-        peer_id: seed_id.to_string(),
-        addr: Some(seed_addr),
-        seed: true,
-        local: seed_id.to_string() == me,
-        advert: Some(seed_advert),
-        error: None,
-    }];
+    let mut pinned: HashMap<String, [u8; 32]> = HashMap::new();
+    pinned.insert(seed_id.to_string(), seed_key);
+    let mut relayed = vec![(
+        seed_id.to_string(),
+        std::mem::take(&mut seed_advert.relayed),
+    )];
+    let mut seed_row = StatusRow::direct(
+        seed_id.to_string(),
+        seed_addr,
+        true,
+        seed_id.to_string() == me,
+    );
+    seed_row.advert = Some(seed_advert);
+    let mut rows = vec![seed_row];
     let asks = others.iter().map(|peer| async move {
         let answer = match peer.key_bytes() {
             Ok(key) => ask(client, peer.addr, key, timeout).await,
@@ -657,22 +712,157 @@ pub async fn status(
         (peer, answer)
     });
     for (peer, answer) in futures::future::join_all(asks).await {
-        let (advert, error) = match answer {
-            Ok(advert) => (Some(advert), None),
-            Err(e) => (None, Some(e)),
-        };
-        rows.push(StatusRow {
-            peer_id: peer.peer_id.clone(),
-            addr: Some(peer.addr),
-            seed: false,
-            local: peer.peer_id == me,
-            advert,
-            error,
-        });
+        if let Ok(key) = peer.key_bytes() {
+            pinned.entry(peer.peer_id.clone()).or_insert(key);
+        }
+        let mut row = StatusRow::direct(peer.peer_id.clone(), peer.addr, false, peer.peer_id == me);
+        match answer {
+            Ok(mut advert) => {
+                relayed.push((peer.peer_id.clone(), std::mem::take(&mut advert.relayed)));
+                row.advert = Some(advert);
+            }
+            Err(e) => row.error = Some(e),
+        }
+        rows.push(row);
     }
+    merge_gossiped(
+        &mut rows,
+        relayed,
+        &pinned,
+        &client.node_id().to_string(),
+        me,
+        jiff::Timestamp::now().as_second(),
+    );
     Ok(rows)
 }
 
+/// Add to `rows` what the nodes relayed, at `now`: `relayed` pairs each
+/// relaying node (short peer id) with the signed adverts it sent.
+///
+/// Every advert is verified again here ([`SignedAdvert::verify`]); one that
+/// fails is dropped. Of several adverts of one node, the newest generation
+/// counts. A node that answered with its full advert keeps its own answer.
+/// Otherwise the gossiped advert fills its row (if it has one, only when the
+/// advert is signed by the key this machine dialed it with) or adds an
+/// `indirect` row. `skip` (the cluster client's own id) gets no row.
+///
+/// A gossiped advert can never take another node's identity: one whose node
+/// identity is claimed by a node that answered itself, or by another
+/// gossiped advert, is dropped.
+///
+/// [`SignedAdvert::verify`]: crate::p2p::advert_gossip::SignedAdvert::verify
+pub fn merge_gossiped(
+    rows: &mut Vec<StatusRow>,
+    relayed: Vec<(String, Vec<crate::p2p::advert_gossip::SignedAdvert>)>,
+    pinned: &HashMap<String, [u8; 32]>,
+    skip: &str,
+    me: &str,
+    now: i64,
+) {
+    use crate::p2p::advert_gossip::VerifiedAdvert;
+    let mut best: HashMap<String, (VerifiedAdvert, String)> = HashMap::new();
+    for (via, adverts) in relayed {
+        for signed in adverts
+            .into_iter()
+            .take(crate::p2p::advert_gossip::MAX_ADVERTS_PER_MESSAGE)
+        {
+            let verified = match signed.verify(now) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::debug!("cluster status: an advert relayed by {via}: {e}");
+                    continue;
+                }
+            };
+            let id = verified.peer.to_string();
+            if id == skip || id == via {
+                continue;
+            }
+            match best.get(&id) {
+                Some((held, _)) if held.generation >= verified.generation => {}
+                _ => {
+                    best.insert(id, (verified, via.clone()));
+                }
+            }
+        }
+    }
+    // Who answered in full, and the node identity each claims.
+    let answered: HashMap<&str, &str> = rows
+        .iter()
+        .filter(|r| r.answered_in_full())
+        .filter_map(|r| {
+            let node = r.advert.as_ref()?.node.as_str();
+            (!node.is_empty()).then_some((node, r.peer_id.as_str()))
+        })
+        .collect();
+    best.retain(|id, (v, _)| {
+        let row = rows.iter().find(|r| &r.peer_id == id);
+        if row.is_some_and(StatusRow::answered_in_full) {
+            return false;
+        }
+        if row.is_some() && pinned.get(id) != Some(&v.key.to_bytes()) {
+            tracing::warn!(
+                "cluster status: dropped a gossiped advert for {id}: not the key dialed"
+            );
+            return false;
+        }
+        true
+    });
+    let mut claims: HashMap<String, usize> = HashMap::new();
+    for (v, _) in best.values() {
+        if !v.advert.node.is_empty() {
+            *claims.entry(v.advert.node.clone()).or_default() += 1;
+        }
+    }
+    let mut gossiped: Vec<(String, VerifiedAdvert, String)> = best
+        .into_iter()
+        .filter(|(id, (v, _))| {
+            let node = v.advert.node.as_str();
+            let taken = !node.is_empty()
+                && (answered
+                    .get(node)
+                    .is_some_and(|holder| *holder != id.as_str())
+                    || claims.get(node).copied().unwrap_or(0) > 1);
+            if taken {
+                tracing::warn!(
+                    "cluster status: dropped the gossiped advert of {id}: node identity \
+                     '{node}' is claimed by another peer"
+                );
+            }
+            !taken
+        })
+        .map(|(id, (v, via))| (id, v, via))
+        .collect();
+    gossiped.sort_by(|a, b| a.0.cmp(&b.0));
+    for (id, verified, via) in gossiped {
+        let age = verified.age_secs(now);
+        let fill = |row: &mut StatusRow| {
+            row.advert = Some(verified.advert.clone());
+            row.indirect = true;
+            row.via = Some(via.clone());
+            row.age_secs = Some(age);
+        };
+        match rows.iter_mut().find(|r| r.peer_id == id) {
+            Some(row) => fill(row),
+            None => {
+                let mut row = StatusRow {
+                    peer_id: id.clone(),
+                    addr: None,
+                    seed: false,
+                    local: id == me,
+                    advert: None,
+                    error: None,
+                    indirect: false,
+                    via: None,
+                    age_secs: None,
+                };
+                fill(&mut row);
+                rows.push(row);
+            }
+        }
+    }
+    let tail = rows.iter().position(|r| !r.seed).unwrap_or(rows.len());
+    rows[tail..].sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+}
 /// Dial `addr` pinning `key` and ask for its advert, within `timeout`.
 pub async fn ask(
     client: &crate::p2p::node::MeshNode,
@@ -730,6 +920,17 @@ pub fn status_text(rows: &[StatusRow]) -> String {
                 if !a.worker {
                     role.push("no stages");
                 }
+                let gossiped;
+                if row.indirect {
+                    gossiped = format!(
+                        "indirect via {}, advert {} old",
+                        row.via
+                            .as_deref()
+                            .map_or_else(|| "?".to_string(), |v| v.chars().take(12).collect()),
+                        age_text(row.age_secs.unwrap_or(0)),
+                    );
+                    role.push(&gossiped);
+                }
                 out.push_str(&format!(
                     "{:<12} {:<22} {:<22} {:<9} {:>6} {:>6.2} {:>5} {:>10} {:>6}  {}\n",
                     short,
@@ -757,6 +958,16 @@ pub fn status_text(rows: &[StatusRow]) -> String {
         }
     }
     out
+}
+
+/// An advert's age: seconds under two minutes, minutes under two hours,
+/// then hours.
+fn age_text(secs: u64) -> String {
+    match secs {
+        0..120 => format!("{secs}s"),
+        120..7200 => format!("{}m", secs / 60),
+        _ => format!("{}h", secs / 3600),
+    }
 }
 
 fn trunc(s: &str, n: usize) -> String {
@@ -1010,6 +1221,9 @@ mod tests {
                 local: false,
                 advert: Some(advert),
                 error: None,
+                indirect: false,
+                via: None,
+                age_secs: None,
             },
             StatusRow {
                 peer_id: "fedcba9876543210".into(),
@@ -1018,6 +1232,9 @@ mod tests {
                 local: true,
                 advert: None,
                 error: Some("no answer within 5s".into()),
+                indirect: false,
+                via: None,
+                age_secs: None,
             },
         ];
         let text = status_text(&rows);
@@ -1042,5 +1259,160 @@ mod tests {
             "{}",
             lines[2]
         );
+    }
+
+    /// A status row for `kp` at `port` answering with `advert`, or `error`.
+    fn direct_row(kp: &KeyPair, port: u16, seed: bool, advert: Option<NodeAdvert>) -> StatusRow {
+        let mut row = StatusRow::direct(
+            PeerId::from_pubkey(&kp.verifying).to_string(),
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            seed,
+            false,
+        );
+        match advert {
+            Some(a) => row.advert = Some(a),
+            None => row.error = Some("no answer within 5s".into()),
+        }
+        row
+    }
+
+    fn named(name: &str) -> NodeAdvert {
+        NodeAdvert {
+            node: name.into(),
+            host: format!("{name}-host"),
+            worker: true,
+            ..NodeAdvert::default()
+        }
+    }
+
+    fn gossip(
+        kp: &KeyPair,
+        name: &str,
+        generation: u64,
+        issued_at: i64,
+    ) -> crate::p2p::advert_gossip::SignedAdvert {
+        crate::p2p::advert_gossip::SignedAdvert::sign(kp, named(name), generation, issued_at, 300)
+            .unwrap()
+    }
+
+    /// What `blut cluster status` makes of relayed adverts: verified again,
+    /// newest generation, direct answers first, only the dialed key fills a
+    /// row, and no gossiped advert takes a node identity another peer holds.
+    #[test]
+    fn gossiped_adverts_fill_the_status_without_taking_an_identity() {
+        let now = 1_800_000_000;
+        let id = |kp: &KeyPair| PeerId::from_pubkey(&kp.verifying).to_string();
+        let [s, p, q, r, t, u1, u2, me, client] = std::array::from_fn(|_| KeyPair::generate());
+        let mut rows = vec![
+            direct_row(&s, 9320, true, Some(named("node-s"))),
+            direct_row(&p, 9321, false, Some(NodeAdvert::withheld(&p))),
+            direct_row(&q, 9322, false, None),
+        ];
+        let mut pinned = HashMap::new();
+        pinned.insert(id(&s), s.verifying.to_bytes());
+        pinned.insert(id(&p), p.verifying.to_bytes());
+        // The client dialed Q with another key than the one Q's advert has.
+        pinned.insert(id(&q), KeyPair::generate().verifying.to_bytes());
+        let mut forged = gossip(&r, "node-r", 9, now);
+        forged.body = forged.body.replace("node-r-host", "evil-host");
+        let relayed = vec![(
+            id(&s),
+            vec![
+                gossip(&p, "node-p", 1, now - 50),
+                gossip(&p, "node-p", 2, now - 20),
+                gossip(&q, "node-q", 1, now - 5),
+                gossip(&r, "node-r", 1, now - 42),
+                forged,
+                gossip(&s, "node-s-forged-by-relay", 1, now),
+                gossip(&t, "node-s", 1, now),
+                gossip(&u1, "twin", 1, now),
+                gossip(&u2, "twin", 1, now),
+                gossip(&client, "client", 1, now),
+                gossip(&me, "node-me", 1, now - 1),
+            ],
+        )];
+        merge_gossiped(&mut rows, relayed, &pinned, &id(&client), &id(&me), now);
+        let find = |kp: &KeyPair| rows.iter().find(|r| r.peer_id == id(kp));
+        // The seed answered itself: its own advert stands.
+        let seed = find(&s).unwrap();
+        assert!(!seed.indirect);
+        assert_eq!(seed.advert.as_ref().unwrap().node, "node-s");
+        // P withheld: its newest gossiped advert, signed by the key dialed.
+        let p_row = find(&p).unwrap();
+        assert!(p_row.indirect);
+        assert_eq!(p_row.advert.as_ref().unwrap().node, "node-p");
+        assert_eq!(p_row.age_secs, Some(20));
+        assert_eq!(p_row.via.as_deref(), Some(id(&s).as_str()));
+        assert!(p_row.addr.is_some());
+        // Q's advert is not signed by the key the client dialed Q with.
+        let q_row = find(&q).unwrap();
+        assert!(!q_row.indirect && q_row.advert.is_none());
+        // R was asked by no one: an indirect row, no address; not the forgery.
+        let r_row = find(&r).unwrap();
+        assert!(r_row.indirect && r_row.addr.is_none() && !r_row.seed);
+        assert_eq!(r_row.advert.as_ref().unwrap().host, "node-r-host");
+        assert_eq!(r_row.age_secs, Some(42));
+        // T claims the seed's node identity; U1 and U2 claim one between them.
+        assert!(find(&t).is_none());
+        assert!(find(&u1).is_none() && find(&u2).is_none());
+        // The client gets no row; this machine's node is marked local.
+        assert!(find(&client).is_none());
+        assert!(find(&me).unwrap().local);
+        // Seed first, then by peer id.
+        assert!(rows[0].seed);
+        let rest: Vec<&str> = rows[1..].iter().map(|r| r.peer_id.as_str()).collect();
+        let mut sorted = rest.clone();
+        sorted.sort();
+        assert_eq!(rest, sorted);
+        assert_eq!(rows.len(), 5, "{rest:?}");
+        // The JSON names the indirect rows; a direct row carries none of it.
+        let json = serde_json::to_value(&rows).unwrap();
+        assert_eq!(json[0].get("indirect"), None);
+        let r_json = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["peer_id"] == id(&r))
+            .unwrap();
+        assert_eq!(r_json["indirect"], true);
+        assert_eq!(r_json["age_secs"], 42);
+        assert_eq!(r_json["via"], id(&s));
+    }
+
+    #[test]
+    fn the_status_table_marks_an_indirect_node_and_its_age() {
+        let row = StatusRow {
+            peer_id: "0123456789abcdef".into(),
+            addr: None,
+            seed: false,
+            local: false,
+            advert: Some(named("node-far")),
+            error: None,
+            indirect: true,
+            via: Some("fedcba9876543210".into()),
+            age_secs: Some(150),
+        };
+        let text = status_text(&[row]);
+        assert!(
+            text.contains("indirect via fedcba987654, advert 2m old"),
+            "{text}"
+        );
+        assert!(text.contains("node-far"), "{text}");
+        assert_eq!(age_text(5), "5s");
+        assert_eq!(age_text(7300), "2h");
+    }
+
+    #[test]
+    fn a_relayed_list_travels_in_the_advert_and_reads_without_it() {
+        let kp = KeyPair::generate();
+        let advert = NodeAdvert {
+            relayed: vec![gossip(&kp, "far", 1, 1_800_000_000)],
+            ..named("near")
+        };
+        let back: NodeAdvert =
+            serde_json::from_str(&serde_json::to_string(&advert).unwrap()).unwrap();
+        assert_eq!(back.relayed, advert.relayed);
+        let plain = serde_json::to_value(named("near")).unwrap();
+        assert!(plain.get("relayed").is_none(), "{plain}");
     }
 }

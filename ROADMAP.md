@@ -522,7 +522,7 @@ What is still 0.5 is evidence and two features the 0.4 packages left out
 
 - **A real second machine.** The PT-PROOF2 recorded run (`schedule-cluster.toml`) and a two-machine mesh with real adverts and history. The owner picks the machine; docs/BAKEOFF.md lists what it needs. Status: owed.
 - **A real GPU preemption run.** A real trainer preempted and resumed on this desktop, through the systemd path. Status: owed; needs the owner's go.
-- **Gossip of adverts.** Adverts are not gossiped or cached, so `blut cluster status` shows only nodes the seed is connected to. Status: planned.
+- **Gossip of adverts.** Each node signs its advert (generation and expiry) and pushes it, with the adverts it verified, to the members it is connected to; a bounded cache holds them until they expire. `blut cluster status` lists the nodes it learned this way as indirect, with the advert's age ([`docs/PARTICIPATION.md`](docs/PARTICIPATION.md) P9). Status: landed; a two-machine run is part of the real second machine above.
 - **Key rotation detected automatically.** Rebinding a node after a key rotation needs the owner to remove or lower the old peer. Status: planned.
 
 ## Semantic graphs on the executor (0.5)

@@ -21,6 +21,27 @@ depend on this crate.
   `cloud_surfaced` flag.** `Visibility::All` and `false` are the old
   behaviour.
 
+### Added
+- **Gossip of adverts: `blut cluster status` lists the nodes the seed is not
+  connected to** (PARTICIPATION.md P9, 0.5). A `p2p node` with gossip
+  running signs its advert with its mesh key, with a generation and an
+  expiry (5 minutes by default, at least three gossip intervals, at most an
+  hour), and pushes it with the adverts it verified to every connected peer
+  its registry trusts at `registered` or more. It takes pushed adverts only
+  from such members and keeps at most 256 in a cache until they expire. A
+  forged, re-signed, expired or replayed advert (an older generation, or
+  another advert under the same one) is refused, and the reply names why. A
+  member's advert answer carries the cached adverts, and `cluster status`
+  verifies them again and lists the nodes it learned only this way as
+  `indirect`, with the relayer and the advert's age (`indirect`, `via` and
+  `age_secs` in `blut.cluster-status/v1`). A gossiped advert names no peers,
+  grants no trust, never fills the row of a dialed node unless signed by the
+  key dialed, and is dropped when its node identity is claimed by another
+  peer. New: `MeshFrame::AdvertGossip`, `NodeAdvert::relayed`,
+  `p2p::advert_gossip` (`SignedAdvert`, `AdvertCache`),
+  `GossipConfig::with_advert_ttl`/`with_advert_cache`,
+  `MeshNode::gossiped_adverts`, `cluster::merge_gossiped`.
+
 ### Fixed
 - **`blut lineage trace <prefix>` no longer reveals restricted artifacts.** It
   counted every match in "N artifacts match", picked the newest even when it

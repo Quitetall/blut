@@ -15,7 +15,9 @@
 //! - `leave` undoes what join recorded: the registry change, the membership
 //!   and the client key. A worker still running is told to stop by hand.
 //! - `cluster status` asks the seed and every peer it names for their
-//!   adverts, and lists each node's profile, speed and load.
+//!   adverts, and lists each node's profile, speed and load. The nodes they
+//!   relay by gossip (signed adverts, verified again here) are listed too,
+//!   marked indirect, with the relayer and the advert's age.
 
 use anyhow::{Context, anyhow};
 use serde::Serialize;
@@ -73,7 +75,8 @@ pub(crate) enum ClusterCommand {
     Join(JoinArgs),
     /// Leave the cluster this machine joined.
     Leave(LeaveArgs),
-    /// Show the cluster's nodes: profile, speed and load.
+    /// Show the cluster's nodes: profile, speed and load; nodes known only
+    /// by gossip are marked indirect, with their advert's age.
     Status(StatusArgs),
 }
 

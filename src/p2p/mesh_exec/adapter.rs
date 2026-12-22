@@ -317,7 +317,12 @@ impl AdapterInner {
             match tokio::time::timeout(CONTROL_TIMEOUT, self.node.request_advert(conn)).await {
                 // A peer that does not trust this submitter withholds all
                 // but its identity (`ADVERT_TRUST`): placed by its hello.
-                Ok(Ok(advert)) if !advert.withheld => Some(advert),
+                // The adverts it relays are for `blut cluster status`,
+                // not placement: placement uses only a peer's own answer.
+                Ok(Ok(mut advert)) if !advert.withheld => {
+                    advert.relayed.clear();
+                    Some(advert)
+                }
                 Ok(Ok(_)) => {
                     tracing::debug!("peer {}: withholds its advert", id.short());
                     None

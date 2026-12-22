@@ -968,3 +968,411 @@ async fn this_machines_cluster_client_gets_the_full_advert() {
     assert!(!advert.withheld);
     assert_eq!(advert.host, "secret-host");
 }
+
+// ── gossip of adverts ────────────────────────────────────────────────────────
+
+use crate::p2p::advert_gossip::{AdvertClaim, SignedAdvert};
+
+/// The advert of a made-up node `name`, as `kp`'s: its peer id and `pubkey`
+/// line, as a real node's advert names them.
+fn named_advert(kp: &KeyPair, name: &str) -> crate::p2p::cluster::NodeAdvert {
+    crate::p2p::cluster::NodeAdvert {
+        node: name.into(),
+        peer_id: PeerId::from_pubkey(&kp.verifying).to_string(),
+        pubkey: crate::p2p::cluster::pubkey_line(kp),
+        host: format!("{name}-host"),
+        worker: true,
+        capacity: crate::p2p::cluster::NodeCapacity::new(8, 16 << 30, 0, 2),
+        profile: Some("away".into()),
+        speed: Some(1.0),
+        ..Default::default()
+    }
+}
+
+/// An advert source that always answers with one advert.
+struct NamedAdvert(crate::p2p::cluster::NodeAdvert);
+
+impl AdvertSource for NamedAdvert {
+    fn advert(&self) -> crate::p2p::cluster::NodeAdvert {
+        self.0.clone()
+    }
+}
+
+/// A gossiping node that advertises itself as `name`.
+async fn advert_node(
+    max_peers: usize,
+    name: &str,
+) -> (Arc<MeshNode>, Arc<KeyPair>, tempfile::TempDir) {
+    let (node, kp, dir) = gossip_node(max_peers).await;
+    node.set_advert_source(Arc::new(NamedAdvert(named_advert(&kp, name))));
+    (node, kp, dir)
+}
+
+/// Make `node`'s registry trust `kp` at `level`, registering it if needed.
+async fn trust(node: &MeshNode, kp: &KeyPair, level: TrustLevel) {
+    let mut peers = node.server.peers.write().await;
+    peers.upsert(crate::p2p::peer::PeerInfo::new(
+        kp.verifying,
+        kp.x25519_public,
+        level,
+        crate::p2p::peer::PeerCapabilities::default(),
+    ));
+    peers.set_trust(&PeerId::from_pubkey(&kp.verifying), level);
+}
+
+/// `kp`'s advert as `name`, generation `generation`, issued at `issued_at`
+/// for `ttl` seconds.
+fn advert_of(kp: &KeyPair, name: &str, generation: u64, issued_at: i64, ttl: i64) -> SignedAdvert {
+    SignedAdvert::sign(kp, named_advert(kp, name), generation, issued_at, ttl).unwrap()
+}
+
+/// Receiver S and a member A connected to it: S trusts A at `registered`.
+async fn member_and_receiver() -> (
+    Arc<MeshNode>,
+    Arc<KeyPair>,
+    Arc<MeshNode>,
+    Arc<KeyPair>,
+    quinn::Connection,
+) {
+    let (s, s_kp, a, a_kp, conn) = receiver_and_sender().await;
+    s.server
+        .peers
+        .write()
+        .await
+        .set_trust(a.node_id(), TrustLevel::Registered);
+    (s, s_kp, a, a_kp, conn)
+}
+
+fn cached_ids(node: &MeshNode) -> Vec<PeerId> {
+    node.gossiped_adverts()
+        .into_iter()
+        .map(|c| c.advert.peer)
+        .collect()
+}
+
+/// The headline: A knows only B, and B knows C. C pushes its signed advert
+/// to B (C trusts B, its seed), B verifies it and relays it to A (B trusts
+/// A), and A learns C without ever reaching it. A's own cluster client,
+/// asking A, lists C as an indirect node relayed by A, with its age.
+#[tokio::test]
+async fn a_node_learns_the_advert_of_a_node_it_never_reached() {
+    let (a, a_kp, _da) = advert_node(1, "node-a").await;
+    let (b, b_kp, _db) = advert_node(32, "node-b").await;
+    let (c, c_kp, _dc) = advert_node(1, "node-c").await;
+    trust(&b, &a_kp, TrustLevel::Registered).await;
+    trust(&b, &c_kp, TrustLevel::Registered).await;
+    trust(&a, &b_kp, TrustLevel::Registered).await;
+    trust(&c, &b_kp, TrustLevel::Registered).await;
+    let (b_addr, b_key) = (b.local_addr().unwrap(), b_kp.verifying.to_bytes());
+    for n in [&a, &c] {
+        n.add_seed(b_addr, b_key).await.unwrap();
+        n.connect_to(b_addr, b_key).await.unwrap();
+    }
+    let c_id = c.node_id().clone();
+    wait_until("A holds C's advert", || {
+        let (a, c_id) = (a.clone(), c_id.clone());
+        async move { cached_ids(&a).contains(&c_id) }
+    })
+    .await;
+    let held = a
+        .gossiped_adverts()
+        .into_iter()
+        .find(|x| x.advert.peer == c_id)
+        .unwrap();
+    assert_eq!(held.via, *b.node_id(), "relayed by B");
+    assert_eq!(held.advert.key, c_kp.verifying, "signed by C");
+    assert_eq!(held.advert.advert.node, "node-c");
+    assert_eq!(held.advert.advert.host, "node-c-host");
+    assert_eq!(held.advert.advert.peer_id, c_id.to_string());
+    assert!(
+        !a.connected_peers().await.contains(&c_id),
+        "A never reached C"
+    );
+    assert_eq!(a.peer_trust(&c_id).await, None, "an advert grants no trust");
+    assert!(
+        !cached_ids(&a).contains(a.node_id()),
+        "a node never caches its own advert"
+    );
+
+    // `blut cluster status` from A's cluster client, A as the seed.
+    let (client, client_kp, _dk) = spawn_node(
+        NodeCapabilities {
+            worker: false,
+            scheduler: true,
+        },
+        None,
+    )
+    .await;
+    trust(&a, &client_kp, TrustLevel::Registered).await;
+    let rows = tokio::time::timeout(
+        crate::TEST_HANG_GUARD,
+        crate::p2p::cluster::status(
+            &client,
+            a.local_addr().unwrap(),
+            a_kp.verifying.to_bytes(),
+            &a.node_id().to_string(),
+            None,
+            Duration::from_secs(10),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ids: Vec<&str> = rows.iter().map(|r| r.peer_id.as_str()).collect();
+    assert_eq!(rows[0].peer_id, a.node_id().to_string(), "{ids:?}");
+    assert!(rows[0].seed && rows[0].local && !rows[0].indirect);
+    let c_row = rows
+        .iter()
+        .find(|r| r.peer_id == c_id.to_string())
+        .unwrap_or_else(|| panic!("no row for C: {ids:?}"));
+    assert!(c_row.indirect, "{c_row:?}");
+    assert_eq!(c_row.via.as_deref(), Some(a.node_id().to_string().as_str()));
+    assert!(c_row.age_secs.is_some_and(|age| age < 60), "{c_row:?}");
+    assert_eq!(c_row.addr, None, "A names no address for C");
+    assert_eq!(c_row.advert.as_ref().unwrap().node, "node-c");
+    // B is named by A, but withholds from the client (it does not trust
+    // it); A relays B's advert, signed by the key the client dialed.
+    let b_row = rows
+        .iter()
+        .find(|r| r.peer_id == b.node_id().to_string())
+        .unwrap();
+    assert_eq!(b_row.addr, Some(b_addr));
+    assert!(b_row.indirect, "{b_row:?}");
+    assert_eq!(b_row.advert.as_ref().unwrap().node, "node-b");
+    let text = crate::p2p::cluster::status_text(&rows);
+    assert!(text.contains("indirect via"), "{text}");
+    assert!(text.contains("node-c"), "{text}");
+}
+
+/// A forged advert is refused and never cached: a body changed after
+/// signing, a key swapped in, or an advert a member signed naming another
+/// node. The node's own advert pushed back is not cached either.
+#[tokio::test]
+async fn a_forged_advert_is_refused() {
+    let (s, s_kp, a, a_kp, conn) = member_and_receiver().await;
+    let x = KeyPair::generate();
+    let honest = advert_of(&x, "node-x", 1, now(), 300);
+    let mut raised = honest.clone();
+    raised.body = raised.body.replace("\"cpus\":8", "\"cpus\":512");
+    assert_ne!(raised.body, honest.body);
+    let err = a.send_adverts(&conn, vec![raised]).await.unwrap_err();
+    assert!(format!("{err}").contains("signature"), "{err}");
+    let mut swapped = honest.clone();
+    swapped.key = faster_hex::hex_string(a_kp.verifying.as_bytes());
+    let err = a.send_adverts(&conn, vec![swapped]).await.unwrap_err();
+    assert!(format!("{err}").contains("signature"), "{err}");
+    // A signs X's advert with its own key: it may not speak for X.
+    let posing = SignedAdvert::sign_body(&a_kp, honest.body.clone());
+    let err = a.send_adverts(&conn, vec![posing]).await.unwrap_err();
+    assert!(
+        format!("{err}").contains("not the key that signed it"),
+        "{err}"
+    );
+    assert!(s.gossiped_adverts().is_empty(), "nothing forged was kept");
+    // The honest one is kept, relayed by A; S's own is not.
+    let own = advert_of(&s_kp, "node-s", 1, now(), 300);
+    a.send_adverts(&conn, vec![honest, own]).await.unwrap();
+    let held = s.gossiped_adverts();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0].advert.peer, PeerId::from_pubkey(&x.verifying));
+    assert_eq!(held[0].via, *a.node_id());
+    assert_eq!(held[0].advert.advert.capacity.cpus, 8);
+}
+
+#[tokio::test]
+async fn an_expired_advert_is_refused() {
+    let (s, _s_kp, a, _a_kp, conn) = member_and_receiver().await;
+    let x = KeyPair::generate();
+    let expired = advert_of(&x, "node-x", 1, now() - 1000, 60);
+    let err = a.send_adverts(&conn, vec![expired]).await.unwrap_err();
+    assert!(format!("{err}").contains("expired"), "{err}");
+    // A lifetime past the ceiling, re-signed by X itself, is refused too.
+    let mut claim: AdvertClaim =
+        serde_json::from_str(&advert_of(&x, "node-x", 2, now(), 60).body).unwrap();
+    claim.expires_at = claim.issued_at + 10 * 24 * 3600;
+    let forever = SignedAdvert::sign_body(&x, serde_json::to_string(&claim).unwrap());
+    let err = a.send_adverts(&conn, vec![forever]).await.unwrap_err();
+    assert!(format!("{err}").contains("lifetime"), "{err}");
+    assert!(s.gossiped_adverts().is_empty());
+}
+
+/// A captured advert of an older generation is refused once a newer one is
+/// held; the newer one stays.
+#[tokio::test]
+async fn a_replayed_old_generation_is_refused() {
+    let (s, _s_kp, a, _a_kp, conn) = member_and_receiver().await;
+    let x = KeyPair::generate();
+    let older = advert_of(&x, "node-x", 4, now() - 10, 300);
+    let newer = advert_of(&x, "node-x", 5, now(), 300);
+    a.send_adverts(&conn, vec![newer.clone()]).await.unwrap();
+    let err = a.send_adverts(&conn, vec![older]).await.unwrap_err();
+    assert!(
+        format!("{err}").contains("older than the cached 5"),
+        "{err}"
+    );
+    // The same advert again is fine (a relay over a second path).
+    a.send_adverts(&conn, vec![newer]).await.unwrap();
+    let held = s.gossiped_adverts();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].advert.generation, 5);
+}
+
+/// The cache holds at most its capacity, keeping the freshest; a stale entry
+/// ages out on its own; one message carries a bounded number of adverts.
+#[tokio::test]
+async fn the_advert_cache_is_bounded_and_ages_out() {
+    let (s, _s_kp, a, _a_kp, conn) = member_and_receiver().await;
+    s.adverts.lock().unwrap().set_capacity(2, now());
+    let keys: Vec<KeyPair> = (0..3).map(|_| KeyPair::generate()).collect();
+    let batch: Vec<SignedAdvert> = keys
+        .iter()
+        .zip([30, 20, 10])
+        .map(|(kp, ago)| advert_of(kp, "n", 1, now() - ago, 300))
+        .collect();
+    a.send_adverts(&conn, batch).await.unwrap();
+    let mut held = cached_ids(&s);
+    held.sort_by_key(|id| id.0);
+    let mut want: Vec<PeerId> = keys[1..]
+        .iter()
+        .map(|kp| PeerId::from_pubkey(&kp.verifying))
+        .collect();
+    want.sort_by_key(|id| id.0);
+    assert_eq!(held, want, "the two freshest stay");
+
+    s.adverts.lock().unwrap().set_capacity(4, now());
+    let brief = KeyPair::generate();
+    let brief_id = PeerId::from_pubkey(&brief.verifying);
+    a.send_adverts(&conn, vec![advert_of(&brief, "brief", 1, now() - 297, 300)])
+        .await
+        .unwrap();
+    assert!(cached_ids(&s).contains(&brief_id));
+    wait_until("the brief advert ages out", || {
+        let (s, brief_id) = (s.clone(), brief_id.clone());
+        async move { !cached_ids(&s).contains(&brief_id) }
+    })
+    .await;
+    assert_eq!(cached_ids(&s).len(), 2, "the others stay");
+
+    let flood: Vec<SignedAdvert> = (0..crate::p2p::advert_gossip::MAX_ADVERTS_PER_MESSAGE + 1)
+        .map(|_| advert_of(&keys[0], "n", 9, now(), 300))
+        .collect();
+    let err = a.send_adverts(&conn, flood).await.unwrap_err();
+    assert!(format!("{err}").contains("more than"), "{err}");
+}
+
+/// Adverts move only between members: a peer S does not trust cannot push
+/// any, and gets none of S's cache in its answer; a member gets them.
+#[tokio::test]
+async fn relayed_adverts_move_only_between_members() {
+    let (s, s_kp, a, _a_kp, conn) = receiver_and_sender().await;
+    s.set_advert_source(Arc::new(NamedAdvert(named_advert(&s_kp, "node-s"))));
+    let x = KeyPair::generate();
+    let err = a
+        .send_adverts(&conn, vec![advert_of(&x, "node-x", 1, now(), 300)])
+        .await
+        .unwrap_err();
+    assert!(format!("{err}").contains("does not trust"), "{err}");
+    assert!(s.gossiped_adverts().is_empty());
+
+    s.server
+        .peers
+        .write()
+        .await
+        .set_trust(a.node_id(), TrustLevel::Registered);
+    a.send_adverts(&conn, vec![advert_of(&x, "node-x", 1, now(), 300)])
+        .await
+        .unwrap();
+    // A relayed X here, so S does not send it back to A.
+    assert!(a.request_advert(&conn).await.unwrap().relayed.is_empty());
+    // Another member sees X; an anonymous peer sees nothing.
+    let (m, _m_kp, _dm) = spawn_node(
+        NodeCapabilities {
+            worker: false,
+            scheduler: true,
+        },
+        None,
+    )
+    .await;
+    let m_conn = m
+        .connect_to(s.local_addr().unwrap(), s_kp.verifying.to_bytes())
+        .await
+        .unwrap();
+    let anon = m.request_advert(&m_conn).await.unwrap();
+    assert!(anon.withheld && anon.relayed.is_empty(), "{anon:?}");
+    s.server
+        .peers
+        .write()
+        .await
+        .set_trust(m.node_id(), TrustLevel::Registered);
+    let full = m.request_advert(&m_conn).await.unwrap();
+    assert_eq!(full.relayed.len(), 1);
+    let v = full.relayed[0].verify(now()).unwrap();
+    assert_eq!(v.peer, PeerId::from_pubkey(&x.verifying));
+}
+
+#[tokio::test]
+async fn a_member_pushing_too_often_is_rate_limited() {
+    let (_s, _s_kp, a, _a_kp, conn) = member_and_receiver().await;
+    let x = KeyPair::generate();
+    let mut limited = 0;
+    for generation in 1..=20 {
+        let advert = advert_of(&x, "node-x", generation, now(), 300);
+        if let Err(e) = a.send_adverts(&conn, vec![advert]).await {
+            assert!(format!("{e}").contains("rate limited"), "{e}");
+            limited += 1;
+        }
+    }
+    assert!(limited >= 10, "only {limited} of 20 limited");
+}
+
+#[tokio::test]
+async fn advert_generations_only_grow() {
+    let (s, s_kp, _dir) = spawn_node(NodeCapabilities::default(), {
+        let r: Arc<dyn MeshTaskRunner> = Arc::new(EchoRunner {
+            keypair: Arc::new(KeyPair::generate()),
+        });
+        Some(r)
+    })
+    .await;
+    let start = u64::try_from(jiff::Timestamp::now().as_microsecond()).unwrap();
+    let first = s.next_advert_generation();
+    let second = s.next_advert_generation();
+    assert!(first >= start, "at least the time: {first} < {start}");
+    assert!(second > first);
+    assert!(
+        s.signed_own_advert().await.is_none(),
+        "no source, no advert"
+    );
+    s.set_advert_source(Arc::new(NamedAdvert(named_advert(&s_kp, "node-s"))));
+    let own = s.signed_own_advert().await.unwrap().verify(now()).unwrap();
+    assert!(own.generation > second);
+    assert_eq!(own.peer, *s.node_id());
+    assert_eq!(
+        own.expires_at - own.issued_at,
+        GossipConfig::default().advert_ttl_secs()
+    );
+}
+
+#[test]
+fn the_advert_lifetime_covers_three_pushes_within_the_ceiling() {
+    let cfg = GossipConfig::default();
+    assert_eq!(cfg.advert_ttl_secs(), 300);
+    assert_eq!(
+        cfg.clone()
+            .with_interval(Duration::from_secs(200))
+            .advert_ttl_secs(),
+        600
+    );
+    assert_eq!(
+        cfg.clone()
+            .with_advert_ttl(Duration::from_secs(10 * 3600))
+            .advert_ttl_secs(),
+        crate::p2p::advert_gossip::MAX_ADVERT_TTL_SECS
+    );
+    assert_eq!(
+        cfg.with_interval(Duration::from_millis(1))
+            .with_advert_ttl(Duration::ZERO)
+            .advert_ttl_secs(),
+        1
+    );
+}

@@ -138,9 +138,31 @@ and placement.
   0.3 gap "Queue class on the mesh". Under P4 the worker runs it at the less
   privileged of that class and its own, and never as `interactive`: a remote
   `interactive`, or any class above the worker's, is downgraded, not refused.
-- A node's advert goes only to peers its own registry trusts at `registered`
-  (the trust `blut cluster join` gives a seed) or more, and to its own machine's
-  cluster client. Anyone else learns only its peer id and public keys.
+- A node answers for its advert only to peers its own registry trusts at
+  `registered` (the trust `blut cluster join` gives a seed) or more, and to its
+  own machine's cluster client. Anyone else learns only its peer id and public
+  keys. Members relay it further (gossip of adverts, below), only to peers
+  they in turn trust at `registered` or more.
+- **Gossip of adverts (0.5).** A node signs its advert with its mesh key,
+  with a generation and an expiry (5 minutes by default: at least three
+  gossip intervals, at most an hour). With gossip running, it pushes that
+  advert and the adverts it has verified to every connected member, on
+  connect and every gossip interval. It takes pushed adverts only from
+  members, verifies each, and keeps at most 256 in a cache, each until it
+  expires; when the cache is full, the entry that expires soonest makes room.
+  An advert therefore travels only along trust edges at `registered` or more.
+  - A relayer cannot change an advert (the signature covers it byte for
+    byte), cannot speak for another node (the advert must name the key that
+    signed it), and cannot replay an older generation or an expired advert.
+  - A gossiped advert names no peers or addresses. Gossip never dials,
+    trusts or binds a node identity on its strength: binding (below) still
+    takes only the authenticated peer's own answer.
+  - `blut cluster status` verifies the relayed adverts again. It lists a
+    node it did not reach, or that withheld its details from this machine,
+    as `indirect`, with the relayer and the advert's age. It drops a
+    gossiped advert whose node identity is already claimed by a node that
+    answered itself or by another gossiped advert. For a node it dialed, it
+    takes only an advert signed by the key it dialed.
 - A submitter records a stage a peer ran under the peer's node identity only
   when the advert is the authenticated peer's own, the identity is not the
   submitter's own, and the submitter's registry trusts the peer at

@@ -121,6 +121,10 @@ pub enum MeshFrame {
     AdvertRequest,
     /// Response to `AdvertRequest`.
     Advert(Box<crate::p2p::cluster::NodeAdvert>),
+    /// Signed adverts a member pushes: its own and those it verified
+    /// (gossip of adverts, [`crate::p2p::advert_gossip`]). The responder
+    /// `Ack`s, or names what it refused.
+    AdvertGossip(Vec<crate::p2p::advert_gossip::SignedAdvert>),
     /// Generic acknowledgement.
     Ack,
     /// A protocol-level error (either direction).
@@ -144,6 +148,7 @@ impl MeshFrame {
             MeshFrame::Status { .. } => "Status",
             MeshFrame::AdvertRequest => "AdvertRequest",
             MeshFrame::Advert(_) => "Advert",
+            MeshFrame::AdvertGossip(_) => "AdvertGossip",
             MeshFrame::Ack => "Ack",
             MeshFrame::Error { .. } => "Error",
         }

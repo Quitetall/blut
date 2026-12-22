@@ -39,6 +39,13 @@ pub struct GossipConfig {
     pub backoff_max: Duration,
     /// Dials in flight at once.
     pub max_concurrent_dials: usize,
+    /// How long this node's signed advert counts once pushed. The lifetime
+    /// used is at least three intervals and at most
+    /// [`MAX_ADVERT_TTL_SECS`](crate::p2p::advert_gossip::MAX_ADVERT_TTL_SECS)
+    /// ([`advert_ttl_secs`](Self::advert_ttl_secs)).
+    pub advert_ttl: Duration,
+    /// Other nodes' adverts the node keeps to relay.
+    pub advert_cache: usize,
 }
 
 impl Default for GossipConfig {
@@ -50,6 +57,8 @@ impl Default for GossipConfig {
             backoff_base: Duration::from_secs(5),
             backoff_max: Duration::from_secs(600),
             max_concurrent_dials: 8,
+            advert_ttl: Duration::from_secs(300),
+            advert_cache: crate::p2p::advert_gossip::DEFAULT_ADVERT_CACHE,
         }
     }
 }
@@ -79,6 +88,32 @@ impl GossipConfig {
         self.backoff_base = base;
         self.backoff_max = max;
         self
+    }
+
+    /// Set [`advert_ttl`](Self::advert_ttl).
+    pub fn with_advert_ttl(mut self, ttl: Duration) -> Self {
+        self.advert_ttl = ttl;
+        self
+    }
+
+    /// Set [`advert_cache`](Self::advert_cache).
+    pub fn with_advert_cache(mut self, nodes: usize) -> Self {
+        self.advert_cache = nodes;
+        self
+    }
+
+    /// The lifetime of the adverts this node signs, in seconds: `advert_ttl`,
+    /// at least three push intervals (so one lost push does not age it out),
+    /// at most [`MAX_ADVERT_TTL_SECS`](crate::p2p::advert_gossip::MAX_ADVERT_TTL_SECS).
+    pub fn advert_ttl_secs(&self) -> i64 {
+        let ttl = self
+            .advert_ttl
+            .max(self.interval.saturating_mul(3))
+            .as_secs()
+            .max(1);
+        i64::try_from(ttl)
+            .unwrap_or(i64::MAX)
+            .min(crate::p2p::advert_gossip::MAX_ADVERT_TTL_SECS)
     }
 
     /// The redial delay after `failures` consecutive failed dials.
@@ -172,6 +207,10 @@ impl MeshNode {
             }
             *g = Some(cfg.clone());
         }
+        self.adverts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set_capacity(cfg.advert_cache, jiff::Timestamp::now().as_second());
         let weak = self.me.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(cfg.interval.max(Duration::from_millis(50)));
@@ -191,12 +230,16 @@ impl MeshNode {
                 wake.dial_candidates(&cfg).await;
                 if periodic {
                     wake.push_gossip_all().await;
+                    wake.push_adverts_all().await;
                 }
             }
         });
         // Push to connections that predate gossip.
         if let Some(node) = self.me.upgrade() {
-            tokio::spawn(async move { node.push_gossip_all().await });
+            tokio::spawn(async move {
+                node.push_gossip_all().await;
+                node.push_adverts_all().await;
+            });
         }
         true
     }

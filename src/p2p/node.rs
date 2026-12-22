@@ -27,6 +27,16 @@
 //! advertised key, so an address learned from gossip can only ever reach the
 //! identity it was advertised with.
 //!
+//! **Gossip of adverts.** With gossip running, the node also signs its own
+//! advert and pushes it, with the other nodes' adverts it has verified, to
+//! every connected member (a peer its registry trusts at [`ADVERT_TRUST`] or
+//! more), on connect and every interval. It takes pushed adverts only from
+//! members, verifies each (signature, the signer's own identity, expiry,
+//! generation) and keeps them in a bounded cache
+//! ([`crate::p2p::advert_gossip`]), which its own advert's answer to a member
+//! carries on. An advert grants nothing: it is never written to the registry
+//! and never dialed.
+//!
 //! Task EXECUTION is pluggable via [`MeshTaskRunner`] so the node core is
 //! testable without the full stage-execution stack; the production runner is
 //! [`SharedCacheRunner`](crate::p2p::mesh_runner::SharedCacheRunner).
@@ -54,6 +64,7 @@ use crate::p2p::task::{TaskManifest, TaskResult};
 use crate::p2p::transport::{P2pClient, P2pServer, tls_authenticated_pubkey};
 use crate::p2p::trust::TrustLevel;
 
+mod adverts;
 mod gossip;
 mod serve;
 
@@ -268,6 +279,13 @@ pub struct MeshNode {
     /// Some once gossip runs.
     gossip: std::sync::Mutex<Option<GossipConfig>>,
     gossip_rx: std::sync::Mutex<HashMap<PeerId, GossipRx>>,
+    /// Other nodes' signed adverts this node verified, to relay to members
+    /// (gossip of adverts, [`crate::p2p::advert_gossip`]).
+    adverts: std::sync::Mutex<crate::p2p::advert_gossip::AdvertCache>,
+    /// The generation of the last advert this node signed.
+    advert_generation: std::sync::atomic::AtomicU64,
+    /// Per-member rate limit on pushed adverts: tokens and when refilled.
+    advert_rx: std::sync::Mutex<HashMap<PeerId, (f64, Instant)>>,
     dialing: std::sync::Mutex<HashSet<PeerId>>,
     wake: tokio::sync::Notify,
     me: Weak<MeshNode>,
@@ -314,6 +332,9 @@ impl MeshNode {
             advert: std::sync::Mutex::new(None),
             gossip: std::sync::Mutex::new(None),
             gossip_rx: std::sync::Mutex::new(HashMap::new()),
+            adverts: std::sync::Mutex::new(Default::default()),
+            advert_generation: std::sync::atomic::AtomicU64::new(0),
+            advert_rx: std::sync::Mutex::new(HashMap::new()),
             dialing: std::sync::Mutex::new(HashSet::new()),
             wake: tokio::sync::Notify::new(),
             me: me.clone(),
@@ -547,7 +568,9 @@ impl MeshNode {
     }
 
     /// This node's advert for `asker`: what the source builds, plus every
-    /// other connected peer this node can name an address and key for.
+    /// other connected peer this node can name an address and key for, and
+    /// the other nodes' signed adverts it verified (gossip of adverts), to
+    /// be verified again by the asker.
     ///
     /// Only a member sees it: a peer this node's registry trusts at
     /// [`ADVERT_TRUST`] or more, or this machine's own cluster client
@@ -592,6 +615,7 @@ impl MeshNode {
             }
         }
         advert.peers = peers;
+        advert.relayed = self.relayable(Some(asker));
         Ok(advert)
     }
 
@@ -717,7 +741,15 @@ impl MeshNode {
         let (p, c) = (peer.clone(), conn.clone());
         tokio::spawn(async move { serve.serve_connection(p, c).await });
         if self.gossip_running() {
-            tokio::spawn(async move { node.push_gossip(&peer, &conn).await });
+            tokio::spawn(async move {
+                node.push_gossip(&peer, &conn).await;
+                // Only a member is sent adverts; build this node's own
+                // only for one.
+                if node.is_member(&peer).await {
+                    let own = node.signed_own_advert().await;
+                    node.push_adverts(&peer, &conn, own).await;
+                }
+            });
         }
     }
 
