@@ -20,7 +20,16 @@ licences), `trace`, `diff`, `catalog`. A view answers `Found::NotFound` for
 what is unknown and for what is withheld alike; an ambiguous prefix lists the
 16-character prefixes of the exportable matches only. No view counts what it
 withholds. `redact` (JSON) and `scrub` (text) replace any withheld identifier
-a view still carries: a backstop, not the defence.
+a view still carries: a backstop, not the defence. They scrub every string
+the same way, a JSON value, a key or running text: a string that is wholly a
+withheld identifier is replaced; inside a longer string a withheld absolute
+path (or one in a withheld job's directory), a withheld hash, job id or
+12-character hash prefix, a restricted tenant label and the name of a
+withheld registry record are replaced where they stand (`after:[withheld]`,
+`waits for job [withheld]`, `--data=[withheld]`); an object member whose key
+names something withheld is dropped; JSON keeps its key order. Views whose
+HTML is drawn from a value (the experiment fragments) redact the value
+first (`redact_typed`) and render the redacted value.
 
 `Visibility::Export(&boundary)` is how a lineage view (`graph_upstream`,
 `model_card`, `trace`, `run_diff`, `catalog::build_index`) is put behind the
@@ -36,7 +45,8 @@ withholds nothing. `Visibility::All` is the local view of the box owner.
 | Job directory tenant marker | `<job>/tenant` | J1: must agree; missing after the cutover withholds (D5) |
 | Run ledger tenant | `RunStarted.tenant`, by `blut_job_id` | J1: must agree |
 | Argument markers | `runs.args_json`, `args.json`, `recipe.json` args | J2 |
-| What the run read | `run_reads` (pins, models, runs, paths, 64-hex leaves), scanned at ingest or from the job directory | J4, J5 |
+| What the run read | `run_reads` (pins, models, runs, paths, 64-hex values, whole or inside a longer argument or a key), scanned at ingest or from the job directory; for a run indexed before the cutover whose directory is gone, its recorded arguments | J4, J5 |
+| Launch custody | `<job>/custody`, written at launch from `launch_custody` | the sidecars (notify, track, metrics) and the remote stage cache |
 | Edge inputs | `lineage_edges` the run recorded | J6 |
 | File digests (the hash bridge) | sidecar `files`, `artifact_digests` | joins the registry to lineage |
 | Registry metadata | `datasets.metadata` | restricted content |
@@ -77,7 +87,11 @@ A run is **clean** when:
   `classification`, `data_class`, `security_class` or `access_class` of
   `restricted`, `clinical` or `phi`);
 - **J4** its reads are known: scanned at ingest, or scanned now from its job
-  directory; an unscanned run with no directory is not clean;
+  directory; a run minted before `TENANT_MARKER_CUTOVER` whose directory is
+  gone and which was never scanned is judged by the arguments the index
+  recorded (a `dataset://` or `model://` handle among them resolved to bytes
+  only its lost `recipe.json` named: not clean); any other unscanned run
+  with no directory is not clean;
 - **J5** no read is restricted data: a pin by its registry metadata only
   (D3), a model or 64-hex leaf by its content, a run by whether it is clean,
   a path by the registry records at, inside or around it and by the run whose
@@ -113,31 +127,64 @@ bump), so an older binary still opens the index.
   marker; an older job without one falls back to the index and the run
   ledger, and reads as `default` (ADR 0096) only when neither names a tenant.
 - **D6** a missing registry refuses every export when an indexed run read a
-  pin; otherwise it counts as empty.
-- **D7** no export carries a count of what it withholds.
+  pin, and judging any pin read with no registry (a run scanned from its
+  directory, an index without the bridge tables) refuses the view;
+  otherwise it counts as empty.
+- **D7** no export carries a count of what it withholds: a queue position
+  ranks the waiting nodes the export shows, and a queue hold reads `behind
+  higher-priority work`. Pool usage stays (an aggregate of capacity, an
+  owner decision).
 - **D8** the web card is the CLI's: one builder, licences included.
 - **D9** a hash no authority knows is not withheld.
+
+## Launch custody
+
+A recipe launch computes its custody with `export::launch_custody`: the
+boundary over this host's stores judges the launch's arguments as it judges
+a run's reads (a marker, a path, a hash, a job), and the tenant. A Restricted
+launch attaches no remote stage-cache tier, and its job directory records
+`custody` beside `tenant`. blut-notify (status lines), blut-track (the MLflow
+mirror) and blut-metrics (the scrape) obey it as well as the tenant marker;
+they link only blut-types, so the marker is the verdict they read. Exports
+judge again at read time.
 
 ## Surfaces
 
 `blut::export::surfaces` classifies every CLI command (`CLI_COMMANDS`), every
-web route (`WEB_ROUTES`) and every off-box primitive (`EGRESS`) as an export
-(`Class::Export(surface)`), a local view, a surface with no tenant data, or a
-dispatch gated by custody. Tests hold each table to the code in both
-directions, and the export matrix drives every `ExportSurface`:
+web route (`WEB_ROUTES`) and every other sidecar's route (`SIDECAR_ROUTES`),
+every program run by name (`PROGRAMS`) and every off-box primitive (`EGRESS`)
+as an export (`Class::Export(surface)`), a local view, a surface with no
+tenant data, or a dispatch gated by custody. Tests hold each table to the
+code in both directions, and the export matrix drives every
+`ExportSurface`:
 
 - `src/cli/export_surface_tests.rs` walks the whole command tree;
-- `crates/blut-web/tests/export_matrix.rs` scans the web sources for
-  `.route("…")`, scans the engine and the sidecars for off-box calls, and
-  scans export code for calls that bypass the boundary;
+- `crates/blut-web/tests/export_matrix.rs` scans the sidecars for routes
+  (`.route("…")`; a route whose path is not a literal, and a router
+  combinator such as `.nest` or `.fallback`, fails until classified), checks
+  that every route and command classified as an export is one its driver
+  asks, scans the engine and the sidecars for off-box calls (network
+  clients, sink deliveries, the remote cache, p2p, and each program
+  `PROGRAMS` classifies as sending work off the box), and scans the
+  functions behind every export command for calls that bypass the boundary;
 - the matrix runs every surface against every leak shape (a restricted
   producer, a second producer, an edge-only producer, produced bytes the
   registry restricts, a registry pin, an unparseable tenant, a missing run,
-  legacy capitals, ambiguous prefixes, an argument marker, a tainted reader,
-  a restricted input, a missing marker, a marker the index contradicts, a
-  model registry tenant, a missing registry) in two worlds that differ only
-  in their restricted overlay, and requires no restricted identifier in
-  either and byte-identical answers.
+  legacy capitals unmigrated and migrated, ambiguous prefixes, an argument
+  marker, a tainted reader, a restricted input, a missing marker, a marker
+  the index contradicts, a model registry tenant, a missing registry, a run
+  ledger that contradicts the index, a restricted record inside an artifact
+  directory, a job held on a withheld job, a restricted path inside an
+  argument or a key; and, downstream of each hash withheld by name only, an
+  open artifact whose graph crosses it) in two worlds that differ only in
+  their restricted overlay, B always holding more of everything (a job, a
+  record, a pin, a model, an experiment, a trial's curve). Every world has
+  an open experiment whose champion is a hash the shape withholds and one of
+  whose trials ran in a restricted job. It requires no restricted
+  identifier in either world, byte-identical answers, a refused launch
+  where the launch reads restricted data, a refusal on every surface where
+  the stores refuse, the open world shown, and no store changed by any
+  export.
 
 The local views (`lineage show`, `catalog show`, `model show`, the TUI, the
 CLI experiment views, ...) are for the box owner, who is trusted with every
@@ -146,15 +193,20 @@ its output.
 
 ## Not yet covered
 
-- **Launch custody.** Dispatch off the box (cloud, p2p, ssh, k8s, slurm,
-  ray, the remote stage cache, connectors) is gated by tenant and stage
-  placement, not yet by a custody the boundary computes at launch; each such
-  call is listed in `EGRESS` as owed. The web launch is checked by
-  `ExportBoundary::launch_restricted`.
-- **Sidecars that cannot link the engine** (notify, track, metrics, SLA)
-  still judge by tenant labels.
-- **Experiment views on the web** filter curves by job and redact
-  identifiers; a trial row of a withheld job in an open experiment still
-  shows its state.
+- **Dispatch off the box** (cloud, p2p, ssh, k8s, slurm, ray, connectors) is
+  gated by tenant and stage placement, not yet by the launch custody; each
+  such call is listed in `EGRESS` as owed. Only recipe launches write the
+  custody marker (hpo, k8s, the experiment driver and smoke runs write the
+  tenant marker only, which the sidecars still obey).
+- **The experiment-ledger notifier** (blut-notify) judges a line by its
+  experiment's tenant; a champion hash in a line of an open experiment that
+  the boundary withholds is not yet marked.
+- **Experiment views on the web** redact every identifier they withhold; a
+  trial row of a withheld job in an open experiment still shows its state.
+- **A launch refusal** (`POST /api/jobs`) tells the launcher that its
+  arguments read restricted data; that is its purpose, and its text names
+  nothing.
+- **The SSE stream** builds a boundary for each batch of new lines, on a
+  blocking thread; it does not keep one across batches.
 - Unregistered clinical files read by a relative path, free-form trainer
   output in status lines, and timing side channels are not judged.

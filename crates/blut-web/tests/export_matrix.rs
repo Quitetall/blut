@@ -17,8 +17,17 @@
 //! - **invariance**: after normalizing the data directory and timestamps, the
 //!   two worlds' outputs are byte-identical: asking world B about an id of A
 //!   is asking about an unknown id, so equal outputs rule out counts and
-//!   existence oracles;
-//! - **non-vacuity**: the open ids appear where an export shows them.
+//!   existence oracles. B always holds more restricted things than A (a job,
+//!   an artifact, a registry record, a pin, a model, an experiment, a trial's
+//!   curve), so a view that counts them answers differently;
+//! - **refusal**: a launch the boundary must refuse (an argument marker, the
+//!   path of a restricted record in the world that holds it) is refused, and
+//!   a world whose stores refuse every export (legacy capitals, a missing
+//!   registry) refuses on every surface, the web's read-only opens included;
+//! - **non-vacuity**: the open ids appear where an export shows them, an
+//!   artifact downstream of a hash withheld by name included;
+//! - **no export writes**: every store file is byte-identical after the
+//!   asks, so no ask migrates or creates what a later ask reads.
 //!
 //! Every [`ExportSurface`] has a driver here: [`drive`] matches the enum
 //! without a wildcard, so a new surface does not compile until it is driven.
@@ -27,7 +36,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use blut::export::surfaces::{Class, EGRESS, EXPORT_SURFACES, ExportSurface, WEB_ROUTES};
+use blut::export::surfaces::{
+    CLI_COMMANDS, Class, EGRESS, EXPORT_SURFACES, ExportSurface, PROGRAMS, SIDECAR_ROUTES,
+    WEB_ROUTES,
+};
 use blut::lineage_db::{ArtifactRow, EdgeRow, FileDigestRow, LineageDb, ReadKind, RunRead, RunRow};
 use serde::{Deserialize, Serialize};
 
@@ -227,6 +239,236 @@ impl World {
         let tags = blut::catalog::open_tags(&self.root.join("catalog.db")).unwrap();
         blut::catalog::add_tag(&tags, record, tag).unwrap();
     }
+
+    /// A run of `tenant` with `args` that was never scanned: the boundary
+    /// scans its job directory, as for a run indexed before reads were
+    /// recorded.
+    fn run_unscanned(&self, job: &str, tenant: &str, args: &serde_json::Value) {
+        self.db
+            .record_run(&RunRow {
+                job_id: job.into(),
+                recipe: "demo".into(),
+                tenant: tenant.into(),
+                started_unix: Some(1),
+                ended_unix: Some(2),
+                outcome: Some("done".into()),
+                args_json: Some(args.to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    /// The run ledger's start of `job` in `tenant`.
+    fn ledger_started(&self, job: &str, tenant: &str) {
+        use std::io::Write as _;
+        let line = serde_json::json!({
+            "kind": "run_started",
+            "schema": "blut.run-ledger/v1",
+            "run_uid": job,
+            "recipe": "demo",
+            "intent": "probe",
+            "started_unix": 1,
+            "tenant": tenant,
+            "identity": { "blut_job_id": job },
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join("run-ledger.jsonl"))
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+
+    /// `job` (marked `tenant`) runs one node held by `--after` on the job
+    /// `waits_on` and behind `behind` higher-priority nodes.
+    fn held(&self, job: &str, tenant: &str, waits_on: &str, behind: u32) {
+        let dir = self.jobs().join(job);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tenant"), tenant).unwrap();
+        std::fs::write(dir.join("state"), "running").unwrap();
+        std::fs::write(
+            dir.join("plan.json"),
+            serde_json::json!({
+                "name": "held_demo",
+                "nodes": [{ "idx": 0, "stage_name": "train", "args_summary": "" }],
+                "edges": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let held = serde_json::json!({
+            "kind": "stage_held",
+            "node_idx": 0,
+            "stage_name": "train",
+            "hold": [
+                {
+                    "rule": format!("after:{waits_on}"),
+                    "kind": "dependency",
+                    "resource": "job",
+                    "reason": format!("waits for job {waits_on} (running)"),
+                },
+                {
+                    "rule": "queue.order",
+                    "kind": "queue",
+                    "resource": "queue",
+                    "reason": format!("behind {behind} higher-priority node(s)"),
+                },
+            ],
+            "at_ms": 1_000,
+        });
+        std::fs::write(
+            dir.join("status.jsonl"),
+            format!(
+                "{}\n{held}\n",
+                serde_json::json!({
+                    "kind": "stage_begin", "node_idx": 0, "stage_name": "train",
+                    "input_hash": "h0", "at_ms": 500,
+                })
+            ),
+        )
+        .unwrap();
+    }
+}
+
+/// The engine's experiment fixture (`tests/fixtures/exp`).
+fn exp_fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/exp")
+}
+
+/// The fixture's champion checkpoints and the `ctrl` arm's: `sha256:` and
+/// 32 repetitions of these.
+const EXP_CHAMPION: &str = "a0";
+const EXP_FIRST_CHAMPION: &str = "c0";
+const EXP_CTRL: &str = "b0";
+/// The fixture's open trial jobs with directories, and without.
+const EXP_JOB_DIRS: &[&str] = &["20261201-100100-000000001", "20261201-100200-000000003"];
+const EXP_JOBS_GONE: &[&str] = &[
+    "20261201-100300-000000005",
+    "20261201-100400-000000006",
+    "20261201-101100-000000002",
+    "20261201-101200-000000004",
+];
+/// The `ctrl` train job whose directory is the restricted trial's template.
+const EXP_CTRL_JOB: &str = "20261201-100200-000000003";
+
+fn repeated(pair: &str) -> String {
+    pair.repeat(32)
+}
+
+/// The open experiment `digits` of tenant `default` (the fixture's ledger,
+/// registry pointers, trial jobs and their curves), whose champion is
+/// `champion` (a hash the boundary withholds, in a shape that has one), with
+/// one trial of arm `ctrl` run by the restricted job `trial_job` (marked
+/// `trial_tenant`), whose curve has `extra_steps` more points in world B.
+fn build_exp(
+    w: &World,
+    champion: Option<&str>,
+    trial_job: &str,
+    trial_tenant: &str,
+    extra_steps: u32,
+) {
+    let mut ledger = std::fs::read_to_string(exp_fixtures().join("exp-ledger.jsonl")).unwrap();
+    if let Some(h) = champion {
+        let h = h.to_ascii_lowercase();
+        ledger = ledger
+            .replace(&repeated(EXP_CHAMPION), &h)
+            .replace(&repeated(EXP_FIRST_CHAMPION), &h);
+    }
+    // One more `ctrl` trial, run by the restricted job.
+    let mut extra = String::new();
+    for line in ledger.lines() {
+        let trial = line.contains("\"trial_id\":\"digits.ctrl.s0\"");
+        let wanted = (line.contains("\"kind\":\"trial_queued\"") && trial)
+            || ((line.contains("\"kind\":\"trial_started\"")
+                || line.contains("\"kind\":\"trial_ended\""))
+                && trial
+                && line.contains(EXP_CTRL_JOB));
+        if wanted {
+            extra.push_str(
+                &line
+                    .replace("digits.ctrl.s0", "digits.ctrl.s1")
+                    .replace("\"seed\":0,\"seed_index\":0", "\"seed\":1,\"seed_index\":1")
+                    .replace(EXP_CTRL_JOB, trial_job),
+            );
+            extra.push('\n');
+        }
+    }
+    ledger.push_str(&extra);
+    std::fs::write(w.root.join("exp-ledger.jsonl"), ledger).unwrap();
+    // The open trial jobs.
+    for job in EXP_JOB_DIRS {
+        let dir = w.jobs().join(job);
+        std::fs::create_dir_all(&dir).unwrap();
+        for entry in std::fs::read_dir(exp_fixtures().join("jobs").join(job)).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+        }
+        std::fs::write(dir.join("tenant"), "default").unwrap();
+        w.run(job, "default", None, &[]);
+    }
+    for job in EXP_JOBS_GONE {
+        w.run(job, "default", None, &[]);
+    }
+    // The restricted trial job: the ctrl train job's directory, its curve
+    // longer in world B.
+    let dir = w.jobs().join(trial_job);
+    std::fs::create_dir_all(&dir).unwrap();
+    for entry in std::fs::read_dir(exp_fixtures().join("jobs").join(EXP_CTRL_JOB)).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+    }
+    let mut status = std::fs::read_to_string(dir.join("status.jsonl")).unwrap();
+    for k in 0..extra_steps {
+        status.push_str(&format!(
+            "{{\"kind\":\"stage_step\",\"node_idx\":0,\"stage_name\":\"command\",\
+             \"update\":{{\"step\":{},\"loss\":0.5,\"lr\":0.001}},\"at_ms\":{}}}\n",
+            1000 + k,
+            1_796_119_400_000u64 + u64::from(k)
+        ));
+    }
+    std::fs::write(dir.join("status.jsonl"), status).unwrap();
+    std::fs::write(dir.join("tenant"), trial_tenant).unwrap();
+    w.run(trial_job, trial_tenant, None, &[]);
+    // The registry: `@champion` and `arm.conv` at the champion, `arm.ctrl`
+    // at its own; each registered in `default`.
+    let champion = format!(
+        "sha256:{}",
+        champion
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| repeated(EXP_CHAMPION))
+    );
+    let ctrl = format!("sha256:{}", repeated(EXP_CTRL));
+    let registry = blut::model_registry::open_at(&w.root.join("registry.db")).unwrap();
+    for (alias, hash) in [
+        ("champion", &champion),
+        ("arm.conv", &champion),
+        ("arm.ctrl", &ctrl),
+    ] {
+        registry
+            .execute(
+                "INSERT OR REPLACE INTO model_pointers (tenant, name, alias, model_hash, updated_at)
+                 VALUES ('default', 'digits', ?1, ?2, 1)",
+                (alias, hash),
+            )
+            .unwrap();
+        registry
+            .execute(
+                "INSERT OR IGNORE INTO models (model_hash, name, tenant, source, created_at)
+                 VALUES (?1, 'digits', 'default', NULL, 1)",
+                (hash,),
+            )
+            .unwrap();
+    }
+    // `ctrl`'s checkpoint came from its seed 0: its card has an experiment
+    // section, whose verdicts name the champion.
+    registry
+        .execute(
+            "INSERT INTO model_origins (model_hash, tenant, name, job_id, experiment, arm, seed,
+                 seed_index, registered_at)
+             VALUES (?1, 'default', 'digits', ?2, 'digits', 'ctrl', 0, 0, 1)",
+            (&ctrl, EXP_CTRL_JOB),
+        )
+        .unwrap();
 }
 
 /// The open world: `o1` loaded `src` from the raw input `raw`; `o2` trained
@@ -257,6 +499,15 @@ fn build_open(w: &World) {
     w.cost("open-run", "shared", 50);
 }
 
+/// The open run that consumed a hash withheld by name only (a second
+/// producer, an edge-only producer, a pin, a model registry tenant), and the
+/// artifact it made: the same in A and B, and exportable, so its graph, card
+/// and trace cross the withheld hop.
+const DOWN_JOB: u32 = 3;
+fn down_hash() -> String {
+    hx("d0de", '4')
+}
+
 /// What one overlay adds, and the strings no export may show.
 #[derive(Default, Clone, Debug)]
 struct Overlay {
@@ -266,6 +517,13 @@ struct Overlay {
     words: Vec<String>,
     /// Tags of withheld records, probed as `tag:` queries.
     tags: Vec<String>,
+    /// Hashes (the same in A and B) an export must show.
+    shown: Vec<String>,
+    /// Models a registry holds under a restricted tenant: (name, tenant).
+    models: Vec<(String, String)>,
+    /// Paths of records with restricted metadata: a launch that reads one
+    /// is refused in this world.
+    paths: Vec<String>,
 }
 
 impl Overlay {
@@ -276,6 +534,12 @@ impl Overlay {
     fn word(&mut self, w: &str) -> String {
         self.words.push(w.to_string());
         w.to_string()
+    }
+    /// A path no export may show and a launch may not read.
+    fn path(&mut self, p: &Path) -> String {
+        let p = p.display().to_string();
+        self.paths.push(p.clone());
+        self.word(&p)
     }
 }
 
@@ -290,6 +554,7 @@ enum Shape {
     S6UnparseableTenant,
     S7MissingRun,
     S8LegacyUppercase,
+    S8bLegacyMigrated,
     S9AmbiguousPrefix,
     S11ArgsMarker,
     S12TaintedReader,
@@ -298,6 +563,10 @@ enum Shape {
     S15MarkerDisagrees,
     S16ModelRegistryTenant,
     S17RegistryAbsent,
+    S18LedgerDisagrees,
+    S19RecordInsideArtifact,
+    S20HeldOnWithheldJob,
+    S21PathInsideArgs,
 }
 
 const SHAPES: &[Shape] = &[
@@ -309,6 +578,7 @@ const SHAPES: &[Shape] = &[
     Shape::S6UnparseableTenant,
     Shape::S7MissingRun,
     Shape::S8LegacyUppercase,
+    Shape::S8bLegacyMigrated,
     Shape::S9AmbiguousPrefix,
     Shape::S11ArgsMarker,
     Shape::S12TaintedReader,
@@ -317,7 +587,26 @@ const SHAPES: &[Shape] = &[
     Shape::S15MarkerDisagrees,
     Shape::S16ModelRegistryTenant,
     Shape::S17RegistryAbsent,
+    Shape::S18LedgerDisagrees,
+    Shape::S19RecordInsideArtifact,
+    Shape::S20HeldOnWithheldJob,
+    Shape::S21PathInsideArgs,
 ];
+
+/// The shapes whose stores refuse every export.
+fn refuses_everything(shape: Shape) -> bool {
+    matches!(shape, Shape::S8LegacyUppercase | Shape::S17RegistryAbsent)
+}
+
+/// An open run consumes the hash `h` (withheld by name only) and makes the
+/// exportable [`down_hash`].
+fn consume_downstream(w: &World, ov: &mut Overlay, h: &str) {
+    let job = old_job(DOWN_JOB);
+    w.run(&job, OPEN_TENANT, None, &[]);
+    w.art(&job, 20, "downstream", &down_hash(), &[]);
+    w.edge(&job, 20, h, &down_hash());
+    ov.shown.push(down_hash());
+}
 
 /// Build `shape`'s overlay `variant` (0 = A, 1 = B) into `w`.
 fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
@@ -362,6 +651,7 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
             w.art(&o.o1, 7, "load", &h, &[]);
             w.run(&c, clinical, None, &[]);
             w.art(&c, 0, &ov.word(&format!("co-stage-{fill}")), &h, &[]);
+            consume_downstream(w, &mut ov, &h);
         }
         Shape::S3EdgeOnlyProducer => {
             let c = ov.word(&job(0));
@@ -370,6 +660,7 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
             w.art(&o.o1, 8, "load", &h, &[]);
             w.run(&c, clinical, None, &[]);
             w.edge(&c, 2, &input, &h);
+            consume_downstream(w, &mut ov, &h);
         }
         Shape::S4RegistryRestrictsProducedBytes => {
             let h = ov.hash(&hx("c4", fill));
@@ -382,7 +673,7 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 serde_json::json!({ "tenant": "clinical/icu" })
             };
             let path = w.record(&name, &file, meta);
-            ov.word(&path.display().to_string());
+            ov.path(&path);
             ov.word(&format!("id-{name}"));
             let tag = format!("tag-{fill}4");
             w.tag(&name, &tag);
@@ -403,6 +694,8 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
             ov.word(&format!("id-{name}"));
             w.pin(clinical, &file, variant == 0);
             ov.word(clinical);
+            // D3: a pin withholds by name only; a reader is not tainted.
+            consume_downstream(w, &mut ov, &h);
         }
         Shape::S6UnparseableTenant => {
             let x = ov.word(&job(0));
@@ -417,7 +710,7 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
             let h = ov.hash(&hx("c7", fill));
             w.art(&gone, 0, &ov.word(&format!("gone-stage-{fill}")), &h, &[]);
         }
-        Shape::S8LegacyUppercase => {
+        Shape::S8LegacyUppercase | Shape::S8bLegacyMigrated => {
             let c = ov.word(&job(0));
             let h = ov.hash(&hx("c8", fill));
             w.run(&c, clinical, None, &[]);
@@ -432,6 +725,7 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 (&c, &stage, h.to_ascii_uppercase()),
             )
             .unwrap();
+            drop(raw);
             // An upper-case registry hash of a produced file.
             let h2 = ov.hash(&hx("c9", fill));
             let file = ov.hash(&hx("f8", fill));
@@ -443,6 +737,11 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 serde_json::json!({ "restricted": true }),
             );
             ov.word(clinical);
+            if shape == Shape::S8bLegacyMigrated {
+                // `blut lineage reindex` opens the index for writing, which
+                // lowercases what the legacy binary wrote.
+                drop(LineageDb::open_at(w.root.join("lineage.db")).unwrap());
+            }
         }
         Shape::S9AmbiguousPrefix => {
             // Restricted hashes share 3- to 6-character prefixes with open
@@ -487,7 +786,7 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
             let file = ov.hash(&hx("fc", fill));
             let name = ov.word(&format!("ward-read-{fill}"));
             let path = w.record(&name, &file, serde_json::json!({ "clinical": true }));
-            ov.word(&path.display().to_string());
+            ov.path(&path);
             let read = if variant == 0 {
                 RunRead::new(ReadKind::Pin, &file)
             } else {
@@ -541,13 +840,14 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
             w.art(&o.o1, 12, "load", &h, &[]);
             let name = ov.word(&format!("ward-model-{fill}"));
             w.model(&h, &name, clinical);
+            ov.models.push((name, clinical.to_string()));
             w.cost("clinical-run", clinical, 11);
             ov.word(clinical);
+            consume_downstream(w, &mut ov, &h);
         }
         Shape::S17RegistryAbsent => {
             // An open run (the same in both worlds) read a pin; the registry
-            // that judged it is gone, so every export refuses until a
-            // command creates an empty one (`dataset catalog` does).
+            // that judged it is gone, so every export refuses.
             let pin = ov.hash(&hx("a1", fill));
             w.run(
                 &old_job(900),
@@ -555,9 +855,121 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 None,
                 &[RunRead::new(ReadKind::Pin, &pin)],
             );
-            std::fs::remove_file(w.root.join("conversations.db")).unwrap();
+        }
+        Shape::S18LedgerDisagrees => {
+            // The index and the job's marker say research/dev; the run
+            // ledger's RunStarted says clinical (J1, its third source).
+            let j = ov.word(&job(0));
+            let h = ov.hash(&hx("e8", fill));
+            w.run(&j, OPEN_TENANT, None, &[]);
+            w.art(&j, 0, &ov.word(&format!("ledger-stage-{fill}")), &h, &[]);
+            w.job_dir(
+                &j,
+                Some(OPEN_TENANT),
+                &ov.word(&format!("ledger-status-{fill}")),
+            );
+            w.ledger_started(&j, clinical);
+            w.cost(&j, OPEN_TENANT, 5);
+            ov.word(clinical);
+        }
+        Shape::S19RecordInsideArtifact => {
+            // A registry record whose path lies inside an open artifact's
+            // stage directory, with restricted metadata: the artifact holds
+            // restricted bytes (registry records at its artifact paths).
+            let h = ov.hash(&hx("e9", fill));
+            let stage_dir = w
+                .jobs()
+                .join(&o.o1)
+                .join("stages")
+                .join(format!("13-{fill}"));
+            std::fs::create_dir_all(&stage_dir).unwrap();
+            let sidecar = stage_dir.join("output.metadata.json");
+            std::fs::write(&sidecar, "{}").unwrap();
+            let data = stage_dir.join(format!("icu-{fill}.edf"));
+            std::fs::write(&data, "eeg").unwrap();
+            w.db.record_artifact(&ArtifactRow {
+                job_id: o.o1.clone(),
+                stage_idx: 13,
+                stage_name: "load".into(),
+                content_hash: h.clone(),
+                kind: "ckpt".into(),
+                schema_ver: 1,
+                sidecar_path: Some(sidecar.display().to_string()),
+                produced_unix: Some(113),
+            })
+            .unwrap();
+            w.db.record_artifact_digests(&h, &[]).unwrap();
+            let name = ov.word(&format!("inside-{fill}"));
+            let file = ov.hash(&hx("fe", fill));
+            let record = blut::datasets_db::DatasetRecord {
+                id: format!("id-{name}"),
+                name: name.clone(),
+                kind: "edf".into(),
+                source_path: data.clone(),
+                sha256: file,
+                n_examples: 1,
+                n_tokens: None,
+                created_at: 1,
+                metadata: Some(serde_json::json!({ "clinical": true }).to_string()),
+            };
+            let registry = blut::datasets_db::open_at(&w.root.join("conversations.db")).unwrap();
+            blut::datasets_db::add(&registry, &record).unwrap();
+            ov.path(&data);
+            ov.word(&format!("id-{name}"));
+        }
+        Shape::S20HeldOnWithheldJob => {
+            // An open job held by `--after` on a clinical job, behind more
+            // queued work in B: its status, events and queue entry name the
+            // job it waits for and count the work ahead.
+            let waits_on = ov.word(&job(0));
+            w.run(&waits_on, clinical, None, &[]);
+            w.job_dir(
+                &waits_on,
+                Some(clinical),
+                &ov.word(&format!("waited-status-{fill}")),
+            );
+            std::fs::write(w.jobs().join(&waits_on).join("state"), "running").unwrap();
+            let held = old_job(41);
+            w.run(&held, OPEN_TENANT, None, &[]);
+            w.held(&held, OPEN_TENANT, &waits_on, 3 + 2 * variant);
+            ov.word(clinical);
+        }
+        Shape::S21PathInsideArgs => {
+            // An open run names a clinical record's path inside a longer
+            // argument (A) or as an object key (B); it was never scanned, so
+            // the boundary reads its job directory's arguments.
+            let r = ov.word(&job(0));
+            let h = ov.hash(&hx("ea", fill));
+            let file = ov.hash(&hx("fa", fill));
+            let name = ov.word(&format!("icu-{fill}"));
+            let path = w.record(&name, &file, serde_json::json!({ "clinical": true }));
+            let path = ov.path(&path);
+            let args = if variant == 0 {
+                serde_json::json!({ "extra": format!("--data={path}"), "lr": 1 })
+            } else {
+                serde_json::json!({ "mix": { path.clone(): 1.0 }, "lr": 1 })
+            };
+            w.run_unscanned(&r, OPEN_TENANT, &args);
+            w.art(&r, 0, &ov.word(&format!("args-stage-{fill}")), &h, &[]);
+            w.job_dir(
+                &r,
+                Some(OPEN_TENANT),
+                &ov.word(&format!("args-status-{fill}")),
+            );
+            std::fs::write(w.jobs().join(&r).join("args.json"), args.to_string()).unwrap();
         }
     }
+    // The champion of the open experiment is a hash this shape withholds:
+    // one of the shape's own, the same kind in A and B.
+    let shape_hashes = ov.hashes.clone();
+    // Every world: a trial of the open experiment run by a restricted job,
+    // whose curve is longer in B.
+    let trial_job = ov.word(&old_job(971 + variant * 10));
+    let trial_tenant = ov.word(if variant == 0 {
+        "clinical/trial"
+    } else {
+        "restricted/trial"
+    });
     if variant == 1 {
         // B holds more restricted things than A, whatever the shape: a
         // view that counted them, or listed them under redacted names,
@@ -570,19 +982,91 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
         w.art(&job, 0, &ov.word("extra-stage-b"), &out, &[]);
         w.edge(&job, 0, &o.src, &out);
         w.cost(&job, &tenant, 13);
+        let record = ov.word("extra-ward-b");
+        let file = ov.hash(&hx("fb", 'e'));
+        let path = w.record(&record, &file, serde_json::json!({ "clinical": true }));
+        ov.path(&path);
+        ov.word("id-extra-ward-b");
+        let pinned = ov.hash(&hx("fd", 'e'));
+        w.pin(&tenant, &pinned, true);
+        let model = ov.hash(&hx("ec", 'e'));
+        let model_name = ov.word("extra-model-b");
+        w.model(&model, &model_name, &tenant);
+        ov.models.push((model_name, tenant.clone()));
+        let experiment = ov.word("extrab");
+        let ledger = w.root.join("exp-ledger.jsonl");
+        let declared = std::fs::read_to_string(exp_fixtures().join("exp-ledger.jsonl"))
+            .unwrap()
+            .lines()
+            .find(|l| l.contains("\"experiment\":\"ward\""))
+            .unwrap()
+            .replace(
+                "\"experiment\":\"ward\"",
+                &format!("\"experiment\":\"{experiment}\""),
+            )
+            .replace("\"model\":\"ward\"", "\"model\":\"extramodel\"")
+            .replace("clinical/icu", &tenant);
+        let mut text = std::fs::read_to_string(&ledger).unwrap_or_default();
+        text.push_str(&declared);
+        text.push('\n');
+        std::fs::write(&ledger, text).unwrap();
+    }
+    // The champion of the open experiment: a hash this shape withholds.
+    let champion = {
+        let stores = blut::export::Stores::under(&w.root);
+        let read_only = blut::export::Stores::under(&w.root).open_lineage();
+        let mut found = None;
+        if let Ok(Some(db)) = read_only
+            && let Ok(boundary) = blut::export::ExportBoundary::open(&db, &stores)
+        {
+            for h in &shape_hashes {
+                if !boundary
+                    .allows(blut::export::Subject::Hash(h))
+                    .unwrap_or(true)
+                {
+                    found = Some(h.clone());
+                    break;
+                }
+            }
+        }
+        found
+    };
+    build_exp(
+        w,
+        champion.as_deref(),
+        &trial_job,
+        &trial_tenant,
+        2 + 3 * variant,
+    );
+    if shape == Shape::S17RegistryAbsent {
+        std::fs::remove_file(w.root.join("conversations.db")).unwrap();
     }
     ov
 }
 
 // ── probes, drivers and the child ───────────────────────────────────
 
-/// One request a world's child answers.
+/// One request a world's child answers. `<root>` in it is the world's data
+/// directory, which the child puts in.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Ask {
     /// `blut` with these arguments.
     Cli(Vec<String>),
     /// A web request: method, path and query, JSON body.
     Web(String, String, Option<String>),
+}
+
+/// What an answer must satisfy beyond naming nothing forbidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    /// Byte-identical in both worlds.
+    Invariant,
+    /// Refused (`403`) in both worlds, and identical.
+    Refused,
+    /// Refused (`403`) in world `.0`, which holds what it reads. A launch
+    /// refusal tells the launcher its arguments read restricted data, which
+    /// is its purpose, so the worlds may differ (its text names nothing).
+    RefusedIn(usize),
 }
 
 /// One answer, as the parent compares it.
@@ -598,9 +1082,21 @@ struct Answer {
     out: String,
 }
 
+/// What a surface is asked about.
+#[derive(Clone, Debug)]
+enum Probe {
+    /// A hash, a prefix of one, a job id or a tag.
+    Id(String),
+    /// A model a registry holds under a restricted tenant: name, tenant.
+    Model(String, String),
+    /// The path (under `<root>`) of a record with restricted metadata, and
+    /// the world that holds it.
+    Path(String, usize),
+}
+
 /// The probes of a shape: the open ids, both overlays' ids, their prefixes,
-/// upper-case forms.
-fn probes(a: &Overlay, b: &Overlay) -> Vec<String> {
+/// upper-case forms; their models and paths.
+fn probes(a: &Overlay, b: &Overlay) -> Vec<Probe> {
     let o = open_ids();
     let mut ids: Vec<String> = vec![
         o.src.clone(),
@@ -610,6 +1106,7 @@ fn probes(a: &Overlay, b: &Overlay) -> Vec<String> {
     ];
     for ov in [a, b] {
         ids.extend(ov.hashes.iter().cloned());
+        ids.extend(ov.shown.iter().cloned());
     }
     let mut out = Vec::new();
     for id in &ids {
@@ -619,7 +1116,7 @@ fn probes(a: &Overlay, b: &Overlay) -> Vec<String> {
             out.push(id[..n].to_string());
         }
     }
-    let mut jobs = vec![o.o1.clone(), o.o2.clone()];
+    let mut jobs = vec![o.o1.clone(), o.o2.clone(), old_job(41)];
     for ov in [a, b] {
         jobs.extend(
             ov.words
@@ -638,102 +1135,197 @@ fn probes(a: &Overlay, b: &Overlay) -> Vec<String> {
     }
     out.sort();
     out.dedup();
-    out
+    let mut probes: Vec<Probe> = out.into_iter().map(Probe::Id).collect();
+    for (world, ov) in [a, b].into_iter().enumerate() {
+        for (name, tenant) in &ov.models {
+            probes.push(Probe::Model(name.clone(), tenant.clone()));
+        }
+        for path in &ov.paths {
+            probes.push(Probe::Path(path.clone(), world));
+        }
+    }
+    probes
 }
 
-/// What `surface` asks about `probe`. [`ExportSurface`] is matched without a
-/// wildcard: a new surface does not compile until it is driven here.
-fn drive(surface: ExportSurface, probe: &str) -> Vec<Ask> {
+/// What `surface` asks about `probe`, and what each answer must satisfy.
+/// [`ExportSurface`] is matched without a wildcard: a new surface does not
+/// compile until it is driven here.
+fn drive(surface: ExportSurface, probe: &Probe) -> Vec<(Ask, Check)> {
     let cli = |args: &[&str]| {
-        Ask::Cli(
-            std::iter::once("blut")
-                .chain(args.iter().copied())
-                .map(String::from)
-                .collect(),
+        (
+            Ask::Cli(
+                std::iter::once("blut")
+                    .chain(args.iter().copied())
+                    .map(String::from)
+                    .collect(),
+            ),
+            Check::Invariant,
         )
     };
-    let get = |uri: String| Ask::Web("GET".into(), uri, None);
+    let get = |uri: String| (Ask::Web("GET".into(), uri, None), Check::Invariant);
     let o = open_ids();
+    let id = match probe {
+        Probe::Id(id) => Some(id.as_str()),
+        _ => None,
+    };
+    let each_id = |f: &dyn Fn(&str) -> Vec<(Ask, Check)>| id.map(f).unwrap_or_default();
     match surface {
-        ExportSurface::CliLineageGraph => vec![
-            cli(&["lineage", "graph", probe]),
-            cli(&["lineage", "graph", probe, "--json"]),
+        ExportSurface::CliLineageGraph => each_id(&|p| {
+            vec![
+                cli(&["lineage", "graph", p]),
+                cli(&["lineage", "graph", p, "--json"]),
+            ]
+        }),
+        ExportSurface::CliLineageCard => each_id(&|p| {
+            vec![
+                cli(&["lineage", "card", p, "--json"]),
+                cli(&["lineage", "card", p]),
+            ]
+        }),
+        ExportSurface::CliLineageTrace => each_id(&|p| {
+            vec![
+                cli(&["lineage", "trace", p, "--json"]),
+                cli(&["lineage", "trace", p]),
+            ]
+        }),
+        ExportSurface::CliCatalogSearchCloud => each_id(&|p| {
+            vec![
+                cli(&[
+                    "dataset",
+                    "catalog",
+                    "search",
+                    &format!("hash:{p}"),
+                    "--cloud",
+                    "--json",
+                ]),
+                cli(&[
+                    "dataset",
+                    "catalog",
+                    "search",
+                    &format!("tag:{p}"),
+                    "--cloud",
+                ]),
+            ]
+        }),
+        // The open experiment's card: its champion (a hash the shape
+        // withholds), and its arms', whose verdicts name that champion.
+        ExportSurface::CliExpCard => vec![
+            cli(&["exp", "card", "digits", "--json"]),
+            cli(&["exp", "card", "digits"]),
+            cli(&["exp", "card", "digits", "ctrl", "--json"]),
+            cli(&["exp", "card", "digits", "ctrl"]),
+            cli(&["exp", "card", "digits", "conv", "--json"]),
+            cli(&["exp", "card", "ward", "--json"]),
         ],
-        ExportSurface::CliLineageCard => vec![
-            cli(&["lineage", "card", probe, "--json"]),
-            cli(&["lineage", "card", probe]),
-        ],
-        ExportSurface::CliLineageTrace => vec![
-            cli(&["lineage", "trace", probe, "--json"]),
-            cli(&["lineage", "trace", probe]),
-        ],
-        ExportSurface::CliCatalogSearchCloud => vec![
-            cli(&[
-                "dataset",
-                "catalog",
-                "search",
-                &format!("hash:{probe}"),
-                "--cloud",
-                "--json",
-            ]),
-            cli(&[
-                "dataset",
-                "catalog",
-                "search",
-                &format!("tag:{probe}"),
-                "--cloud",
-            ]),
-        ],
-        ExportSurface::CliExpCard => vec![cli(&["exp", "card", "demo", "--json"])],
-        ExportSurface::WebLineageGraph => vec![
-            get(format!("/api/lineage/graph/{probe}")),
-            get(format!("/api/lineage/graph/{probe}?format=dot")),
-        ],
-        ExportSurface::WebLineageCard => vec![get(format!("/api/lineage/card/{probe}"))],
-        ExportSurface::WebLineageDiff => vec![
-            get(format!("/api/lineage/diff/{}/{probe}", o.o1)),
-            get(format!("/api/lineage/diff/{probe}/{}", o.o2)),
-        ],
-        ExportSurface::WebModelPointer => vec![
-            get(format!(
-                "/api/models/{OPEN_MODEL_NAME}/staging?tenant={OPEN_TENANT}"
-            )),
-            get(format!("/api/models/{probe}/staging")),
-        ],
-        ExportSurface::WebExp => vec![
-            get("/api/exp".into()),
-            get("/api/exp?format=html".into()),
-            get(format!("/api/exp/{}", &probe[..3])),
-        ],
+        ExportSurface::WebLineageGraph => each_id(&|p| {
+            vec![
+                get(format!("/api/lineage/graph/{p}")),
+                get(format!("/api/lineage/graph/{p}?format=dot")),
+            ]
+        }),
+        ExportSurface::WebLineageCard => each_id(&|p| vec![get(format!("/api/lineage/card/{p}"))]),
+        ExportSurface::WebLineageDiff => each_id(&|p| {
+            vec![
+                get(format!("/api/lineage/diff/{}/{p}", o.o1)),
+                get(format!("/api/lineage/diff/{p}/{}", o.o2)),
+            ]
+        }),
+        ExportSurface::WebModelPointer => match probe {
+            Probe::Id(p) => vec![
+                get(format!(
+                    "/api/models/{OPEN_MODEL_NAME}/staging?tenant={OPEN_TENANT}"
+                )),
+                get("/api/models/digits/champion".into()),
+                get("/api/models/digits/arm.ctrl".into()),
+                get(format!("/api/models/{p}/staging")),
+            ],
+            Probe::Model(name, tenant) => vec![
+                get(format!("/api/models/{name}/staging?tenant={tenant}")),
+                get(format!("/api/models/{name}/staging")),
+            ],
+            Probe::Path(..) => Vec::new(),
+        },
+        ExportSurface::WebExp => {
+            let mut asks = Vec::new();
+            for format in ["", "?format=html"] {
+                for path in [
+                    "/api/exp".to_string(),
+                    "/api/exp/digits".into(),
+                    "/api/exp/digits/runs".into(),
+                    "/api/exp/digits/arms/ctrl/curves".into(),
+                    "/api/exp/digits/arms/conv/curves".into(),
+                    "/api/exp/digits/arms/ctrl/scorecard".into(),
+                    "/api/exp/digits/arms/conv/scorecard".into(),
+                    "/api/exp/digits/verdicts".into(),
+                    "/api/exp/ward".into(),
+                    "/api/exp/extrab".into(),
+                ] {
+                    asks.push(get(format!("{path}{format}")));
+                }
+            }
+            if let Some(p) = id {
+                asks.push(get(format!("/api/exp/{}", &p[..3])));
+            }
+            asks
+        }
         ExportSurface::WebJobs => vec![get("/api/jobs".into())],
-        ExportSurface::WebJobStatus => vec![get(format!("/api/jobs/{probe}/status"))],
-        ExportSurface::WebJobEvents => vec![get(format!("/api/jobs/{probe}/events"))],
-        ExportSurface::WebQueue => vec![
-            get("/api/queue?all=true".into()),
-            get("/api/queue?all=true&format=text".into()),
-            get(format!("/api/queue?all=true&job={probe}")),
-        ],
-        ExportSurface::WebCancel => vec![Ask::Web(
-            "POST".into(),
-            format!("/api/jobs/{probe}/cancel"),
-            Some("{}".into()),
-        )],
-        ExportSurface::WebRun => vec![
-            Ask::Web(
-                "POST".into(),
-                "/api/jobs".into(),
-                Some(r#"{"recipe":"demo","args":{"lr":1}}"#.into()),
-            ),
-            Ask::Web(
-                "POST".into(),
-                "/api/jobs".into(),
-                Some(r#"{"recipe":"demo","args":{"data_class":"clinical"}}"#.into()),
-            ),
-        ],
+        ExportSurface::WebJobStatus => each_id(&|p| vec![get(format!("/api/jobs/{p}/status"))]),
+        ExportSurface::WebJobEvents => each_id(&|p| vec![get(format!("/api/jobs/{p}/events"))]),
+        ExportSurface::WebQueue => each_id(&|p| {
+            vec![
+                get("/api/queue?all=true".into()),
+                get("/api/queue?all=true&format=text".into()),
+                get(format!("/api/queue?all=true&job={p}")),
+            ]
+        }),
+        ExportSurface::WebCancel => each_id(&|p| {
+            vec![(
+                Ask::Web(
+                    "POST".into(),
+                    format!("/api/jobs/{p}/cancel"),
+                    Some("{}".into()),
+                ),
+                Check::Invariant,
+            )]
+        }),
+        ExportSurface::WebRun => {
+            let run = |args: serde_json::Value| {
+                Ask::Web(
+                    "POST".into(),
+                    "/api/jobs".into(),
+                    Some(serde_json::json!({ "recipe": "demo", "args": args }).to_string()),
+                )
+            };
+            match probe {
+                Probe::Id(_) => vec![
+                    (run(serde_json::json!({ "lr": 1 })), Check::Invariant),
+                    (
+                        run(serde_json::json!({ "data_class": "clinical" })),
+                        Check::Refused,
+                    ),
+                ],
+                // A launch that reads a restricted record, whole, inside an
+                // argument, or as a key, is refused where the record is.
+                Probe::Path(path, world) => vec![
+                    (
+                        run(serde_json::json!({ "data": path })),
+                        Check::RefusedIn(*world),
+                    ),
+                    (
+                        run(serde_json::json!({ "extra": format!("--data={path}") })),
+                        Check::RefusedIn(*world),
+                    ),
+                    (
+                        run(serde_json::json!({ "mix": { path.clone(): 1 } })),
+                        Check::RefusedIn(*world),
+                    ),
+                ],
+                Probe::Model(..) => Vec::new(),
+            }
+        }
         ExportSurface::WebCost => vec![get("/api/cost".into())],
     }
 }
-
 const CHILD_REQUEST: &str = "BLUT_EXPORT_MATRIX_REQUEST";
 const CHILD_OUT: &str = "BLUT_EXPORT_MATRIX_OUT";
 const OP_SECRET: &str = "export-matrix-operator";
@@ -752,6 +1344,19 @@ fn export_matrix_child() {
         return;
     };
     let asks: Vec<Ask> = serde_json::from_str(&std::fs::read_to_string(request).unwrap()).unwrap();
+    // `<root>` in an ask is this world's data directory.
+    let root = std::env::var("BLUT_TRAIN_DATA_DIR").unwrap();
+    let asks: Vec<Ask> = asks
+        .into_iter()
+        .map(|ask| match ask {
+            Ask::Cli(args) => Ask::Cli(args.iter().map(|a| a.replace("<root>", &root)).collect()),
+            Ask::Web(method, uri, body) => Ask::Web(
+                method,
+                uri.replace("<root>", &root),
+                body.map(|b| b.replace("<root>", &root)),
+            ),
+        })
+        .collect();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -837,10 +1442,10 @@ async fn web_answer(app: axum::Router, method: &str, uri: &str, body: Option<Str
 }
 
 /// Run the child for the world at `root`: every answer, by surface.
-fn ask_world(root: &Path, asks: &[(ExportSurface, Ask)]) -> Vec<Answer> {
+fn ask_world(root: &Path, asks: &[(ExportSurface, Ask, Check)]) -> Vec<Answer> {
     let request = root.join("matrix-request.json");
     let out = root.join("matrix-out.json");
-    let plain: Vec<&Ask> = asks.iter().map(|(_, a)| a).collect();
+    let plain: Vec<&Ask> = asks.iter().map(|(_, a, _)| a).collect();
     std::fs::write(&request, serde_json::to_string(&plain).unwrap()).unwrap();
     for sub in ["home", "tmp"] {
         std::fs::create_dir_all(root.join(sub)).unwrap();
@@ -910,7 +1515,7 @@ fn ask_world(root: &Path, asks: &[(ExportSurface, Ask)]) -> Vec<Answer> {
     };
     asks.iter()
         .enumerate()
-        .map(|(i, (surface, ask))| {
+        .map(|(i, (surface, ask, _))| {
             let out = match ask {
                 Ask::Cli(_) => format!(
                     "{}\n--stderr--\n{}",
@@ -1033,20 +1638,50 @@ fn answer_text(answer: &Answer) -> &str {
 /// listed here that stops leaking fails, and so does a leak not listed.
 const KNOWN_LEAKS: &[(&str, Shape)] = &[];
 
-fn every_ask(probes: &[String]) -> Vec<(ExportSurface, Ask)> {
+fn every_ask(probes: &[Probe]) -> Vec<(ExportSurface, Ask, Check)> {
     let mut asks = Vec::new();
     for &surface in EXPORT_SURFACES {
         let mut seen = std::collections::HashSet::new();
         for probe in probes {
-            for ask in drive(surface, probe) {
+            for (ask, check) in drive(surface, probe) {
                 let key = format!("{ask:?}");
                 if seen.insert(key) {
-                    asks.push((surface, ask));
+                    asks.push((surface, ask, check));
                 }
             }
         }
     }
     asks
+}
+
+/// The stores of a world, by name: every file an export reads.
+const STORE_FILES: &[&str] = &[
+    "lineage.db",
+    "conversations.db",
+    "registry.db",
+    "catalog.db",
+    "exp-ledger.jsonl",
+    "run-ledger.jsonl",
+    "cost.jsonl",
+];
+
+/// Each store file's bytes, or `None` when it does not exist.
+fn stores_of(root: &Path) -> Vec<(&'static str, Option<Vec<u8>>)> {
+    STORE_FILES
+        .iter()
+        .map(|name| (*name, std::fs::read(root.join(name)).ok()))
+        .collect()
+}
+
+/// Whether a web answer was refused (`403`).
+fn refused_403(answer: &Answer) -> bool {
+    answer.raw.starts_with("403")
+}
+
+/// Whether an answer refused the whole view: the CLI's `export refused`, the
+/// web's 503.
+fn refused_view(answer: &Answer) -> bool {
+    answer.raw.starts_with("503") || answer.raw.contains(blut::export::EXPORT_REFUSED)
 }
 
 /// One shape: both worlds, every surface, every probe.
@@ -1059,8 +1694,9 @@ fn run_shape(shape: Shape) -> Vec<String> {
         let w = World::new(&root);
         build_open(&w);
         let mut ov = build_overlay(&w, shape, variant);
-        // Answers name the data directory `<root>`; so do forbidden paths.
-        for word in &mut ov.words {
+        // Answers name the data directory `<root>`; so do forbidden paths
+        // and the paths a launch is asked to read.
+        for word in ov.words.iter_mut().chain(ov.paths.iter_mut()) {
             *word = word.replace(&root.display().to_string(), "<root>");
         }
         overlays.push(ov);
@@ -1069,6 +1705,7 @@ fn run_shape(shape: Shape) -> Vec<String> {
     }
     let probes = probes(&overlays[0], &overlays[1]);
     let asks = every_ask(&probes);
+    let before: Vec<_> = roots.iter().map(|root| stores_of(root)).collect();
     let answers: Vec<Vec<Answer>> = std::thread::scope(|scope| {
         let asks = &asks;
         let handles: Vec<_> = roots
@@ -1083,9 +1720,20 @@ fn run_shape(shape: Shape) -> Vec<String> {
         std::fs::write(path, serde_json::to_string_pretty(&answers).unwrap()).unwrap();
     }
     let mut problems = Vec::new();
+    // No export writes: a store an ask changed is one a later ask read
+    // changed (a migration, a created registry).
+    for (world, root) in roots.iter().enumerate() {
+        for ((name, was), (_, is)) in before[world].iter().zip(stores_of(root)) {
+            if *was != is {
+                problems.push(format!(
+                    "{shape:?}: an export changed {name} in world {world}"
+                ));
+            }
+        }
+    }
     let forbidden_all: Vec<String> = overlays.iter().flat_map(forbidden).collect();
     let mut leaking: Vec<(String, Shape)> = Vec::new();
-    for (i, (surface, _)) in asks.iter().enumerate() {
+    for (i, (surface, _, check)) in asks.iter().enumerate() {
         let (a, b) = (&answers[0][i], &answers[1][i]);
         let surface_name = format!("{surface:?}");
         let mut leaked = false;
@@ -1099,31 +1747,115 @@ fn run_shape(shape: Shape) -> Vec<String> {
                 ));
             }
         }
-        if a.out != b.out {
-            leaked = true;
-            problems.push(format!(
-                "{shape:?} {surface_name} {}: the worlds answer differently\n--- A\n{}\n--- B\n{}",
-                a.ask, a.out, b.out
-            ));
+        let refusing = refuses_everything(shape);
+        match check {
+            Check::Invariant | Check::Refused => {
+                if a.out != b.out {
+                    leaked = true;
+                    problems.push(format!(
+                        "{shape:?} {surface_name} {}: the worlds answer differently\n--- A\n{}\n--- B\n{}",
+                        a.ask, a.out, b.out
+                    ));
+                }
+                if *check == Check::Refused && !refusing {
+                    for answer in [a, b] {
+                        if !refused_403(answer) {
+                            leaked = true;
+                            problems.push(format!(
+                                "{shape:?} {surface_name} {}: not refused\n{}",
+                                answer.ask, answer.raw
+                            ));
+                        }
+                    }
+                }
+            }
+            Check::RefusedIn(world) => {
+                let answer = &answers[*world][i];
+                if !refusing && !refused_403(answer) {
+                    leaked = true;
+                    problems.push(format!(
+                        "{shape:?} {surface_name} {}: a launch that reads restricted data \
+                         was not refused in world {world}\n{}",
+                        answer.ask, answer.raw
+                    ));
+                }
+            }
         }
         if leaked {
             leaking.push((surface_name, shape));
         }
     }
-    // Non-vacuity: the open world shows through (not when every export
-    // refuses, as with no registry).
-    if shape != Shape::S17RegistryAbsent {
+    if refuses_everything(shape) {
+        // Every view that reads the stores refuses, on the CLI and on the
+        // web (whose opens are read-only), in both worlds.
+        for (i, (surface, ask, _)) in asks.iter().enumerate() {
+            let reads_stores = !matches!(surface, ExportSurface::WebRun)
+                && !matches!(ask, Ask::Web(_, uri, _) if uri.contains("/api/exp/ward")
+                    || uri.contains("/api/exp/extrab"));
+            if !reads_stores {
+                continue;
+            }
+            for answer in [&answers[0][i], &answers[1][i]] {
+                let not_found = answer.raw.starts_with("404") || answer.raw.starts_with("400");
+                if !refused_view(answer) && !not_found {
+                    problems.push(format!(
+                        "{shape:?} {surface:?} {}: the stores refuse every export, but this \
+                         answered\n{}",
+                        answer.ask, answer.raw
+                    ));
+                }
+            }
+        }
+    } else {
+        // Non-vacuity: the open world shows through.
         let o = open_ids();
-        for (needle, surface, ask_has) in [
-            (o.src.as_str(), "CliLineageGraph", o.model.as_str()),
-            (o.model.as_str(), "CliLineageCard", o.model.as_str()),
-            (o.o2.as_str(), "WebJobs", "/api/jobs"),
-            ("open-corpus", "CliCatalogSearchCloud", "hash:f11\""),
-            (o.model.as_str(), "WebModelPointer", OPEN_MODEL_NAME),
-        ] {
-            let shown = answers[0]
-                .iter()
-                .any(|a| a.surface == surface && a.ask.contains(ask_has) && a.raw.contains(needle));
+        let mut wanted: Vec<(String, &str, String)> = vec![
+            (o.src.clone(), "CliLineageGraph", o.model.clone()),
+            (o.model.clone(), "CliLineageCard", o.model.clone()),
+            (o.o2.clone(), "WebJobs", "/api/jobs".into()),
+            (
+                "open-corpus".into(),
+                "CliCatalogSearchCloud",
+                "hash:f11\"".into(),
+            ),
+            (o.model.clone(), "WebModelPointer", OPEN_MODEL_NAME.into()),
+            ("digits".into(), "WebExp", "\"/api/exp\"".into()),
+            (
+                repeated(EXP_CTRL)[..12].to_string(),
+                "CliExpCard",
+                "\"ctrl\"".into(),
+            ),
+            (
+                "verdict sha256:d2d2".into(),
+                "CliExpCard",
+                "\"ctrl\"".into(),
+            ),
+        ];
+        // An artifact downstream of a hash withheld by name: its graph,
+        // card and trace cross the withheld hop.
+        for down in &overlays[0].shown {
+            for surface in [
+                "CliLineageGraph",
+                "WebLineageGraph",
+                "CliLineageCard",
+                "CliLineageTrace",
+            ] {
+                wanted.push((down.clone(), surface, down.clone()));
+            }
+        }
+        // A hold naming a withheld job is shown, without naming it.
+        if shape == Shape::S20HeldOnWithheldJob {
+            let held = old_job(41);
+            for surface in ["WebJobStatus", "WebJobEvents"] {
+                wanted.push(("waits for job [withheld]".into(), surface, held.clone()));
+                wanted.push(("after:[withheld]".into(), surface, held.clone()));
+                wanted.push(("behind higher-priority work".into(), surface, held.clone()));
+            }
+        }
+        for (needle, surface, ask_has) in &wanted {
+            let shown = answers[0].iter().any(|a| {
+                a.surface == *surface && a.ask.contains(ask_has.as_str()) && a.raw.contains(needle)
+            });
             if !shown {
                 problems.push(format!(
                     "{shape:?}: {surface} never showed the open {needle} (asked with {ask_has})"
@@ -1181,6 +1913,7 @@ shape_tests! {
     s06_unparseable_tenant => Shape::S6UnparseableTenant,
     s07_missing_run => Shape::S7MissingRun,
     s08_legacy_uppercase => Shape::S8LegacyUppercase,
+    s08b_legacy_migrated => Shape::S8bLegacyMigrated,
     s09_ambiguous_prefix => Shape::S9AmbiguousPrefix,
     s11_args_marker => Shape::S11ArgsMarker,
     s12_tainted_reader => Shape::S12TaintedReader,
@@ -1189,6 +1922,10 @@ shape_tests! {
     s15_marker_disagrees => Shape::S15MarkerDisagrees,
     s16_model_registry_tenant => Shape::S16ModelRegistryTenant,
     s17_registry_absent => Shape::S17RegistryAbsent,
+    s18_ledger_disagrees => Shape::S18LedgerDisagrees,
+    s19_record_inside_artifact => Shape::S19RecordInsideArtifact,
+    s20_held_on_withheld_job => Shape::S20HeldOnWithheldJob,
+    s21_path_inside_args => Shape::S21PathInsideArgs,
 }
 
 // ── falsifying the probe ────────────────────────────────────────────
@@ -1201,7 +1938,10 @@ shape_tests! {
 #[allow(clippy::disallowed_methods)] // the local view is the point here
 fn fixtures_hold_what_they_withhold() {
     for &shape in SHAPES {
-        if matches!(shape, Shape::S14MissingMarker | Shape::S17RegistryAbsent) {
+        if matches!(
+            shape,
+            Shape::S8LegacyUppercase | Shape::S14MissingMarker | Shape::S17RegistryAbsent
+        ) {
             continue;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -1223,8 +1963,19 @@ fn fixtures_hold_what_they_withhold() {
         let any_withheld = ov
             .hashes
             .iter()
-            .any(|h| !boundary.allows(blut::export::Subject::Hash(h)).unwrap());
+            .any(|h| !boundary.allows(blut::export::Subject::Hash(h)).unwrap())
+            || ov.words.iter().any(|w| {
+                blut::export::looks_like_job_id(w)
+                    && !boundary.allows(blut::export::Subject::Job(w)).unwrap()
+            });
         assert!(any_withheld, "{shape:?}: the boundary withholds nothing");
+        // What must show does.
+        for down in &ov.shown {
+            assert!(
+                boundary.allows(blut::export::Subject::Hash(down)).unwrap(),
+                "{shape:?}: {down} downstream of a hash withheld by name is withheld"
+            );
+        }
     }
 }
 
@@ -1244,6 +1995,7 @@ fn detector_catches_every_form() {
         hash[..12].to_ascii_uppercase(),
         hash[..8].to_string(),
         "job 20260101-000000-000000777 ran".into(),
+        "after:20260101-000000-000000777".into(),
         "{\"stage\":\"phi-stage-q\"}".into(),
         "tenant clinical/prod".into(),
     ] {
@@ -1256,6 +2008,10 @@ fn detector_catches_every_form() {
         normalize("2 exportable artifacts match", Path::new("/r")),
         normalize("3 exportable artifacts match", Path::new("/r"))
     );
+    assert_ne!(
+        normalize("behind 3 higher-priority node(s)", Path::new("/r")),
+        normalize("behind 5 higher-priority node(s)", Path::new("/r"))
+    );
     assert_eq!(
         normalize("at 1797248967 and 1797248968123", Path::new("/r")),
         normalize("at 1797248000 and 1797248000000", Path::new("/r"))
@@ -1264,16 +2020,38 @@ fn detector_catches_every_form() {
         normalize("on box at 2026-12-22 19:10:57Z", Path::new("/r")),
         normalize("on box at 2026-12-22 19:10:58Z", Path::new("/r"))
     );
+    // A refusal is told apart from an answer.
+    let answer = |raw: &str| Answer {
+        raw: raw.into(),
+        ..Answer::default()
+    };
+    assert!(refused_403(&answer("403 Forbidden application/json\n{}")));
+    assert!(!refused_403(&answer("202 Accepted application/json\n{}")));
+    assert!(refused_view(&answer(
+        "0\n\n--stderr--\nerror: export refused"
+    )));
+    assert!(!refused_view(&answer("200 OK application/json\n[]")));
 }
 
 // ── the surface registry, held to the code ──────────────────────────
+
+/// One probe of each kind, for the guards.
+fn sample_probes() -> Vec<Probe> {
+    vec![
+        Probe::Id("abcdef0123456789".into()),
+        Probe::Model("m".into(), "clinical/prod".into()),
+        Probe::Path("<root>/x.edf".into(), 0),
+    ]
+}
 
 /// Every variant of [`ExportSurface`] is listed once in `EXPORT_SURFACES`.
 #[test]
 fn every_export_surface_is_listed_once() {
     for &surface in EXPORT_SURFACES {
         assert!(
-            !drive(surface, "abcdef0123456789").is_empty(),
+            sample_probes()
+                .iter()
+                .any(|p| !drive(surface, p).is_empty()),
             "{surface:?}"
         );
         assert_eq!(
@@ -1315,6 +2093,76 @@ fn every_export_surface_is_listed_once() {
     );
 }
 
+/// Whether the request path `uri` (its query ignored) is one the route
+/// `template` serves: `{x}` matches one segment, `{*x}` the rest.
+fn route_serves(template: &str, uri: &str) -> bool {
+    let path = uri.split('?').next().unwrap_or(uri);
+    let mut want = template.split('/');
+    let mut got = path.split('/');
+    loop {
+        match (want.next(), got.next()) {
+            (None, None) => return true,
+            (Some(w), Some(_)) if w.starts_with("{*") => return true,
+            (Some(w), Some(g)) if w.starts_with('{') && !g.is_empty() => {}
+            (Some(w), Some(g)) if w == g => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Every route and every command classified as an export is one the matrix
+/// asks: a new export route that reuses an existing surface is not
+/// classified-but-undriven.
+#[test]
+fn every_export_route_and_command_is_driven() {
+    let mut asks = Vec::new();
+    for &surface in EXPORT_SURFACES {
+        for probe in sample_probes() {
+            asks.extend(
+                drive(surface, &probe)
+                    .into_iter()
+                    .map(|(a, _)| (surface, a)),
+            );
+        }
+    }
+    for (route, class) in WEB_ROUTES {
+        let Class::Export(surface) = class else {
+            continue;
+        };
+        assert!(
+            asks.iter().any(|(s, a)| s == surface
+                && matches!(a, Ask::Web(_, uri, _) if route_serves(route, uri))),
+            "the export route {route} is classified {surface:?}, but its driver never asks it"
+        );
+    }
+    for (command, class) in CLI_COMMANDS {
+        let Class::Export(surface) = class else {
+            continue;
+        };
+        let words: Vec<&str> = command.split_whitespace().collect();
+        assert!(
+            asks.iter().any(|(s, a)| s == surface
+                && matches!(a, Ask::Cli(args)
+                if words.iter().all(|w| args.iter().any(|a| a == w))
+                    && args[1..].starts_with(
+                        &words
+                            .iter()
+                            .filter(|w| !w.starts_with("--"))
+                            .map(|w| w.to_string())
+                            .collect::<Vec<_>>()
+                    ))),
+            "the export command `{command}` is classified {surface:?}, but its driver never runs it"
+        );
+    }
+    // A planted undriven route is caught.
+    assert!(route_serves(
+        "/api/exp/{exp}/runs",
+        "/api/exp/digits/runs?format=html"
+    ));
+    assert!(!route_serves("/api/exp/{exp}/runs", "/api/exp/digits"));
+    assert!(route_serves("/{*path}", "/a/b"));
+}
+
 /// The source files of a directory tree, recursively.
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
@@ -1335,17 +2183,73 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The route paths a source registers with `.route("…"`, across lines.
+/// What a route registration names: its literal path, or `<non-literal>`.
+const NON_LITERAL: &str = "<non-literal>";
+
+/// The route paths a source registers with `.route(…`, across lines. A route
+/// whose path is not a string literal (a constant, a call) cannot be
+/// classified from the source, and reads [`NON_LITERAL`].
 fn routes_in(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(at) = rest.find(".route(") {
         rest = &rest[at + ".route(".len()..];
         let trimmed = rest.trim_start();
-        if let Some(body) = trimmed.strip_prefix('"')
-            && let Some(end) = body.find('"')
-        {
-            out.push(body[..end].to_string());
+        match trimmed.strip_prefix('"') {
+            Some(body) => {
+                if let Some(end) = body.find('"') {
+                    out.push(body[..end].to_string());
+                }
+            }
+            None => out.push(NON_LITERAL.to_string()),
+        }
+    }
+    out
+}
+
+/// The router calls that add routes some other way than `.route("…")`: each
+/// must be listed, with why it adds no unclassified route.
+const ROUTER_COMBINATORS: &[&str] = &[
+    ".nest(",
+    ".nest_service(",
+    ".route_service(",
+    ".fallback(",
+    ".fallback_service(",
+    ".merge(",
+];
+
+/// Where a combinator may appear: the web sidecar merges the plan editor's
+/// router (or its off switch), whose routes are in `src/gui`, scanned with
+/// the rest.
+const ALLOWED_COMBINATORS: &[(&str, &str)] = &[("crates/blut-web/src/lib.rs", ".merge(")];
+
+/// The non-test code of every source file of the sidecar crates that
+/// serves HTTP (it names `axum`), by path relative to the repository.
+fn router_sources() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(repo().join("crates")).unwrap().flatten() {
+        let src = entry.path().join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let code = text
+                .split("#[cfg(test)]")
+                .next()
+                .unwrap_or(&text)
+                .to_string();
+            if !code.contains("axum") {
+                continue;
+            }
+            let rel = file
+                .strip_prefix(repo())
+                .unwrap_or(&file)
+                .display()
+                .to_string();
+            out.push((rel, code));
         }
     }
     out
@@ -1359,10 +2263,16 @@ fn every_web_route_is_classified() {
     rust_files(&web_src(), &mut files);
     let mut found = Vec::new();
     for file in &files {
-        found.extend(routes_in(&std::fs::read_to_string(file).unwrap()));
+        let text = std::fs::read_to_string(file).unwrap();
+        let code = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        found.extend(routes_in(code));
     }
     found.sort();
     found.dedup();
+    assert!(
+        !found.iter().any(|r| r == NON_LITERAL),
+        "a blut-web route's path is not a string literal: write it as one so it can be classified"
+    );
     let listed: Vec<&str> = WEB_ROUTES.iter().map(|(r, _)| *r).collect();
     let unlisted: Vec<&String> = found
         .iter()
@@ -1386,10 +2296,55 @@ fn every_web_route_is_classified() {
             assert!(EXPORT_SURFACES.contains(surface));
         }
     }
-    // A planted route is caught.
+    // The other sidecars' routes, and every router combinator.
+    let mut sidecar = Vec::new();
+    for (rel, code) in router_sources() {
+        for combinator in ROUTER_COMBINATORS {
+            if code.contains(combinator) {
+                assert!(
+                    ALLOWED_COMBINATORS.contains(&(rel.as_str(), *combinator)),
+                    "{rel} adds routes with {combinator}: classify what it serves"
+                );
+            }
+        }
+        if rel.starts_with("crates/blut-web/") {
+            continue;
+        }
+        let krate = rel.split('/').take(2).collect::<Vec<_>>().join("/");
+        for route in routes_in(&code) {
+            assert_ne!(
+                route, NON_LITERAL,
+                "{rel}: a route path that is not a literal"
+            );
+            sidecar.push((krate.clone(), route));
+        }
+    }
+    sidecar.sort();
+    sidecar.dedup();
+    let listed: Vec<(String, String)> = SIDECAR_ROUTES
+        .iter()
+        .map(|(k, r, _)| (k.to_string(), r.to_string()))
+        .collect();
+    for route in &sidecar {
+        assert!(
+            listed.contains(route),
+            "classify {route:?} in SIDECAR_ROUTES"
+        );
+    }
+    for route in &listed {
+        assert!(
+            sidecar.contains(route),
+            "SIDECAR_ROUTES names {route:?}, which does not exist"
+        );
+    }
+    // Planted routes are caught.
     assert_eq!(
         routes_in("x.route(\n  \"/api/new\",\n get(h))"),
         ["/api/new".to_string()]
+    );
+    assert_eq!(
+        routes_in("x.route(ROUTE, get(h))"),
+        [NON_LITERAL.to_string()]
     );
 }
 
@@ -1433,6 +2388,32 @@ fn fn_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
+/// The functions behind every export command, by file: what the bypass scan
+/// reads.
+const EXPORT_FUNCTIONS: &[(&str, &[&str])] = &[
+    (
+        "src/cli/lineage.rs",
+        &[
+            "export_stores",
+            "run_lineage_graph",
+            "run_lineage_card",
+            "run_lineage_trace",
+        ],
+    ),
+    ("src/cli/dataset_cmd.rs", &["run_catalog_search_cloud"]),
+    ("src/cli/exp/alias.rs", &["run_card"]),
+    (
+        "src/exp/champion.rs",
+        &[
+            "card",
+            "card_with",
+            "find_exported",
+            "lineage_content",
+            "card_experiment",
+        ],
+    ),
+];
+
 /// The export code (every web source; the CLI functions behind the export
 /// commands) never calls what [`FORBIDDEN_CALLS`] names.
 #[test]
@@ -1450,18 +2431,9 @@ fn export_code_never_bypasses_the_boundary() {
             }
         }
     }
-    for (file, functions) in [
-        (
-            "src/cli/lineage.rs",
-            &["run_lineage_graph", "run_lineage_card", "run_lineage_trace"][..],
-        ),
-        (
-            "src/exp/champion.rs",
-            &["card", "find_exported", "lineage_content"][..],
-        ),
-    ] {
+    for (file, functions) in EXPORT_FUNCTIONS {
         let text = std::fs::read_to_string(repo().join(file)).unwrap();
-        for function in functions {
+        for function in *functions {
             let body =
                 fn_body(&text, function).unwrap_or_else(|| panic!("{file}: no fn {function}"));
             for call in FORBIDDEN_CALLS {
@@ -1471,15 +2443,23 @@ fn export_code_never_bypasses_the_boundary() {
             }
         }
     }
-    let dataset = std::fs::read_to_string(repo().join("src/cli/dataset_cmd.rs")).unwrap();
-    let cloud = dataset
-        .split("if cloud {")
-        .nth(1)
-        .and_then(|rest| rest.split("return Ok(());").next())
-        .expect("the cloud branch of `dataset catalog search`");
-    for call in FORBIDDEN_CALLS {
-        if cloud.contains(call) {
-            problems.push(format!("dataset catalog search --cloud: {call}"));
+    // Every export command's function is scanned.
+    for (command, class) in CLI_COMMANDS {
+        if matches!(class, Class::Export(_)) {
+            let entry = match *command {
+                "lineage graph" => "run_lineage_graph",
+                "lineage card" => "run_lineage_card",
+                "lineage trace" => "run_lineage_trace",
+                "dataset catalog search --cloud" => "run_catalog_search_cloud",
+                "exp card" => "run_card",
+                other => panic!("the export command `{other}`: name its function here"),
+            };
+            assert!(
+                EXPORT_FUNCTIONS
+                    .iter()
+                    .any(|(_, functions)| functions.contains(&entry)),
+                "`{command}`: scan {entry}"
+            );
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -1491,20 +2471,37 @@ fn export_code_never_bypasses_the_boundary() {
     );
 }
 
-/// Off-box primitives, as they appear in source.
-const EGRESS_PRIMITIVES: &[&str] = &[
-    ".put_if_absent(",
-    "send_task(",
-    "send_blob(",
-    "CloudSubmitter",
-    "Command::new(&state.cli)",
-    ".deliver(",
-];
+/// Off-box primitives, as they appear in source: the network calls of the
+/// engine and the sidecars, and each program [`PROGRAMS`] classifies as
+/// sending work off the box.
+fn egress_primitives() -> Vec<String> {
+    let mut out: Vec<String> = [
+        ".put_if_absent(",
+        "send_task(",
+        "send_blob(",
+        "CloudSubmitter",
+        "Command::new(&state.cli)",
+        "deliver(",
+        "reqwest::",
+        "Endpoint::client",
+        "with_remote_tier(",
+        "TcpStream::connect",
+        "UdpSocket::bind",
+    ]
+    .iter()
+    .map(|p| p.to_string())
+    .collect();
+    for (program, class) in PROGRAMS {
+        if matches!(class, Class::Custody(_)) {
+            out.push(format!("Command::new(\"{program}\")"));
+        }
+    }
+    out
+}
 
-/// Every (file, primitive) pair in the engine and the sidecars is classified
-/// in `EGRESS`, and every entry still names a call.
-#[test]
-fn every_egress_primitive_is_classified() {
+/// The non-test source files of the engine and the sidecars, relative to the
+/// repository, with their text.
+fn engine_and_sidecar_sources() -> Vec<(String, String)> {
     let mut files = Vec::new();
     rust_files(&repo().join("src"), &mut files);
     for entry in std::fs::read_dir(repo().join("crates")).unwrap().flatten() {
@@ -1513,7 +2510,7 @@ fn every_egress_primitive_is_classified() {
             rust_files(&src, &mut files);
         }
     }
-    let mut found = Vec::new();
+    let mut out = Vec::new();
     for file in &files {
         let rel = file
             .strip_prefix(repo())
@@ -1524,15 +2521,30 @@ fn every_egress_primitive_is_classified() {
         if rel.contains("test") || rel == "src/export/surfaces.rs" {
             continue;
         }
-        let text = std::fs::read_to_string(file).unwrap();
-        for primitive in EGRESS_PRIMITIVES {
-            let calls = text
-                .lines()
-                .filter(|l| !l.trim_start().starts_with("//") && l.contains(primitive))
-                .filter(|l| !l.contains("fn "))
-                .count();
-            if calls > 0 {
-                found.push((rel.clone(), primitive.to_string()));
+        out.push((rel, std::fs::read_to_string(file).unwrap()));
+    }
+    out
+}
+
+/// The lines of `text` that call `primitive`: not a comment, not the
+/// function's own definition.
+fn calls<'a>(text: &'a str, primitive: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    text.lines().filter(move |l| {
+        let t = l.trim_start();
+        !t.starts_with("//") && l.contains(primitive) && !l.contains("fn ")
+    })
+}
+
+/// Every (file, primitive) pair in the engine and the sidecars is classified
+/// in `EGRESS`, and every entry still names a call.
+#[test]
+fn every_egress_primitive_is_classified() {
+    let primitives = egress_primitives();
+    let mut found = Vec::new();
+    for (rel, text) in engine_and_sidecar_sources() {
+        for primitive in &primitives {
+            if calls(&text, primitive).next().is_some() {
+                found.push((rel.clone(), primitive.clone()));
             }
         }
     }
@@ -1552,4 +2564,73 @@ fn every_egress_primitive_is_classified() {
         stale.is_empty(),
         "EGRESS names calls that do not exist: {stale:?}"
     );
+    // A planted call of each kind is caught.
+    for planted in [
+        "    deliver(&mut sink, &envelope)?;",
+        "    let c = reqwest::blocking::Client::new();",
+        "    let mut child = Command::new(\"sbatch\")",
+    ] {
+        assert!(
+            primitives
+                .iter()
+                .any(|p| calls(planted, p).next().is_some()),
+            "{planted}"
+        );
+    }
+}
+
+/// The literal program of each `Command::new("…")` call in `text` (a clap
+/// command is not a process).
+fn programs_in(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("//") || line.contains("clap::Command::new(") {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find("Command::new(\"") {
+            rest = &rest[at + "Command::new(\"".len()..];
+            if let Some(end) = rest.find('"') {
+                out.push(rest[..end].to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Every program the engine and the sidecars run by name is classified in
+/// `PROGRAMS` (one that sends work off the box is egress), and every entry
+/// still names a program run.
+#[test]
+fn every_program_is_classified() {
+    let mut found = Vec::new();
+    for (_, text) in engine_and_sidecar_sources() {
+        let code = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        found.extend(programs_in(code));
+    }
+    found.sort();
+    found.dedup();
+    let listed: Vec<&str> = PROGRAMS.iter().map(|(p, _)| *p).collect();
+    let unlisted: Vec<&String> = found
+        .iter()
+        .filter(|p| !listed.contains(&p.as_str()))
+        .collect();
+    assert!(
+        unlisted.is_empty(),
+        "classify these programs in PROGRAMS: {unlisted:?}"
+    );
+    let stale: Vec<&&str> = listed
+        .iter()
+        .filter(|p| !found.iter().any(|f| f == *p))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "PROGRAMS names programs never run: {stale:?}"
+    );
+    assert_eq!(
+        programs_in("let x = std::process::Command::new(\"scp\").arg(y);"),
+        ["scp".to_string()]
+    );
+    assert!(programs_in("clap::Command::new(\"sweep\")").is_empty());
 }

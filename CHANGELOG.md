@@ -39,11 +39,32 @@ depend on this crate.
   `scripts/semver_exemptions.tsv`).
 - **`dataset_registry::export_withholds` and `LineageDb::shows` are removed**
   (unreleased): `ExportBoundary::allows` is the one predicate.
+- **`framework::CacheHit` gains `files`**, the SHA-256 of each file of the
+  restored artifact, which the cache-hit sidecar records (recorded in
+  `scripts/semver_exemptions.tsv`).
+- **Exports open every store read-only.** `blut lineage graph|card|trace`
+  and `dataset catalog search --cloud` no longer create a missing registry
+  or index, and an index a binary from before ingest lowercased hashes wrote
+  is refused (`export refused`) until `blut lineage reindex`, which now
+  always opens the index for writing, migrates it. The web dashboard's cost
+  totals count only the rows an export may show: where the boundary
+  withholds a job of an open tenant, the total is below the spend the
+  budget guard counts.
 - **`rbac::Action` gains `PlanEdit`** (the 0.5 GUI's editor writes, see
   Added). `Action` is not `#[non_exhaustive]`, so an exhaustive `match` on it
   needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
 
 ### Added
+- **Launch custody and the export boundary's helpers.**
+  `export::launch_custody` and `ExportBoundary::launch_class` judge a
+  launch; `jobs::write_custody` records it under
+  `blut_types::trust::CUSTODY_MARKER`, which `DataClass::{marker,
+  from_marker, stricter}` read and compare; `ExportBoundary::redact_typed`
+  redacts a value as its own type; `exp::champion::card_with` hands a card
+  to its printer with the boundary that judged it; `queue::waiting_order`
+  lists the waiting queue; `catalog::open_tags_read_only`;
+  `blut_metrics::{status_exportable, line_exportable}`; blut-track's
+  `Custody::{with_job_marker, restricted}`.
 - **Seeded stages: `Determinism::Seeded`, `CompiledPlan::with_seed` and
   `StageContext::seed`.** A stage that declares `Seeded` (with
   `DETERMINISTIC = true`) is handed the seed its run is bound to, and the
@@ -310,7 +331,37 @@ depend on this crate.
   (`crates/blut-web/tests/export_matrix.rs`) runs every export surface
   against every leak shape in two worlds and requires identical answers
   with no restricted identifier; a new CLI command, web route or off-box
-  call fails a test until it is classified.
+  call fails a test until it is classified. Review of the boundary closed
+  more: a job held by `--after` on a withheld job named it inside its hold
+  (`after:<job>`, `waits for job <job>`) in the status, events and queue
+  JSON, since the redaction matched whole strings only (it now replaces an
+  identifier inside any string, and drops a key that names one); a run that
+  named a clinical record's path inside a longer argument (`--data=/…`) or
+  as an object key was judged clean (a path is read wherever an argument
+  names it); `exp card --json` printed without the redaction and its
+  verdicts named a withheld champion (the card's content is redacted before
+  its hash is taken, and printed through the boundary); the experiment
+  fragments printed 12-character prefixes of a withheld champion (they are
+  drawn from the redacted value); queue positions and `behind N
+  higher-priority node(s)` counted withheld work (positions rank the shown
+  work, holds lose the count); with an index that lacked the bridge tables,
+  a pin judged against a missing registry read as clean; and a status line
+  tagged `Public` was dropped. A recipe launch now records its custody
+  (`<job>/custody`, what the boundary judges it to read): a Restricted
+  launch attaches no remote stage-cache tier (it uploaded a clinical run's
+  stage outputs), and blut-notify, blut-track (MLflow) and blut-metrics
+  relay nothing of it, where they judged by the tenant label alone. Runs
+  indexed before the boundary whose directories are gone are judged by
+  their recorded arguments instead of being withheld for good; an artifact
+  held only as cache hits is traced again; a cache hit records its files'
+  digests. The matrix gained a held job, a path inside arguments, a run
+  ledger that contradicts the index, a record inside an artifact directory,
+  migrated and unmigrated legacy capitals, artifacts downstream of a hash
+  withheld by name, an experiment in every world, launch refusals, counts
+  only world B holds, and a check that no export writes a store; its guards
+  now see every router combinator, non-literal routes, the other sidecars'
+  routes, undriven export routes and commands, sink deliveries, HTTP
+  clients and every program run by name.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send
