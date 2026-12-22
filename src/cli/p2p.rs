@@ -239,7 +239,9 @@ pub(super) enum P2pPeersCommand {
     /// The new key takes the old key's trust and node bindings, and the old
     /// key is retired. `blut cluster status` and `blut doctor` print this
     /// command, with the fingerprint left for you to fill in, for a refused
-    /// new key that this machine's registry holds at `registered` or more.
+    /// new key whose valid statement the node's own key signed, while this
+    /// machine's registry holds the new key at `registered` or more; for any
+    /// other refused key you give its pubkey line yourself.
     /// Run `blut p2p keys show` on that machine itself and give the
     /// fingerprint it prints with `--fingerprint`. The fingerprint covers
     /// both halves of the pubkey line (the Ed25519 key and the X25519 key

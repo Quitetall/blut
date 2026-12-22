@@ -30,16 +30,20 @@
 //! advertising a known node with no statement at all. A refusal changes
 //! nothing; it is recorded ([`KeyConflict`], `key_conflicts.json` beside the
 //! registry, one record per node and key, at most [`MAX_CONFLICTS`]), and
-//! `blut cluster status` and `blut doctor` show it. Only when this machine's
-//! registry holds the refused key at [`OFFER_TRUST`] or more, and its
-//! statement named, as an old key, a key this registry holds or retired
-//! ([`names_known_key`], however the statement was refused), do they print
-//! the command that accepts it by hand ([`KeyConflict::accept_command`],
-//! `blut p2p peers rotate --fingerprint`). The command leaves the
-//! fingerprint out: the owner reads it on the machine itself (`blut p2p
-//! keys show`), so copying the command cannot stand in for that. Any other
-//! refusal is informational: a stranger cannot make this machine suggest
-//! handing it a node.
+//! `blut cluster status` and `blut doctor` show it. Only when the refused
+//! chain is a hand-over the node's own key signed ([`signed_by_bound`]: it
+//! verifies, ends at the key that presented it, and one of its statements
+//! is signed by the key the node is bound to here or by a key retired here
+//! into that one), and this machine's registry holds the presenter at
+//! [`OFFER_TRUST`] or more, do they print the command that accepts it by
+//! hand ([`KeyConflict::accept_command`], `blut p2p peers rotate
+//! --fingerprint`). The command leaves the fingerprint out: the owner reads
+//! it on the machine itself (`blut p2p keys show`), so copying the command
+//! cannot stand in for that. Any other refusal is informational, a chain
+//! anyone could write (forged, malformed, broken), one signed only by other
+//! keys and a new key with no statement at all (an advert) included: no
+//! peer, member or stranger, can make this machine suggest handing it a
+//! node its key never signed over.
 //!
 //! **The fingerprint** ([`key_fingerprint`]) covers both halves of a key's
 //! `pubkey` line, the Ed25519 key and the X25519 key inputs are sealed to,
@@ -880,17 +884,51 @@ pub fn check_key(
 
 // ── refused keys ───────────────────────────────────────────────────────────
 
-/// Whether `chain` names, as the old key of one of its first [`MAX_CHAIN`]
-/// statements, a key `registry` holds or retired. Asked of the chain as
-/// presented, whatever it was refused for: a chain that does not verify
-/// (forged, malformed, broken) names a known key only when one of its old
-/// keys is one, never because it failed for another reason than
-/// [`RotationError::UnknownKeys`].
-pub fn names_known_key(registry: &PeerRegistry, chain: &[KeyRotation]) -> bool {
-    chain.iter().take(MAX_CHAIN).any(|link| {
-        let old = link.old_id();
-        registry.get(&old).is_some() || registry.retired(&old).is_some()
-    })
+/// Whether `chain`, refused when key `claimed` presented it for a node bound
+/// here to key `bound` (both as [`PeerId`]'s `Display` names a key), is a
+/// hand-over the node's own key signed: it verifies ([`verify_chain`]), it
+/// ends at `claimed`, and one of its statements is signed by `bound` or by a
+/// key retired here whose successors lead to `bound`.
+///
+/// Only such a refusal may be offered for acceptance by hand
+/// ([`KeyConflict::assess`]). Everything a presenter can write alone is
+/// not: a chain that does not verify (forged, malformed, broken, whatever
+/// old key it names, the presenter's own included), a valid chain signed
+/// only by other keys (one that merely connected once, or the presenter's
+/// own), a chain that ends at another key (replayed), and no chain at all.
+/// Every statement is countersigned by its new key, so a hand-over the bound
+/// key signed cannot be carried on to a presenter without each key after it.
+pub fn signed_by_bound(
+    registry: &PeerRegistry,
+    chain: &[KeyRotation],
+    claimed: &str,
+    bound: &str,
+) -> bool {
+    if verify_chain(chain).is_err() {
+        return false;
+    }
+    let Some(last) = chain.last() else {
+        return false;
+    };
+    last.new_id().to_string() == claimed
+        && chain
+            .iter()
+            .any(|link| in_lineage_of(registry, link.old_id(), bound))
+}
+
+/// Whether `key` is `bound`, or a key retired here whose successors, at most
+/// [`MAX_CHAIN`] of them, lead to `bound`.
+fn in_lineage_of(registry: &PeerRegistry, mut key: PeerId, bound: &str) -> bool {
+    for _ in 0..=MAX_CHAIN {
+        if key.to_string() == bound {
+            return true;
+        }
+        match registry.retired(&key) {
+            Some(r) => key = r.successor.clone(),
+            None => return false,
+        }
+    }
+    false
 }
 
 /// A new key seen claiming a node identity this machine knows under another
@@ -898,12 +936,13 @@ pub fn names_known_key(registry: &PeerRegistry, chain: &[KeyRotation]) -> bool {
 ///
 /// **Offered or informational.** A record carries the refused key's
 /// `pubkey` line, and so the command that accepts it by hand
-/// ([`accept_command`](Self::accept_command)), only when this machine's
-/// registry holds that key at [`OFFER_TRUST`] or more and its statement (if
-/// any) named a key known here ([`names_known_key`],
-/// [`KeyConflict::assess`]). The line then comes from the registry, never
+/// ([`accept_command`](Self::accept_command)), only when its refused chain
+/// is a hand-over the node's own key signed ([`signed_by_bound`]) and this
+/// machine's registry holds the refused key at [`OFFER_TRUST`] or more
+/// ([`KeyConflict::assess`]). The line then comes from the registry, never
 /// from the peer. Any other record is informational: shown, with no command
-/// that names the peer's key.
+/// that names the peer's key. A new key advertising a node with no
+/// statement at all is recorded informational ([`KeyConflict::new`]).
 ///
 /// **No fingerprint.** Neither the command nor anything else a record shows
 /// carries the key's fingerprint: the owner reads it on the machine itself
@@ -947,23 +986,23 @@ impl KeyConflict {
         }
     }
 
-    /// The conflict to record for key `claimed` (as `Display` names it)
-    /// refused for `node`, held here by `bound`. Offered, with the claimed
-    /// key's `pubkey` line from `registry`, only when `named_known_key` (a
-    /// refused statement named a key known here, [`names_known_key`]; or
-    /// there was no statement and the node is bound here) and the registry
-    /// holds the claimed key at [`OFFER_TRUST`] or more; informational
-    /// otherwise.
+    /// The conflict to record for `chain`, presented by key `claimed` (as
+    /// `Display` names it) and refused for `node`, held here by `bound`.
+    /// Offered, with the claimed key's `pubkey` line from `registry`, only
+    /// when the chain is a hand-over the node's own key signed
+    /// ([`signed_by_bound`]) and the registry holds the claimed key at
+    /// [`OFFER_TRUST`] or more; informational otherwise. A key that brought
+    /// no statement (an advert) is [`new`](Self::new): informational.
     pub fn assess(
         registry: &PeerRegistry,
         node: impl Into<String>,
         bound: impl Into<String>,
         claimed: impl Into<String>,
         reason: impl Into<String>,
-        named_known_key: bool,
+        chain: &[KeyRotation],
     ) -> Self {
         let mut conflict = Self::new(node, bound, claimed, reason);
-        if named_known_key
+        if signed_by_bound(registry, chain, &conflict.claimed, &conflict.bound)
             && let Some(info) = registry.get_shown(&conflict.claimed)
             && info.trust.level() >= OFFER_TRUST.level()
         {
@@ -1013,11 +1052,11 @@ impl KeyConflict {
                  itself and accept it by hand here with the fingerprint it prints: {command}"
             ),
             None => format!(
-                "informational: no command is offered, because the key that claims it is not \
-                 {} here or its statement named no key known here. If it is a machine of yours \
-                 with a new key, run `blut p2p keys show` on that machine itself and give the \
-                 pubkey line and fingerprint it prints: `blut p2p peers rotate {} <pubkey line> \
-                 --fingerprint {FINGERPRINT_PLACEHOLDER}`",
+                "informational: no command is offered, because no valid statement signed by the \
+                 key the node is bound to hands the node to this key, or the key is not {} here. \
+                 If it is a machine of yours with a new key, run `blut p2p keys show` on that \
+                 machine itself and give the pubkey line and fingerprint it prints: `blut p2p \
+                 peers rotate {} <pubkey line> --fingerprint {FINGERPRINT_PLACEHOLDER}`",
                 OFFER_TRUST.label(),
                 escape(&self.bound)
             ),

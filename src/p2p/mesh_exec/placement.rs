@@ -99,9 +99,10 @@ impl HistoryNodeBook {
     /// `peer` advertised `node`, and the binding was refused: when the node
     /// is bound here to another key, or `peer` is a retired key, record the
     /// refused key beside the registry, so `blut cluster status` and `blut
-    /// doctor` show it (PARTICIPATION.md P11), with the command that accepts
-    /// it by hand only when the registry holds `peer` at
-    /// [`OFFER_TRUST`](crate::p2p::rotation::OFFER_TRUST) or more. A peer
+    /// doctor` show it (PARTICIPATION.md P11). Informational, whatever
+    /// `peer`'s trust: an advert carries no statement the node's key signed,
+    /// so no command that accepts `peer` is offered
+    /// ([`signed_by_bound`](crate::p2p::rotation::signed_by_bound)). A peer
     /// that is merely untrusted, naming an unbound node, is not recorded,
     /// and neither is a node identity that is not a node name.
     fn note_refused_key(&self, node: &str, peer: &str) {
@@ -138,7 +139,8 @@ impl HistoryNodeBook {
             ),
             _ => return,
         };
-        let conflict = KeyConflict::assess(&registry, node, bound, peer, reason, true);
+        // No statement: informational, never an offer (P11).
+        let conflict = KeyConflict::new(node, bound, peer, reason);
         let path = crate::p2p::rotation::conflicts_path(registry_path);
         if let Err(e) = crate::p2p::rotation::record_conflict(&path, conflict) {
             tracing::warn!("node binding of {node}: {e}");

@@ -1114,7 +1114,7 @@ mod tests {
     #[cfg(feature = "p2p")]
     #[test]
     fn a_refused_node_key_warns_with_how_to_accept_it() {
-        use crate::p2p::rotation::{KeyConflict, conflicts_path, record_conflict};
+        use crate::p2p::rotation::{KeyConflict, KeyRotation, conflicts_path, record_conflict};
         let dir = tempfile::tempdir().unwrap();
         let registry = dir.path().join("peers.json");
         let ok = p2p_rotation_check(Some(&registry));
@@ -1123,7 +1123,10 @@ mod tests {
             std::fs::read_dir(dir.path()).unwrap().next().is_none(),
             "doctor wrote to the data directory"
         );
-        let kp = crate::p2p::crypto::KeyPair::generate();
+        let (owner, kp) = (
+            crate::p2p::crypto::KeyPair::generate(),
+            crate::p2p::crypto::KeyPair::generate(),
+        );
         let mut reg = crate::p2p::registry::PeerRegistry::load(&registry).unwrap();
         let info = crate::p2p::peer::PeerInfo::new(
             kp.verifying,
@@ -1133,20 +1136,27 @@ mod tests {
         );
         reg.upsert(info.clone());
         reg.save().unwrap();
+        let bound = crate::p2p::peer::PeerId::from_pubkey(&owner.verifying).to_string();
+        // The owner's own hand-over, refused (a fork): offered.
         let conflict = KeyConflict::assess(
             &reg,
             "node-desk",
-            "0011223344556677",
+            &bound,
             info.id.to_string(),
-            "statement 1 is not signed by the old key it names (forged)",
-            true,
+            "statement 1: key a was already rotated here; this one is replayed or a fork",
+            &[KeyRotation::create(
+                &owner,
+                &kp,
+                "node-desk",
+                1,
+                jiff::Timestamp::now(),
+            )],
         );
         record_conflict(&conflicts_path(&registry), conflict).unwrap();
         let warn = p2p_rotation_check(Some(&registry));
         assert_eq!(warn.status, Status::Warn);
         let command = format!(
-            "blut p2p peers rotate 0011223344556677 {} --fingerprint <fingerprint read on that \
-             machine>",
+            "blut p2p peers rotate {bound} {} --fingerprint <fingerprint read on that machine>",
             info.pubkey_line(),
         );
         let fix = warn.fix.clone().unwrap();
@@ -1156,7 +1166,7 @@ mod tests {
             "{fix}"
         );
         assert!(
-            warn.detail.iter().any(|l| l.contains("forged")),
+            warn.detail.iter().any(|l| l.contains("a fork")),
             "{:?}",
             warn.detail
         );

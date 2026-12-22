@@ -105,10 +105,11 @@ depend on this crate.
   statement, a squatter's chain, or a new key advertising a known node with
   no statement is refused and recorded (`key_conflicts.json`, one record per
   node and key, at most 64). `blut cluster status` and `blut doctor`
-  (`p2p.rotation`) list each refusal; only for a key this machine's registry
-  holds at `registered` or more, whose statement named a key known here, do
-  they offer the command that accepts it by hand, the new `blut p2p peers
-  rotate <old> <new> --fingerprint <fingerprint read on that machine>`, and
+  (`p2p.rotation`) list each refusal; only for a key this machine's
+  registry holds at `registered` or more, whose refused chain the node's
+  own key signed, do they offer the command that accepts it by hand, the
+  new `blut p2p peers rotate <old> <new> --fingerprint <fingerprint read on
+  that machine>`, and
   say to run `blut p2p keys show` on that machine; every other refusal is
   informational. `peers rotate` refuses a fingerprint that does not match
   the new key. `blut p2p keys show`, `generate` and `rotate` print the key's
@@ -319,7 +320,7 @@ depend on this crate.
 ### Security
 - **Accepting a rotated p2p key by hand needs a fingerprint read on that
   machine, pins the key inputs are sealed to, and is offered only for a
-  chain that names a known key.** Three holes in the by-hand path of key
+  hand-over the node's own key signed.** Three holes in the by-hand path of key
   rotation (PARTICIPATION.md P11), none in a release. (1) `blut cluster
   status`, `blut doctor` and the `accept` JSON field printed `blut p2p peers
   rotate` with the new key's fingerprint filled in, so running the command
@@ -335,12 +336,21 @@ depend on this crate.
   key and the X25519 key (`p2p::peer::key_fingerprint`,
   `PeerInfo::fingerprint`; `PeerId::fingerprint` is removed), and
   `peers rotate` refuses a line whose X25519 key differs from the one
-  registered for the same key. (3) A refused chain counted as naming a key
-  known here whenever its error was not `UnknownKeys`, so a `registered`
-  member that broke its own chain (a flipped signature bit, generation 0)
-  was offered a node bound to another key; whether a chain names a known
-  key is now asked of its old keys (`rotation::names_known_key`), and such
-  a chain is informational.
+  registered for the same key. (3) Any `registered` member could be
+  offered a node bound to another key: a refused chain counted as naming a
+  key known here whenever its error was not `UnknownKeys`, and even asked
+  of the chain's old keys that test is one the presenter passes by writing
+  the bound key, or its own, into a statement with garbage signatures, or
+  by having a key connect once and signing a valid chain from it; an
+  advert with no statement at all was offered on trust alone. A refusal is
+  now offered only for a hand-over the node's own key signed
+  (`rotation::signed_by_bound`: the chain verifies, ends at the key that
+  presented it, and one of its statements is signed by the key the node is
+  bound to here or by a key retired here into it), presented by a key held
+  at `registered` or more; a forged, malformed or broken chain, a chain
+  signed only by other keys, and an advert are informational, whatever the
+  key's trust. `rotation::names_known_key` is removed, and
+  `KeyConflict::assess` takes the refused chain in place of a flag.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send

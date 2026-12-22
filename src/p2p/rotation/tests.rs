@@ -640,8 +640,8 @@ fn the_offered_command_as_printed_does_not_accept_the_key() {
         "node-desk",
         id(&a).to_string(),
         id(&member).to_string(),
-        "statement 1 is not signed by the old key it names (forged)",
-        true,
+        "statement 1: key a was already rotated here; this one is replayed or a fork",
+        &[KeyRotation::create(&a, &member, "node-desk", 1, now())],
     );
     let command = conflict.accept_command().expect("offered");
     // Run as printed: `blut p2p peers rotate OLD LINE --fingerprint FP`.
@@ -699,13 +699,18 @@ fn the_offered_command_as_printed_does_not_accept_the_key() {
     assert_eq!(bindings.holder("node-desk"), Some(id(&member).to_string()));
 }
 
-/// A chain names a known key when one of its old keys is registered or
-/// retired here, whatever else is wrong with it; its new keys, the
-/// presenter included, do not count.
+/// Finding (review of K1): an offer was gated on whether one of the
+/// chain's old keys was known here, which the presenter writes itself: a
+/// registered member's chain with garbage signatures naming the bound key,
+/// or its own key, as the old key, or a valid chain from a key that merely
+/// connected once, was offered a node bound to another key. Only a valid
+/// chain that ends at its presenter and that the bound key, or a key
+/// retired here into it, signed is a hand-over the node's key made.
 #[test]
-fn names_known_key_asks_the_chains_old_keys() {
+fn only_a_hand_over_the_bound_key_signed_counts() {
     let dir = tempfile::tempdir().unwrap();
-    let (a, b, x, p) = (
+    let (a, b, m, p, x) = (
+        KeyPair::generate(),
         KeyPair::generate(),
         KeyPair::generate(),
         KeyPair::generate(),
@@ -714,27 +719,56 @@ fn names_known_key_asks_the_chains_old_keys() {
     let mut reg = registry(dir.path());
     reg.upsert(info(&a, TrustLevel::Registered));
     reg.upsert(info(&p, TrustLevel::Registered));
-    let mut broken = KeyRotation::create(&x, &p, "node-desk", 1, now());
-    broken.old_signature[0] ^= 1;
-    assert!(!names_known_key(&reg, std::slice::from_ref(&broken)));
-    assert!(!names_known_key(&reg, &[]));
-    let mut forged = broken.clone();
-    forged.old_key = a.verifying.to_bytes();
-    assert!(names_known_key(&reg, &[forged]));
-    // A key retired here is known too.
-    accept(
-        &mut reg,
-        &[KeyRotation::create(&a, &b, "node-desk", 1, now())],
-        &id(&b),
-        None,
-        now(),
-    )
-    .unwrap();
-    assert!(reg.get(&id(&a)).is_none() && reg.retired(&id(&a)).is_some());
-    assert!(names_known_key(
+    // X connected once: its handshake made it anonymous here.
+    reg.upsert(info(&x, TrustLevel::Anonymous));
+    let (a_shown, p_shown) = (id(&a).to_string(), id(&p).to_string());
+    // A's own hand-over to P: signed by the bound key.
+    let a_to_p = KeyRotation::create(&a, &p, "node-desk", 1, now());
+    assert!(signed_by_bound(
         &reg,
-        &[KeyRotation::create(&a, &p, "node-desk", 1, now())]
+        std::slice::from_ref(&a_to_p),
+        &p_shown,
+        &a_shown
     ));
+    // Garbage signatures, naming A or P itself as the old key: anyone can
+    // write it.
+    for old in [a.verifying.to_bytes(), p.verifying.to_bytes()] {
+        let mut forged = KeyRotation::create(&m, &p, "node-desk", 1, now());
+        forged.old_key = old;
+        assert!(!signed_by_bound(&reg, &[forged], &p_shown, &a_shown));
+    }
+    let mut flipped = a_to_p.clone();
+    flipped.old_signature[0] ^= 1;
+    assert!(!signed_by_bound(&reg, &[flipped], &p_shown, &a_shown));
+    let zero = KeyRotation::create(&a, &p, "node-desk", 0, now());
+    assert!(!signed_by_bound(&reg, &[zero], &p_shown, &a_shown));
+    // Valid, but signed by a key other than the bound one: X, known here
+    // only because it connected.
+    let x_to_p = KeyRotation::create(&x, &p, "node-desk", 1, now());
+    assert!(!signed_by_bound(&reg, &[x_to_p], &p_shown, &a_shown));
+    // A's real statement, replayed by a key it does not end at.
+    let a_to_b = KeyRotation::create(&a, &b, "node-desk", 1, now());
+    assert!(!signed_by_bound(
+        &reg,
+        std::slice::from_ref(&a_to_b),
+        &p_shown,
+        &a_shown
+    ));
+    // No statement at all.
+    assert!(!signed_by_bound(&reg, &[], &p_shown, &a_shown));
+    // A fork: A was rotated here to B, so the node is bound to B; a valid
+    // A→M signed by A (retired into B) is a hand-over by B's lineage.
+    accept(&mut reg, &[a_to_b], &id(&b), None, now()).unwrap();
+    let (b_shown, m_shown) = (id(&b).to_string(), id(&m).to_string());
+    let fork = KeyRotation::create(&a, &m, "node-desk", 1, now());
+    assert!(signed_by_bound(
+        &reg,
+        std::slice::from_ref(&fork),
+        &m_shown,
+        &b_shown
+    ));
+    // ... but not of a node bound to a key A was never retired into.
+    assert!(!signed_by_bound(&reg, &[fork], &m_shown, &p_shown));
 }
 
 /// Finding: links after the key known here were not checked against the
@@ -1086,26 +1120,41 @@ fn a_node_identity_that_is_not_a_node_name_is_refused_at_verify() {
 }
 
 /// A refusal is offered with the command that accepts it only for a key
-/// the registry holds at `registered` or more, from a statement that named
-/// a key known here; the line comes from the registry, and the fingerprint
+/// the registry holds at `registered` or more, from a valid statement the
+/// bound key signed; the line comes from the registry, and the fingerprint
 /// is left to read on the machine itself. Anything else is informational:
 /// no line, no command.
 #[test]
 fn only_a_registered_presenter_is_offered_a_command() {
     let dir = tempfile::tempdir().unwrap();
-    let (member, stranger) = (KeyPair::generate(), KeyPair::generate());
+    let (a, member, stranger, unregistered, x) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
     let mut reg = registry(dir.path());
     reg.upsert(info(&member, TrustLevel::Registered));
     reg.upsert(info(&stranger, TrustLevel::Anonymous));
     let shown = |kp: &KeyPair| id(kp).to_string();
-    let offered = KeyConflict::assess(&reg, "node-desk", "aaaa", shown(&member), "forged", true);
+    let bound = shown(&a);
+    let from_a = |kp: &KeyPair| vec![KeyRotation::create(&a, kp, "node-desk", 1, now())];
+    let offered = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        &bound,
+        shown(&member),
+        "a fork",
+        &from_a(&member),
+    );
     let line = info(&member, TrustLevel::Registered).pubkey_line();
     assert_eq!(offered.pubkey.as_deref(), Some(line.as_str()));
     assert!(offered.offered());
     assert_eq!(
         offered.accept_command(),
         Some(format!(
-            "blut p2p peers rotate aaaa {line} --fingerprint <fingerprint read on that machine>"
+            "blut p2p peers rotate {bound} {line} --fingerprint <fingerprint read on that machine>"
         ))
     );
     assert!(
@@ -1119,13 +1168,35 @@ fn only_a_registered_presenter_is_offered_a_command() {
     let mut mismatched = offered.clone();
     mismatched.pubkey = Some(info(&stranger, TrustLevel::Registered).pubkey_line());
     assert!(!mismatched.offered() && mismatched.accept_command().is_none());
-    // No key known here (`names_known_key` false): never offered, even for a
-    // member.
-    let unknown = KeyConflict::assess(&reg, "node-desk", "aaaa", shown(&member), "unknown", false);
+    // Not signed by the bound key (`signed_by_bound` false): never offered,
+    // even for a member; nor is a key that brought no statement.
+    let unsigned = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        &bound,
+        shown(&member),
+        "held by another",
+        &[KeyRotation::create(&x, &member, "node-desk", 1, now())],
+    );
+    let no_statement = KeyConflict::assess(&reg, "node-desk", &bound, shown(&member), "x", &[]);
     // Anonymous, and a key the registry does not hold at all.
-    let anonymous = KeyConflict::assess(&reg, "node-desk", "aaaa", shown(&stranger), "x", true);
-    let absent = KeyConflict::assess(&reg, "node-desk", "aaaa", "0123456789abcdef", "x", true);
-    for c in [unknown, anonymous, absent] {
+    let anonymous = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        &bound,
+        shown(&stranger),
+        "x",
+        &from_a(&stranger),
+    );
+    let absent = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        &bound,
+        shown(&unregistered),
+        "x",
+        &from_a(&unregistered),
+    );
+    for c in [unsigned, no_statement, anonymous, absent] {
         assert_eq!(c.pubkey, None);
         assert_eq!(c.accept_command(), None);
         assert!(!c.offered());
@@ -1145,21 +1216,26 @@ fn only_a_registered_presenter_is_offered_a_command() {
 fn conflicts_are_deduplicated_and_bounded() {
     let dir = tempfile::tempdir().unwrap();
     let path = conflicts_path(&dir.path().join("peers.json"));
-    let member = KeyPair::generate();
+    let (a, member) = (KeyPair::generate(), KeyPair::generate());
     let mut reg = registry(dir.path());
     reg.upsert(info(&member, TrustLevel::Registered));
     let offered = KeyConflict::assess(
         &reg,
         "node-desk",
-        "aaaa",
+        id(&a).to_string(),
         id(&member).to_string(),
-        "forged",
-        true,
+        "a fork",
+        &[KeyRotation::create(&a, &member, "node-desk", 1, now())],
     );
     assert!(offered.offered());
     record_conflict(&path, offered.clone()).unwrap();
     for i in 0..10 {
-        let mut again = KeyConflict::new("node-desk", "aaaa", id(&member).to_string(), "again");
+        let mut again = KeyConflict::new(
+            "node-desk",
+            id(&a).to_string(),
+            id(&member).to_string(),
+            "again",
+        );
         again.reason = format!("seen {i}");
         again.pubkey = offered.pubkey.clone();
         record_conflict(&path, again).unwrap();

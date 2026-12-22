@@ -534,9 +534,11 @@ Cluster membership (0.4 participation, P9; `blut cluster join`, `blut cluster le
   last_seen, accept}]}` (`accept` is `null` for an informational refusal).
   It fails when the seed does not answer or this machine is in no cluster.
   Under the table it lists each new key refused for a node known here (no
-  valid rotation statement); for a key the registry holds at `registered`
-  or more (`rotation::OFFER_TRUST`) it says to run `blut p2p keys show` on
-  that machine itself and gives the command that accepts it by hand, `blut
+  valid rotation statement); for a refused chain that the node's own key
+  signed (`rotation::signed_by_bound`), presented by a key the registry
+  holds at `registered` or more (`rotation::OFFER_TRUST`), it says to run
+  `blut p2p keys show` on that machine itself and gives the command that
+  accepts it by hand, `blut
   p2p peers rotate <old> <new pubkey line> --fingerprint <fingerprint read
   on that machine>` (`rotation::FINGERPRINT_PLACEHOLDER`). The fingerprint
   itself is never printed, in text or JSON. Every string a node supplied is
@@ -560,13 +562,13 @@ Cluster membership (0.4 participation, P9; `blut cluster join`, `blut cluster le
   the Ed25519 key and the X25519 key, also `KeyPair::fingerprint()` and
   `KeyRotation::new_fingerprint()`; it is not the peer id. A refusal is a
   `KeyConflict`: `KeyConflict::assess(&registry, node, bound, claimed,
-  reason, named_known_key)` offers it (`pubkey` from the registry,
-  `accept_command()` with the fingerprint left as
-  `FINGERPRINT_PLACEHOLDER`) only at `OFFER_TRUST` or more, and only when
-  `named_known_key`: for a refused chain, `rotation::names_known_key(&registry,
-  &chain)`, whether one of its old keys is registered or retired here;
-  `KeyConflict::new` is informational. `PeerInfo::pubkey_line()` is a key's
-  `pubkey` line.
+  reason, &chain)` offers it (`pubkey` from the registry, `accept_command()`
+  with the fingerprint left as `FINGERPRINT_PLACEHOLDER`) only at
+  `OFFER_TRUST` or more, and only when `rotation::signed_by_bound(&registry,
+  &chain, claimed, bound)`: the chain verifies, ends at `claimed`, and one
+  of its statements is signed by `bound` or by a key retired here into it.
+  `KeyConflict::new` (a key that brought no statement, such as an advert) is
+  informational. `PeerInfo::pubkey_line()` is a key's `pubkey` line.
 - Peer text (`p2p::peer_text`): `valid_node_name` / `check_node_name` (1 to
   64 of `A-Z a-z 0-9 - _ .`), `check_free_text(text, max)` (no control or
   text-direction character, at most `max` bytes; `MAX_FREE_TEXT` is 256),
