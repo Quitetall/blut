@@ -577,8 +577,25 @@ files as the CLI, and import, export or delegate ComfyUI workflows. The engine
 still gets no HTTP server.
 
 Status: designed ([`docs/GUI.md`](docs/GUI.md)); the routes, the guard and the
-workspace seam are in place, and the three packages (gui-editor, gui-run,
-gui-comfy) are open.
+workspace seam are in place. By package:
+
+- **gui-editor: landed.** `blut-web --workspace DIR` serves the editor at
+  `/plan`. It opens the workspace's PlanSpec `.json` files in a graph view
+  (SVG, laid out the same way every time on the server, with the nodes, edges,
+  gates and expansions also in tables) and a raw JSON view. A node panel picks
+  stages from `<cli> catalog export`. Graph edits are typed operations the
+  server applies (`set_name`, `add_node`, `set_node`, `remove_node`,
+  `add_edge`, `remove_edge`, `move_edge`). Check runs `<cli> plan check`, so
+  its verdict is the one `blut plan check` gives. Save writes only over the
+  version that was read (409 otherwise), writes nothing when the bytes are
+  unchanged, and is audited as `plan_edit` (a viewer token can open and check
+  but not save). `.star` scripts open read-only and are evaluated by
+  `blut-dsl`. The Run, Import and Export buttons call the gui-run and
+  gui-comfy routes, and work once those packages land. Following a run's
+  event stream on the page is not built; the page polls the launch's status
+  and links to `/queue`.
+- **gui-run:** open.
+- **gui-comfy:** open.
 
 ## Explicitly not planned
 

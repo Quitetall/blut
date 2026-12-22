@@ -1,0 +1,96 @@
+{
+  "name": "layout",
+  "nodes": [
+    {
+      "stage": "demo.load_a",
+      "args": null
+    },
+    {
+      "stage": "demo.load_b",
+      "args": null
+    },
+    {
+      "stage": "demo.clean",
+      "args": null
+    },
+    {
+      "stage": "demo.split",
+      "args": null
+    },
+    {
+      "stage": "demo.join",
+      "args": null
+    },
+    {
+      "stage": "demo.train",
+      "args": null
+    },
+    {
+      "stage": "demo.eval",
+      "args": null
+    },
+    {
+      "stage": "demo.decide",
+      "args": null
+    },
+    {
+      "stage": "demo.publish",
+      "args": null
+    },
+    {
+      "stage": "demo.audit",
+      "args": null
+    }
+  ],
+  "edges": [
+    [
+      0,
+      2
+    ],
+    [
+      1,
+      3
+    ],
+    [
+      2,
+      4
+    ],
+    [
+      3,
+      4
+    ],
+    [
+      4,
+      5
+    ],
+    [
+      4,
+      6
+    ],
+    [
+      1,
+      6
+    ],
+    [
+      5,
+      7
+    ],
+    [
+      6,
+      8
+    ],
+    [
+      0,
+      9
+    ]
+  ],
+  "expansions": [],
+  "condition_gates": [
+    {
+      "condition": 7,
+      "target": 8,
+      "when": true
+    }
+  ],
+  "version": 1
+}

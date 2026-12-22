@@ -99,8 +99,9 @@ their own rules unchanged.
      file is written and then renamed over the target.
    - **Versions.** A write names the SHA-256 version it replaces, or that it
      creates a new file. Otherwise it gets 409.
-   - **Limits.** A file is at most 2 MiB, which is also the request-body
-     limit. `.star` is read-only.
+   - **Limits.** A file is at most 2 MiB. An editor route reads a request
+     body of up to twice that plus 64 KiB, because a file sent back as a
+     JSON string grows by at most twice its length. `.star` is read-only.
 6. **Runs and writes are authorized and audited like the exec bridge.** A
    write calls `rbac::enforce(PlanEdit)` and a run calls
    `rbac::enforce(Run)`. Both target tenant `default`, and the allow or deny
@@ -136,7 +137,10 @@ keyboard and screen-reader view and as the fallback for a large graph.
   condition gates are drawn, and edited in the raw view.
 - **Node panel.** Pick the stage from the catalog
   (`<cli> catalog export --json`, which gives the input and output kinds), the
-  args as JSON, and the knobs.
+  args as JSON, and the knobs. The server sends each node's args as the exact
+  text serde writes, and the page sends them back as typed: a browser's
+  `JSON.parse` would round an integer past 2^53 (a seed) and turn `1.0` into
+  `1`. Export to ComfyUI sends the buffer's own text for the same reason.
 - **Raw JSON.** The file's text, as it is.
 
 **Layout.** PlanSpec has `deny_unknown_fields`, so positions cannot be stored in
@@ -151,12 +155,21 @@ without writing anything (`POST /api/plan/apply`):
 - `add_node`, `set_node`, `remove_node`;
 - `add_edge`, `remove_edge`, `move_edge`.
 
-`remove_node` renumbers the edges and condition gates that follow it. It is
-refused, with a diagnostic, while an expansion's `parent` is that node.
+Every index is a position in the plan as it stands when the operation runs,
+so a list applies in order, and it is all or nothing: the first operation
+refused stops it, with every problem of that operation. `add_edge` appends,
+and `move_edge` moves one edge and keeps the others in their order.
+`remove_node` drops the edges and condition gates that name the node (the
+answer lists them as warnings) and renumbers every edge, gate and expansion
+that names a later node. It is
+refused, with a diagnostic, while an expansion's `parent` is that node. With
+no operations, `apply` only parses and lays out the buffer: that is the
+structural check the raw view runs as it is typed.
 
 **Check.** Two kinds, at two speeds:
 - Structural, on every edit: the in-process serde parse, which reports an
-  unknown field, a bad index or an empty stage name.
+  unknown field, then a bad index, an empty stage name or a cycle among the
+  data edges, in the plan and in each expansion's template.
 - Authoritative, on demand and before a run: `POST /api/plan/check` writes the
   buffer to a private scratch file in the state dir (never the workspace) and
   returns `<cli> plan check FILE --json`, together with its exit code and
@@ -366,4 +379,5 @@ packages.
 | Q9 | Who owns `Action::PlanEdit`? | It was added to the engine in this design package (operator, audited `plan_edit`). |
 | Q10 | Should a remote GUI over plain HTTP be allowed on a trusted LAN? | No: https only. |
 
-Status: design and seams landed; gui-editor, gui-run and gui-comfy are open.
+Status: design and seams landed; gui-editor landed; gui-run and gui-comfy
+are open.

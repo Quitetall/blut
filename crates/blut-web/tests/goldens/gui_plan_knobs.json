@@ -1,0 +1,91 @@
+{
+  "name": "every-knob",
+  "nodes": [
+    {
+      "stage": "demo.make",
+      "args": {
+        "lr": 0.001,
+        "ratio": 1.0,
+        "seed": 18446744073709551615,
+        "tags": [
+          "a",
+          "b"
+        ],
+        "title": "café \"quoted\""
+      },
+      "retry": {
+        "max_attempts": 3,
+        "backoff": {
+          "Exponential": {
+            "base": {
+              "secs": 2,
+              "nanos": 0
+            },
+            "mult_x100": 200,
+            "cap": {
+              "secs": 300,
+              "nanos": 0
+            }
+          }
+        },
+        "retry_on": "Transient"
+      },
+      "timeout": {
+        "soft": {
+          "secs": 1,
+          "nanos": 500000000
+        },
+        "hard": null
+      },
+      "priority": -4,
+      "pure": true,
+      "needs": {
+        "cpu_millis": 4000,
+        "ram_bytes": 8589934592,
+        "gpu": {
+          "count": 1,
+          "min_vram_mib": 8192
+        },
+        "io": {
+          "weight": 100
+        },
+        "pools": {
+          "4tb": 1
+        }
+      },
+      "launch": "ssh:h1,h2",
+      "cache": "never"
+    },
+    {
+      "stage": "demo.report",
+      "args": null,
+      "retry": {
+        "max_attempts": 2,
+        "backoff": {
+          "Fixed": {
+            "secs": 5,
+            "nanos": 0
+          }
+        },
+        "retry_on": "OutOfMemoryOnly"
+      },
+      "timeout": {
+        "soft": null,
+        "hard": {
+          "secs": 3600,
+          "nanos": 0
+        }
+      },
+      "launch": "local",
+      "cache": "auto"
+    }
+  ],
+  "edges": [
+    [
+      0,
+      1
+    ]
+  ],
+  "expansions": [],
+  "version": 1
+}
