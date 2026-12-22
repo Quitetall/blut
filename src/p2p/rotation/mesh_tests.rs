@@ -62,7 +62,8 @@ impl Seed {
     }
 
     fn conflicts(&self) -> Vec<KeyConflict> {
-        read_conflicts(&conflicts_path(&self.dir.path().join("peers.json"))).unwrap()
+        let registry = self.on_disk();
+        read_conflicts(&conflicts_path(registry.path()), &registry).unwrap()
     }
 
     async fn trust(&self, kp: &KeyPair) -> Option<TrustLevel> {
@@ -193,10 +194,11 @@ async fn a_forged_rotation_is_refused() {
 }
 
 /// A forged rotation from a key the owner already registered here is
-/// refused all the same, and offered for acceptance by hand: the command
-/// names B's line from the registry and its whole fingerprint.
+/// refused all the same, and informational: a chain whose signatures do not
+/// verify is no hand-over by the node's key, whoever presents it, so no
+/// command naming B is offered.
 #[tokio::test]
-async fn a_forged_rotation_from_a_registered_key_is_offered_by_hand() {
+async fn a_forged_rotation_from_a_registered_key_is_informational() {
     let (a, b, mallory) = (
         KeyPair::generate(),
         KeyPair::generate(),
@@ -210,16 +212,162 @@ async fn a_forged_rotation_from_a_registered_key_is_offered_by_hand() {
     assert_eq!(seed.holder(), Some(id(&a).to_string()));
     let conflicts = seed.conflicts();
     assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(conflicts[0].claimed, id(&b).to_string());
+    assert_eq!(conflicts[0].pubkey, None, "{conflicts:?}");
+    assert_eq!(conflicts[0].accept_command(), None, "{conflicts:?}");
+    assert!(conflicts[0].how_to_accept().starts_with("informational"));
+}
+
+/// The owner's own chain refused as a fork: a stolen A was rotated here to
+/// M first, so the owner's A→B is refused (A was already rotated). It is a
+/// valid hand-over signed by A, a key retired here into M, the key the node
+/// is bound to now, so once the owner trusts B here it is offered, naming M
+/// as the key to replace and B's line from the registry.
+#[tokio::test]
+async fn the_owners_chain_refused_as_a_fork_is_offered_by_hand() {
+    let (a, b, m) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    // B is registered here: the owner trusted it.
+    let seed = Seed::knowing(&[&a, &b]).await;
+    seed.connect(&m, vec![rotate(&a, &m, 1)])
+        .await
+        .present()
+        .await
+        .unwrap();
+    assert_eq!(seed.holder(), Some(id(&m).to_string()));
+    let err = seed
+        .connect(&b, vec![rotate(&a, &b, 1)])
+        .await
+        .present()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("already rotated"), "{err}");
+    assert_eq!(seed.holder(), Some(id(&m).to_string()));
+    let conflicts = seed.conflicts();
+    let fork = conflicts
+        .iter()
+        .find(|c| c.claimed == id(&b).to_string())
+        .expect("the owner's refused chain is recorded");
+    assert_eq!(fork.bound, id(&m).to_string());
     let line =
         faster_hex::hex_string(&[b.verifying.to_bytes(), b.x25519_public.to_bytes()].concat());
     assert_eq!(
-        conflicts[0].accept_command(),
+        fork.accept_command(),
         Some(format!(
-            "blut p2p peers rotate {} {line} --fingerprint {}",
-            id(&a),
-            id(&b).fingerprint()
+            "blut p2p peers rotate {} {line} --fingerprint {FINGERPRINT_PLACEHOLDER}",
+            id(&m),
         ))
     );
+}
+
+/// Finding (review of K1): an offer was gated on whether one of the chain's
+/// old keys was known here, which the presenter writes itself. A registered
+/// member P put the bound key A, or its own key, in the old-key slot of a
+/// chain with garbage signatures, or made a key X connect once (so the
+/// handshake registered it) and presented a valid X→P: each was offered
+/// node-desk, bound to A. None is a hand-over A signed, so each is
+/// informational, and A keeps the node.
+#[tokio::test]
+async fn a_member_cannot_get_an_offer_for_a_node_its_key_never_signed() {
+    let (a, p, x) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let seed = Seed::knowing(&[&a, &p]).await;
+    let x_node = seed.connect(&x, Vec::new()).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while seed.trust(&x).await != Some(TrustLevel::Anonymous) {
+        assert!(
+            Instant::now() < deadline,
+            "X's handshake did not register it"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(x_node);
+    // Garbage signatures, whatever keys the statement names.
+    let garbage = |old: &KeyPair, new: &KeyPair| {
+        let mut forged = rotate(&x, new, 1);
+        forged.old_key = old.verifying.to_bytes();
+        forged.old_signature = [7; 64];
+        forged.new_signature = [7; 64];
+        forged
+    };
+    for (chain, why) in [
+        (garbage(&a, &p), "not signed by the old key"),
+        (garbage(&p, &x), "not signed by the old key"),
+        (rotate(&x, &p, 1), "bound here to"),
+    ] {
+        let err = seed
+            .connect(&p, vec![chain])
+            .await
+            .present()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(why), "{err}");
+        assert_eq!(seed.holder(), Some(id(&a).to_string()));
+        let refused = seed
+            .conflicts()
+            .into_iter()
+            .find(|c| c.claimed == id(&p).to_string())
+            .expect("the member's refusal is recorded");
+        assert_eq!(refused.bound, id(&a).to_string());
+        assert!(refused.reason.contains(why), "{refused:?}");
+        assert_eq!(refused.pubkey, None, "{why}: {refused:?}");
+        assert_eq!(refused.accept_command(), None, "{why}: {refused:?}");
+    }
+    assert_eq!(seed.trust(&a).await, Some(TrustLevel::Registered));
+}
+
+/// Finding: whether a refusal named a key known here was taken from the
+/// error (anything but `UnknownKeys`), so a member that broke its own chain
+/// (a flipped signature bit, a generation of 0) was offered the node
+/// though its chain named no key known here. Asked of the chain itself, it
+/// is informational, as for a valid chain from unknown keys.
+#[tokio::test]
+async fn a_members_broken_chain_naming_no_known_key_is_informational() {
+    let (a, p, x) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    // P is a registered member; X is known nowhere here.
+    let seed = Seed::knowing(&[&a, &p]).await;
+    let mut flipped = rotate(&x, &p, 1);
+    flipped.old_signature[0] ^= 1;
+    let zero = rotate(&x, &p, 0);
+    for (chain, why) in [
+        (flipped, "not signed by the old key"),
+        (zero, "generation is 0"),
+    ] {
+        let err = seed
+            .connect(&p, vec![chain])
+            .await
+            .present()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(why), "{err}");
+        assert_eq!(seed.holder(), Some(id(&a).to_string()));
+        let conflicts = seed.conflicts();
+        let refused = conflicts
+            .iter()
+            .find(|c| c.claimed == id(&p).to_string())
+            .expect("the member's refusal is recorded");
+        assert!(refused.reason.contains(why), "{refused:?}");
+        assert_eq!(refused.accept_command(), None, "{why}: {refused:?}");
+        assert_eq!(refused.pubkey, None, "{why}: {refused:?}");
+        assert!(
+            refused.how_to_accept().starts_with("informational"),
+            "{}",
+            refused.how_to_accept()
+        );
+    }
 }
 
 /// After A→B→C, B's holder replaying A→B is refused: B is retired and is

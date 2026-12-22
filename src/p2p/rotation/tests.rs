@@ -358,7 +358,7 @@ fn accepting_by_hand_retires_the_old_key_as_generation_zero() {
         &mut reg,
         &id(&a),
         info(&b, TrustLevel::Anonymous),
-        &id(&b).fingerprint(),
+        &b.fingerprint(),
         Some(&bindings),
         now(),
     )
@@ -386,7 +386,7 @@ fn accepting_by_hand_retires_the_old_key_as_generation_zero() {
             &mut reg,
             &id(&a),
             info(&b, TrustLevel::Anonymous),
-            &id(&b).fingerprint(),
+            &b.fingerprint(),
             None,
             now()
         )
@@ -412,8 +412,10 @@ fn accepting_by_hand_needs_the_new_keys_whole_fingerprint() {
     for wrong in [
         String::new(),
         id(&b).short(),
-        id(&other).fingerprint(),
-        id(&b).fingerprint()[..63].to_string(),
+        // The whole peer id hashes the Ed25519 key alone: not the fingerprint.
+        faster_hex::hex_string(&id(&b).0),
+        other.fingerprint(),
+        b.fingerprint()[..63].to_string(),
     ] {
         let err = accept_by_hand(
             &mut reg,
@@ -427,7 +429,7 @@ fn accepting_by_hand_needs_the_new_keys_whole_fingerprint() {
         .to_string();
         assert!(err.contains("--fingerprint does not match"), "{err}");
         assert!(
-            !err.contains(&id(&b).fingerprint()),
+            !err.contains(&b.fingerprint()),
             "the refusal must not hand out the fingerprint to copy: {err}"
         );
         assert_eq!(serde_json::to_string(&reg).unwrap(), before);
@@ -437,13 +439,336 @@ fn accepting_by_hand_needs_the_new_keys_whole_fingerprint() {
         &mut reg,
         &id(&a),
         info(&b, TrustLevel::Anonymous),
-        &id(&b).fingerprint().to_uppercase(),
+        &b.fingerprint().to_uppercase(),
         Some(&bindings),
         now(),
     )
     .unwrap();
     assert_eq!(accepted.current, id(&b));
     assert_eq!(bindings.holder("node-desk"), Some(id(&b).to_string()));
+}
+
+/// A key's fingerprint is blake3 over the domain tag, the Ed25519 key and
+/// the X25519 key, pinned against a value computed apart from this crate:
+/// two keys that share an Ed25519 half and differ in the X25519 half have
+/// different fingerprints, and it is never the peer id.
+#[test]
+fn a_key_fingerprint_covers_both_halves_of_the_pubkey_line() {
+    let ed: [u8; 32] = std::array::from_fn(|i| i as u8);
+    let x: [u8; 32] = std::array::from_fn(|i| 32 + i as u8);
+    // python3: blake3.blake3(b"blut-key-fingerprint-v1\n" + bytes(range(64))).hexdigest()
+    assert_eq!(
+        key_fingerprint(&ed, &x),
+        "ca5b19539ca46e0b4a88b62d41b397531c44756612780757f229bdba04595f60"
+    );
+    assert_ne!(key_fingerprint(&ed, &x), key_fingerprint(&ed, &[0; 32]));
+    let (b, mallory) = (KeyPair::generate(), KeyPair::generate());
+    let mixed = PeerInfo::new(
+        b.verifying,
+        mallory.x25519_public,
+        TrustLevel::Anonymous,
+        PeerCapabilities::default(),
+    );
+    assert_eq!(mixed.id, id(&b));
+    assert_ne!(mixed.fingerprint(), b.fingerprint());
+    assert_ne!(b.fingerprint(), faster_hex::hex_string(&id(&b).0));
+    // The three ways to the same key agree.
+    let a = KeyPair::generate();
+    let statement = KeyRotation::create(&a, &b, "node-desk", 1, now());
+    assert_eq!(
+        info(&b, TrustLevel::Anonymous).fingerprint(),
+        b.fingerprint()
+    );
+    assert_eq!(statement.new_fingerprint(), b.fingerprint());
+}
+
+/// Finding: the fingerprint was the peer id, a hash of the Ed25519 key
+/// alone, so a line pairing the new Ed25519 key with another X25519 key
+/// passed under the fingerprint read on the machine, and inputs were sealed
+/// to a key nobody confirmed. The fingerprint now covers the X25519 key: the
+/// line is refused, and nothing changes.
+#[test]
+fn the_fingerprint_read_on_the_machine_pins_its_x25519_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, mallory) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&a, TrustLevel::Trusted));
+    let bindings = MemBindings::with("node-desk", &id(&a));
+    let before = serde_json::to_string(&reg).unwrap();
+    // B's Ed25519 key with Mallory's X25519 key, under the fingerprint
+    // `blut p2p keys show` prints on B.
+    let mixed = PeerInfo::new(
+        b.verifying,
+        mallory.x25519_public,
+        TrustLevel::Anonymous,
+        PeerCapabilities::default(),
+    );
+    let refused = accept_by_hand(
+        &mut reg,
+        &id(&a),
+        mixed,
+        &b.fingerprint(),
+        Some(&bindings),
+        now(),
+    );
+    assert!(
+        refused.is_err(),
+        "accepted with Mallory's X25519 key: {:?}",
+        reg.get(&id(&b))
+            .map(|p| faster_hex::hex_string(p.x25519_pub.as_bytes()))
+    );
+    let err = refused.unwrap_err().to_string();
+    assert!(err.contains("--fingerprint does not match"), "{err}");
+    assert_eq!(serde_json::to_string(&reg).unwrap(), before);
+    assert_eq!(bindings.holder("node-desk"), Some(id(&a).to_string()));
+    // B's own line: accepted, inputs sealed to B's X25519 key.
+    accept_by_hand(
+        &mut reg,
+        &id(&a),
+        info(&b, TrustLevel::Anonymous),
+        &b.fingerprint(),
+        Some(&bindings),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(
+        reg.get(&id(&b)).unwrap().x25519_pub.as_bytes(),
+        b.x25519_public.as_bytes()
+    );
+}
+
+/// Finding: when the new key was already registered, `accept_by_hand` kept
+/// the registry's X25519 key silently and dropped the confirmed line's, so
+/// a registry entry with another X25519 key survived the owner's
+/// confirmation. A registered new key whose X25519 key differs from the
+/// line's is refused, either way round, and nothing changes; when they
+/// agree it is accepted.
+#[test]
+fn a_registered_new_key_with_another_x25519_key_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, mallory) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let mixed = PeerInfo::new(
+        b.verifying,
+        mallory.x25519_public,
+        TrustLevel::Anonymous,
+        PeerCapabilities::default(),
+    );
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&a, TrustLevel::Trusted));
+    let bindings = MemBindings::with("node-desk", &id(&a));
+    // B registered here with Mallory's X25519 key; the owner gives B's own
+    // line and fingerprint.
+    reg.upsert(mixed.clone());
+    let before = serde_json::to_string(&reg).unwrap();
+    let refused = accept_by_hand(
+        &mut reg,
+        &id(&a),
+        info(&b, TrustLevel::Anonymous),
+        &b.fingerprint(),
+        Some(&bindings),
+        now(),
+    );
+    assert!(
+        refused.is_err(),
+        "accepted, sealing to the registry's X25519 key {:?}",
+        reg.get(&id(&b))
+            .map(|p| faster_hex::hex_string(p.x25519_pub.as_bytes()))
+    );
+    let err = refused.unwrap_err().to_string();
+    assert!(err.contains("another X25519 key"), "{err}");
+    assert_eq!(serde_json::to_string(&reg).unwrap(), before);
+    assert_eq!(bindings.holder("node-desk"), Some(id(&a).to_string()));
+    assert!(reg.retired(&id(&a)).is_none());
+    // The other way round: B registered with its own X25519 key, a line
+    // carrying Mallory's under that line's own fingerprint.
+    reg.remove(&id(&b));
+    reg.upsert(info(&b, TrustLevel::Anonymous));
+    let before = serde_json::to_string(&reg).unwrap();
+    let err = accept_by_hand(
+        &mut reg,
+        &id(&a),
+        mixed.clone(),
+        &mixed.fingerprint(),
+        Some(&bindings),
+        now(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("another X25519 key"), "{err}");
+    assert_eq!(serde_json::to_string(&reg).unwrap(), before);
+    // B's own line and fingerprint, matching the registry: accepted.
+    accept_by_hand(
+        &mut reg,
+        &id(&a),
+        info(&b, TrustLevel::Anonymous),
+        &b.fingerprint(),
+        Some(&bindings),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(
+        reg.get(&id(&b)).unwrap().x25519_pub.as_bytes(),
+        b.x25519_public.as_bytes()
+    );
+    assert_eq!(reg.get(&id(&b)).unwrap().trust, TrustLevel::Trusted);
+}
+
+/// Finding: the offered command carried the new key's fingerprint, so
+/// running it as printed passed the check meant to prove the owner read
+/// the fingerprint on the machine itself. The command as printed is now
+/// refused, and the command, its instructions and the record name the
+/// fingerprint nowhere; only the fingerprint read on the machine accepts
+/// the key.
+#[test]
+fn the_offered_command_as_printed_does_not_accept_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, member) = (KeyPair::generate(), KeyPair::generate());
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&a, TrustLevel::Trusted));
+    reg.upsert(info(&member, TrustLevel::Registered));
+    let bindings = MemBindings::with("node-desk", &id(&a));
+    let conflict = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        id(&a).to_string(),
+        id(&member).to_string(),
+        "statement 1: key a was already rotated here; this one is replayed or a fork",
+        &[KeyRotation::create(&a, &member, "node-desk", 1, now())],
+    );
+    let command = conflict.accept_command().expect("offered");
+    // Run as printed: `blut p2p peers rotate OLD LINE --fingerprint FP`.
+    let words: Vec<&str> = command.split_whitespace().collect();
+    assert_eq!(words[..4], ["blut", "p2p", "peers", "rotate"]);
+    let line = words[5];
+    let (_, printed) = command.split_once("--fingerprint ").expect("--fingerprint");
+    let mut keys = [0u8; 64];
+    faster_hex::hex_decode(line.as_bytes(), &mut keys).unwrap();
+    let new = PeerInfo::new(
+        ed25519_dalek::VerifyingKey::from_bytes(&keys[..32].try_into().unwrap()).unwrap(),
+        x25519_dalek::PublicKey::from(<[u8; 32]>::try_from(&keys[32..]).unwrap()),
+        TrustLevel::Anonymous,
+        PeerCapabilities::default(),
+    );
+    let before = serde_json::to_string(&reg).unwrap();
+    assert!(
+        accept_by_hand(
+            &mut reg,
+            &id(&a),
+            new.clone(),
+            printed,
+            Some(&bindings),
+            now()
+        )
+        .is_err(),
+        "the command as printed accepted the key: {command}"
+    );
+    assert_eq!(serde_json::to_string(&reg).unwrap(), before);
+    assert_eq!(bindings.holder("node-desk"), Some(id(&a).to_string()));
+    for text in [
+        command.clone(),
+        conflict.how_to_accept(),
+        conflict.lines().join("\n"),
+        serde_json::to_string(&conflict).unwrap(),
+    ] {
+        for print in [member.fingerprint(), faster_hex::hex_string(&id(&member).0)] {
+            assert!(
+                !text.contains(&print),
+                "the fingerprint is handed out: {text}"
+            );
+        }
+    }
+    // With the fingerprint read on the machine itself: accepted.
+    let accepted = accept_by_hand(
+        &mut reg,
+        &id(&a),
+        new,
+        &member.fingerprint(),
+        Some(&bindings),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(accepted.current, id(&member));
+    assert_eq!(bindings.holder("node-desk"), Some(id(&member).to_string()));
+}
+
+/// Finding (review of K1): an offer was gated on whether one of the
+/// chain's old keys was known here, which the presenter writes itself: a
+/// registered member's chain with garbage signatures naming the bound key,
+/// or its own key, as the old key, or a valid chain from a key that merely
+/// connected once, was offered a node bound to another key. Only a valid
+/// chain that ends at its presenter and that the bound key, or a key
+/// retired here into it, signed is a hand-over the node's key made.
+#[test]
+fn only_a_hand_over_the_bound_key_signed_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, m, p, x) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&a, TrustLevel::Registered));
+    reg.upsert(info(&p, TrustLevel::Registered));
+    // X connected once: its handshake made it anonymous here.
+    reg.upsert(info(&x, TrustLevel::Anonymous));
+    let (a_shown, p_shown) = (id(&a).to_string(), id(&p).to_string());
+    // A's own hand-over to P: signed by the bound key.
+    let a_to_p = KeyRotation::create(&a, &p, "node-desk", 1, now());
+    assert!(signed_by_bound(
+        &reg,
+        std::slice::from_ref(&a_to_p),
+        &p_shown,
+        &a_shown
+    ));
+    // Garbage signatures, naming A or P itself as the old key: anyone can
+    // write it.
+    for old in [a.verifying.to_bytes(), p.verifying.to_bytes()] {
+        let mut forged = KeyRotation::create(&m, &p, "node-desk", 1, now());
+        forged.old_key = old;
+        assert!(!signed_by_bound(&reg, &[forged], &p_shown, &a_shown));
+    }
+    let mut flipped = a_to_p.clone();
+    flipped.old_signature[0] ^= 1;
+    assert!(!signed_by_bound(&reg, &[flipped], &p_shown, &a_shown));
+    let zero = KeyRotation::create(&a, &p, "node-desk", 0, now());
+    assert!(!signed_by_bound(&reg, &[zero], &p_shown, &a_shown));
+    // Valid, but signed by a key other than the bound one: X, known here
+    // only because it connected.
+    let x_to_p = KeyRotation::create(&x, &p, "node-desk", 1, now());
+    assert!(!signed_by_bound(&reg, &[x_to_p], &p_shown, &a_shown));
+    // A's real statement, replayed by a key it does not end at.
+    let a_to_b = KeyRotation::create(&a, &b, "node-desk", 1, now());
+    assert!(!signed_by_bound(
+        &reg,
+        std::slice::from_ref(&a_to_b),
+        &p_shown,
+        &a_shown
+    ));
+    // No statement at all.
+    assert!(!signed_by_bound(&reg, &[], &p_shown, &a_shown));
+    // A fork: A was rotated here to B, so the node is bound to B; a valid
+    // A→M signed by A (retired into B) is a hand-over by B's lineage.
+    accept(&mut reg, &[a_to_b], &id(&b), None, now()).unwrap();
+    let (b_shown, m_shown) = (id(&b).to_string(), id(&m).to_string());
+    let fork = KeyRotation::create(&a, &m, "node-desk", 1, now());
+    assert!(signed_by_bound(
+        &reg,
+        std::slice::from_ref(&fork),
+        &m_shown,
+        &b_shown
+    ));
+    // ... but not of a node bound to a key A was never retired into.
+    assert!(!signed_by_bound(&reg, &[fork], &m_shown, &p_shown));
 }
 
 /// Finding: links after the key known here were not checked against the
@@ -598,7 +923,7 @@ fn accepting_by_hand_may_replace_a_retirement_record() {
         &mut reg,
         &id(&c),
         info(&b, TrustLevel::Anonymous),
-        &id(&b).fingerprint(),
+        &b.fingerprint(),
         Some(&bindings),
         now(),
     )
@@ -649,9 +974,10 @@ fn check_key_names_what_is_refused() {
 #[test]
 fn conflicts_are_kept_once_per_key_and_cleared() {
     let dir = tempfile::tempdir().unwrap();
+    let reg = registry(dir.path());
     let path = conflicts_path(&dir.path().join("peers.json"));
     assert_eq!(path, dir.path().join(CONFLICTS_FILE));
-    assert!(read_conflicts(&path).unwrap().is_empty());
+    assert!(read_conflicts(&path, &reg).unwrap().is_empty());
     let first = KeyConflict::new("node-desk", "aaaa", "bbbb", "first");
     record_conflict(&path, first.clone()).unwrap();
     record_conflict(
@@ -659,7 +985,7 @@ fn conflicts_are_kept_once_per_key_and_cleared() {
         KeyConflict::new("node-desk", "aaaa", "bbbb", "second"),
     )
     .unwrap();
-    let got = read_conflicts(&path).unwrap();
+    let got = read_conflicts(&path, &reg).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].reason, "second");
     assert_eq!(got[0].first_seen, first.first_seen);
@@ -671,11 +997,11 @@ fn conflicts_are_kept_once_per_key_and_cleared() {
         )
         .unwrap();
     }
-    assert_eq!(read_conflicts(&path).unwrap().len(), MAX_CONFLICTS);
+    assert_eq!(read_conflicts(&path, &reg).unwrap().len(), MAX_CONFLICTS);
     let cleared = clear_conflicts(&path, |c| c.claimed == "cccc").unwrap();
     assert!(cleared > 0);
     assert!(
-        read_conflicts(&path)
+        read_conflicts(&path, &reg)
             .unwrap()
             .iter()
             .all(|c| c.claimed != "cccc")
@@ -795,41 +1121,84 @@ fn a_node_identity_that_is_not_a_node_name_is_refused_at_verify() {
 }
 
 /// A refusal is offered with the command that accepts it only for a key
-/// the registry holds at `registered` or more, from a statement that named
-/// a key known here; the line comes from the registry. Anything else is
-/// informational: no line, no fingerprint, no command.
+/// the registry holds at `registered` or more, from a valid statement the
+/// bound key signed; the line comes from the registry, and the fingerprint
+/// is left to read on the machine itself. Anything else is informational:
+/// no line, no command.
 #[test]
 fn only_a_registered_presenter_is_offered_a_command() {
     let dir = tempfile::tempdir().unwrap();
-    let (member, stranger) = (KeyPair::generate(), KeyPair::generate());
+    let (a, member, stranger, unregistered, x) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
     let mut reg = registry(dir.path());
     reg.upsert(info(&member, TrustLevel::Registered));
     reg.upsert(info(&stranger, TrustLevel::Anonymous));
     let shown = |kp: &KeyPair| id(kp).to_string();
-    let offered = KeyConflict::assess(&reg, "node-desk", "aaaa", shown(&member), "forged", true);
+    let bound = shown(&a);
+    let from_a = |kp: &KeyPair| vec![KeyRotation::create(&a, kp, "node-desk", 1, now())];
+    let offered = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        &bound,
+        shown(&member),
+        "a fork",
+        &from_a(&member),
+    );
     let line = info(&member, TrustLevel::Registered).pubkey_line();
     assert_eq!(offered.pubkey.as_deref(), Some(line.as_str()));
-    assert_eq!(offered.fingerprint(), Some(id(&member).fingerprint()));
+    assert!(offered.offered());
     assert_eq!(
         offered.accept_command(),
         Some(format!(
-            "blut p2p peers rotate aaaa {line} --fingerprint {}",
-            id(&member).fingerprint()
+            "blut p2p peers rotate {bound} {line} --fingerprint <fingerprint read on that machine>"
         ))
     );
     assert!(
         offered
             .how_to_accept()
-            .contains("confirm on the machine itself")
+            .contains("run `blut p2p keys show` on that machine itself"),
+        "{}",
+        offered.how_to_accept()
     );
-    // No key known here (`UnknownKeys`): never offered, even for a member.
-    let unknown = KeyConflict::assess(&reg, "node-desk", "aaaa", shown(&member), "unknown", false);
+    // A line that is not the claimed key's is not offered.
+    let mut mismatched = offered.clone();
+    mismatched.pubkey = Some(info(&stranger, TrustLevel::Registered).pubkey_line());
+    assert!(!mismatched.offered() && mismatched.accept_command().is_none());
+    // Not signed by the bound key (`signed_by_bound` false): never offered,
+    // even for a member; nor is a key that brought no statement.
+    let unsigned = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        &bound,
+        shown(&member),
+        "held by another",
+        &[KeyRotation::create(&x, &member, "node-desk", 1, now())],
+    );
+    let no_statement = KeyConflict::assess(&reg, "node-desk", &bound, shown(&member), "x", &[]);
     // Anonymous, and a key the registry does not hold at all.
-    let anonymous = KeyConflict::assess(&reg, "node-desk", "aaaa", shown(&stranger), "x", true);
-    let absent = KeyConflict::assess(&reg, "node-desk", "aaaa", "0123456789abcdef", "x", true);
-    for c in [unknown, anonymous, absent] {
+    let anonymous = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        &bound,
+        shown(&stranger),
+        "x",
+        &from_a(&stranger),
+    );
+    let absent = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        &bound,
+        shown(&unregistered),
+        "x",
+        &from_a(&unregistered),
+    );
+    for c in [unsigned, no_statement, anonymous, absent] {
         assert_eq!(c.pubkey, None);
-        assert_eq!(c.fingerprint(), None);
         assert_eq!(c.accept_command(), None);
         assert!(!c.offered());
         assert!(
@@ -840,6 +1209,145 @@ fn only_a_registered_presenter_is_offered_a_command() {
     }
 }
 
+/// Review of K2: a recorded offer was shown as stored, so lowering or
+/// removing its key (`blut p2p peers trust`, `peers remove`) left the
+/// command that hands it the node in `cluster status` and `doctor` until
+/// the key presented again, or forever. Read back, a record is offered only
+/// while the registry holds its key at `registered` or more with the line
+/// recorded; reading changes nothing on disk.
+#[test]
+fn a_recorded_offer_is_checked_against_the_registry_when_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = conflicts_path(&dir.path().join("peers.json"));
+    let (a, member, other) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&member, TrustLevel::Registered));
+    let offered = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        id(&a).to_string(),
+        id(&member).to_string(),
+        "a fork",
+        &[KeyRotation::create(&a, &member, "node-desk", 1, now())],
+    );
+    assert!(offered.offered());
+    record_conflict(&path, offered).unwrap();
+    let read = |reg: &PeerRegistry| {
+        let mut got = read_conflicts(&path, reg).unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        got.remove(0)
+    };
+    assert!(read(&reg).offered());
+    // Lowered below `registered`: informational, no line, no command.
+    assert!(reg.set_trust(&id(&member), TrustLevel::Anonymous));
+    let lowered = read(&reg);
+    assert_eq!(lowered.pubkey, None, "{lowered:?}");
+    assert_eq!(lowered.accept_command(), None);
+    assert!(lowered.how_to_accept().starts_with("informational"));
+    // Raised again, with the line recorded: offered again.
+    assert!(reg.set_trust(&id(&member), TrustLevel::Trusted));
+    assert!(read(&reg).offered());
+    // The same Ed25519 key registered with another X25519 key.
+    let mut rekeyed = registry(&dir.path().join("rekeyed"));
+    rekeyed.upsert(PeerInfo::new(
+        member.verifying,
+        other.x25519_public,
+        TrustLevel::Trusted,
+        PeerCapabilities::default(),
+    ));
+    assert!(!read(&rekeyed).offered());
+    // Removed.
+    assert!(reg.remove(&id(&member)));
+    assert!(!read(&reg).offered());
+    // Reading wrote nothing: the record on disk keeps what was assessed.
+    assert!(read_recorded(&path).unwrap()[0].pubkey.is_some());
+}
+
+/// Review of the advert path: the owner's new key, refused with a chain
+/// the node's key signed, is recorded offered; its own advert for the node
+/// (no statement, so informational) re-recorded the same node and key and
+/// replaced the record, line included, so `cluster status` listed the
+/// offer informational in the run that saw the advert, and `doctor` until
+/// the key presented its chain again. An informational sighting keeps an
+/// offer for the same bound key, with its reason, and marks it seen; one
+/// for another bound key replaces it.
+#[test]
+fn an_informational_sighting_keeps_a_recorded_offer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = conflicts_path(&dir.path().join("peers.json"));
+    let (a, member, other) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&member, TrustLevel::Registered));
+    let offered = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        id(&a).to_string(),
+        id(&member).to_string(),
+        "a fork",
+        &[KeyRotation::create(&a, &member, "node-desk", 1, now())],
+    );
+    assert!(offered.offered());
+    record_conflict(&path, offered.clone()).unwrap();
+    let mut advert = KeyConflict::new(
+        "node-desk",
+        id(&a).to_string(),
+        id(&member).to_string(),
+        "it advertises the node with no rotation statement",
+    );
+    advert.last_seen = offered.last_seen + jiff::SignedDuration::from_secs(60);
+    record_conflict(&path, advert.clone()).unwrap();
+    let got = read_conflicts(&path, &reg).unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].offered(), "{got:?}");
+    assert_eq!(got[0].reason, "a fork");
+    assert_eq!(got[0].pubkey, offered.pubkey);
+    assert_eq!(got[0].first_seen, offered.first_seen);
+    assert_eq!(got[0].last_seen, advert.last_seen);
+    // Kept offered, it still outlasts a flood of informational records.
+    for i in 0..(2 * MAX_CONFLICTS) {
+        record_conflict(
+            &path,
+            KeyConflict::new("node-desk", "aaaa", format!("{i:016x}"), "x"),
+        )
+        .unwrap();
+    }
+    record_conflict(&path, advert).unwrap();
+    let got = read_conflicts(&path, &reg).unwrap();
+    assert!(
+        got.iter()
+            .any(|c| c.claimed == id(&member).to_string() && c.offered()),
+        "{got:?}"
+    );
+    // The node bound here to another key since: the new sighting replaces
+    // the record.
+    record_conflict(
+        &path,
+        KeyConflict::new(
+            "node-desk",
+            id(&other).to_string(),
+            id(&member).to_string(),
+            "rebound",
+        ),
+    )
+    .unwrap();
+    let got = read_conflicts(&path, &reg).unwrap();
+    let rec = got
+        .iter()
+        .find(|c| c.claimed == id(&member).to_string())
+        .expect("the record is kept");
+    assert_eq!(rec.bound, id(&other).to_string());
+    assert_eq!(rec.reason, "rebound");
+    assert_eq!(rec.pubkey, None, "{rec:?}");
+}
+
 /// One record per node and presenter however often it presents; the store
 /// holds at most `MAX_CONFLICTS`, and a flood of informational records
 /// from strangers cycling keys does not push out an offered one; a node
@@ -848,26 +1356,31 @@ fn only_a_registered_presenter_is_offered_a_command() {
 fn conflicts_are_deduplicated_and_bounded() {
     let dir = tempfile::tempdir().unwrap();
     let path = conflicts_path(&dir.path().join("peers.json"));
-    let member = KeyPair::generate();
+    let (a, member) = (KeyPair::generate(), KeyPair::generate());
     let mut reg = registry(dir.path());
     reg.upsert(info(&member, TrustLevel::Registered));
     let offered = KeyConflict::assess(
         &reg,
         "node-desk",
-        "aaaa",
+        id(&a).to_string(),
         id(&member).to_string(),
-        "forged",
-        true,
+        "a fork",
+        &[KeyRotation::create(&a, &member, "node-desk", 1, now())],
     );
     assert!(offered.offered());
     record_conflict(&path, offered.clone()).unwrap();
     for i in 0..10 {
-        let mut again = KeyConflict::new("node-desk", "aaaa", id(&member).to_string(), "again");
+        let mut again = KeyConflict::new(
+            "node-desk",
+            id(&a).to_string(),
+            id(&member).to_string(),
+            "again",
+        );
         again.reason = format!("seen {i}");
         again.pubkey = offered.pubkey.clone();
         record_conflict(&path, again).unwrap();
     }
-    let got = read_conflicts(&path).unwrap();
+    let got = read_conflicts(&path, &reg).unwrap();
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].reason, "seen 9");
     assert_eq!(got[0].first_seen, offered.first_seen);
@@ -884,7 +1397,7 @@ fn conflicts_are_deduplicated_and_bounded() {
         )
         .unwrap();
     }
-    let got = read_conflicts(&path).unwrap();
+    let got = read_conflicts(&path, &reg).unwrap();
     assert_eq!(got.len(), MAX_CONFLICTS);
     assert!(
         got.iter()
@@ -903,7 +1416,7 @@ fn conflicts_are_deduplicated_and_bounded() {
         KeyConflict::new("node-long", "aaaa", "bbbb", "r".repeat(10 * MAX_REASON)),
     )
     .unwrap();
-    let long = read_conflicts(&path)
+    let long = read_conflicts(&path, &reg)
         .unwrap()
         .into_iter()
         .find(|c| c.node == "node-long")

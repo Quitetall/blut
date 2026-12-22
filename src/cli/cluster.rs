@@ -438,13 +438,14 @@ struct StatusView<'a> {
     key_conflicts: Vec<KeyConflictView<'a>>,
 }
 
-/// A refused key, and when it is offered, its whole fingerprint and the
-/// command that accepts it (`null` for an informational one).
+/// A refused key, and when it is offered, the command that accepts it, with
+/// the fingerprint left as `rotation::FINGERPRINT_PLACEHOLDER` (`null` for
+/// an informational one). The fingerprint itself is never given: the owner
+/// reads it on the machine itself.
 #[derive(Serialize)]
 struct KeyConflictView<'a> {
     #[serde(flatten)]
     conflict: &'a crate::p2p::rotation::KeyConflict,
-    fingerprint: Option<String>,
     accept: Option<String>,
 }
 
@@ -452,7 +453,6 @@ impl<'a> KeyConflictView<'a> {
     fn of(conflict: &'a crate::p2p::rotation::KeyConflict) -> Self {
         Self {
             conflict,
-            fingerprint: conflict.fingerprint(),
             accept: conflict.accept_command(),
         }
     }
@@ -460,58 +460,71 @@ impl<'a> KeyConflictView<'a> {
 
 /// The new keys this machine refuses for a node it knows (PARTICIPATION.md
 /// P11): those the adverts in `rows` show now, recorded beside the peer
-/// registry so `blut doctor` shows them too, and those recorded before.
+/// registry so `blut doctor` shows them too, and those recorded before,
+/// each as the registry stands now (`rotation::read_conflicts`: an offer
+/// whose key was since lowered or removed is informational). None, with a
+/// warning, when the registry cannot be read, as `blut doctor`.
 fn key_conflicts(rows: &[StatusRow]) -> Vec<crate::p2p::rotation::KeyConflict> {
-    use crate::p2p::rotation::{self, KeyCheck, KeyConflict};
     let Ok(reg_path) = super::p2p_cli::default_registry_path() else {
         return Vec::new();
     };
-    let path = rotation::conflicts_path(&reg_path);
-    if let Ok(registry) = crate::p2p::registry::PeerRegistry::load(&reg_path) {
-        let bindings = history::read_node_bindings().unwrap_or_default();
-        for row in rows {
-            // An advert's node identity is peer text: only a node name is
-            // checked against the bindings (`p2p::peer_text`).
-            let Some(advert) = row
-                .advert
-                .as_ref()
-                .filter(|a| !a.withheld && crate::p2p::peer_text::valid_node_name(&a.node))
-            else {
-                continue;
+    key_conflicts_at(rows, &reg_path, || {
+        history::read_node_bindings().unwrap_or_default()
+    })
+}
+
+/// [`key_conflicts`] against the peer registry at `reg_path` and the node
+/// bindings `bindings` reads.
+fn key_conflicts_at(
+    rows: &[StatusRow],
+    reg_path: &std::path::Path,
+    bindings: impl FnOnce() -> std::collections::BTreeMap<String, String>,
+) -> Vec<crate::p2p::rotation::KeyConflict> {
+    use crate::p2p::rotation::{self, KeyCheck, KeyConflict};
+    let path = rotation::conflicts_path(reg_path);
+    let registry = match crate::p2p::registry::PeerRegistry::load(reg_path) {
+        Ok(registry) => registry,
+        Err(e) => {
+            eprintln!("warning: refused keys are not listed: {e}");
+            return Vec::new();
+        }
+    };
+    let bindings = bindings();
+    for row in rows {
+        // An advert's node identity is peer text: only a node name is
+        // checked against the bindings (`p2p::peer_text`).
+        let Some(advert) = row
+            .advert
+            .as_ref()
+            .filter(|a| !a.withheld && crate::p2p::peer_text::valid_node_name(&a.node))
+        else {
+            continue;
+        };
+        let (bound, reason) =
+            match rotation::check_key(&registry, &bindings, &advert.node, &advert.peer_id) {
+                KeyCheck::Conflict { bound } => (
+                    bound,
+                    "it advertises the node with no rotation statement signed by the key \
+                     the node is bound to"
+                        .to_string(),
+                ),
+                KeyCheck::Retired { successor, seq } => (
+                    bindings
+                        .get(&advert.node)
+                        .cloned()
+                        .unwrap_or_else(|| successor.to_string()),
+                    format!("a key retired here by rotation {seq} to {successor}"),
+                ),
+                _ => continue,
             };
-            let (bound, reason) =
-                match rotation::check_key(&registry, &bindings, &advert.node, &advert.peer_id) {
-                    KeyCheck::Conflict { bound } => (
-                        bound,
-                        "it advertises the node with no rotation statement signed by the key \
-                         the node is bound to"
-                            .to_string(),
-                    ),
-                    KeyCheck::Retired { successor, seq } => (
-                        bindings
-                            .get(&advert.node)
-                            .cloned()
-                            .unwrap_or_else(|| successor.to_string()),
-                        format!("a key retired here by rotation {seq} to {successor}"),
-                    ),
-                    _ => continue,
-                };
-            // Offered only for a key the registry holds at `registered` or
-            // more, with the line from the registry, never the advert's.
-            let conflict = KeyConflict::assess(
-                &registry,
-                &advert.node,
-                bound,
-                &advert.peer_id,
-                reason,
-                true,
-            );
-            if let Err(e) = rotation::record_conflict(&path, conflict) {
-                eprintln!("warning: {e}");
-            }
+        // An advert carries no statement the node's key signed: the
+        // refusal is informational, whatever the key's trust (P11).
+        let conflict = KeyConflict::new(&advert.node, bound, &advert.peer_id, reason);
+        if let Err(e) = rotation::record_conflict(&path, conflict) {
+            eprintln!("warning: {e}");
         }
     }
-    rotation::read_conflicts(&path).unwrap_or_else(|e| {
+    rotation::read_conflicts(&path, &registry).unwrap_or_else(|e| {
         eprintln!("warning: {e}");
         Vec::new()
     })
@@ -663,9 +676,10 @@ fn short(peer_id: &str) -> String {
 mod tests {
     use super::*;
 
-    /// An offered refusal prints its whole fingerprint, the instruction to
-    /// confirm it on the machine itself, and the command; an informational
-    /// one prints no command naming the key; peer text never reaches the
+    /// An offered refusal prints the instruction to read the fingerprint on
+    /// the machine itself and the command with the fingerprint left to fill
+    /// in, never the fingerprint, in text or JSON; an informational one
+    /// prints no command naming the key; peer text never reaches the
     /// terminal raw.
     #[test]
     fn refused_keys_print_how_to_accept_them() {
@@ -677,7 +691,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut registry =
             crate::p2p::registry::PeerRegistry::load(&dir.path().join("peers.json")).unwrap();
-        let (member, stranger) = (KeyPair::generate(), KeyPair::generate());
+        let (owner, member, stranger) = (
+            KeyPair::generate(),
+            KeyPair::generate(),
+            KeyPair::generate(),
+        );
+        let bound = PeerId::from_pubkey(&owner.verifying).to_string();
+        // The owner's key handing node-desk on: the only refusal offered.
+        let from_owner = |kp: &KeyPair| {
+            vec![crate::p2p::rotation::KeyRotation::create(
+                &owner,
+                kp,
+                "node-desk",
+                1,
+                jiff::Timestamp::now(),
+            )]
+        };
         for (kp, trust) in [
             (&member, TrustLevel::Registered),
             (&stranger, TrustLevel::Anonymous),
@@ -696,64 +725,69 @@ mod tests {
         let offered = KeyConflict::assess(
             &registry,
             "node-desk",
-            "0011223344556677",
+            &bound,
             member_info.id.to_string(),
-            "no rotation statement",
-            true,
+            "a fork",
+            &from_owner(&member),
         );
         let text = key_conflicts_text(std::slice::from_ref(&offered));
         assert!(
             text.contains(&format!(
-                "node node-desk: bound here to 0011223344556677, claimed by {}",
+                "node node-desk: bound here to {bound}, claimed by {}",
                 member_info.id
             )),
             "{text}"
         );
-        let fingerprint = member_info.id.fingerprint();
+        let fingerprint = member_info.fingerprint();
         assert!(
-            text.contains(&format!(
-                "confirm on the machine itself that `blut p2p keys show` prints fingerprint \
-                 {fingerprint}"
-            )),
+            text.contains("run `blut p2p keys show` on that machine itself"),
             "{text}"
         );
         assert!(
             text.contains(&format!(
-                "blut p2p peers rotate 0011223344556677 {} --fingerprint {fingerprint}",
+                "blut p2p peers rotate {bound} {} --fingerprint <fingerprint read on that \
+                 machine>",
                 member_info.pubkey_line()
             )),
             "{text}"
         );
         let json = serde_json::to_value(KeyConflictView::of(&offered)).unwrap();
         assert_eq!(json["node"], "node-desk");
-        assert_eq!(json["fingerprint"], fingerprint.as_str());
+        assert!(json.get("fingerprint").is_none(), "{json}");
         assert_eq!(json["accept"], offered.accept_command().unwrap().as_str());
+        // Neither the text nor the JSON hands out the fingerprint (either
+        // kind) to copy into the command.
+        for shown in [text.clone(), json.to_string()] {
+            for print in [
+                fingerprint.clone(),
+                faster_hex::hex_string(&member_info.id.0),
+            ] {
+                assert!(!shown.contains(&print), "{shown}");
+            }
+        }
 
         let stranger_id = PeerId::from_pubkey(&stranger.verifying).to_string();
         let informational = KeyConflict::assess(
             &registry,
             "node-desk",
-            "0011223344556677",
+            &bound,
             stranger_id.as_str(),
-            "no rotation statement",
-            true,
+            "a fork",
+            &from_owner(&stranger),
         );
         let text = key_conflicts_text(std::slice::from_ref(&informational));
         assert!(
             text.contains("informational: no command is offered"),
             "{text}"
         );
-        assert!(
-            !text.contains(&PeerId::from_pubkey(&stranger.verifying).fingerprint()),
-            "{text}"
-        );
+        assert!(!text.contains(&stranger.fingerprint()), "{text}");
         assert!(
             !text.contains(&faster_hex::hex_string(&stranger.verifying.to_bytes())),
             "the stranger's key is not offered: {text}"
         );
         let json = serde_json::to_value(KeyConflictView::of(&informational)).unwrap();
         assert!(
-            json["accept"].is_null() && json["fingerprint"].is_null(),
+            json["accept"].is_null() && json.get("fingerprint").is_none(),
             "{json}"
         );
 
@@ -770,6 +804,191 @@ mod tests {
             "{text:?}"
         );
         assert!(!text.contains("\nINFO forged"), "{text:?}");
+    }
+
+    /// A status row for key `peer_id` answering with its own advert for
+    /// `node`.
+    fn advert_row(peer_id: &str, node: &str) -> StatusRow {
+        StatusRow {
+            peer_id: peer_id.to_string(),
+            addr: None,
+            seed: false,
+            local: false,
+            advert: Some(crate::p2p::cluster::NodeAdvert {
+                node: node.into(),
+                peer_id: peer_id.to_string(),
+                ..crate::p2p::cluster::NodeAdvert::default()
+            }),
+            error: None,
+            indirect: false,
+            via: None,
+            age_secs: None,
+        }
+    }
+
+    /// Review of K1: an advert names no statement the node's key signed,
+    /// yet `cluster status` recorded a `registered` key advertising a node
+    /// bound to another key as offered, with the command that hands it the
+    /// node. It is recorded informational, whatever the key's trust.
+    #[test]
+    fn an_advert_for_a_bound_node_is_never_offered() {
+        use crate::p2p::peer::{PeerCapabilities, PeerInfo};
+        use crate::p2p::trust::TrustLevel;
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = dir.path().join("peers.json");
+        let mut registry = crate::p2p::registry::PeerRegistry::load(&reg_path).unwrap();
+        let (owner, member) = (KeyPair::generate(), KeyPair::generate());
+        for kp in [&owner, &member] {
+            registry.upsert(PeerInfo::new(
+                kp.verifying,
+                kp.x25519_public,
+                TrustLevel::Trusted,
+                PeerCapabilities::default(),
+            ));
+        }
+        registry.save().unwrap();
+        let (owner_id, member_id) = (
+            PeerId::from_pubkey(&owner.verifying).to_string(),
+            PeerId::from_pubkey(&member.verifying).to_string(),
+        );
+        let rows = [advert_row(&member_id, "node-desk")];
+        let bindings =
+            || std::collections::BTreeMap::from([("node-desk".to_string(), owner_id.clone())]);
+        let conflicts = key_conflicts_at(&rows, &reg_path, bindings);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].claimed, member_id);
+        assert_eq!(conflicts[0].bound, owner_id);
+        assert_eq!(conflicts[0].pubkey, None, "{conflicts:?}");
+        assert_eq!(conflicts[0].accept_command(), None, "{conflicts:?}");
+        let text = key_conflicts_text(&conflicts);
+        assert!(
+            text.contains("informational: no command is offered"),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&crate::p2p::cluster::pubkey_line(&member)),
+            "no command names the member's key: {text}"
+        );
+    }
+
+    /// Review of K2: `cluster status` printed a recorded offer as stored, so
+    /// after the owner lowered the refused key it still gave the command
+    /// that hands it the node, in text and in `--json` (`accept`, and the
+    /// line as `pubkey`). Read against the registry now, it is
+    /// informational in both.
+    #[test]
+    fn an_offer_whose_key_was_lowered_is_listed_informational() {
+        use crate::p2p::peer::{PeerCapabilities, PeerInfo};
+        use crate::p2p::rotation::{KeyConflict, KeyRotation, conflicts_path, record_conflict};
+        use crate::p2p::trust::TrustLevel;
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = dir.path().join("peers.json");
+        let mut registry = crate::p2p::registry::PeerRegistry::load(&reg_path).unwrap();
+        let (owner, member) = (KeyPair::generate(), KeyPair::generate());
+        let info = PeerInfo::new(
+            member.verifying,
+            member.x25519_public,
+            TrustLevel::Registered,
+            PeerCapabilities::default(),
+        );
+        registry.upsert(info.clone());
+        registry.save().unwrap();
+        let bound = PeerId::from_pubkey(&owner.verifying).to_string();
+        let offered = KeyConflict::assess(
+            &registry,
+            "node-desk",
+            &bound,
+            info.id.to_string(),
+            "a fork",
+            &[KeyRotation::create(
+                &owner,
+                &member,
+                "node-desk",
+                1,
+                jiff::Timestamp::now(),
+            )],
+        );
+        assert!(offered.offered());
+        record_conflict(&conflicts_path(&reg_path), offered).unwrap();
+        let none = std::collections::BTreeMap::new;
+        let listed = key_conflicts_at(&[], &reg_path, none);
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].offered(), "{listed:?}");
+        assert!(registry.set_trust(&info.id, TrustLevel::Anonymous));
+        registry.save().unwrap();
+        let listed = key_conflicts_at(&[], &reg_path, none);
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].offered(), "{listed:?}");
+        let text = key_conflicts_text(&listed);
+        assert!(!text.contains(&info.pubkey_line()), "{text}");
+        assert!(
+            text.contains("informational: no command is offered"),
+            "{text}"
+        );
+        let json = serde_json::to_value(KeyConflictView::of(&listed[0])).unwrap();
+        assert!(json["accept"].is_null(), "{json}");
+        assert!(json.get("pubkey").is_none(), "{json}");
+    }
+
+    /// Review of the advert path: the owner's new key, refused with a chain
+    /// the node's key signed and recorded offered, also advertises the
+    /// node. `cluster status` recorded that advert (informational) over the
+    /// offer just before listing, so while the key was in the cluster the
+    /// offer was never listed, in text or in `accept`. The advert leaves
+    /// the offer as it was.
+    #[test]
+    fn a_members_own_advert_keeps_its_recorded_offer() {
+        use crate::p2p::peer::{PeerCapabilities, PeerInfo};
+        use crate::p2p::rotation::{KeyConflict, KeyRotation, conflicts_path, record_conflict};
+        use crate::p2p::trust::TrustLevel;
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = dir.path().join("peers.json");
+        let mut registry = crate::p2p::registry::PeerRegistry::load(&reg_path).unwrap();
+        let (owner, member) = (KeyPair::generate(), KeyPair::generate());
+        let info = PeerInfo::new(
+            member.verifying,
+            member.x25519_public,
+            TrustLevel::Registered,
+            PeerCapabilities::default(),
+        );
+        registry.upsert(info.clone());
+        registry.save().unwrap();
+        let bound = PeerId::from_pubkey(&owner.verifying).to_string();
+        let member_id = info.id.to_string();
+        let offered = KeyConflict::assess(
+            &registry,
+            "node-desk",
+            &bound,
+            member_id.as_str(),
+            "a fork",
+            &[KeyRotation::create(
+                &owner,
+                &member,
+                "node-desk",
+                1,
+                jiff::Timestamp::now(),
+            )],
+        );
+        assert!(offered.offered());
+        record_conflict(&conflicts_path(&reg_path), offered.clone()).unwrap();
+        let rows = [advert_row(&member_id, "node-desk")];
+        let bindings =
+            || std::collections::BTreeMap::from([("node-desk".to_string(), bound.clone())]);
+        let listed = key_conflicts_at(&rows, &reg_path, bindings);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(listed[0].offered(), "{listed:?}");
+        assert_eq!(
+            listed[0].pubkey.as_deref(),
+            Some(info.pubkey_line().as_str())
+        );
+        assert_eq!(listed[0].reason, "a fork");
+        let text = key_conflicts_text(&listed);
+        assert!(text.contains(&offered.accept_command().unwrap()), "{text}");
+        let json = serde_json::to_value(KeyConflictView::of(&listed[0])).unwrap();
+        assert_eq!(json["accept"], offered.accept_command().unwrap().as_str());
+        // And again on the next run: the record on disk is still the offer.
+        let listed = key_conflicts_at(&rows, &reg_path, bindings);
+        assert!(listed[0].offered(), "{listed:?}");
     }
 
     #[test]

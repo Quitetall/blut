@@ -113,14 +113,16 @@ depend on this crate.
   statement, a squatter's chain, or a new key advertising a known node with
   no statement is refused and recorded (`key_conflicts.json`, one record per
   node and key, at most 64). `blut cluster status` and `blut doctor`
-  (`p2p.rotation`) list each refusal; only for a key this machine's registry
-  holds at `registered` or more, whose statement named a key known here, do
-  they offer the command that accepts it by hand, the new `blut p2p peers
-  rotate <old> <new> --fingerprint <64 hex>`, and say to confirm that
-  fingerprint on the machine itself; every other refusal is informational.
-  `peers rotate` refuses a fingerprint that is not the new key's whole one.
-  `blut p2p keys show`, `generate` and `rotate` print the key's fingerprint
-  (`fingerprint` in `--json`). `p2p::rotation::check_key` (and
+  (`p2p.rotation`) list each refusal; only for a key this machine's
+  registry holds at `registered` or more, whose refused chain the node's
+  own key signed, do they offer the command that accepts it by hand, the
+  new `blut p2p peers rotate <old> <new> --fingerprint <fingerprint read on
+  that machine>`, and
+  say to run `blut p2p keys show` on that machine; every other refusal is
+  informational. `peers rotate` refuses a fingerprint that does not match
+  the new key. `blut p2p keys show`, `generate` and `rotate` print the key's
+  fingerprint (`fingerprint` in `--json`), over both its Ed25519 and X25519
+  keys (`p2p::peer::key_fingerprint`). `p2p::rotation::check_key` (and
   `MeshNode::check_node_key`) is the one check for a node identity seen with
   a key.
 - **`p2p::peer_text`: the one module for text a peer supplies.**
@@ -409,6 +411,47 @@ depend on this crate.
   (serde_json escapes only the controls below U+0020); each is now a JSON
   escape, and the text parses to the same value. A file name from the server
   in a `comfy run` write error is escaped too.
+- **Accepting a rotated p2p key by hand needs a fingerprint read on that
+  machine, pins the key inputs are sealed to, and is offered only for a
+  hand-over the node's own key signed, while its key keeps its trust.**
+  Four holes in the by-hand path of key rotation (PARTICIPATION.md P11),
+  none in a release. (1) `blut cluster status`, `blut doctor` and the
+  `accept` JSON field printed `blut p2p peers rotate` with the new key's
+  fingerprint filled in, so running the command
+  as printed passed the check meant to prove the owner read it on the
+  machine; the command now ends `--fingerprint <fingerprint read on that
+  machine>`, says to run `blut p2p keys show` there, and no output (text or
+  JSON) gives the fingerprint. The `fingerprint` field of a
+  `cluster status --json` key conflict is gone. (2) The fingerprint was the
+  peer id, a hash of the Ed25519 key alone, and `peers rotate` kept a
+  registered new key's X25519 key, or took the given line's, unchecked, so
+  the key dispatched inputs are sealed to was never confirmed. The
+  fingerprint is now blake3 over `blut-key-fingerprint-v1\n`, the Ed25519
+  key and the X25519 key (`p2p::peer::key_fingerprint`,
+  `PeerInfo::fingerprint`; `PeerId::fingerprint` is removed), and
+  `peers rotate` refuses a line whose X25519 key differs from the one
+  registered for the same key. (3) Any `registered` member could be
+  offered a node bound to another key: a refused chain counted as naming a
+  key known here whenever its error was not `UnknownKeys`, and even asked
+  of the chain's old keys that test is one the presenter passes by writing
+  the bound key, or its own, into a statement with garbage signatures, or
+  by having a key connect once and signing a valid chain from it; an
+  advert with no statement at all was offered on trust alone. A refusal is
+  now offered only for a hand-over the node's own key signed
+  (`rotation::signed_by_bound`: the chain verifies, ends at the key that
+  presented it, and one of its statements is signed by the key the node is
+  bound to here or by a key retired here into it), presented by a key held
+  at `registered` or more; a forged, malformed or broken chain, a chain
+  signed only by other keys, and an advert are informational, whatever the
+  key's trust. `rotation::names_known_key` is removed, and
+  `KeyConflict::assess` takes the refused chain in place of a flag. (4) A
+  record was shown as offered as it was stored, so after the owner lowered
+  the refused key (`blut p2p peers trust`) or removed it, `cluster status`
+  and `doctor` still printed the command that hands it the node until it
+  presented again, or forever. `rotation::read_conflicts` now takes the
+  registry and checks each record against it (`KeyConflict::as_now`): it is
+  offered only while the registry holds the key at `registered` or more
+  with the recorded pubkey line.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send
