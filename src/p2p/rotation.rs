@@ -32,11 +32,18 @@
 //! registry, one record per node and key, at most [`MAX_CONFLICTS`]), and
 //! `blut cluster status` and `blut doctor` show it. Only when this machine's
 //! registry holds the refused key at [`OFFER_TRUST`] or more, and its
-//! statement named a key known here, do they print the command that accepts
-//! it by hand ([`KeyConflict::accept_command`], `blut p2p peers rotate
-//! --fingerprint`), with the key's whole fingerprint to confirm on the
-//! machine itself. Any other refusal is informational: a stranger cannot
-//! make this machine suggest handing it a node.
+//! statement named, as an old key, a key this registry holds or retired
+//! ([`names_known_key`], however the statement was refused), do they print
+//! the command that accepts it by hand ([`KeyConflict::accept_command`],
+//! `blut p2p peers rotate --fingerprint`). The command leaves the
+//! fingerprint out: the owner reads it on the machine itself (`blut p2p
+//! keys show`), so copying the command cannot stand in for that. Any other
+//! refusal is informational: a stranger cannot make this machine suggest
+//! handing it a node.
+//!
+//! **The fingerprint** ([`key_fingerprint`]) covers both halves of a key's
+//! `pubkey` line, the Ed25519 key and the X25519 key inputs are sealed to,
+//! so confirming it pins both.
 //!
 //! **Revocation state is never rewritten by a statement.** Every key a chain
 //! passes through, from the key known here on, is either not retired here or
@@ -60,7 +67,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::TrainError;
 use crate::p2p::crypto::{KeyPair, verify};
-use crate::p2p::peer::{PeerId, PeerInfo};
+use crate::p2p::peer::{PeerId, PeerInfo, key_fingerprint};
 use crate::p2p::peer_text::{self, escape};
 use crate::p2p::registry::{PeerRegistry, RetiredKey};
 use crate::p2p::trust::TrustLevel;
@@ -81,6 +88,10 @@ const MAX_REASON: usize = 512;
 /// The least trust this machine's registry must hold a refused key at for
 /// its refusal to be offered with the command that accepts it by hand.
 pub const OFFER_TRUST: TrustLevel = TrustLevel::Registered;
+/// What an offered command ([`KeyConflict::accept_command`]) gives for
+/// `--fingerprint`: the fingerprint is read on the machine itself, never
+/// printed here. Pasted unchanged, a shell refuses it (`<` and `>`).
+pub const FINGERPRINT_PLACEHOLDER: &str = "<fingerprint read on that machine>";
 /// What the old key signs: this tag, then [`KeyRotation::body`].
 const OLD_KEY_DOMAIN: &[u8] = b"blut-key-rotation-v1/old-key\n";
 /// What the new key countersigns: this tag, then [`KeyRotation::body`].
@@ -168,6 +179,12 @@ impl KeyRotation {
     /// `blut p2p keys show` prints it.
     pub fn new_pubkey_line(&self) -> String {
         faster_hex::hex_string(&[self.new_key, self.new_x25519].concat())
+    }
+
+    /// The new key's fingerprint over both halves of its `pubkey` line
+    /// ([`key_fingerprint`]), as `blut p2p keys show` prints it.
+    pub fn new_fingerprint(&self) -> String {
+        key_fingerprint(&self.new_key, &self.new_x25519)
     }
 
     /// Check this one statement: a node identity that is a node name
@@ -688,10 +705,14 @@ pub fn move_bindings(
 /// retired is accepted again.
 ///
 /// `fingerprint` must be the new key's whole fingerprint
-/// ([`PeerId::fingerprint`], 64 hex), which the owner reads on the machine
-/// itself (`blut p2p keys show`): a key copied from a peer's message alone
-/// is not accepted. This is the one path that may replace a retirement
-/// record (`PeerRegistry::retire_by_hand`).
+/// ([`PeerInfo::fingerprint`], 64 hex over both its Ed25519 and its X25519
+/// key), which the owner reads on the machine itself (`blut p2p keys
+/// show`): a key copied from a peer's message alone is not accepted. When
+/// the registry already holds the new key, its X25519 key must be the one
+/// `new` gives, which the fingerprint confirmed: one that differs is
+/// refused, so the key inputs are sealed to is never one the owner did not
+/// confirm. This is the one path that may replace a retirement record
+/// (`PeerRegistry::retire_by_hand`).
 pub fn accept_by_hand(
     registry: &mut PeerRegistry,
     old: &PeerId,
@@ -700,13 +721,11 @@ pub fn accept_by_hand(
     bindings: Option<&dyn NodeBindings>,
     now: Timestamp,
 ) -> Result<Accepted, TrainError> {
-    if !fingerprint
-        .trim()
-        .eq_ignore_ascii_case(&new.id.fingerprint())
-    {
+    if !fingerprint.trim().eq_ignore_ascii_case(&new.fingerprint()) {
         return Err(TrainError::other(format!(
-            "--fingerprint does not match the new key {}: give its whole fingerprint (64 hex) as \
-             `blut p2p keys show` prints it on that machine; nothing changed",
+            "--fingerprint does not match the new key {}'s pubkey line: give its whole \
+             fingerprint (64 hex) as `blut p2p keys show` prints it on that machine; nothing \
+             changed",
             new.id
         )));
     }
@@ -716,6 +735,17 @@ pub fn accept_by_hand(
         .ok_or_else(|| TrainError::other(format!("peer {old} is not in the registry")))?;
     if new.id == *old {
         return Err(TrainError::other("the old and new keys are the same"));
+    }
+    if let Some(known) = registry.get(&new.id)
+        && known.x25519_pub.as_bytes() != new.x25519_pub.as_bytes()
+    {
+        return Err(TrainError::other(format!(
+            "the new key {} is registered here with another X25519 key than its pubkey line \
+             gives; nothing changed. If the line is the one `blut p2p keys show` prints on that \
+             machine, remove the registered entry (`blut p2p peers remove {}`) and run this \
+             again",
+            new.id, new.id
+        )));
     }
     let old_shown = old.to_string();
     let node = match bindings {
@@ -850,6 +880,19 @@ pub fn check_key(
 
 // ── refused keys ───────────────────────────────────────────────────────────
 
+/// Whether `chain` names, as the old key of one of its first [`MAX_CHAIN`]
+/// statements, a key `registry` holds or retired. Asked of the chain as
+/// presented, whatever it was refused for: a chain that does not verify
+/// (forged, malformed, broken) names a known key only when one of its old
+/// keys is one, never because it failed for another reason than
+/// [`RotationError::UnknownKeys`].
+pub fn names_known_key(registry: &PeerRegistry, chain: &[KeyRotation]) -> bool {
+    chain.iter().take(MAX_CHAIN).any(|link| {
+        let old = link.old_id();
+        registry.get(&old).is_some() || registry.retired(&old).is_some()
+    })
+}
+
 /// A new key seen claiming a node identity this machine knows under another
 /// key, refused for want of a valid rotation statement.
 ///
@@ -857,9 +900,14 @@ pub fn check_key(
 /// `pubkey` line, and so the command that accepts it by hand
 /// ([`accept_command`](Self::accept_command)), only when this machine's
 /// registry holds that key at [`OFFER_TRUST`] or more and its statement (if
-/// any) named a key known here ([`KeyConflict::assess`]). The line then
-/// comes from the registry, never from the peer. Any other record is
-/// informational: shown, with no command that names the peer's key.
+/// any) named a key known here ([`names_known_key`],
+/// [`KeyConflict::assess`]). The line then comes from the registry, never
+/// from the peer. Any other record is informational: shown, with no command
+/// that names the peer's key.
+///
+/// **No fingerprint.** Neither the command nor anything else a record shows
+/// carries the key's fingerprint: the owner reads it on the machine itself
+/// (`blut p2p keys show`) and types it in, which is the whole check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyConflict {
     /// The node identity.
@@ -901,9 +949,11 @@ impl KeyConflict {
 
     /// The conflict to record for key `claimed` (as `Display` names it)
     /// refused for `node`, held here by `bound`. Offered, with the claimed
-    /// key's `pubkey` line from `registry`, only when `named_known_key` (the
-    /// refusal is not [`RotationError::UnknownKeys`]) and the registry holds
-    /// the claimed key at [`OFFER_TRUST`] or more; informational otherwise.
+    /// key's `pubkey` line from `registry`, only when `named_known_key` (a
+    /// refused statement named a key known here, [`names_known_key`]; or
+    /// there was no statement and the node is bound here) and the registry
+    /// holds the claimed key at [`OFFER_TRUST`] or more; informational
+    /// otherwise.
     pub fn assess(
         registry: &PeerRegistry,
         node: impl Into<String>,
@@ -922,48 +972,52 @@ impl KeyConflict {
         conflict
     }
 
-    /// The refused key's whole fingerprint ([`PeerId::fingerprint`]), when
-    /// the conflict is offered.
-    pub fn fingerprint(&self) -> Option<String> {
+    /// The refused key's `pubkey` line, when the conflict is offered: a whole
+    /// line (128 hex) whose Ed25519 key is the claimed key.
+    fn offered_line(&self) -> Option<&str> {
         let line = self.pubkey.as_deref()?;
-        let mut key = [0u8; 32];
-        faster_hex::hex_decode(line.get(..64)?.as_bytes(), &mut key).ok()?;
-        let id = peer_id_of(&key);
-        (id.to_string() == self.claimed).then(|| id.fingerprint())
+        let mut keys = [0u8; 64];
+        if line.len() != 128 || faster_hex::hex_decode(line.as_bytes(), &mut keys).is_err() {
+            return None;
+        }
+        let ed25519: [u8; 32] = keys[..32].try_into().ok()?;
+        (peer_id_of(&ed25519).to_string() == self.claimed).then_some(line)
     }
 
     /// Whether the refusal is offered for acceptance by hand.
     pub fn offered(&self) -> bool {
-        self.accept_command().is_some()
+        self.offered_line().is_some()
     }
 
     /// The command that accepts the refused key by hand on this machine,
-    /// when the refusal is offered: it names the key's whole fingerprint,
-    /// which the owner confirms on the machine itself first.
+    /// when the refusal is offered. Its `--fingerprint` is
+    /// [`FINGERPRINT_PLACEHOLDER`]: the owner replaces it with the
+    /// fingerprint `blut p2p keys show` prints on that machine.
     pub fn accept_command(&self) -> Option<String> {
-        let fingerprint = self.fingerprint()?;
+        let line = self.offered_line()?;
         Some(format!(
-            "blut p2p peers rotate {} {} --fingerprint {fingerprint}",
+            "blut p2p peers rotate {} {} --fingerprint {FINGERPRINT_PLACEHOLDER}",
             escape(&self.bound),
-            escape(self.pubkey.as_deref()?)
+            escape(line)
         ))
     }
 
-    /// How the owner accepts the key by hand: confirm the fingerprint on the
-    /// machine, then the command, when it is offered; else why not, and how
-    /// to accept a key read on the machine itself. Escaped, one line.
+    /// How the owner accepts the key by hand: read the fingerprint on the
+    /// machine itself, then the command, when it is offered; else why not,
+    /// and how to accept a key read on the machine itself. Escaped, one
+    /// line, and never the fingerprint.
     pub fn how_to_accept(&self) -> String {
-        match (self.fingerprint(), self.accept_command()) {
-            (Some(fingerprint), Some(command)) => format!(
-                "if it is that machine's new key, confirm on the machine itself that `blut p2p \
-                 keys show` prints fingerprint {fingerprint}, then accept it by hand: {command}"
+        match self.accept_command() {
+            Some(command) => format!(
+                "if it is that machine's new key, run `blut p2p keys show` on that machine \
+                 itself and accept it by hand here with the fingerprint it prints: {command}"
             ),
-            _ => format!(
+            None => format!(
                 "informational: no command is offered, because the key that claims it is not \
                  {} here or its statement named no key known here. If it is a machine of yours \
-                 with a new key, read its pubkey line and fingerprint on the machine itself \
-                 (`blut p2p keys show`) and run `blut p2p peers rotate {} <pubkey line> \
-                 --fingerprint <fingerprint>`",
+                 with a new key, run `blut p2p keys show` on that machine itself and give the \
+                 pubkey line and fingerprint it prints: `blut p2p peers rotate {} <pubkey line> \
+                 --fingerprint {FINGERPRINT_PLACEHOLDER}`",
                 OFFER_TRUST.label(),
                 escape(&self.bound)
             ),

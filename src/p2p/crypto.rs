@@ -73,6 +73,13 @@ impl KeyPair {
         out
     }
 
+    /// Its public keys' fingerprint, over both the Ed25519 and the X25519
+    /// key ([`crate::p2p::peer::key_fingerprint`]), as `blut p2p keys show`
+    /// prints it.
+    pub fn fingerprint(&self) -> String {
+        crate::p2p::peer::key_fingerprint(self.verifying.as_bytes(), self.x25519_public.as_bytes())
+    }
+
     /// Sign a message with Ed25519.
     pub fn sign(&self, msg: &[u8]) -> Signature {
         self.signing.sign(msg)

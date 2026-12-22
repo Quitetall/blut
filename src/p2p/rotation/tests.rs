@@ -358,7 +358,7 @@ fn accepting_by_hand_retires_the_old_key_as_generation_zero() {
         &mut reg,
         &id(&a),
         info(&b, TrustLevel::Anonymous),
-        &id(&b).fingerprint(),
+        &b.fingerprint(),
         Some(&bindings),
         now(),
     )
@@ -386,7 +386,7 @@ fn accepting_by_hand_retires_the_old_key_as_generation_zero() {
             &mut reg,
             &id(&a),
             info(&b, TrustLevel::Anonymous),
-            &id(&b).fingerprint(),
+            &b.fingerprint(),
             None,
             now()
         )
@@ -412,8 +412,10 @@ fn accepting_by_hand_needs_the_new_keys_whole_fingerprint() {
     for wrong in [
         String::new(),
         id(&b).short(),
-        id(&other).fingerprint(),
-        id(&b).fingerprint()[..63].to_string(),
+        // The whole peer id hashes the Ed25519 key alone: not the fingerprint.
+        faster_hex::hex_string(&id(&b).0),
+        other.fingerprint(),
+        b.fingerprint()[..63].to_string(),
     ] {
         let err = accept_by_hand(
             &mut reg,
@@ -427,7 +429,7 @@ fn accepting_by_hand_needs_the_new_keys_whole_fingerprint() {
         .to_string();
         assert!(err.contains("--fingerprint does not match"), "{err}");
         assert!(
-            !err.contains(&id(&b).fingerprint()),
+            !err.contains(&b.fingerprint()),
             "the refusal must not hand out the fingerprint to copy: {err}"
         );
         assert_eq!(serde_json::to_string(&reg).unwrap(), before);
@@ -437,13 +439,302 @@ fn accepting_by_hand_needs_the_new_keys_whole_fingerprint() {
         &mut reg,
         &id(&a),
         info(&b, TrustLevel::Anonymous),
-        &id(&b).fingerprint().to_uppercase(),
+        &b.fingerprint().to_uppercase(),
         Some(&bindings),
         now(),
     )
     .unwrap();
     assert_eq!(accepted.current, id(&b));
     assert_eq!(bindings.holder("node-desk"), Some(id(&b).to_string()));
+}
+
+/// A key's fingerprint is blake3 over the domain tag, the Ed25519 key and
+/// the X25519 key, pinned against a value computed apart from this crate:
+/// two keys that share an Ed25519 half and differ in the X25519 half have
+/// different fingerprints, and it is never the peer id.
+#[test]
+fn a_key_fingerprint_covers_both_halves_of_the_pubkey_line() {
+    let ed: [u8; 32] = std::array::from_fn(|i| i as u8);
+    let x: [u8; 32] = std::array::from_fn(|i| 32 + i as u8);
+    // python3: blake3.blake3(b"blut-key-fingerprint-v1\n" + bytes(range(64))).hexdigest()
+    assert_eq!(
+        key_fingerprint(&ed, &x),
+        "ca5b19539ca46e0b4a88b62d41b397531c44756612780757f229bdba04595f60"
+    );
+    assert_ne!(key_fingerprint(&ed, &x), key_fingerprint(&ed, &[0; 32]));
+    let (b, mallory) = (KeyPair::generate(), KeyPair::generate());
+    let mixed = PeerInfo::new(
+        b.verifying,
+        mallory.x25519_public,
+        TrustLevel::Anonymous,
+        PeerCapabilities::default(),
+    );
+    assert_eq!(mixed.id, id(&b));
+    assert_ne!(mixed.fingerprint(), b.fingerprint());
+    assert_ne!(b.fingerprint(), faster_hex::hex_string(&id(&b).0));
+    // The three ways to the same key agree.
+    let a = KeyPair::generate();
+    let statement = KeyRotation::create(&a, &b, "node-desk", 1, now());
+    assert_eq!(
+        info(&b, TrustLevel::Anonymous).fingerprint(),
+        b.fingerprint()
+    );
+    assert_eq!(statement.new_fingerprint(), b.fingerprint());
+}
+
+/// Finding: the fingerprint was the peer id, a hash of the Ed25519 key
+/// alone, so a line pairing the new Ed25519 key with another X25519 key
+/// passed under the fingerprint read on the machine, and inputs were sealed
+/// to a key nobody confirmed. The fingerprint now covers the X25519 key: the
+/// line is refused, and nothing changes.
+#[test]
+fn the_fingerprint_read_on_the_machine_pins_its_x25519_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, mallory) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&a, TrustLevel::Trusted));
+    let bindings = MemBindings::with("node-desk", &id(&a));
+    let before = serde_json::to_string(&reg).unwrap();
+    // B's Ed25519 key with Mallory's X25519 key, under the fingerprint
+    // `blut p2p keys show` prints on B.
+    let mixed = PeerInfo::new(
+        b.verifying,
+        mallory.x25519_public,
+        TrustLevel::Anonymous,
+        PeerCapabilities::default(),
+    );
+    let refused = accept_by_hand(
+        &mut reg,
+        &id(&a),
+        mixed,
+        &b.fingerprint(),
+        Some(&bindings),
+        now(),
+    );
+    assert!(
+        refused.is_err(),
+        "accepted with Mallory's X25519 key: {:?}",
+        reg.get(&id(&b))
+            .map(|p| faster_hex::hex_string(p.x25519_pub.as_bytes()))
+    );
+    let err = refused.unwrap_err().to_string();
+    assert!(err.contains("--fingerprint does not match"), "{err}");
+    assert_eq!(serde_json::to_string(&reg).unwrap(), before);
+    assert_eq!(bindings.holder("node-desk"), Some(id(&a).to_string()));
+    // B's own line: accepted, inputs sealed to B's X25519 key.
+    accept_by_hand(
+        &mut reg,
+        &id(&a),
+        info(&b, TrustLevel::Anonymous),
+        &b.fingerprint(),
+        Some(&bindings),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(
+        reg.get(&id(&b)).unwrap().x25519_pub.as_bytes(),
+        b.x25519_public.as_bytes()
+    );
+}
+
+/// Finding: when the new key was already registered, `accept_by_hand` kept
+/// the registry's X25519 key silently and dropped the confirmed line's, so
+/// a registry entry with another X25519 key survived the owner's
+/// confirmation. A registered new key whose X25519 key differs from the
+/// line's is refused, either way round, and nothing changes; when they
+/// agree it is accepted.
+#[test]
+fn a_registered_new_key_with_another_x25519_key_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, mallory) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let mixed = PeerInfo::new(
+        b.verifying,
+        mallory.x25519_public,
+        TrustLevel::Anonymous,
+        PeerCapabilities::default(),
+    );
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&a, TrustLevel::Trusted));
+    let bindings = MemBindings::with("node-desk", &id(&a));
+    // B registered here with Mallory's X25519 key; the owner gives B's own
+    // line and fingerprint.
+    reg.upsert(mixed.clone());
+    let before = serde_json::to_string(&reg).unwrap();
+    let refused = accept_by_hand(
+        &mut reg,
+        &id(&a),
+        info(&b, TrustLevel::Anonymous),
+        &b.fingerprint(),
+        Some(&bindings),
+        now(),
+    );
+    assert!(
+        refused.is_err(),
+        "accepted, sealing to the registry's X25519 key {:?}",
+        reg.get(&id(&b))
+            .map(|p| faster_hex::hex_string(p.x25519_pub.as_bytes()))
+    );
+    let err = refused.unwrap_err().to_string();
+    assert!(err.contains("another X25519 key"), "{err}");
+    assert_eq!(serde_json::to_string(&reg).unwrap(), before);
+    assert_eq!(bindings.holder("node-desk"), Some(id(&a).to_string()));
+    assert!(reg.retired(&id(&a)).is_none());
+    // The other way round: B registered with its own X25519 key, a line
+    // carrying Mallory's under that line's own fingerprint.
+    reg.remove(&id(&b));
+    reg.upsert(info(&b, TrustLevel::Anonymous));
+    let before = serde_json::to_string(&reg).unwrap();
+    let err = accept_by_hand(
+        &mut reg,
+        &id(&a),
+        mixed.clone(),
+        &mixed.fingerprint(),
+        Some(&bindings),
+        now(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("another X25519 key"), "{err}");
+    assert_eq!(serde_json::to_string(&reg).unwrap(), before);
+    // B's own line and fingerprint, matching the registry: accepted.
+    accept_by_hand(
+        &mut reg,
+        &id(&a),
+        info(&b, TrustLevel::Anonymous),
+        &b.fingerprint(),
+        Some(&bindings),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(
+        reg.get(&id(&b)).unwrap().x25519_pub.as_bytes(),
+        b.x25519_public.as_bytes()
+    );
+    assert_eq!(reg.get(&id(&b)).unwrap().trust, TrustLevel::Trusted);
+}
+
+/// Finding: the offered command carried the new key's fingerprint, so
+/// running it as printed passed the check meant to prove the owner read
+/// the fingerprint on the machine itself. The command as printed is now
+/// refused, and the command, its instructions and the record name the
+/// fingerprint nowhere; only the fingerprint read on the machine accepts
+/// the key.
+#[test]
+fn the_offered_command_as_printed_does_not_accept_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, member) = (KeyPair::generate(), KeyPair::generate());
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&a, TrustLevel::Trusted));
+    reg.upsert(info(&member, TrustLevel::Registered));
+    let bindings = MemBindings::with("node-desk", &id(&a));
+    let conflict = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        id(&a).to_string(),
+        id(&member).to_string(),
+        "statement 1 is not signed by the old key it names (forged)",
+        true,
+    );
+    let command = conflict.accept_command().expect("offered");
+    // Run as printed: `blut p2p peers rotate OLD LINE --fingerprint FP`.
+    let words: Vec<&str> = command.split_whitespace().collect();
+    assert_eq!(words[..4], ["blut", "p2p", "peers", "rotate"]);
+    let line = words[5];
+    let (_, printed) = command.split_once("--fingerprint ").expect("--fingerprint");
+    let mut keys = [0u8; 64];
+    faster_hex::hex_decode(line.as_bytes(), &mut keys).unwrap();
+    let new = PeerInfo::new(
+        ed25519_dalek::VerifyingKey::from_bytes(&keys[..32].try_into().unwrap()).unwrap(),
+        x25519_dalek::PublicKey::from(<[u8; 32]>::try_from(&keys[32..]).unwrap()),
+        TrustLevel::Anonymous,
+        PeerCapabilities::default(),
+    );
+    let before = serde_json::to_string(&reg).unwrap();
+    assert!(
+        accept_by_hand(
+            &mut reg,
+            &id(&a),
+            new.clone(),
+            printed,
+            Some(&bindings),
+            now()
+        )
+        .is_err(),
+        "the command as printed accepted the key: {command}"
+    );
+    assert_eq!(serde_json::to_string(&reg).unwrap(), before);
+    assert_eq!(bindings.holder("node-desk"), Some(id(&a).to_string()));
+    for text in [
+        command.clone(),
+        conflict.how_to_accept(),
+        conflict.lines().join("\n"),
+        serde_json::to_string(&conflict).unwrap(),
+    ] {
+        for print in [member.fingerprint(), faster_hex::hex_string(&id(&member).0)] {
+            assert!(
+                !text.contains(&print),
+                "the fingerprint is handed out: {text}"
+            );
+        }
+    }
+    // With the fingerprint read on the machine itself: accepted.
+    let accepted = accept_by_hand(
+        &mut reg,
+        &id(&a),
+        new,
+        &member.fingerprint(),
+        Some(&bindings),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(accepted.current, id(&member));
+    assert_eq!(bindings.holder("node-desk"), Some(id(&member).to_string()));
+}
+
+/// A chain names a known key when one of its old keys is registered or
+/// retired here, whatever else is wrong with it; its new keys, the
+/// presenter included, do not count.
+#[test]
+fn names_known_key_asks_the_chains_old_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, x, p) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&a, TrustLevel::Registered));
+    reg.upsert(info(&p, TrustLevel::Registered));
+    let mut broken = KeyRotation::create(&x, &p, "node-desk", 1, now());
+    broken.old_signature[0] ^= 1;
+    assert!(!names_known_key(&reg, std::slice::from_ref(&broken)));
+    assert!(!names_known_key(&reg, &[]));
+    let mut forged = broken.clone();
+    forged.old_key = a.verifying.to_bytes();
+    assert!(names_known_key(&reg, &[forged]));
+    // A key retired here is known too.
+    accept(
+        &mut reg,
+        &[KeyRotation::create(&a, &b, "node-desk", 1, now())],
+        &id(&b),
+        None,
+        now(),
+    )
+    .unwrap();
+    assert!(reg.get(&id(&a)).is_none() && reg.retired(&id(&a)).is_some());
+    assert!(names_known_key(
+        &reg,
+        &[KeyRotation::create(&a, &p, "node-desk", 1, now())]
+    ));
 }
 
 /// Finding: links after the key known here were not checked against the
@@ -598,7 +889,7 @@ fn accepting_by_hand_may_replace_a_retirement_record() {
         &mut reg,
         &id(&c),
         info(&b, TrustLevel::Anonymous),
-        &id(&b).fingerprint(),
+        &b.fingerprint(),
         Some(&bindings),
         now(),
     )
@@ -796,8 +1087,9 @@ fn a_node_identity_that_is_not_a_node_name_is_refused_at_verify() {
 
 /// A refusal is offered with the command that accepts it only for a key
 /// the registry holds at `registered` or more, from a statement that named
-/// a key known here; the line comes from the registry. Anything else is
-/// informational: no line, no fingerprint, no command.
+/// a key known here; the line comes from the registry, and the fingerprint
+/// is left to read on the machine itself. Anything else is informational:
+/// no line, no command.
 #[test]
 fn only_a_registered_presenter_is_offered_a_command() {
     let dir = tempfile::tempdir().unwrap();
@@ -809,27 +1101,32 @@ fn only_a_registered_presenter_is_offered_a_command() {
     let offered = KeyConflict::assess(&reg, "node-desk", "aaaa", shown(&member), "forged", true);
     let line = info(&member, TrustLevel::Registered).pubkey_line();
     assert_eq!(offered.pubkey.as_deref(), Some(line.as_str()));
-    assert_eq!(offered.fingerprint(), Some(id(&member).fingerprint()));
+    assert!(offered.offered());
     assert_eq!(
         offered.accept_command(),
         Some(format!(
-            "blut p2p peers rotate aaaa {line} --fingerprint {}",
-            id(&member).fingerprint()
+            "blut p2p peers rotate aaaa {line} --fingerprint <fingerprint read on that machine>"
         ))
     );
     assert!(
         offered
             .how_to_accept()
-            .contains("confirm on the machine itself")
+            .contains("run `blut p2p keys show` on that machine itself"),
+        "{}",
+        offered.how_to_accept()
     );
-    // No key known here (`UnknownKeys`): never offered, even for a member.
+    // A line that is not the claimed key's is not offered.
+    let mut mismatched = offered.clone();
+    mismatched.pubkey = Some(info(&stranger, TrustLevel::Registered).pubkey_line());
+    assert!(!mismatched.offered() && mismatched.accept_command().is_none());
+    // No key known here (`names_known_key` false): never offered, even for a
+    // member.
     let unknown = KeyConflict::assess(&reg, "node-desk", "aaaa", shown(&member), "unknown", false);
     // Anonymous, and a key the registry does not hold at all.
     let anonymous = KeyConflict::assess(&reg, "node-desk", "aaaa", shown(&stranger), "x", true);
     let absent = KeyConflict::assess(&reg, "node-desk", "aaaa", "0123456789abcdef", "x", true);
     for c in [unknown, anonymous, absent] {
         assert_eq!(c.pubkey, None);
-        assert_eq!(c.fingerprint(), None);
         assert_eq!(c.accept_command(), None);
         assert!(!c.offered());
         assert!(

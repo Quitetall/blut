@@ -864,8 +864,8 @@ pub(crate) fn p2p_rotation_check(registry: Option<&Path>) -> Check {
         _ if offered == 0 => "leave them refused, or accept a machine's new key by hand with the \
              pubkey line and fingerprint `blut p2p keys show` prints on that machine"
             .to_string(),
-        _ => "confirm each offered key's fingerprint on the machine itself, then accept it with \
-             the command under it; leave the rest refused"
+        _ => "for each offered key, run `blut p2p keys show` on that machine itself, then accept \
+             it with the command under it and the fingerprint read there; leave the rest refused"
             .to_string(),
     };
     Check::new(ID, Status::Warn, summary)
@@ -1107,9 +1107,10 @@ mod tests {
         assert!(quiet.contains("node.calibration"), "{quiet}");
     }
 
-    /// A refused key the registry holds at `registered` shows with its
-    /// whole fingerprint, the instruction to confirm it on the machine
-    /// itself and the command; none is ok; doctor writes nothing.
+    /// A refused key the registry holds at `registered` shows with the
+    /// instruction to read its fingerprint on the machine itself and the
+    /// command, the fingerprint left to fill in and never printed; none is
+    /// ok; doctor writes nothing.
     #[cfg(feature = "p2p")]
     #[test]
     fn a_refused_node_key_warns_with_how_to_accept_it() {
@@ -1144,17 +1145,14 @@ mod tests {
         let warn = p2p_rotation_check(Some(&registry));
         assert_eq!(warn.status, Status::Warn);
         let command = format!(
-            "blut p2p peers rotate 0011223344556677 {} --fingerprint {}",
+            "blut p2p peers rotate 0011223344556677 {} --fingerprint <fingerprint read on that \
+             machine>",
             info.pubkey_line(),
-            info.id.fingerprint()
         );
         let fix = warn.fix.clone().unwrap();
         assert!(fix.ends_with(&command), "{fix}");
         assert!(
-            fix.contains(&format!(
-                "confirm on the machine itself that `blut p2p keys show` prints fingerprint {}",
-                info.id.fingerprint()
-            )),
+            fix.contains("run `blut p2p keys show` on that machine itself"),
             "{fix}"
         );
         assert!(
@@ -1164,6 +1162,7 @@ mod tests {
         );
         let text = render(&[warn], false);
         assert!(text.contains(&command), "{text}");
+        assert!(!text.contains(&info.fingerprint()), "{text}");
     }
 
     /// A refusal recorded for a presenter this machine does not hold at

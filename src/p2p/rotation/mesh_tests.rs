@@ -194,7 +194,8 @@ async fn a_forged_rotation_is_refused() {
 
 /// A forged rotation from a key the owner already registered here is
 /// refused all the same, and offered for acceptance by hand: the command
-/// names B's line from the registry and its whole fingerprint.
+/// names B's line from the registry, and leaves its fingerprint to read on
+/// B itself.
 #[tokio::test]
 async fn a_forged_rotation_from_a_registered_key_is_offered_by_hand() {
     let (a, b, mallory) = (
@@ -215,11 +216,73 @@ async fn a_forged_rotation_from_a_registered_key_is_offered_by_hand() {
     assert_eq!(
         conflicts[0].accept_command(),
         Some(format!(
-            "blut p2p peers rotate {} {line} --fingerprint {}",
+            "blut p2p peers rotate {} {line} --fingerprint {FINGERPRINT_PLACEHOLDER}",
             id(&a),
-            id(&b).fingerprint()
         ))
     );
+}
+
+/// Finding: whether a refusal named a key known here was taken from the
+/// error (anything but `UnknownKeys`), so a member that broke its own chain
+/// (a flipped signature bit, a generation of 0) was offered the node
+/// though its chain named no key known here. Asked of the chain itself, it
+/// is informational, as for a valid chain from unknown keys; the same
+/// member's forged chain naming A is still offered.
+#[tokio::test]
+async fn a_members_broken_chain_naming_no_known_key_is_informational() {
+    let (a, p, x) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    // P is a registered member; X is known nowhere here.
+    let seed = Seed::knowing(&[&a, &p]).await;
+    let mut flipped = rotate(&x, &p, 1);
+    flipped.old_signature[0] ^= 1;
+    let zero = rotate(&x, &p, 0);
+    for (chain, why) in [
+        (flipped, "not signed by the old key"),
+        (zero, "generation is 0"),
+    ] {
+        let err = seed
+            .connect(&p, vec![chain])
+            .await
+            .present()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(why), "{err}");
+        assert_eq!(seed.holder(), Some(id(&a).to_string()));
+        let conflicts = seed.conflicts();
+        let refused = conflicts
+            .iter()
+            .find(|c| c.claimed == id(&p).to_string())
+            .expect("the member's refusal is recorded");
+        assert!(refused.reason.contains(why), "{refused:?}");
+        assert_eq!(refused.accept_command(), None, "{why}: {refused:?}");
+        assert_eq!(refused.pubkey, None, "{why}: {refused:?}");
+        assert!(
+            refused.how_to_accept().starts_with("informational"),
+            "{}",
+            refused.how_to_accept()
+        );
+    }
+    // The same member's forged chain naming A: offered, as designed.
+    let mut forged = rotate(&x, &p, 1);
+    forged.old_key = a.verifying.to_bytes();
+    assert!(
+        seed.connect(&p, vec![forged])
+            .await
+            .present()
+            .await
+            .is_err()
+    );
+    let offered = seed
+        .conflicts()
+        .into_iter()
+        .find(|c| c.claimed == id(&p).to_string())
+        .unwrap();
+    assert!(offered.offered(), "{offered:?}");
 }
 
 /// After A→B→C, B's holder replaying A→B is refused: B is retired and is

@@ -26,14 +26,26 @@ impl PeerId {
     pub fn short(&self) -> String {
         faster_hex::hex_string(&self.0[..8])
     }
+}
 
-    /// The whole id, 64 hex: the key's fingerprint, as `blut p2p keys show`
-    /// prints it. Accepting a key by hand asks for it
-    /// (`blut p2p peers rotate --fingerprint`), so the owner compares it
-    /// with the machine itself.
-    pub fn fingerprint(&self) -> String {
-        faster_hex::hex_string(&self.0)
-    }
+/// What a key fingerprint hashes first ([`key_fingerprint`]).
+pub const KEY_FINGERPRINT_DOMAIN: &[u8] = b"blut-key-fingerprint-v1\n";
+
+/// A peer key's fingerprint, 64 hex: blake3 over [`KEY_FINGERPRINT_DOMAIN`],
+/// then the Ed25519 public key, then the X25519 public key (32 bytes each).
+/// It pins both halves of the key's `pubkey` line: the key that signs and
+/// the key that inputs are sealed to. It is not the peer id, which hashes the
+/// Ed25519 key alone.
+///
+/// `blut p2p keys show` prints it, and accepting a key by hand
+/// (`blut p2p peers rotate --fingerprint`) asks for it, read on the machine
+/// itself.
+pub fn key_fingerprint(ed25519: &[u8; 32], x25519: &[u8; 32]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(KEY_FINGERPRINT_DOMAIN);
+    hasher.update(ed25519);
+    hasher.update(x25519);
+    faster_hex::hex_string(hasher.finalize().as_bytes())
 }
 
 impl std::fmt::Display for PeerId {
@@ -143,6 +155,12 @@ impl PeerInfo {
     /// show` prints it.
     pub fn pubkey_line(&self) -> String {
         faster_hex::hex_string(&[self.pubkey.to_bytes(), self.x25519_pub.to_bytes()].concat())
+    }
+
+    /// Its key fingerprint over both halves of the `pubkey` line
+    /// ([`key_fingerprint`]).
+    pub fn fingerprint(&self) -> String {
+        key_fingerprint(self.pubkey.as_bytes(), self.x25519_pub.as_bytes())
     }
 
     /// Total tasks attempted.

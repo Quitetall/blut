@@ -206,9 +206,13 @@ lower the old key on each of them before the new one could rebind.
   chain, kept beside its key file (`identity.rotations.json`): A→B
   (generation 1), B→C (generation 2). The node identity (`node.json`) does not
   change. A membership that `blut cluster join` recorded follows the new key.
-  `blut p2p keys rotate` and `blut p2p keys show` print the new key's whole
-  fingerprint (64 hex), which an owner accepting it by hand elsewhere
-  compares.
+  `blut p2p keys rotate` and `blut p2p keys show` print the new key's
+  fingerprint, which an owner accepting it by hand elsewhere reads there.
+  The fingerprint is 64 hex: blake3 over `blut-key-fingerprint-v1\n`, then
+  the Ed25519 public key, then the X25519 public key (32 bytes each). It
+  pins both halves of the pubkey line, the key that signs and the key that
+  dispatched inputs are sealed to. It is not the peer id, which hashes the
+  Ed25519 key alone.
 - **The only automatic path.** A restarted `p2p node` presents its chain to
   each peer it connects to, in either direction. The peer accepts it only
   when all of these hold:
@@ -259,21 +263,29 @@ lower the old key on each of them before the new one could rebind.
   command that accepts it depends on who presented it:
   - **Offered:** the refused key is in this machine's registry at
     `registered` or more (the owner trusted it), and its statement, if it
-    had one, named a key known here. The listing gives the key's whole
-    fingerprint and says to confirm it on the machine itself (`blut p2p
-    keys show` there), then the command:
-    `blut p2p peers rotate <old> <new pubkey line> --fingerprint <fingerprint>`.
+    had one, names as an old key a key this registry holds or has retired
+    (`rotation::names_known_key`, asked of the chain itself, whatever it
+    was refused for). The listing says to run `blut p2p keys show` on that
+    machine itself, then gives the command with the fingerprint left to
+    fill in:
+    `blut p2p peers rotate <old> <new pubkey line> --fingerprint <fingerprint read on that machine>`.
     The pubkey line comes from this machine's registry, never from the
-    peer's message.
+    peer's message. Neither the listing nor `--json` gives the fingerprint,
+    so running the command as printed cannot pass for reading it on the
+    machine.
   - **Informational:** any other refusal: an anonymous or unknown key, or a
-    chain that names no key known here. It is listed with why, and with no
-    command that names the peer's key, so a stranger cannot make this
-    machine suggest handing it a node. An owner who knows it is a machine of
-    theirs reads the pubkey line and fingerprint on that machine and runs
-    the same command.
-  `blut p2p peers rotate` refuses a `--fingerprint` that is not the new
-  key's whole fingerprint, and changes nothing. It does what an accepted
-  statement does and records the retirement as generation 0.
+    chain none of whose old keys is known here, a forged, malformed or
+    broken one included. It is listed with why, and with no command that
+    names the peer's key, so a stranger cannot make this machine suggest
+    handing it a node. An owner who knows it is a machine of theirs reads
+    the pubkey line and fingerprint on that machine and runs the same
+    command.
+  `blut p2p peers rotate` refuses a `--fingerprint` that is not the
+  fingerprint of the new key's pubkey line, and a line whose X25519 key
+  differs from the one this registry holds for the same Ed25519 key;
+  either refusal changes nothing. Otherwise it does what an accepted
+  statement does, registers the X25519 key the fingerprint confirmed, and
+  records the retirement as generation 0.
 - **Peer text.** Node names, hosts, profiles and every other string a peer
   supplies are checked where they enter and escaped wherever they are
   printed or logged (`p2p::peer_text`, the one module for it).
@@ -305,8 +317,9 @@ lower the old key on each of them before the new one could rebind.
   - `blut p2p peers rotate` writes the registry file. Run it while this
     machine's `p2p node` is stopped, or restart the node after, as for
     `blut p2p peers trust`.
-  - The fingerprint check proves the owner typed the key they meant; it
-    cannot prove the machine is theirs. Confirm it on the machine itself.
+  - The fingerprint check proves the owner typed in a fingerprint that
+    matches both halves of the key they meant; it cannot prove where they
+    read it, or that the machine is theirs. Read it on the machine itself.
 
 ## 4. Work packages
 

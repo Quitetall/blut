@@ -434,13 +434,14 @@ struct StatusView<'a> {
     key_conflicts: Vec<KeyConflictView<'a>>,
 }
 
-/// A refused key, and when it is offered, its whole fingerprint and the
-/// command that accepts it (`null` for an informational one).
+/// A refused key, and when it is offered, the command that accepts it, with
+/// the fingerprint left as `rotation::FINGERPRINT_PLACEHOLDER` (`null` for
+/// an informational one). The fingerprint itself is never given: the owner
+/// reads it on the machine itself.
 #[derive(Serialize)]
 struct KeyConflictView<'a> {
     #[serde(flatten)]
     conflict: &'a crate::p2p::rotation::KeyConflict,
-    fingerprint: Option<String>,
     accept: Option<String>,
 }
 
@@ -448,7 +449,6 @@ impl<'a> KeyConflictView<'a> {
     fn of(conflict: &'a crate::p2p::rotation::KeyConflict) -> Self {
         Self {
             conflict,
-            fingerprint: conflict.fingerprint(),
             accept: conflict.accept_command(),
         }
     }
@@ -617,9 +617,10 @@ fn short(peer_id: &str) -> String {
 mod tests {
     use super::*;
 
-    /// An offered refusal prints its whole fingerprint, the instruction to
-    /// confirm it on the machine itself, and the command; an informational
-    /// one prints no command naming the key; peer text never reaches the
+    /// An offered refusal prints the instruction to read the fingerprint on
+    /// the machine itself and the command with the fingerprint left to fill
+    /// in, never the fingerprint, in text or JSON; an informational one
+    /// prints no command naming the key; peer text never reaches the
     /// terminal raw.
     #[test]
     fn refused_keys_print_how_to_accept_them() {
@@ -663,25 +664,33 @@ mod tests {
             )),
             "{text}"
         );
-        let fingerprint = member_info.id.fingerprint();
+        let fingerprint = member_info.fingerprint();
         assert!(
-            text.contains(&format!(
-                "confirm on the machine itself that `blut p2p keys show` prints fingerprint \
-                 {fingerprint}"
-            )),
+            text.contains("run `blut p2p keys show` on that machine itself"),
             "{text}"
         );
         assert!(
             text.contains(&format!(
-                "blut p2p peers rotate 0011223344556677 {} --fingerprint {fingerprint}",
+                "blut p2p peers rotate 0011223344556677 {} --fingerprint <fingerprint read on \
+                 that machine>",
                 member_info.pubkey_line()
             )),
             "{text}"
         );
         let json = serde_json::to_value(KeyConflictView::of(&offered)).unwrap();
         assert_eq!(json["node"], "node-desk");
-        assert_eq!(json["fingerprint"], fingerprint.as_str());
+        assert!(json.get("fingerprint").is_none(), "{json}");
         assert_eq!(json["accept"], offered.accept_command().unwrap().as_str());
+        // Neither the text nor the JSON hands out the fingerprint (either
+        // kind) to copy into the command.
+        for shown in [text.clone(), json.to_string()] {
+            for print in [
+                fingerprint.clone(),
+                faster_hex::hex_string(&member_info.id.0),
+            ] {
+                assert!(!shown.contains(&print), "{shown}");
+            }
+        }
 
         let stranger_id = PeerId::from_pubkey(&stranger.verifying).to_string();
         let informational = KeyConflict::assess(
@@ -697,17 +706,14 @@ mod tests {
             text.contains("informational: no command is offered"),
             "{text}"
         );
-        assert!(
-            !text.contains(&PeerId::from_pubkey(&stranger.verifying).fingerprint()),
-            "{text}"
-        );
+        assert!(!text.contains(&stranger.fingerprint()), "{text}");
         assert!(
             !text.contains(&faster_hex::hex_string(&stranger.verifying.to_bytes())),
             "the stranger's key is not offered: {text}"
         );
         let json = serde_json::to_value(KeyConflictView::of(&informational)).unwrap();
         assert!(
-            json["accept"].is_null() && json["fingerprint"].is_null(),
+            json["accept"].is_null() && json.get("fingerprint").is_none(),
             "{json}"
         );
 

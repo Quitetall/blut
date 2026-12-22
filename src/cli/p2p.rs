@@ -238,11 +238,15 @@ pub(super) enum P2pPeersCommand {
     ///
     /// The new key takes the old key's trust and node bindings, and the old
     /// key is retired. `blut cluster status` and `blut doctor` print this
-    /// command for a refused new key that this machine's registry holds at
-    /// `registered` or more. Read the new key's fingerprint on the machine
-    /// itself (`blut p2p keys show`) and give it with `--fingerprint`: a key
-    /// whose fingerprint does not match is refused. Run it while this
-    /// machine's `p2p node` is stopped, or restart the node after.
+    /// command, with the fingerprint left for you to fill in, for a refused
+    /// new key that this machine's registry holds at `registered` or more.
+    /// Run `blut p2p keys show` on that machine itself and give the
+    /// fingerprint it prints with `--fingerprint`. The fingerprint covers
+    /// both halves of the pubkey line (the Ed25519 key and the X25519 key
+    /// inputs are sealed to): one that does not match is refused, and so is
+    /// a line whose X25519 key differs from the one registered here for the
+    /// same key. Run it while this machine's `p2p node` is stopped, or
+    /// restart the node after.
     Rotate {
         /// The old key: peer id (hex, or unique prefix).
         old: String,
@@ -250,7 +254,8 @@ pub(super) enum P2pPeersCommand {
         /// (128 hex), or the peer id (or unique prefix) of a registered peer.
         new: String,
         /// The new key's whole fingerprint (64 hex), as `blut p2p keys show`
-        /// prints it on that machine. Required, and it must match.
+        /// prints it on that machine (not its peer id). Required, and it
+        /// must match.
         #[arg(long)]
         fingerprint: String,
         /// Print the result as JSON.
@@ -385,7 +390,7 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
                         "blut.peer-key/v1",
                         serde_json::json!({
                             "peer_id": pid.to_string(),
-                            "fingerprint": pid.fingerprint(),
+                            "fingerprint": kp.fingerprint(),
                             "pubkey": p2p_pubkey_hex(&kp),
                             "key_file": path,
                         }),
@@ -393,7 +398,7 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
                 }
                 println!("identity written to {}", path.display());
                 println!("peer id      {pid}");
-                println!("fingerprint  {}", pid.fingerprint());
+                println!("fingerprint  {}", kp.fingerprint());
                 println!("pubkey       {}", p2p_pubkey_hex(&kp));
                 Ok(())
             }
@@ -406,14 +411,14 @@ pub(super) async fn run_p2p_cmd(mut reg: crate::framework::Catalog, cmd: P2pComm
                         "blut.peer-key/v1",
                         serde_json::json!({
                             "peer_id": pid.to_string(),
-                            "fingerprint": pid.fingerprint(),
+                            "fingerprint": kp.fingerprint(),
                             "pubkey": p2p_pubkey_hex(&kp),
                             "key_file": path,
                         }),
                     );
                 }
                 println!("peer id      {pid}");
-                println!("fingerprint  {}", pid.fingerprint());
+                println!("fingerprint  {}", kp.fingerprint());
                 println!("pubkey       {}", p2p_pubkey_hex(&kp));
                 println!(
                     "(share the pubkey with peers: `blut p2p connect <coord> --coordinator-pubkey <hex>`)"
@@ -670,7 +675,7 @@ fn rotate_identity_key(path: &std::path::Path, json: bool) -> Result<()> {
                 "node": rotated.statement.node,
                 "old_peer_id": rotated.old.to_string(),
                 "peer_id": rotated.new.to_string(),
-                "fingerprint": rotated.new.fingerprint(),
+                "fingerprint": rotated.statement.new_fingerprint(),
                 "pubkey": rotated.new_pubkey_line,
                 "generation": rotated.statement.seq,
                 "key_file": path,
@@ -693,7 +698,7 @@ fn rotate_identity_key(path: &std::path::Path, json: bool) -> Result<()> {
     println!("node         {}", rotated.statement.node);
     println!("old peer     {} (retired once peers accept)", rotated.old);
     println!("peer id      {}", rotated.new);
-    println!("fingerprint  {}", rotated.new.fingerprint());
+    println!("fingerprint  {}", rotated.statement.new_fingerprint());
     println!("pubkey       {}", rotated.new_pubkey_line);
     println!(
         "rotation     generation {} in {}",
@@ -705,7 +710,7 @@ fn rotate_identity_key(path: &std::path::Path, json: bool) -> Result<()> {
          checks the signed statement when this node connects, gives the new key its trust and \
          node, and retires the old key. A peer that refuses it shows it in `blut cluster status` \
          and `blut doctor`; its owner accepts it by hand with `blut p2p peers rotate`, giving \
-         the fingerprint above."
+         the fingerprint above, read here."
     );
     Ok(())
 }

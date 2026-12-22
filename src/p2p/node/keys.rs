@@ -110,7 +110,8 @@ impl MeshNode {
     /// or key known here is recorded beside the registry for `blut cluster
     /// status` and `blut doctor`, offered for acceptance by hand only when
     /// the registry holds `peer` at [`rotation::OFFER_TRUST`] or more and
-    /// the chain named a key known here ([`KeyConflict::assess`]).
+    /// one of the chain's old keys is held or retired here
+    /// ([`rotation::names_known_key`], [`KeyConflict::assess`]).
     pub(super) async fn handle_key_rotation(
         &self,
         peer: &PeerId,
@@ -239,8 +240,10 @@ impl MeshNode {
     /// key it is bound to here (or, unbound, the chain's first key this
     /// registry knows or retired), and the presenter. `None` when nothing in
     /// it is known here, or the node it names is not a node name. Offered
-    /// or informational as [`KeyConflict::assess`] decides: a chain with no
-    /// key known here ([`RotationError::UnknownKeys`]) never is offered.
+    /// or informational as [`KeyConflict::assess`] decides: a chain none of
+    /// whose old keys this registry holds or retired
+    /// ([`rotation::names_known_key`]) never is offered, whatever it was
+    /// refused for (a forged or malformed chain included).
     async fn conflict_for(
         &self,
         peer: &PeerId,
@@ -282,13 +285,16 @@ impl MeshNode {
             return None;
         }
         let registry = self.server.peers.read().await;
+        // Asked of the chain itself, never inferred from the error: a chain
+        // that fails to verify names no known key unless it does.
+        let named_known_key = rotation::names_known_key(&registry, chain);
         Some(KeyConflict::assess(
             &registry,
             &first.node,
             bound,
             peer.to_string(),
             error.to_string(),
-            !matches!(error, RotationError::UnknownKeys),
+            named_known_key,
         ))
     }
 

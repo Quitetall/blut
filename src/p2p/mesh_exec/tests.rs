@@ -841,8 +841,9 @@ fn a_stale_trust_snapshot_cannot_bind_after_the_peer_is_lowered() {
 
 /// A second key advertising a node bound to another key, with no rotation
 /// statement, is refused, and the refusal is recorded (PARTICIPATION.md
-/// P11): with the command that accepts the key by hand, and its whole
-/// fingerprint, when the registry holds the key at `registered`;
+/// P11): with the command that accepts the key by hand, its fingerprint
+/// left to read on the machine, when the registry holds the key at
+/// `registered`;
 /// informational, with no command, when it holds it lower. A merely
 /// untrusted peer naming an unbound node, or a node identity that is not a
 /// node name, is refused without a record.
@@ -904,7 +905,7 @@ fn a_new_key_for_a_bound_node_is_refused_and_recorded() {
         Some(format!(
             "blut p2p peers rotate {owner_id} {} --fingerprint {}",
             squatter_info.pubkey_line(),
-            squatter_info.id.fingerprint()
+            crate::p2p::rotation::FINGERPRINT_PLACEHOLDER
         ))
     );
     // An anonymous key: recorded, informational, no command naming it.

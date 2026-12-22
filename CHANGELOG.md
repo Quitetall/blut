@@ -108,11 +108,12 @@ depend on this crate.
   (`p2p.rotation`) list each refusal; only for a key this machine's registry
   holds at `registered` or more, whose statement named a key known here, do
   they offer the command that accepts it by hand, the new `blut p2p peers
-  rotate <old> <new> --fingerprint <64 hex>`, and say to confirm that
-  fingerprint on the machine itself; every other refusal is informational.
-  `peers rotate` refuses a fingerprint that is not the new key's whole one.
-  `blut p2p keys show`, `generate` and `rotate` print the key's fingerprint
-  (`fingerprint` in `--json`). `p2p::rotation::check_key` (and
+  rotate <old> <new> --fingerprint <fingerprint read on that machine>`, and
+  say to run `blut p2p keys show` on that machine; every other refusal is
+  informational. `peers rotate` refuses a fingerprint that does not match
+  the new key. `blut p2p keys show`, `generate` and `rotate` print the key's
+  fingerprint (`fingerprint` in `--json`), over both its Ed25519 and X25519
+  keys (`p2p::peer::key_fingerprint`). `p2p::rotation::check_key` (and
   `MeshNode::check_node_key`) is the one check for a node identity seen with
   a key.
 - **`p2p::peer_text`: the one module for text a peer supplies.**
@@ -316,6 +317,30 @@ depend on this crate.
   is tested with no lineage index at all.
 
 ### Security
+- **Accepting a rotated p2p key by hand needs a fingerprint read on that
+  machine, pins the key inputs are sealed to, and is offered only for a
+  chain that names a known key.** Three holes in the by-hand path of key
+  rotation (PARTICIPATION.md P11), none in a release. (1) `blut cluster
+  status`, `blut doctor` and the `accept` JSON field printed `blut p2p peers
+  rotate` with the new key's fingerprint filled in, so running the command
+  as printed passed the check meant to prove the owner read it on the
+  machine; the command now ends `--fingerprint <fingerprint read on that
+  machine>`, says to run `blut p2p keys show` there, and no output (text or
+  JSON) gives the fingerprint. The `fingerprint` field of a
+  `cluster status --json` key conflict is gone. (2) The fingerprint was the
+  peer id, a hash of the Ed25519 key alone, and `peers rotate` kept a
+  registered new key's X25519 key, or took the given line's, unchecked, so
+  the key dispatched inputs are sealed to was never confirmed. The
+  fingerprint is now blake3 over `blut-key-fingerprint-v1\n`, the Ed25519
+  key and the X25519 key (`p2p::peer::key_fingerprint`,
+  `PeerInfo::fingerprint`; `PeerId::fingerprint` is removed), and
+  `peers rotate` refuses a line whose X25519 key differs from the one
+  registered for the same key. (3) A refused chain counted as naming a key
+  known here whenever its error was not `UnknownKeys`, so a `registered`
+  member that broke its own chain (a flipped signature bit, generation 0)
+  was offered a node bound to another key; whether a chain names a known
+  key is now asked of its old keys (`rotation::names_known_key`), and such
+  a chain is informational.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send
