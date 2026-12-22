@@ -11,8 +11,19 @@
 # alternate ABBA (default) or ABAB. Arm B's blut state is scratch under the
 # run's directory (BLUT_BROKER_CONFIG, BLUT_ADMISSION_DIR, XDG_*), with
 # broker.candidate.toml as its broker.toml; nothing under ~/.config,
-# ~/.local/state or the user's systemd configuration is written. The only
+# ~/.local/state or the user's systemd configuration is written, and the
+# only drop-ins it removes are blut's participation caps (below). The only
 # units it starts are its own transient ones (blut-bakeoff-*), and the jobs'.
+#
+# blut's participation caps (docs/HOST_SCHEDULING.md, PT-CAP) are blut's own
+# runtime drop-ins, <slice>.d/40-blut-participation-<Property>.conf in the
+# user manager's runtime control directory, and outlive a run's scratch
+# state. So every arm starts and ends with none: they are removed before and
+# after each arm (and on exit), with one `systemctl --user daemon-reload`
+# when there were any, and the run is refused (exit 3) while a slice arm B
+# runs work in or caps has a set-property drop-in of a capped property
+# (50-<Property>.conf, the owner's or left by an older blut): it would beat
+# blut's caps in both arms.
 #
 # A participation schedule (one with a `profile`, docs/BAKEOFF.md
 # "Participation") runs arm B only, forces blut's presence to the profile in
@@ -27,8 +38,9 @@
 #
 # Exit codes: 0 the verdict is BETTER (participation: PASS); 1 WORSE or NO
 # DIFFERENCE (FAIL); 2 usage, missing --yes, or an incomplete run; 3 the host
-# is not quiet or short of disk. A --smoke run exits 0 when the plumbing
-# worked; it is never a verdict.
+# is not quiet, short of disk, or has runtime caps on the run's slices that
+# are not blut's. A --smoke run exits 0 when the plumbing worked; it is never
+# a verdict.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -36,9 +48,13 @@ resp=$(cd "$here/../responsiveness" && pwd)
 SYSTEMD_RUN=${BLUT_BAKEOFF_SYSTEMD_RUN:-systemd-run}
 SYSTEMCTL=${BLUT_BAKEOFF_SYSTEMCTL:-systemctl}
 PY=${BLUT_BAKEOFF_PYTHON:-python3}
+# The user manager's runtime control directory, where blut's participation
+# drop-ins and set-property --runtime's live.
+CONTROL=${BLUT_BAKEOFF_CONTROL_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/user.control}
+CAP_PROPS="CPUQuota CPUWeight IOWeight MemoryHigh MemoryMax"
 
 usage() {
-  sed -n '3,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '3,43p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
 
 Usage: run.sh --schedule FILE --out DIR --blut PATH --yes [options]
@@ -63,7 +79,9 @@ Options:
                     results are marked SMOKE and never cited as the verdict
   --yes             consent: the load degrades the desktop on purpose
 Environment: BLUT_BAKEOFF_SYSTEMD_RUN, BLUT_BAKEOFF_SYSTEMCTL and
-BLUT_BAKEOFF_PYTHON replace the programs it runs.
+BLUT_BAKEOFF_PYTHON replace the programs it runs; BLUT_BAKEOFF_CONTROL_DIR
+the user manager's runtime control directory
+($XDG_RUNTIME_DIR/systemd/user.control).
 EOF
 }
 
@@ -106,11 +124,42 @@ id=${id:-$(date -u +%Y%m%dT%H%M%SZ)}
 [[ "$id" =~ ^[A-Za-z0-9]+$ ]] || { say "--id must be letters and digits (it names units)"; exit 2; }
 work=/tmp/blut-bakeoff-$id
 
-# The schedule's run-level settings: sched_arms, sched_profile,
-# sched_broker_extra, sched_frametime_hz, sched_frametime_work, sched_window_s,
-# and for a two-node schedule sched_placement, sched_nodes, sched_node_profiles.
+# The schedule's run-level settings: sched_cap_slices, sched_arms,
+# sched_profile, sched_broker_extra, sched_frametime_hz, sched_frametime_work,
+# sched_window_s, and for a two-node schedule sched_placement, sched_nodes,
+# sched_node_profiles.
 info=$("$PY" "$here/bakeoff.py" info --jobs "$jobs" --schedule "$schedule") || exit 2
 eval "$info"
+
+# reset_caps WHEN: remove every blut participation drop-in (PT-CAP) on any
+# slice and reload the user manager once, so no arm starts or ends under
+# another run's caps. Nothing to remove: nothing is called.
+reset_caps() {
+  local f found=()
+  for f in "$CONTROL"/*.slice.d/40-blut-participation-*.conf; do
+    [ -e "$f" ] && found+=("$f")
+  done
+  [ "${#found[@]}" -gt 0 ] || return 0
+  say "$1: lifting blut's participation caps left in force: ${found[*]#"$CONTROL"/}"
+  rm -f -- "${found[@]}"
+  "$SYSTEMCTL" --user daemon-reload
+}
+
+# check_caps WHEN: refuse (exit 3) while a slice of the run has a
+# set-property drop-in of a capped property: it sorts after blut's caps, so
+# it would decide the caps in both arms.
+check_caps() {
+  local s p bad=()
+  for s in $sched_cap_slices; do
+    for p in $CAP_PROPS; do
+      [ -e "$CONTROL/$s.d/50-$p.conf" ] && bad+=("$CONTROL/$s.d/50-$p.conf")
+    done
+  done
+  [ "${#bad[@]}" = 0 ] && return 0
+  say "$1: refused: runtime drop-ins that are not blut's set caps on the run's slices: ${bad[*]}"
+  say "they are yours, or an older blut's set-property left them; if they are not yours, remove them and run: $SYSTEMCTL --user daemon-reload"
+  exit 3
+}
 
 # arms ORDER REP: the arms of one repetition, in order (only the schedule's).
 # The schedule's first two arms take turns (W B, or B C for a two-node one).
@@ -135,6 +184,8 @@ if [ "$dry_run" = 1 ]; then
     echo "  arm B: ${_n[0]} alone; arm C: placement '$sched_placement' over every node (loopback nodes through loopback-ssh.sh); judged by cluster.py"
   fi
   [ "$warm" = 1 ] && echo "  warm-up: one unrecorded pass through arm W first"
+  echo "  before and after each arm, and on exit: rm $CONTROL/*.slice.d/40-blut-participation-*.conf, then $SYSTEMCTL --user daemon-reload if there were any"
+  echo "  refused (exit 3) while any of $(for s in $sched_cap_slices; do printf '%s ' "$CONTROL/$s.d/50-{${CAP_PROPS// /,}}.conf"; done)exists"
   "$PY" "$here/bakeoff.py" plan --jobs "$jobs" --schedule "$schedule" --work "$work"
   exit $?
 fi
@@ -189,10 +240,14 @@ cleanup() {
   local rc=$?
   stop_units
   stop_slices
+  reset_caps cleanup || true
   rm -rf "$wlat_dir"
   exit $rc
 }
 trap cleanup EXIT INT TERM
+
+check_caps preflight
+reset_caps preflight
 
 "$PY" "$here/bakeoff.py" prepare --jobs "$jobs" --schedule "$schedule"
 
@@ -208,6 +263,8 @@ one_run() {
   local rep=$1 arm=$2 tag="r$1$2"
   rd=$work/r$rep-$arm
   local state=$rd/state unit_tag=$id$tag
+  reset_caps "$tag"
+  check_caps "$tag"
   mkdir -p "$rd" "$state"
   cp "$resp/slo.toml" "$rd/slo.toml"
   local envs=() replay_args=() sample_extra=(--queue-every 0)
@@ -345,6 +402,8 @@ one_run() {
     done
     stop_slices
   fi
+  # The tick units are stopped: lift what the arm's last tick put in force.
+  reset_caps "$tag"
   if [ "$rc" = 2 ]; then say "$tag: the replay did not finish; the bake-off is incomplete"; exit 2; fi
   set +e
   "$PY" "$resp/report.py" --run "$rd" >/dev/null

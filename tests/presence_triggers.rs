@@ -137,14 +137,13 @@ fn cpus() -> u64 {
     std::thread::available_parallelism().map_or(1, |n| n.get() as u64)
 }
 
-/// `<slice> <property>=<value>` of every `set-property` call so far.
+/// `<slice> <property>=<value>` each time a capped property in force
+/// changed so far, as the stand-in's user manager loaded it (an empty value:
+/// back to the slice's own).
 fn sets(sb: &Sandbox) -> Vec<String> {
-    sb.calls_of("set-property")
+    sb.calls_of("caps")
         .iter()
-        .map(|line| {
-            let words: Vec<&str> = line.split_whitespace().collect();
-            words[words.len() - 2..].join(" ")
-        })
+        .map(|line| line.split_once('|').map_or("", |(_, c)| c).to_string())
         .collect()
 }
 

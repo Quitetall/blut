@@ -456,12 +456,40 @@ def run_paths(state: str, run_dir: str, wrappers_dir: str) -> dict:
     }
 
 
+def cap_slices(broker: dict) -> list:
+    """The slices a broker.toml runs work in or caps (``[queue.slices]``,
+    ``[presence] slice``) and their parents, which systemd nests them under:
+    every slice a participation cap of that broker can sit on (PT-CAP)."""
+    names = set((broker.get("queue") or {}).get("slices", {}).values())
+    names.add((broker.get("presence") or {}).get("slice"))
+    out = set()
+    for name in names:
+        if isinstance(name, str) and name.endswith(".slice") and len(name) > len(".slice"):
+            parts = name[: -len(".slice")].split("-")
+            out.update("-".join(parts[:i]) + ".slice" for i in range(1, len(parts) + 1))
+    return sorted(out)
+
+
 def info(args) -> int:
     """A schedule's run-level settings as ``name=value`` shell lines."""
     jobs = load_jobs(args.jobs)
     sched = load_schedule(args.schedule, jobs["jobs"])
     ft = sched["frametime"] or {}
+    broker = read_toml(os.path.join(HERE, "broker.candidate.toml"))
+    if sched["broker_extra"]:
+        with open(os.path.join(HERE, "broker.candidate.toml"), encoding="utf-8") as f:
+            text = f.read()
+        with open(sched["broker_extra"], encoding="utf-8") as f:
+            text += "\n" + f.read()
+        try:
+            broker = tomllib.loads(text)
+        except ValueError as e:
+            raise BakeoffError(f"{sched['broker_extra']}: arm B's broker.toml is not TOML: {e}") from None
     values = {
+        # The slices arm B's broker.toml runs work in or caps, and their
+        # parents: run.sh refuses a run while one has a set-property drop-in
+        # of a capped property.
+        "sched_cap_slices": " ".join(cap_slices(broker)),
         "sched_arms": " ".join(sched["arms"]),
         "sched_profile": sched["profile"] or "",
         "sched_broker_extra": sched["broker_extra"] or "",

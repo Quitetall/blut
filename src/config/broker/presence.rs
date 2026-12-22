@@ -165,8 +165,9 @@ impl CpuShare {
 }
 
 /// A profile's participation caps: operating-system limits on the slice
-/// that holds BLUT's work, applied live with `systemctl --user set-property
-/// --runtime` by the presence tick (PT-CAP). Never admission resources.
+/// that holds BLUT's work, applied live as BLUT's own runtime drop-ins by
+/// the presence tick (PT-CAP, `broker::presence_caps`). Never admission
+/// resources.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SliceCaps {

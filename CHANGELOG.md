@@ -22,6 +22,22 @@ depend on this crate.
   behaviour.
 
 ### Fixed
+- **Participation caps are lifted whatever state directory set them, and a
+  lift restores the owner's own limits.** The presence tick compared only
+  with `participation.json` in its own state directory, so caps applied from
+  another one (the 2026-12-20 bake-off's `present` runs) stayed on
+  `ci.slice` through the `away` runs; and a lift wrote `MemoryHigh=infinity`
+  (or an empty `CPUWeight=`) with `set-property --runtime`, which overrides
+  the owner's own limits, such as `MemoryHigh=40G` in `ci.slice`'s unit
+  file. Each cap is now BLUT's own runtime drop-in,
+  `<slice>.d/40-blut-participation-<Property>.conf` in
+  `$XDG_RUNTIME_DIR/systemd/user.control`, put in force by one
+  `systemctl --user daemon-reload`; each tick reconciles the slice's drop-ins
+  and `systemctl show` with the profile in force, and a lift removes the
+  drop-in. The owner's `set-property` drop-ins (`50-<Property>.conf`) are
+  never touched: they beat BLUT's cap and are reported (`foreign`). The
+  bake-off's `run.sh` lifts BLUT's caps before and after each arm and refuses
+  a run while the run's slices carry `set-property` caps.
 - **Security: lineage export (`graph_upstream`/`model_card` with
   `exclude_restricted`) now fails closed for runs whose tenant cannot be
   parsed and drops restricted dataset sources that have no producing run.**

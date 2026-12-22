@@ -468,7 +468,7 @@ pub(crate) fn tick(
             None,
             None,
             opts.dry_run,
-            &mut super::presence_caps::Systemctl,
+            &mut super::presence_caps::UserManager::from_env(),
             now,
         );
         if !opts.dry_run {
@@ -513,7 +513,7 @@ pub(crate) fn tick(
         Some(in_force),
         trigger.as_deref(),
         opts.dry_run,
-        &mut super::presence_caps::Systemctl,
+        &mut super::presence_caps::UserManager::from_env(),
         now,
     );
     let memory_over = report
