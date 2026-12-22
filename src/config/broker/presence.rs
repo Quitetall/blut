@@ -780,6 +780,13 @@ impl Raw {
                     "a profile name is lowercase letters, digits, `-` and `_`",
                 ));
             }
+            if name == blut_types::history::UNKNOWN_PROFILE {
+                return Err(refusal(
+                    &t,
+                    "the name `unknown` is reserved: the run history files runs recorded \
+                     under no known profile under it",
+                ));
+            }
             if !triggers.iter().any(|tr: &Trigger| tr.profile == name) {
                 return Err(refusal(
                     &t,
@@ -953,7 +960,7 @@ impl RawProfile {
 }
 
 /// Lowercase ASCII letters, digits, `-` and `_`, not empty.
-fn valid_profile_name(name: &str) -> bool {
+pub(crate) fn valid_profile_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
@@ -1594,6 +1601,13 @@ profile = "game"
                 "[presence.profiles.Game]\nclasses = [\"batch\"]\n\
                  [[presence.triggers]]\nsource = \"gamemode\"\nprofile = \"Game\"\n",
                 "lowercase letters",
+            ),
+            // The run history files runs under no known profile as
+            // `unknown` (PT-EST), so no profile may take that name.
+            (
+                "[presence.profiles.unknown]\nclasses = [\"batch\"]\n\
+                 [[presence.triggers]]\nsource = \"gamemode\"\nprofile = \"unknown\"\n",
+                "`unknown` is reserved",
             ),
             (
                 "[presence.profiles.present]\nclasses = [\"batch\"]\nfreeze_batch = true\n",

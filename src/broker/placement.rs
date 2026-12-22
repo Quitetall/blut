@@ -217,28 +217,31 @@ pub(crate) struct AutoRanking {
 }
 
 impl AutoRanking {
-    /// The ranking of `work` from `estimator`: this host is `local_id`, a
-    /// host is keyed by its configured name (the run history keys a node
-    /// placed over SSH by its host name).
+    /// The ranking of `work` from `estimator`: this host is `local_id`,
+    /// under `local_profile` (its participation profile in force, PT-EST),
+    /// and a host is keyed by its configured name (the run history keys a
+    /// node placed over SSH by its host name), under any profile.
     pub(crate) fn estimate(
         work: Work,
         local_id: &str,
+        local_profile: Option<&str>,
         hosts: &[(String, SshTarget)],
         estimator: &dyn RunEstimator,
         speed: &dyn Fn(&str) -> Option<f64>,
     ) -> Self {
-        let view = |id: &str| {
+        let view = |id: &str, profile: Option<&str>| {
             let mut view = NodeView::new(id);
             view.speed = speed(id);
-            view.run = estimator.run_ms(&work.workload, id);
+            view.profile = profile.map(str::to_string);
+            view.run = estimator.run_ms(&work.workload, id, profile);
             view
         };
-        let mut local = view(local_id);
+        let mut local = view(local_id, local_profile);
         local.local = true;
         local.label = format!("{local_id} (this host)");
         let hosts = hosts
             .iter()
-            .map(|(name, _)| (name.clone(), view(name)))
+            .map(|(name, _)| (name.clone(), view(name, None)))
             .collect();
         Self { work, local, hosts }
     }
@@ -557,6 +560,7 @@ pub(crate) async fn place_until_admitted(
                         waited_ms: u64::try_from(first_ask.elapsed().as_millis())
                             .unwrap_or(u64::MAX),
                         grant,
+                        profile: None,
                     });
                 }
                 return Ok(placement);
@@ -756,9 +760,21 @@ async fn auto_ranking(
         let estimator =
             cluster_place::HistoryEstimator::read(crate::broker::history::launch_repo());
         let local_id = estimator.local_id()?.to_string();
+        let local_profile = match (
+            crate::config::broker::load(),
+            crate::paths::locate_admission_state_dir(),
+        ) {
+            (Ok(cfg), Ok(dir)) => crate::broker::presence::profile_in_force(
+                &dir,
+                &cfg.presence,
+                crate::broker::presence::now_unix_ms(),
+            ),
+            _ => None,
+        };
         Some(AutoRanking::estimate(
             work,
             &local_id,
+            local_profile.as_deref(),
             &hosts,
             &estimator,
             &|node| estimator.speed(node),
@@ -776,6 +792,7 @@ fn emit_placed(wait: &HoldWait<'_>, host: Option<&str>) {
         target: if host.is_some() { "ssh" } else { "local" }.to_string(),
         host: host.map(str::to_string),
         node: None,
+        profile: None,
     });
 }
 

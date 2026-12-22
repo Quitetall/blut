@@ -494,11 +494,16 @@ impl AdapterInner {
             });
         }
         if let Some(estimator) = self.estimator.clone() {
-            let asks: Vec<String> = out.iter().map(|c| c.view.id.clone()).collect();
+            // Each peer's estimate is under the profile its advert says is
+            // in force there (PT-EST).
+            let asks: Vec<(String, Option<String>)> = out
+                .iter()
+                .map(|c| (c.view.id.clone(), c.view.profile.clone()))
+                .collect();
             let workload = work.workload.clone();
             let runs = tokio::task::spawn_blocking(move || {
                 asks.iter()
-                    .map(|node| estimator.run_ms(&workload, node))
+                    .map(|(node, profile)| estimator.run_ms(&workload, node, profile.as_deref()))
                     .collect::<Vec<_>>()
             })
             .await

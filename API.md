@@ -943,11 +943,13 @@ that hold nodes back (docs/GENERAL_RUNNER.md, Rules).
 Duration history (P141-history). Every node of a finished job that ran to
 an end leaves one `blut_types::history::DurationSample` (non-exhaustive;
 `DurationSample::new(job_id, node_idx, stage, outcome, elapsed_ms,
-finished_unix_ms)` and `with_label`, `with_repo`, `with_host`, `with_class`,
-`with_needs`, `with_queued_ms`): the repository, the workload (the node's
-label, else its stage name), stage, label, host, queue class, declared
-needs, `elapsed_ms`, `queued_ms`, `outcome` (`SampleOutcome::{Done, Failed,
-Cancelled}`), `finished_unix_ms`, `job_id` and `node_idx`.
+finished_unix_ms)` and `with_label`, `with_repo`, `with_host`, `with_node`,
+`with_profile`, `with_class`, `with_needs`, `with_queued_ms`): the
+repository, the workload (the node's label, else its stage name), stage,
+label, host, node, participation `profile` (always written;
+`UNKNOWN_PROFILE`, `"unknown"`, when none was recorded), queue class,
+declared needs, `elapsed_ms`, `queued_ms`, `outcome` (`SampleOutcome::{Done,
+Failed, Cancelled}`), `finished_unix_ms`, `job_id` and `node_idx`.
 
 The status log is the only data path. Elapsed runs from the node's
 `stage_admitted` (its `stage_begin` when the host queue did not admit it) to
@@ -1005,6 +1007,23 @@ commands are hidden until the release):
   (`EstimateBasis::Node`), else every node's samples, each scaled by its
   node's speed over this node's when both are calibrated
   (`EstimateBasis::Calibrated`), else as recorded (`EstimateBasis::AllNodes`).
+- Per profile (P5, P8). A sample's `profile` is the participation profile in
+  force on its node when the node was admitted: the ledger names it on the
+  lease (`HostLease::profile`) and on `stage_admitted` (`profile`, here or
+  forwarded from an SSH host), and a mesh placement on `stage_placed`
+  (`ExecutionPlacement::profile`, from the peer's own advert); without one
+  it is `unknown`. A profile from another machine (the SSH host's line, the
+  advert) is kept only when it is a profile name of at most 64 bytes. `EstimateKey::with_profile(profile)` (with a node) counts
+  the node's own samples under that profile (`EstimateBasis::Node`), else
+  under `unknown` (`EstimateBasis::UnknownProfile`), else under every profile
+  (`EstimateBasis::AnyProfile`), else every node's as above; profiles are not
+  matched across nodes. Lines written before profiles were recorded read as
+  `unknown`, and the first ingest after the upgrade writes `"profile":
+  "unknown"` into them, once (`history/watermark.json` records
+  `profiles_migrated`). Compaction keeps the newest samples per repository,
+  workload, node and profile. `broker::estimate::NodeDiskHistory::with_profile`
+  estimates a node under a profile. The profile name `unknown` is reserved in
+  `[presence.profiles]`.
   A key without a node estimates exactly as before. `NodeContext::origin`
   places samples from before node identities: no host, or this machine's host
   name, is this node; another host is that host. `estimate_node_detail(key)`
@@ -1020,12 +1039,13 @@ commands are hidden until the release):
 - `blut node show [--json]` prints the identity, host and speed; `blut node
   calibrate [--runs N] [--json]` measures and records the speed. Both print
   `{"schema": "blut.node/v1", "node", "host", "speed"?}`.
-- `blut queue estimate --node local|ID` simulates with every duration
-  estimated for that node (`broker::estimate::NodeDiskHistory`). The text
-  starts with a `node …` line (this machine, the `[presence]` profile in
-  force, the speed) and each node row ends with its basis; `--json` adds
-  `"node": {id, local, speed?, profile?}` and a `basis` on each
-  `NodeEstimate`. Without `--node` the output is unchanged.
+- `blut queue estimate --node local|ID [--profile NAME]` simulates with
+  every duration estimated for that node (`broker::estimate::NodeDiskHistory`)
+  under one profile: `--profile`, else this machine's `[presence]` profile in
+  force, else (another node) every profile. The text starts with a `node …`
+  line (this machine, the profile, the speed) and each node row ends with its
+  basis; `--json` adds `"node": {id, local, speed?, profile?}` and a `basis`
+  on each `NodeEstimate`. Without `--node` the output is unchanged.
 
 Behaviour change: `provenance.json` records `repo` at launch: the remote URL
 of the launch directory's git toplevel (`origin`, else the first remote) with

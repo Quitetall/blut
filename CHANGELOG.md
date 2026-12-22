@@ -11,6 +11,9 @@ depend on this crate.
 ## [Unreleased]
 
 ### Breaking
+- **`StageEvent::StageAdmitted` and `StageEvent::StagePlaced` gain a
+  `profile` field** (the participation profile, PT-EST). Code that builds
+  them names it, usually `profile: None`. Status lines without it still parse.
 - **`LineageDb::graph_upstream` and `LineageDb::model_card` take a
   `Visibility` in place of `exclude_restricted: bool`.** `Visibility::All` is
   the old `false`. `Visibility::Export` is the old `true` and carries the check
@@ -46,6 +49,21 @@ depend on this crate.
   what a cookbook recipe's `compile_fn` calls, and `blut recipe run` runs the
   result; `crates/blut-semantic/tests/launch.rs` launches a CPU-only toy graph
   that way.
+- **Run history keyed by participation profile** (PT-EST,
+  docs/PARTICIPATION.md P8). Each sample records the profile in force on its
+  node when it was admitted: the ledger names it on `stage_admitted`, and a
+  mesh placement on `stage_placed` from the peer's advert. A node's estimate
+  under a profile uses its runs under that profile. With too few, it falls
+  back to its runs under `unknown` (history from before profiles), then its
+  runs under every profile, then every node's (bases `unknown_profile` and
+  `any_profile` are new). `blut queue estimate --node local` estimates under
+  the profile in force, and the new `--profile NAME` names another. Placement
+  (`--place`, the mesh, `launch = "auto"`) estimates each node under its
+  current profile. A profile another machine names (an SSH host's
+  `stage_admitted`, a peer's advert) is kept only when it is a profile name of
+  at most 64 bytes. The first ingest after the upgrade writes
+  `"profile": "unknown"` into every older line of `durations.jsonl`, once. The
+  profile name `unknown` is reserved.
 - **The 0.5 GUI: design and seams ([docs/GUI.md](docs/GUI.md)).** `blut-web
   --workspace DIR` turns on the plan editor's routes behind their own guard:
   loopback by default, a per-launch token (written to a 0600 file, printed

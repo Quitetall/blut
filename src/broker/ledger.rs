@@ -545,9 +545,15 @@ impl Ledger {
                     if let Some(ticket) = tickets.remove(&key) {
                         remove_entry_files(&ticket.json);
                     }
-                    return Ok(HostVerdict::Admit(
-                        HostLease::new(LAYER).with_grant(grant).with_guard(guard),
-                    ));
+                    let mut lease = HostLease::new(LAYER).with_grant(grant).with_guard(guard);
+                    // The run history keys the node's run by the profile it
+                    // was admitted under (PT-EST).
+                    if let Some(profile) =
+                        super::presence::profile_in_force(&dir, &self.cfg.presence, now)
+                    {
+                        lease = lease.with_profile(profile);
+                    }
+                    return Ok(HostVerdict::Admit(lease));
                 }
                 Grant::Held(holds) => holds,
             },

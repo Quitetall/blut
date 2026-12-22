@@ -11,11 +11,14 @@
 //! estimate on a machine records its node identity.
 //!
 //! `--node local|ID` (participation, docs/PARTICIPATION.md P8)
-//! estimates every duration for one node: its own run history, else every
-//! node's scaled by calibrated speeds (`broker::history::estimate_detail`).
-//! The output then names the node, its speed and, for this machine, the
-//! presence profile in force, and each node row says where its estimate
-//! came from.
+//! estimates every duration for one node under one participation profile:
+//! for this machine the `[presence]` profile in force, for another node
+//! every profile, and `--profile NAME` names one. The node's own runs under
+//! that profile count first, then its runs under `unknown` (from before
+//! profiles were recorded), then under every profile, then every node's
+//! scaled by calibrated speeds (`broker::history::estimate_detail`). The
+//! output then names the node, its speed and the profile, and each node row
+//! says where its estimate came from.
 //!
 //! `--place WORKLOAD` (participation, PT-PLACE) shows instead
 //! which node of the cluster a job of WORKLOAD would be placed on and why
@@ -47,6 +50,10 @@ pub(crate) struct EstimateArgs {
     /// identity.
     #[arg(long, value_name = "NODE", conflicts_with = "place")]
     pub node: Option<String>,
+    /// `--node`: estimate under this participation profile (`present`,
+    /// `away`, a named profile, or `unknown`) instead of the one in force.
+    #[arg(long, value_name = "PROFILE", requires = "node")]
+    pub profile: Option<String>,
     /// Show which node of the cluster a job of WORKLOAD would run on, and
     /// why: earliest estimated finish under each node's profile.
     #[arg(long, value_name = "WORKLOAD", conflicts_with = "job")]
@@ -83,6 +90,7 @@ impl EstimateArgs {
             json: false,
             job: None,
             node: None,
+            profile: None,
             place: Some("compile".into()),
             cpu,
             ram_gib: None,
@@ -115,7 +123,9 @@ struct NodeHeader {
     /// Its calibrated relative speed, when calibrated.
     #[serde(skip_serializing_if = "Option::is_none")]
     speed: Option<f64>,
-    /// The presence profile in force, for this machine with `[presence]`.
+    /// The participation profile its estimates are for: `--profile`, else
+    /// the one in force, for this machine with `[presence]`. Without one,
+    /// every profile's runs count.
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
 }
@@ -134,13 +144,19 @@ pub(crate) async fn run(
         None => (estimate_queue(state, &DiskHistory::new(), now), None),
         Some(node) => {
             let ctx = NodeContext::read();
-            let header = node_header(node, &ctx)?;
+            let mut header = node_header(node, &ctx)?;
+            if let Some(profile) = &args.profile {
+                header.profile = Some(profile_arg(profile)?);
+            }
             let repos: BTreeMap<String, Option<String>> = state
                 .jobs()
                 .iter()
                 .map(|job| (job.job_id.clone(), job.repo.clone()))
                 .collect();
-            let history = NodeDiskHistory::new(header.id.clone(), ctx);
+            let mut history = NodeDiskHistory::new(header.id.clone(), ctx);
+            if let Some(profile) = &header.profile {
+                history = history.with_profile(profile.clone());
+            }
             let mut estimate = estimate_queue(state, &history, now);
             history.annotate(&mut estimate, &repos);
             (estimate, Some(header))
@@ -186,6 +202,19 @@ fn node_header(node: &str, ctx: &NodeContext) -> anyhow::Result<NodeHeader> {
         local,
         id,
     })
+}
+
+/// A `--profile` name: lowercase letters, digits, `-` and `_`, as profile
+/// names are.
+fn profile_arg(profile: &str) -> anyhow::Result<String> {
+    let profile = profile.trim();
+    if !crate::config::broker::presence::valid_profile_name(profile) {
+        bail!(
+            "--profile {profile:?}: a profile name is lowercase letters, digits, `-` and `_` \
+             (present, away, a named profile, or unknown)"
+        );
+    }
+    Ok(profile.to_string())
 }
 
 /// The presence profile in force here, when `[presence]` is configured.
@@ -489,5 +518,19 @@ mod tests {
         assert_eq!(json["basis"], "calibrated");
         node.basis = None;
         assert!(serde_json::to_value(&node).unwrap().get("basis").is_none());
+    }
+
+    #[test]
+    fn a_profile_argument_is_a_profile_name() {
+        assert_eq!(profile_arg(" away ").unwrap(), "away");
+        assert_eq!(profile_arg("unknown").unwrap(), "unknown");
+        assert_eq!(profile_arg("game_2").unwrap(), "game_2");
+        for bad in ["", "Away", "a b", "x/y"] {
+            let err = profile_arg(bad).unwrap_err().to_string();
+            assert!(err.contains("lowercase letters"), "{bad:?}: {err}");
+        }
+        let mut node = NodeEstimate::new(0, "make", Estimate::known(3, 60_000, 60_000, None));
+        node.basis = Some(blut_types::history::EstimateBasis::UnknownProfile);
+        assert_eq!(node_row(&node, NOW)[1], "~1m (3 samples) [unknown_profile]");
     }
 }

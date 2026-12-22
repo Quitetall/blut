@@ -16,9 +16,12 @@
 //!
 //! **The estimate of one node** is `start + transfer + run × stretch`:
 //!
-//! - `run` is the node's own duration estimate for the workload (PT-EST,
-//!   `broker::history::estimate_detail` with the node: its own runs, else
-//!   every node's scaled by calibrated speed). A node without one borrows the
+//! - `run` is the node's own duration estimate for the workload under the
+//!   profile in force there (PT-EST, `broker::history::estimate_detail` with
+//!   the node and its profile: its own runs under that profile, else under
+//!   `unknown` (history from before profiles were recorded), else under every
+//!   profile, else every node's scaled by calibrated speed; a node with no
+//!   profile counts every profile). A node without one borrows the
 //!   median of the others'; when no node has one, every node gets
 //!   [`Policy::nominal_run_ms`] divided by its calibrated speed (1 when not
 //!   calibrated), so only the speeds decide.
@@ -387,16 +390,20 @@ pub(crate) fn refusal(work: &Work, node: &NodeView) -> Option<String> {
 /// A node's own duration estimate of a workload: the run part of a
 /// [`NodeView`].
 pub(crate) trait RunEstimator: Send + Sync {
-    /// The estimate (ms) of `workload` on `node`, and its basis; `None`
-    /// without enough history.
-    fn run_ms(&self, workload: &str, node: &str) -> Option<(u64, String)>;
+    /// The estimate (ms) of `workload` on `node` under `profile`, the
+    /// participation profile in force there (`None`: it has none, or it is
+    /// not known), and its basis; `None` without enough history.
+    fn run_ms(&self, workload: &str, node: &str, profile: Option<&str>) -> Option<(u64, String)>;
 }
 
 /// [`RunEstimator`] over the run history on disk (PT-EST): the node's own
-/// runs, else every node's scaled by calibrated speed.
+/// runs under the profile, else under `unknown`, else under every profile,
+/// else every node's scaled by calibrated speed.
 pub(crate) struct HistoryEstimator {
     repo: Option<String>,
     ctx: crate::broker::history::NodeContext,
+    /// Samples to estimate from instead of the history on disk.
+    samples: Option<Vec<blut_types::history::DurationSample>>,
 }
 
 impl HistoryEstimator {
@@ -406,6 +413,21 @@ impl HistoryEstimator {
         Self {
             repo,
             ctx: crate::broker::history::NodeContext::read(),
+            samples: None,
+        }
+    }
+
+    /// Estimates for work of no repository from `samples`, with this
+    /// machine and the speeds in `ctx`, and no ingest.
+    #[cfg(test)]
+    pub(crate) fn over(
+        samples: Vec<blut_types::history::DurationSample>,
+        ctx: crate::broker::history::NodeContext,
+    ) -> Self {
+        Self {
+            repo: None,
+            ctx,
+            samples: Some(samples),
         }
     }
 
@@ -421,10 +443,16 @@ impl HistoryEstimator {
 }
 
 impl RunEstimator for HistoryEstimator {
-    fn run_ms(&self, workload: &str, node: &str) -> Option<(u64, String)> {
-        let key =
+    fn run_ms(&self, workload: &str, node: &str, profile: Option<&str>) -> Option<(u64, String)> {
+        let mut key =
             crate::broker::history::EstimateKey::new(self.repo.clone(), workload).with_node(node);
-        let detail = crate::broker::history::estimate_node_detail_with(&key, &self.ctx);
+        if let Some(profile) = profile {
+            key = key.with_profile(profile);
+        }
+        let detail = match &self.samples {
+            Some(samples) => crate::broker::history::estimate_detail(samples, &key, &self.ctx),
+            None => crate::broker::history::estimate_node_detail_with(&key, &self.ctx),
+        };
         match detail.estimate {
             blut_types::queue::Estimate::Known { median_ms, .. } => Some((
                 median_ms,

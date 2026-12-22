@@ -559,6 +559,8 @@ pub struct ExecutionPlacement {
     pub host: Option<String>,
     /// That host's node identity (`blut node`), when known.
     pub node: Option<String>,
+    /// The participation profile in force on that node, when known.
+    pub profile: Option<String>,
 }
 
 impl ExecutionPlacement {
@@ -579,6 +581,12 @@ impl ExecutionPlacement {
     /// That host's node identity.
     pub fn with_node(mut self, node: impl Into<String>) -> Self {
         self.node = Some(node.into());
+        self
+    }
+
+    /// The participation profile in force on that node.
+    pub fn with_profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = Some(profile.into());
         self
     }
 }

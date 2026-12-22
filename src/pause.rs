@@ -665,6 +665,7 @@ pub(crate) async fn hold_while_paused(
             stage_name: stage_name.to_string(),
             waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             grant: None,
+            profile: None,
         });
     }
     Ok(())

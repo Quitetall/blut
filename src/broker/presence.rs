@@ -865,6 +865,15 @@ pub(crate) fn envelope_holds(
     out
 }
 
+/// The name of the profile in force at `now_ms` (the trigger's, else the
+/// state's); `None` without `[presence]`. Reads two files and creates
+/// nothing. The ledger records it on each admission, so the run history keys
+/// a run by the profile it ran under (PT-EST).
+pub(crate) fn profile_in_force(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Option<String> {
+    cfg.is_enabled()
+        .then(|| effective(dir, cfg, now_ms).profile(cfg).0.to_string())
+}
+
 /// Presence as the queue views show it, at the current time.
 pub(crate) fn view(dir: &Path, cfg: &BrokerConfig) -> Option<PresenceView> {
     view_at(dir, &cfg.presence, now_unix_ms())
