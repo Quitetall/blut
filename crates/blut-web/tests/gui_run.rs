@@ -11,7 +11,8 @@
 //! picks a `blut` there, whether `--cli` is a relative path, a bare name
 //! found through a relative `PATH` entry or a symlink chain retargeted later,
 //! and the binary refuses a `--cli` it cannot resolve or that lies in the
-//! workspace before it binds anything. The exec bridge starts the same file.
+//! workspace before it binds anything. The exec bridge starts the same file
+//! (without the GUI it starts `--cli` by the name given, as in 0.4).
 //! A run finds nothing through a relative search-list entry either, and is
 //! handed its snapshot by an absolute path, whatever `--audit` is.
 
@@ -1113,6 +1114,68 @@ fn the_exec_bridge_starts_the_cli_resolved_at_start_up() {
     assert_eq!(dry_run_output(port, &token), ["RAN-ABSOLUTE"]);
     assert_eq!(bridge_cancel(port), "RAN-ABSOLUTE\n");
     assert_eq!(bridge_launch(port), "RAN-ABSOLUTE\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn without_the_gui_the_exec_bridge_starts_the_cli_by_the_name_given() {
+    use std::os::unix::fs::symlink;
+    // No --workspace: `--cli opt/blut`, a link an upgrade points at a new
+    // version while the server runs. There is no workspace to protect, so
+    // the bridge looks the name up each time, as in 0.4, and follows it.
+    let home = Home::new();
+    let root = &home.root;
+    executable(&root.join("v1/blut"), "#!/bin/sh\necho V1\n");
+    executable(&root.join("v2/blut"), "#!/bin/sh\necho V2\n");
+    std::fs::create_dir_all(root.join("opt")).unwrap();
+    let link = root.join("opt/blut");
+    symlink(root.join("v1/blut"), &link).unwrap();
+    let tokens = root.join("tokens.toml");
+    // The server logs on stdout.
+    let log = root.join("stdout");
+    let _server = Server(
+        binary(
+            root,
+            &root.join("start"),
+            &[
+                "--bind".as_ref(),
+                "127.0.0.1:0".as_ref(),
+                "--cli".as_ref(),
+                link.as_os_str(),
+                "--tokens".as_ref(),
+                tokens.as_os_str(),
+            ],
+        )
+        .stdout(std::fs::File::create(&log).unwrap())
+        .stderr(std::fs::File::create(root.join("stderr")).unwrap())
+        .spawn()
+        .unwrap(),
+    );
+    // No launch URL without the GUI: the port is in the serving line.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let port: u16 = loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let port = text
+            .split_once("serving on http://127.0.0.1:")
+            .and_then(|(_, rest)| {
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse().ok()
+            });
+        if let Some(port) = port {
+            break port;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not serving: {text}{}",
+            std::fs::read_to_string(root.join("stderr")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(bridge_cancel(port), "V1\n");
+    std::fs::remove_file(&link).unwrap();
+    symlink(root.join("v2/blut"), &link).unwrap();
+    assert_eq!(bridge_cancel(port), "V2\n");
+    assert_eq!(bridge_launch(port), "V2\n");
 }
 
 /// A port held by this test on loopback for as long as the listener lives.

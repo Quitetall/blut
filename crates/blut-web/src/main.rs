@@ -50,10 +50,11 @@ struct Serve {
     tokens: Option<std::path::PathBuf>,
     /// CLI binary the exec bridge shells out to for mutations. Recipe
     /// launches need a cookbook binary (only it knows the recipes) — point
-    /// this at yours (e.g. `--cli lqt`). Resolved once at start-up to the
-    /// file it names, symlinks followed: a path from the directory blut-web
-    /// starts in, a bare name on PATH (absolute entries only). With
-    /// --workspace it must resolve, outside the workspace.
+    /// this at yours (e.g. `--cli lqt`). With --workspace it is resolved
+    /// once at start-up to the file it names, symlinks followed (a path from
+    /// the directory blut-web starts in, a bare name on PATH, absolute
+    /// entries only), and must resolve, outside the workspace. Without it,
+    /// the exec bridge starts it by the name given, as in 0.4.
     #[arg(long, default_value = "blut")]
     cli: std::path::PathBuf,
     /// The rbac audit log every mutation is enforced against (allow AND deny
@@ -102,15 +103,19 @@ async fn main() -> Result<ExitCode> {
 }
 
 async fn run_server(args: Serve) -> Result<()> {
-    // `--cli` is resolved once, before anything listens (docs/GUI.md §2,
-    // item 8): the exec bridge and the editor's runs then start the same
-    // file, whatever directory they start it in.
-    let cli = match blut_web::program::resolve_here(&args.cli) {
-        Ok(cli) => cli,
-        Err(e) if args.workspace.is_some() => {
-            bail!("--cli {}: {e}", args.cli.display())
-        }
-        Err(e) => {
+    // With the GUI, `--cli` is resolved once, before anything listens
+    // (docs/GUI.md §2, item 8): the exec bridge and the editor's runs then
+    // start the same file, whatever directory they start it in. Without
+    // it there is no workspace to keep the CLI out of, and the bridge
+    // starts it by the name given, as in 0.4: looked up each time it
+    // starts, so an upgrade that points a symlink at a new version
+    // (Homebrew, a Nix profile, update-alternatives) is followed without a
+    // restart.
+    let cli = match (blut_web::program::resolve_here(&args.cli), &args.workspace) {
+        (Ok(cli), Some(_)) => cli,
+        (Err(e), Some(_)) => bail!("--cli {}: {e}", args.cli.display()),
+        (Ok(_), None) => args.cli.clone(),
+        (Err(e), None) => {
             tracing::warn!(
                 "--cli {}: {e}; the exec bridge starts it by that name",
                 args.cli.display()

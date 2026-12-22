@@ -465,7 +465,9 @@ depend on this crate.
   start when `--cli` does not resolve, or resolves inside the workspace,
   directly or through a symlink. `--dsl` is held to the same rule, except
   that a bare `blut-dsl` that is not installed is a warning. Without the
-  GUI, a `--cli` that does not resolve stays a warning.
+  GUI nothing changes: the exec bridge starts `--cli` by the name given,
+  looked up each time, as in 0.4, and one that does not resolve is a
+  warning.
 - **Nothing a plan editor run looks up is found in the workspace (blut-web
   GUI).** Three gaps were left after `--cli` was resolved at start-up. The
   CLI was resolved to its directory, canonical, with its own name kept, so
@@ -476,8 +478,9 @@ depend on this crate.
   or relative entry in the workspace, where a run starts. And a relative
   `--audit` left the state dir relative, so the CLI was handed a snapshot
   path it looked for in the workspace. Now `--cli` and `--dsl` resolve to
-  the file itself, every symlink followed once at start-up, and the exec
-  bridge starts that same file. A program the GUI starts gets `PATH`,
+  the file itself, every symlink followed once at start-up, and with the
+  GUI on the exec bridge starts that same file. A program the GUI starts
+  (a run, `plan check`, `catalog export`, `blut-dsl`) gets `PATH`,
   `LD_LIBRARY_PATH` and `PYTHONPATH` with their absolute entries only (a
   list with none left is unset). The state dir is canonicalized at
   start-up, so every path a run is handed is absolute.

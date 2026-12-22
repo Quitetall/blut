@@ -159,8 +159,10 @@ their own rules unchanged.
    bare `--dsl` name that is not found is only a warning: `.star` files
    are not evaluated until it is installed and blut-web restarted, and
    `blut_web::program::command` starts no path that is not absolute.
-   Without the GUI, a `--cli` that does not resolve is a warning, and the
-   exec bridge starts it by the name given, as in 0.4.
+   Without the GUI there is no workspace to protect, and `--cli` is not
+   resolved: the exec bridge starts it by the name given, looked up each
+   time, as in 0.4, so an upgrade that points a symlink at a new version
+   is followed without a restart. One that does not resolve is a warning.
 
 The threat is a web page or a network peer, not a local account. A local user
 who can already write inside the workspace can race a path check. That is out

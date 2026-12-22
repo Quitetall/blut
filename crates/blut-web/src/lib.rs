@@ -85,10 +85,10 @@ pub struct AppState {
     /// The CLI binary the exec bridge shells out to. Recipe launches need a
     /// cookbook binary (only it knows the recipes), so operators point this at
     /// theirs (`--cli lqt`); `cancel` works with the bare engine CLI too.
-    /// The binary resolves it at start-up ([`program::resolve_here`]): it is
-    /// then canonical, every symlink followed once, the file the GUI's runs
-    /// start too. Only without the GUI may a CLI that was not found stay the
-    /// name given.
+    /// With the GUI on, the binary resolves it at start-up
+    /// ([`program::resolve_here`]): it is then canonical, every symlink
+    /// followed once, the file the GUI's runs start too. Without the GUI it
+    /// is the name given, looked up each time it starts, as in 0.4.
     pub cli: PathBuf,
     /// The ADR-0095 `audit.jsonl` every mutation is enforced against.
     pub audit_path: PathBuf,
