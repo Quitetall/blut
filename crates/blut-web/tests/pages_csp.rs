@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Every HTML page (`/`, `/queue`, `/exp`) is served with the same kind of
+// Every HTML page (`/`, `/queue`, `/exp`, `/plan`) is served with the same kind of
 // content security policy, built the same way: each inline script and style
 // sheet by its SHA-256 and nothing else inline. Each page carries the shared
-// nav (links to all three pages) and exactly one token box.
+// nav (links to every page) and exactly one token box.
 //
 // Regression: `/queue` was served with no policy at all while `/exp` had one,
 // and each page drew its own token box (the dashboard's re-read the jobs on
@@ -98,7 +98,14 @@ fn directive<'a>(csp: &'a str, name: &str) -> Vec<&'a str> {
 
 #[tokio::test]
 async fn every_page_shares_the_hashed_policy_the_nav_and_one_token_box() {
-    for uri in ["/", "/index.html", "/queue", "/exp", "/exp?e=demo&arm=a"] {
+    for uri in [
+        "/",
+        "/index.html",
+        "/queue",
+        "/exp",
+        "/exp?e=demo&arm=a",
+        "/plan",
+    ] {
         let (html, csp) = page(uri).await;
 
         // The same policy shape on every page.
@@ -146,7 +153,12 @@ async fn every_page_shares_the_hashed_policy_the_nav_and_one_token_box() {
 
         // The shared nav, with one token box.
         assert!(html.contains(r#"<nav class="blut-nav">"#), "{uri}");
-        for link in [r#"href="/""#, r#"href="/queue""#, r#"href="/exp""#] {
+        for link in [
+            r#"href="/""#,
+            r#"href="/queue""#,
+            r#"href="/exp""#,
+            r#"href="/plan""#,
+        ] {
             assert!(html.contains(link), "{uri}: nav link {link}");
         }
         assert_eq!(
@@ -169,7 +181,7 @@ async fn only_the_dashboard_may_load_its_own_module_and_wasm() {
     let (_, dashboard) = page("/").await;
     let scripts = directive(&dashboard, "script-src");
     assert!(scripts.contains(&"'self'") && scripts.contains(&"'wasm-unsafe-eval'"));
-    for uri in ["/queue", "/exp"] {
+    for uri in ["/queue", "/exp", "/plan"] {
         let (_, csp) = page(uri).await;
         let scripts = directive(&csp, "script-src");
         assert!(

@@ -21,6 +21,15 @@ depend on this crate.
   `cloud_surfaced` flag.** `Visibility::All` and `false` are the old
   behaviour.
 
+### Added
+- **The 0.5 GUI: design and seams ([docs/GUI.md](docs/GUI.md)).** `blut-web
+  --workspace DIR` turns on the plan editor's routes behind their own guard:
+  loopback by default, a per-launch token (written to a 0600 file, printed
+  only to a terminal), Host, Origin and fetch-metadata checks against DNS
+  rebinding and CSRF, and files confined to the workspace. Each route answers
+  501 until its package (gui-editor, gui-run, gui-comfy) lands.
+  `rbac::Action::PlanEdit` (operator) audits an editor write as `plan_edit`.
+
 ### Fixed
 - **`blut lineage trace <prefix>` no longer reveals restricted artifacts.** It
   counted every match in "N artifacts match", picked the newest even when it

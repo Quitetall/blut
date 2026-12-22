@@ -43,6 +43,14 @@ serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The 0.5 GUI (docs/GUI.md). The per-launch token comes from the OS random
+# source. The ComfyUI client (`blut-web comfy run`, package gui-comfy) is
+# plain HTTP/1.1 over hyper, which axum already pulls in: no TLS stack, no
+# second HTTP library. All of it lives in this sidecar, never in the engine.
+getrandom = "0.2"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+http-body-util = "0.1"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
