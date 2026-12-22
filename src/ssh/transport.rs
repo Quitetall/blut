@@ -21,10 +21,6 @@
 //!
 //! Only the identity file's path ever appears in an argv or a log line; no
 //! key material, password or environment value does.
-//!
-//! [`ProcessTransport::sync_up`] copies local paths to a remote directory with
-//! `rsync -a` when `rsync` is on `PATH` (or `$BLUT_RSYNC_PROGRAM` names one),
-//! else with `scp -rp`, over the same ssh options.
 
 use std::path::PathBuf;
 
