@@ -15,7 +15,10 @@
 //! - `leave` undoes what join recorded: the registry change, the membership
 //!   and the client key. A worker still running is told to stop by hand.
 //! - `cluster status` asks the seed and every peer it names for their
-//!   adverts, and lists each node's profile, speed and load.
+//!   adverts, and lists each node's profile, speed and load. The nodes they
+//!   relay by gossip (signed adverts, verified again here) are listed too,
+//!   marked indirect, with the relayer and the advert's age; one whose key
+//!   this machine refuses for the node it names (`LocalKeys`) is dropped.
 
 use anyhow::{Context, anyhow};
 use serde::Serialize;
@@ -73,7 +76,8 @@ pub(crate) enum ClusterCommand {
     Join(JoinArgs),
     /// Leave the cluster this machine joined.
     Leave(LeaveArgs),
-    /// Show the cluster's nodes: profile, speed and load.
+    /// Show the cluster's nodes: profile, speed and load; nodes known only
+    /// by gossip are marked indirect, with their advert's age.
     Status(StatusArgs),
 }
 
@@ -530,6 +534,42 @@ fn key_conflicts_text(conflicts: &[crate::p2p::rotation::KeyConflict]) -> String
     out
 }
 
+/// This machine's view of node identities and their keys: its peer registry
+/// and the run history's node bindings, for the key check of key rotation
+/// (`rotation::check_key`).
+struct LocalKeys {
+    registry: crate::p2p::registry::PeerRegistry,
+    bindings: std::collections::BTreeMap<String, String>,
+}
+
+impl LocalKeys {
+    /// This machine's; `None` when its peer registry cannot be read (then
+    /// no gossiped advert is refused for its key, as `key_conflicts`
+    /// records nothing).
+    fn load() -> Option<Self> {
+        let path = super::p2p_cli::default_registry_path().ok()?;
+        let registry = crate::p2p::registry::PeerRegistry::load(&path)
+            .map_err(|e| eprintln!("warning: {e}"))
+            .ok()?;
+        Some(Self {
+            registry,
+            bindings: history::read_node_bindings().unwrap_or_default(),
+        })
+    }
+
+    /// What this machine makes of `node` claimed by `peer`.
+    fn check(&self, node: &str, peer: &str) -> crate::p2p::rotation::KeyCheck {
+        crate::p2p::rotation::check_key(&self.registry, &self.bindings, node, peer)
+    }
+}
+
+/// [`LocalKeys::check`] over `keys`, refusing nothing without any.
+fn key_check(keys: Option<&LocalKeys>, node: &str, peer: &str) -> crate::p2p::rotation::KeyCheck {
+    keys.map_or(crate::p2p::rotation::KeyCheck::Unbound, |k| {
+        k.check(node, peer)
+    })
+}
+
 /// The status rows of the cluster this machine joined, each node asked
 /// within `timeout`; `None` when it joined none (PT-PLACE reads them).
 pub(crate) async fn live_rows(
@@ -541,6 +581,8 @@ pub(crate) async fn live_rows(
     };
     let (seed_addr, seed_key) = m.seed_parts().map_err(|e| anyhow!("{e}"))?;
     let client = client_node(&data_dir, seed_addr).await?;
+    let keys = LocalKeys::load();
+    let check = |node: &str, peer: &str| key_check(keys.as_ref(), node, peer);
     let rows = cluster::status(
         &client,
         seed_addr,
@@ -548,6 +590,7 @@ pub(crate) async fn live_rows(
         &m.peer_id,
         m.local_parts(),
         timeout,
+        &check,
     )
     .await;
     client.shutdown(std::time::Duration::from_millis(200)).await;
@@ -574,6 +617,8 @@ async fn status(args: StatusArgs) -> anyhow::Result<()> {
     let (seed_addr, seed_key) = m.seed_parts().map_err(|e| anyhow!("{e}"))?;
     let client = client_node(&data_dir, seed_addr).await?;
     let timeout = std::time::Duration::from_secs(args.timeout_secs.max(1));
+    let keys = LocalKeys::load();
+    let check = |node: &str, peer: &str| key_check(keys.as_ref(), node, peer);
     let rows = cluster::status(
         &client,
         seed_addr,
@@ -581,6 +626,7 @@ async fn status(args: StatusArgs) -> anyhow::Result<()> {
         &m.peer_id,
         m.local_parts(),
         timeout,
+        &check,
     )
     .await;
     client.shutdown(std::time::Duration::from_millis(200)).await;

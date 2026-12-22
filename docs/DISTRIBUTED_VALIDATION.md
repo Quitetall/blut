@@ -267,14 +267,17 @@ blut cluster join 192.0.2.10:9320@<that pubkey line>
 blut p2p node --cluster          # or `blut cluster join … --run`, or the printed user unit
 
 # on any member
-blut cluster status              # every node: profile, speed, load
+blut cluster status              # every node: profile, speed, load (gossiped ones marked indirect)
 blut cluster leave                       # undo the join
 ```
 
 `blut cluster join` creates the identity if needed, pins the seed's key, gives it
 `registered` trust, calibrates this node's speed if it has none, and records
 the membership in `<data_dir>/p2p/cluster.json`. It prints a systemd user unit
-for the worker but installs nothing. Checked on loopback with two scratch
+for the worker but installs nothing. Members gossip their signed adverts
+(0.5), so `blut cluster status` also lists the nodes the seed is not connected
+to, marked indirect, with each advert's age; checked in process with three
+loopback nodes (`p2p::node::tests::a_node_learns_the_advert_of_a_node_it_never_reached`). Checked on loopback with two scratch
 nodes in one machine (`tests/cluster_join.rs`). A join between two separate
 machines has not been run yet; PT-PROOF2 does that.
 

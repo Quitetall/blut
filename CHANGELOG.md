@@ -23,6 +23,14 @@ depend on this crate.
 - **`catalog::project` takes a `Visibility` and `catalog::build_index` a
   `cloud_surfaced` flag.** `Visibility::All` and `false` are the old
   behaviour.
+- **`p2p::cluster::status` takes a key check, and `StatusRow` gains
+  `indirect`, `via` and `age_secs`** (gossip of adverts, see Added). The
+  check is `&cluster::KeyChecker`, what this machine makes of a node identity
+  claimed by a key (`p2p::rotation::check_key` over its registry and node
+  bindings); `|_, _| KeyCheck::Unbound` refuses nothing. Code that builds a
+  `StatusRow` names the new fields (`false`, `None`, `None` for a node that
+  answered itself). `MeshFrame` gains `AdvertGossip` (recorded in
+  `scripts/semver_exemptions.tsv`).
 - **`rbac::Action` gains `PlanEdit`** (the 0.5 GUI's editor writes, see
   Added). `Action` is not `#[non_exhaustive]`, so an exhaustive `match` on it
   needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
@@ -121,6 +129,37 @@ depend on this crate.
   form, `\u{..}` for each such character). A rotation statement's node
   identity must be a node name (`KeyRotation::verify`), and so must a node
   bound from a worker's placement.
+- **Gossip of adverts: `blut cluster status` lists the nodes the seed is not
+  connected to** (PARTICIPATION.md P9, 0.5). A `p2p node` with gossip
+  running signs its advert with its mesh key, with a generation and an
+  expiry (5 minutes by default, at least three gossip intervals, at most an
+  hour), and pushes it with the adverts it verified to every connected peer
+  its registry trusts at `registered` or more. It takes pushed adverts only
+  from such members. A forged, re-signed, expired or replayed advert (an
+  older generation, or another advert under the same one), one issued more
+  than a minute ahead, one carrying a control or text-direction character
+  or an over-long value in any field (`p2p::peer_text`), or one whose key
+  the key check of P11 refuses for the node it names (retired, or not the
+  key the node is bound to here) is refused, and the reply names why, with
+  peer text escaped. The cache holds 256 nodes by default, one entry per
+  signer and at most 64 relayed by one member, each until its expiry but at
+  most the node's own advert lifetime after a member last relayed it; it
+  ranks signers the registry trusts above the rest, so a flood of adverts
+  from throwaway keys, or with far-future expiries, cannot push real nodes
+  out. A member's advert answer carries the cached adverts, and `cluster
+  status` verifies them again, checks their keys against this machine's
+  registry and node bindings, and lists the nodes it learned only this way
+  as `indirect`, with the relayer and the advert's age (`indirect`, `via`
+  and `age_secs` in `blut.cluster-status/v1`, every string escaped in the
+  table). A gossiped advert names no peers, grants no trust, is never
+  placed on (`queue estimate --place` passes it over), never fills the row
+  of a dialed node unless signed by the key dialed, and is dropped when its
+  node identity is claimed by another peer. New: `MeshFrame::AdvertGossip`,
+  `NodeAdvert::relayed`, `p2p::advert_gossip` (`SignedAdvert`,
+  `AdvertCache`, `Standing`), `GossipConfig::with_advert_ttl`,
+  `with_advert_cache` and `with_advert_cache_per_member`,
+  `MeshNode::gossiped_adverts` and `check_node_keys`,
+  `cluster::merge_gossiped`; `cluster::status` takes a key check.
 - **The 0.5 GUI runs plans (`blut-web`, package gui-run).** `POST
   /api/plan/run` authorizes and audits `run`, refuses a file that is no
   longer the checked version (409), copies the checked bytes to a private

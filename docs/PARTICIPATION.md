@@ -172,9 +172,55 @@ and placement.
   0.3 gap "Queue class on the mesh". Under P4 the worker runs it at the less
   privileged of that class and its own, and never as `interactive`: a remote
   `interactive`, or any class above the worker's, is downgraded, not refused.
-- A node's advert goes only to peers its own registry trusts at `registered`
-  (the trust `blut cluster join` gives a seed) or more, and to its own machine's
-  cluster client. Anyone else learns only its peer id and public keys.
+- A node answers for its advert only to peers its own registry trusts at
+  `registered` (the trust `blut cluster join` gives a seed) or more, and to its
+  own machine's cluster client. Anyone else learns only its peer id and public
+  keys. Members relay it further (gossip of adverts, below), only to peers
+  they in turn trust at `registered` or more.
+- **Gossip of adverts (0.5).** A node signs its advert with its mesh key,
+  with a generation and an expiry (5 minutes by default: at least three
+  gossip intervals, at most an hour). With gossip running, it pushes that
+  advert and the adverts it has verified to every connected member, on
+  connect and every gossip interval. It takes pushed adverts only from
+  members, verifies each, and keeps them in a bounded cache. An advert
+  therefore travels only along trust edges at `registered` or more.
+  - A relayer cannot change an advert (the signature covers it byte for
+    byte), cannot speak for another node (the advert must name the key that
+    signed it), and cannot replay an older generation or an expired advert.
+    An advert issued more than a minute in the future is refused.
+  - Every string in an advert is peer text (P11): the node identity is empty
+    or a node name, and the host, code identity and profiles are at most 256
+    bytes with no control or text-direction character. An advert with
+    anything else is refused where it enters, and a refusal quotes the peer
+    only escaped.
+  - The node that takes a pushed advert asks the key check of P11: an
+    advert whose key is retired here, or that names a node bound here to
+    another key, is refused. When a rotation is accepted, the old key's
+    cached advert is dropped.
+  - The cache cannot be flooded out by throwaway keys. It holds at most 256
+    nodes by default, one entry per signer, and at most 64 relayed by one
+    member; past that share, a member's new advert can only take the place
+    of one it relayed itself. An entry is held until its expiry, but at
+    most the node's own advert lifetime after a member last relayed it, so
+    a far-future expiry buys nothing and stale entries age out. Entries
+    rank first by whether this node's registry trusts the signer at
+    `registered` or more, then by how long they are held; a full cache takes
+    a newcomer only in place of an entry ranked below it, so an unknown
+    signer never evicts one the owner vouched for.
+  - A gossiped advert names no peers or addresses. Gossip never dials,
+    trusts or binds a node identity on its strength: binding (below) still
+    takes only the authenticated peer's own answer, and placement (`blut
+    queue estimate --place` and the mesh) passes over a node known only by
+    gossip.
+  - `blut cluster status` verifies the relayed adverts again and checks
+    their keys against this machine's registry and node bindings. It lists
+    a node it did not reach, or that withheld its details from this
+    machine, as `indirect`, with the relayer and the advert's age. It drops
+    a gossiped advert whose key it refuses for the node named, or whose node
+    identity is already claimed by a node that answered itself or by
+    another gossiped advert, and it does not record those as refused keys.
+    For a node it dialed, it takes only an advert signed by the key it
+    dialed. Everything a node said is escaped where it is printed.
 - A submitter records a stage a peer ran under the peer's node identity only
   when the advert is the authenticated peer's own, the identity is not the
   submitter's own, and the submitter's registry trusts the peer at
@@ -291,8 +337,9 @@ lower the old key on each of them before the new one could rebind.
   key asks the same question (`p2p::rotation::check_key`, or
   `MeshNode::check_node_key` on a running node): unbound, current, retired,
   or in conflict with the key the node is bound to. A gossiped advert's key
-  goes through it. An advert whose node identity is not a node name is not
-  checked or recorded.
+  goes through it on the node that takes it and in `blut cluster status`
+  (P9). An advert whose node identity is not a node name is not checked or
+  recorded; a gossiped one is refused outright.
 - **Limits.**
   - A peer that meets a stolen old key's forged chain before the owner's
     real rotation accepts the first one it sees. Rotate as soon as a key may

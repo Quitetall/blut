@@ -10,6 +10,7 @@
 //!
 //! Gated behind `#[cfg(feature = "p2p")]`.
 
+pub mod advert_gossip;
 pub mod bundle;
 pub mod chunkstore;
 pub mod cluster;
@@ -51,6 +52,7 @@ impl TestDirs {
     }
 }
 
+pub use advert_gossip::{AdvertCache, AdvertRejection, SignedAdvert, VerifiedAdvert};
 pub use bundle::{BlobDir, BundleError, BundleManifest, bundle, unbundle};
 pub use chunkstore::{ChunkError, ChunkIndex, ChunkStore};
 pub use coordinator::Coordinator;

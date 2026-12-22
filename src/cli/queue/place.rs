@@ -153,7 +153,9 @@ fn local_view(estimator: &HistoryEstimator) -> NodeView {
 
 /// The other nodes of a `blut.cluster-status/v1` document, and the ones that
 /// did not answer. The row of this machine (`local`, or `local_id`) is
-/// skipped: this machine is probed here.
+/// skipped: this machine is probed here. A node known only by gossip
+/// (`indirect`) is passed over: placement takes a node's own answer
+/// (PARTICIPATION.md P9).
 #[cfg(feature = "p2p")]
 fn nodes_from_status(
     text: &str,
@@ -182,6 +184,14 @@ fn nodes_from_status(
             .and_then(|p| p.as_str())
             .unwrap_or("?")
             .to_string();
+        if row.get("indirect").and_then(|i| i.as_bool()) == Some(true) {
+            unreachable.push(PassedOver {
+                node: peer.clone(),
+                label: peer.chars().take(12).collect(),
+                why: "known only by gossip: placement takes a node's own answer".into(),
+            });
+            continue;
+        }
         match row.get("advert") {
             Some(advert) => {
                 let advert: crate::p2p::cluster::NodeAdvert =
@@ -411,15 +421,23 @@ mod tests {
                 {"peer_id": "cc", "seed": false, "local": false, "error": "no answer within 5s"},
                 {"peer_id": "dd", "seed": false, "local": false,
                  "advert": {"peer_id": "dd", "withheld": true}},
+                {"peer_id": "ee", "seed": false, "local": false, "indirect": true,
+                 "via": "aa", "age_secs": 12, "advert": {
+                    "node": "peer-ee", "peer_id": "ee", "worker": true,
+                    "capacity": {"cpus": 128, "ram_bytes": 68719476736u64, "max_tasks": 64},
+                    "speed": 9.0}},
             ],
         });
         let (nodes, unreachable) = nodes_from_status(&doc.to_string(), "host-here").unwrap();
         assert_eq!(nodes.len(), 1, "this machine's row is skipped");
         assert_eq!(nodes[0].id, "peer-aa");
         assert_eq!(nodes[0].caps.cpu_cores, Some(3.2));
-        assert_eq!(unreachable.len(), 2);
+        assert_eq!(unreachable.len(), 3);
         assert!(unreachable[0].why.contains("no answer within 5s"));
         assert!(unreachable[1].why.contains("withholds its advert"));
+        // `ee`, known only by gossip, is never placed on, however fast.
+        assert_eq!(unreachable[2].node, "ee");
+        assert!(unreachable[2].why.contains("known only by gossip"));
         // `tower` is twice as fast, but its `present` profile caps BLUT at
         // 3.2 cores: 4-core CI work is never placed there (P4).
         let choice = decide(&work(4.0), here(), nodes, unreachable, &[], &Runs(vec![]));
