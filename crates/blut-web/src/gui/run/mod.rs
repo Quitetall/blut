@@ -17,8 +17,15 @@
 //! 3. Copy the bytes that were compared to
 //!    `<state dir>/runs/<launch>.planspec.json` (0600, created fresh). That
 //!    is what runs, so the file can be edited on while the run goes.
-//! 4. Start the CLI with the workspace root as its working directory, stdin
-//!    closed and stdout and stderr in `<launch>.log` (0600):
+//! 4. Start the CLI, the canonical path [`GuiState::new`](super::GuiState::new)
+//!    resolved at start-up outside the workspace ([`crate::program::command`]
+//!    starts nothing else, so the working directory never picks the file),
+//!    with the workspace root as its working directory, stdin closed and
+//!    stdout and stderr in `<launch>.log` (0600). Its `PATH`,
+//!    `LD_LIBRARY_PATH` and `PYTHONPATH` keep only their absolute entries
+//!    ([`crate::program::SEARCH_PATHS`]), so nothing it looks up by name is
+//!    found in the workspace either. The snapshot it is handed is absolute
+//!    (the state dir is canonical):
 //!    - a **dry run** is `plan run SNAPSHOT --dry-run --tenant default`,
 //!      waited for (at most [`DRY_RUN_LIMIT`]) and answered 200 with its
 //!      [`RunStatus`];
@@ -253,7 +260,10 @@ fn spawn_cli(
 ) -> std::io::Result<tokio::process::Child> {
     let log = create_private(&launch.log())?;
     let log_err = log.try_clone()?;
-    let mut cmd = std::process::Command::new(&gui.cli);
+    // The canonical CLI, with the search lists of this process's
+    // environment cut to their absolute entries: the working directory set
+    // below decides no program, library or module the CLI looks up.
+    let mut cmd = crate::program::command(&gui.cli)?;
     cmd.args(cli_args(&launch.snapshot(), dry_run))
         // Relative paths in the plan mean what they mean to a person who
         // runs it from the workspace.

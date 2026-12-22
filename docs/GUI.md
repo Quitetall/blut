@@ -135,6 +135,32 @@ their own rules unchanged.
    `--allow-remote-gui` is given with a bind that is not loopback. These
    start-up rules are checked against the requested address before anything
    listens, so a refused bind is never bound, and again against the bound one.
+8. **The programs it starts are fixed at start-up, outside the workspace.**
+   `--cli` is resolved once, before anything listens
+   (`blut_web::program::resolve`): a path with a separator from the
+   directory blut-web was started in, a bare name in the absolute
+   directories of `PATH` (an empty or relative entry is skipped). It must
+   name an executable regular file. The answer is that file, canonical:
+   every symlink on the way, the last one included, is followed once, at
+   start-up, and the program sees that path as its `argv[0]`. Every run,
+   and the 0.4 exec bridge's launches and cancels, start that path: the
+   workspace a run starts in never decides which file runs, and neither
+   does a symlink in the chain pointed elsewhere later. With the GUI on,
+   blut-web refuses to start when `--cli` does not resolve, or when the
+   file it leads to lies inside the workspace. `--dsl` is resolved the same
+   way and refused inside the workspace. A program the GUI starts
+   (`blut_web::program::command`) inherits blut-web's environment with
+   `PATH`, `LD_LIBRARY_PATH` and `PYTHONPATH` cut to their absolute
+   entries, and a list with none left is not set: it runs in the
+   workspace, so an empty or relative entry would find a program, a
+   library or a module there. Every path it is handed is absolute: the
+   state dir (`<audit dir>/web-gui`) is canonicalized at start-up, so a
+   relative `--audit` still names the snapshot in it. `blut-dsl` is installed separately, so a
+   bare `--dsl` name that is not found is only a warning: `.star` files
+   are not evaluated until it is installed and blut-web restarted, and
+   `blut_web::program::command` starts no path that is not absolute.
+   Without the GUI, a `--cli` that does not resolve is a warning, and the
+   exec bridge starts it by the name given, as in 0.4.
 
 The threat is a web page or a network peer, not a local account. A local user
 who can already write inside the workspace can race a path check. That is out
@@ -231,8 +257,10 @@ Byte-stability rules:
    what runs, so the user can keep editing. A launch id is the start second
    and 64 random bits (`1766400000-0123456789abcdef`); the status route
    accepts nothing else.
-4. Run the CLI from the workspace root, stdin closed, stdout and stderr in
-   `<launch_id>.log` (0600):
+4. Run the CLI (the canonical path resolved at start-up, §2 item 8) from
+   the workspace root, with the search lists of §2 item 8 cut to their
+   absolute entries, stdin closed, stdout and stderr in `<launch_id>.log`
+   (0600). `SNAPSHOT` is an absolute path:
    - **Dry run:** `<cli> plan run SNAPSHOT --dry-run --tenant default`,
      waited for (killed after 120 s, 504), and answered 200 with the
      launch's `RunStatus` (state `exited`, its exit code and output).
