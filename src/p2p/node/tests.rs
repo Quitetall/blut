@@ -1113,6 +1113,7 @@ async fn a_node_learns_the_advert_of_a_node_it_never_reached() {
             &a.node_id().to_string(),
             None,
             Duration::from_secs(10),
+            &|_: &str, _: &str| crate::p2p::rotation::KeyCheck::Unbound,
         ),
     )
     .await
@@ -1222,7 +1223,7 @@ async fn a_replayed_old_generation_is_refused() {
 #[tokio::test]
 async fn the_advert_cache_is_bounded_and_ages_out() {
     let (s, _s_kp, a, _a_kp, conn) = member_and_receiver().await;
-    s.adverts.lock().unwrap().set_capacity(2, now());
+    s.adverts.lock().unwrap().set_limits(2, 64, 300, now());
     let keys: Vec<KeyPair> = (0..3).map(|_| KeyPair::generate()).collect();
     let batch: Vec<SignedAdvert> = keys
         .iter()
@@ -1239,7 +1240,7 @@ async fn the_advert_cache_is_bounded_and_ages_out() {
     want.sort_by_key(|id| id.0);
     assert_eq!(held, want, "the two freshest stay");
 
-    s.adverts.lock().unwrap().set_capacity(4, now());
+    s.adverts.lock().unwrap().set_limits(4, 64, 300, now());
     let brief = KeyPair::generate();
     let brief_id = PeerId::from_pubkey(&brief.verifying);
     a.send_adverts(&conn, vec![advert_of(&brief, "brief", 1, now() - 297, 300)])
@@ -1375,4 +1376,202 @@ fn the_advert_lifetime_covers_three_pushes_within_the_ceiling() {
             .advert_ttl_secs(),
         1
     );
+}
+
+/// A member A connected to receiver S, and a second member B: S trusts both
+/// at `registered`.
+async fn two_members() -> (
+    Arc<MeshNode>,
+    Arc<KeyPair>,
+    Arc<MeshNode>,
+    quinn::Connection,
+    Arc<MeshNode>,
+    quinn::Connection,
+) {
+    let (s, s_kp, a, _a_kp, a_conn) = member_and_receiver().await;
+    let (b, b_kp, _db) = spawn_node(
+        NodeCapabilities {
+            worker: false,
+            scheduler: true,
+        },
+        None,
+    )
+    .await;
+    let b_conn = b
+        .connect_to(s.local_addr().unwrap(), s_kp.verifying.to_bytes())
+        .await
+        .unwrap();
+    trust(&s, &b_kp, TrustLevel::Registered).await;
+    (s, s_kp, a, a_conn, b, b_conn)
+}
+
+/// The Sybil flood over the wire. Member B relays the adverts of two nodes
+/// S's registry trusts, both near their expiry. Member A then pushes the
+/// adverts of 200 throwaway keys, each with the longest lifetime, the
+/// newest generation and an issue time as far ahead as the skew allows.
+/// A holds only its share; the trusted nodes stay, even when S's cache is
+/// made smaller than what it holds.
+#[tokio::test]
+async fn a_sybil_flood_cannot_evict_registered_nodes() {
+    use crate::p2p::advert_gossip::{ADVERT_FUTURE_SKEW_SECS, MAX_ADVERT_TTL_SECS, Standing};
+    let (s, _s_kp, a, a_conn, b, b_conn) = two_members().await;
+    s.adverts.lock().unwrap().set_limits(6, 3, 300, now());
+    let real: Vec<KeyPair> = (0..2).map(|_| KeyPair::generate()).collect();
+    for kp in &real {
+        trust(&s, kp, TrustLevel::Registered).await;
+    }
+    let theirs: Vec<SignedAdvert> = real
+        .iter()
+        .enumerate()
+        .map(|(i, kp)| advert_of(kp, &format!("node-real-{i}"), 1, now() - 250, 300))
+        .collect();
+    b.send_adverts(&b_conn, theirs).await.unwrap();
+    let flood: Vec<SignedAdvert> = (0..200)
+        .map(|i| {
+            advert_of(
+                &KeyPair::generate(),
+                &format!("sybil-{i}"),
+                u64::MAX,
+                now() + ADVERT_FUTURE_SKEW_SECS,
+                MAX_ADVERT_TTL_SECS,
+            )
+        })
+        .collect();
+    let err = a.send_adverts(&a_conn, flood).await.unwrap_err();
+    assert!(format!("{err}").contains("share of 3"), "{err}");
+    let held = s.gossiped_adverts();
+    let from_a = held.iter().filter(|c| c.via == *a.node_id()).count();
+    assert_eq!((held.len(), from_a), (5, 3), "{held:?}");
+    // Smaller than what it holds: the flood's entries go, not the nodes S
+    // vouches for, though they expire first.
+    s.adverts.lock().unwrap().set_limits(3, 3, 300, now());
+    let held = s.gossiped_adverts();
+    assert_eq!(held.len(), 3);
+    for kp in &real {
+        let id = PeerId::from_pubkey(&kp.verifying);
+        let kept = held.iter().find(|c| c.advert.peer == id).expect("kept");
+        assert_eq!(kept.standing, Standing::Vouched);
+        assert_eq!(kept.via, *b.node_id());
+    }
+}
+
+/// An advert whose text could drive a terminal is refused where it enters,
+/// whichever field carries it, and the refusal carries no raw control
+/// character.
+#[tokio::test]
+async fn an_advert_carrying_a_terminal_escape_is_refused() {
+    type Edit = fn(&mut crate::p2p::cluster::NodeAdvert);
+    let (s, _s_kp, a, _a_kp, conn) = member_and_receiver().await;
+    let x = KeyPair::generate();
+    let edits: [(&str, Edit); 4] = [
+        ("host", |ad| ad.host = "desk\u{1b}[2J".into()),
+        ("node", |ad| ad.node = "node\nINFO forged".into()),
+        ("profile", |ad| ad.profile = Some("away\u{9b}31m".into())),
+        ("code", |ad| ad.code = "blut\r\u{1b}]0;title\u{7}".into()),
+    ];
+    for (field, edit) in edits {
+        let mut advert = named_advert(&x, "node-x");
+        edit(&mut advert);
+        let signed = SignedAdvert::sign(&x, advert, 1, now(), 300).unwrap();
+        let err = a.send_adverts(&conn, vec![signed]).await.unwrap_err();
+        let err = err.to_string();
+        assert!(
+            err.contains(&format!("has a {field} that is refused")),
+            "{err}"
+        );
+        assert!(
+            !err.chars().any(crate::p2p::peer_text::is_unsafe),
+            "{err:?}"
+        );
+    }
+    assert!(s.gossiped_adverts().is_empty());
+}
+
+/// A pushed advert's key goes through the key check of key rotation: an
+/// advert naming a node bound here to another key is refused. When S
+/// accepts the node's rotation, the old key's cached advert leaves the
+/// cache, a new advert by the old key is refused, and the new key's is
+/// taken.
+#[tokio::test]
+async fn an_advert_is_refused_when_its_key_is_not_the_nodes_here() {
+    let (s, s_kp, a, _a_kp, conn) = member_and_receiver().await;
+    let history = tempfile::tempdir().unwrap();
+    let (old, new, squatter) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let (old_id, new_id) = (
+        PeerId::from_pubkey(&old.verifying),
+        PeerId::from_pubkey(&new.verifying),
+    );
+    assert!(
+        crate::broker::history::bind_node_peer_in(
+            history.path(),
+            "node-desk",
+            &old_id.to_string(),
+            &|| true
+        )
+        .unwrap()
+    );
+    s.set_node_bindings(Arc::new(crate::p2p::rotation::HistoryBindings::at(
+        history.path().to_path_buf(),
+    )));
+    trust(&s, &old, TrustLevel::Registered).await;
+
+    let err = a
+        .send_adverts(
+            &conn,
+            vec![advert_of(&squatter, "node-desk", 1, now(), 300)],
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err}").contains("bound here to"), "{err}");
+    a.send_adverts(&conn, vec![advert_of(&old, "node-desk", 1, now(), 300)])
+        .await
+        .unwrap();
+    assert_eq!(cached_ids(&s), std::slice::from_ref(&old_id));
+
+    // The node rotates its key and connects to S with the new one.
+    let n_dir = tempfile::tempdir().unwrap();
+    let n = MeshNode::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::new(KeyPair::from_bytes(&new.to_bytes())),
+        PeerRegistry::load(&n_dir.path().join("peers.json")).unwrap(),
+        NodeCapabilities {
+            worker: false,
+            scheduler: true,
+        },
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    n.set_key_rotations(vec![crate::p2p::rotation::KeyRotation::create(
+        &old,
+        &new,
+        "node-desk",
+        1,
+        jiff::Timestamp::now(),
+    )]);
+    n.connect_to(s.local_addr().unwrap(), s_kp.verifying.to_bytes())
+        .await
+        .unwrap();
+    wait_until("S drops the retired key's advert", || {
+        let s = s.clone();
+        async move { s.gossiped_adverts().is_empty() }
+    })
+    .await;
+    let err = a
+        .send_adverts(&conn, vec![advert_of(&old, "node-desk", 2, now(), 300)])
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains("retired here by rotation 1"),
+        "{err}"
+    );
+    a.send_adverts(&conn, vec![advert_of(&new, "node-desk", 1, now(), 300)])
+        .await
+        .unwrap();
+    assert_eq!(cached_ids(&s), [new_id]);
 }

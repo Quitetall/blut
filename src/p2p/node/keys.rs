@@ -166,6 +166,11 @@ impl MeshNode {
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
+                // A retired key's gossiped advert is not relayed on.
+                self.adverts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .forget(&accepted.retired);
                 let (node, current) = (accepted.node.clone(), accepted.current.to_string());
                 let cleared = tokio::task::spawn_blocking(move || {
                     rotation::clear_conflicts(&conflicts, |c| {
@@ -295,10 +300,27 @@ impl MeshNode {
     /// What this node makes of node identity `node` claimed by `peer` (as
     /// adverts name it), from its own registry and node bindings
     /// ([`rotation::check_key`]). The check a gossiped advert's key goes
-    /// through.
+    /// through ([`check_node_keys`](Self::check_node_keys)).
     pub async fn check_node_key(&self, node: &str, peer: &str) -> KeyCheck {
+        let claims = [(node.to_string(), peer.to_string())];
+        self.check_node_keys(&claims)
+            .await
+            .pop()
+            .unwrap_or(KeyCheck::Unbound)
+    }
+
+    /// [`check_node_key`](Self::check_node_key) for each `(node, peer)`
+    /// claim, the node bindings and the registry read once: what a node
+    /// asks of the adverts one gossip message carries.
+    pub async fn check_node_keys(&self, claims: &[(String, String)]) -> Vec<KeyCheck> {
+        if claims.is_empty() {
+            return Vec::new();
+        }
         let bindings = Self::read_bindings(&self.keys.bindings()).await;
         let registry = self.server.peers.read().await;
-        rotation::check_key(&registry, &bindings, node, peer)
+        claims
+            .iter()
+            .map(|(node, peer)| rotation::check_key(&registry, &bindings, node, peer))
+            .collect()
     }
 }

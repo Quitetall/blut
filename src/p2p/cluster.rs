@@ -661,9 +661,11 @@ impl StatusRow {
 /// ([`NodeAdvert::withheld`]). Each dial and request is bounded by `timeout`.
 ///
 /// The adverts each node relays (gossip, [`crate::p2p::advert_gossip`]) are
-/// verified here again and fill in the rest ([`merge_gossiped`]): a node no
-/// one asked becomes an `indirect` row, and so does one that did not answer
-/// or withheld its details. Rows are the seed first, then by peer id.
+/// verified here again, their keys checked with `check_key` (this machine's
+/// [`rotation::check_key`](crate::p2p::rotation::check_key)), and fill in the
+/// rest ([`merge_gossiped`]): a node no one asked becomes an `indirect` row,
+/// and so does one that did not answer or withheld its details. Rows are the
+/// seed first, then by peer id.
 pub async fn status(
     client: &crate::p2p::node::MeshNode,
     seed_addr: SocketAddr,
@@ -671,6 +673,7 @@ pub async fn status(
     me: &str,
     local: Option<(SocketAddr, [u8; 32])>,
     timeout: std::time::Duration,
+    check_key: &KeyChecker<'_>,
 ) -> Result<Vec<StatusRow>, TrainError> {
     let seed_id = PeerId::from_pubkey(&verifying(&seed_key)?);
     let mut seed_advert = ask(client, seed_addr, seed_key, timeout)
@@ -718,7 +721,9 @@ pub async fn status(
         let mut row = StatusRow::direct(peer.peer_id.clone(), peer.addr, false, peer.peer_id == me);
         match answer {
             Ok(mut advert) => {
-                relayed.push((peer.peer_id.clone(), std::mem::take(&mut advert.relayed)));
+                // `ask` checked that it answered as the key dialed: its
+                // peer id names the relayer, not the seed's word for it.
+                relayed.push((advert.peer_id.clone(), std::mem::take(&mut advert.relayed)));
                 row.advert = Some(advert);
             }
             Err(e) => row.error = Some(e),
@@ -732,9 +737,16 @@ pub async fn status(
         &client.node_id().to_string(),
         me,
         jiff::Timestamp::now().as_second(),
+        check_key,
     );
     Ok(rows)
 }
+
+/// What this machine makes of node identity `node` claimed by key `peer` (as
+/// adverts name them): [`rotation::check_key`](crate::p2p::rotation::check_key)
+/// over this machine's peer registry and node bindings. [`merge_gossiped`]
+/// drops a gossiped advert whose claim it refuses.
+pub type KeyChecker<'a> = dyn Fn(&str, &str) -> crate::p2p::rotation::KeyCheck + Sync + 'a;
 
 /// Add to `rows` what the nodes relayed, at `now`: `relayed` pairs each
 /// relaying node (short peer id) with the signed adverts it sent.
@@ -746,9 +758,10 @@ pub async fn status(
 /// advert is signed by the key this machine dialed it with) or adds an
 /// `indirect` row. `skip` (the cluster client's own id) gets no row.
 ///
-/// A gossiped advert can never take another node's identity: one whose node
-/// identity is claimed by a node that answered itself, or by another
-/// gossiped advert, is dropped.
+/// A gossiped advert can never take another node's identity: one whose key
+/// `check_key` refuses for the node it names (a retired key, or one the
+/// node is not bound to here), or whose node identity is claimed by a node
+/// that answered itself or by another gossiped advert, is dropped.
 ///
 /// [`SignedAdvert::verify`]: crate::p2p::advert_gossip::SignedAdvert::verify
 pub fn merge_gossiped(
@@ -758,6 +771,7 @@ pub fn merge_gossiped(
     skip: &str,
     me: &str,
     now: i64,
+    check_key: &KeyChecker<'_>,
 ) {
     use crate::p2p::advert_gossip::VerifiedAdvert;
     let mut best: HashMap<String, (VerifiedAdvert, String)> = HashMap::new();
@@ -775,6 +789,14 @@ pub fn merge_gossiped(
             };
             let id = verified.peer.to_string();
             if id == skip || id == via {
+                continue;
+            }
+            if check_key(&verified.advert.node, &id).refused() {
+                tracing::warn!(
+                    "cluster status: dropped the gossiped advert of {id}: this machine refuses \
+                     its key for node '{}'",
+                    crate::p2p::peer_text::escape(&verified.advert.node)
+                );
                 continue;
             }
             match best.get(&id) {
@@ -928,9 +950,10 @@ pub fn status_text(rows: &[StatusRow]) -> String {
                 if row.indirect {
                     gossiped = format!(
                         "indirect via {}, advert {} old",
-                        row.via
-                            .as_deref()
-                            .map_or_else(|| "?".to_string(), |v| v.chars().take(12).collect()),
+                        row.via.as_deref().map_or_else(
+                            || "?".to_string(),
+                            |v| escape(v).chars().take(12).collect()
+                        ),
                         age_text(row.age_secs.unwrap_or(0)),
                     );
                     role.push(&gossiped);
@@ -1335,7 +1358,16 @@ mod tests {
                 gossip(&me, "node-me", 1, now - 1),
             ],
         )];
-        merge_gossiped(&mut rows, relayed, &pinned, &id(&client), &id(&me), now);
+        let unbound = |_: &str, _: &str| crate::p2p::rotation::KeyCheck::Unbound;
+        merge_gossiped(
+            &mut rows,
+            relayed,
+            &pinned,
+            &id(&client),
+            &id(&me),
+            now,
+            &unbound,
+        );
         let find = |kp: &KeyPair| rows.iter().find(|r| r.peer_id == id(kp));
         // The seed answered itself: its own advert stands.
         let seed = find(&s).unwrap();
@@ -1381,6 +1413,92 @@ mod tests {
         assert_eq!(r_json["indirect"], true);
         assert_eq!(r_json["age_secs"], 42);
         assert_eq!(r_json["via"], id(&s));
+    }
+
+    /// A gossiped advert whose key this machine refuses for the node it
+    /// names (a retired key, or a key the node is not bound to here) is
+    /// dropped: it neither fills a row nor adds one, and so cannot crowd out
+    /// the node's own key. One carrying a terminal escape never verifies.
+    #[test]
+    fn a_gossiped_advert_whose_key_is_refused_here_is_dropped() {
+        use crate::p2p::advert_gossip::{AdvertClaim, SignedAdvert};
+        use crate::p2p::rotation::KeyCheck;
+        let now = 1_800_000_000;
+        let id = |kp: &KeyPair| PeerId::from_pubkey(&kp.verifying).to_string();
+        let [s, holder, squatter, retired, hostile, far] =
+            std::array::from_fn(|_| KeyPair::generate());
+        let mut rows = vec![direct_row(&s, 9320, true, Some(named("node-s")))];
+        let pinned = HashMap::from([(id(&s), s.verifying.to_bytes())]);
+        let holder_peer = PeerId::from_pubkey(&holder.verifying);
+        let (holder_id, retired_id) = (holder_peer.to_string(), id(&retired));
+        let check = |node: &str, peer: &str| {
+            if peer == retired_id {
+                KeyCheck::Retired {
+                    successor: holder_peer.clone(),
+                    seq: 1,
+                }
+            } else if node == "node-desk" && peer != holder_id {
+                KeyCheck::Conflict {
+                    bound: holder_id.clone(),
+                }
+            } else {
+                KeyCheck::Unbound
+            }
+        };
+        let mut claim: AdvertClaim =
+            serde_json::from_str(&gossip(&hostile, "node-evil", 1, now).body).unwrap();
+        claim.advert.host = "evil\u{1b}[2J\nfedcba98 forged row".into();
+        let evil = SignedAdvert::sign_body(&hostile, serde_json::to_string(&claim).unwrap());
+        let relayed = vec![(
+            id(&s),
+            vec![
+                gossip(&holder, "node-desk", 1, now),
+                gossip(&squatter, "node-desk", 1, now),
+                gossip(&retired, "node-old", 1, now),
+                evil,
+                gossip(&far, "node-far", 1, now),
+            ],
+        )];
+        merge_gossiped(&mut rows, relayed, &pinned, "client", "me", now, &check);
+        let ids: Vec<&str> = rows.iter().map(|r| r.peer_id.as_str()).collect();
+        assert!(ids.contains(&holder_id.as_str()), "{ids:?}");
+        assert!(ids.contains(&id(&far).as_str()), "{ids:?}");
+        assert!(!ids.contains(&id(&squatter).as_str()), "the squatter");
+        assert!(!ids.contains(&retired_id.as_str()), "the retired key");
+        assert!(!ids.contains(&id(&hostile).as_str()), "the escape");
+        assert_eq!(rows.len(), 3, "{ids:?}");
+        let desk = rows.iter().find(|r| r.peer_id == holder_id).unwrap();
+        assert_eq!(desk.advert.as_ref().unwrap().node, "node-desk");
+    }
+
+    /// Nothing on an indirect row reaches the terminal raw: what the node
+    /// said, its peer id, and the relayer named.
+    #[test]
+    fn an_indirect_row_never_prints_a_raw_control_character() {
+        let row = StatusRow {
+            peer_id: "ab\u{1b}[2J".into(),
+            addr: None,
+            seed: false,
+            local: false,
+            advert: Some(NodeAdvert {
+                host: "h\nfedcba98 forged row".into(),
+                profile: Some("p\u{9b}31m".into()),
+                ..named("far\u{1b}]0;title\u{7}")
+            }),
+            error: None,
+            indirect: true,
+            via: Some("\u{1b}[31mvia\r".into()),
+            age_secs: Some(5),
+        };
+        let text = status_text(&[row]);
+        assert_eq!(text.lines().count(), 2, "{text:?}");
+        assert!(
+            !text
+                .chars()
+                .any(|c| c != '\n' && crate::p2p::peer_text::is_unsafe(c)),
+            "{text:?}"
+        );
+        assert!(text.contains("indirect via \\u{1b}[31mv"), "{text:?}");
     }
 
     #[test]

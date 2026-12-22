@@ -142,3 +142,7 @@ blut	0.3.0-alpha.1	function_parameter_count_changed	blut::catalog::project now t
 # GUI-DESIGN (the 0.5 GUI, docs/GUI.md): `rbac::Action` gains `PlanEdit`, the
 # editor's workspace writes, audited as `plan_edit`.
 blut	0.3.0-alpha.1	enum_variant_added	variant Action:PlanEdit
+
+# ADVERT-GOSSIP (gossip of adverts, PARTICIPATION.md P9): members push signed
+# adverts in a new frame.
+blut	0.3.0-alpha.1	enum_variant_added	variant MeshFrame:AdvertGossip

@@ -46,6 +46,10 @@ pub struct GossipConfig {
     pub advert_ttl: Duration,
     /// Other nodes' adverts the node keeps to relay.
     pub advert_cache: usize,
+    /// Of those, the most one member may have relayed: past its share, a
+    /// member's new advert only takes the place of one it relayed itself
+    /// ([`AdvertCache`](crate::p2p::advert_gossip::AdvertCache)).
+    pub advert_cache_per_member: usize,
 }
 
 impl Default for GossipConfig {
@@ -57,8 +61,11 @@ impl Default for GossipConfig {
             backoff_base: Duration::from_secs(5),
             backoff_max: Duration::from_secs(600),
             max_concurrent_dials: 8,
-            advert_ttl: Duration::from_secs(300),
+            advert_ttl: Duration::from_secs(
+                crate::p2p::advert_gossip::DEFAULT_ADVERT_TTL_SECS.unsigned_abs(),
+            ),
             advert_cache: crate::p2p::advert_gossip::DEFAULT_ADVERT_CACHE,
+            advert_cache_per_member: crate::p2p::advert_gossip::DEFAULT_ADVERT_CACHE_PER_MEMBER,
         }
     }
 }
@@ -99,6 +106,12 @@ impl GossipConfig {
     /// Set [`advert_cache`](Self::advert_cache).
     pub fn with_advert_cache(mut self, nodes: usize) -> Self {
         self.advert_cache = nodes;
+        self
+    }
+
+    /// Set [`advert_cache_per_member`](Self::advert_cache_per_member).
+    pub fn with_advert_cache_per_member(mut self, nodes: usize) -> Self {
+        self.advert_cache_per_member = nodes;
         self
     }
 
@@ -207,10 +220,17 @@ impl MeshNode {
             }
             *g = Some(cfg.clone());
         }
+        // Held at most this node's own advert lifetime after a member last
+        // relayed it.
         self.adverts
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .set_capacity(cfg.advert_cache, jiff::Timestamp::now().as_second());
+            .set_limits(
+                cfg.advert_cache,
+                cfg.advert_cache_per_member,
+                cfg.advert_ttl_secs(),
+                jiff::Timestamp::now().as_second(),
+            );
         let weak = self.me.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(cfg.interval.max(Duration::from_millis(50)));

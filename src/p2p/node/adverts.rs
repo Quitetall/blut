@@ -2,17 +2,19 @@
 // Copyright (C) 2026 Brian Lam
 //! Gossip of adverts (PARTICIPATION.md P9): sign this node's advert, push it
 //! and the adverts this node verified to members, and verify what members
-//! push ([`crate::p2p::advert_gossip`]).
+//! push ([`crate::p2p::advert_gossip`]). A pushed advert's key goes through
+//! the one key check of key rotation ([`MeshNode::check_node_keys`]).
 
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use crate::error::TrainError;
 use crate::p2p::advert_gossip::{
-    AdvertRejection, CachedAdvert, MAX_ADVERTS_PER_MESSAGE, SignedAdvert,
+    AdvertRejection, CachedAdvert, MAX_ADVERTS_PER_MESSAGE, SignedAdvert, Standing, VerifiedAdvert,
 };
 use crate::p2p::mesh_wire::{MeshFrame, mesh_request};
 use crate::p2p::peer::PeerId;
+use crate::p2p::peer_text::escape;
 
 use super::{ADVERT_TRUST, GOSSIP_BURST, GOSSIP_PUSH_TIMEOUT, MeshNode};
 
@@ -83,8 +85,11 @@ impl MeshNode {
         }
     }
 
-    /// The other nodes' adverts this node verified and has not seen expire,
-    /// the most recently signed first, each with the member that relayed it.
+    /// The other nodes' adverts this node verified and still holds, the
+    /// highest-ranked first ([`AdvertCache::current`]), each with the member
+    /// that relayed it.
+    ///
+    /// [`AdvertCache::current`]: crate::p2p::advert_gossip::AdvertCache::current
     pub fn gossiped_adverts(&self) -> Vec<CachedAdvert> {
         self.adverts
             .lock()
@@ -105,7 +110,7 @@ impl MeshNode {
 
     /// Push signed adverts to the peer at the other end of `conn`. It answers
     /// `Ack` when it took them all, or an error naming what it refused (it
-    /// keeps the rest).
+    /// keeps the rest), returned escaped: it is the peer's text.
     pub async fn send_adverts(
         &self,
         conn: &quinn::Connection,
@@ -113,7 +118,7 @@ impl MeshNode {
     ) -> Result<(), TrainError> {
         match mesh_request(conn, &MeshFrame::AdvertGossip(adverts)).await? {
             MeshFrame::Ack => Ok(()),
-            MeshFrame::Error { message } => Err(TrainError::other(message)),
+            MeshFrame::Error { message } => Err(TrainError::other(escape(&message).into_owned())),
             other => Err(TrainError::other(format!(
                 "unexpected advert gossip response: {}",
                 other.kind()
@@ -176,11 +181,22 @@ impl MeshNode {
 
     /// Take the adverts `peer` pushed: only from a member, at most
     /// [`MAX_ADVERTS_PER_MESSAGE`] at once, within the per-member rate limit.
-    /// Each is verified ([`SignedAdvert::verify`]) and offered to the cache,
-    /// which refuses a replayed or conflicting generation. This node's own
-    /// advert is never taken back. `Ack` when every advert was taken (or
-    /// already held), else an error naming what was refused; the rest is
-    /// kept.
+    ///
+    /// An advert this node already holds, byte for byte, is held for longer
+    /// ([`AdvertCache::refresh`]). Any other is verified
+    /// ([`SignedAdvert::verify`]: signature, the signer's own identity, peer
+    /// text, lifetime), its key checked for the node it names
+    /// ([`check_node_keys`](Self::check_node_keys): a retired key, or one the
+    /// node is not bound to here, is refused), and offered to the cache with
+    /// the signer's [`Standing`] here: vouched when this node's registry
+    /// trusts it at [`ADVERT_TRUST`] or more. The cache refuses a replayed or
+    /// conflicting generation and ranks what it keeps
+    /// ([`AdvertCache::offer`]). This node's own advert is never taken back.
+    /// `Ack` when every advert was taken (or already held), else an error
+    /// naming what was refused; the rest is kept.
+    ///
+    /// [`AdvertCache::refresh`]: crate::p2p::advert_gossip::AdvertCache::refresh
+    /// [`AdvertCache::offer`]: crate::p2p::advert_gossip::AdvertCache::offer
     pub(super) async fn handle_adverts(
         &self,
         peer: &PeerId,
@@ -216,32 +232,46 @@ impl MeshNode {
         let now = jiff::Timestamp::now().as_second();
         let total = adverts.len();
         let mut refused: Vec<AdvertRejection> = Vec::new();
+        let mut fresh: Vec<VerifiedAdvert> = Vec::new();
         for signed in adverts {
             if self
                 .adverts
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .holds(&signed, now)
+                .refresh(&signed, now)
             {
                 continue;
             }
-            let verified = match signed.verify(now) {
-                Ok(v) => v,
-                Err(e) => {
-                    refused.push(e);
-                    continue;
-                }
-            };
-            if verified.peer == self.node_id {
+            match signed.verify(now) {
+                Ok(v) if v.peer == self.node_id => {}
+                Ok(v) => fresh.push(v),
+                Err(e) => refused.push(e),
+            }
+        }
+        let claims: Vec<(String, String)> = fresh
+            .iter()
+            .map(|v| (v.advert.node.clone(), v.peer.to_string()))
+            .collect();
+        let checks = self.check_node_keys(&claims).await;
+        let mut taken: Vec<(VerifiedAdvert, Standing)> = Vec::with_capacity(fresh.len());
+        for (v, check) in fresh.into_iter().zip(checks) {
+            if let Some(e) = AdvertRejection::key_refused(&v.peer, &v.advert.node, &check) {
+                refused.push(e);
                 continue;
             }
-            let offered = self
-                .adverts
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .offer(verified, peer.clone(), now);
-            if let Err(e) = offered {
-                refused.push(e);
+            let standing = if self.is_member(&v.peer).await {
+                Standing::Vouched
+            } else {
+                Standing::Unknown
+            };
+            taken.push((v, standing));
+        }
+        {
+            let mut cache = self.adverts.lock().unwrap_or_else(|p| p.into_inner());
+            for (v, standing) in taken {
+                if let Err(e) = cache.offer(v, peer.clone(), standing, now) {
+                    refused.push(e);
+                }
             }
         }
         if refused.is_empty() {
