@@ -8,7 +8,10 @@
 //! (tests/fixtures/history/queue_history.json). Per node (P8,
 //! docs/PARTICIPATION.md): samples keyed by node identity, the fallback to
 //! calibrated speeds, history from before node identities, `blut queue
-//! estimate --node` and `blut node show | calibrate`.
+//! estimate --node` and `blut node show | calibrate`. Per profile: the
+//! profile each run was admitted under, estimates under a profile, the
+//! migration of history from before profiles to `unknown`, `--profile`, and
+//! placement under each node's profile in force (`--place`, `p2p` builds).
 //!
 //! The CLI golden runs `blut::cli::run_from` in a child process (this test
 //! binary re-executed) so its stdout can be read.
@@ -18,10 +21,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use blut::broker::history::{self, EstimateKey};
+use blut::broker::estimate::{HistorySource, NodeDiskHistory};
+use blut::broker::history::{self, EstimateKey, NodeContext};
 use blut_types::admission::{QueueClass, ResourceNeeds};
 use blut_types::history::EstimateBasis;
-use blut_types::history::{DEFAULT_MIN_SAMPLES, DurationSample, NodeSpeed, SampleOutcome};
+use blut_types::history::{
+    DEFAULT_MIN_SAMPLES, DurationSample, NodeSpeed, SampleOutcome, UNKNOWN_PROFILE,
+};
 use blut_types::queue::Estimate;
 
 /// One test at a time: the cases share the process environment.
@@ -97,6 +103,34 @@ impl Sandbox {
             &self.jobs(),
         );
         self
+    }
+
+    /// Write `broker.toml` (the path `$BLUT_BROKER_CONFIG` names).
+    fn with_broker(self, text: &str) -> Self {
+        std::fs::write(self.dir.path().join("absent-broker.toml"), text).unwrap();
+        self
+    }
+
+    /// Hold presence at `state` (`away` or `present`) for ten minutes.
+    fn override_presence(&self, state: &str) {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let dir = self.dir.path().join("admission");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("presence_override.json"),
+            serde_json::json!({
+                "schema": "blut.presence-override/v1",
+                "state": state,
+                "set_unix_ms": now,
+                "until_unix_ms": now + 600_000,
+                "by": "test",
+            })
+            .to_string(),
+        )
+        .unwrap();
     }
 
     fn history_file(&self) -> PathBuf {
@@ -192,6 +226,25 @@ fn write_job(jobs: &Path, id: &str, repo: Option<&str>, workload: &str, ms: u64,
     std::fs::write(dir.join("provenance.json"), provenance.to_string()).unwrap();
     std::fs::write(dir.join("state"), "done").unwrap();
 }
+
+/// [`write_job`], admitted by the host queue under `profile` (the line the
+/// ledger writes names the profile in force).
+fn write_job_under(jobs: &Path, id: &str, workload: &str, ms: u64, end: u64, profile: &str) {
+    write_job(jobs, id, None, workload, ms, end);
+    let status = jobs.join(id).join("status.jsonl");
+    let body = std::fs::read_to_string(&status).unwrap();
+    let (begin, rest) = body.split_once('\n').unwrap();
+    let admitted = serde_json::json!({
+        "kind": "stage_admitted", "node_idx": 0, "stage_name": "command",
+        "waited_ms": 0, "profile": profile, "at_ms": T + end - ms,
+    });
+    std::fs::write(&status, format!("{begin}\n{admitted}\n{rest}")).unwrap();
+}
+
+/// `broker.toml` with presence profiles: `present` caps batch work at half
+/// the CPUs, `away` caps nothing.
+const PRESENCE: &str = "[presence]\ntick_secs = 10\n\
+                        [presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\ncpu = \"50%\"\n";
 
 fn sorted(mut samples: Vec<DurationSample>) -> Vec<DurationSample> {
     samples.sort_by(|a, b| (&a.job_id, a.node_idx).cmp(&(&b.job_id, b.node_idx)));
@@ -671,4 +724,253 @@ fn node_calibrate_records_this_nodes_speed() {
     assert!(speed.is_finite() && speed > 0.0, "{out}");
     let recorded = history::read_speeds().unwrap();
     assert_eq!(recorded[NODE].speed, speed);
+}
+
+// ── per profile (P5, P8) ────────────────────────────────────────────────
+
+/// Each run records the profile it was admitted under, and a node's
+/// estimate under a profile uses that profile's runs: the same workload on
+/// the same machine takes 20 s under `present` and 5 s under `away`.
+#[test]
+fn estimates_under_a_profile_use_that_profiles_runs() {
+    let sandbox = Sandbox::new();
+    let jobs = sandbox.jobs();
+    for i in 0..3u64 {
+        write_job_under(
+            &jobs,
+            &format!("20261207-000000-00000000{i}"),
+            "cargo test",
+            20_000,
+            100_000 * (i + 1),
+            "present",
+        );
+        write_job_under(
+            &jobs,
+            &format!("20261207-000000-00000001{i}"),
+            "cargo test",
+            5_000,
+            100_000 * (i + 1) + 50_000,
+            "away",
+        );
+    }
+    assert_eq!(history::ingest(&jobs).unwrap(), 6);
+    let mut profiles: Vec<String> = history::read_samples()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.profile)
+        .collect();
+    profiles.sort();
+    assert_eq!(
+        profiles,
+        ["away", "away", "away", "present", "present", "present"]
+    );
+
+    let key = EstimateKey::new(None, "cargo test").with_node(NODE);
+    let under = |profile: &str| history::estimate_node_detail(&key.clone().with_profile(profile));
+    let present = under("present");
+    assert_eq!(present.estimate, Estimate::known(3, 20_000, 20_000, None));
+    assert_eq!(present.basis, Some(EstimateBasis::Node));
+    let away = under("away");
+    assert_eq!(away.estimate, Estimate::known(3, 5_000, 5_000, None));
+    // Every profile together: what the estimate was before.
+    assert_eq!(
+        history::estimate_node_detail(&key).estimate,
+        Estimate::known(6, 5_000, 20_000, None)
+    );
+
+    // `blut queue estimate --node` estimates through NodeDiskHistory.
+    let plain = EstimateKey::new(None, "cargo test");
+    let on = |profile: &str| {
+        NodeDiskHistory::new(NODE, NodeContext::read())
+            .with_profile(profile)
+            .estimate(&plain)
+    };
+    assert_eq!(on("present"), Estimate::known(3, 20_000, 20_000, None));
+    assert_eq!(on("away"), Estimate::known(3, 5_000, 5_000, None));
+}
+
+/// The first ingest after the upgrade gives every line from before
+/// profiles the `unknown` profile, once; a profile with no runs of its own
+/// then estimates from them.
+#[test]
+fn ingest_migrates_history_from_before_profiles_to_unknown() {
+    let sandbox = Sandbox::new();
+    let jobs = sandbox.jobs();
+    let file = sandbox.history_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let old: String = (0..3u64)
+        .map(|i| {
+            format!(
+                r#"{{"workload":"make","stage":"command","node":"{NODE}","elapsed_ms":8000,"outcome":"done","finished_unix_ms":{},"job_id":"old-{i}","node_idx":0}}"#,
+                T + i
+            ) + "\n"
+        })
+        .collect();
+    let named = DurationSample::new("new-0", 0, "command", SampleOutcome::Done, 1_000, T + 9)
+        .with_label("make")
+        .with_node(NODE)
+        .with_profile("away");
+    let named = serde_json::to_string(&named).unwrap();
+    std::fs::write(&file, format!("{old}{named}\n")).unwrap();
+
+    // Nothing finished: the ingest still migrates.
+    assert_eq!(history::ingest(&jobs).unwrap(), 0);
+    let body = std::fs::read_to_string(&file).unwrap();
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 4, "{body}");
+    for line in &lines[..3] {
+        assert!(line.contains(r#""profile":"unknown""#), "{line}");
+    }
+    assert_eq!(lines[3], named, "a line that names its profile is kept");
+    let watermark = std::fs::read_to_string(file.with_file_name(history::WATERMARK_FILE)).unwrap();
+    assert!(
+        watermark.contains(r#""profiles_migrated": true"#)
+            && watermark.contains(r#""schema": "blut.history-watermark/v1""#),
+        "{watermark}"
+    );
+    let samples = history::read_samples().unwrap();
+    assert_eq!(
+        samples
+            .iter()
+            .filter(|s| s.profile == UNKNOWN_PROFILE)
+            .count(),
+        3
+    );
+
+    // Present has no runs: the `unknown` ones stand in, not the `away` one.
+    let key = EstimateKey::new(None, "make").with_node(NODE);
+    let present = history::estimate_node_detail(&key.clone().with_profile("present"));
+    assert_eq!(present.basis, Some(EstimateBasis::UnknownProfile));
+    assert_eq!(present.estimate, Estimate::known(3, 8_000, 8_000, None));
+
+    // Migrated once: a second ingest leaves the file alone.
+    assert_eq!(history::ingest(&jobs).unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), body);
+}
+
+/// `blut queue estimate --node local` estimates under the profile in force
+/// here (an override holds it at `away`), and `--profile` names another.
+#[test]
+fn queue_estimate_node_names_the_profile_it_estimates_under() {
+    let sandbox = Sandbox::new().with_broker(PRESENCE);
+    let out = run_cli(&["blut", "queue", "estimate", "--node", "local", "--json"]);
+    let view: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        view["node"]["profile"], "present",
+        "unknown presence: {out}"
+    );
+
+    sandbox.override_presence("away");
+    let out = run_cli(&["blut", "queue", "estimate", "--node", "local", "--json"]);
+    let view: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(view["node"]["profile"], "away", "{out}");
+
+    let out = run_cli(&[
+        "blut",
+        "queue",
+        "estimate",
+        "--node",
+        "local",
+        "--profile",
+        "game",
+    ]);
+    assert!(
+        out.starts_with(&format!("node {NODE} (this machine, profile game")),
+        "{out}"
+    );
+}
+
+/// Placement estimates this machine under its profile in force: it runs
+/// `compile` in 10 s while away and 900 s under its `present` caps, a peer
+/// takes 300 s, so it is chosen while away and passed by while present.
+#[cfg(feature = "p2p")]
+#[test]
+fn placement_follows_this_machines_profile_in_force() {
+    let sandbox = Sandbox::new().with_broker(PRESENCE);
+    let jobs = sandbox.jobs();
+    for i in 0..3u64 {
+        write_job_under(
+            &jobs,
+            &format!("20261208-000000-00000000{i}"),
+            "compile",
+            10_000,
+            1_000_000 * (i + 1),
+            "away",
+        );
+        write_job_under(
+            &jobs,
+            &format!("20261208-000000-00000001{i}"),
+            "compile",
+            900_000,
+            1_000_000 * (i + 1) + 950_000,
+            "present",
+        );
+    }
+    assert_eq!(history::ingest(&jobs).unwrap(), 6);
+    // The peer's runs, as a mesh placement records them.
+    let mut body = std::fs::read_to_string(sandbox.history_file()).unwrap();
+    for i in 0..3u64 {
+        let sample = DurationSample::new(
+            format!("peer-{i}"),
+            0,
+            "command",
+            SampleOutcome::Done,
+            300_000,
+            T + i,
+        )
+        .with_label("compile")
+        .with_node("peer-laptop");
+        body.push_str(&(serde_json::to_string(&sample).unwrap() + "\n"));
+    }
+    std::fs::write(sandbox.history_file(), body).unwrap();
+    let nodes = sandbox.dir.path().join("nodes.json");
+    std::fs::write(
+        &nodes,
+        serde_json::json!({
+            "schema": "blut.cluster-status/v1",
+            "nodes": [{"peer_id": "aa", "seed": true, "local": false, "advert": {
+                "node": "peer-laptop", "peer_id": "aabbccddeeff00", "host": "laptop",
+                "worker": true,
+                "capacity": {"cpus": 16, "ram_bytes": 68719476736u64, "gpus": 0, "max_tasks": 8},
+                "load": {"load1": 0.0, "tasks_running": 0}}}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let place = || {
+        let out = run_cli(&[
+            "blut",
+            "queue",
+            "estimate",
+            "--place",
+            "compile",
+            "--nodes",
+            nodes.to_str().unwrap(),
+            "--json",
+        ]);
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()
+    };
+    let row = |view: &serde_json::Value, node: &str| {
+        view["ranked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["node"] == node)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {node} row: {view}"))
+    };
+
+    // No presence.json: unknown, which runs the `present` profile.
+    let present = place();
+    assert_eq!(present["chosen"], "peer-laptop", "{present}");
+    let here = row(&present, NODE);
+    assert_eq!(here["profile"], "present");
+    assert_eq!(here["run_ms"], 900_000);
+
+    sandbox.override_presence("away");
+    let away = place();
+    assert_eq!(away["chosen"], NODE, "{away}");
+    let here = row(&away, NODE);
+    assert_eq!(here["profile"], "away");
+    assert_eq!(here["run_ms"], 10_000);
 }

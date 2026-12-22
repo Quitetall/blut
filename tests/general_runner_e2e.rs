@@ -11,7 +11,9 @@
 //! - `blut pause` and `blut resume` of a running job, through a `systemctl`
 //!   shim (Linux);
 //! - a second `blut run` is a cache hit that restores the outputs;
-//! - `blut queue history` lists the finished runs.
+//! - `blut queue history` lists the finished runs;
+//! - with `[presence]`, each admission names the profile in force, and the
+//!   run history files the run under it (PT-EST).
 //!
 //! Every state directory is pinned to a temp dir, containment is off
 //! (`BLUT_NO_CONTAIN=1`) and host readings come from a file. A run that has
@@ -560,4 +562,55 @@ fn queue_history_lists_the_finished_runs() {
             ("/bin/sh -c exit 7".into(), 0, 1, "no_history".into(), 0),
         ]
     );
+}
+
+/// PT-EST end to end: with `[presence]`, the host ledger names the profile
+/// in force on each `stage_admitted` line, and the run history files each
+/// run under it: `present` while presence is unknown, `away` under an away
+/// override.
+#[test]
+fn each_run_is_filed_under_the_profile_it_was_admitted_under() {
+    let sandbox = Sandbox::new();
+    std::fs::write(
+        sandbox.path().join("broker.toml"),
+        format!("{BROKER}\n[presence]\ntick_secs = 10\n"),
+    )
+    .unwrap();
+    blut(&["run", "--", "/bin/sh", "-c", "exit 0"]).expect("a run under present");
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::fs::write(
+        sandbox
+            .path()
+            .join("admission")
+            .join("presence_override.json"),
+        serde_json::json!({
+            "schema": "blut.presence-override/v1",
+            "state": "away",
+            "set_unix_ms": now,
+            "until_unix_ms": now + 600_000,
+            "by": "test",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    blut(&["run", "--", "/bin/sh", "-c", "exit 0"]).expect("a run under away");
+
+    let admitted: Vec<String> = sandbox
+        .jobs()
+        .iter()
+        .flat_map(|job| status_lines(job))
+        .filter(|line| line["kind"] == "stage_admitted")
+        .map(|line| line["profile"].as_str().unwrap_or("-").to_string())
+        .collect();
+    assert_eq!(admitted, ["present", "away"], "{}", sandbox.all_status());
+
+    blut::broker::history::ingest(&sandbox.path().join("jobs")).unwrap();
+    let mut samples = blut::broker::history::read_samples().unwrap();
+    samples.sort_by_key(|s| s.finished_unix_ms);
+    let profiles: Vec<&str> = samples.iter().map(|s| s.profile.as_str()).collect();
+    assert_eq!(profiles, ["present", "away"]);
 }

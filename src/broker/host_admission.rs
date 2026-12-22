@@ -145,6 +145,9 @@ pub struct HostLease {
     pub layer: String,
     /// The concrete resources granted, when the layer says.
     pub grant: Option<NodeResources>,
+    /// The participation profile in force when the layer admitted the node
+    /// (the ledger names it when `[presence]` is configured).
+    pub profile: Option<String>,
     guards: Vec<Box<dyn Any + Send + Sync>>,
 }
 
@@ -154,6 +157,7 @@ impl HostLease {
         Self {
             layer: layer.into(),
             grant: None,
+            profile: None,
             guards: Vec::new(),
         }
     }
@@ -161,6 +165,12 @@ impl HostLease {
     /// Set the grant.
     pub fn with_grant(mut self, grant: NodeResources) -> Self {
         self.grant = Some(grant);
+        self
+    }
+
+    /// Set the participation profile in force at admission.
+    pub fn with_profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = Some(profile.into());
         self
     }
 
@@ -172,7 +182,8 @@ impl HostLease {
 
     /// One lease holding both leases' guards. The grant is the first lease's,
     /// with the second's GPU devices and pools added and the larger CPU and
-    /// RAM grant; either grant alone passes through.
+    /// RAM grant; either grant alone passes through. The profile is the first
+    /// one named.
     pub fn merge(mut self, other: HostLease) -> Self {
         self.layer = if self.layer.is_empty() {
             other.layer
@@ -197,6 +208,7 @@ impl HostLease {
                 Some(a)
             }
         };
+        self.profile = self.profile.take().or(other.profile);
         self.guards.extend(other.guards);
         self
     }
@@ -207,6 +219,7 @@ impl fmt::Debug for HostLease {
         f.debug_struct("HostLease")
             .field("layer", &self.layer)
             .field("grant", &self.grant)
+            .field("profile", &self.profile)
             .field("guards", &self.guards.len())
             .finish()
     }

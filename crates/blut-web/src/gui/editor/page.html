@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<title>BLUT plan editor</title>
+<style>
+/*blut:nav-css*/
+body { font-family: monospace; background: #101418; color: #cfd8dc; margin: 0; }
+.page { padding: 1em 1.5em; }
+h1 { font-size: 1.2em; margin: 0 0 0.6em; }
+#error { color: #ef9a9a; min-height: 1.2em; }
+#status { color: #90a4ae; }
+</style>
+</head>
+<body>
+<!--blut:nav-->
+<div class="page">
+<h1>plan editor</h1>
+<p id="status">checking the editor...</p>
+<p id="error"></p>
+</div>
+<script>
+"use strict";
+//blut:token-js
+// The editor's seam page (docs/GUI.md): it only asks the server who the
+// token is. Package gui-editor replaces it with the editor.
+const status = document.getElementById("status");
+const error = document.getElementById("error");
+async function session() {
+  const headers = {};
+  if (token.value) headers["Authorization"] = "Bearer " + token.value;
+  try {
+    const res = await fetch("/api/gui/session", { headers: headers, cache: "no-store" });
+    const body = await res.json();
+    if (res.ok) {
+      status.textContent = "editor on: workspace " + body.workspace + ", acting as " + body.principal;
+      error.textContent = "";
+    } else {
+      status.textContent = "";
+      error.textContent = "HTTP " + res.status + " " + (body.error || "");
+    }
+  } catch (e) {
+    error.textContent = String(e);
+  }
+}
+session();
+token.addEventListener("change", session);
+</script>
+</body>
+</html>

@@ -96,28 +96,44 @@ impl HistorySource for DiskHistory {
 
 /// The duration history on disk, estimated for one node (P8,
 /// docs/PARTICIPATION.md, [`history::estimate_detail`]): every key gets
-/// that node. It remembers where each estimate came from, for
-/// [`NodeDiskHistory::annotate`].
+/// that node, and the profile when one is set
+/// ([`NodeDiskHistory::with_profile`]). It remembers where each estimate
+/// came from, for [`NodeDiskHistory::annotate`].
 #[derive(Debug)]
 pub struct NodeDiskHistory {
     node: String,
+    profile: Option<String>,
     ctx: history::NodeContext,
     bases: std::sync::Mutex<BTreeMap<(Option<String>, String), EstimateBasis>>,
 }
 
 impl NodeDiskHistory {
-    /// Estimates for `node`, with this machine and the speeds in `ctx`.
+    /// Estimates for `node` under any profile, with this machine and the
+    /// speeds in `ctx`.
     pub fn new(node: impl Into<String>, ctx: history::NodeContext) -> Self {
         Self {
             node: node.into(),
+            profile: None,
             ctx,
             bases: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
+    /// Estimate under participation profile `profile`: the node's runs
+    /// under it count first ([`history::EstimateKey::with_profile`]).
+    pub fn with_profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = Some(profile.into());
+        self
+    }
+
     /// The node estimated for.
     pub fn node(&self) -> &str {
         &self.node
+    }
+
+    /// The profile estimated under, when one is set.
+    pub fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
     }
 
     /// Set each node's [`NodeEstimate::basis`] in `estimate` from the
@@ -135,7 +151,10 @@ impl NodeDiskHistory {
 
 impl HistorySource for NodeDiskHistory {
     fn estimate(&self, key: &EstimateKey) -> Estimate {
-        let key = key.clone().with_node(self.node.clone());
+        let mut key = key.clone().with_node(self.node.clone());
+        if let Some(profile) = &self.profile {
+            key = key.with_profile(profile.clone());
+        }
         let detail = history::estimate_node_detail_with(&key, &self.ctx);
         if let Some(basis) = detail.basis {
             self.bases

@@ -671,6 +671,7 @@ mod tests {
                 priority: None,
                 pure: false,
                 partition: None,
+                seed: None,
                 control: Default::default(),
             })
             .collect();

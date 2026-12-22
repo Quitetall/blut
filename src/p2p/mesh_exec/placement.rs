@@ -147,12 +147,12 @@ impl HistoryNodeBook {
 }
 
 /// Where a stage runs when peer `id` takes it: target `p2p`. Its advert's
-/// host and node identity count only when the advert is the peer's own
-/// (its `peer_id` is the authenticated `id` of the connection) and the node
-/// is not `local_node`, this machine's identity; otherwise the host is the
-/// peer's short id and no node is named, so the run is never counted as
-/// this machine's or as another node's. [`bound`] then checks that no other
-/// peer holds the node.
+/// host, node identity and profile in force count only when the advert is
+/// the peer's own (its `peer_id` is the authenticated `id` of the
+/// connection) and the node is not `local_node`, this machine's identity;
+/// otherwise the host is the peer's short id and no node is named, so the
+/// run is never counted as this machine's or as another node's. [`bound`]
+/// then checks that no other peer holds the node.
 pub(super) fn placement_of(
     id: &PeerId,
     advert: Option<&crate::p2p::cluster::NodeAdvert>,
@@ -167,9 +167,19 @@ pub(super) fn placement_of(
             let host = Some(advert.host.as_str())
                 .filter(|h| !h.is_empty())
                 .map_or_else(|| id.short(), str::to_string);
-            ExecutionPlacement::new("p2p")
+            let placement = ExecutionPlacement::new("p2p")
                 .with_host(host)
-                .with_node(node)
+                .with_node(node);
+            // The history keys the run by the profile the peer runs it under
+            // (PT-EST); the peer's text counts only as a profile name.
+            match advert
+                .profile
+                .as_deref()
+                .and_then(crate::broker::history::accepted_profile)
+            {
+                Some(profile) => placement.with_profile(profile),
+                None => placement,
+            }
         }
         _ => anonymous(id),
     }

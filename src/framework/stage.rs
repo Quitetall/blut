@@ -302,8 +302,12 @@ pub trait Stage: Send + Sync + 'static {
     ///
     /// A stage that sets `SEMANTICS` must also set
     /// [`DETERMINISTIC`](Self::DETERMINISTIC) so that `DETERMINISTIC ==
-    /// (determinism == Deterministic)`: downstream cache identity still keys on
-    /// `DETERMINISTIC`. Debug builds assert the two agree.
+    /// determinism.is_reproducible()`: downstream cache identity still keys on
+    /// `DETERMINISTIC`. Debug builds assert the two agree. A
+    /// [`Seeded`](blut_types::semantics::Determinism::Seeded) stage is
+    /// reproducible (its seed is in its key), so it sets `DETERMINISTIC =
+    /// true` and reads its seed from
+    /// [`StageContext::seed`](crate::framework::StageContext::seed).
     const SEMANTICS: Option<blut_types::semantics::StageSemantics> = None;
 
     /// Whether the stage reports invocation identity outside its args

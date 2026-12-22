@@ -11,6 +11,9 @@ depend on this crate.
 ## [Unreleased]
 
 ### Breaking
+- **`StageEvent::StageAdmitted` and `StageEvent::StagePlaced` gain a
+  `profile` field** (the participation profile, PT-EST). Code that builds
+  them names it, usually `profile: None`. Status lines without it still parse.
 - **`LineageDb::graph_upstream` and `LineageDb::model_card` take a
   `Visibility` in place of `exclude_restricted: bool`.** `Visibility::All` is
   the old `false`. `Visibility::Export` is the old `true` and carries the check
@@ -20,8 +23,54 @@ depend on this crate.
 - **`catalog::project` takes a `Visibility` and `catalog::build_index` a
   `cloud_surfaced` flag.** `Visibility::All` and `false` are the old
   behaviour.
+- **`rbac::Action` gains `PlanEdit`** (the 0.5 GUI's editor writes, see
+  Added). `Action` is not `#[non_exhaustive]`, so an exhaustive `match` on it
+  needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
 
 ### Added
+- **Seeded stages: `Determinism::Seeded`, `CompiledPlan::with_seed` and
+  `StageContext::seed`.** A stage that declares `Seeded` (with
+  `DETERMINISTIC = true`) is handed the seed its run is bound to, and the
+  executor appends that seed to the stage's cache key after the partition: two
+  seeds are two cache entries, the same seed hits, and the plan's other nodes
+  keep their keys. A plan never bound keys its seeded nodes exactly as before.
+  A seeded node with a bound seed stays on the launching machine: SSH, p2p and
+  cloud placement keep it local, because their wires do not carry the seed.
+  `blut_types::semantics::Determinism` was already `#[non_exhaustive]`, so the
+  new variant is not a breaking change; `Determinism::is_reproducible` and
+  `is_seeded` come with it.
+- **Semantic graphs run on the executor (`crates/blut-semantic`).**
+  `blut_semantic::projection` is the one total mapping from graph-core's
+  determinism, effect and partiality onto `blut_types::semantics`
+  (`Transactional` stays refused, `ExplicitGaps` becomes `Partial`, `Seeded`
+  stays seeded); the adapter now requires each step's stage to declare exactly
+  that projection, in place of its old determinism check and its blanket
+  refusal of non-pure effects and explicit gaps. `compile_durable_plan` is
+  what a cookbook recipe's `compile_fn` calls, and `blut recipe run` runs the
+  result; `crates/blut-semantic/tests/launch.rs` launches a CPU-only toy graph
+  that way.
+- **Run history keyed by participation profile** (PT-EST,
+  docs/PARTICIPATION.md P8). Each sample records the profile in force on its
+  node when it was admitted: the ledger names it on `stage_admitted`, and a
+  mesh placement on `stage_placed` from the peer's advert. A node's estimate
+  under a profile uses its runs under that profile. With too few, it falls
+  back to its runs under `unknown` (history from before profiles), then its
+  runs under every profile, then every node's (bases `unknown_profile` and
+  `any_profile` are new). `blut queue estimate --node local` estimates under
+  the profile in force, and the new `--profile NAME` names another. Placement
+  (`--place`, the mesh, `launch = "auto"`) estimates each node under its
+  current profile. A profile another machine names (an SSH host's
+  `stage_admitted`, a peer's advert) is kept only when it is a profile name of
+  at most 64 bytes. The first ingest after the upgrade writes
+  `"profile": "unknown"` into every older line of `durations.jsonl`, once. The
+  profile name `unknown` is reserved.
+- **The 0.5 GUI: design and seams ([docs/GUI.md](docs/GUI.md)).** `blut-web
+  --workspace DIR` turns on the plan editor's routes behind their own guard:
+  loopback by default, a per-launch token (written to a 0600 file, printed
+  only to a terminal), Host, Origin and fetch-metadata checks against DNS
+  rebinding and CSRF, and files confined to the workspace. Each route answers
+  501 until its package (gui-editor, gui-run, gui-comfy) lands.
+  `rbac::Action::PlanEdit` (operator) audits an editor write as `plan_edit`.
 - **Key rotation detected automatically (PARTICIPATION.md P11).** `blut p2p
   keys rotate` replaces the mesh key and signs a statement, with the old key
   and countersigned by the new one, that hands the node identity on; the
@@ -60,6 +109,22 @@ depend on this crate.
   graph` and `card` do: only exportable matches are counted or chosen, and a
   prefix that matches only withheld artifacts reads as unknown, echoing the
   prefix as typed.
+- **Participation caps are lifted whatever state directory set them, and a
+  lift restores the owner's own limits.** The presence tick compared only
+  with `participation.json` in its own state directory, so caps applied from
+  another one (the 2026-12-20 bake-off's `present` runs) stayed on
+  `ci.slice` through the `away` runs; and a lift wrote `MemoryHigh=infinity`
+  (or an empty `CPUWeight=`) with `set-property --runtime`, which overrides
+  the owner's own limits, such as `MemoryHigh=40G` in `ci.slice`'s unit
+  file. Each cap is now BLUT's own runtime drop-in,
+  `<slice>.d/40-blut-participation-<Property>.conf` in
+  `$XDG_RUNTIME_DIR/systemd/user.control`, put in force by one
+  `systemctl --user daemon-reload`; each tick reconciles the slice's drop-ins
+  and `systemctl show` with the profile in force, and a lift removes the
+  drop-in. The owner's `set-property` drop-ins (`50-<Property>.conf`) are
+  never touched: they beat BLUT's cap and are reported (`foreign`). The
+  bake-off's `run.sh` lifts BLUT's caps before and after each arm and refuses
+  a run while the run's slices carry `set-property` caps.
 - **Security: lineage export (`graph_upstream`/`model_card` with
   `exclude_restricted`) now fails closed for runs whose tenant cannot be
   parsed and drops restricted dataset sources that have no producing run.**

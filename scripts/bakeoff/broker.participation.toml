@@ -9,9 +9,10 @@
 # owner's session do not decide it.
 #
 # PT-CAP syntax: `cpu` and `ram` are caps on blut's slice (P2), applied by
-# the presence tick with `systemctl --user set-property --runtime` on the
-# common slice of the capped classes (ci.slice, from broker.candidate.toml's
-# [queue.slices]); `gpu = false` stays an admission cap. The proof reads the
+# the presence tick as blut's own runtime drop-ins on the common slice of
+# the capped classes (ci.slice, from broker.candidate.toml's
+# [queue.slices]); `gpu = false` stays an admission cap. run.sh lifts them
+# before and after each arm. The proof reads the
 # caps the kernel enforces (sample.py `limits`), not this file.
 [presence]
 tick_secs = 10

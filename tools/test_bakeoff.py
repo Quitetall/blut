@@ -934,6 +934,69 @@ class ParticipationSchedules(unittest.TestCase):
         self.assertNotIn("warm-up", r.stdout)
         self.assertIn("presence forced to 'present'", r.stdout)
         self.assertIn("frame-time probe at 144 Hz", r.stdout)
+        self.assertIn("40-blut-participation-*.conf", r.stdout)
+        self.assertIn("ci.slice.d/50-{CPUQuota,CPUWeight,IOWeight,MemoryHigh,MemoryMax}.conf", r.stdout)
+
+    def test_cap_slices_are_the_run_slices_and_their_parents(self):
+        broker = {"queue": {"slices": {"ci": "blut-ci.slice", "batch": "blut-batch.slice"}},
+                  "presence": {"slice": "mine.slice"}}
+        self.assertEqual(bakeoff.cap_slices(broker),
+                         ["blut-batch.slice", "blut-ci.slice", "blut.slice", "mine.slice"])
+        self.assertEqual(bakeoff.cap_slices({}), [])
+        code, out, err = call(bakeoff, ["info", "--jobs", os.path.join(BAKEOFF, "jobs.toml"),
+                                        "--schedule", os.path.join(BAKEOFF, "schedule-away.toml")])
+        self.assertEqual(code, 0, err)
+        self.assertIn("sched_cap_slices=ci.slice\n", out)
+
+    def caps_shell(self, body):
+        """Run run.sh's reset_caps and check_caps, with ``body``, against a
+        temp control directory and a systemctl that logs."""
+        with open(os.path.join(BAKEOFF, "run.sh")) as f:
+            text = f.read()
+        funcs = "".join(m.group(0) for m in re.finditer(r"(?ms)^(?:reset_caps|check_caps)\(\) \{\n.*?^\}\n", text))
+        self.assertIn("reset_caps()", funcs)
+        self.assertIn("check_caps()", funcs)
+        control = os.path.join(self.tmp.name, "control")
+        log = os.path.join(self.tmp.name, "systemctl.log")
+        shim = os.path.join(self.tmp.name, "systemctl")
+        with open(shim, "w") as f:
+            f.write(f'#!/bin/sh\necho "$*" >> {log}\n')
+        os.chmod(shim, 0o755)
+        script = (
+            "set -euo pipefail\nsay() { echo \"run.sh: $*\" >&2; }\n"
+            f"SYSTEMCTL={shim} CONTROL={control} sched_cap_slices=ci.slice\n"
+            'CAP_PROPS="CPUQuota CPUWeight IOWeight MemoryHigh MemoryMax"\n' + funcs + body)
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60, check=False)
+        calls = open(log).read().splitlines() if os.path.exists(log) else []
+        return r, control, calls
+
+    def test_run_sh_lifts_blut_caps_and_keeps_every_other_drop_in(self):
+        control = os.path.join(self.tmp.name, "control")
+        for slice_, name in (("ci.slice", "40-blut-participation-CPUQuota.conf"),
+                             ("blut.slice", "40-blut-participation-MemoryHigh.conf"),
+                             ("ci.slice", "10-owner.conf"), ("ci.slice", "50-blut-host.conf")):
+            os.makedirs(os.path.join(control, slice_ + ".d"), exist_ok=True)
+            open(os.path.join(control, slice_ + ".d", name), "w").close()
+        r, control, calls = self.caps_shell("reset_caps r1B\nreset_caps r1B\ncheck_caps r1B\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(calls, ["--user daemon-reload"], "one reload, and none with nothing to lift")
+        self.assertEqual(sorted(os.listdir(os.path.join(control, "ci.slice.d"))), ["10-owner.conf", "50-blut-host.conf"])
+        self.assertEqual(os.listdir(os.path.join(control, "blut.slice.d")), [])
+
+    def test_run_sh_refuses_set_property_caps_on_the_run_slices(self):
+        control = os.path.join(self.tmp.name, "control")
+        os.makedirs(os.path.join(control, "ci.slice.d"))
+        os.makedirs(os.path.join(control, "app.slice.d"))
+        open(os.path.join(control, "app.slice.d", "50-CPUWeight.conf"), "w").close()
+        r, _, _ = self.caps_shell("check_caps preflight\necho passed\n")
+        self.assertEqual((r.returncode, r.stdout), (0, "passed\n"), "another slice's is not the run's")
+        keep = os.path.join(control, "ci.slice.d", "50-MemoryHigh.conf")
+        open(keep, "w").close()
+        r, _, calls = self.caps_shell("check_caps preflight\necho passed\n")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("50-MemoryHigh.conf", r.stderr)
+        self.assertTrue(os.path.exists(keep), "never removed")
+        self.assertEqual(calls, [])
 
 
 # ---------------------------------------------------------------- two nodes (PT-PROOF2)

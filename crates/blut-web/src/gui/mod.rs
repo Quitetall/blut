@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! The 0.5 GUI (docs/GUI.md): a visual PlanSpec editor in this sidecar, with
+//! ComfyUI import, export and delegation. The engine gains no HTTP server;
+//! checking and running go through the same CLI a person types.
+//!
+//! It is off unless blut-web is started with `--workspace DIR`. Then
+//! [`router`] serves the routes below, every one behind
+//! [`security::guard`] (host, origin, launch or store token), and the
+//! `/plan` page is the editor. Off, [`off_router`] answers every GUI route
+//! with a 404 that says how to turn it on.
+//!
+//! | Route | Package | Handler |
+//! |---|---|---|
+//! | `GET /api/gui/session` | gui-run | [`security::session`] |
+//! | `GET /api/plan/files` | gui-editor | `editor::list_files` |
+//! | `GET /api/plan/file?path=` | gui-editor | `editor::open_file` |
+//! | `PUT /api/plan/file` | gui-editor | `editor::save_file` |
+//! | `POST /api/plan/apply` | gui-editor | `editor::apply` |
+//! | `POST /api/plan/check` | gui-editor | `editor::check` |
+//! | `GET /api/plan/catalog` | gui-editor | `editor::catalog` |
+//! | `POST /api/plan/star` | gui-editor | `editor::star` |
+//! | `POST /api/plan/run` | gui-run | `run::start` |
+//! | `GET /api/plan/runs/{launch}` | gui-run | `run::status` |
+//! | `POST /api/comfy/import` | gui-comfy | `comfy::import` |
+//! | `POST /api/comfy/export` | gui-comfy | `comfy::export` |
+//!
+//! Each package fills in its own directory (`editor/`, `run/`, `comfy/`);
+//! this file, [`types`] and [`workspace`] are the seams between them.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+
+pub mod comfy;
+pub mod editor;
+pub mod run;
+pub mod security;
+pub mod types;
+pub mod workspace;
+
+use types::Diagnostic;
+
+/// How the GUI was asked for on the command line.
+#[derive(Debug, Clone)]
+pub struct GuiConfig {
+    /// `--workspace`: the one directory the editor reads and writes.
+    pub workspace: PathBuf,
+    /// The listener's address, after binding.
+    pub bind: std::net::SocketAddr,
+    /// `--allow-remote-gui`.
+    pub allow_remote: bool,
+    /// `--public-origin`.
+    pub public_origin: Option<String>,
+    /// `--dsl`: the `blut-dsl` binary that evaluates `.star` files, out of
+    /// process (starlark must never link into a process that links the
+    /// engine; crates/blut-dsl explains why).
+    pub dsl: PathBuf,
+}
+
+/// Everything a GUI route needs. Built once at start-up.
+#[derive(Debug)]
+pub struct GuiState {
+    /// The files the editor may touch.
+    pub workspace: workspace::Workspace,
+    /// The launch token, the accepted hosts and origins, and the token store.
+    pub access: security::Access,
+    /// The CLI every check and run shells out to (`--cli`, as the exec
+    /// bridge uses it): it must be the binary whose cookbooks the plans name.
+    pub cli: PathBuf,
+    /// The `blut-dsl` binary.
+    pub dsl: PathBuf,
+    /// The rbac audit log every write and run is enforced against.
+    pub audit_path: PathBuf,
+    /// A private directory (0700) beside the audit log for this server's
+    /// own files: the launch URL, run snapshots and logs, check scratch.
+    /// Never inside the workspace.
+    pub state_dir: PathBuf,
+}
+
+impl GuiState {
+    /// The GUI for a server whose read side is `app`, started with `cfg`.
+    /// Refuses an unsafe combination of options (see
+    /// [`security::Access::new`]) and a workspace that is not a directory.
+    pub fn new(
+        app: &crate::AppState,
+        cfg: GuiConfig,
+        token: security::LaunchToken,
+    ) -> Result<Self, String> {
+        let access = security::Access::new(
+            &security::AccessConfig {
+                bind: cfg.bind,
+                allow_remote: cfg.allow_remote,
+                public_origin: cfg.public_origin,
+            },
+            app.tokens.clone(),
+            token,
+        )?;
+        let workspace = workspace::Workspace::open(&cfg.workspace)
+            .map_err(|e| format!("workspace {}: {e}", cfg.workspace.display()))?;
+        let state_dir = app
+            .audit_path
+            .parent()
+            .map(|d| d.join("web-gui"))
+            .unwrap_or_else(|| PathBuf::from("web-gui"));
+        private_dir(&state_dir).map_err(|e| format!("state dir {}: {e}", state_dir.display()))?;
+        if state_dir
+            .canonicalize()
+            .is_ok_and(|d| d.starts_with(workspace.root()))
+        {
+            return Err(format!(
+                "the state dir {} is inside the workspace; keep the audit log out of it",
+                state_dir.display()
+            ));
+        }
+        Ok(Self {
+            workspace,
+            access,
+            cli: app.cli.clone(),
+            dsl: cfg.dsl,
+            audit_path: app.audit_path.clone(),
+            state_dir,
+        })
+    }
+}
+
+/// Create `dir` if needed and make it private to this user.
+fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// The error body of every GUI route: `{"error": …}` like the rest of
+/// blut-web, plus every [`Diagnostic`] when there are any.
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub message: String,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// This error, with `diagnostics`.
+    pub fn with_diagnostics(mut self, diagnostics: Vec<Diagnostic>) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+
+    /// A route whose package has not landed yet.
+    pub fn not_implemented(package: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_IMPLEMENTED,
+            format!("not implemented yet (package {package}, docs/GUI.md)"),
+        )
+    }
+}
+
+impl From<workspace::Refusal> for ApiError {
+    fn from(refusal: workspace::Refusal) -> Self {
+        Self::new(refusal.status(), refusal.to_string())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut body = serde_json::json!({ "error": self.message });
+        if !self.diagnostics.is_empty() {
+            body["diagnostics"] = serde_json::json!(self.diagnostics);
+        }
+        (self.status, axum::Json(body)).into_response()
+    }
+}
+
+/// The GUI routes, behind the guard. See the module documentation.
+pub fn router(gui: Arc<GuiState>) -> Router {
+    Router::new()
+        .route("/api/gui/session", get(security::session))
+        .route("/api/plan/files", get(editor::list_files))
+        .route(
+            "/api/plan/file",
+            get(editor::open_file).put(editor::save_file),
+        )
+        .route("/api/plan/apply", post(editor::apply))
+        .route("/api/plan/check", post(editor::check))
+        .route("/api/plan/catalog", get(editor::catalog))
+        .route("/api/plan/star", post(editor::star))
+        .route("/api/plan/run", post(run::start))
+        .route("/api/plan/runs/{launch}", get(run::status))
+        .route("/api/comfy/import", post(comfy::import))
+        .route("/api/comfy/export", post(comfy::export))
+        .route_layer(axum::middleware::from_fn_with_state(
+            gui.clone(),
+            security::guard,
+        ))
+        .with_state(gui)
+}
+
+/// The message every GUI route answers with when the GUI is off.
+pub const OFF: &str = "the editor is off: start blut-web with --workspace DIR (docs/GUI.md)";
+
+async fn off() -> Response {
+    ApiError::new(StatusCode::NOT_FOUND, OFF).into_response()
+}
+
+/// Every GUI route, answering [`OFF`].
+pub fn off_router() -> Router {
+    Router::new()
+        .route("/api/gui/{*rest}", any(off))
+        .route("/api/plan/{*rest}", any(off))
+        .route("/api/comfy/{*rest}", any(off))
+}

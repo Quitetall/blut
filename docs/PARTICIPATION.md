@@ -12,10 +12,11 @@ This file is the decision record for that work. The federated ADR log is frozen
 no file under docs/adr/ is edited.
 
 Status: decided 2026-12-19. Merged from section 4: PT-ADM (#281), PT-CAP
-(#282), PT-PROOF (#280), PT-EST (#284), PT-GPU (#283), PT-JOIN (#286, with
-security fixes #288), PT-GAME (#287), PT-PLACE (#289) and PT-PROOF2 (#290). The
-recorded runs (present, away, the trace13 rerun and the two-machine run) are
-pending and must be done before release.
+(#282), PT-PROOF (#280), PT-EST (#284; its history is now also keyed by
+profile), PT-GPU (#283), PT-JOIN (#286, with security fixes #288), PT-GAME
+(#287), PT-PLACE (#289) and PT-PROOF2 (#290). The recorded runs (present,
+away, the trace13 rerun and the two-machine run) are pending and must be done
+before release.
 
 ## 1. The owner's goal
 
@@ -75,8 +76,10 @@ and placement.
 - A participation cap is applied to the slice that holds all of BLUT's work, so
   the kernel enforces it: `CPUQuota=`, `MemoryHigh=`/`MemoryMax=`, `IOWeight=`,
   and GPU device access.
-- It is applied with `systemctl --user set-property --runtime`, and changes live
-  without restarting anything.
+- It is applied as BLUT's own runtime drop-ins on that slice and a
+  `systemctl --user daemon-reload`, and changes live without restarting
+  anything. Lifting a cap removes BLUT's drop-in, so the owner's own limits
+  on the slice come back (docs/HOST_SCHEDULING.md, PT-CAP).
 - A cap is never an admission reservation. The kernel shares what is left inside
   the cap, by the per-class weights that already exist (S1a).
 
@@ -128,6 +131,37 @@ and placement.
   profile, not just how long it took somewhere.
 - A new node with no history borrows a relative speed from a short calibration
   run at join.
+- History is also keyed by profile. Each run records the profile in force on
+  its node when the node was admitted: the ledger names it on
+  `stage_admitted` (here, or on an SSH host that sends it back), and a mesh
+  placement on `stage_placed`, from the peer's own advert. A switch while the
+  run goes on does not move it. A profile another machine names counts only
+  when it is a profile name (lowercase letters, digits, `-` and `_`, at most
+  64 bytes); anything else is dropped where it arrives, and the run is filed
+  under `unknown`.
+- An estimate under a profile uses the node's own runs under that profile.
+  With fewer than three, it falls back in order, and each estimate names the
+  step it used:
+  1. the node's runs under `unknown` (basis `unknown_profile`);
+  2. its runs under every profile (`any_profile`);
+  3. every node's runs, scaled by calibrated speed (`calibrated`, or
+     `all_nodes` without speeds).
+- `unknown` holds the runs recorded under no known profile: every run from
+  before profiles were recorded, and runs on a node without `[presence]`.
+  Lines from before read as `unknown`, and the first ingest after the upgrade
+  writes `"profile": "unknown"` into them, once. No profile may be named
+  `unknown`.
+- Profiles are matched only within a node. Each node names its own (P4), so
+  another node's `present` is not this one's.
+- `blut queue estimate --node local` estimates under this machine's profile
+  in force; `--profile NAME` names another. Another node is estimated over
+  every profile, unless `--profile` names one.
+- Placement (`--place`, the mesh, `launch = "auto"`) estimates each node under
+  its profile in force: this machine's from its `[presence]`, a peer's from
+  its advert. SSH hosts are estimated over every profile.
+- The stretch for headroom under a cap (PT-PLACE) is unchanged. It counts
+  declared needs and running tasks. A cap also slows work that uses more than
+  it declares, and that is what the profile's own history adds.
 
 **P9. Joining is one command.**
 - `blut cluster join <cluster>` sets up identity and keys, then advertises the node's
@@ -279,7 +313,7 @@ lower the old key on each of them before the new one could rebind.
 | Package | What | Depends on | Release |
 |---|---|---|---|
 | PT-ADM | Configurable admission: `[queue.admission]` CPU and RAM switches, globally and per class. Default off, and `cpu_quota_from_needs` defaults to false. GPU and pools stay gated. | none | 0.4 |
-| PT-CAP | Participation profiles as live caps on BLUT's slice: profile syntax (`cpu = "40%"` or `"10-40%"`, `ram`, `io`, `gpu`), applied with `set-property --runtime`. The presence envelope's CPU and RAM caps move here; only `gpu` stays an admission cap. Memory-cap lowering follows P5: `MemoryHigh`, then freeze, then `MemoryMax`. `blut host show` reports the profile in force. | PT-ADM | 0.4 |
+| PT-CAP | Participation profiles as live caps on BLUT's slice: profile syntax (`cpu = "40%"` or `"10-40%"`, `ram`, `io`, `gpu`), applied as BLUT's runtime drop-ins. The presence envelope's CPU and RAM caps move here; only `gpu` stays an admission cap. Memory-cap lowering follows P5: `MemoryHigh`, then freeze, then `MemoryMax`. `blut host show` reports the profile in force. | PT-ADM | 0.4 |
 | PT-PROOF | Evidence on this desktop: (1) a bake-off schedule that runs a frame-time probe under full CI load with the `present` profile, recording frame-time percentiles against an idle baseline; (2) utilisation near 100% under `away`; (3) the trace13 rerun under PT-ADM defaults. Results go in DISTRIBUTED_VALIDATION.md. | PT-CAP | 0.4 |
 | PT-GAME | Interactive triggers (P6): GameMode over D-Bus, fullscreen, named processes, foreign GPU use. Each selects a named profile, and switches back when it ends. | PT-CAP | 0.4 |
 | PT-EST | Per-node estimates (P8): history keyed by node, a calibration run at join, and `queue estimate` per node and profile. | none | 0.5 |

@@ -977,11 +977,13 @@ that hold nodes back (docs/GENERAL_RUNNER.md, Rules).
 Duration history (P141-history). Every node of a finished job that ran to
 an end leaves one `blut_types::history::DurationSample` (non-exhaustive;
 `DurationSample::new(job_id, node_idx, stage, outcome, elapsed_ms,
-finished_unix_ms)` and `with_label`, `with_repo`, `with_host`, `with_class`,
-`with_needs`, `with_queued_ms`): the repository, the workload (the node's
-label, else its stage name), stage, label, host, queue class, declared
-needs, `elapsed_ms`, `queued_ms`, `outcome` (`SampleOutcome::{Done, Failed,
-Cancelled}`), `finished_unix_ms`, `job_id` and `node_idx`.
+finished_unix_ms)` and `with_label`, `with_repo`, `with_host`, `with_node`,
+`with_profile`, `with_class`, `with_needs`, `with_queued_ms`): the
+repository, the workload (the node's label, else its stage name), stage,
+label, host, node, participation `profile` (always written;
+`UNKNOWN_PROFILE`, `"unknown"`, when none was recorded), queue class,
+declared needs, `elapsed_ms`, `queued_ms`, `outcome` (`SampleOutcome::{Done,
+Failed, Cancelled}`), `finished_unix_ms`, `job_id` and `node_idx`.
 
 The status log is the only data path. Elapsed runs from the node's
 `stage_admitted` (its `stage_begin` when the host queue did not admit it) to
@@ -1039,6 +1041,23 @@ commands are hidden until the release):
   (`EstimateBasis::Node`), else every node's samples, each scaled by its
   node's speed over this node's when both are calibrated
   (`EstimateBasis::Calibrated`), else as recorded (`EstimateBasis::AllNodes`).
+- Per profile (P5, P8). A sample's `profile` is the participation profile in
+  force on its node when the node was admitted: the ledger names it on the
+  lease (`HostLease::profile`) and on `stage_admitted` (`profile`, here or
+  forwarded from an SSH host), and a mesh placement on `stage_placed`
+  (`ExecutionPlacement::profile`, from the peer's own advert); without one
+  it is `unknown`. A profile from another machine (the SSH host's line, the
+  advert) is kept only when it is a profile name of at most 64 bytes. `EstimateKey::with_profile(profile)` (with a node) counts
+  the node's own samples under that profile (`EstimateBasis::Node`), else
+  under `unknown` (`EstimateBasis::UnknownProfile`), else under every profile
+  (`EstimateBasis::AnyProfile`), else every node's as above; profiles are not
+  matched across nodes. Lines written before profiles were recorded read as
+  `unknown`, and the first ingest after the upgrade writes `"profile":
+  "unknown"` into them, once (`history/watermark.json` records
+  `profiles_migrated`). Compaction keeps the newest samples per repository,
+  workload, node and profile. `broker::estimate::NodeDiskHistory::with_profile`
+  estimates a node under a profile. The profile name `unknown` is reserved in
+  `[presence.profiles]`.
   A key without a node estimates exactly as before. `NodeContext::origin`
   places samples from before node identities: no host, or this machine's host
   name, is this node; another host is that host. `estimate_node_detail(key)`
@@ -1054,12 +1073,13 @@ commands are hidden until the release):
 - `blut node show [--json]` prints the identity, host and speed; `blut node
   calibrate [--runs N] [--json]` measures and records the speed. Both print
   `{"schema": "blut.node/v1", "node", "host", "speed"?}`.
-- `blut queue estimate --node local|ID` simulates with every duration
-  estimated for that node (`broker::estimate::NodeDiskHistory`). The text
-  starts with a `node …` line (this machine, the `[presence]` profile in
-  force, the speed) and each node row ends with its basis; `--json` adds
-  `"node": {id, local, speed?, profile?}` and a `basis` on each
-  `NodeEstimate`. Without `--node` the output is unchanged.
+- `blut queue estimate --node local|ID [--profile NAME]` simulates with
+  every duration estimated for that node (`broker::estimate::NodeDiskHistory`)
+  under one profile: `--profile`, else this machine's `[presence]` profile in
+  force, else (another node) every profile. The text starts with a `node …`
+  line (this machine, the profile, the speed) and each node row ends with its
+  basis; `--json` adds `"node": {id, local, speed?, profile?}` and a `basis`
+  on each `NodeEstimate`. Without `--node` the output is unchanged.
 
 Behaviour change: `provenance.json` records `repo` at launch: the remote URL
 of the launch directory's git toplevel (`origin`, else the first remote) with
@@ -1936,11 +1956,11 @@ adds to its own block.
 |---|---|
 | `config::broker::presence::{SliceCaps, CpuShare, CpuCeiling, SIBLING_CPU_WEIGHT}` | A profile's `cpu` (`"40%"`, `"10-40%"`, CPUs), `ram`, `io`; `PresenceProfile.slice_caps`; `CpuShare::quota_pct(cpus)`, `floor_weight()` |
 | `PresenceConfig.slice` (`[presence] slice`) | The slice the caps go on; default: the common parent of the capped classes' `[queue.slices]` |
-| The presence tick | Applies the profile in force with `systemctl --user set-property --runtime` (`$BLUT_SYSTEMCTL` in tests): `CPUQuota`, `CPUWeight`, `IOWeight`, `MemoryHigh`, then `MemoryMax` once usage fits; freezes batch work (`resource = "memory"`) while it does not |
-| `<admission_state_dir>/participation.json` (`blut.participation/v1`) | What is applied |
-| `events.jsonl`: `presence_caps` (`profile`, `slice`, `from`, `to`, `pending_memory_max`); `presence_freeze.resource`; `presence_thaw` reason `uncapped` | What changed |
-| `blut.queue-tick/v1` `participation` | `profile`, `slice`, `wanted`, `applied`, `set`, `pending_memory_max`, `memory_current`, `errors` |
-| `blut host show` Participation section, `blut.host/v1` `participation` | The profile in force, slice, wanted and applied properties; `participation.slice` warning when the slice cannot be derived |
+| The presence tick | Reconciles the live slice with the profile in force: BLUT's own drop-ins `$XDG_RUNTIME_DIR/systemd/user.control/<slice>.d/40-blut-participation-<Property>.conf` (`CPUQuota`, `CPUWeight`, `IOWeight`, `MemoryHigh`, then `MemoryMax` once usage fits), written or removed, then one `systemctl --user daemon-reload` (`$BLUT_SYSTEMCTL` in tests); a lift removes the drop-in, never writes `infinity`; freezes batch work (`resource = "memory"`) while usage does not fit |
+| `<admission_state_dir>/participation.json` (`blut.participation/v1`) | The last tick: BLUT's drop-ins (`properties`), `live`, `foreign`, `reload_pending`, errors; names the slice to lift from when the target moves |
+| `events.jsonl`: `presence_caps` (`profile`, `slice`, `from`, `to`, `changes`, `pending_memory_max`); `presence_freeze.resource`; `presence_thaw` reason `uncapped` | What changed |
+| `blut.queue-tick/v1` `participation` | `profile`, `slice`, `wanted`, `applied`, `changes`, `pending_memory_max`, `memory_current`, `live`, `foreign`, `reload_pending`, `errors` |
+| `blut host show` Participation section, `blut.host/v1` `participation` | The profile in force, slice, wanted, applied and in-force properties, `foreign` drop-ins, a pending reload; `participation.slice` warning when the slice cannot be derived |
 <!-- PT-CAP:end -->
 
 <!-- PT-GAME:begin -->

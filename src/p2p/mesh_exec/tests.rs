@@ -696,6 +696,46 @@ fn a_placement_names_the_peers_host_and_node() {
     assert_eq!(placement_of(&id, Some(&withheld), Some("node-me")), bare);
 }
 
+/// PT-EST: a placement names the profile the peer's own advert says is in
+/// force, so the history files the run under it. The advert is the peer's
+/// text: only a profile name counts, and a spoofed advert names none.
+#[test]
+fn a_placement_names_the_peers_profile_only_as_a_profile_name() {
+    let id = PeerId::from_pubkey(&KeyPair::generate().verifying);
+    let advert = |profile: Option<&str>| crate::p2p::cluster::NodeAdvert {
+        node: "node-desk".into(),
+        host: "desk".into(),
+        peer_id: id.to_string(),
+        profile: profile.map(str::to_string),
+        ..Default::default()
+    };
+    let p = placement_of(&id, Some(&advert(Some("away"))), Some("node-me"));
+    assert_eq!(p.profile.as_deref(), Some("away"));
+    assert_eq!(p.node.as_deref(), Some("node-desk"));
+    assert_eq!(
+        placement_of(&id, Some(&advert(None)), Some("node-me")).profile,
+        None
+    );
+    for bad in ["", "Away", "away\u{1b}[31m", "a b", &"g".repeat(65)] {
+        let p = placement_of(&id, Some(&advert(Some(bad))), Some("node-me"));
+        assert_eq!(p.profile, None, "{bad:?}");
+        assert_eq!(
+            p.node.as_deref(),
+            Some("node-desk"),
+            "the node still counts"
+        );
+    }
+    let other = PeerId::from_pubkey(&KeyPair::generate().verifying);
+    let spoofed = crate::p2p::cluster::NodeAdvert {
+        peer_id: other.to_string(),
+        ..advert(Some("away"))
+    };
+    assert_eq!(
+        placement_of(&id, Some(&spoofed), Some("node-me")).profile,
+        None
+    );
+}
+
 /// An advert relayed or forged for another peer id names no node: only
 /// the authenticated peer's own advert counts.
 #[test]

@@ -1,0 +1,369 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+# The GUI (0.5)
+
+A visual plan editor in the `blut-web` sidecar. It opens, checks, saves and
+runs the same PlanSpec `.json` files as `blut plan check` and `blut plan run`,
+and it imports, exports and delegates ComfyUI workflows. It is built on the
+pages 0.4 added (`/queue`, `/exp`; docs/EXPERIMENTS.md, EX-web). The engine
+gets no HTTP server, no HTTP client and no new dependency.
+
+This document is the design. §6 splits the work into three packages, and the
+code they share is already in `crates/blut-web/src/gui/`.
+
+## 1. Architecture
+
+| Lives in | What |
+|---|---|
+| the engine (`src/`) | Everything a plan means: the PlanSpec IR, `plan check`, `plan run`, the queue, admission, containment, the run ledger, rbac. One addition: `rbac::Action::PlanEdit` (operator), so an editor write is audited as `plan_edit` and not as `run`. |
+| `blut-web` (`crates/blut-web`) | The GUI routes, the `/plan` page, the workspace file access, the launch token, the ComfyUI conversions and the ComfyUI HTTP client (`blut-web comfy run`). |
+| the `comfy` manifest cookbook (`crates/blut-web/cookbooks/comfy`) | The stage `comfy.prompt`, whose program is `blut-web comfy run`. |
+
+**The sidecar shells out to the CLI to check and to run, and links the engine
+library only to read and write PlanSpec data.** The reasons:
+
+- **The checker must be the one that will run the plan.** `plan check`
+  resolves stage names against the cookbooks compiled into the binary that runs
+  it. `blut-web` links the bare engine library, which has no cookbooks, so an
+  in-process check would refuse every cookbook stage. The CLI given by `--cli`
+  (the same option the 0.4 exec bridge uses, e.g. `--cli lqt`) is that binary.
+  The editor therefore calls `<cli> plan check FILE --json` and shows its
+  `blut.plan-check/v1` verdict as it is.
+- **One path for a person and for the page.** A run started from the page is
+  `<cli> plan run SNAPSHOT --json`. It goes through the same typecheck, tenant
+  quota, queue, admission, containment and run ledger as a run typed at a shell
+  (ADR 0083 §4). The sidecar never touches executor internals.
+- **A run outlives the page and the server.** The CLI process is started
+  detached in its own process group, as the 0.4 `POST /api/jobs` is.
+- **What is linked is pure data.** `blut::framework::plan_spec::PlanSpec` is
+  used to parse a file, apply graph edits, lay the graph out and write the
+  canonical text. That is the same serde contract the CLI reads, with no I/O
+  and no cookbooks.
+- **`.star` is never linked.** `blut-dsl` stays out of process. Starlark turns on
+  `serde_json/arbitrary_precision`, which would break the engine's tagged enums
+  in any process that also links the engine; see crates/blut-dsl.
+
+The charter holds: no HTTP server or client in `src/` (`scripts/scope_guard.sh`,
+`tools/check_engine_deps.py`), no plugin loading (ComfyUI is reached by a
+manifest cookbook whose program runs as a contained process), and no domain
+code in the engine.
+
+## 2. Security
+
+The 0.4 pages only read. This page writes files and starts runs, so it gets
+its own guard, `gui::security::guard`, on every GUI route. The 0.4 routes keep
+their own rules unchanged.
+
+1. **Off unless asked for.** The GUI routes exist only when blut-web is
+   started with `--workspace DIR`. Without it they answer 404 with how to turn
+   them on.
+2. **Loopback by default.** The default bind is `127.0.0.1:7838`. With the GUI
+   on, a bind that is not loopback is refused at start-up unless the explicit
+   opt-in (item 6) is given.
+3. **A per-launch token.** At start-up blut-web takes 32 bytes from the
+   operating system's random source. It writes the URL
+   `http://127.0.0.1:PORT/plan#token=HEX` to `<audit dir>/web-gui/gui-PORT.url`
+   (mode 0600, in a 0700 directory that is refused if it lies inside the
+   workspace). It prints the URL only when stderr is a terminal, never into a
+   service's journal. The token is in the URL's fragment, so it is in no
+   request line, referrer or access log. The page moves it into the nav's
+   token box (memory only) and clears the fragment. Every GUI request carries
+   it as `Authorization: Bearer`. It is never accepted from a query string or a
+   cookie, is compared in constant time, and acts as the principal
+   `gui-launch` (role operator, tenant `default`). A token from the ADR-0095
+   store is also accepted, and acts as its own principal.
+4. **Host and Origin checks, against DNS rebinding and CSRF.** These run
+   before the token is looked at:
+   - The `Host` (or the HTTP/2 authority) must be a name of this server:
+     `127.0.0.1:PORT` or `localhost:PORT` (`[::1]:PORT` on IPv6), plus the
+     public origin when remote use is on. A rebinding page sends its own name
+     and gets 403.
+   - A browser's `Sec-Fetch-Site` must be `same-origin` or `none`.
+     `same-site` is refused too, because another port on localhost is
+     same-site.
+   - When an `Origin` is sent, it must be one of this server's own origins.
+     Without one (curl, a script) the token alone decides. Nothing is
+     authorized by an ambient credential: there is no cookie, no basic auth
+     and no CORS header. A request a browser makes for another site therefore
+     carries nothing worth forging.
+   - Every GUI answer is `Cache-Control: no-store`.
+5. **Files stay in the workspace.** Every file access goes through
+   `gui::workspace::Workspace`:
+   - **Path syntax.** A path is `/`-separated plain names, checked before any
+     file system call. It may not have `.` or `..`, an empty or hidden
+     component, a backslash or a control character, and it must end in
+     `.json` or `.star`.
+   - **Reads.** The root is canonicalized once. A file is read only if its
+     canonical path, after every symlink is followed, is under the root.
+   - **Writes.** A write goes only to `.json`, only into a directory that
+     already exists, and never through a symlink. It is atomic: a temporary
+     file is written and then renamed over the target.
+   - **Versions.** A write names the SHA-256 version it replaces, or that it
+     creates a new file. Otherwise it gets 409.
+   - **Limits.** A file is at most 2 MiB, which is also the request-body
+     limit. `.star` is read-only.
+6. **Runs and writes are authorized and audited like the exec bridge.** A
+   write calls `rbac::enforce(PlanEdit)` and a run calls
+   `rbac::enforce(Run)`. Both target tenant `default`, and the allow or deny
+   row is written to `audit.jsonl` before anything happens. A store token with
+   the viewer role can open and check plans but not save or run them. A run is
+   the CLI's own `plan run`, so it takes the same queue and admission as a
+   person.
+7. **Explicit opt-in to leave loopback.** `--allow-remote-gui` needs both a
+   token store (`--tokens`) and `--public-origin https://HOST[:PORT]`, the TLS
+   proxy browsers use. Both flags need `--workspace`. Plain-HTTP remote access
+   is refused: the raw address is not an accepted host name. With a TLS proxy
+   on the same machine, the bind can stay on loopback.
+
+The threat is a web page or a network peer, not a local account. A local user
+who can already write inside the workspace can race a path check. That is out
+of scope and stated in `workspace.rs`.
+
+## 3. Editor
+
+**Page.** The page is `GET /plan`. Like `/queue` and `/exp` it is a static page
+with no data in it: one hashed inline script and one style sheet under the
+shared content security policy (`pages.rs`). It is not Leptos. `release.yml`
+does not build the Leptos bundle (EX-web's reason), and an editor needs no
+WASM. The graph is SVG built with DOM calls, with `textContent` only and never
+`innerHTML`. Nodes and edges are also listed in tables, which serve as the
+keyboard and screen-reader view and as the fallback for a large graph.
+
+**Views of a file.**
+- **Graph.** Nodes are boxes. Each shows its stage, an args summary, and a
+  badge for every knob that is set (`retry`, `timeout`, `priority`, `pure`,
+  `needs`, `launch`, `cache`). Edges are arrows numbered by their position,
+  because edge order is the tuple order a merge node assembles. Expansions and
+  condition gates are drawn, and edited in the raw view.
+- **Node panel.** Pick the stage from the catalog
+  (`<cli> catalog export --json`, which gives the input and output kinds), the
+  args as JSON, and the knobs.
+- **Raw JSON.** The file's text, as it is.
+
+**Layout.** PlanSpec has `deny_unknown_fields`, so positions cannot be stored in
+the file. The layout is computed, deterministically, on the server:
+longest-path ranks left to right, and within a rank the barycenter of the
+predecessors, ties broken by node index. The same plan is always drawn the
+same way. A golden test pins it.
+
+**Edits.** These are typed operations that the server applies to a PlanSpec
+without writing anything (`POST /api/plan/apply`):
+- `set_name`;
+- `add_node`, `set_node`, `remove_node`;
+- `add_edge`, `remove_edge`, `move_edge`.
+
+`remove_node` renumbers the edges and condition gates that follow it. It is
+refused, with a diagnostic, while an expansion's `parent` is that node.
+
+**Check.** Two kinds, at two speeds:
+- Structural, on every edit: the in-process serde parse, which reports an
+  unknown field, a bad index or an empty stage name.
+- Authoritative, on demand and before a run: `POST /api/plan/check` writes the
+  buffer to a private scratch file in the state dir (never the workspace) and
+  returns `<cli> plan check FILE --json`, together with its exit code and
+  stderr.
+
+**Save** (`PUT /api/plan/file {path, text, base_sha256}`) writes JSON text over
+the version the editor read. The text must parse as JSON. It need not be a
+valid PlanSpec, so a plan that is still being written can be saved.
+Byte-stability rules:
+- Saving bytes the file already holds writes nothing.
+- From the raw view, the bytes typed are the bytes written.
+- From the graph view, the plan is written as `gui::types::canonical_text`:
+  pretty JSON in field order with one trailing newline. That form is a
+  fixpoint (parse, then render, gives the same bytes), so a plan the editor
+  wrote round-trips byte for byte.
+- A hand-written file in another layout keeps its bytes until its first
+  graph-view save. The editor says beforehand that this save will reformat the
+  file. JSON whitespace and key order are not preserved through a graph edit,
+  and that is the only place "where the format allows" falls short.
+
+**Other files.**
+- `.star` scripts open read-only, evaluated by `blut-dsl` out of process
+  (`POST /api/plan/star`). "Save as JSON" writes the PlanSpec it produced to a
+  new `.json`.
+- ComfyUI files open through §5's import.
+- Command DAG `.toml` files (`blut run FILE.toml`) are not opened (§7, Q5).
+
+## 4. Run
+
+`POST /api/plan/run {path, sha256, dry_run}`:
+
+1. Authorize `Run` (audited).
+2. Read the file and refuse with 409 if it is no longer version `sha256`.
+3. Copy the bytes to `<state dir>/runs/<launch_id>.planspec.json`. This is
+   what runs, so the user can keep editing.
+4. Run the CLI:
+   - **Dry run:** `<cli> plan run SNAPSHOT --dry-run`, synchronously, and
+     return its output.
+   - **Real run:** start `<cli> plan run SNAPSHOT --json --tenant default`
+     detached, in its own process group, with stdout and stderr in
+     `<launch_id>.log`, and answer 202 with `{launch_id, pid}`.
+
+`GET /api/plan/runs/{launch_id}` reads that log. It reports the job id once the
+CLI has printed `job    <id>`, and the exit code once a waiter task has
+recorded it. The page then follows the job over the 0.4
+`/api/jobs/{id}/events` stream and links to `/queue`.
+
+## 5. ComfyUI
+
+**A ComfyUI prompt is one BLUT node, not one node per ComfyUI node.** ComfyUI's
+intermediate values (`MODEL`, `LATENT`, `CONDITIONING`) live in the ComfyUI
+process and cannot cross a process boundary, and BLUT cannot execute
+`KSampler`. The unit BLUT can contain, cache and record is the whole prompt.
+That unit is the stage `comfy.prompt`: node `prompt` of the manifest cookbook
+`comfy`, with these arguments:
+- `server`, default `http://127.0.0.1:8188`;
+- `prompt`, of type `json`: the API-format prompt, inline, so it is part of
+  the cache key;
+- `timeout`, default 3600 seconds.
+
+It has one output, `outputs` (kind `comfy.outputs`). Its program is
+`blut-web comfy run {args} --out {out.outputs}`. That runs from a plain shell,
+so it meets the cookbook standalone rule (docs/COOKBOOK_FORMAT.md). A
+`comfy.prompt` node composes with other cookbook nodes through `in`, like any
+cookbook node.
+
+**Import** (`POST /api/comfy/import`, `blut-web comfy import FILE`) reads a
+workspace file and returns a one-node PlanSpec and its canonical text. Nothing
+is written: the editor saves the result.
+- **API format** (`{id: {class_type, inputs, _meta?}}`) is taken as it is.
+- **UI format** (`nodes`, `links`, version 0.4 array links or version 1
+  object links) is converted to API format first:
+  - **Widget names.** `widgets_values` are named from each input's
+    `widget.name`, or else from a saved `/object_info`, skipping the
+    `control_after_generate` pseudo-value.
+  - **UI-only nodes.** `Reroute` is resolved through, a `PrimitiveNode` is
+    folded into its targets, `Note` and `MarkdownNote` are dropped, and a
+    muted node (mode 2) is dropped with a warning.
+  - **Refused, naming the node:** a widget that cannot be named, a bypassed
+    node (mode 4), and a subgraph or group node.
+- **Size.** A prompt whose compact JSON exceeds 120 KiB is refused, because it
+  travels as one argv element and Linux caps one at 128 KiB (§7, Q7).
+
+**Export** (`POST /api/comfy/export`, `blut-web comfy export FILE`) returns the
+`prompt` argument of a plan's `comfy.prompt` node. Import then export gives the
+same JSON value. A plan that cannot be expressed is refused with 422 and one
+diagnostic per problem, all at once:
+- any node that is not `comfy.prompt`, named by index and stage;
+- more than one node, or any edge, expansion or condition gate;
+- any BLUT knob set on the node (`retry`, `timeout`, `priority`, `pure`,
+  `needs`, `launch`, `cache`), named by field, since ComfyUI has no equivalent
+  and nothing is dropped silently.
+
+**Delegate** (`blut-web comfy run`) is the program behind the node. It runs
+under BLUT's containment like any command and needs no GPU of its own; the GPU
+is ComfyUI's.
+1. `POST /prompt {prompt, client_id}`. A 400 prints ComfyUI's `node_errors`
+   and exits 3.
+2. Poll `GET /history/{prompt_id}` until `status.completed` is true, or until
+   `status_str` is `error` (exit 1).
+3. Fetch each output with `GET /view?filename&subfolder&type` into
+   `<out>/<node_id>/`. The server is not trusted for file names: only a plain
+   base name is accepted.
+4. Write `comfy-result.json` with the server, the prompt id, and each file with
+   its SHA-256.
+
+If the timeout passes, it sends `POST /interrupt` and exits 124. A server that
+cannot be reached exits 4. The client is plain HTTP/1.1 over hyper, which axum
+already depends on (§7, Q6). The web routes never call ComfyUI, so the page
+opens no server-side request to an address a client chose.
+`blut-web comfy object-info --server URL` saves the node definitions a UI-format
+import may need.
+
+**Tests use a fake ComfyUI.** An axum server in the test implements `/prompt`,
+`/history/{id}`, `/view` and `/interrupt`, with scripted outcomes. No real
+ComfyUI and no GPU are used.
+
+## 6. Packages
+
+The seams are in place: `gui/mod.rs` registers every route,
+`gui/types.rs` holds the shared wire types and `gui/workspace.rs` the file
+access, and `gui/security.rs` holds the guard and launch token. `main.rs` has
+every flag and the `comfy` subcommand. Each route answers 501 until its
+package lands. `tests/gui_seams.rs` pins the route table, the guard on every
+route, and the off state. A package edits only the files it owns. A change to a
+seam file is a contract change: it is made in that package's PR with this
+document, and the other packages rebase on it.
+
+| Package | Owns | Implements |
+|---|---|---|
+| **gui-editor** | `src/gui/editor/**`, `src/gui/workspace.rs` (its public API is frozen: additions only), `tests/gui_editor.rs`, `tests/goldens/gui_*` | `GET /api/plan/files`, `GET`/`PUT /api/plan/file`, `POST /api/plan/apply`, `/check`, `/star`, `GET /api/plan/catalog`, the `/plan` page (graph, node panel, raw view, check, save, plus Run, Import and Export buttons that call the other packages' routes) |
+| **gui-run** | `src/gui/run/**`, `src/gui/security.rs`, `TOKEN_JS` in `src/pages.rs` (picking the token up from `#token=` and clearing the fragment), `tests/gui_run.rs`, `tests/gui_security.rs` | `POST /api/plan/run`, `GET /api/plan/runs/{launch}`, the run waiter, and every security rule beyond the seam's |
+| **gui-comfy** | `src/gui/comfy/**`, `cookbooks/comfy/**`, `tests/gui_comfy.rs`, `tests/fixtures/comfy/**`, and `Cargo.toml`/`Cargo.lock` if a dependency is added | `POST /api/comfy/import`, `POST /api/comfy/export`, `blut-web comfy run/import/export/object-info`, the cookbook manifest |
+
+Shared by all three: each adds one CHANGELOG line, and updates its own row of
+the ROADMAP's GUI status.
+
+**Acceptance tests.** Each must fail before its change (a plant check):
+
+- **gui-editor**
+  - Open, then save unchanged, writes nothing and keeps the bytes. This is
+    tested for a canonical file and for a hand-written one.
+  - Fixture plans (every knob, expansions, gates) are a canonical fixpoint.
+  - Edit operations:
+    - `remove_node` renumbers edges and gates;
+    - removing an expansion parent is refused;
+    - `move_edge` keeps the tuple order.
+  - A stale `base_sha256` gives 409 and the file is untouched.
+  - Check runs a fake CLI (a script that records its argv and prints a
+    recorded `blut.plan-check/v1` verdict). The test asserts
+    `plan check <scratch> --json`, the verdict passed through, and the scratch
+    file deleted afterwards.
+  - Traversal, absolute and symlink-escape paths are refused over HTTP for
+    open and save.
+  - A viewer store token can open but gets 403 on save, and the denial is
+    audited.
+  - The layout golden.
+  - `/plan` passes `pages_csp` and has no `innerHTML`.
+- **gui-run**
+  - Against a fake CLI that prints `job    <id>`: the run answers 202, and the
+    status then reports the job id and the exit code.
+  - A stale sha gives 409 and nothing is spawned.
+  - The snapshot holds the bytes of the version that was checked.
+  - Dry run calls `plan run --dry-run` synchronously.
+  - A viewer token gets 403, and the denial is audited.
+  - The attack matrix, on every route:
+    - a rebinding `Host`, a foreign `Origin` or `same-site`/`cross-site`
+      fetch metadata gives 403;
+    - no token, or a wrong one, gives 401;
+    - the token in a query string is ignored;
+    - the token never appears in a response or in `audit.jsonl`.
+  - The start-up refusals: non-loopback without the opt-in, an `http` public
+    origin, and the opt-in without a token store.
+  - The page picks up `#token=` and clears it.
+- **gui-comfy**
+  - Hand-written fixtures in UI 0.4, UI 1 and API format.
+  - UI to API conversion equals the API fixture of the same workflow.
+  - Import then export is value-equal.
+  - Export refuses with every problem named.
+  - Fake ComfyUI:
+    - success after two polls, with files and SHA-256s in
+      `comfy-result.json`;
+    - a 400 gives exit 3 with the node errors;
+    - an execution error gives exit 1;
+    - a `../` file name from the server is refused;
+    - a timeout sends `/interrupt` and gives exit 124.
+  - The manifest loads with no findings (`blut::cookbooks::manifest`), and an
+    imported plan compiles against a `Catalog` with it registered.
+  - The argv the cookbook rules make from an imported node is the one
+    `blut-web comfy run` parses.
+
+## 7. Open questions for the owner
+
+Each has a default, already built into the seams, so none blocks the
+packages.
+
+| # | Question | Default chosen |
+|---|---|---|
+| Q1 | Is the GUI on by default? | No. It needs `--workspace DIR`; there is no implicit current directory. |
+| Q2 | Print the launch URL, or only write it? | Print it when stderr is a terminal. Always write the 0600 file. |
+| Q3 | Which tenant do runs and saves act in? | Always `default`, as for the exec bridge. A restricted tenant is never reachable from the web. |
+| Q4 | Should `.star` be editable in the GUI? | No. It is read-only through `blut-dsl`, with "save as JSON". |
+| Q5 | Should the editor open command DAG `.toml` files? | No, not in 0.5. `blut run --dry-run FILE.toml` prints a PlanSpec, which opens as one. |
+| Q6 | Should ComfyUI over https be supported? | No: plain HTTP only. ComfyUI is local or on a LAN; use a tunnel otherwise. Adding TLS adds a TLS stack to the sidecar. |
+| Q7 | Should prompts larger than 120 KiB be supported (by file instead of inline)? | Refused for now. Inline keeps the prompt in the cache key. A file argument with its hash pinned is the later fix. |
+| Q8 | Is a ComfyUI node mapped per node? | No. One prompt is one `comfy.prompt` node (§5). |
+| Q9 | Who owns `Action::PlanEdit`? | It was added to the engine in this design package (operator, audited `plan_edit`). |
+| Q10 | Should a remote GUI over plain HTTP be allowed on a trusted LAN? | No: https only. |
+
+Status: design and seams landed; gui-editor, gui-run and gui-comfy are open.

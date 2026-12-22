@@ -62,6 +62,10 @@ pub enum Action {
     Run,
     Cancel,
     Retry,
+    /// Write a plan file from the editor (`blut-web`'s 0.5 GUI, docs/GUI.md):
+    /// saving a PlanSpec, or an imported or exported ComfyUI workflow, into
+    /// the editor's workspace. Audited as `plan_edit`, not as `run`.
+    PlanEdit,
     // administer (admin)
     PlanPromote,
     PlanRollback,
@@ -74,7 +78,7 @@ impl Action {
     pub fn required_role(self) -> Role {
         match self {
             Action::ReadStatus | Action::ReadLineage => Role::Viewer,
-            Action::Run | Action::Cancel | Action::Retry => Role::Operator,
+            Action::Run | Action::Cancel | Action::Retry | Action::PlanEdit => Role::Operator,
             Action::PlanPromote
             | Action::PlanRollback
             | Action::SecretSet

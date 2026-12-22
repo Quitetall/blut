@@ -4,13 +4,43 @@
 //! subcommand dispatch (ADR 0083). Custody: binding beyond loopback REQUIRES
 //! the ADR-0095 token store; without one the server refuses (fail-closed),
 //! never an open box on a network interface.
+//!
+//! `--workspace DIR` turns on the 0.5 plan editor (docs/GUI.md), which can
+//! write files and start runs: it stays on loopback unless
+//! `--allow-remote-gui` is given with a token store and an https
+//! `--public-origin`, and every GUI request needs the launch token this
+//! prints (or a store token). `blut-web comfy …` are the ComfyUI commands.
 
-use anyhow::{Context, Result, bail};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 
 #[derive(Parser, Debug)]
-#[command(name = "blut-web", about = "BLUT web sidecar (read-only views)")]
+#[command(
+    name = "blut-web",
+    about = "BLUT web sidecar (read-only views; the plan editor with --workspace)",
+    args_conflicts_with_subcommands = true
+)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    serve: Serve,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// ComfyUI: import and export workflows, and run a prompt on a ComfyUI
+    /// server (docs/GUI.md §5).
+    Comfy {
+        #[command(subcommand)]
+        cmd: blut_web::gui::comfy::cli::ComfyCommand,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+struct Serve {
     /// Bind address. Non-loopback requires --tokens (fail-closed).
     #[arg(long, default_value = "127.0.0.1:7838")]
     bind: std::net::SocketAddr,
@@ -31,17 +61,43 @@ struct Args {
     /// `$XDG_CONFIG_HOME/blut/triggers.toml`; an absent default disables webhook routes.
     #[arg(long)]
     triggers: Option<std::path::PathBuf>,
+    /// Turn on the plan editor (docs/GUI.md), reading and writing files in
+    /// this directory only. It checks and runs plans through `--cli`, and is
+    /// opened with the launch URL this prints (or writes, when stderr is not
+    /// a terminal).
+    #[arg(long)]
+    workspace: Option<std::path::PathBuf>,
+    /// Let the editor be used from another machine. Needs --tokens and an
+    /// https --public-origin; without it the editor serves loopback only.
+    #[arg(long, requires = "workspace")]
+    allow_remote_gui: bool,
+    /// The https://HOST[:PORT] browsers reach the editor by, through a TLS
+    /// proxy. Needs --allow-remote-gui.
+    #[arg(long, requires = "workspace")]
+    public_origin: Option<String>,
+    /// The `blut-dsl` binary the editor evaluates `.star` files with.
+    #[arg(long, default_value = "blut-dsl")]
+    dsl: std::path::PathBuf,
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-    let args = Args::parse();
+async fn main() -> Result<ExitCode> {
+    let Args { command, serve } = Args::parse();
+    let filter =
+        || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    if let Some(Command::Comfy { cmd }) = command {
+        // A `comfy` command prints its result on stdout: logs go to stderr.
+        tracing_subscriber::fmt()
+            .with_env_filter(filter())
+            .with_writer(std::io::stderr)
+            .init();
+        return Ok(blut_web::gui::comfy::cli::main(cmd).await);
+    }
+    tracing_subscriber::fmt().with_env_filter(filter()).init();
+    run_server(serve).await.map(|()| ExitCode::SUCCESS)
+}
 
+async fn run_server(args: Serve) -> Result<()> {
     let token_path = args
         .tokens
         .clone()
@@ -93,17 +149,47 @@ async fn main() -> Result<()> {
         }
         _ => blut::trigger::TriggerConfig::default(),
     };
-    let app = blut_web::build_router(blut_web::AppState {
+    let state = blut_web::AppState {
         tokens,
         lineage_path: None,
         cli: args.cli,
         audit_path,
         triggers: std::sync::Arc::new(triggers),
-    });
+    };
     let listener = tokio::net::TcpListener::bind(args.bind)
         .await
         .with_context(|| format!("bind {}", args.bind))?;
-    tracing::info!("blut-web serving read-only views on http://{}", args.bind);
+    // Bound first, so the editor's accepted host names carry the real port
+    // (`--bind 127.0.0.1:0` included).
+    let local = listener.local_addr().context("local address")?;
+    let gui = match args.workspace {
+        None => None,
+        Some(workspace) => {
+            let token = blut_web::gui::security::LaunchToken::generate()
+                .context("make the editor's launch token")?;
+            let gui = blut_web::gui::GuiState::new(
+                &state,
+                blut_web::gui::GuiConfig {
+                    workspace,
+                    bind: local,
+                    allow_remote: args.allow_remote_gui,
+                    public_origin: args.public_origin,
+                    dsl: args.dsl,
+                },
+                token,
+            )
+            .map_err(|e| anyhow!(e))?;
+            blut_web::gui::security::announce(&gui, local.port())
+                .context("write the editor's launch URL")?;
+            tracing::info!(
+                "plan editor ON for workspace {}",
+                gui.workspace.root().display()
+            );
+            Some(gui)
+        }
+    };
+    let app = blut_web::build_app(state, gui);
+    tracing::info!("blut-web serving on http://{local}");
     axum::serve(listener, app).await.context("serve")?;
     Ok(())
 }

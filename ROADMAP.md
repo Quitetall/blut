@@ -508,7 +508,7 @@ still owed before the release.
 - **PT-CAP** Participation profiles as live caps on BLUT's slice, switched by presence. Status: landed (#282).
 - **PT-PROOF** Frame-time probe under CI load at the `present` profile, utilisation when away, and the trace13 rerun. Status: landed as a harness (#280); the recorded runs are owed.
 - **PT-GAME** Interactive triggers (GameMode, fullscreen, named processes, foreign GPU use). Status: landed (#287).
-- **PT-EST** Per-node estimates, a calibration run at join, `queue estimate --node`. Status: landed (#284); history is not yet keyed by profile, and `blut node calibrate` on the owner's desktop needs the owner's go.
+- **PT-EST** Per-node estimates, a calibration run at join, `queue estimate --node`. Status: landed (#284). History is keyed by node and profile, with `unknown` as the fallback for runs from before profiles were recorded. `blut node calibrate` on the owner's desktop needs the owner's go.
 - **PT-JOIN** `blut cluster join`, `blut cluster leave`, `blut cluster status`; the queue class travels with the work. Status: landed (#286, security fixes #288).
 - **PT-PLACE** Placement by earliest estimated finish under each node's profile (`blut queue estimate --place`). Status: landed (#289).
 - **PT-GPU** GPU release by checkpoint-and-exit. Status: landed (#283); tested end to end with a fake GPU only.
@@ -527,26 +527,42 @@ What is still 0.5 is evidence and two features the 0.4 packages left out
 
 ## Semantic graphs on the executor (0.5)
 
-`crates/blut-semantic` already turns an authorized `blut-graph-core` plan into
-a `CompiledPlan`. It refuses whatever the executor cannot honour (wrong realm,
-a retry or memory mismatch, transactional effects, explicit gaps, session
-state), but nothing calls it yet.
+`crates/blut-semantic` turns an authorized `blut-graph-core` plan into a
+`CompiledPlan`, and a cookbook recipe runs that plan through the executor. It
+refuses whatever the executor cannot honour: a wrong realm, a retry or memory
+mismatch, transactional effects, session state, feedback or invocation inputs,
+and a stage whose declared semantics are not the projection of its step's.
 
-- **One total mapping of semantics.** A tested projection in `blut-semantic`
-  from graph-core's `Determinism`, `Effect` and `Partiality` onto
+- **One total mapping of semantics.** `blut_semantic::projection` maps
+  graph-core's `Determinism`, `Effect` and `Partiality` onto
   `blut_types::semantics`:
-  - `BitExact`, `NumericallyEquivalent` and `Seeded` map to `Deterministic`;
+  - `BitExact` and `NumericallyEquivalent` map to `Deterministic`, and
+    `Seeded` to the engine's own `Seeded` (next item);
   - `ExplicitGaps` maps to `Partial`;
   - `Transactional` stays refused.
 
-  The match is exhaustive, so a new graph-core variant fails to compile until
-  it is mapped. Status: planned.
-- **Grow `blut_types::semantics` only where the executor would act on the
-  difference.** `Seeded` is the candidate: a seeded step could be cached with
-  its seed in the key. Status: planned.
-- **A launch path.** A semantic plan runs through the executor from a cookbook
-  or `plan run`, with an end-to-end test. Status: planned, when a LamQuant
-  graph needs to run under BLUT.
+  Each match names every graph-core variant and has no wildcard arm, so a new
+  variant fails to compile until it is mapped; a test covers every variant.
+  The adapter accepts a step only when its BLUT stage declares exactly the
+  projection, so pure, idempotent, at-least-once and at-most-once steps and
+  steps with explicit gaps now adapt. Status: landed.
+- **Grow `blut_types::semantics` only where the executor acts on the
+  difference.** `Determinism::Seeded` landed, because the executor acts on it:
+  `CompiledPlan::with_seed` binds a run to a seed, and the executor hands it to
+  each seeded stage as `StageContext::seed` and appends it to that stage's
+  cache key, so two seeds are two cache entries and the same seed hits. Other
+  stages keep their keys. The enum was already `#[non_exhaustive]`, so the
+  variant is not a breaking change. Limits: a seeded node stays on the machine
+  that launched it, because the SSH, p2p and cloud wires do not carry the seed,
+  and a sub-plan a running plan spawns is not bound to its plan's seed.
+  Status: landed.
+- **A launch path.** A cookbook recipe's `compile_fn` calls
+  `blut_semantic::compile_durable_plan` (graph-core compile, adapt, bind the
+  seed) and returns the durable plan; `blut recipe run` runs it through the
+  executor. `crates/blut-semantic/tests/launch.rs` runs a CPU-only toy graph
+  (`ramp -> seeded jitter -> total`) that way, from the catalog and through
+  `recipe run`. `plan run` has no semantic-graph form. Status: landed; the
+  first real user, a LamQuant graph under BLUT, is still to come.
 
 `blut_types::semantics` stays the engine's own contract. It is not replaced by
 graph-core's types: the engine and the wasm32 keystone do not depend on
@@ -560,7 +576,9 @@ experiment pages of 0.4. It would open, check, save and run the same PlanSpec
 files as the CLI, and import, export or delegate ComfyUI workflows. The engine
 still gets no HTTP server.
 
-Status: not started
+Status: designed ([`docs/GUI.md`](docs/GUI.md)); the routes, the guard and the
+workspace seam are in place, and the three packages (gui-editor, gui-run,
+gui-comfy) are open.
 
 ## Explicitly not planned
 

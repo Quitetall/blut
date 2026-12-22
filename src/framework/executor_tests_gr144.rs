@@ -271,7 +271,7 @@ async fn auto_prefers_this_host_then_the_first_host_that_admits() {
 struct Runs(Vec<(&'static str, u64)>);
 
 impl crate::broker::cluster_place::RunEstimator for Runs {
-    fn run_ms(&self, _workload: &str, node: &str) -> Option<(u64, String)> {
+    fn run_ms(&self, _workload: &str, node: &str, _: Option<&str>) -> Option<(u64, String)> {
         self.0
             .iter()
             .find(|(n, _)| *n == node)
@@ -296,6 +296,7 @@ fn ranking(
     crate::broker::placement::AutoRanking::estimate(
         work,
         "here",
+        None,
         &probe.hosts(),
         &Runs(runs.to_vec()),
         &|_| None,
@@ -360,6 +361,65 @@ async fn auto_with_history_skips_a_host_whose_own_admission_holds() {
         Decision::Placed(Placement::Local, None)
     );
     assert!(probe.asked().is_empty());
+}
+
+/// Run estimates by node and profile: this host takes 10 s while away and
+/// 90 s under its `present` caps; SSH host `box` takes 30 s.
+struct ProfileRuns;
+
+impl crate::broker::cluster_place::RunEstimator for ProfileRuns {
+    fn run_ms(&self, _workload: &str, node: &str, profile: Option<&str>) -> Option<(u64, String)> {
+        let ms = match (node, profile) {
+            ("here", Some("away")) => 10_000,
+            ("here", Some("present")) => 90_000,
+            // A host is estimated over every profile.
+            ("box", None) => 30_000,
+            other => panic!("unexpected estimate {other:?}"),
+        };
+        Some((ms, "node".to_string()))
+    }
+}
+
+/// PT-EST through `launch = "auto"`: this host is estimated under its
+/// profile in force, so it keeps the node while away and passes it to the
+/// faster host while present.
+#[tokio::test]
+async fn auto_estimates_this_host_under_its_profile_in_force() {
+    let rank = |probe: &ScriptedProbe, profile: &str| {
+        let work = crate::broker::cluster_place::Work {
+            workload: "compile".into(),
+            class: QueueClass::Batch,
+            needs: crate::broker::cluster_place::PlaceNeeds {
+                cpu_cores: 1.0,
+                ram_bytes: 0,
+                gpus: 0,
+            },
+            input_bytes: 0,
+        };
+        crate::broker::placement::AutoRanking::estimate(
+            work,
+            "here",
+            Some(profile),
+            &probe.hosts(),
+            &ProfileRuns,
+            &|_| None,
+        )
+    };
+    let probe = ScriptedProbe::new(&[("box", Script::Admit)]);
+    let away = rank(&probe, "away");
+    assert_eq!(
+        decide_ranked(&probe, true, &away).await,
+        Decision::Placed(Placement::Local, None)
+    );
+    assert!(probe.asked().is_empty(), "nothing finishes earlier");
+
+    let probe = ScriptedProbe::new(&[("box", Script::Admit)]);
+    let present = rank(&probe, "present");
+    assert_eq!(
+        decide_ranked(&probe, true, &present).await,
+        Decision::Placed(Placement::Ssh(SshTarget::new("box")), None)
+    );
+    assert_eq!(probe.asked(), ["box"]);
 }
 
 #[tokio::test]
