@@ -812,3 +812,316 @@ fn the_tenant_rule_is_canonical_and_fail_closed() {
         assert_eq!(tenant_allowed(label), ok, "{label:?}");
     }
 }
+
+// ── review fixes ──────────────────────────────────────────────────────
+
+/// J1's third tenant source: the run ledger's `RunStarted`. The index and
+/// the job directory say research; the ledger says clinical.
+#[test]
+fn the_run_ledger_tenant_must_agree() {
+    let w = open_world();
+    let job = "20260101-000000-000000031";
+    w.run(job, "research/dev");
+    w.job_dir(job, Some("research/dev"), None);
+    w.art(job, 0, &h('d'));
+    assert!(w.clean(job), "no ledger record: the other sources agree");
+    let line = serde_json::json!({
+        "kind": "run_started", "schema": "blut.run-ledger/v1", "run_uid": job,
+        "recipe": "r", "intent": "probe", "started_unix": 1,
+        "tenant": "clinical/prod", "identity": { "blut_job_id": job },
+    });
+    std::fs::write(&w.stores.run_ledger, format!("{line}\n")).unwrap();
+    assert!(!w.clean(job), "the run ledger says clinical");
+    assert!(!w.shows(&h('d')));
+    let agreeing = line.to_string().replace("clinical/prod", "research/dev");
+    std::fs::write(&w.stores.run_ledger, format!("{agreeing}\n")).unwrap();
+    assert!(w.clean(job));
+}
+
+/// The bytes of an artifact include the registry records at its artifact
+/// paths: a restricted record inside its stage directory restricts it, and
+/// taints a reader.
+#[test]
+fn a_record_inside_an_artifact_directory_restricts_it() {
+    let w = open_world();
+    let stage = w.stores.jobs.join("job-src").join("stages").join("5-load");
+    std::fs::create_dir_all(&stage).unwrap();
+    w.job_dir("job-src", Some("research/dev"), None);
+    let sidecar = stage.join("output.metadata.json");
+    std::fs::write(&sidecar, "{}").unwrap();
+    w.db.record_artifact(&ArtifactRow {
+        job_id: "job-src".into(),
+        stage_idx: 5,
+        stage_name: "load".into(),
+        content_hash: h('d'),
+        kind: "ckpt".into(),
+        schema_ver: 1,
+        sidecar_path: Some(sidecar.display().to_string()),
+        produced_unix: Some(5),
+    })
+    .unwrap();
+    w.db.record_artifact_digests(&h('d'), &[]).unwrap();
+    w.edge("job-model", 1, &h('d'), &h('b'));
+    assert!(w.shows(&h('d')));
+    let data = stage.join("icu.edf");
+    std::fs::write(&data, "eeg").unwrap();
+    let record = crate::datasets_db::DatasetRecord {
+        id: "id-icu".into(),
+        name: "icu".into(),
+        kind: "edf".into(),
+        source_path: data,
+        sha256: h('7'),
+        n_examples: 1,
+        n_tokens: None,
+        created_at: 1,
+        metadata: Some(r#"{"clinical":true}"#.into()),
+    };
+    crate::datasets_db::add(&w.registry(), &record).unwrap();
+    let b = w.boundary();
+    let verdict = b.hash_verdict(&h('d')).unwrap();
+    assert!(!verdict.name_ok && verdict.content_restricted);
+    assert!(!b.allows(Subject::Job("job-model")).unwrap(), "D1");
+}
+
+/// A run indexed before reads were recorded whose directory is gone (D5's
+/// cutover): judged by the arguments the index recorded, not withheld for
+/// having no scan. A run after the cutover needs its scan.
+#[test]
+fn a_legacy_run_without_a_directory_is_judged_by_its_recorded_arguments() {
+    let w = World::new();
+    let ward = w.record("ward", &h('5'), Some(r#"{"clinical":true}"#));
+    let legacy = |job: &str, args: Option<serde_json::Value>| {
+        w.db.record_run(&RunRow {
+            job_id: job.into(),
+            recipe: "r".into(),
+            tenant: "default".into(),
+            args_json: args.map(|a| a.to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    };
+    let plain = "20260519-091316-528412513";
+    legacy(plain, None);
+    assert!(w.clean(plain), "no arguments recorded, no directory: clean");
+    let args = "20260519-091316-528412514";
+    legacy(args, Some(serde_json::json!({ "lr": 1, "out": "/tmp/x" })));
+    assert!(w.clean(args));
+    let reads_ward = "20260519-091316-528412515";
+    legacy(
+        reads_ward,
+        Some(serde_json::json!({ "extra": format!("--data={}", ward.source_path.display()) })),
+    );
+    assert!(
+        !w.clean(reads_ward),
+        "its recorded arguments read a clinical record"
+    );
+    let handle = "20260519-091316-528412516";
+    legacy(
+        handle,
+        Some(serde_json::json!({ "data": "dataset://eeg@v1" })),
+    );
+    assert!(
+        !w.clean(handle),
+        "a handle's bytes were named only by the lost recipe.json"
+    );
+    let late = "20270101-000000-000000001";
+    legacy(late, None);
+    assert!(!w.clean(late), "after the cutover a run must be scanned");
+    let clinical = "20260519-091316-528412517";
+    w.db.record_run(&RunRow {
+        job_id: clinical.into(),
+        recipe: "r".into(),
+        tenant: "clinical/prod".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!w.clean(clinical));
+}
+
+/// A path is a read wherever an argument names it: a whole value, inside a
+/// longer string (`--data=/…`), or as an object key.
+#[test]
+fn a_path_inside_an_argument_or_a_key_is_a_read() {
+    let w = World::new();
+    let ward = w.record("ward", &h('5'), Some(r#"{"clinical":true}"#));
+    let path = ward.source_path.display().to_string();
+    for (k, args) in [
+        serde_json::json!({ "data": path }),
+        serde_json::json!({ "extra": format!("--data={path} --fast") }),
+        serde_json::json!({ "mix": { path.clone(): 1.0 } }),
+        serde_json::json!({ "cmd": ["train", format!("in:{path}")] }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let job = format!("20270101-000000-00000010{k}");
+        w.job_dir(&job, Some("research/dev"), Some(args.clone()));
+        assert!(!w.clean(&job), "{args}");
+        assert!(w.boundary().launch_restricted(&args).unwrap(), "{args}");
+    }
+    for open in [
+        serde_json::json!({ "url": "https://host/a/b" }),
+        serde_json::json!({ "ratio": "km/h", "note": "a / b" }),
+    ] {
+        assert!(!w.boundary().launch_restricted(&open).unwrap(), "{open}");
+    }
+    let mut reads = Vec::new();
+    crate::lineage_db::bridge::reads_in_args(
+        &serde_json::json!({ "resume": "run://20260101-000000-000000001", "x": "a=/srv/d.edf." }),
+        &mut reads,
+    );
+    assert!(reads.contains(&RunRead::new(ReadKind::Run, "20260101-000000-000000001")));
+    assert!(reads.contains(&RunRead::new(ReadKind::Path, "/srv/d.edf")));
+}
+
+/// D6 without the bridge tables: a run read a pin, the registry is missing,
+/// and the index was never opened for writing since the upgrade. Judging the
+/// pin refuses the view.
+#[test]
+fn a_pin_read_with_no_registry_refuses_without_the_bridge_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = Stores::under(dir.path());
+    let job = "20260101-000000-000000041";
+    std::fs::create_dir_all(stores.jobs.join(job)).unwrap();
+    std::fs::write(stores.jobs.join(job).join("tenant"), "default").unwrap();
+    std::fs::write(
+        stores.jobs.join(job).join("recipe.json"),
+        serde_json::json!({
+            "resolved_handles": { "datasets": [{ "manifest_sha256": h('1') }] },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    {
+        // An index as an older binary wrote it: no bridge tables.
+        let conn = rusqlite::Connection::open(&stores.lineage).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE runs (job_id TEXT PRIMARY KEY, recipe TEXT NOT NULL,
+                config_fingerprint TEXT, git_sha TEXT, started_unix INTEGER, ended_unix INTEGER,
+                outcome TEXT, host TEXT, gpu_name TEXT, ram_gib INTEGER, vram_mib INTEGER,
+                tenant TEXT NOT NULL DEFAULT '', experiment TEXT, args_json TEXT);
+             CREATE TABLE artifacts (job_id TEXT NOT NULL, stage_idx INTEGER NOT NULL,
+                stage_name TEXT NOT NULL, content_hash TEXT NOT NULL, kind TEXT NOT NULL,
+                schema_ver INTEGER NOT NULL, sidecar_path TEXT, produced_unix INTEGER,
+                reused INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (job_id, stage_idx));
+             CREATE TABLE lineage_edges (job_id TEXT NOT NULL, to_idx INTEGER NOT NULL,
+                input_hash TEXT NOT NULL, output_hash TEXT NOT NULL,
+                PRIMARY KEY (job_id, to_idx, input_hash));",
+        )
+        .unwrap();
+    }
+    let Ok(Some(db)) = LineageDb::open_read_only_at(&stores.lineage) else {
+        // An index this old is refused outright: refused either way.
+        return;
+    };
+    let b = ExportBoundary::open(&db, &stores).unwrap();
+    let error = b
+        .allows(Subject::Job(job))
+        .expect_err("the pin cannot be judged");
+    assert_eq!(error.to_string(), EXPORT_REFUSED);
+}
+
+/// An artifact this host holds only as cache hits is still traced.
+#[test]
+fn an_artifact_held_only_as_cache_hits_is_traced() {
+    let w = World::new();
+    w.run("job-hit", "research/dev");
+    w.art("job-hit", 0, &h('a'));
+    w.db.mark_artifact_reused("job-hit", 0, true).unwrap();
+    match w.boundary().trace(&h('a')).unwrap() {
+        Found::Shown(view) => assert_eq!(view.chain[0].artifact.content_hash, h('a')),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The redaction replaces a withheld identifier inside a longer string, keys
+/// included, in place: the rest of the document, its key order and its
+/// other strings are what the view wrote.
+#[test]
+fn redaction_replaces_identifiers_inside_strings_and_keeps_the_document() {
+    let w = open_world();
+    let job = "20260101-000000-000000777";
+    w.run(job, "clinical/prod");
+    let ward = w.record("ward", &h('9'), Some(r#"{"clinical":true}"#));
+    let path = ward.source_path.display().to_string();
+    let b = w.boundary();
+    let json = serde_json::json!({
+        "zeta": format!("after:{job}"),
+        "alpha": format!("waits for job {job} (running)"),
+        "args": { "extra": format!("--data={path}"), "keep": "train" },
+        "mix": { path.clone(): 1.0, "open": 2.0 },
+        "hold": "behind 3 higher-priority node(s)",
+        "model": format!("sha256:{}", h('a')),
+    })
+    .to_string();
+    // A compact document, written in this key order (not sorted).
+    let ordered = json.replacen("{\"alpha\"", "{\"zz\":1,\"alpha\"", 1);
+    let out = b.redact_json_text(&ordered).unwrap();
+    assert!(!out.contains(job), "{out}");
+    assert!(!out.contains(&path), "{out}");
+    assert!(out.contains("\"after:[withheld]\""), "{out}");
+    assert!(out.contains("waits for job [withheld] (running)"), "{out}");
+    assert!(out.contains("--data=[withheld]"), "{out}");
+    assert!(out.contains("\"open\":2.0"), "{out}");
+    assert!(out.contains("\"keep\":\"train\""), "{out}");
+    assert!(out.contains("behind higher-priority work"), "{out}");
+    assert!(out.contains(&h('a')), "an open hash stays: {out}");
+    assert!(
+        out.starts_with("{\"zz\":1,\"alpha\""),
+        "key order kept: {out}"
+    );
+    // A pretty document stays pretty; an untouched one is returned as is.
+    let pretty = serde_json::to_string_pretty(&serde_json::json!({ "j": job })).unwrap();
+    assert!(
+        b.redact_json_text(&pretty)
+            .unwrap()
+            .contains("\n  \"j\": \"[withheld]\"")
+    );
+    let untouched = "{\"b\":1,\"a\":\"fine\"}";
+    assert_eq!(b.redact_json_text(untouched).unwrap(), untouched);
+    // A JSON pointer spells the path with `~1`.
+    let pointer = format!("$/mix/{}", path.replace('/', "~1"));
+    assert_eq!(b.scrub(&pointer).unwrap(), WITHHELD);
+}
+
+/// A rendered view prints a 12-character prefix of a hash no other part of
+/// the request judged: the scrub finds the hash it begins in the stores.
+#[test]
+fn scrub_replaces_the_prefix_of_a_hash_no_view_judged() {
+    let w = open_world();
+    w.run("job-clin", "clinical/prod");
+    w.art("job-clin", 0, &h('c'));
+    let b = w.boundary();
+    let text = format!("champion {} and {}", &h('c')[..12], &h('a')[..12]);
+    let scrubbed = b.scrub(&text).unwrap();
+    assert_eq!(
+        scrubbed,
+        format!("champion {WITHHELD} and {}", &h('a')[..12])
+    );
+}
+
+/// The launch custody: a restricted tenant, a marker, or a read of
+/// restricted data makes a launch Restricted.
+#[test]
+fn launch_class_follows_tenant_markers_and_reads() {
+    use blut_types::trust::DataClass;
+    let w = World::new();
+    let ward = w.record("ward", &h('5'), Some(r#"{"clinical":true}"#));
+    let b = w.boundary();
+    let open = crate::tenant::Tenant::parse("research/dev").unwrap();
+    let clinical = crate::tenant::Tenant::parse("clinical/prod").unwrap();
+    let args = serde_json::json!({ "lr": 1 });
+    assert_eq!(
+        b.launch_class(&open, &args, None).unwrap(),
+        DataClass::Internal
+    );
+    assert_eq!(
+        b.launch_class(&clinical, &args, None).unwrap(),
+        DataClass::Restricted
+    );
+    let reads = serde_json::json!({ "data": format!("x={}", ward.source_path.display()) });
+    assert_eq!(
+        b.launch_class(&open, &args, Some(&reads)).unwrap(),
+        DataClass::Restricted
+    );
+}

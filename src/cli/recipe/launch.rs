@@ -31,6 +31,9 @@ pub(in crate::cli) struct PreparedRecipeLaunch {
     cloud: Option<super::cloud::CloudRun>,
     /// General-runner launch options, recorded in `launch.json`.
     launch: super::launch_options::LaunchOptions,
+    /// What the export boundary judged the launch to read
+    /// ([`crate::export::launch_custody`]), recorded in the job directory.
+    custody: blut_types::trust::DataClass,
 }
 
 impl PreparedRecipeLaunch {
@@ -69,6 +72,7 @@ impl PreparedRecipeLaunch {
             #[cfg(feature = "cloud")]
             cloud,
             launch,
+            custody,
         } = self;
 
         // The cloud queue is reached before anything is written for the job,
@@ -144,8 +148,15 @@ impl PreparedRecipeLaunch {
             run_facts: launch.run_facts.as_ref(),
             handles: None,
         };
-        let persisted =
-            persist_launch_records(&job_id, &job_dir, &tenant, &experiment, marker, run);
+        let persisted = persist_launch_records(
+            &job_id,
+            &job_dir,
+            &tenant,
+            custody,
+            &experiment,
+            marker,
+            run,
+        );
         // Not held across the awaits below: this future is moved through
         // several frames of every launch.
         drop(run_experiment);
@@ -531,7 +542,17 @@ pub(in crate::cli) fn prepare_compiled_plan_launch(
         }
         ctx.cache = std::sync::Arc::new(cache_handle);
     }
-    if let Some(remote) = remote_cache_from_env(reg, &tenant)? {
+    // The launch custody: what the export boundary judges the launch to
+    // read. A Restricted launch keeps its stage outputs on this host: no
+    // remote stage-cache tier, which would write them through off the box.
+    let custody = crate::export::launch_custody(
+        &tenant,
+        &plan_args,
+        marker.as_ref().and_then(|m| m.source_args.as_ref()),
+    );
+    if let Some(remote) =
+        remote_cache_for_launch(reg, &tenant, custody, std::env::var_os(REMOTE_CACHE_ENV))?
+    {
         let cache_handle = (*ctx.cache).clone().with_remote_tier(remote);
         ctx.cache = std::sync::Arc::new(cache_handle);
     }
@@ -563,6 +584,7 @@ pub(in crate::cli) fn prepare_compiled_plan_launch(
         #[cfg(feature = "cloud")]
         cloud,
         launch,
+        custody,
     })
 }
 

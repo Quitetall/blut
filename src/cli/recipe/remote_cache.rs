@@ -11,18 +11,41 @@ use super::*;
 /// earlier results back from it.
 pub(in crate::cli) const REMOTE_CACHE_ENV: &str = "BLUT_REMOTE_CACHE";
 
-/// Open the remote cache tier named by [`REMOTE_CACHE_ENV`], if set.
+/// The remote tier a launch of `custody` attaches, from the value of
+/// [`REMOTE_CACHE_ENV`]: none for a Restricted launch, whose stage outputs
+/// stay on this host (the tier would write them through off the box;
+/// docs/EXPORT_BOUNDARY.md, launch custody), and nothing is probed.
+pub(super) fn remote_cache_for_launch(
+    reg: &crate::framework::Catalog,
+    tenant: &crate::tenant::Tenant,
+    custody: blut_types::trust::DataClass,
+    raw: Option<std::ffi::OsString>,
+) -> Result<Option<std::sync::Arc<dyn crate::framework::store_backend::RemoteTier>>> {
+    if custody == blut_types::trust::DataClass::Restricted {
+        if raw.as_ref().is_some_and(|value| !value.is_empty()) {
+            eprintln!(
+                "remote cache not attached: this launch's custody is restricted, so its stage \
+                 outputs stay on this host"
+            );
+        }
+        return Ok(None);
+    }
+    remote_cache_from(reg, tenant, raw)
+}
+
+/// Open the remote cache tier named by `raw`, the value of [`REMOTE_CACHE_ENV`], if set.
 ///
 /// Credentials for an `s3://` URL come from the `AWS_*` environment only, never
 /// from the value itself. The store is probed once here so a wrong endpoint or
 /// rejected credentials fail the launch before any stage runs: writes to the
 /// remote tier are best-effort later on, and a run that silently kept its
 /// outputs local would look like a success to whoever reads the store.
-pub(super) fn remote_cache_from_env(
+fn remote_cache_from(
     reg: &crate::framework::Catalog,
     tenant: &crate::tenant::Tenant,
+    raw: Option<std::ffi::OsString>,
 ) -> Result<Option<std::sync::Arc<dyn crate::framework::store_backend::RemoteTier>>> {
-    let Some(raw) = std::env::var_os(REMOTE_CACHE_ENV) else {
+    let Some(raw) = raw else {
         return Ok(None);
     };
     let raw = raw
@@ -101,5 +124,27 @@ pub(super) fn redact_store_location(raw: &str) -> String {
             format!("{scheme}://{host}/…")
         }
         None => raw.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod custody_tests {
+    use blut_types::trust::DataClass;
+
+    /// A Restricted launch attaches no remote tier, though one is named; an
+    /// Internal launch attaches it.
+    #[test]
+    fn a_restricted_launch_attaches_no_remote_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = crate::framework::Catalog::new();
+        let tenant = crate::tenant::Tenant::parse("research/dev").unwrap();
+        let raw = Some(dir.path().as_os_str().to_os_string());
+        let restricted =
+            super::remote_cache_for_launch(&reg, &tenant, DataClass::Restricted, raw.clone())
+                .unwrap();
+        assert!(restricted.is_none());
+        let internal =
+            super::remote_cache_for_launch(&reg, &tenant, DataClass::Internal, raw).unwrap();
+        assert!(internal.is_some());
     }
 }

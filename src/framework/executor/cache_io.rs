@@ -309,7 +309,8 @@ pub(super) async fn serve_cache_hit(
         )
         .with_logical_hash(logical)
         .with_extra("persisted", serde_json::Value::Bool(true))
-        .with_stage(stage_name.clone());
+        .with_stage(stage_name.clone())
+        .with_files(hit.files.clone());
         if let Err(e) = metadata.write_to(&stage_dir.join("output.metadata.json")) {
             tracing::warn!("cache-hit sidecar {}: {e}", stage_dir.display());
         }

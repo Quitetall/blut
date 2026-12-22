@@ -42,6 +42,14 @@ pub(super) struct RegistrySnapshot {
     pub(super) records: Vec<RegistryRecord>,
     by_sha: HashMap<String, Vec<usize>>,
     pins: HashMap<String, Vec<Pin>>,
+    /// Each record by its id.
+    by_id: HashMap<String, usize>,
+    /// Each record by every string that names it: its name, the name before
+    /// `@`, its id, its paths as written and canonical, its declared source
+    /// ids.
+    by_string: HashMap<String, Vec<usize>>,
+    /// Each record by its path, lexical and canonical.
+    by_path: HashMap<PathBuf, Vec<usize>>,
 }
 
 impl RegistrySnapshot {
@@ -98,6 +106,34 @@ impl RegistrySnapshot {
                     .entry(record.sha256.to_ascii_lowercase())
                     .or_default()
                     .push(index);
+                snap.by_id.entry(record.id.clone()).or_insert(index);
+                let mut names = vec![
+                    record.name.clone(),
+                    record.id.clone(),
+                    record.source_path.display().to_string(),
+                    path.display().to_string(),
+                ];
+                if let Some((base, _)) = record.name.split_once('@') {
+                    names.push(base.to_string());
+                }
+                if let Ok(Some(sources)) =
+                    crate::dataset_sources::from_metadata(record.metadata.as_deref())
+                {
+                    names.extend(sources.into_iter().map(|s| s.id));
+                }
+                names.retain(|n| !n.is_empty());
+                names.sort();
+                names.dedup();
+                for name in names {
+                    snap.by_string.entry(name).or_default().push(index);
+                }
+                let lexical = super::judge::lexical(&record.source_path);
+                for at in [lexical, path.clone()] {
+                    let slot = snap.by_path.entry(at).or_default();
+                    if !slot.contains(&index) {
+                        slot.push(index);
+                    }
+                }
                 snap.records.push(RegistryRecord {
                     record,
                     restricted,
@@ -128,6 +164,37 @@ impl RegistrySnapshot {
             }
         }
         Ok(snap)
+    }
+
+    /// The index of `record` in the snapshot: the record with its id and
+    /// name.
+    pub(super) fn index_of(&self, record: &DatasetRecord) -> Option<usize> {
+        self.by_id
+            .get(&record.id)
+            .copied()
+            .filter(|&i| self.records[i].record.name == record.name)
+    }
+
+    /// The records a whole string names (a name, an id, a path, a declared
+    /// source id).
+    pub(super) fn records_named(&self, text: &str) -> &[usize] {
+        self.by_string.get(text).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The records whose path is exactly `path`.
+    pub(super) fn records_at(&self, path: &Path) -> &[usize] {
+        self.by_path.get(path).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The SHA-256s of the records that start with the lowercase hex
+    /// `prefix`.
+    pub(super) fn shas_with_prefix(&self, prefix: &str) -> Vec<String> {
+        self.by_sha
+            .keys()
+            .chain(self.pins.keys())
+            .filter(|sha| sha.starts_with(prefix))
+            .cloned()
+            .collect()
     }
 
     /// The records holding the bytes `sha256` (any case).
@@ -216,19 +283,29 @@ impl ModelSnapshot {
         for row in rows {
             let (hash, tenant) = row.map_err(|e| TrainError::other(format!("models row: {e}")))?;
             snap.tenants
-                .entry(hash.to_ascii_lowercase())
+                .entry(super::judge::normal_hash(&hash))
                 .or_default()
                 .push(tenant);
         }
         Ok(snap)
     }
 
-    /// The tenants `hash` is registered under (any case).
+    /// The tenants `hash` is registered under (any case, with or without
+    /// `sha256:`).
     pub(super) fn tenants_of(&self, hash: &str) -> &[String] {
         self.tenants
-            .get(&hash.to_ascii_lowercase())
+            .get(&super::judge::normal_hash(hash))
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// The registered hashes that start with the lowercase hex `prefix`.
+    pub(super) fn hashes_with_prefix(&self, prefix: &str) -> Vec<String> {
+        self.tenants
+            .keys()
+            .filter(|hash| hash.starts_with(prefix))
+            .cloned()
+            .collect()
     }
 }
 

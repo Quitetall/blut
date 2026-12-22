@@ -342,6 +342,63 @@ pub const WEB_ROUTES: &[(&str, Class)] = &[
     ("/api/comfy/{*rest}", NoTenantData("the GUI is off")),
 ];
 
+/// Every route of a sidecar other than the web sidecar (`crates/<crate>/src`),
+/// by its crate directory and path.
+pub const SIDECAR_ROUTES: &[(&str, &str, Class)] = &[
+    (
+        "crates/blut-metrics",
+        "/metrics",
+        Custody(
+            "OpenMetrics of the status files the operator names; a job whose tenant or custody \
+             marker is restricted, and a restricted line, are not scraped",
+        ),
+    ),
+    ("crates/blut-metrics", "/healthz", NoTenantData("liveness")),
+];
+
+/// Every program the engine and the sidecars run by a literal name
+/// (`Command::new("…")`). A program classified `Custody` sends work or
+/// identifiers off the box, and each call of it is an [`EGRESS`] entry.
+pub const PROGRAMS: &[(&str, Class)] = &[
+    (
+        "sbatch",
+        Custody("slurm submits the job to a cluster; launch custody over its reads is owed"),
+    ),
+    (
+        "kubectl",
+        Custody("k8s applies the job to a cluster; launch custody over its reads is owed"),
+    ),
+    (
+        "ray",
+        Custody("ray submits the job to a cluster; launch custody over its reads is owed"),
+    ),
+    (
+        "squeue",
+        Custody("slurm control: names a job already dispatched to the cluster"),
+    ),
+    (
+        "scancel",
+        Custody("slurm control: names a job already dispatched to the cluster"),
+    ),
+    (
+        "scontrol",
+        Custody("slurm control: names a job already dispatched to the cluster"),
+    ),
+    (
+        "sacct",
+        Custody("slurm control: names a job already dispatched to the cluster"),
+    ),
+    ("systemctl", Local("this host's service manager")),
+    ("systemd-run", Local("this host's service manager")),
+    ("systemd-analyze", Local("this host's service manager")),
+    ("sh", Local("a local shell for a process-group kill")),
+    ("git", Local("the local repository")),
+    ("chmod", Local("a local file mode")),
+    ("nvidia-smi", Local("this host's GPUs")),
+    ("rocm-smi", Local("this host's GPUs")),
+    ("df", Local("this host's disks")),
+];
+
 /// Every off-box primitive, by the file that calls it and the call, and
 /// what gates it. Held to the source by a scan for the primitives: a new
 /// call site fails until it is listed. Launch custody (one `RunCustody`
@@ -373,12 +430,17 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
     (
         "src/framework/cache.rs",
         ".put_if_absent(",
-        Custody("remote stage-cache write-through, attached for any tenant; custody is owed"),
+        Custody(
+            "remote stage-cache write-through: a recipe launch attaches it only when its launch \
+             custody (export::launch_custody) is not Restricted",
+        ),
     ),
     (
         "src/framework/store_backend.rs",
         ".put_if_absent(",
-        Custody("the object store the remote stage cache writes through; custody is owed"),
+        Custody(
+            "the object store the remote stage cache writes through, attached by launch custody",
+        ),
     ),
     (
         "src/p2p/peer_exec.rs",
@@ -389,5 +451,97 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         "src/p2p/peer_exec.rs",
         "send_task(",
         Custody("p2p dispatch refuses Remote{Restricted} stages; custody over reads is owed"),
+    ),
+    (
+        "src/cli/recipe/launch.rs",
+        "with_remote_tier(",
+        Custody("attached only when the launch custody (export::launch_custody) allows it"),
+    ),
+    (
+        "src/framework/store_backend.rs",
+        "with_remote_tier(",
+        NoTenantData("the store conformance probe writes its own synthetic bytes"),
+    ),
+    (
+        "src/p2p/transport/client.rs",
+        "Endpoint::client",
+        Custody("the p2p QUIC client; dispatch refuses Remote{Restricted} stages"),
+    ),
+    (
+        "src/config/k8s.rs",
+        "Command::new(\"kubectl\")",
+        Custody("k8s refuses a restricted tenant; launch custody over its reads is owed"),
+    ),
+    (
+        "src/config/launcher/slurm.rs",
+        "Command::new(\"sbatch\")",
+        Custody("slurm refuses a restricted tenant; launch custody over its reads is owed"),
+    ),
+    (
+        "src/config/launcher/slurm.rs",
+        "Command::new(\"squeue\")",
+        Custody("slurm control of a job already dispatched"),
+    ),
+    (
+        "src/config/launcher/slurm.rs",
+        "Command::new(\"scancel\")",
+        Custody("slurm control of a job already dispatched"),
+    ),
+    (
+        "src/config/launcher/slurm.rs",
+        "Command::new(\"scontrol\")",
+        Custody("slurm control of a job already dispatched"),
+    ),
+    (
+        "src/config/launcher/slurm.rs",
+        "Command::new(\"sacct\")",
+        Custody("slurm control of a job already dispatched"),
+    ),
+    (
+        "src/config/launcher/ray.rs",
+        "Command::new(\"ray\")",
+        Custody("ray refuses a restricted tenant; launch custody over its reads is owed"),
+    ),
+    (
+        "crates/blut-notify/src/lib.rs",
+        "deliver(",
+        Custody("notify sinks: the custody of the envelope (tenant, line class, custody marker)"),
+    ),
+    (
+        "crates/blut-notify/src/main.rs",
+        "deliver(",
+        Custody("`blut-notify test`: a fixed test envelope of the default tenant"),
+    ),
+    (
+        "crates/blut-notify/src/tailer.rs",
+        "deliver(",
+        Custody(
+            "status lines by the job's tenant and custody marker and each line's class; \
+             experiment-ledger lines by their tenant (a withheld champion hash in a line of \
+             an open experiment is owed)",
+        ),
+    ),
+    (
+        "crates/blut-notify/src/sinks.rs",
+        "reqwest::",
+        Custody("the Slack and ntfy posts, reached only through `deliver`"),
+    ),
+    (
+        "crates/blut-track/src/tail.rs",
+        "deliver(",
+        Custody("MLflow mirror: the run's tenant and its job's custody marker"),
+    ),
+    (
+        "crates/blut-track/src/sinks/mlflow.rs",
+        "reqwest::",
+        Custody("the MLflow REST client, reached only through `deliver`"),
+    ),
+    (
+        "crates/blut-gha/src/github.rs",
+        "reqwest::",
+        Custody(
+            "the GitHub Actions runner: workflow code runs as this user (residual risk, needs OS \
+             isolation)",
+        ),
     ),
 ];

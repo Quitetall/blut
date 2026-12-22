@@ -137,6 +137,21 @@ pub fn snapshot_with(opts: SnapshotOptions) -> Result<QueueSnapshot> {
     Ok(snap)
 }
 
+/// The waiting tickets of this host's queue, by job and node, in the order a
+/// node's `queue_position` counts them (the first is 1). An export ranks
+/// the ones it shows among themselves, so no position counts a job it
+/// withholds (docs/EXPORT_BOUNDARY.md, D7).
+pub fn waiting_order() -> Result<Vec<(String, u32)>> {
+    let entries = crate::broker::ledger::queue_entries()?;
+    let mut seen = std::collections::BTreeSet::new();
+    Ok(entries
+        .iter()
+        .filter(|e| e.state == QueueEntryState::Waiting)
+        .map(|e| (e.job_id.clone(), e.node_idx))
+        .filter(|key| seen.insert(key.clone()))
+        .collect())
+}
+
 /// The duration history as it is. Nothing is created: without a history there
 /// are no samples.
 fn recorded_history() -> Result<Vec<DurationSample>> {

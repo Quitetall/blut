@@ -432,8 +432,7 @@ impl LineageDb {
         if has_mixed_case_hashes(&conn)? {
             return Err(TrainError::other(format!(
                 "lineage.db at {} holds hashes written before ingest lowercased them; \
-                 open it once for writing to migrate it (`blut lineage trace`, `graph` \
-                 or `card` with any hash does)",
+                 `blut lineage reindex` migrates it",
                 path.display()
             )));
         }

@@ -19,6 +19,11 @@ src/broker/probe.rs            # ADR 0046 — admission-gate resource probe (by 
 src/containment/rlimit.rs      # ADR 0046 — rlimit rung applies caps via pre_exec (by design)
 src/containment/cgroup2.rs     # ADR 0046 — cgroup2-direct rung joins cgroup via pre_exec (by design)
 
+# The export boundary's surface registry NAMES the programs and HTTP clients
+# that send data off the box, so a test can hold every call site to a
+# classification (docs/EXPORT_BOUNDARY.md, ADR 0061). It calls none of them.
+src/export/surfaces.rs         # ADR 0061 — the egress registry names, never calls, off-box primitives
+
 # --- PERMANENT: the consolidated GPU inventory (ADR 0087, LANDED) ---
 # broker::gpu::GpuInventory is now THE one-shot GPU probe (nvidia-smi/rocm-smi) —
 # the admission gate's GPU half, non-delegatable by design like probe.rs. The old

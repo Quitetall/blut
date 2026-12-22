@@ -751,7 +751,9 @@ fn reopening_a_legacy_db_lowercases_its_hashes_so_the_export_withholds_them() {
         .err()
         .expect("a read-only open refuses hashes in capitals");
     assert!(
-        refused.to_string().contains("open it once for writing"),
+        refused
+            .to_string()
+            .contains("`blut lineage reindex` migrates it"),
         "{refused}"
     );
 

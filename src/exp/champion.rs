@@ -1128,16 +1128,37 @@ pub fn alias_of(arm: Option<&str>, seed: Option<u64>) -> String {
 /// (`model_origins.job_id`) when the boundary allows that job and the index
 /// holds its run in the experiment's tenant.
 pub fn card(src: &Sources, tenant: Option<&str>, exp: &str, alias: &str) -> Result<ModelCard> {
+    card_with(src, tenant, exp, alias, |_, card| Ok(card))
+}
+
+/// [`card`], handed to `emit` with the export boundary that judged it, so
+/// whatever prints the card passes the boundary's backstop too (`blut exp
+/// card` prints its JSON through `emit_export` and its text through
+/// `scrub`). The card's content passed the boundary's redaction before its
+/// hash was taken: a verdict's champion the boundary withholds, and any
+/// identifier it withholds in the decisions, read `[withheld]`, so the card
+/// and its hash are the same whatever is withheld.
+pub fn card_with<T>(
+    src: &Sources,
+    tenant: Option<&str>,
+    exp: &str,
+    alias: &str,
+    emit: impl FnOnce(&crate::export::ExportBoundary<'_>, ModelCard) -> Result<T>,
+) -> Result<T> {
     let read = read_ledger(src)?;
-    let lineage = match crate::lineage_db::LineageDb::open_read_only_at(&src.lineage_db)? {
-        Some(db) => db,
-        None => crate::lineage_db::LineageDb::empty()?,
-    };
-    let mut stores = crate::export::Stores::from_env()?;
+    // A store the export cannot read refuses it with the one fixed text: a
+    // path or a store's own error in it is a leak.
+    let refused = |_| anyhow::anyhow!("{}", crate::export::EXPORT_REFUSED);
+    let lineage =
+        match crate::lineage_db::LineageDb::open_read_only_at(&src.lineage_db).map_err(refused)? {
+            Some(db) => db,
+            None => crate::lineage_db::LineageDb::empty().map_err(refused)?,
+        };
+    let mut stores = crate::export::Stores::from_env().map_err(refused)?;
     stores.lineage = src.lineage_db.clone();
     stores.models = src.registry_db.clone();
     stores.jobs = src.jobs_dir.clone();
-    let boundary = crate::export::ExportBoundary::open(&lineage, &stores)?;
+    let boundary = crate::export::ExportBoundary::open(&lineage, &stores).map_err(refused)?;
     let declared = find_exported(&boundary, &read, tenant, exp)?;
     let f = Folded::of(&read, declared);
     let (t, model) = (declared.tenant.as_str(), declared.model.as_str());
@@ -1175,13 +1196,14 @@ pub fn card(src: &Sources, tenant: Option<&str>, exp: &str, alias: &str) -> Resu
     if let (Some(arm), Some(seed)) = (arm, seed) {
         content = content.with_experiment(Some(card_experiment(&f, &hash, &arm, seed)));
     }
+    let content = boundary.redact_typed(&content)?;
     let mut card = ModelCard::new(content);
     card.pointers = mr::list_pointers(&registry, Some(t), Some(model))?
         .into_iter()
         .filter(|p| p.model_hash == hash)
         .map(|p| format!("model://{model}@{}", p.alias))
         .collect();
-    Ok(card)
+    emit(&boundary, card)
 }
 
 /// The declaration of `exp` an export may show: [`find`] among the

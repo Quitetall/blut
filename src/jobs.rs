@@ -150,6 +150,20 @@ pub fn write_tenant(job_id: &str, tenant: &Tenant) -> Result<()> {
     std::fs::rename(&tmp, &path).map_err(|source| TrainError::Io { path, source })
 }
 
+/// Persist the job's launch custody (`blut_types::trust::CUSTODY_MARKER`):
+/// what the export boundary judged its launch to read
+/// ([`crate::export::launch_custody`]). The sidecars that relay a job off
+/// the box (notify, track, metrics) obey it as well as the tenant.
+pub fn write_custody(job_id: &str, custody: blut_types::trust::DataClass) -> Result<()> {
+    let path = paths::job_dir(job_id)?.join(blut_types::trust::CUSTODY_MARKER);
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, custody.marker()).map_err(|source| TrainError::Io {
+        path: tmp.clone(),
+        source,
+    })?;
+    std::fs::rename(&tmp, &path).map_err(|source| TrainError::Io { path, source })
+}
+
 /// Read a job's owning tenant. Jobs created before ADR 0096 have no marker and
 /// belong to the flat `default` namespace. A present but invalid marker is
 /// refused fail-closed; it is never silently coerced to default.

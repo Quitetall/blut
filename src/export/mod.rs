@@ -180,9 +180,12 @@ struct Memo {
     /// Whether the registry withholds a record no artifact with a known file
     /// list accounts for (D2), computed on first use.
     unattributed: Option<bool>,
-    /// The names and paths of the withheld registry records, for
-    /// [`ExportBoundary::redact`], computed on first use.
-    record_strings: Option<std::rc::Rc<Vec<String>>>,
+    /// Whether each registry record of the snapshot may be named.
+    records: HashMap<usize, bool>,
+    /// Whether running text may show each absolute path judged.
+    paths: HashMap<String, bool>,
+    /// Whether running text may show each hex prefix judged.
+    prefixes: HashMap<String, bool>,
 }
 
 /// The export boundary over one lineage index: see the module docs.
@@ -292,11 +295,57 @@ impl<'db> ExportBoundary<'db> {
         Ok(false)
     }
 
+    /// The custody of a launch in `tenant` with `args` (and, for a recipe,
+    /// the arguments it was given, `source_args`): Restricted when the tenant
+    /// is restricted or the arguments carry a restriction marker or read
+    /// restricted data ([`launch_restricted`](Self::launch_restricted)).
+    pub fn launch_class(
+        &self,
+        tenant: &crate::tenant::Tenant,
+        args: &serde_json::Value,
+        source_args: Option<&serde_json::Value>,
+    ) -> Result<blut_types::trust::DataClass> {
+        let mut restricted = tenant.is_restricted() || self.launch_restricted(args)?;
+        if let Some(source) = source_args {
+            restricted |= self.launch_restricted(source)?;
+        }
+        Ok(if restricted {
+            blut_types::trust::DataClass::Restricted
+        } else {
+            blut_types::trust::DataClass::Internal
+        })
+    }
+
     /// Every reason the boundary withholds `id` (a hash or a job id), for
     /// local diagnosis. Never an export.
     pub fn why(&self, id: &str) -> Result<Vec<String>> {
         self.reasons(id)
     }
+}
+
+/// The custody of a launch on this host (docs/EXPORT_BOUNDARY.md §2.8):
+/// [`ExportBoundary::launch_class`] over this host's stores, read-only.
+/// Restricted when the stores cannot be read or judged (fail closed). The
+/// launch writes it to its job directory's custody marker
+/// (`blut_types::trust::CUSTODY_MARKER`), which the sidecars obey, and a
+/// Restricted launch attaches no remote stage-cache tier.
+pub fn launch_custody(
+    tenant: &crate::tenant::Tenant,
+    args: &serde_json::Value,
+    source_args: Option<&serde_json::Value>,
+) -> blut_types::trust::DataClass {
+    let judged = || -> Result<blut_types::trust::DataClass> {
+        if tenant.is_restricted() || args_marked(args) || source_args.is_some_and(args_marked) {
+            return Ok(blut_types::trust::DataClass::Restricted);
+        }
+        let stores = Stores::from_env()?;
+        let lineage = match stores.open_lineage()? {
+            Some(db) => db,
+            None => LineageDb::empty()?,
+        };
+        ExportBoundary::open(&lineage, &stores)?.launch_class(tenant, args, source_args)
+    };
+    judged().unwrap_or(blut_types::trust::DataClass::Restricted)
 }
 
 /// Whether a bare tenant label may leave the box: the rule of

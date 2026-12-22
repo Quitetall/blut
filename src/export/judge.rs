@@ -76,8 +76,19 @@ pub fn args_marked(args: &serde_json::Value) -> bool {
     false
 }
 
+/// `hash` as the boundary keys it: trimmed, without a `sha256:` prefix
+/// (experiment and model records spell content ids so), lowercase.
+pub(crate) fn normal_hash(hash: &str) -> String {
+    let hash = hash.trim();
+    let bare = match hash.get(..7) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("sha256:") => &hash[7..],
+        _ => hash,
+    };
+    bare.to_ascii_lowercase()
+}
+
 /// `path` with `.` and `..` folded away, lexically.
-fn lexical(path: &Path) -> PathBuf {
+pub(super) fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -103,7 +114,7 @@ impl ExportBoundary<'_> {
     /// The judgement of `hash`, memoized. A hash met again while it is still
     /// being judged is a cycle, which withholds.
     pub(crate) fn hash_verdict(&self, hash: &str) -> Result<HashVerdict> {
-        let hash = hash.trim().to_ascii_lowercase();
+        let hash = normal_hash(hash);
         if let Some(verdict) = self.memo.borrow().hashes.get(&hash) {
             return Ok(*verdict);
         }
@@ -411,12 +422,30 @@ impl ExportBoundary<'_> {
             }
         }
         // J4: its reads are known: scanned at ingest, or scanned now.
-        let reads = match (scan, &dir) {
-            (Some(scan), _) if scan.scanned => self.lineage.run_reads(job).map_err(refused)?,
-            (_, Some(dir)) => match crate::lineage_db::bridge::scan_job_reads(dir) {
+        let reads = match (scan, &dir, &run) {
+            (Some(scan), _, _) if scan.scanned => self.lineage.run_reads(job).map_err(refused)?,
+            (_, Some(dir), _) => match crate::lineage_db::bridge::scan_job_reads(dir) {
                 Some(reads) => reads,
                 None => return Ok(false),
             },
+            // A run indexed before reads were recorded, whose directory is
+            // gone (D5's cutover): judged by what the index recorded of it,
+            // its arguments. A registry handle in them resolved to bytes
+            // only `recipe.json` named, which is gone: not clean.
+            (_, None, Some(run)) if minted_before_cutover(job) => {
+                let mut reads = Vec::new();
+                if let Some(raw) = run.args_json.as_deref() {
+                    let args: serde_json::Value = match serde_json::from_str(raw) {
+                        Ok(args) => args,
+                        Err(_) => return Ok(false),
+                    };
+                    if crate::lineage_db::bridge::names_registry_handle(&args) {
+                        return Ok(false);
+                    }
+                    crate::lineage_db::bridge::reads_in_args(&args, &mut reads);
+                }
+                reads
+            }
             _ => return Ok(false),
         };
         // J5: none of them is restricted data.
@@ -438,7 +467,13 @@ impl ExportBoundary<'_> {
     /// launch, which has no run yet).
     pub(super) fn read_restricted(&self, read: &RunRead, reader: Option<&str>) -> Result<bool> {
         Ok(match read.kind {
-            // D3: a pin alone does not taint; the bytes' metadata does.
+            // D3: a pin alone does not taint; the bytes' metadata does. With
+            // no registry nothing can judge them (D6): the view is refused.
+            ReadKind::Pin if !self.registry.present => {
+                return Err(refused(
+                    "a run read a pinned dataset, and the registry is missing",
+                ));
+            }
             ReadKind::Pin => self.registry.metadata_restricted(&read.value),
             ReadKind::Model | ReadKind::Hex => self.read_content_restricted(&read.value, reader)?,
             ReadKind::Run => reader != Some(read.value.as_str()) && !self.job_clean(&read.value)?,
@@ -476,8 +511,16 @@ impl ExportBoundary<'_> {
     }
 
     /// The content ids whose files or artifact directory hold `record`'s
-    /// bytes or path.
+    /// bytes or path (`path`: its path, canonical when it exists).
     pub(crate) fn content_ids_of(&self, record: &DatasetRecord) -> Result<Vec<String>> {
+        let path = match self.registry.index_of(record) {
+            Some(i) => self.registry.records[i].path.clone(),
+            None => canonical(&record.source_path),
+        };
+        self.content_ids_at(record, &path)
+    }
+
+    fn content_ids_at(&self, record: &DatasetRecord, path: &Path) -> Result<Vec<String>> {
         let mut out = if self.bridge {
             self.lineage
                 .content_ids_holding(&record.sha256)
@@ -485,8 +528,7 @@ impl ExportBoundary<'_> {
         } else {
             Vec::new()
         };
-        let path = canonical(&record.source_path);
-        if let Some(job) = self.owning_job(&path)
+        if let Some(job) = self.owning_job(path)
             && let Ok(rel) = path
                 .strip_prefix(self.jobs_dir.join(&job).join("stages"))
                 .or_else(|_| path.strip_prefix(self.jobs_dir_given.join(&job).join("stages")))
@@ -504,25 +546,71 @@ impl ExportBoundary<'_> {
         Ok(out)
     }
 
+    /// Whether an export may name `record` (rule of `Subject::Dataset`).
     pub(crate) fn dataset_allowed(&self, record: &DatasetRecord) -> Result<bool> {
+        match self.registry.index_of(record) {
+            Some(index) => self.record_allowed(index),
+            None => self.judge_record(record, &canonical(&record.source_path), false),
+        }
+    }
+
+    /// Whether an export may name the snapshot's record `index`, memoized.
+    pub(super) fn record_allowed(&self, index: usize) -> Result<bool> {
+        if let Some(allowed) = self.memo.borrow().records.get(&index) {
+            return Ok(*allowed);
+        }
+        let entry = &self.registry.records[index];
+        let allowed = self.judge_record(&entry.record, &entry.path, entry.restricted)?;
+        self.memo.borrow_mut().records.insert(index, allowed);
+        Ok(allowed)
+    }
+
+    fn judge_record(&self, record: &DatasetRecord, path: &Path, restricted: bool) -> Result<bool> {
         let sha = record.sha256.to_ascii_lowercase();
-        let path = canonical(&record.source_path);
-        let own = self
-            .registry
-            .records
-            .iter()
-            .find(|r| r.record.id == record.id && r.record.name == record.name);
-        let mut allowed = !crate::dataset_registry::metadata_restricted(record.metadata.as_deref())
-            && !own.is_some_and(|r| r.restricted)
+        let mut allowed = !restricted
+            && !crate::dataset_registry::metadata_restricted(record.metadata.as_deref())
             && !self.registry.metadata_restricted(&sha)
             && !self.registry.pin_restricted(&sha);
-        for cid in self.content_ids_of(record)? {
+        for cid in self.content_ids_at(record, path)? {
             allowed &= self.allows(super::Subject::Hash(&cid))?;
         }
-        if let Some(job) = self.owning_job(&path) {
+        if let Some(job) = self.owning_job(path) {
             allowed &= self.job_clean(&job)?;
         }
         Ok(allowed)
+    }
+
+    /// Whether running text may not show the absolute path `raw`: it is, or
+    /// lies inside, the path of a registry record an export withholds, or it
+    /// lies in the job directory of a run that is not clean. Memoized.
+    pub(super) fn path_withheld(&self, raw: &str) -> Result<bool> {
+        if let Some(known) = self.memo.borrow().paths.get(raw) {
+            return Ok(*known);
+        }
+        let lexical = lexical(Path::new(raw));
+        let canonical = canonical(&lexical);
+        let mut withheld = false;
+        'candidates: for candidate in [&lexical, &canonical] {
+            for ancestor in candidate.ancestors() {
+                for &index in self.registry.records_at(ancestor) {
+                    if !self.record_allowed(index)? {
+                        withheld = true;
+                        break 'candidates;
+                    }
+                }
+            }
+            if let Some(job) = self.owning_job(candidate)
+                && !self.job_clean(&job)?
+            {
+                withheld = true;
+                break;
+            }
+        }
+        self.memo
+            .borrow_mut()
+            .paths
+            .insert(raw.to_string(), withheld);
+        Ok(withheld)
     }
 
     pub(crate) fn model_allowed(&self, tenant: &str, hash: &str) -> Result<bool> {

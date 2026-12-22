@@ -316,6 +316,30 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("artifact rows collect: {e}")))
     }
 
+    /// Every hash the index names that starts with the lowercase hex
+    /// `prefix`: of artifact rows, and of edge inputs and outputs. For the
+    /// redaction of a hash prefix in running text.
+    pub(crate) fn known_hashes_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
+        // `prefix` is hex (checked by the caller), so `LIKE` sees no `%`/`_`.
+        let like = format!("{}%", prefix.to_ascii_lowercase());
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT content_hash FROM artifacts WHERE content_hash LIKE ?1
+                 UNION
+                 SELECT output_hash FROM lineage_edges WHERE output_hash LIKE ?1
+                 UNION
+                 SELECT input_hash FROM lineage_edges WHERE input_hash LIKE ?1
+                 ORDER BY 1",
+            )
+            .map_err(|e| TrainError::other(format!("known prefix prepare: {e}")))?;
+        let rows = stmt
+            .query_map(params![like], |r| r.get::<_, String>(0))
+            .map_err(|e| TrainError::other(format!("known prefix query: {e}")))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| TrainError::other(format!("known prefix collect: {e}")))
+    }
+
     /// The distinct hashes that start with the lowercase hex `prefix`: of
     /// artifact rows and of edge outputs. Sorted.
     pub(crate) fn hashes_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
@@ -338,12 +362,15 @@ impl LineageDb {
     }
 
     /// The newest time an artifact row with `content_hash` was produced, for
-    /// "the most recent" of several matches.
+    /// "the most recent" of several matches. A cache hit's row counts: an
+    /// artifact this host holds only as cache hits (from the remote tier, or
+    /// after its producer's directory was pruned and the index rebuilt) is
+    /// still traced.
     pub(crate) fn newest_produced(&self, content_hash: &str) -> Result<Option<i64>> {
         self.conn
             .prepare_cached(
                 "SELECT MAX(COALESCE(produced_unix, 0)) FROM artifacts
-                 WHERE content_hash = ?1 AND reused = 0",
+                 WHERE content_hash = ?1",
             )
             .and_then(|mut stmt| {
                 stmt.query_row(params![content_hash.to_ascii_lowercase()], |r| {
@@ -413,27 +440,144 @@ pub(crate) fn is_hex64(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The reads in a run's arguments: the job ids, absolute paths and 64-hex
-/// leaves of `args`, wherever they are nested.
+/// Whether `c` ends an absolute path inside running text.
+fn ends_path(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | ','
+                | ';'
+                | ':'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '|'
+                | '='
+        )
+}
+
+/// The byte ranges of the absolute paths inside `text`: a `/` at the start,
+/// or after a delimiter (`=`, `:`, a quote, a bracket, white space, ...),
+/// followed by a character that is neither `/` nor a delimiter, up to the
+/// next delimiter. `--data=/srv/x.edf` holds `/srv/x.edf`; `km/h`, `a / b`
+/// and the `//host` of a URL hold none. Trailing `.` and `,` are not part
+/// of a path.
+pub(crate) fn paths_in(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut prev: Option<char> = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let starts = c == '/'
+            && prev.is_none_or(ends_path)
+            && chars
+                .peek()
+                .is_some_and(|&(_, next)| next != '/' && !ends_path(next));
+        if !starts {
+            prev = Some(c);
+            continue;
+        }
+        let mut end = text.len();
+        let mut last = c;
+        while let Some(&(i, next)) = chars.peek() {
+            if ends_path(next) {
+                end = i;
+                break;
+            }
+            last = next;
+            chars.next();
+        }
+        let path = text[at..end].trim_end_matches(['.', ',']);
+        if path.len() > 1 {
+            out.push(at..at + path.len());
+        }
+        prev = Some(last);
+    }
+    out
+}
+
+/// The tokens of `text` an identifier can be: runs of ASCII letters, digits
+/// and `_`, `-`, `.`.
+pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        .filter(|t| !t.is_empty())
+}
+
+/// The reads one string of a run's arguments names: a job id, a `run://`
+/// handle, a 64-hex value (a content id or a file SHA-256), and every
+/// absolute path, the whole string or inside it (`--data=/srv/x.edf`).
+fn reads_in_text(text: &str, out: &mut Vec<RunRead>) {
+    let text = text.trim();
+    if let Some(job) = text.strip_prefix("run://")
+        && is_job_id(job)
+    {
+        out.push(RunRead::new(ReadKind::Run, job));
+    }
+    for token in tokens(text) {
+        for part in token.split(['.', '_']) {
+            if is_job_id(part) {
+                out.push(RunRead::new(ReadKind::Run, part));
+            }
+        }
+        for run in token.split(|c: char| !c.is_ascii_hexdigit()) {
+            if is_hex64(run) {
+                out.push(RunRead::new(ReadKind::Hex, run));
+            }
+        }
+    }
+    for range in paths_in(text) {
+        out.push(RunRead::new(ReadKind::Path, &text[range]));
+    }
+}
+
+/// The reads in a run's arguments: the job ids, `run://` handles, absolute
+/// paths and 64-hex values of `args`, wherever they are nested, in values
+/// and in object keys, whole or inside a longer string.
 pub(crate) fn reads_in_args(args: &serde_json::Value, out: &mut Vec<RunRead>) {
     let mut pending = vec![args];
     while let Some(value) = pending.pop() {
         match value {
-            serde_json::Value::Object(object) => pending.extend(object.values()),
-            serde_json::Value::Array(values) => pending.extend(values),
-            serde_json::Value::String(text) => {
-                let text = text.trim();
-                if is_job_id(text) {
-                    out.push(RunRead::new(ReadKind::Run, text));
-                } else if is_hex64(text) {
-                    out.push(RunRead::new(ReadKind::Hex, text));
-                } else if text.starts_with('/') {
-                    out.push(RunRead::new(ReadKind::Path, text));
+            serde_json::Value::Object(object) => {
+                for (key, value) in object {
+                    reads_in_text(key, out);
+                    pending.push(value);
                 }
             }
+            serde_json::Value::Array(values) => pending.extend(values),
+            serde_json::Value::String(text) => reads_in_text(text, out),
             _ => {}
         }
     }
+}
+
+/// Whether `args` names a registry handle (`dataset://`, `model://`) in a
+/// value or a key: what it resolved to is recorded only in the job
+/// directory's `recipe.json`.
+pub(crate) fn names_registry_handle(args: &serde_json::Value) -> bool {
+    let named = |text: &str| text.contains("dataset://") || text.contains("model://");
+    let mut pending = vec![args];
+    while let Some(value) = pending.pop() {
+        match value {
+            serde_json::Value::Object(object) => {
+                for (key, value) in object {
+                    if named(key) {
+                        return true;
+                    }
+                    pending.push(value);
+                }
+            }
+            serde_json::Value::Array(values) => pending.extend(values),
+            serde_json::Value::String(text) if named(text) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// What the run in `job_dir` read: its `recipe.json` (resolved dataset pins

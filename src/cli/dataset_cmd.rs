@@ -4,11 +4,59 @@
 
 use super::*;
 
+/// `blut dataset catalog search --cloud`: an export. Every store is read
+/// read-only (an export changes nothing; a missing registry or index stays
+/// missing), the boundary decides which entries exist at all and which
+/// producer and consumers each shows, and a `tag:` query matches the tags
+/// of entries it shows only.
+fn run_catalog_search_cloud(query: &str, json: bool) -> Result<()> {
+    use crate::catalog;
+    let refused = || anyhow!("{}", crate::export::EXPORT_REFUSED);
+    let q = catalog::CatalogQuery::parse(query).map_err(|e| anyhow!("{e}"))?;
+    let (lineage, stores) = super::lineage::export_stores()?;
+    let boundary = crate::export::ExportBoundary::open(&lineage, &stores).map_err(|_| refused())?;
+    let tags = catalog::open_tags_read_only(&catalog::catalog_db_path().map_err(|_| refused())?)
+        .map_err(|_| refused())?;
+    let mut hits = Vec::new();
+    for (record, entry) in boundary.catalog_records().map_err(|_| refused())? {
+        // Each entry matches with its own record's tags: they are stored
+        // under the full record name (`name@version`).
+        let entry_tags = match &tags {
+            Some(tags) => catalog::tags_for(tags, &record.name).map_err(|_| refused())?,
+            None => Vec::new(),
+        };
+        if q.matches(&entry, &entry_tags) {
+            hits.push(entry);
+        }
+    }
+    if json {
+        json_out::emit_list_export(&boundary, "blut.catalog-search/v1", "hits", &hits)?;
+    } else if hits.is_empty() {
+        // The query is not echoed: an echo would pass the scrub in one
+        // world and not in another.
+        println!("no catalog entries match that query");
+    } else {
+        let text = render_catalog_hits(query, &hits.iter().collect::<Vec<_>>());
+        print!("{}", boundary.scrub(&text).map_err(|_| refused())?);
+    }
+    Ok(())
+}
+
 /// `blut dataset catalog {rebuild,search,show,tag}` (ADRs 0100 and 0170) — a
 /// read-only projection over the datasets registry + lineage, with persisted
 /// tags.
 pub(super) fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
     use crate::catalog;
+    // The export reads every store read-only, before anything below opens
+    // (and creates) them for writing.
+    if let CatalogCommand::Search {
+        query,
+        cloud: true,
+        json,
+    } = &cmd
+    {
+        return run_catalog_search_cloud(query, *json);
+    }
     let datasets = crate::datasets_db::open().map_err(|e| anyhow!("{e}"))?;
     let lineage = crate::lineage_db::LineageDb::open().map_err(|e| anyhow!("{e}"))?;
     let tags = catalog::open_tags(&catalog::catalog_db_path().map_err(|e| anyhow!("{e}"))?)
@@ -37,38 +85,13 @@ pub(super) fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
             );
             Ok(())
         }
-        CatalogCommand::Search { query, cloud, json } => {
+        CatalogCommand::Search { query, json, .. } => {
             let q = catalog::CatalogQuery::parse(&query).map_err(|e| anyhow!("{e}"))?;
             // Each entry matches with its own record's tags: they are stored
             // under the full record name (`name@version`), which the entry
             // splits, so a lookup by the entry's name found another record's.
             let tags_of =
                 |record: &crate::datasets_db::DatasetRecord| catalog::tags_for(&tags, &record.name);
-            if cloud {
-                // An export: the boundary decides which entries exist at
-                // all, and which producer and consumers each shows.
-                let stores = crate::export::Stores::from_env().map_err(|e| anyhow!("{e}"))?;
-                let boundary = crate::export::ExportBoundary::open(&lineage, &stores)
-                    .map_err(|e| anyhow!("{e}"))?;
-                let mut hits = Vec::new();
-                for (record, entry) in boundary.catalog_records().map_err(|e| anyhow!("{e}"))? {
-                    let entry_tags = tags_of(&record).map_err(|e| anyhow!("{e}"))?;
-                    if q.matches(&entry, &entry_tags) {
-                        hits.push(entry);
-                    }
-                }
-                if json {
-                    json_out::emit_list_export(&boundary, "blut.catalog-search/v1", "hits", &hits)?;
-                } else if hits.is_empty() {
-                    // The query is not echoed: an echo would pass the scrub
-                    // in one world and not in another.
-                    println!("no catalog entries match that query");
-                } else {
-                    let text = render_catalog_hits(&query, &hits.iter().collect::<Vec<_>>());
-                    print!("{}", boundary.scrub(&text).map_err(|e| anyhow!("{e}"))?);
-                }
-                return Ok(());
-            }
             let mut hits = Vec::new();
             for record in crate::datasets_db::list(&datasets).map_err(|e| anyhow!("{e}"))? {
                 let entry = catalog::project(&record, &lineage, crate::lineage_db::Visibility::All)

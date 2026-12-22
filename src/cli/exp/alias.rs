@@ -585,30 +585,41 @@ pub(crate) async fn run_card(_reg: &Catalog, args: CardArgs) -> Result<()> {
     let tenant = tenant(args.tenant.as_deref())?;
     let src = Sources::from_env()?;
     let alias = champion::alias_of(args.arm.as_deref(), args.seed);
-    let card = champion::card(&src, tenant, &args.exp, &alias).map_err(classified)?;
-    if args.json {
-        return crate::cli::json_out::emit("blut.model-card/v1", &card);
-    }
-    print!("{}", card.render());
-    if let Some(e) = &card.content.experiment {
-        println!("experiment: {} arm {} seed {}", e.experiment, e.arm, e.seed);
-        if !e.scorecard_id.is_empty() {
-            println!("  scorecard {} on suite {}", e.scorecard_id, e.suite_hash);
+    // An export: the card is printed through the boundary that judged it,
+    // its JSON redacted and its text scrubbed.
+    champion::card_with(&src, tenant, &args.exp, &alias, |boundary, card| {
+        if args.json {
+            return crate::cli::json_out::emit_export(boundary, "blut.model-card/v1", &card);
         }
-        for v in &e.verdicts {
-            let against = v.champion_hash.get(..12).unwrap_or(&v.champion_hash);
-            println!(
-                "  verdict {}: {} against {against}",
-                v.verdict_id,
-                decision_word(&v.decision)
-            );
+        let mut text = card.render();
+        if let Some(e) = &card.content.experiment {
+            text.push_str(&format!(
+                "experiment: {} arm {} seed {}\n",
+                e.experiment, e.arm, e.seed
+            ));
+            if !e.scorecard_id.is_empty() {
+                text.push_str(&format!(
+                    "  scorecard {} on suite {}\n",
+                    e.scorecard_id, e.suite_hash
+                ));
+            }
+            for v in &e.verdicts {
+                let against = v.champion_hash.get(..12).unwrap_or(&v.champion_hash);
+                text.push_str(&format!(
+                    "  verdict {}: {} against {against}\n",
+                    v.verdict_id,
+                    decision_word(&v.decision)
+                ));
+            }
         }
-    }
-    if !card.pointers.is_empty() {
-        println!("pointers:");
-        for pointer in &card.pointers {
-            println!("  {pointer}");
+        if !card.pointers.is_empty() {
+            text.push_str("pointers:\n");
+            for pointer in &card.pointers {
+                text.push_str(&format!("  {pointer}\n"));
+            }
         }
-    }
-    Ok(())
+        print!("{}", boundary.scrub(&text).map_err(|e| anyhow!("{e}"))?);
+        Ok(())
+    })
+    .map_err(classified)
 }

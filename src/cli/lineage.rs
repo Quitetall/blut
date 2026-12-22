@@ -131,19 +131,21 @@ pub(super) fn run_lineage(id_query: &str, json: bool) -> Result<()> {
 /// The one text every export command shows for a hash it does not show:
 /// unknown and withheld read alike, and the hash typed is not echoed.
 pub(super) const NO_EXPORTABLE_ARTIFACT: &str = "no exportable artifact matches that hash \
-     (an unknown hash, or one the export withholds; older runs predate the index — \
-     `blut lineage reindex`)";
+     (an unknown hash, or one the export withholds; a job directory never indexed is \
+     indexed by `blut lineage reindex`)";
 
-/// The lineage index and this host's stores, for an export command. The
-/// index is opened for writing, which lowercases the hashes of a legacy db
-/// and adds the bridge tables, so the boundary judges every row.
+/// The lineage index and this host's stores, for an export command, opened
+/// read-only like every store an export reads: an export changes nothing.
+/// No index is an empty one. An index a binary from before ingest
+/// lowercased hashes wrote is refused until `blut lineage reindex`
+/// migrates it.
 pub(super) fn export_stores() -> Result<(crate::lineage_db::LineageDb, crate::export::Stores)> {
-    let stores = crate::export::Stores::from_env().map_err(|e| anyhow!("{e}"))?;
-    if let Some(dir) = stores.lineage.parent() {
-        std::fs::create_dir_all(dir).map_err(|_| anyhow!("{}", crate::export::EXPORT_REFUSED))?;
-    }
-    let db = crate::lineage_db::LineageDb::open_at(&stores.lineage)
-        .map_err(|_| anyhow!("{}", crate::export::EXPORT_REFUSED))?;
+    let refused = || anyhow!("{}", crate::export::EXPORT_REFUSED);
+    let stores = crate::export::Stores::from_env().map_err(|_| refused())?;
+    let db = match stores.open_lineage().map_err(|_| refused())? {
+        Some(db) => db,
+        None => crate::lineage_db::LineageDb::empty().map_err(|_| refused())?,
+    };
     Ok((db, stores))
 }
 
@@ -430,6 +432,10 @@ pub(super) fn run_lineage_trace(hash: &str, json: bool) -> Result<()> {
 /// Rebuild the lineage index from the job directories: how many runs were
 /// indexed and how many skipped.
 pub(super) fn run_lineage_reindex() -> Result<(u32, u32)> {
+    // Opening the index for writing migrates one a binary from before ingest
+    // lowercased hashes wrote, and adds the export boundary's tables: the
+    // read-only opens of the export views refuse it until then.
+    crate::lineage_db::LineageDb::open().map_err(|e| anyhow!("{e}"))?;
     let jobs_root = crate::paths::jobs_dir()?;
     let (mut indexed, mut skipped) = (0u32, 0u32);
     let rd = match std::fs::read_dir(&jobs_root) {

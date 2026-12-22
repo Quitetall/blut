@@ -378,6 +378,30 @@ pub fn add_tag(conn: &Connection, name: &str, tag: &str) -> Result<()> {
     Ok(())
 }
 
+/// Open the catalog tags at `path` read-only, for an export: `None` when
+/// there is no tag store (no file, or none of its tables), which is no tags.
+/// Nothing is created.
+pub fn open_tags_read_only(path: &std::path::Path) -> Result<Option<Connection>> {
+    let exists = path
+        .try_exists()
+        .map_err(|e| TrainError::other(format!("find {}: {e}", path.display())))?;
+    if !exists {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| TrainError::other(format!("open {}: {e}", path.display())))?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))
+        .map_err(|e| TrainError::other(format!("busy_timeout: {e}")))?;
+    let has_tags: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'catalog_tags')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| TrainError::other(format!("look up catalog_tags: {e}")))?;
+    Ok(has_tags.then_some(conn))
+}
+
 /// The tags for a dataset name (sorted).
 pub fn tags_for(conn: &Connection, name: &str) -> Result<Vec<String>> {
     let mut stmt = conn
