@@ -165,7 +165,13 @@ fn resolve_indexed_hash(db: &crate::lineage_db::LineageDb, prefix: &str) -> Resu
 pub(super) fn run_lineage_graph(hash: &str, json: bool) -> Result<()> {
     let db = crate::lineage_db::LineageDb::open().map_err(|e| anyhow!("{e}"))?;
     let hash = &resolve_indexed_hash(&db, hash)?;
-    let graph = db.graph_upstream(hash, true).map_err(|e| anyhow!("{e}"))?;
+    // An export: the dataset registry judges the raw data sources.
+    let datasets = crate::datasets_db::open_read_only().map_err(|e| anyhow!("{e}"))?;
+    let withholds =
+        |sha256: &str| crate::dataset_registry::export_withholds(datasets.as_ref(), sha256);
+    let graph = db
+        .graph_upstream(hash, crate::lineage_db::Visibility::Export(&withholds))
+        .map_err(|e| anyhow!("{e}"))?;
     if graph.nodes.is_empty() {
         return Err(anyhow!(
             "no exportable lineage for artifact {hash} (all-restricted graph, or unknown hash)"

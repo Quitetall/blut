@@ -632,10 +632,15 @@ fn show(
     let card_hash = match crate::lineage_db::LineageDb::open_read_only_at(lineage_db)
         .map_err(|e| anyhow!("{e}"))?
     {
-        Some(db) => db
-            .model_card(hash, true)
-            .map_err(|e| anyhow!("{e}"))?
-            .map(|card| card.card_hash),
+        Some(db) => {
+            // The card `blut lineage card` exports: the registry judges raw sources.
+            let datasets = crate::datasets_db::open_read_only().map_err(|e| anyhow!("{e}"))?;
+            let withholds =
+                |sha256: &str| crate::dataset_registry::export_withholds(datasets.as_ref(), sha256);
+            db.model_card(hash, crate::lineage_db::Visibility::Export(&withholds))
+                .map_err(|e| anyhow!("{e}"))?
+                .map(|card| card.card_hash)
+        }
         None => None,
     };
     Ok(ShowOut {

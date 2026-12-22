@@ -9,11 +9,16 @@
 //! `restricted`-tenant rows are fail-closed excluded from every export
 //! (ADR 0061), and a set tenant is never downgraded on re-ingest.
 
-use blut::lineage_db::{ArtifactRow, EdgeRow, LineageDb, MetricRow, RunRow};
+use blut::lineage_db::{ArtifactRow, EdgeRow, LineageDb, MetricRow, RunRow, Visibility};
 
 /// A 64-hex content hash built by repeating `c`.
 fn h(c: char) -> String {
     c.to_string().repeat(64)
+}
+
+/// The export check of an empty dataset registry: only the runs decide.
+fn nothing_registered(_: &str) -> blut::error::Result<bool> {
+    Ok(false)
 }
 
 fn run(job: &str, tenant: &str) -> RunRow {
@@ -80,7 +85,7 @@ fn fixture() -> (LineageDb, tempfile::TempDir, String) {
 fn graph_returns_full_transitive_producer_set() {
     let (db, _td, leaf) = fixture();
     // WITHOUT the export boundary: the whole ancestry, clinical node included.
-    let g = db.graph_upstream(&leaf, false).unwrap();
+    let g = db.graph_upstream(&leaf, Visibility::All).unwrap();
     let mut hashes: Vec<&str> = g.nodes.iter().map(|n| n.content_hash.as_str()).collect();
     hashes.sort_unstable();
     assert_eq!(hashes, vec![h('a'), h('b'), h('c'), h('d')]);
@@ -119,7 +124,10 @@ fn card_is_deterministic_and_excludes_clinical_data() {
     db.record_metrics(&[final_metric("job_r", "val_r", 0.87)])
         .unwrap();
 
-    let card = db.model_card(&leaf, true).unwrap().unwrap();
+    let card = db
+        .model_card(&leaf, Visibility::Export(&nothing_registered))
+        .unwrap()
+        .unwrap();
     // All four sections populate: data + args + metrics + gate outcome.
     assert_eq!(card.content.recipe.as_deref(), Some("train_joint"));
     assert_eq!(card.content.config_fingerprint.as_deref(), Some("cfg123"));
@@ -135,7 +143,10 @@ fn card_is_deterministic_and_excludes_clinical_data() {
         "clinical data source must be excluded from the card"
     );
     // Content-addressed determinism: a rebuild on the same rows is byte-identical.
-    let again = db.model_card(&leaf, true).unwrap().unwrap();
+    let again = db
+        .model_card(&leaf, Visibility::Export(&nothing_registered))
+        .unwrap()
+        .unwrap();
     assert_eq!(card.card_hash, again.card_hash);
     assert!(!card.card_hash.is_empty());
     assert!(card.verify(), "card_hash must verify against its content");
@@ -227,7 +238,9 @@ fn generic_run_diff_refuses_cross_tenant_and_restricted_exports() {
 fn clinical_node_never_in_exported_graph() {
     let (db, _td, leaf) = fixture();
     // WITH the export boundary (ADR 0061): the clinical node AND its edge are gone.
-    let g = db.graph_upstream(&leaf, true).unwrap();
+    let g = db
+        .graph_upstream(&leaf, Visibility::Export(&nothing_registered))
+        .unwrap();
     let hashes: Vec<&str> = g.nodes.iter().map(|n| n.content_hash.as_str()).collect();
     assert!(
         !hashes.contains(&h('d').as_str()),
@@ -241,5 +254,10 @@ fn clinical_node_never_in_exported_graph() {
     // The DOT export contains no clinical hash and is deterministic.
     let dot = g.to_dot();
     assert!(!dot.contains(&h('d')[..12]));
-    assert_eq!(dot, db.graph_upstream(&leaf, true).unwrap().to_dot());
+    assert_eq!(
+        dot,
+        db.graph_upstream(&leaf, Visibility::Export(&nothing_registered))
+            .unwrap()
+            .to_dot()
+    );
 }

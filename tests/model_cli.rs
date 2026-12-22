@@ -27,7 +27,7 @@ use std::sync::Mutex;
 
 use blut::exp::champion::{self, Sources};
 use blut::exp::ledger::ExpLedger;
-use blut::lineage_db::{ArtifactRow, LineageDb, RunRow};
+use blut::lineage_db::{ArtifactRow, LineageDb, RunRow, Visibility};
 use blut::model_registry::{self as mr, GateVerdict, ModelOrigin};
 use blut_types::experiment::{
     Aggregate, ArmCreated, Author, AuthorKind, Decision, ExpRecord, ExpVerdict, ExperimentDeclared,
@@ -610,7 +610,7 @@ fn model_show_lists_origins_pointers_and_verdicts() {
     // The card hash is the lineage index's own.
     let card = LineageDb::open_at(sb.lineage_db())
         .unwrap()
-        .model_card(&w.b, true)
+        .model_card(&w.b, Visibility::Export(&|_: &str| Ok(false)))
         .unwrap()
         .unwrap();
     assert_eq!(shown["card_hash"], card.card_hash.as_str());
