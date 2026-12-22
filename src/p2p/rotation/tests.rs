@@ -1267,6 +1267,87 @@ fn a_recorded_offer_is_checked_against_the_registry_when_read() {
     assert!(read_recorded(&path).unwrap()[0].pubkey.is_some());
 }
 
+/// Review of the advert path: the owner's new key, refused with a chain
+/// the node's key signed, is recorded offered; its own advert for the node
+/// (no statement, so informational) re-recorded the same node and key and
+/// replaced the record, line included, so `cluster status` listed the
+/// offer informational in the run that saw the advert, and `doctor` until
+/// the key presented its chain again. An informational sighting keeps an
+/// offer for the same bound key, with its reason, and marks it seen; one
+/// for another bound key replaces it.
+#[test]
+fn an_informational_sighting_keeps_a_recorded_offer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = conflicts_path(&dir.path().join("peers.json"));
+    let (a, member, other) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&member, TrustLevel::Registered));
+    let offered = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        id(&a).to_string(),
+        id(&member).to_string(),
+        "a fork",
+        &[KeyRotation::create(&a, &member, "node-desk", 1, now())],
+    );
+    assert!(offered.offered());
+    record_conflict(&path, offered.clone()).unwrap();
+    let mut advert = KeyConflict::new(
+        "node-desk",
+        id(&a).to_string(),
+        id(&member).to_string(),
+        "it advertises the node with no rotation statement",
+    );
+    advert.last_seen = offered.last_seen + jiff::SignedDuration::from_secs(60);
+    record_conflict(&path, advert.clone()).unwrap();
+    let got = read_conflicts(&path, &reg).unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].offered(), "{got:?}");
+    assert_eq!(got[0].reason, "a fork");
+    assert_eq!(got[0].pubkey, offered.pubkey);
+    assert_eq!(got[0].first_seen, offered.first_seen);
+    assert_eq!(got[0].last_seen, advert.last_seen);
+    // Kept offered, it still outlasts a flood of informational records.
+    for i in 0..(2 * MAX_CONFLICTS) {
+        record_conflict(
+            &path,
+            KeyConflict::new("node-desk", "aaaa", format!("{i:016x}"), "x"),
+        )
+        .unwrap();
+    }
+    record_conflict(&path, advert).unwrap();
+    let got = read_conflicts(&path, &reg).unwrap();
+    assert!(
+        got.iter()
+            .any(|c| c.claimed == id(&member).to_string() && c.offered()),
+        "{got:?}"
+    );
+    // The node bound here to another key since: the new sighting replaces
+    // the record.
+    record_conflict(
+        &path,
+        KeyConflict::new(
+            "node-desk",
+            id(&other).to_string(),
+            id(&member).to_string(),
+            "rebound",
+        ),
+    )
+    .unwrap();
+    let got = read_conflicts(&path, &reg).unwrap();
+    let rec = got
+        .iter()
+        .find(|c| c.claimed == id(&member).to_string())
+        .expect("the record is kept");
+    assert_eq!(rec.bound, id(&other).to_string());
+    assert_eq!(rec.reason, "rebound");
+    assert_eq!(rec.pubkey, None, "{rec:?}");
+}
+
 /// One record per node and presenter however often it presents; the store
 /// holds at most `MAX_CONFLICTS`, and a flood of informational records
 /// from strangers cycling keys does not push out an offered one; a node

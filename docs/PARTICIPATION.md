@@ -254,6 +254,8 @@ lower the old key on each of them before the new one could rebind.
   - A statement whose node identity is not a node name (below).
   A refusal changes nothing. It is recorded beside the registry
   (`key_conflicts.json`), once per node and refused key, at most 64 records.
+  A later sighting with nothing to offer, such as the refused key's own
+  advert for the node, leaves an offered record (below) as it was.
   When the store is full the informational records go first, so strangers
   cycling keys cannot push out one the owner may act on. A chain from keys
   nobody here knows, for a node nobody here knows, is a new peer's: it is

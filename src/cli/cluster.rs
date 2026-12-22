@@ -760,13 +760,29 @@ mod tests {
         assert!(!text.contains("\nINFO forged"), "{text:?}");
     }
 
+    /// A status row for key `peer_id` answering with its own advert for
+    /// `node`.
+    fn advert_row(peer_id: &str, node: &str) -> StatusRow {
+        StatusRow {
+            peer_id: peer_id.to_string(),
+            addr: None,
+            seed: false,
+            local: false,
+            advert: Some(crate::p2p::cluster::NodeAdvert {
+                node: node.into(),
+                peer_id: peer_id.to_string(),
+                ..crate::p2p::cluster::NodeAdvert::default()
+            }),
+            error: None,
+        }
+    }
+
     /// Review of K1: an advert names no statement the node's key signed,
     /// yet `cluster status` recorded a `registered` key advertising a node
     /// bound to another key as offered, with the command that hands it the
     /// node. It is recorded informational, whatever the key's trust.
     #[test]
     fn an_advert_for_a_bound_node_is_never_offered() {
-        use crate::p2p::cluster::NodeAdvert;
         use crate::p2p::peer::{PeerCapabilities, PeerInfo};
         use crate::p2p::trust::TrustLevel;
         let dir = tempfile::tempdir().unwrap();
@@ -786,19 +802,7 @@ mod tests {
             PeerId::from_pubkey(&owner.verifying).to_string(),
             PeerId::from_pubkey(&member.verifying).to_string(),
         );
-        let advert = NodeAdvert {
-            node: "node-desk".into(),
-            peer_id: member_id.clone(),
-            ..NodeAdvert::default()
-        };
-        let rows = [StatusRow {
-            peer_id: member_id.clone(),
-            addr: None,
-            seed: false,
-            local: false,
-            advert: Some(advert),
-            error: None,
-        }];
+        let rows = [advert_row(&member_id, "node-desk")];
         let bindings =
             || std::collections::BTreeMap::from([("node-desk".to_string(), owner_id.clone())]);
         let conflicts = key_conflicts_at(&rows, &reg_path, bindings);
@@ -875,6 +879,67 @@ mod tests {
         let json = serde_json::to_value(KeyConflictView::of(&listed[0])).unwrap();
         assert!(json["accept"].is_null(), "{json}");
         assert!(json.get("pubkey").is_none(), "{json}");
+    }
+
+    /// Review of the advert path: the owner's new key, refused with a chain
+    /// the node's key signed and recorded offered, also advertises the
+    /// node. `cluster status` recorded that advert (informational) over the
+    /// offer just before listing, so while the key was in the cluster the
+    /// offer was never listed, in text or in `accept`. The advert leaves
+    /// the offer as it was.
+    #[test]
+    fn a_members_own_advert_keeps_its_recorded_offer() {
+        use crate::p2p::peer::{PeerCapabilities, PeerInfo};
+        use crate::p2p::rotation::{KeyConflict, KeyRotation, conflicts_path, record_conflict};
+        use crate::p2p::trust::TrustLevel;
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = dir.path().join("peers.json");
+        let mut registry = crate::p2p::registry::PeerRegistry::load(&reg_path).unwrap();
+        let (owner, member) = (KeyPair::generate(), KeyPair::generate());
+        let info = PeerInfo::new(
+            member.verifying,
+            member.x25519_public,
+            TrustLevel::Registered,
+            PeerCapabilities::default(),
+        );
+        registry.upsert(info.clone());
+        registry.save().unwrap();
+        let bound = PeerId::from_pubkey(&owner.verifying).to_string();
+        let member_id = info.id.to_string();
+        let offered = KeyConflict::assess(
+            &registry,
+            "node-desk",
+            &bound,
+            member_id.as_str(),
+            "a fork",
+            &[KeyRotation::create(
+                &owner,
+                &member,
+                "node-desk",
+                1,
+                jiff::Timestamp::now(),
+            )],
+        );
+        assert!(offered.offered());
+        record_conflict(&conflicts_path(&reg_path), offered.clone()).unwrap();
+        let rows = [advert_row(&member_id, "node-desk")];
+        let bindings =
+            || std::collections::BTreeMap::from([("node-desk".to_string(), bound.clone())]);
+        let listed = key_conflicts_at(&rows, &reg_path, bindings);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(listed[0].offered(), "{listed:?}");
+        assert_eq!(
+            listed[0].pubkey.as_deref(),
+            Some(info.pubkey_line().as_str())
+        );
+        assert_eq!(listed[0].reason, "a fork");
+        let text = key_conflicts_text(&listed);
+        assert!(text.contains(&offered.accept_command().unwrap()), "{text}");
+        let json = serde_json::to_value(KeyConflictView::of(&listed[0])).unwrap();
+        assert_eq!(json["accept"], offered.accept_command().unwrap().as_str());
+        // And again on the next run: the record on disk is still the offer.
+        let listed = key_conflicts_at(&rows, &reg_path, bindings);
+        assert!(listed[0].offered(), "{listed:?}");
     }
 
     #[test]

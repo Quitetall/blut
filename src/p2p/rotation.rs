@@ -945,7 +945,8 @@ fn in_lineage_of(registry: &PeerRegistry, mut key: PeerId, bound: &str) -> bool 
 /// The line then comes from the registry, never from the peer. Any other
 /// record is informational: shown, with no command that names the peer's
 /// key. A new key advertising a node with no statement at all is recorded
-/// informational ([`KeyConflict::new`]).
+/// informational ([`KeyConflict::new`]); that does not withdraw an offer
+/// already recorded for the same key and bound key ([`record_conflict`]).
 ///
 /// **No fingerprint.** Neither the command nor anything else a record shows
 /// carries the key's fingerprint: the owner reads it on the machine itself
@@ -1191,7 +1192,9 @@ fn edit_conflicts<T>(
 
 /// Record `conflict` at `path`: one entry per node and refused key (seen
 /// again, it keeps its first sighting and takes the new reason and
-/// assessment), at most [`MAX_CONFLICTS`]. Over the bound the informational
+/// assessment, except that an informational sighting leaves an offered
+/// record for the same bound key offered, with its reason, and only marks
+/// it seen now), at most [`MAX_CONFLICTS`]. Over the bound the informational
 /// entries go first, then the least recently seen, so strangers cycling keys
 /// cannot push out a refusal the owner may act on. A node identity that is
 /// not a node name is refused ([`peer_text::check_node_name`]); the reason is
@@ -1212,6 +1215,18 @@ pub fn record_conflict(path: &Path, mut conflict: KeyConflict) -> Result<(), Tra
             .iter_mut()
             .find(|c| c.node == conflict.node && c.claimed == conflict.claimed)
         {
+            // A sighting with nothing to offer (the key's own advert, which
+            // carries no statement) does not withdraw an offer recorded for
+            // the same bound key: the hand-over that key signed still
+            // stands. The record keeps its line and reason and is seen now;
+            // `as_now` still checks the key's trust and line on every read.
+            Some(seen)
+                if conflict.pubkey.is_none()
+                    && seen.pubkey.is_some()
+                    && seen.bound == conflict.bound =>
+            {
+                seen.last_seen = conflict.last_seen;
+            }
             Some(seen) => {
                 let first_seen = seen.first_seen;
                 *seen = KeyConflict {
