@@ -22,6 +22,12 @@ depend on this crate.
   behaviour.
 
 ### Fixed
+- **`blut lineage trace <prefix>` no longer reveals restricted artifacts.** It
+  counted every match in "N artifacts match", picked the newest even when it
+  was restricted, and refused with the full hash. It now resolves as `lineage
+  graph` and `card` do: only exportable matches are counted or chosen, and a
+  prefix that matches only withheld artifacts reads as unknown, echoing the
+  prefix as typed.
 - **Security: lineage export (`graph_upstream`/`model_card` with
   `exclude_restricted`) now fails closed for runs whose tenant cannot be
   parsed and drops restricted dataset sources that have no producing run.**

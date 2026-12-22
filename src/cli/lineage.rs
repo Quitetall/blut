@@ -128,6 +128,24 @@ pub(super) fn run_lineage(id_query: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The distinct indexed hashes with `prefix` that `visibility` shows, newest
+/// first (the order of `find_artifacts`).
+fn exportable_matches(
+    db: &crate::lineage_db::LineageDb,
+    prefix: &str,
+    visibility: crate::lineage_db::Visibility<'_>,
+) -> Result<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut hashes = Vec::new();
+    for row in db.find_artifacts(prefix).map_err(|e| anyhow!("{e}"))? {
+        let hash = row.content_hash;
+        if seen.insert(hash.clone()) && db.shows(&hash, visibility).map_err(|e| anyhow!("{e}"))? {
+            hashes.push(hash);
+        }
+    }
+    Ok(hashes)
+}
+
 /// ADR 0099: emit an artifact's transitive UPSTREAM provenance graph — DOT by
 /// default (pipe to `dot -Tsvg` or a sidecar), typed JSON with `--json`. This is
 /// an EXPORT, so clinical/`restricted`-tenant nodes are fail-closed excluded
@@ -152,20 +170,8 @@ fn resolve_indexed_hash(
     prefix: &str,
     visibility: crate::lineage_db::Visibility<'_>,
 ) -> Result<String> {
-    let mut matches: Vec<String> = db
-        .find_artifacts(prefix)
-        .map_err(|e| anyhow!("{e}"))?
-        .into_iter()
-        .map(|a| a.content_hash)
-        .collect();
-    matches.sort_unstable();
-    matches.dedup();
-    let mut hashes = Vec::with_capacity(matches.len());
-    for hash in matches {
-        if db.shows(&hash, visibility).map_err(|e| anyhow!("{e}"))? {
-            hashes.push(hash);
-        }
-    }
+    let mut hashes = exportable_matches(db, prefix, visibility)?;
+    hashes.sort_unstable();
     match hashes.as_slice() {
         [one] => Ok(one.clone()),
         // Unknown: keep the input so the caller's "unknown artifact" error
@@ -405,28 +411,48 @@ pub(super) fn run_lineage_freshness(
     Ok(())
 }
 
+/// The hash `lineage trace <prefix>` follows, and how many exportable
+/// artifacts matched. Restricted artifacts are neither counted nor chosen,
+/// and the refusal echoes the prefix as typed. A restricted artifact given
+/// in full is passed on, so `trace` refuses it as it always did.
+fn trace_target(
+    db: &crate::lineage_db::LineageDb,
+    prefix: &str,
+    visibility: crate::lineage_db::Visibility<'_>,
+) -> Result<(String, usize)> {
+    let matches = exportable_matches(db, prefix, visibility)?;
+    if let Some(first) = matches.first() {
+        return Ok((first.clone(), matches.len()));
+    }
+    let in_full = db
+        .find_artifacts(prefix)
+        .map_err(|e| anyhow!("{e}"))?
+        .iter()
+        .any(|a| a.content_hash.eq_ignore_ascii_case(prefix));
+    if in_full {
+        return Ok((prefix.to_lowercase(), 1));
+    }
+    Err(anyhow!(
+        "no indexed artifact with content-hash prefix '{prefix}' \
+         (older runs predate the index — `blut lineage reindex`)"
+    ))
+}
+
 /// Reproducibility query: the full upstream provenance chain that produced a
 /// checkpoint, by content-hash prefix, from the LineageDB.
 pub(super) fn run_lineage_trace(hash: &str, json: bool) -> Result<()> {
     let db = crate::lineage_db::LineageDb::open().map_err(|e| anyhow!("{e}"))?;
-    let matches = db.find_artifacts(hash).map_err(|e| anyhow!("{e}"))?;
-    let target = match matches.first() {
-        None => {
-            return Err(anyhow!(
-                "no indexed artifact with content-hash prefix '{hash}' \
-                 (older runs predate the index — `blut lineage reindex`)"
-            ));
-        }
-        Some(a) => {
-            if matches.len() > 1 {
-                eprintln!(
-                    "note: {} artifacts match '{hash}'; tracing the most recent",
-                    matches.len()
-                );
-            }
-            a.content_hash.clone()
-        }
-    };
+    // Resolve as an export would: only artifacts the export boundary shows
+    // are counted or chosen, so neither the count, the choice nor a refusal
+    // tells a reader that a restricted artifact has this prefix.
+    let datasets = crate::datasets_db::open_read_only().map_err(|e| anyhow!("{e}"))?;
+    let withholds =
+        |sha256: &str| crate::dataset_registry::export_withholds(datasets.as_ref(), sha256);
+    let export = crate::lineage_db::Visibility::Export(&withholds);
+    let (target, matched) = trace_target(&db, hash, export)?;
+    if matched > 1 {
+        eprintln!("note: {matched} artifacts match '{hash}'; tracing the most recent");
+    }
     let chain = db.trace(&target).map_err(|e| anyhow!("{e}"))?;
     if json {
         json_out::emit_list("blut.lineage-trace/v1", "steps", &chain)?;
@@ -611,7 +637,7 @@ mod lineage_diff_render_tests {
 
 #[cfg(test)]
 mod resolve_tests {
-    use super::resolve_indexed_hash;
+    use super::{exportable_matches, resolve_indexed_hash, trace_target};
     use crate::lineage_db::{ArtifactRow, LineageDb, RunRow, Visibility};
 
     /// A 64-hex hash: `prefix`, then `fill` repeated.
@@ -684,5 +710,79 @@ mod resolve_tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("4 indexed artifacts match"), "{error}");
+    }
+
+    /// `lineage trace` is an export too: its count, its choice of "the most
+    /// recent" match and its refusals covered restricted artifacts, so a
+    /// prefix told a reader a restricted artifact existed, and one restricted
+    /// match resolved to its full hash.
+    #[test]
+    fn a_trace_prefix_counts_and_picks_only_exportable_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LineageDb::open_at(dir.path().join("lineage.db")).unwrap();
+        for (job, tenant) in [
+            ("job-open", "research/dev"),
+            ("job-clinical", "clinical/prod"),
+        ] {
+            db.record_run(&RunRow {
+                job_id: job.into(),
+                recipe: "r".into(),
+                tenant: tenant.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        // The restricted artifacts are the newest, so the old "first match"
+        // chose one of them.
+        let restricted = [hash("abc", '0'), hash("abd", '0')];
+        let open = [hash("abc", '2'), hash("abc", '3')];
+        for (job, hashes, produced) in [
+            ("job-clinical", &restricted[..], 200),
+            ("job-open", &open[..], 100),
+        ] {
+            for (idx, content_hash) in hashes.iter().enumerate() {
+                db.record_artifact(&ArtifactRow {
+                    job_id: job.into(),
+                    stage_idx: idx as i64,
+                    stage_name: "s".into(),
+                    content_hash: content_hash.clone(),
+                    kind: "ckpt".into(),
+                    schema_ver: 1,
+                    sidecar_path: None,
+                    produced_unix: Some(produced),
+                })
+                .unwrap();
+            }
+        }
+        let nothing_registered = |_: &str| Ok(false);
+        let export = Visibility::Export(&nothing_registered);
+
+        let shown = exportable_matches(&db, "abc", export).unwrap();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(shown.iter().all(|h| open.contains(h)), "{shown:?}");
+        // Only a restricted artifact has this prefix: nothing to choose.
+        assert!(exportable_matches(&db, "abd", export).unwrap().is_empty());
+        let (target, matched) = trace_target(&db, "abc", export).unwrap();
+        assert_eq!((matched, open.contains(&target)), (2, true));
+        // Only restricted matches: refused as unknown, echoing the prefix.
+        for typed in ["abd", "abd0", "ABD"] {
+            let error = trace_target(&db, typed, export).unwrap_err().to_string();
+            assert!(error.contains(&format!("prefix '{typed}'")), "{error}");
+            for hidden in &restricted {
+                assert!(!error.contains(hidden.as_str()), "{error}");
+            }
+        }
+        // A restricted hash given in full goes on to `trace`'s own refusal.
+        assert_eq!(
+            trace_target(&db, &restricted[1], export).unwrap(),
+            (restricted[1].clone(), 1)
+        );
+        // A local view still counts all three.
+        assert_eq!(
+            exportable_matches(&db, "abc", Visibility::All)
+                .unwrap()
+                .len(),
+            3
+        );
     }
 }
