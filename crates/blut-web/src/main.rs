@@ -181,6 +181,9 @@ async fn run_server(args: Serve) -> Result<()> {
             .map_err(|e| anyhow!(e))?;
             blut_web::gui::security::announce(&gui, local.port())
                 .context("write the editor's launch URL")?;
+            if let Some(warning) = gui.access.plain_http_warning() {
+                eprintln!("blut-web: warning: {warning}");
+            }
             tracing::info!(
                 "plan editor ON for workspace {}",
                 gui.workspace.root().display()
@@ -190,6 +193,6 @@ async fn run_server(args: Serve) -> Result<()> {
     };
     let app = blut_web::build_app(state, gui);
     tracing::info!("blut-web serving on http://{local}");
-    axum::serve(listener, app).await.context("serve")?;
+    blut_web::serve(listener, app).await.context("serve")?;
     Ok(())
 }

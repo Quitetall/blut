@@ -158,6 +158,43 @@ depend on this crate.
 - **Lockfiles no longer pin the yanked serde 1.0.229.** serde, serde_core and
   serde_derive move to 1.0.230 in the root `Cargo.lock` and in the lockfile of
   every sidecar workspace and `fuzz/`; nothing else changes.
+- **Two saves of one file version no longer both succeed (blut-web GUI).**
+  `gui::workspace::Workspace::write` checked the version it was given and
+  then renamed over the file, with nothing holding the two together, so
+  concurrent saves naming one version (two editor tabs, or two servers on one
+  workspace) all answered "written" and every save but the last was lost, and
+  two creates of one new file overwrote each other. The check and the rename
+  now run under a per-workspace lock and an advisory lock of the target's
+  directory, and a new file is linked into place, which never replaces a file
+  that appeared meanwhile: of concurrent writes of one version, one is
+  written and the others are stale (409).
+- **The published-API gate records the `catalog::project` and
+  `catalog::build_index` breaks.** Both gained a parameter (see Breaking), but
+  `scripts/semver_exemptions.tsv` listed only `Action::PlanEdit`, so the slow
+  tier's `semver-compat` job would have failed the next release on
+  `function_parameter_count_changed`. `tools/test_semver_exempt.py` now feeds
+  `scripts/semver_exempt.py` the Unreleased breaks in cargo-semver-checks'
+  output format, in the fast tier.
+- **`blut-web comfy` exits by BLUT's one exit-code table**
+  (docs/CLI_STANDARD.md §5). It had codes of its own: 3 for a refused prompt
+  (3 is "not ready" in the table), and 4 for an unreachable server and 124 for
+  a timeout, neither of them in the table. A refused prompt now exits 2, an
+  unreachable server 75 (try again later) and a timeout 1. The table is public
+  as `blut::cli::EXIT_*` and `blut::cli::EXIT_TABLE`, and the sidecar takes
+  its codes from there.
+
+### Security
+- **The plan editor accepts its loopback host names only from this machine
+  (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
+  --allow-remote-gui`), a client on another machine could send
+  `Host: localhost:PORT` over plain HTTP and pass the Host, Origin and
+  fetch-metadata checks, so its token, sent in clear text, was all that was
+  checked. The guard now reads the connection's peer address, which
+  `blut_web::serve` records, and refuses a loopback name from any other
+  peer. docs/GUI.md no longer says the Host check refuses all plain HTTP: a
+  client that is not a browser can still send the public name to a bind that
+  is not loopback, so blut-web warns at start-up in that case. A loopback
+  bind behind a TLS proxy on the same machine refuses plain HTTP outright.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 

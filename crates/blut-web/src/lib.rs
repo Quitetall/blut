@@ -902,6 +902,17 @@ pub fn build_app(state: AppState, gui: Option<gui::GuiState>) -> Router {
     }
 }
 
+/// Serve `app` on `listener`, recording each connection's peer address for
+/// the GUI guard, which accepts a loopback host name only from a loopback
+/// peer (docs/GUI.md §2).
+pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

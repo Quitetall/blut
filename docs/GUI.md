@@ -76,7 +76,9 @@ their own rules unchanged.
    - The `Host` (or the HTTP/2 authority) must be a name of this server:
      `127.0.0.1:PORT` or `localhost:PORT` (`[::1]:PORT` on IPv6), plus the
      public origin when remote use is on. A rebinding page sends its own name
-     and gets 403.
+     and gets 403. A loopback name is accepted only from a loopback peer
+     (the connection's address), so on a wildcard bind (`0.0.0.0`, `::`) a
+     client on another machine that sends `Host: localhost:PORT` gets 403.
    - A browser's `Sec-Fetch-Site` must be `same-origin` or `none`.
      `same-site` is refused too, because another port on localhost is
      same-site.
@@ -98,7 +100,10 @@ their own rules unchanged.
      already exists, and never through a symlink. It is atomic: a temporary
      file is written and then renamed over the target.
    - **Versions.** A write names the SHA-256 version it replaces, or that it
-     creates a new file. Otherwise it gets 409.
+     creates a new file. Otherwise it gets 409. The check and the write are
+     one step: of two saves of one version (two tabs, or two servers on one
+     workspace), one is written and the other gets 409. A new file is linked
+     into place, so it never replaces one that appeared meanwhile.
    - **Limits.** A file is at most 2 MiB, which is also the request-body
      limit. `.star` is read-only.
 6. **Runs and writes are authorized and audited like the exec bridge.** A
@@ -110,9 +115,15 @@ their own rules unchanged.
    person.
 7. **Explicit opt-in to leave loopback.** `--allow-remote-gui` needs both a
    token store (`--tokens`) and `--public-origin https://HOST[:PORT]`, the TLS
-   proxy browsers use. Both flags need `--workspace`. Plain-HTTP remote access
-   is refused: the raw address is not an accepted host name. With a TLS proxy
-   on the same machine, the bind can stay on loopback.
+   proxy browsers use. Both flags need `--workspace`. A browser on another
+   machine that opens the raw address over plain HTTP is refused, because the
+   raw address is not an accepted host name, and so is any client that sends
+   a loopback name from another machine. The `Host` check does not see the
+   transport, though: a client that is not a browser can send the public name
+   over plain HTTP to a bind that is not loopback, and then only its token
+   decides. To refuse plain HTTP outright, keep the bind on loopback and run
+   the TLS proxy on the same machine. blut-web warns at start-up when
+   `--allow-remote-gui` is given with a bind that is not loopback.
 
 The threat is a web page or a network peer, not a local account. A local user
 who can already write inside the workspace can race a path check. That is out
@@ -254,7 +265,7 @@ diagnostic per problem, all at once:
 under BLUT's containment like any command and needs no GPU of its own; the GPU
 is ComfyUI's.
 1. `POST /prompt {prompt, client_id}`. A 400 prints ComfyUI's `node_errors`
-   and exits 3.
+   and exits 2 (a refusal).
 2. Poll `GET /history/{prompt_id}` until `status.completed` is true, or until
    `status_str` is `error` (exit 1).
 3. Fetch each output with `GET /view?filename&subfolder&type` into
@@ -263,8 +274,11 @@ is ComfyUI's.
 4. Write `comfy-result.json` with the server, the prompt id, and each file with
    its SHA-256.
 
-If the timeout passes, it sends `POST /interrupt` and exits 124. A server that
-cannot be reached exits 4. The client is plain HTTP/1.1 over hyper, which axum
+If the timeout passes, it sends `POST /interrupt` and exits 1, saying it timed
+out. A server that cannot be reached exits 75 (try again later); one that
+answers outside the protocol exits 1. Every exit code is one of BLUT's table
+(docs/CLI_STANDARD.md §5), taken from `blut::cli`, never a number of its own.
+The client is plain HTTP/1.1 over hyper, which axum
 already depends on (§7, Q6). The web routes never call ComfyUI, so the page
 opens no server-side request to an address a client chose.
 `blut-web comfy object-info --server URL` saves the node definitions a UI-format
@@ -339,10 +353,11 @@ the ROADMAP's GUI status.
   - Fake ComfyUI:
     - success after two polls, with files and SHA-256s in
       `comfy-result.json`;
-    - a 400 gives exit 3 with the node errors;
+    - a 400 gives exit 2 with the node errors;
     - an execution error gives exit 1;
     - a `../` file name from the server is refused;
-    - a timeout sends `/interrupt` and gives exit 124.
+    - a timeout sends `/interrupt` and gives exit 1;
+    - a server that cannot be reached gives exit 75.
   - The manifest loads with no findings (`blut::cookbooks::manifest`), and an
     imported plan compiles against a `Catalog` with it registered.
   - The argv the cookbook rules make from an imported node is the one
