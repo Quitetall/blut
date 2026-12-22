@@ -316,6 +316,20 @@ depend on this crate.
   is tested with no lineage index at all.
 
 ### Security
+- **A run from the plan editor starts the CLI blut-web was started with,
+  never a `blut` in the workspace (blut-web GUI).** `--cli` was stored as
+  given and started with the workspace as the working directory, so a
+  relative `--cli bin/blut`, or a bare `blut` found through a relative
+  `PATH` entry, ran the workspace's file, while the exec bridge, started
+  elsewhere, ran another. blut-web now resolves `--cli` once, before it
+  binds (`blut_web::program::resolve`): a path from the directory it was
+  started in, a bare name in the absolute `PATH` directories only, and an
+  executable regular file either way. The GUI, `GuiState::new` included,
+  starts only that absolute path. With `--workspace`, blut-web refuses to
+  start when `--cli` does not resolve, or resolves inside the workspace,
+  directly or through a symlink. `--dsl` is held to the same rule, except
+  that a bare `blut-dsl` that is not installed is a warning. Without the
+  GUI, a `--cli` that does not resolve stays a warning.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send

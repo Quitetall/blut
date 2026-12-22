@@ -17,8 +17,11 @@
 //! 3. Copy the bytes that were compared to
 //!    `<state dir>/runs/<launch>.planspec.json` (0600, created fresh). That
 //!    is what runs, so the file can be edited on while the run goes.
-//! 4. Start the CLI with the workspace root as its working directory, stdin
-//!    closed and stdout and stderr in `<launch>.log` (0600):
+//! 4. Start the CLI, the absolute path [`GuiState::new`](super::GuiState::new)
+//!    resolved at start-up outside the workspace ([`crate::program::command`]
+//!    starts nothing else, so the working directory never picks the file),
+//!    with the workspace root as its working directory, stdin closed and
+//!    stdout and stderr in `<launch>.log` (0600):
 //!    - a **dry run** is `plan run SNAPSHOT --dry-run --tenant default`,
 //!      waited for (at most [`DRY_RUN_LIMIT`]) and answered 200 with its
 //!      [`RunStatus`];
@@ -253,7 +256,7 @@ fn spawn_cli(
 ) -> std::io::Result<tokio::process::Child> {
     let log = create_private(&launch.log())?;
     let log_err = log.try_clone()?;
-    let mut cmd = std::process::Command::new(&gui.cli);
+    let mut cmd = crate::program::command(&gui.cli)?;
     cmd.args(cli_args(&launch.snapshot(), dry_run))
         // Relative paths in the plan mean what they mean to a person who
         // runs it from the workspace.

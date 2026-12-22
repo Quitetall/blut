@@ -28,7 +28,7 @@
 //! Each package fills in its own directory (`editor/`, `run/`, `comfy/`);
 //! this file, [`types`] and [`workspace`] are the seams between them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
@@ -58,7 +58,7 @@ pub struct GuiConfig {
     pub public_origin: Option<String>,
     /// `--dsl`: the `blut-dsl` binary that evaluates `.star` files, out of
     /// process (starlark must never link into a process that links the
-    /// engine; crates/blut-dsl explains why).
+    /// engine; crates/blut-dsl explains why). Resolved by [`programs`].
     pub dsl: PathBuf,
 }
 
@@ -71,8 +71,11 @@ pub struct GuiState {
     pub access: security::Access,
     /// The CLI every check and run shells out to (`--cli`, as the exec
     /// bridge uses it): it must be the binary whose cookbooks the plans name.
+    /// Absolute and outside the workspace ([`programs`]).
     pub cli: PathBuf,
-    /// The `blut-dsl` binary.
+    /// The `blut-dsl` binary: absolute and outside the workspace, or, when
+    /// it was not found at start-up, the bare name given, which
+    /// [`crate::program::command`] refuses to start.
     pub dsl: PathBuf,
     /// The rbac audit log every write and run is enforced against.
     pub audit_path: PathBuf,
@@ -85,7 +88,11 @@ pub struct GuiState {
 impl GuiState {
     /// The GUI for a server whose read side is `app`, started with `cfg`.
     /// Refuses an unsafe combination of options (see
-    /// [`security::Access::new`]) and a workspace that is not a directory.
+    /// [`security::Access::new`]), a workspace that is not a directory, and
+    /// a `--cli` or `--dsl` [`programs`] refuses. `app.cli` is resolved here
+    /// too, from this process's directory and `PATH`, so a caller that
+    /// passes it unresolved gets the file the binary would start, never one
+    /// in the workspace.
     pub fn new(
         app: &crate::AppState,
         cfg: GuiConfig,
@@ -102,6 +109,7 @@ impl GuiState {
         )?;
         let workspace = workspace::Workspace::open(&cfg.workspace)
             .map_err(|e| format!("workspace {}: {e}", cfg.workspace.display()))?;
+        let programs = programs(workspace.root(), &app.cli, &cfg.dsl)?;
         let state_dir = app
             .audit_path
             .parent()
@@ -120,12 +128,67 @@ impl GuiState {
         Ok(Self {
             workspace,
             access,
-            cli: app.cli.clone(),
-            dsl: cfg.dsl,
+            cli: programs.cli,
+            dsl: programs.dsl,
             audit_path: app.audit_path.clone(),
             state_dir,
         })
     }
+}
+
+/// The programs a GUI starts: `--cli` and `--dsl`, resolved (see
+/// [`programs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Programs {
+    /// The CLI, absolute.
+    pub cli: PathBuf,
+    /// `blut-dsl`, absolute; or the bare name given, when it was not found.
+    pub dsl: PathBuf,
+    /// Why `blut-dsl` was not found, when it was not: `.star` files are not
+    /// evaluated until it is installed and blut-web restarted.
+    pub dsl_missing: Option<String>,
+}
+
+/// `cli` and `dsl` for a GUI whose workspace has the canonical root `root`
+/// (docs/GUI.md §2, item 8), each resolved from this process's working
+/// directory and `PATH` ([`crate::program::resolve_here`]):
+///
+/// - a `cli` that does not resolve is refused: every check and run needs it;
+/// - a `dsl` that does not resolve is refused when it is a path; a bare name
+///   (the default `blut-dsl`, installed separately) is kept, with why, in
+///   [`Programs::dsl_missing`];
+/// - either one is refused when it, or the file a symlink there leads to,
+///   lies inside the workspace, which the editor writes to.
+pub fn programs(root: &Path, cli: &Path, dsl: &Path) -> Result<Programs, String> {
+    let outside = |flag: &str, program: PathBuf| {
+        if crate::program::inside(&program, root) {
+            Err(format!(
+                "{flag} {} is inside the workspace {}, which the editor writes to; \
+                 install it outside the workspace, or give a workspace that does not \
+                 hold it",
+                program.display(),
+                root.display()
+            ))
+        } else {
+            Ok(program)
+        }
+    };
+    let cli = crate::program::resolve_here(cli)
+        .map_err(|e| format!("--cli {}: {e}", cli.display()))
+        .and_then(|found| outside("--cli", found))?;
+    let (dsl, dsl_missing) = match crate::program::resolve_here(dsl) {
+        Ok(found) => (outside("--dsl", found)?, None),
+        Err(e) if crate::program::is_bare(dsl) => (
+            dsl.to_path_buf(),
+            Some(format!("--dsl {}: {e}", dsl.display())),
+        ),
+        Err(e) => return Err(format!("--dsl {}: {e}", dsl.display())),
+    };
+    Ok(Programs {
+        cli,
+        dsl,
+        dsl_missing,
+    })
 }
 
 /// Create `dir` if needed and make it private to this user.

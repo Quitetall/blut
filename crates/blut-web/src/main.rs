@@ -50,7 +50,10 @@ struct Serve {
     tokens: Option<std::path::PathBuf>,
     /// CLI binary the exec bridge shells out to for mutations. Recipe
     /// launches need a cookbook binary (only it knows the recipes) — point
-    /// this at yours (e.g. `--cli lqt`).
+    /// this at yours (e.g. `--cli lqt`). Resolved once at start-up: a path
+    /// from the directory blut-web starts in, a bare name on PATH (absolute
+    /// entries only). With --workspace it must resolve, outside the
+    /// workspace.
     #[arg(long, default_value = "blut")]
     cli: std::path::PathBuf,
     /// The rbac audit log every mutation is enforced against (allow AND deny
@@ -75,7 +78,8 @@ struct Serve {
     /// proxy. Needs --allow-remote-gui.
     #[arg(long, requires = "workspace")]
     public_origin: Option<String>,
-    /// The `blut-dsl` binary the editor evaluates `.star` files with.
+    /// The `blut-dsl` binary the editor evaluates `.star` files with,
+    /// resolved like --cli. Not found, `.star` files are not evaluated.
     #[arg(long, default_value = "blut-dsl")]
     dsl: std::path::PathBuf,
 }
@@ -98,6 +102,22 @@ async fn main() -> Result<ExitCode> {
 }
 
 async fn run_server(args: Serve) -> Result<()> {
+    // `--cli` is resolved once, before anything listens (docs/GUI.md §2,
+    // item 8): the exec bridge and the editor's runs then start the same
+    // file, whatever directory they start it in.
+    let cli = match blut_web::program::resolve_here(&args.cli) {
+        Ok(cli) => cli,
+        Err(e) if args.workspace.is_some() => {
+            bail!("--cli {}: {e}", args.cli.display())
+        }
+        Err(e) => {
+            tracing::warn!(
+                "--cli {}: {e}; the exec bridge starts it by that name",
+                args.cli.display()
+            );
+            args.cli.clone()
+        }
+    };
     let token_path = args
         .tokens
         .clone()
@@ -152,7 +172,7 @@ async fn run_server(args: Serve) -> Result<()> {
     let state = blut_web::AppState {
         tokens,
         lineage_path: None,
-        cli: args.cli,
+        cli,
         audit_path,
         triggers: std::sync::Arc::new(triggers),
     };
@@ -160,7 +180,7 @@ async fn run_server(args: Serve) -> Result<()> {
     // listens: a bind they refuse is never bound, not bound and then dropped.
     let launch_token = match &args.workspace {
         None => None,
-        Some(_) => {
+        Some(dir) => {
             let token = blut_web::gui::security::LaunchToken::generate()
                 .context("make the editor's launch token")?;
             blut_web::gui::security::Access::new(
@@ -173,6 +193,16 @@ async fn run_server(args: Serve) -> Result<()> {
                 token.clone(),
             )
             .map_err(|e| anyhow!(e))?;
+            let workspace = blut_web::gui::workspace::Workspace::open(dir)
+                .map_err(|e| anyhow!("workspace {}: {e}", dir.display()))?;
+            let programs = blut_web::gui::programs(workspace.root(), &state.cli, &args.dsl)
+                .map_err(|e| anyhow!(e))?;
+            if let Some(why) = programs.dsl_missing {
+                tracing::warn!(
+                    "{why}; .star files are not evaluated until it is installed \
+                     and blut-web restarted"
+                );
+            }
             Some(token)
         }
     };

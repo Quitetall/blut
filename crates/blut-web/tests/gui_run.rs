@@ -5,8 +5,16 @@
 //! and runs `<cli> plan run SNAPSHOT --json --tenant default` detached (or
 //! `--dry-run`, waited for), and `GET /api/plan/runs/{launch}` reports the
 //! job id the CLI printed and the exit code its waiter recorded.
+//!
+//! The CLI is resolved once, at start-up, to an absolute path outside the
+//! workspace (docs/GUI.md §2, item 8): a run started from the workspace never
+//! picks a `blut` there, whether `--cli` is a relative path or a bare name
+//! found through a relative `PATH` entry, and the binary refuses a `--cli`
+//! it cannot resolve or that lies in the workspace before it binds anything.
 
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -56,6 +64,21 @@ cp "$3" "$fx/snapshot-seen"
 echo '{"schema":"blut.run-result/v1","job_id":"20261222-000000-7","state":"done"}'
 exit "$(cat "$fx/exit-code" 2>/dev/null || echo 0)"
 "#;
+
+/// Write `text` to `path` as an executable (0755), into place by a rename:
+/// an executable written while another thread forks can fail to start
+/// (ETXTBSY).
+fn executable(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::rename(&tmp, path).unwrap();
+}
 
 /// The fake CLI's path. It is written once per test binary, before any test
 /// starts a process, and renamed into place: an executable written while
@@ -474,8 +497,14 @@ async fn only_a_json_plan_runs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cli_that_cannot_start_is_a_502_and_recorded() {
-    let missing = PathBuf::from("/nonexistent/blut-web-test/blut");
-    let fx = fixture_with(Some(&missing), None);
+    // A CLI that was there at start-up and is gone by the run (a CLI that
+    // is not there at start-up is refused: see
+    // `a_cli_that_does_not_resolve_is_refused`).
+    let gone = tempfile::tempdir().unwrap();
+    let cli = gone.path().join("blut");
+    executable(&cli, "#!/bin/sh\nexit 0\n");
+    let fx = fixture_with(Some(&cli), None);
+    std::fs::remove_file(&cli).unwrap();
     let (status, body) = run(&fx, json!({"path": "plans/p.json", "sha256": plan_sha()})).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
     // The launch is on record as never started.
@@ -531,4 +560,358 @@ async fn a_status_names_only_launches_that_exist() {
         let (status, body) = status_of(&fx, bad).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
     }
+}
+
+// ── the CLI and blut-dsl are resolved at start-up ──────────────────────
+
+/// A GUI on `fx`'s workspace with `cli` and `dsl`, or why it refused.
+fn gui_with(fx: &Fixture, cli: &Path, dsl: &Path) -> Result<GuiState, String> {
+    let state = blut_web::AppState {
+        tokens: None,
+        lineage_path: None,
+        cli: cli.to_path_buf(),
+        audit_path: fx.audit.clone(),
+        triggers: Default::default(),
+    };
+    GuiState::new(
+        &state,
+        GuiConfig {
+            workspace: fx.workspace.clone(),
+            bind: HOST.parse().unwrap(),
+            allow_remote: false,
+            public_origin: None,
+            dsl: dsl.to_path_buf(),
+        },
+        LaunchToken::from_hex(HEX).unwrap(),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cli_or_dsl_inside_the_workspace_is_refused() {
+    let fx = fixture();
+    let dsl = PathBuf::from("blut-web-test-no-such-dsl");
+    let planted = fx.workspace.join("bin/blut");
+    executable(&planted, "#!/bin/sh\necho WORKSPACE\n");
+    let why = gui_with(&fx, &planted, &dsl).unwrap_err();
+    assert!(why.contains("--cli"), "{why}");
+    assert!(why.contains("inside the workspace"), "{why}");
+    // Named from outside, through a symlink that leads into it.
+    let link = fx.root.join("outside-bin/blut");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&planted, &link).unwrap();
+    let why = gui_with(&fx, &link, &dsl).unwrap_err();
+    assert!(why.contains("inside the workspace"), "{why}");
+    // Or a directory outside that is a symlink to one inside.
+    std::os::unix::fs::symlink(fx.workspace.join("bin"), fx.root.join("ws-bin")).unwrap();
+    let why = gui_with(&fx, &fx.root.join("ws-bin/blut"), &dsl).unwrap_err();
+    assert!(why.contains("inside the workspace"), "{why}");
+    // blut-dsl, likewise.
+    let why = gui_with(&fx, fake_cli(), &planted).unwrap_err();
+    assert!(why.contains("--dsl"), "{why}");
+    assert!(why.contains("inside the workspace"), "{why}");
+
+    // The control: the same GUI with both outside starts, with the CLI as
+    // an absolute path.
+    let gui = gui_with(&fx, fake_cli(), &dsl).unwrap();
+    assert!(gui.cli.is_absolute(), "{}", gui.cli.display());
+    assert_eq!(gui.cli.file_name(), fake_cli().file_name());
+    assert_eq!(
+        gui.cli.canonicalize().unwrap(),
+        fake_cli().canonicalize().unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cli_that_does_not_resolve_is_refused() {
+    let fx = fixture();
+    let dsl = PathBuf::from("blut-web-test-no-such-dsl");
+    for cli in [
+        PathBuf::from("/nonexistent/blut-web-test/blut"),
+        PathBuf::from("blut-web-test-no-such-program"),
+        PathBuf::new(),
+    ] {
+        let why = gui_with(&fx, &cli, &dsl).unwrap_err();
+        assert!(why.starts_with("--cli"), "{}: {why}", cli.display());
+    }
+    // A file that is not executable.
+    let plain = fx.root.join("plain/blut");
+    std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
+    std::fs::write(&plain, "#!/bin/sh\n").unwrap();
+    let why = gui_with(&fx, &plain, &dsl).unwrap_err();
+    assert!(why.contains("not executable"), "{why}");
+
+    // blut-dsl is installed separately: a bare name that is not found only
+    // leaves `.star` off, and is kept as a name nothing starts. A path that
+    // does not resolve is a mistake, and refused.
+    let gui = gui_with(&fx, fake_cli(), &dsl).unwrap();
+    assert_eq!(gui.dsl, dsl);
+    let why = gui_with(&fx, fake_cli(), Path::new("/nonexistent/blut-dsl")).unwrap_err();
+    assert!(why.starts_with("--dsl"), "{why}");
+}
+
+/// The real `blut-web`, started in `start` with `args`, with its own
+/// config, state and data dirs under `home` (nothing of the user's is read
+/// or written) and its audit log, and so its state dir, in `home/state`.
+fn binary(home: &Path, start: &Path, args: &[&std::ffi::OsStr]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_blut-web"));
+    cmd.current_dir(start)
+        .args(args)
+        .arg("--audit")
+        .arg(home.join("state/audit.jsonl"))
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_STATE_HOME", home.join("xdg-state"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("LAMU_TRAIN_DATA_DIR", home.join("data"))
+        .env("BLUT_REGISTRY_DB", home.join("registry.db"))
+        .env_remove("BLUT_TRIGGERS")
+        .env("RUST_LOG", "info")
+        .stdin(Stdio::null());
+    cmd
+}
+
+/// Kills the server when the test ends, pass or fail.
+struct Server(std::process::Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A home for the binary: `start` (where it is started), `ws` (the
+/// workspace, with `plan.json`) and `abs`, each holding a `blut` that says
+/// which one it is, the workspace's at the same relative path, `bin/blut`,
+/// as the start directory's.
+struct Home {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Home {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("ws")).unwrap();
+        std::fs::write(root.join("ws/plan.json"), PLAN).unwrap();
+        executable(&root.join("start/bin/blut"), "#!/bin/sh\necho RAN-START\n");
+        executable(&root.join("ws/bin/blut"), "#!/bin/sh\necho RAN-WORKSPACE\n");
+        executable(&root.join("abs/blut"), "#!/bin/sh\necho RAN-ABSOLUTE\n");
+        Self { _dir: dir, root }
+    }
+
+    /// `blut-web --workspace ws --bind 127.0.0.1:0` plus `args`, started
+    /// in `start` with `PATH` set to `path` (or this process's).
+    fn serve(&self, args: &[&str], path: Option<&std::ffi::OsStr>) -> (Server, u16, String) {
+        let ws = self.root.join("ws");
+        let mut argv: Vec<&std::ffi::OsStr> = vec![
+            "--workspace".as_ref(),
+            ws.as_os_str(),
+            "--bind".as_ref(),
+            "127.0.0.1:0".as_ref(),
+        ];
+        argv.extend(args.iter().map(|a| std::ffi::OsStr::new(*a)));
+        let mut cmd = binary(&self.root, &self.root.join("start"), &argv);
+        if let Some(path) = path {
+            cmd.env("PATH", path);
+        }
+        let stderr = self.root.join("stderr");
+        let server = Server(
+            cmd.stdout(Stdio::null())
+                .stderr(std::fs::File::create(&stderr).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        // stderr is not a terminal: the launch URL is only in its file.
+        let gui_dir = self.root.join("state/web-gui");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let url = loop {
+            let found = gui_dir.read_dir().ok().and_then(|d| {
+                d.map(|e| e.unwrap().path())
+                    .find(|p| p.extension().is_some_and(|e| e == "url"))
+            });
+            if let Some(text) = found.and_then(|p| std::fs::read_to_string(p).ok())
+                && text.ends_with('\n')
+            {
+                break text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no launch URL: {}",
+                std::fs::read_to_string(&stderr).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let rest = url.trim().strip_prefix("http://127.0.0.1:").unwrap();
+        let (port, token) = rest.split_once("/plan#token=").unwrap();
+        (server, port.parse().unwrap(), token.to_string())
+    }
+
+    /// Start with `args` in `start` and expect a refusal before anything
+    /// is bound: `port` is held, so a start that got as far as binding
+    /// fails with "address in use" instead. Returns stderr.
+    fn refused(&self, port: u16, args: &[&std::ffi::OsStr]) -> String {
+        let bind = format!("127.0.0.1:{port}");
+        let mut argv: Vec<&std::ffi::OsStr> = vec!["--bind".as_ref(), bind.as_ref()];
+        argv.extend_from_slice(args);
+        let out = binary(&self.root, &self.root.join("start"), &argv)
+            .output()
+            .expect("run the blut-web binary");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "{args:?} started: {stderr}");
+        stderr
+    }
+}
+
+/// A dry run of `plan.json` on the server at `port`, over a real socket:
+/// the lines the CLI printed.
+fn dry_run_output(port: u16, token: &str) -> Vec<String> {
+    let body = json!({"path": "plan.json", "sha256": sha256_hex(PLAN.as_bytes()), "dry_run": true})
+        .to_string();
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    write!(
+        stream,
+        "POST /api/plan/run HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let (_, json) = answer.split_once("\r\n\r\n").unwrap();
+    let status: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(status["exit_code"], 0, "{status}");
+    status["log_tail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_relative_cli_is_the_start_directorys_never_the_workspaces() {
+    // `--cli bin/blut`: the start directory and the workspace both have
+    // one. A run starts from the workspace, and still runs the start
+    // directory's.
+    let home = Home::new();
+    let (server, port, token) = home.serve(&["--cli", "bin/blut"], None);
+    let printed = dry_run_output(port, &token);
+    assert_eq!(printed, ["RAN-START"], "{printed:?}");
+    drop(server);
+
+    // With the start directory's gone, the workspace's is still never
+    // taken: blut-web refuses to start, before it binds anything.
+    std::fs::remove_file(home.root.join("start/bin/blut")).unwrap();
+    let (_held, port) = held_port();
+    let why = home.refused(
+        port,
+        &[
+            "--workspace".as_ref(),
+            home.root.join("ws").as_os_str(),
+            "--cli".as_ref(),
+            "bin/blut".as_ref(),
+        ],
+    );
+    assert!(why.contains("--cli bin/blut"), "{why}");
+    assert!(!why.contains("in use"), "it bound first: {why}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bare_cli_is_never_found_through_a_relative_path_entry() {
+    // `--cli blut` with `PATH=bin:<abs>:/usr/bin:/bin`: `bin` is relative,
+    // and both the start directory and the workspace have a `bin/blut`.
+    let home = Home::new();
+    let path = std::env::join_paths([
+        PathBuf::from("bin"),
+        home.root.join("abs"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ])
+    .unwrap();
+    let (_server, port, token) = home.serve(&["--cli", "blut"], Some(path.as_os_str()));
+    let printed = dry_run_output(port, &token);
+    assert_eq!(printed, ["RAN-ABSOLUTE"], "{printed:?}");
+}
+
+/// A port held by this test on loopback for as long as the listener lives.
+fn held_port() -> (std::net::TcpListener, u16) {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
+#[cfg(unix)]
+#[test]
+fn the_binary_refuses_a_cli_or_dsl_it_cannot_resolve_or_in_the_workspace_before_binding() {
+    let home = Home::new();
+    let ws = home.root.join("ws");
+    let in_ws = ws.join("bin/blut");
+    let (_held, port) = held_port();
+    let gui = |extra: &[&std::ffi::OsStr]| {
+        let mut args: Vec<&std::ffi::OsStr> = vec!["--workspace".as_ref(), ws.as_os_str()];
+        args.extend_from_slice(extra);
+        home.refused(port, &args)
+    };
+    for (args, expect) in [
+        (
+            vec!["--cli".as_ref(), in_ws.as_os_str()],
+            "inside the workspace",
+        ),
+        (
+            vec!["--cli".as_ref(), "/nonexistent/blut-web-test/blut".as_ref()],
+            "--cli",
+        ),
+        (
+            vec!["--cli".as_ref(), "blut-web-test-no-such-program".as_ref()],
+            "PATH",
+        ),
+        (
+            vec![
+                "--cli".as_ref(),
+                "/bin/false".as_ref(),
+                "--dsl".as_ref(),
+                in_ws.as_os_str(),
+            ],
+            "inside the workspace",
+        ),
+        (
+            vec![
+                "--cli".as_ref(),
+                "/bin/false".as_ref(),
+                "--dsl".as_ref(),
+                "/nonexistent/blut-dsl".as_ref(),
+            ],
+            "--dsl",
+        ),
+    ] {
+        let why = gui(&args);
+        assert!(why.contains(expect), "{args:?}: {why}");
+        assert!(!why.contains("in use"), "{args:?} bound first: {why}");
+    }
+    // The controls, on the same held port, get as far as the bind: a CLI
+    // outside with blut-dsl missing (a warning only), and, without the
+    // GUI, a CLI that is not found (a warning only, as in 0.4).
+    let why = gui(&[
+        "--cli".as_ref(),
+        "/bin/false".as_ref(),
+        "--dsl".as_ref(),
+        "blut-web-test-no-such-dsl".as_ref(),
+    ]);
+    assert!(why.contains("bind"), "{why}");
+    let why = home.refused(
+        port,
+        &["--cli".as_ref(), "blut-web-test-no-such-program".as_ref()],
+    );
+    assert!(why.contains("bind"), "{why}");
 }
