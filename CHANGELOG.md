@@ -42,6 +42,9 @@ depend on this crate.
   (`--wait`). It now holds on `free_ram` within `--wait`, probing every 5
   seconds, and exits 75 when the wait ends. A footprint the box can never fit
   is still refused at once. Found by the recorded trace13 bakeoff (p11 to p13).
+- **Lockfiles no longer pin the yanked serde 1.0.229.** serde, serde_core and
+  serde_derive move to 1.0.230 in the root `Cargo.lock` and in the lockfile of
+  every sidecar workspace and `fuzz/`; nothing else changes.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 
