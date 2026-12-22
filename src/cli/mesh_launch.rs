@@ -300,6 +300,13 @@ mod with_p2p {
         .await
         .map_err(|e| anyhow!("--launcher p2p: start the mesh node: {e}"))?;
         node.set_objects(objects.clone());
+        // Key rotation (P11): a worker's accepted rotation moves its node
+        // binding here, and this machine presents its own chain.
+        node.set_node_bindings(Arc::new(crate::p2p::rotation::HistoryBindings::default()));
+        match crate::p2p::rotation::presented_chain(&cfg.key_path, &keypair) {
+            Ok(chain) => node.set_key_rotations(chain),
+            Err(e) => eprintln!("warning: {e}"),
+        }
         if let Some(spec) = &cfg.advertise {
             node.set_advertise_addr(crate::cli::p2p::resolve_advertise(spec).await?);
         }

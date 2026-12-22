@@ -529,8 +529,21 @@ Cluster membership (0.4 participation, P9; `blut cluster join`, `blut cluster le
   withheld` when the node does not trust this machine's cluster client, or
   `unreachable` with why). Then it prints the token another machine joins
   with. `--json` prints `{"schema": "blut.cluster-status/v1", "seed",
-  "join"?, "nodes": [{peer_id, addr?, seed, local, advert?, error?}]}`. It
-  fails when the seed does not answer or this machine is in no cluster.
+  "join"?, "nodes": [{peer_id, addr?, seed, local, advert?, error?}],
+  "key_conflicts"?: [{node, bound, claimed, pubkey?, reason, first_seen,
+  last_seen, accept}]}`. It fails when the seed does not answer or this
+  machine is in no cluster. Under the table it lists each new key refused
+  for a node known here (no valid rotation statement) with the command that
+  accepts it by hand, `blut p2p peers rotate <old> <new>`.
+- Key rotation (PARTICIPATION.md P11): `blut p2p keys rotate [--key F]
+  [--json]` replaces the key and appends a statement signed by the old key
+  to the chain beside it (`<key>.rotations.json`, `p2p::rotation`).
+  `MeshNode::set_key_rotations(chain)` presents it to each peer on connect;
+  `MeshNode::set_node_bindings(Arc<dyn NodeBindings>)` names the bindings an
+  accepted rotation moves (`HistoryBindings` in production). The one check
+  for a node identity seen with a key is `rotation::check_key(&registry,
+  &bindings, node, peer)` or `MeshNode::check_node_key(node, peer).await`:
+  `Unbound`, `Current`, `Retired { successor, seq }` or `Conflict { bound }`.
 
 Outcomes count in the submitter's peer registry (`MeshNode::record_peer_outcome`:
 completed and failed tasks, local reputation), which is saved off the async

@@ -173,6 +173,10 @@ async fn gather() -> Vec<Check> {
     checks.push(p2p_key_check(
         super::p2p::p2p_cli::default_key_path().ok().as_deref(),
     ));
+    #[cfg(feature = "p2p")]
+    checks.push(p2p_rotation_check(
+        super::p2p::p2p_cli::default_registry_path().ok().as_deref(),
+    ));
     checks
 }
 
@@ -799,6 +803,73 @@ pub(crate) fn p2p_key_check(path: Option<&Path>) -> Check {
     Check::new(ID, Status::Ok, format!("identity key at {shown}"))
 }
 
+/// `p2p.rotation`: no node known here is claimed by a new key this machine
+/// refused for want of a valid rotation statement (PARTICIPATION.md P11).
+/// Each refused key is listed with the command that accepts it by hand.
+/// Reads only: the registry and the refused keys recorded beside it.
+#[cfg(feature = "p2p")]
+pub(crate) fn p2p_rotation_check(registry: Option<&Path>) -> Check {
+    const ID: &str = "p2p.rotation";
+    let Some(registry) = registry else {
+        return Check::new(
+            ID,
+            Status::Skip,
+            "the peer registry path is unknown (no data directory)",
+        );
+    };
+    let retired = match crate::p2p::registry::PeerRegistry::load(registry) {
+        Ok(reg) => reg.retired_keys().count(),
+        Err(e) => {
+            return Check::new(ID, Status::Warn, "the peer registry cannot be read")
+                .detail(vec![e.to_string()]);
+        }
+    };
+    let path = crate::p2p::rotation::conflicts_path(registry);
+    let conflicts = match crate::p2p::rotation::read_conflicts(&path) {
+        Ok(conflicts) => conflicts,
+        Err(e) => {
+            return Check::new(
+                ID,
+                Status::Warn,
+                format!("{} cannot be read", path.display()),
+            )
+            .detail(vec![e.to_string()]);
+        }
+    };
+    let retired_note = match retired {
+        0 => String::new(),
+        1 => "; 1 key retired by rotation".to_string(),
+        n => format!("; {n} keys retired by rotation"),
+    };
+    if conflicts.is_empty() {
+        return Check::new(
+            ID,
+            Status::Ok,
+            format!("no refused node keys{retired_note}"),
+        );
+    }
+    let mut detail = Vec::new();
+    for c in &conflicts {
+        detail.push(format!(
+            "node {}: bound here to {}, claimed by {} ({})",
+            c.node, c.bound, c.claimed, c.reason
+        ));
+        detail.push(format!("  accept it by hand: {}", c.accept_command()));
+    }
+    let summary = format!(
+        "{} new key{} refused for a known node: no valid rotation statement{retired_note}",
+        conflicts.len(),
+        if conflicts.len() == 1 { "" } else { "s" }
+    );
+    let fix = match conflicts.as_slice() {
+        [one] => one.accept_command(),
+        _ => "accept each by hand with the command under it, or leave it refused".to_string(),
+    };
+    Check::new(ID, Status::Warn, summary)
+        .detail(detail)
+        .fix(fix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1031,6 +1102,44 @@ mod tests {
         let quiet = render(&checks, true);
         assert!(!quiet.contains("config"), "{quiet}");
         assert!(quiet.contains("node.calibration"), "{quiet}");
+    }
+
+    /// A refused key shows with the exact command that accepts it; none
+    /// is ok; doctor writes nothing.
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn a_refused_node_key_warns_with_the_command_that_accepts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("peers.json");
+        let ok = p2p_rotation_check(Some(&registry));
+        assert_eq!(ok.status, Status::Ok, "{ok:?}");
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "doctor wrote to the data directory"
+        );
+        let line = "ef".repeat(64);
+        crate::p2p::rotation::record_conflict(
+            &crate::p2p::rotation::conflicts_path(&registry),
+            crate::p2p::rotation::KeyConflict::new(
+                "node-desk",
+                "0011223344556677",
+                "8899aabbccddeeff",
+                Some(line.clone()),
+                "statement 1 is not signed by the old key it names (forged)",
+            ),
+        )
+        .unwrap();
+        let warn = p2p_rotation_check(Some(&registry));
+        assert_eq!(warn.status, Status::Warn);
+        let command = format!("blut p2p peers rotate 0011223344556677 {line}");
+        assert_eq!(warn.fix.as_deref(), Some(command.as_str()));
+        assert!(
+            warn.detail.iter().any(|l| l.contains("forged")),
+            "{:?}",
+            warn.detail
+        );
+        let text = render(&[warn], false);
+        assert!(text.contains(&format!("fix: {command}")), "{text}");
     }
 
     #[cfg(feature = "p2p")]

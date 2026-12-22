@@ -21,6 +21,28 @@ pub struct PeerRegistry {
     peers: HashMap<PeerId, PeerInfo>,
     #[serde(skip)]
     path: PathBuf,
+    /// Keys retired by an accepted key rotation ([`crate::p2p::rotation`]):
+    /// never registered again, and never the old key of another rotation.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    retired: HashMap<PeerId, RetiredKey>,
+}
+
+/// A key an accepted rotation retired (PARTICIPATION.md P11): which node it
+/// spoke for, the key that replaced it and the rotation's generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredKey {
+    /// The node identity the key spoke for, when known.
+    #[serde(default)]
+    pub node: String,
+    /// The key that replaced it.
+    pub successor: PeerId,
+    /// The rotation's generation ([`KeyRotation::seq`]); 0 for a rotation
+    /// accepted by hand (`blut p2p peers rotate`).
+    ///
+    /// [`KeyRotation::seq`]: crate::p2p::rotation::KeyRotation::seq
+    pub seq: u64,
+    /// When this registry retired it.
+    pub retired_at: jiff::Timestamp,
 }
 
 impl PeerRegistry {
@@ -41,6 +63,7 @@ impl PeerRegistry {
             Ok(Self {
                 peers: HashMap::new(),
                 path: path.to_path_buf(),
+                retired: HashMap::new(),
             })
         }
     }
@@ -90,8 +113,14 @@ impl PeerRegistry {
     }
 
     /// Add or update a peer. If the peer already exists, updates its
-    /// capabilities and last_seen but preserves trust and reputation.
+    /// capabilities and last_seen but preserves trust and reputation. A key
+    /// retired by a rotation is not registered again (a handshake or a task
+    /// outcome from it changes nothing); only accepting it by hand
+    /// (`blut p2p peers rotate`) brings it back.
     pub fn upsert(&mut self, info: PeerInfo) {
+        if self.retired.contains_key(&info.id) {
+            return;
+        }
         if let Some(existing) = self.peers.get_mut(&info.id) {
             existing.capabilities = info.capabilities;
             existing.last_seen = jiff::Timestamp::now();
@@ -208,6 +237,44 @@ impl PeerRegistry {
         Ok(subject.trust)
     }
 
+    /// The file this registry loads from and saves to.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Why `id` is retired, if an accepted rotation retired it.
+    pub fn retired(&self, id: &PeerId) -> Option<&RetiredKey> {
+        self.retired.get(id)
+    }
+
+    /// The retired key whose display id (as adverts and node bindings name a
+    /// peer, [`PeerId`]'s `Display`) is `shown`.
+    pub fn retired_shown(&self, shown: &str) -> Option<(&PeerId, &RetiredKey)> {
+        self.retired.iter().find(|(id, _)| id.to_string() == shown)
+    }
+
+    /// Every retired key.
+    pub fn retired_keys(&self) -> impl Iterator<Item = (&PeerId, &RetiredKey)> {
+        self.retired.iter()
+    }
+
+    /// Retire `id`: drop it from the peers and record why.
+    pub(crate) fn retire(&mut self, id: &PeerId, why: RetiredKey) {
+        self.peers.remove(id);
+        self.retired.insert(id.clone(), why);
+    }
+
+    /// Forget that `id` was retired (the owner accepted it again by hand).
+    pub(crate) fn unretire(&mut self, id: &PeerId) -> bool {
+        self.retired.remove(id).is_some()
+    }
+
+    /// Put `info` in place of whatever entry its id has, trust and
+    /// reputation included (a rotation hands them to the new key).
+    pub(crate) fn replace(&mut self, info: PeerInfo) {
+        self.peers.insert(info.id.clone(), info);
+    }
+
     /// Number of registered peers.
     pub fn len(&self) -> usize {
         self.peers.len()
@@ -248,6 +315,7 @@ mod tests {
         PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         }
     }
 
@@ -330,6 +398,7 @@ mod tests {
         let mut reg = PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         };
         let peer = make_peer(TrustLevel::Anonymous);
         let id = peer.id.clone();
@@ -343,6 +412,7 @@ mod tests {
         let mut reg = PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         };
         let peer = make_peer(TrustLevel::Anonymous);
         reg.add(peer.clone()).unwrap();
@@ -354,6 +424,7 @@ mod tests {
         let mut reg = PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         };
         let mut peer = make_peer(TrustLevel::Anonymous);
         let id = peer.id.clone();
@@ -372,6 +443,7 @@ mod tests {
         let mut reg = PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         };
         let peer = make_peer(TrustLevel::Registered);
         let id = peer.id.clone();
@@ -386,6 +458,7 @@ mod tests {
         let mut reg = PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         };
         reg.add(make_peer(TrustLevel::Anonymous)).unwrap();
         reg.add(make_peer(TrustLevel::Registered)).unwrap();
@@ -401,6 +474,7 @@ mod tests {
         let mut reg = PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         };
         let mut peer = make_peer(TrustLevel::Registered);
         peer.capabilities.cpu_cores = 16;
@@ -424,6 +498,7 @@ mod tests {
         let mut reg = PeerRegistry {
             peers: HashMap::new(),
             path: PathBuf::new(),
+            retired: HashMap::new(),
         };
         let peer = make_peer(TrustLevel::Anonymous);
         let id = peer.id.clone();

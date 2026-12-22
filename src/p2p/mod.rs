@@ -28,6 +28,7 @@ pub mod peer;
 pub mod peer_exec;
 pub mod privacy;
 pub mod registry;
+pub mod rotation;
 pub mod smoke;
 pub mod task;
 pub mod transport;

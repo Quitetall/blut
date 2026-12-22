@@ -21,6 +21,23 @@ depend on this crate.
   `cloud_surfaced` flag.** `Visibility::All` and `false` are the old
   behaviour.
 
+### Added
+- **Key rotation detected automatically (PARTICIPATION.md P11).** `blut p2p
+  keys rotate` replaces the mesh key and signs a statement, with the old key
+  and countersigned by the new one, that hands the node identity on; the
+  chain is kept beside the key file. A restarted `p2p node` presents it to
+  every peer it connects to (`MeshFrame::KeyRotation`). A peer that knew an
+  old key in the chain gives the new key its trust, reputation and node
+  bindings, and retires the old key (`PeerRegistry::retired`): a retired key
+  is never registered again and its later statements are refused. A forged,
+  replayed or forked statement, a squatter's chain, or a new key advertising
+  a known node with no statement is refused and recorded
+  (`key_conflicts.json`); `blut cluster status` and `blut doctor`
+  (`p2p.rotation`) print the command that accepts it by hand, the new `blut
+  p2p peers rotate <old> <new>`. `p2p::rotation::check_key` (and
+  `MeshNode::check_node_key`) is the one check for a node identity seen with
+  a key.
+
 ### Fixed
 - **`blut lineage trace <prefix>` no longer reveals restricted artifacts.** It
   counted every match in "N artifacts match", picked the newest even when it

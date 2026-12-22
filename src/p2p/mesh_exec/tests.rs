@@ -799,6 +799,58 @@ fn a_stale_trust_snapshot_cannot_bind_after_the_peer_is_lowered() {
     );
 }
 
+/// A second key advertising a node bound to another key, with no rotation
+/// statement, is refused, and the refusal is recorded with the command
+/// that accepts the key by hand (PARTICIPATION.md P11). A merely untrusted
+/// peer naming an unbound node is refused without a record.
+#[test]
+fn a_new_key_for_a_bound_node_is_refused_and_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peers.json");
+    let (owner, squatter) = (KeyPair::generate(), KeyPair::generate());
+    let mut registry = PeerRegistry::load(&path).unwrap();
+    for key in [&owner, &squatter] {
+        registry.upsert(PeerInfo::new(
+            key.verifying,
+            key.x25519_public,
+            TrustLevel::Registered,
+            PeerCapabilities::default(),
+        ));
+    }
+    registry.save().unwrap();
+    let book = HistoryNodeBook {
+        local_id: None,
+        history: Some(dir.path().to_path_buf()),
+        registry: Some(path.clone()),
+    };
+    let (owner_id, squatter_id) = (
+        PeerId::from_pubkey(&owner.verifying).to_string(),
+        PeerId::from_pubkey(&squatter.verifying).to_string(),
+    );
+    let conflicts = crate::p2p::rotation::conflicts_path(&path);
+    assert!(!book.bind("node-lab", &squatter_id, false));
+    assert!(
+        crate::p2p::rotation::read_conflicts(&conflicts)
+            .unwrap()
+            .is_empty(),
+        "an untrusted peer naming an unbound node is no key conflict"
+    );
+    assert!(book.bind("node-desk", &owner_id, true));
+    assert!(
+        !book.bind("node-desk", &squatter_id, true),
+        "a trusted squatter cannot take a bound node"
+    );
+    let recorded = crate::p2p::rotation::read_conflicts(&conflicts).unwrap();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].node, "node-desk");
+    assert_eq!(recorded[0].bound, owner_id);
+    assert_eq!(recorded[0].claimed, squatter_id);
+    assert_eq!(
+        recorded[0].accept_command(),
+        format!("blut p2p peers rotate {owner_id} {squatter_id}")
+    );
+}
+
 /// A remote submitter's `interactive` never runs as interactive, on any
 /// worker, including one its owner configured as `interactive`.
 #[test]

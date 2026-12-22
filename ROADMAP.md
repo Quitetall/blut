@@ -523,7 +523,7 @@ What is still 0.5 is evidence and two features the 0.4 packages left out
 - **A real second machine.** The PT-PROOF2 recorded run (`schedule-cluster.toml`) and a two-machine mesh with real adverts and history. The owner picks the machine; docs/BAKEOFF.md lists what it needs. Status: owed.
 - **A real GPU preemption run.** A real trainer preempted and resumed on this desktop, through the systemd path. Status: owed; needs the owner's go.
 - **Gossip of adverts.** Adverts are not gossiped or cached, so `blut cluster status` shows only nodes the seed is connected to. Status: planned.
-- **Key rotation detected automatically.** Rebinding a node after a key rotation needs the owner to remove or lower the old peer. Status: planned.
+- **Key rotation detected automatically.** `blut p2p keys rotate` signs the new key over with the old one; a peer that knew the old key accepts the new one on connect, hands it the old key's trust and node, and retires the old key. A new key with no valid statement is refused, and `blut cluster status` and `blut doctor` print the command that accepts it by hand (PARTICIPATION.md P11). Status: landed; tested on the loopback mesh. A seed's own rotation is not yet followed by its members.
 
 ## Semantic graphs on the executor (0.5)
 

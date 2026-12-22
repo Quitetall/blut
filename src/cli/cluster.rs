@@ -428,6 +428,94 @@ struct StatusView<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     join: Option<String>,
     nodes: &'a [StatusRow],
+    /// New keys refused for a node this machine knows (P11), each with the
+    /// command that accepts it by hand.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    key_conflicts: Vec<KeyConflictView<'a>>,
+}
+
+/// A refused key and the command that accepts it.
+#[derive(Serialize)]
+struct KeyConflictView<'a> {
+    #[serde(flatten)]
+    conflict: &'a crate::p2p::rotation::KeyConflict,
+    accept: String,
+}
+
+/// The new keys this machine refuses for a node it knows (PARTICIPATION.md
+/// P11): those the adverts in `rows` show now, recorded beside the peer
+/// registry so `blut doctor` shows them too, and those recorded before.
+fn key_conflicts(rows: &[StatusRow]) -> Vec<crate::p2p::rotation::KeyConflict> {
+    use crate::p2p::rotation::{self, KeyCheck, KeyConflict};
+    let Ok(reg_path) = super::p2p_cli::default_registry_path() else {
+        return Vec::new();
+    };
+    let path = rotation::conflicts_path(&reg_path);
+    if let Ok(registry) = crate::p2p::registry::PeerRegistry::load(&reg_path) {
+        let bindings = history::read_node_bindings().unwrap_or_default();
+        for row in rows {
+            let Some(advert) = row
+                .advert
+                .as_ref()
+                .filter(|a| !a.withheld && !a.node.is_empty())
+            else {
+                continue;
+            };
+            let (bound, reason) =
+                match rotation::check_key(&registry, &bindings, &advert.node, &advert.peer_id) {
+                    KeyCheck::Conflict { bound } => (
+                        bound,
+                        "it advertises the node with no rotation statement signed by the key \
+                         the node is bound to"
+                            .to_string(),
+                    ),
+                    KeyCheck::Retired { successor, seq } => (
+                        bindings
+                            .get(&advert.node)
+                            .cloned()
+                            .unwrap_or_else(|| successor.to_string()),
+                        format!("a key retired here by rotation {seq} to {successor}"),
+                    ),
+                    _ => continue,
+                };
+            // The line only if it is the key the advert came from.
+            let pubkey = Some(advert.pubkey.clone()).filter(|line| {
+                line.len() == 128
+                    && super::peer_from_pubkey_line(line, crate::p2p::trust::TrustLevel::Anonymous)
+                        .is_ok_and(|p| p.id.to_string() == advert.peer_id)
+            });
+            let conflict = KeyConflict::new(&advert.node, bound, &advert.peer_id, pubkey, reason);
+            if let Err(e) = rotation::record_conflict(&path, conflict) {
+                eprintln!("warning: {e}");
+            }
+        }
+    }
+    rotation::read_conflicts(&path).unwrap_or_else(|e| {
+        eprintln!("warning: {e}");
+        Vec::new()
+    })
+}
+
+/// The refused keys under the status table, each with its command.
+fn key_conflicts_text(conflicts: &[crate::p2p::rotation::KeyConflict]) -> String {
+    if conflicts.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\nrefused keys: a node known here, claimed by a new key with no valid rotation \
+         statement from its old one\n",
+    );
+    for c in conflicts {
+        out.push_str(&format!(
+            "  node {}: bound here to {}, claimed by {}: {}\n    accept it by hand: {}\n",
+            c.node,
+            c.bound,
+            c.claimed,
+            c.reason,
+            c.accept_command()
+        ));
+    }
+    out
 }
 
 /// The status rows of the cluster this machine joined, each node asked
@@ -489,6 +577,7 @@ async fn status(args: StatusArgs) -> anyhow::Result<()> {
         .seed_pubkey
         .as_ref()
         .map(|line| format!("{seed_addr}@{line}"));
+    let conflicts = key_conflicts(&rows);
     if args.json {
         return super::json_out::emit(
             STATUS_SCHEMA,
@@ -496,10 +585,18 @@ async fn status(args: StatusArgs) -> anyhow::Result<()> {
                 seed: &m.seed,
                 join,
                 nodes: &rows,
+                key_conflicts: conflicts
+                    .iter()
+                    .map(|conflict| KeyConflictView {
+                        conflict,
+                        accept: conflict.accept_command(),
+                    })
+                    .collect(),
             },
         );
     }
     print!("{}", cluster::status_text(&rows));
+    print!("{}", key_conflicts_text(&conflicts));
     if let Some(join) = join {
         println!("\njoin another machine: blut cluster join {join}");
     }
@@ -513,6 +610,39 @@ fn short(peer_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_keys_print_with_the_command_that_accepts_them() {
+        assert_eq!(key_conflicts_text(&[]), "");
+        let line = "ab".repeat(64);
+        let conflict = crate::p2p::rotation::KeyConflict::new(
+            "node-desk",
+            "0011223344556677",
+            "8899aabbccddeeff",
+            Some(line.clone()),
+            "no rotation statement",
+        );
+        let text = key_conflicts_text(std::slice::from_ref(&conflict));
+        assert!(
+            text.contains(
+                "node node-desk: bound here to 0011223344556677, claimed by 8899aabbccddeeff"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "accept it by hand: blut p2p peers rotate 0011223344556677 {line}"
+            )),
+            "{text}"
+        );
+        let json = serde_json::to_value(KeyConflictView {
+            conflict: &conflict,
+            accept: conflict.accept_command(),
+        })
+        .unwrap();
+        assert_eq!(json["node"], "node-desk");
+        assert_eq!(json["accept"], conflict.accept_command());
+    }
 
     #[test]
     fn the_worker_instructions_install_nothing() {

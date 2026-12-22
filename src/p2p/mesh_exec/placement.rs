@@ -70,10 +70,60 @@ impl NodeBook for HistoryNodeBook {
             Some(dir) => crate::broker::history::bind_node_peer_in(dir, node, peer, &trusted_now),
             None => crate::broker::history::bind_node_peer(node, peer, &trusted_now),
         };
-        bound.unwrap_or_else(|e| {
+        let bound = bound.unwrap_or_else(|e| {
             tracing::warn!("node binding of {node}: {e}");
             false
-        })
+        });
+        if !bound {
+            self.note_refused_key(node, peer);
+        }
+        bound
+    }
+}
+
+impl HistoryNodeBook {
+    /// `peer` advertised `node`, and the binding was refused: when the node
+    /// is bound here to another key, or `peer` is a retired key, record the
+    /// refused key beside the registry, so `blut cluster status` and `blut
+    /// doctor` show the command that accepts it by hand (PARTICIPATION.md
+    /// P11). A peer that is merely untrusted, naming an unbound node, is not
+    /// recorded.
+    fn note_refused_key(&self, node: &str, peer: &str) {
+        let Some(registry_path) = self.registry.as_deref() else {
+            return;
+        };
+        let bindings = match &self.history {
+            Some(dir) => crate::broker::history::read_node_bindings_in(dir),
+            None => crate::broker::history::read_node_bindings(),
+        };
+        let (Ok(bindings), Ok(registry)) = (
+            bindings,
+            crate::p2p::registry::PeerRegistry::load(registry_path),
+        ) else {
+            return;
+        };
+        use crate::p2p::rotation::{KeyCheck, KeyConflict, check_key};
+        let (bound, reason) = match check_key(&registry, &bindings, node, peer) {
+            KeyCheck::Conflict { bound } => (
+                bound,
+                "it advertised the node with no rotation statement signed by the key the node \
+                 is bound to"
+                    .to_string(),
+            ),
+            KeyCheck::Retired { successor, seq } => (
+                bindings
+                    .get(node)
+                    .cloned()
+                    .unwrap_or_else(|| successor.to_string()),
+                format!("a key retired here by rotation {seq} to {successor}"),
+            ),
+            _ => return,
+        };
+        let conflict = KeyConflict::new(node, bound, peer, None, reason);
+        let path = crate::p2p::rotation::conflicts_path(registry_path);
+        if let Err(e) = crate::p2p::rotation::record_conflict(&path, conflict) {
+            tracing::warn!("node binding of {node}: {e}");
+        }
     }
 }
 
