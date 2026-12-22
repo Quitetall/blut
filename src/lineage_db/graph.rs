@@ -246,6 +246,21 @@ impl LineageDb {
         })
     }
 
+    /// Whether `visibility` shows the bytes `hash`: always under
+    /// [`Visibility::All`]; under [`Visibility::Export`], unless the export
+    /// boundary withholds them, as [`graph_upstream`](Self::graph_upstream)
+    /// does. For a view that lists hashes outside a graph (a catalog's
+    /// consumers, a prefix's matches) so it names none the graph would not.
+    pub fn shows(&self, hash: &str, visibility: Visibility<'_>) -> Result<bool> {
+        match visibility {
+            Visibility::All => Ok(true),
+            Visibility::Export(registry_withholds) => Ok(matches!(
+                self.export_verdict(hash, registry_withholds)?,
+                ExportVerdict::Show { .. }
+            )),
+        }
+    }
+
     /// The verdict of [`Visibility::Export`] on `hash`. Every run that
     /// produced it decides ([`producers_of`](Self::producers_of)): each must
     /// be indexed and in a tenant that parses and is not restricted, as

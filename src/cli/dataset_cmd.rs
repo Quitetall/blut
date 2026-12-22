@@ -20,7 +20,8 @@ pub(super) fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
             let records = crate::datasets_db::list(&datasets).map_err(|e| anyhow!("{e}"))?;
             let mut n = 0usize;
             for r in &records {
-                let entry = catalog::project(r, &lineage).map_err(|e| anyhow!("{e}"))?;
+                let entry = catalog::project(r, &lineage, crate::lineage_db::Visibility::All)
+                    .map_err(|e| anyhow!("{e}"))?;
                 catalog::verify_consistency(&entry, r).map_err(|e| anyhow!("{e}"))?;
                 n += 1;
             }
@@ -38,7 +39,10 @@ pub(super) fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
         }
         CatalogCommand::Search { query, cloud, json } => {
             let q = catalog::CatalogQuery::parse(&query).map_err(|e| anyhow!("{e}"))?;
-            let entries = catalog::build_index(&datasets, &lineage).map_err(|e| anyhow!("{e}"))?;
+            // A cloud view leaves out restricted entries, and of the others
+            // every producer and consumer the export boundary withholds.
+            let entries =
+                catalog::build_index(&datasets, &lineage, cloud).map_err(|e| anyhow!("{e}"))?;
             let tags_of = |n: &str| catalog::tags_for(&tags, n).unwrap_or_default();
             let hits = catalog::search(&entries, tags_of, &q, cloud);
             if json {
@@ -69,7 +73,9 @@ pub(super) fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
         }
         CatalogCommand::Show { name, json } => {
             let record = resolve_catalog_record(&datasets, &name)?;
-            let entry = catalog::project(&record, &lineage).map_err(|e| anyhow!("{e}"))?;
+            // A local view: `show` names restricted entries too.
+            let entry = catalog::project(&record, &lineage, crate::lineage_db::Visibility::All)
+                .map_err(|e| anyhow!("{e}"))?;
             // Fail-closed consistency: a drifted schema is an error, not a serve.
             catalog::verify_consistency(&entry, &record).map_err(|e| anyhow!("{e}"))?;
             let entry_tags = catalog::tags_for(&tags, &entry.name).map_err(|e| anyhow!("{e}"))?;

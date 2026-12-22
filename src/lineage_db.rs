@@ -27,7 +27,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TrainError};
@@ -53,6 +53,12 @@ pub use rows::*;
 /// explicit campaign key and report real parameter deltas instead of only an
 /// opaque fingerprint. v5 (ADR 0101) adds the partition-status matrix index.
 /// The open path uses idempotent column checks before each `ALTER TABLE`.
+///
+/// Lowercasing the hashes of rows written before ingest lowercased them
+/// ([`lowercase_hashes`]) is a data fix, not a schema change, so it keeps v5:
+/// it runs, idempotently, on every open for writing. Bumping the version
+/// would make every earlier binary refuse the db, and the store fixtures
+/// (`tests/fixtures/stores`) pin that an open leaves `user_version` alone.
 const SCHEMA_VERSION: i64 = 5;
 
 const CREATE_SCHEMA: &str = "
@@ -205,6 +211,86 @@ fn refuse_newer_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Whether an artifact or edge row spells a hash with capitals, as a row
+/// written before ingest lowercased hashes (2026-06) may. Lookups match
+/// lowercased hashes with `=`, so they never see such a row: a restricted
+/// run's would not count as a producer, and the export boundary would judge
+/// its bytes by the other runs and the dataset registry alone. False for a
+/// table that does not exist yet.
+fn has_mixed_case_hashes(conn: &Connection) -> Result<bool> {
+    let exists = |sql: &str| {
+        conn.query_row(sql, [], |r| r.get::<_, bool>(0))
+            .map_err(|e| TrainError::other(format!("find mixed-case hashes: {e}")))
+    };
+    if table_has_column(conn, "artifacts", "content_hash")?
+        && exists(
+            "SELECT EXISTS(SELECT 1 FROM artifacts WHERE content_hash <> lower(content_hash))",
+        )?
+    {
+        return Ok(true);
+    }
+    Ok(table_has_column(conn, "lineage_edges", "output_hash")?
+        && exists(
+            "SELECT EXISTS(SELECT 1 FROM lineage_edges
+                 WHERE input_hash <> lower(input_hash) OR output_hash <> lower(output_hash))",
+        )?)
+}
+
+/// Lowercase every hash in `artifacts` and `lineage_edges` ([`has_mixed_case_hashes`]),
+/// in one transaction. Idempotent: a db with no hash in capitals is not
+/// written to. An artifact's key does not hold its hash, so its rows never
+/// collide. An edge's key holds its input hash: two edges of one job into one
+/// node whose input hashes differ only in case collide once lowercased. When
+/// they name the same output they are one edge, and one row is kept. When
+/// they name different outputs the db is refused: dropping either row would
+/// drop a run's claim to have produced those bytes, which the export
+/// boundary judges, and the index is rebuilt from the job directories
+/// instead.
+fn lowercase_hashes(conn: &Connection, path: &Path) -> Result<()> {
+    if !has_mixed_case_hashes(conn)? {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|e| TrainError::other(format!("lowercase hashes: begin: {e}")))?;
+    let conflict: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT a.job_id, a.to_idx FROM lineage_edges a JOIN lineage_edges b
+                ON a.job_id = b.job_id AND a.to_idx = b.to_idx
+               AND lower(a.input_hash) = lower(b.input_hash) AND a.rowid < b.rowid
+             WHERE lower(a.output_hash) <> lower(b.output_hash)
+             LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| TrainError::other(format!("lowercase hashes: find conflicts: {e}")))?;
+    if let Some((job, node)) = conflict {
+        return Err(TrainError::other(format!(
+            "lineage.db at {} holds two edges of job {job} into node {node} whose input hashes \
+             differ only in case and whose outputs differ; delete it and run \
+             `blut lineage reindex` to rebuild it from the job directories",
+            path.display()
+        )));
+    }
+    tx.execute(
+        "UPDATE artifacts SET content_hash = lower(content_hash)
+         WHERE content_hash <> lower(content_hash)",
+        [],
+    )
+    .map_err(|e| TrainError::other(format!("lowercase artifact hashes: {e}")))?;
+    // OR REPLACE: a row that lowercases onto another's key replaces it. Both
+    // are the same edge (checked above), so one is kept.
+    tx.execute(
+        "UPDATE OR REPLACE lineage_edges
+         SET input_hash = lower(input_hash), output_hash = lower(output_hash)
+         WHERE input_hash <> lower(input_hash) OR output_hash <> lower(output_hash)",
+        [],
+    )
+    .map_err(|e| TrainError::other(format!("lowercase edge hashes: {e}")))?;
+    tx.commit()
+        .map_err(|e| TrainError::other(format!("lowercase hashes: commit: {e}")))
+}
+
 /// The embedded lineage index.
 pub struct LineageDb {
     conn: Connection,
@@ -279,6 +365,7 @@ impl LineageDb {
             )
             .map_err(|e| TrainError::other(format!("migrate artifacts.reused: {e}")))?;
         }
+        lowercase_hashes(&conn, path.as_ref())?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(|e| TrainError::other(format!("set user_version: {e}")))?;
         Ok(Self { conn })
@@ -286,7 +373,9 @@ impl LineageDb {
 
     /// Open the index at `path` for reading. `None` when there is no file; it is
     /// never created and never migrated. A newer schema is refused, as by
-    /// [`open_at`](Self::open_at).
+    /// [`open_at`](Self::open_at), and so is a db that still holds hashes in
+    /// capitals, which only an open for writing lowercases: read as they are,
+    /// a restricted run's rows would not count at the export boundary.
     pub fn open_read_only_at(path: impl AsRef<Path>) -> Result<Option<Self>> {
         let path = path.as_ref();
         let exists = path
@@ -300,6 +389,14 @@ impl LineageDb {
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| TrainError::other(format!("busy_timeout: {e}")))?;
         refuse_newer_schema(&conn)?;
+        if has_mixed_case_hashes(&conn)? {
+            return Err(TrainError::other(format!(
+                "lineage.db at {} holds hashes written before ingest lowercased them; \
+                 open it once for writing to migrate it (`blut lineage trace`, `graph` \
+                 or `card` with any hash does)",
+                path.display()
+            )));
+        }
         Ok(Some(Self { conn }))
     }
 

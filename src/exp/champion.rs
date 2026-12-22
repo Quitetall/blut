@@ -1117,7 +1117,8 @@ pub fn alias_of(arm: Option<&str>, seed: Option<u64>) -> String {
 /// with its experiment section: the arm and seed it came from, its scorecard
 /// on the experiment's suite, and the verdicts on its arm. The run part comes
 /// from the lineage index, through the job of the checkpoint's origin
-/// (`model_origins.job_id`). `pointers` lists every alias that points at it
+/// (`model_origins.job_id`), and only when the index holds that job's run
+/// in the experiment's tenant. `pointers` lists every alias that points at it
 /// now; they are not part of `card_hash`. A checkpoint with no arm and seed
 /// (set by bare hash) gets no experiment section.
 pub fn card(src: &Sources, tenant: Option<&str>, exp: &str, alias: &str) -> Result<ModelCard> {
@@ -1142,7 +1143,7 @@ pub fn card(src: &Sources, tenant: Option<&str>, exp: &str, alias: &str) -> Resu
         .into_iter()
         .rev()
         .find(|o| o.experiment.as_deref() == Some(exp));
-    let mut content = lineage_content(src, &hash, origin.as_ref().map(|o| o.job_id.as_str()))?;
+    let mut content = lineage_content(src, t, &hash, origin.as_ref().map(|o| o.job_id.as_str()))?;
     let (arm, seed) = match &origin {
         Some(o) => (o.arm.clone(), o.seed),
         None => {
@@ -1168,13 +1169,26 @@ pub fn card(src: &Sources, tenant: Option<&str>, exp: &str, alias: &str) -> Resu
 }
 
 /// The lineage part of a card: [`crate::lineage_db::LineageDb::model_card`],
-/// with the run of `job` when the index names another producer. Without an
-/// index entry the card holds the hash and the job only. An export, as
+/// with the run of `job`, the checkpoint's origin, when the index names
+/// another producer or the export withholds the model. An export, as
 /// `blut lineage card` is: this host's dataset registry judges the raw data
 /// sources.
-fn lineage_content(src: &Sources, hash: &str, job: Option<&str>) -> Result<CardContent> {
+///
+/// `job` comes from the model registry, not through the export boundary, so
+/// it counts only when the index holds its run in `tenant`, the
+/// experiment's. A job with no run in the index (or no index), with a run in
+/// another tenant, or with a tenant that does not parse is left out, with
+/// every detail of its run: a restricted run's recipe, config, gate outcome
+/// and metrics went into an exported card this way.
+fn lineage_content(
+    src: &Sources,
+    tenant: &str,
+    hash: &str,
+    job: Option<&str>,
+) -> Result<CardContent> {
     let Some(db) = crate::lineage_db::LineageDb::open_read_only_at(&src.lineage_db)? else {
-        return Ok(CardContent::new(hash).with_job_id(job.map(str::to_string)));
+        // No index: nothing shows which tenant the origin job ran in.
+        return Ok(CardContent::new(hash));
     };
     let datasets = crate::datasets_db::open_read_only()?;
     let withholds =
@@ -1185,19 +1199,28 @@ fn lineage_content(src: &Sources, hash: &str, job: Option<&str>) -> Result<CardC
         .unwrap_or_else(|| CardContent::new(hash));
     if let Some(job) = job
         && content.job_id.as_deref() != Some(job)
+        && let Some(run) = db.get_run(job)?
+        && same_tenant(&run.tenant, tenant)
     {
-        content = content.with_job_id(Some(job.to_string()));
-        if let Some(run) = db.get_run(job)? {
-            let mut metrics = db.final_metrics(job)?;
-            metrics.sort_by(|a, b| a.0.cmp(&b.0));
-            content = content
-                .with_recipe(Some(run.recipe))
-                .with_config_fingerprint(run.config_fingerprint)
-                .with_gate_outcome(run.outcome)
-                .with_metrics(metrics);
-        }
+        let mut metrics = db.final_metrics(job)?;
+        metrics.sort_by(|a, b| a.0.cmp(&b.0));
+        content = content
+            .with_job_id(Some(job.to_string()))
+            .with_recipe(Some(run.recipe))
+            .with_config_fingerprint(run.config_fingerprint)
+            .with_gate_outcome(run.outcome)
+            .with_metrics(metrics);
     }
     Ok(content)
+}
+
+/// Whether a run's tenant `run_tenant` is `tenant`. A tenant that does not
+/// parse is no tenant, so it is never the same.
+fn same_tenant(run_tenant: &str, tenant: &str) -> bool {
+    matches!(
+        (crate::tenant::Tenant::parse(run_tenant), crate::tenant::Tenant::parse(tenant)),
+        (Some(run), Some(experiment)) if run == experiment
+    )
 }
 
 /// The experiment section of the card of `hash`, seed `seed` of `arm`.
