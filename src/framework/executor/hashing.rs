@@ -9,8 +9,16 @@ use super::*;
 /// address (so byte-identical content at different paths / machines
 /// yields the same downstream key — FW-1). Nondet stages report a
 /// synthesized fingerprint = hash(stage_name ‖ schema ‖ input_hash ‖
-/// args), byte-stable across stochastic re-runs even when ckpt bytes
+/// args ‖ seed), byte-stable across stochastic re-runs even when ckpt bytes
 /// differ.
+///
+/// `seed` is the node's bound seed (`PlanNode::seed`). It is in the node's
+/// own key, so it is in the fingerprint too: else a nondeterministic node
+/// bound to a seed (a stage declaring `Seeded` with `DETERMINISTIC = false`,
+/// against the `Stage::SEMANTICS` contract) would hand every seed's downstream
+/// the same key, and one seed's downstream entries would serve another. A node
+/// with no seed adds no bytes, so its fingerprint is unchanged.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_logical_output_hash(
     stage: &dyn StageDyn,
     output: &ErasedArtifact,
@@ -19,6 +27,7 @@ pub(super) fn compute_logical_output_hash(
     schema: u32,
     input_hash: ContentHash,
     canon_args: &[u8],
+    seed: Option<u64>,
 ) -> ContentHash {
     if deterministic {
         return stage
@@ -41,6 +50,10 @@ pub(super) fn compute_logical_output_hash(
     h.update((code_sha.len() as u64).to_le_bytes());
     h.update(&code_sha);
     h.update(canon_args);
+    if let Some(seed) = seed {
+        h.update(b"seed");
+        h.update(seed.to_le_bytes());
+    }
     ContentHash(h.finalize().into())
 }
 

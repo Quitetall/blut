@@ -34,8 +34,11 @@ depend on this crate.
   executor appends that seed to the stage's cache key after the partition: two
   seeds are two cache entries, the same seed hits, and the plan's other nodes
   keep their keys. A plan never bound keys its seeded nodes exactly as before.
-  A seeded node with a bound seed stays on the launching machine: SSH, p2p and
-  cloud placement keep it local, because their wires do not carry the seed.
+  A seeded node with a bound seed never leaves the launching machine, because
+  the SSH, p2p and cloud wires do not carry the seed: under `launch = "auto"`
+  or an unpinned p2p dispatch it runs here, and under `launch = "ssh:..."`,
+  `launch = "p2p"` or `--launcher cloud`, which promise another machine, the
+  node fails rather than run anywhere without its seed.
   `blut_types::semantics::Determinism` was already `#[non_exhaustive]`, so the
   new variant is not a breaking change; `Determinism::is_reproducible` and
   `is_seeded` come with it.
@@ -44,8 +47,9 @@ depend on this crate.
   determinism, effect and partiality onto `blut_types::semantics`
   (`Transactional` stays refused, `ExplicitGaps` becomes `Partial`, `Seeded`
   stays seeded); the adapter now requires each step's stage to declare exactly
-  that projection, in place of its old determinism check and its blanket
-  refusal of non-pure effects and explicit gaps. `compile_durable_plan` is
+  that projection, and a `DETERMINISTIC` that agrees with it, in place of its
+  old one-way determinism check and its blanket refusal of non-pure effects
+  and explicit gaps. `compile_durable_plan` is
   what a cookbook recipe's `compile_fn` calls, and `blut recipe run` runs the
   result; `crates/blut-semantic/tests/launch.rs` launches a CPU-only toy graph
   that way.
@@ -73,6 +77,24 @@ depend on this crate.
   `rbac::Action::PlanEdit` (operator) audits an editor write as `plan_edit`.
 
 ### Fixed
+- **A sub-plan a seeded run spawns is bound to the run's seed.**
+  `CompiledPlan::with_seed` bound the plan's nodes and map templates only, so
+  a seeded stage in a sub-plan a control policy spawned at run time (HPO, PBT,
+  TPE) ran with `StageContext::seed = None` and was keyed with no seed: every
+  seed shared its cache entry. The plan now keeps the seed it was bound to,
+  and the executor binds a spawned sub-plan's unbound seeded nodes to it; a
+  sub-plan the policy bound to a seed of its own keeps that seed. The run's
+  seed is part of `execution_fingerprint` even when none of its own nodes is
+  seeded.
+- **One seed's downstream entries no longer serve another when a seeded stage
+  declares `DETERMINISTIC = false`.** The executor keys a nondeterministic
+  node's downstream on a fingerprint that held no seed, and only debug builds
+  assert that a stage's `SEMANTICS` and `DETERMINISTIC` agree, so in a release
+  build two seeds ran such a stage twice but shared everything after it. The
+  fingerprint now holds the node's bound seed (no change for a node with
+  none), and the semantic adapter refuses a step whose stage's `DETERMINISTIC`
+  disagrees with its projected determinism (`DurablePlanError::Determinism`),
+  in every build.
 - **`blut lineage trace <prefix>` no longer reveals restricted artifacts.** It
   counted every match in "N artifacts match", picked the newest even when it
   was restricted, and refused with the full hash. It now resolves as `lineage

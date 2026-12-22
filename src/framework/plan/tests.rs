@@ -554,6 +554,7 @@ fn make_compiled_plan(n: usize, edges: Vec<(NodeId, NodeId)>) -> CompiledPlan {
         fused_subchains: Vec::new(),
         speculation_candidates: Vec::new(),
         condition_gates: Vec::new(),
+        seed: None,
     }
 }
 

@@ -293,6 +293,7 @@ pub(super) async fn serve_cache_hit(
         task.stage.schema(),
         task.input_hash,
         &task.canon_args,
+        task.seed,
     );
     // A cache hit is still a materialization of THIS job. Mirror a small
     // sidecar + cache proof into its stage directory so lineage ingestion

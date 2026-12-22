@@ -552,10 +552,11 @@ and a stage whose declared semantics are not the projection of its step's.
   each seeded stage as `StageContext::seed` and appends it to that stage's
   cache key, so two seeds are two cache entries and the same seed hits. Other
   stages keep their keys. The enum was already `#[non_exhaustive]`, so the
-  variant is not a breaking change. Limits: a seeded node stays on the machine
-  that launched it, because the SSH, p2p and cloud wires do not carry the seed,
-  and a sub-plan a running plan spawns is not bound to its plan's seed.
-  Status: landed.
+  variant is not a breaking change. A sub-plan a running plan spawns is bound
+  to the run's seed unless its policy bound it to its own. Limit: a seeded
+  node stays on the machine that launched it, because the SSH, p2p and cloud
+  wires do not carry the seed; a placement that promises another machine
+  (`ssh:`, `p2p`, `--launcher cloud`) fails the node. Status: landed.
 - **A launch path.** A cookbook recipe's `compile_fn` calls
   `blut_semantic::compile_durable_plan` (graph-core compile, adapt, bind the
   seed) and returns the durable plan; `blut recipe run` runs it through the
