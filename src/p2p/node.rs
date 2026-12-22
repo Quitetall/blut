@@ -55,6 +55,7 @@ use crate::p2p::transport::{P2pClient, P2pServer, tls_authenticated_pubkey};
 use crate::p2p::trust::TrustLevel;
 
 mod gossip;
+mod keys;
 mod serve;
 
 pub use gossip::GossipConfig;
@@ -271,6 +272,9 @@ pub struct MeshNode {
     dialing: std::sync::Mutex<HashSet<PeerId>>,
     wake: tokio::sync::Notify,
     me: Weak<MeshNode>,
+    /// Key rotation: the chain this node presents, and the node bindings
+    /// an accepted rotation moves (PARTICIPATION.md P11).
+    keys: keys::KeyState,
 }
 
 impl MeshNode {
@@ -317,6 +321,7 @@ impl MeshNode {
             dialing: std::sync::Mutex::new(HashSet::new()),
             wake: tokio::sync::Notify::new(),
             me: me.clone(),
+            keys: keys::KeyState::default(),
         });
         let accept = node.clone();
         tokio::spawn(async move { accept.accept_loop().await });
@@ -716,6 +721,10 @@ impl MeshNode {
         let serve = node.clone();
         let (p, c) = (peer.clone(), conn.clone());
         tokio::spawn(async move { serve.serve_connection(p, c).await });
+        if self.keys.presents() {
+            let (n, p, c) = (node.clone(), peer.clone(), conn.clone());
+            tokio::spawn(async move { n.present_key_rotation_to(&p, &c).await });
+        }
         if self.gossip_running() {
             tokio::spawn(async move { node.push_gossip(&peer, &conn).await });
         }

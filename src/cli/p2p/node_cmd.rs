@@ -36,6 +36,9 @@ pub(in crate::cli) struct NodeOptions {
     pub(super) shared_store: Option<String>,
     pub(super) max_object_bytes: u64,
     pub(super) dispatch: Option<NodeDispatch>,
+    /// This node's key rotation chain, presented to every peer it connects
+    /// to (PARTICIPATION.md P11); empty when its key was never rotated.
+    pub(super) key_rotations: Vec<crate::p2p::rotation::KeyRotation>,
 }
 
 /// Decode an Ed25519 key given as 64 hex, or as the whole 128-hex `pubkey`
@@ -213,6 +216,17 @@ pub(in crate::cli) async fn run_p2p_node(
     .await
     .map_err(|e| anyhow!("bind mesh node: {e}"))?;
     node.set_objects(objects.clone());
+    // Key rotation (P11): present this node's chain to each peer, and move
+    // this machine's node bindings when a peer's rotation is accepted.
+    node.set_node_bindings(Arc::new(crate::p2p::rotation::HistoryBindings::default()));
+    if !opts.key_rotations.is_empty() {
+        eprintln!(
+            "rotation     presents generation {} (node {})",
+            opts.key_rotations.len(),
+            opts.key_rotations[0].node
+        );
+    }
+    node.set_key_rotations(opts.key_rotations.clone());
     // The stage plane: `recipe run --launcher p2p` sends a run's eligible
     // stages here. Every worker answers on it (so a submitter can say why it
     // passed this node over); only `--coordinator-pubkey` lets one run them.

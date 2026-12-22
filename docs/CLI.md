@@ -145,6 +145,7 @@ when a new command is in none of its tables.
 | `node show`, `node calibrate` | `blut.node/v1` |
 | `cluster status`, `cluster leave` (`p2p` builds) | `blut.cluster-status/v1`, `blut.cluster-leave-result/v1` |
 | `p2p keys generate`, `p2p keys show`, `p2p peers list` (`p2p` builds) | `blut.peer-key/v1`, `blut.peers/v1` |
+| `p2p keys rotate`, `p2p peers rotate` (`p2p` builds) | `blut.key-rotation/v1`, `blut.key-rotation-accepted/v1` |
 | `host show` | `blut.host/v1` |
 | `host setup` | `blut.host-setup-plan/v1`; `--apply`, `blut.host-setup-apply/v1`; `--undo`, `blut.host-setup-undo/v1` |
 | `host presence show`, `set`, `clear` | `blut.presence-show/v1`, `blut.presence-set-result/v1`, `blut.presence-clear-result/v1` |

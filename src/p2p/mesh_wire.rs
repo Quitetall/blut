@@ -121,6 +121,13 @@ pub enum MeshFrame {
     AdvertRequest,
     /// Response to `AdvertRequest`.
     Advert(Box<crate::p2p::cluster::NodeAdvert>),
+    /// A node's key rotation chain, presented on connect: the statements
+    /// by which its old keys handed its node identity to the key it
+    /// connected with (PARTICIPATION.md P11). The responder `Ack`s, or
+    /// answers `Error` with why it refused.
+    KeyRotation {
+        chain: Vec<crate::p2p::rotation::KeyRotation>,
+    },
     /// Generic acknowledgement.
     Ack,
     /// A protocol-level error (either direction).
@@ -144,6 +151,7 @@ impl MeshFrame {
             MeshFrame::Status { .. } => "Status",
             MeshFrame::AdvertRequest => "AdvertRequest",
             MeshFrame::Advert(_) => "Advert",
+            MeshFrame::KeyRotation { .. } => "KeyRotation",
             MeshFrame::Ack => "Ack",
             MeshFrame::Error { .. } => "Error",
         }

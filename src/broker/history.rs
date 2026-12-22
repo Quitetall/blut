@@ -820,6 +820,54 @@ fn write_bindings(path: &Path, bindings: &BTreeMap<String, String>) -> Result<()
     write_atomic(path, &body)
 }
 
+/// Every node identity bound to a mesh peer, with the peer holding it
+/// ([`bind_node_peer`]).
+pub fn read_node_bindings() -> Result<BTreeMap<String, String>> {
+    read_node_bindings_in(&history_dir()?)
+}
+
+/// Move every node binding held by a peer in `from` to `to`, after a key
+/// rotation (PARTICIPATION.md P11): the node's samples stay with the node
+/// under its new key. `false`, and nothing changes, when `node` (if not
+/// empty) is held by a peer that is neither in `from` nor `to`. Under the
+/// history lock.
+pub fn transfer_node_bindings(node: &str, from: &[String], to: &str) -> Result<bool> {
+    transfer_node_bindings_in(&history_dir()?, node, from, to)
+}
+
+pub(crate) fn read_node_bindings_in(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let _lock = lock(dir)?;
+    read_bindings(&dir.join(NODE_PEERS_FILE))
+}
+
+pub(crate) fn transfer_node_bindings_in(
+    dir: &Path,
+    node: &str,
+    from: &[String],
+    to: &str,
+) -> Result<bool> {
+    let _lock = lock(dir)?;
+    let path = dir.join(NODE_PEERS_FILE);
+    let mut bindings = read_bindings(&path)?;
+    if let Some(holder) = bindings.get(node)
+        && holder != to
+        && !from.contains(holder)
+    {
+        return Ok(false);
+    }
+    let mut moved = 0usize;
+    for holder in bindings.values_mut() {
+        if from.contains(holder) {
+            *holder = to.to_string();
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        write_bindings(&path, &bindings)?;
+    }
+    Ok(true)
+}
+
 pub(crate) fn unbind_peer_in(dir: &Path, peer: &str) -> Result<usize> {
     let _lock = lock(dir)?;
     let path = dir.join(NODE_PEERS_FILE);
@@ -1634,6 +1682,34 @@ mod tests {
             "other peers' bindings stay"
         );
         assert_eq!(unbind_peer_in(dir.path(), "nobody").unwrap(), 0);
+    }
+
+    /// A rotation moves the old key's bindings to the new key, and refuses
+    /// (changing nothing) when the node is held by a key outside it.
+    #[test]
+    fn a_rotation_moves_the_old_keys_bindings_to_the_new_key() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "key-a", &|| true).unwrap());
+        assert!(bind_node_peer_in(dir.path(), "node-gpu", "other", &|| true).unwrap());
+        let from = ["key-a".to_string()];
+        assert!(
+            !transfer_node_bindings_in(dir.path(), "node-gpu", &from, "key-b").unwrap(),
+            "node-gpu is held by a key outside the rotation"
+        );
+        assert_eq!(
+            read_node_bindings_in(dir.path()).unwrap()["node-desk"],
+            "key-a"
+        );
+        assert!(transfer_node_bindings_in(dir.path(), "node-desk", &from, "key-b").unwrap());
+        let bindings = read_node_bindings_in(dir.path()).unwrap();
+        assert_eq!(bindings["node-desk"], "key-b");
+        assert_eq!(bindings["node-gpu"], "other", "other peers' bindings stay");
+        // The new key keeps the node; the old one cannot claim it back.
+        assert!(bind_node_peer_in(dir.path(), "node-desk", "key-b", &|| true).unwrap());
+        assert!(!bind_node_peer_in(dir.path(), "node-desk", "key-a", &|| true).unwrap());
+        // An unbound node, or one already held by the new key, is no refusal.
+        assert!(transfer_node_bindings_in(dir.path(), "node-new", &from, "key-b").unwrap());
+        assert!(transfer_node_bindings_in(dir.path(), "node-desk", &from, "key-b").unwrap());
     }
 
     /// `node`'s run of `ms` under `profile`, ending at `end`.
