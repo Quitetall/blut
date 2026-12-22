@@ -244,11 +244,11 @@ pub(super) enum P2pPeersCommand {
     /// other refused key you give its pubkey line yourself.
     /// Run `blut p2p keys show` on that machine itself and give the
     /// fingerprint it prints with `--fingerprint`. The fingerprint covers
-    /// both halves of the pubkey line (the Ed25519 key and the X25519 key
-    /// inputs are sealed to): one that does not match is refused, and so is
-    /// a line whose X25519 key differs from the one registered here for the
-    /// same key. Run it while this machine's `p2p node` is stopped, or
-    /// restart the node after.
+    /// both halves of the pubkey line (the key that signs and the key inputs
+    /// are sealed to): one that does not match is refused, and so is a line
+    /// whose second half differs from the one registered here for the same
+    /// key. Run it while this machine's `p2p node` is stopped, or restart
+    /// the node after.
     Rotate {
         /// The old key: peer id (hex, or unique prefix).
         old: String,
