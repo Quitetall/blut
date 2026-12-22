@@ -16,15 +16,22 @@
 //! 3. `GET /view?filename&subfolder&type` for each output file, into
 //!    `<out>/<node id>/<file name>`. The server is not trusted for names:
 //!    every node must be one of the prompt's and every file name a plain base
-//!    name, all checked before the first file is fetched.
+//!    name, all checked before the first file is fetched. Nor for amounts:
+//!    one run fetches at most [`Limits::max_files`] files (also checked
+//!    before the first) and [`Limits::max_bytes`] bytes over all of them.
 //! 4. `<out>/comfy-result.json` ([`RESULT_SCHEMA`]): the server, the prompt
 //!    id, and each file with its size and SHA-256.
+//!
+//! A run that fails once fetching has begun (a limit, an error, the timeout,
+//! a stop) removes every file and directory it made in `<out>`, so no output
+//! is left without its record.
 //!
 //! When the timeout passes, or the process is told to stop, a prompt still
 //! queued is deleted from the queue and a running one is interrupted
 //! (`POST /interrupt` naming it). Text from the server is escaped wherever it
 //! is printed.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -60,8 +67,32 @@ const LONGEST_POLL: Duration = Duration::from_secs(2);
 /// The largest JSON answer read (`/history` echoes the prompt; a full
 /// `/object_info` is a few MiB).
 const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
-/// The largest output file fetched.
-const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// The most output files one run fetches ([`Limits::max_files`]).
+pub const MAX_OUTPUT_FILES: usize = 10_000;
+/// The most bytes one run fetches, over all its output files
+/// ([`Limits::max_bytes`]).
+pub const MAX_RUN_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// How much one run fetches at most. The server is not trusted for how many
+/// output files it reports or how large they are: past either limit the run
+/// fails, and what it fetched is removed. `Limits::default()` is
+/// [`MAX_OUTPUT_FILES`] and [`MAX_RUN_BYTES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The most output files.
+    pub max_files: usize,
+    /// The most bytes, over all the output files.
+    pub max_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_files: MAX_OUTPUT_FILES,
+            max_bytes: MAX_RUN_BYTES,
+        }
+    }
+}
 
 // ── the server's address ────────────────────────────────────────────
 
@@ -310,8 +341,16 @@ impl Http {
             })?
     }
 
-    /// Fetch `path` into the new file `to`; its size and SHA-256.
-    async fn download(&self, path: &str, to: &Path) -> Result<(u64, String), RunError> {
+    /// Fetch `path` into the new file `to`, taking its bytes from `budget`;
+    /// its size and SHA-256. `to` is noted in `made` as soon as it exists,
+    /// so a run that fails (here or later) removes it.
+    async fn download(
+        &self,
+        path: &str,
+        to: &Path,
+        budget: &mut Budget,
+        made: &mut Made,
+    ) -> Result<(u64, String), RunError> {
         let response = self.send(Method::GET, path, None).await?;
         let status = response.status();
         if status != StatusCode::OK {
@@ -320,12 +359,15 @@ impl Http {
             )));
         }
         // A new file only: never through a link, never over another output.
-        let mut file = tokio::fs::OpenOptions::new()
+        // Created and noted with no `.await` between, so a run stopped at any
+        // point still knows the file is its own.
+        let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(to)
-            .await
             .map_err(|e| local("create", to, e))?;
+        made.files.push(to.to_path_buf());
+        let mut file = tokio::fs::File::from_std(file);
         let mut body = response.into_body();
         let mut hasher = Sha256::new();
         let mut total: u64 = 0;
@@ -333,12 +375,9 @@ impl Http {
             let frame =
                 frame.map_err(|e| RunError::Protocol(format!("{path}: reading the file: {e}")))?;
             if let Ok(data) = frame.into_data() {
+                // Taken before it is written: nothing past the limit is.
+                budget.take(data.len() as u64, path)?;
                 total += data.len() as u64;
-                if total > MAX_FILE_BYTES {
-                    return Err(RunError::Protocol(format!(
-                        "{path}: the file is over the {MAX_FILE_BYTES}-byte limit"
-                    )));
-                }
                 hasher.update(&data);
                 file.write_all(&data)
                     .await
@@ -376,6 +415,9 @@ pub struct RunRequest {
     /// The directory the outputs and [`RESULT_FILE`] go to. Created if it
     /// does not exist.
     pub out: PathBuf,
+    /// How much the run fetches at most (`blut-web comfy run` uses
+    /// `Limits::default()`).
+    pub limits: Limits,
 }
 
 /// One output file, as `comfy-result.json` lists it.
@@ -453,22 +495,31 @@ pub async fn run(
         }
     };
 
-    // 3. Fetch. The prompt is done, so there is nothing left to stop.
-    let files = tokio::select! {
-        fetched = fetch(&http, nodes, &entry, &request.out) => fetched?,
-        () = tokio::time::sleep_until(deadline) => return Err(RunError::Timeout { stopped: false }),
-        () = &mut cancel => return Err(RunError::Cancelled),
+    // 3. Fetch. The prompt is done, so there is nothing left to stop. What
+    // the fetch makes is noted in `made`, outside its future, so that a
+    // timeout or a stop, which drop the future mid-file, can remove it too.
+    let mut made = Made::default();
+    let fetched = tokio::select! {
+        fetched = fetch(&http, nodes, &entry, &request.out, request.limits, &mut made) => fetched,
+        () = tokio::time::sleep_until(deadline) => Err(RunError::Timeout { stopped: false }),
+        () = &mut cancel => Err(RunError::Cancelled),
     };
 
-    // 4. Record.
-    let result = RunResult {
-        schema: RESULT_SCHEMA.to_string(),
-        server: request.server.to_string(),
-        prompt_id,
-        files,
-    };
-    write_result(&request.out, &result)?;
-    Ok(result)
+    // 4. Record. A run that fails from step 3 on leaves nothing in `out`: no
+    // output stays without its record.
+    let recorded = fetched.and_then(|files| {
+        let result = RunResult {
+            schema: RESULT_SCHEMA.to_string(),
+            server: request.server.to_string(),
+            prompt_id,
+            files,
+        };
+        write_result(&request.out, &result).map(|()| result)
+    });
+    if recorded.is_err() {
+        made.remove();
+    }
+    recorded
 }
 
 /// `POST /prompt`; the prompt id.
@@ -664,10 +715,16 @@ struct Output {
 }
 
 /// The output files a history entry lists, checked: every node is one of
-/// the prompt's, every file name a plain base name, and no two files of a
-/// node share a name.
-fn outputs(nodes: &serde_json::Map<String, Value>, entry: &Value) -> Result<Vec<Output>, RunError> {
+/// the prompt's, every file name a plain base name, no two files of a node
+/// share a name, and there are at most `max_files`. Linear in the entry's
+/// size, and it stops at the first file past `max_files`.
+fn outputs(
+    nodes: &serde_json::Map<String, Value>,
+    entry: &Value,
+    max_files: usize,
+) -> Result<Vec<Output>, RunError> {
     let mut found: Vec<Output> = Vec::new();
+    let mut names: HashSet<(&str, &str)> = HashSet::new();
     let Some(by_node) = entry.get("outputs") else {
         return Ok(found);
     };
@@ -704,14 +761,17 @@ fn outputs(nodes: &serde_json::Map<String, Value>, entry: &Value) -> Result<Vec<
                     shown(filename)
                 )));
             }
-            if found
-                .iter()
-                .any(|o| o.node == *node && o.filename == filename)
-            {
+            if !names.insert((node.as_str(), filename)) {
                 return Err(RunError::Protocol(format!(
                     "two outputs of node {} are both named \"{}\"",
                     shown(node),
                     shown(filename)
+                )));
+            }
+            if found.len() == max_files {
+                return Err(RunError::Protocol(format!(
+                    "the server reported more than {max_files} output files, the most one run \
+                     fetches; refused before fetching any"
                 )));
             }
             let text = |key: &str, default: &str| {
@@ -731,32 +791,103 @@ fn outputs(nodes: &serde_json::Map<String, Value>, entry: &Value) -> Result<Vec<
     Ok(found)
 }
 
-/// Fetch every output file into `out`.
+/// What one run may still fetch, of [`Limits::max_bytes`].
+struct Budget {
+    limit: u64,
+    left: u64,
+}
+
+impl Budget {
+    fn new(limit: u64) -> Self {
+        Self { limit, left: limit }
+    }
+
+    /// Take `bytes` of the output `path`, or fail: the run is over its limit.
+    fn take(&mut self, bytes: u64, path: &str) -> Result<(), RunError> {
+        self.left = self.left.checked_sub(bytes).ok_or_else(|| {
+            RunError::Protocol(format!(
+                "{path}: the output files come to more than {} bytes, the most one run fetches; \
+                 what was fetched is removed",
+                self.limit
+            ))
+        })?;
+        Ok(())
+    }
+}
+
+/// The files and directories a run made, in the order it made them.
+#[derive(Debug, Default)]
+struct Made {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+impl Made {
+    /// Create `dir` and its missing parents, noting each one made.
+    fn create_dirs(&mut self, dir: &Path) -> Result<(), RunError> {
+        let mut missing = Vec::new();
+        let mut at = Some(dir);
+        while let Some(path) = at.filter(|p| !p.as_os_str().is_empty() && !p.is_dir()) {
+            missing.push(path);
+            at = path.parent();
+        }
+        for path in missing.into_iter().rev() {
+            match std::fs::create_dir(path) {
+                Ok(()) => self.dirs.push(path.to_path_buf()),
+                // Made by someone else meanwhile: not ours to remove.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {}
+                Err(e) => return Err(local("create", path, e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove what was made: the files, then the directories, deepest first.
+    /// A directory is removed only when empty, so nothing else is. The run
+    /// is failing already, so a failure here is reported and passed over.
+    fn remove(&self) {
+        for file in self.files.iter().rev() {
+            if let Err(e) = std::fs::remove_file(file)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "blut-web comfy run: cannot remove the partial output {}: {e}",
+                    shown(&file.display().to_string())
+                );
+            }
+        }
+        for dir in self.dirs.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Fetch every output file into `out`, at most `limits`, noting in `made`
+/// each file and directory it makes.
 async fn fetch(
     http: &Http,
     nodes: &serde_json::Map<String, Value>,
     entry: &Value,
     out: &Path,
+    limits: Limits,
+    made: &mut Made,
 ) -> Result<Vec<FetchedFile>, RunError> {
-    let wanted = outputs(nodes, entry)?;
-    tokio::fs::create_dir_all(out)
-        .await
-        .map_err(|e| local("create", out, e))?;
+    let wanted = outputs(nodes, entry, limits.max_files)?;
+    made.create_dirs(out)?;
+    let mut budget = Budget::new(limits.max_bytes);
     let mut files = Vec::with_capacity(wanted.len());
     for output in wanted {
         let dir = out.join(&output.node);
-        if !dir.is_dir() {
-            tokio::fs::create_dir(&dir)
-                .await
-                .map_err(|e| local("create", &dir, e))?;
-        }
+        made.create_dirs(&dir)?;
         let query = format!(
             "/view?filename={}&subfolder={}&type={}",
             encode(&output.filename),
             encode(&output.subfolder),
             encode(&output.kind)
         );
-        let (bytes, sha256) = http.download(&query, &dir.join(&output.filename)).await?;
+        let (bytes, sha256) = http
+            .download(&query, &dir.join(&output.filename), &mut budget, made)
+            .await?;
         files.push(FetchedFile {
             path: format!("{}/{}", output.node, output.filename),
             node: output.node,
@@ -777,8 +908,13 @@ fn write_result(out: &Path, result: &RunResult) -> Result<(), RunError> {
     text.push('\n');
     let target = out.join(RESULT_FILE);
     let temp = out.join(format!(".{RESULT_FILE}.tmp"));
-    std::fs::write(&temp, text).map_err(|e| local("write", &temp, e))?;
-    std::fs::rename(&temp, &target).map_err(|e| local("rename", &target, e))
+    let written = std::fs::write(&temp, text)
+        .map_err(|e| local("write", &temp, e))
+        .and_then(|()| std::fs::rename(&temp, &target).map_err(|e| local("rename", &target, e)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 /// `GET /object_info`: the server's node definitions.
@@ -861,6 +997,66 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains('\u{1b}'), "{text}");
+    }
+
+    fn prompt_nodes() -> serde_json::Map<String, Value> {
+        json!({"9": {"class_type": "SaveImage", "inputs": {}}, "10": {"class_type": "SaveImage", "inputs": {}}})
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    fn images(node: &str, names: &[String]) -> Value {
+        let list: Vec<Value> = names.iter().map(|n| json!({"filename": n})).collect();
+        json!({"outputs": {node: {"images": list}}})
+    }
+
+    #[test]
+    fn outputs_are_counted_and_a_name_twice_in_one_node_is_refused() {
+        let nodes = prompt_nodes();
+        let names: Vec<String> = (0..5).map(|i| format!("f{i}.png")).collect();
+        assert_eq!(outputs(&nodes, &images("9", &names), 5).unwrap().len(), 5);
+        let err = outputs(&nodes, &images("9", &names), 4)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("more than 4 output files"), "{err}");
+
+        let twice = ["a.png".to_string(), "b.png".into(), "a.png".into()];
+        let err = outputs(&nodes, &images("9", &twice), 10)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("both named \"a.png\""), "{err}");
+        // The same name in two nodes is two files.
+        let entry = json!({"outputs": {
+            "9": {"images": [{"filename": "a.png"}]},
+            "10": {"images": [{"filename": "a.png", "subfolder": "s", "type": "temp"}]}}});
+        let found = outputs(&nodes, &entry, 10).unwrap();
+        assert_eq!(found.len(), 2);
+        let ten = found.iter().find(|o| o.node == "10").unwrap();
+        assert_eq!(
+            (
+                ten.filename.as_str(),
+                ten.subfolder.as_str(),
+                ten.kind.as_str()
+            ),
+            ("a.png", "s", "temp")
+        );
+    }
+
+    #[test]
+    fn the_byte_budget_is_for_the_whole_run() {
+        let mut budget = Budget::new(10);
+        budget.take(4, "/view?a").unwrap();
+        budget.take(6, "/view?b").unwrap();
+        let err = budget.take(1, "/view?c").unwrap_err().to_string();
+        assert!(
+            err.contains("/view?c") && err.contains("more than 10 bytes"),
+            "{err}"
+        );
+        assert_eq!(Limits::default().max_bytes, MAX_RUN_BYTES);
+        assert_eq!(Limits::default().max_files, MAX_OUTPUT_FILES);
     }
 
     #[test]

@@ -27,11 +27,22 @@
 //!   warning, together with every input it fed (ComfyUI drops those too).
 //! - **Refused, naming the node:** widget values that cannot be named, a
 //!   bypassed node (mode 4), a subgraph and a group node.
+//!
+//! **Size.** A prompt is at most [`MAX_PROMPT_BYTES`] as compact JSON, and
+//! that is enforced while it is built, not after: each value is measured
+//! before it is copied into the prompt, by counting the bytes its JSON would
+//! have without writing them. A primitive's value fed to thousands of inputs
+//! is refused at the limit, never copied thousands of times first. A name
+//! from the file (a node's class or id) is cut short where a message repeats
+//! it, so messages do not copy it once per problem either.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::io;
 
 use blut::framework::plan_spec::{PLAN_SPEC_VERSION, PlanSpec, SpecNode};
+use serde::Serialize;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
@@ -100,11 +111,14 @@ pub fn import(
             let (prompt, warnings) = ui_to_api(&value, info)?;
             (ComfyFormat::Ui, prompt, warnings)
         }
-        FileKind::ComfyApi => (
-            ComfyFormat::Api,
-            value.as_object().cloned().unwrap_or_default(),
-            Vec::new(),
-        ),
+        // Taken as it is: the parsed file becomes the prompt, uncopied.
+        FileKind::ComfyApi => {
+            let prompt = match value {
+                Value::Object(nodes) => nodes,
+                _ => Map::new(),
+            };
+            (ComfyFormat::Api, prompt, Vec::new())
+        }
         FileKind::PlanSpec => {
             return Err(vec![Diagnostic::error(
                 "this file is a PlanSpec already: open it in the editor, or export it",
@@ -122,13 +136,11 @@ pub fn import(
         .into_iter()
         .map(Problem::in_workflow)
         .collect();
-    let size = compact_len(&prompt);
+    // Counted, not written out: the prompt is no larger than the file (API
+    // format) or than the budget the conversion kept (UI format).
+    let size = compact_len(&prompt, usize::MAX).unwrap_or(usize::MAX);
     if size > MAX_PROMPT_BYTES {
-        errors.push(Diagnostic::error(format!(
-            "the prompt is {size} bytes as compact JSON, over the {MAX_PROMPT_BYTES}-byte limit: \
-             it reaches the ComfyUI client as one command-line argument, and Linux caps one at \
-             128 KiB (docs/GUI.md §7, Q7)"
-        )));
+        errors.push(too_big(Some(size)));
     }
     if !errors.is_empty() {
         return Err(errors);
@@ -167,8 +179,104 @@ fn plan_name(path: &str) -> String {
     }
 }
 
-fn compact_len(value: &Value) -> usize {
-    serde_json::to_string(value).map(|s| s.len()).unwrap_or(0)
+/// The refusal of a prompt over [`MAX_PROMPT_BYTES`], with its size when it
+/// was measured to the end.
+fn too_big(size: Option<usize>) -> Diagnostic {
+    let size = match size {
+        Some(size) => format!("{size} bytes, over"),
+        None => "over".to_string(),
+    };
+    Diagnostic::error(format!(
+        "the prompt is {size} the {MAX_PROMPT_BYTES}-byte limit (as compact JSON): it reaches \
+         the ComfyUI client as one command-line argument, and Linux caps one at 128 KiB \
+         (docs/GUI.md §7, Q7)"
+    ))
+}
+
+/// Counts the bytes written to it and fails once they pass `limit`, so a
+/// value is measured without building its text, and no further than needed.
+struct Counter {
+    written: usize,
+    limit: usize,
+}
+
+impl io::Write for Counter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.written = self.written.saturating_add(buf.len());
+        if self.written > self.limit {
+            return Err(io::Error::other("over the limit"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The size of `value` as compact JSON, or `None` when that is over `limit`.
+fn compact_len<T: Serialize + ?Sized>(value: &T, limit: usize) -> Option<usize> {
+    let mut counter = Counter { written: 0, limit };
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some(counter.written)
+}
+
+/// What is left of [`MAX_PROMPT_BYTES`] while a UI-format workflow is
+/// converted. Each part of the prompt (a node id, a class, a title, an input
+/// name or value) is taken from it before the part is copied. The parts'
+/// sizes add up to less than the prompt's, so a workflow is refused here only
+/// when its prompt would be refused anyway.
+struct Budget {
+    left: usize,
+    /// Spent: nothing more is copied.
+    over: bool,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self {
+            left: MAX_PROMPT_BYTES,
+            over: false,
+        }
+    }
+
+    /// Take `bytes`. False, then and from then on, once they do not fit.
+    fn take(&mut self, bytes: usize) -> bool {
+        match self.left.checked_sub(bytes) {
+            Some(left) if !self.over => {
+                self.left = left;
+                true
+            }
+            _ => {
+                self.over = true;
+                false
+            }
+        }
+    }
+
+    /// Take the compact JSON size of `value`, measured no further than what
+    /// is left.
+    fn take_json<T: Serialize + ?Sized>(&mut self, value: &T) -> bool {
+        if self.over {
+            return false;
+        }
+        match compact_len(value, self.left) {
+            Some(size) => self.take(size),
+            None => {
+                self.over = true;
+                false
+            }
+        }
+    }
+}
+
+/// `text` cut to 80 characters, for a message that repeats a name from the
+/// file: one long name named in many messages is not copied whole into each.
+fn cut(text: &str) -> Cow<'_, str> {
+    match text.char_indices().nth(80) {
+        Some((at, _)) => Cow::Owned(format!("{}…", &text[..at])),
+        None => Cow::Borrowed(text),
+    }
 }
 
 // ── export ──────────────────────────────────────────────────────────
@@ -364,8 +472,10 @@ fn is_link(value: &Value) -> bool {
 /// `inputs`, whose links name nodes of the prompt. The values themselves are
 /// ComfyUI's to judge.
 fn check_prompt(prompt: &Value) -> Vec<Problem> {
+    // The node id is cut short: a node with a long id and many inputs would
+    // otherwise copy the id into every problem.
     let problem = |node: Option<&str>, field: Option<&str>, message: String| Problem {
-        node: node.map(str::to_string),
+        node: node.map(|id| cut(id).into_owned()),
         field: field.map(str::to_string),
         message,
     };
@@ -582,18 +692,22 @@ fn widget_kind(spec: &Value) -> Option<After> {
 }
 
 /// `values` named by `widgets`, skipping the pseudo-values the editor saves
-/// after some widgets. `None` unless every value is accounted for.
+/// after some widgets. `None` unless every value is accounted for. Nothing
+/// is copied: the names and values are borrowed.
 ///
 /// A pseudo-value is skipped only while there are more values than widgets
 /// and the next value has its shape, so an INT whose control the definition
 /// does not declare (older servers add one to every seed) is handled, and a
 /// value is never dropped when the counts already match.
-fn name_values(widgets: &[Widget], values: &[Value]) -> Option<Vec<(String, Value)>> {
+fn name_values<'w, 'v>(
+    widgets: &'w [Widget],
+    values: &'v [Value],
+) -> Option<Vec<(&'w str, &'v Value)>> {
     let mut extra = values.len().checked_sub(widgets.len())?;
     let mut named = Vec::with_capacity(widgets.len());
     let mut at = 0;
     for widget in widgets {
-        named.push((widget.name.clone(), values.get(at)?.clone()));
+        named.push((widget.name.as_str(), values.get(at)?));
         at += 1;
         let next = values.get(at);
         let skip = extra > 0
@@ -708,9 +822,9 @@ impl<'a> UiNode<'a> {
             .collect()
     }
 
-    /// The node's class, quoted and escaped, for a message.
+    /// The node's class, quoted, escaped and cut short, for a message.
     fn what(&self) -> String {
-        format!("{:?}", self.class)
+        format!("{:?}", cut(self.class))
     }
 
     fn error(&self, message: impl fmt::Display) -> Diagnostic {
@@ -733,11 +847,12 @@ impl<'a> UiNode<'a> {
 }
 
 /// Where a linked input's value comes from.
-enum Source {
+enum Source<'a> {
     /// Output `slot` of node `id`.
     Link(u64, u64),
-    /// A primitive's value, written in place.
-    Value(Value),
+    /// A primitive's value, written in place (borrowed: it is copied only
+    /// once it fits in the prompt's [`Budget`]).
+    Value(&'a Value),
     /// A muted node: the input is left out.
     Muted(u64),
     /// A node that is refused on its own; it is reported there.
@@ -831,6 +946,7 @@ pub fn ui_to_api(
     }
 
     let mut prompt = Map::new();
+    let mut budget = Budget::new();
     for (node, role) in ui.nodes.values() {
         match role {
             Role::Reroute | Role::Primitive => {}
@@ -851,13 +967,22 @@ pub fn ui_to_api(
                 "the node is a group node, which cannot be imported; convert it back to nodes \
                  in ComfyUI, then save the workflow again",
             )),
+            // Converted first, borrowing every value, so that a widget value
+            // a link replaces is never counted; then copied part by part
+            // while the budget lasts.
             Role::Real => match ui.convert(node, info, &mut warnings) {
                 Ok(converted) => {
-                    prompt.insert(node.id.to_string(), converted);
+                    let id = node.id.to_string();
+                    if let Some(converted) = converted.build(&id, &mut budget) {
+                        prompt.insert(id, converted);
+                    }
                 }
                 Err(mut problems) => errors.append(&mut problems),
             },
         }
+    }
+    if budget.over {
+        errors.push(too_big(None));
     }
     if errors.is_empty() {
         Ok((prompt, warnings))
@@ -866,18 +991,59 @@ pub fn ui_to_api(
     }
 }
 
+/// An API-format node that still borrows its values from the workflow.
+struct ApiNode<'a> {
+    class: &'a str,
+    title: Option<&'a str>,
+    inputs: BTreeMap<Cow<'a, str>, Cow<'a, Value>>,
+}
+
+impl ApiNode<'_> {
+    /// The node as prompt JSON, when it fits in what is left of `budget`
+    /// (with its id, `id`). Each part is taken from the budget before it is
+    /// copied, so nothing past the budget is ever copied.
+    fn build(self, id: &str, budget: &mut Budget) -> Option<Value> {
+        let head = budget.take(id.len())
+            && budget.take_json(self.class)
+            && self.title.is_none_or(|title| budget.take_json(title));
+        if !head {
+            return None;
+        }
+        let mut inputs = Map::new();
+        for (name, value) in self.inputs {
+            if !(budget.take(name.len()) && budget.take_json(&*value)) {
+                return None;
+            }
+            inputs.insert(name.into_owned(), value.into_owned());
+        }
+        let mut out = Map::new();
+        out.insert("inputs".into(), Value::Object(inputs));
+        out.insert("class_type".into(), Value::String(self.class.to_string()));
+        if let Some(title) = self.title {
+            let mut meta = Map::new();
+            meta.insert("title".into(), Value::String(title.to_string()));
+            out.insert("_meta".into(), Value::Object(meta));
+        }
+        Some(Value::Object(out))
+    }
+}
+
 impl<'a> Ui<'a> {
-    /// The API-format node for `node`.
+    /// The API-format node for `node`, its values still borrowed.
     fn convert(
         &self,
         node: &UiNode<'a>,
-        info: Option<&ObjectInfo>,
+        info: Option<&'a ObjectInfo>,
         warnings: &mut Vec<Diagnostic>,
-    ) -> Result<Value, Vec<Diagnostic>> {
+    ) -> Result<ApiNode<'a>, Vec<Diagnostic>> {
         let mut errors = Vec::new();
-        let mut inputs = Map::new();
+        let mut inputs = BTreeMap::new();
         match self.widget_values(node, info, warnings) {
-            Ok(named) => inputs.extend(named),
+            Ok(named) => inputs.extend(
+                named
+                    .into_iter()
+                    .map(|(name, value)| (name, Cow::Borrowed(value))),
+            ),
             Err(d) => errors.push(d),
         }
         for input in node.inputs() {
@@ -899,12 +1065,15 @@ impl<'a> Ui<'a> {
             match self.resolve(node, name, link) {
                 Ok(Source::Link(from, slot)) => {
                     inputs.insert(
-                        name.to_string(),
-                        Value::Array(vec![Value::String(from.to_string()), Value::from(slot)]),
+                        Cow::Borrowed(name),
+                        Cow::Owned(Value::Array(vec![
+                            Value::String(from.to_string()),
+                            Value::from(slot),
+                        ])),
                     );
                 }
                 Ok(Source::Value(value)) => {
-                    inputs.insert(name.to_string(), value);
+                    inputs.insert(Cow::Borrowed(name), Cow::Borrowed(value));
                 }
                 Ok(Source::Muted(from)) => {
                     inputs.remove(name);
@@ -922,38 +1091,41 @@ impl<'a> Ui<'a> {
         if !errors.is_empty() {
             return Err(errors);
         }
-        let mut out = Map::new();
-        out.insert("inputs".into(), Value::Object(inputs));
-        out.insert("class_type".into(), Value::String(node.class.to_string()));
-        let title = node.title.map(str::to_string).or_else(|| {
+        let title = node.title.or_else(|| {
             info.and_then(|i| i.classes.get(node.class))
-                .and_then(|c| c.display_name.clone())
+                .and_then(|c| c.display_name.as_deref())
         });
-        if let Some(title) = title {
-            let mut meta = Map::new();
-            meta.insert("title".into(), Value::String(title));
-            out.insert("_meta".into(), Value::Object(meta));
-        }
-        Ok(Value::Object(out))
+        Ok(ApiNode {
+            class: node.class,
+            title,
+            inputs,
+        })
     }
 
-    /// The node's widget values, by name.
+    /// The node's widget values, by name, borrowed.
     fn widget_values(
         &self,
         node: &UiNode<'a>,
-        info: Option<&ObjectInfo>,
+        info: Option<&'a ObjectInfo>,
         warnings: &mut Vec<Diagnostic>,
-    ) -> Result<Vec<(String, Value)>, Diagnostic> {
+    ) -> Result<Vec<(Cow<'a, str>, &'a Value)>, Diagnostic> {
         let from_info = info.and_then(|i| i.classes.get(node.class));
         match node.widgets_values() {
             None => Ok(Vec::new()),
             Some(Value::Array(values)) if values.is_empty() => Ok(Vec::new()),
             Some(Value::Array(values)) => {
+                // The node's own names are read from its inputs here, once.
                 if let Some(named) = name_values(&node.named_widgets(), values) {
-                    return Ok(named);
+                    return Ok(named
+                        .into_iter()
+                        .map(|(name, value)| (Cow::Owned(name.to_string()), value))
+                        .collect());
                 }
                 if let Some(named) = from_info.and_then(|c| name_values(&c.widgets, values)) {
-                    return Ok(named);
+                    return Ok(named
+                        .into_iter()
+                        .map(|(name, value)| (Cow::Borrowed(name), value))
+                        .collect());
                 }
                 let why = match (info, from_info) {
                     (None, _) => "the node does not name its widgets, and no saved /object_info \
@@ -982,15 +1154,15 @@ impl<'a> Ui<'a> {
             }
             // Some custom nodes save their widget values by name.
             Some(Value::Object(by_name)) => {
-                let mut known: BTreeSet<String> =
-                    node.named_widgets().into_iter().map(|w| w.name).collect();
+                let own = node.named_widgets();
+                let mut known: BTreeSet<&str> = own.iter().map(|w| w.name.as_str()).collect();
                 if let Some(class) = from_info {
-                    known.extend(class.widgets.iter().map(|w| w.name.clone()));
+                    known.extend(class.widgets.iter().map(|w| w.name.as_str()));
                 }
                 let mut named = Vec::new();
                 for (name, value) in by_name {
-                    if known.is_empty() || known.contains(name) {
-                        named.push((name.clone(), value.clone()));
+                    if known.is_empty() || known.contains(name.as_str()) {
+                        named.push((Cow::Borrowed(name.as_str()), value));
                     } else {
                         warnings.push(
                             node.warning(format!(
@@ -1013,7 +1185,7 @@ impl<'a> Ui<'a> {
 
     /// Where the input `name` of `node`, fed by link `link`, comes from:
     /// through any number of reroutes, to a real node or a primitive.
-    fn resolve(&self, node: &UiNode<'a>, name: &str, link: u64) -> Result<Source, Diagnostic> {
+    fn resolve(&self, node: &UiNode<'a>, name: &str, link: u64) -> Result<Source<'a>, Diagnostic> {
         let field = format!("inputs.{name}");
         let mut link = link;
         // A chain longer than the node count is a loop.
@@ -1048,7 +1220,6 @@ impl<'a> Ui<'a> {
                     let value = from
                         .widgets_values()
                         .and_then(|v| v.get(0))
-                        .cloned()
                         .ok_or_else(|| {
                             from.error(format!(
                                 "the primitive has no value to give input {name:?} of node {}",
@@ -1231,31 +1402,114 @@ mod tests {
         assert!(!is_plain_name(&"x".repeat(256)));
     }
 
+    /// `name_values`, copied for comparing.
+    fn named(widgets: &[Widget], values: &[Value]) -> Option<Vec<(String, Value)>> {
+        name_values(widgets, values).map(|named| {
+            named
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value.clone()))
+                .collect()
+        })
+    }
+
     #[test]
     fn a_control_value_is_skipped_only_when_there_is_one_too_many() {
         let ws = widgets(&[("seed", After::Control), ("steps", After::Control)]);
         assert_eq!(
-            name_values(&ws, &[json!(5), json!("randomize"), json!(20)]),
+            named(&ws, &[json!(5), json!("randomize"), json!(20)]),
             Some(vec![("seed".into(), json!(5)), ("steps".into(), json!(20))])
         );
         // The counts match: nothing is skipped, even a value shaped like one.
         let ws2 = widgets(&[("seed", After::Control), ("mode", After::Nothing)]);
         assert_eq!(
-            name_values(&ws2, &[json!(5), json!("fixed")]),
+            named(&ws2, &[json!(5), json!("fixed")]),
             Some(vec![
                 ("seed".into(), json!(5)),
                 ("mode".into(), json!("fixed"))
             ])
         );
         // Too few or too many values: unnamed.
-        assert_eq!(name_values(&ws, &[json!(5)]), None);
-        assert_eq!(name_values(&ws2, &[json!(5), json!("x"), json!("y")]), None);
+        assert_eq!(named(&ws, &[json!(5)]), None);
+        assert_eq!(named(&ws2, &[json!(5), json!("x"), json!("y")]), None);
         // An upload value after an upload widget.
         let ws3 = widgets(&[("image", After::Upload)]);
         assert_eq!(
-            name_values(&ws3, &[json!("cat.png"), json!("image")]),
+            named(&ws3, &[json!("cat.png"), json!("image")]),
             Some(vec![("image".into(), json!("cat.png"))])
         );
+    }
+
+    #[test]
+    fn sizes_are_counted_without_writing_and_stop_at_the_limit() {
+        let value = json!({"a": "xyz", "b": [1, 2]});
+        let exact = serde_json::to_string(&value).unwrap().len();
+        assert_eq!(compact_len(&value, exact), Some(exact));
+        assert_eq!(compact_len(&value, exact - 1), None);
+        assert_eq!(compact_len("ab", 4), Some(4));
+        assert_eq!(compact_len("abc", 4), None);
+
+        let mut budget = Budget::new();
+        assert!(budget.take(MAX_PROMPT_BYTES - 4));
+        assert!(budget.take_json("ab"));
+        assert!(!budget.over);
+        assert!(!budget.take(1));
+        // Spent for good, even for something that would fit.
+        assert!(budget.over && !budget.take(0) && !budget.take_json(""));
+    }
+
+    #[test]
+    fn long_names_are_cut_in_messages() {
+        assert_eq!(cut("short"), "short");
+        let long = "é".repeat(200);
+        let shown = cut(&long);
+        assert_eq!(shown.chars().count(), 81);
+        assert!(shown.ends_with('…'));
+    }
+
+    /// A UI node whose input `text` is linked keeps its old widget value in
+    /// `widgets_values`; the prompt holds the link. That stale value never
+    /// counts against the limit, however large.
+    #[test]
+    fn a_widget_value_a_link_replaces_is_not_counted() {
+        let stale = "s".repeat(MAX_PROMPT_BYTES - 100);
+        let kept = "k".repeat(MAX_PROMPT_BYTES / 2);
+        let workflow = json!({
+            "nodes": [
+                {"id": 1, "type": "Source", "widgets_values": [kept],
+                 "inputs": [{"name": "text", "type": "STRING", "widget": {"name": "text"}, "link": null}]},
+                {"id": 2, "type": "Sink", "widgets_values": [stale],
+                 "inputs": [{"name": "text", "type": "STRING", "widget": {"name": "text"}, "link": 7}]}
+            ],
+            "links": [[7, 1, 0, 2, 0, "STRING"]]
+        });
+        let (prompt, warnings) = ui_to_api(&workflow, None).unwrap();
+        assert!(warnings.is_empty(), "{warnings:#?}");
+        assert_eq!(prompt["2"]["inputs"]["text"], json!(["1", 0]));
+        assert_eq!(prompt["1"]["inputs"]["text"], json!(kept));
+    }
+
+    /// A primitive's value fed to many inputs is refused at the limit, with
+    /// the limit's message and nothing else.
+    #[test]
+    fn a_primitive_fed_to_many_inputs_is_refused_at_the_limit() {
+        let value = "v".repeat(MAX_PROMPT_BYTES / 4);
+        let fan_out = |n: usize| {
+            let inputs: Vec<Value> = (0..n)
+                .map(|i| json!({"name": format!("in{i}"), "type": "STRING", "link": 1}))
+                .collect();
+            json!({
+                "nodes": [
+                    {"id": 1, "type": "PrimitiveNode", "widgets_values": [value]},
+                    {"id": 2, "type": "Sink", "inputs": inputs}
+                ],
+                "links": [[1, 1, 0, 2, 0, "STRING"]]
+            })
+        };
+        let (prompt, _) = ui_to_api(&fan_out(3), None).unwrap();
+        assert_eq!(prompt["2"]["inputs"]["in2"], json!(value));
+        let errors = ui_to_api(&fan_out(5), None).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(errors[0].message.contains("Q7"), "{errors:#?}");
     }
 
     #[test]

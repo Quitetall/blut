@@ -20,7 +20,14 @@
 //! Of `import` and `export`: 0 the result is on stdout (warnings on stderr);
 //! 1 refused, with every problem on stderr; 2 a usage error, such as a file
 //! that cannot be read.
+//!
+//! A problem names what the file holds (an input's name, an argument's, a
+//! field serde did not expect), so every line printed for one goes through
+//! [`printable`]: a file cannot move the cursor, recolour or clear the
+//! terminal, or forge a line.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -151,6 +158,7 @@ async fn run(server: &str, prompt: &str, timeout: u64, out: PathBuf) -> u8 {
         prompt,
         timeout: Duration::from_secs(timeout),
         out,
+        limits: client::Limits::default(),
     };
     match client::run(&request, stop_signal()).await {
         Ok(result) => {
@@ -271,12 +279,52 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// A usage error. `why` may quote a file (serde names a field it did not
+/// expect), so it is made [`printable`].
 fn usage(command: &str, why: &str) -> u8 {
-    eprintln!("blut-web comfy {command}: {why}");
+    eprintln!("blut-web comfy {command}: {}", printable(why));
     EXIT_USAGE
 }
 
-/// `d` on one line, such as `error: node 3, inputs.seed: …`.
+/// Whether `c` must not reach a terminal as it is: a control character, a
+/// line or paragraph separator, or an invisible formatting character that
+/// reorders or hides the text around it (bidirectional overrides and
+/// isolates, zero-width characters, the byte-order mark). The same set as
+/// the engine's `p2p::peer_text`, which this crate does not build.
+pub fn is_unsafe(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+        )
+}
+
+/// `text` for a terminal: each [unsafe character](is_unsafe) written as
+/// `\u{XX}`, everything else as it is (quotes too, so a message that quotes
+/// a name with `{:?}` reads the same). Borrowed when there is nothing to
+/// escape.
+pub fn printable(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(is_unsafe) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if is_unsafe(c) {
+            let _ = write!(out, "\\u{{{:x}}}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// `d` on one line, such as `error: node 3, inputs.seed: …`. The field and
+/// the message carry text from the file, so both are made [`printable`].
 pub fn line(d: &Diagnostic) -> String {
     let severity = match d.severity {
         Severity::Error => "error",
@@ -287,12 +335,13 @@ pub fn line(d: &Diagnostic) -> String {
         place.push(format!("node {node}"));
     }
     if let Some(field) = &d.field {
-        place.push(field.clone());
+        place.push(printable(field).into_owned());
     }
+    let message = printable(&d.message);
     if place.is_empty() {
-        format!("{severity}: {}", d.message)
+        format!("{severity}: {message}")
     } else {
-        format!("{severity}: {}: {}", place.join(", "), d.message)
+        format!("{severity}: {}: {message}", place.join(", "))
     }
 }
 
@@ -319,6 +368,30 @@ mod tests {
     /// docs/CLI_STANDARD.md §5: one table. No exit of `blut-web comfy` means
     /// something the table does not say (3 is "not ready", not "refused";
     /// there is no 4 or 124).
+    #[test]
+    fn a_diagnostic_line_escapes_what_the_file_put_in_it() {
+        let d = Diagnostic::error("`k\u{1b}[2J` is not an argument \"q\"\u{202e}")
+            .at_node(3)
+            .at_field("args.k\u{1b}]0;x\u{7}\nforged");
+        let shown = line(&d);
+        assert_eq!(
+            shown,
+            "error: node 3, args.k\\u{1b}]0;x\\u{7}\\u{a}forged: `k\\u{1b}[2J` is not an \
+             argument \"q\"\\u{202e}"
+        );
+        assert!(!shown.chars().any(is_unsafe), "{shown}");
+        // Plain text, accents and quotes included, is left as it is.
+        let plain =
+            Diagnostic::warning("node \"é\" (\"KSampler\"): dropped").at_field("inputs.seed");
+        assert_eq!(
+            line(&plain),
+            "warning: inputs.seed: node \"é\" (\"KSampler\"): dropped"
+        );
+        assert!(matches!(printable("ok"), Cow::Borrowed("ok")));
+        // Controls above ASCII (CSI is U+009B) and the separators, too.
+        assert_eq!(printable("a\u{9b}b\u{2028}"), "a\\u{9b}b\\u{2028}");
+    }
+
     #[test]
     fn every_exit_is_a_code_of_the_one_table() {
         for (code, meaning) in EXITS {

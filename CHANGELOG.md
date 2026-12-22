@@ -303,6 +303,26 @@ depend on this crate.
   is tested with no lineage index at all.
 
 ### Security
+- **A ComfyUI import is bounded in memory, and `blut-web comfy run` in what it
+  fetches (blut-web GUI).** An import copied a `PrimitiveNode`'s value into
+  every input it fed before the 120 KiB prompt limit was checked, and wrote
+  the whole prompt out once more to measure it. Each further input costs the
+  file about 25 bytes, so a workflow under the 2 MiB file limit could make
+  tens of thousands of copies of a value near 1 MiB, tens of GiB, in the web
+  server (`POST /api/comfy/import`) or `blut-web comfy import`. The limit
+  now holds while the prompt is built (each value is measured, by counting
+  and without writing it, before it is copied), and a long class or node id
+  is cut short in the problems that name it, which also copied it once per
+  problem. `blut-web comfy run` capped each output file at 16 GiB but not
+  their number or total, and checked a history answer for repeated names in
+  time quadratic in its length, which neither the timeout nor SIGTERM could
+  interrupt. One run now fetches at most 10,000 files, refused before the
+  first is fetched, and 16 GiB over all of them; a run that fails while
+  fetching, at a limit, on an error, at its timeout or when stopped, removes
+  what it fetched. `blut-web comfy import` and `export` printed names from
+  the file (an input's, an argument's, a field serde did not expect) raw on
+  stderr, so a file could write terminal escapes; each control or
+  text-direction character is now printed as `\u{..}`.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send

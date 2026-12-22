@@ -12,11 +12,17 @@
 //! Delegation runs the real `blut-web comfy run` binary against a fake
 //! ComfyUI: an axum server in this process that implements `/prompt`,
 //! `/history/{id}`, `/view`, `/queue`, `/interrupt` and `/object_info` with
-//! scripted outcomes. No real ComfyUI and no GPU are used.
+//! scripted outcomes. No real ComfyUI and no GPU are used. The limits on what
+//! one run fetches are tested through `client::run` in this process, where
+//! they can be lowered.
+//!
+//! What an import holds in memory while it converts is tested in
+//! `gui_comfy_memory.rs`, which counts allocations.
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,7 +37,10 @@ use blut::framework::plan_spec::{ConditionGateSpec, MapSpec, PlanSpec, SpecNode}
 use blut::framework::{RetryPolicy, StageTimeout};
 use blut_types::admission::{CachePolicy, NodeLaunch, ResourceNeeds};
 use blut_web::gui::comfy::cli::ComfyCommand;
-use blut_web::gui::comfy::client::{RESULT_FILE, RESULT_SCHEMA, RunResult};
+use blut_web::gui::comfy::client::{
+    self, Limits, MAX_OUTPUT_FILES, RESULT_FILE, RESULT_SCHEMA, RunError, RunRequest, RunResult,
+    ServerUrl,
+};
 use blut_web::gui::comfy::convert::{self, DEFAULT_SERVER, DEFAULT_TIMEOUT, ObjectInfo};
 use blut_web::gui::security::LaunchToken;
 use blut_web::gui::types::{
@@ -631,6 +640,56 @@ fn comfy_import_and_export_print_what_the_routes_return() {
     assert_eq!(ran.code, Some(2), "{}", ran.stderr);
 }
 
+/// A problem names what the file holds: an input's name, an argument's, a
+/// field serde did not expect. None of it reaches the terminal raw, so a
+/// file cannot set the window title, clear the screen or recolour it.
+#[test]
+fn text_from_the_file_in_a_problem_is_escaped_on_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, value: &Value| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        path
+    };
+    // API format: an input named with escapes, linking to a missing node.
+    let api = write(
+        "api.json",
+        &json!({"1": {"class_type": "A", "inputs": {"a\u{1b}]0;pwned\u{7}\u{1b}[2J": ["2", 0]}}}),
+    );
+    // UI format: an input named with an escape, whose link is not an id.
+    let ui = write(
+        "ui.json",
+        &json!({"nodes": [{"id": 1, "type": "A",
+                           "inputs": [{"name": "b\u{1b}[31m", "link": "x"}]}],
+                "links": []}),
+    );
+    // A plan whose comfy.prompt node has an argument named with an escape.
+    let mut spec = serde_json::to_value(import(API, None).spec).unwrap();
+    spec["nodes"][0]["args"]["k\u{1b}[2J"] = json!(1);
+    let args = write("args.json", &spec);
+    // A plan with a field PlanSpec does not have: serde's message names it.
+    let mut spec = serde_json::to_value(import(API, None).spec).unwrap();
+    spec["x\u{1b}[2J"] = json!(1);
+    let unknown = write("unknown.json", &spec);
+
+    for (command, path, code, says) in [
+        ("import", &api, 1, "inputs.a\\u{1b}]0;pwned\\u{7}\\u{1b}[2J"),
+        ("import", &ui, 1, "inputs.b\\u{1b}[31m"),
+        ("export", &args, 1, "args.k\\u{1b}[2J"),
+        ("export", &unknown, 2, "`x\\u{1b}[2J`"),
+    ] {
+        let ran = blut_web(&[&os("comfy"), &os(command), path.as_os_str()]);
+        let what = format!("{command} {}", path.display());
+        assert_eq!(ran.code, Some(code), "{what}: {}", ran.stderr);
+        assert!(ran.stderr.contains(says), "{what}: {}", ran.stderr);
+        assert!(
+            !ran.stderr.chars().any(|c| c.is_control() && c != '\n'),
+            "{what}: {:?}",
+            ran.stderr
+        );
+    }
+}
+
 // ── a fake ComfyUI ──────────────────────────────────────────────────
 
 const PROMPT_ID: &str = "4f8c1b2e-7d3a-4e9b-a1c5-0d6e2f9b8a71";
@@ -734,6 +793,9 @@ async fn fake_history(State(fake): State<Arc<Fake>>, AxPath(id): AxPath<String>)
     axum::Json(answer).into_response()
 }
 
+/// An output whose `/view` never answers.
+const NEVER: &str = "never.png";
+
 async fn fake_view(
     State(fake): State<Arc<Fake>>,
     Query(query): Query<BTreeMap<String, String>>,
@@ -742,7 +804,11 @@ async fn fake_view(
         .get("filename")
         .and_then(|f| fake.files.get(f))
         .cloned();
+    let never = query.get("filename").is_some_and(|f| f == NEVER);
     fake.seen.lock().unwrap().views.push(query);
+    if never {
+        std::future::pending::<()>().await;
+    }
     match file {
         Some(bytes) => (StatusCode::OK, bytes).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -1132,6 +1198,179 @@ async fn object_info_prints_the_servers_node_definitions() {
             "denoise"
         ]
     );
+}
+
+// ── what one run fetches ────────────────────────────────────────────
+
+/// `client::run` in this process, with `limits`, against the fake at
+/// `server`.
+async fn run_here(
+    server: &str,
+    out: &Path,
+    timeout: Duration,
+    limits: Limits,
+    cancel: impl Future<Output = ()>,
+) -> Result<RunResult, RunError> {
+    let request = RunRequest {
+        server: ServerUrl::parse(server).unwrap(),
+        prompt: fixture_json(API),
+        timeout,
+        out: out.to_path_buf(),
+        limits,
+    };
+    client::run(&request, cancel).await
+}
+
+fn never() -> std::future::Pending<()> {
+    std::future::pending()
+}
+
+/// A history answer may name any number of files; one run fetches at most
+/// `MAX_OUTPUT_FILES`, and more are refused before the first is fetched.
+#[tokio::test]
+async fn more_output_files_than_one_run_fetches_are_refused_before_any_is_fetched() {
+    let images: Vec<Value> = (0..=MAX_OUTPUT_FILES)
+        .map(|i| json!({"filename": format!("f{i}.png"), "subfolder": "", "type": "output"}))
+        .collect();
+    let fake = Fake::new(Script::Success {
+        pending: 0,
+        outputs: json!({"9": {"images": images}}),
+    });
+    let server = serve(fake.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("outputs");
+    let err = run_here(
+        &server,
+        &out,
+        Duration::from_secs(60),
+        Limits::default(),
+        never(),
+    )
+    .await
+    .unwrap_err();
+    let says = format!("more than {MAX_OUTPUT_FILES} output files");
+    assert!(
+        matches!(&err, RunError::Protocol(m) if m.contains(&says)),
+        "{err}"
+    );
+    assert_eq!(err.exit_code(), 1);
+    assert_eq!(fake.seen(|s| s.views.len()), 0);
+    assert!(!out.exists());
+
+    // A lowered limit: two outputs, one allowed.
+    let fake = Fake::new(Script::Success {
+        pending: 0,
+        outputs: two_images(),
+    });
+    let server = serve(fake.clone()).await;
+    let limits = Limits {
+        max_files: 1,
+        ..Limits::default()
+    };
+    let err = run_here(&server, &out, Duration::from_secs(60), limits, never())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("more than 1 output files"),
+        "{err}"
+    );
+    assert_eq!(fake.seen(|s| s.views.len()), 0);
+    assert!(!out.exists());
+}
+
+/// The byte limit is for the whole run, not each file, and a run that
+/// fails while fetching leaves nothing it made: not the files fetched whole,
+/// not the one cut short, not the directories.
+#[tokio::test]
+async fn one_run_fetches_at_most_its_byte_limit_and_a_failed_fetch_leaves_nothing() {
+    // The fake's two files are 8 bytes each: 16 fit, 15 do not.
+    for (max_bytes, fits) in [(16, true), (15, false)] {
+        let fake = Fake::new(Script::Success {
+            pending: 0,
+            outputs: two_images(),
+        });
+        let server = serve(fake.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("a").join("outputs");
+        let limits = Limits {
+            max_bytes,
+            ..Limits::default()
+        };
+        let ran = run_here(&server, &out, Duration::from_secs(60), limits, never()).await;
+        assert_eq!(fake.seen(|s| s.views.len()), 2);
+        if fits {
+            let result = ran.unwrap();
+            assert_eq!(result.files.iter().map(|f| f.bytes).sum::<u64>(), 16);
+            assert!(out.join(RESULT_FILE).is_file());
+            continue;
+        }
+        let err = ran.unwrap_err();
+        assert!(
+            matches!(&err, RunError::Protocol(m) if m.contains("more than 15 bytes")),
+            "{err}"
+        );
+        assert!(!dir.path().join("a").exists(), "the run left what it made");
+        assert!(dir.path().is_dir());
+    }
+
+    // An output directory that was there is kept, with what was in it.
+    let fake = Fake::new(Script::Success {
+        pending: 0,
+        outputs: two_images(),
+    });
+    let server = serve(fake.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("outputs");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("keep.txt"), b"mine").unwrap();
+    let limits = Limits {
+        max_bytes: 10,
+        ..Limits::default()
+    };
+    run_here(&server, &out, Duration::from_secs(60), limits, never())
+        .await
+        .unwrap_err();
+    let left: Vec<_> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["keep.txt"]);
+
+    // A timeout, or a stop, in the middle of a file: the file fetched whole
+    // before it is removed too.
+    let stalled = json!({"9": {"images": [
+        {"filename": "lighthouse_00001_.png", "subfolder": "", "type": "output"},
+        {"filename": NEVER, "subfolder": "", "type": "output"}]}});
+    for timed_out in [true, false] {
+        let fake = Fake::new(Script::Success {
+            pending: 0,
+            outputs: stalled.clone(),
+        });
+        let server = serve(fake.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("outputs");
+        let (timeout, stop) = if timed_out {
+            (Duration::from_secs(2), Duration::from_secs(600))
+        } else {
+            (Duration::from_secs(600), Duration::from_secs(2))
+        };
+        let err = run_here(
+            &server,
+            &out,
+            timeout,
+            Limits::default(),
+            tokio::time::sleep(stop),
+        )
+        .await
+        .unwrap_err();
+        if timed_out {
+            assert_eq!(err, RunError::Timeout { stopped: false });
+        } else {
+            assert_eq!(err, RunError::Cancelled);
+        }
+        assert_eq!(fake.seen(|s| s.views.len()), 2, "both files were asked for");
+        assert!(!out.exists(), "the run left what it made");
+    }
 }
 
 // ── the cookbook ────────────────────────────────────────────────────
