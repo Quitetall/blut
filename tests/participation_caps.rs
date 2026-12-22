@@ -49,11 +49,14 @@ fn with_caps(profile: &str) -> String {
 
 const PRESENT: &str = "cpu = \"10-40%\"\nram = \"6G\"\nio = 50\ngpu = false\n";
 
+/// The `systemctl` stand-in.
+fn shim() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/participation/systemctl-shim.sh")
+}
+
 fn sandbox(broker: &str) -> Sandbox {
     let mut sb = Sandbox::new(broker);
-    let shim = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/participation/systemctl-shim.sh");
-    sb.set("BLUT_SYSTEMCTL", Some(shim.into()));
+    sb.set("BLUT_SYSTEMCTL", Some(shim().into()));
     sb
 }
 
@@ -247,20 +250,58 @@ fn an_override_selects_the_profile_in_force() {
     assert_eq!(caps(&sb)[1..], ["blut.slice CPUQuota="]);
 }
 
+/// Set the lease of the state directory `dir` to have run out, as when its
+/// BLUT stopped ticking.
+fn expire_lease(dir: &Path) {
+    let path = dir.join("participation.json");
+    let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["lease_until_unix_ms"] = 1.into();
+    std::fs::write(&path, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+}
+
+/// A `set-property --runtime` drop-in as systemd (and BLUT 0.4) writes one.
+fn set_property(property: &str, value: &str) -> String {
+    format!(
+        "# This is a drop-in unit file extension, created via \"systemctl set-property\"\n\
+         # or an equivalent operation. Do not edit.\n[Slice]\n{property}={value}\n"
+    )
+}
+
 /// Bug 1 of the 2026-12-20 bake-off: caps applied from another state
 /// directory, or by a process whose state is gone, were never lifted,
-/// because the tick compared only with its own `participation.json`.
+/// because the tick compared only with its own `participation.json`. While
+/// the other state directory still ticks its caps are its own (os-3: two
+/// BLUTs never take turns rewriting one slice); once it stops they are
+/// lifted.
 #[test]
 fn caps_left_by_another_state_dir_are_lifted() {
     let mut sb = sandbox(&with_caps(PRESENT));
     tick();
     assert_eq!(caps(&sb), present_caps());
 
-    // Another state directory, away: it lifts the first one's caps.
+    // Another state directory, away, while the first still ticks: the
+    // first's caps stay, reported.
+    let first = sb.admission();
     let other = sb.path().join("admission-2");
     std::fs::create_dir_all(&other).unwrap();
-    sb.set("BLUT_ADMISSION_DIR", Some(other.into()));
+    sb.set("BLUT_ADMISSION_DIR", Some(other.clone().into()));
     blut(&["host", "presence", "set", "away", "--for", "10m"]).expect("override");
+    let reloads_before = reloads(&sb);
+    tick();
+    assert_eq!(live(&sb, SLICE).len(), 5, "{:?}", live(&sb, SLICE));
+    assert_eq!(reloads(&sb), reloads_before, "nothing rewritten");
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(other.join("participation.json")).unwrap()).unwrap();
+    assert_eq!(file["others"].as_array().map(Vec::len), Some(5), "{file}");
+    assert!(
+        file["errors"]
+            .to_string()
+            .contains("another BLUT that still ticks"),
+        "{file}"
+    );
+
+    // The first stops ticking: its lease runs out, and they are lifted.
+    expire_lease(&first);
     tick();
     assert!(
         live(&sb, SLICE).is_empty(),
@@ -277,6 +318,185 @@ fn caps_left_by_another_state_dir_are_lifted() {
     blut(&["host", "presence", "set", "away", "--for", "10m"]).expect("override");
     tick();
     assert!(live(&sb, SLICE).is_empty(), "{:?}", live(&sb, SLICE));
+}
+
+/// sec-2, cor-2, api-4, tst-1: caps a state directory left (its state gone)
+/// are lifted by the tick of one with no `[presence]`, with no caps, or
+/// with caps on another slice; `blut host show` names them until then.
+#[test]
+fn leftover_caps_are_lifted_whatever_this_config_caps() {
+    let other_slice = broker(
+        &[],
+        "[queue.slices]\nci = \"o-ci.slice\"\nbatch = \"o-batch.slice\"\n\n\
+         [presence.profiles.present]\nclasses = [\"ci\", \"batch\"]\nio = 20\n",
+    );
+    for (what, config) in [
+        (
+            "no [presence]",
+            "[queue]\ncapacity = { cpu = 4 }\n".to_string(),
+        ),
+        ("no caps", broker(&[], "")),
+        ("caps on another slice", other_slice),
+    ] {
+        let mut sb = sandbox(&with_caps(PRESENT));
+        tick();
+        assert_eq!(live(&sb, SLICE).len(), 5, "{what}");
+        // That state is gone; another state directory, with this config.
+        std::fs::remove_file(sb.admission().join("participation.json")).unwrap();
+        let other = sb.path().join("admission-2");
+        std::fs::create_dir_all(&other).unwrap();
+        sb.set("BLUT_ADMISSION_DIR", Some(other.into()));
+        std::fs::write(sb.path().join("broker.toml"), &config).unwrap();
+
+        let out = harness::child_output("cli_child", &["host", "show", "--json"]);
+        let text = harness::cli_text(&out);
+        let report: Value = serde_json::from_str(&text).unwrap_or_else(|e| {
+            panic!(
+                "{what}: {e}: {text}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        let others = report["participation"]["others"].to_string();
+        assert_eq!(
+            report["participation"]["others"].as_array().map(Vec::len),
+            Some(5),
+            "{what}: {report}"
+        );
+        assert!(
+            others.contains("the next tick lifts it"),
+            "{what}: {others}"
+        );
+
+        tick();
+        assert!(
+            live(&sb, SLICE).is_empty(),
+            "{what}: {:?} {:?}",
+            live(&sb, SLICE),
+            sb.calls()
+        );
+        assert!(blut_drop_ins(&sb, SLICE).is_empty(), "{what}");
+        if what == "caps on another slice" {
+            assert_eq!(
+                live(&sb, "o.slice")["IOWeight"],
+                "20",
+                "and its own applied"
+            );
+        }
+    }
+}
+
+/// api-3: BLUT 0.4 capped and lifted with `set-property --runtime`, whose
+/// `50-<Property>.conf` beat BLUT's drop-ins (a lift left `infinity` or an
+/// empty value). The first tick after the upgrade lifts those on the slice
+/// 0.4's `participation.json` names, so the caps are in force, and lifted,
+/// the owner's own limits are back.
+#[test]
+fn blut_0_4_set_property_drop_ins_are_lifted_on_upgrade() {
+    let sb = sandbox(&with_caps(PRESENT));
+    unit_file(&sb, SLICE, &format!("MemoryHigh={}\n", 40 * G));
+    let dir = control(&sb).join("blut.slice.d");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (property, value) in [
+        ("CPUQuota", ""),
+        ("CPUWeight", ""),
+        ("IOWeight", ""),
+        ("MemoryHigh", "infinity"),
+        ("MemoryMax", "infinity"),
+    ] {
+        std::fs::write(
+            dir.join(format!("50-{property}.conf")),
+            set_property(property, value),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        sb.admission().join("participation.json"),
+        r#"{"schema":"blut.participation/v1","profile":"away","slice":"blut.slice","properties":{},"at_unix_ms":5}"#,
+    )
+    .unwrap();
+    // In force, as 0.4 left them: they override the owner's MemoryHigh.
+    let status = std::process::Command::new(shim())
+        .args(["--user", "daemon-reload"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(live(&sb, SLICE)["MemoryHigh"], "infinity");
+
+    tick();
+    let capped = live(&sb, SLICE);
+    assert_eq!(capped["CPUWeight"], "26", "{capped:?} {:?}", sb.calls());
+    assert_eq!(capped["MemoryHigh"], (6 * G - 6 * G / 8).to_string());
+    assert_eq!(capped["MemoryMax"], (6 * G).to_string());
+    assert_eq!(capped.len(), 5, "{capped:?}");
+    assert_eq!(drop_ins(&sb, SLICE).len(), 5, "only BLUT's own");
+    let file = participation(&sb).unwrap();
+    assert!(file.get("errors").is_none(), "{file}");
+
+    sb.away();
+    tick();
+    let lifted = live(&sb, SLICE);
+    assert_eq!(
+        lifted,
+        BTreeMap::from([("MemoryHigh".to_string(), (40 * G).to_string())]),
+        "the owner's limit, not 0.4's infinity"
+    );
+}
+
+/// os-2: `systemctl --user set-property` without `--runtime` writes
+/// `50-<Property>.conf` in the persistent control directory. It beats
+/// BLUT's cap all the same, and is reported.
+#[test]
+fn a_persistent_set_property_drop_in_is_reported() {
+    let sb = sandbox(&with_caps("ram = \"6G\"\n"));
+    let dir = sb
+        .path()
+        .join("xdg-config/systemd/user.control/blut.slice.d");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("50-MemoryHigh.conf"),
+        set_property("MemoryHigh", &(40 * G).to_string()),
+    )
+    .unwrap();
+    tick();
+    assert_eq!(live(&sb, SLICE)["MemoryHigh"], (40 * G).to_string());
+    let file = participation(&sb).unwrap();
+    assert!(
+        file["foreign"]
+            .to_string()
+            .contains("xdg-config/systemd/user.control/blut.slice.d/50-MemoryHigh.conf"),
+        "{file}"
+    );
+    assert!(
+        file["errors"]
+            .to_string()
+            .contains("not BLUT's MemoryHigh="),
+        "{file}"
+    );
+}
+
+/// api-2: `blut.queue-tick/v1` kept 0.4's `participation.set` (the drop-ins
+/// written) beside `changes`.
+#[test]
+fn queue_tick_json_keeps_set_beside_changes() {
+    let sb = sandbox(&with_caps("io = 20\n"));
+    std::thread::sleep(harness::TICK_GAP);
+    let out = harness::child_output("cli_child", &["queue", "tick", "--json"]);
+    let text = harness::cli_text(&out);
+    let report: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("{e}: {text}\n{}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(report["schema"], "blut.queue-tick/v1");
+    let p = &report["participation"];
+    assert_eq!(
+        p["set"],
+        serde_json::json!(["blut.slice IOWeight=20"]),
+        "{p}"
+    );
+    assert_eq!(
+        p["changes"],
+        serde_json::json!(["blut.slice IOWeight=20", "daemon-reload"]),
+        "{p}"
+    );
+    drop(sb);
 }
 
 /// Bug 2 of the 2026-12-20 bake-off: lifting a cap wrote

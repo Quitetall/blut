@@ -934,8 +934,9 @@ class ParticipationSchedules(unittest.TestCase):
         self.assertNotIn("warm-up", r.stdout)
         self.assertIn("presence forced to 'present'", r.stdout)
         self.assertIn("frame-time probe at 144 Hz", r.stdout)
-        self.assertIn("40-blut-participation-*.conf", r.stdout)
-        self.assertIn("ci.slice.d/50-{CPUQuota,CPUWeight,IOWeight,MemoryHigh,MemoryMax}.conf", r.stdout)
+        self.assertIn("ci.slice.d/40-blut-participation-*.conf (but another ticking blut's)", r.stdout)
+        self.assertIn("blut-presence.timer or .service is active", r.stdout)
+        self.assertIn("/ci.slice.d/*.conf sorts after blut's", r.stdout)
 
     def test_cap_slices_are_the_run_slices_and_their_parents(self):
         broker = {"queue": {"slices": {"ci": "blut-ci.slice", "batch": "blut-batch.slice"}},
@@ -948,55 +949,118 @@ class ParticipationSchedules(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("sched_cap_slices=ci.slice\n", out)
 
-    def caps_shell(self, body):
-        """Run run.sh's reset_caps and check_caps, with ``body``, against a
-        temp control directory and a systemctl that logs."""
+    def caps_shell(self, body, active=False):
+        """Run run.sh's reset_caps, check_caps and check_presence_timer, with
+        ``body``, against temp runtime and persistent control directories, a
+        run work directory and a systemctl that logs (and, ``active``, says
+        every unit is active)."""
         with open(os.path.join(BAKEOFF, "run.sh")) as f:
             text = f.read()
-        funcs = "".join(m.group(0) for m in re.finditer(r"(?ms)^(?:reset_caps|check_caps)\(\) \{\n.*?^\}\n", text))
-        self.assertIn("reset_caps()", funcs)
-        self.assertIn("check_caps()", funcs)
+        funcs = "".join(m.group(0) for m in re.finditer(
+            r"(?ms)^(?:reset_caps|check_caps|check_presence_timer|held_elsewhere)\(\) \{\n.*?^\}\n", text))
+        funcs += "".join(m.group(0) for m in re.finditer(r"(?m)^(?:now_ms|blut_owner)\(\) \{.*\}\n", text))
+        for name in ("reset_caps", "check_caps", "check_presence_timer", "held_elsewhere", "now_ms", "blut_owner"):
+            self.assertIn(f"{name}()", funcs)
         control = os.path.join(self.tmp.name, "control")
+        pcontrol = os.path.join(self.tmp.name, "pcontrol")
+        work = os.path.join(self.tmp.name, "blut-bakeoff-t9")
         log = os.path.join(self.tmp.name, "systemctl.log")
         shim = os.path.join(self.tmp.name, "systemctl")
         with open(shim, "w") as f:
-            f.write(f'#!/bin/sh\necho "$*" >> {log}\n')
+            f.write(f'#!/bin/sh\necho "$*" >> {log}\ncase "$2" in is-active) exit {0 if active else 3} ;; esac\n')
         os.chmod(shim, 0o755)
         script = (
             "set -euo pipefail\nsay() { echo \"run.sh: $*\" >&2; }\n"
-            f"SYSTEMCTL={shim} CONTROL={control} sched_cap_slices=ci.slice\n"
+            f"SYSTEMCTL={shim} CONTROL={control} PCONTROL={pcontrol} work={work} sched_cap_slices=ci.slice\n"
             'CAP_PROPS="CPUQuota CPUWeight IOWeight MemoryHigh MemoryMax"\n' + funcs + body)
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60, check=False)
-        calls = open(log).read().splitlines() if os.path.exists(log) else []
+        calls = []
+        if os.path.exists(log):
+            with open(log) as f:
+                calls = f.read().splitlines()
         return r, control, calls
+
+    def drop_in(self, directory, slice_, name, text=""):
+        os.makedirs(os.path.join(directory, slice_ + ".d"), exist_ok=True)
+        path = os.path.join(directory, slice_ + ".d", name)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def blut_drop_in(self, slice_, prop, owner):
+        """A blut participation drop-in on ``slice_`` naming ``owner``."""
+        return self.drop_in(os.path.join(self.tmp.name, "control"), slice_, f"40-blut-participation-{prop}.conf",
+                            f"# Do not edit.\n# Owner: {json.dumps(owner)}\n[Slice]\n{prop}=1\n")
+
+    def blut_state(self, name, slice_, lease_ms):
+        """A blut state directory whose participation.json holds ``slice_``
+        until ``lease_ms``."""
+        state = os.path.join(self.tmp.name, name)
+        os.makedirs(state, exist_ok=True)
+        with open(os.path.join(state, "participation.json"), "w") as f:
+            json.dump({"schema": "blut.participation/v1", "slice": slice_, "properties": {"CPUQuota": "1"},
+                       "lease_until_unix_ms": lease_ms}, f, indent=2)
+        return state
 
     def test_run_sh_lifts_blut_caps_and_keeps_every_other_drop_in(self):
         control = os.path.join(self.tmp.name, "control")
-        for slice_, name in (("ci.slice", "40-blut-participation-CPUQuota.conf"),
-                             ("blut.slice", "40-blut-participation-MemoryHigh.conf"),
-                             ("ci.slice", "10-owner.conf"), ("ci.slice", "50-blut-host.conf")):
-            os.makedirs(os.path.join(control, slice_ + ".d"), exist_ok=True)
-            open(os.path.join(control, slice_ + ".d", name), "w").close()
+        self.drop_in(control, "ci.slice", "40-blut-participation-CPUQuota.conf")
+        # Not the run's slice: left to the blut that set it.
+        other_slice = self.drop_in(control, "blut.slice", "40-blut-participation-MemoryHigh.conf")
+        self.drop_in(control, "ci.slice", "10-owner.conf")
+        self.drop_in(control, "ci.slice", "50-blut-host.conf")
+        # This run's own arm, and a blut that stopped ticking.
+        self.blut_drop_in("ci.slice", "IOWeight", os.path.join(self.tmp.name, "blut-bakeoff-t9", "r1-B", "state", "admission"))
+        gone = self.blut_state("gone", "ci.slice", 1)
+        self.blut_drop_in("ci.slice", "MemoryMax", gone)
         r, control, calls = self.caps_shell("reset_caps r1B\nreset_caps r1B\ncheck_caps r1B\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(calls, ["--user daemon-reload"], "one reload, and none with nothing to lift")
         self.assertEqual(sorted(os.listdir(os.path.join(control, "ci.slice.d"))), ["10-owner.conf", "50-blut-host.conf"])
-        self.assertEqual(os.listdir(os.path.join(control, "blut.slice.d")), [])
+        self.assertTrue(os.path.exists(other_slice), "another slice's is not the run's")
+
+    def test_run_sh_keeps_and_refuses_caps_another_ticking_blut_holds(self):
+        installed = self.blut_state("installed", "ci.slice", 10 ** 15)
+        held = self.blut_drop_in("ci.slice", "CPUQuota", installed)
+        r, _, calls = self.caps_shell("reset_caps r1B\necho reset\ncheck_caps r1B\necho passed\n")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(r.stdout, "reset\n")
+        self.assertIn("another blut that still ticks", r.stderr)
+        self.assertIn(held, r.stderr)
+        self.assertTrue(os.path.exists(held), "never removed")
+        self.assertEqual(calls, [], "nothing to lift, no reload")
+
+    def test_run_sh_refuses_while_the_presence_timer_runs(self):
+        r, _, calls = self.caps_shell("check_presence_timer preflight\necho passed\n")
+        self.assertEqual((r.returncode, r.stdout), (0, "passed\n"), r.stderr)
+        self.assertIn("--user is-active --quiet blut-presence.timer", calls)
+        r, _, _ = self.caps_shell("check_presence_timer preflight\necho passed\n", active=True)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn("blut-presence.timer is active", r.stderr)
 
     def test_run_sh_refuses_set_property_caps_on_the_run_slices(self):
         control = os.path.join(self.tmp.name, "control")
+        pcontrol = os.path.join(self.tmp.name, "pcontrol")
         os.makedirs(os.path.join(control, "ci.slice.d"))
-        os.makedirs(os.path.join(control, "app.slice.d"))
-        open(os.path.join(control, "app.slice.d", "50-CPUWeight.conf"), "w").close()
+        self.drop_in(control, "app.slice", "50-CPUWeight.conf", "[Slice]\nCPUWeight=20\n")
+        # Sorts before blut's, or sets nothing blut caps: not in the way.
+        self.drop_in(pcontrol, "ci.slice", "10-early.conf", "[Slice]\nMemoryHigh=1\n")
+        self.drop_in(control, "ci.slice", "50-Delegate.conf", "[Slice]\nDelegate=yes\n")
         r, _, _ = self.caps_shell("check_caps preflight\necho passed\n")
-        self.assertEqual((r.returncode, r.stdout), (0, "passed\n"), "another slice's is not the run's")
-        keep = os.path.join(control, "ci.slice.d", "50-MemoryHigh.conf")
-        open(keep, "w").close()
-        r, _, calls = self.caps_shell("check_caps preflight\necho passed\n")
-        self.assertEqual(r.returncode, 3, r.stderr)
-        self.assertIn("50-MemoryHigh.conf", r.stderr)
-        self.assertTrue(os.path.exists(keep), "never removed")
-        self.assertEqual(calls, [])
+        self.assertEqual((r.returncode, r.stdout), (0, "passed\n"), r.stderr)
+        for directory, name, text in (
+            (control, "50-MemoryHigh.conf", "[Slice]\nMemoryHigh=40G\n"),
+            # set-property without --runtime writes the persistent directory.
+            (pcontrol, "50-MemoryHigh.conf", "[Slice]\nMemoryHigh=40G\n"),
+            (pcontrol, "override.conf", "[Slice]\nCPUQuota=50%\n"),
+        ):
+            keep = self.drop_in(directory, "ci.slice", name, text)
+            r, _, calls = self.caps_shell("check_caps preflight\necho passed\n")
+            self.assertEqual(r.returncode, 3, f"{keep}: {r.stderr}")
+            self.assertIn(keep, r.stderr)
+            self.assertTrue(os.path.exists(keep), "never removed")
+            self.assertEqual(calls, [])
+            os.remove(keep)
 
 
 # ---------------------------------------------------------------- two nodes (PT-PROOF2)

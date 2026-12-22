@@ -242,6 +242,11 @@ fn render_participation(p: &serde_json::Value) -> String {
             let _ = writeln!(out, "  foreign  {} (not BLUT's; beats its cap)", text(f));
         }
     }
+    if let Some(others) = p["others"].as_array() {
+        for o in others {
+            let _ = writeln!(out, "  other    {}", text(o));
+        }
+    }
     if let Some(cap) = p["pending_memory_max"].as_u64() {
         let current = p["memory_current"]
             .as_u64()
