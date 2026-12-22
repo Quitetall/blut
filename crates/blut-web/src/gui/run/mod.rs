@@ -2,25 +2,684 @@
 // Copyright (C) 2026 Brian Lam
 //! Running a plan from the editor (package gui-run, docs/GUI.md §4): the
 //! file's checked version is copied to a snapshot in the state dir and run
-//! as `<cli> plan run SNAPSHOT --json`, detached, through the same queue,
-//! admission and run ledger as a person typing it.
+//! as `<cli> plan run SNAPSHOT --json --tenant default`, detached, through
+//! the same typecheck, tenant quota, queue, admission and run ledger as a
+//! person typing it. This module never touches executor internals.
 //!
-//! Seam stubs: both routes answer 501 until gui-run lands. gui-run owns this
-//! directory and `../security.rs`; add files beside this one as needed.
+//! `POST /api/plan/run {path, sha256, dry_run}`:
+//!
+//! 1. Authorize `run` and audit it, allow or deny, before anything else
+//!    ([`super::security::enforce`]). A viewer gets 403 and nothing more.
+//! 2. Read the file through the [`Workspace`](super::workspace::Workspace),
+//!    so a path that is not a plain workspace-relative `.json` name, or that
+//!    leads out of the root, is refused. A file that is no longer version
+//!    `sha256` is a 409, and nothing is copied or started.
+//! 3. Copy the bytes that were compared to
+//!    `<state dir>/runs/<launch>.planspec.json` (0600, created fresh). That
+//!    is what runs, so the file can be edited on while the run goes.
+//! 4. Start the CLI with the workspace root as its working directory, stdin
+//!    closed and stdout and stderr in `<launch>.log` (0600):
+//!    - a **dry run** is `plan run SNAPSHOT --dry-run --tenant default`,
+//!      waited for (at most [`DRY_RUN_LIMIT`]) and answered 200 with its
+//!      [`RunStatus`];
+//!    - a **real run** is `plan run SNAPSHOT --json --tenant default` in its
+//!      own process group, so it outlives this server and its signals, and
+//!      is answered 202 with [`RunAccepted`]. A waiter task records its exit
+//!      code in `<launch>.exit`.
+//!
+//! `GET /api/plan/runs/{launch}` reads those files back: the job id once the
+//! CLI printed `job    <id>` (or its `blut.run-result/v1` line names one),
+//! the exit code once it was recorded, and the log's last lines. The page
+//! then follows the job itself over `/api/jobs/{id}/events`.
+//!
+//! Nothing here sees the launch token: it is in no argv, environment, file
+//! or answer of a run.
 
+use std::collections::HashSet;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::{Path as AxPath, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 
-use super::ApiError;
+use super::security::{GuiPrincipal, enforce};
+use super::types::{RunAccepted, RunRequest, RunState, RunStatus};
+use super::{ApiError, GuiState};
 
-const PACKAGE: &str = "gui-run";
+/// How long a dry run may take before it is killed and answered 504.
+pub const DRY_RUN_LIMIT: Duration = Duration::from_secs(120);
+/// The most log lines a status answer carries.
+pub const TAIL_LINES: usize = 40;
+/// A longer log line is cut to this many characters in a status answer.
+const MAX_LINE_CHARS: usize = 2000;
+/// How much of the log's start is searched for the job line, and how much of
+/// its end is shown: a status read is bounded whatever the log's size.
+const LOG_WINDOW: u64 = 64 * 1024;
+/// The schema of the line `plan run --json` ends its stdout with.
+const RUN_RESULT_SCHEMA: &str = "blut.run-result/v1";
+/// The exit code recorded for a CLI that could not be started (the shell's
+/// "command not found").
+const EXIT_NOT_STARTED: i32 = 127;
+/// The exit code recorded for a dry run killed at [`DRY_RUN_LIMIT`] (the
+/// code `timeout(1)` uses).
+const EXIT_TIMED_OUT: i32 = 124;
 
-/// `POST /api/plan/run` ([`super::types::RunRequest`] →
-/// [`super::types::RunAccepted`]).
-pub(crate) async fn start() -> Response {
-    ApiError::not_implemented(PACKAGE).into_response()
+/// Launches whose waiter task runs in this process. A launch that is not
+/// here and has no exit file was started by an earlier server, whose waiter
+/// went with it: its end is then read from the log.
+static WAITING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+fn waiting() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    // The set holds plain strings; a panic elsewhere cannot leave it torn.
+    WAITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// `GET /api/plan/runs/{launch}` ([`super::types::RunStatus`]).
-pub(crate) async fn status() -> Response {
-    ApiError::not_implemented(PACKAGE).into_response()
+/// The files of one launch, under `<state dir>/runs/`.
+struct Launch {
+    id: String,
+    dir: PathBuf,
+}
+
+impl Launch {
+    fn new(dir: PathBuf, id: String) -> Self {
+        Self { id, dir }
+    }
+
+    fn snapshot(&self) -> PathBuf {
+        self.dir.join(format!("{}.planspec.json", self.id))
+    }
+
+    fn log(&self) -> PathBuf {
+        self.dir.join(format!("{}.log", self.id))
+    }
+
+    fn exit(&self) -> PathBuf {
+        self.dir.join(format!("{}.exit", self.id))
+    }
+}
+
+/// `<state dir>/runs`, created private (0700) when missing. A symlink there
+/// is refused: the run files never leave the state dir.
+fn runs_dir(gui: &GuiState) -> std::io::Result<PathBuf> {
+    let dir = gui.state_dir.join("runs");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(std::io::Error::other(format!(
+                "{} is not a directory",
+                dir.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(dir)
+}
+
+/// A new file at `path`, private (0600) and never one that was there
+/// already, nor a symlink planted at the name.
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// A fresh launch id: the start second, then 64 random bits in hex.
+fn new_launch_id() -> std::io::Result<String> {
+    let mut bytes = [0u8; 8];
+    getrandom::getrandom(&mut bytes).map_err(std::io::Error::other)?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    Ok(format!("{secs}-{}", faster_hex::hex_string(&bytes)))
+}
+
+/// Whether `id` has the form of a launch id this module makes: the start
+/// second, a dash, and 16 lower-case hex digits. Checked before a launch id
+/// from a URL is joined onto any directory.
+pub fn valid_launch_id(id: &str) -> bool {
+    let Some((secs, rand)) = id.split_once('-') else {
+        return false;
+    };
+    (1..=20).contains(&secs.len())
+        && secs.bytes().all(|b| b.is_ascii_digit())
+        && rand.len() == 16
+        && rand.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `id` can be a job id: what the CLI prints, and what
+/// `/api/jobs/{id}` accepts.
+fn valid_job_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The exit code of `status`; a signal is reported as the shell does,
+/// 128 plus its number.
+fn exit_code(status: ExitStatus) -> Option<i32> {
+    if let Some(code) = status.code() {
+        return Some(code);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        status.signal().map(|s| 128 + s)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Record `code` as the launch's exit code, atomically: the status route
+/// never reads half a number.
+fn record_exit(launch: &Launch, code: i32) -> std::io::Result<()> {
+    let tmp = launch.dir.join(format!("{}.exit.tmp", launch.id));
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = create_private(&tmp)?;
+    writeln!(file, "{code}")?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, launch.exit())
+}
+
+fn read_exit(launch: &Launch) -> Option<i32> {
+    std::fs::read_to_string(launch.exit())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Wait for `child` at most `limit`. Past it, kill the child, reap it and
+/// answer `None`.
+pub async fn wait_bounded(
+    child: &mut tokio::process::Child,
+    limit: Duration,
+) -> std::io::Result<Option<ExitStatus>> {
+    match tokio::time::timeout(limit, child.wait()).await {
+        Ok(status) => status.map(Some),
+        Err(_) => {
+            child.start_kill()?;
+            child.wait().await?;
+            Ok(None)
+        }
+    }
+}
+
+/// The argv after `<cli>` for a run of `snapshot`.
+pub fn cli_args(snapshot: &Path, dry_run: bool) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> =
+        vec!["plan".into(), "run".into(), snapshot.as_os_str().to_owned()];
+    args.push(if dry_run { "--dry-run" } else { "--json" }.into());
+    args.push("--tenant".into());
+    args.push(blut::tenant::Tenant::default().to_string().into());
+    args
+}
+
+/// Start the CLI on `launch`'s snapshot. See the module documentation.
+fn spawn_cli(
+    gui: &GuiState,
+    launch: &Launch,
+    dry_run: bool,
+) -> std::io::Result<tokio::process::Child> {
+    let log = create_private(&launch.log())?;
+    let log_err = log.try_clone()?;
+    let mut cmd = std::process::Command::new(&gui.cli);
+    cmd.args(cli_args(&launch.snapshot(), dry_run))
+        // Relative paths in the plan mean what they mean to a person who
+        // runs it from the workspace.
+        .current_dir(gui.workspace.root())
+        .stdin(Stdio::null())
+        .stdout(log)
+        .stderr(log_err);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Its own process group: a run outlives this server, and the
+        // server's Ctrl-C or SIGTERM is not its signal.
+        cmd.process_group(0);
+    }
+    let mut cmd = tokio::process::Command::from(cmd);
+    // A dry run nobody waits for any more (the client went away) is
+    // stopped; a real run is owned by its waiter and outlives everything.
+    cmd.kill_on_drop(dry_run);
+    cmd.spawn()
+}
+
+/// Record a CLI that could not be started: its error in the log, exit 127.
+fn record_spawn_failure(launch: &Launch, cli: &Path, e: &std::io::Error) {
+    let line = format!("blut-web: could not start {}: {e}\n", cli.display());
+    let written = std::fs::OpenOptions::new()
+        .append(true)
+        .open(launch.log())
+        .or_else(|_| create_private(&launch.log()))
+        .and_then(|mut f| f.write_all(line.as_bytes()));
+    if let Err(e) = written.and_then(|()| record_exit(launch, EXIT_NOT_STARTED)) {
+        tracing::warn!("gui run {}: record the failed start: {e}", launch.id);
+    }
+}
+
+fn internal(what: &str, e: impl std::fmt::Display) -> ApiError {
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{what}: {e}"))
+}
+
+/// Refuse a body that does not say it is JSON. The guard already requires a
+/// bearer header, which no form or plain cross-site request can carry; this
+/// keeps the route from parsing anything else as a request at all.
+fn require_json(headers: &HeaderMap) -> Result<(), ApiError> {
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if json {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "send the run request as application/json",
+        ))
+    }
+}
+
+/// `POST /api/plan/run` ([`RunRequest`] → [`RunAccepted`], or a dry run's
+/// [`RunStatus`]).
+pub(crate) async fn start(
+    State(gui): State<Arc<GuiState>>,
+    Extension(GuiPrincipal(principal)): Extension<GuiPrincipal>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // Authorized and audited first, whatever the body holds.
+    if let Err(denied) = enforce(&gui, &principal, blut::rbac::Action::Run) {
+        return denied.into_response();
+    }
+    match start_authorized(&gui, &principal.token_id, &headers, &body).await {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn start_authorized(
+    gui: &GuiState,
+    actor: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Response, ApiError> {
+    require_json(headers)?;
+    let request: RunRequest = serde_json::from_slice(body)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("not a run request: {e}")))?;
+    let sha = request.sha256.to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "sha256 must be the 64 hex digits of the version that was checked",
+        ));
+    }
+    super::workspace::check_syntax(&request.path)?;
+    if !request.path.ends_with(".json") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "only a .json PlanSpec runs: save the script as JSON first",
+        ));
+    }
+    let (bytes, version) = gui.workspace.read(&request.path)?;
+    if version.sha256 != sha {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "{} is no longer the version that was checked (it is now {}): \
+                 open and check it again before running it",
+                request.path, version.sha256
+            ),
+        ));
+    }
+
+    let dir = runs_dir(gui).map_err(|e| internal("the runs dir", e))?;
+    let launch = Launch::new(
+        dir,
+        new_launch_id().map_err(|e| internal("a launch id", e))?,
+    );
+    // The bytes that were compared are the bytes that run.
+    let mut snapshot =
+        create_private(&launch.snapshot()).map_err(|e| internal("the run snapshot", e))?;
+    snapshot
+        .write_all(&bytes)
+        .and_then(|()| snapshot.sync_all())
+        .map_err(|e| internal("the run snapshot", e))?;
+    drop(snapshot);
+
+    tracing::info!(
+        "gui run {}: {} runs {} ({}){}",
+        launch.id,
+        actor,
+        request.path,
+        version.sha256,
+        if request.dry_run { ", dry run" } else { "" }
+    );
+    let mut child = match spawn_cli(gui, &launch, request.dry_run) {
+        Ok(child) => child,
+        Err(e) => {
+            record_spawn_failure(&launch, &gui.cli, &e);
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                format!("could not start {}: {e}", gui.cli.display()),
+            ));
+        }
+    };
+
+    if request.dry_run {
+        let code = match wait_bounded(&mut child, DRY_RUN_LIMIT).await {
+            Ok(Some(status)) => exit_code(status),
+            Ok(None) => {
+                record_exit(&launch, EXIT_TIMED_OUT).map_err(|e| internal("the exit code", e))?;
+                return Err(ApiError::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!(
+                        "the dry run did not finish in {} s and was stopped",
+                        DRY_RUN_LIMIT.as_secs()
+                    ),
+                ));
+            }
+            Err(e) => return Err(internal("wait for the dry run", e)),
+        };
+        if let Some(code) = code {
+            record_exit(&launch, code).map_err(|e| internal("the exit code", e))?;
+        }
+        return Ok(Json(read_status(&launch)).into_response());
+    }
+
+    let pid = child.id();
+    waiting().insert(launch.id.clone());
+    let launch_id = launch.id.clone();
+    tokio::spawn(async move {
+        let code = match child.wait().await {
+            Ok(status) => exit_code(status),
+            Err(e) => {
+                tracing::warn!("gui run {}: wait: {e}", launch.id);
+                None
+            }
+        };
+        if let Some(code) = code
+            && let Err(e) = record_exit(&launch, code)
+        {
+            tracing::warn!("gui run {}: record exit {code}: {e}", launch.id);
+        }
+        waiting().remove(&launch.id);
+    });
+    Ok((StatusCode::ACCEPTED, Json(RunAccepted { launch_id, pid })).into_response())
+}
+
+/// Up to [`LOG_WINDOW`] bytes of `path`: from its start, or (`tail`) from
+/// its end, dropping the first line when it was cut.
+fn read_window(path: &Path, tail: bool) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = if tail {
+        len.saturating_sub(LOG_WINDOW)
+    } else {
+        0
+    };
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(LOG_WINDOW).read_to_end(&mut bytes)?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if tail
+        && start > 0
+        && let Some(nl) = text.find('\n')
+    {
+        text.drain(..=nl);
+    }
+    Ok(text)
+}
+
+/// The job the CLI named with its `job    <id>` line.
+fn job_line(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let rest = line.strip_prefix("job")?;
+        if !rest.starts_with([' ', '\t']) {
+            return None;
+        }
+        let id = rest.trim();
+        valid_job_id(id).then(|| id.to_string())
+    })
+}
+
+/// The `blut.run-result/v1` line `plan run --json` ended with, if it did:
+/// whether there is one, and the job it names.
+fn run_result(text: &str) -> Option<Option<String>> {
+    text.lines().rev().find_map(|line| {
+        let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+        (value.get("schema")?.as_str()? == RUN_RESULT_SCHEMA).then(|| {
+            value
+                .get("job_id")
+                .and_then(|j| j.as_str())
+                .filter(|j| valid_job_id(j))
+                .map(str::to_string)
+        })
+    })
+}
+
+/// The last [`TAIL_LINES`] lines of `text`, each cut to [`MAX_LINE_CHARS`].
+fn tail_lines(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(TAIL_LINES)..]
+        .iter()
+        .map(|line| match line.char_indices().nth(MAX_LINE_CHARS) {
+            Some((at, _)) => format!("{}…", &line[..at]),
+            None => (*line).to_string(),
+        })
+        .collect()
+}
+
+/// Where `launch` is, from its files.
+fn read_status(launch: &Launch) -> RunStatus {
+    let head = read_window(&launch.log(), false).unwrap_or_default();
+    let tail = read_window(&launch.log(), true).unwrap_or_default();
+    let result = run_result(&tail);
+    let job_id = job_line(&head).or_else(|| result.clone().flatten());
+    let exit_code = read_exit(launch);
+    let state = if exit_code.is_some()
+        // The CLI printed its last line and no waiter of this process will
+        // record more: the server that started it is gone.
+        || (result.is_some() && !waiting().contains(&launch.id))
+    {
+        RunState::Exited
+    } else if job_id.is_some() {
+        RunState::Running
+    } else {
+        RunState::Starting
+    };
+    RunStatus {
+        launch_id: launch.id.clone(),
+        state,
+        job_id,
+        exit_code,
+        log_tail: tail_lines(&tail),
+    }
+}
+
+/// `GET /api/plan/runs/{launch}` ([`RunStatus`]).
+pub(crate) async fn status(
+    State(gui): State<Arc<GuiState>>,
+    AxPath(launch): AxPath<String>,
+) -> Response {
+    if !valid_launch_id(&launch) {
+        return ApiError::new(StatusCode::BAD_REQUEST, "invalid launch id").into_response();
+    }
+    let launch = Launch::new(gui.state_dir.join("runs"), launch);
+    match std::fs::symlink_metadata(launch.log()) {
+        Ok(meta) if meta.is_file() => Json(read_status(&launch)).into_response(),
+        _ => ApiError::new(StatusCode::NOT_FOUND, "no such launch").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_ids_are_fresh_and_only_their_own_form_is_accepted() {
+        let a = new_launch_id().unwrap();
+        let b = new_launch_id().unwrap();
+        assert_ne!(a, b);
+        assert!(valid_launch_id(&a), "{a}");
+        for bad in [
+            "",
+            "1",
+            "-0123456789abcdef",
+            "1-0123456789abcde",
+            "1-0123456789abcdeF",
+            "1-0123456789abcdef0",
+            "../1-0123456789abcdef",
+            "1-0123456789abcdef/..",
+            "1-0123456789abcde.",
+            "x1-0123456789abcdef",
+            "123456789012345678901-0123456789abcdef",
+        ] {
+            assert!(!valid_launch_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_job_line_and_the_run_result_name_the_job() {
+        let log = "recipe p\njob    20261222-064300-1\ndir    /x\nstage a ok\n";
+        assert_eq!(job_line(log).as_deref(), Some("20261222-064300-1"));
+        assert_eq!(job_line("jobs   3\njob\n"), None);
+        assert_eq!(job_line("job    ../../etc\n"), None, "not a job id");
+        let done = format!(
+            "noise\n{{\"schema\":\"{RUN_RESULT_SCHEMA}\",\"job_id\":\"j-1\",\"state\":\"done\"}}\n"
+        );
+        assert_eq!(run_result(&done), Some(Some("j-1".to_string())));
+        let refused = format!(
+            "{{\"schema\":\"{RUN_RESULT_SCHEMA}\",\"state\":\"not_started\",\"error\":\"no\"}}\n"
+        );
+        assert_eq!(run_result(&refused), Some(None));
+        assert_eq!(run_result("{\"schema\":\"blut.other/v1\"}\n"), None);
+        assert_eq!(run_result("job    x\n"), None);
+    }
+
+    #[test]
+    fn the_tail_is_bounded_in_lines_and_width() {
+        let text: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        let tail = tail_lines(&text);
+        assert_eq!(tail.len(), TAIL_LINES);
+        assert_eq!(tail.last().unwrap(), "line 99");
+        let wide = "é".repeat(MAX_LINE_CHARS + 5);
+        let cut = tail_lines(&wide);
+        assert_eq!(cut[0].chars().count(), MAX_LINE_CHARS + 1);
+        assert!(cut[0].ends_with('…'));
+    }
+
+    #[test]
+    fn a_long_log_is_read_in_bounded_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.log");
+        let mut text = String::from("job    j-7\n");
+        while text.len() < 3 * LOG_WINDOW as usize {
+            text.push_str("a stage wrote this line\n");
+        }
+        text.push_str("the last line\n");
+        std::fs::write(&path, &text).unwrap();
+        let head = read_window(&path, false).unwrap();
+        let tail = read_window(&path, true).unwrap();
+        assert!(head.len() as u64 <= LOG_WINDOW && tail.len() as u64 <= LOG_WINDOW);
+        assert_eq!(job_line(&head).as_deref(), Some("j-7"));
+        assert!(tail.starts_with("a stage wrote"), "the cut line is dropped");
+        assert!(tail.ends_with("the last line\n"));
+    }
+
+    #[test]
+    fn the_cli_argv_is_plan_run_on_the_snapshot_in_tenant_default() {
+        let snap = Path::new("/state/runs/1-0123456789abcdef.planspec.json");
+        let argv = |dry| -> Vec<String> {
+            cli_args(snap, dry)
+                .into_iter()
+                .map(|a| a.into_string().unwrap())
+                .collect()
+        };
+        assert_eq!(
+            argv(false),
+            [
+                "plan",
+                "run",
+                "/state/runs/1-0123456789abcdef.planspec.json",
+                "--json",
+                "--tenant",
+                "default"
+            ]
+        );
+        assert_eq!(
+            argv(true),
+            [
+                "plan",
+                "run",
+                "/state/runs/1-0123456789abcdef.planspec.json",
+                "--dry-run",
+                "--tenant",
+                "default"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dry_run_past_its_limit_is_killed() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let status = wait_bounded(&mut child, Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert!(status.is_none(), "timed out, not finished");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // Reaped: there is no process left to wait for.
+        assert!(child.try_wait().unwrap().is_some());
+
+        let mut quick = tokio::process::Command::new("true").spawn().unwrap();
+        let status = wait_bounded(&mut quick, Duration::from_secs(10))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit_code(status), Some(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_is_reported_as_128_plus_its_number() {
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(exit_code(ExitStatus::from_raw(9)), Some(137));
+        assert_eq!(exit_code(ExitStatus::from_raw(3 << 8)), Some(3));
+    }
 }

@@ -39,8 +39,20 @@
 //!    principal. Anything else is a 401. The token is never read from a
 //!    query string or a cookie.
 //!
-//! Each route then authorizes its own action with `rbac::enforce` (a write
-//! is `plan_edit`, a run is `run`), so every allow and deny is audited.
+//! Each of these headers must come once: a second `Host`, `Sec-Fetch-Site`,
+//! `Origin` or `Authorization` is refused, never resolved by picking one, and
+//! a `Host` header must agree with the request's authority when both are
+//! sent. Every answer, admitted or not, is `Cache-Control: no-store` and
+//! `X-Content-Type-Options: nosniff`, and none carries a CORS header.
+//!
+//! Each route then authorizes its own action with [`enforce`] (a write is
+//! `plan_edit`, a run is `run`), so every allow and deny is audited before
+//! anything happens.
+//!
+//! The start-up refusals ([`Access::new`]) are checked twice: by `main`
+//! against the requested address before anything listens, so a refused bind
+//! never binds, and by [`GuiState::new`](super::GuiState::new) against the
+//! bound one.
 //!
 //! The launch token is 32 bytes from the operating system's random source,
 //! made when the server starts and never stored except in the URL file
@@ -308,22 +320,38 @@ impl Access {
     /// module documentation for the order of the checks. A loopback host
     /// name needs a loopback `peer`, or a loopback bind when the peer is
     /// unknown.
+    ///
+    /// A header the checks read must appear at most once: two `Host`,
+    /// `Origin`, `Sec-Fetch-Site` or `Authorization` headers are refused
+    /// rather than resolved by picking one. A request that names its host
+    /// twice (a `Host` header and an absolute-form or HTTP/2 authority) must
+    /// name the same one, and a `Host` that is not visible ASCII is refused,
+    /// never replaced by the authority.
     pub fn admit_from(
         &self,
         peer: Option<SocketAddr>,
         authority: Option<&str>,
         headers: &HeaderMap,
     ) -> Result<Principal, Refused> {
-        let host = headers
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .or(authority)
-            .map(str::to_ascii_lowercase);
-        let Some(host) = host.filter(|h| self.hosts.contains(h)) else {
-            return Err(Refused::new(
+        let wrong_host = || {
+            Refused::new(
                 StatusCode::FORBIDDEN,
                 "this server does not answer to that host name",
-            ));
+            )
+        };
+        let host = match one(headers, header::HOST).map_err(|()| wrong_host())? {
+            Some(value) => {
+                let host = value.to_str().map_err(|_| wrong_host())?;
+                if authority.is_some_and(|a| !a.eq_ignore_ascii_case(host)) {
+                    return Err(wrong_host());
+                }
+                Some(host)
+            }
+            None => authority,
+        }
+        .map(str::to_ascii_lowercase);
+        let Some(host) = host.filter(|h| self.hosts.contains(h)) else {
+            return Err(wrong_host());
         };
         let local_peer = match peer {
             Some(peer) => is_loopback(peer.ip()),
@@ -335,27 +363,33 @@ impl Access {
                 "this server answers to its loopback names only from this machine",
             ));
         }
-        if let Some(site) = headers.get("sec-fetch-site")
+        let cross_site = || Refused::new(StatusCode::FORBIDDEN, "cross-site requests are refused");
+        if let Some(site) = one(headers, "sec-fetch-site").map_err(|()| cross_site())?
             && !matches!(site.to_str(), Ok("same-origin" | "none"))
         {
-            return Err(Refused::new(
-                StatusCode::FORBIDDEN,
-                "cross-site requests are refused",
-            ));
+            return Err(cross_site());
         }
-        if let Some(origin) = headers.get(header::ORIGIN) {
+        let foreign = || {
+            Refused::new(
+                StatusCode::FORBIDDEN,
+                "requests from another origin are refused",
+            )
+        };
+        if let Some(origin) = one(headers, header::ORIGIN).map_err(|()| foreign())? {
             let ok = origin
                 .to_str()
                 .is_ok_and(|o| self.origins.contains(&o.to_ascii_lowercase()));
             if !ok {
-                return Err(Refused::new(
-                    StatusCode::FORBIDDEN,
-                    "requests from another origin are refused",
-                ));
+                return Err(foreign());
             }
         }
-        let presented = headers
-            .get(header::AUTHORIZATION)
+        let presented = one(headers, header::AUTHORIZATION)
+            .map_err(|()| {
+                Refused::new(
+                    StatusCode::UNAUTHORIZED,
+                    "send one Authorization header, not several",
+                )
+            })?
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "));
         let Some(presented) = presented else {
@@ -381,13 +415,25 @@ impl Access {
     }
 }
 
+/// The one value of header `name`: `Ok(None)` when it is absent, `Err`
+/// when it is sent more than once.
+fn one<K: header::AsHeaderName>(headers: &HeaderMap, name: K) -> Result<Option<&HeaderValue>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next();
+    match values.next() {
+        Some(_) => Err(()),
+        None => Ok(first),
+    }
+}
+
 /// The principal [`guard`] admitted, for the route.
 #[derive(Debug, Clone)]
 pub struct GuiPrincipal(pub Principal);
 
 /// The middleware on every GUI route: admit (see [`Access::admit_from`]),
-/// hand the route its [`GuiPrincipal`], and mark the answer `no-store`. The
-/// peer is the connection's address, which [`serve`](crate::serve) records.
+/// hand the route its [`GuiPrincipal`], and mark the answer `no-store` and
+/// `nosniff`. The peer is the connection's address, which
+/// [`serve`](crate::serve) records.
 pub async fn guard(State(gui): State<Arc<GuiState>>, request: Request, next: Next) -> Response {
     let (mut parts, body) = request.into_parts();
     // axum's own extractor: the connection's address, or a test's
@@ -408,10 +454,42 @@ pub async fn guard(State(gui): State<Arc<GuiState>>, request: Request, next: Nex
         }
         Err(refused) => ApiError::new(refused.status, refused.reason).into_response(),
     };
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+}
+
+/// Authorize `action` for `principal` and audit the decision, allow or
+/// deny, before anything happens (docs/GUI.md §2, item 6): `rbac::enforce`
+/// against tenant `default`, the only tenant the web acts in, with the
+/// audit log the exec bridge uses. A denial, or an audit row that could not
+/// be written, is a 403 and nothing may follow it.
+///
+/// A save calls it with `Action::PlanEdit`, a run with `Action::Run`.
+pub fn enforce(
+    gui: &GuiState,
+    principal: &Principal,
+    action: blut::rbac::Action,
+) -> Result<(), ApiError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let decision = blut::rbac::enforce(
+        Some(principal),
+        action,
+        &blut::tenant::Tenant::default(),
+        &gui.audit_path,
+        now,
+    );
+    if decision.allowed {
+        Ok(())
+    } else {
+        Err(ApiError::new(StatusCode::FORBIDDEN, decision.reason))
+    }
 }
 
 /// `GET /api/gui/session`: who the token is, and which workspace the editor
@@ -582,6 +660,79 @@ mod tests {
         for site in ["cross-site", "same-site"] {
             assert!(with(("sec-fetch-site", site)).is_err(), "{site}");
         }
+    }
+
+    #[test]
+    fn a_checked_header_sent_twice_is_refused_not_resolved() {
+        let access = Access::new(&local(7838), None, LaunchToken::from_hex(HEX).unwrap()).unwrap();
+        let bearer = format!("Bearer {HEX}");
+        let good = || headers(&[("host", "127.0.0.1:7838"), ("authorization", &bearer)]);
+        assert!(access.admit(None, &good()).is_ok());
+        // `good()` with header `name` sent as `value`, once or twice.
+        let sent = |name: &str, value: &str, times: usize| {
+            let mut h = good();
+            let name = axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap();
+            h.remove(&name);
+            for _ in 0..times {
+                h.append(name.clone(), HeaderValue::from_str(value).unwrap());
+            }
+            access.admit(None, &h).map(|p| p.token_id)
+        };
+        // Each value is good alone; twice it is refused, because which copy
+        // a proxy or a framework reads is not this server's to guess.
+        for (name, value, status) in [
+            ("host", "127.0.0.1:7838", StatusCode::FORBIDDEN),
+            ("origin", "http://127.0.0.1:7838", StatusCode::FORBIDDEN),
+            ("sec-fetch-site", "same-origin", StatusCode::FORBIDDEN),
+            ("authorization", bearer.as_str(), StatusCode::UNAUTHORIZED),
+        ] {
+            assert_eq!(
+                sent(name, value, 1).as_deref(),
+                Ok(LAUNCH_PRINCIPAL),
+                "{name} once"
+            );
+            assert_eq!(
+                sent(name, value, 2).unwrap_err().status,
+                status,
+                "{name} twice"
+            );
+        }
+    }
+
+    #[test]
+    fn the_host_header_and_the_authority_must_agree() {
+        let access = Access::new(&local(7838), None, LaunchToken::from_hex(HEX).unwrap()).unwrap();
+        let bearer = format!("Bearer {HEX}");
+        let with_host = |host: &str| headers(&[("host", host), ("authorization", &bearer)]);
+        // Same name, in any case.
+        assert!(
+            access
+                .admit(Some("LOCALHOST:7838"), &with_host("localhost:7838"))
+                .is_ok()
+        );
+        // An absolute-form request line naming this server, with the
+        // rebinding page's own Host header.
+        assert_eq!(
+            access
+                .admit(Some("127.0.0.1:7838"), &with_host("evil.example:7838"))
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        // ...and the other way round.
+        assert!(
+            access
+                .admit(Some("evil.example:7838"), &with_host("127.0.0.1:7838"))
+                .is_err()
+        );
+        // A Host that is not visible ASCII is refused, not replaced by the
+        // authority.
+        let mut h = headers(&[("authorization", &bearer)]);
+        h.insert(
+            header::HOST,
+            HeaderValue::from_bytes(b"127.0.0.1:7838\xff").unwrap(),
+        );
+        assert!(access.admit(Some("127.0.0.1:7838"), &h).is_err());
     }
 
     #[test]
