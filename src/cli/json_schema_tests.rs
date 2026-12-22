@@ -900,7 +900,16 @@ const CASES: &[Case] = &[
     ),
     (
         "p2p peers rotate",
-        &["p2p", "peers", "rotate", "00ff", "ff00", "--json"],
+        &[
+            "p2p",
+            "peers",
+            "rotate",
+            "00ff",
+            "ff00",
+            "--fingerprint",
+            "00",
+            "--json",
+        ],
         Expect::Fails,
     ),
     (

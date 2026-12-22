@@ -31,6 +31,8 @@ pub struct P2pClient {
     /// pinned cert publishes. Results are sealed to this key, so a wrong one
     /// means work whose output nobody can open.
     coordinator_x25519: Option<[u8; 32]>,
+    /// What the handshake says this peer has.
+    capabilities: PeerCapabilities,
 }
 
 impl P2pClient {
@@ -40,6 +42,7 @@ impl P2pClient {
             keypair,
             coordinator_pubkey: None,
             coordinator_x25519: None,
+            capabilities: PeerCapabilities::default(),
         }
     }
 
@@ -51,6 +54,7 @@ impl P2pClient {
             keypair,
             coordinator_pubkey: Some(coordinator_pubkey),
             coordinator_x25519: None,
+            capabilities: PeerCapabilities::default(),
         }
     }
 
@@ -67,7 +71,16 @@ impl P2pClient {
             keypair,
             coordinator_pubkey: Some(coordinator_pubkey),
             coordinator_x25519: Some(coordinator_x25519),
+            capabilities: PeerCapabilities::default(),
         }
+    }
+
+    /// Send `capabilities` in the handshake (a test of what the server
+    /// accepts).
+    #[cfg(test)]
+    pub(crate) fn with_capabilities(mut self, capabilities: PeerCapabilities) -> Self {
+        self.capabilities = capabilities;
+        self
     }
 
     /// Connect to a coordinator and perform the handshake.
@@ -126,7 +139,7 @@ impl P2pClient {
         let handshake = WireMessage::Handshake {
             pubkey: self.keypair.verifying.to_bytes(),
             x25519_pub: self.keypair.x25519_public.to_bytes(),
-            capabilities: PeerCapabilities::default(),
+            capabilities: self.capabilities.clone(),
         };
         let msg = tokio::time::timeout(HANDSHAKE_MESSAGE_TIMEOUT, async {
             let mut stream = conn

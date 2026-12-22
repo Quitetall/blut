@@ -29,14 +29,29 @@ depend on this crate.
   every peer it connects to (`MeshFrame::KeyRotation`). A peer that knew an
   old key in the chain gives the new key its trust, reputation and node
   bindings, and retires the old key (`PeerRegistry::retired`): a retired key
-  is never registered again and its later statements are refused. A forged,
-  replayed or forked statement, a squatter's chain, or a new key advertising
-  a known node with no statement is refused and recorded
-  (`key_conflicts.json`); `blut cluster status` and `blut doctor`
-  (`p2p.rotation`) print the command that accepts it by hand, the new `blut
-  p2p peers rotate <old> <new>`. `p2p::rotation::check_key` (and
+  is never registered again, its later statements are refused, and no
+  statement rewrites its retirement (a chain through a key retired by
+  another rotation is refused, and `PeerRegistry::retire` will not replace a
+  record that names another successor). A forged, replayed or forked
+  statement, a squatter's chain, or a new key advertising a known node with
+  no statement is refused and recorded (`key_conflicts.json`, one record per
+  node and key, at most 64). `blut cluster status` and `blut doctor`
+  (`p2p.rotation`) list each refusal; only for a key this machine's registry
+  holds at `registered` or more, whose statement named a key known here, do
+  they offer the command that accepts it by hand, the new `blut p2p peers
+  rotate <old> <new> --fingerprint <64 hex>`, and say to confirm that
+  fingerprint on the machine itself; every other refusal is informational.
+  `peers rotate` refuses a fingerprint that is not the new key's whole one.
+  `blut p2p keys show`, `generate` and `rotate` print the key's fingerprint
+  (`fingerprint` in `--json`). `p2p::rotation::check_key` (and
   `MeshNode::check_node_key`) is the one check for a node identity seen with
   a key.
+- **`p2p::peer_text`: the one module for text a peer supplies.**
+  `valid_node_name` (1 to 64 of `A-Z a-z 0-9 - _ .`), `check_free_text`
+  (bounded, no control or text-direction character) and `escape` (the display
+  form, `\u{..}` for each such character). A rotation statement's node
+  identity must be a node name (`KeyRotation::verify`), and so must a node
+  bound from a worker's placement.
 
 ### Fixed
 - **`blut lineage trace <prefix>` no longer reveals restricted artifacts.** It
@@ -108,6 +123,17 @@ depend on this crate.
 - **Lockfiles no longer pin the yanked serde 1.0.229.** serde, serde_core and
   serde_derive move to 1.0.230 in the root `Cargo.lock` and in the lockfile of
   every sidecar workspace and `fuzz/`; nothing else changes.
+
+### Security
+- **A peer can no longer write to the terminal or forge log lines through
+  `blut cluster status` or the p2p handshake.** `cluster status` printed a
+  node's advertised node name, host, profile and error message as sent, so
+  an ANSI escape or a newline in them reached the terminal; it now shows
+  each control or text-direction character as `\u{..}`
+  (`p2p::peer_text::escape`), as do `blut doctor`, `blut p2p peers list` and
+  the mesh node's key-rotation and node-binding logs. A handshake whose GPU
+  model is longer than 256 bytes or holds such a character is refused, so
+  it never reaches the peer registry.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 

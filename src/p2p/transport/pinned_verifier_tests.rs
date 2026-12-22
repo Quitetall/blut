@@ -687,3 +687,55 @@ async fn deduped_blob_transfer_round_trips_and_dedups() {
         );
     }
 }
+
+/// Peer text is checked where it enters (`p2p::peer_text`): a handshake
+/// whose GPU model carries an ANSI escape, or a forged log line, is
+/// refused, and the peer is not registered; a plain one is accepted.
+#[tokio::test]
+async fn a_handshake_with_a_control_character_in_its_text_is_refused() {
+    use crate::p2p::peer::PeerCapabilities;
+    let (server, server_keypair, _registry_dir) = bind_loopback_server().await;
+    let addr = server.local_addr().unwrap();
+    for model in ["RTX\u{1b}[2J", "RTX\nINFO forged line"] {
+        let client_keypair = std::sync::Arc::new(KeyPair::generate());
+        let client = P2pClient::with_coordinator_pin(
+            client_keypair.clone(),
+            server_keypair.verifying.to_bytes(),
+        )
+        .with_capabilities(PeerCapabilities {
+            gpu_model: Some(model.into()),
+            ..PeerCapabilities::default()
+        });
+        let (accepted, connected) = tokio::time::timeout(crate::TEST_HANG_GUARD, async {
+            tokio::join!(server.accept_peer(), client.connect(addr))
+        })
+        .await
+        .expect("a refused handshake must not hang");
+        let refused = accepted.expect_err("the handshake must be refused");
+        assert!(
+            refused.to_string().contains("GPU model is refused"),
+            "{refused}"
+        );
+        assert!(connected.is_err(), "the client must not be connected");
+        let id = PeerId::from_pubkey(&client_keypair.verifying);
+        assert!(
+            server.peers.read().await.get(&id).is_none(),
+            "a refused peer is not registered"
+        );
+    }
+    let client = P2pClient::with_coordinator_pin(
+        std::sync::Arc::new(KeyPair::generate()),
+        server_keypair.verifying.to_bytes(),
+    )
+    .with_capabilities(PeerCapabilities {
+        gpu_model: Some("NVIDIA RTX 4090".into()),
+        ..PeerCapabilities::default()
+    });
+    let (accepted, connected) = tokio::time::timeout(crate::TEST_HANG_GUARD, async {
+        tokio::join!(server.accept_peer(), client.connect(addr))
+    })
+    .await
+    .expect("handshake must not hang");
+    accepted.expect("a plain GPU model is accepted");
+    connected.expect("connect");
+}

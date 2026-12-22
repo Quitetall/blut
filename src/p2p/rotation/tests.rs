@@ -358,6 +358,7 @@ fn accepting_by_hand_retires_the_old_key_as_generation_zero() {
         &mut reg,
         &id(&a),
         info(&b, TrustLevel::Anonymous),
+        &id(&b).fingerprint(),
         Some(&bindings),
         now(),
     )
@@ -385,11 +386,229 @@ fn accepting_by_hand_retires_the_old_key_as_generation_zero() {
             &mut reg,
             &id(&a),
             info(&b, TrustLevel::Anonymous),
+            &id(&b).fingerprint(),
             None,
             now()
         )
         .is_err()
     );
+}
+
+/// Accepting by hand needs the new key's whole fingerprint, read on the
+/// machine itself: none, a short id, or another key's is refused and
+/// changes nothing; the right one, in either case, is accepted.
+#[test]
+fn accepting_by_hand_needs_the_new_keys_whole_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, other) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&a, TrustLevel::Trusted));
+    let bindings = MemBindings::with("node-desk", &id(&a));
+    let before = serde_json::to_string(&reg).unwrap();
+    for wrong in [
+        String::new(),
+        id(&b).short(),
+        id(&other).fingerprint(),
+        id(&b).fingerprint()[..63].to_string(),
+    ] {
+        let err = accept_by_hand(
+            &mut reg,
+            &id(&a),
+            info(&b, TrustLevel::Anonymous),
+            &wrong,
+            Some(&bindings),
+            now(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--fingerprint does not match"), "{err}");
+        assert!(
+            !err.contains(&id(&b).fingerprint()),
+            "the refusal must not hand out the fingerprint to copy: {err}"
+        );
+        assert_eq!(serde_json::to_string(&reg).unwrap(), before);
+        assert_eq!(bindings.holder("node-desk"), Some(id(&a).to_string()));
+    }
+    let accepted = accept_by_hand(
+        &mut reg,
+        &id(&a),
+        info(&b, TrustLevel::Anonymous),
+        &id(&b).fingerprint().to_uppercase(),
+        Some(&bindings),
+        now(),
+    )
+    .unwrap();
+    assert_eq!(accepted.current, id(&b));
+    assert_eq!(bindings.holder("node-desk"), Some(id(&b).to_string()));
+}
+
+/// Finding: links after the key known here were not checked against the
+/// retired keys, and `retire` overwrote their records. A key retired here
+/// by another rotation, met again as an intermediate link of a chain, is
+/// refused, and its record and everything else stay as they were.
+#[test]
+fn a_key_retired_by_another_rotation_cannot_be_an_intermediate_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, c) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let x = KeyPair::generate();
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&a, TrustLevel::Registered));
+    // B was retired here by a rotation of its own, B→X at generation 2.
+    reg.upsert(info(&b, TrustLevel::Registered));
+    let b_to_x = KeyRotation::create(&b, &x, "node-desk", 2, now());
+    let Outcome::Accepted(_) = accept(&mut reg, &[b_to_x], &id(&x), None, now()).unwrap() else {
+        panic!()
+    };
+    let record = reg.retired(&id(&b)).unwrap().clone();
+    let before = serde_json::to_string(&reg).unwrap();
+    // A chain anchored at A passing through B to C.
+    let ab = KeyRotation::create(&a, &b, "node-desk", 1, now());
+    let bc = KeyRotation::create(&b, &c, "node-desk", 2, now());
+    let err = plan(&reg, &[ab.clone(), bc.clone()], &id(&c)).unwrap_err();
+    assert!(
+        matches!(err, RotationError::Superseded { ref key, ref successor, seq: 2, recorded_seq: 2 } if *key == id(&b) && *successor == id(&x)),
+        "{err:?}"
+    );
+    let bindings = MemBindings::with("node-desk", &id(&a));
+    assert!(accept(&mut reg, &[ab, bc], &id(&c), Some(&bindings), now()).is_err());
+    assert_eq!(
+        reg.retired(&id(&b)),
+        Some(&record),
+        "the record is not rewritten"
+    );
+    assert_eq!(serde_json::to_string(&reg).unwrap(), before);
+    assert_eq!(bindings.holder("node-desk"), Some(id(&a).to_string()));
+}
+
+/// A new key equal to a key retired here (resurrected half way through a
+/// chain) is refused: its record would be rewritten to name the chain's
+/// next key. The same chain through a key retired by that very link (the
+/// same successor and generation) is followed.
+#[test]
+fn a_new_key_equal_to_a_retired_key_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, r, c, y) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&a, TrustLevel::Registered));
+    reg.upsert(info(&r, TrustLevel::Registered));
+    // R was retired here by its own rotation, R→Y at generation 5.
+    let r_to_y = KeyRotation::create(&r, &y, "node-lab", 5, now());
+    let Outcome::Accepted(_) = accept(&mut reg, &[r_to_y], &id(&y), None, now()).unwrap() else {
+        panic!()
+    };
+    let before = serde_json::to_string(&reg).unwrap();
+    // A→R (R the new key), R→C.
+    let ar = KeyRotation::create(&a, &r, "node-desk", 1, now());
+    let rc = KeyRotation::create(&r, &c, "node-desk", 2, now());
+    let err = plan(&reg, &[ar.clone(), rc], &id(&c)).unwrap_err();
+    assert!(
+        matches!(err, RotationError::Superseded { ref key, .. } if *key == id(&r)),
+        "{err:?}"
+    );
+    // Ending at R: the presenter is retired.
+    assert!(matches!(
+        plan(&reg, &[ar], &id(&r)),
+        Err(RotationError::Retired { .. })
+    ));
+    assert_eq!(serde_json::to_string(&reg).unwrap(), before);
+    assert_eq!(reg.retired(&id(&r)).unwrap().successor, id(&y));
+
+    // Through a key retired by that very link: followed, the record kept.
+    let mut reg = registry(&dir.path().join("exact"));
+    reg.upsert(info(&a, TrustLevel::Registered));
+    let (b, d) = (KeyPair::generate(), KeyPair::generate());
+    let ab = KeyRotation::create(&a, &b, "node-desk", 1, now());
+    let bd = KeyRotation::create(&b, &d, "node-desk", 2, now());
+    let kept = RetiredKey {
+        node: "node-desk".into(),
+        successor: id(&d),
+        seq: 2,
+        retired_at: Timestamp::from_second(1).unwrap(),
+    };
+    reg.retire(&id(&b), kept.clone()).unwrap();
+    let Outcome::Accepted(accepted) = accept(&mut reg, &[ab, bd], &id(&d), None, now()).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(accepted.retired, vec![id(&a), id(&b)]);
+    assert_eq!(reg.retired(&id(&b)), Some(&kept), "the first record stays");
+}
+
+/// An overwrite attempt through `apply`: a plan made against the registry
+/// as it was, applied after another rotation retired one of its keys to
+/// another successor, is refused whole; nothing changes.
+#[test]
+fn a_stale_plan_cannot_overwrite_a_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, c, chain) = chain_abc();
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&a, TrustLevel::Registered));
+    let Decision::Apply(stale) = plan(&reg, &chain, &id(&c)).unwrap() else {
+        panic!()
+    };
+    // Meanwhile B is retired to X by another rotation.
+    let x = KeyPair::generate();
+    reg.retire(
+        &id(&b),
+        RetiredKey {
+            node: "node-desk".into(),
+            successor: id(&x),
+            seq: 2,
+            retired_at: now(),
+        },
+    )
+    .unwrap();
+    let before = serde_json::to_string(&reg).unwrap();
+    let err = apply(&mut reg, *stale, now()).unwrap_err();
+    assert!(
+        matches!(err, RotationError::Superseded { ref key, .. } if *key == id(&b)),
+        "{err:?}"
+    );
+    assert_eq!(serde_json::to_string(&reg).unwrap(), before);
+    assert!(reg.get(&id(&a)).is_some(), "A is not retired either");
+    assert_eq!(reg.retired(&id(&b)).unwrap().successor, id(&x));
+}
+
+/// Hand-accept still works after rotations: the owner may take a node back
+/// to a key retired by an accepted chain, replacing records the chain left.
+#[test]
+fn accepting_by_hand_may_replace_a_retirement_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b, c, chain) = chain_abc();
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&a, TrustLevel::Trusted));
+    let bindings = MemBindings::with("node-desk", &id(&a));
+    accept(&mut reg, &chain, &id(&c), Some(&bindings), now()).unwrap();
+    assert_eq!(reg.retired(&id(&b)).unwrap().successor, id(&c));
+    // The owner goes back to B by hand.
+    let accepted = accept_by_hand(
+        &mut reg,
+        &id(&c),
+        info(&b, TrustLevel::Anonymous),
+        &id(&b).fingerprint(),
+        Some(&bindings),
+        now(),
+    )
+    .unwrap();
+    assert_eq!((accepted.current.clone(), accepted.seq), (id(&b), 0));
+    assert!(reg.retired(&id(&b)).is_none(), "B is current again");
+    assert_eq!(reg.get(&id(&b)).unwrap().trust, TrustLevel::Trusted);
+    let c_record = reg.retired(&id(&c)).unwrap();
+    assert_eq!((c_record.successor.clone(), c_record.seq), (id(&b), 0));
+    assert_eq!(bindings.holder("node-desk"), Some(id(&b).to_string()));
 }
 
 #[test]
@@ -433,26 +652,22 @@ fn conflicts_are_kept_once_per_key_and_cleared() {
     let path = conflicts_path(&dir.path().join("peers.json"));
     assert_eq!(path, dir.path().join(CONFLICTS_FILE));
     assert!(read_conflicts(&path).unwrap().is_empty());
-    let first = KeyConflict::new("node-desk", "aaaa", "bbbb", None, "first");
+    let first = KeyConflict::new("node-desk", "aaaa", "bbbb", "first");
     record_conflict(&path, first.clone()).unwrap();
-    let line = "cd".repeat(64);
     record_conflict(
         &path,
-        KeyConflict::new("node-desk", "aaaa", "bbbb", Some(line.clone()), "second"),
+        KeyConflict::new("node-desk", "aaaa", "bbbb", "second"),
     )
     .unwrap();
     let got = read_conflicts(&path).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].reason, "second");
     assert_eq!(got[0].first_seen, first.first_seen);
-    assert_eq!(
-        got[0].accept_command(),
-        format!("blut p2p peers rotate aaaa {line}")
-    );
+    assert_eq!(got[0].accept_command(), None, "informational");
     for i in 0..(MAX_CONFLICTS + 5) {
         record_conflict(
             &path,
-            KeyConflict::new(format!("node-{i}"), "aaaa", "cccc", None, "many"),
+            KeyConflict::new(format!("node-{i}"), "aaaa", "cccc", "many"),
         )
         .unwrap();
     }
@@ -532,4 +747,166 @@ fn an_interrupted_rotation_is_finished_not_repeated() {
     assert_eq!(std::fs::read(&key).unwrap(), new_bytes);
     assert!(!pending_path(&key).exists());
     assert_eq!(read_chain(&chain_path(&key)).unwrap().len(), 1);
+}
+
+/// A statement's node identity is peer text: an ANSI escape, a newline or
+/// an over-long name is refused at verify (`p2p::peer_text`), signatures
+/// and all, so it never reaches a registry, a log or a terminal.
+#[test]
+fn a_node_identity_that_is_not_a_node_name_is_refused_at_verify() {
+    let (a, b) = (KeyPair::generate(), KeyPair::generate());
+    let long = "n".repeat(crate::p2p::peer_text::MAX_NODE_NAME + 1);
+    for node in [
+        "node-desk\u{1b}[2J",
+        "node-desk\nINFO key rotation: accepted",
+        long.as_str(),
+        "",
+        "node desk",
+    ] {
+        let statement = KeyRotation::create(&a, &b, node, 1, now());
+        assert!(
+            matches!(
+                statement.verify(),
+                Err(RotationError::Malformed { seq: 1, .. })
+            ),
+            "{node:?}"
+        );
+        assert!(verify_chain(std::slice::from_ref(&statement)).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = registry(dir.path());
+        reg.upsert(info(&a, TrustLevel::Registered));
+        assert!(plan(&reg, &[statement], &id(&b)).is_err());
+    }
+    let longest = "n".repeat(crate::p2p::peer_text::MAX_NODE_NAME);
+    KeyRotation::create(&a, &b, &longest, 1, now())
+        .verify()
+        .unwrap();
+    // This machine does not sign one either.
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("identity.key");
+    std::fs::write(&key, a.to_bytes()).unwrap();
+    assert!(rotate_key_file(&key, "node\u{1b}[31m", now()).is_err());
+    assert_eq!(
+        read_key(&key).unwrap().to_bytes(),
+        a.to_bytes(),
+        "unchanged"
+    );
+    assert!(!chain_path(&key).exists());
+}
+
+/// A refusal is offered with the command that accepts it only for a key
+/// the registry holds at `registered` or more, from a statement that named
+/// a key known here; the line comes from the registry. Anything else is
+/// informational: no line, no fingerprint, no command.
+#[test]
+fn only_a_registered_presenter_is_offered_a_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let (member, stranger) = (KeyPair::generate(), KeyPair::generate());
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&member, TrustLevel::Registered));
+    reg.upsert(info(&stranger, TrustLevel::Anonymous));
+    let shown = |kp: &KeyPair| id(kp).to_string();
+    let offered = KeyConflict::assess(&reg, "node-desk", "aaaa", shown(&member), "forged", true);
+    let line = info(&member, TrustLevel::Registered).pubkey_line();
+    assert_eq!(offered.pubkey.as_deref(), Some(line.as_str()));
+    assert_eq!(offered.fingerprint(), Some(id(&member).fingerprint()));
+    assert_eq!(
+        offered.accept_command(),
+        Some(format!(
+            "blut p2p peers rotate aaaa {line} --fingerprint {}",
+            id(&member).fingerprint()
+        ))
+    );
+    assert!(
+        offered
+            .how_to_accept()
+            .contains("confirm on the machine itself")
+    );
+    // No key known here (`UnknownKeys`): never offered, even for a member.
+    let unknown = KeyConflict::assess(&reg, "node-desk", "aaaa", shown(&member), "unknown", false);
+    // Anonymous, and a key the registry does not hold at all.
+    let anonymous = KeyConflict::assess(&reg, "node-desk", "aaaa", shown(&stranger), "x", true);
+    let absent = KeyConflict::assess(&reg, "node-desk", "aaaa", "0123456789abcdef", "x", true);
+    for c in [unknown, anonymous, absent] {
+        assert_eq!(c.pubkey, None);
+        assert_eq!(c.fingerprint(), None);
+        assert_eq!(c.accept_command(), None);
+        assert!(!c.offered());
+        assert!(
+            c.how_to_accept().starts_with("informational"),
+            "{}",
+            c.how_to_accept()
+        );
+    }
+}
+
+/// One record per node and presenter however often it presents; the store
+/// holds at most `MAX_CONFLICTS`, and a flood of informational records
+/// from strangers cycling keys does not push out an offered one; a node
+/// identity that is not a node name is not recorded.
+#[test]
+fn conflicts_are_deduplicated_and_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = conflicts_path(&dir.path().join("peers.json"));
+    let member = KeyPair::generate();
+    let mut reg = registry(dir.path());
+    reg.upsert(info(&member, TrustLevel::Registered));
+    let offered = KeyConflict::assess(
+        &reg,
+        "node-desk",
+        "aaaa",
+        id(&member).to_string(),
+        "forged",
+        true,
+    );
+    assert!(offered.offered());
+    record_conflict(&path, offered.clone()).unwrap();
+    for i in 0..10 {
+        let mut again = KeyConflict::new("node-desk", "aaaa", id(&member).to_string(), "again");
+        again.reason = format!("seen {i}");
+        again.pubkey = offered.pubkey.clone();
+        record_conflict(&path, again).unwrap();
+    }
+    let got = read_conflicts(&path).unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].reason, "seen 9");
+    assert_eq!(got[0].first_seen, offered.first_seen);
+    // A stranger cycling keys.
+    for i in 0..(3 * MAX_CONFLICTS) {
+        record_conflict(
+            &path,
+            KeyConflict::new(
+                "node-desk",
+                "aaaa",
+                format!("{i:016x}"),
+                "no key known here",
+            ),
+        )
+        .unwrap();
+    }
+    let got = read_conflicts(&path).unwrap();
+    assert_eq!(got.len(), MAX_CONFLICTS);
+    assert!(
+        got.iter()
+            .any(|c| c.claimed == id(&member).to_string() && c.offered()),
+        "the offered record survives the flood"
+    );
+    // Not a node name: refused, nothing written.
+    let before = std::fs::read(&path).unwrap();
+    for node in ["node\u{1b}[2J", "node\nforged", ""] {
+        assert!(record_conflict(&path, KeyConflict::new(node, "aaaa", "bbbb", "x")).is_err());
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // A reason is cut to a bound.
+    record_conflict(
+        &path,
+        KeyConflict::new("node-long", "aaaa", "bbbb", "r".repeat(10 * MAX_REASON)),
+    )
+    .unwrap();
+    let long = read_conflicts(&path)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.node == "node-long")
+        .expect("the newest record is kept");
+    assert!(long.reason.len() <= MAX_REASON);
 }

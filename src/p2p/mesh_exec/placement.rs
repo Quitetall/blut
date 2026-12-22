@@ -62,6 +62,16 @@ impl NodeBook for HistoryNodeBook {
     }
 
     fn bind(&self, node: &str, peer: &str, trusted: bool) -> bool {
+        // A worker's node identity is peer text: only a node name is bound
+        // (`p2p::peer_text`); anything else leaves the placement anonymous.
+        if !crate::p2p::peer_text::valid_node_name(node) {
+            tracing::warn!(
+                "node binding of {}: refused, {}",
+                crate::p2p::peer_text::escape(node),
+                crate::p2p::peer_text::NODE_NAME_RULE
+            );
+            return false;
+        }
         // The snapshot from this process's start and the registry on disk,
         // read under the history lock, must both trust the peer.
         let registry = self.registry.as_deref();
@@ -71,7 +81,11 @@ impl NodeBook for HistoryNodeBook {
             None => crate::broker::history::bind_node_peer(node, peer, &trusted_now),
         };
         let bound = bound.unwrap_or_else(|e| {
-            tracing::warn!("node binding of {node}: {e}");
+            tracing::warn!(
+                "node binding of {}: {}",
+                crate::p2p::peer_text::escape(node),
+                crate::p2p::peer_text::escape(&e.to_string())
+            );
             false
         });
         if !bound {
@@ -85,13 +99,18 @@ impl HistoryNodeBook {
     /// `peer` advertised `node`, and the binding was refused: when the node
     /// is bound here to another key, or `peer` is a retired key, record the
     /// refused key beside the registry, so `blut cluster status` and `blut
-    /// doctor` show the command that accepts it by hand (PARTICIPATION.md
-    /// P11). A peer that is merely untrusted, naming an unbound node, is not
-    /// recorded.
+    /// doctor` show it (PARTICIPATION.md P11), with the command that accepts
+    /// it by hand only when the registry holds `peer` at
+    /// [`OFFER_TRUST`](crate::p2p::rotation::OFFER_TRUST) or more. A peer
+    /// that is merely untrusted, naming an unbound node, is not recorded,
+    /// and neither is a node identity that is not a node name.
     fn note_refused_key(&self, node: &str, peer: &str) {
         let Some(registry_path) = self.registry.as_deref() else {
             return;
         };
+        if !crate::p2p::peer_text::valid_node_name(node) {
+            return;
+        }
         let bindings = match &self.history {
             Some(dir) => crate::broker::history::read_node_bindings_in(dir),
             None => crate::broker::history::read_node_bindings(),
@@ -119,7 +138,7 @@ impl HistoryNodeBook {
             ),
             _ => return,
         };
-        let conflict = KeyConflict::new(node, bound, peer, None, reason);
+        let conflict = KeyConflict::assess(&registry, node, bound, peer, reason, true);
         let path = crate::p2p::rotation::conflicts_path(registry_path);
         if let Err(e) = crate::p2p::rotation::record_conflict(&path, conflict) {
             tracing::warn!("node binding of {node}: {e}");

@@ -45,6 +45,15 @@ pub struct RetiredKey {
     pub retired_at: jiff::Timestamp,
 }
 
+impl RetiredKey {
+    /// Whether this record is the one a rotation to `successor` at
+    /// generation `seq` leaves: the same successor and generation. A key
+    /// retired by hand (generation 0) matches any generation.
+    pub fn retired_by(&self, successor: &PeerId, seq: u64) -> bool {
+        self.successor == *successor && (self.seq == 0 || self.seq == seq)
+    }
+}
+
 impl PeerRegistry {
     /// Load the registry from a JSON file, or create an empty one if the
     /// file doesn't exist.
@@ -130,8 +139,14 @@ impl PeerRegistry {
     }
 
     /// Add a new peer. Fails if the peer already exists (use `upsert` to
-    /// update).
+    /// update), or if a key rotation retired it.
     pub fn add(&mut self, info: PeerInfo) -> Result<(), TrainError> {
+        if let Some(r) = self.retired.get(&info.id) {
+            return Err(TrainError::other(format!(
+                "peer {} was retired by a key rotation to {}",
+                info.id, r.successor
+            )));
+        }
         if self.peers.contains_key(&info.id) {
             return Err(TrainError::other(format!(
                 "peer {} already registered",
@@ -258,8 +273,36 @@ impl PeerRegistry {
         self.retired.iter()
     }
 
-    /// Retire `id`: drop it from the peers and record why.
-    pub(crate) fn retire(&mut self, id: &PeerId, why: RetiredKey) {
+    /// The peer whose display id ([`PeerId`]'s `Display`, as adverts and
+    /// node bindings name a peer) is `shown`.
+    pub fn get_shown(&self, shown: &str) -> Option<&PeerInfo> {
+        self.peers.values().find(|p| p.id.to_string() == shown)
+    }
+
+    /// Retire `id`: drop it from the peers and record why. A key already
+    /// retired keeps its record when `why` names the same successor, and is
+    /// refused, changing nothing, when it names another: an accepted
+    /// rotation never rewrites another rotation's record. The refusal gives
+    /// back the record kept. Only the owner replaces a record
+    /// ([`retire_by_hand`](Self::retire_by_hand)).
+    pub(crate) fn retire(&mut self, id: &PeerId, why: RetiredKey) -> Result<(), RetiredKey> {
+        match self.retired.get(id) {
+            Some(kept) if kept.successor != why.successor => Err(kept.clone()),
+            Some(_) => {
+                self.peers.remove(id);
+                Ok(())
+            }
+            None => {
+                self.peers.remove(id);
+                self.retired.insert(id.clone(), why);
+                Ok(())
+            }
+        }
+    }
+
+    /// Retire `id` by the owner's hand (`blut p2p peers rotate`): drop it
+    /// from the peers and record why, replacing any record it had.
+    pub(crate) fn retire_by_hand(&mut self, id: &PeerId, why: RetiredKey) {
         self.peers.remove(id);
         self.retired.insert(id.clone(), why);
     }
@@ -544,5 +587,59 @@ mod tests {
         assert_eq!(p.tasks_completed, 2);
         assert_eq!(p.tasks_failed, 1);
         assert!((p.success_rate() - 2.0 / 3.0).abs() < 1e-10);
+    }
+
+    /// A retirement record is never overwritten by a rotation that names
+    /// another successor (PARTICIPATION.md P11): the attempt is refused and
+    /// changes nothing. The same successor keeps the first record. Only the
+    /// owner's hand-accept replaces it, and a retired key cannot be added
+    /// back.
+    #[test]
+    fn a_retirement_record_is_not_overwritten() {
+        let mut reg = PeerRegistry {
+            peers: HashMap::new(),
+            path: PathBuf::new(),
+            retired: HashMap::new(),
+        };
+        let (old, first, other) = (
+            make_peer(TrustLevel::Registered),
+            make_peer(TrustLevel::Anonymous),
+            make_peer(TrustLevel::Anonymous),
+        );
+        reg.add(old.clone()).unwrap();
+        let record = |successor: &PeerInfo, seq, at| RetiredKey {
+            node: "node-desk".into(),
+            successor: successor.id.clone(),
+            seq,
+            retired_at: jiff::Timestamp::from_second(at).unwrap(),
+        };
+        let kept = record(&first, 2, 100);
+        reg.retire(&old.id, kept.clone()).unwrap();
+        assert!(reg.get(&old.id).is_none());
+
+        // Another successor: refused, the record stays.
+        assert_eq!(
+            reg.retire(&old.id, record(&other, 7, 200)),
+            Err(kept.clone())
+        );
+        assert_eq!(reg.retired(&old.id), Some(&kept));
+        // The same successor: no error, the first record stays.
+        reg.retire(&old.id, record(&first, 2, 300)).unwrap();
+        assert_eq!(reg.retired(&old.id), Some(&kept));
+        assert!(kept.retired_by(&first.id, 2) && !kept.retired_by(&first.id, 3));
+        assert!(!kept.retired_by(&other.id, 2));
+        assert!(
+            record(&first, 0, 1).retired_by(&first.id, 9),
+            "by hand: any generation"
+        );
+
+        // A retired key is not added back.
+        assert!(reg.add(old.clone()).is_err());
+        assert!(reg.get(&old.id).is_none());
+
+        // The owner's hand replaces it.
+        let by_hand = record(&other, 0, 400);
+        reg.retire_by_hand(&old.id, by_hand.clone());
+        assert_eq!(reg.retired(&old.id), Some(&by_hand));
     }
 }

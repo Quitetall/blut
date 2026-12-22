@@ -26,6 +26,7 @@ pub mod node;
 pub mod objects;
 pub mod peer;
 pub mod peer_exec;
+pub mod peer_text;
 pub mod privacy;
 pub mod registry;
 pub mod rotation;

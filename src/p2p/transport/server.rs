@@ -218,6 +218,13 @@ impl P2pServer {
                          client identity (rejected)",
                     ));
                 }
+                // Peer text is checked where it enters (`p2p::peer_text`):
+                // the registry keeps the capabilities, and `p2p peers list`
+                // prints them.
+                if let Err(why) = capabilities.check_text() {
+                    conn.close(0u32.into(), b"handshake refused");
+                    return Err(TrainError::other(format!("handshake refused: {why}")));
+                }
                 let verifying = ed25519_dalek::VerifyingKey::from_bytes(&pubkey)
                     .map_err(|e| TrainError::other(format!("invalid pubkey: {e}")))?;
                 let x25519_pub = x25519_dalek::PublicKey::from(x25519_pub);

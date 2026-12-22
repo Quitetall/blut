@@ -10,6 +10,7 @@ use std::time::Duration;
 use crate::error::TrainError;
 use crate::p2p::mesh_wire::{MeshFrame, mesh_request};
 use crate::p2p::peer::PeerId;
+use crate::p2p::peer_text::escape;
 use crate::p2p::rotation::{
     self, Decision, KeyCheck, KeyConflict, KeyRotation, NodeBindings, RotationError,
 };
@@ -73,7 +74,10 @@ impl MeshNode {
         };
         match tokio::time::timeout(PRESENT_TIMEOUT, mesh_request(conn, &frame)).await {
             Ok(Ok(MeshFrame::Ack)) => Ok(()),
-            Ok(Ok(MeshFrame::Error { message })) => Err(TrainError::other(message)),
+            // The peer's words: escaped before they reach a log or terminal.
+            Ok(Ok(MeshFrame::Error { message })) => {
+                Err(TrainError::other(escape(&message).into_owned()))
+            }
             Ok(Ok(other)) => Err(TrainError::other(format!(
                 "unexpected key rotation response: {}",
                 other.kind()
@@ -91,7 +95,11 @@ impl MeshNode {
     pub(super) async fn present_key_rotation_to(&self, peer: &PeerId, conn: &quinn::Connection) {
         match self.present_key_rotation(conn).await {
             Ok(()) => tracing::debug!("key rotation: presented to {}", peer.short()),
-            Err(e) => tracing::info!("key rotation: {} did not accept it: {e}", peer.short()),
+            Err(e) => tracing::info!(
+                "key rotation: {} did not accept it: {}",
+                peer.short(),
+                escape(&e.to_string())
+            ),
         }
     }
 
@@ -100,7 +108,9 @@ impl MeshNode {
     /// bindings, the old key is retired, and the registry is saved before
     /// the answer. Refused: nothing changes; a refusal that concerns a node
     /// or key known here is recorded beside the registry for `blut cluster
-    /// status` and `blut doctor`.
+    /// status` and `blut doctor`, offered for acceptance by hand only when
+    /// the registry holds `peer` at [`rotation::OFFER_TRUST`] or more and
+    /// the chain named a key known here ([`KeyConflict::assess`]).
     pub(super) async fn handle_key_rotation(
         &self,
         peer: &PeerId,
@@ -126,8 +136,8 @@ impl MeshNode {
                             .unwrap_or_else(|e| Err(RotationError::Bindings(e.to_string())))
                         }
                     };
-                    moved.map(|()| {
-                        Some(rotation::apply(&mut registry, plan, jiff::Timestamp::now()))
+                    moved.and_then(|()| {
+                        rotation::apply(&mut registry, plan, jiff::Timestamp::now()).map(Some)
                     })
                 }
             }
@@ -145,7 +155,7 @@ impl MeshNode {
                 self.server.flush_peers().await;
                 tracing::info!(
                     "key rotation: node {} now speaks through {} ({}, generation {}); retired {}",
-                    accepted.node,
+                    escape(&accepted.node),
                     accepted.current.short(),
                     accepted.trust.label(),
                     accepted.seq,
@@ -176,7 +186,11 @@ impl MeshNode {
                 MeshFrame::Ack
             }
             Err(e) => {
-                tracing::warn!("key rotation from {} refused: {e}", peer.short());
+                tracing::warn!(
+                    "key rotation from {} refused: {}",
+                    peer.short(),
+                    escape(&e.to_string())
+                );
                 if let Some(conflict) = self.conflict_for(peer, &chain, &e, &bindings).await {
                     let recorded = tokio::task::spawn_blocking(move || {
                         rotation::record_conflict(&conflicts, conflict)
@@ -224,7 +238,9 @@ impl MeshNode {
     /// The conflict to record for a refused chain: the node it names, the
     /// key it is bound to here (or, unbound, the chain's first key this
     /// registry knows or retired), and the presenter. `None` when nothing in
-    /// it is known here.
+    /// it is known here, or the node it names is not a node name. Offered
+    /// or informational as [`KeyConflict::assess`] decides: a chain with no
+    /// key known here ([`RotationError::UnknownKeys`]) never is offered.
     async fn conflict_for(
         &self,
         peer: &PeerId,
@@ -233,6 +249,9 @@ impl MeshNode {
         bindings: &Option<Arc<dyn NodeBindings>>,
     ) -> Option<KeyConflict> {
         let first = chain.first()?;
+        if !crate::p2p::peer_text::valid_node_name(&first.node) {
+            return None;
+        }
         let bound = match Self::read_bindings(bindings).await.remove(&first.node) {
             Some(holder) => holder,
             None => {
@@ -262,16 +281,14 @@ impl MeshNode {
         if bound == peer.to_string() {
             return None;
         }
-        let pubkey = chain
-            .last()
-            .filter(|last| last.new_id() == *peer)
-            .map(KeyRotation::new_pubkey_line);
-        Some(KeyConflict::new(
+        let registry = self.server.peers.read().await;
+        Some(KeyConflict::assess(
+            &registry,
             &first.node,
             bound,
             peer.to_string(),
-            pubkey,
             error.to_string(),
+            !matches!(error, RotationError::UnknownKeys),
         ))
     }
 

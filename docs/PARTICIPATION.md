@@ -172,6 +172,9 @@ lower the old key on each of them before the new one could rebind.
   chain, kept beside its key file (`identity.rotations.json`): A→B
   (generation 1), B→C (generation 2). The node identity (`node.json`) does not
   change. A membership that `blut cluster join` recorded follows the new key.
+  `blut p2p keys rotate` and `blut p2p keys show` print the new key's whole
+  fingerprint (64 hex), which an owner accepting it by hand elsewhere
+  compares.
 - **The only automatic path.** A restarted `p2p node` presents its chain to
   each peer it connects to, in either direction. The peer accepts it only
   when all of these hold:
@@ -193,6 +196,14 @@ lower the old key on each of them before the new one could rebind.
     submitter that reads it from disk sees the new key at once.
   - A peer that knew only A follows A→B→C in one step. A peer that already
     took A→B follows on from B.
+  - A statement never rewrites a retirement. Every key the chain passes
+    through, from the key known here on, is either not retired here or was
+    retired by that very statement (the same successor and generation; a
+    key retired by hand matches any generation). A chain that runs through
+    a key retired here by another rotation, or whose new key is a retired
+    key, is refused, and the registry refuses to replace a retirement
+    record that names another successor. Only the owner's
+    `blut p2p peers rotate` replaces one.
 - **What is refused.**
   - A statement not signed by the old key it names (forged).
   - A statement presented by a retired key, or one whose old key was already
@@ -202,18 +213,52 @@ lower the old key on each of them before the new one could rebind.
   - A chain that names a node bound here to a key outside the chain
     (squatting), or whose first known key speaks for another node.
   - A known node advertised by a new key with no statement at all.
+  - A statement whose node identity is not a node name (below).
   A refusal changes nothing. It is recorded beside the registry
-  (`key_conflicts.json`). `blut cluster status` and `blut doctor`
-  (`p2p.rotation`) list each refused key with the exact command that accepts
-  it by hand: `blut p2p peers rotate <old> <new pubkey line>`. That command
-  does what an accepted statement does and records the retirement as
-  generation 0. A chain from keys nobody here knows is a new peer's: it is
-  answered without error and changes nothing.
+  (`key_conflicts.json`), once per node and refused key, at most 64 records.
+  When the store is full the informational records go first, so strangers
+  cycling keys cannot push out one the owner may act on. A chain from keys
+  nobody here knows, for a node nobody here knows, is a new peer's: it is
+  answered without error, changes nothing and is not recorded.
+- **Accepting a refused key by hand.** `blut cluster status` and `blut
+  doctor` (`p2p.rotation`) list every refused key. Whether they offer the
+  command that accepts it depends on who presented it:
+  - **Offered:** the refused key is in this machine's registry at
+    `registered` or more (the owner trusted it), and its statement, if it
+    had one, named a key known here. The listing gives the key's whole
+    fingerprint and says to confirm it on the machine itself (`blut p2p
+    keys show` there), then the command:
+    `blut p2p peers rotate <old> <new pubkey line> --fingerprint <fingerprint>`.
+    The pubkey line comes from this machine's registry, never from the
+    peer's message.
+  - **Informational:** any other refusal: an anonymous or unknown key, or a
+    chain that names no key known here. It is listed with why, and with no
+    command that names the peer's key, so a stranger cannot make this
+    machine suggest handing it a node. An owner who knows it is a machine of
+    theirs reads the pubkey line and fingerprint on that machine and runs
+    the same command.
+  `blut p2p peers rotate` refuses a `--fingerprint` that is not the new
+  key's whole fingerprint, and changes nothing. It does what an accepted
+  statement does and records the retirement as generation 0.
+- **Peer text.** Node names, hosts, profiles and every other string a peer
+  supplies are checked where they enter and escaped wherever they are
+  printed or logged (`p2p::peer_text`, the one module for it).
+  - A node identity in a statement, or bound from a worker, is a node name:
+    1 to 64 of `A-Z a-z 0-9 - _ .`. A statement naming anything else fails
+    verification; such a worker's runs stay anonymous.
+  - Free text in a handshake (the GPU model) is at most 256 bytes with no
+    control or text-direction character; a handshake with anything else is
+    refused.
+  - `blut cluster status`, `blut doctor`, `blut p2p peers list` and the
+    node's logs show any control or text-direction character a peer sent,
+    or that reached the disk before these checks, as `\u{..}`, so a peer
+    cannot move the cursor, recolour, clear or forge a line.
 - **One check for everyone else.** Anything that sees a node identity with a
   key asks the same question (`p2p::rotation::check_key`, or
   `MeshNode::check_node_key` on a running node): unbound, current, retired,
   or in conflict with the key the node is bound to. A gossiped advert's key
-  goes through it.
+  goes through it. An advert whose node identity is not a node name is not
+  checked or recorded.
 - **Limits.**
   - A peer that meets a stolen old key's forged chain before the owner's
     real rotation accepts the first one it sees. Rotate as soon as a key may
@@ -226,6 +271,8 @@ lower the old key on each of them before the new one could rebind.
   - `blut p2p peers rotate` writes the registry file. Run it while this
     machine's `p2p node` is stopped, or restart the node after, as for
     `blut p2p peers trust`.
+  - The fingerprint check proves the owner typed the key they meant; it
+    cannot prove the machine is theirs. Confirm it on the machine itself.
 
 ## 4. Work packages
 
@@ -240,7 +287,7 @@ lower the old key on each of them before the new one could rebind.
 | PT-PLACE | Cluster placement: pick the node with the earliest estimated finish under its current profile, weighted by data locality. The class travels with `ExecutionRequest`. Fair share across the cluster. | PT-JOIN | 0.5 |
 | PT-GPU | GPU release by checkpoint-and-exit (P7): a preemptible declaration, the signal, the requeue and the resume. Running it on a real GPU needs the owner's go. | PT-CAP | 0.5 |
 | PT-PROOF2 | Two-machine evidence: CI spread across the desktop and a second machine, each under its own profile, against the same CI on one machine. | PT-PLACE | 0.5 |
-| PT-ROT | Key rotation detected automatically (P11): `blut p2p keys rotate`, the signed chain presented on connect, retired keys, refused keys in `cluster status` and `doctor`, `blut p2p peers rotate` by hand. | PT-JOIN | 0.5 |
+| PT-ROT | Key rotation detected automatically (P11): `blut p2p keys rotate`, the signed chain presented on connect, retired keys that no statement rewrites, refused keys in `cluster status` and `doctor` (a command offered only for a registered key), `blut p2p peers rotate --fingerprint` by hand, and `p2p::peer_text` for every string a peer supplies. | PT-JOIN | 0.5 |
 
 PT-ADM merges first. After it, PT-CAP and PT-EST can run in parallel. PT-PROOF
 follows PT-CAP, and PT-GAME and PT-GPU follow PT-CAP as well.

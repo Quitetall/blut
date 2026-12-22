@@ -408,6 +408,10 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
     ("host presence clear", &["blut host presence clear"]),
     ("p2p keys generate", &["blut p2p keys generate"]),
     ("p2p keys show", &["blut p2p keys show"]),
+    (
+        "p2p keys rotate",
+        &["blut p2p keys rotate", "blut p2p keys rotate --json"],
+    ),
     ("p2p serve", &["blut p2p serve --smoke-stage p2p-echo"]),
     (
         "p2p connect",
@@ -423,6 +427,12 @@ pub(super) const EXAMPLES: &[(&str, &[&str])] = &[
     ("p2p peers list", &["blut p2p peers list"]),
     ("p2p peers trust", &["blut p2p peers trust 4e9a trusted"]),
     ("p2p peers remove", &["blut p2p peers remove 4e9a"]),
+    (
+        "p2p peers rotate",
+        &[
+            "blut p2p peers rotate 4e9a 7c21 --fingerprint 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        ],
+    ),
     ("cloud smoke", &["blut cloud smoke"]),
     (
         "cloud worker",

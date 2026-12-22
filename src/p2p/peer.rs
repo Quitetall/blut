@@ -26,6 +26,14 @@ impl PeerId {
     pub fn short(&self) -> String {
         faster_hex::hex_string(&self.0[..8])
     }
+
+    /// The whole id, 64 hex: the key's fingerprint, as `blut p2p keys show`
+    /// prints it. Accepting a key by hand asks for it
+    /// (`blut p2p peers rotate --fingerprint`), so the owner compares it
+    /// with the machine itself.
+    pub fn fingerprint(&self) -> String {
+        faster_hex::hex_string(&self.0)
+    }
 }
 
 impl std::fmt::Display for PeerId {
@@ -45,6 +53,18 @@ pub struct PeerCapabilities {
     pub gpu_model: Option<String>,
     /// GPU VRAM in GiB. None = CPU-only.
     pub gpu_vram_gib: Option<u32>,
+}
+
+impl PeerCapabilities {
+    /// Check the peer-supplied text (the GPU model) where a handshake
+    /// brings it in ([`crate::p2p::peer_text`]).
+    pub fn check_text(&self) -> Result<(), String> {
+        if let Some(model) = &self.gpu_model {
+            crate::p2p::peer_text::check_free_text(model, crate::p2p::peer_text::MAX_FREE_TEXT)
+                .map_err(|why| format!("its GPU model is refused: {why}"))?;
+        }
+        Ok(())
+    }
 }
 
 impl Default for PeerCapabilities {
@@ -117,6 +137,12 @@ impl PeerInfo {
         }
         self.reputation = self.reputation.clamp(0.0, 1.0);
         self.last_seen = jiff::Timestamp::now();
+    }
+
+    /// Its `pubkey` line (Ed25519 ‖ X25519, 128 hex), as `blut p2p keys
+    /// show` prints it.
+    pub fn pubkey_line(&self) -> String {
+        faster_hex::hex_string(&[self.pubkey.to_bytes(), self.x25519_pub.to_bytes()].concat())
     }
 
     /// Total tasks attempted.

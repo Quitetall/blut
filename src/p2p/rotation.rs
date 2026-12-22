@@ -29,9 +29,24 @@
 //! node bound here to a key outside the chain (squatting), and any new key
 //! advertising a known node with no statement at all. A refusal changes
 //! nothing; it is recorded ([`KeyConflict`], `key_conflicts.json` beside the
-//! registry), and `blut cluster status` and `blut doctor` print the command
-//! that accepts the new key by hand ([`KeyConflict::accept_command`],
-//! `blut p2p peers rotate`).
+//! registry, one record per node and key, at most [`MAX_CONFLICTS`]), and
+//! `blut cluster status` and `blut doctor` show it. Only when this machine's
+//! registry holds the refused key at [`OFFER_TRUST`] or more, and its
+//! statement named a key known here, do they print the command that accepts
+//! it by hand ([`KeyConflict::accept_command`], `blut p2p peers rotate
+//! --fingerprint`), with the key's whole fingerprint to confirm on the
+//! machine itself. Any other refusal is informational: a stranger cannot
+//! make this machine suggest handing it a node.
+//!
+//! **Revocation state is never rewritten by a statement.** Every key a chain
+//! passes through, from the key known here on, is either not retired here or
+//! was retired by that very link (same successor and generation), and
+//! `PeerRegistry::retire` refuses to replace a record that names another
+//! successor. Only the owner's [`accept_by_hand`] replaces one.
+//!
+//! **Peer text.** A statement's node identity is a node name
+//! ([`peer_text::check_node_name`]); everything printed or logged from a
+//! peer goes through [`peer_text::escape`].
 //!
 //! **For other checks.** Anything else that sees a node identity with a key
 //! (a gossiped advert, `blut cluster status`) asks [`check_key`].
@@ -46,6 +61,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::TrainError;
 use crate::p2p::crypto::{KeyPair, verify};
 use crate::p2p::peer::{PeerId, PeerInfo};
+use crate::p2p::peer_text::{self, escape};
 use crate::p2p::registry::{PeerRegistry, RetiredKey};
 use crate::p2p::trust::TrustLevel;
 
@@ -57,10 +73,14 @@ pub const CONFLICTS_SCHEMA: &str = "blut.key-conflicts/v1";
 pub const CONFLICTS_FILE: &str = "key_conflicts.json";
 /// The longest chain a peer verifies.
 pub const MAX_CHAIN: usize = 64;
-/// The most refused keys [`CONFLICTS_FILE`] keeps (the oldest go first).
+/// The most refused keys [`CONFLICTS_FILE`] keeps (the informational ones
+/// go first, then the least recently seen).
 pub const MAX_CONFLICTS: usize = 64;
-/// The longest node identity a statement may name.
-const MAX_NODE_LEN: usize = 256;
+/// The longest reason a [`KeyConflict`] keeps.
+const MAX_REASON: usize = 512;
+/// The least trust this machine's registry must hold a refused key at for
+/// its refusal to be offered with the command that accepts it by hand.
+pub const OFFER_TRUST: TrustLevel = TrustLevel::Registered;
 /// What the old key signs: this tag, then [`KeyRotation::body`].
 const OLD_KEY_DOMAIN: &[u8] = b"blut-key-rotation-v1/old-key\n";
 /// What the new key countersigns: this tag, then [`KeyRotation::body`].
@@ -150,15 +170,15 @@ impl KeyRotation {
         faster_hex::hex_string(&[self.new_key, self.new_x25519].concat())
     }
 
-    /// Check this one statement: a node identity, a generation, two
-    /// different valid keys, and both signatures.
+    /// Check this one statement: a node identity that is a node name
+    /// ([`peer_text::check_node_name`]), a generation, two different valid
+    /// keys, and both signatures.
     pub fn verify(&self) -> Result<(), RotationError> {
         let malformed = |why| RotationError::Malformed { seq: self.seq, why };
-        if self.node.trim().is_empty() {
-            return Err(malformed("it names no node identity"));
-        }
-        if self.node.len() > MAX_NODE_LEN {
-            return Err(malformed("its node identity is too long"));
+        if !peer_text::valid_node_name(&self.node) {
+            return Err(malformed(
+                "its node identity is not a node name (1 to 64 of A-Z a-z 0-9 - _ .)",
+            ));
         }
         if self.seq == 0 {
             return Err(malformed("its generation is 0"));
@@ -226,7 +246,7 @@ pub enum RotationError {
     /// The node is bound here to a key outside the chain: someone else's
     /// node.
     NodeHeldByOther { node: String, holder: String },
-    /// The chain's first known key speaks for another node here.
+    /// A key the chain retires speaks for another node here.
     OtherNode { node: String, bound: String },
     /// The node bindings could not be read or written.
     Bindings(String),
@@ -272,15 +292,19 @@ impl std::fmt::Display for RotationError {
             ),
             Self::NodeHeldByOther { node, holder } => write!(
                 f,
-                "node {node} is bound here to {holder}, which the chain does not start from"
+                "node {} is bound here to {}, which the chain does not start from",
+                escape(node),
+                escape(holder)
             ),
             Self::OtherNode { node, bound } => {
                 write!(
                     f,
-                    "the chain names node {node}, its old key speaks for {bound}"
+                    "the chain names node {}, a key it retires speaks for {}",
+                    escape(node),
+                    escape(bound)
                 )
             }
-            Self::Bindings(e) => write!(f, "node bindings: {e}"),
+            Self::Bindings(e) => write!(f, "node bindings: {}", escape(e)),
         }
     }
 }
@@ -380,6 +404,14 @@ pub enum Decision {
 /// retired it (else it is replayed or a fork); the first whose old key is
 /// in the registry is the anchor, from which the rest is accepted. A chain
 /// with no known key is a new peer's ([`RotationError::UnknownKeys`]).
+///
+/// From the anchor on, the chain retires every link's old key, so none of
+/// them may be retired here already by another rotation: a key already
+/// retired must have been retired by that very link (the same successor and
+/// generation), or the chain is refused ([`RotationError::Superseded`]).
+/// Each link's new key is the next link's old key, or the presenter, so no
+/// key the chain passes through can rewrite this registry's revocation
+/// record.
 pub fn plan(
     registry: &PeerRegistry,
     chain: &[KeyRotation],
@@ -400,16 +432,8 @@ pub fn plan(
     let mut anchor = None;
     for (i, link) in chain.iter().enumerate() {
         let old = link.old_id();
-        if let Some(r) = registry.retired(&old) {
-            // A key retired by hand (generation 0) matches any generation.
-            if r.successor != link.new_id() || (r.seq != 0 && r.seq != link.seq) {
-                return Err(RotationError::Superseded {
-                    key: old,
-                    seq: link.seq,
-                    successor: r.successor.clone(),
-                    recorded_seq: r.seq,
-                });
-            }
+        if registry.retired(&old).is_some() {
+            retired_by(registry, link)?;
             continue;
         }
         if registry.get(&old).is_some() {
@@ -423,6 +447,11 @@ pub fn plan(
             _ => Err(RotationError::UnknownKeys),
         };
     };
+    // Every key from the anchor on: no record of another rotation may be
+    // overwritten.
+    for link in &chain[start..] {
+        retired_by(registry, link)?;
+    }
     let anchor_id = chain[start].old_id();
     let anchor_info = registry
         .get(&anchor_id)
@@ -465,9 +494,27 @@ pub fn plan(
     })))
 }
 
+/// `link`'s old key, when retired here, was retired by `link` itself: the
+/// same successor and generation (a key retired by hand, generation 0,
+/// matches any generation). Anything else is a replayed statement or a fork,
+/// and accepting it would overwrite another rotation's record.
+fn retired_by(registry: &PeerRegistry, link: &KeyRotation) -> Result<(), RotationError> {
+    let old = link.old_id();
+    match registry.retired(&old) {
+        Some(r) if !r.retired_by(&link.new_id(), link.seq) => Err(RotationError::Superseded {
+            key: old,
+            seq: link.seq,
+            successor: r.successor.clone(),
+            recorded_seq: r.seq,
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Check a plan against this machine's node bindings (node identity →
 /// peer, as [`PeerId`]'s `Display` names it): the node must be unbound or
-/// bound to a key of the chain, and the anchor must speak for no other node.
+/// bound to a key of the chain, and no key the chain retires may speak for
+/// another node (its bindings would move with it).
 pub fn check_bindings(
     plan: &RotationPlan,
     bindings: &BTreeMap<String, String>,
@@ -481,10 +528,10 @@ pub fn check_bindings(
             holder: holder.clone(),
         });
     }
-    let anchor = plan.anchor.to_string();
+    let retired = plan.retired_shown();
     if let Some((bound, _)) = bindings
         .iter()
-        .find(|(node, holder)| **holder == anchor && **node != plan.node)
+        .find(|(node, holder)| retired.contains(holder) && **node != plan.node)
     {
         return Err(RotationError::OtherNode {
             node: plan.node.clone(),
@@ -511,28 +558,66 @@ pub struct Accepted {
 /// Apply an accepted plan to `registry`: retire each old key and put the
 /// new key in with the inherited trust. The node bindings move first
 /// ([`NodeBindings::transfer`]).
-pub fn apply(registry: &mut PeerRegistry, plan: RotationPlan, now: Timestamp) -> Accepted {
+///
+/// All or nothing: a plan that would replace the retirement record of
+/// another rotation (one naming another successor, which [`plan`] refuses,
+/// but a plan made against an older registry might hold) is refused and
+/// nothing changes.
+pub fn apply(
+    registry: &mut PeerRegistry,
+    plan: RotationPlan,
+    now: Timestamp,
+) -> Result<Accepted, RotationError> {
+    for (old, successor, seq) in &plan.retire {
+        if let Some(r) = registry.retired(old)
+            && r.successor != *successor
+        {
+            return Err(RotationError::Superseded {
+                key: old.clone(),
+                seq: *seq,
+                successor: r.successor.clone(),
+                recorded_seq: r.seq,
+            });
+        }
+    }
     let mut retired = Vec::with_capacity(plan.retire.len());
     for (old, successor, seq) in plan.retire {
-        registry.retire(
-            &old,
-            RetiredKey {
-                node: plan.node.clone(),
-                successor,
+        let record = RetiredKey {
+            node: plan.node.clone(),
+            successor,
+            seq,
+            retired_at: now,
+        };
+        if let Err(kept) = registry.retire(&old, record) {
+            // Checked above, under the same borrow: unreachable.
+            return Err(RotationError::Superseded {
+                key: old,
                 seq,
-                retired_at: now,
-            },
-        );
+                successor: kept.successor,
+                recorded_seq: kept.seq,
+            });
+        }
         retired.push(old);
     }
+    Ok(commit(registry, plan.node, plan.current, retired, plan.seq))
+}
+
+/// Put the new key in and say what was done.
+fn commit(
+    registry: &mut PeerRegistry,
+    node: String,
+    current: PeerInfo,
+    retired: Vec<PeerId>,
+    seq: u64,
+) -> Accepted {
     let accepted = Accepted {
-        node: plan.node,
-        current: plan.current.id.clone(),
-        trust: plan.current.trust,
+        node,
+        current: current.id.clone(),
+        trust: current.trust,
         retired,
-        seq: plan.seq,
+        seq,
     };
-    registry.replace(plan.current);
+    registry.replace(current);
     accepted
 }
 
@@ -561,7 +646,7 @@ pub fn accept(
     if let Some(bindings) = bindings {
         move_bindings(bindings, &plan)?;
     }
-    Ok(Outcome::Accepted(apply(registry, plan, now)))
+    Ok(Outcome::Accepted(apply(registry, plan, now)?))
 }
 
 /// Check `plan` against `bindings` and move the old keys' bindings to the
@@ -601,13 +686,30 @@ pub fn move_bindings(
 /// the old one's trust (or keeps its own, if higher), reputation and node
 /// bindings; the old key is retired as generation 0. A new key that was
 /// retired is accepted again.
+///
+/// `fingerprint` must be the new key's whole fingerprint
+/// ([`PeerId::fingerprint`], 64 hex), which the owner reads on the machine
+/// itself (`blut p2p keys show`): a key copied from a peer's message alone
+/// is not accepted. This is the one path that may replace a retirement
+/// record (`PeerRegistry::retire_by_hand`).
 pub fn accept_by_hand(
     registry: &mut PeerRegistry,
     old: &PeerId,
     new: PeerInfo,
+    fingerprint: &str,
     bindings: Option<&dyn NodeBindings>,
     now: Timestamp,
 ) -> Result<Accepted, TrainError> {
+    if !fingerprint
+        .trim()
+        .eq_ignore_ascii_case(&new.id.fingerprint())
+    {
+        return Err(TrainError::other(format!(
+            "--fingerprint does not match the new key {}: give its whole fingerprint (64 hex) as \
+             `blut p2p keys show` prints it on that machine; nothing changed",
+            new.id
+        )));
+    }
     let old_info = registry
         .get(old)
         .cloned()
@@ -641,14 +743,16 @@ pub fn accept_by_hand(
     current.reputation = old_info.reputation;
     current.tasks_completed = old_info.tasks_completed;
     current.tasks_failed = old_info.tasks_failed;
-    let plan = RotationPlan {
-        node,
-        anchor: old.clone(),
-        retire: vec![(old.clone(), current.id.clone(), 0)],
-        current,
-        seq: 0,
-    };
-    Ok(apply(registry, plan, now))
+    registry.retire_by_hand(
+        old,
+        RetiredKey {
+            node: node.clone(),
+            successor: current.id.clone(),
+            seq: 0,
+            retired_at: now,
+        },
+    );
+    Ok(commit(registry, node, current, vec![old.clone()], 0))
 }
 
 // ── node bindings ──────────────────────────────────────────────────────────
@@ -748,6 +852,14 @@ pub fn check_key(
 
 /// A new key seen claiming a node identity this machine knows under another
 /// key, refused for want of a valid rotation statement.
+///
+/// **Offered or informational.** A record carries the refused key's
+/// `pubkey` line, and so the command that accepts it by hand
+/// ([`accept_command`](Self::accept_command)), only when this machine's
+/// registry holds that key at [`OFFER_TRUST`] or more and its statement (if
+/// any) named a key known here ([`KeyConflict::assess`]). The line then
+/// comes from the registry, never from the peer. Any other record is
+/// informational: shown, with no command that names the peer's key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyConflict {
     /// The node identity.
@@ -756,7 +868,9 @@ pub struct KeyConflict {
     pub bound: String,
     /// The refused key.
     pub claimed: String,
-    /// The refused key's `pubkey` line (128 hex), when it was seen.
+    /// The refused key's `pubkey` line (128 hex), from this machine's
+    /// registry, when the refusal is offered for acceptance by hand; `None`
+    /// when it is informational.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pubkey: Option<String>,
     /// Why it was refused.
@@ -766,12 +880,11 @@ pub struct KeyConflict {
 }
 
 impl KeyConflict {
-    /// A conflict seen now.
+    /// An informational conflict seen now: no command is offered.
     pub fn new(
         node: impl Into<String>,
         bound: impl Into<String>,
         claimed: impl Into<String>,
-        pubkey: Option<String>,
         reason: impl Into<String>,
     ) -> Self {
         let now = Timestamp::now();
@@ -779,20 +892,98 @@ impl KeyConflict {
             node: node.into(),
             bound: bound.into(),
             claimed: claimed.into(),
-            pubkey,
+            pubkey: None,
             reason: reason.into(),
             first_seen: now,
             last_seen: now,
         }
     }
 
-    /// The command that accepts the refused key by hand on this machine.
-    pub fn accept_command(&self) -> String {
-        format!(
-            "blut p2p peers rotate {} {}",
-            self.bound,
-            self.pubkey.as_deref().unwrap_or(&self.claimed)
-        )
+    /// The conflict to record for key `claimed` (as `Display` names it)
+    /// refused for `node`, held here by `bound`. Offered, with the claimed
+    /// key's `pubkey` line from `registry`, only when `named_known_key` (the
+    /// refusal is not [`RotationError::UnknownKeys`]) and the registry holds
+    /// the claimed key at [`OFFER_TRUST`] or more; informational otherwise.
+    pub fn assess(
+        registry: &PeerRegistry,
+        node: impl Into<String>,
+        bound: impl Into<String>,
+        claimed: impl Into<String>,
+        reason: impl Into<String>,
+        named_known_key: bool,
+    ) -> Self {
+        let mut conflict = Self::new(node, bound, claimed, reason);
+        if named_known_key
+            && let Some(info) = registry.get_shown(&conflict.claimed)
+            && info.trust.level() >= OFFER_TRUST.level()
+        {
+            conflict.pubkey = Some(info.pubkey_line());
+        }
+        conflict
+    }
+
+    /// The refused key's whole fingerprint ([`PeerId::fingerprint`]), when
+    /// the conflict is offered.
+    pub fn fingerprint(&self) -> Option<String> {
+        let line = self.pubkey.as_deref()?;
+        let mut key = [0u8; 32];
+        faster_hex::hex_decode(line.get(..64)?.as_bytes(), &mut key).ok()?;
+        let id = peer_id_of(&key);
+        (id.to_string() == self.claimed).then(|| id.fingerprint())
+    }
+
+    /// Whether the refusal is offered for acceptance by hand.
+    pub fn offered(&self) -> bool {
+        self.accept_command().is_some()
+    }
+
+    /// The command that accepts the refused key by hand on this machine,
+    /// when the refusal is offered: it names the key's whole fingerprint,
+    /// which the owner confirms on the machine itself first.
+    pub fn accept_command(&self) -> Option<String> {
+        let fingerprint = self.fingerprint()?;
+        Some(format!(
+            "blut p2p peers rotate {} {} --fingerprint {fingerprint}",
+            escape(&self.bound),
+            escape(self.pubkey.as_deref()?)
+        ))
+    }
+
+    /// How the owner accepts the key by hand: confirm the fingerprint on the
+    /// machine, then the command, when it is offered; else why not, and how
+    /// to accept a key read on the machine itself. Escaped, one line.
+    pub fn how_to_accept(&self) -> String {
+        match (self.fingerprint(), self.accept_command()) {
+            (Some(fingerprint), Some(command)) => format!(
+                "if it is that machine's new key, confirm on the machine itself that `blut p2p \
+                 keys show` prints fingerprint {fingerprint}, then accept it by hand: {command}"
+            ),
+            _ => format!(
+                "informational: no command is offered, because the key that claims it is not \
+                 {} here or its statement named no key known here. If it is a machine of yours \
+                 with a new key, read its pubkey line and fingerprint on the machine itself \
+                 (`blut p2p keys show`) and run `blut p2p peers rotate {} <pubkey line> \
+                 --fingerprint <fingerprint>`",
+                OFFER_TRUST.label(),
+                escape(&self.bound)
+            ),
+        }
+    }
+
+    /// The conflict as `blut cluster status` and `blut doctor` show it: what
+    /// was refused, then [`how_to_accept`](Self::how_to_accept). Every peer
+    /// string escaped ([`peer_text::escape`]).
+    pub fn lines(&self) -> [String; 2] {
+        [
+            format!(
+                "node {}: bound here to {}, claimed by {}: {}",
+                escape(&self.node),
+                escape(&self.bound),
+                escape(&self.claimed),
+                escape(&self.reason)
+            ),
+            format!("  {}", self.how_to_accept()),
+        ]
     }
 }
 
@@ -865,9 +1056,23 @@ fn edit_conflicts<T>(
 }
 
 /// Record `conflict` at `path`: one entry per node and refused key (seen
-/// again, it keeps its first sighting and takes the new reason), at most
-/// [`MAX_CONFLICTS`], the least recently seen dropped first.
-pub fn record_conflict(path: &Path, conflict: KeyConflict) -> Result<(), TrainError> {
+/// again, it keeps its first sighting and takes the new reason and
+/// assessment), at most [`MAX_CONFLICTS`]. Over the bound the informational
+/// entries go first, then the least recently seen, so strangers cycling keys
+/// cannot push out a refusal the owner may act on. A node identity that is
+/// not a node name is refused ([`peer_text::check_node_name`]); the reason is
+/// cut to a bound.
+pub fn record_conflict(path: &Path, mut conflict: KeyConflict) -> Result<(), TrainError> {
+    if let Err(why) = peer_text::check_node_name(&conflict.node) {
+        return Err(TrainError::other(format!(
+            "key conflict for node {}: not recorded, {why} ({})",
+            escape(&conflict.node),
+            peer_text::NODE_NAME_RULE
+        )));
+    }
+    if conflict.reason.len() > MAX_REASON {
+        conflict.reason = conflict.reason.chars().take(MAX_REASON).collect();
+    }
     edit_conflicts(path, |conflicts| {
         match conflicts
             .iter_mut()
@@ -875,17 +1080,20 @@ pub fn record_conflict(path: &Path, conflict: KeyConflict) -> Result<(), TrainEr
         {
             Some(seen) => {
                 let first_seen = seen.first_seen;
-                let pubkey = conflict.pubkey.clone().or_else(|| seen.pubkey.clone());
                 *seen = KeyConflict {
                     first_seen,
-                    pubkey,
                     ..conflict
                 };
             }
             None => conflicts.push(conflict),
         }
         if conflicts.len() > MAX_CONFLICTS {
-            conflicts.sort_by_key(|c| std::cmp::Reverse(c.last_seen));
+            conflicts.sort_by_key(|c| {
+                (
+                    std::cmp::Reverse(c.pubkey.is_some()),
+                    std::cmp::Reverse(c.last_seen),
+                )
+            });
             conflicts.truncate(MAX_CONFLICTS);
         }
     })
@@ -998,6 +1206,14 @@ pub fn rotate_key_file(
     node: &str,
     now: Timestamp,
 ) -> Result<RotatedKey, TrainError> {
+    if let Err(why) = peer_text::check_node_name(node) {
+        return Err(TrainError::other(format!(
+            "this machine's node identity '{}' cannot be handed on: {why} ({}); peers refuse \
+             a statement that names it",
+            escape(node),
+            peer_text::NODE_NAME_RULE
+        )));
+    }
     let chain_file = chain_path(key_path);
     let pending = pending_path(key_path);
     let old = read_key(key_path)?;

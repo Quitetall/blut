@@ -531,10 +531,15 @@ Cluster membership (0.4 participation, P9; `blut cluster join`, `blut cluster le
   with. `--json` prints `{"schema": "blut.cluster-status/v1", "seed",
   "join"?, "nodes": [{peer_id, addr?, seed, local, advert?, error?}],
   "key_conflicts"?: [{node, bound, claimed, pubkey?, reason, first_seen,
-  last_seen, accept}]}`. It fails when the seed does not answer or this
-  machine is in no cluster. Under the table it lists each new key refused
-  for a node known here (no valid rotation statement) with the command that
-  accepts it by hand, `blut p2p peers rotate <old> <new>`.
+  last_seen, fingerprint, accept}]}` (`fingerprint` and `accept` are `null`
+  for an informational refusal). It fails when the seed does not answer or
+  this machine is in no cluster. Under the table it lists each new key
+  refused for a node known here (no valid rotation statement); for a key
+  the registry holds at `registered` or more (`rotation::OFFER_TRUST`) it
+  gives the key's whole fingerprint to confirm on the machine itself and the
+  command that accepts it by hand, `blut p2p peers rotate <old> <new>
+  --fingerprint <64 hex>`. Every string a node supplied is escaped
+  (`p2p::peer_text::escape`).
 - Key rotation (PARTICIPATION.md P11): `blut p2p keys rotate [--key F]
   [--json]` replaces the key and appends a statement signed by the old key
   to the chain beside it (`<key>.rotations.json`, `p2p::rotation`).
@@ -544,6 +549,22 @@ Cluster membership (0.4 participation, P9; `blut cluster join`, `blut cluster le
   for a node identity seen with a key is `rotation::check_key(&registry,
   &bindings, node, peer)` or `MeshNode::check_node_key(node, peer).await`:
   `Unbound`, `Current`, `Retired { successor, seq }` or `Conflict { bound }`.
+  `rotation::apply(&mut registry, plan, now)` is all or nothing and returns
+  `Err(Superseded)` rather than replace another rotation's retirement;
+  `rotation::accept_by_hand(&mut registry, &old, new, fingerprint, bindings,
+  now)` needs the new key's `PeerId::fingerprint()` (64 hex). A refusal is a
+  `KeyConflict`: `KeyConflict::assess(&registry, node, bound, claimed,
+  reason, named_known_key)` offers it (`pubkey` from the registry,
+  `accept_command()`, `fingerprint()`) only at `OFFER_TRUST` or more;
+  `KeyConflict::new` is informational. `PeerInfo::pubkey_line()` is a key's
+  `pubkey` line.
+- Peer text (`p2p::peer_text`): `valid_node_name` / `check_node_name` (1 to
+  64 of `A-Z a-z 0-9 - _ .`), `check_free_text(text, max)` (no control or
+  text-direction character, at most `max` bytes; `MAX_FREE_TEXT` is 256),
+  `is_unsafe(char)` and `escape(text) -> Cow<str>` (`\u{..}` for each unsafe
+  character; idempotent). `KeyRotation::verify` and the handshake
+  (`PeerCapabilities::check_text`) use them; print and log peer strings
+  through `escape`.
 
 Outcomes count in the submitter's peer registry (`MeshNode::record_peer_outcome`:
 completed and failed tasks, local reputation), which is saved off the async

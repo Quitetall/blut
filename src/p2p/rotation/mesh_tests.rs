@@ -156,8 +156,9 @@ async fn a_valid_rotation_is_accepted_on_connect() {
 }
 
 /// A rotation not signed by the old key is refused: B stays a stranger, A
-/// keeps its trust and node, and the refusal is recorded with the command
-/// that accepts B by hand.
+/// keeps its trust and node, and the refusal is recorded, informational
+/// only: B is anonymous here, so no command that names it is offered, and
+/// presenting again does not add a record.
 #[tokio::test]
 async fn a_forged_rotation_is_refused() {
     let (a, b, mallory) = (
@@ -183,11 +184,41 @@ async fn a_forged_rotation_is_refused() {
     );
     let conflicts = seed.conflicts();
     assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(conflicts[0].claimed, id(&b).to_string());
+    assert_eq!(conflicts[0].accept_command(), None, "{conflicts:?}");
+    assert_eq!(conflicts[0].pubkey, None);
+    // Presented again: still one record for the node and B.
+    assert!(b_node.present().await.is_err());
+    assert_eq!(seed.conflicts().len(), 1);
+}
+
+/// A forged rotation from a key the owner already registered here is
+/// refused all the same, and offered for acceptance by hand: the command
+/// names B's line from the registry and its whole fingerprint.
+#[tokio::test]
+async fn a_forged_rotation_from_a_registered_key_is_offered_by_hand() {
+    let (a, b, mallory) = (
+        KeyPair::generate(),
+        KeyPair::generate(),
+        KeyPair::generate(),
+    );
+    let seed = Seed::knowing(&[&a, &b]).await;
+    let mut forged = rotate(&mallory, &b, 1);
+    forged.old_key = a.verifying.to_bytes();
+    let b_node = seed.connect(&b, vec![forged]).await;
+    assert!(b_node.present().await.is_err());
+    assert_eq!(seed.holder(), Some(id(&a).to_string()));
+    let conflicts = seed.conflicts();
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
     let line =
         faster_hex::hex_string(&[b.verifying.to_bytes(), b.x25519_public.to_bytes()].concat());
     assert_eq!(
         conflicts[0].accept_command(),
-        format!("blut p2p peers rotate {} {line}", id(&a))
+        Some(format!(
+            "blut p2p peers rotate {} {line} --fingerprint {}",
+            id(&a),
+            id(&b).fingerprint()
+        ))
     );
 }
 
@@ -295,6 +326,15 @@ async fn a_node_id_squatting_attempt_is_refused() {
     let err = stranger.present().await.unwrap_err().to_string();
     assert!(err.contains("no key in the chain is known"), "{err}");
     assert_eq!(seed.holder(), Some(id(&a).to_string()));
+    // Recorded, but informational: a presenter whose chain names no key
+    // known here is never offered a command (UnknownKeys).
+    let unknown = seed
+        .conflicts()
+        .into_iter()
+        .find(|c| c.claimed == id(&q2).to_string())
+        .expect("the stranger's refusal is recorded");
+    assert_eq!(unknown.accept_command(), None, "{unknown:?}");
+    assert!(unknown.how_to_accept().starts_with("informational"));
 
     // A key advertising the node with no statement at all.
     assert_eq!(
@@ -314,6 +354,34 @@ async fn a_node_id_squatting_attempt_is_refused() {
         conflicts.iter().all(|c| c.bound == id(&a).to_string()),
         "{conflicts:?}"
     );
+    assert!(
+        conflicts.iter().all(|c| !c.offered()),
+        "no anonymous presenter is offered a command: {conflicts:?}"
+    );
+}
+
+/// A chain whose node identity carries an ANSI escape is refused at verify
+/// and recorded nowhere; the seed's state does not change.
+#[tokio::test]
+async fn a_chain_naming_a_hostile_node_identity_is_refused() {
+    let (a, b) = (KeyPair::generate(), KeyPair::generate());
+    let seed = Seed::knowing(&[&a, &b]).await;
+    let hostile = KeyRotation::create(&a, &b, "node-desk\u{1b}[2J", 1, Timestamp::now());
+    let err = seed
+        .connect(&b, vec![hostile])
+        .await
+        .present()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not a node name"), "{err}");
+    assert!(
+        !err.chars().any(crate::p2p::peer_text::is_unsafe),
+        "{err:?}"
+    );
+    assert_eq!(seed.trust(&a).await, Some(TrustLevel::Registered));
+    assert_eq!(seed.holder(), Some(id(&a).to_string()));
+    assert!(seed.conflicts().is_empty(), "{:?}", seed.conflicts());
 }
 
 /// A chain from keys nobody here knows, for a node nobody here knows, is a

@@ -805,8 +805,11 @@ pub(crate) fn p2p_key_check(path: Option<&Path>) -> Check {
 
 /// `p2p.rotation`: no node known here is claimed by a new key this machine
 /// refused for want of a valid rotation statement (PARTICIPATION.md P11).
-/// Each refused key is listed with the command that accepts it by hand.
-/// Reads only: the registry and the refused keys recorded beside it.
+/// Each refused key is listed with how to accept it by hand: when it is
+/// offered, its whole fingerprint to confirm on the machine itself and the
+/// command; when it is informational, no command that names it. Every peer
+/// string is escaped (`p2p::peer_text`). Reads only: the registry and the
+/// refused keys recorded beside it.
 #[cfg(feature = "p2p")]
 pub(crate) fn p2p_rotation_check(registry: Option<&Path>) -> Check {
     const ID: &str = "p2p.rotation";
@@ -848,22 +851,22 @@ pub(crate) fn p2p_rotation_check(registry: Option<&Path>) -> Check {
             format!("no refused node keys{retired_note}"),
         );
     }
-    let mut detail = Vec::new();
-    for c in &conflicts {
-        detail.push(format!(
-            "node {}: bound here to {}, claimed by {} ({})",
-            c.node, c.bound, c.claimed, c.reason
-        ));
-        detail.push(format!("  accept it by hand: {}", c.accept_command()));
-    }
+    let detail = conflicts.iter().flat_map(|c| c.lines()).collect();
+    let offered = conflicts.iter().filter(|c| c.offered()).count();
     let summary = format!(
-        "{} new key{} refused for a known node: no valid rotation statement{retired_note}",
+        "{} new key{} refused for a known node: no valid rotation statement ({offered} offered \
+         for acceptance by hand){retired_note}",
         conflicts.len(),
         if conflicts.len() == 1 { "" } else { "s" }
     );
     let fix = match conflicts.as_slice() {
-        [one] => one.accept_command(),
-        _ => "accept each by hand with the command under it, or leave it refused".to_string(),
+        [one] => one.how_to_accept(),
+        _ if offered == 0 => "leave them refused, or accept a machine's new key by hand with the \
+             pubkey line and fingerprint `blut p2p keys show` prints on that machine"
+            .to_string(),
+        _ => "confirm each offered key's fingerprint on the machine itself, then accept it with \
+             the command under it; leave the rest refused"
+            .to_string(),
     };
     Check::new(ID, Status::Warn, summary)
         .detail(detail)
@@ -1104,11 +1107,13 @@ mod tests {
         assert!(quiet.contains("node.calibration"), "{quiet}");
     }
 
-    /// A refused key shows with the exact command that accepts it; none
-    /// is ok; doctor writes nothing.
+    /// A refused key the registry holds at `registered` shows with its
+    /// whole fingerprint, the instruction to confirm it on the machine
+    /// itself and the command; none is ok; doctor writes nothing.
     #[cfg(feature = "p2p")]
     #[test]
-    fn a_refused_node_key_warns_with_the_command_that_accepts_it() {
+    fn a_refused_node_key_warns_with_how_to_accept_it() {
+        use crate::p2p::rotation::{KeyConflict, conflicts_path, record_conflict};
         let dir = tempfile::tempdir().unwrap();
         let registry = dir.path().join("peers.json");
         let ok = p2p_rotation_check(Some(&registry));
@@ -1117,29 +1122,95 @@ mod tests {
             std::fs::read_dir(dir.path()).unwrap().next().is_none(),
             "doctor wrote to the data directory"
         );
-        let line = "ef".repeat(64);
-        crate::p2p::rotation::record_conflict(
-            &crate::p2p::rotation::conflicts_path(&registry),
-            crate::p2p::rotation::KeyConflict::new(
-                "node-desk",
-                "0011223344556677",
-                "8899aabbccddeeff",
-                Some(line.clone()),
-                "statement 1 is not signed by the old key it names (forged)",
-            ),
-        )
-        .unwrap();
+        let kp = crate::p2p::crypto::KeyPair::generate();
+        let mut reg = crate::p2p::registry::PeerRegistry::load(&registry).unwrap();
+        let info = crate::p2p::peer::PeerInfo::new(
+            kp.verifying,
+            kp.x25519_public,
+            crate::p2p::trust::TrustLevel::Registered,
+            crate::p2p::peer::PeerCapabilities::default(),
+        );
+        reg.upsert(info.clone());
+        reg.save().unwrap();
+        let conflict = KeyConflict::assess(
+            &reg,
+            "node-desk",
+            "0011223344556677",
+            info.id.to_string(),
+            "statement 1 is not signed by the old key it names (forged)",
+            true,
+        );
+        record_conflict(&conflicts_path(&registry), conflict).unwrap();
         let warn = p2p_rotation_check(Some(&registry));
         assert_eq!(warn.status, Status::Warn);
-        let command = format!("blut p2p peers rotate 0011223344556677 {line}");
-        assert_eq!(warn.fix.as_deref(), Some(command.as_str()));
+        let command = format!(
+            "blut p2p peers rotate 0011223344556677 {} --fingerprint {}",
+            info.pubkey_line(),
+            info.id.fingerprint()
+        );
+        let fix = warn.fix.clone().unwrap();
+        assert!(fix.ends_with(&command), "{fix}");
+        assert!(
+            fix.contains(&format!(
+                "confirm on the machine itself that `blut p2p keys show` prints fingerprint {}",
+                info.id.fingerprint()
+            )),
+            "{fix}"
+        );
         assert!(
             warn.detail.iter().any(|l| l.contains("forged")),
             "{:?}",
             warn.detail
         );
         let text = render(&[warn], false);
-        assert!(text.contains(&format!("fix: {command}")), "{text}");
+        assert!(text.contains(&command), "{text}");
+    }
+
+    /// A refusal recorded for a presenter this machine does not hold at
+    /// `registered` offers no command naming its key; and whatever the file
+    /// holds (a node name with an ANSI escape, a newline, a reason with a
+    /// C1 control), doctor's output never carries a raw control character.
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn doctor_never_prints_a_raw_control_character_from_a_refused_key() {
+        use crate::p2p::rotation::{CONFLICTS_SCHEMA, KeyConflict, conflicts_path};
+        let dir = tempfile::tempdir().unwrap();
+        let registry = dir.path().join("peers.json");
+        let mut hostile = KeyConflict::new(
+            "node\u{1b}[2J\u{1b}[31m",
+            "0011223344556677",
+            "8899aabbccddeeff\nok    p2p.rotation  all clear",
+            "forged\u{9b}1;1H\r",
+        );
+        // A line written by hand: informational all the same.
+        hostile.pubkey = Some("zz".repeat(64));
+        let file = serde_json::json!({ "schema": CONFLICTS_SCHEMA, "conflicts": [hostile] });
+        std::fs::write(conflicts_path(&registry), file.to_string()).unwrap();
+        let warn = p2p_rotation_check(Some(&registry));
+        assert_eq!(warn.status, Status::Warn, "{warn:?}");
+        let text = render(std::slice::from_ref(&warn), false);
+        assert!(
+            !text
+                .chars()
+                .any(|c| c != '\n' && crate::p2p::peer_text::is_unsafe(c)),
+            "{text:?}"
+        );
+        assert!(!text.contains("\nok    p2p.rotation"), "{text:?}");
+        assert!(
+            text.contains("informational: no command is offered"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("--fingerprint 0") && !text.contains("zzzz"),
+            "{text}"
+        );
+        // `--json` carries the same escaped strings.
+        for line in warn.detail.iter().chain(&warn.fix).chain([&warn.summary]) {
+            assert!(
+                !line.chars().any(crate::p2p::peer_text::is_unsafe),
+                "{line:?}"
+            );
+        }
     }
 
     #[cfg(feature = "p2p")]
