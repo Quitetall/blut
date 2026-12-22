@@ -532,6 +532,7 @@ fn dummy_node(id: NodeId) -> PlanNode {
         priority: None,
         pure: false,
         partition: None,
+        seed: None,
         control: Default::default(),
     }
 }

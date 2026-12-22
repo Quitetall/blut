@@ -604,6 +604,7 @@ pub fn invocation_keys(plan: &CompiledPlan) -> Result<Vec<String>> {
             &node.canon_args,
             &code_sha(node),
             node.partition.as_ref(),
+            node.seed,
         )
         .to_hex();
         keys.insert(id, key.clone());

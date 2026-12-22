@@ -4,6 +4,13 @@
 
 use super::*;
 
+/// Why a seeded node never leaves this machine. The remote wires (an
+/// execution request, an SSH run) carry args and input but not the seed, so a
+/// peer would run the stage without it and its output would be stored under a
+/// key that names a seed it never used.
+pub(super) const SEEDED_STAYS_LOCAL: &str =
+    "it is seeded, and a remote run would not be given its seed";
+
 pub(super) fn execution_deadline(task: &NodeTask, env: &NodeEnv) -> ExecutionDeadline {
     let plan_remaining = env
         .deadline
@@ -86,6 +93,9 @@ pub(super) fn build_remote_request(
     if env.tenant.is_restricted() {
         return stays("its tenant is restricted");
     }
+    if task.seed.is_some() {
+        return stays(SEEDED_STAYS_LOCAL);
+    }
     if env.training_io_node(task.node_id).is_some() {
         return stays("it uses this machine's admitted training I/O");
     }
@@ -154,6 +164,9 @@ pub(super) fn cloud_unplaceable_reason(task: &NodeTask, env: &NodeEnv) -> String
             "tenant '{}' is restricted, and restricted data never leaves this machine",
             env.tenant
         );
+    }
+    if task.seed.is_some() {
+        return SEEDED_STAYS_LOCAL.into();
     }
     if env.training_io_node(task.node_id).is_some() {
         return "it was admitted with a training I/O profile, which is local-only".into();

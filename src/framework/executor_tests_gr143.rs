@@ -112,6 +112,7 @@ fn key_with(
         &extend_canon_args(&node.canon_args, extras),
         &node_code_sha(node.stage.as_ref()),
         node.partition.as_ref(),
+        node.seed,
     )
 }
 

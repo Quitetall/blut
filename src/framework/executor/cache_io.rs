@@ -87,6 +87,7 @@ impl KeyedExtras {
                 &task.canon_args,
                 &node_code_sha(task.stage.as_ref()),
                 task.partition.as_ref(),
+                task.seed,
             );
         }
         self.extras = extras;

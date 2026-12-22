@@ -165,6 +165,7 @@ pub(super) fn build_task(
         pipeline_emitter: None,
         control: node.control.clone(),
         partition: node.partition.clone(),
+        seed: node.seed,
     })
 }
 
@@ -183,6 +184,7 @@ pub(super) fn node_cache_key(
         &node.canon_args,
         &code_sha,
         node.partition.as_ref(),
+        node.seed,
     )
 }
 

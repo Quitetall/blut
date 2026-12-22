@@ -155,6 +155,12 @@ impl CompiledPlan {
                 hasher.update(0u64.to_le_bytes());
             }
             hasher.update([u8::from(node.pure)]);
+            // A bound seed changes the seeded node's cache key, so it changes
+            // the execution identity too. Unseeded nodes add no bytes.
+            if let Some(seed) = node.seed {
+                hasher.update(b"seed");
+                hasher.update(seed.to_le_bytes());
+            }
         }
 
         let mut hasher = Sha256::new();
@@ -205,6 +211,47 @@ impl CompiledPlan {
             }
         }
         self
+    }
+
+    /// Bind this compiled run to `seed`.
+    ///
+    /// Every node whose stage declares
+    /// [`Determinism::Seeded`](blut_types::semantics::Determinism::Seeded)
+    /// for its args, map templates included, runs with `seed` as
+    /// `StageContext::seed`, and `seed` is folded into its cache key after the
+    /// partition: two seeds are two cache entries and the same seed hits. Other
+    /// nodes are left alone, so their keys do not change with the seed. A plan
+    /// never bound keys its seeded nodes with no seed bytes at all.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        fn bind(node: &mut PlanNode, seed: u64) {
+            if node
+                .stage
+                .semantics_erased(&node.args)
+                .determinism
+                .is_seeded()
+            {
+                node.seed = Some(seed);
+            }
+        }
+        for node in &mut self.nodes {
+            bind(node, seed);
+        }
+        for expansion in &mut self.expansions {
+            for node in &mut Arc::make_mut(&mut expansion.template).nodes {
+                bind(node, seed);
+            }
+        }
+        self
+    }
+
+    /// The seed each seeded node was bound to by [`Self::with_seed`], as
+    /// `(node id, seed)` in node order. Empty when the plan has no seeded node
+    /// or was never bound.
+    pub fn seeds(&self) -> Vec<(NodeId, u64)> {
+        self.nodes
+            .iter()
+            .filter_map(|node| node.seed.map(|seed| (node.id, seed)))
+            .collect()
     }
 
     /// Range-scoped variant of [`Self::max_declared_envelope`] — the largest
@@ -631,6 +678,7 @@ impl CompiledPlan {
                 priority: None,
                 pure: false,
                 partition: None,
+                seed: None,
                 control: Default::default(),
             });
             if i > 0 {
@@ -823,6 +871,7 @@ impl CompiledPlan {
                 priority: None,
                 pure: false,
                 partition: None,
+                seed: None,
                 control: Default::default(),
             });
         }
@@ -984,6 +1033,7 @@ impl CompiledPlan {
                 priority: None,
                 pure: false,
                 partition: None,
+                seed: None,
                 control: Default::default(),
             })
             .collect();

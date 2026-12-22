@@ -882,7 +882,7 @@ impl<S: Stage> StageDyn for S {
             .map(|typed| Stage::semantics(self, &typed))
             .unwrap_or_else(|_| blut_types::semantics::StageSemantics::legacy(S::DETERMINISTIC));
         debug_assert_eq!(
-            s.determinism == blut_types::semantics::Determinism::Deterministic,
+            s.determinism.is_reproducible(),
             S::DETERMINISTIC,
             "stage {}: SEMANTICS.determinism disagrees with DETERMINISTIC",
             S::NAME

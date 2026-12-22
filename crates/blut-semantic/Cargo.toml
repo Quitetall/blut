@@ -28,6 +28,9 @@ path = "src/lib.rs"
 
 [dependencies]
 blut = { path = "../.." }
+# The engine's own semantics contract, the target of `projection`. The arrow
+# points inward: blut-types never depends on graph-core.
+blut-types = { path = "../blut-types" }
 blut-graph-core = { path = "../blut-graph-core" }
 # Versions match the engine's so a workspace-unified build cannot diverge.
 thiserror = "1"
@@ -36,4 +39,8 @@ serde_json = "1"
 [dev-dependencies]
 # The in-crate test stages implement the engine `Stage` trait.
 async-trait = "0.1"
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
+# tests/launch.rs: a toy cookbook's stage args and a sandboxed `recipe run`.
+serde = { version = "1", features = ["derive"] }
+schemars = "0.8"
+tempfile = "3"

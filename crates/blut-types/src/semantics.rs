@@ -16,7 +16,11 @@
 //!   the executor) keys on `DETERMINISTIC`: a deterministic stage passes on
 //!   its output content hash, a nondeterministic one a fingerprint that folds
 //!   its canonical args (and so its cache extras). A stage that sets
-//!   `SEMANTICS` sets `DETERMINISTIC` to match.
+//!   `SEMANTICS` sets `DETERMINISTIC` to
+//!   [`Determinism::is_reproducible`];
+//! - the executor reads [`Determinism::Seeded`]: it hands a seeded stage the
+//!   seed its plan was bound to (`CompiledPlan::with_seed`) and folds that
+//!   seed into the stage's cache key, so two seeds are two cache entries.
 
 use serde::{Deserialize, Serialize};
 
@@ -27,8 +31,31 @@ use serde::{Deserialize, Serialize};
 pub enum Determinism {
     /// Same inputs, same output bytes.
     Deterministic,
+    /// Same inputs and the same seed, same output bytes. The executor gives
+    /// the stage its seed and keys the stage's cache entry on it; a run with
+    /// no seed bound keys the stage as [`Deterministic`](Self::Deterministic),
+    /// and the stage then uses a fixed seed of its own.
+    Seeded,
     /// The output may differ between runs.
     Nondeterministic,
+}
+
+impl Determinism {
+    /// Whether the output bytes are a function of the stage's cache key:
+    /// true for [`Deterministic`](Self::Deterministic) and
+    /// [`Seeded`](Self::Seeded), whose seed is part of that key. A stage's
+    /// `Stage::DETERMINISTIC` equals this.
+    pub const fn is_reproducible(self) -> bool {
+        match self {
+            Self::Deterministic | Self::Seeded => true,
+            Self::Nondeterministic => false,
+        }
+    }
+
+    /// Whether the executor binds a seed to the stage and keys on it.
+    pub const fn is_seeded(self) -> bool {
+        matches!(self, Self::Seeded)
+    }
 }
 
 /// What running a stage does outside its own output.
@@ -121,7 +148,11 @@ mod tests {
             (Effect::AtMostOnce, false, false),
         ];
         for (effect, pure, rerun) in rows {
-            for det in [Determinism::Deterministic, Determinism::Nondeterministic] {
+            for det in [
+                Determinism::Deterministic,
+                Determinism::Seeded,
+                Determinism::Nondeterministic,
+            ] {
                 for part in [Partiality::Atomic, Partiality::Partial] {
                     let s = StageSemantics::new(det, effect, part);
                     assert_eq!(s.is_pure(), pure, "{s:?}");
@@ -149,5 +180,25 @@ mod tests {
             serde_json::to_string(&Effect::AtLeastOnce).unwrap(),
             "\"at_least_once\""
         );
+    }
+
+    #[test]
+    fn seeded_is_reproducible_and_the_only_seeded_determinism() {
+        let rows = [
+            (Determinism::Deterministic, true, false, "\"deterministic\""),
+            (Determinism::Seeded, true, true, "\"seeded\""),
+            (
+                Determinism::Nondeterministic,
+                false,
+                false,
+                "\"nondeterministic\"",
+            ),
+        ];
+        for (det, reproducible, seeded, wire) in rows {
+            assert_eq!(det.is_reproducible(), reproducible, "{det:?}");
+            assert_eq!(det.is_seeded(), seeded, "{det:?}");
+            assert_eq!(serde_json::to_string(&det).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<Determinism>(wire).unwrap(), det);
+        }
     }
 }

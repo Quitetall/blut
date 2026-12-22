@@ -124,6 +124,36 @@ class EngineDepsTest(unittest.TestCase):
         result = self.check("[dependencies\n")
         self.assertEqual(result.returncode, 2, result)
 
+    def check_tree(self, root: str, keystone: str) -> subprocess.CompletedProcess[str]:
+        """Run the check on a tree with an engine and a blut-types manifest."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            (tree / "Cargo.toml").write_text(root)
+            (tree / "crates" / "blut-types").mkdir(parents=True)
+            (tree / "crates" / "blut-types" / "Cargo.toml").write_text(keystone)
+            return subprocess.run(
+                [sys.executable, str(CHECK_ENGINE_DEPS), str(tree / "Cargo.toml")],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+
+    def test_the_semantic_graph_crates_stay_out_of_the_engine_and_keystone(self) -> None:
+        clean = '[dependencies]\nserde = "1"\n'
+        planted = (
+            '[dependencies]\nblut-graph-core = { path = "crates/blut-graph-core" }\n',
+            '[dev-dependencies]\nblut-semantic = { path = "crates/blut-semantic" }\n',
+            "[target.'cfg(unix)'.build-dependencies]\nblut_graph_core = \"0.3\"\n",
+            '[dependencies]\ngc = { package = "blut-graph-core", version = "0.3" }\n',
+        )
+        self.assertEqual(self.check_tree(clean, clean).returncode, 0)
+        for manifest in planted:
+            for root, keystone in ((manifest, clean), (clean, manifest)):
+                with self.subTest(root=root, keystone=keystone):
+                    result = self.check_tree(root, keystone)
+                    self.assertEqual(result.returncode, 1, result)
+                    self.assertIn("never depend on the semantic-graph crates", result.stderr)
+
 
 class HostReaderPatternsTest(unittest.TestCase):
     """S2a: the PSI, cgroup and per-process /proc readers may live only in

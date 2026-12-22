@@ -179,6 +179,12 @@ HostStream    streaming host execution
 BlutDurable   durable, cache-backed host execution
 ```
 
+A `BlutDurable` plan runs on this engine's executor through the
+[`crates/blut-semantic`](crates/blut-semantic) adapter, which maps the
+declarations above onto the engine's own stage semantics: `Transactional` is
+refused there, `ExplicitGaps` becomes a partial result, and a `Seeded` step is
+cached under the seed its run is bound to.
+
 The compiler core lives in [`crates/blut-graph-core`](crates/blut-graph-core)
 — roughly 9k lines, three dependencies (blake3, serde, postcard), `no_std`-capable
 — and is published separately so it can be used without the rest of the engine.
