@@ -272,6 +272,14 @@ impl KernelRegistry {
     /// Apply one outer node instance's canonical configuration to its declared
     /// inner DAG. This is an explicit reference graph, not physical inlining:
     /// callers compile it normally with fusion enabled or disabled.
+    ///
+    /// The interface inputs become the reference graph's invocation inputs,
+    /// and its contract is what the outer node's inputs were guaranteed to
+    /// carry: the outer node's own proof and policy requirements, plus each
+    /// outer input port's, which the outer edge (or the outer graph's contract,
+    /// for an invocation-bound port) discharged. A graph has one contract for
+    /// all of its invocation inputs, so one port's requirement is assumed for
+    /// every interface input of the reference graph.
     pub fn materialize_subgraph(
         &self,
         instance: &crate::NodeInstance,
@@ -363,6 +371,16 @@ impl KernelRegistry {
             .collect::<Vec<_>>();
         required_capabilities.sort_unstable();
         required_capabilities.dedup();
+        let mut required_proofs = descriptor.proof.requires.clone();
+        let mut policy = descriptor.policy.requires.clone();
+        for port in &descriptor.inputs {
+            required_proofs.extend(port.proof.requires.iter().cloned());
+            policy.extend(port.policy.requires.iter().cloned());
+        }
+        required_proofs.sort_unstable();
+        required_proofs.dedup();
+        policy.sort_unstable();
+        policy.dedup();
         Ok(crate::MaterializedSubgraph {
             graph: crate::Graph {
                 version: 3,
@@ -374,8 +392,8 @@ impl KernelRegistry {
                     .map(|interface| interface.inner.clone())
                     .collect(),
                 required_capabilities,
-                required_proofs: descriptor.proof.requires.clone(),
-                policy: descriptor.policy.requires.clone(),
+                required_proofs,
+                policy,
                 minimum_fidelity: descriptor.fidelity.minimum_input,
                 session: None,
             },
@@ -386,6 +404,19 @@ impl KernelRegistry {
 
     /// Decode an untrusted physical plan, bind it to a trusted realm/PlanId,
     /// and verify every executable step against this registry before use.
+    ///
+    /// What this re-derives is what the registry knows: each step's kernel,
+    /// descriptor and port contracts, and each buffer and feedback edge
+    /// between two ports. The graph's own contract (its required proofs and
+    /// policy) is not in the plan, so two checks the compiler makes against it
+    /// rest on the trusted `PlanId` instead, which binds the plan's `GraphId`
+    /// and through it that contract: an invocation-bound input port's
+    /// requirements against the graph contract, and the proof, policy and
+    /// fidelity propagation over edges, invocation inputs and feedback. Trust a
+    /// `PlanId` only from a compiler that makes them; graph-core up to 0.3.0
+    /// did not check invocation-bound ports, joined an invocation-bound node's
+    /// edge inputs without the graph contract, and ignored feedback in the
+    /// semantic pass.
     pub fn decode_authorized_plan(
         &self,
         bytes: &[u8],

@@ -159,6 +159,21 @@ depend on this crate.
   serde_derive move to 1.0.230 in the root `Cargo.lock` and in the lockfile of
   every sidecar workspace and `fuzz/`; nothing else changes.
 
+### Security
+- **`blut-graph-core` 0.4.0 closes three compiler gaps (breaking).** An input
+  port bound at invocation was never checked: its proof and policy
+  requirements now must be in the graph's contract, judged by the predicate
+  edges use, or the compile fails with `CompileError::InvocationContractMismatch`.
+  The semantic pass dropped the graph's contract at a node mixing edge and
+  invocation inputs, and ignored feedback edges, so a proof or fidelity the
+  value had lost could still satisfy a requirement; both are now exact.
+  `max_conversion_states` was reset for every candidate lowering and region
+  candidates were held all at once, so a large graph could exhaust memory at
+  compile time; both budgets, and the new `max_region_states`, are now spent
+  across the whole compile. Graphs that compiled before can be refused; see
+  the crate README's "Upgrading from 0.3.0". `blut-semantic` already refused
+  invocation and feedback bindings and is unaffected beyond the version bump.
+
 ## [0.4.0-alpha.1] — 2026-12-21
 
 Champion-vs-challenger experiments (docs/EXPERIMENTS.md,

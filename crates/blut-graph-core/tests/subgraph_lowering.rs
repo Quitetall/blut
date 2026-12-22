@@ -187,6 +187,110 @@ fn outer_config_materializes_into_inner_subgraph_and_changes_graph_identity() {
     assert_ne!(plan_7.as_plan().graph_id, plan_8.as_plan().graph_id);
 }
 
+/// The reference graph's invocation inputs carry what the outer node's input
+/// ports were guaranteed to carry, so an interface port's own requirements
+/// are met by the reference graph's contract.
+#[test]
+fn materialized_subgraph_carries_the_outer_input_ports_contract() {
+    let with_requirements = |name: &str| {
+        let mut stage = descriptor(
+            name,
+            "test.signal",
+            "test.packet",
+            ConfigSchema::default(),
+            &[],
+        );
+        stage.inputs[0].proof.requires = vec!["signed".into()];
+        stage.inputs[0].policy.requires = vec!["phi-cleared".into()];
+        stage
+    };
+    let mut registry = KernelRegistry::default();
+    registry
+        .register_descriptor(with_requirements("test.stage"))
+        .unwrap();
+    registry
+        .register_kernel(kernel(
+            1,
+            &["test.stage"],
+            Layout::Canonical,
+            Layout::Canonical,
+        ))
+        .unwrap();
+    let mut schema = SubgraphSchema {
+        id: blut_graph_core::SubgraphId([0; 32]),
+        version: 1,
+        nodes: vec![SubgraphNode {
+            id: NodeId(0),
+            node_type: NodeTypeRef {
+                type_name: "test.stage".into(),
+                version: 1,
+            },
+            config: BTreeMap::new(),
+            child: None,
+        }],
+        edges: vec![],
+        inputs: vec![SubgraphInterfacePort {
+            name: "input".into(),
+            inner: PortRef {
+                node: NodeId(0),
+                port: "input".into(),
+            },
+        }],
+        outputs: vec![SubgraphInterfacePort {
+            name: "output".into(),
+            inner: PortRef {
+                node: NodeId(0),
+                port: "output".into(),
+            },
+        }],
+    };
+    schema.id = subgraph_identity(&schema);
+    registry.register_subgraph(schema.clone()).unwrap();
+    let mut outer = with_requirements("test.outer");
+    outer.subgraph = Some(SubgraphLowering {
+        subgraph: schema.id,
+        input_map: vec![PortMap {
+            outer: "input".into(),
+            inner: "input".into(),
+        }],
+        output_map: vec![PortMap {
+            outer: "output".into(),
+            inner: "output".into(),
+        }],
+        config_map: vec![],
+    });
+    registry.register_descriptor(outer).unwrap();
+
+    let materialized = registry
+        .materialize_subgraph(&NodeInstance {
+            id: NodeId(9),
+            descriptor: "test.outer".into(),
+            descriptor_version: 1,
+            config: BTreeMap::new(),
+        })
+        .unwrap();
+    assert_eq!(materialized.graph.required_proofs, vec!["signed"]);
+    assert_eq!(materialized.graph.policy, vec!["phi-cleared"]);
+    for fuse in [false, true] {
+        Compiler::new(&registry, ExecutionRealm::HostStream)
+            .with_fusion(fuse)
+            .compile(&materialized.graph)
+            .unwrap();
+    }
+
+    // Bound at invocation in a graph whose contract does not provide them,
+    // the same requirements are refused.
+    let mut unproven = materialized.graph.clone();
+    unproven.required_proofs.clear();
+    assert_eq!(
+        Compiler::new(&registry, ExecutionRealm::HostStream).compile(&unproven),
+        Err(CompileError::InvocationContractMismatch(
+            NodeId(0),
+            "input".into()
+        ))
+    );
+}
+
 #[test]
 fn fused_fallible_chain_preserves_declared_failure_domain_union() {
     let mut registry = KernelRegistry::default();

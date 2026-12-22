@@ -15,23 +15,84 @@ use crate::model::{
     StateContract, StateScope, StepId,
 };
 
-pub(super) fn build_semantic_region_candidates(
+/// The compile-wide budget of semantic regions, and what has been spent of it.
+pub(super) struct RegionBudget<'a> {
+    pub(super) spent: &'a mut usize,
+    pub(super) max_regions: usize,
+}
+
+/// Enumerate every partition of `order` into single-node regions and
+/// registered fused regions, and hand each candidate to `visit` as soon as it
+/// is built.
+///
+/// The enumeration is a depth-first backtracking walk over one path of fused
+/// choices, so memory is linear in the graph, not in the number of candidates.
+/// Before a candidate is built its region count is charged to `budget`; more
+/// than `max_candidates` candidates, or a region total above the budget, fails
+/// with `SearchLimitExceeded`. At each position the unfused continuation is
+/// tried first and the fused alternatives after it, in their sorted order.
+pub(super) fn for_each_semantic_region_candidate(
     context: &PhysicalLowering<'_>,
     fuse: bool,
     max_candidates: usize,
-) -> Result<Vec<Vec<CompiledNode>>, CompileError> {
+    budget: RegionBudget<'_>,
+    mut visit: impl FnMut(Vec<CompiledNode>) -> Result<(), CompileError>,
+) -> Result<(), CompileError> {
+    struct Frame {
+        position: usize,
+        /// Next option to try: 0 is the unfused continuation, `n` is the
+        /// `n - 1`th fused alternative at this position.
+        next: usize,
+        /// Whether the option being explored below this frame pushed a fused
+        /// choice that must be popped on return.
+        fused_active: bool,
+    }
+
     let graph = context.graph;
     let order = context.order;
     let descriptors = context.descriptors;
     let kernels = context.kernels;
-    let registry = context.registry;
-    let target = context.target;
     let instances: BTreeMap<_, _> = graph.nodes.iter().map(|node| (node.id, node)).collect();
-    let mut pending = alloc::vec![(0usize, Vec::<(usize, &KernelDescriptor)>::new())];
-    let mut complete = Vec::new();
-    while let Some((position, fused_choices)) = pending.pop() {
-        if position == order.len() {
-            let mut regions = Vec::with_capacity(order.len());
+    let alternatives: Vec<Vec<&KernelDescriptor>> = (0..order.len())
+        .map(|position| {
+            if fuse {
+                fused_alternatives(context, &instances, position)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+
+    let mut emitted = 0usize;
+    let mut fused_choices = Vec::<(usize, &KernelDescriptor)>::new();
+    let mut stack = alloc::vec![Frame {
+        position: 0,
+        next: 0,
+        fused_active: false,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        if frame.fused_active {
+            fused_choices.pop();
+            frame.fused_active = false;
+        }
+        if frame.position == order.len() {
+            stack.pop();
+            emitted += 1;
+            if emitted > max_candidates {
+                return Err(CompileError::SearchLimitExceeded);
+            }
+            let fused_away = fused_choices
+                .iter()
+                .map(|(_, kernel)| kernel.implements.len() - 1)
+                .sum::<usize>();
+            *budget.spent = budget
+                .spent
+                .checked_add(order.len() - fused_away)
+                .ok_or(CompileError::SearchLimitExceeded)?;
+            if *budget.spent > budget.max_regions {
+                return Err(CompileError::SearchLimitExceeded);
+            }
+            let mut regions = Vec::with_capacity(order.len() - fused_away);
             let mut cursor = 0usize;
             let mut choice = 0usize;
             while cursor < order.len() {
@@ -60,66 +121,81 @@ pub(super) fn build_semantic_region_candidates(
                     cursor += 1;
                 }
             }
-            complete.push(regions);
-            if complete.len() > max_candidates {
-                return Err(CompileError::SearchLimitExceeded);
-            }
+            visit(regions)?;
             continue;
         }
-
-        let mut alternatives = Vec::new();
-        if fuse {
-            for kernel in registry.kernels.values().filter(|kernel| {
-                kernel.target == target
-                    && kernel.implements.len() >= 2
-                    && position + kernel.implements.len() <= order.len()
-            }) {
-                let ids = &order[position..position + kernel.implements.len()];
-                if kernel
-                    .implements
-                    .iter()
-                    .zip(ids)
-                    .all(|(implemented, node)| {
-                        implemented.type_name == instances[node].descriptor
-                            && implemented.version == instances[node].descriptor_version
-                    })
-                    && ids
-                        .iter()
-                        .all(|node| kernel.determinism <= descriptors[node].determinism)
-                    && fused_layouts_compatible(
-                        descriptors[&ids[0]],
-                        descriptors[ids.last().expect("non-empty")],
-                        kernel,
-                    )
-                    && linear_fusion_is_safe(graph, ids, descriptors)
-                {
-                    alternatives.push(kernel);
-                }
-            }
-        }
-        alternatives.sort_by_key(|kernel| {
-            (
-                core::cmp::Reverse(kernel.implements.len()),
-                kernel.resources.peak_bytes,
-                kernel.resources.scratch_bytes,
-                kernel.implementation_id,
-                kernel.id,
-            )
+        let position = frame.position;
+        let option = frame.next;
+        let Some(next_position) = (match option {
+            0 => Some(position + 1),
+            _ => alternatives[position].get(option - 1).map(|kernel| {
+                fused_choices.push((position, *kernel));
+                frame.fused_active = true;
+                position + kernel.implements.len()
+            }),
+        }) else {
+            stack.pop();
+            continue;
+        };
+        frame.next += 1;
+        stack.push(Frame {
+            position: next_position,
+            next: 0,
+            fused_active: false,
         });
-        for kernel in alternatives.into_iter().rev() {
-            let mut next = fused_choices.clone();
-            next.push((position, kernel));
-            pending.push((position + kernel.implements.len(), next));
-            if pending.len().saturating_add(complete.len()) > max_candidates {
-                return Err(CompileError::SearchLimitExceeded);
-            }
-        }
-        pending.push((position + 1, fused_choices));
-        if pending.len().saturating_add(complete.len()) > max_candidates {
-            return Err(CompileError::SearchLimitExceeded);
-        }
     }
-    Ok(complete)
+    Ok(())
+}
+
+/// The registered fused kernels that may start a region at `position`, in the
+/// order the search tries them.
+fn fused_alternatives<'a>(
+    context: &PhysicalLowering<'a>,
+    instances: &BTreeMap<NodeId, &crate::model::NodeInstance>,
+    position: usize,
+) -> Vec<&'a KernelDescriptor> {
+    let order = context.order;
+    let descriptors = context.descriptors;
+    let mut alternatives: Vec<_> = context
+        .registry
+        .kernels
+        .values()
+        .filter(|kernel| {
+            kernel.target == context.target
+                && kernel.implements.len() >= 2
+                && position + kernel.implements.len() <= order.len()
+        })
+        .filter(|kernel| {
+            let ids = &order[position..position + kernel.implements.len()];
+            kernel
+                .implements
+                .iter()
+                .zip(ids)
+                .all(|(implemented, node)| {
+                    implemented.type_name == instances[node].descriptor
+                        && implemented.version == instances[node].descriptor_version
+                })
+                && ids
+                    .iter()
+                    .all(|node| kernel.determinism <= descriptors[node].determinism)
+                && fused_layouts_compatible(
+                    descriptors[&ids[0]],
+                    descriptors[ids.last().expect("non-empty")],
+                    kernel,
+                )
+                && linear_fusion_is_safe(context.graph, ids, descriptors)
+        })
+        .collect();
+    alternatives.sort_by_key(|kernel| {
+        (
+            core::cmp::Reverse(kernel.implements.len()),
+            kernel.resources.peak_bytes,
+            kernel.resources.scratch_bytes,
+            kernel.implementation_id,
+            kernel.id,
+        )
+    });
+    alternatives
 }
 
 fn semantic_region(
@@ -244,12 +320,90 @@ mod tests {
     use alloc::string::ToString;
     use alloc::vec;
 
-    use crate::compile::Compiler;
     use crate::compile::test_support::{NoTransactions, SemanticKernels, fixture};
+    use crate::compile::{CompileError, CompileLimits, Compiler, KernelRegistry};
     use crate::model::{
-        BufferId, Determinism, ExecutionRealm, ImplementationId, KernelDescriptor, KernelId,
-        Layout, NodeId, NodeTypeRef, OutputBinding, PortDescriptor, ResourceEnvelope, Target,
+        BufferId, Determinism, Edge, ExecutionRealm, Graph, ImplementationId, KernelDescriptor,
+        KernelId, Layout, NodeId, NodeInstance, NodeTypeRef, OutputBinding, PortDescriptor,
+        PortRef, ResourceEnvelope, Target,
     };
+
+    /// `count` independent source -> process pairs. Each pair is fused or not,
+    /// so there are `2^count` partitions; a partition with `k` fused pairs has
+    /// `2 * count - k` regions, `3 * count * 2^(count - 1)` in all.
+    fn independent_pairs(count: u32) -> (KernelRegistry, Graph) {
+        let (registry, mut graph) = fixture(false);
+        graph.nodes = (0..count)
+            .flat_map(|pair| {
+                [("source", 2 * pair), ("process", 2 * pair + 1)].map(|(name, id)| NodeInstance {
+                    id: NodeId(id),
+                    descriptor: name.to_string(),
+                    descriptor_version: 1,
+                    config: BTreeMap::new(),
+                })
+            })
+            .collect();
+        graph.edges = (0..count)
+            .map(|pair| Edge {
+                from: PortRef {
+                    node: NodeId(2 * pair),
+                    port: "out".to_string(),
+                },
+                to: PortRef {
+                    node: NodeId(2 * pair + 1),
+                    port: "in".to_string(),
+                },
+            })
+            .collect();
+        (registry, graph)
+    }
+
+    #[test]
+    fn region_budget_is_spent_across_the_whole_search() {
+        let (mut registry, graph) = independent_pairs(3);
+        let compile = |registry: &KernelRegistry, max_region_states| {
+            Compiler::new(registry, ExecutionRealm::HostStream)
+                .with_limits(CompileLimits {
+                    max_region_states,
+                    ..CompileLimits::default()
+                })
+                .compile(&graph)
+        };
+        // 8 partitions, 36 regions between them.
+        assert_eq!(
+            compile(&registry, 35),
+            Err(CompileError::SearchLimitExceeded)
+        );
+        let plan = compile(&registry, 36).unwrap();
+        assert_eq!(plan.nodes.len(), 3);
+
+        // A second process kernel makes 2^3 kernel assignments, each searching
+        // the same 8 partitions. The budget does not reset between them.
+        let mut second_process = registry.kernels[&KernelId(3)].clone();
+        second_process.id = KernelId(300);
+        second_process.implementation_id = ImplementationId([30; 32]);
+        registry.register_kernel(second_process).unwrap();
+        assert_eq!(
+            compile(&registry, 8 * 36 - 1),
+            Err(CompileError::SearchLimitExceeded)
+        );
+        assert!(compile(&registry, 8 * 36).is_ok());
+    }
+
+    #[test]
+    fn candidate_limit_still_counts_partitions() {
+        let (registry, graph) = independent_pairs(3);
+        let compile = |max_search_states| {
+            Compiler::new(&registry, ExecutionRealm::HostStream)
+                .with_limits(CompileLimits {
+                    max_search_states,
+                    ..CompileLimits::default()
+                })
+                .compile(&graph)
+        };
+        assert_eq!(compile(7), Err(CompileError::SearchLimitExceeded));
+        assert!(compile(8).is_ok());
+    }
 
     #[test]
     fn fusion_preserves_semantic_identity() {

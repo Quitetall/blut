@@ -14,7 +14,7 @@ use super::compiler::LoweredCandidate;
 use super::contracts::conversion_port_contract;
 use super::conversion::{ConversionBudget, ConversionRequest, conversion_path};
 use super::error::CompileError;
-use super::fusion::build_semantic_region_candidates;
+use super::fusion::{RegionBudget, for_each_semantic_region_candidate};
 use super::registry::KernelRegistry;
 use crate::model::{
     BufferPlan, CompiledNode, Edge, Graph, KernelDescriptor, Layout, NodeDescriptor, NodeId,
@@ -32,11 +32,26 @@ pub(super) struct PhysicalLowering<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct PhysicalSearchLimits {
+    /// Fusion-partition candidates for this one kernel assignment.
     pub(super) region_candidates: usize,
-    pub(super) conversion_states: usize,
+    /// Compile-wide budget for [`SearchSpent::regions`].
+    pub(super) max_region_states: usize,
+    /// Compile-wide budget for [`SearchSpent::conversion_states`].
+    pub(super) max_conversion_states: usize,
     pub(super) max_peak_bytes: u64,
     pub(super) max_steps: usize,
     pub(super) max_buffers: usize,
+}
+
+/// What the physical search has spent so far in one `compile` call. It is
+/// created once per compile and passed down by `&mut`, so a budget cannot be
+/// renewed by spreading the work over more kernel assignments or candidates.
+#[derive(Default)]
+pub(super) struct SearchSpent {
+    /// Semantic regions built for candidate partitions.
+    pub(super) regions: usize,
+    /// Layout-conversion search states.
+    pub(super) conversion_states: usize,
 }
 
 #[derive(Clone)]
@@ -55,42 +70,67 @@ struct PortGroup<'a> {
     routes: Vec<Route<'a>>,
 }
 
+/// Lower one kernel assignment: try every fusion partition and keep the best
+/// feasible one. Candidates are built and lowered one at a time, so memory
+/// holds the candidate under test and the best so far, never the whole
+/// candidate set. Exhausting a compile-wide budget fails the whole search
+/// (`SearchLimitExceeded`) rather than returning the best of a partial one.
 pub(super) fn lower_physical_plan(
     context: PhysicalLowering<'_>,
     fuse: bool,
     limits: PhysicalSearchLimits,
+    spent: &mut SearchSpent,
 ) -> Result<(Vec<CompiledNode>, Vec<BufferPlan>, u64), CompileError> {
-    let region_candidates =
-        build_semantic_region_candidates(&context, fuse, limits.region_candidates)?;
     let mut best: Option<LoweredCandidate> = None;
     let mut first_error = None;
     let mut saw_resource_limit = false;
     let mut saw_compile_limit = false;
-    for semantic_regions in region_candidates {
-        match lower_semantic_regions(&context, semantic_regions, limits.conversion_states) {
-            Ok((nodes, buffers, _))
-                if nodes.len() > limits.max_steps || buffers.len() > limits.max_buffers =>
-            {
-                saw_compile_limit = true;
-            }
-            Ok((_, _, peak)) if peak > limits.max_peak_bytes => {
-                saw_resource_limit = true;
-            }
-            Ok((nodes, buffers, peak)) => {
-                let kernels = nodes.iter().map(|node| node.kernel).collect::<Vec<_>>();
-                let score = (peak, nodes.len(), kernels);
-                if best
-                    .as_ref()
-                    .is_none_or(|current| score < (current.0, current.1, current.2.clone()))
+    let SearchSpent {
+        regions,
+        conversion_states,
+    } = spent;
+    let mut conversion_budget = ConversionBudget {
+        searched: conversion_states,
+        max_states: limits.max_conversion_states,
+    };
+    for_each_semantic_region_candidate(
+        &context,
+        fuse,
+        limits.region_candidates,
+        RegionBudget {
+            spent: regions,
+            max_regions: limits.max_region_states,
+        },
+        |semantic_regions| {
+            match lower_semantic_regions(&context, semantic_regions, &mut conversion_budget) {
+                Ok((nodes, buffers, _))
+                    if nodes.len() > limits.max_steps || buffers.len() > limits.max_buffers =>
                 {
-                    best = Some((score.0, score.1, score.2, nodes, buffers));
+                    saw_compile_limit = true;
+                }
+                Ok((_, _, peak)) if peak > limits.max_peak_bytes => {
+                    saw_resource_limit = true;
+                }
+                Ok((nodes, buffers, peak)) => {
+                    let kernels = nodes.iter().map(|node| node.kernel).collect::<Vec<_>>();
+                    let score = (peak, nodes.len(), kernels);
+                    if best
+                        .as_ref()
+                        .is_none_or(|current| score < (current.0, current.1, current.2.clone()))
+                    {
+                        best = Some((score.0, score.1, score.2, nodes, buffers));
+                    }
+                }
+                Err(CompileError::SearchLimitExceeded) => {
+                    return Err(CompileError::SearchLimitExceeded);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
                 }
             }
-            Err(error) => {
-                first_error.get_or_insert(error);
-            }
-        }
-    }
+            Ok(())
+        },
+    )?;
     best.map(|(peak, _, _, nodes, buffers)| (nodes, buffers, peak))
         .ok_or_else(|| {
             if saw_resource_limit {
@@ -106,7 +146,7 @@ pub(super) fn lower_physical_plan(
 fn lower_semantic_regions(
     context: &PhysicalLowering<'_>,
     semantic_regions: Vec<CompiledNode>,
-    max_conversion_states: usize,
+    conversion_budget: &mut ConversionBudget<'_>,
 ) -> Result<(Vec<CompiledNode>, Vec<BufferPlan>, u64), CompileError> {
     let graph = context.graph;
     let descriptors = context.descriptors;
@@ -124,7 +164,6 @@ fn lower_semantic_regions(
         }
     }
     let mut groups = Vec::new();
-    let mut conversion_states = 0usize;
     for (source, mut edges) in grouped {
         edges.sort_by_key(|edge| edge.to.clone());
         let producer_descriptor = descriptors[&source.node];
@@ -192,10 +231,7 @@ fn lower_semantic_regions(
                                 targets: &targets,
                                 target_max_bytes: input.max_bytes,
                             },
-                            &mut ConversionBudget {
-                                searched: &mut conversion_states,
-                                max_states: max_conversion_states,
-                            },
+                            conversion_budget,
                         )?
                     };
                 let Some(path) = path else {

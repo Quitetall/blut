@@ -21,6 +21,14 @@ pub struct PlanLimits {
     pub max_subgraph_depth: usize,
 }
 
+/// The identity a decoded plan must match before it may execute.
+///
+/// `expected_plan_id` is the only thing that ties a decoded plan to the
+/// contract of the graph it was compiled from (its required proofs and
+/// policy), which the plan does not carry. Checks the compiler makes against
+/// that contract, such as an invocation-bound input port's requirements, are
+/// therefore not repeated on decode: supply a `PlanId` only from a compiler
+/// that made them (see `KernelRegistry::decode_authorized_plan`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlanAuthorization {
     pub expected_realm: ExecutionRealm,

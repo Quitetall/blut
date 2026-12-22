@@ -6,11 +6,13 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
-use super::contracts::{descriptor_layouts_compatible, port_contract_satisfies};
+use super::contracts::{
+    descriptor_layouts_compatible, invocation_contract_satisfies, port_contract_satisfies,
+};
 use super::error::CompileError;
 use super::feedback::{align_feedback_layouts, feedback_physical_compatible, lower_feedback};
 use super::identity::{hash_graph, hash_plan};
-use super::lower::{PhysicalLowering, PhysicalSearchLimits, lower_physical_plan};
+use super::lower::{PhysicalLowering, PhysicalSearchLimits, SearchSpent, lower_physical_plan};
 use super::passes::{propagate_contracts, topological_order};
 use super::registry::KernelRegistry;
 use super::subgraph::{validate_subgraph_lowering, validate_subgraph_path};
@@ -28,10 +30,20 @@ pub struct Compiler<'a> {
     limits: CompileLimits,
 }
 
+/// Bounds on one compilation. Every search budget here is spent across the
+/// whole `compile` call, never reset per kernel assignment or per candidate, so
+/// a graph cannot multiply its way past one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompileLimits {
+    /// Kernel assignments times fusion-partition candidates per assignment.
     pub max_search_states: usize,
+    /// Layout-conversion search states, summed over every route of every
+    /// candidate lowering.
     pub max_conversion_states: usize,
+    /// Semantic regions built, summed over every candidate lowering. Each
+    /// candidate costs one region per physical step it would have, so this
+    /// bounds the search's work by graph size as well as by candidate count.
+    pub max_region_states: usize,
     pub max_semantic_nodes: usize,
     pub max_steps: usize,
     pub max_buffers: usize,
@@ -49,19 +61,24 @@ pub(super) type LoweredCandidate = (
     Vec<BufferPlan>,
 );
 
+impl CompileLimits {
+    const DEFAULT: Self = Self {
+        max_search_states: 65_536,
+        max_conversion_states: 1 << 20,
+        max_region_states: 1 << 20,
+        max_semantic_nodes: 65_536,
+        max_steps: 65_536,
+        max_buffers: 262_144,
+        max_subgraph_depth: 16,
+        max_subgraph_entries: 65_536,
+        max_feedback_edges: 65_536,
+        max_persistent_state_bytes: 64 * 1024 * 1024,
+    };
+}
+
 impl Default for CompileLimits {
     fn default() -> Self {
-        Self {
-            max_search_states: 65_536,
-            max_conversion_states: 65_536,
-            max_semantic_nodes: 65_536,
-            max_steps: 65_536,
-            max_buffers: 262_144,
-            max_subgraph_depth: 16,
-            max_subgraph_entries: 65_536,
-            max_feedback_edges: 65_536,
-            max_persistent_state_bytes: 64 * 1024 * 1024,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -72,17 +89,7 @@ impl<'a> Compiler<'a> {
             realm,
             max_peak_bytes: u64::MAX,
             fuse: true,
-            limits: CompileLimits {
-                max_search_states: 65_536,
-                max_conversion_states: 65_536,
-                max_semantic_nodes: 65_536,
-                max_steps: 65_536,
-                max_buffers: 262_144,
-                max_subgraph_depth: 16,
-                max_subgraph_entries: 65_536,
-                max_feedback_edges: 65_536,
-                max_persistent_state_bytes: 64 * 1024 * 1024,
-            },
+            limits: CompileLimits::DEFAULT,
         }
     }
 
@@ -331,9 +338,19 @@ impl<'a> Compiler<'a> {
             let descriptor = descriptors.get(&invocation.node).ok_or_else(|| {
                 CompileError::UnknownPort(invocation.node, invocation.port.clone())
             })?;
-            find_port(&descriptor.inputs, invocation.node, &invocation.port)?;
+            let input = find_port(&descriptor.inputs, invocation.node, &invocation.port)?;
             if bound.contains(invocation) {
                 return Err(CompileError::DuplicateInput(
+                    invocation.node,
+                    invocation.port.clone(),
+                ));
+            }
+            // A value bound at invocation comes from outside the graph and
+            // carries only what the graph's contract says. The port's proof,
+            // policy and fidelity requirements are judged against that, by the
+            // same predicate an edge's producer is judged by.
+            if !invocation_contract_satisfies(graph, input) {
+                return Err(CompileError::InvocationContractMismatch(
                     invocation.node,
                     invocation.port.clone(),
                 ));
@@ -432,6 +449,9 @@ impl<'a> Compiler<'a> {
         let mut saw_layout_failure = false;
         let mut saw_feedback_failure = false;
         let mut saw_resource_failure = false;
+        // One budget for the whole search: every assignment's lowering spends
+        // from it, so the limits bound the compile, not each call.
+        let mut spent = SearchSpent::default();
         for ordinal in 0..assignment_count {
             let mut remainder = ordinal;
             let mut selected = alloc::vec![0usize; order.len()];
@@ -456,11 +476,13 @@ impl<'a> Compiler<'a> {
                 self.fuse,
                 PhysicalSearchLimits {
                     region_candidates: region_limit,
-                    conversion_states: self.limits.max_conversion_states,
+                    max_region_states: self.limits.max_region_states,
+                    max_conversion_states: self.limits.max_conversion_states,
                     max_peak_bytes: self.max_peak_bytes,
                     max_steps: self.limits.max_steps,
                     max_buffers: self.limits.max_buffers,
                 },
+                &mut spent,
             ) {
                 Ok((mut nodes, buffers, peak))
                     if peak <= self.max_peak_bytes
@@ -632,6 +654,96 @@ mod tests {
             .execute(&plan, [4; 32], values)
             .unwrap();
         assert_eq!(result.terminal_values[&NodeId(2)], vec![27]);
+    }
+
+    /// A source whose `seed` input is bound at invocation.
+    fn invocation_seeded(
+        configure: impl FnOnce(&mut PortDescriptor),
+    ) -> (crate::compile::KernelRegistry, crate::Graph) {
+        let (mut registry, mut graph) = fixture(false);
+        let mut seed = PortDescriptor::opaque("seed", "sample.block", 64);
+        configure(&mut seed);
+        registry
+            .descriptors
+            .get_mut(&("source".to_string(), 1))
+            .unwrap()
+            .inputs = vec![seed];
+        graph.invocation_inputs = vec![PortRef {
+            node: NodeId(0),
+            port: "seed".to_string(),
+        }];
+        (registry, graph)
+    }
+
+    #[test]
+    fn invocation_port_proof_requirement_is_checked_against_the_graph_contract() {
+        let (registry, mut graph) =
+            invocation_seeded(|seed| seed.proof.requires = vec!["signed".to_string()]);
+        for realm in [ExecutionRealm::HostStream, ExecutionRealm::BlutDurable] {
+            assert_eq!(
+                Compiler::new(&registry, realm).compile(&graph),
+                Err(CompileError::InvocationContractMismatch(
+                    NodeId(0),
+                    "seed".to_string()
+                ))
+            );
+        }
+        graph.required_proofs = vec!["signed".to_string()];
+        let plan = Compiler::new(&registry, ExecutionRealm::HostStream)
+            .compile(&graph)
+            .unwrap();
+        assert_eq!(plan.invocation_ports.len(), 1);
+    }
+
+    #[test]
+    fn invocation_port_policy_requirement_is_checked_against_the_graph_contract() {
+        let (registry, mut graph) =
+            invocation_seeded(|seed| seed.policy.requires = vec!["phi-cleared".to_string()]);
+        for realm in [ExecutionRealm::HostStream, ExecutionRealm::BlutDurable] {
+            assert_eq!(
+                Compiler::new(&registry, realm).compile(&graph),
+                Err(CompileError::InvocationContractMismatch(
+                    NodeId(0),
+                    "seed".to_string()
+                ))
+            );
+        }
+        graph.policy = vec!["phi-cleared".to_string()];
+        assert!(
+            Compiler::new(&registry, ExecutionRealm::HostStream)
+                .compile(&graph)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn edge_bound_port_with_the_same_requirement_is_refused_the_same_way() {
+        for require in [
+            (|port: &mut PortDescriptor| port.proof.requires = vec!["signed".to_string()])
+                as fn(&mut PortDescriptor),
+            |port: &mut PortDescriptor| port.policy.requires = vec!["phi-cleared".to_string()],
+        ] {
+            let (mut registry, mut graph) = fixture(false);
+            require(
+                &mut registry
+                    .descriptors
+                    .get_mut(&("process".to_string(), 1))
+                    .unwrap()
+                    .inputs[0],
+            );
+            // The graph contract does not stand in for a producer on an edge.
+            graph.required_proofs = vec!["signed".to_string()];
+            graph.policy = vec!["phi-cleared".to_string()];
+            assert_eq!(
+                Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
+                Err(CompileError::PortContractMismatch(
+                    NodeId(0),
+                    "out".to_string(),
+                    NodeId(1),
+                    "in".to_string()
+                ))
+            );
+        }
     }
 
     #[test]
