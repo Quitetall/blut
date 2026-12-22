@@ -806,10 +806,12 @@ pub(crate) fn p2p_key_check(path: Option<&Path>) -> Check {
 /// `p2p.rotation`: no node known here is claimed by a new key this machine
 /// refused for want of a valid rotation statement (PARTICIPATION.md P11).
 /// Each refused key is listed with how to accept it by hand: when it is
-/// offered, its whole fingerprint to confirm on the machine itself and the
-/// command; when it is informational, no command that names it. Every peer
-/// string is escaped (`p2p::peer_text`). Reads only: the registry and the
-/// refused keys recorded beside it.
+/// offered, the instruction to read its fingerprint on that machine itself
+/// (`blut p2p keys show`) and the command, with the fingerprint left to fill
+/// in (`rotation::FINGERPRINT_PLACEHOLDER`) and never printed; when it is
+/// informational, no command that names it. Every peer string is escaped
+/// (`p2p::peer_text`). Reads only: the registry and the refused keys
+/// recorded beside it.
 #[cfg(feature = "p2p")]
 pub(crate) fn p2p_rotation_check(registry: Option<&Path>) -> Check {
     const ID: &str = "p2p.rotation";
