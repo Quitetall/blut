@@ -31,6 +31,15 @@ pub enum DurablePlanError {
     Compile(blut_graph_core::CompileError),
     #[error("durable resolver rejected physical step {step:?}: {message}")]
     Resolve { step: StepId, message: String },
+    #[error(
+        "step {step:?} projects to {determinism:?}, but its BLUT stage declares \
+         DETERMINISTIC = {deterministic}"
+    )]
+    Determinism {
+        step: StepId,
+        determinism: blut_types::semantics::Determinism,
+        deterministic: bool,
+    },
     #[error("step {step:?} projects to {semantic:?}, but its BLUT stage declares {declared:?}")]
     Semantics {
         step: StepId,
@@ -231,6 +240,19 @@ pub fn adapt_durable_plan(
         rechecked_policy.dedup();
         if rechecked_policy != expected_policy {
             return Err(DurablePlanError::Policy { step: step.id });
+        }
+        // The executor keys a node's downstream on `DETERMINISTIC`, not on its
+        // semantics: a nondeterministic node passes on a fingerprint that holds
+        // no seed. A stage whose `DETERMINISTIC` disagrees with the projection
+        // (a seeded stage declared `DETERMINISTIC = false`) would let one
+        // seed's downstream entries serve another seed. Only debug builds
+        // assert the two agree, so check before reading the semantics.
+        if resolved.stage.deterministic() != projected.determinism.is_reproducible() {
+            return Err(DurablePlanError::Determinism {
+                step: step.id,
+                determinism: projected.determinism,
+                deterministic: resolved.stage.deterministic(),
+            });
         }
         // The stage must declare exactly what the step projects to: the
         // optimizer, durable resume and the cache act on the stage's own
@@ -831,6 +853,86 @@ mod tests {
             ),
             Err(DurablePlanError::Semantics { .. })
         ));
+    }
+
+    /// Declares `Seeded` but `DETERMINISTIC = false`, against the
+    /// [`Stage::SEMANTICS`] contract.
+    struct SeededButNondeterministic;
+
+    #[async_trait::async_trait]
+    impl Stage for SeededButNondeterministic {
+        const NAME: &'static str = "semantic_seeded_nondeterministic";
+        const SCHEMA: u32 = 1;
+        const RESOURCES: &'static [Resource] = &[];
+        const MEMORY_GIB: u32 = 1;
+        const DETERMINISTIC: bool = false;
+        const SEMANTICS: Option<StageSemantics> = Some(StageSemantics::new(
+            blut_types::semantics::Determinism::Seeded,
+            blut_types::semantics::Effect::Pure,
+            blut_types::semantics::Partiality::Atomic,
+        ));
+        type Input = ();
+        type Output = ();
+        type Args = ();
+
+        async fn run(
+            &self,
+            _ctx: &StageContext,
+            _input: Self::Input,
+            _args: &Self::Args,
+        ) -> Result<Self::Output, StageError> {
+            Ok(())
+        }
+    }
+
+    struct SeededButNondeterministicResolver;
+
+    impl DurableStepResolver for SeededButNondeterministicResolver {
+        fn resolve(
+            &self,
+            step: &blut_graph_core::CompiledNode,
+        ) -> Result<ResolvedDurableStep, String> {
+            Ok(ResolvedDurableStep {
+                stage: Arc::new(SeededButNondeterministic),
+                args: serde_json::json!(null),
+                contract: DurableStepContract {
+                    implementation_id: step.implementation_id,
+                    effect: step.effect,
+                    state: step.state.clone(),
+                    rechecked_policy: vec![],
+                },
+            })
+        }
+    }
+
+    #[test]
+    fn a_seeded_step_bound_to_a_nondeterministic_stage_is_refused() {
+        // Its semantics match the projection, but the executor would key its
+        // downstream on a fingerprint with no seed in it, so one seed's
+        // downstream entries would serve another seed. Refused in every
+        // build, before the semantics are read (a debug build would panic
+        // there).
+        let seeded = Contract {
+            determinism: Determinism::Seeded,
+            ..PURE
+        };
+        match adapt_durable_plan(
+            "semantic",
+            serde_json::json!({}),
+            plan_with(ExecutionRealm::BlutDurable, false, seeded),
+            &SeededButNondeterministicResolver,
+        ) {
+            Err(DurablePlanError::Determinism {
+                determinism,
+                deterministic,
+                ..
+            }) => {
+                assert_eq!(determinism, blut_types::semantics::Determinism::Seeded);
+                assert!(!deterministic);
+            }
+            Err(other) => panic!("expected a determinism mismatch, got {other}"),
+            Ok(_) => panic!("expected a determinism mismatch, got a plan"),
+        }
     }
 
     #[test]

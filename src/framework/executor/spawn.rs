@@ -354,6 +354,7 @@ pub(super) fn inject_spawn(
     delta: crate::framework::control::SpawnDelta,
     resolved_training_io: Option<HashMap<NodeId, ResolvedTrainingIoNode>>,
     inherited_partition: Option<blut_types::partition::PartitionKey>,
+    inherited_seed: Option<u64>,
     env: &NodeEnv,
     memory_budget_gib: u32,
     orig_n: usize,
@@ -378,6 +379,12 @@ pub(super) fn inject_spawn(
     // TPE, and map shards cannot reuse another cell's cache entries.
     if let Some(partition) = inherited_partition {
         subplan = subplan.with_partition(partition);
+    }
+    // ... and to the run's seed, as a map template is: a seeded node the
+    // policy left unbound runs with it and is keyed on it, so two seeds never
+    // share a spawned trial's entry. A node the policy bound keeps its seed.
+    if let Some(seed) = inherited_seed {
+        subplan = subplan.with_inherited_seed(seed);
     }
     // Reject a runtime sub-plan whose largest declared stage exceeds the
     // whole-job RAM reservation. Silently clamping that stage to the smaller

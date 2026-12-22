@@ -1418,6 +1418,7 @@ pub(super) async fn run_node_with_admission(
             task.stage.schema(),
             task.input_hash,
             &task.canon_args,
+            task.seed,
         )
     };
     Ok(NodeOutcome {

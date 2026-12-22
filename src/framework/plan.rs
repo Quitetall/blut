@@ -671,6 +671,7 @@ impl<B: TrainingBackend> Plan<(), B> {
             fused_subchains: Vec::new(),
             speculation_candidates: Vec::new(),
             condition_gates: Vec::new(),
+            seed: None,
         }
     }
 }
