@@ -23,7 +23,6 @@ use blut_types::cookbook::{CodeFile, CodeOrigin, CodeSnapshot};
 use sha2::{Digest, Sha256};
 
 /// Which files of a project are copied.
-#[allow(dead_code)] // read by SA-script, SA-score, CF-catalog
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CodeRules {
     /// Files to add although git ignores them.
@@ -54,7 +53,6 @@ const COMPILED: [&str; 3] = [".so", ".pyd", ".dylib"];
 /// run.
 ///
 /// Declared data is never copied: the caller lists its paths in `exclude`.
-#[allow(dead_code)] // read by SA-script, SA-score, CF-catalog
 pub(crate) fn take(root: &Path, rules: &CodeRules) -> anyhow::Result<CodeSnapshot> {
     let root = root
         .canonicalize()
@@ -73,7 +71,6 @@ pub(crate) fn take(root: &Path, rules: &CodeRules) -> anyhow::Result<CodeSnapsho
 }
 
 /// The snapshot `id` and the directory of its files.
-#[allow(dead_code)] // read by SA-script, EX-champion-ops
 pub(crate) fn open(id: &str) -> anyhow::Result<(CodeSnapshot, PathBuf)> {
     let dir = store_root_path()?.join(hex_of(id)?);
     let manifest = dir.join("manifest.json");
@@ -99,7 +96,6 @@ pub(crate) fn open(id: &str) -> anyhow::Result<(CodeSnapshot, PathBuf)> {
 
 /// Write the files of snapshot `id` into `dest`, checking each against its
 /// digest. `dest` must be missing or empty.
-#[allow(dead_code)] // read by SA-node
 pub(crate) fn materialize(id: &str, dest: &Path) -> anyhow::Result<()> {
     let (snapshot, tree) = open(id)?;
     if dest.exists()
@@ -145,7 +141,6 @@ pub(crate) fn materialize(id: &str, dest: &Path) -> anyhow::Result<()> {
 
 /// How a file differs between two snapshots.
 #[non_exhaustive]
-#[allow(dead_code)] // read by EX-arms, SA-preflight
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileChange {
     /// Only the second has it.
@@ -163,7 +158,6 @@ pub(crate) enum FileChange {
 }
 
 /// What differs between the snapshots `from` and `to`, by path.
-#[allow(dead_code)] // read by EX-arms, SA-preflight
 pub(crate) fn diff(from: &str, to: &str) -> anyhow::Result<Vec<(String, FileChange)>> {
     let (a, a_tree) = open(from)?;
     let (b, b_tree) = open(to)?;
@@ -693,14 +687,6 @@ fn git_origin(root: &Path) -> CodeOrigin {
         .with_commit(commit)
         .with_branch(branch)
         .with_dirty(dirty)
-}
-
-/// Where the project's `origin` remote points, without credentials. For
-/// display only: CodeOrigin has no field for it, and it is never part of an id.
-#[allow(dead_code)] // read by SA-script, SA-preflight
-pub(crate) fn remote(root: &Path) -> Option<String> {
-    git_text(root, &["config", "--get", "remote.origin.url"])
-        .map(|url| crate::broker::history::strip_credentials(&url))
 }
 
 /// Run `cmd` with stdin closed, collect its output, and stop it after

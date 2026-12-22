@@ -3,19 +3,18 @@
 //! Datasets registry — `datasets` table alongside LAMU's
 //! `conversations.db`.
 //!
-//! Lamu-train owns this table's schema. Lamu-mcp owns
-//! `conversations` + `turns` and is unaware of `datasets`. Sharing
-//! the file is convenient (one SQLite file in
-//! `~/.local/share/lamu/`); each crate runs its own
-//! `CREATE TABLE IF NOT EXISTS` at open so neither has to depend
-//! on the other.
+//! BLUT owns this table's schema. LAMU owns `conversations` +
+//! `turns` and is unaware of `datasets`. When the registry is LAMU's
+//! `conversations.db` (see [`registry_path`]) the two share one
+//! SQLite file; each program runs its own `CREATE TABLE IF NOT EXISTS` at open so
+//! neither has to depend on the other.
 //!
-//! Concurrency: SQLite's WAL journal mode (set by lamu-mcp at DB
-//! creation) tolerates concurrent readers + a single writer.
-//! Lamu-train writes during `data add` / auto-register from
-//! `--from-conversations`; lamu-mcp writes during chat sessions.
-//! They rarely overlap in time, and on overlap SQLite's lockfile
-//! serializes the writes — no corruption, just a brief block.
+//! Concurrency: SQLite's WAL journal mode (set at open, here and by
+//! LAMU) tolerates concurrent readers + a single writer. BLUT writes
+//! during `data add` / auto-register from `--from-conversations`;
+//! LAMU writes during chat sessions. They rarely overlap in time,
+//! and on overlap SQLite's lockfile serializes the writes — no
+//! corruption, just a brief block.
 //!
 //! Why sha256 dedup is a warning (not a refusal): the user might
 //! legitimately register the same JSONL under multiple names
@@ -161,8 +160,8 @@ pub fn open_at(path: &Path) -> Result<Connection> {
     // immediately, so two writers fail instead of taking turns.
     conn.busy_timeout(std::time::Duration::from_secs(10))
         .map_err(|e| TrainError::other(format!("busy_timeout: {e}")))?;
-    // WAL — same mode lamu-mcp::memory sets. Idempotent. Retry
-    // on SQLITE_BUSY: a concurrent startup with lamu-mcp can
+    // WAL — the same mode LAMU sets. Idempotent. Retry
+    // on SQLITE_BUSY: a concurrent startup of LAMU can
     // briefly hold the writer lock during its own pragma calls.
     apply_pragma_with_retry(&conn, "PRAGMA journal_mode=WAL");
     apply_pragma_with_retry(&conn, "PRAGMA synchronous=NORMAL");

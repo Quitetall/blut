@@ -242,7 +242,6 @@ pub(crate) fn superseded(dir: &Path, t: &Waiting) -> Option<Superseded> {
 /// without repeats: same key, same `ref_name`, a smaller generation, a
 /// configured class, a ref no `protect` glob matches, and not nested under
 /// a lease (a nested launch goes with its parent). None when `mode = "off"`.
-#[allow(dead_code)] // read by S4-gha-live and S3-sim
 pub(crate) fn victims(
     entries: &[QueueEntry],
     tag: &SupersedeTag,

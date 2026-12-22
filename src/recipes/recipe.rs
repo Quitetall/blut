@@ -9,9 +9,8 @@
 //! by name regardless of which backend it targets — erasure happens at
 //! the `Plan<(), B>::into_compiled() → CompiledPlan` boundary.
 //!
-//! blut-core ships ZERO concrete recipes: the static catalog + lookup
-//! helpers moved to the cookbook crates (`cookbook-lamu` at C2b,
-//! `cookbook-lamquant` at C2a). Recipes are composed at runtime via
+//! blut-core ships ZERO concrete recipes: they live in cookbook
+//! crates. Recipes are composed at runtime via
 //! [`crate::framework::Catalog`] (find / by_category / all over the
 //! union of registered cookbooks).
 
@@ -1321,7 +1320,7 @@ mod tests {
             preset: String,
             #[serde(default)]
             epochs: Option<u32>, // null default → omitted (noise)
-            lma_root: String, // required, no default → placeholder
+            data_root: String, // required, no default → placeholder
         }
         static D: RecipeDef = RecipeDef {
             name: "t",
@@ -1336,7 +1335,7 @@ mod tests {
         };
         let t = args_template(&D);
         assert_eq!(t["preset"], serde_json::json!("production"));
-        assert_eq!(t["lma_root"], serde_json::json!("<TODO>"));
+        assert_eq!(t["data_root"], serde_json::json!("<TODO>"));
         assert!(
             t.get("epochs").is_none(),
             "null defaults are omitted as noise"

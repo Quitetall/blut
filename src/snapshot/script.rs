@@ -31,7 +31,6 @@ const OUTPUT_ARGS: [&str; 6] = [
 ];
 
 /// What a script's text says about it.
-#[allow(dead_code)] // read by SA-script, SA-preflight
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ScriptFacts {
     /// Its command-line arguments.
@@ -66,7 +65,6 @@ pub(crate) struct ScriptFacts {
 /// folder (`--out` and its usual spellings, in `out_default`) and those whose
 /// default names an existing path, which are in `path_args`. Relative paths
 /// are taken from the script's folder. `flags` lists every option as written.
-#[allow(dead_code)] // read by SA-script, SA-preflight
 pub(crate) fn read(python: &Path, file: &Path) -> anyhow::Result<ScriptFacts> {
     let file = file
         .canonicalize()
@@ -129,7 +127,6 @@ pub(crate) fn read(python: &Path, file: &Path) -> anyhow::Result<ScriptFacts> {
 /// Absolute and relative imports are followed at any depth of a file, with
 /// the `__init__.py` of their parent packages and compiled modules. Imports
 /// under the `__main__` guard are not, and neither is `importlib`.
-#[allow(dead_code)] // read by SA-score
 pub(crate) fn import_closure(
     python: &Path,
     root: &Path,

@@ -5,8 +5,7 @@
 //! after its band and fair share. `fifo` is here: higher priority first. Each
 //! other policy lives in its own file, owned by the package that writes it,
 //! with `pub(super) const IMPLEMENTED: bool`; until it is true the policy is
-//! refused at config load (`Policy::from_config`) and its key is
-//! [`ObjectiveKey::NEUTRAL`].
+//! refused at config load (`Policy::from_config`).
 
 use blut_types::sched::{PRIORITY_MAX, QueuePolicyName};
 
@@ -22,11 +21,6 @@ mod wspt;
 pub(crate) struct ObjectiveKey(pub(crate) u128);
 
 impl ObjectiveKey {
-    /// The key of a policy that does not order tickets (yet): equal for
-    /// every ticket, so arrival decides.
-    #[allow(dead_code)] // no objective is a stub since S3-hybrid
-    pub(crate) const NEUTRAL: ObjectiveKey = ObjectiveKey(0);
-
     /// `fifo`'s key: higher priority first (`Reverse(priority)`). Every
     /// ticket at priority 0 gets the same key, which keeps the 0.3 order.
     pub(crate) fn fifo(priority: i8) -> Self {
