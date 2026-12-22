@@ -675,7 +675,6 @@ pub fn spawn_status_writer_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn stage_event_serialize_round_trip() {
@@ -1056,12 +1055,6 @@ mod tests {
             body.contains("\"kind\":\"step_gap\""),
             "shutdown drain must record broadcast lag instead of silently truncating steps"
         );
-    }
-
-    // PathBuf retained for older call sites that build paths in tests.
-    #[allow(dead_code)]
-    fn _path_marker() -> PathBuf {
-        PathBuf::new()
     }
 }
 

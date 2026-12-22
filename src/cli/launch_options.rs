@@ -97,7 +97,6 @@ pub struct SchedLaunchFlags {
 
 /// A control policy to launch with. `ControlPolicy` promises neither `Debug`
 /// nor `Clone`, and [`LaunchOptions`] has both.
-#[allow(dead_code)] // read by EX-launch
 #[derive(Clone)]
 pub(crate) struct ControlSlot(pub(crate) Arc<dyn ControlPolicy>);
 
@@ -124,16 +123,12 @@ pub(crate) struct LaunchOptions {
     remote: Option<Arc<crate::framework::remote_exec::RemoteExecutor>>,
     /// The id the job gets, so it can be recorded before the job exists. `None`
     /// makes a new one.
-    #[allow(dead_code)] // read by EX-launch
     pub(crate) preset_job_id: Option<String>,
     /// Watches the run and may stop a branch of it.
-    #[allow(dead_code)] // read by EX-launch
     pub(crate) control: Option<ControlSlot>,
     /// How long the whole plan may take, waiting included.
-    #[allow(dead_code)] // read by EX-launch
     pub(crate) deadline: Option<Duration>,
     /// Which experiment, trial and attempt the run is.
-    #[allow(dead_code)] // read by EX-launch, EX-runrec
     pub(crate) run_facts: Option<RunFacts>,
     /// What every node's ticket carries besides class and needs (0.4).
     pub(crate) ticket_meta: TicketMeta,
@@ -281,7 +276,6 @@ impl LaunchOptions {
 
     /// Carry `meta` on every node's ticket (EX trials: project and priority
     /// from the experiment).
-    #[allow(dead_code)] // read by EX-launch
     pub(crate) fn with_ticket_meta(mut self, meta: TicketMeta) -> Self {
         self.ticket_meta = meta;
         self
@@ -289,7 +283,6 @@ impl LaunchOptions {
 
     /// Never run nested under a parent lease: keep this launch's class, slice
     /// and needs even when one is found (EX trials).
-    #[allow(dead_code)] // read by EX-launch
     pub(crate) fn top_level(mut self) -> Self {
         self.top_level = true;
         self
@@ -319,28 +312,24 @@ impl LaunchOptions {
     }
 
     /// Give the job this id.
-    #[allow(dead_code)] // read by EX-driver
     pub(crate) fn with_preset_job_id(mut self, job_id: impl Into<String>) -> Self {
         self.preset_job_id = Some(job_id.into());
         self
     }
 
     /// Let `policy` watch the run and stop a branch of it.
-    #[allow(dead_code)] // read by EX-driver
     pub(crate) fn with_control(mut self, policy: Arc<dyn ControlPolicy>) -> Self {
         self.control = Some(ControlSlot(policy));
         self
     }
 
     /// Bound the whole plan, waiting included.
-    #[allow(dead_code)] // read by EX-driver
     pub(crate) fn with_deadline(mut self, deadline: Duration) -> Self {
         self.deadline = Some(deadline);
         self
     }
 
     /// Say which experiment, trial and attempt the run is.
-    #[allow(dead_code)] // read by EX-driver, EX-runrec
     pub(crate) fn with_run_facts(mut self, facts: RunFacts) -> Self {
         self.run_facts = Some(facts);
         self

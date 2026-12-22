@@ -9,7 +9,6 @@
 
 /// Whether the variable `name` holds a credential, or is BLUT's own. The case
 /// does not matter.
-#[allow(dead_code)] // read by S4-env, CF-manifest
 pub(crate) fn is_secret_env_name(name: &str) -> bool {
     const ENDINGS: &[&str] = &["_TOKEN", "_KEY", "_SECRET", "_PAT", "_DSN"];
     // BLUT_ covers the engine's variables, BLUT_GHA_* (the CI bridge's

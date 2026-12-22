@@ -6,7 +6,7 @@
 //! executor (lands commit 6) keeps one semaphore per `Resource` and
 //! makes a stage acquire all its declared resources before
 //! `Stage::run` is awaited. This is intra-binary scheduling — the
-//! cross-process `lamu_core::scheduler_lock` is a separate concern
+//! cross-process [`crate::scheduler_lock`] is a separate concern
 //! that `Resource::Gpu` stages additionally acquire.
 //!
 //! Why an enum and not a string: enums make wrong values a compile
@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Resource {
-    /// Stage holds the GPU. Acquires `lamu_core::scheduler_lock`
+    /// Stage holds the GPU. Acquires [`crate::scheduler_lock`]
     /// (cross-process arbitration) AND the executor's `Gpu`
     /// semaphore (intra-process serialization). On a single-card
     /// box the semaphore permit count is 1; multi-GPU is a future

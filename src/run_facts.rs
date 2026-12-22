@@ -37,7 +37,6 @@ pub(crate) const ENV_TRIAL_DIR: &str = "BLUT_TRIAL_DIR";
 /// set by `plan resume`, which continues the same job. `trial_attempt` is set by
 /// the trial driver, whose every attempt is a new job; it goes into the trial
 /// marker and not into the run's id.
-#[allow(dead_code)] // read by EX-runrec, EX-launch, EX-driver
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct RunFacts {
     /// Why it was launched.
@@ -86,7 +85,6 @@ pub(crate) fn run_uid_for(job_id: &str, resume_attempt: u32) -> String {
     }
 }
 
-#[allow(dead_code)] // read by EX-launch, EX-runrec
 impl RunFacts {
     /// The variables every process of job `job_id` gets. What is not known is
     /// left unset.

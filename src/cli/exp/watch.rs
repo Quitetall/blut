@@ -62,7 +62,6 @@ pub(crate) async fn run(_reg: &Catalog, args: WatchArgs) -> Result<()> {
 
 /// Watch `arms` of `exp`, or all of them when it is empty, until each has a
 /// verdict. It only reads, so stopping it stops no trial.
-#[allow(dead_code)] // read by EX-submit
 pub(crate) async fn follow(_reg: &Catalog, exp: &str, arms: &[String]) -> Result<()> {
     follow_with(exp, arms, &ViewOptions::new(), Duration::from_secs(2)).await
 }

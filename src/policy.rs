@@ -36,8 +36,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TrainError};
 
-/// Maximum sane window. Mirrors `lamu-mcp::train_tool::MAX_SINCE`.
-/// 10 years is well past the history any user will have.
+/// Maximum sane window. 10 years is well past the history any user
+/// will have.
 const MAX_SINCE_SECS: u64 = 10 * 365 * 24 * 60 * 60;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -144,7 +144,7 @@ fn default_since_window() -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
     /// Conditions met; trigger a training spawn. Carries the
-    /// resolved values the caller should pass to `lamu-train`.
+    /// resolved values the caller should pass to the trainer.
     Run {
         base: String,
         method: String,

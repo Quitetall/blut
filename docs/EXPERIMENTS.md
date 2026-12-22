@@ -2646,8 +2646,7 @@ change is retried once, then refused, naming the file. The id is
 `CodeSnapshot::content_id` of the files; modes are 0644 or 0755. The store holds
 `<hex>/manifest.json` and a read-only `<hex>/tree/`; equal content reuses the
 folder. `CodeSnapshot.origin` holds the commit, branch and dirty flag, for
-display. `code::remote(root)` gives the `origin` remote without credentials,
-for display; CodeOrigin has no field for it.
+display.
 
 `open(id)` checks the manifest against the id. `materialize(id, dest)` writes
 into an empty folder with `std::fs::copy` (which shares blocks where the

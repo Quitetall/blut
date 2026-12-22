@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Brian Lam
 //! Cross-process advisory lock for the GPU.
 //!
-//! Why this exists: lamu-cli, lamu-mcp, lamu-api, and lamu-train are
-//! separate binaries that all want to allocate VRAM on the same
-//! card. The in-process `VramScheduler` arbitrates within one
-//! binary; this lockfile arbitrates across binaries.
+//! Why this exists: separate programs on one host (blut runs, and any
+//! other program that honours the same lock file, such as a LAMU
+//! install) all want to allocate VRAM on the same card. The in-process
+//! `VramScheduler` arbitrates within one binary; this lockfile
+//! arbitrates across binaries.
 //!
 //! Design:
 //!
@@ -15,8 +16,8 @@
 //!   - Created with `OpenOptions::create_new(true)` (`O_EXCL` on
 //!     POSIX). Race-free.
 //!   - Body is a JSON `LockInfo` with holder name, kind, pid,
-//!     timestamp. Future tooling can render `lamu-train jobs` from
-//!     this without grep.
+//!     timestamp. Tooling can render the current holder from this
+//!     without grep.
 //!   - Stale lock detection: before erroring, read the lock and
 //!     check whether the recorded pid is still alive. If not,
 //!     remove and retry once. Crash recovery without manual cleanup.
@@ -49,7 +50,7 @@ const LOCK_FILENAME: &str = "scheduler.lock";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LockKind {
-    /// `lamu-train` has the card for a training run.
+    /// A training run has the card.
     Training,
     /// A long-running inference operation that doesn't tolerate
     /// preemption (rare; reserved for future eviction-sensitive

@@ -42,7 +42,6 @@ const LOCK: &str = "uv.lock";
 const SMOKE_ARGS: [(&str, i64); 3] = [("steps", 50), ("max_steps", 50), ("epochs", 1)];
 
 /// A declaration read from a program.
-#[allow(dead_code)] // read by EX-spec, EX-arms
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Scaffold {
     /// How to run it.
@@ -63,7 +62,6 @@ pub(crate) struct Scaffold {
 /// `script` is relative to `root`. `python` is the interpreter as an
 /// experiment declares it; without one, the project's `.venv` is used when it
 /// has one, else `python3` on PATH.
-#[allow(dead_code)] // read by EX-spec, EX-arms
 pub(crate) fn from_script(
     root: &Path,
     python: Option<&str>,
@@ -185,7 +183,6 @@ pub(crate) fn from_script(
 }
 
 /// Make a declaration of the command `argv`, taken as `run` unchanged.
-#[allow(dead_code)] // read by EX-spec, EX-arms
 pub(crate) fn from_command(root: &Path, argv: &[String]) -> anyhow::Result<Scaffold> {
     let Some(program) = argv.first() else {
         bail!("no command after `--`: write the program and its arguments, such as `-- ./train`");
@@ -224,7 +221,6 @@ pub(crate) fn from_command(root: &Path, argv: &[String]) -> anyhow::Result<Scaff
 /// The data files the scoring function `score` (`file.py:function`) names:
 /// the path literals and path defaults in its file that exist in the project,
 /// relative to the project.
-#[allow(dead_code)] // read by EX-spec
 pub(crate) fn suite_data(
     root: &Path,
     python: Option<&str>,

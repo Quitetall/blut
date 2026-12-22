@@ -35,7 +35,6 @@ const LOCK_FILES: [&str; 5] = [
 
 /// List the packages the interpreter `python` sees. An editable package outside
 /// `root` is an error unless `allow_editable` names it.
-#[allow(dead_code)] // read by SA-script, SA-score
 pub(crate) fn probe(
     python: &Path,
     root: &Path,
@@ -92,7 +91,6 @@ pub(crate) fn probe(
 
 /// The folders of `root` that Python must import from, relative to it, so that
 /// a copy wins over an editable install of the live project.
-#[allow(dead_code)] // read by SA-script, SA-score
 pub(crate) fn import_roots(env: &EnvSnapshot, root: &Path) -> Vec<String> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut out = vec![".".to_string()];
@@ -121,7 +119,6 @@ pub(crate) fn import_roots(env: &EnvSnapshot, root: &Path) -> Vec<String> {
 }
 
 /// An interpreter that had the environment `id` and still exists.
-#[allow(dead_code)] // read by SA-node, EX-champion-ops
 pub(crate) fn interpreter(id: &str) -> anyhow::Result<PathBuf> {
     let record = load(id)?;
     record
@@ -139,7 +136,6 @@ pub(crate) fn interpreter(id: &str) -> anyhow::Result<PathBuf> {
 }
 
 /// How an environment differs from its snapshot.
-#[allow(dead_code)] // read by SA-node, SA-preflight
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct EnvCheck {
     /// Packages that changed or are gone, such as `torch 2.9.0 -> 2.10.0`. A
@@ -150,7 +146,6 @@ pub(crate) struct EnvCheck {
 }
 
 /// Compare the environment `id` with what is installed now.
-#[allow(dead_code)] // read by SA-node, SA-preflight
 pub(crate) fn verify(id: &str) -> anyhow::Result<EnvCheck> {
     let old = load(id)?;
     let python = interpreter(id)?;
@@ -206,7 +201,6 @@ pub(crate) fn verify(id: &str) -> anyhow::Result<EnvCheck> {
 /// Where `env` differs from the lock file `lock`. Information, never an error
 /// of the environment. Only `uv.lock` is read; other lock files are only
 /// hashed. A package missing from either side is not a difference.
-#[allow(dead_code)] // read by SA-preflight
 pub(crate) fn lock_differences(env: &EnvSnapshot, lock: &Path) -> anyhow::Result<Vec<String>> {
     if lock.file_name().and_then(|n| n.to_str()) != Some("uv.lock") {
         return Ok(Vec::new());
