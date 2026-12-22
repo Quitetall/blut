@@ -34,6 +34,20 @@ depend on this crate.
   catalog now also hides a dataset whose metadata is not valid JSON or whose
   tenant tag does not parse, and an SLA breach of a run whose tenant does not
   parse is `Restricted`.
+- **Security: the lineage export judges every run that produced an
+  artifact, not only the one its row is attributed to.** Content addressing
+  lets a restricted and an unrestricted run produce the same bytes. The export
+  judged the run of the one row a lookup by hash picks, then walked the input
+  edges every producing run recorded, so a restricted run's inputs (a clinical
+  recording no registry entry marks, say) were exported whenever the
+  unrestricted run's row was the one picked, or the restricted run left only
+  an edge. It now withholds the bytes when any run that produced them (the job
+  of any artifact row holding them or of any edge into them) is restricted,
+  has a tenant that does not parse or is missing from the index, and walks
+  only the edges of the runs it judged. `blut lineage trace` refuses such bytes
+  the same way, and every lookup on these walks lowercases the hash. This
+  covers `blut lineage graph`, `card` and `trace`, the card hash
+  `blut model show` prints, `blut exp card`, and the blut-web lineage routes.
 - **A launch on the host queue waits for free RAM instead of failing.**
   `blut run`, `plan run` and trials on a host with `broker.toml` refused a job
   with exit 1 ("effective RAM ceiling 0.000 GiB ... below the executor's 1 GiB

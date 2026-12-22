@@ -53,7 +53,8 @@ fn edge(job: &str, to_idx: i64, input: &str, output: &str) -> EdgeRow {
 }
 
 /// Fixture:  src ─► mid ─► leaf  (research tenant)
-///                    clin ─────►┘  (clinical tenant, feeds leaf)
+///                    clin ─────►┘  (a clinical run's artifact, an input of
+///                                   the research run's leaf stage)
 fn fixture() -> (LineageDb, tempfile::TempDir, String) {
     let td = tempfile::tempdir().unwrap();
     let db = LineageDb::open_at(td.path().join("lineage.db")).unwrap();
@@ -76,7 +77,10 @@ fn fixture() -> (LineageDb, tempfile::TempDir, String) {
 
     db.record_edge(&edge("job_r", 1, &src, &mid)).unwrap();
     db.record_edge(&edge("job_r", 2, &mid, &leaf)).unwrap();
-    db.record_edge(&edge("job_c", 2, &clin, &leaf)).unwrap(); // clinical input!
+    // Clinical input! The research run recorded the edge: an edge the
+    // clinical run recorded would make it a producer of the leaf, and the
+    // export would withhold the leaf itself.
+    db.record_edge(&edge("job_r", 2, &clin, &leaf)).unwrap();
 
     (db, td, leaf)
 }

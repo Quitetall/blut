@@ -13,12 +13,36 @@ pub enum Visibility<'a> {
     /// The export boundary (ADR 0061), failing closed. An artifact is
     /// withheld, with every edge touching it and everything upstream of it,
     /// when a run that produced it is restricted, has a tenant that does not
-    /// parse, or is missing from the index. Bytes no indexed run produced (a
-    /// raw data source) are judged by the dataset registry: the function is
-    /// given their content hash and answers whether to withhold them, as
+    /// parse, or is missing from the index. Every run that produced the
+    /// bytes counts: the job of each artifact row holding them and each job
+    /// that recorded an edge into them, since content addressing lets a
+    /// restricted and an unrestricted run produce the same bytes. Bytes no
+    /// indexed run produced (a raw data source) are judged by the dataset
+    /// registry: the function is given their content hash and answers
+    /// whether to withhold them, as
     /// [`crate::dataset_registry::export_withholds`] does. An error from it
     /// refuses the export.
     Export(&'a dyn Fn(&str) -> Result<bool>),
+}
+
+/// What [`Visibility::Export`] does with one hash.
+enum ExportVerdict {
+    /// Leave it out, with every edge touching it and everything upstream.
+    Withhold,
+    /// Show it, walking only the input edges `producers` recorded: every run
+    /// that produced it, each judged exportable. Empty for bytes no indexed
+    /// run produced.
+    Show { producers: Vec<String> },
+}
+
+/// Why the export boundary withholds bytes an indexed run produced.
+enum Withheld {
+    /// This job produced them and has no run in the index.
+    NoRun(String),
+    /// This job's run has a tenant that does not parse.
+    BadTenant(String),
+    /// A restricted run produced them.
+    Restricted,
 }
 
 impl LineageDb {
@@ -31,41 +55,55 @@ impl LineageDb {
     /// (corpus→train→gate); a full multi-branch `trace_all` is a future add.
     ///
     /// Refused, not filtered, wherever [`Visibility::Export`] withholds a
-    /// produced artifact: its run is restricted, its tenant does not parse,
-    /// or it has no run. Bytes no indexed artifact holds end the walk and are
-    /// never a step, so a raw data source, restricted or not, never appears.
+    /// produced artifact: a run that produced it is restricted, has a tenant
+    /// that does not parse, or is missing from the index. Bytes no indexed
+    /// artifact holds end the walk and are never a step, so a raw data
+    /// source, restricted or not, never appears. Each hop follows an edge one
+    /// of those runs recorded.
     pub fn trace(&self, content_hash: &str) -> Result<Vec<TraceStep>> {
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
         let mut current = content_hash.to_lowercase();
         while seen.insert(current.clone()) {
-            // The (most recent) artifact carrying this content hash.
+            // The artifact row this content hash is attributed to.
             let Some(artifact) = self.artifact_by_hash(&current)? else {
                 break;
             };
+            let producers = self.producers_of(&current)?;
+            match self.first_withheld(&producers)? {
+                None => {}
+                Some(Withheld::NoRun(job)) => {
+                    return Err(TrainError::other(format!(
+                        "lineage trace refused: artifact {current} has no run custody metadata \
+                         (job {job})"
+                    )));
+                }
+                Some(Withheld::BadTenant(job)) => {
+                    return Err(TrainError::other(format!(
+                        "lineage trace refused: run {job} has invalid tenant metadata"
+                    )));
+                }
+                Some(Withheld::Restricted) => {
+                    return Err(TrainError::other(
+                        "lineage trace refused: Restricted provenance requires an exact tenant-scoped view",
+                    ));
+                }
+            }
             let run = self.get_run(&artifact.job_id)?.ok_or_else(|| {
                 TrainError::other(format!(
-                    "lineage trace refused: artifact {} has no run custody metadata",
-                    artifact.content_hash
+                    "lineage trace refused: artifact {current} has no run custody metadata"
                 ))
             })?;
-            let tenant = crate::tenant::Tenant::parse(&run.tenant).ok_or_else(|| {
-                TrainError::other(format!(
-                    "lineage trace refused: run {} has invalid tenant metadata",
-                    run.job_id
-                ))
-            })?;
-            if tenant.is_restricted() {
-                return Err(TrainError::other(
-                    "lineage trace refused: Restricted provenance requires an exact tenant-scoped view",
-                ));
-            }
             chain.push(TraceStep {
                 artifact,
                 run: Some(run),
             });
-            // The input hash of the edge that produced `current`.
-            match self.input_hash_for_output(&current)? {
+            // The input of an edge one of the runs just judged recorded.
+            match self
+                .inputs_for_output_by_jobs(&current, &producers)?
+                .into_iter()
+                .next()
+            {
                 Some(input) => current = input,
                 None => break,
             }
@@ -76,9 +114,7 @@ impl LineageDb {
     /// The stage that produced the artifact at `content_hash` (ADR 0100 catalog
     /// lineage neighborhood — "produced_by"). `None` if the hash isn't indexed.
     pub fn producing_stage(&self, content_hash: &str) -> Result<Option<String>> {
-        Ok(self
-            .artifact_by_hash(&content_hash.to_lowercase())?
-            .map(|a| a.stage_name))
+        Ok(self.artifact_by_hash(content_hash)?.map(|a| a.stage_name))
     }
 
     /// The DOWNSTREAM consumer artifact hashes of `content_hash` — the outputs of
@@ -106,6 +142,9 @@ impl LineageDb {
     /// no producing job is indexed. A cache-hit job also writes a sidecar for
     /// the artifact, and picking the newest row regardless attributed models
     /// to runs that never trained them: `lineage card` showed no metrics.
+    ///
+    /// One row speaks for a display, never for custody: other runs may have
+    /// produced the same bytes ([`producers_of`](Self::producers_of)).
     fn artifact_by_hash(&self, content_hash: &str) -> Result<Option<ArtifactRow>> {
         self.conn
             .query_row(
@@ -113,31 +152,20 @@ impl LineageDb {
                         sidecar_path, produced_unix
                  FROM artifacts WHERE content_hash = ?1
                  ORDER BY reused ASC, produced_unix DESC LIMIT 1",
-                params![content_hash],
+                params![content_hash.to_lowercase()],
                 row_to_artifact,
             )
             .optional()
             .map_err(|e| TrainError::other(format!("artifact_by_hash: {e}")))
     }
 
-    fn input_hash_for_output(&self, output_hash: &str) -> Result<Option<String>> {
-        self.conn
-            .query_row(
-                "SELECT input_hash FROM lineage_edges WHERE output_hash = ?1 LIMIT 1",
-                params![output_hash],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|e| TrainError::other(format!("input_hash_for_output: {e}")))
-    }
-
-    /// ALL input hashes feeding an output (a fan-in/merge stage has several) —
-    /// the multi-branch generalisation of `input_hash_for_output` the
-    /// provenance graph walks. Distinct, lowercased.
+    /// ALL input hashes feeding an output (a fan-in/merge stage has several),
+    /// whichever run recorded the edge: what the provenance graph walks
+    /// without the export boundary. Distinct, lowercased.
     pub fn inputs_for_output(&self, output_hash: &str) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT DISTINCT input_hash FROM lineage_edges WHERE output_hash = ?1")
+            .prepare("SELECT DISTINCT lower(input_hash) FROM lineage_edges WHERE output_hash = ?1")
             .map_err(|e| TrainError::other(format!("inputs_for_output prepare: {e}")))?;
         let rows = stmt
             .query_map(params![output_hash.to_lowercase()], |row| {
@@ -172,21 +200,31 @@ impl LineageDb {
             if !seen.insert(cur.clone()) {
                 continue;
             }
+            let inputs = match visibility {
+                Visibility::All => self.inputs_for_output(&cur)?,
+                Visibility::Export(registry_withholds) => {
+                    match self.export_verdict(&cur, registry_withholds)? {
+                        // Drop this node entirely — do NOT enqueue its inputs,
+                        // so its whole subtree stays out of the export.
+                        ExportVerdict::Withhold => continue,
+                        // Only the edges of the runs just judged. Every run
+                        // that recorded an edge into `cur` was judged, so this
+                        // filters nothing today; it keeps a later change to
+                        // the node rule from walking a run nobody judged.
+                        ExportVerdict::Show { producers } => {
+                            self.inputs_for_output_by_jobs(&cur, &producers)?
+                        }
+                    }
+                }
+            };
             let artifact = self.artifact_by_hash(&cur)?;
-            if let Visibility::Export(registry_withholds) = visibility
-                && self.export_withholds(&cur, artifact.as_ref(), registry_withholds)?
-            {
-                // Drop this node entirely — do NOT enqueue its inputs, so
-                // its whole subtree stays out of the export.
-                continue;
-            }
             nodes.push(crate::lineage_report::GraphNode {
                 content_hash: cur.clone(),
                 stage_name: artifact.as_ref().map(|a| a.stage_name.clone()),
                 kind: artifact.as_ref().map(|a| a.kind.clone()),
                 job_id: artifact.as_ref().map(|a| a.job_id.clone()),
             });
-            for input in self.inputs_for_output(&cur)? {
+            for input in inputs {
                 edges.push((input.clone(), cur.clone()));
                 if !seen.contains(&input) {
                     queue.push_back(input);
@@ -208,48 +246,89 @@ impl LineageDb {
         })
     }
 
-    /// Whether [`Visibility::Export`] withholds `hash`, whose attributed
-    /// artifact row is `artifact`. The runs that produced it decide: the
-    /// artifact's run, or, with no artifact row, every run that recorded an
-    /// edge into it. Each must be indexed and in a tenant that parses and is
-    /// not restricted, as [`trace`](Self::trace) requires. Bytes no indexed run
-    /// produced go to `registry_withholds`.
-    fn export_withholds(
+    /// The verdict of [`Visibility::Export`] on `hash`. Every run that
+    /// produced it decides ([`producers_of`](Self::producers_of)): each must
+    /// be indexed and in a tenant that parses and is not restricted, as
+    /// [`trace`](Self::trace) requires. Bytes no indexed run produced go to
+    /// `registry_withholds`.
+    fn export_verdict(
         &self,
         hash: &str,
-        artifact: Option<&ArtifactRow>,
         registry_withholds: &dyn Fn(&str) -> Result<bool>,
-    ) -> Result<bool> {
-        let producers = match artifact {
-            Some(a) => vec![a.job_id.clone()],
-            None => self.jobs_with_edges_into(hash)?,
+    ) -> Result<ExportVerdict> {
+        let producers = self.producers_of(hash)?;
+        let withhold = if producers.is_empty() {
+            registry_withholds(&hash.to_lowercase())?
+        } else {
+            self.first_withheld(&producers)?.is_some()
         };
-        if producers.is_empty() {
-            return registry_withholds(hash);
-        }
-        for job in &producers {
+        Ok(if withhold {
+            ExportVerdict::Withhold
+        } else {
+            ExportVerdict::Show { producers }
+        })
+    }
+
+    /// Every run that produced `hash`: the job of each artifact row holding
+    /// it, cache hits included, and each job that recorded an edge into it.
+    /// Content addressing lets runs in different tenants produce the same
+    /// bytes, so no single row speaks for the others. Distinct, sorted.
+    fn producers_of(&self, hash: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT job_id FROM artifacts WHERE content_hash = ?1
+                 UNION
+                 SELECT job_id FROM lineage_edges WHERE output_hash = ?1
+                 ORDER BY 1",
+            )
+            .map_err(|e| TrainError::other(format!("producers_of prepare: {e}")))?;
+        let rows = stmt
+            .query_map(params![hash.to_lowercase()], |row| row.get::<_, String>(0))
+            .map_err(|e| TrainError::other(format!("producers_of query: {e}")))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| TrainError::other(format!("producers_of collect: {e}")))
+    }
+
+    /// The first of `jobs` whose output the export boundary withholds, and
+    /// why; `None` when every one is indexed, in a tenant that parses and is
+    /// not restricted.
+    fn first_withheld(&self, jobs: &[String]) -> Result<Option<Withheld>> {
+        for job in jobs {
             let Some(run) = self.get_run(job)? else {
-                return Ok(true);
+                return Ok(Some(Withheld::NoRun(job.clone())));
             };
             match crate::tenant::Tenant::parse(&run.tenant) {
                 Some(tenant) if !tenant.is_restricted() => {}
-                _ => return Ok(true),
+                Some(_) => return Ok(Some(Withheld::Restricted)),
+                None => return Ok(Some(Withheld::BadTenant(job.clone()))),
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
-    /// The jobs that recorded an edge whose output is `output_hash`. Distinct.
-    fn jobs_with_edges_into(&self, output_hash: &str) -> Result<Vec<String>> {
+    /// The input hashes of the edges into `output_hash` that one of `jobs`
+    /// recorded, in the order the index returns them. Distinct, lowercased.
+    fn inputs_for_output_by_jobs(&self, output_hash: &str, jobs: &[String]) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT DISTINCT job_id FROM lineage_edges WHERE output_hash = ?1")
-            .map_err(|e| TrainError::other(format!("jobs_with_edges_into prepare: {e}")))?;
+            .prepare("SELECT job_id, lower(input_hash) FROM lineage_edges WHERE output_hash = ?1")
+            .map_err(|e| TrainError::other(format!("inputs_for_output_by_jobs prepare: {e}")))?;
         let rows = stmt
-            .query_map(params![output_hash], |row| row.get::<_, String>(0))
-            .map_err(|e| TrainError::other(format!("jobs_with_edges_into query: {e}")))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| TrainError::other(format!("jobs_with_edges_into collect: {e}")))
+            .query_map(params![output_hash.to_lowercase()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| TrainError::other(format!("inputs_for_output_by_jobs query: {e}")))?;
+        let mut seen = HashSet::new();
+        let mut inputs = Vec::new();
+        for row in rows {
+            let (job, input) =
+                row.map_err(|e| TrainError::other(format!("inputs_for_output_by_jobs row: {e}")))?;
+            if jobs.contains(&job) && seen.insert(input.clone()) {
+                inputs.push(input);
+            }
+        }
+        Ok(inputs)
     }
 
     /// Collate a model artifact's card (ADR 0099): its transitive DATA sources,
