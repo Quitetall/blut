@@ -12,11 +12,17 @@
 //! Delegation runs the real `blut-web comfy run` binary against a fake
 //! ComfyUI: an axum server in this process that implements `/prompt`,
 //! `/history/{id}`, `/view`, `/queue`, `/interrupt` and `/object_info` with
-//! scripted outcomes. No real ComfyUI and no GPU are used.
+//! scripted outcomes. No real ComfyUI and no GPU are used. The limits on what
+//! one run fetches are tested through `client::run` in this process, where
+//! they can be lowered.
+//!
+//! What an import holds in memory while it converts is tested in
+//! `gui_comfy_memory.rs`, which counts allocations.
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,13 +36,16 @@ use axum::routing::{get, post};
 use blut::framework::plan_spec::{ConditionGateSpec, MapSpec, PlanSpec, SpecNode};
 use blut::framework::{RetryPolicy, StageTimeout};
 use blut_types::admission::{CachePolicy, NodeLaunch, ResourceNeeds};
-use blut_web::gui::comfy::cli::ComfyCommand;
-use blut_web::gui::comfy::client::{RESULT_FILE, RESULT_SCHEMA, RunResult};
+use blut_web::gui::comfy::cli::{ComfyCommand, is_unsafe};
+use blut_web::gui::comfy::client::{
+    self, Limits, MAX_OUTPUT_FILES, RESULT_FILE, RESULT_SCHEMA, RunError, RunRequest, RunResult,
+    ServerUrl,
+};
 use blut_web::gui::comfy::convert::{self, DEFAULT_SERVER, DEFAULT_TIMEOUT, ObjectInfo};
 use blut_web::gui::security::LaunchToken;
 use blut_web::gui::types::{
-    COMFY_STAGE, ComfyFormat, ComfyPromptArgs, Diagnostic, Exported, Imported, Severity,
-    canonical_text, is_canonical,
+    COMFY_STAGE, ComfyFormat, ComfyPromptArgs, Diagnostic, Exported, Imported, MAX_FILE_BYTES,
+    Severity, canonical_text, is_canonical,
 };
 use blut_web::gui::{GuiConfig, GuiState};
 use serde_json::{Value, json};
@@ -391,6 +400,182 @@ fn an_oversized_prompt_a_plan_and_other_json_are_refused() {
     );
 }
 
+/// The first few of `problems`, for a failure message.
+fn first(problems: &[Diagnostic]) -> &[Diagnostic] {
+    &problems[..problems.len().min(3)]
+}
+
+/// A prompt over the limit is refused for its size alone, before a message
+/// is made for any bad node or input in it: a file many times the limit
+/// holds many, and each message is larger than the bytes that caused it.
+/// Export measures its prompt the same way.
+#[test]
+fn a_prompt_over_the_limit_is_refused_before_its_nodes_are_checked() {
+    // 10,000 nodes, each with an id that is not a plain name and no
+    // `inputs`: two problems apiece, 270 KB in all.
+    let nodes: serde_json::Map<String, Value> = (0..10_000)
+        .map(|i| (format!("/{i}"), json!({"class_type": "x"})))
+        .collect();
+    let prompt = Value::Object(nodes);
+    let bytes = serde_json::to_vec(&prompt).unwrap();
+    assert!(bytes.len() > 2 * convert::MAX_PROMPT_BYTES);
+    let problems = convert::import("many.json", &bytes, None, None).unwrap_err();
+    assert_eq!(problems.len(), 1, "{:#?}", first(&problems));
+    assert!(
+        has(&problems, None, None, &format!("{} bytes", bytes.len())),
+        "{problems:#?}"
+    );
+    assert!(has(&problems, None, None, "Q7"), "{problems:#?}");
+
+    let spec: PlanSpec = serde_json::from_value(json!({
+        "name": "many", "nodes": [{"stage": COMFY_STAGE, "args": {"prompt": prompt}}]
+    }))
+    .unwrap();
+    let problems = convert::export(&spec).unwrap_err();
+    assert_eq!(problems.len(), 1, "{:#?}", first(&problems));
+    assert!(
+        has(&problems, Some(0), Some("args.prompt"), "Q7"),
+        "{problems:#?}"
+    );
+}
+
+// ── what an import costs in time ────────────────────────────────────
+
+/// Far above what each import below takes (well under a second, in a debug
+/// build), and far below what each took when one part of it was scanned
+/// once per input, per node or per name (about a minute each, debug).
+const QUICK: Duration = Duration::from_secs(10);
+
+/// `f()`, which must finish within [`QUICK`].
+fn quick<T>(what: &str, f: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let out = f();
+    let took = start.elapsed();
+    assert!(took < QUICK, "{what} took {took:?}");
+    out
+}
+
+/// Every input of a node takes a link into a loop of two reroutes, in a
+/// workflow of many nodes. Each link is followed once, not once per input
+/// to the length of the node list.
+#[test]
+fn many_inputs_through_a_loop_of_reroutes_take_time_in_proportion() {
+    const NODES: u64 = 16_000;
+    const INPUTS: usize = 16_000;
+    // Link 1 leaves reroute 1, link 2 leaves reroute 2, and each reroute
+    // takes the other's link.
+    let mut nodes = vec![
+        json!({"id": 1, "type": "Reroute", "inputs": [{"name": "", "type": "*", "link": 2}]}),
+        json!({"id": 2, "type": "Reroute", "inputs": [{"name": "", "type": "*", "link": 1}]}),
+    ];
+    nodes.extend((3..NODES).map(|id| json!({"id": id, "type": "Reroute"})));
+    let inputs: Vec<Value> = (0..INPUTS)
+        .map(|i| json!({"name": format!("a{i}"), "type": "*", "link": 1}))
+        .collect();
+    nodes.push(json!({"id": NODES, "type": "Sink", "inputs": inputs}));
+    let workflow = json!({
+        "nodes": nodes,
+        "links": [[1, 1, 0, 2, 0, "*"], [2, 2, 0, 1, 0, "*"]]
+    });
+    let bytes = serde_json::to_vec(&workflow).unwrap();
+    assert!(bytes.len() <= MAX_FILE_BYTES);
+    let problems = quick("the loop", || {
+        convert::import("loop.json", &bytes, None, None)
+    })
+    .unwrap_err();
+    assert_eq!(problems.len(), INPUTS, "{:#?}", first(&problems));
+    assert!(
+        has(
+            &problems,
+            Some(NODES),
+            Some("inputs.a7"),
+            "loop of reroutes"
+        ),
+        "{:#?}",
+        first(&problems)
+    );
+}
+
+/// Many nodes of a class with many widgets, each saving its values by name.
+/// The class's names are a set made once, not once per node.
+#[test]
+fn many_nodes_of_a_class_with_many_widgets_take_time_in_proportion() {
+    const WIDGETS: usize = 8_000;
+    const NODES: u64 = 20_000;
+    let required: serde_json::Map<String, Value> = (0..WIDGETS)
+        .map(|i| (format!("w{i}"), json!(["INT"])))
+        .collect();
+    let info = serde_json::to_vec(&json!({"X": {"input": {"required": required}}})).unwrap();
+    let info = quick("the /object_info", || ObjectInfo::parse(&info)).unwrap();
+    assert_eq!(info.widget_names("X").map(|w| w.len()), Some(WIDGETS));
+    let nodes: Vec<Value> = (1..=NODES)
+        .map(|id| json!({"id": id, "type": "X", "widgets_values": {}}))
+        .collect();
+    let bytes = serde_json::to_vec(&json!({"nodes": nodes, "links": []})).unwrap();
+    assert!(bytes.len() <= MAX_FILE_BYTES);
+    let problems = quick("the nodes", || {
+        convert::import("many.json", &bytes, Some(&info), None)
+    })
+    .unwrap_err();
+    // 20,000 nodes make a prompt over the limit, and that is all.
+    assert_eq!(problems.len(), 1, "{problems:#?}");
+    assert!(has(&problems, None, None, "Q7"), "{problems:#?}");
+
+    // Still named: a known name is kept, an unknown one dropped.
+    let one = json!({"nodes": [{"id": 1, "type": "X", "widgets_values": {"w7": 3, "zz": 1}}],
+                     "links": []});
+    let imported = convert::import(
+        "one.json",
+        &serde_json::to_vec(&one).unwrap(),
+        Some(&info),
+        None,
+    )
+    .unwrap();
+    assert_eq!(prompt_of(&imported)["1"]["inputs"], json!({"w7": 3}));
+    assert!(
+        has(
+            &imported.warnings,
+            Some(1),
+            Some("widgets_values.zz"),
+            "dropped"
+        ),
+        "{:#?}",
+        imported.warnings
+    );
+}
+
+/// A saved `/object_info` whose class has many inputs, and an `input_order`
+/// that names the last of them many times. Each name is looked up by hash,
+/// not by a scan of the inputs.
+#[test]
+fn an_object_info_class_with_many_inputs_takes_time_in_proportion() {
+    const INPUTS: usize = 40_000;
+    const NAMED: usize = 150_000;
+    let required: serde_json::Map<String, Value> = (0..INPUTS)
+        .map(|i| (format!("i{i}"), json!(["INT"])))
+        .collect();
+    // The last in the file: a scan reaches it after every other.
+    let last = required.keys().next_back().unwrap().clone();
+    let order = vec![last.clone(); NAMED];
+    let bytes = serde_json::to_vec(&json!({"X": {
+        "input": {"required": required},
+        "input_order": {"required": order}
+    }}))
+    .unwrap();
+    assert!(bytes.len() <= MAX_FILE_BYTES);
+    let info = quick("the /object_info", || ObjectInfo::parse(&bytes)).unwrap();
+    let names = info.widget_names("X").unwrap();
+    assert_eq!(names.len(), NAMED);
+    assert!(names.iter().all(|n| *n == last));
+
+    // Without `input_order`, the file's order: every input once.
+    let bytes = serde_json::to_vec(&json!({"X": {"input": {"required": required}}})).unwrap();
+    let info = quick("the /object_info", || ObjectInfo::parse(&bytes)).unwrap();
+    let names = info.widget_names("X").unwrap();
+    assert_eq!(names.len(), INPUTS);
+    assert!(names.iter().zip(required.keys()).all(|(a, b)| a == b));
+}
+
 // ── the routes ──────────────────────────────────────────────────────
 
 const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -631,6 +816,95 @@ fn comfy_import_and_export_print_what_the_routes_return() {
     assert_eq!(ran.code, Some(2), "{}", ran.stderr);
 }
 
+/// A problem names what the file holds: an input's name, an argument's, a
+/// field serde did not expect. None of it reaches the terminal raw, so a
+/// file cannot set the window title, clear the screen or recolour it.
+#[test]
+fn text_from_the_file_in_a_problem_is_escaped_on_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, value: &Value| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        path
+    };
+    // API format: an input named with escapes, linking to a missing node.
+    let api = write(
+        "api.json",
+        &json!({"1": {"class_type": "A", "inputs": {"a\u{1b}]0;pwned\u{7}\u{1b}[2J": ["2", 0]}}}),
+    );
+    // UI format: an input named with an escape, whose link is not an id.
+    let ui = write(
+        "ui.json",
+        &json!({"nodes": [{"id": 1, "type": "A",
+                           "inputs": [{"name": "b\u{1b}[31m", "link": "x"}]}],
+                "links": []}),
+    );
+    // A plan whose comfy.prompt node has an argument named with an escape.
+    let mut spec = serde_json::to_value(import(API, None).spec).unwrap();
+    spec["nodes"][0]["args"]["k\u{1b}[2J"] = json!(1);
+    let args = write("args.json", &spec);
+    // A plan with a field PlanSpec does not have: serde's message names it.
+    let mut spec = serde_json::to_value(import(API, None).spec).unwrap();
+    spec["x\u{1b}[2J"] = json!(1);
+    let unknown = write("unknown.json", &spec);
+
+    for (command, path, code, says) in [
+        ("import", &api, 1, "inputs.a\\u{1b}]0;pwned\\u{7}\\u{1b}[2J"),
+        ("import", &ui, 1, "inputs.b\\u{1b}[31m"),
+        ("export", &args, 1, "args.k\\u{1b}[2J"),
+        ("export", &unknown, 2, "`x\\u{1b}[2J`"),
+    ] {
+        let ran = blut_web(&[&os("comfy"), &os(command), path.as_os_str()]);
+        let what = format!("{command} {}", path.display());
+        assert_eq!(ran.code, Some(code), "{what}: {}", ran.stderr);
+        assert!(ran.stderr.contains(says), "{what}: {}", ran.stderr);
+        assert!(
+            !ran.stderr.chars().any(|c| c.is_control() && c != '\n'),
+            "{what}: {:?}",
+            ran.stderr
+        );
+    }
+}
+
+/// Whether `text` holds a character that must not reach a terminal as it
+/// is, other than a newline.
+fn unsafe_on_a_terminal(text: &str) -> bool {
+    text.chars().any(|c| c != '\n' && is_unsafe(c))
+}
+
+/// The JSON `comfy import` and `export` print holds the file's strings.
+/// serde_json leaves an 8-bit CSI (U+009B), a text-direction override and
+/// the zero-width characters in them as they are; on stdout each is a JSON
+/// escape, so the text parses to the same value and writes none of them.
+#[test]
+fn json_printed_on_stdout_escapes_what_the_file_put_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let odd = json!({"1": {
+        "class_type": "A\u{9b}2J\u{202e}B",
+        "inputs": {"t\u{200b}": "x\u{2028}y\u{7f}", "n": 1},
+        "_meta": {"title": "\u{61c}t\u{feff}"}
+    }});
+    let api = dir.path().join("odd.json");
+    std::fs::write(&api, serde_json::to_vec(&odd).unwrap()).unwrap();
+    let imported = convert::import("odd.json", &std::fs::read(&api).unwrap(), None, None).unwrap();
+    assert!(unsafe_on_a_terminal(&imported.text), "the case is real");
+
+    let ran = blut_web(&[&os("comfy"), &os("import"), api.as_os_str()]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert!(!unsafe_on_a_terminal(&ran.stdout), "{:?}", ran.stdout);
+    assert!(ran.stdout.contains("A\\u009b2J\\u202eB"), "{}", ran.stdout);
+    let printed: Value = serde_json::from_str(&ran.stdout).unwrap();
+    assert_eq!(printed, serde_json::to_value(&imported.spec).unwrap());
+
+    // Export prints the prompt of a plan that holds the same strings.
+    let plan = dir.path().join("plan.json");
+    std::fs::write(&plan, &imported.text).unwrap();
+    let ran = blut_web(&[&os("comfy"), &os("export"), plan.as_os_str()]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert!(!unsafe_on_a_terminal(&ran.stdout), "{:?}", ran.stdout);
+    assert_eq!(serde_json::from_str::<Value>(&ran.stdout).unwrap(), odd);
+}
+
 // ── a fake ComfyUI ──────────────────────────────────────────────────
 
 const PROMPT_ID: &str = "4f8c1b2e-7d3a-4e9b-a1c5-0d6e2f9b8a71";
@@ -671,6 +945,7 @@ impl Fake {
             files: BTreeMap::from([
                 ("lighthouse_00001_.png".to_string(), b"\x89PNG one".to_vec()),
                 ("lighthouse_00002_.png".to_string(), b"\x89PNG two".to_vec()),
+                (ODD.to_string(), b"\x89PNG odd".to_vec()),
             ]),
             seen: Mutex::new(Seen::default()),
         })
@@ -734,6 +1009,15 @@ async fn fake_history(State(fake): State<Arc<Fake>>, AxPath(id): AxPath<String>)
     axum::Json(answer).into_response()
 }
 
+/// An output whose `/view` never answers.
+const NEVER: &str = "never.png";
+/// An output whose `/view` answers, sends the first bytes of the file, and
+/// then nothing more.
+const HALF: &str = "half.png";
+/// An output whose name holds a text-direction override: still a plain
+/// name, but not text to print as it is.
+const ODD: &str = "odd\u{202e}gnp.png";
+
 async fn fake_view(
     State(fake): State<Arc<Fake>>,
     Query(query): Query<BTreeMap<String, String>>,
@@ -742,7 +1026,19 @@ async fn fake_view(
         .get("filename")
         .and_then(|f| fake.files.get(f))
         .cloned();
+    let never = query.get("filename").is_some_and(|f| f == NEVER);
+    let half = query.get("filename").is_some_and(|f| f == HALF);
     fake.seen.lock().unwrap().views.push(query);
+    if never {
+        std::future::pending::<()>().await;
+    }
+    if half {
+        let body = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"\x89PNG first half"));
+            std::future::pending::<()>().await;
+        };
+        return (StatusCode::OK, Body::from_stream(body)).into_response();
+    }
     match file {
         Some(bytes) => (StatusCode::OK, bytes).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -775,8 +1071,17 @@ async fn fake_queue_post(
     StatusCode::OK.into_response()
 }
 
+/// What the fake's `/object_info` answers: the fixture, and a class whose
+/// name and display name hold an 8-bit CSI and a text-direction override.
+fn served_object_info() -> Value {
+    let mut info = fixture_json(OBJECT_INFO);
+    info["Odd\u{9b}2J\u{202e}Node"] =
+        json!({"display_name": "odd\u{202e}", "input": {"required": {}}});
+    info
+}
+
 async fn fake_object_info() -> Response {
-    axum::Json(fixture_json(OBJECT_INFO)).into_response()
+    axum::Json(served_object_info()).into_response()
 }
 
 /// Serve `fake` on a free loopback port; its `http://` address.
@@ -1118,7 +1423,14 @@ async fn object_info_prints_the_servers_node_definitions() {
     .await;
     assert_eq!(ran.code, Some(0), "{}", ran.stderr);
     let printed: Value = serde_json::from_str(&ran.stdout).unwrap();
-    assert_eq!(printed, fixture_json(OBJECT_INFO));
+    assert_eq!(printed, served_object_info());
+    // The server's strings are JSON escapes on stdout, not raw characters.
+    assert!(!unsafe_on_a_terminal(&ran.stdout), "{:?}", ran.stdout);
+    assert!(
+        ran.stdout.contains("Odd\\u009b2J\\u202eNode"),
+        "{}",
+        ran.stdout
+    );
     // What it printed names the 0.4 workflow's widgets.
     let info = ObjectInfo::parse(ran.stdout.as_bytes()).unwrap();
     assert_eq!(
@@ -1132,6 +1444,267 @@ async fn object_info_prints_the_servers_node_definitions() {
             "denoise"
         ]
     );
+}
+
+// ── what one run fetches ────────────────────────────────────────────
+
+/// `client::run` in this process, with `limits`, against the fake at
+/// `server`.
+async fn run_here(
+    server: &str,
+    out: &Path,
+    timeout: Duration,
+    limits: Limits,
+    cancel: impl Future<Output = ()>,
+) -> Result<RunResult, RunError> {
+    let request = RunRequest {
+        server: ServerUrl::parse(server).unwrap(),
+        prompt: fixture_json(API),
+        timeout,
+        out: out.to_path_buf(),
+        limits,
+    };
+    client::run(&request, cancel).await
+}
+
+fn never() -> std::future::Pending<()> {
+    std::future::pending()
+}
+
+/// A history answer may name any number of files; one run fetches at most
+/// `MAX_OUTPUT_FILES`, and more are refused before the first is fetched.
+#[tokio::test]
+async fn more_output_files_than_one_run_fetches_are_refused_before_any_is_fetched() {
+    let images: Vec<Value> = (0..=MAX_OUTPUT_FILES)
+        .map(|i| json!({"filename": format!("f{i}.png"), "subfolder": "", "type": "output"}))
+        .collect();
+    let fake = Fake::new(Script::Success {
+        pending: 0,
+        outputs: json!({"9": {"images": images}}),
+    });
+    let server = serve(fake.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("outputs");
+    let err = run_here(
+        &server,
+        &out,
+        Duration::from_secs(60),
+        Limits::default(),
+        never(),
+    )
+    .await
+    .unwrap_err();
+    let says = format!("more than {MAX_OUTPUT_FILES} output files");
+    assert!(
+        matches!(&err, RunError::Protocol(m) if m.contains(&says)),
+        "{err}"
+    );
+    assert_eq!(err.exit_code(), 1);
+    assert_eq!(fake.seen(|s| s.views.len()), 0);
+    assert!(!out.exists());
+
+    // A lowered limit: two outputs, one allowed.
+    let fake = Fake::new(Script::Success {
+        pending: 0,
+        outputs: two_images(),
+    });
+    let server = serve(fake.clone()).await;
+    let limits = Limits {
+        max_files: 1,
+        ..Limits::default()
+    };
+    let err = run_here(&server, &out, Duration::from_secs(60), limits, never())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("more than 1 output files"),
+        "{err}"
+    );
+    assert_eq!(fake.seen(|s| s.views.len()), 0);
+    assert!(!out.exists());
+}
+
+/// The byte limit is for the whole run, not each file, and a run that
+/// fails while fetching leaves nothing it made: not the files fetched whole,
+/// not the one cut short, not the directories.
+#[tokio::test]
+async fn one_run_fetches_at_most_its_byte_limit_and_a_failed_fetch_leaves_nothing() {
+    // The fake's two files are 8 bytes each: 16 fit, 15 do not.
+    for (max_bytes, fits) in [(16, true), (15, false)] {
+        let fake = Fake::new(Script::Success {
+            pending: 0,
+            outputs: two_images(),
+        });
+        let server = serve(fake.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("a").join("outputs");
+        let limits = Limits {
+            max_bytes,
+            ..Limits::default()
+        };
+        let ran = run_here(&server, &out, Duration::from_secs(60), limits, never()).await;
+        assert_eq!(fake.seen(|s| s.views.len()), 2);
+        if fits {
+            let result = ran.unwrap();
+            assert_eq!(result.files.iter().map(|f| f.bytes).sum::<u64>(), 16);
+            assert!(out.join(RESULT_FILE).is_file());
+            continue;
+        }
+        let err = ran.unwrap_err();
+        assert!(
+            matches!(&err, RunError::Protocol(m) if m.contains("more than 15 bytes")),
+            "{err}"
+        );
+        assert!(!dir.path().join("a").exists(), "the run left what it made");
+        assert!(dir.path().is_dir());
+    }
+
+    // An output directory that was there is kept, with what was in it.
+    let fake = Fake::new(Script::Success {
+        pending: 0,
+        outputs: two_images(),
+    });
+    let server = serve(fake.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("outputs");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("keep.txt"), b"mine").unwrap();
+    let limits = Limits {
+        max_bytes: 10,
+        ..Limits::default()
+    };
+    run_here(&server, &out, Duration::from_secs(60), limits, never())
+        .await
+        .unwrap_err();
+    let left: Vec<_> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["keep.txt"]);
+
+    // A timeout, or a stop, while the server has not answered for a file:
+    // the file fetched whole before it is removed too.
+    let stalled = json!({"9": {"images": [
+        {"filename": "lighthouse_00001_.png", "subfolder": "", "type": "output"},
+        {"filename": NEVER, "subfolder": "", "type": "output"}]}});
+    for timed_out in [true, false] {
+        let fake = Fake::new(Script::Success {
+            pending: 0,
+            outputs: stalled.clone(),
+        });
+        let server = serve(fake.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("outputs");
+        let (timeout, stop) = if timed_out {
+            (Duration::from_secs(2), Duration::from_secs(600))
+        } else {
+            (Duration::from_secs(600), Duration::from_secs(2))
+        };
+        let err = run_here(
+            &server,
+            &out,
+            timeout,
+            Limits::default(),
+            tokio::time::sleep(stop),
+        )
+        .await
+        .unwrap_err();
+        if timed_out {
+            assert_eq!(err, RunError::Timeout { stopped: false });
+        } else {
+            assert_eq!(err, RunError::Cancelled);
+        }
+        assert_eq!(fake.seen(|s| s.views.len()), 2, "both files were asked for");
+        assert!(!out.exists(), "the run left what it made");
+    }
+}
+
+/// Finishes once `file` exists and holds at least one byte.
+async fn written(file: PathBuf) {
+    while !std::fs::metadata(&file).is_ok_and(|m| m.len() > 0) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A timeout, or a stop, in the middle of a file: the server sent its first
+/// bytes and then nothing more. The file, half written, is removed with the
+/// rest of what the run made.
+#[tokio::test]
+async fn a_file_cut_off_half_written_is_removed() {
+    let stalled = json!({"9": {"images": [
+        {"filename": "lighthouse_00001_.png", "subfolder": "", "type": "output"},
+        {"filename": HALF, "subfolder": "", "type": "output"}]}});
+    // Stopped once the file holds bytes: the stop comes after it exists.
+    let fake = Fake::new(Script::Success {
+        pending: 0,
+        outputs: stalled.clone(),
+    });
+    let server = serve(fake.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("outputs");
+    let half = out.join("9").join(HALF);
+    let err = run_here(
+        &server,
+        &out,
+        Duration::from_secs(60),
+        Limits::default(),
+        written(half.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, RunError::Cancelled);
+    assert!(!out.exists(), "the run left what it made");
+
+    // Timed out, while the file was seen holding bytes.
+    let fake = Fake::new(Script::Success {
+        pending: 0,
+        outputs: stalled,
+    });
+    let server = serve(fake.clone()).await;
+    let (ran, seen) = tokio::join!(
+        run_here(
+            &server,
+            &out,
+            Duration::from_secs(3),
+            Limits::default(),
+            never()
+        ),
+        tokio::time::timeout(Duration::from_secs(30), written(half.clone())),
+    );
+    assert!(seen.is_ok(), "the file was never half written");
+    assert_eq!(ran.unwrap_err(), RunError::Timeout { stopped: false });
+    assert!(!out.exists(), "the run left what it made");
+}
+
+/// A file name the server gives may hold a text-direction override and
+/// still be a plain name. When writing it here fails (a file of that name is
+/// there already), the message escapes it like all text from the server,
+/// and the file that was there is kept.
+#[tokio::test]
+async fn a_failed_write_names_the_servers_file_escaped() {
+    let fake = Fake::new(Script::Success {
+        pending: 0,
+        outputs: json!({"9": {"images": [{"filename": ODD, "subfolder": "", "type": "output"}]}}),
+    });
+    let server = serve(fake.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("outputs");
+    std::fs::create_dir_all(out.join("9")).unwrap();
+    std::fs::write(out.join("9").join(ODD), b"mine").unwrap();
+    let err = run_here(
+        &server,
+        &out,
+        Duration::from_secs(60),
+        Limits::default(),
+        never(),
+    )
+    .await
+    .unwrap_err();
+    let shown = err.to_string();
+    assert!(matches!(err, RunError::Local(_)), "{shown}");
+    assert!(shown.contains("odd\\u{202e}gnp.png"), "{shown}");
+    assert!(!unsafe_on_a_terminal(&shown), "{shown:?}");
+    assert_eq!(std::fs::read(out.join("9").join(ODD)).unwrap(), b"mine");
 }
 
 // ── the cookbook ────────────────────────────────────────────────────

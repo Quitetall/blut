@@ -283,7 +283,21 @@ is written: the editor saves the result.
   - **Refused, naming the node:** a widget that cannot be named, a bypassed
     node (mode 4), and a subgraph or group node.
 - **Size.** A prompt whose compact JSON exceeds 120 KiB is refused, because it
-  travels as one argv element and Linux caps one at 128 KiB (§7, Q7).
+  travels as one argv element and Linux caps one at 128 KiB (§7, Q7). The
+  limit holds while a UI-format workflow is converted: each value is measured
+  before it is copied, so a primitive's value fed to thousands of inputs is
+  refused at 120 KiB, not copied thousands of times first. A prompt over the
+  limit is refused for its size alone, before its nodes are checked. A long
+  class or node id is cut short in the messages that name it.
+- **Time** goes with the size of the files, however they are shaped: a link
+  is followed through its reroutes once, whatever number of inputs it feeds,
+  and the names of a saved `/object_info` are looked up by hash, never by a
+  scan per input, per node or per name.
+- **Problems** carry names from the file. `blut-web comfy import` and
+  `export` print each control or text-direction character in them as
+  `\u{..}`; the route returns them as JSON, and a page must show them as text.
+  The JSON the two commands (and `object-info`) print on stdout writes the
+  same characters as JSON escapes (`\u202e`), so it parses to the same value.
 
 **Export** (`POST /api/comfy/export`, `blut-web comfy export FILE`) returns the
 `prompt` argument of a plan's `comfy.prompt` node. Import then export gives the
@@ -293,7 +307,9 @@ diagnostic per problem, all at once:
 - more than one node, or any edge, expansion or condition gate;
 - any BLUT knob set on the node (`retry`, `timeout`, `priority`, `pure`,
   `needs`, `launch`, `cache`), named by field, since ComfyUI has no equivalent
-  and nothing is dropped silently.
+  and nothing is dropped silently;
+- a prompt over 120 KiB, which could not run (it travels as one argv
+  element), refused for its size before its nodes are checked.
 
 **Delegate** (`blut-web comfy run`) is the program behind the node. It runs
 under BLUT's containment like any command and needs no GPU of its own; the GPU
@@ -304,9 +320,15 @@ is ComfyUI's.
    `status_str` is `error` (exit 1).
 3. Fetch each output with `GET /view?filename&subfolder&type` into
    `<out>/<node_id>/`. The server is not trusted for file names: only a plain
-   base name is accepted.
+   base name is accepted. Nor for amounts: one run fetches at most 10,000
+   files (more are refused before the first is fetched) and 16 GiB over all
+   of them.
 4. Write `comfy-result.json` with the server, the prompt id, and each file with
    its SHA-256.
+
+A run that fails once fetching has begun (a limit, an error, the timeout, a
+stop) removes the files and directories it made in `<out>`, so no output is
+left without its record.
 
 If the timeout passes, it stops the prompt and exits 1, saying it timed out:
 it reads `GET /queue`, deletes the prompt from the queue if it is still
@@ -388,12 +410,24 @@ the ROADMAP's GUI status.
   - UI to API conversion equals the API fixture of the same workflow.
   - Import then export is value-equal.
   - Export refuses with every problem named.
+  - Names from the file are escaped in what `comfy import` and `export`
+    print, on stderr and stdout, and an import's memory stays bounded however
+    often the file repeats a value or a name (`tests/gui_comfy_memory.rs`
+    counts the allocations). A prompt over the limit is refused before its
+    nodes are checked, and an import's time stays in proportion to its files
+    through a loop of reroutes, many nodes of a class with many widgets, and
+    a class with many inputs.
   - Fake ComfyUI:
     - success after two polls, with files and SHA-256s in
       `comfy-result.json`;
     - a 400 gives exit 2 with the node errors;
     - an execution error gives exit 1;
     - a `../` file name from the server is refused;
+    - more output files than one run fetches are refused before any is
+      fetched, and a run over its byte limit, timed out or stopped while
+      fetching (a file half written included) leaves nothing it made;
+    - a file name from the server that cannot be written here is escaped in
+      the message;
     - a timeout sends `/interrupt` and gives exit 1;
     - a server that cannot be reached gives exit 75.
   - The manifest loads with no findings (`blut::cookbooks::manifest`), and an
