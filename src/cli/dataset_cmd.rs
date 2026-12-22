@@ -39,8 +39,9 @@ pub(super) fn run_catalog_cmd(cmd: CatalogCommand) -> Result<()> {
         }
         CatalogCommand::Search { query, cloud, json } => {
             let q = catalog::CatalogQuery::parse(&query).map_err(|e| anyhow!("{e}"))?;
-            // A cloud view leaves out restricted entries, and of the others
-            // every producer and consumer the export boundary withholds.
+            // A cloud view leaves out restricted entries and every entry whose
+            // bytes the export boundary withholds, and of the others every
+            // producer and consumer it withholds.
             let entries =
                 catalog::build_index(&datasets, &lineage, cloud).map_err(|e| anyhow!("{e}"))?;
             let tags_of = |n: &str| catalog::tags_for(&tags, n).unwrap_or_default();
