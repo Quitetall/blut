@@ -7,7 +7,11 @@
 //! never in the workspace: created new (mode 0600, in a 0700 directory),
 //! and removed when its [`Scratch`] is dropped, whatever the tool did. Each
 //! argument is one argv element and nothing runs through a shell. A tool
-//! that does not finish within its time is killed.
+//! that does not finish within its time is killed. A tool starts as a run
+//! does ([`crate::program::command`], docs/GUI.md §2 item 8): only the
+//! path resolved at start-up, with `PATH`, `LD_LIBRARY_PATH` and
+//! `PYTHONPATH` cut to their absolute entries; a `blut-dsl` that was not
+//! found then is refused, never looked up by name later.
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -95,21 +99,24 @@ impl Ran {
 }
 
 /// Run `program` with `args`, stdin empty, and collect its output. A
-/// program that cannot be started is a 502; one that overruns `timeout` is
-/// killed and is a 504.
+/// program that cannot be started, or that is not an absolute path (one
+/// that was not found at start-up), is a 502; one that overruns `timeout`
+/// is killed and is a 504.
 pub async fn run(program: &Path, args: &[OsString], timeout: Duration) -> Result<Ran, ApiError> {
-    let mut cmd = tokio::process::Command::new(program);
+    let not_started = |e: std::io::Error| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("could not start {}: {e}", program.display()),
+        )
+    };
+    let mut cmd =
+        tokio::process::Command::from(crate::program::command(program).map_err(not_started)?);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = cmd.spawn().map_err(|e| {
-        ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            format!("could not start {}: {e}", program.display()),
-        )
-    })?;
+    let child = cmd.spawn().map_err(not_started)?;
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(out)) => Ok(Ran {
             code: out.status.code(),
@@ -189,5 +196,17 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(missing.status, StatusCode::BAD_GATEWAY);
+
+        // A bare name (a `blut-dsl` not found at start-up) is never looked
+        // up now, even when `PATH` has it.
+        let bare = run(Path::new("sh"), &[], Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(bare.status, StatusCode::BAD_GATEWAY);
+        assert!(
+            bare.message.contains("restart blut-web"),
+            "{}",
+            bare.message
+        );
     }
 }
