@@ -259,6 +259,185 @@ fn export_refuses_when_the_registry_cannot_answer() {
     assert!(restricted_model.is_none(), "a withheld model has no card");
 }
 
+impl ExportFixture {
+    /// Bytes `shared`, an input of `model`, that two runs produced: `job-open`
+    /// (research) from `open-input`, and `job-clinical` (clinical) from
+    /// `clinical-recording`, raw bytes no registry entry marks, so only the
+    /// clinical run's custody keeps them out of an export. `job-open`'s row
+    /// is the newest and not a cache hit: a lookup by hash attributes the
+    /// bytes to it. With `clinical_row` false the clinical run recorded only
+    /// its edge. `spelling` is how the clinical run's records spell the hash.
+    fn produce_shared_twice(&self, clinical_row: bool, spelling: &str) {
+        self.db
+            .record_run(&run_in("job-open", "research/dev"))
+            .unwrap();
+        self.db
+            .record_run(&run_in("job-clinical", "clinical/prod"))
+            .unwrap();
+        let mut open = art("job-open", 2, "shared");
+        open.produced_unix = Some(2000);
+        self.db.record_artifact(&open).unwrap();
+        self.db
+            .record_edge(&edge("job-open", 2, "open-input", "shared"))
+            .unwrap();
+        if clinical_row {
+            let mut clinical = art("job-clinical", 2, spelling);
+            clinical.produced_unix = Some(1000);
+            self.db.record_artifact(&clinical).unwrap();
+        }
+        self.db
+            .record_edge(&edge("job-clinical", 2, "clinical-recording", spelling))
+            .unwrap();
+        self.db
+            .record_edge(&edge("job-model", 1, "shared", "model"))
+            .unwrap();
+        assert_eq!(
+            self.db.find_artifacts("shared").unwrap()[0].job_id,
+            "job-open",
+            "the unrestricted run's row is the attributed one"
+        );
+    }
+
+    /// `shared`, everything upstream of it and every edge touching them are
+    /// out of the export of `model` (graph and card, `model` spelled
+    /// `model`), and `shared` exports nothing of its own (spelled `shared`).
+    fn assert_shared_withheld(&self, model: &str, shared: &str) {
+        const HIDDEN: [&str; 4] = ["shared", "open-input", "clinical-recording", "job-clinical"];
+        let withholds = self.withholds();
+        let graph = self
+            .db
+            .graph_upstream(model, Visibility::Export(&withholds))
+            .unwrap();
+        let hashes: Vec<&str> = graph
+            .nodes
+            .iter()
+            .map(|n| n.content_hash.as_str())
+            .collect();
+        assert_eq!(hashes, ["model", "open", "unknown"]);
+        for (from, to) in &graph.edges {
+            assert!(
+                !HIDDEN.contains(&from.as_str()) && !HIDDEN.contains(&to.as_str()),
+                "edge {from} -> {to} touches withheld bytes"
+            );
+        }
+        let rendered = serde_json::to_string(&graph).unwrap() + &graph.to_dot();
+        let card = self
+            .db
+            .model_card(model, Visibility::Export(&withholds))
+            .unwrap()
+            .expect("the model's run is exportable");
+        assert_eq!(card.content.data_sources, ["open", "unknown"]);
+        let rendered = rendered + &serde_json::to_string(&card).unwrap() + &card.render();
+        for hidden in HIDDEN {
+            assert!(
+                !rendered.contains(hidden),
+                "{hidden} leaked into the export:\n{rendered}"
+            );
+        }
+        let own = self
+            .db
+            .graph_upstream(shared, Visibility::Export(&withholds))
+            .unwrap();
+        assert!(own.nodes.is_empty(), "{own:?}");
+        assert!(own.edges.is_empty(), "{own:?}");
+        assert!(
+            self.db
+                .model_card(shared, Visibility::Export(&withholds))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+/// Content addressing lets a restricted and an unrestricted run produce the
+/// same bytes. The export judged only the row a lookup by hash picks (the
+/// unrestricted one) and then walked every run's input edges, so the
+/// restricted run's inputs left in the export.
+#[test]
+fn export_withholds_bytes_a_restricted_run_also_produced() {
+    let f = ExportFixture::new();
+    f.produce_shared_twice(true, "shared");
+    f.assert_shared_withheld("model", "shared");
+}
+
+/// The same when the restricted run left no artifact row, only its edge.
+#[test]
+fn export_withholds_bytes_a_restricted_run_only_recorded_an_edge_into() {
+    let f = ExportFixture::new();
+    f.produce_shared_twice(false, "shared");
+    f.assert_shared_withheld("model", "shared");
+}
+
+/// Bytes two unrestricted runs produced are exported with every input of
+/// both: the rule withholds for a restricted producer, not for a second one.
+#[test]
+fn export_keeps_bytes_two_unrestricted_runs_produced() {
+    let f = ExportFixture::new();
+    f.db.record_run(&run_in("job-a", "research/dev")).unwrap();
+    f.db.record_run(&run_in("job-b", "default")).unwrap();
+    f.db.record_artifact(&art("job-a", 2, "shared")).unwrap();
+    f.db.record_artifact(&art("job-b", 3, "shared")).unwrap();
+    f.db.record_edge(&edge("job-a", 2, "input-a", "shared"))
+        .unwrap();
+    f.db.record_edge(&edge("job-b", 3, "input-b", "shared"))
+        .unwrap();
+    f.db.record_edge(&edge("job-model", 1, "shared", "model"))
+        .unwrap();
+    assert_eq!(
+        f.exported(),
+        ["input-a", "input-b", "model", "open", "shared", "unknown"]
+    );
+    let withholds = f.withholds();
+    let graph =
+        f.db.graph_upstream("model", Visibility::Export(&withholds))
+            .unwrap();
+    for (from, to) in [
+        ("input-a", "shared"),
+        ("input-b", "shared"),
+        ("shared", "model"),
+    ] {
+        assert!(
+            graph.edges.contains(&(from.to_string(), to.to_string())),
+            "{from} -> {to} missing: {:?}",
+            graph.edges
+        );
+    }
+    assert_eq!(f.card_sources(), ["input-a", "input-b", "open", "unknown"]);
+}
+
+/// A hash spelled in capitals reaches the same verdict: at the public entry
+/// points, in the restricted run's records, and in an edge row that spells
+/// it in capitals, as rows written before ingest lowercased hashes may.
+#[test]
+fn export_withholds_bytes_a_restricted_run_produced_whatever_the_case() {
+    let f = ExportFixture::new();
+    f.produce_shared_twice(true, "SHARED");
+    f.db.conn
+        .execute(
+            "INSERT INTO lineage_edges (job_id, to_idx, input_hash, output_hash)
+             VALUES ('job-model', 1, 'SHARED', 'model')",
+            [],
+        )
+        .unwrap();
+    f.assert_shared_withheld("model", "shared");
+    f.assert_shared_withheld("Model", "SHARED");
+    f.assert_shared_withheld("MODEL", "Shared");
+}
+
+/// `trace` refuses what the export withholds: bytes a restricted run also
+/// produced, whichever row a lookup by hash picks.
+#[test]
+fn generic_trace_refuses_bytes_a_restricted_run_also_produced() {
+    for clinical_row in [true, false] {
+        let f = ExportFixture::new();
+        f.produce_shared_twice(clinical_row, "shared");
+        for spelling in ["shared", "SHARED"] {
+            let error = f.db.trace(spelling).unwrap_err().to_string();
+            assert!(error.contains("Restricted provenance"), "{error}");
+        }
+    }
+}
+
 #[test]
 fn metric_store_records_ranks_and_finals() {
     let db = db();
