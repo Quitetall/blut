@@ -577,8 +577,21 @@ files as the CLI, and import, export or delegate ComfyUI workflows. The engine
 still gets no HTTP server.
 
 Status: designed ([`docs/GUI.md`](docs/GUI.md)); the routes, the guard and the
-workspace seam are in place, and the three packages (gui-editor, gui-run,
-gui-comfy) are open.
+workspace seam are in place. By package:
+
+- **gui-run: landed.** `POST /api/plan/run` copies the checked version of a
+  workspace file to a private snapshot and runs `<cli> plan run SNAPSHOT
+  --json --tenant default` detached, through the CLI's own typecheck, quota,
+  queue, admission and run ledger (a dry run is `--dry-run`, waited for);
+  `GET /api/plan/runs/{launch}` reports the job id, the exit code and the log
+  tail. The security model is complete: per-launch token (picked up from the
+  URL fragment and cleared), Host and Origin checks against DNS rebinding and
+  CSRF, loopback unless explicitly opted out of (refused before binding),
+  confinement to the workspace, and rbac with every allow and deny audited.
+  Tested against a fake CLI and an attack matrix on every route; no real
+  run is started by the tests.
+- **gui-editor: open.**
+- **gui-comfy: open.**
 
 ## Explicitly not planned
 

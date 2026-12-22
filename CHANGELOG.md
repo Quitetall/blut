@@ -53,6 +53,19 @@ depend on this crate.
   rebinding and CSRF, and files confined to the workspace. Each route answers
   501 until its package (gui-editor, gui-run, gui-comfy) lands.
   `rbac::Action::PlanEdit` (operator) audits an editor write as `plan_edit`.
+- **The 0.5 GUI runs plans (`blut-web`, package gui-run).** `POST
+  /api/plan/run` authorizes and audits `run`, refuses a file that is no
+  longer the checked version (409), copies the checked bytes to a private
+  snapshot in the state dir, and runs `<cli> plan run SNAPSHOT --json
+  --tenant default` detached in its own process group, through the same
+  queue and admission as the CLI (a dry run is `--dry-run`, waited for and
+  answered with its output). `GET /api/plan/runs/{launch}` reports the job
+  id, the exit code and the log's tail. The guard now also refuses a doubled
+  `Host`, `Origin`, `Sec-Fetch-Site` or `Authorization` header and a `Host`
+  that contradicts the request's authority, marks every answer `nosniff`,
+  and the editor's unsafe start-up options are refused before anything is
+  bound. Every page takes the launch token from the URL's `#token=` fragment
+  into the token box and clears the fragment.
 
 ### Fixed
 - **`blut lineage trace <prefix>` no longer reveals restricted artifacts.** It

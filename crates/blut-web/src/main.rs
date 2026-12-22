@@ -156,17 +156,34 @@ async fn run_server(args: Serve) -> Result<()> {
         audit_path,
         triggers: std::sync::Arc::new(triggers),
     };
+    // The editor's start-up refusals (docs/GUI.md §2) come before anything
+    // listens: a bind they refuse is never bound, not bound and then dropped.
+    let launch_token = match &args.workspace {
+        None => None,
+        Some(_) => {
+            let token = blut_web::gui::security::LaunchToken::generate()
+                .context("make the editor's launch token")?;
+            blut_web::gui::security::Access::new(
+                &blut_web::gui::security::AccessConfig {
+                    bind: args.bind,
+                    allow_remote: args.allow_remote_gui,
+                    public_origin: args.public_origin.clone(),
+                },
+                state.tokens.clone(),
+                token.clone(),
+            )
+            .map_err(|e| anyhow!(e))?;
+            Some(token)
+        }
+    };
     let listener = tokio::net::TcpListener::bind(args.bind)
         .await
         .with_context(|| format!("bind {}", args.bind))?;
     // Bound first, so the editor's accepted host names carry the real port
     // (`--bind 127.0.0.1:0` included).
     let local = listener.local_addr().context("local address")?;
-    let gui = match args.workspace {
-        None => None,
-        Some(workspace) => {
-            let token = blut_web::gui::security::LaunchToken::generate()
-                .context("make the editor's launch token")?;
+    let gui = match (args.workspace, launch_token) {
+        (Some(workspace), Some(token)) => {
             let gui = blut_web::gui::GuiState::new(
                 &state,
                 blut_web::gui::GuiConfig {
@@ -187,6 +204,7 @@ async fn run_server(args: Serve) -> Result<()> {
             );
             Some(gui)
         }
+        _ => None,
     };
     let app = blut_web::build_app(state, gui);
     tracing::info!("blut-web serving on http://{local}");

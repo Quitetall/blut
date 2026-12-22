@@ -58,8 +58,31 @@ padding: 0.3em; min-width: 22em; width: auto; margin: 0; font: inherit; }
 /// The token code every page's script starts with. It defines `token`, the
 /// nav's input; a page reads `token.value` per request and may listen for
 /// its `change` event to re-read at once.
-pub(crate) const TOKEN_JS: &str = r#"// The bearer token: the nav's one box, kept in this page's memory only.
-const token = document.getElementById("token");"#;
+///
+/// It also takes the editor's launch token from the URL it was opened by
+/// (`/plan#token=HEX`, docs/GUI.md §2 item 3): a fragment that starts with
+/// `token=` is removed from the address bar and from this history entry at
+/// once, and its value goes into the box when it is a launch token (64 hex
+/// digits; anything else is dropped, so a link cannot plant another
+/// principal's store token). A fragment that changes later (the launch URL
+/// pasted into an open tab) is taken the same way, and the box's `change`
+/// event tells the page.
+pub(crate) const TOKEN_JS: &str = r##"// The bearer token: the nav's one box, kept in this page's memory only.
+const token = document.getElementById("token");
+// The editor's launch URL carries its token in the fragment, which is in no
+// request line, referrer or access log. Move it into the box and clear it.
+function takeLaunchToken() {
+  if (!location.hash.startsWith("#token=")) return false;
+  const value = location.hash.slice("#token=".length);
+  history.replaceState(history.state, "", location.pathname + location.search);
+  if (!/^[0-9A-Fa-f]{64}$/.test(value)) return false;
+  token.value = value;
+  return true;
+}
+takeLaunchToken();
+window.addEventListener("hashchange", () => {
+  if (takeLaunchToken()) token.dispatchEvent(new Event("change"));
+});"##;
 
 /// The scripts a page may run besides its own inline ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +241,125 @@ mod tests {
                     <script type=\"module\">one()</script><script>two()</script>";
         assert_eq!(inline_blocks(html, "script"), ["one()", "two()"]);
         assert_eq!(inline_blocks(html, "style"), ["a{}"]);
+    }
+
+    /// Run [`TOKEN_JS`] under node against a stub DOM: the page opened at
+    /// `/plan?x=1` with fragment `hash`, then (when `later` is given) the
+    /// fragment changed to `later`. Returns what the box, the address bar and
+    /// the page saw.
+    ///
+    /// node is a test dependency of this crate (ubuntu CI images carry it).
+    /// Without it the test fails, so a missing runtime is never a silent pass;
+    /// set `BLUT_WEB_SKIP_JS=1` to skip it on a machine without node.
+    fn run_token_js(hash: &str, later: Option<&str>) -> Option<serde_json::Value> {
+        if std::env::var_os("BLUT_WEB_SKIP_JS").is_some() {
+            eprintln!("BLUT_WEB_SKIP_JS is set: TOKEN_JS is not executed");
+            return None;
+        }
+        let harness = format!(
+            r#""use strict";
+const seen = {{ replaced: [], changes: 0 }};
+const listeners = {{}};
+const box = {{
+  value: "",
+  dispatchEvent(e) {{ if (e.type === "change") seen.changes += 1; return true; }},
+}};
+globalThis.window = globalThis;
+globalThis.addEventListener = (type, f) => {{ listeners[type] = f; }};
+globalThis.Event = class {{ constructor(type) {{ this.type = type; }} }};
+globalThis.document = {{ getElementById(id) {{ if (id !== "token") throw new Error(id); return box; }} }};
+globalThis.location = {{ pathname: "/plan", search: "?x=1", hash: {hash} }};
+globalThis.history = {{
+  state: {{ kept: true }},
+  replaceState(state, _title, url) {{
+    if (!state || !state.kept) throw new Error("history state dropped");
+    seen.replaced.push(url);
+    location.hash = "";
+  }},
+}};
+{token_js}
+seen.first = {{ value: token.value, hash: location.hash }};
+const later = {later};
+if (later !== null) {{
+  location.hash = later;
+  listeners.hashchange();
+}}
+seen.last = {{ value: token.value, hash: location.hash }};
+console.log(JSON.stringify(seen));
+"#,
+            hash = serde_json::json!(hash),
+            later = serde_json::json!(later),
+            token_js = TOKEN_JS,
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            .unwrap_or_else(|e| {
+                panic!("node is needed to run TOKEN_JS ({e}); set BLUT_WEB_SKIP_JS=1 to skip")
+            });
+        assert!(
+            out.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(serde_json::from_slice(&out.stdout).expect("the harness prints JSON"))
+    }
+
+    #[test]
+    fn token_js_moves_a_launch_token_from_the_fragment_into_the_box() {
+        const HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF";
+        let Some(seen) = run_token_js(&format!("#token={HEX}"), None) else {
+            return;
+        };
+        assert_eq!(seen["first"]["value"], HEX);
+        // The fragment is gone from the address bar and the history entry;
+        // the path and query stay.
+        assert_eq!(seen["replaced"], serde_json::json!(["/plan?x=1"]));
+        assert_eq!(seen["first"]["hash"], "");
+        assert_eq!(seen["changes"], 0, "nothing to re-read on first load");
+    }
+
+    #[test]
+    fn token_js_clears_but_refuses_a_fragment_that_is_not_a_launch_token() {
+        for bad in [
+            "#token=",
+            "#token=store-secret",
+            "#token=00112233445566778899aabbccddeeff00112233445566778899aabbccddeef",
+            "#token=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff&x=1",
+        ] {
+            let Some(seen) = run_token_js(bad, None) else {
+                return;
+            };
+            assert_eq!(seen["first"]["value"], "", "{bad}");
+            assert_eq!(
+                seen["replaced"],
+                serde_json::json!(["/plan?x=1"]),
+                "{bad} is still cleared"
+            );
+        }
+    }
+
+    #[test]
+    fn token_js_leaves_other_fragments_alone() {
+        let Some(seen) = run_token_js("#section-2", None) else {
+            return;
+        };
+        assert_eq!(seen["replaced"], serde_json::json!([]));
+        assert_eq!(seen["first"]["hash"], "#section-2");
+        assert_eq!(seen["first"]["value"], "");
+    }
+
+    #[test]
+    fn token_js_takes_a_launch_url_pasted_into_an_open_page() {
+        const HEX: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let Some(seen) = run_token_js("", Some(&format!("#token={HEX}"))) else {
+            return;
+        };
+        assert_eq!(seen["first"]["value"], "");
+        assert_eq!(seen["last"]["value"], HEX);
+        assert_eq!(seen["last"]["hash"], "");
+        assert_eq!(seen["changes"], 1, "the page is told to re-read");
     }
 
     #[test]

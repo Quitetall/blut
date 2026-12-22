@@ -66,7 +66,10 @@ their own rules unchanged.
    workspace). It prints the URL only when stderr is a terminal, never into a
    service's journal. The token is in the URL's fragment, so it is in no
    request line, referrer or access log. The page moves it into the nav's
-   token box (memory only) and clears the fragment. Every GUI request carries
+   token box (memory only) and clears the fragment (`TOKEN_JS` in `pages.rs`,
+   on every page and again on `hashchange`). Only a 64-hex-digit launch token
+   is taken from a fragment; any other `#token=` is cleared and dropped, so a
+   link cannot plant a store token. Every GUI request carries
    it as `Authorization: Bearer`. It is never accepted from a query string or a
    cookie, is compared in constant time, and acts as the principal
    `gui-launch` (role operator, tenant `default`). A token from the ADR-0095
@@ -85,7 +88,12 @@ their own rules unchanged.
      authorized by an ambient credential: there is no cookie, no basic auth
      and no CORS header. A request a browser makes for another site therefore
      carries nothing worth forging.
-   - Every GUI answer is `Cache-Control: no-store`.
+   - Each of `Host`, `Sec-Fetch-Site`, `Origin` and `Authorization` must come
+     at most once; a second copy is refused, never resolved by picking one. A
+     `Host` header must agree with an absolute-form or HTTP/2 authority when
+     both are sent, and a `Host` that is not visible ASCII is refused.
+   - Every GUI answer is `Cache-Control: no-store` and
+     `X-Content-Type-Options: nosniff`, and none carries a CORS header.
 5. **Files stay in the workspace.** Every file access goes through
    `gui::workspace::Workspace`:
    - **Path syntax.** A path is `/`-separated plain names, checked before any
@@ -112,7 +120,9 @@ their own rules unchanged.
    token store (`--tokens`) and `--public-origin https://HOST[:PORT]`, the TLS
    proxy browsers use. Both flags need `--workspace`. Plain-HTTP remote access
    is refused: the raw address is not an accepted host name. With a TLS proxy
-   on the same machine, the bind can stay on loopback.
+   on the same machine, the bind can stay on loopback. These start-up rules
+   are checked against the requested address before anything listens, so a
+   refused bind is never bound, and again against the bound one.
 
 The threat is a web page or a network peer, not a local account. A local user
 who can already write inside the workspace can race a path check. That is out
@@ -186,23 +196,34 @@ Byte-stability rules:
 
 ## 4. Run
 
-`POST /api/plan/run {path, sha256, dry_run}`:
+`POST /api/plan/run {path, sha256, dry_run}` (`application/json`):
 
-1. Authorize `Run` (audited).
-2. Read the file and refuse with 409 if it is no longer version `sha256`.
-3. Copy the bytes to `<state dir>/runs/<launch_id>.planspec.json`. This is
-   what runs, so the user can keep editing.
-4. Run the CLI:
-   - **Dry run:** `<cli> plan run SNAPSHOT --dry-run`, synchronously, and
-     return its output.
+1. Authorize `Run` (audited), before the body is even parsed
+   (`security::enforce`; the editor's save can call it with `PlanEdit`).
+2. Read the file through the workspace (a `.json` file only; `.star` is saved
+   as JSON first) and refuse with 409 if it is no longer version `sha256`.
+3. Copy the bytes that were compared to
+   `<state dir>/runs/<launch_id>.planspec.json` (0600, in a 0700 dir). This is
+   what runs, so the user can keep editing. A launch id is the start second
+   and 64 random bits (`1766400000-0123456789abcdef`); the status route
+   accepts nothing else.
+4. Run the CLI from the workspace root, stdin closed, stdout and stderr in
+   `<launch_id>.log` (0600):
+   - **Dry run:** `<cli> plan run SNAPSHOT --dry-run --tenant default`,
+     waited for (killed after 120 s, 504), and answered 200 with the
+     launch's `RunStatus` (state `exited`, its exit code and output).
    - **Real run:** start `<cli> plan run SNAPSHOT --json --tenant default`
-     detached, in its own process group, with stdout and stderr in
-     `<launch_id>.log`, and answer 202 with `{launch_id, pid}`.
+     detached, in its own process group, and answer 202 with
+     `{launch_id, pid}`. A CLI that cannot be started is a 502, recorded as
+     exit 127.
 
-`GET /api/plan/runs/{launch_id}` reads that log. It reports the job id once the
-CLI has printed `job    <id>`, and the exit code once a waiter task has
-recorded it. The page then follows the job over the 0.4
-`/api/jobs/{id}/events` stream and links to `/queue`.
+`GET /api/plan/runs/{launch_id}` reads that log, a bounded window of its start
+and its end. It reports the job id once the CLI has printed `job    <id>` (or
+its `blut.run-result/v1` line names one), and the exit code once a waiter task
+has recorded it in `<launch_id>.exit`. A launch from an earlier server, whose
+waiter is gone, is `exited` with no code once its result line is there. The
+page then follows the job over the 0.4 `/api/jobs/{id}/events` stream and
+links to `/queue`.
 
 ## 5. ComfyUI
 
@@ -365,5 +386,7 @@ packages.
 | Q8 | Is a ComfyUI node mapped per node? | No. One prompt is one `comfy.prompt` node (§5). |
 | Q9 | Who owns `Action::PlanEdit`? | It was added to the engine in this design package (operator, audited `plan_edit`). |
 | Q10 | Should a remote GUI over plain HTTP be allowed on a trusted LAN? | No: https only. |
+| Q11 | With a token store, should the launch token also open the 0.4 read routes (`/api/jobs/{id}/events`, `/queue`'s API)? | No. Those keep their own rule (store tokens only when a store exists; anonymous on loopback without one). A page opened with the launch token follows a run through `GET /api/plan/runs/{launch}` (its state, job id, exit code and log tail); a store token in the box also opens the event stream. |
 
-Status: design and seams landed; gui-editor, gui-run and gui-comfy are open.
+Status: design and seams landed; gui-run landed; gui-editor and gui-comfy are
+open.
