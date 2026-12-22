@@ -27,6 +27,9 @@ depend on this crate.
   linking it, recompiled on every build, test, clippy or doc run. It now
   watches only files that exist, and a packed branch through its directory;
   the embedded commit still follows every HEAD move.
+- **Lockfiles no longer pin the yanked serde 1.0.229.** serde, serde_core and
+  serde_derive move to 1.0.230 in the root `Cargo.lock` and in the lockfile of
+  every sidecar workspace and `fuzz/`; nothing else changes.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 
