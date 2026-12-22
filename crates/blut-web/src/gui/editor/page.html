@@ -417,7 +417,8 @@ async function parseBuffer() {
     st.plan = r.data.plan;
     st.canonical = r.data.canonical;
     st.diagnostics = r.data.diagnostics;
-  } else if (r.status === 422) {
+  } else if (r.status === 422 || r.status === 413) {
+    // Not a plan, or one too large to show as a graph: the raw view stays.
     st.plan = null;
     st.diagnostics = (r.data && r.data.diagnostics) ||
       [{ severity: "error", message: r.data ? r.data.error : "not a plan" }];

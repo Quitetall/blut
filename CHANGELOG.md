@@ -370,6 +370,28 @@ depend on this crate.
   is tested with no lineage index at all.
 
 ### Security
+- **The plan editor's answers are bounded, not only its requests (blut-web
+  GUI).** The structural check listed every problem it found: a 240 KB plan
+  of 40,000 bad edges got 80,000 diagnostics, a 10.7 MB answer. It followed
+  expansion templates as deep as serde parses them, about 41 levels, and
+  copied each template's path into every message. The same edges 41
+  templates down gave more than 40 MB of canonical text. `apply` read a
+  3 MiB buffer that `check` refused. A node's args, the canonical text and
+  the view were rendered as pretty JSON with no budget, and indentation
+  grows with nesting: a 262 KB plan of deeply nested args gave a 59.8 MB
+  answer from `apply` and 29.6 MB from `open`. `blut-dsl`, `plan check` and
+  `catalog export` were read to the end under only a timeout, so a script
+  printing 64 MiB was read in full and accepted. Now the check lists at most
+  1000 problems, then one saying there are more. It follows templates 8
+  deep and keeps the path out of messages. A long cycle names its first 20
+  nodes. What a node removal takes with it is capped the same way. `apply`
+  refuses a buffer over 2 MiB. Plans and node args render through a 2 MiB
+  budget: past it, `apply` and `star` answer 413, and `open` and `save` show
+  no graph and say why. A tool's stdout and stderr are read through limits,
+  and a tool past one is killed. The CLI's stdout limit is 8 MiB (502) and
+  `blut-dsl`'s is 2 MiB (413). Both have 1 MiB of stderr (502). `blut-dsl`
+  also runs with `RLIMIT_AS` at 1 GiB, set through the engine's rlimit
+  containment rung.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send

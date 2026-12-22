@@ -203,6 +203,18 @@ async fn send(
     body: Option<String>,
     bearer: Option<&str>,
 ) -> (StatusCode, Value) {
+    let (status, _, value) = send_sized(app, method, uri, body, bearer).await;
+    (status, value)
+}
+
+/// [`send`], with the size of the answer's body in bytes.
+async fn send_sized(
+    app: axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<String>,
+    bearer: Option<&str>,
+) -> (StatusCode, usize, Value) {
     let auth = format!("Bearer {}", bearer.unwrap_or(HEX));
     let req = Request::builder()
         .method(method)
@@ -225,6 +237,7 @@ async fn send(
         .unwrap();
     (
         status,
+        bytes.len(),
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
 }
@@ -1003,4 +1016,243 @@ async fn the_page_passes_the_shared_policy_and_builds_no_html_from_strings() {
     ] {
         assert!(script.contains(route), "the page does not call {route}");
     }
+}
+
+// ── limits: every answer is bounded, not only every request ─────────────
+
+const MAX_FILE: usize = blut_web::gui::types::MAX_FILE_BYTES;
+const MAX_DIAGNOSTICS: usize = blut_web::gui::editor::structure::MAX_DIAGNOSTICS;
+
+/// `POST /api/plan/apply` of `text` with no edits, and the answer's size.
+async fn apply_sized(fx: &Fx, text: &str) -> (StatusCode, usize, Value) {
+    send_sized(
+        fx.app(),
+        "POST",
+        "/api/plan/apply",
+        Some(json!({"text": text, "ops": []}).to_string()),
+        None,
+    )
+    .await
+}
+
+/// `GET /api/plan/file` of `rel`, and the answer's size.
+async fn open_sized(fx: &Fx, rel: &str) -> (StatusCode, usize, Value) {
+    send_sized(
+        fx.app(),
+        "GET",
+        &format!("/api/plan/file?path={}", enc(rel)),
+        None,
+        None,
+    )
+    .await
+}
+
+/// A plan of `edges` edges `[0,0]` and no nodes, inside `depth` templates
+/// (each the one expansion of a one-node plan around it). Two problems per
+/// edge; and indentation grows with the depth, so its canonical text grows
+/// with it too.
+fn bad_edges(edges: usize, depth: usize) -> String {
+    let mut text = format!(
+        "{{\"name\":\"in\",\"nodes\":[],\"edges\":[{}]}}",
+        vec!["[0,0]"; edges].join(",")
+    );
+    for _ in 0..depth {
+        text = format!(
+            "{{\"name\":\"t\",\"nodes\":[{{\"stage\":\"s\"}}],\"expansions\":[{{\"parent\":0,\"template\":{text}}}]}}"
+        );
+    }
+    text
+}
+
+/// A plan of `nodes` nodes whose args are `depth` nested arrays: 2·depth
+/// bytes each, rendered as pretty JSON in about depth² bytes.
+fn deep_args(nodes: usize, depth: usize) -> String {
+    let args = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let node = format!("{{\"stage\":\"s\",\"args\":{args}}}");
+    format!(
+        "{{\"name\":\"deep\",\"nodes\":[{}]}}",
+        vec![node.as_str(); nodes].join(",")
+    )
+}
+
+#[tokio::test]
+async fn apply_refuses_a_buffer_over_the_file_limit_as_check_does() {
+    let fx = Fx::new();
+    let text = format!(
+        "{{\"name\":\"big\",\"nodes\":[{{\"stage\":\"s\",\"args\":\"{}\"}}]}}",
+        "x".repeat(MAX_FILE + 1024)
+    );
+    assert!(json!({"text": text}).to_string().len() < 2 * MAX_FILE);
+    let (status, size, why) = apply_sized(&fx, &text).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
+    assert!(size < 1024, "{size}");
+    let (status, _) = send(
+        fx.app(),
+        "POST",
+        "/api/plan/check",
+        Some(json!({"text": text}).to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn many_problems_are_capped_with_one_saying_so() {
+    let fx = Fx::new();
+    // 240 KB of plan, 80 000 problems: 10.7 MB of diagnostics before.
+    let text = bad_edges(40_000, 0);
+    for (status, size, answer) in [apply_sized(&fx, &text).await, {
+        fx.put_file("plans/many.json", text.as_bytes());
+        open_sized(&fx, "plans/many.json").await
+    }] {
+        assert_eq!(status, StatusCode::OK);
+        let diagnostics = answer["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), MAX_DIAGNOSTICS + 1);
+        let last = diagnostics[MAX_DIAGNOSTICS]["message"].as_str().unwrap();
+        assert!(last.starts_with("only the first 1000"), "{last}");
+        // The diagnostics are a small part of the answer, which is about
+        // the plan's text, canonical text (five times the 6-byte edges here)
+        // and spec.
+        assert!(
+            answer["diagnostics"].to_string().len() < 150 * 1024,
+            "{}",
+            answer["diagnostics"].to_string().len()
+        );
+        assert!(size < MAX_FILE, "{size}");
+    }
+}
+
+#[tokio::test]
+async fn a_deeply_nested_plan_is_refused_or_shown_without_a_graph_in_bounded_answers() {
+    let fx = Fx::new();
+    // 40 templates deep and 40 000 bad edges at the bottom: 240 KB of
+    // plan, over 40 MB of canonical text and 160 MB of diagnostics before.
+    let text = bad_edges(40_000, 40);
+    assert!(text.len() < 300_000);
+    let (status, size, why) = apply_sized(&fx, &text).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
+    assert!(size < 1024, "{size}");
+
+    fx.put_file("plans/deep.json", text.as_bytes());
+    let (status, size, opened) = open_sized(&fx, "plans/deep.json").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(opened.get("plan").is_none(), "no graph view");
+    assert_eq!(opened["canonical"], false);
+    let diagnostics = opened["diagnostics"].as_array().unwrap();
+    // Why there is no graph, and the template past the depth the check
+    // follows.
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    assert!(
+        diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no graph view"),
+        "{diagnostics:?}"
+    );
+    assert!(size < 2 * text.len() + 4096, "{size}");
+
+    // A save answers with the diagnostics, as bounded.
+    let sha = opened["version"]["sha256"].as_str().unwrap();
+    let (status, size, saved) = send_sized(
+        fx.app(),
+        "PUT",
+        "/api/plan/file",
+        Some(json!({"path": "plans/deep.json", "text": text, "base_sha256": sha}).to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["canonical"], false);
+    assert!(size < 4096, "{size}");
+}
+
+#[tokio::test]
+async fn node_args_that_render_huge_are_refused_or_shown_without_a_graph() {
+    let fx = Fx::new();
+    // 262 KB of plan; 59.8 MB from apply and 29.6 MB from open before.
+    let text = deep_args(1000, 120);
+    let (status, size, why) = apply_sized(&fx, &text).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
+    assert!(size < 1024, "{size}");
+
+    fx.put_file("plans/args.json", text.as_bytes());
+    let (status, size, opened) = open_sized(&fx, "plans/args.json").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(opened.get("plan").is_none());
+    assert!(size < 2 * text.len() + 4096, "{size}");
+
+    // One node of it fits: its args are rendered whole.
+    let one = deep_args(1, 120);
+    let (status, _, parsed) = apply_sized(&fx, &one).await;
+    assert_eq!(status, StatusCode::OK, "{parsed}");
+    let args = parsed["plan"]["node_args"][0].as_str().unwrap();
+    let value: Value = serde_json::from_str(args).unwrap();
+    assert_eq!(
+        value.to_string(),
+        format!("{}{}", "[".repeat(120), "]".repeat(120))
+    );
+}
+
+impl Fx {
+    /// Replace the fake `blut-dsl` with a shell script running `body`.
+    fn dsl_script(&self, body: &str) {
+        std::fs::write(&self.dsl, format!("#!/bin/sh\n{body}\n")).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dsl_that_floods_its_output_is_stopped_and_refused() {
+    let fx = Fx::new();
+    fx.put_file("plans/s.star", b"def build(args):\n    pass\n");
+    let star = || {
+        send_sized(
+            fx.app(),
+            "POST",
+            "/api/plan/star",
+            Some(json!({"path": "plans/s.star"}).to_string()),
+            None,
+        )
+    };
+    // 64 MiB of JSON whitespace and then a plan: read in full and accepted
+    // before.
+    let plan = r#"{"name":"from-star","nodes":[{"stage":"demo.make"}]}"#;
+    fx.dsl_script(&format!(
+        "head -c 67108864 /dev/zero | tr '\\000' ' '; printf '%s' '{plan}'"
+    ));
+    let started = std::time::Instant::now();
+    let (status, size, why) = star().await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
+    assert!(
+        why["error"].as_str().unwrap().contains("on stdout"),
+        "{why}"
+    );
+    assert!(size < 1024, "{size}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+
+    // 64 MiB on stderr and a refusal: read in full before.
+    fx.dsl_script("head -c 67108864 /dev/zero | tr '\\000' 'e' >&2; exit 1");
+    let (status, size, why) = star().await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{why}");
+    assert!(
+        why["error"].as_str().unwrap().contains("on stderr"),
+        "{why}"
+    );
+    assert!(size < 1024, "{size}");
+
+    // A plan just under the limit, as blut-dsl prints it (its canonical
+    // text), is evaluated.
+    let pad = "x".repeat(MAX_FILE - 200);
+    let spec = format!(r#"{{"name":"{pad}","nodes":[]}}"#);
+    let canonical = blut_web::gui::types::canonical_text(&serde_json::from_str(&spec).unwrap());
+    assert!(canonical.len() <= MAX_FILE);
+    std::fs::write(fx.tools().join("printed.json"), &canonical).unwrap();
+    fx.dsl_script(&format!(
+        "cat '{}'",
+        fx.tools().join("printed.json").display()
+    ));
+    let (status, _, evaluated) = star().await;
+    assert_eq!(status, StatusCode::OK, "{evaluated}");
+    assert_eq!(evaluated["text"].as_str().unwrap(), canonical);
 }

@@ -20,6 +20,7 @@
 use blut::framework::plan_spec::{PlanSpec, SpecNode};
 use serde::{Deserialize, Serialize};
 
+use super::structure::{MAX_DIAGNOSTICS, capped};
 use crate::gui::types::Diagnostic;
 
 /// One graph edit.
@@ -69,24 +70,34 @@ pub struct Applied {
     pub notes: Vec<Diagnostic>,
 }
 
-/// Apply `ops` to `spec`, in order. See the module documentation.
+/// Apply `ops` to `spec`, in order. See the module documentation. The notes
+/// and the problems are each [`capped`] at [`MAX_DIAGNOSTICS`].
 pub fn apply(mut spec: PlanSpec, ops: &[EditOp]) -> Result<Applied, Vec<Diagnostic>> {
     let mut notes = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         match apply_one(&mut spec, op) {
-            Ok(mut more) => notes.append(&mut more),
+            Ok(mut more) => {
+                // One past the cap is enough for `capped` to say so.
+                more.truncate((MAX_DIAGNOSTICS + 1).saturating_sub(notes.len()));
+                notes.append(&mut more);
+            }
             Err(problems) => {
-                return Err(problems
-                    .into_iter()
-                    .map(|mut d| {
-                        d.message = format!("edit {i} ({}): {}", op.name(), d.message);
-                        d
-                    })
-                    .collect());
+                return Err(capped(
+                    problems
+                        .into_iter()
+                        .map(|mut d| {
+                            d.message = format!("edit {i} ({}): {}", op.name(), d.message);
+                            d
+                        })
+                        .collect(),
+                ));
             }
         }
     }
-    Ok(Applied { spec, notes })
+    Ok(Applied {
+        spec,
+        notes: capped(notes),
+    })
 }
 
 /// Node `index` of a plan with `n` nodes, or why not.
@@ -176,6 +187,7 @@ fn remove_node(spec: &mut PlanSpec, index: u32) -> Result<Vec<Diagnostic>, Vec<D
         .iter()
         .enumerate()
         .filter(|(_, map)| map.parent == index)
+        .take(MAX_DIAGNOSTICS + 1)
         .map(|(k, map)| {
             let label = map
                 .label
@@ -202,6 +214,9 @@ fn remove_node(spec: &mut PlanSpec, index: u32) -> Result<Vec<Diagnostic>, Vec<D
     let mut kept = Vec::with_capacity(spec.edges.len());
     for (k, &(from, to)) in spec.edges.iter().enumerate() {
         if from == index || to == index {
+            if notes.len() > MAX_DIAGNOSTICS {
+                continue;
+            }
             notes.push(
                 Diagnostic::warning(format!(
                     "removed edge {k} ({from} -> {to}) with node {index}"
@@ -217,6 +232,9 @@ fn remove_node(spec: &mut PlanSpec, index: u32) -> Result<Vec<Diagnostic>, Vec<D
     let mut gates = Vec::with_capacity(spec.condition_gates.len());
     for (k, gate) in spec.condition_gates.iter().enumerate() {
         if gate.condition == index || gate.target == index {
+            if notes.len() > MAX_DIAGNOSTICS {
+                continue;
+            }
             notes.push(
                 Diagnostic::warning(format!(
                     "removed condition gate {k} ({} -> {}) with node {index}",
@@ -330,6 +348,41 @@ mod tests {
             .map(|d| d.field.as_deref().unwrap())
             .collect();
         assert_eq!(fields, ["edges[0]", "edges[1]", "condition_gates[1]"]);
+    }
+
+    #[test]
+    fn what_a_removal_takes_with_it_is_listed_up_to_the_cap() {
+        let fan: Vec<(u32, u32)> = (1..=3000).map(|i| (0, i)).collect();
+        let mut p = plan(3001, &fan);
+        p.condition_gates = vec![
+            ConditionGateSpec {
+                condition: 0,
+                target: 1,
+                when: true,
+            };
+            3000
+        ];
+        let out = apply(p, &[EditOp::RemoveNode { index: 0 }]).unwrap();
+        assert!(out.spec.edges.is_empty() && out.spec.condition_gates.is_empty());
+        assert_eq!(out.notes.len(), MAX_DIAGNOSTICS + 1);
+        assert!(
+            out.notes[MAX_DIAGNOSTICS]
+                .message
+                .starts_with("only the first")
+        );
+
+        // So are the expansions that refuse one.
+        let mut p = plan(2, &[]);
+        p.expansions = (0..3000)
+            .map(|_| MapSpec {
+                parent: 0,
+                template: plan(1, &[]),
+                label: None,
+            })
+            .collect();
+        let why = apply(p, &[EditOp::RemoveNode { index: 0 }]).unwrap_err();
+        assert_eq!(why.len(), MAX_DIAGNOSTICS + 1);
+        assert!(why[MAX_DIAGNOSTICS].message.starts_with("only the first"));
     }
 
     #[test]

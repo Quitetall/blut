@@ -115,6 +115,21 @@ their own rules unchanged.
    - **Limits.** A file is at most 2 MiB. An editor route reads a request
      body of up to twice that plus 64 KiB, because a file sent back as a
      JSON string grows by at most twice its length. `.star` is read-only.
+     Answers are bounded as well as requests, because pretty JSON grows
+     with nesting and a small plan can render to many times its size. A
+     buffer over 2 MiB is refused (413) by `apply` as by `check`. A plan
+     is rendered through a 2 MiB budget
+     (`gui::types::canonical_text_within`), and its nodes' args through
+     another. Past either, `apply` and `star` answer 413, and `open` and
+     `save` show no graph and send a diagnostic saying why. The text can
+     still be edited. The structural check lists at most 1000 problems,
+     then one saying there are more. It follows expansion templates 8
+     deep and names a template's path only in the diagnostic's field.
+     The CLI and `blut-dsl` are read only up to their limits, and either
+     is killed past them: the CLI at 8 MiB on stdout (502), `blut-dsl` at
+     2 MiB (413, the plan it prints is its canonical text), and both at
+     1 MiB on stderr (502). `blut-dsl` also runs with `RLIMIT_AS` at
+     1 GiB, set by the engine's rlimit containment rung.
 6. **Runs and writes are authorized and audited like the exec bridge.** A
    write calls `rbac::enforce(PlanEdit)` and a run calls
    `rbac::enforce(Run)`. Both target tenant `default`, and the allow or deny

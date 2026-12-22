@@ -8,9 +8,11 @@
 //! `<cli> plan check` knows whether every stage exists and every kind
 //! matches. A plan with no structural diagnostic can still be refused there.
 
+use std::ops::ControlFlow;
+
 use blut::framework::plan_spec::PlanSpec;
 
-use crate::gui::types::Diagnostic;
+use crate::gui::types::{Diagnostic, Severity};
 
 /// Parse `text` as a PlanSpec. A refusal is one diagnostic with serde's
 /// message and its line and column.
@@ -20,100 +22,180 @@ pub fn parse(text: &str) -> Result<PlanSpec, Vec<Diagnostic>> {
         .map_err(|e| vec![Diagnostic::error(format!("not a PlanSpec: {e}"))])
 }
 
+/// The most diagnostics [`check`] reports. Past it the check stops and adds
+/// one more, which says so ([`capped`] does the same for any list): a plan
+/// with thousands of bad edges is told about its first problems, not sent a
+/// list many times its own size.
+pub const MAX_DIAGNOSTICS: usize = 1000;
+
+/// How many levels of expansion templates [`check`] follows. The engine
+/// compiles one (a template with expansions of its own is refused in v1), so
+/// a plan nested deeper is told so once per template at this depth, and
+/// nothing below it is checked. Each level lengthens the field path every
+/// diagnostic below it names, which this also bounds.
+pub const MAX_TEMPLATE_DEPTH: usize = 8;
+
+/// The most nodes a cycle's diagnostic names; it counts the rest.
+const MAX_CYCLE_NODES: usize = 20;
+
 /// Every structural problem of `spec`, at once: an empty stage name, and an
 /// edge, condition gate or expansion that names a node the plan does not
 /// have, in the plan and in each expansion's template; and a cycle among the
-/// data edges.
+/// data edges. At most [`MAX_DIAGNOSTICS`] of them, then one saying there
+/// are more; templates are followed [`MAX_TEMPLATE_DEPTH`] deep.
 pub fn check(spec: &PlanSpec) -> Vec<Diagnostic> {
-    let mut out = Vec::new();
-    check_into(spec, "", &mut out);
-    out
+    let mut report = Report(Vec::new());
+    if check_into(spec, "", 0, &mut report).is_break() {
+        report.0.push(more_not_shown(Severity::Error));
+    }
+    report.0
+}
+
+/// `list` cut to its first [`MAX_DIAGNOSTICS`], with one more saying that it
+/// was cut when it was. A producer that may find many keeps one past the
+/// cap, no more, so this knows.
+pub fn capped(mut list: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    if let Some(first_cut) = list.get(MAX_DIAGNOSTICS) {
+        let severity = first_cut.severity;
+        list.truncate(MAX_DIAGNOSTICS);
+        list.push(more_not_shown(severity));
+    }
+    list
+}
+
+/// The diagnostic that ends a list cut at [`MAX_DIAGNOSTICS`], as severe as
+/// the first one it leaves out.
+fn more_not_shown(severity: Severity) -> Diagnostic {
+    Diagnostic {
+        severity,
+        ..Diagnostic::error(format!(
+            "only the first {MAX_DIAGNOSTICS} are listed; there are more"
+        ))
+    }
+}
+
+/// The diagnostics found so far, up to [`MAX_DIAGNOSTICS`].
+struct Report(Vec<Diagnostic>);
+
+impl Report {
+    /// Add the diagnostic `make` builds, or break when the report is full,
+    /// without building it.
+    fn push(&mut self, make: impl FnOnce() -> Diagnostic) -> ControlFlow<()> {
+        if self.0.len() >= MAX_DIAGNOSTICS {
+            return ControlFlow::Break(());
+        }
+        self.0.push(make());
+        ControlFlow::Continue(())
+    }
 }
 
 /// `check`, for the plan at field path `prefix` (empty for the top level,
-/// `expansions[0].template.` inside a template). A top-level node is pinned
-/// by its index; a template's node, whose index means nothing in the plan,
-/// by its field path.
-fn check_into(spec: &PlanSpec, prefix: &str, out: &mut Vec<Diagnostic>) {
+/// `expansions[0].template.` inside a template), `depth` templates down. A
+/// top-level node is pinned by its index; a template's node, whose index
+/// means nothing in the plan, by its field path. The path is in the field
+/// only, not the message. Breaks when the report is full.
+fn check_into(spec: &PlanSpec, prefix: &str, depth: usize, out: &mut Report) -> ControlFlow<()> {
     let n = spec.nodes.len();
     let top = prefix.is_empty();
     let has = |i: u32| (i as usize) < n;
     let plural = if n == 1 { "" } else { "s" };
+    let whose = if top { "the plan" } else { "the template" };
 
     for (i, node) in spec.nodes.iter().enumerate() {
         if node.stage.trim().is_empty() {
-            let d = Diagnostic::error(format!("{prefix}node {i} names no stage"));
-            out.push(if top {
-                d.at_node(i as u64).at_field("stage")
-            } else {
-                d.at_field(format!("{prefix}nodes[{i}].stage"))
-            });
+            out.push(|| {
+                let d = Diagnostic::error(format!("node {i} names no stage"));
+                if top {
+                    d.at_node(i as u64).at_field("stage")
+                } else {
+                    d.at_field(format!("{prefix}nodes[{i}].stage"))
+                }
+            })?;
         }
     }
     for (k, &(from, to)) in spec.edges.iter().enumerate() {
-        let field = format!("{prefix}edges[{k}]");
         for end in [from, to] {
             if !has(end) {
-                out.push(
+                out.push(|| {
                     Diagnostic::error(format!(
-                        "{prefix}edge {k} ({from} -> {to}) names node {end}, but the plan has {n} node{plural}"
+                        "edge {k} ({from} -> {to}) names node {end}, but {whose} has {n} node{plural}"
                     ))
-                    .at_field(field.clone()),
-                );
+                    .at_field(format!("{prefix}edges[{k}]"))
+                })?;
             }
         }
         if from == to && has(from) {
-            let d = Diagnostic::error(format!("{prefix}edge {k} leads from node {from} to itself"))
-                .at_field(field);
-            out.push(if top { d.at_node(u64::from(from)) } else { d });
+            out.push(|| {
+                let d = Diagnostic::error(format!("edge {k} leads from node {from} to itself"))
+                    .at_field(format!("{prefix}edges[{k}]"));
+                if top { d.at_node(u64::from(from)) } else { d }
+            })?;
         }
     }
     for (k, gate) in spec.condition_gates.iter().enumerate() {
         for (what, end) in [("condition", gate.condition), ("target", gate.target)] {
             if !has(end) {
-                out.push(
+                out.push(|| {
                     Diagnostic::error(format!(
-                        "{prefix}condition gate {k} names node {end} as its {what}, but the plan has {n} node{plural}"
+                        "condition gate {k} names node {end} as its {what}, but {whose} has {n} node{plural}"
                     ))
-                    .at_field(format!("{prefix}condition_gates[{k}].{what}")),
-                );
+                    .at_field(format!("{prefix}condition_gates[{k}].{what}"))
+                })?;
             }
         }
     }
     for (k, map) in spec.expansions.iter().enumerate() {
         if !has(map.parent) {
-            out.push(
+            out.push(|| {
                 Diagnostic::error(format!(
-                    "{prefix}expansion {k} maps over node {}, but the plan has {n} node{plural}",
+                    "expansion {k} maps over node {}, but {whose} has {n} node{plural}",
                     map.parent
                 ))
-                .at_field(format!("{prefix}expansions[{k}].parent")),
-            );
+                .at_field(format!("{prefix}expansions[{k}].parent"))
+            })?;
+        }
+        if depth >= MAX_TEMPLATE_DEPTH {
+            out.push(|| {
+                Diagnostic::error(format!(
+                    "expansion {k}'s template is more than {MAX_TEMPLATE_DEPTH} templates deep, \
+                     so it is not checked (the engine refuses expansions inside a template)"
+                ))
+                .at_field(format!("{prefix}expansions[{k}].template"))
+            })?;
+            continue;
         }
         check_into(
             &map.template,
             &format!("{prefix}expansions[{k}].template."),
+            depth + 1,
             out,
-        );
+        )?;
     }
     let cycle = super::layout::cyclic_nodes(n, spec.edges.iter().copied());
     if !cycle.is_empty() {
-        let list: Vec<String> = cycle.iter().map(usize::to_string).collect();
-        out.push(
+        out.push(|| {
+            let mut list: Vec<String> = cycle
+                .iter()
+                .take(MAX_CYCLE_NODES)
+                .map(usize::to_string)
+                .collect();
+            if cycle.len() > MAX_CYCLE_NODES {
+                list.push(format!("and {} more", cycle.len() - MAX_CYCLE_NODES));
+            }
             Diagnostic::error(format!(
-                "{prefix}the edges form a cycle through node{} {}",
+                "the edges form a cycle through node{} {}",
                 if cycle.len() == 1 { "" } else { "s" },
                 list.join(", ")
             ))
-            .at_field(format!("{prefix}edges")),
-        );
+            .at_field(format!("{prefix}edges"))
+        })?;
     }
+    ControlFlow::Continue(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::types::Severity;
 
     fn spec(text: &str) -> PlanSpec {
         parse(text).unwrap()
@@ -164,6 +246,109 @@ mod tests {
                 (None, Some("expansions[0].template.nodes[0].stage")),
                 (None, Some("expansions[0].template.edges[0]")),
             ]
+        );
+    }
+
+    /// A plan of `edges` edges `[0,0]` and no node: two problems each.
+    fn bad_edges(edges: usize) -> PlanSpec {
+        let list = vec!["[0,0]"; edges].join(",");
+        spec(&format!(
+            "{{\"name\":\"many\",\"nodes\":[],\"edges\":[{list}]}}"
+        ))
+    }
+
+    /// `depth` templates, each the only expansion of the one above, and
+    /// `inner` the innermost one.
+    fn nested(depth: usize, inner: &str) -> String {
+        let mut text = inner.to_string();
+        for _ in 0..depth {
+            text = format!(
+                "{{\"name\":\"t\",\"nodes\":[{{\"stage\":\"s\"}}],\"expansions\":[{{\"parent\":0,\"template\":{text}}}]}}"
+            );
+        }
+        text
+    }
+
+    #[test]
+    fn diagnostics_stop_at_the_cap_with_one_saying_so() {
+        let d = check(&bad_edges(40_000));
+        assert_eq!(d.len(), MAX_DIAGNOSTICS + 1);
+        assert!(
+            d[MAX_DIAGNOSTICS]
+                .message
+                .starts_with("only the first 1000"),
+            "{d:?}"
+        );
+        assert_eq!(d[MAX_DIAGNOSTICS].severity, Severity::Error);
+        // Exactly at the cap: nothing was left out, so nothing says so.
+        let d = check(&bad_edges(MAX_DIAGNOSTICS / 2));
+        assert_eq!(d.len(), MAX_DIAGNOSTICS);
+        assert!(!d.iter().any(|d| d.message.starts_with("only the first")));
+        // Any list is cut the same way.
+        assert_eq!(capped(check(&bad_edges(10))).len(), 20);
+        let long = capped(vec![Diagnostic::warning("w"); 5000]);
+        assert_eq!(long.len(), MAX_DIAGNOSTICS + 1);
+        assert!(long[MAX_DIAGNOSTICS].message.starts_with("only the first"));
+        assert_eq!(long[MAX_DIAGNOSTICS].severity, Severity::Warning);
+    }
+
+    #[test]
+    fn templates_are_followed_to_a_fixed_depth_and_name_their_path_once() {
+        // The bad edge is in the template MAX_TEMPLATE_DEPTH down: found,
+        // with its path in the field and not in the message.
+        let at = spec(&nested(
+            MAX_TEMPLATE_DEPTH,
+            r#"{"name":"in","nodes":[],"edges":[[0,0]]}"#,
+        ));
+        let d = check(&at);
+        assert_eq!(d.len(), 2, "{d:?}");
+        let field = d[0].field.as_deref().unwrap();
+        assert_eq!(
+            field.matches("expansions[0].template.").count(),
+            MAX_TEMPLATE_DEPTH
+        );
+        assert!(field.ends_with("template.edges[0]"), "{field}");
+        assert!(!d[0].message.contains("expansions"), "{}", d[0].message);
+        assert!(
+            d[0].message.contains("the template has 0 nodes"),
+            "{}",
+            d[0].message
+        );
+
+        // One level deeper, and 40 deep with 40 000 bad edges at the bottom:
+        // one diagnostic, at the template past the limit, whose path is as
+        // long as the limit allows.
+        for depth in [MAX_TEMPLATE_DEPTH + 2, 40] {
+            let edges = vec!["[0,0]"; 40_000].join(",");
+            let inner = format!("{{\"name\":\"in\",\"nodes\":[],\"edges\":[{edges}]}}");
+            let d = check(&spec(&nested(depth, &inner)));
+            assert_eq!(d.len(), 1, "{depth}: {d:?}");
+            assert!(d[0].message.contains("not checked"), "{d:?}");
+            let field = d[0].field.as_deref().unwrap();
+            assert_eq!(
+                field.matches("expansions[0]").count(),
+                MAX_TEMPLATE_DEPTH + 1
+            );
+            assert!(d[0].message.len() + field.len() < 400, "{d:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_cycle_names_its_first_nodes_and_counts_the_rest() {
+        let nodes = vec![r#"{"stage":"s"}"#; 500].join(",");
+        let ring: Vec<String> = (0..500)
+            .map(|i| format!("[{i},{}]", (i + 1) % 500))
+            .collect();
+        let s = spec(&format!(
+            "{{\"name\":\"ring\",\"nodes\":[{nodes}],\"edges\":[{}]}}",
+            ring.join(",")
+        ));
+        let d = check(&s);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(
+            d[0].message.ends_with("nodes 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, and 480 more"),
+            "{}",
+            d[0].message
         );
     }
 
