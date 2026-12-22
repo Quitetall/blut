@@ -44,6 +44,221 @@ fn art(job: &str, idx: i64, hash: &str) -> ArtifactRow {
     }
 }
 
+/// The export check of an empty dataset registry: only the runs decide.
+fn nothing_registered(_: &str) -> Result<bool> {
+    Ok(false)
+}
+
+fn run_in(job: &str, tenant: &str) -> RunRow {
+    RunRow {
+        job_id: job.into(),
+        recipe: "r".into(),
+        tenant: tenant.into(),
+        ..Default::default()
+    }
+}
+
+fn edge(job: &str, to_idx: i64, input: &str, output: &str) -> EdgeRow {
+    EdgeRow {
+        job_id: job.into(),
+        to_idx,
+        input_hash: input.into(),
+        output_hash: output.into(),
+    }
+}
+
+/// A lineage index and a dataset registry for the export boundary:
+///
+/// ```text
+/// restricted ─┐                      (registered, `restricted: true`, no run)
+/// malformed  ─┤                      (registered, `restricted: "yes"`, no run)
+/// open       ─┼─► model              (registered, `restricted: false`, no run)
+/// unknown    ─┤    (research run)    (not registered, no run)
+/// badtenant  ─┘                      (artifact of a run whose tenant does not parse)
+///     ▲
+/// badinput                           (not registered, no run: only behind badtenant)
+/// ```
+struct ExportFixture {
+    db: TestDb,
+    registry: rusqlite::Connection,
+    _registry_dir: tempfile::TempDir,
+}
+
+impl ExportFixture {
+    fn new() -> Self {
+        let db = db();
+        db.record_run(&run_in("job-model", "research/dev")).unwrap();
+        db.record_run(&run_in("job-bad", "a/b/c")).unwrap();
+        db.record_artifact(&art("job-model", 1, "model")).unwrap();
+        db.record_artifact(&art("job-bad", 0, "badtenant")).unwrap();
+        for input in ["restricted", "malformed", "open", "unknown", "badtenant"] {
+            db.record_edge(&edge("job-model", 1, input, "model"))
+                .unwrap();
+        }
+        db.record_edge(&edge("job-bad", 0, "badinput", "badtenant"))
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::datasets_db::open_at(&dir.path().join("datasets.db")).unwrap();
+        for (name, metadata) in [
+            ("restricted", r#"{"restricted":true}"#),
+            ("malformed", r#"{"restricted":"yes"}"#),
+            ("open", r#"{"restricted":false}"#),
+        ] {
+            let path = dir.path().join(format!("{name}.jsonl"));
+            std::fs::write(&path, "{\"x\":1}\n").unwrap();
+            let mut record =
+                crate::datasets_db::record_from_jsonl(name, &path, "jsonl", None).unwrap();
+            // The registry names the bytes the lineage index records.
+            record.sha256 = name.into();
+            record.metadata = Some(metadata.into());
+            crate::datasets_db::add(&registry, &record).unwrap();
+        }
+        Self {
+            db,
+            registry,
+            _registry_dir: dir,
+        }
+    }
+
+    fn withholds(&self) -> impl Fn(&str) -> Result<bool> + '_ {
+        |sha256: &str| crate::dataset_registry::export_withholds(Some(&self.registry), sha256)
+    }
+
+    /// The hashes of the exported graph of `model`, sorted.
+    fn exported(&self) -> Vec<String> {
+        let withholds = self.withholds();
+        let graph = self
+            .db
+            .graph_upstream("model", Visibility::Export(&withholds))
+            .unwrap();
+        for (from, to) in &graph.edges {
+            assert!(
+                graph.nodes.iter().any(|n| &n.content_hash == from)
+                    && graph.nodes.iter().any(|n| &n.content_hash == to),
+                "edge {from} -> {to} names a node the export withheld"
+            );
+        }
+        graph.nodes.into_iter().map(|n| n.content_hash).collect()
+    }
+
+    /// The data sources of the exported card of `model`.
+    fn card_sources(&self) -> Vec<String> {
+        let withholds = self.withholds();
+        self.db
+            .model_card("model", Visibility::Export(&withholds))
+            .unwrap()
+            .expect("the model's run is exportable")
+            .content
+            .data_sources
+    }
+}
+
+#[test]
+fn every_node_is_shown_without_the_export_boundary() {
+    let f = ExportFixture::new();
+    let graph = f.db.graph_upstream("model", Visibility::All).unwrap();
+    let hashes: Vec<&str> = graph
+        .nodes
+        .iter()
+        .map(|n| n.content_hash.as_str())
+        .collect();
+    assert_eq!(
+        hashes,
+        [
+            "badinput",
+            "badtenant",
+            "malformed",
+            "model",
+            "open",
+            "restricted",
+            "unknown"
+        ]
+    );
+}
+
+#[test]
+fn export_withholds_a_run_whose_tenant_does_not_parse() {
+    let f = ExportFixture::new();
+    let exported = f.exported();
+    assert!(!exported.contains(&"badtenant".to_string()), "{exported:?}");
+    assert!(
+        !exported.contains(&"badinput".to_string()),
+        "the inputs of a withheld artifact are never walked: {exported:?}"
+    );
+    assert!(!f.card_sources().contains(&"badtenant".to_string()));
+}
+
+#[test]
+fn export_withholds_a_restricted_dataset_with_no_run() {
+    let f = ExportFixture::new();
+    assert!(!f.exported().contains(&"restricted".to_string()));
+    assert!(!f.card_sources().contains(&"restricted".to_string()));
+}
+
+#[test]
+fn export_withholds_a_dataset_whose_marker_is_not_boolean() {
+    let f = ExportFixture::new();
+    assert!(!f.exported().contains(&"malformed".to_string()));
+    assert!(!f.card_sources().contains(&"malformed".to_string()));
+}
+
+#[test]
+fn export_keeps_an_unrestricted_dataset_with_no_run() {
+    let f = ExportFixture::new();
+    assert!(f.exported().contains(&"open".to_string()));
+    assert!(f.card_sources().contains(&"open".to_string()));
+}
+
+#[test]
+fn export_keeps_an_unregistered_hash_with_no_run() {
+    let f = ExportFixture::new();
+    assert_eq!(f.exported(), ["model", "open", "unknown"]);
+    assert_eq!(f.card_sources(), ["open", "unknown"]);
+}
+
+/// `trace` refuses an artifact with no run; the export withholds it.
+#[test]
+fn export_withholds_an_artifact_without_run_custody() {
+    let f = ExportFixture::new();
+    f.db.record_artifact(&art("orphan-job", 0, "orphan"))
+        .unwrap();
+    f.db.record_edge(&edge("job-model", 1, "orphan", "model"))
+        .unwrap();
+    assert!(!f.exported().contains(&"orphan".to_string()));
+}
+
+/// Bytes with no artifact row but recorded as a stage output are judged by
+/// the run that recorded the edge, not by the registry.
+#[test]
+fn export_judges_an_output_without_an_artifact_row_by_its_edge_run() {
+    let f = ExportFixture::new();
+    f.db.record_run(&run_in("job-clinical", "clinical/prod"))
+        .unwrap();
+    f.db.record_edge(&edge("job-clinical", 1, "phi", "derived"))
+        .unwrap();
+    f.db.record_edge(&edge("job-model", 1, "derived", "model"))
+        .unwrap();
+    let exported = f.exported();
+    assert!(!exported.contains(&"derived".to_string()), "{exported:?}");
+    assert!(!exported.contains(&"phi".to_string()), "{exported:?}");
+}
+
+#[test]
+fn export_refuses_when_the_registry_cannot_answer() {
+    let f = ExportFixture::new();
+    let broken = |_: &str| Err(TrainError::other("registry unreadable"));
+    assert!(
+        f.db.graph_upstream("model", Visibility::Export(&broken))
+            .is_err()
+    );
+    // A withheld root ends the walk before any raw input reaches the registry.
+    let restricted_model =
+        f.db.model_card("badtenant", Visibility::Export(&broken))
+            .unwrap();
+    assert!(restricted_model.is_none(), "a withheld model has no card");
+}
+
 #[test]
 fn metric_store_records_ranks_and_finals() {
     let db = db();
@@ -360,7 +575,10 @@ fn an_artifact_is_attributed_to_the_job_that_produced_it() {
         wall_unix: None,
     }])
     .unwrap();
-    let card = db.model_card("modelhash", true).unwrap().expect("a card");
+    let card = db
+        .model_card("modelhash", Visibility::Export(&nothing_registered))
+        .unwrap()
+        .expect("a card");
     let rendered = card.render();
     assert!(rendered.contains("producer"), "{rendered}");
     assert!(rendered.contains("val_r"), "{rendered}");
@@ -447,6 +665,16 @@ fn generic_trace_refuses_restricted_provenance() {
         .unwrap();
     let error = db.trace("restrictedhash").unwrap_err().to_string();
     assert!(error.contains("Restricted provenance"));
+}
+
+/// The export withholds such a run's artifacts; `trace` refuses them.
+#[test]
+fn generic_trace_refuses_a_run_whose_tenant_does_not_parse() {
+    let db = db();
+    db.record_run(&run_in("bad-job", "a/b/c")).unwrap();
+    db.record_artifact(&art("bad-job", 0, "badhash")).unwrap();
+    let error = db.trace("badhash").unwrap_err().to_string();
+    assert!(error.contains("invalid tenant metadata"), "{error}");
 }
 
 #[test]

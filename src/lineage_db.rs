@@ -41,6 +41,7 @@ mod record;
 mod rows;
 
 pub(crate) use diff::*;
+pub use graph::Visibility;
 pub use ingest::*;
 pub use rows::*;
 

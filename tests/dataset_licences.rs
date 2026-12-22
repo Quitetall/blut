@@ -6,7 +6,7 @@
 
 use blut::dataset_sources::{self, model_card_with_licences, upstream_licences};
 use blut::datasets_db;
-use blut::lineage_db::{ArtifactRow, EdgeRow, LineageDb, RunRow};
+use blut::lineage_db::{ArtifactRow, EdgeRow, LineageDb, RunRow, Visibility};
 use blut::lineage_report::LicensedModelCard;
 
 /// A 64-hex content hash built by repeating `c`.
@@ -155,7 +155,12 @@ fn a_declaration_on_a_derived_dataset_covers_what_is_upstream_of_it() {
 #[test]
 fn the_licence_section_has_its_own_hash_and_leaves_the_card_alone() {
     let (_td, lineage, datasets) = fixture();
-    let plain = lineage.model_card(&h('z'), true).unwrap().unwrap();
+    let withholds =
+        |sha256: &str| blut::dataset_registry::export_withholds(Some(&datasets), sha256);
+    let plain = lineage
+        .model_card(&h('z'), Visibility::Export(&withholds))
+        .unwrap()
+        .unwrap();
     let card = model_card_with_licences(&lineage, &datasets, &h('z'), true)
         .unwrap()
         .unwrap();

@@ -119,15 +119,7 @@ pub fn registry_path() -> Result<PathBuf> {
     if let Some(p) = crate::paths::env_var_os("BLUT_MEMORY_DB") {
         return Ok(PathBuf::from(p));
     }
-    if let Some(root) = crate::paths::state_root() {
-        std::fs::create_dir_all(&root).map_err(|e| TrainError::Io {
-            path: root.clone(),
-            source: e,
-        })?;
-        return Ok(root.join("conversations.db"));
-    }
-    let path = crate::paths::store_default(crate::paths::Store::Datasets)
-        .ok_or_else(|| TrainError::other("data_local_dir() unavailable; set $BLUT_MEMORY_DB"))?;
+    let path = registry_location()?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| TrainError::Io {
             path: dir.to_path_buf(),
@@ -137,11 +129,47 @@ pub fn registry_path() -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Where [`registry_path`] puts the registry, without creating its folder.
+pub fn registry_location() -> Result<PathBuf> {
+    if let Some(p) = crate::paths::env_var_os("BLUT_MEMORY_DB") {
+        return Ok(PathBuf::from(p));
+    }
+    if let Some(root) = crate::paths::state_root() {
+        return Ok(root.join("conversations.db"));
+    }
+    crate::paths::store_default(crate::paths::Store::Datasets)
+        .ok_or_else(|| TrainError::other("data_local_dir() unavailable; set $BLUT_MEMORY_DB"))
+}
+
 /// Open the datasets table (creates it idempotently). Read+write.
 /// Caller is responsible for ensuring `path`'s parent dir exists
 /// when using `open_at`; the canonical `open()` handles that.
 pub fn open() -> Result<Connection> {
     open_at(&registry_path()?)
+}
+
+/// Open this host's registry ([`registry_location`]) for reading; see
+/// [`open_read_only_at`].
+pub fn open_read_only() -> Result<Option<Connection>> {
+    open_read_only_at(&registry_location()?)
+}
+
+/// Open the registry at `path` for reading: `None` when there is no file.
+/// Nothing is created or migrated, so the tables may be missing (a LAMU
+/// memory database BLUT never wrote to).
+pub fn open_read_only_at(path: &Path) -> Result<Option<Connection>> {
+    let exists = path.try_exists().map_err(|e| TrainError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    if !exists {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| TrainError::other(format!("open {}: {e}", path.display())))?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))
+        .map_err(|e| TrainError::other(format!("busy_timeout: {e}")))?;
+    Ok(Some(conn))
 }
 
 pub fn open_at(path: &Path) -> Result<Connection> {

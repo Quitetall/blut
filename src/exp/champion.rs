@@ -1169,13 +1169,18 @@ pub fn card(src: &Sources, tenant: Option<&str>, exp: &str, alias: &str) -> Resu
 
 /// The lineage part of a card: [`crate::lineage_db::LineageDb::model_card`],
 /// with the run of `job` when the index names another producer. Without an
-/// index entry the card holds the hash and the job only.
+/// index entry the card holds the hash and the job only. An export, as
+/// `blut lineage card` is: this host's dataset registry judges the raw data
+/// sources.
 fn lineage_content(src: &Sources, hash: &str, job: Option<&str>) -> Result<CardContent> {
     let Some(db) = crate::lineage_db::LineageDb::open_read_only_at(&src.lineage_db)? else {
         return Ok(CardContent::new(hash).with_job_id(job.map(str::to_string)));
     };
+    let datasets = crate::datasets_db::open_read_only()?;
+    let withholds =
+        |sha256: &str| crate::dataset_registry::export_withholds(datasets.as_ref(), sha256);
     let mut content = db
-        .model_card(hash, true)?
+        .model_card(hash, crate::lineage_db::Visibility::Export(&withholds))?
         .map(|card| card.content)
         .unwrap_or_else(|| CardContent::new(hash));
     if let Some(job) = job
