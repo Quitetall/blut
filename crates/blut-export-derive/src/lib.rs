@@ -8,7 +8,10 @@
 //! field without a class (a `String`, a number, a `serde_json::Value`) fails
 //! that bound, so the type does not compile. A field serde skips
 //! (`#[serde(skip)]`, `#[serde(skip_serializing)]`) is not emitted and needs
-//! no class.
+//! no class. In a recursive type the bound names `()`, a class, where the
+//! field's type names the type itself (`Vec<Self>` is bound as `Vec<()>`):
+//! the container is checked, and the type's own fields are checked by its
+//! own bounds.
 //!
 //! It refuses the serde attributes that route a value through a function
 //! of the type's own instead of the field's `Serialize`: `with`,
@@ -21,7 +24,10 @@
 use proc_macro::TokenStream;
 use proc_macro2::{TokenStream as TokenStream2, TokenTree};
 use quote::quote;
-use syn::{Attribute, Data, DeriveInput, Fields, Type, parse_macro_input, parse_quote};
+use syn::{
+    Attribute, Data, DeriveInput, Fields, GenericArgument, Ident, PathArguments, Type,
+    parse_macro_input, parse_quote,
+};
 
 /// Implement `blut_types::cloud::Classified`: see the crate docs.
 #[proc_macro_derive(Classified)]
@@ -56,6 +62,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
     let mut where_clause = where_clause.cloned().unwrap_or_else(|| parse_quote!(where));
     for ty in emitted {
+        let ty = without_self(ty, name);
         where_clause
             .predicates
             .push(parse_quote!(#ty: ::blut_types::cloud::Classified));
@@ -64,6 +71,50 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
         #[automatically_derived]
         impl #impl_generics ::blut_types::cloud::Classified for #name #type_generics #where_clause {}
     })
+}
+
+/// `ty` with every mention of the type being derived (`name`, or `Self`)
+/// replaced by `()`. Bounding a field `Vec<Self>` by `Vec<Self>:
+/// Classified` asks for the impl being written, a cycle the trait solver
+/// does not close; `Vec<()>: Classified` checks the container alone.
+fn without_self(ty: &Type, name: &Ident) -> Type {
+    let mut ty = ty.clone();
+    replace_self(&mut ty, name);
+    ty
+}
+
+fn replace_self(ty: &mut Type, name: &Ident) {
+    match ty {
+        Type::Path(path) if path.qself.is_none() => {
+            let segments = &path.path.segments;
+            let itself =
+                segments.len() == 1 && (segments[0].ident == *name || segments[0].ident == "Self");
+            if itself {
+                *ty = parse_quote!(());
+                return;
+            }
+            for segment in &mut path.path.segments {
+                if let PathArguments::AngleBracketed(args) = &mut segment.arguments {
+                    for arg in &mut args.args {
+                        if let GenericArgument::Type(inner) = arg {
+                            replace_self(inner, name);
+                        }
+                    }
+                }
+            }
+        }
+        Type::Reference(reference) => replace_self(&mut reference.elem, name),
+        Type::Slice(slice) => replace_self(&mut slice.elem, name),
+        Type::Array(array) => replace_self(&mut array.elem, name),
+        Type::Paren(paren) => replace_self(&mut paren.elem, name),
+        Type::Group(group) => replace_self(&mut group.elem, name),
+        Type::Tuple(tuple) => {
+            for elem in &mut tuple.elems {
+                replace_self(elem, name);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Collect the type of every field of `fields` that serde emits.

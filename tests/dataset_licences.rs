@@ -10,7 +10,7 @@
 
 use blut::dataset_sources::{self, model_card_with_licences, upstream_licences};
 use blut::datasets_db;
-use blut::lineage_db::{ArtifactRow, EdgeRow, FileDigestRow, LineageDb, RunRow, Visibility};
+use blut::lineage_db::{ArtifactRow, EdgeRow, FileDigestRow, LineageDb, RunRow};
 use blut::lineage_report::LicensedModelCard;
 
 /// A 64-hex content hash built by repeating `c`.
@@ -116,7 +116,7 @@ fn fixture() -> (tempfile::TempDir, LineageDb, rusqlite::Connection) {
 #[test]
 fn the_card_lists_every_upstream_licence_and_the_undeclared_input() {
     let (_td, lineage, datasets) = fixture();
-    let got = upstream_licences(&lineage, &datasets, &h('z'), Visibility::All).unwrap();
+    let got = upstream_licences(&lineage, &datasets, &h('z')).unwrap();
     let pairs: Vec<(&str, Vec<&str>)> = got
         .licences
         .iter()
@@ -145,7 +145,7 @@ fn a_declaration_on_a_derived_dataset_covers_what_is_upstream_of_it() {
         .record_artifact(&artifact(0, "load", &h('c')))
         .unwrap();
     lineage.record_edge(&edge(1, &h('c'), &h('m'))).unwrap();
-    let before = upstream_licences(&lineage, &datasets, &h('z'), Visibility::All).unwrap();
+    let before = upstream_licences(&lineage, &datasets, &h('z')).unwrap();
     assert_eq!(before.undeclared, vec![h('c'), h('u')]);
 
     // Registering the mixture with its sources covers everything upstream of it.
@@ -156,7 +156,7 @@ fn a_declaration_on_a_derived_dataset_covers_what_is_upstream_of_it() {
         &file_of('m'),
         Some(r#"{"sources":[{"id":"mixed-c","licence":"MIT"}]}"#),
     );
-    let after = upstream_licences(&lineage, &datasets, &h('z'), Visibility::All).unwrap();
+    let after = upstream_licences(&lineage, &datasets, &h('z')).unwrap();
     assert_eq!(after.undeclared, vec![h('u')]);
     let licences: Vec<&str> = after.licences.iter().map(|l| l.licence.as_str()).collect();
     assert_eq!(
@@ -167,18 +167,11 @@ fn a_declaration_on_a_derived_dataset_covers_what_is_upstream_of_it() {
 
 #[test]
 fn the_licence_section_has_its_own_hash_and_leaves_the_card_alone() {
-    let (td, lineage, datasets) = fixture();
-    let mut stores = blut::export::Stores::under(td.path());
-    stores.datasets = td.path().join("datasets.db");
-    let boundary = blut::export::ExportBoundary::open(&lineage, &stores).unwrap();
-    let plain = lineage
-        .model_card(&h('z'), Visibility::Export(&boundary))
+    let (_td, lineage, datasets) = fixture();
+    let plain = lineage.model_card(&h('z')).unwrap().unwrap();
+    let card = model_card_with_licences(&lineage, &datasets, &h('z'))
         .unwrap()
         .unwrap();
-    let card =
-        model_card_with_licences(&lineage, &datasets, &h('z'), Visibility::Export(&boundary))
-            .unwrap()
-            .unwrap();
     assert_eq!(
         card.card, plain,
         "the card inside is the one built without it"

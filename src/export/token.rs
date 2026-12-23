@@ -536,6 +536,7 @@ mod tests {
         const CLOUD: &str = "crates/blut-types/src/cloud/mod.rs";
         const GATEKEEPER: &str = "crates/blut-types/src/cloud/gatekeeper.rs";
         const TOKEN: &str = "src/export/token.rs";
+        const CLOUD_VOCAB: &str = "src/export/cloud/vocab.rs";
         let allowed: [(&str, &[&str]); 6] = [
             // Minting an admitted row: only `admit`, through this module.
             ("admitted_by_the_boundary", &[TOKEN]),
@@ -546,8 +547,9 @@ mod tests {
             ("impl Classified", &[CLASSES, TOKEN]),
             // What an export line names its job by.
             ("impl AdmittedJob", &[CLASSES, TOKEN]),
-            // A label's vocabulary: none ships yet.
-            ("impl Vocabulary", &[]),
+            // A label's vocabularies: the words admitted rows recorded, and an
+            // Open run's recorded tokens.
+            ("impl Vocabulary", &[CLOUD_VOCAB]),
         ];
         let watch = source_guard::Watch {
             idents: &["admitted_by_the_boundary", "serialize_class", "ClassTag"],
@@ -577,6 +579,7 @@ mod tests {
             ("impl Classified", CLASSES),
             ("impl AdmittedJob", TOKEN),
             ("ClassTag", GATEKEEPER),
+            ("impl Vocabulary", CLOUD_VOCAB),
         ] {
             assert!(
                 seen.contains(&(what.to_string(), file.to_string())),

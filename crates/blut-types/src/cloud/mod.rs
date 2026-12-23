@@ -12,6 +12,7 @@
 //! status line the web and the sidecars share.
 
 mod classes;
+pub mod experiment;
 mod export_line;
 pub mod gatekeeper;
 

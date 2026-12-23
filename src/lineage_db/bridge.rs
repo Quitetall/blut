@@ -412,58 +412,6 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("artifact rows collect: {e}")))
     }
 
-    /// Every hash the index names whose first 8 characters occur anywhere
-    /// in the hex run `hex`: of artifact rows, and of edge inputs and
-    /// outputs (each stored lowercase). For the redaction of a hash, or of a
-    /// prefix of one, wherever it stands in a hex run of running text. An
-    /// artifact's and an edge output's are found through their indexes, a
-    /// range for each distinct 8 characters of the run; an edge input's,
-    /// which no index serves, by one scan of the edges. Sorted.
-    pub(crate) fn known_hashes_in(&self, hex: &str) -> Result<Vec<String>> {
-        let hex = hex.to_ascii_lowercase();
-        let mut heads: Vec<&str> = (0..=hex.len().saturating_sub(8))
-            .filter_map(|at| hex.get(at..at + 8))
-            .collect();
-        heads.sort_unstable();
-        heads.dedup();
-        let mut out = Vec::new();
-        let mut indexed = self
-            .conn
-            .prepare_cached(
-                "SELECT content_hash FROM artifacts
-                 WHERE content_hash >= ?1 AND content_hash < ?1 || 'g'
-                 UNION
-                 SELECT output_hash FROM lineage_edges
-                 WHERE output_hash >= ?1 AND output_hash < ?1 || 'g'",
-            )
-            .map_err(|e| TrainError::other(format!("known hashes prepare: {e}")))?;
-        for head in heads {
-            let rows = indexed
-                .query_map(params![head], |r| r.get::<_, String>(0))
-                .map_err(|e| TrainError::other(format!("known hashes query: {e}")))?;
-            for row in rows {
-                out.push(row.map_err(|e| TrainError::other(format!("known hashes row: {e}")))?);
-            }
-        }
-        let mut inputs = self
-            .conn
-            .prepare_cached(
-                "SELECT DISTINCT input_hash FROM lineage_edges
-                 WHERE length(input_hash) >= 8
-                   AND instr(?1, lower(substr(input_hash, 1, 8))) > 0",
-            )
-            .map_err(|e| TrainError::other(format!("known inputs prepare: {e}")))?;
-        let rows = inputs
-            .query_map(params![hex], |r| r.get::<_, String>(0))
-            .map_err(|e| TrainError::other(format!("known inputs query: {e}")))?;
-        for row in rows {
-            out.push(row.map_err(|e| TrainError::other(format!("known inputs row: {e}")))?);
-        }
-        out.sort_unstable();
-        out.dedup();
-        Ok(out)
-    }
-
     /// The distinct hashes that start with the lowercase hex `prefix`: of
     /// artifact rows and of edge outputs. Sorted.
     pub(crate) fn hashes_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {

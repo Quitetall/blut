@@ -532,9 +532,6 @@ fn capacity_hold(dim: &Dim, used: u64, capacity: u64, need: u64) -> HoldReason {
 /// node(s)`: an export drops the count (docs/EXPORT_BOUNDARY.md, D7).
 pub(crate) const QUEUE_HOLD_TEXT: (&str, &str) = ("behind ", " higher-priority node(s)");
 
-/// A queue hold as an export shows it, without the count.
-pub(crate) const QUEUE_HOLD_UNCOUNTED: &str = "behind higher-priority work";
-
 /// The hold of a node behind `n` others.
 pub(crate) fn queue_hold(n: usize) -> HoldReason {
     let (head, tail) = QUEUE_HOLD_TEXT;

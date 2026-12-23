@@ -1,0 +1,20 @@
+error[E0277]: `String` is not a class an export may emit
+ --> tests/ui/fail_recursive_unclassified.rs:7:28
+  |
+7 | #[derive(serde::Serialize, Classified)]
+  |                            ^^^^^^^^^^ no class
+  |
+  = help: the trait `Classified` is not implemented for `String`
+  = note: an export emits only classes (Word, Template, Label, Name, Measure, Agg, Digest, an admitted id) and structures of them: docs/EXPORT_BOUNDARY.md §7.1
+  = help: the following other types implement trait `Classified`:
+            &T
+            ()
+            Agg<T>
+            BTreeMap<K, V>
+            BTreeSet<T>
+            Box<T>
+            Digest
+            ExportLine<J, V>
+          and $N others
+  = note: required for `BTreeMap<String, ()>` to implement `Classified`
+  = note: this error originates in the derive macro `Classified` (in Nightly builds, run with -Z macro-backtrace for more info)

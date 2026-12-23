@@ -15,12 +15,13 @@
 //! refuses the whole view; nothing is ever partly shown. The rule, the
 //! authorities and the surfaces are documented in `docs/EXPORT_BOUNDARY.md`.
 //!
-//! Each export view exists once, on the boundary ([`ExportBoundary::graph`],
-//! [`card`](ExportBoundary::card), [`trace`](ExportBoundary::trace),
-//! [`diff`](ExportBoundary::diff), [`catalog`](ExportBoundary::catalog)), and
-//! the CLI, the web sidecar and the experiment views share it. A view answers
-//! [`Found::NotFound`] for what is unknown and for what is withheld alike, so
-//! no answer tells a reader that restricted data exists.
+//! Each export view exists once, as a typed builder in [`cloud`]
+//! ([`ExportBoundary::graph`], [`card`](ExportBoundary::card),
+//! [`trace`](ExportBoundary::trace), [`diff`](ExportBoundary::diff),
+//! [`catalog`](ExportBoundary::catalog)), and the CLI, the web sidecar and the
+//! experiment views share it. A view answers [`Found::NotFound`] for what is
+//! unknown and for what is withheld alike, so no answer tells a reader that
+//! restricted data exists.
 //!
 //! A boundary is built for one command or one request: it memoizes its
 //! judgements, and a store changed since it was opened is not seen.
@@ -33,14 +34,12 @@ use crate::error::{Result, TrainError};
 use crate::lineage_db::LineageDb;
 
 mod admit;
+pub mod cloud;
 mod judge;
 mod launch_legacy;
-mod redact;
 mod snapshot;
 #[doc(hidden)]
 pub mod surfaces;
-mod tree;
-mod views;
 
 #[cfg(test)]
 mod tests;
@@ -49,11 +48,10 @@ pub use crate::custody::markers::marked as args_marked;
 /// `token` is a child of `admit`, so only the boundary's admissions reach
 /// its minting functions; it is public here, at `export::token`.
 pub use admit::{Admissible, token};
+pub use cloud::exported_card_hash;
 pub(crate) use judge::minted_before_cutover;
 pub(crate) use launch_legacy::{LaunchCustody, plan_judged_args, resume_custody};
 pub use launch_legacy::{launch_custody, require_off_box, require_placeable};
-pub use redact::WITHHELD;
-pub use views::TraceView;
 
 use snapshot::{ModelSnapshot, RegistrySnapshot};
 
@@ -222,10 +220,6 @@ struct Memo {
     unattributed: Option<bool>,
     /// Whether each registry record of the snapshot may be named.
     records: HashMap<usize, bool>,
-    /// Whether running text may show each absolute path judged.
-    paths: HashMap<String, bool>,
-    /// Whether running text may show each run of hex judged.
-    hex_runs: HashMap<String, bool>,
 }
 
 /// The export boundary over one lineage index: see the module docs.
@@ -270,8 +264,7 @@ impl<'db> ExportBoundary<'db> {
         })
     }
 
-    /// The lineage index this boundary judges. A [`crate::lineage_db::Visibility::Export`]
-    /// view refuses a boundary built over another index.
+    /// The lineage index this boundary judges.
     pub fn lineage(&self) -> &'db LineageDb {
         self.lineage
     }
@@ -288,24 +281,6 @@ impl<'db> ExportBoundary<'db> {
                 Ok(judge::tenant_label_internal(tenant))
             }
         }
-    }
-
-    /// The indexed run of `job`, when the boundary allows the job, its
-    /// arguments through [`redact`](Self::redact). `None` for a job it
-    /// withholds or the index does not hold.
-    pub fn run(&self, job: &str) -> Result<Option<crate::lineage_db::RunRow>> {
-        if !self.job_clean(job)? {
-            return Ok(None);
-        }
-        let Some(mut run) = self.lineage.get_run(job).map_err(refused)? else {
-            return Ok(None);
-        };
-        if let Some(raw) = &run.args_json {
-            let mut args: serde_json::Value = serde_json::from_str(raw).map_err(refused)?;
-            self.redact(&mut args)?;
-            run.args_json = Some(args.to_string());
-        }
-        Ok(Some(run))
     }
 
     /// The tenant of the job `job`, when the boundary allows it: the one its
@@ -442,27 +417,6 @@ impl<'db> ExportBoundary<'db> {
     pub fn why(&self, id: &str) -> Result<Vec<String>> {
         self.reasons(id)
     }
-}
-
-/// The hash of the card [`ExportBoundary::card`] exports for `hash`, for a
-/// local view that shows it (`blut model show`): `None` when no card is
-/// exported, because the index holds none, the boundary withholds or does
-/// not know `hash`, or the stores refuse to be judged (logged, as every
-/// refusal is). A local view does not fail for want of an export.
-pub fn exported_card_hash(stores: &Stores, hash: &str) -> Option<String> {
-    let card = || -> Result<Option<String>> {
-        let Some(lineage) = stores.open_lineage()? else {
-            return Ok(None);
-        };
-        Ok(match ExportBoundary::open(&lineage, stores)?.card(hash)? {
-            Found::Shown(card) => Some(card.card.card_hash),
-            Found::Ambiguous(_) | Found::NotFound => None,
-        })
-    };
-    card().unwrap_or_else(|error| {
-        tracing::debug!("no exported card hash for {hash}: {error}");
-        None
-    })
 }
 
 /// How many jobs [`record_legacy_custody`] judged.

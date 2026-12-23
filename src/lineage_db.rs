@@ -43,7 +43,6 @@ mod rows;
 
 pub use bridge::{FileDigestRow, ReadKind, RunRead};
 pub(crate) use diff::*;
-pub use graph::Visibility;
 pub use ingest::*;
 pub use rows::*;
 
