@@ -1,0 +1,64 @@
+{
+  "schema": "blut.presence-show/v1",
+  "configured": true,
+  "state": "present",
+  "source": "live",
+  "since_unix_ms": 1798059480000,
+  "profile": "game",
+  "why": "trigger gamemode selects game",
+  "frozen": 1,
+  "trigger": {
+    "trigger": "gamemode",
+    "profile": "game",
+    "why": "GameMode has 1 client",
+    "since_unix_ms": 1798059480000
+  },
+  "next": {
+    "state": "present",
+    "why": "trigger gamemode selects game",
+    "source": "live",
+    "active_ticks": 2,
+    "hot_ticks": 0,
+    "calm_ticks": 0,
+    "want_freeze": false,
+    "want_thaw": false
+  },
+  "gpu_jobs": [
+    {
+      "job": "20261223-190000-000000002",
+      "node": "finetune",
+      "gpus": [0],
+      "class": "batch",
+      "preemptible": true,
+      "drain": false,
+      "state": "stopping",
+      "release": "graceful",
+      "release_requested_unix_ms": 1798059480000,
+      "checkpoint": null,
+      "lose_if_now_secs": null,
+      "next_checkpoint_in_secs": null
+    },
+    {
+      "job": "20261223-180000-000000001",
+      "node": "train",
+      "gpus": [1],
+      "class": "batch",
+      "preemptible": true,
+      "drain": true,
+      "state": "waiting_for_gpu",
+      "release": null,
+      "release_requested_unix_ms": null,
+      "checkpoint": {
+        "schema": "blut.checkpoint-status/v1",
+        "step": 5000,
+        "last_checkpoint_step": 5000,
+        "last_checkpoint_unix_ms": 1798059000000,
+        "next_checkpoint_step": null,
+        "next_checkpoint_eta_unix_ms": null,
+        "updated_unix_ms": 1798059000000
+      },
+      "lose_if_now_secs": null,
+      "next_checkpoint_in_secs": null
+    }
+  ]
+}

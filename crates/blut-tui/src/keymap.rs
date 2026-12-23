@@ -47,6 +47,8 @@ pub(crate) enum Ctx {
     ExpList,
     ExpBoard,
     ExpDetail,
+    /// The GPU handoff view.
+    Gpu,
 }
 
 impl Ctx {
@@ -108,6 +110,18 @@ pub(crate) enum Action {
     ExpQueue,
     /// Experiments: the selected trial's log, DAG or metrics.
     ExpJump(View),
+    /// Open the GPU handoff view.
+    Gpu,
+    /// GPU view: use the GPU at the next checkpoint.
+    GpuNext,
+    /// GPU view: use the GPU now (asks first).
+    GpuNow,
+    /// GPU view: give the GPU back to training.
+    GpuGive,
+    /// GPU view: the next duration (1 hour, 3 hours, until morning).
+    GpuFor,
+    /// GPU view: back to automatic (drop the override).
+    GpuAuto,
 }
 
 /// The contexts a binding applies in.
@@ -174,6 +188,7 @@ const DIGITS: &[KeyCode] = &[
 ];
 
 const QUEUE: Where = Where::Only(&[Ctx::Queue]);
+const GPU: Where = Where::Only(&[Ctx::Gpu]);
 const EXP: Where = Where::Only(Ctx::EXP);
 const DETAIL: Where = Where::Only(Ctx::DETAIL);
 const OVERVIEW: Where = Where::Only(&[Ctx::Overview]);
@@ -191,6 +206,19 @@ pub(crate) const BINDINGS: &[Binding] = &[
     b(&[C('a')], "a", "finished too", Action::ToggleAll, QUEUE),
     b(&[C('r')], "r", "refresh", Action::Refresh, QUEUE),
     b(BACK, "b", "back", Action::Back, QUEUE),
+    // ── the GPU handoff view ────────────────────────────────────────
+    b(
+        &[C('n')],
+        "n",
+        "GPU at next checkpoint",
+        Action::GpuNext,
+        GPU,
+    ),
+    b(&[C('t')], "t", "GPU now (asks)", Action::GpuNow, GPU),
+    b(&[C('g')], "g", "give GPU back", Action::GpuGive, GPU),
+    b(&[C('d')], "d", "how long", Action::GpuFor, GPU),
+    b(&[C('a')], "a", "automatic", Action::GpuAuto, GPU),
+    b(BACK, "b", "back", Action::Back, GPU),
     // ── the Experiments view ────────────────────────────────────────
     b(UP, "↑↓", "select", Action::Up, EXP),
     b(DOWN, "", "", Action::Down, EXP),
@@ -359,6 +387,7 @@ pub(crate) const BINDINGS: &[Binding] = &[
         Action::Experiments,
         Where::All,
     ),
+    b(&[C('U')], "U", "GPU handoff", Action::Gpu, Where::All),
     b(&[C('?')], "?", "keys", Action::Help, Where::All),
     b(&[C('q')], "q", "quit", Action::Quit, Where::All),
 ];
@@ -450,6 +479,15 @@ pub(crate) fn help_lines(ctx: Ctx, tabs: usize) -> Vec<(String, String)> {
     rows
 }
 
+/// How the legend writes the key of `action` in `ctx`, if one is bound
+/// there: for views that name their keys in their own text.
+pub(crate) fn key_of(ctx: Ctx, action: Action) -> Option<&'static str> {
+    in_force(ctx)
+        .into_iter()
+        .find(|bd| bd.action == action && !bd.label.is_empty())
+        .map(|bd| bd.shown)
+}
+
 /// Every character the overview binds, which no recipe hotkey may take.
 pub(crate) fn overview_chars() -> Vec<char> {
     in_force(Ctx::Overview)
@@ -483,6 +521,7 @@ mod tests {
         Ctx::ExpList,
         Ctx::ExpBoard,
         Ctx::ExpDetail,
+        Ctx::Gpu,
     ];
 
     fn key(code: KeyCode) -> KeyEvent {

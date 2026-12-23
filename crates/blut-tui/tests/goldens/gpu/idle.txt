@@ -1,0 +1,26 @@
+┌ GPU handoff (b back) ────────────────────────────────────────────────────────────────────────────────────────────────┐
+│GPU: free for training                                                                                                │
+│presence away (live) · profile away                                                                                   │
+│why       idle for 30m                                                                                                │
+│                                                                                                                      │
+│no GPU job holds or waits for the GPU                                                                                 │
+│                                                                                                                      │
+│n  use the GPU at the next checkpoint, for 3 hours: nothing holds the GPU                                             │
+│t  use the GPU now, for 3 hours: nothing is lost (asks first)                                                         │
+│g  give the GPU back to training, for 3 hours                                                                         │
+│a  back to automatic: no override in force                                                                            │
+│d  how long: for 1 hour · [for 3 hours] · until morning (08:00)                                                       │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ presence away · profile away · GPU: free for training · no caps
+ n GPU at next checkpoint • t GPU now (asks) • g give GPU back • d how long • a automatic • b back • r refresh • J/L/Y/H

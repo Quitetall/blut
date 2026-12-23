@@ -1,0 +1,27 @@
+icon: appointment-soon
+title: GPU: training is stopping
+tooltip: presence present (live) · profile game (trigger gamemode)
+tooltip: trigger gamemode selects game
+tooltip: 20261223-190000-000000002 node finetune on GPU 0: stopping (graceful stop)
+tooltip: 20261223-180000-000000001 node train on GPU 1: waiting for the GPU, checkpoint ~10 min ago
+menu:
+  GPU: training is stopping
+  presence present (live) · profile game (trigger gamemode)
+  ----
+  [x] Use GPU at next checkpoint >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Use GPU now (loss unknown) >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Give GPU back >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [ ] Back to automatic
+  ----
+  [x] Open BLUT
+  [x] Refresh
+  [x] Quit tray

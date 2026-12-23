@@ -1,0 +1,23 @@
+icon: dialog-warning
+title: GPU: cannot read presence
+tooltip: `blut host presence show` failed
+menu:
+  GPU: cannot read presence
+  ----
+  [x] Use GPU at next checkpoint >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Use GPU now >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Give GPU back >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [ ] Back to automatic
+  ----
+  [x] Open BLUT
+  [x] Refresh
+  [x] Quit tray

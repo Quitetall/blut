@@ -23,6 +23,7 @@ const ALL_VIEWS: &[View] = &[
     View::Reset,
     View::Experiments,
     View::Node,
+    View::Gpu,
 ];
 
 fn job(id: &str, state: JobState) -> JobSummary {

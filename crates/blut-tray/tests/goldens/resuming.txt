@@ -1,0 +1,26 @@
+icon: media-playback-start
+title: GPU: training
+tooltip: presence away (override) · profile away
+tooltip: override by owner@desk: blut tray: give the GPU back
+tooltip: 20261223-180000-000000001 node train on GPU 0: resuming, checkpoint ~10 min ago
+menu:
+  GPU: training
+  presence away (override) · profile away
+  ----
+  [x] Use GPU at next checkpoint >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Use GPU now (lose ~10 min) >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Give GPU back >
+    [x] for 1 hour
+    [x] for 3 hours
+    [x] until morning (08:00)
+  [x] Back to automatic
+  ----
+  [x] Open BLUT
+  [x] Refresh
+  [x] Quit tray

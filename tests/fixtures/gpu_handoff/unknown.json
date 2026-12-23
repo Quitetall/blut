@@ -1,0 +1,21 @@
+{
+  "schema": "blut.presence-show/v1",
+  "configured": true,
+  "state": "unknown",
+  "source": "live",
+  "since_unix_ms": 0,
+  "profile": "away",
+  "why": "no fresh presence record",
+  "frozen": 0,
+  "next": {
+    "state": "away",
+    "why": "idle for 30m",
+    "source": "live",
+    "active_ticks": 0,
+    "hot_ticks": 0,
+    "calm_ticks": 0,
+    "want_freeze": false,
+    "want_thaw": false
+  },
+  "gpu_jobs": []
+}

@@ -1,0 +1,43 @@
+{
+  "schema": "blut.presence-show/v1",
+  "configured": true,
+  "state": "present\u001b[2J",
+  "source": ["override"],
+  "since_unix_ms": -5,
+  "profile": "game\u001b]0;pwned\u0007\u202eevil",
+  "why": "\u001b[31mred\u001b[0m\nsecond line\r\tand a very long reason that goes on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on",
+  "frozen": "lots",
+  "override_until_unix_ms": 1e300,
+  "trigger": {"trigger": {"nested": true}, "profile": 7},
+  "gpu_jobs": [
+    "not an object",
+    {"node": "no job id"},
+    {
+      "job": "evil\u001b[2J\u001b[H_job_\u202e",
+      "node": {"deep": [1, 2, 3]},
+      "gpus": [0, "x", null, 99999999999999999999],
+      "class": 12,
+      "preemptible": "yes",
+      "drain": 1,
+      "state": "exploding",
+      "release": "obliterate",
+      "release_requested_unix_ms": -1,
+      "checkpoint": {"schema": "blut.checkpoint-status/v1", "step": -3, "last_checkpoint_step": 1.5, "last_checkpoint_unix_ms": "soon", "updated_unix_ms": 1e300},
+      "lose_if_now_secs": -720,
+      "next_checkpoint_in_secs": 1e30
+    },
+    {
+      "job": "20261223-180000-000000001",
+      "node": "train",
+      "gpus": [0],
+      "class": "batch",
+      "preemptible": true,
+      "drain": true,
+      "state": "running",
+      "release": null,
+      "checkpoint": null,
+      "lose_if_now_secs": 359.6,
+      "next_checkpoint_in_secs": 59.2
+    }
+  ]
+}

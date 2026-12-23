@@ -2903,3 +2903,134 @@ shell trainer that checkpoints on SIGTERM; it checks that every step runs
 exactly once. `broker::preempt` unit-tests the victim rule and the refusal.
 Running it with a real GPU trainer needs the owner's go.
 <!-- PT-GPU:end -->
+
+<!-- PT-GPU-UI:begin -->
+### PT-GPU-UI: taking the GPU from the terminal and the tray
+
+Training holds the GPU while nobody is at the desk. When the owner sits down
+to play or work, they take the GPU, either at the job's next checkpoint (no
+work lost) or now (the work since its last checkpoint is lost). At night they
+give it back, or the override they set simply ends. Two clients do this:
+the cockpit (`blut tui`, key `U`) and a desktop tray icon (`blut-tray`). Both
+read `blut host presence show --json` and act only through `blut host
+presence set|clear`. They never signal a job, write a lease or read a store.
+That one path means a take from the tray, the cockpit or a shell is the same
+audited override.
+
+**What the clients read.** They read the `gpu_jobs` list of `presence show
+--json` (schema `blut.presence-show/v1` or `/v2`). Each entry gives the job,
+node, GPUs, class, `preemptible`, `drain`, its state (`running`, `draining`,
+`stopping`, `waiting_for_gpu`, `resuming`), the release asked for, its
+last checkpoint, `lose_if_now_secs` and `next_checkpoint_in_secs`. From this
+list a client works out who has the GPU:
+
+| State | When | Tray icon |
+|---|---|---|
+| draining | a job is `draining` or `stopping` | `appointment-soon` |
+| training | a job is `running` or `resuming` | `media-playback-start` |
+| yours | presence is `present` and no job holds the GPU | `input-gaming` |
+| away | presence is away or unknown, and no job holds the GPU | `weather-clear-night` |
+| off | no `[presence]` in the broker config | `dialog-information` |
+
+When the status cannot be read (the CLI is missing, fails, hangs past its
+20 s bound, or prints something that is not this schema), the icon is
+`dialog-warning` and the first error line is shown. The actions stay enabled,
+because a failed read is no reason to block a take. A blut that prints no
+`gpu_jobs` (one older than the handoff) is shown as such, and presence still
+works.
+
+**The actions.** Each action is one command line. Durations are 1 hour,
+3 hours, or until morning (08:00 local by default, `--morning HH:MM` on the
+tray). A duration is sent as whole minutes rounded up, at most `24h`.
+
+| Action | Command line |
+|---|---|
+| Use GPU at the next checkpoint | `blut host presence set present --for D --release next-checkpoint --reason "<client>: use the GPU at the next checkpoint" --json` |
+| Use GPU now | `blut host presence set present --for D --release now --reason "<client>: use the GPU now" --json` |
+| Give GPU back | `blut host presence set away --for D --reason "<client>: give the GPU back" --json` |
+| Back to automatic | `blut host presence clear --json` |
+
+"Give GPU back" is an `away` override with a duration, not `clear`. Under
+`clear`, live presence takes over again, and live presence says the owner is
+at the desk, so it would take the GPU straight back. The `away` override ends
+on its own, after which live presence and the triggers decide again. While
+it lasts it also outranks a trigger (`gamemode`), as every override does.
+"Back to automatic" drops any override at once; the tray offers it only
+while one is in force.
+
+**The cockpit.** `U` opens the GPU handoff view from every view, and `b` or
+Esc returns to the view it was opened from. The view shows who has the GPU
+and why, then a table with the columns JOB, NODE, GPU, STATE, RELEASE, LAST
+CHECKPOINT, NEXT, LOSE NOW and NOTE, then the actions with their keys:
+
+| Key | Action |
+|---|---|
+| `n` | use the GPU at the next checkpoint |
+| `t` | use the GPU now; a confirm states what is killed and how much work it loses (`y` confirms, any other key cancels) |
+| `g` | give the GPU back |
+| `a` | back to automatic |
+| `d` | duration: 1 hour, 3 hours, until morning (08:00) |
+| `r` | read the status again |
+
+The keys and the legend come from the keymap (`crates/blut-tui/src/keymap.rs`).
+The status bar shows who has the GPU on every view, after the profile and
+its trigger: `GPU: training (next checkpoint ~6 min)`, `GPU: draining (yours
+at the checkpoint, ~4 min)`, `GPU: yours until 23:00`, or `GPU: ? (U shows
+why)`. It is read every 10 s, and every 3 s while the view is open. Reads and
+actions run off the UI thread. The CLI is `$BLUT_CLI`, else the binary
+running the cockpit when that is a cookbook binary (`lqt tui`), else `blut`.
+
+**The tray.** `crates/blut-tray` is a sidecar in its own workspace. It
+depends on nothing in the engine: it runs the CLI and parses the JSON. It is
+a StatusNotifierItem (KDE Plasma, also on Wayland, and any desktop with an
+SNI host) built on `ksni`, which speaks D-Bus through pure-Rust `zbus` and
+needs no GTK or system libraries. Its menu:
+
+```
+GPU: training (next checkpoint ~6 min)
+presence away (live) · profile away
+last: done: blut tray: use the GPU at the next checkpoint
+----
+Use GPU at next checkpoint (~6 min) >  for 1 hour / for 3 hours / until morning (08:00)
+Use GPU now (lose ~12 min)          >  for 1 hour / for 3 hours / until morning (08:00)
+Give GPU back                       >  for 1 hour / for 3 hours / until morning (08:00)
+Back to automatic
+----
+Open BLUT
+Refresh
+Quit tray
+```
+
+The `last:` line appears only after an action. The tooltip lists each job
+with its checkpoint age. "Open BLUT" runs `blut-web open` when `blut-web` is
+on PATH. Otherwise it opens `blut tui` in a terminal: `$TERMINAL`, else the
+first of konsole, gnome-terminal, kgx, kitty, alacritty, foot and xterm.
+
+Build it, then run it once without a desktop to see what it would show:
+
+```sh
+cargo build --release --locked --manifest-path crates/blut-tray/Cargo.toml
+crates/blut-tray/target/release/blut-tray --once            # blut on PATH
+crates/blut-tray/target/release/blut-tray --once --cli lqt  # a cookbook binary
+```
+
+`blut-tray` with no options shows the icon and reads the status every 5 s
+(`--interval`, 2 to 300). To start it at login, copy
+`contrib/desktop/blut-tray.desktop` to `~/.config/autostart/`. Nothing
+installs it for you.
+
+**Tests.** Both clients are tested against the same fixtures,
+`tests/fixtures/gpu_handoff/*.json`, which cover each state, presence off,
+an older blut, two jobs, and a hostile file with escapes, bidi marks, wrong
+types and huge numbers. `crates/blut-tui/src/gpu_tests.rs` draws every state
+against golden frames (`crates/blut-tui/tests/goldens/gpu/`,
+`BLUT_UPDATE_TUI_GOLDENS=1` rewrites them). It also checks the command line
+each key runs, the confirm and its loss, the status bar segment, that the
+legend comes from the keymap, and that the runner is bounded. The tray's
+tests (`crates/blut-tray/tests/`) check the state, icon and menu of every
+fixture against goldens (`BLUT_UPDATE_TRAY_GOLDENS=1`) and the command line
+of every menu entry. They click the `ksni` menu without D-Bus, behind the
+`Surface` trait, and run the runner against stub programs that hang, flood,
+fail, print binary output or leave a grandchild holding stdout. No test runs
+`blut` or touches a session bus.
+<!-- PT-GPU-UI:end -->

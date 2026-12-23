@@ -1,0 +1,45 @@
+{
+  "schema": "blut.presence-show/v1",
+  "configured": true,
+  "state": "present",
+  "source": "override",
+  "since_unix_ms": 1798059590000,
+  "profile": "present",
+  "why": "override by owner@desk: blut tray: use the GPU at the next checkpoint",
+  "frozen": 0,
+  "override_until_unix_ms": 1798066800000,
+  "next": {
+    "state": "present",
+    "why": "override by owner@desk",
+    "source": "override",
+    "active_ticks": 0,
+    "hot_ticks": 0,
+    "calm_ticks": 0,
+    "want_freeze": false,
+    "want_thaw": false
+  },
+  "gpu_jobs": [
+    {
+      "job": "20261223-180000-000000001",
+      "node": "train",
+      "gpus": [0],
+      "class": "batch",
+      "preemptible": true,
+      "drain": true,
+      "state": "draining",
+      "release": "next-checkpoint",
+      "release_requested_unix_ms": 1798059590000,
+      "checkpoint": {
+        "schema": "blut.checkpoint-status/v1",
+        "step": 4790,
+        "last_checkpoint_step": 4000,
+        "last_checkpoint_unix_ms": 1798058880000,
+        "next_checkpoint_step": 5000,
+        "next_checkpoint_eta_unix_ms": 1798059840000,
+        "updated_unix_ms": 1798059595000
+      },
+      "lose_if_now_secs": 720,
+      "next_checkpoint_in_secs": 240
+    }
+  ]
+}

@@ -28,6 +28,9 @@
 //!   * `Queue`       — this host's queue (`blut queue status`) + pause / unpause / cancel
 //!   * `Experiments` — experiments, their arms and trials, verdicts and curves (read only)
 //!   * `Node`        — this node's identity and speed, and the cluster it is in
+//!   * `Gpu`         — the GPU handoff: who has the GPU, each GPU job's checkpoints,
+//!     and taking the GPU at the next checkpoint or now, or giving it back
+//!     (`blut host presence set|clear`)
 //!
 //! ## Keys
 //! Every key of the main surfaces is one row of [`keymap::BINDINGS`]; the key
@@ -37,8 +40,9 @@
 //! asks in a y/N modal first.
 //!
 //! The row above the legend is the status bar: the presence profile in force,
-//! the trigger that chose it, its caps and anything pending or frozen, read
-//! (read-only) the way `blut host show` reads it.
+//! the trigger that chose it, who has the GPU (`blut host presence show
+//! --json`), its caps and anything pending or frozen, read (read-only) the way
+//! `blut host show` reads it.
 
 use anyhow::{Context, Result};
 use std::io;
@@ -103,6 +107,8 @@ fn isolate_datasets_db_for_tests() {
 mod builder;
 mod console;
 mod exp_view;
+mod gpu;
+mod gpu_view;
 mod host_status;
 mod keymap;
 mod queue_view;
@@ -143,6 +149,8 @@ enum View {
     Experiments,
     /// This node and the cluster it is in.
     Node,
+    /// The GPU handoff: who has the GPU, and taking or giving it.
+    Gpu,
 }
 
 impl View {
@@ -165,6 +173,7 @@ impl View {
             View::Queue => "Queue",
             View::Experiments => "Experiments",
             View::Node => "Node",
+            View::Gpu => "GPU handoff",
         }
     }
 }
@@ -318,6 +327,9 @@ struct App {
     queue: queue_view::QueueView,
     /// The Experiments view: its level, what it read and its selection.
     exp: exp_view::ExpView,
+    /// The GPU handoff: the last `presence show` read, the duration chosen,
+    /// the pending confirm and the actions in flight.
+    gpu: gpu_view::GpuView,
     /// The cookbook catalog this session was launched with (the binary
     /// composes it). Source of the recipe catalog + per-recipe default
     /// args — the TUI indexes the composed catalog, not any static slice,
@@ -409,6 +421,7 @@ impl App {
             reset_confirm: None,
             queue: queue_view::QueueView::new(),
             exp: exp_view::ExpView::new(),
+            gpu: gpu_view::GpuView::new(),
             registry,
             catalog,
             pending_focus: false,
@@ -1031,6 +1044,7 @@ impl App {
     /// calls it every pass.
     fn report_outcomes(&mut self) {
         let mut done = self.queue.take_outcomes();
+        done.extend(self.gpu.take_outcomes());
         self.recipe_children
             .retain_mut(|(name, child)| match child.try_wait() {
                 Ok(None) => true,
@@ -1143,6 +1157,7 @@ impl App {
             View::Reset => Ctx::Reset,
             View::Node => Ctx::Node,
             View::Queue => Ctx::Queue,
+            View::Gpu => Ctx::Gpu,
             View::Experiments => self.exp.key_ctx(),
         }
     }
@@ -1287,6 +1302,7 @@ async fn run_app<B: ratatui::backend::Backend>(
         // swapped in here, so no frame waits on a disk or GPU probe.
         app.report_outcomes();
         app.poll_refresh();
+        app.gpu.tick(app.view == View::Gpu);
         if app.last_refresh.elapsed() >= REFRESH_TICK {
             app.start_refresh();
         }
@@ -1344,3 +1360,10 @@ mod polish_tests;
 #[cfg(test)]
 #[path = "queue_view_tests.rs"]
 mod queue_view_tests;
+
+/// The GPU handoff: every state of tests/fixtures/gpu_handoff drawn against
+/// golden text, each key's command line, the legend from the keymap, and
+/// hostile CLI output.
+#[cfg(test)]
+#[path = "gpu_tests.rs"]
+mod gpu_tests;

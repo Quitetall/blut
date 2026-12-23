@@ -1,0 +1,26 @@
+┌ GPU handoff (b back) ────────────────────────────────────────────────────────────────────────────────────────────────┐
+│GPU: yours until 23:00, 1 job waiting                                                                                 │
+│presence present (override) · profile present                                                                         │
+│why       override by owner@desk: blut tui: use the GPU now                                                           │
+│                                                                                                                      │
+│JOB                        NODE   GPU    STATE    RELEASE  LAST CHECKPOINT         NEXT  LOSE NOW  NOTE               │
+│20261223-180000-000000001  train  GPU 0  waiting  -        step 5000, ~10 min ago  -     -                            │
+│                                                                                                                      │
+│n  use the GPU at the next checkpoint, for 3 hours: nothing holds the GPU                                             │
+│t  use the GPU now, for 3 hours: nothing is lost (asks first)                                                         │
+│g  give the GPU back to training, for 3 hours                                                                         │
+│a  back to automatic: drop the override, read presence live                                                           │
+│d  how long: for 1 hour · [for 3 hours] · until morning (08:00)                                                       │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ presence present (override) · profile present · GPU: yours until 23:00, 1 job waiting · no caps
+ n GPU at next checkpoint • t GPU now (asks) • g give GPU back • d how long • a automatic • b back • r refresh • J/L/Y/H

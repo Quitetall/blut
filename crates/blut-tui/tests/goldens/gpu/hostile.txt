@@ -1,0 +1,26 @@
+┌ GPU handoff (b back) ────────────────────────────────────────────────────────────────────────────────────────────────┐
+│GPU: training (next checkpoint <1 min)                                                                                │
+│presence present�[2J (-) · profile game�]0;pwned��evil                                                                │
+│why       �[31mred�[0m�second line��and a very long reason that goes on and on and on and on and on and on and on and │
+│on and on an…                                                                                                         │
+│                                                                                                                      │
+│JOB                        NODE   GPU      STATE      RELEASE  LAST CHECKPOINT  NEXT    LOSE NOW  NOTE                │
+│evil�[2J�[H_job_�          -      GPU 0,x  exploding  -        step 2           -       -         not preemptible     │
+│20261223-180000-000000001  train  GPU 0    running    -        -                <1 min  ~6 min                        │
+│2 unreadable GPU job entries left out                                                                                 │
+│                                                                                                                      │
+│n  use the GPU at the next checkpoint, for 3 hours: no work lost, yours in <1 min                                     │
+│t  use the GPU now, for 3 hours: loses ~6 min of work (asks first)                                                    │
+│g  give the GPU back to training, for 3 hours                                                                         │
+│a  back to automatic: no override in force                                                                            │
+│d  how long: for 1 hour · [for 3 hours] · until morning (08:00)                                                       │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ presence present[2J · profile game]0;pwnedevil · GPU: training (next checkpoint <1 min) · no caps
+ n GPU at next checkpoint • t GPU now (asks) • g give GPU back • d how long • a automatic • b back • r refresh • J/L/Y/H
