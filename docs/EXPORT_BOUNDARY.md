@@ -41,16 +41,21 @@ where they stand:
   `l-<job>`);
 - a withheld hash, and its first 8 or more characters, wherever they stand
   in a run of hex (`<hash>00`, `00<hash>`, `<prefix>00`), 12 or more (a
-  rendered prefix) after other hex (`00<prefix>`): the hashes judged are
-  those an authority knows whose first 8 characters occur in the run, one
-  index look-up per run whatever its length;
+  rendered prefix) after other hex (`00<prefix>`): a run that is a whole
+  hash an authority holds is judged by itself, by indexed look-ups of it;
+  any other run is judged against the hashes an authority knows whose first
+  8 characters occur in it, the index's found through its indexes but an
+  edge's input, found by one scan of the edges per run;
 - a restricted tenant label with its domain (`clinical/icu`), also after an
   `@` (`alice@clinical/icu`).
 
 A path is matched however it is written: percent-encoded (`EEG%20Exports`),
 shell-escaped (`EEG\ Exports`), as a `file://` URL, with `//`, `/./` or
 `/x/..` in it, read as the registry's lexical form reads it; what is
-replaced is the text as written. An object member whose key names something
+replaced is the text as written. The text as written is read too, so a
+later `..` does not fold a withheld path or job id out of what is read
+(`--data=<dir> && cd ../..`), and a withheld directory's path stays
+withheld when the path written after it steps out of it (`<dir>/../x`). An object member whose key names something
 withheld is dropped; JSON keeps its key order.
 
 A path is withheld when it is a withheld record's path, lies inside a record
@@ -448,6 +453,12 @@ boundary withholds it or refuses to judge it; it does not fail.
 - **The backstop's reading of free text** ends a withheld path at the end of
   its argument as above: a file name that holds white space followed by a
   flag, a path or a URL (`Jane -i.edf`, `a /b.edf`), or a `'` inside a path
-  a `'` opened, is cut there, and the rest of the name passes. A path
-  spelled with `+` for a space (form encoding) or with HTML entities is not
-  read as the path.
+  a `'` opened, or a `"`, `|`, `<`, `>` or backtick, or a closing bracket
+  it did not open, is cut there, and the rest of the name passes. A
+  withheld file's path with more after it (`rec.edf.gz`, a sidecar
+  `rec.edf.json`) is not that file's path, and passes unless it lies inside
+  a withheld directory. A path the reading cut short runs on to the end of
+  its argument, prose after it included (`failed reading [withheld]` for
+  `failed reading <dir>/x.edf: permission denied`). A path spelled with `+`
+  for a space (form encoding) or with HTML entities is not read as the
+  path.

@@ -31,7 +31,10 @@
 //! A path may be written many ways, and every way is read as the one the
 //! registry records (`Projection`): percent-encoded (`EEG%20Exports`),
 //! shell-escaped (`EEG\ Exports`), as a `file://` URL, with `//`, `/./` or
-//! `/x/..` in it. What is replaced is the text as it was written.
+//! `/x/..` in it. What is replaced is the text as it was written, and that
+//! text is read as written too: reading folds `/x/..` across the whole of
+//! what follows the last `/`, and must not fold away a withheld path or job
+//! id a later `..` follows.
 //!
 //! A record's name before `@` and the source ids it declares may be shared
 //! with other records: such a string is withheld only when no record it
@@ -274,15 +277,24 @@ impl ExportBoundary<'_> {
             for segment in text.split('/') {
                 let unescaped = segment.replace("~1", "/").replace("~0", "~");
                 if unescaped.contains('/')
-                    && !self
-                        .withheld_in(&Projection::of(&unescaped), spared)?
-                        .is_empty()
+                    && (!self.withheld_in(&unescaped, spared)?.is_empty()
+                        || !self
+                            .withheld_in(&Projection::of(&unescaped).text, spared)?
+                            .is_empty())
                 {
                     return Ok(Some(WITHHELD.to_string()));
                 }
             }
         }
-        let spliced = splice(text, view.original(self.withheld_in(&view, spared)?));
+        // The text as written is read too: the projection reads all after a
+        // path's last `/` as one component, so a later `..` folds away a
+        // withheld path or job id before it (`--data=<dir> && cd ../..`).
+        let mut taken = view.original(self.withheld_in(&view.text, spared)?);
+        if view.text != text {
+            taken.extend(self.withheld_in(text, spared)?);
+            taken = merged(taken);
+        }
+        let spliced = splice(text, taken);
         let replaced = spliced.as_deref().unwrap_or(text);
         let uncounted = uncount_queue_holds(replaced);
         Ok((spliced.is_some() || uncounted != replaced).then_some(uncounted))
@@ -337,14 +349,9 @@ impl ExportBoundary<'_> {
         Ok(shared_withheld && !shown)
     }
 
-    /// The ranges of `view`'s text an export withholds (module docs), as
-    /// they are found: they may overlap.
-    fn withheld_in(
-        &self,
-        view: &Projection,
-        spared: &HashSet<String>,
-    ) -> Result<Vec<Range<usize>>> {
-        let text = view.text.as_str();
+    /// The ranges of `text` an export withholds (module docs), as they are
+    /// found: they may overlap.
+    fn withheld_in(&self, text: &str, spared: &HashSet<String>) -> Result<Vec<Range<usize>>> {
         let mut taken = Vec::new();
         self.take_phrases(text, &mut taken)?;
         let shown = self.take_paths(text, &mut taken)?;
@@ -552,12 +559,31 @@ impl ExportBoundary<'_> {
     /// it begins is withheld and no hash it begins may be shown. The hashes
     /// judged are those an authority knows (the index, the model registry,
     /// the dataset registry, this boundary's judgements) whose first 8
-    /// characters occur in the run: one look-up per run, whatever its
-    /// length. Memoized.
+    /// characters occur in the run (the index's through its indexes, but an
+    /// edge's input: `LineageDb::known_hashes_in`).
+    ///
+    /// A run that is a whole hash is judged by itself first: a withheld one
+    /// is withheld, and one an authority holds and an export may show is
+    /// shown, by indexed look-ups of it alone. Such a hash holds another's
+    /// prefix only by chance: 12 characters after other hex, or a shared
+    /// start, which it begins too. Memoized.
     fn hex_withheld(&self, run: &str) -> Result<bool> {
         let run = run.to_ascii_lowercase();
         if let Some(known) = self.memo.borrow().hex_runs.get(&run) {
             return Ok(*known);
+        }
+        if is_hex64(&run) {
+            let verdict = if !self.allows(Subject::Hash(&run))? {
+                Some(true)
+            } else if self.hash_held(&run)? {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(verdict) = verdict {
+                self.memo.borrow_mut().hex_runs.insert(run, verdict);
+                return Ok(verdict);
+            }
         }
         let mut known = self.lineage.known_hashes_in(&run).map_err(refused)?;
         known.extend(self.models.hashes_in(&run));
@@ -619,6 +645,15 @@ impl ExportBoundary<'_> {
         }
         self.memo.borrow_mut().hex_runs.insert(run, verdict);
         Ok(verdict)
+    }
+
+    /// Whether an authority holds the hash `hash` (lowercase): the model
+    /// registry, the dataset registry, or the index as an artifact or an
+    /// edge's output. Indexed look-ups of `hash` alone.
+    fn hash_held(&self, hash: &str) -> Result<bool> {
+        Ok(!self.models.tenants_of(hash).is_empty()
+            || self.registry.records_with_sha(hash).next().is_some()
+            || !self.lineage.producers_of(hash).map_err(refused)?.is_empty())
     }
 }
 
@@ -860,23 +895,31 @@ impl Projection {
     }
 
     /// The ranges of the original the ranges `taken` of the projection
-    /// stand for, in order, those that overlap or touch merged.
+    /// stand for ([`merged`]).
     fn original(&self, taken: Vec<Range<usize>>) -> Vec<Range<usize>> {
-        let mut ranges: Vec<Range<usize>> = taken
-            .into_iter()
-            .filter(|r| r.start < r.end)
-            .map(|r| self.from[r.start].start..self.from[r.end - 1].end)
-            .collect();
-        ranges.sort_by_key(|r| r.start);
-        let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            match merged.last_mut() {
-                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-                _ => merged.push(range),
-            }
-        }
-        merged
+        merged(
+            taken
+                .into_iter()
+                .filter(|r| r.start < r.end)
+                .map(|r| self.from[r.start].start..self.from[r.end - 1].end)
+                .collect(),
+        )
     }
+}
+
+/// `ranges` in order, those that overlap or touch merged, empty ones
+/// dropped.
+fn merged(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.retain(|r| r.start < r.end);
+    ranges.sort_by_key(|r| r.start);
+    let mut out: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match out.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => out.push(range),
+        }
+    }
+    out
 }
 
 /// Whether a `file://` URL of an absolute path begins at unit `k`.

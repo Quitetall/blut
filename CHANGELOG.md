@@ -475,12 +475,16 @@ release has had.
   record's path or name where spaces or delimiters are in it
   (`--data=/srv/EEG Exports/rec.edf`, `trained on Ward 7 ICU`), however a
   path is written (percent-encoded, shell-escaped, a `file://` URL, `//`,
-  `/./`, `/x/..`), a path inside a withheld directory to the end of its
+  `/./`, `/x/..`; the text as written is read too, so a later `..` folds
+  nothing withheld away), a path inside a withheld directory to the end of its
   argument (`<dir>/Jane Doe 1999.edf` passed from its first space on), a
   withheld job glued into a longer token (a Slurm name `blut-<job>-0`, a
   lease `l-<job>`), a withheld hash or its rendered 12-character prefix
-  with more hex glued on either side (one index look-up per run of hex,
-  where every 64-character window was judged), and a restricted label after
+  with more hex glued on either side (a whole hash an authority holds is
+  judged by itself, and any other run of hex against the hashes whose
+  first 8 characters it holds, by indexed look-ups and one scan of the
+  edges' inputs; every 64-character window was judged), and a
+  restricted label after
   an `@` (`alice@clinical/icu`). A record's name before `@` and a source id
   it declares are withheld only when no record an export may show shares
   them (an open `tuh@v3` exported as `[withheld]@v3` beside a withheld

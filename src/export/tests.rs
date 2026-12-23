@@ -3342,3 +3342,75 @@ fn a_typed_export_is_serde_json_when_nothing_is_withheld() {
         serde_json::to_string_pretty(&value).unwrap()
     );
 }
+
+/// A later `..` folds no withheld path or job id out of what the backstop
+/// reads (E11): it read only the text with `/x/..` folded, and the fold reads
+/// all after a path's last `/` as one component, so `--data=<dir> && cd
+/// ../..` passed whole. A withheld directory's path stays withheld when the
+/// path written after it steps out of it again.
+#[test]
+fn a_later_dot_dot_folds_nothing_withheld_away() {
+    let w = open_world();
+    let icu = w.record_at(
+        "icu-dir",
+        &h('7'),
+        &w.root().join("icu2"),
+        Some(r#"{"clinical":true}"#),
+    );
+    let icu = icu.source_path.display().to_string();
+    let job = "20260101-000000-000000009";
+    w.run(job, "clinical/prod");
+    let b = w.boundary();
+    for (text, shown) in [
+        (
+            format!("python train.py --data {icu} && cd ../.."),
+            "python train.py --data [withheld] && cd ../..".to_string(),
+        ),
+        (
+            format!("--data={icu} --cfg ../../cfg.toml"),
+            "--data=[withheld] --cfg ../../cfg.toml".to_string(),
+        ),
+        (format!("{icu}/../open/x.edf"), WITHHELD.to_string()),
+        (
+            format!("/srv/x: job {job} failed, see out/.."),
+            "/srv/x: job [withheld] failed, see out/..".to_string(),
+        ),
+    ] {
+        assert_eq!(b.scrub(&text).unwrap(), shown, "{text}");
+    }
+    // An open path written so is shown.
+    let open = format!("{}/open/a/../x.edf && cd ../..", w.root().display());
+    assert_eq!(b.scrub(&open).unwrap(), open);
+}
+
+/// A whole hash an export may show, of an artifact the index holds, is
+/// judged by itself, as it was before the hex rework (G6): no other hash is
+/// looked up or judged for it. Every open hash shown searched every hash of
+/// the index for the heads it holds, and judged those it found.
+#[test]
+fn an_open_hash_is_judged_by_itself() {
+    let w = open_world();
+    let (one, two) = (hx("5eed5eed1", '1'), hx("5eed5eed2", '2'));
+    w.art("job-src", 5, &one);
+    w.art("job-src", 6, &two);
+    w.run("job-clin", "clinical/prod");
+    w.art("job-clin", 0, &h('c'));
+    let b = w.boundary();
+    for text in [one.clone(), format!("ckpt {one}.json, after {}", h('b'))] {
+        assert_eq!(b.scrub(&text).unwrap(), text);
+    }
+    assert!(!b.memo.borrow().hashes.contains_key(&two));
+    // A withheld one is withheld by itself, glued or not.
+    assert_eq!(
+        b.scrub(&format!("ckpt {}.json", h('c'))).unwrap(),
+        format!("ckpt {WITHHELD}")
+    );
+    // A prefix is judged against the hashes it begins.
+    assert_eq!(
+        b.scrub(&format!("ckpt {}", &h('c')[..12])).unwrap(),
+        format!("ckpt {WITHHELD}")
+    );
+    let shown = format!("ckpt {}", &two[..12]);
+    assert_eq!(b.scrub(&shown).unwrap(), shown);
+    assert!(b.memo.borrow().hashes.contains_key(&two));
+}
