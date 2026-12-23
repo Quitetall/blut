@@ -10,6 +10,11 @@ depend on this crate.
 
 ## [Unreleased]
 
+Since 0.4.0-alpha.1. Seeded stages, semantic graphs on the executor, gossip
+of adverts, key rotation and the GUI (`blut-web --workspace`) are new in this
+cycle; a Fixed or Security entry that names one of them hardens code that no
+release has had.
+
 ### Breaking
 - **`StageEvent::StageAdmitted` and `StageEvent::StagePlaced` gain a
   `profile` field** (the participation profile, PT-EST). Code that builds
@@ -34,6 +39,24 @@ depend on this crate.
 - **`rbac::Action` gains `PlanEdit`** (the 0.5 GUI's editor writes, see
   Added). `Action` is not `#[non_exhaustive]`, so an exhaustive `match` on it
   needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
+- **`blut-graph-core` 0.4.0 closes three compiler gaps.** An input
+  port bound at invocation was never checked: its proof and policy
+  requirements now must be in the graph's contract, judged by the predicate
+  edges use, or the compile fails with `CompileError::InvocationContractMismatch`.
+  The same holds for a feedback edge's `Zeroed` or `ContentId` initial value
+  (`InvalidFeedback`), and a subgraph's reference graph now assumes only the
+  requirements every outer input port shares, not their union.
+  The semantic pass dropped the graph's contract at a node mixing edge and
+  invocation inputs or fed a feedback initial value, and ignored feedback
+  edges, so a proof or fidelity the value had lost could still satisfy a
+  requirement; both are now exact. A plan's `propagated_proofs` now covers
+  every output it returns, not only those of nodes without an edge successor.
+  `max_conversion_states` was reset for every candidate lowering and region
+  candidates were held all at once, so a large graph could exhaust memory at
+  compile time; both budgets, and the new `max_region_states`, are now spent
+  across the whole compile. Graphs that compiled before can be refused; see
+  the crate README's "Upgrading from 0.3.0". `blut-semantic` already refused
+  invocation and feedback bindings and is unaffected beyond the version bump.
 
 ### Added
 - **Seeded stages: `Determinism::Seeded`, `CompiledPlan::with_seed` and
@@ -76,29 +99,12 @@ depend on this crate.
   at most 64 bytes. The first ingest after the upgrade writes
   `"profile": "unknown"` into every older line of `durations.jsonl`, once. The
   profile name `unknown` is reserved.
-- **The 0.5 GUI: design and seams ([docs/GUI.md](docs/GUI.md)).** `blut-web
-  --workspace DIR` turns on the plan editor's routes behind their own guard:
-  loopback by default, a per-launch token (written to a 0600 file, printed
-  only to a terminal), Host, Origin and fetch-metadata checks against DNS
-  rebinding and CSRF, and files confined to the workspace. Each route answers
-  501 until its package (gui-editor, gui-run, gui-comfy) lands.
-  `rbac::Action::PlanEdit` (operator) audits an editor write as `plan_edit`.
-- **ComfyUI in the GUI (package gui-comfy, docs/GUI.md §5).** `POST
-  /api/comfy/import` and `blut-web comfy import` turn a ComfyUI workflow into
-  a one-node plan whose stage is `comfy.prompt`. The workflow can be in the API
-  format or the UI format (version 0.4 or 1). Widget values are named from the
-  workflow or from a saved `/object_info` (`blut-web comfy object-info`).
-  Reroutes and primitives are resolved, notes are dropped, and a muted node is
-  dropped with a warning. A bypassed node, a subgraph, a group node and an
-  unnamed widget are refused, naming the node. `POST /api/comfy/export` and
-  `blut-web comfy export` give the prompt back, or refuse with one diagnostic
-  for each extra node, edge, gate and set knob. `blut-web comfy run` is the
-  program of the new `comfy` manifest cookbook. It submits the prompt to a
-  ComfyUI server over plain HTTP, polls its history and fetches each output
-  file, accepting only plain file names. It writes `comfy-result.json` with
-  every file's SHA-256. On a timeout (exit 1, saying it timed out) or SIGTERM
-  (exit 130) it deletes the prompt from the queue, or interrupts it by id if
-  it is running. Its exit codes are those of BLUT's one table.
+- **`p2p::peer_text`: the one module for text a peer supplies.**
+  `valid_node_name` (1 to 64 of `A-Z a-z 0-9 - _ .`), `check_free_text`
+  (bounded, no control or text-direction character) and `escape` (the display
+  form, `\u{..}` for each such character). A rotation statement's node
+  identity must be a node name (`KeyRotation::verify`), and so must a node
+  bound from a worker's placement.
 - **Key rotation detected automatically (PARTICIPATION.md P11).** `blut p2p
   keys rotate` replaces the mesh key and signs a statement, with the old key
   and countersigned by the new one, that hands the node identity on; the
@@ -125,12 +131,6 @@ depend on this crate.
   keys (`p2p::peer::key_fingerprint`). `p2p::rotation::check_key` (and
   `MeshNode::check_node_key`) is the one check for a node identity seen with
   a key.
-- **`p2p::peer_text`: the one module for text a peer supplies.**
-  `valid_node_name` (1 to 64 of `A-Z a-z 0-9 - _ .`), `check_free_text`
-  (bounded, no control or text-direction character) and `escape` (the display
-  form, `\u{..}` for each such character). A rotation statement's node
-  identity must be a node name (`KeyRotation::verify`), and so must a node
-  bound from a worker's placement.
 - **Gossip of adverts: `blut cluster status` lists the nodes the seed is not
   connected to** (PARTICIPATION.md P9, 0.5). A `p2p node` with gossip
   running signs its advert with its mesh key, with a generation and an
@@ -162,19 +162,13 @@ depend on this crate.
   `with_advert_cache` and `with_advert_cache_per_member`,
   `MeshNode::gossiped_adverts` and `check_node_keys`,
   `cluster::merge_gossiped`; `cluster::status` takes a key check.
-- **The 0.5 GUI runs plans (`blut-web`, package gui-run).** `POST
-  /api/plan/run` authorizes and audits `run`, refuses a file that is no
-  longer the checked version (409), copies the checked bytes to a private
-  snapshot in the state dir, and runs `<cli> plan run SNAPSHOT --json
-  --tenant default` detached in its own process group, through the same
-  queue and admission as the CLI (a dry run is `--dry-run`, waited for and
-  answered with its output). `GET /api/plan/runs/{launch}` reports the job
-  id, the exit code and the log's tail. The guard now also refuses a doubled
-  `Host`, `Origin`, `Sec-Fetch-Site` or `Authorization` header and a `Host`
-  that contradicts the request's authority, marks every answer `nosniff`,
-  and the editor's unsafe start-up options are refused before anything is
-  bound. Every page takes the launch token from the URL's `#token=` fragment
-  into the token box and clears the fragment.
+- **The 0.5 GUI: design and seams ([docs/GUI.md](docs/GUI.md)).** `blut-web
+  --workspace DIR` turns on the plan editor's routes behind their own guard:
+  loopback by default, a per-launch token (written to a 0600 file, printed
+  only to a terminal), Host, Origin and fetch-metadata checks against DNS
+  rebinding and CSRF, and files confined to the workspace. The packages
+  gui-editor, gui-run and gui-comfy (below) fill the routes in.
+  `rbac::Action::PlanEdit` (operator) audits an editor write as `plan_edit`.
 - **The plan editor in `blut-web` (0.5 GUI, package gui-editor).** With
   `--workspace DIR`, the `/plan` page opens, edits, checks and saves PlanSpec
   `.json` files in that directory: a graph view laid out the same way every
@@ -190,6 +184,103 @@ depend on this crate.
   which reads back to the same bytes; a hand-written file keeps its bytes until
   its first graph edit. `.star` scripts open read-only and are evaluated by
   `blut-dsl` out of process (`POST /api/plan/star`).
+- **The 0.5 GUI runs plans (`blut-web`, package gui-run).** `POST
+  /api/plan/run` authorizes and audits `run`, refuses a file that is no
+  longer the checked version (409), copies the checked bytes to a private
+  snapshot in the state dir, and runs `<cli> plan run SNAPSHOT --json
+  --tenant default` detached in its own process group, through the same
+  queue and admission as the CLI (a dry run is `--dry-run`, waited for and
+  answered with its output). `GET /api/plan/runs/{launch}` reports the job
+  id, the exit code and the log's tail. The guard now also refuses a doubled
+  `Host`, `Origin`, `Sec-Fetch-Site` or `Authorization` header and a `Host`
+  that contradicts the request's authority, marks every answer `nosniff`,
+  and the editor's unsafe start-up options are refused before anything is
+  bound. Every page takes the launch token from the URL's `#token=` fragment
+  into the token box and clears the fragment.
+- **ComfyUI in the GUI (package gui-comfy, docs/GUI.md §5).** `POST
+  /api/comfy/import` and `blut-web comfy import` turn a ComfyUI workflow into
+  a one-node plan whose stage is `comfy.prompt`. The workflow can be in the API
+  format or the UI format (version 0.4 or 1). Widget values are named from the
+  workflow or from a saved `/object_info` (`blut-web comfy object-info`).
+  Reroutes and primitives are resolved, notes are dropped, and a muted node is
+  dropped with a warning. A bypassed node, a subgraph, a group node and an
+  unnamed widget are refused, naming the node. `POST /api/comfy/export` and
+  `blut-web comfy export` give the prompt back, or refuse with one diagnostic
+  for each extra node, edge, gate and set knob. `blut-web comfy run` is the
+  program of the new `comfy` manifest cookbook. It submits the prompt to a
+  ComfyUI server over plain HTTP, polls its history and fetches each output
+  file, accepting only plain file names. It writes `comfy-result.json` with
+  every file's SHA-256. On a timeout (exit 1, saying it timed out) or SIGTERM
+  (exit 130) it deletes the prompt from the queue, or interrupts it by id if
+  it is running. Its exit codes are those of BLUT's one table
+  (docs/CLI_STANDARD.md §5): a refused prompt exits 2, an unreachable server
+  75 (try again later) and a timeout 1.
+- **BLUT's one exit-code table is public** as `blut::cli::EXIT_*` and
+  `blut::cli::EXIT_TABLE` (docs/CLI_STANDARD.md §5), so the sidecar binaries
+  exit by it too; `blut-web comfy` takes its codes from there.
+
+### Changed
+- **Docs: the status documents describe the state after 0.4.0-alpha.1.**
+  ROADMAP.md names 0.4.0-alpha.1 as the latest release, marks what landed
+  since as unreleased, and lists what is still owed (a real second machine,
+  a real GPU preemption run, a bake-off and participation rerun that pass,
+  the owner's decision on the `present` profile, the real GitHub App runs,
+  `blut node calibrate` and `blut host setup` on the owner's host).
+  docs/DISTRIBUTED_VALIDATION.md records the bake-off and participation runs
+  of 2026-12-19 and 2026-12-20, none of which passed, and docs/BAKEOFF.md and
+  docs/PARTICIPATION.md say so. README.md lists the unreleased work and no
+  longer calls the P2P mesh loopback-only.
+- **Lockfiles no longer pin the yanked serde 1.0.229.** serde, serde_core and
+  serde_derive move to 1.0.230 in the root `Cargo.lock` and in the lockfile of
+  every sidecar workspace and `fuzz/`; nothing else changes.
+- **Internal: large source files are split into submodules, and dead
+  crate-private code is gone.** The engine's CLI, experiments, broker, stores,
+  framework and p2p modules, the blut-tui and blut-gha sidecars (#310 to #313,
+  #315 to #317) and graph-core's `compile.rs` are pure moves: every public
+  path still resolves through re-exports from its old module, and #318 gates
+  three test imports so the Windows build compiles. #314 deletes dead
+  crate-private code (the ssh `sync_up` family, `snapshot::code::remote`,
+  `ObjectiveKey::NEUTRAL`), drops 33 stale `#[allow(dead_code)]`, removes two
+  bench baselines for benchmarks that no longer exist, and gives `blut-notify
+  --ledger`'s help the 0.4 default.
+- **Tooling: the fast CI tier caches dependencies and runs cargo-nextest**
+  (#320). A shared dependency cache (Swatinem/rust-cache, pinned) per
+  feature set or workspace, saved only from `main`; cargo-nextest for the
+  engine suites (doctests and `wrappers_shim` still run under `cargo test`);
+  `CARGO_INCREMENTAL=0` and line-tables-only debuginfo in the fast-tier
+  jobs; the in-tree example smoke runs before the tarball step; and the
+  duplicate `--features cloud` clippy step is gone.
+- **Tooling: CI verifies the engine chain's tarballs together.** The tarball
+  step packaged `blut` alone once `blut-types` and `blut-stats` of its version
+  were on crates.io, and so built it against the published crates: after
+  0.4.0-alpha.1 was published, the engine's first use of something newer in
+  `blut-types` (`history::UNKNOWN_PROFILE`) failed the step. It now runs
+  `cargo package -p blut-types -p blut-stats -p blut-notify -p blut`, which
+  builds each tarball against the others; blut-dsl's still waits for `blut` to
+  be indexed. The same step's check that the package ships no `docs/`,
+  `docker/` or `.claude/` file was `! grep ...`, which `bash -e` never stops
+  on, so it passed whatever was listed; it now fails the step.
+- **Tooling: the secret scan accepts the blut-web tests' fake launch token.**
+  `gitleaks` flagged the counting sequence `0011…eeff` cut to 63 characters
+  in `crates/blut-web/src/pages.rs` (commit 4e49fe6f) as a
+  `generic-api-key`, so the security job's scan of any range holding that
+  commit failed, and so did the release candidate gate
+  (`gitleaks git --log-opts="--all"`). `.gitleaks.toml` exempts that one
+  value, in any case, and nothing else.
+- **Tooling: the published-API gate records the `catalog::project` and
+  `catalog::build_index` breaks.** Both gained a parameter (see Breaking), but
+  `scripts/semver_exemptions.tsv` listed only `Action::PlanEdit`, so the slow
+  tier's `semver-compat` job would have failed the next release on
+  `function_parameter_count_changed`. `tools/test_semver_exempt.py` now feeds
+  `scripts/semver_exempt.py` the Unreleased breaks in cargo-semver-checks'
+  output format, in the fast tier.
+- **Tests hold the export boundary where the commands choose it.**
+  `blut lineage trace`, `graph` and `card` with a hash prefix and
+  `blut dataset catalog search --cloud` run against an index holding
+  restricted artifacts (a command that chose `Visibility::All`, or a local
+  catalog, passed every test before); the cloud catalog is tested with a
+  judgement that fails and with every producer exportable; and `blut exp card`
+  is tested with no lineage index at all.
 
 ### Fixed
 - **A launch that supersedes others finishes cancelling them before it
@@ -205,23 +296,6 @@ depend on this crate.
   `.<entry>.<pid>.tmp` in the ledger for good. Every entry write holds
   `ledger.lock` until its rename, so the next poll or `blut queue gc`, under
   the lock, now removes any such file.
-- **CI verifies the engine chain's tarballs together.** The tarball step
-  packaged `blut` alone once `blut-types` and `blut-stats` of its version
-  were on crates.io, and so built it against the published crates: after
-  0.4.0-alpha.1 was published, the engine's first use of something newer in
-  `blut-types` (`history::UNKNOWN_PROFILE`) failed the step. It now runs
-  `cargo package -p blut-types -p blut-stats -p blut-notify -p blut`, which
-  builds each tarball against the others; blut-dsl's still waits for `blut`
-  to be indexed. The same step's check that the package ships no `docs/`,
-  `docker/` or `.claude/` file was `! grep ...`, which `bash -e` never stops
-  on, so it passed whatever was listed; it now fails the step.
-- **The secret scan accepts the blut-web tests' fake launch token.**
-  `gitleaks` flagged the counting sequence `0011…eeff` cut to 63 characters
-  in `crates/blut-web/src/pages.rs` (commit 4e49fe6f) as a
-  `generic-api-key`, so the security job's scan of any range holding that
-  commit failed, and so did the release candidate gate
-  (`gitleaks git --log-opts="--all"`). `.gitleaks.toml` exempts that one
-  value, in any case, and nothing else.
 - **A sub-plan a seeded run spawns is bound to the run's seed.**
   `CompiledPlan::with_seed` bound the plan's nodes and map templates only, so
   a seeded stage in a sub-plan a control policy spawned at run time (HPO, PBT,
@@ -240,12 +314,6 @@ depend on this crate.
   none), and the semantic adapter refuses a step whose stage's `DETERMINISTIC`
   disagrees with its projected determinism (`DurablePlanError::Determinism`),
   in every build.
-- **`blut lineage trace <prefix>` no longer reveals restricted artifacts.** It
-  counted every match in "N artifacts match", picked the newest even when it
-  was restricted, and refused with the full hash. It now resolves as `lineage
-  graph` and `card` do: only exportable matches are counted or chosen, and a
-  prefix that matches only withheld artifacts reads as unknown, echoing the
-  prefix as typed.
 - **Participation caps are lifted whatever state directory set them, and a
   lift restores the owner's own limits.** The presence tick compared only
   with `participation.json` in its own state directory, so caps applied from
@@ -263,6 +331,23 @@ depend on this crate.
   reported (`foreign`). The bake-off's `run.sh` lifts BLUT's caps before and
   after each arm and refuses a run while the run's slices carry
   `set-property` caps.
+  `blut queue tick --json` keeps `participation.set` under the same
+  `blut.queue-tick/v1`, now holding the drop-ins written
+  (`<slice> <Property>=<value>`), and adds `changes`, which also lists the
+  lifts and the reload.
+- **Participation caps another BLUT left are lifted whatever this BLUT
+  configures.** A tick lifted leftover caps only when its own config capped
+  the same slice: with `[presence]` off, `blut queue tick` returned at once
+  ("presence is off") unless its own state directory had a record, and with
+  no capping profile, or caps on another slice, the leftovers were never
+  read. Caps a killed scratch BLUT left (a bake-off arm that died before its
+  exit trap) therefore stayed on `ci.slice`, `MemoryMax=6G` and a CPU quota
+  included, until reboot, throttling and OOM-killing the owner's CI there,
+  and `blut host show` showed nothing. Each tick now scans the runtime
+  control directory and lifts, on every slice, the drop-ins of BLUT's that
+  no other ticking BLUT holds; `blut queue tick` runs for them while
+  `[presence]` is off; and `blut host show` lists every BLUT drop-in this
+  state directory does not hold (`others`).
 - **A failed or missed reload can no longer put a `MemoryMax` below usage in
   force.** Whether a `ram` cap was lowered was judged against BLUT's
   `MemoryMax` drop-in on disk, which a failed `daemon-reload` (or a tick
@@ -302,11 +387,33 @@ depend on this crate.
   file that assigns 0.4's recorded cap or its reset value, and reloads.
   docs/HOST_SCHEDULING.md (Upgrading from 0.4) says how to remove the ones
   0.4 forgot.
-- **`blut queue tick --json` keeps `participation.set`.** It had been
-  renamed to `changes` under the same `blut.queue-tick/v1`. `set` is back,
-  holding the drop-ins written (`<slice> <Property>=<value>`), beside
-  `changes`, which adds the lifts and the reload.
-- **Security: lineage export (`graph_upstream`/`model_card` with
+- **The engine is no longer rebuilt by every cargo command in a fresh clone.**
+  The build script asked Cargo to watch git files that need not exist
+  (`packed-refs` is absent from a fresh or shallow clone, `logs/HEAD` without
+  reflogs, a branch's loose ref once it is packed), and Cargo counts a missing
+  watched file as changed, so the script re-ran and `blut`, with everything
+  linking it, recompiled on every build, test, clippy or doc run. It now
+  watches only files that exist, and a packed branch through its directory;
+  the embedded commit still follows every HEAD move.
+- **Two saves of one file version no longer both succeed (blut-web GUI).**
+  `gui::workspace::Workspace::write` checked the version it was given and
+  then renamed over the file, with nothing holding the two together, so
+  concurrent saves naming one version (two editor tabs, or two servers on one
+  workspace) all answered "written" and every save but the last was lost, and
+  two creates of one new file overwrote each other. The check and the rename
+  now run under a per-workspace lock and an advisory lock of the target's
+  directory, and a new file is linked into place, which never replaces a file
+  that appeared meanwhile: of concurrent writes of one version, one is
+  written and the others are stale (409).
+
+### Security
+- **`blut lineage trace <prefix>` no longer reveals restricted artifacts.** It
+  counted every match in "N artifacts match", picked the newest even when it
+  was restricted, and refused with the full hash. It now resolves as `lineage
+  graph` and `card` do: only exportable matches are counted or chosen, and a
+  prefix that matches only withheld artifacts reads as unknown, echoing the
+  prefix as typed.
+- **Lineage export (`graph_upstream`/`model_card` with
   `exclude_restricted`) now fails closed for runs whose tenant cannot be
   parsed and drops restricted dataset sources that have no producing run.**
   The export kept an artifact whose run's tenant did not parse, with
@@ -321,7 +428,7 @@ depend on this crate.
   catalog now also hides a dataset whose metadata is not valid JSON or whose
   tenant tag does not parse, and an SLA breach of a run whose tenant does not
   parse is `Restricted`.
-- **Security: the lineage export judges every run that produced an
+- **The lineage export judges every run that produced an
   artifact, not only the one its row is attributed to.** Content addressing
   lets a restricted and an unrestricted run produce the same bytes. The export
   judged the run of the one row a lookup by hash picks, then walked the input
@@ -335,7 +442,7 @@ depend on this crate.
   the same way, and every lookup on these walks lowercases the hash. This
   covers `blut lineage graph`, `card` and `trace`, the card hash
   `blut model show` prints, `blut exp card`, and the blut-web lineage routes.
-- **Security: four more paths past the export boundary are closed.**
+- **Four more paths past the export boundary are closed.**
   `blut dataset catalog search --cloud` listed every consumer of an
   unrestricted dataset and the stage that produced it, naming restricted
   runs' outputs and stages; both now pass the export rule, and a judgement
@@ -350,97 +457,23 @@ depend on this crate.
   then. `blut exp card` filled a card whose lineage the export withheld from
   the checkpoint's origin job without checking that job's run was in the
   experiment's tenant; it now leaves the job out unless its run is.
-- **A launch on the host queue waits for free RAM instead of failing.**
-  `blut run`, `plan run` and trials on a host with `broker.toml` refused a job
-  with exit 1 ("effective RAM ceiling 0.000 GiB ... below the executor's 1 GiB
-  accounting quantum") whenever the box's free RAM was momentarily below the
-  6 GiB floor plus the plan's footprint, though the launch had asked to wait
-  (`--wait`). It now holds on `free_ram` within `--wait`, probing every 5
-  seconds, and exits 75 when the wait ends. A footprint the box can never fit
-  is still refused at once. Found by the recorded trace13 bakeoff (p11 to p13).
-- **The engine is no longer rebuilt by every cargo command in a fresh clone.**
-  The build script asked Cargo to watch git files that need not exist
-  (`packed-refs` is absent from a fresh or shallow clone, `logs/HEAD` without
-  reflogs, a branch's loose ref once it is packed), and Cargo counts a missing
-  watched file as changed, so the script re-ran and `blut`, with everything
-  linking it, recompiled on every build, test, clippy or doc run. It now
-  watches only files that exist, and a packed branch through its directory;
-  the embedded commit still follows every HEAD move.
-- **Lockfiles no longer pin the yanked serde 1.0.229.** serde, serde_core and
-  serde_derive move to 1.0.230 in the root `Cargo.lock` and in the lockfile of
-  every sidecar workspace and `fuzz/`; nothing else changes.
-- **Two saves of one file version no longer both succeed (blut-web GUI).**
-  `gui::workspace::Workspace::write` checked the version it was given and
-  then renamed over the file, with nothing holding the two together, so
-  concurrent saves naming one version (two editor tabs, or two servers on one
-  workspace) all answered "written" and every save but the last was lost, and
-  two creates of one new file overwrote each other. The check and the rename
-  now run under a per-workspace lock and an advisory lock of the target's
-  directory, and a new file is linked into place, which never replaces a file
-  that appeared meanwhile: of concurrent writes of one version, one is
-  written and the others are stale (409).
-- **The published-API gate records the `catalog::project` and
-  `catalog::build_index` breaks.** Both gained a parameter (see Breaking), but
-  `scripts/semver_exemptions.tsv` listed only `Action::PlanEdit`, so the slow
-  tier's `semver-compat` job would have failed the next release on
-  `function_parameter_count_changed`. `tools/test_semver_exempt.py` now feeds
-  `scripts/semver_exempt.py` the Unreleased breaks in cargo-semver-checks'
-  output format, in the fast tier.
-- **`blut-web comfy` exits by BLUT's one exit-code table**
-  (docs/CLI_STANDARD.md §5). It had codes of its own: 3 for a refused prompt
-  (3 is "not ready" in the table), and 4 for an unreachable server and 124 for
-  a timeout, neither of them in the table. A refused prompt now exits 2, an
-  unreachable server 75 (try again later) and a timeout 1. The table is public
-  as `blut::cli::EXIT_*` and `blut::cli::EXIT_TABLE`, and the sidecar takes
-  its codes from there.
-- **Tests now hold the export boundary where the commands choose it.**
-  `blut lineage trace`, `graph` and `card` with a hash prefix and
-  `blut dataset catalog search --cloud` run against an index holding
-  restricted artifacts (a command that chose `Visibility::All`, or a local
-  catalog, passed every test before); the cloud catalog is tested with a
-  judgement that fails and with every producer exportable; and `blut exp card`
-  is tested with no lineage index at all.
-
-### Security
-- **A ComfyUI import is bounded in memory, and `blut-web comfy run` in what it
-  fetches (blut-web GUI).** An import copied a `PrimitiveNode`'s value into
-  every input it fed before the 120 KiB prompt limit was checked, and wrote
-  the whole prompt out once more to measure it. Each further input costs the
-  file about 25 bytes, so a workflow under the 2 MiB file limit could make
-  tens of thousands of copies of a value near 1 MiB, tens of GiB, in the web
-  server (`POST /api/comfy/import`) or `blut-web comfy import`. The limit
-  now holds while the prompt is built (each value is measured, by counting
-  and without writing it, before it is copied), and a long class or node id
-  is cut short in the problems that name it, which also copied it once per
-  problem. `blut-web comfy run` capped each output file at 16 GiB but not
-  their number or total, and checked a history answer for repeated names in
-  time quadratic in its length, which neither the timeout nor SIGTERM could
-  interrupt. One run now fetches at most 10,000 files, refused before the
-  first is fetched, and 16 GiB over all of them; a run that fails while
-  fetching, at a limit, on an error, at its timeout or when stopped, removes
-  what it fetched. `blut-web comfy import` and `export` printed names from
-  the file (an input's, an argument's, a field serde did not expect) raw on
-  stderr, so a file could write terminal escapes; each control or
-  text-direction character is now printed as `\u{..}`.
-- **A ComfyUI import takes time in proportion to its files, and nothing from
-  a file or a server reaches the terminal raw (blut-web GUI).** An input was
-  followed through reroutes once per input, to the length of the node list,
-  so a loop of two reroutes feeding many inputs took time quadratic in the
-  file; a node saving its widget values by name rebuilt its class's name
-  set from the saved `/object_info`, once per node; and reading an
-  `/object_info` scanned a class's inputs once per name. Each link is now
-  followed once, the names are a set made once per class, and the inputs are
-  looked up by hash, in `POST /api/comfy/import` and `blut-web comfy import`
-  alike. An API-format prompt over the 120 KiB limit made a message for every
-  bad node and input before its size was checked, each message larger than
-  the bytes that caused it; it is now measured first and refused for its
-  size alone,
-  and `export` measures the prompt it is given the same way. The JSON
-  `comfy import`, `export` and `object-info` print on stdout held an 8-bit
-  CSI or a text-direction override from the file or the server as it was
-  (serde_json escapes only the controls below U+0020); each is now a JSON
-  escape, and the text parses to the same value. A file name from the server
-  in a `comfy run` write error is escaped too.
+- **`blut dataset catalog search --cloud` no longer lists an entry whose
+  bytes a lineage export withholds.** It left out an entry only when that
+  record's own metadata was restricted, and listed the name, hash and schema
+  of bytes pinned into a restricted tenant (how `dataset ingest`ed data
+  becomes clinical), held by another, restricted record, or produced by a
+  restricted run, all of which `blut lineage graph` withholds. Such an entry
+  is now `clinical` in a cloud view and left out, with no producing stage or
+  consumers; a registry or index that cannot judge the bytes withholds them.
+- **A peer can no longer write to the terminal or forge log lines through
+  `blut cluster status` or the p2p handshake.** `cluster status` printed a
+  node's advertised node name, host, profile and error message as sent, so
+  an ANSI escape or a newline in them reached the terminal; it now shows
+  each control or text-direction character as `\u{..}`
+  (`p2p::peer_text::escape`), as do `blut doctor`, `blut p2p peers list` and
+  the mesh node's key-rotation and node-binding logs. A handshake whose GPU
+  model is longer than 256 bytes or holds such a character is refused, so
+  it never reaches the peer registry.
 - **Accepting a rotated p2p key by hand needs a fingerprint read on that
   machine, pins the key inputs are sealed to, and is offered only for a
   hand-over the node's own key signed, while its key keeps its trust.**
@@ -525,54 +558,45 @@ depend on this crate.
   client that is not a browser can still send the public name to a bind that
   is not loopback, so blut-web warns at start-up in that case. A loopback
   bind behind a TLS proxy on the same machine refuses plain HTTP outright.
-- **Participation caps another BLUT left are lifted whatever this BLUT
-  configures.** A tick lifted leftover caps only when its own config capped
-  the same slice: with `[presence]` off, `blut queue tick` returned at once
-  ("presence is off") unless its own state directory had a record, and with
-  no capping profile, or caps on another slice, the leftovers were never
-  read. Caps a killed scratch BLUT left (a bake-off arm that died before its
-  exit trap) therefore stayed on `ci.slice`, `MemoryMax=6G` and a CPU quota
-  included, until reboot, throttling and OOM-killing the owner's CI there,
-  and `blut host show` showed nothing. Each tick now scans the runtime
-  control directory and lifts, on every slice, the drop-ins of BLUT's that
-  no other ticking BLUT holds; `blut queue tick` runs for them while
-  `[presence]` is off; and `blut host show` lists every BLUT drop-in this
-  state directory does not hold (`others`).
-- **`blut dataset catalog search --cloud` no longer lists an entry whose
-  bytes a lineage export withholds.** It left out an entry only when that
-  record's own metadata was restricted, and listed the name, hash and schema
-  of bytes pinned into a restricted tenant (how `dataset ingest`ed data
-  becomes clinical), held by another, restricted record, or produced by a
-  restricted run, all of which `blut lineage graph` withholds. Such an entry
-  is now `clinical` in a cloud view and left out, with no producing stage or
-  consumers; a registry or index that cannot judge the bytes withholds them.
-- **A peer can no longer write to the terminal or forge log lines through
-  `blut cluster status` or the p2p handshake.** `cluster status` printed a
-  node's advertised node name, host, profile and error message as sent, so
-  an ANSI escape or a newline in them reached the terminal; it now shows
-  each control or text-direction character as `\u{..}`
-  (`p2p::peer_text::escape`), as do `blut doctor`, `blut p2p peers list` and
-  the mesh node's key-rotation and node-binding logs. A handshake whose GPU
-  model is longer than 256 bytes or holds such a character is refused, so
-  it never reaches the peer registry.
-- **`blut-graph-core` 0.4.0 closes three compiler gaps (breaking).** An input
-  port bound at invocation was never checked: its proof and policy
-  requirements now must be in the graph's contract, judged by the predicate
-  edges use, or the compile fails with `CompileError::InvocationContractMismatch`.
-  The same holds for a feedback edge's `Zeroed` or `ContentId` initial value
-  (`InvalidFeedback`), and a subgraph's reference graph now assumes only the
-  requirements every outer input port shares, not their union.
-  The semantic pass dropped the graph's contract at a node mixing edge and
-  invocation inputs or fed a feedback initial value, and ignored feedback
-  edges, so a proof or fidelity the value had lost could still satisfy a
-  requirement; both are now exact. A plan's `propagated_proofs` now covers
-  every output it returns, not only those of nodes without an edge successor.
-  `max_conversion_states` was reset for every candidate lowering and region
-  candidates were held all at once, so a large graph could exhaust memory at
-  compile time; both budgets, and the new `max_region_states`, are now spent
-  across the whole compile. Graphs that compiled before can be refused; see
-  the crate README's "Upgrading from 0.3.0". `blut-semantic` already refused
-  invocation and feedback bindings and is unaffected beyond the version bump.
+- **A ComfyUI import is bounded in memory, and `blut-web comfy run` in what it
+  fetches (blut-web GUI).** An import copied a `PrimitiveNode`'s value into
+  every input it fed before the 120 KiB prompt limit was checked, and wrote
+  the whole prompt out once more to measure it. Each further input costs the
+  file about 25 bytes, so a workflow under the 2 MiB file limit could make
+  tens of thousands of copies of a value near 1 MiB, tens of GiB, in the web
+  server (`POST /api/comfy/import`) or `blut-web comfy import`. The limit
+  now holds while the prompt is built (each value is measured, by counting
+  and without writing it, before it is copied), and a long class or node id
+  is cut short in the problems that name it, which also copied it once per
+  problem. `blut-web comfy run` capped each output file at 16 GiB but not
+  their number or total, and checked a history answer for repeated names in
+  time quadratic in its length, which neither the timeout nor SIGTERM could
+  interrupt. One run now fetches at most 10,000 files, refused before the
+  first is fetched, and 16 GiB over all of them; a run that fails while
+  fetching, at a limit, on an error, at its timeout or when stopped, removes
+  what it fetched. `blut-web comfy import` and `export` printed names from
+  the file (an input's, an argument's, a field serde did not expect) raw on
+  stderr, so a file could write terminal escapes; each control or
+  text-direction character is now printed as `\u{..}`.
+- **A ComfyUI import takes time in proportion to its files, and nothing from
+  a file or a server reaches the terminal raw (blut-web GUI).** An input was
+  followed through reroutes once per input, to the length of the node list,
+  so a loop of two reroutes feeding many inputs took time quadratic in the
+  file; a node saving its widget values by name rebuilt its class's name
+  set from the saved `/object_info`, once per node; and reading an
+  `/object_info` scanned a class's inputs once per name. Each link is now
+  followed once, the names are a set made once per class, and the inputs are
+  looked up by hash, in `POST /api/comfy/import` and `blut-web comfy import`
+  alike. An API-format prompt over the 120 KiB limit made a message for every
+  bad node and input before its size was checked, each message larger than
+  the bytes that caused it; it is now measured first and refused for its
+  size alone,
+  and `export` measures the prompt it is given the same way. The JSON
+  `comfy import`, `export` and `object-info` print on stdout held an 8-bit
+  CSI or a text-direction override from the file or the server as it was
+  (serde_json escapes only the controls below U+0020); each is now a JSON
+  escape, and the text parses to the same value. A file name from the server
+  in a `comfy run` write error is escaped too.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 
@@ -583,7 +607,7 @@ to one standard (docs/CLI_STANDARD.md, docs/CLI.md). Every command and flag
 below is in `blut --help`; only the internal `node-exec`, `queue tick`,
 `queue install-tick` and `queue prune-jobs` stay hidden. Copied from the
 `Changelog:` blocks of the pull requests merged since 0.3.0-alpha.2 (#177 to
-#306). Entries name commands as they are spelled in 0.4; the table under
+#309; #308 and #309 were recorded late). Entries name commands as they are spelled in 0.4; the table under
 Breaking maps the old spellings.
 
 ### Breaking
@@ -1088,6 +1112,20 @@ Breaking maps the old spellings.
 - Docs and comments use the 0.4 command spellings throughout (#304).
 
 ### Fixed
+- **A launch on the host queue waits for free RAM instead of failing.**
+  `blut run`, `plan run` and trials on a host with `broker.toml` refused a job
+  with exit 1 ("effective RAM ceiling 0.000 GiB ... below the executor's 1 GiB
+  accounting quantum") whenever the box's free RAM was momentarily below the
+  6 GiB floor plus the plan's footprint, though the launch had asked to wait
+  (`--wait`). It now holds on `free_ram` within `--wait`, probing every 5
+  seconds, and exits 75 when the wait ends. A footprint the box can never fit
+  is still refused at once. Found by the recorded trace13 bakeoff (p11 to
+  p13). (#309, merged at the release commit and recorded here late.)
+- A dataset tagged only `restricted: true` no longer appears in
+  cloud-surfaced catalog views: `catalog::project` looked only at
+  `clinical`. Both checks share `dataset_registry::metadata_restricted_flag`,
+  and the catalog view counts a value that is not a boolean as restricted
+  (#308, recorded here late).
 - A node whose declared input was edited while it waited for admission stored
   its result under the old content's key (#179, #202).
 - `blut run --needs X --pool P` takes a slot of pool P (#194, #213).

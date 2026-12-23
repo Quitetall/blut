@@ -14,9 +14,12 @@ no file under docs/adr/ is edited.
 Status: decided 2026-12-19. Merged from section 4: PT-ADM (#281), PT-CAP
 (#282), PT-PROOF (#280), PT-EST (#284; its history is now also keyed by
 profile), PT-GPU (#283), PT-JOIN (#286, with security fixes #288), PT-GAME
-(#287), PT-PLACE (#289) and PT-PROOF2 (#290). The recorded runs (present,
-away, the trace13 rerun and the two-machine run) are pending and must be done
-before release.
+(#287), PT-PLACE (#289) and PT-PROOF2 (#290), all in 0.4.0-alpha.1; gossip of
+adverts (P9) and key rotation (P11) landed after it, unreleased. The release
+went out without the recorded proof. The `present`, `away` and `trace13` runs
+recorded on 2026-12-20 failed (docs/DISTRIBUTED_VALIDATION.md); their reruns,
+after the owner decides the `present` profile's policy, and the two-machine
+run are still owed.
 
 ## 1. The owner's goal
 

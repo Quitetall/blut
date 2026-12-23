@@ -159,8 +159,10 @@ docs/PARTICIPATION.md asks for proof, on this desktop, that blut can take all
 of the machine when nobody uses it and stay out of the way when someone does
 (PT-PROOF). Two schedules carry it; both run arm B only, and
 `participation.py` judges them against `[participation]` in `criteria.toml`.
-No recorded run exists yet: it runs before the 0.4 release, after PT-CAP
-puts the profile caps on blut's slice.
+The runs recorded on 2026-12-20 failed (verdicts in
+docs/DISTRIBUTED_VALIDATION.md): `present` missed its frame-time limits, and
+`away` ran under the `present` runs' leftover caps (see "Caps between arms").
+A recorded rerun that passes is still owed.
 
 | Schedule | Profile | What it proves |
 |---|---|---|

@@ -1,11 +1,14 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Roadmap
 
-What stands between the latest release, `0.3.0-alpha.2`, and a 1.0, stated as
-evidence that does not exist yet rather than as features. The source is
-`0.4.0-alpha.1`, not yet released: the experiments, scheduling and
-participation tracks below have landed in it, and their commands and flags are
-in `blut --help` (docs/EXPERIMENTS.md D8).
+What stands between the latest release, `0.4.0-alpha.1` (published to
+crates.io on 2026-12-21 from commit `6a056254`), and a 1.0, stated as evidence
+that does not exist yet rather than as features. The source still says
+`0.4.0-alpha.1`. What has landed since the release is unreleased: gossip of
+adverts, automatic key rotation, semantic graphs on the executor and the GUI
+(the 0.5 sections below), and the fixes under Unreleased in
+[CHANGELOG.md](CHANGELOG.md). The next version number is the owner's choice.
+Every command and flag is in `blut --help` (docs/EXPERIMENTS.md D8).
 
 The rule this file follows: a capability is only listed as done when something
 ran and was recorded. Everything else is named with the measurement it is
@@ -21,8 +24,9 @@ cache, memory admission, containment selection on Linux, durable resume, the
 PlanSpec IR, the Starlark front-end and the Python SDK. That is what
 `0.2.0-alpha.1` meant. `0.2.0-alpha.2` adds the distributed work below, each
 item with what it still lacks, which is why the version still says `alpha`.
-`0.3.0-alpha.2` adds the general runner. `0.4.0-alpha.1` (in development)
-adds champion-vs-challenger experiments, host scheduling and participation.
+`0.3.0-alpha.2` adds the general runner. `0.4.0-alpha.1` adds
+champion-vs-challenger experiments, host scheduling, participation and
+clusters. The source since then adds the 0.5 work, none of it released yet.
 
 ## Before 1.0
 
@@ -168,20 +172,20 @@ Status: done. `blut queue status`, `blut queue view`, the cockpit's Queue view (
   recorded queue of real builds has not been compared yet.
 - **Queue class on the mesh.** The submitter's class did not travel with an
   `ExecutionRequest`, so a mesh worker admitted every stage in its own class
-  (`batch` by default). Fixed for 0.4: the class travels with the work and the
+  (`batch` by default). Fixed in 0.4.0-alpha.1: the class travels with the work and the
   worker runs it at the less privileged of the two classes, never as
   `interactive` (PT-JOIN, #286, #288).
 - **Command cache keys depend on the checkout path.** The absolute `cwd` was
-  part of the key, so the same repository at another path missed. Fixed for
-  0.4: inside a git repository the key holds `cwd` relative to the repository
+  part of the key, so the same repository at another path missed. Fixed in
+  0.4.0-alpha.1: inside a git repository the key holds `cwd` relative to the repository
   root; outside one it stays absolute (docs/GENERAL_RUNNER.md, Cache).
 - **`blut run` has no `--shared-cache`.** A second `blut run` hit only through
-  `BLUT_REMOTE_CACHE`. Fixed for 0.4: `blut run --shared-cache` uses
+  `BLUT_REMOTE_CACHE`. Fixed in 0.4.0-alpha.1: `blut run --shared-cache` uses
   the global cache as `blut plan run SPEC --shared-cache` does.
 - **Cancel from the cockpit's Jobs view** started `current_exe() cancel`, which
-  failed from the standalone `blut-tui` binary. Fixed for 0.4: every view
+  failed from the standalone `blut-tui` binary. Fixed in 0.4.0-alpha.1: every view
   cancels in process (POL-tui, #266).
-- **`nix` is an unused dependency on Windows.** Fixed for 0.4: `blut` and
+- **`nix` is an unused dependency on Windows.** Fixed in 0.4.0-alpha.1: `blut` and
   `blut-notify` take it under `[target.'cfg(unix)'.dependencies]`, and
   `tools/check_engine_deps.py` refuses it anywhere else.
 
@@ -192,9 +196,11 @@ general runner, score it on the champion's benchmark suite and get a
 statistical verdict. The design and the charter amendments are in
 [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
 
-Everything in this section is for 0.4.0-alpha.1. None of it is in a 0.3
-release. The new commands are in `blut --help` (D8). Each status below was
-checked against the merged pull requests on 2026-12-19.
+Everything in this section shipped in 0.4.0-alpha.1 (2026-12-21). None of it
+is in a 0.3 release. The new commands are in `blut --help` (D8). Each status
+below was checked against the merged pull requests on 2026-12-19, and against
+the release and the recorded host checks on 2026-12-22. A host check still
+owed stays owed until its run is recorded.
 
 ### GOLD
 
@@ -356,7 +362,7 @@ Status: landed (`exp::submit`, `exp submit|approve|cancel|pause|unpause|resume`,
 
 W&B and Trackio mirrors.
 
-Status: landed (`kind = "wandb"` offline, `sync = "on-finish"` off-box; `kind = "trackio"`; both through an embedded Python bridge, one child per sink, restarted after a crash); host runs against real `wandb` and `trackio` pending
+Status: landed (`kind = "wandb"` offline, `sync = "on-finish"` off-box; `kind = "trackio"`; both through an embedded Python bridge, one child per sink, restarted after a crash). A host run on this machine with real `wandb` 0.31.3 (offline) and `trackio` 0.47.0 is recorded (commit `8b7303c7`, 2026-12-14, `artifacts/BLUT/keep/2026-12-14-ex-sinks-py-host/`): 500 points reached each mirror across a `kill -9` of the sidecar mid-stream. A W&B run synced off-box (`sync = "on-finish"`) is still owed.
 
 ### EX-sdk-exp
 
@@ -441,7 +447,13 @@ Status: landed.
 
 Release 0.4.0-alpha.1, together with the scheduling track.
 
-Status: planned
+Status: done. Seven crates (blut, blut-types, blut-stats, blut-notify,
+blut-dsl, blut-tui, blut-operator) were published to crates.io on 2026-12-21
+from `6a056254`, the merge of #309, after a full CI run at that commit
+(evidence in `artifacts/BLUT/keep/release-0.4.0-alpha.1/`). Each crate has a
+`<crate>-v0.4.0-alpha.1` tag and the GitHub prerelease is `blut-v0.4.0-alpha.1`.
+The quiet-host benchmark was not run for this alpha. The participation runs
+listed under Participation were still owed at the release, and still are.
 
 ### Cookbook names and artifact kinds (#174, #175)
 
@@ -462,8 +474,9 @@ per-class systemd settings, presence and opt-in freezing, nested launches,
 job-directory retention, and the GitHub Actions sidecar. The contracts are in
 [`docs/HOST_SCHEDULING.md`](docs/HOST_SCHEDULING.md). Its commands and flags
 are in `blut --help` (D8), and nothing changes without new
-configuration. Each status below was checked against the merged pull requests
-on 2026-12-20.
+configuration. All of it shipped in 0.4.0-alpha.1. Each status below was
+checked against the merged pull requests on 2026-12-20, and against the
+recorded host runs on 2026-12-22.
 
 ### 0.4 scheduling track
 
@@ -472,7 +485,7 @@ on 2026-12-20.
 - **S1b-host-show** `blut host show`: the read-only slice, decider and inert-control report (`blut.host/v1`). Status: landed.
 - **S1c-host-setup** `blut host setup` and `[protect]`. Status: landed (#221); applying the drop-ins on the owner's host is still owed.
 - **S2a-readings-rules** Session, logind and PSI readings; rules by needs. Status: landed.
-- **S2b-presence-state** Presence and its admission envelope. Status: landed; nothing writes `presence.json` until S2c-tick-freeze, so presence reads as unknown (the present profile) unless overridden.
+- **S2b-presence-state** Presence and its admission envelope. Status: landed. Every presence tick (S2c) writes `presence.json`. Without a record fresher than three ticks (no launch running and no backstop timer installed, for example) presence reads as unknown (the present profile) unless overridden.
 - **S2c-tick-freeze** The presence tick: opt-in freezing. Status: landed; nothing is frozen unless `[presence.freeze] classes = ["batch"]` and the node was launched with `--freezable`.
 - **S3-sched** Per-node estimates and critical paths, frozen on each ticket and lease. Status: landed; no policy orders by them yet.
 - **S3-wspt-cp** The `wspt` and `critical_path` policies. Status: landed.
@@ -490,9 +503,9 @@ on 2026-12-20.
 - **S4-gha-live** `blut-gha`, live mode. Status: landed (#220); just-in-time runners on a real repository are still owed (they need the owner).
 - **S5-retention** `--retain` and `blut queue prune-jobs`. Status: landed; nothing is pruned until the S5 shims pass `--retain` and the owner enables the timer H2 installs.
 - **S5-shims** The `heavy`, `oneoff` and `priority-build` shims on the queue, `interlock.sh` over `blut queue rules`, `ciq` over the queue views, and an example `broker.toml` (`contrib/`). Status: landed as templates; H2 installs them on the host.
-- **S6-harness** The responsiveness and utilisation harness (`scripts/responsiveness/`). Status: landed; no recorded run yet (S6-record).
+- **S6-harness** The responsiveness and utilisation harness (`scripts/responsiveness/`). Status: landed; the bake-off runs of 2026-12-19 and 2026-12-20 used it (S6-record).
 - **S6-bakeoff** The H2 bake-off: today's wrappers against blut (`scripts/bakeoff/`, docs/BAKEOFF.md). Status: landed (#238).
-- **S6-record** The recorded comparison of the arms. Status: planned
+- **S6-record** The recorded comparison of the arms. Status: owed. Runs were recorded on 2026-12-19 (`ci4`, `trace13`) and 2026-12-20 (`ci4s`, `trace13`) in `artifacts/BLUT/keep/bakeoff/`, and none proved H2: `ci4` was WORSE on supersede, the first `trace13` WORSE on throughput (median and 95th-percentile completion) and responsiveness, its rerun WORSE on correctness and responsiveness, and `ci4s` NO DIFFERENCE. The verdicts are in [`docs/DISTRIBUTED_VALIDATION.md`](docs/DISTRIBUTED_VALIDATION.md). A recorded rerun that proves H2 is still owed.
 - **S7-blender** Adversarial robustness scenarios for the host queue (`scripts/blender/`, docs/BLENDER.md). Status: landed (#235).
 
 ### Participation (0.4)
@@ -500,30 +513,32 @@ on 2026-12-20.
 Limits as operating-system caps on BLUT's own slice, and a default that does
 not limit, and a cluster any machine can join. The decisions are in
 [`docs/PARTICIPATION.md`](docs/PARTICIPATION.md) (2026-12-19). PT-EST, PT-JOIN,
-PT-PLACE, PT-GPU and PT-PROOF2 were planned for 0.5 and built in 0.4. The
-recorded runs (present, away, the trace13 rerun and the two-machine run) are
-still owed before the release.
+PT-PLACE, PT-GPU and PT-PROOF2 were planned for 0.5 and built in 0.4; all of
+this list shipped in 0.4.0-alpha.1 except where a status says it landed after
+the release. The release went out without the recorded proof: the `present`,
+`away` and `trace13` reruns and the two-machine run are still owed.
 
 - **PT-ADM** Configurable admission (`[queue.admission]`); CPU and RAM admission off by default. Status: landed (#281).
-- **PT-CAP** Participation profiles as live caps on BLUT's slice, switched by presence. Status: landed (#282).
-- **PT-PROOF** Frame-time probe under CI load at the `present` profile, utilisation when away, and the trace13 rerun. Status: landed as a harness (#280); the recorded runs are owed.
+- **PT-CAP** Participation profiles as live caps on BLUT's slice, switched by presence. Status: landed (#282). Since the release (unreleased): each cap is BLUT's own runtime drop-in, reconciled with the live slice on every tick and lifted by removing it; caps another BLUT left are lifted whatever state directory set them, unless a BLUT that still ticks holds them; two BLUTs no longer take turns rewriting one slice; caps 0.4.0-alpha.1 set are lifted on upgrade; and a `MemoryMax` is judged against the limit in force (docs/HOST_SCHEDULING.md).
+- **PT-PROOF** Frame-time probe under CI load at the `present` profile, utilisation when away, and the trace13 rerun. Status: landed as a harness (#280); the recorded proof is owed. The runs recorded on 2026-12-20 failed: under `present` (40% of the cores, 6 GB) the frame-time p95 under load was 12.7 and 13.5 ms against 7.0 ms idle, and the `away` runs ran under the `present` runs' leftover caps (fixed since, see PT-CAP). Before a rerun the owner has to decide the `present` profile's policy (for example a cpuset through `AllowedCPUs`, a lower CPU ceiling, or relaxed frame-time thresholds).
 - **PT-GAME** Interactive triggers (GameMode, fullscreen, named processes, foreign GPU use). Status: landed (#287).
-- **PT-EST** Per-node estimates, a calibration run at join, `queue estimate --node`. Status: landed (#284). History is keyed by node and profile, with `unknown` as the fallback for runs from before profiles were recorded. `blut node calibrate` on the owner's desktop needs the owner's go.
-- **PT-JOIN** `blut cluster join`, `blut cluster leave`, `blut cluster status`; the queue class travels with the work. Status: landed (#286, security fixes #288).
+- **PT-EST** Per-node estimates, a calibration run at join, `queue estimate --node`. Status: landed (#284). History keyed by node and profile, with `unknown` as the fallback for runs from before profiles were recorded, and `queue estimate --profile`, landed after the release (unreleased). `blut node calibrate` on the owner's desktop is owed; it needs the owner's go.
+- **PT-JOIN** `blut cluster join`, `blut cluster leave`, `blut cluster status`; the queue class travels with the work. Status: landed (#286, security fixes #288); tested with two loopback nodes on one machine. Since the release (unreleased), text a peer sends is checked where it enters and escaped where it is printed. A join between two machines is owed (the real second machine, below).
 - **PT-PLACE** Placement by earliest estimated finish under each node's profile (`blut queue estimate --place`). Status: landed (#289).
-- **PT-GPU** GPU release by checkpoint-and-exit. Status: landed (#283); tested end to end with a fake GPU only.
-- **PT-PROOF2** The two-node bake-off. Status: landed as a harness (#290), smoke-run with a loopback second node on one host.
+- **PT-GPU** GPU release by checkpoint-and-exit. Status: landed (#283); tested end to end with a fake GPU only. A real GPU preemption run is owed (below).
+- **PT-PROOF2** The two-node bake-off. Status: landed as a harness (#290), smoke-run with a loopback second node on one host; the recorded run on a real second machine is owed.
 - **Follow-ups** #291 (participation status in PARTICIPATION.md, untracked `.pyc`, BAKEOFF path) and #292 (preemption follows the same profile as the caps, mesh runs credited to the peer's node, auto spread). Status: landed.
 
 ## Cluster participation (0.5)
 
 What is still 0.5 is evidence and two features the 0.4 packages left out
-([`docs/PARTICIPATION.md`](docs/PARTICIPATION.md) §4, §5).
+([`docs/PARTICIPATION.md`](docs/PARTICIPATION.md) §4, §5). Both features
+landed after 0.4.0-alpha.1 and are unreleased; both evidence items are owed.
 
 - **A real second machine.** The PT-PROOF2 recorded run (`schedule-cluster.toml`) and a two-machine mesh with real adverts and history. The owner picks the machine; docs/BAKEOFF.md lists what it needs. Status: owed.
 - **A real GPU preemption run.** A real trainer preempted and resumed on this desktop, through the systemd path. Status: owed; needs the owner's go.
-- **Gossip of adverts.** Each node signs its advert (generation and expiry) and pushes it, with the adverts it verified, to the members it is connected to. Peers take only adverts they verified (signature, expiry, generation, peer text, and the key check of key rotation) into a bounded cache, where each relaying member holds at most a share and an unknown signer never evicts a registered one; stale entries age out. `blut cluster status` lists the nodes it learned this way as indirect, with the advert's age ([`docs/PARTICIPATION.md`](docs/PARTICIPATION.md) P9). Status: landed; a two-machine run is part of the real second machine above.
-- **Key rotation detected automatically.** `blut p2p keys rotate` signs the new key over with the old one; a peer that knew the old key accepts the new one on connect, hands it the old key's trust and node, and retires the old key, and no later statement rewrites that retirement. A new key with no valid statement is refused and shown by `blut cluster status` and `blut doctor`; for a refused chain the node's own key signed, presented by a key the registry holds at `registered`, they print the command that accepts it by hand, `blut p2p peers rotate --fingerprint`, with the fingerprint (over both halves of the key) left to read on the machine itself (PARTICIPATION.md P11). Peer-supplied text is checked where it enters and escaped where it is printed (`p2p::peer_text`). Status: landed; tested on the loopback mesh. A seed's own rotation is not yet followed by its members.
+- **Gossip of adverts.** Each node signs its advert (generation and expiry) and pushes it, with the adverts it verified, to the members it is connected to. Peers take only adverts they verified (signature, expiry, generation, peer text, and the key check of key rotation) into a bounded cache, where each relaying member holds at most a share and an unknown signer never evicts a registered one; stale entries age out. `blut cluster status` lists the nodes it learned this way as indirect, with the advert's age ([`docs/PARTICIPATION.md`](docs/PARTICIPATION.md) P9). Status: landed (unreleased); tested in process with three loopback nodes. A two-machine run is part of the real second machine above.
+- **Key rotation detected automatically.** `blut p2p keys rotate` signs the new key over with the old one; a peer that knew the old key accepts the new one on connect, hands it the old key's trust and node, and retires the old key, and no later statement rewrites that retirement. A new key with no valid statement is refused and shown by `blut cluster status` and `blut doctor`; for a refused chain the node's own key signed, presented by a key the registry holds at `registered` or more, they print the command that accepts it by hand, `blut p2p peers rotate --fingerprint`, with the fingerprint (over both halves of the key) left to read on the machine itself (PARTICIPATION.md P11). Peer-supplied text is checked where it enters and escaped where it is printed (`p2p::peer_text`). Status: landed (unreleased); tested on the loopback mesh. A seed's own rotation is not yet followed by its members.
 
 ## Semantic graphs on the executor (0.5)
 
@@ -532,6 +547,7 @@ What is still 0.5 is evidence and two features the 0.4 packages left out
 refuses whatever the executor cannot honour: a wrong realm, a retry or memory
 mismatch, transactional effects, session state, feedback or invocation inputs,
 and a stage whose declared semantics are not the projection of its step's.
+Everything in this section landed after 0.4.0-alpha.1 and is unreleased.
 
 - **One total mapping of semantics.** `blut_semantic::projection` maps
   graph-core's `Determinism`, `Effect` and `Partiality` onto
@@ -573,12 +589,15 @@ inward.
 ## The GUI (0.5)
 
 A visual plan editor in the `blut-web` sidecar, built on the read-only
-experiment pages of 0.4. It would open, check, save and run the same PlanSpec
-files as the CLI, and import, export or delegate ComfyUI workflows. The engine
-still gets no HTTP server.
+experiment pages of 0.4. It opens, checks, saves and runs the same PlanSpec
+files as the CLI, and imports, exports or delegates ComfyUI workflows. The
+engine still gets no HTTP server.
 
-Status: designed ([`docs/GUI.md`](docs/GUI.md)); the routes, the guard and the
-workspace seam are in place. By package:
+Status: landed after 0.4.0-alpha.1, unreleased (`blut-web` is not published
+to crates.io). The design is [`docs/GUI.md`](docs/GUI.md); its guard and
+workspace seam, and all three packages, are in. Its tests run against a fake
+CLI and a fake ComfyUI; no recorded run has driven a real plan run, ComfyUI
+server or GPU from it. By package:
 
 - **gui-editor: landed.** `blut-web --workspace DIR` serves the editor at
   `/plan`. It opens the workspace's PlanSpec `.json` files in a graph view
@@ -599,20 +618,24 @@ workspace seam are in place. By package:
   --json --tenant default` detached, through the CLI's own typecheck, quota,
   queue, admission and run ledger (a dry run is `--dry-run`, waited for);
   `GET /api/plan/runs/{launch}` reports the job id, the exit code and the log
-  tail. The security model is complete: per-launch token (picked up from the
-  URL fragment and cleared), Host and Origin checks against DNS rebinding and
-  CSRF, loopback unless explicitly opted out of (refused before binding),
-  confinement to the workspace, and rbac with every allow and deny audited.
-  Tested against a fake CLI and an attack matrix on every route; no real
-  run is started by the tests.
+  tail. The guard: a per-launch token (picked up from the URL fragment and
+  cleared), Host, Origin and fetch-metadata checks against DNS rebinding and
+  CSRF, doubled headers refused, loopback host names accepted only from a
+  loopback peer, loopback unless explicitly opted out of (refused before
+  binding), confinement to the workspace, and rbac with every allow and deny
+  audited. A run starts only the `--cli` resolved at start-up, never a file
+  in the workspace, with `PATH`, `LD_LIBRARY_PATH` and `PYTHONPATH` cut to
+  their absolute entries. Tested against a fake CLI and an attack matrix on
+  every route; no real run is started by the tests.
 - **gui-comfy:** landed. `POST /api/comfy/import` and `blut-web comfy import`
   turn a ComfyUI workflow (API format, or UI format of version 0.4 or 1) into
   a one-node `comfy.prompt` plan; `POST /api/comfy/export` and `blut-web comfy
   export` give the prompt back or refuse with every problem named. `blut-web
   comfy run` delegates the prompt to a ComfyUI server as the program of the
-  `comfy` manifest cookbook (`crates/blut-web/cookbooks/comfy`). It is tested
-  against a fake in-process ComfyUI only: a run against a real ComfyUI server
-  and GPU is still owed.
+  `comfy` manifest cookbook (`crates/blut-web/cookbooks/comfy`). An import
+  is bounded in memory and linear in its file, and a run in what it fetches
+  (at most 10,000 files and 16 GiB). It is tested against a fake in-process
+  ComfyUI only: a run against a real ComfyUI server and GPU is still owed.
 
 ## Explicitly not planned
 
