@@ -18,9 +18,17 @@
 //! The wire types (the v2 record, its log, `effective`) live in
 //! `blut_types::trust`, so the sidecars read records without the engine.
 
+mod config_files;
+mod forms;
+pub mod judge;
 pub mod markers;
+pub mod names;
 pub mod record;
+mod resolve;
 pub mod schema;
+mod shell;
+mod spans;
+mod walk;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +42,9 @@ pub use blut_types::trust::{
     LogEntry, MIN_ACCEPTED_JUDGE, MarkerPart, Origin, Read, Reason, ReasonCode, StatIdentity,
     StoreEpoch, VerdictWord, effective,
 };
+
+pub use judge::{Bounds, JudgeBase, judge_launch};
+pub use names::NameIndex;
 
 use crate::tenant::Tenant;
 
