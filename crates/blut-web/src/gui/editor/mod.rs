@@ -23,6 +23,20 @@
 //! write, which are the typed bytes from the raw view and
 //! [`types::canonical_text`] after a graph edit; bytes the file already holds
 //! are not written again.
+//!
+//! Every answer is bounded, not only every request. A buffer over
+//! [`MAX_FILE_BYTES`] is refused (413) before it is parsed. A plan is
+//! rendered through a byte budget: a canonical text over [`MAX_FILE_BYTES`]
+//! (which no file could hold) is a 413 from `apply` and `star`, and no graph
+//! view, with a diagnostic saying why, from `open` and `save`. The
+//! structural check reports at most [`structure::MAX_DIAGNOSTICS`]
+//! problems, and a tool's output is read only up to its limit (`tool.rs`).
+//! An `apply` carries at most [`ops::MAX_OPS`] edits.
+//!
+//! And only a few run at once ([`slots`]): at most
+//! [`slots::CONCURRENT_TOOLS`] tools, and [`slots::CONCURRENT_WORK`] plans
+//! parsed, checked, edited and rendered in process, on the blocking pool. A
+//! request that finds no free slot is refused (503) before it does anything.
 
 use std::ffi::OsString;
 use std::sync::{Arc, LazyLock};
@@ -36,12 +50,13 @@ use blut::framework::plan_spec::PlanSpec;
 use serde::{Deserialize, Serialize};
 
 use super::security::{self, GuiPrincipal};
-use super::types::{self, Diagnostic, FileKind, FileVersion, MAX_FILE_BYTES};
+use super::types::{self, Diagnostic, FileKind, FileVersion, MAX_FILE_BYTES, OverBudget};
 use super::{ApiError, GuiState, workspace};
 use crate::pages::{Page, Scripts};
 
 pub mod layout;
 pub mod ops;
+pub mod slots;
 pub mod structure;
 mod tool;
 
@@ -110,33 +125,119 @@ pub struct PlanView {
 }
 
 impl PlanView {
-    fn new(spec: PlanSpec) -> Self {
+    /// The view of `spec`, or [`OverBudget`] when its nodes' args, as pretty
+    /// JSON, pass [`MAX_FILE_BYTES`] together. Each is rendered through what
+    /// is left of that budget, so a deeply nested value is never rendered
+    /// whole.
+    fn new(spec: PlanSpec) -> Result<Self, OverBudget> {
+        let mut left = MAX_FILE_BYTES;
+        let mut node_args = Vec::with_capacity(spec.nodes.len());
+        for node in &spec.nodes {
+            let args = types::pretty_within(&node.args, left).map_err(|_| OverBudget {
+                budget: MAX_FILE_BYTES,
+            })?;
+            left -= args.len();
+            node_args.push(args);
+        }
         let layout = layout::layout(&spec);
-        let node_args = spec
-            .nodes
-            .iter()
-            .map(|n| {
-                serde_json::to_string_pretty(&n.args).expect("a JSON value serializes to JSON")
-            })
-            .collect();
-        Self {
+        Ok(Self {
             spec,
             layout,
             node_args,
-        }
+        })
     }
 }
 
-/// `text` as a plan, with whether `text` is its canonical text, and its
-/// structural diagnostics; or why it is not a plan.
-fn view_of(text: &str) -> (Option<(PlanView, bool)>, Vec<Diagnostic>) {
+/// `spec`'s canonical text and view, or [`OverBudget`] when the text is
+/// over [`MAX_FILE_BYTES`]: no file could hold it, and the editor would not
+/// render it. The text bounds the rest of an answer: the spec as compact
+/// JSON is no longer than it, each node's args are no longer than their
+/// place in it, and the layout is two numbers for each node, which takes
+/// dozens of bytes of the text.
+fn render(spec: PlanSpec) -> Result<(String, PlanView), OverBudget> {
+    let text = types::canonical_text_within(&spec, MAX_FILE_BYTES)?;
+    let view = PlanView::new(spec)?;
+    Ok((text, view))
+}
+
+/// The refusal (413) of a plan that [`render`] refused.
+fn too_large(_: OverBudget) -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!(
+            "the plan's canonical text is over the {MAX_FILE_BYTES}-byte limit, \
+             so the editor cannot show it as a graph or save it"
+        ),
+    )
+}
+
+/// Refuse (413) a buffer over [`MAX_FILE_BYTES`] before it is parsed: no
+/// file can hold it.
+fn within_file_limit(text: &str) -> Result<(), ApiError> {
+    if text.len() > MAX_FILE_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the plan is over the {MAX_FILE_BYTES}-byte limit"),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `text` is exactly `spec`'s canonical text. The rendering stops
+/// at `text`'s length.
+fn is_canonical_text(spec: &PlanSpec, text: &str) -> bool {
+    types::canonical_text_within(spec, text.len()).is_ok_and(|canonical| canonical == text)
+}
+
+/// A file's text as the editor opens it.
+struct Viewed {
+    /// The plan, when the text is one whose canonical text the editor
+    /// renders.
+    plan: Option<PlanView>,
+    /// Whether the text is its plan's canonical text; `None` when it is not
+    /// a plan.
+    canonical: Option<bool>,
+    /// The plan's structural problems, or why the text is not one or has no
+    /// view.
+    diagnostics: Vec<Diagnostic>,
+}
+
+/// `text` (at most [`MAX_FILE_BYTES`], as a workspace file is) as a plan.
+/// A plan [`render`] refuses keeps its structural diagnostics and gets one
+/// more, first, saying why there is no graph; its text can still be edited.
+fn view_of(text: &str) -> Viewed {
     match structure::parse(text) {
         Ok(spec) => {
-            let diagnostics = structure::check(&spec);
-            let canonical = types::canonical_text(&spec) == text;
-            (Some((PlanView::new(spec), canonical)), diagnostics)
+            let mut diagnostics = structure::check(&spec);
+            match render(spec) {
+                Ok((canonical, plan)) => Viewed {
+                    plan: Some(plan),
+                    canonical: Some(canonical == text),
+                    diagnostics,
+                },
+                Err(_) => {
+                    diagnostics.insert(
+                        0,
+                        Diagnostic::error(format!(
+                            "the plan's canonical text is over the {MAX_FILE_BYTES}-byte limit, \
+                             so there is no graph view: edit the text"
+                        )),
+                    );
+                    // The canonical text is longer than any file, so it is
+                    // not this one.
+                    Viewed {
+                        plan: None,
+                        canonical: Some(false),
+                        diagnostics,
+                    }
+                }
+            }
         }
-        Err(diagnostics) => (None, diagnostics),
+        Err(diagnostics) => Viewed {
+            plan: None,
+            canonical: None,
+            diagnostics,
+        },
     }
 }
 
@@ -201,36 +302,51 @@ pub(crate) async fn open_file(
 ) -> Result<Response, ApiError> {
     let Query(PathQuery { path }) =
         query.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.body_text()))?;
+    let slot = gui.editor.work.take()?;
     let (bytes, version) = gui.workspace.read(&path)?;
-    let kind = types::sniff(&path, &bytes);
-    let text = String::from_utf8(bytes).map_err(|_| {
-        ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "the file is not UTF-8 text",
-        )
-    })?;
-    let (plan, diagnostics) = match kind {
-        FileKind::PlanSpec | FileKind::OtherJson => view_of(&text),
-        FileKind::Unknown => {
-            let why = serde_json::from_str::<serde::de::IgnoredAny>(&text)
-                .err()
-                .map(|e| format!("not JSON: {e}"))
-                .unwrap_or_else(|| "not a file the editor knows".to_string());
-            (None, vec![Diagnostic::error(why)])
-        }
-        FileKind::Starlark | FileKind::ComfyUi | FileKind::ComfyApi => (None, Vec::new()),
-    };
-    let (plan, canonical) = plan.map_or((None, None), |(p, c)| (Some(p), Some(c)));
-    Ok(Json(Opened {
-        writable: writable(&path),
-        version,
-        kind,
-        text,
-        canonical,
-        plan,
-        diagnostics,
+    slot.run_blocking(move || {
+        let kind = types::sniff(&path, &bytes);
+        let text = String::from_utf8(bytes).map_err(|_| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "the file is not UTF-8 text",
+            )
+        })?;
+        let Viewed {
+            plan,
+            canonical,
+            diagnostics,
+        } = match kind {
+            FileKind::PlanSpec | FileKind::OtherJson => view_of(&text),
+            FileKind::Unknown => {
+                let why = serde_json::from_str::<serde::de::IgnoredAny>(&text)
+                    .err()
+                    .map(|e| format!("not JSON: {e}"))
+                    .unwrap_or_else(|| "not a file the editor knows".to_string());
+                Viewed {
+                    plan: None,
+                    canonical: None,
+                    diagnostics: vec![Diagnostic::error(why)],
+                }
+            }
+            FileKind::Starlark | FileKind::ComfyUi | FileKind::ComfyApi => Viewed {
+                plan: None,
+                canonical: None,
+                diagnostics: Vec::new(),
+            },
+        };
+        Ok(Json(Opened {
+            writable: writable(&path),
+            version,
+            kind,
+            text,
+            canonical,
+            plan,
+            diagnostics,
+        })
+        .into_response())
     })
-    .into_response())
+    .await?
 }
 
 /// `PUT /api/plan/file`.
@@ -273,40 +389,46 @@ pub(crate) async fn save_file(
     // Authorize (and audit) before the body is even read.
     security::enforce(&gui, &principal, blut::rbac::Action::PlanEdit)?;
     let req: SaveRequest = json_body(request).await?;
-    if let Err(e) = serde_json::from_str::<serde::de::IgnoredAny>(&req.text) {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("the text is not JSON, so it was not saved: {e}"),
-        ));
-    }
-    let (version, written) =
-        gui.workspace
-            .write(&req.path, req.text.as_bytes(), req.base_sha256.as_deref())?;
-    let kind = types::sniff(&req.path, req.text.as_bytes());
-    let (canonical, diagnostics) = match kind {
-        FileKind::PlanSpec | FileKind::OtherJson => {
-            let (plan, diagnostics) = view_of(&req.text);
-            (plan.map(|(_, canonical)| canonical), diagnostics)
+    // The slot is taken before anything is written, so a busy server
+    // refuses a save whole rather than write it and fail to answer.
+    let slot = gui.editor.work.take()?;
+    slot.run_blocking(move || {
+        if let Err(e) = serde_json::from_str::<serde::de::IgnoredAny>(&req.text) {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("the text is not JSON, so it was not saved: {e}"),
+            ));
         }
-        _ => (None, Vec::new()),
-    };
-    if written {
-        tracing::info!(
-            target: "blut_web::gui",
-            principal = %principal.token_id,
-            path = %version.path,
-            sha256 = %version.sha256,
-            "plan file saved"
-        );
-    }
-    Ok(Json(Saved {
-        version,
-        written,
-        kind,
-        canonical,
-        diagnostics,
+        let (version, written) =
+            gui.workspace
+                .write(&req.path, req.text.as_bytes(), req.base_sha256.as_deref())?;
+        let kind = types::sniff(&req.path, req.text.as_bytes());
+        let (canonical, diagnostics) = match kind {
+            FileKind::PlanSpec | FileKind::OtherJson => {
+                let viewed = view_of(&req.text);
+                (viewed.canonical, viewed.diagnostics)
+            }
+            _ => (None, Vec::new()),
+        };
+        if written {
+            tracing::info!(
+                target: "blut_web::gui",
+                principal = %principal.token_id,
+                path = %version.path,
+                sha256 = %version.sha256,
+                "plan file saved"
+            );
+        }
+        Ok(Json(Saved {
+            version,
+            written,
+            kind,
+            canonical,
+            diagnostics,
+        })
+        .into_response())
     })
-    .into_response())
+    .await?
 }
 
 /// `POST /api/plan/apply`.
@@ -338,28 +460,51 @@ pub struct Edited {
 }
 
 /// `POST /api/plan/apply`: apply graph edits to a plan, writing nothing.
-pub(crate) async fn apply(request: Request) -> Result<Response, ApiError> {
+/// A buffer over [`MAX_FILE_BYTES`], more than [`ops::MAX_OPS`] edits, or an
+/// edited plan whose canonical text is over [`MAX_FILE_BYTES`], is refused
+/// (413).
+pub(crate) async fn apply(
+    State(gui): State<Arc<GuiState>>,
+    request: Request,
+) -> Result<Response, ApiError> {
     let req: ApplyRequest = json_body(request).await?;
-    let spec = structure::parse(&req.text).map_err(|d| {
-        ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "the buffer is not a PlanSpec",
-        )
-        .with_diagnostics(d)
-    })?;
-    let canonical = types::canonical_text(&spec) == req.text;
-    let edited = ops::apply(spec, &req.ops).map_err(|d| {
-        ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "the edit was refused").with_diagnostics(d)
-    })?;
-    let diagnostics = structure::check(&edited.spec);
-    Ok(Json(Edited {
-        text: types::canonical_text(&edited.spec),
-        canonical,
-        plan: PlanView::new(edited.spec),
-        diagnostics,
-        notes: edited.notes,
+    within_file_limit(&req.text)?;
+    if req.ops.len() > ops::MAX_OPS {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "{} edits in one request; at most {} are applied at once",
+                req.ops.len(),
+                ops::MAX_OPS
+            ),
+        ));
+    }
+    let slot = gui.editor.work.take()?;
+    slot.run_blocking(move || {
+        let spec = structure::parse(&req.text).map_err(|d| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "the buffer is not a PlanSpec",
+            )
+            .with_diagnostics(d)
+        })?;
+        let canonical = is_canonical_text(&spec, &req.text);
+        let edited = ops::apply(spec, &req.ops).map_err(|d| {
+            ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "the edit was refused")
+                .with_diagnostics(d)
+        })?;
+        let diagnostics = structure::check(&edited.spec);
+        let (text, plan) = render(edited.spec).map_err(too_large)?;
+        Ok(Json(Edited {
+            text,
+            canonical,
+            plan,
+            diagnostics,
+            notes: edited.notes,
+        })
+        .into_response())
     })
-    .into_response())
+    .await?
 }
 
 /// `POST /api/plan/check`.
@@ -389,12 +534,10 @@ pub(crate) async fn check(
     request: Request,
 ) -> Result<Response, ApiError> {
     let req: CheckRequest = json_body(request).await?;
-    if req.text.len() > MAX_FILE_BYTES {
-        return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("the plan is over the {MAX_FILE_BYTES}-byte limit"),
-        ));
-    }
+    within_file_limit(&req.text)?;
+    // Held until the answer is made: it bounds the verdicts parsed at once
+    // as well as the CLIs running.
+    let slot = gui.editor.tools.take()?;
     let scratch = tool::Scratch::write(
         &gui.state_dir,
         "check",
@@ -413,7 +556,7 @@ pub(crate) async fn check(
         scratch.path().into(),
         "--json".into(),
     ];
-    let ran = tool::run(&gui.cli, &args, tool::CLI_TIMEOUT).await;
+    let ran = tool::run(&slot, &gui.cli, &args, &tool::CLI).await;
     drop(scratch);
     let ran = ran?;
     let Ok(verdict) = serde_json::from_slice::<serde_json::Value>(&ran.stdout) else {
@@ -439,7 +582,8 @@ pub(crate) async fn check(
 /// palette.
 pub(crate) async fn catalog(State(gui): State<Arc<GuiState>>) -> Result<Response, ApiError> {
     let args: Vec<OsString> = vec!["catalog".into(), "export".into(), "--json".into()];
-    let ran = tool::run(&gui.cli, &args, tool::CLI_TIMEOUT).await?;
+    let slot = gui.editor.tools.take()?;
+    let ran = tool::run(&slot, &gui.cli, &args, &tool::CLI).await?;
     let manifest = ran
         .success()
         .then(|| serde_json::from_slice::<serde_json::Value>(&ran.stdout).ok())
@@ -483,7 +627,11 @@ pub struct Evaluated {
 /// `POST /api/plan/star`: evaluate a `.star` file with `blut-dsl`, out of
 /// process, for a read-only view. The script is read through the workspace
 /// and evaluated from a scratch copy, so the version reported is the one
-/// evaluated (`blut-dsl` is hermetic: a script has no `load`).
+/// evaluated (`blut-dsl` is hermetic: a script has no `load`). `blut-dsl`
+/// runs under [`tool::DSL`]'s limits: a plan it prints over
+/// [`MAX_FILE_BYTES`] stops it and is refused (413) unread. It runs in a
+/// `tools` slot, and the plan it printed is read and rendered in a `work`
+/// slot.
 pub(crate) async fn star(
     State(gui): State<Arc<GuiState>>,
     request: Request,
@@ -503,6 +651,7 @@ pub(crate) async fn star(
         ));
     }
     let (bytes, version) = gui.workspace.read(&req.path)?;
+    let slot = gui.editor.tools.take()?;
     let scratch = tool::Scratch::write(&gui.state_dir, "star", "star", &bytes).map_err(|e| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -514,9 +663,10 @@ pub(crate) async fn star(
         "--args".into(),
         args.to_string().into(),
     ];
-    let ran = tool::run(&gui.dsl, &argv, tool::DSL_TIMEOUT).await;
+    let ran = tool::run(&slot, &gui.dsl, &argv, &tool::DSL).await;
     let scratch_name = scratch.path().display().to_string();
     drop(scratch);
+    drop(slot);
     let ran = ran?;
     // The script's messages name the file the user knows, not the copy.
     let stderr = ran.stderr.replace(&scratch_name, &req.path);
@@ -531,25 +681,30 @@ pub(crate) async fn star(
         )
         .with_diagnostics(vec![Diagnostic::error(tail(&stderr, 4000).to_string())]));
     }
-    let printed = String::from_utf8_lossy(&ran.stdout);
-    let spec = structure::parse(&printed).map_err(|d| {
-        ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "{} printed something that is not a PlanSpec",
-                gui.dsl.display()
-            ),
-        )
-        .with_diagnostics(d)
-    })?;
-    let diagnostics = structure::check(&spec);
-    Ok(Json(Evaluated {
-        version,
-        text: types::canonical_text(&spec),
-        plan: PlanView::new(spec),
-        diagnostics,
+    let slot = gui.editor.work.take()?;
+    slot.run_blocking(move || {
+        let printed = String::from_utf8_lossy(&ran.stdout);
+        let spec = structure::parse(&printed).map_err(|d| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "{} printed something that is not a PlanSpec",
+                    gui.dsl.display()
+                ),
+            )
+            .with_diagnostics(d)
+        })?;
+        let diagnostics = structure::check(&spec);
+        let (text, plan) = render(spec).map_err(too_large)?;
+        Ok(Json(Evaluated {
+            version,
+            text,
+            plan,
+            diagnostics,
+        })
+        .into_response())
     })
-    .into_response())
+    .await?
 }
 
 /// The page, served with the nav and policy every page shares.

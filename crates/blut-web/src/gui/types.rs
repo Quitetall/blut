@@ -19,10 +19,11 @@ use serde::{Deserialize, Serialize};
 /// Its arguments are [`ComfyPromptArgs`].
 pub const COMFY_STAGE: &str = "comfy.prompt";
 
-/// The largest file the editor reads or writes. The editor's routes read a
-/// request body of up to twice this plus 64 KiB, because a file sent back as
-/// a JSON string grows by at most twice its length; so a file the editor
-/// opened can always be saved again.
+/// The largest file the editor reads or writes, and the largest plan text it
+/// renders ([`canonical_text_within`]). The editor's routes read a request
+/// body of up to twice this plus 64 KiB, because a file sent back as a JSON
+/// string grows by at most twice its length; so a file the editor opened can
+/// always be saved again.
 pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 /// A file's version as the editor saw it: the path it was named by, and the
@@ -105,20 +106,92 @@ pub fn sniff(path: &str, bytes: &[u8]) -> FileKind {
 /// bytes, so a plan saved by the editor round-trips byte for byte. A file
 /// written by hand in another layout keeps its bytes until it is edited in
 /// the graph view (docs/GUI.md §3).
+///
+/// The text is not bounded: indentation grows with nesting, so a small plan
+/// can render to many times its size. Code that renders a plan it was sent
+/// uses [`canonical_text_within`].
 pub fn canonical_text(spec: &PlanSpec) -> String {
-    // A PlanSpec is plain data (string-keyed maps, no non-finite floats from
-    // a parse), so serializing cannot fail; the engine's `canonical_bytes`
-    // makes the same assumption.
-    let mut text = serde_json::to_string_pretty(spec).expect("a PlanSpec serializes to JSON");
+    canonical_text_within(spec, usize::MAX).expect("no text reaches usize::MAX bytes")
+}
+
+/// [`canonical_text`], or [`OverBudget`] once the text, its newline
+/// included, would pass `budget` bytes. Rendering stops there, so a plan
+/// whose text would be huge costs no more than `budget`.
+pub fn canonical_text_within(spec: &PlanSpec, budget: usize) -> Result<String, OverBudget> {
+    let mut text =
+        pretty_within(spec, budget.saturating_sub(1)).map_err(|_| OverBudget { budget })?;
     text.push('\n');
-    text
+    Ok(text)
 }
 
 /// Whether `text` is exactly the canonical text of the plan it parses to.
-/// `None` when it is not a PlanSpec.
+/// `None` when it is not a PlanSpec. The rendering stops at `text`'s length,
+/// so the answer costs no more than the text it is about.
 pub fn is_canonical(text: &str) -> Option<bool> {
     let spec: PlanSpec = serde_json::from_str(text).ok()?;
-    Some(canonical_text(&spec) == text)
+    Some(canonical_text_within(&spec, text.len()).is_ok_and(|canonical| canonical == text))
+}
+
+/// A rendering refused because its text would pass its byte budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverBudget {
+    /// The budget, in bytes.
+    pub budget: usize,
+}
+
+impl std::fmt::Display for OverBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the text is over the {}-byte limit", self.budget)
+    }
+}
+
+impl std::error::Error for OverBudget {}
+
+/// `value` as pretty JSON in serde's layout (what `to_string_pretty`
+/// writes), or [`OverBudget`] once the text would pass `budget` bytes. The
+/// serializer writes into a buffer that refuses the first write past the
+/// budget, so nothing past it is ever held.
+pub fn pretty_within<T: Serialize + ?Sized>(
+    value: &T,
+    budget: usize,
+) -> Result<String, OverBudget> {
+    let mut sink = Bounded {
+        bytes: Vec::new(),
+        budget,
+        over: false,
+    };
+    let written = serde_json::to_writer_pretty(&mut sink, value);
+    if sink.over {
+        return Err(OverBudget { budget });
+    }
+    // What the editor renders is plain data (string-keyed maps, no
+    // non-finite floats from a parse), so serializing cannot fail otherwise;
+    // the engine's `canonical_bytes` makes the same assumption.
+    written.expect("plain data serializes to JSON");
+    Ok(String::from_utf8(sink.bytes).expect("serde_json writes UTF-8"))
+}
+
+/// A writer that holds at most `budget` bytes and fails the write that
+/// would pass it.
+struct Bounded {
+    bytes: Vec<u8>,
+    budget: usize,
+    over: bool,
+}
+
+impl std::io::Write for Bounded {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.budget - self.bytes.len() {
+            self.over = true;
+            return Err(std::io::Error::other("over the byte budget"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// How bad a [`Diagnostic`] is.
@@ -369,6 +442,47 @@ mod tests {
         let again: PlanSpec = serde_json::from_str(&text).unwrap();
         assert_eq!(canonical_text(&again), text, "render(parse(render)) moved");
         assert_eq!(is_canonical(&text), Some(true));
+    }
+
+    #[test]
+    fn a_rendering_within_its_budget_is_the_whole_text_and_one_past_it_is_refused() {
+        let text = canonical_text(&full_plan());
+        let n = text.len();
+        assert_eq!(
+            canonical_text_within(&full_plan(), n).as_deref(),
+            Ok(&*text)
+        );
+        assert_eq!(
+            canonical_text_within(&full_plan(), n - 1),
+            Err(OverBudget { budget: n - 1 })
+        );
+        let value = serde_json::json!({"a": [1, {"b": null}], "c": "\"q\"\n"});
+        let pretty = serde_json::to_string_pretty(&value).unwrap();
+        assert_eq!(pretty_within(&value, pretty.len()).as_deref(), Ok(&*pretty));
+        assert!(pretty_within(&value, pretty.len() - 1).is_err());
+        assert!(pretty_within(&value, 0).is_err());
+    }
+
+    /// Indentation grows with depth: 120 nested arrays are 241 bytes of
+    /// compact JSON and about 29 KB of pretty JSON. The budget stops the
+    /// rendering instead of paying for it.
+    #[test]
+    fn a_deeply_nested_value_is_refused_at_its_budget() {
+        let compact = format!("{}{}", "[".repeat(120), "]".repeat(120));
+        let value: serde_json::Value = serde_json::from_str(&compact).unwrap();
+        let pretty = serde_json::to_string_pretty(&value).unwrap();
+        assert!(pretty.len() > 100 * compact.len(), "{}", pretty.len());
+        assert_eq!(
+            pretty_within(&value, 4 * compact.len()),
+            Err(OverBudget {
+                budget: 4 * compact.len()
+            })
+        );
+        // A plan whose canonical text is past the budget is not canonical,
+        // and finding that out stops at the text's own length.
+        let text =
+            format!("{{\"name\":\"deep\",\"nodes\":[{{\"stage\":\"s\",\"args\":{compact}}}]}}");
+        assert_eq!(is_canonical(&text), Some(false));
     }
 
     #[test]

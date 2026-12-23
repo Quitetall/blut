@@ -514,6 +514,53 @@ depend on this crate.
   `LD_LIBRARY_PATH` and `PYTHONPATH` with their absolute entries only (a
   list with none left is unset). The state dir is canonicalized at
   start-up, so every path a run is handed is absolute.
+- **The plan editor's answers are bounded, not only its requests (blut-web
+  GUI).** The structural check listed every problem it found: a 240 KB plan
+  of 40,000 bad edges got 80,000 diagnostics, a 10.7 MB answer. It followed
+  expansion templates as deep as serde parses them, about 41 levels, and
+  copied each template's path into every message. The same edges 41
+  templates down gave more than 40 MB of canonical text. `apply` read a
+  3 MiB buffer that `check` refused. A node's args, the canonical text and
+  the view were rendered as pretty JSON with no budget, and indentation
+  grows with nesting: a 262 KB plan of deeply nested args gave a 59.8 MB
+  answer from `apply` and 29.6 MB from `open`. `blut-dsl`, `plan check` and
+  `catalog export` were read to the end under only a timeout, so a script
+  printing 64 MiB was read in full and accepted. Now the check lists at most
+  1000 problems, then one saying there are more. It follows templates 8
+  deep and keeps the path out of messages. A long cycle names its first 20
+  nodes. What a node removal takes with it is capped the same way. `apply`
+  refuses a buffer over 2 MiB. Plans and node args render through a 2 MiB
+  budget: past it, `apply` and `star` answer 413, and `open` and `save` show
+  no graph and say why. A tool's stdout and stderr are read through limits,
+  and a tool past one is killed. The CLI's stdout limit is 8 MiB (502) and
+  `blut-dsl`'s is 2 MiB (413). Both have 1 MiB of stderr (502). `blut-dsl`
+  also runs with `RLIMIT_AS` at 1 GiB, set through the engine's rlimit
+  containment rung.
+- **The plan editor bounds how much runs at once, and keeps a verdict
+  whatever the CLI prints on stderr (blut-web GUI).** Any admitted token,
+  a viewer's included, could start as many `blut-dsl` and `plan check`
+  children as it sent requests, each up to 1 GiB or uncapped, and as many
+  in-process plan renderings, each holding an async worker while it ran.
+  An `apply` carried as many edits as its 4 MiB body held, and each cost
+  time in proportion to the plan (a node removal moves every node after
+  it), all before the answer was refused. `plan check` ran with no address-space cap on the client's buffer. A
+  CLI that repeated a long refusal on stderr (the real CLI quotes the
+  buffer back) was killed at 1 MiB, and its valid verdict thrown away; a
+  2 MiB buffer of combining marks gives a verdict of 8,388,506 bytes,
+  at the CLI's 8 MiB stdout limit. `apply` still rendered the whole
+  canonical text of a buffer to compare it, and tests did not notice the
+  bounds of the earlier fix being reverted. Now at most 4 tools and 4
+  in-process plan renderings run at once, on the blocking pool; a request
+  that finds no free slot is refused (503) before it starts, and work
+  keeps its slot until it is done. `apply` takes at most 64 edits (413).
+  The CLI runs with `RLIMIT_AS` at 1 GiB like `blut-dsl`, and both with
+  `MALLOC_ARENA_MAX=2` and `TOKIO_WORKER_THREADS=2`, so the cap does not
+  depend on the core count: the CLI reserved about 2 GiB on 32 cores, 14
+  MiB of it resident. A tool's stderr is read up to 64 MiB and its first
+  and last 32 KiB kept; the CLI's stdout limit is 9 MiB. New tests fail
+  when the size check in `apply`, or the bound on the canonical
+  comparison (`is_canonical` and the editor's), is reverted; the latter
+  counts allocations.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send
