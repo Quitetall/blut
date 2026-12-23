@@ -1924,6 +1924,73 @@ fn the_binary_refuses_a_blut_program_or_script_in_the_workspace_before_binding()
     assert!(why.contains("bind"), "{why}");
 }
 
+/// This user's home directory in the user database (`getent passwd`), which
+/// a program takes when `HOME` is unset; `None` when it cannot be read.
+#[cfg(unix)]
+fn user_database_home() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let out = Command::new("getent")
+        .args(["passwd", &uid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let line = String::from_utf8(out.stdout).ok()?;
+    let home = PathBuf::from(line.trim_end().split(':').nth(5)?);
+    (out.status.success() && home.is_absolute() && home.is_dir()).then_some(home)
+}
+
+/// `Launcher::from_env` checks the user database's home directory when
+/// `HOME` is unset: the real binary, with no `HOME`, is given that
+/// directory as its workspace and refuses it before it binds. Nothing is
+/// written there: the refusal comes before the state dir, the audit log
+/// (in the fixture) or anything else is made.
+#[cfg(unix)]
+#[test]
+fn the_binary_with_home_unset_refuses_the_user_databases_home_as_the_workspace() {
+    let Some(passwd_home) = user_database_home() else {
+        eprintln!("skipped: this user's home directory is not in the user database");
+        return;
+    };
+    let home = Home::new();
+    let root = &home.root;
+    let cli = root.join("abs/blut");
+    if cli.starts_with(&passwd_home) || root.starts_with(&passwd_home) {
+        eprintln!(
+            "skipped: the fixture lies in {}, which the test gives as the workspace",
+            passwd_home.display()
+        );
+        return;
+    }
+    let (_held, port) = held_port();
+    let bind = format!("127.0.0.1:{port}");
+    // `--dsl` named outside it, so blut-dsl in `~/.cargo/bin` is not what
+    // is refused first.
+    let args: [&std::ffi::OsStr; 8] = [
+        "--bind".as_ref(),
+        bind.as_ref(),
+        "--workspace".as_ref(),
+        passwd_home.as_os_str(),
+        "--cli".as_ref(),
+        cli.as_os_str(),
+        "--dsl".as_ref(),
+        cli.as_os_str(),
+    ];
+    let out = binary(root, &root.join("start"), &args)
+        .env_remove("HOME")
+        .output()
+        .expect("run the blut-web binary");
+    let why = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "it started: {why}");
+    let expect = format!(
+        "HOME: unset or empty, so a program takes the user database's home directory, \
+         and {} leads into the workspace; set HOME",
+        passwd_home.display()
+    );
+    assert!(why.contains(&expect), "{why}");
+    assert!(!why.contains("in use"), "it bound first: {why}");
+}
+
 /// The editor's tools, faked: the CLI's `plan check` and `catalog export`
 /// and `blut-dsl` each write their working directory and the variables a
 /// launcher changes to `@REC@/<plan|catalog|dsl>`, then print an answer.
