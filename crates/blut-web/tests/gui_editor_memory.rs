@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! What finding out whether a buffer is canonical costs (package
-//! gui-editor, docs/GUI.md §3, Limits).
+//! What the editor's work costs in memory (package gui-editor, docs/GUI.md
+//! §3, Limits). Time does not show the differences reliably; memory does.
+//! This binary counts every byte allocated (its own global allocator), and
+//! its tests take turns ([`ONE_AT_A_TIME`]) so each counts its own.
 //!
 //! A plan's canonical text can be a hundred times the plan's own text,
 //! because pretty JSON indents each level of nesting. Whether a buffer is
 //! its plan's canonical text is decided by rendering no more of it than the
 //! buffer's own length, so asking costs about the buffer, not about its
-//! rendering. Time does not show the difference reliably; memory does. This
-//! binary counts every byte allocated (its own global allocator, so it holds
-//! this one test alone) and compares the peak of a question with the peak
-//! of parsing the plan, which the question cannot avoid.
+//! rendering: the peak of a question is compared with the peak of parsing
+//! the plan, which the question cannot avoid.
+//!
+//! A request body is parsed only in a slot, and parsing can cost about 60
+//! times the body (a `serde_json` value of nested arrays), so a request that
+//! finds no free slot costs about its body.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::Body;
@@ -74,6 +79,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// Held by each test while it runs: the counts are global.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 /// `f`'s result, and the most bytes live at once while it ran beyond those
 /// live when it started.
 fn peak_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
@@ -102,8 +110,59 @@ fn deep_args() -> String {
     text
 }
 
+/// The app over a new workspace (with `plans/s.star`), its editor's slots,
+/// and the directory holding both.
+fn app() -> (
+    axum::Router,
+    blut_web::gui::editor::slots::Capacity,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(ws.join("plans")).unwrap();
+    std::fs::write(ws.join("plans/s.star"), "def build(args):\n    pass\n").unwrap();
+    let state = blut_web::AppState {
+        tokens: None,
+        lineage_path: None,
+        // Never run here, but blut-web resolves `--cli` when it starts and
+        // refuses one that is missing; `--dsl` as gui_comfy gives it.
+        cli: std::path::PathBuf::from("/bin/false"),
+        audit_path: dir.path().join("state").join("audit.jsonl"),
+        triggers: Default::default(),
+    };
+    let gui = GuiState::new(
+        &state,
+        GuiConfig {
+            workspace: ws,
+            bind: HOST.parse().unwrap(),
+            allow_remote: false,
+            public_origin: None,
+            dsl: std::path::PathBuf::from("blut-dsl"),
+        },
+        LaunchToken::from_hex(HEX).unwrap(),
+    )
+    .unwrap();
+    let capacity = gui.editor.clone();
+    (blut_web::build_app(state, Some(gui)), capacity, dir)
+}
+
+/// A request as the page sends it.
+fn request(method: &str, uri: &str, body: String) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", HOST)
+        .header("origin", "http://127.0.0.1:7838")
+        .header("sec-fetch-site", "same-origin")
+        .header(header::AUTHORIZATION, format!("Bearer {HEX}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap()
+}
+
 #[test]
 fn asking_whether_a_buffer_is_canonical_costs_about_the_buffer() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let text = deep_args();
 
     // What the question cannot avoid: the plan, parsed.
@@ -127,43 +186,10 @@ fn asking_whether_a_buffer_is_canonical_costs_about_the_buffer() {
 
     // The editor's `apply`, which asks it of every buffer it is sent and
     // then refuses this one (413) at its rendering budget.
-    let dir = tempfile::tempdir().unwrap();
-    let ws = dir.path().join("ws");
-    std::fs::create_dir_all(&ws).unwrap();
-    let state = blut_web::AppState {
-        tokens: None,
-        lineage_path: None,
-        // Never run here, but blut-web resolves `--cli` when it starts and
-        // refuses one that is missing; `--dsl` as gui_comfy gives it.
-        cli: std::path::PathBuf::from("/bin/false"),
-        audit_path: dir.path().join("state").join("audit.jsonl"),
-        triggers: Default::default(),
-    };
-    let gui = GuiState::new(
-        &state,
-        GuiConfig {
-            workspace: ws,
-            bind: HOST.parse().unwrap(),
-            allow_remote: false,
-            public_origin: None,
-            dsl: std::path::PathBuf::from("blut-dsl"),
-        },
-        LaunchToken::from_hex(HEX).unwrap(),
-    )
-    .unwrap();
-    let app = blut_web::build_app(state, Some(gui));
+    let (app, _, _dir) = app();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let body = serde_json::json!({"text": text, "ops": []}).to_string();
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/plan/apply")
-        .header("host", HOST)
-        .header("origin", "http://127.0.0.1:7838")
-        .header("sec-fetch-site", "same-origin")
-        .header(header::AUTHORIZATION, format!("Bearer {HEX}"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body))
-        .unwrap();
+    let request = request("POST", "/api/plan/apply", body);
     let (status, peak) =
         peak_of(|| runtime.block_on(async move { app.oneshot(request).await.unwrap().status() }));
     eprintln!("apply peak {} MiB", peak / MIB);
@@ -174,4 +200,58 @@ fn asking_whether_a_buffer_is_canonical_costs_about_the_buffer() {
         "apply: {} MiB",
         peak / MIB
     );
+}
+
+/// `prefix`, then as many 120-deep empty arrays as fit in the largest body
+/// an editor route reads, then `suffix`: about 4 MiB that a `serde_json`
+/// value holds in about 250 MiB.
+fn nested_body(prefix: &str, suffix: &str) -> String {
+    let one = format!("{}{}", "[".repeat(120), "]".repeat(120));
+    let limit = 2 * MAX_FILE_BYTES + 64 * 1024;
+    let n = (limit - prefix.len() - suffix.len()) / (one.len() + 1);
+    let body = format!("{prefix}{}{suffix}", vec![one.as_str(); n].join(","));
+    assert!(body.len() <= limit && body.len() > limit - 1024);
+    body
+}
+
+/// With every slot taken, a request is refused (503) at the cost of its
+/// body: its edits and its script's `args` are not parsed. Before, each was
+/// parsed first, at about 258 MiB a request, however many were refused.
+#[test]
+fn a_request_that_finds_no_free_slot_costs_about_its_body() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, capacity, _dir) = app();
+    let held: Vec<_> = (0..blut_web::gui::editor::slots::CONCURRENT_WORK)
+        .map(|_| capacity.work.take().unwrap())
+        .chain(
+            (0..blut_web::gui::editor::slots::CONCURRENT_TOOLS)
+                .map(|_| capacity.tools.take().unwrap()),
+        )
+        .collect();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (uri, body) in [
+        (
+            "/api/plan/apply",
+            nested_body(
+                r#"{"text":"{}","ops":[{"op":"add_node","node":{"stage":"s","args":["#,
+                "]}}]}",
+            ),
+        ),
+        (
+            "/api/plan/star",
+            nested_body(r#"{"path":"plans/s.star","args":{"a":["#, "]}}"),
+        ),
+    ] {
+        let size = body.len();
+        let request = request("POST", uri, body);
+        let app = app.clone();
+        let (status, peak) = peak_of(|| {
+            runtime.block_on(async move { app.oneshot(request).await.unwrap().status() })
+        });
+        eprintln!("{uri}: body {size} bytes, peak {} KiB", peak / 1024);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        // The body, perhaps copied once as it is read, and the answer.
+        assert!(peak <= 2 * size + MIB, "{uri}: {} MiB", peak / MIB);
+    }
+    drop(held);
 }

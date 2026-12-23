@@ -747,10 +747,10 @@ release has had.
   refuses a buffer over 2 MiB. Plans and node args render through a 2 MiB
   budget: past it, `apply` and `star` answer 413, and `open` and `save` show
   no graph and say why. A tool's stdout and stderr are read through limits,
-  and a tool past one is killed. The CLI's stdout limit is 8 MiB (502) and
-  `blut-dsl`'s is 2 MiB (413). Both have 1 MiB of stderr (502). `blut-dsl`
-  also runs with `RLIMIT_AS` at 1 GiB, set through the engine's rlimit
-  containment rung.
+  and a tool past one is killed: the CLI past 15 MiB of stdout (502),
+  `blut-dsl` past 2 MiB (413), and either past 64 MiB of stderr (502), of
+  which only the first and last 32 KiB are kept. `blut-dsl` also runs with
+  `RLIMIT_AS` at 1 GiB, set through the engine's rlimit containment rung.
 - **The plan editor bounds how much runs at once, and keeps a verdict
   whatever the CLI prints on stderr (blut-web GUI).** Any admitted token,
   a viewer's included, could start as many `blut-dsl` and `plan check`
@@ -766,16 +766,39 @@ release has had.
   canonical text of a buffer to compare it, and tests did not notice the
   bounds of the earlier fix being reverted. Now at most 4 tools and 4
   in-process plan renderings run at once, on the blocking pool; a request
-  that finds no free slot is refused (503) before it starts, and work
-  keeps its slot until it is done. `apply` takes at most 64 edits (413).
+  that finds no free slot is refused (503) before its body is parsed, and
+  work keeps its slot until it is done. `apply` takes at most 64 edits (413).
   The CLI runs with `RLIMIT_AS` at 1 GiB like `blut-dsl`, and both with
   `MALLOC_ARENA_MAX=2` and `TOKIO_WORKER_THREADS=2`, so the cap does not
   depend on the core count: the CLI reserved about 2 GiB on 32 cores, 14
   MiB of it resident. A tool's stderr is read up to 64 MiB and its first
-  and last 32 KiB kept; the CLI's stdout limit is 9 MiB. New tests fail
+  and last 32 KiB kept; the CLI's stdout limit is 15 MiB. New tests fail
   when the size check in `apply`, or the bound on the canonical
   comparison (`is_canonical` and the editor's), is reverted; the latter
   counts allocations.
+- **The plan editor parses a request only in a slot, cuts every parse
+  message, and keeps the CLI's longest verdict (blut-web GUI).** `apply`,
+  `star`, `save` and `check` parsed the request body before taking their
+  slot, and `star` read its script too, so a request refused as busy (503)
+  had already done the costly part: an edit's args and a script's `args`
+  parse to about 60 times their text, and one 4 MiB `apply` peaked at 258
+  MiB, eight at once at 2 GiB, all refused. serde quotes a string it did not
+  expect whole, escaped as Rust's `Debug` writes it, and every refusal
+  carried that message: a 2 MiB buffer of U+007F gave a 14.7 MB `apply`
+  refusal and a 16.8 MB `open` answer. The CLI's refusal quotes the buffer
+  the same way, up to 7 times its length, not 4 as its 9 MiB stdout limit
+  assumed, so a buffer of about 1.35 MB of such text lost its verdict
+  (502). `apply` and `star` refused a plan too large to show (413) without
+  its structural diagnostics, so the raw view lost a plan's problems after
+  the first keystroke. And no test held the work slots for `star`. Now a
+  body is read as bytes first, so a slow client holds no slot, and parsed
+  only in the slot; a refused request costs about its body. `apply` counts
+  its edits and checks the buffer's size before it parses an edit, and
+  `star` hands `args` to `blut-dsl` as the text sent. A parse message keeps
+  its first and last 512 bytes. The CLI's stdout limit is 15 MiB, 7 times
+  the largest buffer and 1 MiB. A 413 from `apply` or `star` lists the
+  diagnostics `open` lists. New tests fail when any of these is reverted;
+  the one for the slots counts allocations.
 - **No program blut-web starts with the GUI on finds a program, library,
   module or script in the workspace through a variable blut-web names in
   its environment (blut-web GUI).** Gaps were left in the cut search lists. The dynamic loader

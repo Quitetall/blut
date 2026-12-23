@@ -8,6 +8,8 @@
 //! `<cli> plan check` knows whether every stage exists and every kind
 //! matches. A plan with no structural diagnostic can still be refused there.
 
+use std::collections::VecDeque;
+use std::fmt::{self, Display};
 use std::ops::ControlFlow;
 
 use blut::framework::plan_spec::PlanSpec;
@@ -15,11 +17,87 @@ use blut::framework::plan_spec::PlanSpec;
 use crate::gui::types::{Diagnostic, Severity};
 
 /// Parse `text` as a PlanSpec. A refusal is one diagnostic with serde's
-/// message and its line and column.
+/// message, which ends with its line and column, cut by [`bounded`].
 pub fn parse(text: &str) -> Result<PlanSpec, Vec<Diagnostic>> {
-    // serde's message already ends "at line L column C".
-    serde_json::from_str::<PlanSpec>(text)
-        .map_err(|e| vec![Diagnostic::error(format!("not a PlanSpec: {e}"))])
+    serde_json::from_str::<PlanSpec>(text).map_err(|e| {
+        vec![Diagnostic::error(format!(
+            "not a PlanSpec: {}",
+            bounded(&e)
+        ))]
+    })
+}
+
+/// The most bytes of a parse message an answer carries: half from its start
+/// and half from its end.
+///
+/// serde quotes a string it did not expect in full, escaped as Rust's `Debug`
+/// writes it (`\u{7f}` for the one byte of U+007F), and the answer escapes
+/// that again, so a whole message could be seven times the text it is about.
+pub const MAX_MESSAGE_BYTES: usize = 1024;
+
+/// `message` as written, or, when it is over [`MAX_MESSAGE_BYTES`], its
+/// first and last `MAX_MESSAGE_BYTES / 2` bytes (on character boundaries)
+/// with a note between of how many were left out. The end of serde's message
+/// says what was expected and where ("expected a sequence at line 1 column
+/// 9"), so it is kept. Nothing past the kept bytes is held while the message
+/// is written.
+pub fn bounded(message: &impl Display) -> String {
+    let mut kept = Kept {
+        head: String::new(),
+        head_closed: false,
+        tail: VecDeque::new(),
+        total: 0,
+    };
+    fmt::write(&mut kept, format_args!("{message}")).expect("Kept never refuses a write");
+    let mut tail = Vec::from(kept.tail);
+    // The tail was cut by bytes: start it on a character boundary.
+    let start = tail
+        .iter()
+        .position(|&b| (b as i8) >= -0x40)
+        .unwrap_or(tail.len());
+    tail.drain(..start);
+    let tail = String::from_utf8(tail).expect("a UTF-8 message, cut on a boundary");
+    let left_out = kept.total - kept.head.len() - tail.len();
+    let mut text = kept.head;
+    if left_out > 0 {
+        text.push_str(&format!(" [... {left_out} bytes left out ...] "));
+    }
+    text.push_str(&tail);
+    text
+}
+
+/// What [`bounded`] keeps of a message as it is written.
+struct Kept {
+    /// Its first bytes, up to half of [`MAX_MESSAGE_BYTES`].
+    head: String,
+    /// Set once a byte did not fit in `head`: every later byte goes to the
+    /// tail, so `head` is the message's start.
+    head_closed: bool,
+    /// Its last bytes, up to the other half.
+    tail: VecDeque<u8>,
+    /// Every byte written.
+    total: usize,
+}
+
+impl fmt::Write for Kept {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        const HALF: usize = MAX_MESSAGE_BYTES / 2;
+        self.total += s.len();
+        let mut rest = s;
+        if !self.head_closed {
+            let mut end = (HALF - self.head.len()).min(rest.len());
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.head.push_str(&rest[..end]);
+            rest = &rest[end..];
+            self.head_closed = !rest.is_empty();
+        }
+        self.tail.extend(rest.bytes());
+        let excess = self.tail.len().saturating_sub(HALF);
+        self.tail.drain(..excess);
+        Ok(())
+    }
 }
 
 /// The most diagnostics [`check`] reports. Past it the check stops and adds
@@ -210,6 +288,51 @@ mod tests {
         assert!(why[0].message.contains("unknown field `colour`"), "{why:?}");
         assert!(why[0].message.contains("line 2"), "{why:?}");
         assert!(parse("[]").is_err());
+    }
+
+    /// serde quotes an unexpected string whole, each U+007F as `\u{7f}`:
+    /// 12.6 MB of message for a 2 MiB buffer before. The refusal keeps the
+    /// start of the message and its end, which says what was expected and
+    /// where.
+    #[test]
+    fn a_parse_refusal_keeps_the_start_and_end_of_a_long_message() {
+        let text = format!(
+            "{{\"name\":\"x\",\"nodes\":\"{}\"}}",
+            "\u{7f}".repeat(crate::gui::types::MAX_FILE_BYTES - 32)
+        );
+        let why = parse(&text).unwrap_err();
+        assert_eq!(why.len(), 1);
+        let message = &why[0].message;
+        assert!(message.len() <= MAX_MESSAGE_BYTES + 64, "{}", message.len());
+        assert!(
+            message.starts_with("not a PlanSpec: invalid type: string \"\\u{7f}\\u{7f}"),
+            "{message}"
+        );
+        assert!(message.contains(" bytes left out ...] "), "{message}");
+        assert!(
+            message.contains("\", expected a sequence at line 1 column "),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_short_message_is_kept_whole_and_a_long_one_cut_on_character_boundaries() {
+        assert_eq!(bounded(&"short"), "short");
+        let exact = "x".repeat(MAX_MESSAGE_BYTES);
+        assert_eq!(bounded(&exact), exact);
+        // Two-byte characters, the cut falling inside one at each end.
+        let long = format!("a{}b", "é".repeat(MAX_MESSAGE_BYTES));
+        let cut = bounded(&long);
+        let (head, rest) = cut.split_once(" [... ").unwrap();
+        let (note, tail) = rest.split_once(" ...] ").unwrap();
+        assert_eq!(head, format!("a{}", "é".repeat(255)));
+        assert_eq!(tail, format!("{}b", "é".repeat(255)));
+        let left_out: usize = note
+            .strip_suffix(" bytes left out")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(head.len() + left_out + tail.len(), long.len());
     }
 
     #[test]

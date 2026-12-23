@@ -121,27 +121,41 @@ their own rules unchanged.
      is rendered through a 2 MiB budget
      (`gui::types::canonical_text_within`), and its nodes' args through
      another. Past either, `apply` and `star` answer 413, and `open` and
-     `save` show no graph and send a diagnostic saying why. The text can
-     still be edited. The structural check lists at most 1000 problems,
-     then one saying there are more. It follows expansion templates 8
-     deep and names a template's path only in the diagnostic's field.
-     The CLI and `blut-dsl` are read only up to their limits, and either
-     is killed past them: the CLI at 9 MiB on stdout (502; a refusal
-     quotes the buffer back escaped twice, up to 4 times its length),
-     `blut-dsl` at 2 MiB (413, the plan it prints is its canonical text),
-     and both at 64 MiB on stderr (502). Stderr is only shown, so of it
-     the first and last 32 KiB are kept, with a line saying how much was
-     left out; a long refusal on stderr does not lose the verdict. Both
-     run with `RLIMIT_AS` at 1 GiB, set by the engine's rlimit
-     containment rung, and with `MALLOC_ARENA_MAX=2` and
+     `save` show no graph; each lists the plan's structural diagnostics
+     after one saying why. The text can still be edited. The structural
+     check lists at most 1000 problems, then one saying there are more.
+     It follows expansion templates 8 deep and names a template's path
+     only in the diagnostic's field. A parse message (of a plan, a file
+     or a request body) keeps at most its first and last 512 bytes, with
+     a note of how many were left out: serde quotes a string it did not
+     expect in full, escaped as Rust's `Debug` writes it, and the answer
+     escapes it again, 7 times the text for U+007F. The CLI and
+     `blut-dsl` are read only up to their limits, and either is killed
+     past them: the CLI at 15 MiB on stdout (502; its refusal quotes the
+     buffer back that way, up to 7 times its length, 14,679,612 bytes of
+     verdict for 2 MiB of U+007F), `blut-dsl` at 2 MiB (413, the plan it
+     prints is its canonical text), and both at 64 MiB on stderr (502;
+     the CLI repeats its refusal there, up to 6 times the buffer). Stderr
+     is only shown, so of it the first and last 32 KiB are kept, with a
+     line saying how much was left out; a long refusal on stderr does not
+     lose the verdict. Both run with `RLIMIT_AS` at 1 GiB, set by the
+     engine's rlimit containment rung, and with `MALLOC_ARENA_MAX=2` and
      `TOKIO_WORKER_THREADS=2`, because glibc and tokio reserve address
      space per core (the CLI reserved about 2 GiB on 32 cores, 14 MiB of
      it resident). An `apply` carries at most 64 edits. At most 4 tools
      run at once, and at most 4 plans are parsed, checked, edited and
-     rendered in process at once, on the blocking pool; a request that
-     finds no free slot is refused (503) before it does anything. Opening,
+     rendered in process at once, on the blocking pool. A request's body
+     is read first, as bytes and at most the body limit, so a client that
+     sends slowly holds no slot; it is parsed, and a script read, only
+     once the request holds its slot, and a request that finds no free
+     slot is refused (503) then, having cost about its body. Parsing is
+     what costs: a `serde_json` value of nested arrays takes about 60
+     times their text, so `apply` counts its edits and checks the
+     buffer's size before it parses an edit, and `star` hands a script's
+     `args` to `blut-dsl` as the text sent, never parsed. Opening,
      checking and evaluating need no role, so these bound what any
-     admitted token can make the server do at once.
+     admitted token can make the server do at once, beyond the bodies it
+     sends.
 6. **Runs and writes are authorized and audited like the exec bridge.** A
    write calls `rbac::enforce(PlanEdit)` and a run calls
    `rbac::enforce(Run)`. Both target tenant `default`, and the allow or deny

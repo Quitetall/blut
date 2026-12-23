@@ -1237,6 +1237,148 @@ async fn node_args_that_render_huge_are_refused_or_shown_without_a_graph() {
     );
 }
 
+/// serde quotes an unexpected string whole, each U+007F as `\u{7f}`, and
+/// an answer escapes that again: 7 times the buffer. A 2 MiB buffer gave a
+/// 14.7 MB refusal from `apply` and a 16.8 MB answer from `open` before,
+/// and a 4 MiB request body as much again. Every message from a parse is
+/// cut to its start and its end, which says what was expected and where.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_parse_message_is_cut_in_every_answer() {
+    const SMALL: usize = 4 * 1024;
+    let fx = Fx::new();
+    let text = quoted_most();
+    let cut = |message: &str| {
+        message.contains(" bytes left out ...] ")
+            && message.contains("expected a sequence at line 1 column ")
+    };
+
+    // `apply`: the buffer is not a PlanSpec.
+    let (status, size, why) = apply_sized(&fx, &text).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{}", why["error"]);
+    assert!(size < SMALL, "{size}");
+    let message = why["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("not a PlanSpec: invalid type: string \"\\u{7f}\\u{7f}"),
+        "{message}"
+    );
+    assert!(cut(message), "{message}");
+
+    // `open` and `save` answer with the text once and the message cut.
+    fx.put_file("plans/q.json", text.as_bytes());
+    let (status, size, opened) = open_sized(&fx, "plans/q.json").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(opened["text"], text.as_str());
+    assert!(size < text.len() + SMALL, "{size}");
+    assert!(cut(opened["diagnostics"][0]["message"].as_str().unwrap()));
+    let sha = opened["version"]["sha256"].as_str().unwrap();
+    let (status, size, saved) = send_sized(
+        fx.app(),
+        "PUT",
+        "/api/plan/file",
+        Some(json!({"path": "plans/q.json", "text": text, "base_sha256": sha}).to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert!(size < SMALL, "{size}");
+    assert!(cut(saved["diagnostics"][0]["message"].as_str().unwrap()));
+
+    // A request body that does not parse, and an edit in one.
+    for body in [
+        json!({"text": "{}", "ops": text}),
+        json!({"text": "{}", "ops": [{"op": "remove_node", "index": text}]}),
+    ] {
+        let (status, size, why) = send_sized(
+            fx.app(),
+            "POST",
+            "/api/plan/apply",
+            Some(body.to_string()),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{}", why["error"]);
+        assert!(size < SMALL, "{size}");
+        let error = why["error"].as_str().unwrap();
+        assert!(error.starts_with("bad request body: "), "{error}");
+        assert!(error.contains(" bytes left out ...] "), "{error}");
+    }
+
+    // `star`: what `blut-dsl` printed is not a PlanSpec.
+    fx.put_file("plans/s.star", b"def build(args):\n    pass\n");
+    std::fs::write(fx.tools().join("printed.json"), &text).unwrap();
+    fx.dsl_script(&format!(
+        "cat '{}'",
+        fx.tools().join("printed.json").display()
+    ));
+    let (status, size, why) = send_sized(
+        fx.app(),
+        "POST",
+        "/api/plan/star",
+        Some(json!({"path": "plans/s.star"}).to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{}", why["error"]);
+    assert!(size < SMALL, "{size}");
+    assert!(cut(why["diagnostics"][0]["message"].as_str().unwrap()));
+}
+
+/// A plan whose canonical text is too large to show is refused (413) by
+/// `apply` and `star` with its structural diagnostics, as `open` lists
+/// them. The raw view checks each keystroke through `apply` and shows a
+/// refusal's diagnostics; it lost the plan's problems before.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_plan_too_large_to_show_keeps_its_diagnostics() {
+    let fx = Fx::new();
+    // 52 KB of plan, over 2 MiB of canonical text, and an edge to a node it
+    // does not have.
+    let nested = deep_args(200, 120);
+    let text = format!("{},\"edges\":[[0,999]]}}", &nested[..nested.len() - 1]);
+    fx.put_file("plans/big.json", text.as_bytes());
+    let (status, _, opened) = open_sized(&fx, "plans/big.json").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(opened.get("plan").is_none());
+    let listed = &opened["diagnostics"];
+    assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
+    assert!(
+        listed[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no graph view"),
+        "{listed}"
+    );
+    assert!(
+        listed[1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("names node 999"),
+        "{listed}"
+    );
+
+    let (status, _, why) = apply_sized(&fx, &text).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
+    assert_eq!(&why["diagnostics"], listed, "{why}");
+
+    fx.put_file("plans/s.star", b"def build(args):\n    pass\n");
+    std::fs::write(fx.tools().join("printed.json"), &text).unwrap();
+    fx.dsl_script(&format!(
+        "cat '{}'",
+        fx.tools().join("printed.json").display()
+    ));
+    let (status, _, why) = send_sized(
+        fx.app(),
+        "POST",
+        "/api/plan/star",
+        Some(json!({"path": "plans/s.star"}).to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
+    assert_eq!(&why["diagnostics"], listed, "{why}");
+}
+
 impl Fx {
     /// Replace the fake `blut-dsl` with a shell script running `body`.
     fn dsl_script(&self, body: &str) {
@@ -1321,30 +1463,57 @@ impl Fx {
     }
 }
 
+/// A buffer of `MAX_FILE` bytes that a refusal quotes back at the most
+/// length: `nodes` as a string of U+007F, which serde quotes whole, each one
+/// as `\u{7f}`.
+fn quoted_most() -> String {
+    let fill = MAX_FILE - r#"{"name":"x","nodes":""}"#.len();
+    let text = format!(r#"{{"name":"x","nodes":"{}"}}"#, "\u{7f}".repeat(fill));
+    assert_eq!(text.len(), MAX_FILE);
+    text
+}
+
 /// The real CLI quotes the text it refuses on stderr and in its verdict, and
-/// both can be several times the buffer: a 1.5 MB plan gave 1.5 MB of each,
-/// and a 2 MiB plan of combining marks 8,388,506 bytes of verdict. The
-/// verdict is the answer, and stderr only goes with it.
+/// both can be several times the buffer. serde quotes an unexpected string
+/// escaped as Rust's `Debug` writes it, and the verdict escapes that again:
+/// a 2 MiB buffer of U+007F gave the installed CLI a verdict of 14,679,612
+/// bytes and 12,582,425 bytes of stderr, and the editor refused it (502),
+/// verdict lost, at its 9 MiB limit. The verdict is the answer, and stderr
+/// only goes with it.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_check_whose_cli_quotes_the_buffer_back_keeps_its_verdict() {
     let fx = Fx::new();
+    // The refusal as the CLI writes it, from the same parse: its pretty
+    // verdict on stdout and its error on stderr.
+    let text = quoted_most();
+    let e = serde_json::from_str::<blut::framework::plan_spec::PlanSpec>(&text).unwrap_err();
+    let why = format!("PlanSpec JSON does not parse: {e}");
     let verdict = json!({
         "schema": "blut.plan-check/v1",
         "accepted": false,
-        "error": "x".repeat(4 * MAX_FILE + 100_000),
+        "spec": fx.state_dir().join("scratch").join("check-4294967295-18446744073709551615-0123456789abcdef.planspec.json"),
+        "error": why,
+        "recipes_registered": 1000,
     });
-    std::fs::write(fx.tools().join("verdict.json"), verdict.to_string()).unwrap();
+    let printed = serde_json::to_string_pretty(&verdict).unwrap();
+    assert!(printed.len() > 7 * MAX_FILE, "{}", printed.len());
+    std::fs::write(fx.tools().join("verdict.json"), format!("{printed}\n")).unwrap();
+    std::fs::write(
+        fx.tools().join("stderr.txt"),
+        format!("blut: error: {why}\n"),
+    )
+    .unwrap();
     fx.cli_script(&format!(
-        "cat '{}'; printf 'blut: error: ' >&2; head -c 3145728 /dev/zero | tr '\\000' x >&2; \
-         printf ' at line 1' >&2; exit 1",
-        fx.tools().join("verdict.json").display()
+        "cat '{}'; cat '{}' >&2; exit 1",
+        fx.tools().join("verdict.json").display(),
+        fx.tools().join("stderr.txt").display()
     ));
     let (status, size, checked) = send_sized(
         fx.app(),
         "POST",
         "/api/plan/check",
-        Some(json!({"text": "{}"}).to_string()),
+        Some(json!({"text": text}).to_string()),
         None,
     )
     .await;
@@ -1352,10 +1521,19 @@ async fn a_check_whose_cli_quotes_the_buffer_back_keeps_its_verdict() {
     assert_eq!(checked["verdict"], verdict);
     assert_eq!(checked["exit_code"], 1);
     let stderr = checked["stderr"].as_str().unwrap();
-    assert!(stderr.starts_with("blut: error: xxx"), "{}", &stderr[..40]);
-    assert!(stderr.ends_with("xxx at line 1"));
+    assert!(
+        stderr.starts_with(
+            "blut: error: PlanSpec JSON does not parse: invalid type: string \"\\u{7f}"
+        ),
+        "{}",
+        &stderr[..80]
+    );
+    assert!(stderr.trim_end().ends_with(&format!(
+        "expected a sequence at line 1 column {}",
+        e.column()
+    )));
     assert!(stderr.contains("bytes of stderr left out"));
-    assert!(size < verdict.to_string().len() + 128 * 1024, "{size}");
+    assert!(size < printed.len() + 128 * 1024, "{size}");
 }
 
 /// Every slot taken: a request that needs one is refused before it does
@@ -1432,11 +1610,23 @@ async fn a_request_that_finds_no_free_slot_is_refused_before_it_starts() {
             "/api/plan/file".to_string(),
             Some(json!({"path": "plans/p.json", "text": edited, "base_sha256": sha})),
         ),
+        // `blut-dsl` runs in a free tools slot, and the plan it printed is
+        // parsed and rendered only in a work slot.
+        (
+            "POST",
+            "/api/plan/star".to_string(),
+            Some(json!({"path": "plans/s.star"})),
+        ),
     ] {
         let (status, why) =
             send(app.clone(), method, &uri, body.map(|b| b.to_string()), None).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {why}");
+        assert!(
+            why["error"].as_str().unwrap().contains("busy"),
+            "{uri}: {why}"
+        );
     }
+    assert!(seen("dsl-argv"), "blut-dsl ran in a tools slot");
     assert_eq!(stamp(&path), before, "the save wrote nothing");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), canonical);
     drop(held);
@@ -1450,6 +1640,75 @@ async fn a_request_that_finds_no_free_slot_is_refused_before_it_starts() {
     .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["written"], true);
+}
+
+/// A request's body is parsed, and a script read, only once the request
+/// holds its slot: with every slot taken, a body that would be refused when
+/// parsed (422), or a script that is not there (404), is refused as busy
+/// (503). Before, each body was parsed before its slot was taken, and an
+/// edit's args or a script's `args` parse to about 60 times their text, so
+/// eight refused requests of 4 MiB each held 2 GiB at once.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_body_is_parsed_only_once_its_request_holds_a_slot() {
+    use blut_web::gui::editor::slots::{CONCURRENT_TOOLS, CONCURRENT_WORK};
+    let fx = Fx::new();
+    fx.put_file("plans/s.star", b"def build(args):\n    pass\n");
+    let (app, capacity) = fx.app_with_capacity();
+    let tools: Vec<_> = (0..CONCURRENT_TOOLS)
+        .map(|_| capacity.tools.take().unwrap())
+        .collect();
+    let work: Vec<_> = (0..CONCURRENT_WORK)
+        .map(|_| capacity.work.take().unwrap())
+        .collect();
+    let requests = [
+        ("POST", "/api/plan/apply", json!({"text": 5})),
+        (
+            "POST",
+            "/api/plan/apply",
+            json!({"text": "{}", "ops": [{"op": "no_such_edit"}]}),
+        ),
+        (
+            "PUT",
+            "/api/plan/file",
+            json!({"path": "plans/p.json", "text": 5}),
+        ),
+        ("POST", "/api/plan/check", json!({"text": 5})),
+        ("POST", "/api/plan/star", json!({"path": 5})),
+        (
+            "POST",
+            "/api/plan/star",
+            json!({"path": "plans/s.star", "args": 5}),
+        ),
+        ("POST", "/api/plan/star", json!({"path": "plans/gone.star"})),
+    ];
+    for (method, uri, body) in &requests {
+        let (status, why) = send(app.clone(), method, uri, Some(body.to_string()), None).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{uri} {body}: {why}"
+        );
+        assert!(
+            why["error"].as_str().unwrap().contains("busy"),
+            "{uri} {body}: {why}"
+        );
+    }
+    // With the slots free, each is refused for what it is.
+    drop((tools, work));
+    for ((method, uri, body), want) in requests.iter().zip([
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::BAD_REQUEST,
+        StatusCode::NOT_FOUND,
+    ]) {
+        let (status, why) = send(app.clone(), method, uri, Some(body.to_string()), None).await;
+        assert_eq!(status, want, "{uri} {body}: {why}");
+    }
+    assert!(!fx.tools().join("dsl-argv").exists(), "no script ran");
 }
 
 /// Many star requests at once run at most [`CONCURRENT_TOOLS`] `blut-dsl`

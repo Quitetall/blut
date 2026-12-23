@@ -6,8 +6,10 @@
 //! edits it carries, and a tool's output, time and address space. [`Slots`]
 //! bound how many such requests run together, so those bounds are not
 //! multiplied by however many requests a client sends at once. A request
-//! that finds every slot of its kind taken is refused (503) at once, not
-//! queued, so a flood holds nothing while it waits.
+//! reads its body as bytes before it takes a slot, so a client that sends
+//! slowly holds none, and parses it only after: parsing can cost many times
+//! the body. A request that finds every slot of its kind taken is refused
+//! (503) at once, not queued, so a flood holds no more than its bodies.
 //!
 //! The editor has two kinds ([`Capacity`]): `tools`, for the tools it runs
 //! (`plan check`, `catalog export`, `blut-dsl`), and `work`, for the plans
