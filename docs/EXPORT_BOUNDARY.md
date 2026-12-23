@@ -893,7 +893,7 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | Web `/api/cost` | Rows of admitted jobs in open tenants. A row whose run id is not a job id is dropped. Totals and the forecast are `Agg` |
 | Web `POST /api/plan/run` | Judged over the PlanSpec with the workspace as base, then run as `plan run --require-open` in the workspace. 403 or 422 with fixed text |
 | Web `GET /api/plan/runs/{launch}` | `{launch, state, job: admitted or none, exit_code}`. No log tail. A withheld job answers 404 |
-| Web workspace routes (`/api/plan/files`, `/file`, `/apply`, `/check`, `/star`, `/catalog`) | `Workspace` (O9). Local on a loopback bind. With `--allow-remote-gui`, each answer is judged by the launch judge over the file, name and content, with the workspace as base, and is refused unless Open |
+| Web workspace routes (`/api/plan/files`, `/file`, `/apply`, `/check`, `/star`, `/catalog`, `/api/comfy/import`) | `Workspace` (O9). Local on a loopback bind. With `--allow-remote-gui`, each answer is judged by the launch judge over the file, name and content, with the workspace as base, and is refused unless Open. |
 | notify: status lines | `of_record` Open. Lines go out as `ExportLine`. The job is a `SidecarJob` |
 | notify: SLA breaches | `sla::judge_breaches` over the predicate, then `of_record`. Typed `{rule, kind, job, observed, limit}`. The summary text stays local |
 | notify: experiment ledger | The experiment's tenant is open. The event kind and the arm `Name`. A trial's job appears only as a `SidecarJob`. Hashes never leave |
