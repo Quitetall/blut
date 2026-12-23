@@ -4,23 +4,29 @@
 //! [`QueueCloud`], drawn from rows of the queue snapshot the boundary
 //! admitted.
 //!
-//! - A job leaves as its admitted id, its class and state, its times and its
-//!   nodes: never its name, its project, its nodes' labels or its tickets'
-//!   tags.
+//! - A job leaves as its admitted id, its class and state, its submission
+//!   time and its nodes: never its name, its project, its nodes' labels or
+//!   its tickets' tags.
 //! - A node leaves as its index, its stage when the [`Stages`] vocabulary
-//!   holds the name, its state, its typed holds, its numbers and its rank
-//!   among the waiting nodes shown.
+//!   holds the name, its state, its typed holds, its own numbers (elapsed,
+//!   needs, observed use) and its rank among the waiting nodes shown.
 //! - A hold leaves as `{kind, resource, current, cmp, limit, unit}`, never
-//!   its rule or reason text, and its reading and limit only when they are
-//!   this host's (load, memory, a metric): a fair share, a pool's use or a
-//!   queue's length counts other jobs. A dependency hold names the job it waits for
-//!   only as an admitted id; otherwise it reads
-//!   [`Template::EARLIER_JOB`].
+//!   its rule or reason text. Its reading leaves only when it is this
+//!   host's own (an ambient rule's: load, memory, a metric), and its limit
+//!   only when that is this host's (an ambient rule's, or the cap of a
+//!   capacity or presence hold): a capacity or presence reading sums every
+//!   live lease, a fair share, a pool's use or a queue's length counts
+//!   other jobs, and a `host` hold is another host's hold relabelled, of a
+//!   kind and numbers this one cannot tell (AL-W1, AL-W2). A dependency
+//!   hold names the job it waits for only as an admitted id; otherwise it
+//!   reads [`Template::EARLIER_JOB`].
 //! - A pool leaves as its configured name, its capacity (a host fact) and
 //!   `used`, the slots granted to the nodes of the jobs shown (O6).
 //!
 //! Nothing counts what was left out: no partial flag, no withheld count, no
-//! rank that counts a node not shown.
+//! rank that counts a node not shown, and no estimate. A finish time is
+//! simulated over every live job and a duration is drawn from every past
+//! run of the workload, withheld ones included, so neither leaves.
 //!
 //! Every number is drawn from an [`Admitted`] row through a function
 //! pointer, so the caller admits each job, node, hold and grant (its
@@ -34,7 +40,7 @@ use serde::Serialize;
 
 use super::classes::{Admitted, AdmittedJob, Agg, Label, Measure, Template, Vocabulary, Word};
 use crate::admission::{HoldKind, HoldReason};
-use crate::queue::{Estimate, JobQueueState, NodeQueueState, QueueJob, QueueNode};
+use crate::queue::{JobQueueState, NodeQueueState, QueueJob, QueueNode};
 
 /// The schema word of [`QueueCloud`].
 pub const SCHEMA: Word = crate::word!("blut.queue-cloud/v1");
@@ -159,11 +165,6 @@ pub struct CloudJob<J: AdmittedJob> {
     /// When it was submitted (unix ms).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submitted_unix_ms: Option<Measure<u64>>,
-    /// When it is estimated to finish (unix ms).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimate_finish_unix_ms: Option<Measure<u64>>,
-    /// The estimate leaves out nodes without history.
-    pub estimate_is_lower_bound: Measure<bool>,
     /// Its nodes.
     pub nodes: Vec<CloudNode<J>>,
 }
@@ -177,8 +178,6 @@ impl<J: AdmittedJob> CloudJob<J> {
             class: class_word(j.class),
             state: job_state_word(j.state),
             submitted_unix_ms: j.submitted_unix_ms.map(|_| row.measure(submitted::<R>)),
-            estimate_finish_unix_ms: j.estimate_finish_unix_ms.map(|_| row.measure(finish::<R>)),
-            estimate_is_lower_bound: row.measure(lower_bound::<R>),
             nodes,
         }
     }
@@ -200,8 +199,6 @@ pub struct CloudNode<J: AdmittedJob> {
     /// Time since it began (ms).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<Measure<u64>>,
-    /// Its duration estimate.
-    pub estimate: CloudEstimate,
     /// Its rank among the waiting nodes shown (the first is 1).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<Agg<u64>>,
@@ -229,7 +226,6 @@ impl<J: AdmittedJob> CloudNode<J> {
             state: node_state_word(node.state),
             held_by,
             elapsed_ms: node.elapsed_ms.map(|_| row.measure(elapsed::<R>)),
-            estimate: CloudEstimate::of(row),
             position,
             needs: node.needs.as_ref().map(|_| CloudNeeds {
                 cpu_millis: row.measure(need_cpu::<R>),
@@ -241,45 +237,6 @@ impl<J: AdmittedJob> CloudNode<J> {
                 rss_bytes: seen.rss_bytes.map(|_| row.measure(seen_rss::<R>)),
                 gpu_mem_mib: seen.gpu_mem_mib.map(|_| row.measure(seen_vram::<R>)),
             }),
-        }
-    }
-}
-
-/// A node's duration estimate. A hold's rule is not named.
-#[derive(Debug, Serialize, crate::cloud::Classified)]
-#[serde(rename_all = "snake_case")]
-pub enum CloudEstimate {
-    /// Too few past runs to estimate.
-    NoHistory {
-        samples: Measure<u32>,
-        min_samples: Measure<u32>,
-    },
-    /// An estimate from past runs.
-    Known {
-        samples: Measure<u32>,
-        median_ms: Measure<u64>,
-        p80_ms: Measure<u64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        remaining_ms: Option<Measure<u64>>,
-    },
-    /// Held, so no finish time can be given.
-    Blocked,
-}
-
-impl CloudEstimate {
-    fn of<R: NodeRow>(row: &Admitted<R>) -> Self {
-        match &row.row().node().estimate {
-            Estimate::NoHistory { .. } => Self::NoHistory {
-                samples: row.measure(samples::<R>),
-                min_samples: row.measure(min_samples::<R>),
-            },
-            Estimate::Known { remaining_ms, .. } => Self::Known {
-                samples: row.measure(samples::<R>),
-                median_ms: row.measure(median::<R>),
-                p80_ms: row.measure(p80::<R>),
-                remaining_ms: remaining_ms.map(|_| row.measure(remaining::<R>)),
-            },
-            Estimate::Blocked { .. } => Self::Blocked,
         }
     }
 }
@@ -341,20 +298,26 @@ impl<J: AdmittedJob> CloudHold<J> {
     pub fn of<R: HoldRow>(row: &Admitted<R>, resources: &Resources, after: Option<J>) -> Self {
         let hold = row.row().hold();
         let dependency = hold.kind == HoldKind::Dependency;
-        // A reading of this host (its load, its memory, a metric) leaves;
-        // one that counts other jobs (a queue's fair share, a pool's use, a
-        // dependency) does not: it would count what is withheld.
-        let host_fact = matches!(
+        // A reading leaves only when it is this host's own: an ambient
+        // rule's (its load, its memory, a metric). A capacity or presence
+        // cap reads the sum of every live lease, a fair share, a pool's use
+        // or a queue's length counts other jobs, and a `host` hold is
+        // another host's hold relabelled: each would count what is
+        // withheld.
+        let reading = hold.kind == HoldKind::Ambient;
+        // A limit leaves when it is this host's own: an ambient rule's, or
+        // the cap of its configuration a capacity or presence hold reads.
+        let own_limit = matches!(
             hold.kind,
-            HoldKind::Capacity | HoldKind::Ambient | HoldKind::Host | HoldKind::Presence
+            HoldKind::Ambient | HoldKind::Capacity | HoldKind::Presence
         );
-        let limit_shown = hold.limit.filter(|_| host_fact);
+        let limit_shown = hold.limit.filter(|_| own_limit);
         Self {
             kind: hold_kind_word(hold.kind),
             resource: Label::lookup(resources, &hold.resource),
             current: hold
                 .current
-                .filter(|_| host_fact)
+                .filter(|_| reading)
                 .map(|_| row.measure(current::<R>)),
             cmp: limit_shown.and_then(|_| cmp_word(&hold.cmp)),
             limit: limit_shown.map(|_| row.measure(limit::<R>)),
@@ -392,55 +355,12 @@ fn submitted<R: JobRow>(r: &R) -> u64 {
     r.job().submitted_unix_ms.unwrap_or_default()
 }
 
-fn finish<R: JobRow>(r: &R) -> u64 {
-    r.job().estimate_finish_unix_ms.unwrap_or_default()
-}
-
-fn lower_bound<R: JobRow>(r: &R) -> bool {
-    r.job().estimate_is_lower_bound
-}
-
 fn idx<R: NodeRow>(r: &R) -> u32 {
     r.node().idx
 }
 
 fn elapsed<R: NodeRow>(r: &R) -> u64 {
     r.node().elapsed_ms.unwrap_or_default()
-}
-
-fn samples<R: NodeRow>(r: &R) -> u32 {
-    match r.node().estimate {
-        Estimate::NoHistory { samples, .. } | Estimate::Known { samples, .. } => samples,
-        Estimate::Blocked { .. } => 0,
-    }
-}
-
-fn min_samples<R: NodeRow>(r: &R) -> u32 {
-    match r.node().estimate {
-        Estimate::NoHistory { min_samples, .. } => min_samples,
-        _ => 0,
-    }
-}
-
-fn median<R: NodeRow>(r: &R) -> u64 {
-    match r.node().estimate {
-        Estimate::Known { median_ms, .. } => median_ms,
-        _ => 0,
-    }
-}
-
-fn p80<R: NodeRow>(r: &R) -> u64 {
-    match r.node().estimate {
-        Estimate::Known { p80_ms, .. } => p80_ms,
-        _ => 0,
-    }
-}
-
-fn remaining<R: NodeRow>(r: &R) -> u64 {
-    match r.node().estimate {
-        Estimate::Known { remaining_ms, .. } => remaining_ms.unwrap_or_default(),
-        _ => 0,
-    }
 }
 
 fn need_cpu<R: NodeRow>(r: &R) -> u32 {
@@ -572,7 +492,7 @@ mod tests {
     use super::*;
     use crate::admission::{HoldReason, QueueClass, ResourceNeeds};
     use crate::cloud::gatekeeper;
-    use crate::queue::QueueNode;
+    use crate::queue::{Estimate, QueueNode};
     use crate::trust::SidecarJob;
 
     struct Job(QueueJob);
@@ -626,7 +546,7 @@ mod tests {
         let hold: CloudHold<SidecarJob> = CloudHold::of(&admitted(Hold(ram)), &resources, None);
         assert_eq!(
             gatekeeper::to_string(&hold).unwrap(),
-            r#"{"kind":"capacity","resource":"ram","current":75.0,"cmp":"<","limit":50.0,"unit":"%"}"#
+            r#"{"kind":"capacity","resource":"ram","cmp":"<","limit":50.0,"unit":"%"}"#
         );
         let disk = HoldReason::new("disk", HoldKind::Ambient)
             .with_resource("disk_free_gib:/srv/clinical/ward7")
@@ -654,6 +574,99 @@ mod tests {
             gatekeeper::to_string(&shown).unwrap(),
             r#"{"kind":"dependency","resource":"job","after":"20270101-000000-000000002"}"#
         );
+    }
+
+    /// AL-W1, AL-W2: a reading that sums leases (a capacity or presence
+    /// cap: every live job's, withheld ones included) never leaves, nor
+    /// does a remote host's hold relabelled `host`, whose kind and numbers
+    /// are another layer's (a fair share). Only this host's own ambient
+    /// reading leaves with its limit; a capacity or presence cap leaves its
+    /// limit, a fact of this host's configuration.
+    #[test]
+    fn lease_sums_and_relabelled_holds_leave_no_reading() {
+        let resources = Resources::default();
+        let typed = |hold: HoldReason| {
+            let hold: CloudHold<SidecarJob> =
+                CloudHold::of(&admitted(Hold(hold)), &resources, None);
+            gatekeeper::to_string(&hold).unwrap()
+        };
+        let gpu = HoldReason::new("capacity.gpu", HoldKind::Capacity)
+            .with_resource("gpu")
+            .with_current(2.0)
+            .with_limit("<=", 2.0)
+            .with_unit("")
+            .with_reason("needs 1");
+        assert_eq!(
+            typed(gpu),
+            r#"{"kind":"capacity","resource":"gpu","cmp":"<=","limit":2.0}"#
+        );
+        let presence = HoldReason::new("presence.gpu", HoldKind::Presence)
+            .with_resource("gpu")
+            .with_current(3.0)
+            .with_limit("<=", 4.0)
+            .with_unit("")
+            .with_reason("needs 2; present (live): the desk profile caps batch");
+        assert_eq!(
+            typed(presence),
+            r#"{"kind":"presence","resource":"gpu","cmp":"<=","limit":4.0}"#
+        );
+        let mut remote = HoldReason::new("fair.cap", HoldKind::Host)
+            .with_resource("gpu")
+            .with_current(75.0)
+            .with_limit("<", 50.0)
+            .with_unit("%")
+            .with_reason("project clinical holds its cap of gpu in class batch");
+        remote.host = Some("node-b".into());
+        assert_eq!(
+            typed(remote),
+            r#"{"kind":"host","resource":"gpu","unit":"%"}"#
+        );
+        let ram = HoldReason::new("free_ram", HoldKind::Ambient)
+            .with_resource("ram")
+            .with_current(3.5)
+            .with_limit(">=", 9.0)
+            .with_unit("G");
+        assert_eq!(
+            typed(ram),
+            r#"{"kind":"ambient","resource":"ram","current":3.5,"cmp":">=","limit":9.0,"unit":"G"}"#
+        );
+    }
+
+    /// G11: no estimate leaves. A finish time is simulated over
+    /// every live job, withheld ones included, and a duration estimate is
+    /// drawn from every past run of the workload, so either one counts
+    /// what is withheld.
+    #[test]
+    fn a_queue_carries_no_estimate() {
+        let mut job = QueueJob::new(
+            "20270101-000000-000000001",
+            QueueClass::Batch,
+            JobQueueState::Running,
+        );
+        job.estimate_finish_unix_ms = Some(1_800_000_000_000);
+        job.estimate_is_lower_bound = true;
+        let mut node = QueueNode::new(0, "train", NodeQueueState::Running);
+        node.elapsed_ms = Some(60_000);
+        node.estimate = Estimate::known(9, 3_600_000, 4_000_000, Some(3_540_000));
+        let cloud_node: CloudNode<SidecarJob> =
+            CloudNode::of(&admitted(Node(node)), &Stages::default(), Vec::new(), None);
+        let cloud_job = CloudJob::of(
+            SidecarJob::for_tests("20270101-000000-000000001"),
+            &admitted(Job(job)),
+            vec![cloud_node],
+        );
+        let json = gatekeeper::to_string(&QueueCloud::new(vec![cloud_job], Vec::new())).unwrap();
+        for needle in [
+            "estimate",
+            "samples",
+            "median",
+            "p80",
+            "remaining",
+            "1800000000000",
+        ] {
+            assert!(!json.contains(needle), "`{needle}` in {json}");
+        }
+        assert!(json.contains(r#""elapsed_ms":60000"#), "{json}");
     }
 
     /// A job and its nodes leave as classes; a pool's use sums the grants

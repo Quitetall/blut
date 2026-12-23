@@ -35,6 +35,9 @@ const JOB_D: &str = "20261130-090000-000000004";
 /// A copy of job B under a restricted tenant, submitted a second after it, so
 /// that the two share every id prefix down to `20261201-10050`.
 const RESTRICTED: &str = "20261201-100501-000000005";
+/// A copy of the finished job D under a restricted tenant: one more past
+/// run of D's workload in the duration history.
+const RESTRICTED_DONE: &str = "20261130-090001-000000006";
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/queue")
@@ -50,17 +53,30 @@ struct Sandbox {
 }
 
 impl Sandbox {
+    /// World A: the fixtures and everything [`plant`] adds.
     fn new() -> Self {
+        Self::world(true)
+    }
+
+    /// The fixtures with job A's planted holds, and with `restricted` the
+    /// restricted jobs, their lease and their ticket too (world A); without
+    /// it, the open-only world Ø.
+    fn world(restricted: bool) -> Self {
         let lock = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         copy_tree(&fixtures().join("jobs"), &root.join("jobs"));
         copy_tree(&fixtures().join("admission"), &root.join("admission"));
         std::fs::copy(fixtures().join("broker.toml"), root.join("broker.toml")).unwrap();
-        let restricted = root.join("jobs").join(RESTRICTED);
-        copy_tree(&root.join("jobs").join(JOB_B), &restricted);
-        std::fs::write(restricted.join("tenant"), "clinical/prod").unwrap();
-        plant(root);
+        if restricted {
+            for (job, copy) in [(JOB_B, RESTRICTED), (JOB_D, RESTRICTED_DONE)] {
+                let to = root.join("jobs").join(copy);
+                copy_tree(&root.join("jobs").join(job), &to);
+                std::fs::write(to.join("tenant"), "clinical/prod").unwrap();
+            }
+            plant_restricted(root);
+        }
+        plant_holds(root);
         let vars: Vec<(&'static str, std::ffi::OsString)> = vec![
             ("BLUT_ADMISSION_DIR", root.join("admission").into()),
             ("BLUT_BROKER_CONFIG", root.join("broker.toml").into()),
@@ -83,7 +99,7 @@ impl Sandbox {
             // SAFETY: TEST_LOCK serialises every test in this binary.
             unsafe { std::env::set_var(key, value) };
         }
-        let entry_locks = hold_entry_locks(&root.join("admission"));
+        let entry_locks = hold_entry_locks(&root.join("admission"), if restricted { 5 } else { 3 });
         Self {
             dir,
             saved,
@@ -126,7 +142,7 @@ fn copy_tree(from: &Path, to: &Path) {
 
 /// Lock every ledger entry's `<stem>.lock`, as the live process that filed it
 /// would: the ledger counts an entry alive while its lock is held.
-fn hold_entry_locks(admission: &Path) -> Vec<File> {
+fn hold_entry_locks(admission: &Path, entries: usize) -> Vec<File> {
     let mut held = Vec::new();
     for sub in ["tickets", "leases"] {
         for entry in std::fs::read_dir(admission.join(sub)).unwrap() {
@@ -144,7 +160,7 @@ fn hold_entry_locks(admission: &Path) -> Vec<File> {
             }
         }
     }
-    assert_eq!(held.len(), 5, "three tickets and two leases");
+    assert_eq!(held.len(), entries, "the tickets and leases planted");
     held
 }
 
@@ -196,9 +212,8 @@ async fn get(uri: &str) -> (StatusCode, String) {
 }
 
 /// Plant what an export must not show: the restricted job's lease on the
-/// licence pool, its ticket ahead of every waiting node, and job A's holds
-/// that name a restricted project and the restricted job.
-fn plant(root: &Path) {
+/// licence pool and its ticket ahead of every waiting node.
+fn plant_restricted(root: &Path) {
     let admission = root.join("admission");
     let lease = admission.join("leases").join("1796119501500-4243-0.json");
     let mut restricted: Value = serde_json::from_slice(&std::fs::read(&lease).unwrap()).unwrap();
@@ -224,7 +239,13 @@ fn plant(root: &Path) {
         serde_json::to_vec_pretty(&ahead).unwrap(),
     )
     .unwrap();
+}
 
+/// Job A's holds, in its status stream: a fair cap that names a restricted
+/// project, dependencies on the restricted job and on job B, a capacity and
+/// a presence cap whose readings sum every live lease (the restricted
+/// job's included), and a remote host's fair cap relabelled `host`.
+fn plant_holds(root: &Path) {
     // Job A's node 1 is held, by its status stream's `stage_held` line.
     let status = root.join("jobs").join(JOB_A).join("status.jsonl");
     let text = std::fs::read_to_string(&status).unwrap();
@@ -253,6 +274,37 @@ fn plant(root: &Path) {
                     "reason": format!("waits for job {job} (running)"),
                 }));
             }
+            holds.push(serde_json::json!({
+                "rule": "capacity.gpu",
+                "kind": "capacity",
+                "resource": "gpu",
+                "current": 2.0,
+                "limit": 2.0,
+                "cmp": "<=",
+                "unit": "",
+                "reason": "needs 1",
+            }));
+            holds.push(serde_json::json!({
+                "rule": "presence.gpu",
+                "kind": "presence",
+                "resource": "gpu",
+                "current": 3.0,
+                "limit": 4.0,
+                "cmp": "<=",
+                "unit": "",
+                "reason": "needs 2; present (live): the desk profile caps batch",
+            }));
+            holds.push(serde_json::json!({
+                "rule": "fair.cap",
+                "kind": "host",
+                "resource": "gpu",
+                "current": 75.0,
+                "limit": 50.0,
+                "cmp": "<",
+                "unit": "%",
+                "host": "builder-1",
+                "reason": "project clinical-ward7 holds 75% of gpu in class ci; this project waits",
+            }));
         }
         lines.push(serde_json::to_string(&value).unwrap());
     }
@@ -331,7 +383,9 @@ async fn the_queue_is_the_admitted_jobs_typed() {
 /// X18, E1, X21: a fair cap that names a restricted project and a
 /// dependency on a withheld job leave as their kind and resource only; a
 /// dependency on a shown job names it; the text frame is drawn from that
-/// value.
+/// value. AL-W1, AL-W2: a capacity or presence cap leaves its limit but
+/// not its reading, a sum over every live lease, and a remote host's hold
+/// relabelled `host` leaves neither.
 #[tokio::test]
 async fn queue_holds_are_typed_and_name_no_rival_project() {
     let _sb = Sandbox::new();
@@ -347,6 +401,9 @@ async fn queue_holds_are_typed_and_name_no_rival_project() {
             {"kind": "queue", "resource": "gpu", "unit": "%"},
             {"kind": "dependency", "resource": "job", "waits": "waits for an earlier job"},
             {"kind": "dependency", "resource": "job", "after": JOB_B},
+            {"kind": "capacity", "resource": "gpu", "cmp": "<=", "limit": 2.0},
+            {"kind": "presence", "resource": "gpu", "cmp": "<=", "limit": 4.0},
+            {"kind": "host", "resource": "gpu", "unit": "%"},
         ]),
         "{body}"
     );
@@ -450,4 +507,46 @@ async fn reading_leaves_the_jobs_tree_unchanged() {
         assert_eq!(status, StatusCode::OK, "{uri}: {body}");
     }
     assert!(tree(&sb.jobs()) == before, "a GET changed the jobs tree");
+}
+
+/// `value` without its `elapsed_ms` members, which read the clock.
+fn without_elapsed(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("elapsed_ms");
+            map.values_mut().for_each(without_elapsed);
+        }
+        Value::Array(items) => items.iter_mut().for_each(without_elapsed),
+        _ => {}
+    }
+}
+
+/// G11: the queue answers world A (a restricted job running ahead,
+/// holding a pool slot and a lease, and a restricted job that finished,
+/// one more past run of a shown workload) as it answers the open-only
+/// world Ø: no estimate, count or reading draws on what is withheld. The
+/// clock's own `elapsed_ms` aside, the two answers are the same bytes.
+#[tokio::test]
+async fn the_queue_answers_as_if_the_withheld_jobs_were_not_there() {
+    let answer = |restricted: bool| async move {
+        let sb = Sandbox::world(restricted);
+        let (status, body) = get("/api/queue?all=true").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, text) = get("/api/queue?all=true&format=text").await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        drop(sb);
+        let mut served: Value = serde_json::from_str(&body).unwrap();
+        without_elapsed(&mut served);
+        (served, body, text)
+    };
+    let (empty, _, _) = answer(false).await;
+    let (a, body, text) = answer(true).await;
+    assert_never(&body);
+    assert_never(&text);
+    assert!(!body.contains("estimate"), "{body}");
+    assert_eq!(
+        serde_json::to_string(&a).unwrap(),
+        serde_json::to_string(&empty).unwrap(),
+        "world A differs from world Ø"
+    );
 }

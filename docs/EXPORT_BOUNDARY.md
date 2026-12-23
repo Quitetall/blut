@@ -837,7 +837,9 @@ Aggregates are computed only over admitted rows (`Agg`). Nothing carries a
 count, flag or total of withheld rows: no `partial`, `withheld_*`, `hidden_*`
 or `legacy_used`. A queue position ranks a node among the nodes shown. A
 pool's `used` counts the grants of shown jobs only (O6). Capacity is a host
-fact.
+fact; the use a capacity or presence hold reads is not, since it sums every
+live lease. No queue estimate leaves: a finish time is simulated over every
+live job, and a duration is drawn from every past run of the workload.
 
 ### 7.5 Cards
 
@@ -911,10 +913,13 @@ The experiment routes use the engine's export forms (`view::*_export`):
 - A refusal is a kind plus fixed text.
 - Budget limits are numbers; `spent` is an `Agg` over the trials shown.
 
-A queue hold is `{kind, resource Label, current, limit, unit}`. A dependency
-hold names its job only as an `Open<Job>`; otherwise it reads "waits for an
-earlier job". A project appears only as the job's own, and only for an
-admitted job.
+A queue hold is `{kind, resource Label, current, limit, unit}`. `current`
+leaves only for an ambient reading of this host (load, memory, a metric);
+`limit` for an ambient rule and for the cap of a capacity or presence hold.
+A `host` hold is another host's hold relabelled, so neither leaves for it.
+A dependency hold names its job only as an `Open<Job>`; otherwise it reads
+"waits for an earlier job". A project appears only as the job's own, and
+only for an admitted job.
 
 ## 9. Sidecars and the restriction epoch
 

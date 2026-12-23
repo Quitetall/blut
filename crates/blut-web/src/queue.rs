@@ -12,11 +12,15 @@
 //!   as `blut queue status --all --job` do.
 //! - A job the boundary withholds is not in it, and `job=` never matches
 //!   one (no such job is a 404, a prefix of several admitted jobs a 400). A
-//!   hold leaves typed, never as its rule or reason text; a dependency names
+//!   hold leaves typed, never as its rule or reason text, with a reading
+//!   only when it is this host's own (a capacity or presence cap sums every
+//!   live lease, and a `host` hold is another host's); a dependency names
 //!   the job it waits for only when that job is admitted. A node's position
 //!   is its rank among the waiting nodes shown, and a pool's `used` counts
 //!   the slots granted to the running nodes of the jobs shown (O6). Nothing
-//!   counts what was left out. An engine error is the one fixed refusal.
+//!   counts what was left out, and no estimate leaves (it is drawn from
+//!   every live job and every past run). An engine error is the one fixed
+//!   refusal.
 //! - `GET /queue` is a static page with no data in it, served like the
 //!   dashboard shell with the nav, token box and content security policy
 //!   every page shares ([`crate::pages`]). Its script reads the text form
