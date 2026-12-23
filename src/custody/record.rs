@@ -5,10 +5,12 @@
 //! `custody` word ([`record_launch`]), the runtime inputs, the log, and
 //! their readers.
 //!
-//! The record and the inputs are created once (`O_EXCL`), mode 0444; a
-//! second write is refused. The inputs are content-addressed: the record
-//! holds their digest, and a reader refuses inputs whose bytes do not hash
-//! to it. The log is append-only.
+//! The record and the inputs are created once (`O_EXCL`), mode 0400, in a
+//! job directory and a `custody-inputs.d` of mode 0700; a second write is
+//! refused. The inputs are content-addressed: the record holds their
+//! digest, and a reader refuses inputs whose bytes do not hash to it. An
+//! environment value is never stored, only its digest and what the judge
+//! found in it (§5.2). The log is append-only.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -20,9 +22,10 @@ use sha2::{Digest as _, Sha256};
 use super::{
     CUSTODY_INPUTS, CUSTODY_INPUTS_DIR, CUSTODY_INPUTS_SCHEMA_V2, CUSTODY_LOG, CUSTODY_RECORD,
     CUSTODY_SCHEMA_V2, CUSTODY_WORD_V2, CustodyReceipt, CustodyRecordV2, JUDGE_VERSION, Judgement,
-    LaunchBase, LaunchInputs, LeafClass, LogEntry, Origin, RESOLVER_VERSION, Verdict,
+    LaunchBase, LaunchInputs, LeafClass, LogEntry, Origin, RESOLVER_VERSION, Read, Verdict,
 };
 use crate::error::{Result, TrainError};
+use crate::lineage_db::LineageDb;
 use crate::tenant::Tenant;
 
 /// One launch, judged, as [`record_launch`] records it.
@@ -43,7 +46,14 @@ pub struct Launch<'a> {
 #[serde(deny_unknown_fields)]
 pub struct InputEntry {
     pub origin: Origin,
+    /// The value judged; `null` for an environment value, which is never
+    /// stored.
     pub value: serde_json::Value,
+    /// For an environment value (`Origin::Env`), the SHA-256 of its
+    /// canonical JSON: what a node-start gate compares a value against.
+    /// What the judge found in it is its leaves' classes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
 }
 
 /// `custody-inputs.json`, or one runtime addition under
@@ -81,13 +91,25 @@ impl RuntimeInputs {
 /// Record a judged launch in its job directory `job_dir`, whose name must
 /// be the job id, before anything of it runs (§4.1). In order:
 ///
-/// 1. `custody-inputs.json`, canonical JSON, created once, mode 0444;
-/// 2. `custody.json`, holding the inputs' digest, created once, mode 0444;
-/// 3. the `tenant` marker and the `custody` word `v2`, each atomically.
+/// 1. the job directory, mode 0700;
+/// 2. `custody-inputs.json`, canonical JSON, created once, mode 0400;
+/// 3. `custody.json`, holding the inputs' digest, created once, mode 0400;
+/// 4. the record's rows in the lineage index `index` (§5.6), so the sweep
+///    sees the job while it runs;
+/// 5. the `tenant` marker and the `custody` word `v2`, each atomically.
+///
+/// An environment value (`Origin::Env`) is stored as its digest, and a URL
+/// it names as `sha256:<hex>` of the URL's text, in its leaf's class and
+/// among the record's reads.
 ///
 /// Any failure refuses the launch: a record already there, a directory that
-/// is not the job's, a Restricted verdict without reasons.
-pub fn record_launch(job_dir: &Path, launch: &Launch<'_>) -> Result<CustodyReceipt> {
+/// is not the job's, a Restricted verdict without reasons, an index that
+/// cannot be written.
+pub fn record_launch(
+    job_dir: &Path,
+    launch: &Launch<'_>,
+    index: &LineageDb,
+) -> Result<CustodyReceipt> {
     if job_dir.file_name().and_then(|name| name.to_str()) != Some(launch.job_id) {
         return Err(TrainError::other(format!(
             "custody: {} is not the directory of job {}",
@@ -101,20 +123,13 @@ pub fn record_launch(job_dir: &Path, launch: &Launch<'_>) -> Result<CustodyRecei
             "custody: a Restricted verdict must give its reasons",
         ));
     }
-    std::fs::create_dir_all(job_dir).map_err(|source| io(job_dir, source))?;
+    private_dir(job_dir)?;
+    let stored = stored_inputs(launch.inputs, &judgement.leaves, &judgement.reads)?;
     let inputs = InputsFile {
         schema: CUSTODY_INPUTS_SCHEMA_V2.to_string(),
         job_id: launch.job_id.to_string(),
-        inputs: launch
-            .inputs
-            .values
-            .iter()
-            .map(|(origin, value)| InputEntry {
-                origin: origin.clone(),
-                value: value.clone(),
-            })
-            .collect(),
-        leaves: judgement.leaves.clone(),
+        inputs: stored.entries,
+        leaves: stored.leaves,
     };
     let inputs_bytes = canonical_bytes(&inputs)?;
     create_once(&job_dir.join(CUSTODY_INPUTS), &inputs_bytes)?;
@@ -130,11 +145,13 @@ pub fn record_launch(job_dir: &Path, launch: &Launch<'_>) -> Result<CustodyRecei
         base: launch.base.clone(),
         inputs_digest: sha256_hex(&inputs_bytes),
         grants: judgement.grants.clone(),
-        reads: judgement.reads.clone(),
+        reads: stored.reads,
         restriction_epoch: launch.restriction_epoch,
     };
     let record_bytes = canonical_bytes(&record)?;
     create_once(&job_dir.join(CUSTODY_RECORD), &record_bytes)?;
+    let record_digest = sha256_hex(&record_bytes);
+    index.mirror_custody(&record, &record_digest, record.verdict)?;
     replace(
         &job_dir.join(blut_types::trust::TENANT_MARKER),
         launch.tenant.to_string().as_bytes(),
@@ -145,8 +162,114 @@ pub fn record_launch(job_dir: &Path, launch: &Launch<'_>) -> Result<CustodyRecei
     )?;
     Ok(CustodyReceipt {
         job_id: launch.job_id.to_string(),
-        record_digest: sha256_hex(&record_bytes),
+        record_digest,
         verdict: record.verdict,
+    })
+}
+
+/// What [`stored_inputs`] keeps of a launch's inputs.
+struct Stored {
+    entries: Vec<InputEntry>,
+    leaves: BTreeMap<String, LeafClass>,
+    reads: Vec<Read>,
+}
+
+/// What the custody files keep of `inputs`, judged into `leaves` and
+/// `reads` (§3.2, §5.2). An environment value is a secret as often as not
+/// (an API token handed to a stage by `env_pass`), so none is stored:
+///
+/// - its entry holds `null` and the SHA-256 of the value's canonical JSON;
+/// - its leaves keep their class (`token`, `text`, or the reads they name:
+///   paths, records, runs, hashes and models are not secrets);
+/// - a URL one of its leaves names, which may carry a credential, is kept
+///   as `sha256:<hex>` of its text, there and among `reads`. It never
+///   matches an open URL prefix again, so a rejudge keeps the stricter
+///   verdict for it.
+fn stored_inputs(
+    inputs: &LaunchInputs,
+    leaves: &BTreeMap<String, LeafClass>,
+    reads: &[Read],
+) -> Result<Stored> {
+    let mut entries = Vec::with_capacity(inputs.values.len());
+    let mut env_entries = Vec::new();
+    for (index, (origin, value)) in inputs.values.iter().enumerate() {
+        let env = match origin {
+            Origin::Env { .. } => true,
+            Origin::RecipeArgs
+            | Origin::Node { .. }
+            | Origin::Template { .. }
+            | Origin::Marker { .. }
+            | Origin::PlanSpec
+            | Origin::HpoTrial { .. }
+            | Origin::HpoChoice { .. }
+            | Origin::HpoSpace
+            | Origin::Overlay { .. }
+            | Origin::LaunchOptions
+            | Origin::Cluster
+            | Origin::Config { .. }
+            | Origin::Spawn { .. }
+            | Origin::Delta { .. }
+            | Origin::Resume { .. } => false,
+        };
+        entries.push(if env {
+            env_entries.push(format!("/{index}"));
+            InputEntry {
+                origin: origin.clone(),
+                value: serde_json::Value::Null,
+                digest: Some(sha256_hex(&canonical_bytes(value)?)),
+            }
+        } else {
+            InputEntry {
+                origin: origin.clone(),
+                value: value.clone(),
+                digest: None,
+            }
+        });
+    }
+    let of_env = |key: &str| {
+        env_entries.iter().any(|entry| {
+            key.strip_prefix(entry.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
+    let mut env_urls = std::collections::BTreeSet::new();
+    let hidden = |url: &str| format!("sha256:{}", sha256_hex(url.as_bytes()));
+    let leaves = leaves
+        .iter()
+        .map(|(key, class)| {
+            let class = match class {
+                LeafClass::Reads { reads } if of_env(key) => LeafClass::Reads {
+                    reads: reads
+                        .iter()
+                        .map(|read| match read {
+                            Read::Url { value } => {
+                                env_urls.insert(value.clone());
+                                Read::Url {
+                                    value: hidden(value),
+                                }
+                            }
+                            other => other.clone(),
+                        })
+                        .collect(),
+                },
+                other => other.clone(),
+            };
+            (key.clone(), class)
+        })
+        .collect();
+    let reads = reads
+        .iter()
+        .map(|read| match read {
+            Read::Url { value } if env_urls.contains(value) => Read::Url {
+                value: hidden(value),
+            },
+            other => other.clone(),
+        })
+        .collect();
+    Ok(Stored {
+        entries,
+        leaves,
+        reads,
     })
 }
 
@@ -206,22 +329,16 @@ pub fn write_runtime_inputs(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| TrainError::other(format!("custody: {} names no job", job_dir.display())))?;
+    let stored = stored_inputs(inputs, leaves, &[])?;
     let file = InputsFile {
         schema: CUSTODY_INPUTS_SCHEMA_V2.to_string(),
         job_id: job_id.to_string(),
-        inputs: inputs
-            .values
-            .iter()
-            .map(|(origin, value)| InputEntry {
-                origin: origin.clone(),
-                value: value.clone(),
-            })
-            .collect(),
-        leaves: leaves.clone(),
+        inputs: stored.entries,
+        leaves: stored.leaves,
     };
     let bytes = canonical_bytes(&file)?;
     let dir = job_dir.join(CUSTODY_INPUTS_DIR);
-    std::fs::create_dir_all(&dir).map_err(|source| io(&dir, source))?;
+    private_dir(&dir)?;
     for seq in 1..=u32::MAX {
         let path = dir.join(format!("{}-{seq}.json", kind.stem()));
         match create_once(&path, &bytes) {
@@ -349,17 +466,42 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Create `path` with `bytes`, refusing one already there (`O_EXCL`), mode
-/// 0444. A write that fails part-way removes what it wrote.
+/// 0400: only the owner reads it, and nobody writes it. A write that fails
+/// part-way removes what it wrote.
 fn create_once(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o444);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o400);
     let mut file = options.open(path).map_err(|source| io(path, source))?;
     if let Err(source) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = std::fs::remove_file(path);
         return Err(io(path, source));
+    }
+    Ok(())
+}
+
+/// Make `dir` (its parents as they would be made anyway), and hold it to
+/// mode 0700 whether it was there or not: only the owner lists or reads
+/// what a job's custody files hold.
+fn private_dir(dir: &Path) -> Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| io(parent, source))?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+        Err(source) => return Err(io(dir, source)),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|source| io(dir, source))?;
     }
     Ok(())
 }
@@ -383,7 +525,7 @@ fn io(path: &Path, source: std::io::Error) -> TrainError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::custody::{Grant, Read, Reason, ReasonCode, StatIdentity, VerdictWord};
+    use crate::custody::{Grant, Reason, ReasonCode, StatIdentity, VerdictWord};
 
     const JOB: &str = "20270101-000000-000000001";
 
@@ -440,12 +582,17 @@ mod tests {
         }
     }
 
+    fn index(root: &Path) -> LineageDb {
+        LineageDb::open_at(root.join("lineage.db")).unwrap()
+    }
+
     /// custody.json, its inputs and the runtime files are written and read
     /// back; a digest mismatch, a second write and an unknown schema are
     /// refused.
     #[test]
     fn custody_record_round_trips() {
         let root = tempfile::tempdir().unwrap();
+        let index = index(root.path());
         let dir = root.path().join(JOB);
         let tenant = Tenant::parse("research/dev").unwrap();
         let base = LaunchBase {
@@ -457,7 +604,7 @@ mod tests {
         };
         let inputs = inputs();
         let open = judgement(Verdict::Open);
-        let receipt = record_launch(&dir, &launch(&tenant, &base, &inputs, &open)).unwrap();
+        let receipt = record_launch(&dir, &launch(&tenant, &base, &inputs, &open), &index).unwrap();
         assert_eq!(receipt.job_id(), JOB);
         assert_eq!(receipt.verdict(), VerdictWord::Open);
 
@@ -473,7 +620,13 @@ mod tests {
         let stored = read_inputs(&dir, &record).unwrap();
         assert_eq!(stored.inputs.len(), 2);
         assert_eq!(stored.inputs[0].origin, Origin::RecipeArgs);
-        assert_eq!(stored.inputs[1].value, serde_json::json!("/home/x"));
+        assert_eq!(stored.inputs[0].digest, None);
+        // An environment value is kept as its digest only.
+        assert_eq!(stored.inputs[1].value, serde_json::Value::Null);
+        assert_eq!(
+            stored.inputs[1].digest.as_deref(),
+            Some(sha256_hex(br#""/home/x""#).as_str())
+        );
         assert_eq!(stored.leaves, open.leaves);
         // Canonical: keys sorted at every depth.
         let text = std::fs::read_to_string(dir.join(CUSTODY_INPUTS)).unwrap();
@@ -486,12 +639,7 @@ mod tests {
         assert_eq!(marker(blut_types::trust::CUSTODY_MARKER), CUSTODY_WORD_V2);
         #[cfg(unix)]
         for name in [CUSTODY_RECORD, CUSTODY_INPUTS] {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(dir.join(name))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o444, "{name}");
+            assert_eq!(mode(&dir.join(name)), 0o400, "{name}");
         }
 
         // A second write is refused, and leaves the first.
@@ -500,7 +648,7 @@ mod tests {
             origin: Some(Origin::RecipeArgs),
             pointer: "/data".into(),
         }]));
-        let again = record_launch(&dir, &launch(&tenant, &base, &inputs, &restricted));
+        let again = record_launch(&dir, &launch(&tenant, &base, &inputs, &restricted), &index);
         assert!(matches!(again, Err(TrainError::Io { ref source, .. })
             if source.kind() == std::io::ErrorKind::AlreadyExists));
         assert_eq!(
@@ -594,19 +742,269 @@ mod tests {
     #[test]
     fn record_launch_refuses_what_it_cannot_record() {
         let root = tempfile::tempdir().unwrap();
+        let index = index(root.path());
         let tenant = Tenant::default();
         let base = LaunchBase::default();
         let inputs = inputs();
         let open = judgement(Verdict::Open);
         // A directory that is not the job's.
         let wrong = root.path().join("elsewhere");
-        assert!(record_launch(&wrong, &launch(&tenant, &base, &inputs, &open)).is_err());
+        assert!(record_launch(&wrong, &launch(&tenant, &base, &inputs, &open), &index).is_err());
         assert!(!wrong.join(CUSTODY_RECORD).exists());
         // A Restricted verdict without its reasons.
         let dir = root.path().join(JOB);
         let silent = judgement(Verdict::Restricted(vec![]));
-        assert!(record_launch(&dir, &launch(&tenant, &base, &inputs, &silent)).is_err());
+        assert!(record_launch(&dir, &launch(&tenant, &base, &inputs, &silent), &index).is_err());
         assert!(!dir.join(CUSTODY_INPUTS).exists());
+    }
+
+    /// The sweep finds the Open jobs a registry change affects by a prefix
+    /// query on the index's custody tables (§9). A job is in them from the
+    /// moment its record is written, not only once it completes and is
+    /// ingested: a record made clinical while the job runs is found.
+    #[test]
+    fn record_launch_mirrors_the_index_before_the_run() {
+        let root = tempfile::tempdir().unwrap();
+        let index = index(root.path());
+        let dir = root.path().join(JOB);
+        let tenant = Tenant::parse("research/dev").unwrap();
+        let base = LaunchBase::default();
+        let inputs = inputs();
+        let mut open = judgement(Verdict::Open);
+        open.reads = vec![
+            Read::Path {
+                value: "/srv/data/ward7".into(),
+                stat: None,
+            },
+            Read::Write {
+                value: "/srv/out".into(),
+                rest: "run1/model.bin".into(),
+            },
+            Read::Record {
+                value: "d-ward7".into(),
+            },
+        ];
+        open.grants = vec![
+            Grant::Record {
+                id: "d-ward7".into(),
+                sha256: "b".repeat(64),
+            },
+            Grant::Hash {
+                h: "c".repeat(64),
+                via_job: "20261231-000000-000000009".into(),
+            },
+            Grant::OwnJob,
+        ];
+        let receipt = record_launch(&dir, &launch(&tenant, &base, &inputs, &open), &index).unwrap();
+
+        // Another connection, as the sweep's would be.
+        let conn = rusqlite::Connection::open(root.path().join("lineage.db")).unwrap();
+        let row: (String, String, String, String, i64) = conn
+            .query_row(
+                "SELECT verdict, effective, tenant, record_digest, epoch \
+                 FROM custody_records WHERE job_id = ?1",
+                [JOB],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                "open".into(),
+                "open".into(),
+                "research/dev".into(),
+                receipt.record_digest().to_string(),
+                9
+            )
+        );
+        // The sweep's path query: reads at, inside or around a changed path.
+        let near = |path: &str| -> Vec<String> {
+            let mut statement = conn
+                .prepare(
+                    "SELECT DISTINCT r.job_id FROM custody_reads r \
+                     JOIN custody_records c ON c.job_id = r.job_id \
+                     WHERE c.effective = 'open' AND r.kind IN ('path', 'write') AND ( \
+                       r.value = ?1 \
+                       OR substr(r.value, 1, length(?1) + 1) = ?1 || '/' \
+                       OR substr(?1, 1, length(r.value) + 1) = r.value || '/')",
+                )
+                .unwrap();
+            statement
+                .query_map([path], |row| row.get(0))
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .collect()
+        };
+        for changed in [
+            "/srv/data/ward7",
+            "/srv/data/ward7/rec.edf",
+            "/srv/data",
+            "/srv/out/run1/model.bin",
+            "/srv/out/run1",
+        ] {
+            assert_eq!(near(changed), [JOB], "{changed}");
+        }
+        assert!(near("/srv/data/ward70").is_empty());
+        // And by grant: the record, its bytes, and the job a hash came from.
+        let granted = |kind: &str, value: &str| -> bool {
+            conn.query_row(
+                "SELECT 1 FROM custody_grants WHERE job_id = ?1 AND kind = ?2 AND value = ?3",
+                [JOB, kind, value],
+                |_| Ok(()),
+            )
+            .is_ok()
+        };
+        assert!(granted("record", "d-ward7"));
+        assert!(granted("sha256", &"b".repeat(64)));
+        assert!(granted("hash", &"c".repeat(64)));
+        assert!(granted("job", "20261231-000000-000000009"));
+        assert!(granted("self", ""));
+
+        // One record per job: another digest for it is refused.
+        let mut other = read_record(&dir).unwrap().unwrap();
+        other.verdict = VerdictWord::Restricted;
+        assert!(
+            index
+                .mirror_custody(&other, &"d".repeat(64), VerdictWord::Restricted)
+                .is_err()
+        );
+        assert!(
+            index
+                .mirror_custody(&other, receipt.record_digest(), VerdictWord::Restricted)
+                .is_ok()
+        );
+    }
+
+    /// X41: no environment value is left anywhere under the job directory,
+    /// a credential in a URL it names included, and only the owner reads
+    /// what is there.
+    #[test]
+    fn no_env_value_is_left_under_the_job_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let index = index(root.path());
+        let dir = root.path().join(JOB);
+        std::fs::create_dir(&dir).unwrap();
+        let tenant = Tenant::parse("research/dev").unwrap();
+        let base = LaunchBase {
+            env_names: vec!["TOKEN".into(), "MLFLOW_TRACKING_URI".into()],
+            env_digest: "e".repeat(64),
+            ..LaunchBase::default()
+        };
+        let url = "https://u:s3cr3t@mlflow.local/api";
+        let mut inputs = LaunchInputs::default();
+        inputs.push(Origin::RecipeArgs, serde_json::json!({"lr": 0.1}));
+        inputs.push(
+            Origin::Env {
+                name: "TOKEN".into(),
+            },
+            serde_json::json!("s3cr3t"),
+        );
+        inputs.push(
+            Origin::Env {
+                name: "MLFLOW_TRACKING_URI".into(),
+            },
+            serde_json::json!(url),
+        );
+        let reasons = vec![Reason {
+            code: ReasonCode::UnknownRemote,
+            origin: Some(Origin::Env {
+                name: "MLFLOW_TRACKING_URI".into(),
+            }),
+            pointer: String::new(),
+        }];
+        let judged = Judgement {
+            verdict: Verdict::Restricted(reasons),
+            grants: vec![Grant::OwnJob],
+            reads: vec![Read::Url { value: url.into() }],
+            leaves: [
+                ("/1".to_string(), LeafClass::Token),
+                (
+                    "/2".to_string(),
+                    LeafClass::Reads {
+                        reads: vec![Read::Url { value: url.into() }],
+                    },
+                ),
+            ]
+            .into(),
+        };
+        record_launch(&dir, &launch(&tenant, &base, &inputs, &judged), &index).unwrap();
+        let mut resumed = LaunchInputs::default();
+        resumed.push(Origin::Resume { seq: 1 }, serde_json::json!({"lr": 0.1}));
+        resumed.push(
+            Origin::Env {
+                name: "TOKEN".into(),
+            },
+            serde_json::json!("s3cr3t"),
+        );
+        let leaves = BTreeMap::from([("/1".to_string(), LeafClass::Token)]);
+        write_runtime_inputs(&dir, RuntimeInputs::Resume, &resumed, &leaves).unwrap();
+
+        // Every byte under the job directory.
+        let mut pending = vec![dir.clone()];
+        let mut files = 0;
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else {
+                files += 1;
+                let bytes = std::fs::read(&path).unwrap();
+                assert!(
+                    !bytes.windows(6).any(|w| w == b"s3cr3t"),
+                    "{} holds the value",
+                    path.display()
+                );
+            }
+        }
+        assert_eq!(
+            files, 5,
+            "custody.json, its inputs, a runtime file, the markers"
+        );
+        // The value's digest and the URL's are what is kept.
+        let record = read_record(&dir).unwrap().unwrap();
+        let hidden = format!("sha256:{}", sha256_hex(url.as_bytes()));
+        assert_eq!(
+            record.reads,
+            [Read::Url {
+                value: hidden.clone()
+            }]
+        );
+        let stored = read_inputs(&dir, &record).unwrap();
+        assert_eq!(
+            stored.inputs[1].digest.as_deref(),
+            Some(sha256_hex(br#""s3cr3t""#).as_str())
+        );
+        assert_eq!(
+            stored.leaves["/2"],
+            LeafClass::Reads {
+                reads: vec![Read::Url { value: hidden }]
+            }
+        );
+        assert_eq!(stored.inputs[0].value, serde_json::json!({"lr": 0.1}));
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(&dir.join(CUSTODY_INPUTS_DIR)), 0o700);
+            assert_eq!(
+                mode(&dir.join(CUSTODY_INPUTS_DIR).join("resume-1.json")),
+                0o400
+            );
+            assert_eq!(mode(&dir.join(CUSTODY_RECORD)), 0o400);
+            assert_eq!(mode(&dir.join(CUSTODY_INPUTS)), 0o400);
+        }
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
     fn set_writable(path: &Path) {

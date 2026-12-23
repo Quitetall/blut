@@ -123,7 +123,7 @@ against:
 A leading `~` resolves against the launch's home. The stage environment is
 the launch environment plus the run-facts variables. The record keeps the
 names of these variables and a digest of their values, never the values
-themselves.
+themselves, and the inputs keep an `Env` value only as its digest (§5.2).
 
 Under Open custody, the executor refuses to start a stage process in a working
 directory that is not one of these bases.
@@ -384,9 +384,11 @@ earlier, but the job directory records nothing until the judgement exists.
 
 **What is written.** `custody::record_launch` is the only writer of
 `custody.json`, `custody-inputs.json`, the `tenant` marker and the `custody`
-word. `run_record::start_run` takes the `CustodyReceipt` that
-`record_launch` returns, so no run start is recorded without a custody record.
-If any of these writes fails, the launch is refused.
+word. Before it returns, it also writes the record's rows into the lineage
+index (§5.6), so the sweep finds the job while it runs (§9).
+`run_record::start_run` takes the `CustodyReceipt` that `record_launch`
+returns, so no run start is recorded without a custody record. If any of
+these writes fails, the launch is refused.
 
 **Refusals before the record.** A launch that is not Open is refused before
 any of its records is written, and nothing runs, when either:
@@ -438,7 +440,8 @@ the launch is Restricted, so it is refused.
 
 ### 5.1 `<job>/custody.json` (immutable)
 
-The file is created with `O_EXCL`, mode 0444, before the run starts.
+The file is created with `O_EXCL`, mode 0400, before the run starts. The job
+directory is held to mode 0700: only the owner reads a job's custody files.
 
 ```json
 {"schema":"blut.custody/v2","judge":1,"resolver":1,"job_id":"…","tenant":"research/dev",
@@ -466,12 +469,23 @@ class (§3.3), keyed by JSON pointer:
 `{"schema":"blut.custody-inputs/v2","job_id":"…","inputs":[{"origin":…,"value":…}],
 "leaves":{"/<entry index><pointer>":{"class":"token"}}}`. It is written as
 canonical JSON (every object's keys sorted, no whitespace), created once,
-mode 0444, before `custody.json`. It is content-addressed: its digest, the
+mode 0400, before `custody.json`. It is content-addressed: its digest, the
 SHA-256 of its bytes, is `inputs_digest`, and a reader refuses inputs that do
 not hash to it.
 
-Runtime additions are separate immutable files of the same shape under
-`custody-inputs.d/`, numbered from 1, each created once:
+**Environment values are never stored.** An `Env` value is as often as not a
+secret (an API token handed to a stage by `env_pass`). Its entry holds
+`"value":null` and `"digest"`, the SHA-256 of the value's canonical JSON,
+which a node-start gate compares a value against. What the judge found in it
+stays as its leaves' classes: paths, records, runs, hashes and models are not
+secrets. A URL one of its leaves names may carry a credential, so it is kept
+as `sha256:<hex>` of its text, in the leaf's class and among the record's
+reads. It never matches an open URL prefix again, so a rejudge keeps the
+stricter verdict for it.
+
+Runtime additions are separate immutable files of the same shape, environment
+values stored as above, under `custody-inputs.d/` (mode 0700), numbered from
+1, each created once, mode 0400:
 
 - `spawn-N.json`;
 - `delta-N.json`;
@@ -564,10 +578,22 @@ The index gains these tables:
 - `custody_reads(job_id, kind, value)`, indexed for prefix queries;
 - `custody_grants(job_id, kind, value)`.
 
-Ingest and `blut lineage reindex` fill them from the job directories, and they
-mirror `custody.json` after a job directory is pruned. The old `run_reads` and
-`run_custody` tables are kept so an older binary still opens the index, but
-nothing reads them.
+One writer fills them, `custody::schema::mirror`, one transaction per record.
+`record_launch` calls it before the run starts, so a running job is in them
+(§4.1, §9); ingest and `blut lineage reindex` call it again from the job
+directories, and the rows mirror `custody.json` after a job directory is
+pruned. The index holds one record per job: a row with another record digest
+is refused.
+
+- A read's `kind` is its kind (`path`, `write`, `record`, `run`, `hash`,
+  `model`, `url`). A write target's value is its ancestor joined with the
+  rest, so a prefix query finds it as a path.
+- A grant's rows: `record` (the id) and `sha256` (its bytes) for a record
+  grant; `root`; `url`; `job`; `hash` and `job` (its `via_job`) for a hash
+  grant; `self`.
+
+The old `run_reads` and `run_custody` tables are kept so an older binary still
+opens the index, but nothing reads them.
 
 ### 5.7 `<data>/custody-validated.json`
 
