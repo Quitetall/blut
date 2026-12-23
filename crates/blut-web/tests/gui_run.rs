@@ -84,12 +84,75 @@ fn executable(path: &Path, text: &str) {
     std::fs::rename(&tmp, path).unwrap();
 }
 
+/// A job of [`stores`] that ran in a clinical tenant: the export boundary
+/// withholds it.
+const CLINICAL_JOB: &str = "20261222-000000-000000008";
+
+/// The stores the export boundary reads in this test binary: a data
+/// directory of its own (a run's launch and status are judged on the
+/// boundary over this host's stores), set before any test starts a GUI.
+/// Its jobs carry the tenant marker every launch writes: [`JOB`] and the
+/// one an earlier server's launch names in `default`, [`CLINICAL_JOB`] in a
+/// clinical tenant. Its dataset registry holds one clinical record, at
+/// [`clinical_path`].
+fn stores() -> &'static Path {
+    static STORES: OnceLock<PathBuf> = OnceLock::new();
+    STORES.get_or_init(|| {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("gui-run-stores-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (job, tenant) in [
+            (JOB, "default"),
+            ("20261222-000000-9", "default"),
+            (CLINICAL_JOB, "clinical/icu"),
+        ] {
+            let job_dir = dir.join("train-jobs").join(job);
+            std::fs::create_dir_all(&job_dir).unwrap();
+            std::fs::write(job_dir.join("tenant"), tenant).unwrap();
+        }
+        let registry = blut::datasets_db::open_at(&dir.join("conversations.db")).unwrap();
+        let ward = dir.join("sources").join("ward.edf");
+        blut::datasets_db::add(
+            &registry,
+            &blut::datasets_db::DatasetRecord {
+                id: "id-ward".into(),
+                name: "ward".into(),
+                kind: "edf".into(),
+                source_path: ward,
+                sha256: "f".repeat(64),
+                n_examples: 1,
+                n_tokens: None,
+                created_at: 1,
+                metadata: Some(r#"{"clinical":true}"#.into()),
+            },
+        )
+        .unwrap();
+        for (key, value) in [
+            ("BLUT_TRAIN_DATA_DIR", dir.clone()),
+            ("BLUT_TRAIN_JOBS_DIR", dir.join("train-jobs")),
+            ("BLUT_REGISTRY_DB", dir.join("registry.db")),
+            ("BLUT_MEMORY_DB", dir.join("conversations.db")),
+        ] {
+            // SAFETY: set once, from the first fixture, before any test of
+            // this binary builds a GUI or reads these.
+            unsafe { std::env::set_var(key, value) };
+        }
+        dir
+    })
+}
+
+/// The path of [`stores`]'s clinical record.
+fn clinical_path() -> PathBuf {
+    stores().join("sources").join("ward.edf")
+}
+
 /// The fake CLI's path. It is written once per test binary, before any test
 /// starts a process, and renamed into place: an executable written while
 /// another thread forks can fail to start (ETXTBSY).
 fn fake_cli() -> &'static Path {
     static CLI: OnceLock<PathBuf> = OnceLock::new();
     CLI.get_or_init(|| {
+        stores();
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("gui-run-fake-cli.sh");
@@ -554,6 +617,7 @@ async fn a_launch_whose_waiter_is_gone_ends_with_its_result_line() {
     let fx = fixture();
     let launch = "1766400000-0123456789abcdef";
     std::fs::create_dir_all(fx.runs()).unwrap();
+    std::fs::write(fx.runs().join(format!("{launch}.planspec.json")), PLAN).unwrap();
     let log = fx.runs().join(format!("{launch}.log"));
     std::fs::write(&log, "recipe p\njob    20261222-000000-9\nstage ok\n").unwrap();
     let (status, body) = status_of(&fx, launch).await;
@@ -580,6 +644,154 @@ async fn a_status_names_only_launches_that_exist() {
         let (status, body) = status_of(&fx, bad).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
     }
+}
+
+/// A plan with one open node and an expansion template whose node has
+/// `args`.
+fn template_plan(args: Value) -> String {
+    json!({
+        "name": "p",
+        "nodes": [{"stage": "s", "args": {"lr": 1}}],
+        "expansions": [{
+            "parent": 0,
+            "template": {"name": "t", "nodes": [{"stage": "s", "args": args}]},
+        }],
+    })
+    .to_string()
+}
+
+/// The refusal of a launch that reads restricted data (the exec bridge's).
+const LAUNCH_REFUSED: &str = "this launch reads restricted data; run it on this host's CLI";
+
+/// E13: a launch is judged on the export boundary before anything is copied
+/// or started, its whole PlanSpec, expansion templates included: one that
+/// carries a restriction marker or names a clinical record's path is
+/// refused (403) as the exec bridge refuses it, a dry run too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_that_reads_restricted_data_is_refused_before_anything_starts() {
+    let fx = fixture();
+    std::fs::write(fx.root.join("release"), "").unwrap();
+    let path = clinical_path().display().to_string();
+    for (name, args) in [
+        ("marked.json", json!({"cfg": {"data_class": "clinical"}})),
+        ("ward.json", json!({"data": path})),
+        ("ward-flag.json", json!({"extra": format!("--data={path}")})),
+    ] {
+        let text = template_plan(args);
+        std::fs::write(fx.workspace.join("plans").join(name), &text).unwrap();
+        for dry_run in [false, true] {
+            let body = json!({
+                "path": format!("plans/{name}"),
+                "sha256": sha256_hex(text.as_bytes()),
+                "dry_run": dry_run,
+            });
+            let (status, answer) = run(&fx, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{name} {dry_run}: {answer}");
+            assert_eq!(answer["error"], LAUNCH_REFUSED);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!fx.spawned(), "a refused launch started the CLI");
+    let left = std::fs::read_dir(fx.runs()).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 0, "a refused launch left files");
+    // A file that is not JSON cannot be judged: refused, nothing starts.
+    std::fs::write(fx.workspace.join("plans/broken.json"), "{").unwrap();
+    let (status, _) = run(
+        &fx,
+        json!({"path": "plans/broken.json", "sha256": sha256_hex(b"{")}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!fx.spawned());
+    // The control: the same plan with an open template runs.
+    let open = template_plan(json!({"lr": 2}));
+    std::fs::write(fx.workspace.join("plans/open.json"), &open).unwrap();
+    let body =
+        json!({"path": "plans/open.json", "sha256": sha256_hex(open.as_bytes()), "dry_run": true});
+    let (status, answer) = run(&fx, body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(fx.spawned());
+}
+
+/// E12: a launch's status is an export. A launch whose job, or whose plan,
+/// the boundary withholds reads as a launch that does not exist; an open
+/// one shows its lines, with a withheld job and a clinical record's path
+/// scrubbed; and until the CLI names its job, no line is shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_is_judged_on_the_export_boundary() {
+    let fx = fixture();
+    std::fs::create_dir_all(fx.runs()).unwrap();
+    let leave = |launch: &str, plan: &str, log: &str, exit: Option<i32>| {
+        std::fs::write(fx.runs().join(format!("{launch}.planspec.json")), plan).unwrap();
+        std::fs::write(fx.runs().join(format!("{launch}.log")), log).unwrap();
+        if let Some(code) = exit {
+            std::fs::write(
+                fx.runs().join(format!("{launch}.exit")),
+                format!("{code}\n"),
+            )
+            .unwrap();
+        }
+    };
+    let path = clinical_path().display().to_string();
+    let (_, unknown) = status_of(&fx, "1766400000-00000000000000c9").await;
+    // Its job is withheld.
+    leave(
+        "1766400000-00000000000000c1",
+        PLAN,
+        &format!("recipe p\njob    {CLINICAL_JOB}\n"),
+        Some(0),
+    );
+    let (status, body) = status_of(&fx, "1766400000-00000000000000c1").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, unknown, "a withheld launch reads as an unknown one");
+    // Its plan reads restricted data, though it named no job (a dry run).
+    leave(
+        "1766400000-00000000000000c2",
+        &template_plan(json!({"data": path})),
+        "would launch p  (1 node(s), fingerprint abc)  — nothing was run\n",
+        Some(0),
+    );
+    let (status, body) = status_of(&fx, "1766400000-00000000000000c2").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, unknown);
+    // An open job: its lines, scrubbed.
+    leave(
+        "1766400000-00000000000000c3",
+        PLAN,
+        &format!("recipe p\njob    {JOB}\nstage waits for job {CLINICAL_JOB}\nreading {path}\n"),
+        Some(0),
+    );
+    let (status, body) = status_of(&fx, "1766400000-00000000000000c3").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["job_id"], JOB);
+    assert_eq!(
+        body["log_tail"],
+        json!([
+            "recipe p",
+            format!("job    {JOB}"),
+            "stage waits for job [withheld]",
+            "reading [withheld]",
+        ])
+    );
+    // No job named yet: the state, no line.
+    leave(
+        "1766400000-00000000000000c4",
+        PLAN,
+        &format!("recipe p\nresolving {path}\n"),
+        None,
+    );
+    let (status, body) = status_of(&fx, "1766400000-00000000000000c4").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "starting");
+    assert_eq!(body["log_tail"], json!([]));
+    // A launch whose snapshot is gone cannot be judged: withheld.
+    std::fs::write(
+        fx.runs().join("1766400000-00000000000000c5.log"),
+        "recipe p\n",
+    )
+    .unwrap();
+    let (status, _) = status_of(&fx, "1766400000-00000000000000c5").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 /// `path`, absolute, named from this process's working directory: below
@@ -741,6 +953,10 @@ fn binary(home: &Path, start: &Path, args: &[&std::ffi::OsStr]) -> Command {
         .env("XDG_DATA_HOME", home.join("data"))
         .env("LAMU_TRAIN_DATA_DIR", home.join("data"))
         .env("BLUT_REGISTRY_DB", home.join("registry.db"))
+        // This binary's own stores ([`stores`]) are not the server's.
+        .env_remove("BLUT_TRAIN_DATA_DIR")
+        .env_remove("BLUT_TRAIN_JOBS_DIR")
+        .env_remove("BLUT_MEMORY_DB")
         .env_remove("BLUT_TRIGGERS")
         .env("RUST_LOG", "info")
         .stdin(Stdio::null());

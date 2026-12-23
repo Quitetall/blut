@@ -612,10 +612,20 @@ async function runPlan() {
   }
 }
 
-async function pollRun(launch) {
+// A status the server cannot give just now (503: the stores the export
+// boundary judges it by refused; 0: no answer) is asked for again, less
+// often each time, up to every 15 s: the run goes on meanwhile. Any other
+// refusal ends the polling.
+async function pollRun(launch, misses = 0) {
   clearTimeout(st.runTimer);
   const out = $("run-out");
   const r = await api("GET", "/api/plan/runs/" + encodeURIComponent(launch));
+  if (r.status === 503 || r.status === 0) {
+    out.replaceChildren(el("span", { class: "note" },
+      failure(r, "the status of the run " + launch) + "; asking again"));
+    st.runTimer = setTimeout(pollRun, Math.min(1500 * 2 ** (misses + 1), 15000), launch, misses + 1);
+    return;
+  }
   if (!r.ok) {
     out.replaceChildren(el("span", { class: "bad" }, failure(r, "the run " + launch)));
     return;

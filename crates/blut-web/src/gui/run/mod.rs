@@ -14,10 +14,17 @@
 //!    so a path that is not a plain workspace-relative `.json` name, or that
 //!    leads out of the root, is refused. A file that is no longer version
 //!    `sha256` is a 409, and nothing is copied or started.
-//! 3. Copy the bytes that were compared to
+//! 3. Judge the launch on the export boundary, as the exec bridge's
+//!    `POST /api/jobs` does (docs/EXPORT_BOUNDARY.md): the whole PlanSpec,
+//!    every node's args and every expansion template's included, may carry
+//!    no restriction marker and name no restricted read (a path, a hash, a
+//!    job). One that does is refused (403) and nothing is copied or
+//!    started; a file that is not JSON is a 422; stores the boundary cannot
+//!    read refuse it (503).
+//! 4. Copy the bytes that were compared to
 //!    `<state dir>/runs/<launch>.planspec.json` (0600, created fresh). That
 //!    is what runs, so the file can be edited on while the run goes.
-//! 4. Start the CLI, the canonical path [`GuiState::new`](super::GuiState::new)
+//! 5. Start the CLI, the canonical path [`GuiState::new`](super::GuiState::new)
 //!    resolved at start-up outside the workspace (the
 //!    [`Launcher`](crate::program::Launcher) starts nothing else, so the
 //!    working directory never picks the file), with the workspace root as
@@ -43,6 +50,12 @@
 //! CLI printed `job    <id>` (or its `blut.run-result/v1` line names one),
 //! the exit code once it was recorded, and the log's last lines. The page
 //! then follows the job itself over `/api/jobs/{id}/events`.
+//!
+//! The status, and a dry run's answer, is an export (`export_status`): a
+//! launch whose plan the boundary would refuse now, or whose job it
+//! withholds, reads as a launch that does not exist (404); the log's lines
+//! pass the boundary's scrub; and until the CLI names its job no line is
+//! shown, unless it already exited.
 //!
 //! Nothing here sees the launch token: it is in no argv, environment, file
 //! or answer of a run.
@@ -377,6 +390,16 @@ async fn start_authorized(
             ),
         ));
     }
+    // The launch custody, before anything is copied or started.
+    let plan: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("{} is not JSON: {e}", request.path),
+        )
+    })?;
+    if on_boundary(move |b| b.launch_restricted(&plan)).await? {
+        return Err(launch_refused());
+    }
 
     let dir = runs_dir(gui).map_err(|e| internal("the runs dir", e))?;
     let launch = Launch::new(
@@ -429,7 +452,13 @@ async fn start_authorized(
         if let Some(code) = code {
             record_exit(&launch, code).map_err(|e| internal("the exit code", e))?;
         }
-        return Ok(Json(read_status(&launch)).into_response());
+        // The answer is the status export, as `GET /api/plan/runs/{launch}`
+        // gives it. A plan the boundary refuses now was refused above a
+        // moment ago.
+        return match on_boundary(move |b| export_status(b, &launch)).await? {
+            Some(status) => Ok(Json(status).into_response()),
+            None => Err(launch_refused()),
+        };
     }
 
     let pid = child.id();
@@ -542,7 +571,91 @@ fn read_status(launch: &Launch) -> RunStatus {
     }
 }
 
-/// `GET /api/plan/runs/{launch}` ([`RunStatus`]).
+/// The 404 of a launch that does not exist, or that the export boundary
+/// withholds: one text for both.
+const NO_SUCH_LAUNCH: &str = "no such launch";
+
+/// The refusal of a launch whose plan reads restricted data, in the words
+/// the exec bridge's `POST /api/jobs` uses: it names nothing.
+fn launch_refused() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "this launch reads restricted data; run it on this host's CLI",
+    )
+}
+
+/// Run `judge` with the export boundary over this host's stores
+/// ([`crate::with_boundary`]), on a blocking thread. A store it cannot read
+/// or a judgement that fails refuses with the one fixed text (503).
+async fn on_boundary<T: Send + 'static>(
+    judge: impl FnOnce(&blut::export::ExportBoundary<'_>) -> blut::error::Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    let judged = tokio::task::spawn_blocking(move || {
+        let stores = blut::export::Stores::from_env()?;
+        crate::with_boundary(&stores, judge)
+    })
+    .await;
+    match judged {
+        Ok(Ok(value)) => Ok(value),
+        _ => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            blut::export::EXPORT_REFUSED,
+        )),
+    }
+}
+
+/// `launch`'s status as an export may show it (docs/EXPORT_BOUNDARY.md), or
+/// `None` when the boundary withholds it or there is no such launch:
+///
+/// - its log must be a plain file, never one reached through a symlink;
+/// - the plan it runs (its snapshot) is judged as a launch is: one that
+///   carries a restriction marker or names a restricted read is withheld,
+///   and so is one that cannot be read, is not a plain file of at most
+///   [`MAX_FILE_BYTES`](super::types::MAX_FILE_BYTES), or is not JSON;
+/// - the job it named must be one the boundary allows;
+/// - until it names its job the boundary cannot judge what it printed, so
+///   no line is shown, unless the CLI already exited (a dry run, or a launch
+///   it refused before minting a job): those lines describe the plan the
+///   boundary judged;
+/// - every line shown passes the boundary's scrub.
+fn export_status(
+    boundary: &blut::export::ExportBoundary<'_>,
+    launch: &Launch,
+) -> blut::error::Result<Option<RunStatus>> {
+    if !std::fs::symlink_metadata(launch.log()).is_ok_and(|meta| meta.is_file()) {
+        return Ok(None);
+    }
+    let plain = std::fs::symlink_metadata(launch.snapshot())
+        .is_ok_and(|meta| meta.is_file() && meta.len() <= super::types::MAX_FILE_BYTES as u64);
+    let Some(snapshot) = plain
+        .then(|| std::fs::read(launch.snapshot()).ok())
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let Ok(plan) = serde_json::from_slice::<serde_json::Value>(&snapshot) else {
+        return Ok(None);
+    };
+    if boundary.launch_restricted(&plan)? {
+        return Ok(None);
+    }
+    let mut status = read_status(launch);
+    match &status.job_id {
+        Some(job) => {
+            if !boundary.allows(blut::export::Subject::Job(job))? {
+                return Ok(None);
+            }
+        }
+        None if status.state != RunState::Exited => status.log_tail.clear(),
+        None => {}
+    }
+    for line in &mut status.log_tail {
+        *line = boundary.scrub(line)?;
+    }
+    Ok(Some(status))
+}
+
+/// `GET /api/plan/runs/{launch}` ([`RunStatus`], through [`export_status`]).
 pub(crate) async fn status(
     State(gui): State<Arc<GuiState>>,
     AxPath(launch): AxPath<String>,
@@ -551,9 +664,12 @@ pub(crate) async fn status(
         return ApiError::new(StatusCode::BAD_REQUEST, "invalid launch id").into_response();
     }
     let launch = Launch::new(gui.state_dir.join("runs"), launch);
-    match std::fs::symlink_metadata(launch.log()) {
-        Ok(meta) if meta.is_file() => Json(read_status(&launch)).into_response(),
-        _ => ApiError::new(StatusCode::NOT_FOUND, "no such launch").into_response(),
+    // The boundary first: where the stores refuse, a launch that exists and
+    // one that does not are refused alike.
+    match on_boundary(move |b| export_status(b, &launch)).await {
+        Ok(Some(status)) => Json(status).into_response(),
+        Ok(None) => ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_LAUNCH).into_response(),
+        Err(refused) => refused.into_response(),
     }
 }
 
@@ -687,6 +803,101 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(exit_code(status), Some(0));
+    }
+
+    /// E12: the status export judges a launch's plan and its job on the
+    /// boundary, scrubs its lines, and shows none before it names its job
+    /// unless it already exited.
+    #[test]
+    fn a_status_is_judged_and_scrubbed_on_the_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let open = "20261201-000000-000000001";
+        let clinical = "20261201-000000-000000002";
+        for (job, tenant) in [(open, "default"), (clinical, "clinical/icu")] {
+            let job_dir = root.join("train-jobs").join(job);
+            std::fs::create_dir_all(&job_dir).unwrap();
+            std::fs::write(job_dir.join("tenant"), tenant).unwrap();
+        }
+        let stores = blut::export::Stores::under(root);
+        let db = blut::lineage_db::LineageDb::empty().unwrap();
+        let boundary = blut::export::ExportBoundary::open(&db, &stores).unwrap();
+        let runs = root.join("runs");
+        std::fs::create_dir_all(&runs).unwrap();
+        let leave = |id: &str, plan: &str, log: &str, exit: Option<i32>| {
+            let launch = Launch::new(runs.clone(), id.to_string());
+            std::fs::write(launch.snapshot(), plan).unwrap();
+            std::fs::write(launch.log(), log).unwrap();
+            if let Some(code) = exit {
+                std::fs::write(launch.exit(), format!("{code}\n")).unwrap();
+            }
+            launch
+        };
+        let plan = r#"{"name":"p","nodes":[{"stage":"s","args":{"lr":1}}]}"#;
+        let status = |launch: &Launch| export_status(&boundary, launch).unwrap();
+
+        // An open job: shown, a withheld job's id scrubbed where it stands.
+        let shown = status(&leave(
+            "1-0000000000000001",
+            plan,
+            &format!("job    {open}\nwaits for job {clinical}\n"),
+            Some(0),
+        ))
+        .unwrap();
+        assert_eq!(shown.job_id.as_deref(), Some(open));
+        assert_eq!(
+            shown.log_tail,
+            [
+                format!("job    {open}"),
+                "waits for job [withheld]".to_string()
+            ]
+        );
+        // A withheld job: the launch is withheld whole.
+        let job = leave(
+            "1-0000000000000002",
+            plan,
+            &format!("job    {clinical}\n"),
+            Some(0),
+        );
+        assert_eq!(status(&job), None);
+        // A plan with a marker in an expansion template: withheld.
+        let marked = r#"{"name":"p","nodes":[],"expansions":[{"parent":0,
+            "template":{"name":"t","nodes":[{"stage":"s","args":{"restricted":true}}]}}]}"#;
+        assert_eq!(
+            status(&leave("1-0000000000000003", marked, "x\n", Some(0))),
+            None
+        );
+        // No job named yet and running: no line.
+        let starting = status(&leave(
+            "1-0000000000000004",
+            plan,
+            &format!("recipe p\nresolving {clinical}\n"),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(starting.state, RunState::Starting);
+        assert!(starting.log_tail.is_empty(), "{:?}", starting.log_tail);
+        // Exited without a job (a dry run): its lines, scrubbed.
+        let dry = status(&leave(
+            "1-0000000000000005",
+            plan,
+            &format!("would launch p\nafter:{clinical}\n"),
+            Some(0),
+        ))
+        .unwrap();
+        assert_eq!(dry.log_tail, ["would launch p", "after:[withheld]"]);
+        // A snapshot that is gone, or not JSON, cannot be judged: withheld.
+        let gone = leave("1-0000000000000006", plan, "x\n", Some(0));
+        std::fs::remove_file(gone.snapshot()).unwrap();
+        assert_eq!(status(&gone), None);
+        assert_eq!(
+            status(&leave("1-0000000000000007", "{", "x\n", Some(0))),
+            None
+        );
+        // No log: no such launch.
+        let no_log = leave("1-0000000000000008", plan, "x\n", Some(0));
+        std::fs::remove_file(no_log.log()).unwrap();
+        assert_eq!(status(&no_log), None);
     }
 
     #[cfg(unix)]

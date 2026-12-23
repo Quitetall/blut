@@ -217,6 +217,26 @@ around its path is that of a run that is not clean (as J5 judges a read). A
 it under exactly `t`, and its hash may be named. An **experiment** or a bare
 **tenant** label follows the tenant rule.
 
+Within an experiment the boundary allows, its export (`exp::view::*_export`,
+the web's experiment routes) leaves out, before any row, state, count or
+sum is drawn, a **trial** any of whose jobs it withholds (one revision's
+trial, judged by its own jobs; with its refusals and the scorecards of what
+its jobs trained: no row, no part of its arm's state, the budget or the
+count of live trials), a **scorecard** whose checkpoint, eval job or (for a
+trial's checkpoint) training run it withholds (a trial it scored still
+reads as scored, naming no scorecard or score; a scorecard diff shows no
+value or row of that side, names a withheld champion for the redaction and
+no withheld challenger), a **verdict** whose champion it withholds, that is
+computed from a scorecard left out, or that names a seed of a trial left
+out (its sentence is drawn from them; one that rejects an arm for a seed
+that diverged lists no scorecard of it), and a **preflight** any of whose
+jobs it withholds, with a refusal for a failed preflight that may be drawn
+from it. Champion moves stay, their checkpoints redacted, naming no verdict
+left out. The model card (`exp card`) keeps a verdict whose champion
+alone it withholds (its id and decision, the champion `[withheld]`), and
+leaves out, as the export does, a scorecard or verdict drawn from a job
+it withholds.
+
 ## The hash bridge
 
 Lineage names an artifact by its content id; the registry names a file by its
@@ -363,6 +383,16 @@ history. Notify makes a breach stricter still by its job's markers, and
 keeps one whose tenant is not canonical on the box. Exports judge again at
 read time.
 
+A launch from the web is refused (403, a text that names nothing) when the
+boundary judges it to read restricted data: the exec bridge's `POST
+/api/jobs` judges its arguments, and the GUI's `POST /api/plan/run` the
+whole PlanSpec it would run, every node's and every expansion template's
+args included (a file that is not JSON is refused). The GUI's run status
+(`GET /api/plan/runs/{launch}`, and a dry run's answer) is an export: a
+launch whose plan the boundary would refuse, or whose job it withholds,
+reads as one that does not exist; the log's lines pass the scrub, and none
+is shown before the CLI names its job unless it already exited.
+
 ## Surfaces
 
 `blut::export::surfaces` classifies every CLI command (`CLI_COMMANDS`), every
@@ -378,7 +408,14 @@ code in both directions, and the export matrix drives every
   (`.route("…")`; a route whose path is not a literal, and a router
   combinator such as `.nest` or `.fallback`, fails until classified), checks
   that every route and command classified as an export is one its driver
-  asks, scans the engine and the sidecars for off-box calls (network
+  asks, holds every web route classified as reading no tenant data to code
+  that reaches no store (its handler, or all of a module every route of
+  which is so classified, and every function of the crate either calls or
+  names, followed by its file's own functions, imports and paths; a name
+  imported from a store counts as reaching it), and requires every route
+  classified as an export to fail that check if classified otherwise,
+  scans the engine and the sidecars for off-box
+  calls (network
   clients, sink deliveries, the remote cache, p2p, and each program
   `PROGRAMS` classifies as sending work off the box), and scans the
   functions behind every export command for calls that bypass the boundary;
@@ -401,7 +438,12 @@ code in both directions, and the export matrix drives every
   overlay, B always holding more of everything (a job, a record, a pin, a
   model, an experiment, a trial's curve). Every world has
   an open experiment whose champion is a hash the shape withholds and one of
-  whose trials ran in a restricted job. It requires no restricted
+  whose trials ran in a restricted job (in B, that job also measured the
+  champion, which a verdict lists, a verdict rejects the arm for that
+  trial's seed, and it ran a failed preflight a trial was refused for), and
+  GUI launches whose job, plan
+  (a marker or a restricted path in an expansion template) or not-yet-named
+  job the boundary must keep out of their status. It requires no restricted
   identifier in either world, byte-identical answers, a refused launch
   where the launch reads restricted data, a refusal on every surface where
   the stores refuse, the open world shown, and no store changed by any
@@ -434,17 +476,11 @@ boundary withholds it or refuses to judge it; it does not fail.
 - **The experiment-ledger notifier** (blut-notify) judges a line by its
   experiment's tenant; a champion hash in a line of an open experiment that
   the boundary withholds is not yet marked.
-- **Experiment views on the web** redact every identifier they withhold; a
-  trial row of a withheld job in an open experiment still shows its state.
-- **A launch refusal** (`POST /api/jobs`) tells the launcher that its
-  arguments read restricted data; that is its purpose, and its text names
-  nothing.
+- **A launch refusal** (`POST /api/jobs`, `POST /api/plan/run`) tells the
+  launcher that what it would run reads restricted data; that is its
+  purpose, and its text names nothing.
 - **The SSE stream** builds a boundary for each batch of new lines, on a
   blocking thread; it does not keep one across batches.
-- **The GUI's run status** (`GET /api/plan/runs/{launch}`, docs/GUI.md §4)
-  answers the job id and log tail of a run the GUI started without asking
-  the boundary about that job; the job's own routes (`/api/jobs/{id}/...`)
-  do ask it.
 - Unregistered clinical files, a bare name relative to a folder the scan
   does not know (a launch folder that was not recorded, a cookbook stage's
   own folder), a relative path with spaces inside a longer argument,

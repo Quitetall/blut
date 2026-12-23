@@ -9,11 +9,17 @@
 //!   Each serves what `blut::exp::view` returns: `format=json` (the default)
 //!   its JSON form, `format=html` a fragment from [`crate::exp_render`].
 //!   `tenant=T` keeps one tenant; `metric=M` picks one curve metric.
-//! - Each reads through `view::*` with [`ViewOptions::export`] on a blocking
-//!   thread. The web is an export surface: an experiment whose tenant is
-//!   restricted or does not parse reads as absent, so it gets the same 404 as
-//!   an experiment that does not exist, and the list leaves it out. A
-//!   `tenant=` that is restricted or does not parse is that 404 too.
+//! - Each reads through the export form of a `view::*` function
+//!   (`view::board_export`, ...) on a blocking thread, with the export
+//!   boundary of the request. The web is an export surface: an experiment
+//!   whose tenant is restricted or does not parse reads as absent, so it gets
+//!   the same 404 as an experiment that does not exist, and the list leaves
+//!   it out. A `tenant=` that is restricted or does not parse is that 404
+//!   too. Within an open experiment, a trial one of whose jobs the boundary
+//!   withholds, a scorecard of a checkpoint it withholds and a verdict whose
+//!   champion it withholds (or that is computed from a scorecard left out)
+//!   are left out before any row, state, count or sum is drawn
+//!   (`blut::exp::view`, docs/EXPORT_BOUNDARY.md).
 //! - Experiment and arm names must pass `is_valid_exp_name`, else 400. There
 //!   is no write route: promote, reject and cancel stay `blut exp` verbs.
 //! - `GET /exp?e=<exp>&arm=<arm>` is a static page with no data in it, served
@@ -112,13 +118,14 @@ fn checked(
     Ok((format, opts))
 }
 
-/// What a view's value loses before it leaves the box: what each view
-/// carries that the boundary must judge, then the boundary's redaction of
-/// the whole value ([`blut::export::ExportBoundary::redact_typed`]), so the
-/// JSON form and the HTML fragment are drawn from the same redacted value.
-/// A champion, a verdict's champion, a scorecard's models and a champion
-/// move that the boundary withholds read `[withheld]`, in full and as the
-/// 12-character prefix a fragment prints; so does a trial's job.
+/// What a view's value loses before it leaves the box, beyond what its
+/// export form left out: what each view carries that still counts or names
+/// withheld work, then the boundary's redaction of the whole value
+/// ([`blut::export::ExportBoundary::redact_typed`]), so the JSON form and
+/// the HTML fragment are drawn from the same redacted value. A champion, a
+/// scorecard's champion and a champion move that the boundary withholds
+/// read `[withheld]`, in full and as the 12-character prefix a fragment
+/// prints.
 trait Exported: Sized {
     fn export(&mut self, boundary: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()>;
 }
@@ -161,14 +168,8 @@ impl Exported for blut_types::experiment::view::ExpBoard {
 
 impl Exported for blut_types::experiment::view::CurveSet {
     fn export(&mut self, boundary: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
-        // A curve is the metrics of one job: only a job the boundary allows.
-        let mut kept = Vec::new();
-        for series in self.series.drain(..) {
-            if boundary.allows(blut::export::Subject::Job(&series.job_id))? {
-                kept.push(series);
-            }
-        }
-        self.series = kept;
+        // `curves_export` drew series only from the trials the boundary
+        // shows.
         *self = boundary.redact_typed(self)?;
         Ok(())
     }
@@ -176,6 +177,7 @@ impl Exported for blut_types::experiment::view::CurveSet {
 
 impl Exported for blut_types::experiment::view::ScorecardDiff {
     fn export(&mut self, boundary: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
+        // `scorecard_diff_export` holds no scorecard of a withheld side.
         *self = boundary.redact_typed(self)?;
         Ok(())
     }
@@ -183,15 +185,17 @@ impl Exported for blut_types::experiment::view::ScorecardDiff {
 
 impl Exported for blut_types::experiment::view::VerdictHistory {
     fn export(&mut self, boundary: &blut::export::ExportBoundary<'_>) -> blut::error::Result<()> {
+        // `verdicts_export` holds no verdict against a withheld champion.
         *self = boundary.redact_typed(self)?;
         Ok(())
     }
 }
 
-/// Read a view over this host's stores on a blocking thread (the views read
-/// the ledger, the host queue, the lineage index and the registry), pass it
-/// through the export boundary ([`Exported`], whose redaction is the JSON
-/// form; the fragment drawn from it is scrubbed too), and serve it in
+/// Read a view's export form over this host's stores on a blocking thread
+/// (the views read the ledger, the host queue, the lineage index and the
+/// registry) with the request's export boundary, pass it through
+/// [`Exported`] (whose redaction is the JSON form; the fragment drawn from
+/// it is scrubbed too), and serve it in
 /// `format`. `None` from `read` is `absent`'s 404; a refusal is the one
 /// fixed refusal.
 async fn serve<T, F>(
@@ -202,16 +206,18 @@ async fn serve<T, F>(
     html_of: fn(&T) -> String,
 ) -> Response
 where
-    F: FnOnce(&Sources) -> blut::error::Result<Option<T>> + Send + 'static,
+    F: FnOnce(&Sources, &blut::export::ExportBoundary<'_>) -> blut::error::Result<Option<T>>
+        + Send
+        + 'static,
     T: Exported + serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
 {
     let done = tokio::task::spawn_blocking(move || -> blut::error::Result<Option<String>> {
         let src = Sources::from_env()?;
-        let Some(mut value) = read(&src)? else {
-            return Ok(None);
-        };
         let stores = blut::export::Stores::from_env()?;
         crate::with_boundary(&stores, |b| {
+            let Some(mut value) = read(&src, b)? else {
+                return Ok(None);
+            };
             // `export` redacted the value as its type: its JSON is what the
             // export shows, its type's own words (a trial's role) kept, and
             // the fragment is drawn from it, keeping them too.
@@ -271,7 +277,7 @@ pub(crate) async fn api_list(Query(q): Query<ViewQuery>) -> Response {
     serve(
         format,
         NO_EXPERIMENT,
-        move |src| view::list(src, &opts).map(Some),
+        move |src, b| view::list_export(src, &opts, b).map(Some),
         serde_json::to_string,
         exp_render::list_html,
     )
@@ -292,7 +298,7 @@ pub(crate) async fn api_board(AxPath(exp): AxPath<String>, Query(q): Query<ViewQ
     serve(
         format,
         NO_EXPERIMENT,
-        move |src| view::board(src, &exp, &opts),
+        move |src, b| view::board_export(src, &exp, &opts, b),
         serde_json::to_string,
         exp_render::board_html,
     )
@@ -313,7 +319,7 @@ pub(crate) async fn api_runs(AxPath(exp): AxPath<String>, Query(q): Query<ViewQu
     serve(
         format,
         NO_EXPERIMENT,
-        move |src| view::board(src, &exp, &opts),
+        move |src, b| view::board_export(src, &exp, &opts, b),
         |board| serde_json::to_string(&board.arms),
         exp_render::runs_html,
     )
@@ -346,7 +352,7 @@ pub(crate) async fn api_curves(
     serve(
         format,
         NO_ARM,
-        move |src| view::curves(src, &exp, &arm, metric.as_deref(), &opts),
+        move |src, b| view::curves_export(src, &exp, &arm, metric.as_deref(), &opts, b),
         serde_json::to_string,
         exp_render::curves_html,
     )
@@ -371,7 +377,7 @@ pub(crate) async fn api_scorecard(
     serve(
         format,
         NO_ARM,
-        move |src| view::scorecard_diff(src, &exp, &arm, &opts),
+        move |src, b| view::scorecard_diff_export(src, &exp, &arm, &opts, b),
         serde_json::to_string,
         exp_render::scorecard_html,
     )
@@ -395,7 +401,7 @@ pub(crate) async fn api_verdicts(
     serve(
         format,
         NO_EXPERIMENT,
-        move |src| view::verdicts(src, &exp, &opts),
+        move |src, b| view::verdicts_export(src, &exp, &opts, b),
         serde_json::to_string,
         exp_render::verdicts_html,
     )

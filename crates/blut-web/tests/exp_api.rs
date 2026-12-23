@@ -169,14 +169,16 @@ impl Sandbox {
                 .unwrap();
             lineage.record_metrics(&rows).unwrap();
         }
-        // The trial jobs whose directories are gone, indexed in the
-        // experiment's tenant: the export boundary names a job only when a
-        // record gives its tenant.
+        // The trial jobs whose directories are gone, and the eval job of
+        // the first champion's scorecard, indexed in the experiment's
+        // tenant: the export boundary names a job, and shows what it
+        // measured, only when a record gives its tenant.
         for job in [
             "20261201-100300-000000005",
             "20261201-100400-000000006",
             "20261201-101100-000000002",
             "20261201-101200-000000004",
+            "20261201-100900-000000008",
         ] {
             lineage
                 .record_run(&blut::lineage_db::RunRow {
@@ -434,6 +436,10 @@ async fn the_fragments_escape_every_string_and_drop_javascript_links() {
     // Experiment `xss`: a metric, a hypothesis and a reason that are markup,
     // and a trial whose tracker links are `javascript:` and https.
     let job = "20261201-120000-000000010";
+    // Its job carries its tenant, as every launch writes it: the export
+    // shows no trial of a job no record gives a tenant.
+    std::fs::create_dir_all(sb.root().join("jobs").join(job)).unwrap();
+    std::fs::write(sb.root().join("jobs").join(job).join("tenant"), TENANT).unwrap();
     let fp = content_id("ee");
     let metrics = MetricSet::new(vec![MetricPolicy::new(
         HOSTILE,

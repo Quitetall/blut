@@ -1139,6 +1139,19 @@ experiment whose tenant is restricted or cannot be parsed
 `None` as one that does not exist. A name declared in two shown tenants is an
 error that names them.
 
+Each function has an export form (`list_export`, `board_export`,
+`curves_export`, `scorecard_diff_export`, `verdicts_export`) that also takes
+the export boundary (docs/EXPORT_BOUNDARY.md), as the web pages do. Within an
+open experiment it leaves out, before anything is drawn, a trial any of whose
+jobs the boundary withholds (no row, and no part of an arm's state, the
+budget or the live count; another revision's trial of the same id is judged
+by its own jobs), a scorecard whose checkpoint, eval job or training run it
+withholds (the trial still reads as scored), a verdict whose champion it
+withholds, that is computed from a scorecard left out, or that names a seed
+of a trial left out, and a preflight any of whose jobs it withholds, with a
+refusal for a failed preflight that may be drawn from it. A champion move
+that rests on a verdict left out names no verdict.
+
 **The champion** comes from the newest `ChampionChanged` of the experiment's
 model: its checkpoint, arm, seed, time, suite and cause. `external` is true when
 that cause is `External` (reconcile wrote it, D2). `consistent` is true when the

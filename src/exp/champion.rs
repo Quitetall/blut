@@ -1126,7 +1126,11 @@ pub fn alias_of(arm: Option<&str>, seed: Option<u64>) -> String {
 /// as an alias that points at nothing. The run part is the lineage card of
 /// the checkpoint, or else the run of its origin job
 /// (`model_origins.job_id`) when the boundary allows that job and the index
-/// holds its run in the experiment's tenant.
+/// holds its run in the experiment's tenant. The experiment section has no
+/// scorecard or verdict that an export of the experiment leaves out for a
+/// job it was drawn from (a scorecard an eval job the boundary withholds
+/// measured, a verdict computed from one or naming a seed of a trial it
+/// withholds).
 pub fn card(src: &Sources, tenant: Option<&str>, exp: &str, alias: &str) -> Result<ModelCard> {
     card_with(src, tenant, exp, alias, |_, card| Ok(card))
 }
@@ -1162,7 +1166,14 @@ pub fn card_with<T>(
     stores.jobs = src.jobs_dir.clone();
     let boundary = crate::export::ExportBoundary::open(&lineage, &stores).map_err(refused)?;
     let declared = find_exported(&boundary, &read, tenant, exp)?;
-    let f = Folded::of(&read, declared);
+    let mut f = Folded::of(&read, declared);
+    // What an export of the experiment leaves out for a job it was drawn
+    // from (exp::view): no scorecard or verdict of the card comes from it.
+    let out = super::view::withheld_for_jobs(&read, declared, &boundary)?;
+    f.scorecards
+        .retain(|s| !out.cards.contains(s.scorecard_id.as_str()));
+    f.verdicts
+        .retain(|(_, v)| !out.verdicts.contains(v.verdict_id.as_str()));
     let (t, model) = (declared.tenant.as_str(), declared.model.as_str());
     let points_at_nothing = || not_found(format!("model://{model}@{alias} points at nothing"));
     let registry = mr::open_read_only(&src.registry_db)?.ok_or_else(points_at_nothing)?;
