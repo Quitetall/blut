@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! The launch judge's tests (docs/EXPORT_BOUNDARY.md §15): a fake
+//! [`crate::custody::Authorities`] over a real temporary filesystem.
+//!
+//! - `world`: the filesystem, the fake stores, and the helpers that judge
+//!   text in it;
+//! - `acceptance`: the conformance corpus, the open controls and the rest of
+//!   the package's acceptance tests;
+//! - `findings`: one test per finding the resolver closes;
+//! - `properties`: the property tests.
+
+mod acceptance;
+mod fake;
+mod findings;
+mod properties;
+mod world;

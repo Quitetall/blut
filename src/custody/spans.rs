@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Brian Lam
+//! The span finders of one form (docs/EXPORT_BOUNDARY.md §3.3): handles,
+//! remote and file URLs, job ids, hashes and hash prefixes, and where walks
+//! begin. The walker (`super::walk`) finds paths; the registry's name index
+//! (`Authorities::names_in`) finds names.
+
+use std::ops::Range;
+use std::path::PathBuf;
+
+use super::{Authorities, HANDLE_SCHEMES, Read, ReasonCode};
+use crate::error::Result;
+use crate::tenant::Tenant;
+
+/// One thing a form names, as a byte span of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Finding {
+    pub span: Range<usize>,
+    pub kind: FindingKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum FindingKind {
+    /// Reads that must each be open. When `covers`, the span accounts for
+    /// the `/` and `\` inside it once they are.
+    Reads { reads: Vec<Read>, covers: bool },
+    /// An absent span: a write target.
+    Absent { ancestor: PathBuf, rest: String },
+    /// Something named that the judge cannot resolve.
+    Unresolved(ReasonCode),
+}
+
+impl Finding {
+    fn reads(span: Range<usize>, reads: Vec<Read>, covers: bool) -> Self {
+        Self {
+            span,
+            kind: FindingKind::Reads { reads, covers },
+        }
+    }
+
+    fn unresolved(span: Range<usize>, code: ReasonCode) -> Self {
+        Self {
+            span,
+            kind: FindingKind::Unresolved(code),
+        }
+    }
+}
+
+/// The end of the word byte `at` is in, trailing punctuation stripped.
+fn word_end(form: &str, at: usize) -> usize {
+    let end = super::walk::word_end(form, at);
+    super::walk::strip_trailing(form, at, end).max(at)
+}
+
+/// Every registry handle (`dataset://`, `model://`, `model-path://`,
+/// `run://`, any case, at any offset). The registry's name index decides
+/// where the name ends (the longest registered name wins); a handle that
+/// resolves to nothing is unknown.
+pub(super) fn handles(
+    form: &str,
+    tenant: &Tenant,
+    stores: &dyn Authorities,
+) -> Result<Vec<Finding>> {
+    let lower = form.to_ascii_lowercase();
+    let mut found = Vec::new();
+    for scheme in HANDLE_SCHEMES {
+        for (at, _) in lower.match_indices(scheme) {
+            let name_at = at + scheme.len();
+            let rest = &form[name_at..];
+            let resolved = stores
+                .handle(scheme, rest, tenant)?
+                .filter(|m| m.len > 0 && rest.is_char_boundary(m.len) && !m.reads.is_empty());
+            found.push(match resolved {
+                Some(m) => Finding::reads(at..name_at + m.len, m.reads, true),
+                None => Finding::unresolved(at..word_end(form, at), ReasonCode::UnknownHandle),
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// Whether `b` may be part of a URL scheme.
+fn scheme_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-')
+}
+
+/// Every remote URL: a `scheme://` other than a handle or `file`, from its
+/// scheme to the end of its word. Open only when a declared prefix covers
+/// it.
+pub(super) fn urls(form: &str) -> Vec<Finding> {
+    let bytes = form.as_bytes();
+    let mut found = Vec::new();
+    for (at, _) in form.match_indices("://") {
+        let mut start = at;
+        while start > 0 && scheme_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+        while start < at && !bytes[start].is_ascii_alphabetic() {
+            start += 1;
+        }
+        if start == at {
+            continue;
+        }
+        let scheme = form[start..at].to_ascii_lowercase();
+        let with_sep = format!("{scheme}://");
+        if scheme == "file" || HANDLE_SCHEMES.contains(&with_sep.as_str()) {
+            continue;
+        }
+        let end = word_end(form, at);
+        found.push(Finding::reads(
+            start..end,
+            vec![Read::Url {
+                value: form[start..end].to_string(),
+            }],
+            true,
+        ));
+    }
+    found
+}
+
+/// A `file:` URL's path: where its walk from `/` begins, and where its span
+/// begins (at `file:`), so the scheme and an empty or `localhost` host are
+/// covered with the path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FilePath {
+    pub cover: usize,
+    pub slash: usize,
+}
+
+/// Every `file:` URL, in any case and spelling (`file:/p`, `file:///p`,
+/// `file://localhost/p`): the paths to walk, and a `file://` with any other
+/// host, which is unjudgeable.
+pub(super) fn file_urls(form: &str) -> (Vec<FilePath>, Vec<Finding>) {
+    let lower = form.to_ascii_lowercase();
+    let mut paths = Vec::new();
+    let mut unjudgeable = Vec::new();
+    for (at, _) in lower.match_indices("file:") {
+        let after = at + "file:".len();
+        if let Some(authority) = form[after..].strip_prefix("//") {
+            let host_end = authority
+                .find(|c: char| c == '/' || c.is_whitespace())
+                .unwrap_or(authority.len());
+            let host = &authority[..host_end];
+            let slash = after + 2 + host_end;
+            if (host.is_empty() || host.eq_ignore_ascii_case("localhost"))
+                && form.as_bytes().get(slash) == Some(&b'/')
+            {
+                paths.push(FilePath { cover: at, slash });
+            } else {
+                unjudgeable.push(Finding::unresolved(
+                    at..word_end(form, at),
+                    ReasonCode::Unjudgeable,
+                ));
+            }
+        } else if form.as_bytes().get(after) == Some(&b'/') {
+            paths.push(FilePath {
+                cover: at,
+                slash: after,
+            });
+        }
+    }
+    (paths, unjudgeable)
+}
+
+/// Every 25-byte window shaped as a job id (`YYYYMMDD-HHMMSS-NNNNNNNNN`), at
+/// any offset: a run read.
+pub(super) fn job_ids(form: &str) -> Vec<Finding> {
+    let bytes = form.as_bytes();
+    let mut found = Vec::new();
+    for i in 0..bytes.len().saturating_sub(24) {
+        let window = &bytes[i..i + 25];
+        let shaped = window.iter().enumerate().all(|(j, b)| match j {
+            8 | 15 => *b == b'-',
+            _ => b.is_ascii_digit(),
+        });
+        if shaped {
+            found.push(Finding::reads(
+                i..i + 25,
+                vec![Read::Run {
+                    value: form[i..i + 25].to_string(),
+                }],
+                false,
+            ));
+        }
+    }
+    found
+}
+
+/// The shortest hex run that may name a known hash by its prefix.
+pub(super) const MIN_PREFIX: usize = 12;
+
+/// The length of a full hash.
+const HASH_LEN: usize = 64;
+
+/// Every maximal run of hex digits, as `(start, end)`.
+fn hex_runs(form: &str) -> Vec<(usize, usize)> {
+    let bytes = form.as_bytes();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            runs.push((start, i));
+        } else {
+            i += 1;
+        }
+    }
+    runs
+}
+
+/// Every hash a form names:
+///
+/// - each 64-digit window of a hex run of 64 digits or more, any case;
+/// - in a run of 12 to 63 digits, each hash a store knows that one of the
+///   run's 12-digit windows begins (`known(prefix)`). A run that begins
+///   none is inert, so a git SHA is.
+pub(super) fn hashes(
+    form: &str,
+    mut known: impl FnMut(&str) -> Result<Vec<String>>,
+) -> Result<Vec<Finding>> {
+    let mut found = Vec::new();
+    for (start, end) in hex_runs(form) {
+        let len = end - start;
+        if len >= HASH_LEN {
+            for i in start..=end - HASH_LEN {
+                found.push(Finding::reads(
+                    i..i + HASH_LEN,
+                    vec![Read::Hash {
+                        value: form[i..i + HASH_LEN].to_ascii_lowercase(),
+                    }],
+                    false,
+                ));
+            }
+        } else if len >= MIN_PREFIX {
+            // Each hash once, from the first window that begins it.
+            let mut named: Vec<(usize, String)> = Vec::new();
+            for i in start..=end - MIN_PREFIX {
+                let prefix = form[i..i + MIN_PREFIX].to_ascii_lowercase();
+                for hash in known(&prefix)? {
+                    if !named.iter().any(|(_, h)| *h == hash) {
+                        named.push((i, hash));
+                    }
+                }
+            }
+            for (i, value) in named {
+                found.push(Finding::reads(i..end, vec![Read::Hash { value }], false));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The words of `form`: its runs of characters between white space.
+pub(super) fn words(form: &str) -> Vec<Range<usize>> {
+    let mut words = Vec::new();
+    let mut start = None;
+    for (i, c) in form.char_indices() {
+        match (c.is_whitespace(), start) {
+            (true, Some(s)) => {
+                words.push(s..i);
+                start = None;
+            }
+            (false, None) => start = Some(i),
+            (true, None) | (false, Some(_)) => {}
+        }
+    }
+    if let Some(s) = start {
+        words.push(s..form.len());
+    }
+    words
+}
+
+/// Where the value of each glued short flag (`-iVALUE`) begins: the value
+/// is read as if it began a word.
+pub(super) fn glued_values(form: &str) -> Vec<usize> {
+    words(form)
+        .into_iter()
+        .filter_map(|word| {
+            let bytes = &form.as_bytes()[word.clone()];
+            (bytes.len() > 2 && bytes[0] == b'-' && bytes[1].is_ascii_alphabetic())
+                .then_some(word.start + 2)
+        })
+        .collect()
+}
+
+/// The characters stripped from a word's start (§3.3 item 6).
+const LEADING: &[char] = &['(', '[', '{', '"', '\''];
+
+/// `word` with its leading and trailing punctuation stripped.
+pub(super) fn stripped(form: &str, word: Range<usize>) -> Range<usize> {
+    let text = &form[word.clone()];
+    let start = word.start + (text.len() - text.trim_start_matches(LEADING).len());
+    let end = super::walk::strip_trailing(form, start, word.end);
+    start..end.max(start)
+}
+
+/// What the spans of one form account for: the bytes any span claims
+/// (they read as word characters to the grammar), the bytes an open span
+/// covers, and the spans that cover nothing because they are not open.
+#[derive(Debug)]
+pub(super) struct Cover {
+    claimed: Vec<bool>,
+    open: Vec<bool>,
+    blocked: Vec<(Range<usize>, ReasonCode)>,
+}
+
+impl Cover {
+    pub fn new(len: usize) -> Self {
+        Self {
+            claimed: vec![false; len],
+            open: vec![false; len],
+            blocked: Vec::new(),
+        }
+    }
+
+    /// A span names something.
+    pub fn claim(&mut self, span: Range<usize>) {
+        for claimed in &mut self.claimed[span] {
+            *claimed = true;
+        }
+    }
+
+    /// An open span: the `/` and `\` inside it are accounted for.
+    pub fn open(&mut self, span: Range<usize>) {
+        for open in &mut self.open[span] {
+            *open = true;
+        }
+    }
+
+    /// A span that is not open, and why.
+    pub fn blocked(&mut self, span: Range<usize>, code: ReasonCode) {
+        self.blocked.push((span, code));
+    }
+
+    /// The reasons for each `/` and `\` of `form` no open span covers: the
+    /// reasons of the spans around it that are not open, or `unjudgeable`
+    /// when none is.
+    pub fn uncovered(&self, form: &str) -> Vec<ReasonCode> {
+        let mut codes = Vec::new();
+        for (i, b) in form.bytes().enumerate() {
+            if !matches!(b, b'/' | b'\\') || self.open[i] {
+                continue;
+            }
+            let mut any = false;
+            for (span, code) in &self.blocked {
+                if span.contains(&i) {
+                    any = true;
+                    if !codes.contains(code) {
+                        codes.push(*code);
+                    }
+                }
+            }
+            if !any && !codes.contains(&ReasonCode::Unjudgeable) {
+                codes.push(ReasonCode::Unjudgeable);
+            }
+        }
+        codes
+    }
+}
+
+/// How deep a word's grammar may nest (`--a=b:c,f(d)`).
+const MAX_NESTING: u32 = 8;
+
+/// Whether every word of `form` is one the judge can read (§3.3, coverage):
+///
+/// - plain: it begins with a letter, a digit, `_`, `.`, `$NAME`, `${NAME}`,
+///   `%XX` or a byte a span claims, and goes on with those and `+ - / \`,
+///   and a `'` between two letters or digits; or it is a flag: dashes alone
+///   (`-`, `--`, `---`) or before a plain word. A span claims the bytes of what it names
+///   (a path, a URL, a handle, an id, a name);
+/// - `@V`, `K=V` and `K:V` with `K` plain and `V` a word (`--name=V`);
+/// - a list `A,B,C` of words, and a call `NAME(A,B)` of them;
+/// - in a shell field, a shell operator, or a redirection and its target;
+/// - each of these with leading `( [ { " '` and trailing
+///   `) ] } " ' , . ; : ! ?` stripped.
+///
+/// Anything else (a glob, a quote inside a word, `#`, `*`, a pipe outside
+/// a shell field, code) is unjudgeable: a stage may read it as a path the
+/// judge did not.
+pub(super) fn grammar_holds(form: &str, cover: &Cover, shell: bool) -> bool {
+    words(form)
+        .into_iter()
+        .all(|word| word_ok(form, word, cover, shell, 0))
+}
+
+fn word_ok(form: &str, word: Range<usize>, cover: &Cover, shell: bool, depth: u32) -> bool {
+    if word.is_empty() || plain(form, word.clone(), cover) {
+        return true;
+    }
+    if depth >= MAX_NESTING {
+        return false;
+    }
+    let next = |range: Range<usize>| word_ok(form, range, cover, shell, depth + 1);
+    let text = &form[word.clone()];
+    if shell {
+        if super::shell::is_operator(text) {
+            return true;
+        }
+        if let Some(n) = super::shell::redirect_prefix(text)
+            && n > 0
+            && next(word.start + n..word.end)
+        {
+            return true;
+        }
+    }
+    let inner = stripped(form, word.clone());
+    if inner != word && next(inner) {
+        return true;
+    }
+    if text.starts_with('@') && next(word.start + 1..word.end) {
+        return true;
+    }
+    let unclaimed = |c: u8| {
+        form.as_bytes()[word.clone()]
+            .iter()
+            .enumerate()
+            .find(|(i, b)| **b == c && !cover.claimed[word.start + i])
+            .map(|(i, _)| word.start + i)
+    };
+    for separator in *b"=:" {
+        if let Some(at) = unclaimed(separator)
+            && plain(form, word.start..at, cover)
+            && next(at + 1..word.end)
+        {
+            return true;
+        }
+    }
+    if let Some(open) = unclaimed(b'(')
+        && text.ends_with(')')
+        && plain(form, word.start..open, cover)
+        && items(form, open + 1..word.end - 1, cover)
+            .into_iter()
+            .all(&next)
+    {
+        return true;
+    }
+    if unclaimed(b',').is_some() {
+        let items = items(form, word, cover);
+        if items.len() > 1 && items.into_iter().all(next) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `range` split at each `,` no span claims.
+fn items(form: &str, range: Range<usize>, cover: &Cover) -> Vec<Range<usize>> {
+    let mut items = Vec::new();
+    let mut start = range.start;
+    for i in range.clone() {
+        if form.as_bytes()[i] == b',' && !cover.claimed[i] {
+            items.push(start..i);
+            start = i + 1;
+        }
+    }
+    items.push(start..range.end);
+    items
+}
+
+/// Whether `range` of `form` is plain or a flag ([`grammar_holds`]).
+fn plain(form: &str, range: Range<usize>, cover: &Cover) -> bool {
+    let text = &form[range.clone()];
+    let dashes = if cover.claimed.get(range.start) == Some(&true) {
+        0
+    } else {
+        text.len() - text.trim_start_matches('-').len()
+    };
+    match dashes {
+        0 => body(form, range, cover),
+        _ => dashes == text.len() || body(form, range.start + dashes..range.end, cover),
+    }
+}
+
+/// Whether `range` of `form` is a non-empty run of word units that begins
+/// with a letter, a digit, `_`, a variable, an escape or a claimed byte.
+fn body(form: &str, range: Range<usize>, cover: &Cover) -> bool {
+    if range.is_empty() {
+        return false;
+    }
+    let text = &form[range.clone()];
+    let mut i = 0;
+    let mut previous: Option<char> = None;
+    while i < text.len() {
+        let at = range.start + i;
+        let tail = &text[i..];
+        let c = tail.chars().next().unwrap_or('\0');
+        let len = if cover.claimed[at]
+            || c.is_alphanumeric()
+            || matches!(c, '_' | '.')
+            || (i > 0 && matches!(c, '+' | '-' | '/' | '\\'))
+        {
+            c.len_utf8()
+        } else if c == '\''
+            && previous.is_some_and(char::is_alphanumeric)
+            && tail[1..].chars().next().is_some_and(char::is_alphanumeric)
+        {
+            1
+        } else if c == '%'
+            && tail.len() >= 3
+            && tail.as_bytes()[1].is_ascii_hexdigit()
+            && tail.as_bytes()[2].is_ascii_hexdigit()
+        {
+            3
+        } else if c == '$' {
+            match super::forms::var_ref(tail) {
+                Ok(Some((_, len))) => len,
+                Ok(None) | Err(_) => return false,
+            }
+        } else {
+            return false;
+        };
+        previous = text[..i + len].chars().next_back();
+        i += len;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_ids_are_found_glued_to_anything() {
+        let job = "20270101-120000-000000042";
+        for text in [
+            job.to_string(),
+            format!("blut-{job}-0"),
+            format!("lease l-{job}"),
+            format!("{job}_x"),
+            format!("x.{job}"),
+            format!("1{job}9"),
+        ] {
+            let found = job_ids(&text);
+            assert!(
+                found.iter().any(|f| f.kind
+                    == FindingKind::Reads {
+                        reads: vec![Read::Run { value: job.into() }],
+                        covers: false
+                    }),
+                "{text}: {found:?}"
+            );
+        }
+        assert!(job_ids("20270101-1200-000000042").is_empty());
+    }
+
+    #[test]
+    fn hex_runs_name_windows_and_known_prefixes() {
+        let hash = "ab".repeat(32);
+        let names = |text: &str| -> Vec<String> {
+            hashes(text, |prefix| {
+                Ok(if hash.starts_with(prefix) {
+                    vec![hash.clone()]
+                } else {
+                    Vec::new()
+                })
+            })
+            .unwrap()
+            .into_iter()
+            .flat_map(|f| match f.kind {
+                FindingKind::Reads { reads, .. } => reads,
+                _ => Vec::new(),
+            })
+            .map(|read| match read {
+                Read::Hash { value } => value,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+        };
+        assert_eq!(names(&hash), std::slice::from_ref(&hash));
+        // Longer runs: every window, so the hash is among them.
+        let longer = names(&format!("{hash}00"));
+        assert_eq!(longer.len(), 3);
+        assert!(longer.contains(&hash));
+        assert!(names(&format!("0{}", hash.to_uppercase())).contains(&hash));
+        // A known prefix, anywhere in a run of 12 to 63.
+        assert_eq!(
+            names(&format!("ckpt-{}", &hash[..20])),
+            std::slice::from_ref(&hash)
+        );
+        assert_eq!(
+            names(&format!("ff{}", &hash[..16])),
+            std::slice::from_ref(&hash)
+        );
+        // A git SHA nothing knows is inert.
+        assert!(names("da39a3ee5e6b4b0d3255bfef95601890afd80709").is_empty());
+        assert!(names("abc123").is_empty());
+    }
+
+    #[test]
+    fn urls_and_file_urls() {
+        let found = urls("--model=hf://org/x, see https://Example.com/a?b=1.");
+        let texts: Vec<&str> = found
+            .iter()
+            .map(|f| match &f.kind {
+                FindingKind::Reads { reads, .. } => match &reads[0] {
+                    Read::Url { value } => value.as_str(),
+                    _ => "",
+                },
+                _ => "",
+            })
+            .collect();
+        assert_eq!(texts, ["hf://org/x", "https://Example.com/a?b=1"]);
+        assert!(urls("dataset://x run://y file:///z ://q").is_empty());
+
+        let (paths, bad) = file_urls("a file:/p FILE:///p file://localhost/p file://Host/p file:x");
+        assert_eq!(
+            paths,
+            [
+                FilePath { cover: 2, slash: 7 },
+                FilePath {
+                    cover: 10,
+                    slash: 17
+                },
+                FilePath {
+                    cover: 20,
+                    slash: 36
+                },
+            ]
+        );
+        assert_eq!(bad.len(), 1);
+        assert_eq!(
+            bad[0].kind,
+            FindingKind::Unresolved(ReasonCode::Unjudgeable)
+        );
+    }
+}
