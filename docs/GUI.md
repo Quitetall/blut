@@ -430,8 +430,14 @@ is written: the editor saves the result.
   limit holds while a UI-format workflow is converted: each value is measured
   before it is copied, so a primitive's value fed to thousands of inputs is
   refused at 120 KiB, not copied thousands of times first. A prompt over the
-  limit is refused for its size alone, before its nodes are checked. A long
-  class or node id is cut short in the messages that name it.
+  limit is refused for its size alone, before its nodes are checked. A name
+  from the file (a class, a node id, an input's name) is quoted, escaped and
+  cut to 80 bytes of escaped text in the messages that name it.
+- **Problems** are counted in full and listed up to 100: a refusal (and the
+  warnings of an import) keeps the first 100 and ends with one more that
+  says how many were not listed, on stderr and in the 422 body alike. A file
+  of many small faults makes a bounded list. The file is parsed once: its
+  format is told from the parsed value.
 - **Time** goes with the size of the files, however they are shaped: a link
   is followed through its reroutes once, whatever number of inputs it feeds,
   and the names of a saved `/object_info` are looked up by hash, never by a
@@ -463,9 +469,20 @@ is ComfyUI's.
    `status_str` is `error` (exit 1).
 3. Fetch each output with `GET /view?filename&subfolder&type` into
    `<out>/<node_id>/`. The server is not trusted for file names: only a plain
-   base name is accepted. Nor for amounts: one run fetches at most 10,000
-   files (more are refused before the first is fetched) and 16 GiB over all
-   of them.
+   base name is accepted, with no leading `-`, no character that reorders
+   text (the text-direction marks, overrides and isolates) and no invisible
+   character that only hides (the zero-width space, the soft hyphen, the tag
+   characters, the fillers, the byte-order mark and the rest of Unicode's
+   default-ignorable characters). The joiners and selectors that ordinary
+   text needs are accepted, because ComfyUI names an output after the prefix
+   a person typed: the zero-width non-joiner and joiner (Persian and Indic
+   spelling, emoji sequences), the variation selectors, the Mongolian
+   selectors and vowel separator, and the combining grapheme joiner. A
+   plain name can still look like another (letters of two scripts, or a
+   joiner where it changes nothing); it cannot fake its extension. Nor is
+   the server trusted for amounts: one run fetches at most 10,000 files
+   (more are refused before the first is fetched) and 16 GiB over all of
+   them.
 4. Write `comfy-result.json` with the server, the prompt id, and each file with
    its SHA-256.
 
@@ -485,7 +502,24 @@ HTTP/1.1 over hyper, which axum already depends on (§7, Q6). The web routes
 never call ComfyUI, so the page opens no server-side request to an address a
 client chose.
 `blut-web comfy object-info --server URL` saves the node definitions a UI-format
-import may need.
+import may need. It prints them as it reads them, never parsed into a value
+and never built as one string, after measuring them by writing nowhere:
+pretty-printing multiplies an answer nested deep by its depth, so past
+256 MiB of printed text it prints nothing and exits 1. What a server says is
+cut short before it is escaped, and a 400 lists at most 50 node errors and
+counts the rest.
+
+**What an answer costs.** The client never parses an answer into a
+`serde_json::Value`: one of many small values (`{"":0}`, 7 bytes of text, is
+some 640 bytes as a `Value`) would take about a hundred times its bytes. Each
+answer is read once, as it is parsed, for what the client uses: the prompt
+id and the first 50 node errors of `POST /prompt` (8 MiB at most), the
+prompt's status and output files of `/history/{id}` (16 MiB), whether the
+prompt waits or runs in `/queue` (64 MiB, since it holds each waiting prompt
+whole), and `/object_info` (64 MiB), written out as it is read. The answers
+to `POST /interrupt` and to deleting from the queue are not read: only
+their status is used. So a run holds an answer's bytes and what it keeps,
+within the 256 MiB the `comfy.prompt` stage declares.
 
 **Tests use a fake ComfyUI.** An axum server in the test implements `/prompt`,
 `/history/{id}`, `/view` and `/interrupt`, with scripted outcomes. No real
@@ -555,7 +589,8 @@ the ROADMAP's GUI status.
   - Export refuses with every problem named.
   - Names from the file are escaped in what `comfy import` and `export`
     print, on stderr and stdout, and an import's memory stays bounded however
-    often the file repeats a value or a name (`tests/gui_comfy_memory.rs`
+    often the file repeats a value or a name, or however many small faults
+    it holds about a name that escapes long (`tests/gui_comfy_memory.rs`
     counts the allocations). A prompt over the limit is refused before its
     nodes are checked, and an import's time stays in proportion to its files
     through a loop of reroutes, many nodes of a class with many widgets, and
@@ -563,14 +598,22 @@ the ROADMAP's GUI status.
   - Fake ComfyUI:
     - success after two polls, with files and SHA-256s in
       `comfy-result.json`;
-    - a 400 gives exit 2 with the node errors;
+    - a 400 gives exit 2 with the node errors, the first 50 and a count of
+      the rest;
     - an execution error gives exit 1;
-    - a `../` file name from the server is refused;
+    - a `../` file name from the server is refused, and so is one with a
+      text-direction override, a zero-width space, a tag character, a soft
+      hyphen or a leading `-`; one with the joiners Persian spelling or an
+      emoji sequence needs is fetched;
     - more output files than one run fetches are refused before any is
       fetched, and a run over its byte limit, timed out or stopped while
       fetching (a file half written included) leaves nothing it made;
-    - a file name from the server that cannot be written here is escaped in
-      the message;
+    - a path that cannot be written here is escaped in the message;
+    - `object-info` refuses, printing nothing, an answer whose printed text
+      would pass its limit;
+    - answers of many small values, to `object-info`, to `POST /prompt`, in
+      the history, in the queue and to `/interrupt`, are read holding about
+      their bytes (`tests/gui_comfy_memory.rs` counts the allocations);
     - a timeout sends `/interrupt` and gives exit 1;
     - a server that cannot be reached gives exit 75.
   - The manifest loads with no findings (`blut::cookbooks::manifest`), and an

@@ -11,6 +11,8 @@
 //!   `object-info`. The routes here never call ComfyUI, so the web server
 //!   opens no request to an address a client chose.
 //! - [`cli`]: the `blut-web comfy` commands.
+//! - `stream`: the server's JSON read as it is parsed, never built as a
+//!   value, for the client and `object-info`.
 //! - The `comfy` manifest cookbook (`crates/blut-web/cookbooks/comfy`)
 //!   declares the stage, whose program is `blut-web comfy run`.
 //!
@@ -32,10 +34,12 @@ use super::{ApiError, GuiState};
 pub mod cli;
 pub mod client;
 pub mod convert;
+mod stream;
 
 /// `POST /api/comfy/import` ([`super::types::ImportRequest`] →
 /// [`super::types::Imported`]): 422 with a diagnostic per problem when the
-/// workflow cannot be imported.
+/// workflow cannot be imported (the first [`convert::MAX_DIAGNOSTICS`], and
+/// one that counts the rest).
 pub(crate) async fn import(
     State(gui): State<Arc<GuiState>>,
     body: Result<Json<ImportRequest>, JsonRejection>,
@@ -65,9 +69,11 @@ fn import_blocking(
         Some(path) => {
             let (bytes, _) = gui.workspace.read(path)?;
             let info = convert::ObjectInfo::parse(&bytes).map_err(|why| {
-                refused(vec![
-                    Diagnostic::error(format!("{path}: {why}")).at_field("object_info"),
-                ])
+                refused(
+                    Diagnostic::error(format!("{path}: {why}"))
+                        .at_field("object_info")
+                        .into(),
+                )
             })?;
             Some(info)
         }
@@ -82,7 +88,8 @@ fn import_blocking(
 }
 
 /// `POST /api/comfy/export` ([`super::types::ExportRequest`] →
-/// [`super::types::Exported`], or 422 with a diagnostic per refusal).
+/// [`super::types::Exported`], or 422 with a diagnostic per refusal, the
+/// first [`convert::MAX_DIAGNOSTICS`] and one that counts the rest).
 pub(crate) async fn export(body: Result<Json<ExportRequest>, JsonRejection>) -> Response {
     let Json(request) = match body {
         Ok(body) => body,
@@ -94,9 +101,10 @@ pub(crate) async fn export(body: Result<Json<ExportRequest>, JsonRejection>) -> 
     }
 }
 
-/// 422, with every problem.
-fn refused(problems: Vec<Diagnostic>) -> ApiError {
-    let n = problems.len();
+/// 422, counting every problem and listing the first ones (a body bounded
+/// however many there are).
+fn refused(problems: convert::Diagnostics) -> ApiError {
+    let n = problems.total();
     ApiError::new(
         StatusCode::UNPROCESSABLE_ENTITY,
         format!(
@@ -104,7 +112,7 @@ fn refused(problems: Vec<Diagnostic>) -> ApiError {
             if n == 1 { "" } else { "s" }
         ),
     )
-    .with_diagnostics(problems)
+    .with_diagnostics(problems.into_vec())
 }
 
 /// A body that is not the request's JSON, answered like every GUI error.

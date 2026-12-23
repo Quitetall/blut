@@ -26,20 +26,37 @@
 //! [`printable`]: a file cannot move the cursor, recolour or clear the
 //! terminal, or forge a line. The JSON `import`, `export` and `object-info`
 //! print holds the file's or the server's strings, so it goes through
-//! [`printable_json`], which writes the same characters as JSON escapes.
+//! [`write_printable_json`], which writes the same characters as JSON
+//! escapes. A refusal lists its first problems and counts the rest
+//! ([`convert::Diagnostics`]).
+//!
+//! `object-info` prints the server's node definitions as it reads them,
+//! never parsed into a value (which can take a hundred times the answer's
+//! bytes) and never built as one string (pretty-printing a deeply nested
+//! answer multiplies its size by the depth). It measures them first, by
+//! writing nowhere, and refuses, printing nothing, past
+//! [`MAX_OBJECT_INFO_TEXT`].
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use blut::cli as table;
 use blut::framework::plan_spec::PlanSpec;
+use serde_json::ser::{Formatter, PrettyFormatter};
 
-use super::client::{self, RunRequest, ServerUrl};
-use super::convert::{self, DEFAULT_SERVER, ObjectInfo};
+use super::client::{self, RunError, RunRequest, ServerUrl};
+use super::convert::{self, Counter, DEFAULT_SERVER, Diagnostics, ObjectInfo};
+use super::stream::{self, Object, Sink, Transcode};
 use crate::gui::types::{Diagnostic, MAX_FILE_BYTES, Severity};
+
+/// The most bytes `blut-web comfy object-info` prints: four times the
+/// largest answer the client reads (64 MiB), and many times a real server's
+/// node definitions, which are a few MiB. Past it, nothing is printed.
+pub const MAX_OBJECT_INFO_TEXT: usize = 256 * 1024 * 1024;
 
 /// `code`, a code of the engine's exit table, as a process exit status.
 const fn status(code: i32) -> u8 {
@@ -217,10 +234,9 @@ fn import(workflow: &Path, object_info: Option<&Path>, server: &str) -> u8 {
     match convert::import(&name, &bytes, info.as_ref(), Some(server)) {
         Ok(imported) => {
             report("import", &imported.warnings);
-            print!("{}", printable_json(&imported.text));
-            EXIT_OK
+            print_json("import", &imported.text)
         }
-        Err(problems) => refused("import", &problems),
+        Err(problems) => refused("import", problems),
     }
 }
 
@@ -239,11 +255,20 @@ fn export(path: &Path) -> u8 {
         }
     };
     match convert::export(&spec) {
-        Ok(exported) => {
-            print!("{}", printable_json(&exported.text));
-            EXIT_OK
+        Ok(exported) => print_json("export", &exported.text),
+        Err(problems) => refused("export", problems),
+    }
+}
+
+/// `text`, JSON, on stdout through [`write_printable_json`].
+fn print_json(command: &str, text: &str) -> u8 {
+    let mut out = io::stdout().lock();
+    match write_printable_json(&mut out, text).and_then(|()| out.flush()) {
+        Ok(()) => EXIT_OK,
+        Err(e) => {
+            eprintln!("blut-web comfy {command}: writing to stdout: {e}");
+            EXIT_FAILED
         }
-        Err(problems) => refused("export", &problems),
     }
 }
 
@@ -252,16 +277,127 @@ async fn object_info(server: &str) -> u8 {
         Ok(server) => server,
         Err(why) => return usage("object-info", &why),
     };
-    match client::object_info(&server).await {
-        Ok(info) => {
-            let text = serde_json::to_string_pretty(&info).expect("a JSON value serializes");
-            println!("{}", printable_json(&text));
-            EXIT_OK
-        }
+    let printed = match client::object_info(&server).await {
+        Ok(info) => print_object_info(&info, &mut io::stdout().lock(), MAX_OBJECT_INFO_TEXT),
+        Err(e) => Err(e),
+    };
+    match printed {
+        Ok(()) => EXIT_OK,
         Err(e) => {
             eprintln!("blut-web comfy object-info: {e}");
             e.exit_code()
         }
+    }
+}
+
+/// Write `info`, the text of a server's `/object_info` (one JSON object), to
+/// `out` as pretty JSON and a newline, each [unsafe character](is_unsafe)
+/// in it a JSON escape. It is written as it is read: never parsed into a
+/// value, which could take a hundred times its bytes, and never built as
+/// one string, since two spaces of indent per level make an answer nested a
+/// hundred deep a hundred times larger. Its members keep the server's
+/// order. It is measured first, by writing nowhere, and refused before a
+/// byte is written when it is not one JSON object or comes to more than
+/// `limit` bytes.
+pub fn print_object_info(
+    info: &[u8],
+    out: &mut impl io::Write,
+    limit: usize,
+) -> Result<(), RunError> {
+    let not_definitions = |e: serde_json::Error| {
+        RunError::Protocol(format!(
+            "/object_info: not an object of node definitions: {e}"
+        ))
+    };
+    if write_pretty(info, &mut Counter::new(limit))
+        .map_err(not_definitions)?
+        .is_err()
+    {
+        return Err(RunError::Protocol(format!(
+            "/object_info: the node definitions come to more than {limit} bytes as printed \
+             JSON; refused, and nothing was printed"
+        )));
+    }
+    let mut out = io::BufWriter::with_capacity(64 * 1024, out);
+    write_pretty(info, &mut out)
+        .map_err(not_definitions)?
+        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| out.flush())
+        .map_err(|e| RunError::Local(format!("writing to stdout: {e}")))
+}
+
+/// `text`, one JSON object, written to `out` as pretty JSON through
+/// [`Printable`] as it is read. The outer result is the reading's, the
+/// inner one the writing's: after a failed write the text is still read to
+/// its end, so a measure that passes its limit still checks the JSON.
+fn write_pretty(text: &[u8], out: &mut impl io::Write) -> serde_json::Result<io::Result<()>> {
+    let mut sink = Sink::new(out, Printable(PrettyFormatter::new()));
+    stream::read(text, Object(Transcode(&mut sink)))?;
+    Ok(sink.finish())
+}
+
+/// serde_json's pretty formatter, but each [unsafe character](is_unsafe) in
+/// a string is written as a JSON escape, as [`write_printable_json`] writes
+/// it. A string reaches the formatter in fragments, between the escapes of
+/// the quote, the backslash and the controls below U+0020, so the
+/// characters left are all here.
+struct Printable(PrettyFormatter<'static>);
+
+impl Formatter for Printable {
+    fn begin_array<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.0.begin_array(w)
+    }
+
+    fn end_array<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.0.end_array(w)
+    }
+
+    fn begin_array_value<W: ?Sized + io::Write>(
+        &mut self,
+        w: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.0.begin_array_value(w, first)
+    }
+
+    fn end_array_value<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.0.end_array_value(w)
+    }
+
+    fn begin_object<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.0.begin_object(w)
+    }
+
+    fn end_object<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.0.end_object(w)
+    }
+
+    fn begin_object_key<W: ?Sized + io::Write>(
+        &mut self,
+        w: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.0.begin_object_key(w, first)
+    }
+
+    fn end_object_key<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.0.end_object_key(w)
+    }
+
+    fn begin_object_value<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.0.begin_object_value(w)
+    }
+
+    fn end_object_value<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        self.0.end_object_value(w)
+    }
+
+    fn write_string_fragment<W: ?Sized + io::Write>(
+        &mut self,
+        w: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        write_printable_json(w, fragment)
     }
 }
 
@@ -287,10 +423,15 @@ fn usage(command: &str, why: &str) -> u8 {
 }
 
 /// Whether `c` must not reach a terminal as it is: a control character, a
-/// line or paragraph separator, or an invisible formatting character that
-/// reorders or hides the text around it (bidirectional overrides and
-/// isolates, zero-width characters, the byte-order mark). The same set as
-/// the engine's `p2p::peer_text`, which this crate does not build.
+/// line or paragraph separator, or one of these invisible formatting
+/// characters: the bidirectional marks, embeddings, overrides and isolates,
+/// which reorder the text around them; the zero-width characters, the word
+/// joiner and the invisible operators; the byte-order mark and the
+/// interlinear annotation marks. Other invisible characters (the soft
+/// hyphen, the tag characters, the fillers) are printed as they are: they
+/// neither move the cursor nor reorder text. The same set as the engine's
+/// `p2p::peer_text`, which this crate does not build. A plain name refuses
+/// more ([`super::convert::is_refused_in_a_name`]).
 pub fn is_unsafe(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -323,31 +464,27 @@ pub fn printable(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// `text`, JSON that serde_json wrote, for a terminal: each [unsafe
-/// character](is_unsafe) but the newline is written as the JSON escape
-/// `\uXXXX`, so the text parses to the same value. serde_json escapes only
-/// the controls below U+0020, the quote and the backslash, and leaves the
-/// rest of a string as it is (U+009B, the 8-bit CSI, and the text-direction
-/// overrides among them). Outside its strings it writes no unsafe character
-/// but the newlines of pretty printing, and inside them it escapes every
-/// newline, so each other unsafe character is inside a string, where the
-/// escape means the same character. Every unsafe character is below
-/// U+10000, so one `\uXXXX` writes it. Borrowed when there is nothing to
-/// escape.
-pub fn printable_json(text: &str) -> Cow<'_, str> {
-    let escape = |c: char| c != '\n' && is_unsafe(c);
-    if !text.chars().any(escape) {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len() + 16);
-    for c in text.chars() {
-        if escape(c) {
-            let _ = write!(out, "\\u{:04x}", c as u32);
-        } else {
-            out.push(c);
+/// Write `text`, JSON that serde_json wrote (or a fragment of one of its
+/// strings), to `out` for a terminal: each [unsafe character](is_unsafe) but
+/// the newline as the JSON escape `\uXXXX`, so the text parses to the same
+/// value. serde_json escapes only the controls below U+0020, the quote and
+/// the backslash, and leaves the rest of a string as it is (U+009B, the
+/// 8-bit CSI, and the text-direction overrides among them). Outside its
+/// strings it writes no unsafe character but the newlines of pretty
+/// printing, and inside them it escapes every newline, so each other unsafe
+/// character is inside a string, where the escape means the same character.
+/// Every unsafe character is below U+10000, so one `\uXXXX` writes it. The
+/// runs between them are written as they are: nothing is copied.
+pub fn write_printable_json<W: ?Sized + io::Write>(out: &mut W, text: &str) -> io::Result<()> {
+    let mut start = 0;
+    for (at, c) in text.char_indices() {
+        if c != '\n' && is_unsafe(c) {
+            out.write_all(&text.as_bytes()[start..at])?;
+            write!(out, "\\u{:04x}", c as u32)?;
+            start = at + c.len_utf8();
         }
     }
-    Cow::Owned(out)
+    out.write_all(&text.as_bytes()[start..])
 }
 
 /// `d` on one line, such as `error: node 3, inputs.seed: …`. The field and
@@ -378,18 +515,21 @@ fn report(command: &str, diagnostics: &[Diagnostic]) {
     }
 }
 
-fn refused(command: &str, problems: &[Diagnostic]) -> u8 {
-    let n = problems.len();
+/// Every problem, counted, then listed: the first ones and how many more.
+fn refused(command: &str, problems: Diagnostics) -> u8 {
+    let n = problems.total();
     eprintln!(
         "blut-web comfy {command}: refused, {n} problem{}:",
         if n == 1 { "" } else { "s" }
     );
-    report(command, problems);
+    report(command, &problems.into_vec());
     EXIT_FAILED
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     /// A problem's field and message carry names from the file: each
@@ -418,19 +558,32 @@ mod tests {
         assert_eq!(printable("a\u{9b}b\u{2028}"), "a\\u{9b}b\\u{2028}");
     }
 
+    /// `text` as [`write_printable_json`] writes it.
+    fn printable_json(text: &str) -> String {
+        let mut out = Vec::new();
+        write_printable_json(&mut out, text).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// The value as `object-info` prints it, within `limit`.
+    fn printed(value: &Value, limit: usize) -> Result<String, RunError> {
+        let mut out = Vec::new();
+        print_object_info(&serde_json::to_vec(value).unwrap(), &mut out, limit)?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
     /// JSON printed on stdout keeps its newlines and its meaning: every
     /// other unsafe character, which serde_json leaves in its strings, is
     /// written as a JSON escape, so the text parses to the same value.
+    /// `object-info` writes the same escapes as it serializes.
     #[test]
     fn printed_json_escapes_what_serde_json_leaves_and_means_the_same() {
         let value = serde_json::json!({
             "a\u{9b}2J\u{202e}B": ["\u{1b}[31m", "\u{200b}\u{2028}\u{7f}\u{feff}\u{61c}"],
             "plain": "é \" \\ \n"
         });
-        for text in [
-            serde_json::to_string_pretty(&value).unwrap(),
-            serde_json::to_string(&value).unwrap(),
-        ] {
+        let pretty = serde_json::to_string_pretty(&value).unwrap();
+        for text in [pretty.clone(), serde_json::to_string(&value).unwrap()] {
             let shown = printable_json(&text);
             assert!(
                 !shown.chars().any(|c| c != '\n' && is_unsafe(c)),
@@ -440,9 +593,61 @@ mod tests {
             let again: serde_json::Value = serde_json::from_str(&shown).unwrap();
             assert_eq!(again, value);
         }
+        // `object-info` prints the same text as escaping the pretty text.
+        assert_eq!(
+            printed(&value, MAX_OBJECT_INFO_TEXT).unwrap(),
+            format!("{}\n", printable_json(&pretty))
+        );
         // Nothing to escape: the text as it is, newlines included.
         let plain = serde_json::to_string_pretty(&serde_json::json!({"a": "é"})).unwrap();
-        assert!(matches!(printable_json(&plain), Cow::Borrowed(t) if t == plain));
+        assert_eq!(printable_json(&plain), plain);
+    }
+
+    /// Pretty-printing multiplies an answer nested deep by its depth. What
+    /// `object-info` would print is measured first, and past its limit
+    /// nothing is printed at all; at the limit it is printed in full.
+    #[test]
+    fn object_info_is_measured_before_it_is_printed() {
+        let mut deep = serde_json::json!([0, 0, 0, "\u{202e}"]);
+        for _ in 0..100 {
+            deep = serde_json::json!([deep]);
+        }
+        let deep = serde_json::json!({"Node": deep});
+        let compact = serde_json::to_string(&deep).unwrap().len();
+        let text = printed(&deep, MAX_OBJECT_INFO_TEXT).unwrap();
+        assert!(text.len() > 50 * compact, "{} from {compact}", text.len());
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), deep);
+
+        let mut out = Vec::new();
+        let deep_text = serde_json::to_vec(&deep).unwrap();
+        let err = print_object_info(&deep_text, &mut out, text.len() - 2).unwrap_err();
+        assert!(matches!(err, RunError::Protocol(_)), "{err}");
+        assert!(err.to_string().contains("nothing was printed"), "{err}");
+        assert!(out.is_empty(), "{} bytes printed", out.len());
+        // The limit counts the text, not its final newline.
+        assert_eq!(printed(&deep, text.len() - 1).unwrap(), text);
+    }
+
+    /// The text is printed as the server wrote it, member by member, in its
+    /// order and with every member it gives; what is not one JSON object is
+    /// refused before anything is printed.
+    #[test]
+    fn object_info_prints_the_servers_text_in_its_order_and_refuses_other_json() {
+        let text = br#"{"Zeta": {"input": {}}, "Alpha": [1, 2.5, null], "Zeta": "again"}"#;
+        let mut out = Vec::new();
+        print_object_info(text, &mut out, MAX_OBJECT_INFO_TEXT).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\n  \"Zeta\": {\n    \"input\": {}\n  },\n  \"Alpha\": [\n    1,\n    2.5,\n    \
+             null\n  ],\n  \"Zeta\": \"again\"\n}\n"
+        );
+        for not in ["[1]", "{\"a\": 1", "{} {}", "7", ""] {
+            let mut out = Vec::new();
+            let err =
+                print_object_info(not.as_bytes(), &mut out, MAX_OBJECT_INFO_TEXT).unwrap_err();
+            assert!(err.to_string().contains("not an object"), "{err}");
+            assert!(out.is_empty());
+        }
     }
 
     /// docs/CLI_STANDARD.md §5: one table. No exit of `blut-web comfy` means

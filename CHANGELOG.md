@@ -802,6 +802,65 @@ release has had.
   (serde_json escapes only the controls below U+0020); each is now a JSON
   escape, and the text parses to the same value. A file name from the server
   in a `comfy run` write error is escaped too.
+- **What a ComfyUI server or file says costs a bounded amount to show, and a
+  server's file name cannot pass for another (blut-web GUI).** A `comfy run`
+  refused with HTTP 400 wrote one line per node error, with no cap, and
+  escaped the node's whole id again for each line before cutting it, in a
+  step neither the timeout nor SIGTERM could interrupt: an answer of a few
+  hundred KB could print hundreds of MB and run on past `--timeout`. It now
+  lists the first 50 errors and counts the rest, escapes each id and class
+  once, and escapes (or writes out, for a JSON value) only the part of any
+  server text it keeps. `comfy object-info` pretty-printed the whole answer
+  into one string and then made an escaped copy; two spaces of indent per
+  level make an answer nested 126 deep about 128 times larger, so the 64 MiB
+  the client reads could become GiB of text. It now writes the text as it
+  is read, escaping as it goes, after measuring it by writing nowhere, and
+  past 256 MiB prints nothing and exits 1; `import` and `export` print their
+  JSON without the copy too. (Parsing the answer was its own GiB problem,
+  fixed in the entry below.) An import cut a class or node id to 80
+  characters before escaping it, so a character that escapes long
+  (`\u{e0001}`, nine bytes for four) made each message 766 bytes; it kept a
+  message per bad input; and it parsed the file twice, once to tell its
+  format, holding both (259 MB for a 2 MiB file that parses to 130 MB), in
+  `comfy import` and in the 422 of `POST /api/comfy/import`. A name from the
+  file is now cut after it is escaped, by its bytes (80), a refusal, or an
+  import's warnings, keeps the first 100 and ends with one that counts the
+  rest (the command's "refused, N problems" and the route's message still
+  count them all), and the file is parsed once. And a plain name, which a
+  server's output file and a prompt's node id must be, now also refuses a
+  leading `-`, every character that reorders text (the text-direction
+  marks, overrides and isolates) and every invisible character that only
+  hides (Unicode's default-ignorable characters, such as the zero-width
+  space, the soft hyphen, the tag characters, the fillers and the
+  byte-order mark): a server could name an output `invoice\u{202e}fdp.exe`,
+  written to disk under that name and shown as `invoiceexe.pdf`, or
+  `a\u{e0041}.png` beside `a.png`. The joiners and selectors ordinary text
+  needs stay allowed, since ComfyUI names an output after the prefix a
+  person typed: the zero-width non-joiner and joiner (Persian and Indic
+  spelling, emoji sequences such as the astronaut), the variation
+  selectors, the Mongolian selectors and vowel separator, and the
+  combining grapheme joiner. A plain name can still look like another
+  (letters of two scripts, or a joiner where it changes nothing); it cannot
+  fake its extension.
+- **A ComfyUI server's answer costs `comfy run` and `object-info` its bytes,
+  not a hundred times them (blut-web GUI).** The client parsed every answer
+  of up to 64 MiB into a `serde_json::Value`, which for many small values
+  (`{"":0}`, 7 bytes of text, is some 640 as a `Value`) holds about a
+  hundred times the answer, in a parse the timeout could not interrupt:
+  for 4 MiB answers `object-info` held 417 MB at once, `comfy run` 802 MB,
+  and a run stopped at its timeout 829 MB (the history poll, the queue read
+  to stop the prompt and the answer to `/interrupt` each parsed again), for
+  a `comfy.prompt` stage that declares 256 MiB; the 64 MiB limit allowed
+  GiB. Now no answer is parsed into a value: each is read once, as it is
+  parsed, keeping only what the client uses (the prompt id and the first 50
+  node errors, the prompt's status and its output files, checked as they
+  are read, whether it is queued), and `object-info` writes the definitions
+  out as it reads them, in the server's order. Each request reads at most
+  its own limit: 8 MiB for `POST /prompt`, 16 MiB for the history, 64 MiB
+  for the queue and `/object_info`. The answers to `POST /interrupt` and to
+  deleting from the queue are not read at all. The same answers now hold
+  5.1 to 5.4 MB (`tests/gui_comfy_memory.rs`, debug build, counting
+  allocations).
 
 ## [0.4.0-alpha.1] — 2026-12-21
 
