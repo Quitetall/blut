@@ -876,6 +876,40 @@ release has had.
   read. A command stage under systemd now gets what it gets under the
   other backends: a variable it needs from the session (`DISPLAY`,
   `DBUS_SESSION_BUS_ADDRESS`) must be in its `env_pass`.
+- **blut-web refuses a workspace that holds, or lies in, a place programs
+  find code in by default (blut-web GUI).** The launcher held `HOME` and
+  the XDG base directories to the rule for code, but not the places under
+  them that programs reach by name while no variable names another. With
+  `BLUT_TRAIN_PYTHON` unset, `--workspace ~/local-llm` started, and BLUT
+  ran `~/local-llm/.venv/bin/python` from the workspace, though
+  `BLUT_TRAIN_PYTHON` naming that file was refused. So did
+  `--workspace ~/llama.cpp`, `~/.local/share/blut/train-data` (BLUT's code
+  store and `cookbooks.json`), `~/.cache/blut` (where BLUT writes and runs
+  `run_contained.sh`), `/tmp` with `TMPDIR` unset (TorchInductor's cache),
+  and a workspace one of these is a link into. And a directory of code
+  named by a variable (`VIRTUAL_ENV`, `BLUT_LLAMACPP_DIR`,
+  `XDG_CONFIG_HOME`) was checked only for leading into the workspace, not
+  for containing it. Now the places docs/GUI.md item 8 lists (Python's user
+  site, Git's and ssh's configuration, Cargo's, rustup's, Triton's, CUDA's,
+  Hugging Face's and Torch Hub's homes, the XDG base directories, and
+  BLUT's default interpreter, llama.cpp checkout, managed venv, trainer
+  scripts, code store, cookbooks and containment script) must neither lead
+  into the workspace nor contain it while the variable that would name
+  another is unset, under the home directory a program gets, and blut-web
+  refuses to start when one does. So must `/tmp` and its TorchInductor
+  caches while `TMPDIR` is not passed. A directory of code named by a
+  variable must not contain the workspace either (for BLUT's data root
+  and home, Triton's home and `TMPDIR`, the code in them). A workspace in
+  the home directory is still the rule. These are the defaults blut-web
+  checks, not every place a program finds code.
+- **A path that names the workspace under another spelling leads into it
+  (blut-web GUI).** The launcher compared each step of a path with the
+  workspace's canonical root by name. On a case-insensitive file system
+  (macOS's APFS, an ext4 `casefold` directory, vfat, CIFS),
+  `BLUT_TRAIN_PYTHON=/Users/u/WS/venv/bin/python` or `HOME=/Users/u/WS`
+  for the workspace `/Users/u/ws` matched no step, and was passed. A bind
+  mount gave the same. A step is now the workspace when it is the same
+  directory, by device and inode on Unix.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send
