@@ -10,10 +10,14 @@
 //!
 //! A tool runs within [`Limits`]: one that does not finish within its time,
 //! or prints more than its limit on stdout or stderr, is killed, and its
-//! output is never read past the limit. `blut-dsl`, which evaluates a script
-//! from the workspace, also runs with its address space capped
-//! (`RLIMIT_AS`, by the engine's rlimit containment rung).
+//! output is never read past the limit. Of its stderr, which is only ever
+//! shown, at most [`STDERR_KEPT`] bytes are kept: its start and its end. Each
+//! runs with its address space capped (`RLIMIT_AS`, by the engine's rlimit
+//! containment rung), since each parses text the client sent or a script
+//! from the workspace. A tool runs only in a [`Slot`] of the editor's
+//! `tools` slots, so no more than a few run at once.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -23,6 +27,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
+use super::slots::Slot;
 use crate::gui::ApiError;
 use crate::gui::types::MAX_FILE_BYTES;
 
@@ -35,22 +40,52 @@ pub struct Limits {
     pub stdout: usize,
     /// The status of the refusal when it prints more on stdout.
     pub stdout_over: StatusCode,
-    /// The most bytes read from its stderr; more is a 502.
+    /// The most bytes read from its stderr; more is a 502. Only
+    /// [`STDERR_KEPT`] bytes of it are kept.
     pub stderr: usize,
     /// Its address space (`RLIMIT_AS`), in bytes, on Unix. `None` leaves
     /// what it inherits.
     pub address_space: Option<u64>,
 }
 
+/// The most bytes of a tool's stderr kept, half from its start and half
+/// from its end, with a line between saying how much was left out. Stderr is
+/// only shown, so a long one is cut, not refused: the real CLI repeats the
+/// text it refuses on stderr, about 3.5 times its length when the text is
+/// all escapes.
+pub const STDERR_KEPT: usize = 64 * 1024;
+
+/// The most bytes of stderr read from any tool: enough for the CLI to
+/// repeat a buffer of [`MAX_FILE_BYTES`] many times over, and little enough
+/// to drain in a moment.
+const STDERR_READ: usize = 64 * 1024 * 1024;
+
+/// The address space a tool gets: room for the CLI checking a buffer of
+/// [`MAX_FILE_BYTES`] (287 MiB at its peak for one of deeply nested args,
+/// with [`CAPPED_ENV`]) and for `blut-dsl`'s 256 MiB Starlark heap.
+const ADDRESS_SPACE: u64 = 1024 * 1024 * 1024;
+
+/// The environment a tool with an address space cap gets. `RLIMIT_AS` counts
+/// address space reserved and never used: glibc reserves 64 MiB for each
+/// malloc arena, up to eight per core, and tokio starts a worker (with its
+/// stack) per core. The CLI reserved about 2 GiB on a 32-core machine, 14
+/// MiB of it resident, so a cap that fits one machine would refuse it on a
+/// bigger one. These keep its reservations small whatever the core count.
+const CAPPED_ENV: &[(&str, &str)] = &[("MALLOC_ARENA_MAX", "2"), ("TOKIO_WORKER_THREADS", "2")];
+
 /// `<cli> plan check` and `<cli> catalog export`: a verdict, and a catalog
 /// of every registered stage. The CLI is configured, not sent; more output
-/// than this is a fault (502).
+/// than this is a fault (502). A refusal quotes the buffer back escaped
+/// twice (Rust's `Debug`, then JSON), which is up to 4 times its length: a
+/// buffer of [`MAX_FILE_BYTES`] of combining marks gave a verdict of
+/// 8,388,506 bytes. `plan check` parses the client's buffer, so its address
+/// space is capped too.
 pub const CLI: Limits = Limits {
     timeout: Duration::from_secs(60),
-    stdout: 8 * 1024 * 1024,
+    stdout: 4 * MAX_FILE_BYTES + 1024 * 1024,
     stdout_over: StatusCode::BAD_GATEWAY,
-    stderr: 1024 * 1024,
-    address_space: None,
+    stderr: STDERR_READ,
+    address_space: Some(ADDRESS_SPACE),
 };
 
 /// `blut-dsl` on a workspace script. It prints the plan as its canonical
@@ -61,8 +96,8 @@ pub const DSL: Limits = Limits {
     timeout: Duration::from_secs(30),
     stdout: MAX_FILE_BYTES,
     stdout_over: StatusCode::PAYLOAD_TOO_LARGE,
-    stderr: 1024 * 1024,
-    address_space: Some(1024 * 1024 * 1024),
+    stderr: STDERR_READ,
+    address_space: Some(ADDRESS_SPACE),
 };
 
 static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -126,6 +161,7 @@ pub struct Ran {
     /// The exit code; `None` when a signal ended it.
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
+    /// Its stderr, cut to [`STDERR_KEPT`] bytes.
     pub stderr: String,
 }
 
@@ -171,11 +207,56 @@ async fn read_capped(
     Ok(bytes)
 }
 
+/// `stream` read to its end through a limit, keeping at most `kept` bytes
+/// of it: its first and last `kept / 2`, with a line between saying how many
+/// were left out. More than `limit` bytes is [`Stop::Over`] (502).
+async fn read_kept(
+    mut stream: impl AsyncRead + Unpin,
+    limit: usize,
+    kept: usize,
+    name: &'static str,
+) -> Result<String, Stop> {
+    let half = kept / 2;
+    let mut head = Vec::with_capacity(half.min(8192));
+    let mut tail = VecDeque::new();
+    let mut total = 0usize;
+    let mut chunk = vec![0u8; 16 * 1024];
+    loop {
+        let n = stream.read(&mut chunk).await.map_err(Stop::Io)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if total > limit {
+            return Err(Stop::Over {
+                stream: name,
+                limit,
+                status: StatusCode::BAD_GATEWAY,
+            });
+        }
+        let read = &chunk[..n];
+        let to_head = read.len().min(half - head.len());
+        head.extend_from_slice(&read[..to_head]);
+        tail.extend(&read[to_head..]);
+        let excess = tail.len().saturating_sub(kept - half);
+        tail.drain(..excess);
+    }
+    let left_out = total - head.len() - tail.len();
+    let mut text = String::from_utf8_lossy(&head).into_owned();
+    if left_out > 0 {
+        text.push_str(&format!(
+            "\n[... {left_out} bytes of {name} left out ...]\n"
+        ));
+    }
+    text.push_str(&String::from_utf8_lossy(tail.make_contiguous()));
+    Ok(text)
+}
+
 /// The command for `program`, with `RLIMIT_AS` at `address_space` when one
-/// is given (Unix). The cap is set in the child before exec by the engine's
-/// rlimit rung, given no arguments, environment or working directory of its
-/// own (`.` keeps this process's), so the command is otherwise
-/// `Command::new(program)`.
+/// is given (Unix), and then [`CAPPED_ENV`] in its environment. The cap is
+/// set in the child before exec by the engine's rlimit rung, given no
+/// arguments and no working directory of its own (`.` keeps this
+/// process's), so the command is otherwise `Command::new(program)`.
 fn command(
     program: &Path,
     address_space: Option<u64>,
@@ -185,8 +266,12 @@ fn command(
         use blut::containment::Containment as _;
         let mut caps = blut::containment::CapSpec::new();
         caps.mem_max = Some(max);
+        let env: Vec<(String, String)> = CAPPED_ENV
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         return blut::containment::rlimit::RlimitAddressSpace
-            .wrap_command(program, &[], Path::new("."), &[], "blut-web-tool", &caps)
+            .wrap_command(program, &[], Path::new("."), &env, "blut-web-tool", &caps)
             .map(|wrapped| wrapped.command)
             .map_err(|e| {
                 ApiError::new(
@@ -201,11 +286,17 @@ fn command(
 }
 
 /// Run `program` with `args`, stdin empty, and collect its output within
-/// `limits`. A program that cannot be started is a 502. One that overruns
+/// `limits`. It takes one of the editor's `tools` slots, held by the caller
+/// until this returns. A program that cannot be started is a 502. One that overruns
 /// its time is killed and is a 504; one that prints more than its limit on
 /// stdout or stderr is killed as soon as it does, and is
 /// `limits.stdout_over` or 502.
-pub async fn run(program: &Path, args: &[OsString], limits: &Limits) -> Result<Ran, ApiError> {
+pub async fn run(
+    _slot: &Slot,
+    program: &Path,
+    args: &[OsString],
+    limits: &Limits,
+) -> Result<Ran, ApiError> {
     let mut cmd = command(program, limits.address_space)?;
     cmd.args(args)
         .stdin(std::process::Stdio::null())
@@ -224,7 +315,7 @@ pub async fn run(program: &Path, args: &[OsString], limits: &Limits) -> Result<R
     let collected = tokio::time::timeout(limits.timeout, async {
         let (stdout, stderr) = tokio::try_join!(
             read_capped(stdout, limits.stdout, "stdout", limits.stdout_over),
-            read_capped(stderr, limits.stderr, "stderr", StatusCode::BAD_GATEWAY),
+            read_kept(stderr, limits.stderr, STDERR_KEPT, "stderr"),
         )?;
         let status = child.wait().await.map_err(Stop::Io)?;
         Ok::<_, Stop>((status, stdout, stderr))
@@ -235,7 +326,7 @@ pub async fn run(program: &Path, args: &[OsString], limits: &Limits) -> Result<R
             return Ok(Ran {
                 code: status.code(),
                 stdout,
-                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                stderr,
             });
         }
         Ok(Err(stop)) => Some(stop),
@@ -269,6 +360,13 @@ pub async fn run(program: &Path, args: &[OsString], limits: &Limits) -> Result<R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::editor::slots::Slots;
+
+    /// `run` in a slot of its own.
+    async fn run(program: &Path, args: &[OsString], limits: &Limits) -> Result<Ran, ApiError> {
+        let slot = Slots::new("tool runs", 1).take().unwrap();
+        super::run(&slot, program, args, limits).await
+    }
 
     #[test]
     fn a_scratch_file_is_private_and_goes_away() {
@@ -384,13 +482,19 @@ mod tests {
         assert_eq!((exact.stdout.len(), exact.stderr.len()), (1000, 500));
     }
 
+    /// Every tool runs with its address space capped, and with the
+    /// environment that keeps its reservations within the cap whatever the
+    /// core count.
     #[cfg(unix)]
     #[tokio::test]
-    async fn the_dsl_runs_with_its_address_space_capped() {
-        let ulimit = |limits: Limits| async move {
+    async fn every_tool_runs_with_its_address_space_capped() {
+        let probe = |limits: Limits| async move {
             let out = run(
                 Path::new("/bin/sh"),
-                &["-c".into(), "ulimit -v".into()],
+                &[
+                    "-c".into(),
+                    "echo \"$(ulimit -v) $MALLOC_ARENA_MAX $TOKIO_WORKER_THREADS\"".into(),
+                ],
                 &limits,
             )
             .await
@@ -398,13 +502,51 @@ mod tests {
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         };
         // `ulimit -v` is in KiB.
-        let cap = DSL.address_space.unwrap();
-        assert_eq!(ulimit(DSL).await, (cap / 1024).to_string());
+        for limits in [CLI, DSL] {
+            let cap = limits.address_space.expect("every tool is capped");
+            assert_eq!(probe(limits).await, format!("{} 2 2", cap / 1024));
+        }
         let small = Limits {
             address_space: Some(256 * 1024 * 1024),
             ..DSL
         };
-        assert_eq!(ulimit(small).await, "262144");
-        assert_eq!(CLI.address_space, None);
+        assert_eq!(probe(small).await, "262144 2 2");
+    }
+
+    /// A long stderr is cut to its start and end, not refused: the verdict
+    /// on stdout is what the caller came for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_long_stderr_is_kept_by_its_start_and_end() {
+        let out = run(
+            Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                "printf START >&2; head -c 3000000 /dev/zero | tr '\\000' m >&2; \
+                 printf END >&2; printf verdict; exit 1"
+                    .into(),
+            ],
+            &within(Duration::from_secs(20)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (out.code, out.stdout.as_slice()),
+            (Some(1), &b"verdict"[..])
+        );
+        assert!(
+            out.stderr.len() <= STDERR_KEPT + 100,
+            "{}",
+            out.stderr.len()
+        );
+        assert!(out.stderr.starts_with("STARTmmm"), "{}", &out.stderr[..20]);
+        assert!(out.stderr.ends_with("mmmEND"));
+        let left_out = 3_000_000 + 8 - STDERR_KEPT;
+        assert!(
+            out.stderr.contains(&format!(
+                "\n[... {left_out} bytes of stderr left out ...]\n"
+            )),
+            "the cut is said"
+        );
     }
 }

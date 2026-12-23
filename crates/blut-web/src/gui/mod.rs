@@ -80,6 +80,9 @@ pub struct GuiState {
     /// own files: the launch URL, run snapshots and logs, check scratch.
     /// Never inside the workspace.
     pub state_dir: PathBuf,
+    /// How many tools and plans the editor works on at once
+    /// ([`editor::slots`]).
+    pub editor: editor::slots::Capacity,
 }
 
 impl GuiState {
@@ -124,6 +127,7 @@ impl GuiState {
             dsl: cfg.dsl,
             audit_path: app.audit_path.clone(),
             state_dir,
+            editor: editor::slots::Capacity::default(),
         })
     }
 }

@@ -23,6 +23,13 @@ use serde::{Deserialize, Serialize};
 use super::structure::{MAX_DIAGNOSTICS, capped};
 use crate::gui::types::Diagnostic;
 
+/// The most edits one `POST /api/plan/apply` carries; more is refused
+/// (413). The page sends one for each gesture. An edit can cost time in
+/// proportion to the plan (a node removal moves every node after it), so
+/// without a cap a request of many edits on a large plan costs their
+/// product.
+pub const MAX_OPS: usize = 64;
+
 /// One graph edit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]

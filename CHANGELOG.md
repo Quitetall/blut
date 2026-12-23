@@ -392,6 +392,31 @@ depend on this crate.
   `blut-dsl`'s is 2 MiB (413). Both have 1 MiB of stderr (502). `blut-dsl`
   also runs with `RLIMIT_AS` at 1 GiB, set through the engine's rlimit
   containment rung.
+- **The plan editor bounds how much runs at once, and keeps a verdict
+  whatever the CLI prints on stderr (blut-web GUI).** Any admitted token,
+  a viewer's included, could start as many `blut-dsl` and `plan check`
+  children as it sent requests, each up to 1 GiB or uncapped, and as many
+  in-process plan renderings, each holding an async worker while it ran.
+  An `apply` carried as many edits as its 4 MiB body held, and each cost
+  time in proportion to the plan (a node removal moves every node after
+  it), all before the answer was refused. `plan check` ran with no address-space cap on the client's buffer. A
+  CLI that repeated a long refusal on stderr (the real CLI quotes the
+  buffer back) was killed at 1 MiB, and its valid verdict thrown away; a
+  2 MiB buffer of combining marks gives a verdict of 8,388,506 bytes,
+  at the CLI's 8 MiB stdout limit. `apply` still rendered the whole
+  canonical text of a buffer to compare it, and tests did not notice the
+  bounds of the earlier fix being reverted. Now at most 4 tools and 4
+  in-process plan renderings run at once, on the blocking pool; a request
+  that finds no free slot is refused (503) before it starts, and work
+  keeps its slot until it is done. `apply` takes at most 64 edits (413).
+  The CLI runs with `RLIMIT_AS` at 1 GiB like `blut-dsl`, and both with
+  `MALLOC_ARENA_MAX=2` and `TOKIO_WORKER_THREADS=2`, so the cap does not
+  depend on the core count: the CLI reserved about 2 GiB on 32 cores, 14
+  MiB of it resident. A tool's stderr is read up to 64 MiB and its first
+  and last 32 KiB kept; the CLI's stdout limit is 9 MiB. New tests fail
+  when the size check in `apply`, or the bound on the canonical
+  comparison (`is_canonical` and the editor's), is reverted; the latter
+  counts allocations.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send

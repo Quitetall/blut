@@ -134,6 +134,11 @@ impl Fx {
     }
 
     fn app(&self) -> axum::Router {
+        self.app_with_capacity().0
+    }
+
+    /// The app, and its editor's slots, which a test can take to fill.
+    fn app_with_capacity(&self) -> (axum::Router, blut_web::gui::editor::slots::Capacity) {
         let tokens = self.store.then(|| {
             std::sync::Arc::new(
                 blut::rbac::TokenStore::parse(&format!(
@@ -164,7 +169,8 @@ impl Fx {
             LaunchToken::from_hex(HEX).unwrap(),
         )
         .unwrap();
-        blut_web::build_app(state, Some(gui))
+        let capacity = gui.editor.clone();
+        (blut_web::build_app(state, Some(gui)), capacity)
     }
 
     fn put_file(&self, rel: &str, bytes: &[u8]) -> PathBuf {
@@ -1095,6 +1101,43 @@ async fn apply_refuses_a_buffer_over_the_file_limit_as_check_does() {
     )
     .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // The buffer's own size is what is refused, not its rendering: a small
+    // plan padded past the limit with whitespace, whose canonical text is
+    // tiny, is refused as well.
+    let padded = format!("{}{}", golden("gui_plan_knobs.json"), " ".repeat(MAX_FILE));
+    assert!(padded.len() > MAX_FILE);
+    let (status, size, why) = apply_sized(&fx, &padded).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
+    assert!(size < 1024, "{size}");
+    // One byte less of padding is within the limit.
+    let (status, _, parsed) = apply_sized(&fx, &padded[..MAX_FILE]).await;
+    assert_eq!(status, StatusCode::OK, "{parsed}");
+    assert_eq!(parsed["canonical"], false);
+}
+
+#[tokio::test]
+async fn apply_refuses_more_edits_than_one_request_carries() {
+    let fx = Fx::new();
+    let text = golden("gui_plan_knobs.json");
+    let renames = |n: usize| -> Value {
+        (0..n)
+            .map(|i| json!({"op": "set_name", "name": format!("n{i}")}))
+            .collect()
+    };
+    let max = blut_web::gui::editor::ops::MAX_OPS;
+    let (status, edited) = apply(&fx, &text, renames(max)).await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["plan"]["spec"]["name"], format!("n{}", max - 1));
+    let (status, why) = apply(&fx, &text, renames(max + 1)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{why}");
+    assert!(
+        why["error"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("at most {max}")),
+        "{why}"
+    );
 }
 
 #[tokio::test]
@@ -1231,8 +1274,21 @@ async fn a_dsl_that_floods_its_output_is_stopped_and_refused() {
     assert!(size < 1024, "{size}");
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
 
-    // 64 MiB on stderr and a refusal: read in full before.
-    fx.dsl_script("head -c 67108864 /dev/zero | tr '\\000' 'e' >&2; exit 1");
+    // 3 MiB on stderr and a refusal: the refusal is shown, cut to its end.
+    fx.dsl_script(
+        "printf 'error: ' >&2; head -c 3145728 /dev/zero | tr '\\000' 'e' >&2; \
+         printf 'at the end' >&2; exit 1",
+    );
+    let (status, size, why) = star().await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{why}");
+    let shown = why["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(shown.ends_with("eeeat the end"), "{shown}");
+    assert!(size < 8 * 1024, "{size}");
+
+    // Stderr without end: read in full before; now drained only so far,
+    // then the tool is stopped.
+    fx.dsl_script("trap '' PIPE; while :; do head -c 1048576 /dev/zero >&2; done");
+    let started = std::time::Instant::now();
     let (status, size, why) = star().await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{why}");
     assert!(
@@ -1240,6 +1296,7 @@ async fn a_dsl_that_floods_its_output_is_stopped_and_refused() {
         "{why}"
     );
     assert!(size < 1024, "{size}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
 
     // A plan just under the limit, as blut-dsl prints it (its canonical
     // text), is evaluated.
@@ -1255,4 +1312,203 @@ async fn a_dsl_that_floods_its_output_is_stopped_and_refused() {
     let (status, _, evaluated) = star().await;
     assert_eq!(status, StatusCode::OK, "{evaluated}");
     assert_eq!(evaluated["text"].as_str().unwrap(), canonical);
+}
+
+impl Fx {
+    /// Replace the fake CLI with a shell script running `body`.
+    fn cli_script(&self, body: &str) {
+        std::fs::write(&self.cli, format!("#!/bin/sh\n{body}\n")).unwrap();
+    }
+}
+
+/// The real CLI quotes the text it refuses on stderr and in its verdict, and
+/// both can be several times the buffer: a 1.5 MB plan gave 1.5 MB of each,
+/// and a 2 MiB plan of combining marks 8,388,506 bytes of verdict. The
+/// verdict is the answer, and stderr only goes with it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_check_whose_cli_quotes_the_buffer_back_keeps_its_verdict() {
+    let fx = Fx::new();
+    let verdict = json!({
+        "schema": "blut.plan-check/v1",
+        "accepted": false,
+        "error": "x".repeat(4 * MAX_FILE + 100_000),
+    });
+    std::fs::write(fx.tools().join("verdict.json"), verdict.to_string()).unwrap();
+    fx.cli_script(&format!(
+        "cat '{}'; printf 'blut: error: ' >&2; head -c 3145728 /dev/zero | tr '\\000' x >&2; \
+         printf ' at line 1' >&2; exit 1",
+        fx.tools().join("verdict.json").display()
+    ));
+    let (status, size, checked) = send_sized(
+        fx.app(),
+        "POST",
+        "/api/plan/check",
+        Some(json!({"text": "{}"}).to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", checked["error"]);
+    assert_eq!(checked["verdict"], verdict);
+    assert_eq!(checked["exit_code"], 1);
+    let stderr = checked["stderr"].as_str().unwrap();
+    assert!(stderr.starts_with("blut: error: xxx"), "{}", &stderr[..40]);
+    assert!(stderr.ends_with("xxx at line 1"));
+    assert!(stderr.contains("bytes of stderr left out"));
+    assert!(size < verdict.to_string().len() + 128 * 1024, "{size}");
+}
+
+/// Every slot taken: a request that needs one is refused before it does
+/// anything, and goes through once one is free.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_request_that_finds_no_free_slot_is_refused_before_it_starts() {
+    use blut_web::gui::editor::slots::{CONCURRENT_TOOLS, CONCURRENT_WORK};
+    let fx = Fx::new();
+    let canonical = golden("gui_plan_knobs.json");
+    let path = fx.put_file("plans/p.json", canonical.as_bytes());
+    fx.put_file("plans/s.star", b"def build(args):\n    pass\n");
+    let (app, capacity) = fx.app_with_capacity();
+    let seen = |name: &str| fx.tools().join(name).exists();
+
+    // The tools.
+    let held: Vec<_> = (0..CONCURRENT_TOOLS)
+        .map(|_| capacity.tools.take().unwrap())
+        .collect();
+    for (method, uri, body) in [
+        (
+            "POST",
+            "/api/plan/star",
+            Some(json!({"path": "plans/s.star"})),
+        ),
+        ("POST", "/api/plan/check", Some(json!({"text": canonical}))),
+        ("GET", "/api/plan/catalog", None),
+    ] {
+        let (status, why) = send(app.clone(), method, uri, body.map(|b| b.to_string()), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {why}");
+        assert!(
+            why["error"].as_str().unwrap().contains("busy"),
+            "{uri}: {why}"
+        );
+    }
+    assert!(
+        !seen("dsl-argv") && !seen("check-argv") && !seen("catalog-argv"),
+        "no tool ran"
+    );
+    drop(held);
+    let (status, _) = send(app.clone(), "GET", "/api/plan/catalog", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The work done in process.
+    let (status, opened) = send(
+        app.clone(),
+        "GET",
+        "/api/plan/file?path=plans%2Fp.json",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sha = opened["version"]["sha256"].as_str().unwrap().to_string();
+    let held: Vec<_> = (0..CONCURRENT_WORK)
+        .map(|_| capacity.work.take().unwrap())
+        .collect();
+    let before = stamp(&path);
+    let edited = canonical.replacen("\"name\": \"", "\"name\": \"x", 1);
+    assert_ne!(edited, canonical);
+    for (method, uri, body) in [
+        (
+            "GET",
+            "/api/plan/file?path=plans%2Fp.json".to_string(),
+            None,
+        ),
+        (
+            "POST",
+            "/api/plan/apply".to_string(),
+            Some(json!({"text": canonical, "ops": []})),
+        ),
+        (
+            "PUT",
+            "/api/plan/file".to_string(),
+            Some(json!({"path": "plans/p.json", "text": edited, "base_sha256": sha})),
+        ),
+    ] {
+        let (status, why) =
+            send(app.clone(), method, &uri, body.map(|b| b.to_string()), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {why}");
+    }
+    assert_eq!(stamp(&path), before, "the save wrote nothing");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), canonical);
+    drop(held);
+    let (status, saved) = send(
+        app.clone(),
+        "PUT",
+        "/api/plan/file",
+        Some(json!({"path": "plans/p.json", "text": edited, "base_sha256": sha}).to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["written"], true);
+}
+
+/// Many star requests at once run at most [`CONCURRENT_TOOLS`] `blut-dsl`
+/// children together; the rest are refused at once. Before, each request
+/// started its own child, up to 1 GiB each.
+#[cfg(unix)]
+#[tokio::test]
+async fn tools_run_a_few_at_a_time_however_many_requests_come() {
+    use blut_web::gui::editor::slots::CONCURRENT_TOOLS;
+    let fx = Fx::new();
+    fx.put_file("plans/s.star", b"def build(args):\n    pass\n");
+    let running = fx.tools().join("running");
+    std::fs::create_dir_all(&running).unwrap();
+    let counts = fx.tools().join("counts");
+    // Each child marks itself running, records how many are, and stays two
+    // seconds: every request below is in flight within that time.
+    fx.dsl_script(&format!(
+        "touch '{r}/'$$; ls '{r}' | wc -l >> '{c}'; sleep 2; rm '{r}/'$$; \
+         printf '%s' '{{\"name\":\"p\",\"nodes\":[]}}'",
+        r = running.display(),
+        c = counts.display()
+    ));
+    let app = fx.app();
+    let requests = 2 * CONCURRENT_TOOLS;
+    let handles: Vec<_> = (0..requests)
+        .map(|_| {
+            let app = app.clone();
+            tokio::spawn(async move {
+                send(
+                    app,
+                    "POST",
+                    "/api/plan/star",
+                    Some(json!({"path": "plans/s.star"}).to_string()),
+                    None,
+                )
+                .await
+                .0
+            })
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for h in handles {
+        statuses.push(h.await.unwrap());
+    }
+    let ok = statuses.iter().filter(|s| **s == StatusCode::OK).count();
+    let busy = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::SERVICE_UNAVAILABLE)
+        .count();
+    assert_eq!(
+        (ok, busy),
+        (CONCURRENT_TOOLS, requests - CONCURRENT_TOOLS),
+        "{statuses:?}"
+    );
+    let most = std::fs::read_to_string(&counts)
+        .unwrap()
+        .lines()
+        .map(|l| l.trim().parse::<usize>().unwrap())
+        .max()
+        .unwrap();
+    assert!(most <= CONCURRENT_TOOLS, "{most} ran at once");
 }

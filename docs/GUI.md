@@ -126,10 +126,22 @@ their own rules unchanged.
      then one saying there are more. It follows expansion templates 8
      deep and names a template's path only in the diagnostic's field.
      The CLI and `blut-dsl` are read only up to their limits, and either
-     is killed past them: the CLI at 8 MiB on stdout (502), `blut-dsl` at
-     2 MiB (413, the plan it prints is its canonical text), and both at
-     1 MiB on stderr (502). `blut-dsl` also runs with `RLIMIT_AS` at
-     1 GiB, set by the engine's rlimit containment rung.
+     is killed past them: the CLI at 9 MiB on stdout (502; a refusal
+     quotes the buffer back escaped twice, up to 4 times its length),
+     `blut-dsl` at 2 MiB (413, the plan it prints is its canonical text),
+     and both at 64 MiB on stderr (502). Stderr is only shown, so of it
+     the first and last 32 KiB are kept, with a line saying how much was
+     left out; a long refusal on stderr does not lose the verdict. Both
+     run with `RLIMIT_AS` at 1 GiB, set by the engine's rlimit
+     containment rung, and with `MALLOC_ARENA_MAX=2` and
+     `TOKIO_WORKER_THREADS=2`, because glibc and tokio reserve address
+     space per core (the CLI reserved about 2 GiB on 32 cores, 14 MiB of
+     it resident). An `apply` carries at most 64 edits. At most 4 tools
+     run at once, and at most 4 plans are parsed, checked, edited and
+     rendered in process at once, on the blocking pool; a request that
+     finds no free slot is refused (503) before it does anything. Opening,
+     checking and evaluating need no role, so these bound what any
+     admitted token can make the server do at once.
 6. **Runs and writes are authorized and audited like the exec bridge.** A
    write calls `rbac::enforce(PlanEdit)` and a run calls
    `rbac::enforce(Run)`. Both target tenant `default`, and the allow or deny
