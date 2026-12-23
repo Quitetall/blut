@@ -15,7 +15,8 @@ Status: decided 2026-12-19. Merged from section 4: PT-ADM (#281), PT-CAP
 (#282), PT-PROOF (#280), PT-EST (#284; its history is now also keyed by
 profile), PT-GPU (#283), PT-JOIN (#286, with security fixes #288), PT-GAME
 (#287), PT-PLACE (#289) and PT-PROOF2 (#290), all in 0.4.0-alpha.1; gossip of
-adverts (P9) and key rotation (P11) landed after it, unreleased. The release
+adverts (P9), key rotation (P11) and GPU release modes (P12, PT-REL,
+decided 2026-12-23) landed after it, unreleased. The release
 went out without the recorded proof. The `present`, `away` and `trace13` runs
 recorded on 2026-12-20 failed (docs/DISTRIBUTED_VALIDATION.md); their reruns,
 after the owner decides the `present` profile's policy, and the two-machine
@@ -387,6 +388,51 @@ lower the old key on each of them before the new one could rebind.
     matches both halves of the key they meant; it cannot prove where they
     read it, or that the machine is theirs. Read it on the machine itself.
 
+**P12. The owner chooses how the GPU is taken back.** (decided 2026-12-23)
+- The owner's words: "training script is running prior to you logging in,
+  you log in, play games, do whatever, before you go to bed, you manually or
+  it automatically sets the gpu goes back to training", and "you can either
+  queue pausing the job at the next checkpoint or stopping instantly and
+  just getting computer resource access instantly."
+- There are three release modes, from mildest to strongest:
+  - `next-checkpoint`: BLUT creates the node's drain file. The command
+    finishes its current interval, writes its scheduled checkpoint and exits
+    75. Nothing is lost; the GPU comes back when that checkpoint is written.
+  - `graceful`: P7 as it was. SIGTERM, then `preempt_grace_secs` to
+    checkpoint and exit, then the node is killed.
+  - `now`: SIGKILL to every process of the node at once. The work since the
+    last checkpoint is lost; the GPU comes back at once.
+- The mode comes from, first match first: the owner's request (`blut host
+  presence set ... --release MODE`, or a button in the web or terminal
+  console), the trigger in force (`release` on `[[presence.triggers]]`),
+  the profile in force (`release` on a profile), else `[presence] release`,
+  which defaults to `graceful`. A `release` on a profile or trigger whose
+  profile caps no GPU is refused when the config is read.
+- A node that cannot drain gets `graceful` for `next-checkpoint`, and the
+  reports say why. A node drains only when it declares `drain = true`
+  (CONTRACT.md §13), which needs `preemptible`. A library stage of a
+  compiled-in cookbook takes part the same way: it declares
+  `Stage::preemptible` and `Stage::drains`, forwards the drain and status
+  files from its context to its trainer, and hands the engine a handle that
+  sends its trainer SIGTERM and SIGKILL.
+- A release only gets stronger. A stronger mode asked while a node releases
+  raises it; a milder one changes nothing. A drain still pending after
+  `[presence] drain_max_secs` (default 1800, 60 to 86400) becomes
+  `graceful`.
+- Giving the GPU back (`away`, `clear`, or the trigger ending) while a drain
+  is pending cancels it: BLUT removes the drain file and the job runs on. A
+  SIGTERM or SIGKILL already sent cannot be undone; that job resumes when
+  the GPU is offered again.
+- A command that stops at a checkpoint on request (exit 75) is preempted,
+  not done and not failed, and costs no retry; a library stage says so with
+  `StageError::Preempted`. Exit 75 (or `Preempted`) when nothing asked it to
+  stop is a failure, so a node cannot requeue itself forever. A run that
+  ends there is recorded in the run ledger as `preempted`.
+- The GPU jobs a switch would stop, their state, the mode under way, and
+  what `now` would lose (the seconds since the last checkpoint, from the
+  command's checkpoint status file) are in `blut host presence show --json`,
+  for the console and the desktop app.
+
 ## 4. Work packages
 
 | Package | What | Depends on | Release |
@@ -400,6 +446,7 @@ lower the old key on each of them before the new one could rebind.
 | PT-PLACE | Cluster placement: pick the node with the earliest estimated finish under its current profile, weighted by data locality. The class travels with `ExecutionRequest`. Fair share across the cluster. | PT-JOIN | 0.5 |
 | PT-GPU | GPU release by checkpoint-and-exit (P7): a preemptible declaration, the signal, the requeue and the resume. Running it on a real GPU needs the owner's go. | PT-CAP | 0.5 |
 | PT-PROOF2 | Two-machine evidence: CI spread across the desktop and a second machine, each under its own profile, against the same CI on one machine. | PT-PLACE | 0.5 |
+| PT-REL | GPU release modes (P12): `release` on `[presence]`, profiles and triggers, `drain_max_secs`, the `drain = true` node declaration with `BLUT_DRAIN_FILE` and `BLUT_CHECKPOINT_STATUS` (CONTRACT.md §13), library stages (`Stage::drains`, `StageContext::handoff` and `release`, `StageRelease`, `StageError::Preempted`), exit 75 as preempted, the run ledger outcome `preempted`, escalation and drain cancellation by the presence tick, SIGKILL for `now`, `gpu_jobs` in `blut host presence show --json`, and `blut host presence set --profile --release`. | PT-GPU | 0.5 |
 | PT-ROT | Key rotation detected automatically (P11): `blut p2p keys rotate`, the signed chain presented on connect, retired keys that no statement rewrites, refused keys in `cluster status` and `doctor` (a command offered only for a registered key's hand-over that the node's key signed), `blut p2p peers rotate --fingerprint` by hand, and `p2p::peer_text` for every string a peer supplies. | PT-JOIN | 0.5 |
 
 PT-ADM merges first. After it, PT-CAP and PT-EST can run in parallel. PT-PROOF

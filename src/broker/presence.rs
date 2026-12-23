@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use blut_types::admission::{HoldKind, HoldReason, QueueClass, ResourceNeeds};
 use blut_types::sched::{
     PRESENCE_SOURCE_LIVE, PRESENCE_SOURCE_OVERRIDE, PRESENCE_SOURCE_SEAM, PresenceState,
-    PresenceView,
+    PresenceView, ReleaseMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -243,6 +243,15 @@ pub(crate) struct PresenceOverride {
     pub(crate) reason: Option<String>,
     #[serde(default)]
     pub(crate) source: String,
+    /// The profile in force while the override lasts (`--profile`), instead
+    /// of the state's; `None` keeps the state's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile: Option<String>,
+    /// How the profile takes the GPU back while the override lasts
+    /// (`--release`, docs/PARTICIPATION.md P12); `None` leaves it to the
+    /// profile and `[presence] release`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) release: Option<ReleaseMode>,
 }
 
 impl PresenceOverride {
@@ -262,7 +271,21 @@ impl PresenceOverride {
             by: by.into(),
             reason,
             source: PRESENCE_SOURCE_OVERRIDE.to_string(),
+            profile: None,
+            release: None,
         }
+    }
+
+    /// Select `profile` while the override lasts.
+    pub(crate) fn with_profile(mut self, profile: Option<String>) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Take the GPU back with `release` while the override lasts.
+    pub(crate) fn with_release(mut self, release: Option<ReleaseMode>) -> Self {
+        self.release = release;
+        self
     }
 
     /// Whether the override is in force at `now_ms`: present or away, not
@@ -650,10 +673,13 @@ pub(crate) struct Effective {
     /// The trigger of a fresh record this process believes, unless an
     /// override is in force (PT-GAME).
     pub(crate) trigger: Option<TriggerHit>,
+    /// The override in force, when one is.
+    pub(crate) overridden: Option<PresenceOverride>,
 }
 
 impl Effective {
-    /// The profile in force and its name: the trigger's, else the state's.
+    /// The profile in force and its name: the override's `--profile`, else
+    /// the trigger's, else the state's.
     pub(crate) fn profile<'a>(
         &'a self,
         cfg: &'a PresenceConfig,
@@ -661,22 +687,38 @@ impl Effective {
         &'a str,
         &'a crate::config::broker::presence::PresenceProfile,
     ) {
-        cfg.profile_for(
-            self.state,
-            self.trigger.as_ref().map(|t| t.profile.as_str()),
+        let selected = match &self.overridden {
+            Some(ov) => ov.profile.as_deref(),
+            None => self.trigger.as_ref().map(|t| t.profile.as_str()),
+        };
+        cfg.profile_for(self.state, selected)
+    }
+
+    /// The release mode in force and where it came from (P12).
+    pub(crate) fn release(
+        &self,
+        cfg: &PresenceConfig,
+    ) -> (ReleaseMode, crate::config::broker::presence::ReleaseSource) {
+        let (_, profile) = self.profile(cfg);
+        cfg.release_mode(
+            self.overridden.as_ref().and_then(|ov| ov.release),
+            self.trigger
+                .as_ref()
+                .map(|t| (t.trigger.as_str(), t.profile.as_str())),
+            profile,
         )
     }
 }
 
-/// The state and the trigger profile in force after a tick that wrote
-/// `record`: a valid override wins and ends any trigger's say, else the
-/// record's state and trigger.
+/// The state and the profile a selection names after a tick that wrote
+/// `record`: a valid override wins and ends any trigger's say (its
+/// `--profile`, else its state's), else the record's state and trigger.
 pub(crate) fn in_force<'a>(
     record: &'a PresenceRecord,
-    ov: Option<&PresenceOverride>,
+    ov: Option<&'a PresenceOverride>,
 ) -> (PresenceState, Option<&'a str>) {
     match ov {
-        Some(ov) => (ov.state, None),
+        Some(ov) => (ov.state, ov.profile.as_deref()),
         None => (
             record.state,
             record.trigger.as_ref().map(|t| t.profile.as_str()),
@@ -700,6 +742,7 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
             gpu_reading: None,
             why: "no presence.json yet".into(),
             trigger: None,
+            overridden: None,
         },
         Some(r) if !r.trusted(&seams) => Effective {
             state: PresenceState::Unknown,
@@ -710,6 +753,7 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
             gpu_reading: None,
             why: "presence.json was written under test seams this process does not have".into(),
             trigger: None,
+            overridden: None,
         },
         Some(r) if !r.fresh(cfg, now_ms) => Effective {
             state: PresenceState::Unknown,
@@ -723,6 +767,7 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
                 now_ms.saturating_sub(r.tick_unix_ms) / 1000
             ),
             trigger: None,
+            overridden: None,
         },
         Some(r) => Effective {
             state: r.state,
@@ -733,6 +778,7 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
             gpu_reading: r.gpu_reading,
             why: r.why.clone(),
             trigger: r.trigger.clone(),
+            overridden: None,
         },
     };
     if let Some(ov) = load_override(dir, now_ms) {
@@ -745,6 +791,7 @@ pub(crate) fn effective(dir: &Path, cfg: &PresenceConfig, now_ms: u64) -> Effect
             Some(reason) => format!("override by {}: {reason}", ov.by),
             None => format!("override by {}", ov.by),
         };
+        out.overridden = Some(ov);
     }
     out
 }
@@ -1367,6 +1414,69 @@ mod tests {
         }
         assert!(clear_override(dir.path()).unwrap());
         assert!(!clear_override(dir.path()).unwrap());
+        drop(env);
+    }
+
+    #[test]
+    fn an_override_names_its_profile_and_release_and_ends_the_triggers_say() {
+        use crate::config::broker::presence::ReleaseSource;
+        let env = Env::without_seams();
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg("release = \"next-checkpoint\"\n\
+             [profiles.present]\nclasses = [\"batch\"]\ngpu = false\n\
+             [profiles.game]\nclasses = [\"batch\"]\ngpu = false\nrelease = \"now\"\n\
+             [[triggers]]\nsource = \"gamemode\"\nprofile = \"game\"\nrelease = \"graceful\"\n");
+        // A trigger in force: its release wins over its profile's.
+        let mut rec = record(Present, NOW);
+        rec.trigger = Some(TriggerHit {
+            trigger: "gamemode".into(),
+            profile: "game".into(),
+            since_unix_ms: NOW,
+            seen_unix_ms: NOW,
+            why: "a game".into(),
+        });
+        store_record(dir.path(), &rec).unwrap();
+        let eff = effective(dir.path(), &c, NOW);
+        assert_eq!(eff.profile(&c).0, "game");
+        assert_eq!(
+            eff.release(&c),
+            (ReleaseMode::Graceful, ReleaseSource::Trigger)
+        );
+        assert_eq!(in_force(&rec, None), (Present, Some("game")));
+        // An override without a profile ends the trigger's say: the state's
+        // profile, and `[presence] release`.
+        let ov = PresenceOverride::new(Present, NOW, 60_000, "me@host", None);
+        store_override(dir.path(), &ov).unwrap();
+        let eff = effective(dir.path(), &c, NOW);
+        assert_eq!(eff.profile(&c).0, "present");
+        assert_eq!(
+            eff.release(&c),
+            (ReleaseMode::NextCheckpoint, ReleaseSource::Default)
+        );
+        assert_eq!(in_force(&rec, Some(&ov)), (Present, None));
+        // `--profile game`: the profile's release.
+        let ov = ov.with_profile(Some("game".into()));
+        store_override(dir.path(), &ov).unwrap();
+        let eff = effective(dir.path(), &c, NOW);
+        assert_eq!(eff.profile(&c).0, "game");
+        assert_eq!(eff.release(&c), (ReleaseMode::Now, ReleaseSource::Profile));
+        assert_eq!(in_force(&rec, Some(&ov)), (Present, Some("game")));
+        // `--release graceful`: the request wins.
+        let ov = ov.with_release(Some(ReleaseMode::Graceful));
+        store_override(dir.path(), &ov).unwrap();
+        let eff = effective(dir.path(), &c, NOW);
+        assert_eq!(
+            eff.release(&c),
+            (ReleaseMode::Graceful, ReleaseSource::Request)
+        );
+        // The file keeps both, and an old file without them still reads.
+        let text = std::fs::read_to_string(dir.path().join(OVERRIDE_FILE)).unwrap();
+        assert!(
+            text.contains("\"profile\": \"game\"") && text.contains("\"release\": \"graceful\""),
+            "{text}"
+        );
+        let old = PresenceOverride::new(Away, NOW, 60_000, "me@host", None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("profile"));
         drop(env);
     }
 

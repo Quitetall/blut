@@ -53,7 +53,7 @@ pub mod windows;
 
 use std::path::{Path, PathBuf};
 
-pub use contained::ContainedChild;
+pub use contained::{ContainedChild, Signaller};
 
 use crate::error::Result;
 

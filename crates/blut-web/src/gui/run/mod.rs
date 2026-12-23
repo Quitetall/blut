@@ -32,12 +32,15 @@
 //!    `<launch>.log` (0600). Its environment is the launcher's: no search
 //!    or loader list leads into the workspace or to a relative entry, each
 //!    entry is the canonical path checked at start-up, no variable that
-//!    names a program, script or directory of code leads into the
-//!    workspace, a relative path in a variable is absolute, and a command
-//!    line is not passed ([`crate::program::Kind`]), so no program,
-//!    library, module or script it looks up is found in the workspace by
-//!    way of the environment. The snapshot it is handed is absolute (the
-//!    state dir is canonical):
+//!    names a program, script or directory of code, nor the home or an XDG
+//!    base directory, leads into the workspace, nor does a place programs
+//!    find code in by default that docs/GUI.md §2 item 8 lists, none of
+//!    those but the home directory contains it, a relative path in a
+//!    variable is absolute, and a command line is not passed
+//!    ([`crate::program::Kind`]), so no program, library, module or script
+//!    it looks up is found in the workspace by way of a variable the
+//!    launcher names. A variable it does not name is passed as it is. The
+//!    snapshot it is handed is absolute (the state dir is canonical):
 //!    - a **dry run** is `plan run SNAPSHOT --dry-run --tenant default`,
 //!      waited for (at most [`DRY_RUN_LIMIT`]) and answered 200 with its
 //!      [`RunStatus`];

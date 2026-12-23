@@ -69,6 +69,73 @@ impl FromStr for PresenceState {
     }
 }
 
+/// How a GPU node gives its GPU back when a participation profile takes it
+/// (docs/PARTICIPATION.md P12). Ordered from mildest to strongest: a
+/// release that is under way only ever moves up this order.
+#[non_exhaustive]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReleaseMode {
+    /// The command finishes its current interval, writes its next scheduled
+    /// checkpoint and exits 75. Nothing is lost.
+    NextCheckpoint,
+    /// SIGTERM: the command checkpoints at its next safe point and exits;
+    /// it is killed after the grace (the default).
+    #[default]
+    Graceful,
+    /// SIGKILL to the whole node at once. Work since its last checkpoint is
+    /// lost.
+    Now,
+}
+
+impl ReleaseMode {
+    /// Every mode, mildest first.
+    pub const ALL: [ReleaseMode; 3] = [
+        ReleaseMode::NextCheckpoint,
+        ReleaseMode::Graceful,
+        ReleaseMode::Now,
+    ];
+
+    /// The name as written in configuration and on the command line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReleaseMode::NextCheckpoint => "next-checkpoint",
+            ReleaseMode::Graceful => "graceful",
+            ReleaseMode::Now => "now",
+        }
+    }
+}
+
+impl fmt::Display for ReleaseMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ReleaseMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        ReleaseMode::ALL
+            .into_iter()
+            .find(|mode| mode.as_str() == s.trim())
+            .ok_or_else(|| format!("unknown release mode `{s}` (next-checkpoint, graceful or now)"))
+    }
+}
+
 /// `source` of a [`PresenceView`] read from the live probes.
 pub const PRESENCE_SOURCE_LIVE: &str = "live";
 /// `source` of a [`PresenceView`] set by `blut host presence set`.
@@ -193,6 +260,11 @@ pub struct TicketMeta {
     /// later (docs/PARTICIPATION.md P7; a command node's `preemptible`).
     #[serde(skip_serializing_if = "is_false")]
     pub preemptible: bool,
+    /// The preemptible node also stops at its next scheduled checkpoint
+    /// when asked through its drain file (a command node's `drain = true`,
+    /// CONTRACT.md §13), so it can give its GPU back without losing work.
+    #[serde(skip_serializing_if = "is_false")]
+    pub drain: bool,
     /// Job ids this one starts after (`--after`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
@@ -233,6 +305,13 @@ impl TicketMeta {
     /// Mark the work preemptible (checkpoint-and-exit GPU release) or not.
     pub fn with_preemptible(mut self, preemptible: bool) -> Self {
         self.preemptible = preemptible;
+        self
+    }
+
+    /// Mark the work able to stop at its next checkpoint when asked
+    /// (`drain = true`) or not.
+    pub fn with_drain(mut self, drain: bool) -> Self {
+        self.drain = drain;
         self
     }
 
@@ -627,6 +706,31 @@ pub const SCHED_EVENT_KINDS: [&str; 10] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_modes_order_mildest_first_and_round_trip() {
+        use ReleaseMode::{Graceful, NextCheckpoint, Now};
+        assert!(NextCheckpoint < Graceful && Graceful < Now);
+        assert_eq!(ReleaseMode::default(), Graceful);
+        for mode in ReleaseMode::ALL {
+            assert_eq!(mode.as_str().parse::<ReleaseMode>(), Ok(mode));
+            assert_eq!(
+                serde_json::to_value(mode).unwrap(),
+                serde_json::json!(mode.as_str())
+            );
+        }
+        assert_eq!(NextCheckpoint.as_str(), "next-checkpoint");
+        assert!("later".parse::<ReleaseMode>().is_err());
+        // A ticket without drain says nothing about it.
+        assert_eq!(
+            serde_json::to_string(&TicketMeta::new().with_drain(false)).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            serde_json::to_value(TicketMeta::new().with_drain(true)).unwrap()["drain"],
+            true
+        );
+    }
 
     #[test]
     fn empty_ticket_meta_is_empty_json() {

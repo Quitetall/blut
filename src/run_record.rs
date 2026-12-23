@@ -373,6 +373,7 @@ fn outcome_of_stage_error(error: &StageError) -> Outcome {
         StageError::OutOfMemory { .. } => Outcome::Oom,
         StageError::Diverged { .. } => Outcome::Diverged,
         StageError::Cancelled => Outcome::Killed,
+        StageError::Preempted { .. } => Outcome::Preempted,
         other => match crate::framework::extract_failure_summary(other) {
             Some(summary) if is_oom_code(&summary.code) => Outcome::Oom,
             _ => Outcome::Failed,
@@ -701,6 +702,10 @@ mod tests {
         assert_eq!(failed(&diverged), Outcome::Diverged);
         assert_eq!(failed(&coded), Outcome::Oom, "an OOM FailureSummary");
         assert_eq!(failed(&other), Outcome::Failed);
+        let handed_off = stage(StageError::Preempted {
+            detail: "exited 75".into(),
+        });
+        assert_eq!(failed(&handed_off), Outcome::Preempted);
         assert_eq!(failed(&PlanError::Cancelled), Outcome::Killed);
         let state = |s: JobState| outcome_of(s, &OutcomeSrc::State);
         assert_eq!(state(JobState::Done), Outcome::Completed);

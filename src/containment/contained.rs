@@ -171,6 +171,75 @@ impl std::fmt::Debug for ContainedChild {
     }
 }
 
+/// Sends the contained tree a signal without borrowing its
+/// [`ContainedChild`], so a caller can signal it while it waits for the
+/// child (PT-REL: SIGTERM for `graceful`, SIGKILL for `now`). Under systemd
+/// every process of the unit gets it (`systemctl --user kill`); elsewhere,
+/// or when that call fails, the child's process group when the child leads
+/// one, else the child. Best-effort.
+#[derive(Debug, Clone)]
+pub struct Signaller {
+    unit: String,
+    systemd: bool,
+    pid: Option<u32>,
+}
+
+impl Signaller {
+    /// SIGTERM: stop on your own.
+    pub async fn terminate(&self) {
+        #[cfg(unix)]
+        self.send(nix::sys::signal::Signal::SIGTERM).await;
+    }
+
+    /// SIGKILL to every process of the tree at once.
+    pub async fn kill(&self) {
+        #[cfg(unix)]
+        self.send(nix::sys::signal::Signal::SIGKILL).await;
+    }
+
+    #[cfg(unix)]
+    async fn send(&self, signal: nix::sys::signal::Signal) {
+        // The systemd backend exists on Linux only.
+        #[cfg(target_os = "linux")]
+        if self.systemd {
+            let mut kill = tokio::process::Command::from(crate::jobs::systemctl_command());
+            kill.args(["--user", "kill"])
+                .arg(format!("--signal={}", signal.as_str()))
+                .arg(format!("{}.service", self.unit))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            match tokio::time::timeout(TEARDOWN_TIMEOUT, kill.status()).await {
+                Ok(Ok(status)) if status.success() => return,
+                Ok(Ok(status)) => tracing::warn!(
+                    "containment: {signal} to {} through systemctl: {status}",
+                    self.unit
+                ),
+                Ok(Err(e)) => tracing::warn!("containment: {signal} to {}: {e}", self.unit),
+                Err(_) => tracing::warn!(
+                    "containment: {signal} to {} did not finish in {TEARDOWN_TIMEOUT:?}",
+                    self.unit
+                ),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = self.systemd;
+        if let Some(pid) = self.pid {
+            use nix::sys::signal::{kill, killpg};
+            use nix::unistd::{Pid, getpgid};
+            let pid = Pid::from_raw(pid as i32);
+            let sent = match getpgid(Some(pid)) {
+                Ok(group) if group == pid => killpg(group, signal),
+                _ => kill(pid, signal),
+            };
+            if let Err(e) = sent {
+                tracing::debug!("containment: {signal} to {}: {e}", self.unit);
+            }
+        }
+    }
+}
+
 impl ContainedChild {
     /// Spawn `run` (from `backend`'s [`Containment::wrap_command`]) and finish
     /// its containment before the child runs.
@@ -445,41 +514,16 @@ impl ContainedChild {
     /// child's process group when the child leads one, else the child.
     /// Best-effort: the caller kills the tree after its grace either way.
     pub async fn terminate(&self) {
-        // The systemd backend exists on Linux only.
-        #[cfg(target_os = "linux")]
-        if self.backend.kind() == "systemd" {
-            let mut kill = tokio::process::Command::from(crate::jobs::systemctl_command());
-            kill.args(["--user", "kill", "--signal=SIGTERM"])
-                .arg(format!("{}.service", self.unit))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true);
-            match tokio::time::timeout(TEARDOWN_TIMEOUT, kill.status()).await {
-                Ok(Ok(status)) if status.success() => return,
-                Ok(Ok(status)) => tracing::warn!(
-                    "containment: SIGTERM to {} through systemctl: {status}",
-                    self.unit
-                ),
-                Ok(Err(e)) => tracing::warn!("containment: SIGTERM to {}: {e}", self.unit),
-                Err(_) => tracing::warn!(
-                    "containment: SIGTERM to {} did not finish in {TEARDOWN_TIMEOUT:?}",
-                    self.unit
-                ),
-            }
-        }
-        #[cfg(unix)]
-        if let Some(pid) = self.child.id() {
-            use nix::sys::signal::{Signal, kill, killpg};
-            use nix::unistd::{Pid, getpgid};
-            let pid = Pid::from_raw(pid as i32);
-            let sent = match getpgid(Some(pid)) {
-                Ok(group) if group == pid => killpg(group, Signal::SIGTERM),
-                _ => kill(pid, Signal::SIGTERM),
-            };
-            if let Err(e) = sent {
-                tracing::debug!("containment: SIGTERM to {}: {e}", self.unit);
-            }
+        self.signaller().terminate().await;
+    }
+
+    /// What sends the contained tree a signal while something else waits on
+    /// the child ([`Signaller`]).
+    pub fn signaller(&self) -> Signaller {
+        Signaller {
+            unit: self.unit.clone(),
+            systemd: self.backend.kind() == "systemd",
+            pid: self.child.id(),
         }
     }
 

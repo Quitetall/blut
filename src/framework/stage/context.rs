@@ -280,6 +280,17 @@ pub struct StageContext {
     /// `None` for stages that do not opt in, remote attempts, and fused or
     /// pipelined execution.
     pub checkpoint: Option<crate::framework::stage_checkpoint::CheckpointSlot>,
+    /// The drain file and the checkpoint status file of CONTRACT.md §13, set
+    /// by the executor for a stage that declares
+    /// [`Stage::preemptible`](crate::framework::Stage::preemptible) and
+    /// [`Stage::drains`](crate::framework::Stage::drains) and has a
+    /// [`Self::checkpoint`] slot. The stage forwards them to its trainer with
+    /// [`StageHandoff::apply_to`](crate::framework::StageHandoff::apply_to).
+    pub handoff: Option<crate::framework::stage_release::StageHandoff>,
+    /// Where a preemptible stage puts the handle that signals its trainer
+    /// ([`StageRelease`](crate::framework::StageRelease)): the executor sends
+    /// SIGTERM through it for a `graceful` GPU release and SIGKILL for `now`.
+    pub release: crate::framework::stage_release::ReleaseSlot,
     /// The node's declared host needs (general runner, #138), from the plan
     /// node's `needs` or `--default-needs`. `None` when nothing declared them.
     /// Execution policy only: never part of the cache key.
@@ -345,6 +356,8 @@ impl StageContext {
             attempt: 1,
             resume_from: None,
             checkpoint: None,
+            handoff: None,
+            release: Default::default(),
             needs: None,
             class: blut_types::admission::QueueClass::Interactive,
             track: crate::framework::track::MetricSink::for_test(),
@@ -388,6 +401,8 @@ impl StageContext {
             attempt: 1,
             resume_from: None,
             checkpoint: None,
+            handoff: None,
+            release: Default::default(),
             needs: None,
             class: blut_types::admission::QueueClass::Interactive,
             track: crate::framework::track::MetricSink::default(),

@@ -94,13 +94,18 @@ impl JobId {
     }
 }
 
-/// Whether `s` can be a job id: what the exec bridge accepts.
+/// Whether `s` can be a job id: the engine's own (`YYYYMMDD-HHMMSS-N…`) or
+/// one a launch preset, which names one directory (no separator, not `.` or
+/// `..`). Read here as ASCII letters, digits and `-_.:@+=`, at most 128,
+/// not starting with `-`; anything else, markup included, refuses the view.
 pub fn is_job_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && !s.starts_with('-')
+        && s != "."
+        && s != ".."
         && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:@+=".contains(c))
 }
 
 impl<'de> Deserialize<'de> for JobId {
@@ -912,6 +917,17 @@ mod tests {
         assert_eq!(job["release_fallback"], "the command cannot drain");
         assert_eq!(job["release_deadline_unix_ms"], 35);
         assert!(back.get("participation").is_none() && back.get("frozen").is_none());
+        // A preset job id with a dot and a colon reads; separators do not.
+        for (id, ok) in [
+            ("run.v2:a@b+1", true),
+            ("..", false),
+            ("a/b", false),
+            ("a\\b", false),
+            ("<b>", false),
+            ("a b", false),
+        ] {
+            assert_eq!(is_job_id(id), ok, "{id}");
+        }
         // The 0.4 form: the mode alone.
         let old = serde_json::json!({
             "schema": "blut.presence-show/v1", "configured": true, "release": "now"

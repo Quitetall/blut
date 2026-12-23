@@ -32,6 +32,7 @@ mod cache_key;
 mod control_kill;
 mod custody;
 mod divergence;
+mod gpu_release;
 mod gpu_sampler_leak;
 mod lifecycle;
 mod parallel_exec;
@@ -69,6 +70,7 @@ fn speculative_admission_request() -> AdmissionRequest {
         host_needs: blut_types::admission::ResourceNeeds::default(),
         host_label: None,
         preemptible: false,
+        drain: false,
     }
 }
 
@@ -186,6 +188,7 @@ fn speculative_admission_preserves_ordinary_heterogeneous_vram_device() {
         host_needs: blut_types::admission::ResourceNeeds::default(),
         host_label: None,
         preemptible: false,
+        drain: false,
     };
     let ordinary = AdmissionRequest {
         resources: Vec::new(),
@@ -198,6 +201,7 @@ fn speculative_admission_preserves_ordinary_heterogeneous_vram_device() {
         host_needs: blut_types::admission::ResourceNeeds::default(),
         host_label: None,
         preemptible: false,
+        drain: false,
     };
     let ordinary_demands = HashMap::from([(7, ordinary.clone())]);
 

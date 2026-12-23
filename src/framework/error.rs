@@ -89,6 +89,16 @@ pub enum StageError {
     #[error("resume checkpoint busy: {detail}")]
     CheckpointBusy { detail: String },
 
+    /// The stage gave its GPU back when a presence profile took it
+    /// (docs/PARTICIPATION.md P7, P12; CONTRACT.md §13): its trainer stopped
+    /// at a checkpoint on request and exited 75. Not done, not failed and not
+    /// cancelled: the executor requeues the node without spending a retry,
+    /// and it resumes from its checkpoint slot when the GPU is offered again.
+    /// Only a request makes it so. A `Preempted` that nothing asked for is
+    /// taken as a failure, so a stage cannot requeue itself forever.
+    #[error("preempted: {detail}")]
+    Preempted { detail: String },
+
     /// Erased dispatch: input artifact arrived with the wrong
     /// `KIND` tag for what this stage expects. Should be unreachable
     /// when stages are wired through the typed `Plan` builder; can

@@ -221,6 +221,13 @@ Older binaries share these files, so every change is additive:
 - `RunEnded.metrics` omits non-finite values. JSON has no number for them, and a
   reader that meets anything but a number there counts the line as malformed.
 
+One exception, 2026-12-23 (GPU release modes, docs/PARTICIPATION.md P12): the
+`outcome` value `preempted`, a run that gave its GPU back at a checkpoint and will
+resume. Without it a trainer that writes its own record (blut_core's `OUTCOMES`) has no
+way to end a handed-off run. A binary at or before 0.4.0-alpha.1 counts such a line as
+malformed, so it refuses `mark-canonical` and `gc` while the line is in the file:
+upgrade every binary that shares the ledger before a trainer writes it.
+
 ### D6. Two levels of verdict
 
 | Level | Test | Question it answers |
@@ -977,7 +984,7 @@ A launch is a run when its run facts carry an intent (`recipe run` and `plan run
 | `identity.git_sha`, `code_identity`, `started_unix` | the job's launch provenance |
 | `datasets` | the `dataset://` handles the recipe's args resolved (its `RecipeMarker`) |
 | `host`, `arm`, `trial`, `track` | this host's name; the run facts |
-| `outcome` | done is `completed`, cancelled `killed`; a failure is `oom` (`StageError::OutOfMemory`, or a failure code with `OOM` as a word, such as `E_OOM`), `diverged` (`StageError::Diverged`) or `failed` |
+| `outcome` | done is `completed`, cancelled `killed`; a failure is `oom` (`StageError::OutOfMemory`, or a failure code with `OOM` as a word, such as `E_OOM`), `diverged` (`StageError::Diverged`), `preempted` (`StageError::Preempted`: it gave its GPU back at a checkpoint, D5) or `failed` |
 | `tier` | `run_ledger::classify(intent, duration, None)`: no recipe declares a bar yet |
 | `metrics` | `framework::track::summary_values` (empty until EX-track-store), else the final value of each metric the nodes reported (`step = -1`, the largest across nodes; for an HPO search, the best trial's nodes). Non-finite values are left out |
 

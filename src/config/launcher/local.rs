@@ -152,7 +152,8 @@ impl LocalSystemd {
     ///
     /// The stage sees the caller's environment plus `env` under every
     /// backend; for `systemd`, whose services otherwise start from the user
-    /// manager's minimal environment, it is forwarded variable by variable.
+    /// manager's environment, it is forwarded variable by variable, and each
+    /// variable of the manager's that the caller does not have is unset.
     /// That needs systemd 250 or later, which imports a value by name and so
     /// keeps values off the world-readable `systemd-run` command line; with an
     /// older systemd the stage runs under the next backend instead (an
@@ -316,12 +317,15 @@ impl LocalSystemd {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EnvMode {
     /// The caller's environment plus the request's `env` (today's behaviour).
+    /// Under the `systemd` backend the unit gets no variable of the user
+    /// manager's environment that the caller does not have.
     #[default]
     Inherit,
     /// Only the request's `env`, not the caller's environment. Under the
-    /// `systemd` backend this is not an empty environment: the unit still
-    /// starts from the user manager's environment, and `PATH` and `HOME` are
-    /// still forwarded.
+    /// `systemd` backend `PATH` and `HOME` are forwarded too, and every
+    /// other variable of the user manager's environment is unset, except
+    /// those systemd sets to describe the unit (`INVOCATION_ID`,
+    /// `JOURNAL_STREAM`, …).
     Clean,
 }
 

@@ -123,7 +123,10 @@ impl NodeEnv {
             .with_needs(request.host_needs.clone())
             .with_class(self.class)
             .with_meta(if request.preemptible {
-                self.ticket_meta.clone().with_preemptible(true)
+                self.ticket_meta
+                    .clone()
+                    .with_preemptible(true)
+                    .with_drain(request.drain)
             } else {
                 self.ticket_meta.clone()
             })
