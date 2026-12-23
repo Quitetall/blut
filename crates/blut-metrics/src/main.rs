@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use blut_metrics::custody::Sweeper;
-use blut_metrics::{MetricStore, Stages};
+use blut_metrics::{MetricStore, Stages, data_dir_from};
 use clap::Parser;
 
 // ADR 0097.
@@ -33,8 +33,9 @@ struct Args {
     #[arg(long, default_value_t = 1000)]
     interval_ms: u64,
     /// The engine's data directory, which holds the sweep's
-    /// `custody-validated.json`. Defaults to `$BLUT_TRAIN_DATA_DIR`, then
-    /// `$LAMU_TRAIN_DATA_DIR`.
+    /// `custody-validated.json`. Defaults to `$BLUT_TRAIN_DATA_DIR` (or
+    /// `$LAMU_TRAIN_DATA_DIR`), else `<data_local_dir>/blut/train-data`, as
+    /// the engine resolves it.
     #[arg(long)]
     data_dir: Option<std::path::PathBuf>,
     /// A stage name the `stage` label may carry. Repeatable; any other stage
@@ -58,9 +59,8 @@ async fn main() -> Result<()> {
     let data_dir = args
         .data_dir
         .clone()
-        .or_else(|| std::env::var_os("BLUT_TRAIN_DATA_DIR").map(Into::into))
-        .or_else(|| std::env::var_os("LAMU_TRAIN_DATA_DIR").map(Into::into))
-        .context("name the engine's data directory with --data-dir")?;
+        .or_else(|| data_dir_from(&|name| std::env::var_os(name), dirs::data_local_dir()))
+        .context("no data directory: name it with --data-dir or $BLUT_TRAIN_DATA_DIR")?;
     let stages = Stages::new(args.stages.clone());
     let store = Arc::new(Mutex::new(MetricStore::new()));
 

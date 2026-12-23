@@ -1699,6 +1699,10 @@ fn launch_class_follows_tenant_markers_and_reads() {
 /// read a clinical record, or whose launch was recorded Restricted, breached
 /// as Internal. A job with no v2 record is the predicate's to withhold
 /// (`allows(Job)`), and the notify sidecar's `of_record` holds it too.
+///
+/// The judgement is `admitted`; every judged breach is written Restricted,
+/// so a notifier from before `admitted`, which acts on `data_class` alone,
+/// never sends one off the box.
 #[test]
 fn an_sla_breach_is_judged_by_the_boundary_and_the_recorded_custody() {
     use blut_types::trust::DataClass;
@@ -1754,25 +1758,32 @@ fn an_sla_breach_is_judged_by_the_boundary_and_the_recorded_custody() {
                 limit_secs: 1,
                 summary: format!("max_runtime breach on job {job}"),
                 detected_unix: 10,
+                admitted: true,
             })
             .collect();
         crate::sla::judge_breaches(&w.db, stores, &mut breaches);
+        assert!(
+            breaches
+                .iter()
+                .all(|b| b.data_class == DataClass::Restricted),
+            "what an older notifier acts on"
+        );
         breaches
             .into_iter()
-            .map(|b| (b.job_id, b.data_class))
+            .map(|b| (b.job_id, b.admitted))
             .collect::<Vec<_>>()
     };
     assert_eq!(
         class(Some(&w.stores)),
         [
-            (open.to_string(), DataClass::Internal),
-            (tainted.to_string(), DataClass::Restricted),
-            (recorded.to_string(), DataClass::Restricted),
-            (clinical.to_string(), DataClass::Restricted),
+            (open.to_string(), true),
+            (tainted.to_string(), false),
+            (recorded.to_string(), false),
+            (clinical.to_string(), false),
         ]
     );
     // No stores to judge by: every breach stays on the box.
-    assert!(class(None).iter().all(|(_, c)| *c == DataClass::Restricted));
+    assert!(class(None).iter().all(|(_, admitted)| !admitted));
 }
 
 /// A job launched before the marker cutover records no custody, and the

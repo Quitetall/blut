@@ -47,6 +47,7 @@ fn sla_breach_writes_a_row_and_notifies_once_redacted() {
         limit_secs: 3600,
         summary: "max_runtime breach on job job-eeg-77: 4200s vs limit 3600s".into(),
         detected_unix: 1_700_000_000,
+        admitted: false,
     };
     // Write the sla.jsonl row (proving the shared keystone format round-trips
     // from producer to consumer).
@@ -108,6 +109,7 @@ fn notifier_daemon_tails_sla_rule_once_into_exec_sink() {
         limit_secs: 10,
         summary: "max_runtime breach on job job-1: 20s vs limit 10s".into(),
         detected_unix: 100,
+        admitted: false,
     };
     std::fs::write(&sla_path, format!("{}\n", breach.to_line())).unwrap();
     // The sink appends its stdin to `output`. The path is its own argument in
@@ -130,6 +132,7 @@ name = "local"
 kind = "exec"
 program = "{program}"
 args = [{program_args}, '{}']
+boundary = "local"
 
 [[rule]]
 name = "sla-cap"
