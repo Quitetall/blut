@@ -22,6 +22,14 @@
 //! Each function takes the [`Sources`] and [`ViewOptions`]. An experiment the
 //! options hide (another tenant, or a restricted one in an export) reads as
 //! absent: `Ok(None)`.
+//!
+//! Each view has an export form (`*_export`), which takes the export
+//! boundary ([`ExportBoundary`], docs/EXPORT_BOUNDARY.md) and leaves out of
+//! the experiment, before anything is drawn from it, a trial any of whose
+//! jobs the boundary withholds (with its refusals and scorecards) and a
+//! verdict whose champion it withholds or that is computed from a scorecard
+//! left out. So no row, state, count or sum of an export counts them. A
+//! scorecard diff shows no scorecard of a checkpoint the boundary withholds.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -45,6 +53,7 @@ use rusqlite::OptionalExtension as _;
 
 use crate::error::{Result, TrainError};
 use crate::exp::ledger::{ExpLedger, ExpLedgerRead};
+use crate::export::{ExportBoundary, Subject};
 use crate::framework::lineage::fold_metrics_at;
 use crate::lineage_db::LineageDb;
 use crate::queue::SnapshotOptions;
@@ -162,6 +171,24 @@ impl ViewOptions {
 
 /// Every experiment the options let the caller see, by tenant and name.
 pub fn list(src: &Sources, opts: &ViewOptions) -> Result<ExpList> {
+    list_in(src, opts, None)
+}
+
+/// [`list`] for an export: [`ViewOptions::export`] whatever `opts` says, each
+/// experiment drawn only from what `boundary` lets it show (module docs).
+pub fn list_export(
+    src: &Sources,
+    opts: &ViewOptions,
+    boundary: &ExportBoundary<'_>,
+) -> Result<ExpList> {
+    list_in(src, &exported(opts), Some(boundary))
+}
+
+fn list_in(
+    src: &Sources,
+    opts: &ViewOptions,
+    judge: Option<&ExportBoundary<'_>>,
+) -> Result<ExpList> {
     let read = read_ledger(src)?;
     let mut shown = Vec::new();
     let mut withheld = 0u32;
@@ -172,7 +199,7 @@ pub fn list(src: &Sources, opts: &ViewOptions) -> Result<ExpList> {
             Seen::Other => {}
         }
     }
-    let ledger = fold_experiments(&read, &shown);
+    let ledger = fold_judged(&read, &shown, judge)?;
     let registry = Registry::open(&src.registry_db)?;
     let experiments = ledger
         .folds
@@ -188,11 +215,32 @@ pub fn list(src: &Sources, opts: &ViewOptions) -> Result<ExpList> {
 /// The board of experiment `exp`: its champion, policy, budget, arms and
 /// trials. `None` when there is no such experiment the options show.
 pub fn board(src: &Sources, exp: &str, opts: &ViewOptions) -> Result<Option<ExpBoard>> {
+    board_in(src, exp, opts, None)
+}
+
+/// [`board`] for an export, drawn only from what `boundary` lets it show
+/// (module docs): a trial it withholds has no row, and no arm's state, the
+/// budget or the count of live trials counts it.
+pub fn board_export(
+    src: &Sources,
+    exp: &str,
+    opts: &ViewOptions,
+    boundary: &ExportBoundary<'_>,
+) -> Result<Option<ExpBoard>> {
+    board_in(src, exp, &exported(opts), Some(boundary))
+}
+
+fn board_in(
+    src: &Sources,
+    exp: &str,
+    opts: &ViewOptions,
+    judge: Option<&ExportBoundary<'_>>,
+) -> Result<Option<ExpBoard>> {
     let read = read_ledger(src)?;
     let Some(declared) = find(&read, exp, opts)? else {
         return Ok(None);
     };
-    let ledger = fold_experiments(&read, &[declared]);
+    let ledger = fold_judged(&read, &[declared], judge)?;
     let f = &ledger.folds[0];
     let now_ms = opts.at_unix_ms.unwrap_or_else(now_unix_ms);
     let (queue, queue_error) = if !opts.without_queue && f.has_unended_job() {
@@ -253,11 +301,35 @@ pub fn curves(
     metric: Option<&str>,
     opts: &ViewOptions,
 ) -> Result<Option<CurveSet>> {
+    curves_in(src, exp, arm, metric, opts, None)
+}
+
+/// [`curves`] for an export: only the trials `boundary` lets it show
+/// (module docs).
+pub fn curves_export(
+    src: &Sources,
+    exp: &str,
+    arm: &str,
+    metric: Option<&str>,
+    opts: &ViewOptions,
+    boundary: &ExportBoundary<'_>,
+) -> Result<Option<CurveSet>> {
+    curves_in(src, exp, arm, metric, &exported(opts), Some(boundary))
+}
+
+fn curves_in(
+    src: &Sources,
+    exp: &str,
+    arm: &str,
+    metric: Option<&str>,
+    opts: &ViewOptions,
+    judge: Option<&ExportBoundary<'_>>,
+) -> Result<Option<CurveSet>> {
     let read = read_ledger(src)?;
     let Some(declared) = find(&read, exp, opts)? else {
         return Ok(None);
     };
-    let ledger = fold_experiments(&read, &[declared]);
+    let ledger = fold_judged(&read, &[declared], judge)?;
     let f = &ledger.folds[0];
     let Some(challenger) = f.live_arm(arm) else {
         return Ok(None);
@@ -340,15 +412,42 @@ pub fn scorecard_diff(
     arm: &str,
     opts: &ViewOptions,
 ) -> Result<Option<ScorecardDiff>> {
+    scorecard_diff_in(src, exp, arm, opts, None)
+}
+
+/// [`scorecard_diff`] for an export (module docs): a side whose checkpoint
+/// `boundary` withholds has no scorecard, no value and no row of its own,
+/// and the two are not comparable. A withheld champion is still named (the
+/// export's redaction shows it withheld, as the board does); a withheld
+/// challenger, or a trial `boundary` withholds, is no challenger.
+pub fn scorecard_diff_export(
+    src: &Sources,
+    exp: &str,
+    arm: &str,
+    opts: &ViewOptions,
+    boundary: &ExportBoundary<'_>,
+) -> Result<Option<ScorecardDiff>> {
+    scorecard_diff_in(src, exp, arm, &exported(opts), Some(boundary))
+}
+
+fn scorecard_diff_in(
+    src: &Sources,
+    exp: &str,
+    arm: &str,
+    opts: &ViewOptions,
+    judge: Option<&ExportBoundary<'_>>,
+) -> Result<Option<ScorecardDiff>> {
     let read = read_ledger(src)?;
     let Some(declared) = find(&read, exp, opts)? else {
         return Ok(None);
     };
-    let ledger = fold_experiments(&read, &[declared]);
+    let ledger = fold_judged(&read, &[declared], judge)?;
     let f = &ledger.folds[0];
     let Some(arm_fold) = f.live_arm(arm) else {
         return Ok(None);
     };
+    // An export's fold holds no scorecard of a checkpoint the boundary
+    // withholds: such a side finds none.
     let challenger = f
         .trials_of(arm_fold, false)
         .into_iter()
@@ -437,11 +536,33 @@ pub fn scorecard_diff(
 /// Every verdict of experiment `exp` and every move of its model's
 /// `@champion`, oldest first. `None` when there is no such experiment.
 pub fn verdicts(src: &Sources, exp: &str, opts: &ViewOptions) -> Result<Option<VerdictHistory>> {
+    verdicts_in(src, exp, opts, None)
+}
+
+/// [`verdicts`] for an export (module docs): no verdict whose champion
+/// `boundary` withholds, or that is computed from a scorecard of a trial it
+/// withholds. Every champion move stays; the export's redaction shows a
+/// checkpoint it withholds as withheld.
+pub fn verdicts_export(
+    src: &Sources,
+    exp: &str,
+    opts: &ViewOptions,
+    boundary: &ExportBoundary<'_>,
+) -> Result<Option<VerdictHistory>> {
+    verdicts_in(src, exp, &exported(opts), Some(boundary))
+}
+
+fn verdicts_in(
+    src: &Sources,
+    exp: &str,
+    opts: &ViewOptions,
+    judge: Option<&ExportBoundary<'_>>,
+) -> Result<Option<VerdictHistory>> {
     let read = read_ledger(src)?;
     let Some(declared) = find(&read, exp, opts)? else {
         return Ok(None);
     };
-    let ledger = fold_experiments(&read, &[declared]);
+    let ledger = fold_judged(&read, &[declared], judge)?;
     let f = &ledger.folds[0];
     let entries = f
         .verdicts
@@ -676,6 +797,8 @@ struct Fold<'a> {
     paused: bool,
     /// The trial fold each trial id's records go to now.
     current: HashMap<&'a str, usize>,
+    /// The scorecards an export leaves out ([`withhold`]).
+    cards_out: BTreeSet<&'a str>,
 }
 
 #[derive(Default)]
@@ -719,6 +842,7 @@ fn fold_experiments<'a>(read: &'a ExpLedgerRead, wanted: &[&'a ExperimentDeclare
             refusals: Vec::new(),
             paused: false,
             current: HashMap::new(),
+            cards_out: BTreeSet::new(),
         })
         .collect();
     let by_exp: HashMap<(&str, &str), usize> = wanted
@@ -760,6 +884,94 @@ fn fold_experiments<'a>(read: &'a ExpLedgerRead, wanted: &[&'a ExperimentDeclare
         }
     }
     Folded { folds, links }
+}
+
+/// `opts` for an export.
+fn exported(opts: &ViewOptions) -> ViewOptions {
+    let mut opts = opts.clone();
+    opts.export = true;
+    opts
+}
+
+/// [`fold_experiments`], then, for an export (`judge`), [`withhold`] from
+/// each experiment what the boundary withholds.
+fn fold_judged<'a>(
+    read: &'a ExpLedgerRead,
+    wanted: &[&'a ExperimentDeclared],
+    judge: Option<&ExportBoundary<'_>>,
+) -> Result<Folded<'a>> {
+    let mut ledger = fold_experiments(read, wanted);
+    if let Some(boundary) = judge {
+        for f in &mut ledger.folds {
+            withhold(f, boundary)?;
+        }
+    }
+    Ok(ledger)
+}
+
+/// Leave out of `f` what an export may not show, before anything is drawn
+/// from it (docs/EXPORT_BOUNDARY.md), so no row, state, count or sum counts
+/// it:
+///
+/// - a trial any of whose jobs the boundary withholds: its row would show
+///   the job's phase, holds, host, times, outcome and score. Its refusals
+///   and the scorecards of its checkpoints go with it;
+/// - a scorecard of a checkpoint the boundary withholds: a trial it scored
+///   still reads as scored, without it;
+/// - a verdict whose champion the boundary withholds, or that is computed
+///   from a scorecard that went: its sentence is drawn from those scores.
+fn withhold<'a>(f: &mut Fold<'a>, boundary: &ExportBoundary<'_>) -> Result<()> {
+    let mut trials = Vec::with_capacity(f.trials.len());
+    let mut trials_out: BTreeSet<&'a str> = BTreeSet::new();
+    let mut jobs_out: BTreeSet<&'a str> = BTreeSet::new();
+    for t in std::mem::take(&mut f.trials) {
+        let mut shown = true;
+        for &(_, start) in &t.starts {
+            if !boundary.allows(Subject::Job(&start.job_id))? {
+                shown = false;
+                jobs_out.insert(start.job_id.as_str());
+            }
+        }
+        if shown {
+            trials.push(t);
+        } else {
+            trials_out.insert(t.queued.trial_id.as_str());
+        }
+    }
+    f.trials = trials;
+    // Folding is over: the index of each trial's fold is not used again.
+    f.current.clear();
+    f.refusals
+        .retain(|(_, r)| !trials_out.contains(r.trial_id.as_str()));
+    let mut cards = Vec::with_capacity(f.scorecards.len());
+    for r in std::mem::take(&mut f.scorecards) {
+        let of_trial_out = match &r.scorecard.subject {
+            ScoredSubject::Trial {
+                trial_id, run_uid, ..
+            } => trials_out.contains(trial_id.as_str()) || jobs_out.contains(run_uid.as_str()),
+            _ => false,
+        };
+        if of_trial_out || !boundary.allows(Subject::Hash(r.scorecard.subject.model_id()))? {
+            f.cards_out.insert(r.scorecard_id.as_str());
+        } else {
+            cards.push(r);
+        }
+    }
+    f.scorecards = cards;
+    let mut verdicts = Vec::with_capacity(f.verdicts.len());
+    for (pos, v) in std::mem::take(&mut f.verdicts) {
+        let from_cards_out = v
+            .verdict
+            .champion_scorecards
+            .iter()
+            .chain(&v.verdict.challenger_scorecards)
+            .any(|id| f.cards_out.contains(id.as_str()));
+        if !from_cards_out && boundary.allows(Subject::Hash(&v.verdict.champion_model_id))? {
+            verdicts.push((pos, v));
+        }
+    }
+    f.verdicts = verdicts;
+    Ok(())
 }
 
 impl<'a> Fold<'a> {
@@ -1308,6 +1520,9 @@ fn trial_row(ctx: &Ctx<'_, '_>, arm: &ArmFold<'_>, t: &TrialFold<'_>) -> TrialRo
     let f = ctx.f;
     let q = t.queued;
     let scored = f.scored(t);
+    // A trial an export scored with a scorecard it leaves out ([`withhold`])
+    // still reads as scored, but names no scorecard and no score.
+    let card = scored.filter(|id| !f.cards_out.contains(id));
     let revision = arm
         .revisions
         .iter()
@@ -1321,8 +1536,8 @@ fn trial_row(ctx: &Ctx<'_, '_>, arm: &ArmFold<'_>, t: &TrialFold<'_>) -> TrialRo
         t.ledger_state(scored.is_some()),
     )
     .with_revision(revision)
-    .with_scored(scored.map(str::to_string))
-    .with_headline(scored.and_then(|id| headline_metric(f, id)))
+    .with_scored(card.map(str::to_string))
+    .with_headline(card.and_then(|id| headline_metric(f, id)))
     .with_tracker_links(tracker_links(ctx, t));
     let Some((_, start)) = t.starts.last() else {
         return row;
@@ -1488,6 +1703,348 @@ fn job_curves(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The trial jobs of the engine's experiment fixture.
+    const FIXTURE_JOBS: &[&str] = &[
+        "20261201-100100-000000001",
+        "20261201-101100-000000002",
+        "20261201-100200-000000003",
+        "20261201-101200-000000004",
+        "20261201-100300-000000005",
+        "20261201-100400-000000006",
+        "20261201-103000-000000007",
+    ];
+    /// `ctrl`'s seed 0 eval job, whose scorecard `ctrl`'s verdict uses.
+    const CTRL_EVAL_JOB: &str = "20261201-101200-000000004";
+    /// The champion every verdict of the fixture compares against, and the
+    /// champion now (conv's checkpoint), and ctrl's checkpoint.
+    const FIRST_CHAMPION: &str = "c0";
+    const CHAMPION: &str = "a0";
+    const CTRL: &str = "b0";
+
+    fn hash(pair: &str) -> String {
+        pair.repeat(32)
+    }
+
+    /// The engine's experiment fixture in a data directory laid out as
+    /// `$BLUT_TRAIN_DATA_DIR` lays it out: every trial job indexed and
+    /// scanned in `default`, except `clinical_jobs`, which ran in a clinical
+    /// tenant, and each checkpoint of `clinical_models` produced by a clinical
+    /// run, so the boundary withholds it.
+    struct ExportFixture {
+        dir: tempfile::TempDir,
+        src: Sources,
+    }
+
+    impl ExportFixture {
+        fn new(clinical_jobs: &[&str], clinical_models: &[&str]) -> Self {
+            Self::with_ledger(clinical_jobs, clinical_models, |ledger| ledger)
+        }
+
+        /// [`ExportFixture::new`], with the fixture's ledger edited by `edit`.
+        fn with_ledger(
+            clinical_jobs: &[&str],
+            clinical_models: &[&str],
+            edit: impl FnOnce(String) -> String,
+        ) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let ledger = std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exp/exp-ledger.jsonl"),
+            )
+            .unwrap();
+            std::fs::write(root.join("exp-ledger.jsonl"), edit(ledger)).unwrap();
+            // The trial jobs that kept their directories (their curves).
+            let fixture_jobs =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/exp/jobs");
+            for job in std::fs::read_dir(&fixture_jobs).unwrap() {
+                let job = job.unwrap();
+                let dir = root.join("train-jobs").join(job.file_name());
+                std::fs::create_dir_all(&dir).unwrap();
+                for file in std::fs::read_dir(job.path()).unwrap() {
+                    let file = file.unwrap();
+                    std::fs::copy(file.path(), dir.join(file.file_name())).unwrap();
+                }
+            }
+            let db = LineageDb::open_at(root.join("lineage.db")).unwrap();
+            let run = |job: &str, tenant: &str| {
+                db.record_run(&crate::lineage_db::RunRow {
+                    job_id: job.into(),
+                    recipe: "train_digits".into(),
+                    tenant: tenant.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+                db.record_run_scan(job, true, &[]).unwrap();
+            };
+            for job in FIXTURE_JOBS {
+                let tenant = if clinical_jobs.contains(job) {
+                    "clinical/icu"
+                } else {
+                    "default"
+                };
+                run(job, tenant);
+                // A job that kept its directory carries the tenant marker
+                // every launch writes (the index says so).
+                let dir = root.join("train-jobs").join(job);
+                if dir.is_dir() {
+                    std::fs::write(dir.join("tenant"), tenant).unwrap();
+                }
+            }
+            let producer = "20261130-000000-000000900";
+            run(producer, "clinical/icu");
+            for (i, model) in clinical_models.iter().enumerate() {
+                db.record_artifact(&crate::lineage_db::ArtifactRow {
+                    job_id: producer.into(),
+                    stage_idx: i as i64,
+                    stage_name: "train".into(),
+                    content_hash: hash(model),
+                    kind: "ckpt".into(),
+                    schema_ver: 1,
+                    sidecar_path: None,
+                    produced_unix: Some(1),
+                })
+                .unwrap();
+            }
+            drop(db);
+            let src = Sources::new(
+                root.join("exp-ledger.jsonl"),
+                root.join("lineage.db"),
+                root.join("registry.db"),
+                root.join("train-jobs"),
+            );
+            Self { dir, src }
+        }
+
+        /// `view` with the export boundary over this fixture's stores.
+        fn exported<T>(&self, view: impl FnOnce(&Sources, &ExportBoundary<'_>) -> Result<T>) -> T {
+            let stores = crate::export::Stores::under(self.dir.path());
+            let db = stores.open_lineage().unwrap().unwrap();
+            let boundary = ExportBoundary::open(&db, &stores).unwrap();
+            view(&self.src, &boundary).unwrap()
+        }
+    }
+
+    /// Read at a fixed time, without the host queue.
+    fn opts() -> ViewOptions {
+        ViewOptions::new()
+            .without_queue()
+            .at_unix_ms(1_796_200_000_000)
+    }
+
+    fn arm<'b>(board: &'b ExpBoard, name: &str) -> &'b ArmRow {
+        board.arms.iter().find(|a| a.arm == name).unwrap()
+    }
+
+    /// E8: a trial one of whose jobs the boundary withholds has no row in an
+    /// export, and nothing drawn from it (its arm's state and verdict, the
+    /// budget, the verdicts and the scorecard diff) counts it. What the
+    /// boundary allows is shown as the local view shows it.
+    #[test]
+    fn an_export_leaves_out_a_trial_whose_job_the_boundary_withholds() {
+        let fx = ExportFixture::new(&[CTRL_EVAL_JOB], &[]);
+        let local = board(&fx.src, "digits", &opts()).unwrap().unwrap();
+        let exported = fx.exported(|src, b| board_export(src, "digits", &opts(), b));
+        let exported = exported.unwrap();
+        // The local view shows the trial, its job and its verdict.
+        let ctrl = arm(&local, "ctrl");
+        assert_eq!(ctrl.trials.len(), 1);
+        assert_eq!(ctrl.trials[0].job_id.as_deref(), Some(CTRL_EVAL_JOB));
+        assert!(ctrl.verdict.is_some());
+        // The export shows none of it.
+        let ctrl = arm(&exported, "ctrl");
+        assert!(ctrl.trials.is_empty(), "{:?}", ctrl.trials);
+        assert!(ctrl.verdict.is_none() && ctrl.headline.is_none());
+        assert_eq!(ctrl.state, ArmStatus::Draft, "drawn from what is shown");
+        assert_eq!(ctrl.hidden_trials, 0, "no count of what is withheld");
+        let text = serde_json::to_string(&exported).unwrap();
+        for withheld in [
+            CTRL_EVAL_JOB,
+            "20261201-100200-000000003",
+            "digits.ctrl.s0",
+            "e2e2e2e2",
+        ] {
+            assert!(!text.contains(withheld), "{withheld} in {text}");
+        }
+        // The budget does not count its jobs (ctrl's train and eval).
+        assert_eq!(
+            exported.budget.gpu_ms_spent,
+            local.budget.gpu_ms_spent - 600_000 - 60_000
+        );
+        // Every other arm is the local view's.
+        for name in ["conv", "wide"] {
+            assert_eq!(arm(&exported, name), arm(&local, name), "{name}");
+        }
+        // Nor does any other export view name it.
+        let verdicts = fx
+            .exported(|src, b| verdicts_export(src, "digits", &opts(), b))
+            .unwrap();
+        let ids: Vec<&str> = verdicts
+            .verdicts
+            .iter()
+            .map(|v| v.verdict.verdict_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [format!("sha256:{}", hash("d1"))],
+            "ctrl's verdict used its scorecard"
+        );
+        let diff = fx
+            .exported(|src, b| scorecard_diff_export(src, "digits", "ctrl", &opts(), b))
+            .unwrap();
+        assert!(diff.challenger_model.is_none() && diff.challenger_scorecard.is_none());
+        assert!(diff.rows.iter().all(|r| r.challenger.is_none()));
+        let local_curves = curves(&fx.src, "digits", "ctrl", None, &opts())
+            .unwrap()
+            .unwrap();
+        assert!(local_curves.series.iter().any(|s| s.arm == "ctrl"));
+        let exported_curves = fx
+            .exported(|src, b| curves_export(src, "digits", "ctrl", None, &opts(), b))
+            .unwrap();
+        assert!(
+            exported_curves.series.iter().all(|s| s.arm != "ctrl"),
+            "{:?}",
+            exported_curves.series
+        );
+        let list = fx.exported(|src, b| list_export(src, &opts(), b));
+        let digits = list
+            .experiments
+            .iter()
+            .find(|e| e.experiment == "digits")
+            .unwrap();
+        assert_eq!(
+            digits.last_verdict.as_ref().map(|v| v.verdict_id.as_str()),
+            Some(ids[0])
+        );
+    }
+
+    /// Over-withholding is a bug too: with nothing withheld, every export
+    /// view is the local view.
+    #[test]
+    fn an_export_of_open_data_is_the_local_view() {
+        let fx = ExportFixture::new(&[], &[]);
+        let export_opts = ViewOptions::export()
+            .without_queue()
+            .at_unix_ms(1_796_200_000_000);
+        assert_eq!(
+            fx.exported(|src, b| board_export(src, "digits", &opts(), b)),
+            board(&fx.src, "digits", &export_opts).unwrap()
+        );
+        assert_eq!(
+            fx.exported(|src, b| verdicts_export(src, "digits", &opts(), b)),
+            verdicts(&fx.src, "digits", &export_opts).unwrap()
+        );
+        for arm in ["conv", "ctrl", "wide"] {
+            assert_eq!(
+                fx.exported(|src, b| scorecard_diff_export(src, "digits", arm, &opts(), b)),
+                scorecard_diff(&fx.src, "digits", arm, &export_opts).unwrap(),
+                "{arm}"
+            );
+            assert_eq!(
+                fx.exported(|src, b| curves_export(src, "digits", arm, None, &opts(), b)),
+                curves(&fx.src, "digits", arm, None, &export_opts).unwrap(),
+                "{arm}"
+            );
+        }
+        assert_eq!(
+            fx.exported(|src, b| list_export(src, &opts(), b)),
+            list(&fx.src, &export_opts).unwrap()
+        );
+        // The open board has verdicts and trials to lose.
+        let open = board(&fx.src, "digits", &export_opts).unwrap().unwrap();
+        assert!(arm(&open, "ctrl").verdict.is_some() && !arm(&open, "ctrl").trials.is_empty());
+    }
+
+    /// E4: no verdict whose champion the boundary withholds is exported, in
+    /// the verdict history, on an arm or as the newest; every champion move
+    /// stays (the export's redaction names its checkpoint as withheld).
+    #[test]
+    fn an_export_shows_no_verdict_against_a_withheld_champion() {
+        // The verdicts list none of the champion's scorecards: their
+        // champion alone withholds them.
+        let fx = ExportFixture::with_ledger(&[], &[FIRST_CHAMPION], |ledger| {
+            let field = format!("\"champion_scorecards\":[\"sha256:{}\"],", hash("e0"));
+            assert_eq!(ledger.matches(&field).count(), 2);
+            ledger.replace(&field, "")
+        });
+        let local = verdicts(&fx.src, "digits", &opts()).unwrap().unwrap();
+        assert_eq!(local.verdicts.len(), 2);
+        let exported = fx
+            .exported(|src, b| verdicts_export(src, "digits", &opts(), b))
+            .unwrap();
+        assert!(exported.verdicts.is_empty(), "{:?}", exported.verdicts);
+        assert_eq!(exported.champion_changes, local.champion_changes);
+        let board = fx
+            .exported(|src, b| board_export(src, "digits", &opts(), b))
+            .unwrap();
+        assert!(board.experiment.last_verdict.is_none());
+        for arm in &board.arms {
+            assert!(
+                arm.verdict.is_none() && arm.headline.is_none(),
+                "{}",
+                arm.arm
+            );
+        }
+        // The trials stay: their jobs are open.
+        assert_eq!(arm(&board, "conv").trials.len(), 3);
+    }
+
+    /// E7: a scorecard diff shows no scorecard, value or row of a side whose
+    /// checkpoint the boundary withholds; it keeps the model for the export's
+    /// redaction, and the sides are not comparable. The other side is shown.
+    #[test]
+    fn a_scorecard_diff_export_clears_a_withheld_side() {
+        for (withheld, champion_side) in [(CHAMPION, true), (CTRL, false)] {
+            let fx = ExportFixture::new(&[], &[withheld]);
+            let local = scorecard_diff(&fx.src, "digits", "ctrl", &opts())
+                .unwrap()
+                .unwrap();
+            assert!(local.champion_scorecard.is_some() && local.challenger_scorecard.is_some());
+            assert!(local.rows.iter().any(|r| r.champion.is_some()));
+            assert!(local.rows.iter().any(|r| r.challenger.is_some()));
+            let diff = fx
+                .exported(|src, b| scorecard_diff_export(src, "digits", "ctrl", &opts(), b))
+                .unwrap();
+            assert!(!diff.comparable && diff.mismatches.is_empty(), "{diff:?}");
+            assert!(diff.rows.iter().all(|r| r.delta.is_none()), "{diff:?}");
+            let model = format!("sha256:{}", hash(withheld));
+            if champion_side {
+                // Named, for the redaction to show as withheld.
+                assert_eq!(diff.champion_model.as_deref(), Some(model.as_str()));
+                assert!(diff.champion_scorecard.is_none());
+                assert!(diff.rows.iter().all(|r| r.champion.is_none()), "{diff:?}");
+                assert_eq!(diff.challenger_model, local.challenger_model);
+                assert_eq!(diff.challenger_scorecard, local.challenger_scorecard);
+                assert!(diff.rows.iter().any(|r| r.challenger.is_some()));
+            } else {
+                // No challenger at all.
+                assert!(diff.challenger_model.is_none() && diff.challenger_scorecard.is_none());
+                assert!(diff.rows.iter().all(|r| r.challenger.is_none()), "{diff:?}");
+                assert_eq!(diff.champion_scorecard, local.champion_scorecard);
+                assert!(diff.rows.iter().any(|r| r.champion.is_some()));
+                // The board's trial still reads as scored, with no scorecard.
+                let board = fx
+                    .exported(|src, b| board_export(src, "digits", &opts(), b))
+                    .unwrap();
+                let trial = &arm(&board, "ctrl").trials[0];
+                assert_eq!(trial.state, TrialState::Scored);
+                assert!(
+                    trial.scored.is_none() && trial.headline.is_none(),
+                    "{trial:?}"
+                );
+                let text = serde_json::to_string(&board).unwrap();
+                assert!(!text.contains("e2e2e2e2"), "{text}");
+            }
+            // A row only the withheld side has is gone.
+            assert!(diff.rows.len() <= local.rows.len());
+            let text = serde_json::to_string(&diff).unwrap();
+            assert!(!text.contains(if champion_side {
+                "e1e1e1e1"
+            } else {
+                "e2e2e2e2"
+            }));
+        }
+    }
 
     #[test]
     fn arm_state_precedence() {

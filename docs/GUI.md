@@ -367,6 +367,13 @@ Byte-stability rules:
    (`security::enforce`; the editor's save can call it with `PlanEdit`).
 2. Read the file through the workspace (a `.json` file only; `.star` is saved
    as JSON first) and refuse with 409 if it is no longer version `sha256`.
+   Then judge the launch on the export boundary, as `POST /api/jobs` is
+   judged (docs/EXPORT_BOUNDARY.md, Launch custody): a PlanSpec that
+   carries a restriction marker or names restricted data anywhere, an
+   expansion template included, is refused with 403 ("this launch reads
+   restricted data; run it on this host's CLI"), a file that is not JSON
+   with 422, and stores the boundary cannot read with 503. Nothing is
+   copied or started.
 3. Copy the bytes that were compared to
    `<state dir>/runs/<launch_id>.planspec.json` (0600, in a 0700 dir). This is
    what runs, so the user can keep editing. A launch id is the start second
@@ -391,6 +398,12 @@ has recorded it in `<launch_id>.exit`. A launch from an earlier server, whose
 waiter is gone, is `exited` with no code once its result line is there. The
 page then follows the job over the 0.4 `/api/jobs/{id}/events` stream and
 links to `/queue`.
+
+The status, and a dry run's answer, is an export: a launch whose snapshot
+the boundary would refuse now (or cannot read), or whose job it withholds,
+is the 404 of a launch that does not exist; every log line passes the
+boundary's scrub; and a launch that has not named its job shows no line
+until it exits.
 
 ## 5. ComfyUI
 

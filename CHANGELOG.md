@@ -908,6 +908,22 @@ release has had.
   square of that count per decode attempt. Bindings are now indexed once per
   decode, and a buffer's consumers, already checked sorted, are searched by
   bisection.
+- **The web's experiment views and the GUI's runs pass the export boundary
+  (blut-web, docs/EXPORT_BOUNDARY.md).** The board showed a trial whose job
+  the boundary withholds (its phase, holds, host, times, outcome, score,
+  scorecard and tracker links) and counted it in its arm's state and the
+  budget; the verdict history and the board showed verdicts against a
+  withheld champion; and the scorecard diff showed a withheld side's
+  scorecard and scores. The views now have export forms
+  (`blut::exp::view::*_export`) that leave such trials, scorecards and
+  verdicts out before anything is drawn. `POST /api/plan/run` now judges
+  the whole PlanSpec, expansion templates included, and refuses (403) one
+  that reads restricted data, as `POST /api/jobs` does; `GET
+  /api/plan/runs/{launch}` and a dry run's answer withhold a launch whose
+  plan or job the boundary withholds (404), scrub the log, and show no line
+  before the job is named. Both routes are export surfaces driven by the
+  matrix, and a web route classified as reading no tenant data now fails a
+  test if its code reaches a store.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 

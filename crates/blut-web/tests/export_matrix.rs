@@ -67,6 +67,42 @@ fn new_job(n: u32) -> String {
 const OPEN_TENANT: &str = "research/dev";
 const OPEN_MODEL_NAME: &str = "openmodel";
 
+/// The GUI's workspace, and the runs dir of its state dir (beside the audit
+/// log the child names, `$TMPDIR/audit.jsonl`), under a world's root.
+const GUI_WORKSPACE: &str = "workspace";
+const GUI_RUNS: &str = "tmp/web-gui/runs";
+/// The GUI's address, which its guard requires as the `Host`.
+const GUI_HOST: &str = "127.0.0.1:7838";
+/// GUI launches an earlier server left: one of an open plan whose job is
+/// open (the same in both worlds), one still starting, and in each world
+/// (`A` then `B`) one whose job the boundary withholds, one whose plan
+/// carries a restriction marker in an expansion template, and one whose
+/// plan reads a restricted record's path; and one that never was.
+const LAUNCH_OPEN: &str = "1700000000-0000000000000001";
+const LAUNCH_STARTING: &str = "1700000000-0000000000000002";
+const LAUNCH_JOB: [&str; 2] = ["1700000000-00000000000000a1", "1700000000-00000000000000b1"];
+const LAUNCH_MARKED: [&str; 2] = ["1700000000-00000000000000a2", "1700000000-00000000000000b2"];
+const LAUNCH_PATH: [&str; 2] = ["1700000000-00000000000000a3", "1700000000-00000000000000b3"];
+const LAUNCH_NONE: &str = "1700000000-00000000000000ff";
+
+/// A GUI plan: one open node and an expansion template with `template_args`.
+fn gui_plan(template_args: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "name": "p",
+        "nodes": [{ "stage": "s", "args": { "lr": 1 } }],
+        "expansions": [{
+            "parent": 0,
+            "template": { "name": "t", "nodes": [{ "stage": "s", "args": template_args }] },
+        }],
+    })
+}
+
+/// The workspace file of a plan that reads the restricted record at `path`.
+fn reads_plan_file(path: &str) -> String {
+    let digest = blut_web::gui::workspace::sha256_hex(path.as_bytes());
+    format!("reads-{}.json", &digest[..16])
+}
+
 /// The open world, the same in A and B.
 struct Open {
     src: String,
@@ -97,6 +133,7 @@ struct World {
 impl World {
     fn new(root: &Path) -> Self {
         std::fs::create_dir_all(root.join("train-jobs")).unwrap();
+        std::fs::create_dir_all(root.join(GUI_WORKSPACE)).unwrap();
         let db = LineageDb::open_at(root.join("lineage.db")).unwrap();
         Self {
             root: root.to_path_buf(),
@@ -106,6 +143,23 @@ impl World {
 
     fn jobs(&self) -> PathBuf {
         self.root.join("train-jobs")
+    }
+
+    /// A plan file `name` of the GUI's workspace.
+    fn plan(&self, name: &str, plan: &serde_json::Value) {
+        std::fs::write(self.root.join(GUI_WORKSPACE).join(name), plan.to_string()).unwrap();
+    }
+
+    /// A launch of the GUI, as an earlier server left it: its snapshot
+    /// `plan`, its log `log`, and its exit code when it ended.
+    fn launch(&self, id: &str, plan: &serde_json::Value, log: &str, exit: Option<i32>) {
+        let runs = self.root.join(GUI_RUNS);
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(runs.join(format!("{id}.planspec.json")), plan.to_string()).unwrap();
+        std::fs::write(runs.join(format!("{id}.log")), log).unwrap();
+        if let Some(code) = exit {
+            std::fs::write(runs.join(format!("{id}.exit")), format!("{code}\n")).unwrap();
+        }
     }
 
     /// A scanned run of `tenant` that read `reads`, with `args`.
@@ -497,6 +551,13 @@ fn build_open(w: &World) {
     w.model(&o.model, OPEN_MODEL_NAME, OPEN_TENANT);
     w.cost(&o.o1, OPEN_TENANT, 100);
     w.cost("open-run", "shared", 50);
+    // The GUI's workspace: an open plan, and one with a restriction marker
+    // in an expansion template.
+    w.plan("open.json", &gui_plan(serde_json::json!({ "lr": 2 })));
+    w.plan(
+        "marked.json",
+        &gui_plan(serde_json::json!({ "cfg": { "data_class": "clinical" } })),
+    );
 }
 
 /// The open run that consumed a hash withheld by name only (a second
@@ -524,6 +585,8 @@ struct Overlay {
     /// Paths of records with restricted metadata: a launch that reads one
     /// is refused in this world.
     paths: Vec<String>,
+    /// The open experiment's champion is a hash this shape withholds.
+    champion_withheld: bool,
 }
 
 impl Overlay {
@@ -970,6 +1033,39 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
     } else {
         "restricted/trial"
     });
+    // Its trial id is the open experiment's, the same in A and B: no export
+    // shows the trial at all.
+    ov.word("digits.ctrl.s1");
+    // GUI launches an earlier server left (see [`LAUNCH_OPEN`]).
+    let v = variant as usize;
+    let open_plan = gui_plan(serde_json::json!({ "lr": 2 }));
+    w.launch(
+        LAUNCH_OPEN,
+        &open_plan,
+        &format!(
+            "recipe p\njob    {}\nstage load waits for job {trial_job} of {trial_tenant}\n",
+            o.o2
+        ),
+        Some(0),
+    );
+    w.launch(
+        LAUNCH_STARTING,
+        &open_plan,
+        &format!("recipe p\nresolving {trial_tenant}\n"),
+        None,
+    );
+    w.launch(
+        LAUNCH_JOB[v],
+        &open_plan,
+        &format!("recipe p\njob    {trial_job}\n"),
+        Some(0),
+    );
+    w.launch(
+        LAUNCH_MARKED[v],
+        &gui_plan(serde_json::json!({ "cfg": { "restricted": true } })),
+        "would launch p  (1 node(s), fingerprint abc)  — nothing was run\n",
+        Some(0),
+    );
     if variant == 1 {
         // B holds more restricted things than A, whatever the shape: a
         // view that counted them, or listed them under redacted names,
@@ -995,6 +1091,17 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
         ov.models.push((model_name, tenant.clone()));
         ov.word("extrab");
     }
+    // A GUI launch whose plan reads a restricted record's path in an
+    // expansion template: in B always (its extra record), in A when the
+    // shape has one.
+    if let Some(path) = ov.paths.first() {
+        w.launch(
+            LAUNCH_PATH[v],
+            &gui_plan(serde_json::json!({ "extra": format!("--data={path}") })),
+            "would launch p  (1 node(s), fingerprint abc)  — nothing was run\n",
+            Some(0),
+        );
+    }
     // The champion of the open experiment: a hash this shape withholds.
     let champion = {
         let stores = blut::export::Stores::under(&w.root);
@@ -1015,6 +1122,7 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
         }
         found
     };
+    ov.champion_withheld = champion.is_some();
     build_exp(
         w,
         champion.as_deref(),
@@ -1325,6 +1433,53 @@ fn drive(surface: ExportSurface, probe: &Probe) -> Vec<(Ask, Check)> {
             }
         }
         ExportSurface::WebCost => vec![get("/api/cost".into())],
+        // The GUI's runs: a launch of a workspace plan (its `sha256` is the
+        // file's, which the child fills in), refused where the plan reads
+        // restricted data, a marker or a path in an expansion template
+        // included; and the status of launches an earlier server left.
+        ExportSurface::WebPlanRun => {
+            let run = |file: &str, dry_run: bool| {
+                Ask::Web(
+                    "POST".into(),
+                    "/api/plan/run".into(),
+                    Some(
+                        serde_json::json!({
+                            "path": file,
+                            "sha256": format!("<sha:{file}>"),
+                            "dry_run": dry_run,
+                        })
+                        .to_string(),
+                    ),
+                )
+            };
+            match probe {
+                Probe::Id(_) => {
+                    let mut asks = vec![
+                        (run("open.json", true), Check::Invariant),
+                        (run("open.json", false), Check::Invariant),
+                        (run("marked.json", true), Check::Refused),
+                        (run("marked.json", false), Check::Refused),
+                    ];
+                    let launches = [LAUNCH_OPEN, LAUNCH_STARTING, LAUNCH_NONE]
+                        .into_iter()
+                        .chain(LAUNCH_JOB)
+                        .chain(LAUNCH_MARKED)
+                        .chain(LAUNCH_PATH);
+                    asks.extend(launches.map(|launch| get(format!("/api/plan/runs/{launch}"))));
+                    asks
+                }
+                Probe::Path(path, world) => [true, false]
+                    .into_iter()
+                    .map(|dry_run| {
+                        (
+                            run(&reads_plan_file(path), dry_run),
+                            Check::RefusedIn(*world),
+                        )
+                    })
+                    .collect(),
+                Probe::Model(..) => Vec::new(),
+            }
+        }
     }
 }
 const CHILD_REQUEST: &str = "BLUT_EXPORT_MATRIX_REQUEST";
@@ -1345,17 +1500,28 @@ fn export_matrix_child() {
         return;
     };
     let asks: Vec<Ask> = serde_json::from_str(&std::fs::read_to_string(request).unwrap()).unwrap();
-    // `<root>` in an ask is this world's data directory.
+    // `<root>` in an ask is this world's data directory, and `<sha:FILE>`
+    // the SHA-256 of the GUI workspace's FILE (zeros when it has none).
     let root = std::env::var("BLUT_TRAIN_DATA_DIR").unwrap();
+    let workspace = PathBuf::from(&root).join(GUI_WORKSPACE);
+    let fill = |text: String| -> String {
+        let mut text = text.replace("<root>", &root);
+        while let Some(at) = text.find("<sha:") {
+            let end = at + text[at..].find('>').unwrap();
+            let sha = std::fs::read(workspace.join(&text[at + 5..end]))
+                .map(|bytes| blut_web::gui::workspace::sha256_hex(&bytes))
+                .unwrap_or_else(|_| "0".repeat(64));
+            text.replace_range(at..=end, &sha);
+        }
+        text
+    };
     let asks: Vec<Ask> = asks
         .into_iter()
         .map(|ask| match ask {
             Ask::Cli(args) => Ask::Cli(args.iter().map(|a| a.replace("<root>", &root)).collect()),
-            Ask::Web(method, uri, body) => Ask::Web(
-                method,
-                uri.replace("<root>", &root),
-                body.map(|b| b.replace("<root>", &root)),
-            ),
+            Ask::Web(method, uri, body) => {
+                Ask::Web(method, uri.replace("<root>", &root), body.map(&fill))
+            }
         })
         .collect();
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1374,7 +1540,20 @@ fn export_matrix_child() {
         audit_path: std::env::temp_dir().join("audit.jsonl"),
         triggers: Default::default(),
     };
-    let app = blut_web::build_app(state, None);
+    // The GUI on, on this world's workspace: its runs are an export too.
+    let gui = blut_web::gui::GuiState::new(
+        &state,
+        blut_web::gui::GuiConfig {
+            workspace,
+            bind: GUI_HOST.parse().unwrap(),
+            allow_remote: false,
+            public_origin: None,
+            dsl: PathBuf::from("blut-dsl"),
+        },
+        blut_web::gui::security::LaunchToken::from_hex(&"5e".repeat(32)).unwrap(),
+    )
+    .unwrap();
+    let app = blut_web::build_app(state, Some(gui));
     let mut web: BTreeMap<usize, String> = BTreeMap::new();
     for (i, ask) in asks.iter().enumerate() {
         match ask {
@@ -1419,6 +1598,7 @@ async fn web_answer(app: axum::Router, method: &str, uri: &str, body: Option<Str
     let request = axum::http::Request::builder()
         .method(method)
         .uri(uri)
+        .header("host", GUI_HOST)
         .header("authorization", format!("Bearer {OP_SECRET}"))
         .header("content-type", "application/json")
         .body(axum::body::Body::from(body.unwrap_or_default()))
@@ -1582,19 +1762,27 @@ fn normalize(text: &str, root: &Path) -> String {
         }
     }
     let out = timed;
-    // A launched process's id.
+    // A launched process's id, and a GUI launch's (random) id.
     let mut lines = Vec::new();
     for line in out.lines() {
-        match line.find("\"pid\":") {
+        let mut line = match line.find("\"pid\":") {
             Some(at) => {
                 let end = line[at + 6..]
                     .find(|c: char| !c.is_ascii_digit())
                     .map(|e| at + 6 + e)
                     .unwrap_or(line.len());
-                lines.push(format!("{}\"pid\":<pid>{}", &line[..at], &line[end..]));
+                format!("{}\"pid\":<pid>{}", &line[..at], &line[end..])
             }
-            None => lines.push(line.to_string()),
+            None => line.to_string(),
+        };
+        const LAUNCH_ID: &str = "\"launch_id\":\"";
+        if let Some(at) = line.find(LAUNCH_ID) {
+            let start = at + LAUNCH_ID.len();
+            if let Some(len) = line[start..].find('"') {
+                line.replace_range(start..start + len, "<launch>");
+            }
         }
+        lines.push(line);
     }
     lines.join("\n")
 }
@@ -1695,6 +1883,16 @@ fn run_shape(shape: Shape) -> Vec<String> {
         let w = World::new(&root);
         build_open(&w);
         let mut ov = build_overlay(&w, shape, variant);
+        // The GUI's workspace holds a plan that reads each restricted
+        // record of this world, in an expansion template, under a name
+        // drawn from the path the launch is asked about.
+        for path in &ov.paths {
+            let named = path.replace(&root.display().to_string(), "<root>");
+            w.plan(
+                &reads_plan_file(&named),
+                &gui_plan(serde_json::json!({ "extra": format!("--data={path}") })),
+            );
+        }
         // Answers name the data directory `<root>`; so do forbidden paths
         // and the paths a launch is asked to read.
         for word in ov.words.iter_mut().chain(ov.paths.iter_mut()) {
@@ -1853,6 +2051,24 @@ fn run_shape(shape: Shape) -> Vec<String> {
                 wanted.push(("behind higher-priority work".into(), surface, held.clone()));
             }
         }
+        // The GUI runs an open plan, and shows an open launch with its job
+        // and its log, the line naming a withheld job scrubbed.
+        wanted.push((
+            "\"state\":\"exited\"".into(),
+            "WebPlanRun",
+            "open.json".into(),
+        ));
+        wanted.push(("202 Accepted".into(), "WebPlanRun", "open.json".into()));
+        wanted.push((
+            format!("\"job_id\":\"{}\"", o.o2),
+            "WebPlanRun",
+            LAUNCH_OPEN.into(),
+        ));
+        wanted.push((
+            "stage load waits for job [withheld] of [withheld]".into(),
+            "WebPlanRun",
+            LAUNCH_OPEN.into(),
+        ));
         for (needle, surface, ask_has) in &wanted {
             let shown = answers[0].iter().any(|a| {
                 a.surface == *surface && a.ask.contains(ask_has.as_str()) && a.raw.contains(needle)
@@ -1861,6 +2077,32 @@ fn run_shape(shape: Shape) -> Vec<String> {
                 problems.push(format!(
                     "{shape:?}: {surface} never showed the open {needle} (asked with {ask_has})"
                 ));
+            }
+        }
+        // What an export must not draw from what it withholds, though it
+        // names nothing: a launch's lines before it names its job; and,
+        // where the champion is a hash the shape withholds, a verdict
+        // against it (`ctrl`'s, which no champion move rests on) and the
+        // champion's scorecard and scores.
+        let mut unwanted: Vec<(&str, &str, &str)> =
+            vec![("resolving", "WebPlanRun", LAUNCH_STARTING)];
+        if overlays[0].champion_withheld {
+            unwanted.extend([
+                ("d2d2d2d2", "WebExp", "/api/exp/digits"),
+                ("champion_scorecard", "WebExp", "/scorecard"),
+                ("\"champion\":", "WebExp", "/scorecard"),
+            ]);
+        }
+        for (needle, surface, ask_has) in unwanted {
+            for (world, world_answers) in answers.iter().enumerate() {
+                for a in world_answers.iter().filter(|a| {
+                    a.surface == surface && a.ask.contains(ask_has) && a.raw.contains(needle)
+                }) {
+                    problems.push(format!(
+                        "{shape:?} {surface} {}: shows {needle} in world {world}\n{}",
+                        a.ask, a.raw
+                    ));
+                }
             }
         }
     }
@@ -2081,7 +2323,8 @@ fn every_export_surface_is_listed_once() {
             | ExportSurface::WebQueue
             | ExportSurface::WebCancel
             | ExportSurface::WebRun
-            | ExportSurface::WebCost => EXPORT_SURFACES.contains(&s),
+            | ExportSurface::WebCost
+            | ExportSurface::WebPlanRun => EXPORT_SURFACES.contains(&s),
         }
     };
     for &surface in EXPORT_SURFACES {
@@ -2089,7 +2332,7 @@ fn every_export_surface_is_listed_once() {
     }
     assert_eq!(
         EXPORT_SURFACES.len(),
-        17,
+        18,
         "a new surface: list it and drive it"
     );
 }
@@ -2346,6 +2589,242 @@ fn every_web_route_is_classified() {
     assert_eq!(
         routes_in("x.route(ROUTE, get(h))"),
         [NON_LITERAL.to_string()]
+    );
+}
+
+/// What reaches a store of tenant data from the web sidecar's code (the
+/// authorities of docs/EXPORT_BOUNDARY.md, and the sidecar's own ways to
+/// them): a route classified as reading no tenant data may use none.
+const STORE_READERS: &[&str] = &[
+    "blut::jobs",
+    "blut::lineage_db",
+    "LineageDb",
+    "blut::model_registry",
+    "blut::registry_db",
+    "blut::datasets_db",
+    "blut::dataset_sources",
+    "blut::catalog",
+    "blut::exp",
+    "blut::queue",
+    "blut::cost",
+    "blut::run_ledger",
+    "blut::paths",
+    "blut::sla",
+    "use blut::{",
+    "with_boundary(",
+    "exported(",
+    "exportable_job(",
+    "visible_ranks(",
+    "stores(",
+];
+
+/// Each route a source registers, with the handlers its registration names
+/// (`.route("PATH", get(m::f).put(g))`).
+fn routes_with_handlers(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(".route(") {
+        rest = &rest[at + ".route(".len()..];
+        let mut depth = 1usize;
+        let mut end = rest.len();
+        for (i, c) in rest.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let args = &rest[..end];
+        let Some(path) = args
+            .trim_start()
+            .strip_prefix('"')
+            .and_then(|body| body.split('"').next())
+        else {
+            continue;
+        };
+        let mut handlers = Vec::new();
+        for method in ["get(", "post(", "put(", "patch(", "delete(", "any("] {
+            let mut tail = args;
+            while let Some(m) = tail.find(method) {
+                let before = tail[..m].chars().last();
+                tail = &tail[m + method.len()..];
+                if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let name: String = tail
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':')
+                    .collect();
+                if !name.is_empty() {
+                    handlers.push(name);
+                }
+            }
+        }
+        out.push((path.to_string(), handlers));
+    }
+    out
+}
+
+/// Where the handler `name` (`f`, `m::f`, `a::b::f`) that the source `from`
+/// names is defined: a source file, or a module directory (ending in `/`),
+/// in `sources`.
+fn handler_module(sources: &BTreeMap<String, String>, from: &str, name: &str) -> String {
+    let segments: Vec<&str> = name.split("::").collect();
+    let modules = &segments[..segments.len() - 1];
+    if modules.is_empty() {
+        return from.to_string();
+    }
+    let base = match from.rsplit_once('/') {
+        Some((dir, "lib.rs" | "mod.rs" | "main.rs")) => dir.to_string(),
+        _ => from.trim_end_matches(".rs").to_string(),
+    };
+    let path = format!("{base}/{}", modules.join("/"));
+    if sources.contains_key(&format!("{path}.rs")) {
+        format!("{path}.rs")
+    } else {
+        format!("{path}/")
+    }
+}
+
+/// Every reach of a store from a route `class_of` classifies as reading no
+/// tenant data, in `sources` (path, non-test code): its handler's body, or,
+/// when every route its module handles is so classified, any of the
+/// module's code.
+fn store_reads(
+    sources: &BTreeMap<String, String>,
+    class_of: &dyn Fn(&str) -> Option<Class>,
+) -> Vec<String> {
+    type Use = (String, String, Class);
+    let mut by_module: BTreeMap<String, Vec<Use>> = BTreeMap::new();
+    for (rel, code) in sources {
+        for (route, handlers) in routes_with_handlers(code) {
+            let Some(class) = class_of(&route) else {
+                continue;
+            };
+            for handler in handlers {
+                let module = handler_module(sources, rel, &handler);
+                let function = handler.rsplit("::").next().unwrap_or(&handler).to_string();
+                by_module
+                    .entry(module)
+                    .or_default()
+                    .push((route.clone(), function, class));
+            }
+        }
+    }
+    let mut problems = Vec::new();
+    for (module, uses) in &by_module {
+        let code: String = sources
+            .iter()
+            .filter(|(rel, _)| *rel == module || (module.ends_with('/') && rel.starts_with(module)))
+            .map(|(_, code)| code.as_str())
+            .collect();
+        let whole = uses.iter().all(|u| matches!(u.2, Class::NoTenantData(_)));
+        for (route, function, class) in uses {
+            if !matches!(class, Class::NoTenantData(_)) {
+                continue;
+            }
+            let scanned = if whole {
+                code.as_str()
+            } else {
+                match fn_body(&code, function) {
+                    Some(body) => body,
+                    None => {
+                        problems.push(format!("{route}: no fn {function} in {module}"));
+                        continue;
+                    }
+                }
+            };
+            for reader in STORE_READERS {
+                if scanned.contains(reader) {
+                    problems.push(format!(
+                        "{route} is classified as reading no tenant data, but {} {function} \
+                         in {module} reaches a store ({reader}): classify it as an export",
+                        if whole { "the module of" } else { "fn" }
+                    ));
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// G3: every web route classified as reading no tenant data reaches no
+/// store, so one that starts serving tenant data fails here until it is
+/// classified as an export, and so driven by the matrix.
+#[test]
+fn no_tenant_data_route_reaches_a_store() {
+    let mut files = Vec::new();
+    rust_files(&repo().join("crates/blut-web/src"), &mut files);
+    let mut sources = BTreeMap::new();
+    for file in &files {
+        let text = std::fs::read_to_string(file).unwrap();
+        let code = text
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(&text)
+            .to_string();
+        let rel = file
+            .strip_prefix(repo())
+            .unwrap_or(file)
+            .display()
+            .to_string();
+        sources.insert(rel, code);
+    }
+    let class_of = |route: &str| {
+        WEB_ROUTES
+            .iter()
+            .find(|(r, _)| *r == route)
+            .map(|(_, c)| *c)
+    };
+    let problems = store_reads(&sources, &class_of);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    // The guard reads every route registration: the editor's package is
+    // scanned whole, the dashboard shell by its handler.
+    let editor = handler_module(&sources, "crates/blut-web/src/lib.rs", "gui::editor::page");
+    assert_eq!(editor, "crates/blut-web/src/gui/editor/");
+    assert!(sources.keys().any(|k| k.starts_with(&editor)));
+
+    // Planted reaches are caught: a handler that reads the jobs in a module
+    // with export routes, and a helper of a package whose every route reads
+    // no tenant data.
+    let class_of = |route: &str| match route {
+        "/api/x" => Some(Class::Export(ExportSurface::WebJobs)),
+        _ => Some(Class::NoTenantData("planted")),
+    };
+    let planted = |shell: &str, helper: &str| {
+        BTreeMap::from([
+            (
+                "s/lib.rs".to_string(),
+                format!(
+                    "fn router() {{ x.route(\"/api/x\", get(x)).route(\"/\", get(shell))\
+                     .route(\"/api/p\", post(pkg::open)) }}\n\
+                     fn x() {{ blut::jobs::list_jobs() }}\nfn shell() {{ {shell} }}\n"
+                ),
+            ),
+            (
+                "s/pkg/mod.rs".to_string(),
+                "pub fn open() { help() }\n".to_string(),
+            ),
+            (
+                "s/pkg/help.rs".to_string(),
+                format!("fn help() {{ {helper} }}\n"),
+            ),
+        ])
+    };
+    assert!(store_reads(&planted("PAGE.respond()", "parse()"), &class_of).is_empty());
+    assert_eq!(
+        store_reads(&planted("blut::jobs::list_jobs()", "parse()"), &class_of).len(),
+        1
+    );
+    assert_eq!(
+        store_reads(&planted("PAGE.respond()", "LineageDb::open()"), &class_of).len(),
+        1
     );
 }
 

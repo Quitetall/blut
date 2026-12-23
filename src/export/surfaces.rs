@@ -31,6 +31,7 @@ pub enum ExportSurface {
     WebCancel,
     WebRun,
     WebCost,
+    WebPlanRun,
 }
 
 /// Every [`ExportSurface`], once.
@@ -52,6 +53,7 @@ pub const EXPORT_SURFACES: &[ExportSurface] = &[
     ExportSurface::WebCancel,
     ExportSurface::WebRun,
     ExportSurface::WebCost,
+    ExportSurface::WebPlanRun,
 ];
 
 /// How a command, route or primitive is classified.
@@ -61,7 +63,9 @@ pub enum Class {
     Export(ExportSurface),
     /// A local view for the box owner, trusted with every tenant (why).
     Local(&'static str),
-    /// It reads no tenant data (why).
+    /// It reads no tenant data (why). A web route so classified is held to
+    /// it: the export matrix requires that its handler, and the whole of a
+    /// module every route of which is so classified, reaches no store.
     NoTenantData(&'static str),
     /// Bytes leave the box by dispatch, not by a view: gated by the run's
     /// custody at launch, not by this predicate (what gates it today).
@@ -299,49 +303,37 @@ pub const WEB_ROUTES: &[(&str, Class)] = &[
     ),
     (
         "/api/plan/files",
-        NoTenantData("plan files of the editor workspace"),
+        NoTenantData("the editor workspace's plan files; gui/editor reads no store"),
     ),
     (
         "/api/plan/file",
-        NoTenantData("plan files of the editor workspace"),
+        NoTenantData("the editor workspace's plan files; gui/editor reads no store"),
     ),
     (
         "/api/plan/apply",
-        NoTenantData("plan files of the editor workspace"),
+        NoTenantData("edits the buffer it is sent; gui/editor reads no store"),
     ),
     (
         "/api/plan/check",
-        NoTenantData("checks a workspace plan against the stage catalog"),
+        NoTenantData("relays `plan check` (ENGINE) on the buffer it is sent"),
     ),
     (
         "/api/plan/catalog",
-        NoTenantData("the stage catalog, no tenant data"),
+        NoTenantData("relays `catalog export` (ENGINE): the stage catalog"),
     ),
     (
         "/api/plan/star",
-        NoTenantData("plan files of the editor workspace"),
+        NoTenantData("evaluates a workspace `.star` file out of process; reads no store"),
     ),
-    (
-        "/api/plan/run",
-        NoTenantData(
-            "starts a workspace plan as `plan run --tenant default`, through the launch \
-             custody; answers its launch id, or a dry run's log tail",
-        ),
-    ),
-    (
-        "/api/plan/runs/{launch}",
-        NoTenantData(
-            "the job id and log tail of a run this GUI started; not yet judged by the \
-             boundary as its job (owed)",
-        ),
-    ),
+    ("/api/plan/run", Export(S::WebPlanRun)),
+    ("/api/plan/runs/{launch}", Export(S::WebPlanRun)),
     (
         "/api/comfy/import",
-        NoTenantData("converts a workflow file; no tenant data"),
+        NoTenantData("converts a workflow file; gui/comfy reads no store"),
     ),
     (
         "/api/comfy/export",
-        NoTenantData("converts a workflow file; no tenant data"),
+        NoTenantData("converts a workflow file; gui/comfy reads no store"),
     ),
     ("/api/gui/{*rest}", NoTenantData("the GUI is off")),
     ("/api/plan/{*rest}", NoTenantData("the GUI is off")),

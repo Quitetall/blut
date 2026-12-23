@@ -97,6 +97,23 @@ impl Fixture {
 fn marker_cli() -> &'static Path {
     static CLI: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     CLI.get_or_init(|| {
+        // The stores the export boundary reads (a run's launch and status
+        // are judged on it): this binary's own, empty, set before any test
+        // builds a GUI.
+        let stores = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("gui-security-stores-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stores);
+        std::fs::create_dir_all(stores.join("train-jobs")).unwrap();
+        for (key, value) in [
+            ("BLUT_TRAIN_DATA_DIR", stores.clone()),
+            ("BLUT_TRAIN_JOBS_DIR", stores.join("train-jobs")),
+            ("BLUT_REGISTRY_DB", stores.join("registry.db")),
+            ("BLUT_MEMORY_DB", stores.join("conversations.db")),
+        ] {
+            // SAFETY: set once, from the first fixture, before any test of
+            // this binary builds a GUI or reads these.
+            unsafe { std::env::set_var(key, value) };
+        }
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("gui-security-marker-cli.sh");
@@ -712,6 +729,10 @@ impl Home {
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("LAMU_TRAIN_DATA_DIR", self.root.join("data"))
             .env("BLUT_REGISTRY_DB", self.root.join("registry.db"))
+            // The test binary's own stores are not the server's.
+            .env_remove("BLUT_TRAIN_DATA_DIR")
+            .env_remove("BLUT_TRAIN_JOBS_DIR")
+            .env_remove("BLUT_MEMORY_DB")
             .env_remove("BLUT_TRIGGERS")
             .env("RUST_LOG", "info")
             .stdin(Stdio::null());

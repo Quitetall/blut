@@ -434,6 +434,10 @@ async fn the_fragments_escape_every_string_and_drop_javascript_links() {
     // Experiment `xss`: a metric, a hypothesis and a reason that are markup,
     // and a trial whose tracker links are `javascript:` and https.
     let job = "20261201-120000-000000010";
+    // Its job carries its tenant, as every launch writes it: the export
+    // shows no trial of a job no record gives a tenant.
+    std::fs::create_dir_all(sb.root().join("jobs").join(job)).unwrap();
+    std::fs::write(sb.root().join("jobs").join(job).join("tenant"), TENANT).unwrap();
     let fp = content_id("ee");
     let metrics = MetricSet::new(vec![MetricPolicy::new(
         HOSTILE,
