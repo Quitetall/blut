@@ -149,7 +149,21 @@ pub struct CacheHandle {
     /// The remote tier as a store backend opened it (#143). When set it is the
     /// remote tier, and [`remote`](Self::remote) is not consulted.
     pub remote_tier: Option<Arc<dyn RemoteTier>>,
+    /// The launch's custody, which partitions the shared tiers
+    /// (docs/EXPORT_BOUNDARY.md §10, [`with_custody`](Self::with_custody)).
+    /// `None` (a library caller, a test) keeps the unpartitioned layout.
+    pub(crate) custody: Option<Arc<crate::custody::gate::RunCustody>>,
 }
+
+/// The folder under a global cache root that holds its custody partitions.
+const CUSTODY_PARTITIONS: &str = "custody-v2";
+/// Where an Open partition records the job that wrote each entry.
+const CACHE_WRITERS: &str = "v1/cache-writers";
+/// The prefix, under a remote tier's own, of the Open partition a launch
+/// opens its tier at (`cli::recipe::remote_cache`): only an Open launch
+/// attaches the tier, and an entry written before the partition existed is
+/// never read.
+pub(crate) const OPEN_REMOTE_PARTITION: &str = "custody-v2/open";
 
 impl CacheHandle {
     /// Construct a per-job cache handle.
@@ -159,6 +173,7 @@ impl CacheHandle {
             global: None,
             remote: None,
             remote_tier: None,
+            custody: None,
         }
     }
 
@@ -205,13 +220,78 @@ impl CacheHandle {
         }
     }
 
-    /// The remote tier lookups and inserts use: `remote_tier`, else `remote`.
-    fn remote_view(&self) -> Option<&dyn RemoteTier> {
-        match (&self.remote_tier, &self.remote) {
-            (Some(tier), _) => Some(tier.as_ref()),
-            (None, Some(store)) => Some(store),
-            (None, None) => None,
+    /// Partition the shared tiers by the launch's custody `run`
+    /// (docs/EXPORT_BOUNDARY.md §10), as it is at each lookup and insert:
+    ///
+    /// - the global cache is `<global>/custody-v2/open` while the job is
+    ///   Open and `<global>/custody-v2/restricted` once it is not (a
+    ///   tightened job writes to `restricted` from then on). `global` is
+    ///   already the tenant's ([`with_tenant`](Self::with_tenant)). Each
+    ///   `open` entry records the job that wrote it, and a lookup takes it
+    ///   only while that job is effectively Open;
+    /// - the remote tier is used only while the job is Open (the launch
+    ///   opens it at the Open partition, `custody-v2/open`).
+    pub fn with_custody(self, run: Arc<crate::custody::gate::RunCustody>) -> Self {
+        Self {
+            custody: Some(run),
+            ..self
         }
+    }
+
+    /// The custody partition the shared tiers use now: `None` without one,
+    /// else whether the job is Open.
+    fn partition(&self) -> Option<(bool, &crate::custody::gate::RunCustody)> {
+        self.custody.as_deref().map(|run| (run.is_open(), run))
+    }
+
+    /// The global cache root lookups and inserts use now, and whether it is
+    /// an Open partition (whose entries record their writer).
+    fn global_root(&self) -> Option<(PathBuf, bool)> {
+        let global = self.global.as_ref()?;
+        Some(match self.partition() {
+            None => (global.clone(), false),
+            Some((open, _)) => {
+                let side = if open { "open" } else { "restricted" };
+                (global.join(CUSTODY_PARTITIONS).join(side), open)
+            }
+        })
+    }
+
+    /// The remote tier lookups and inserts use: `remote_tier`, else
+    /// `remote`; with a custody partition, only while the job is Open.
+    fn remote_view(&self) -> Option<&dyn RemoteTier> {
+        let tier: &dyn RemoteTier = match (&self.remote_tier, &self.remote) {
+            (Some(tier), _) => tier.as_ref(),
+            (None, Some(store)) => store,
+            (None, None) => return None,
+        };
+        match self.partition() {
+            None | Some((true, _)) => Some(tier),
+            Some((false, _)) => None,
+        }
+    }
+
+    /// Whether the entry `key` of the Open partition `root` was written by
+    /// a job that is effectively Open now. Without a record of its writer
+    /// it is not.
+    fn writer_open(&self, root: &Path, key: InvocationKey) -> bool {
+        let Some((_, run)) = self.partition() else {
+            return true;
+        };
+        std::fs::read_to_string(root.join(CACHE_WRITERS).join(key.to_hex()))
+            .is_ok_and(|writer| run.writer_open(writer.trim()))
+    }
+
+    /// Record this job as the writer of `key` in the Open partition `root`,
+    /// before the entry's invocation record is published.
+    fn record_writer(&self, root: &Path, key: InvocationKey) -> std::io::Result<()> {
+        let Some((_, run)) = self.partition() else {
+            return Ok(());
+        };
+        write_atomic(
+            &root.join(CACHE_WRITERS).join(key.to_hex()),
+            run.job_id().as_bytes(),
+        )
     }
 
     /// Default global cache location: `$XDG_CACHE_HOME/blut/train-cache/`
@@ -373,8 +453,11 @@ impl CacheHandle {
         stage: &dyn StageDyn,
         into_stage_dir: &Path,
     ) -> Option<CacheHit> {
-        for base in self.search_order() {
-            if let Some(hit) = lookup_local(base, key, stage, into_stage_dir) {
+        for (base, open) in self.search_order() {
+            if open && !self.writer_open(&base, key) {
+                continue;
+            }
+            if let Some(hit) = lookup_local(&base, key, stage, into_stage_dir) {
                 return Some(hit);
             }
         }
@@ -465,7 +548,9 @@ impl CacheHandle {
             }
         };
 
-        if local_object_ready
+        if local_object_ready && let Err(error) = self.record_written(key) {
+            tracing::warn!("cache: remote hit verified but its writer was not recorded: {error}");
+        } else if local_object_ready
             && let Err(error) =
                 put_local_repairing_corrupt(&local, ObjectKey::CacheInvocation(key), &record_bytes)
         {
@@ -517,6 +602,7 @@ impl CacheHandle {
         ensure_cache_bytes_bound(&record_bytes, MAX_CACHE_RECORD_BYTES, "invocation record")?;
         let target = self.write_store();
         put_local_repairing_corrupt(&target, ObjectKey::Artifact(content_id), &object_bytes)?;
+        self.record_written(key)?;
         put_local_repairing_corrupt(&target, ObjectKey::CacheInvocation(key), &record_bytes)?;
 
         if let Some(remote) = self.remote_view() {
@@ -586,6 +672,7 @@ impl CacheHandle {
         ensure_cache_bytes_bound(&record_bytes, MAX_CACHE_RECORD_BYTES, "invocation record")?;
         let target = self.write_store();
         put_local_repairing_corrupt(&target, ObjectKey::Artifact(content_id), &object_bytes)?;
+        self.record_written(key)?;
         put_local_repairing_corrupt(&target, ObjectKey::CacheInvocation(key), &record_bytes)?;
         #[cfg(test)]
         run_optional_local_insert_hook(&self.entry_path_for_write(key));
@@ -642,33 +729,53 @@ impl CacheHandle {
             .map_err(store_io)
     }
 
-    /// Search order for lookups: global first when `--shared-cache`
-    /// promoted it, then job-local. Writes always go to
-    /// `write_target` (job-local unless `--shared-cache`).
-    fn search_order(&self) -> Vec<&Path> {
+    /// Search order for lookups: the global root first when
+    /// `--shared-cache` promoted it, then job-local; each with whether it
+    /// is an Open partition. Writes always go to `write_target` (job-local
+    /// unless `--shared-cache`).
+    fn search_order(&self) -> Vec<(PathBuf, bool)> {
         let mut v = Vec::with_capacity(2);
-        if let Some(g) = &self.global {
-            v.push(g.as_path());
-        }
-        v.push(self.job_local.as_path());
+        v.extend(self.global_root());
+        v.push((self.job_local.clone(), false));
         v
     }
 
-    fn write_target(&self) -> &Path {
+    fn write_target(&self) -> (PathBuf, bool) {
         // With --shared-cache: writes go to the global cache so
         // future jobs share. Without: writes are job-local only.
         // The job-local path is always also a search target on
         // lookup, so a global hit is preferred when both are
         // populated.
-        match &self.global {
-            Some(g) => g.as_path(),
-            None => &self.job_local,
+        self.global_root()
+            .unwrap_or_else(|| (self.job_local.clone(), false))
+    }
+
+    /// Record this job as the writer of `key` when the write target is an
+    /// Open partition.
+    fn record_written(&self, key: InvocationKey) -> std::io::Result<()> {
+        match self.write_target() {
+            (root, true) => self.record_writer(&root, key),
+            (_, false) => Ok(()),
         }
     }
 
     fn write_store(&self) -> BlockingObjectStore {
-        BlockingObjectStore::filesystem(self.write_target())
+        BlockingObjectStore::filesystem(self.write_target().0)
     }
+}
+
+/// `key` salted with the digest of a node's resolved reads (§10 of
+/// docs/EXPORT_BOUNDARY.md): an Open node's entry is keyed on what its
+/// arguments resolved to (canonical paths with their stat identity, record
+/// ids), not only on their text, so one argument text resolved in two
+/// folders never shares an entry.
+pub(crate) fn salted_with_reads(key: InvocationKey, reads: &[u8; 32]) -> InvocationKey {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"blut.cache.custody-reads.v1\0");
+    hasher.update(key.digest().0);
+    hasher.update(reads);
+    InvocationKey::from_digest(ContentHash(hasher.finalize().into()))
 }
 
 #[derive(Clone, Debug)]

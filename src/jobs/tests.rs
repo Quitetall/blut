@@ -991,28 +991,48 @@ fn engine_sources() -> Vec<(String, String)> {
     out
 }
 
-/// E6: every path that mints a job writes its tenant and launch custody
-/// together ([`write_launch_markers`], which takes a judged
-/// [`crate::export::LaunchCustody`]) before the run ledger records its
-/// start, so no job directory carries a tenant without the custody the
-/// sidecars obey. Each non-test file that mints a job id is listed with
-/// the file and call that record its custody; a new minting path fails
-/// here until it is listed, and nothing but `write_launch_markers` writes
-/// either marker. What each launch judges is held by behaviour tests
-/// (`cli::launch_custody_tests`, `k8s_run::custody_tests`).
+/// The body of `fn name(` in `text`, up to the next item at the same
+/// indentation (empty when there is none).
+fn body_of<'a>(text: &'a str, name: &str) -> &'a str {
+    text.split(&format!("fn {name}("))
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .unwrap_or_default()
+}
+
+/// E6: every path that mints a job records its v2 custody
+/// (`custody.json`, its inputs, the tenant marker:
+/// docs/EXPORT_BOUNDARY.md §4.1) before anything else of it, and before
+/// the run ledger records its start: `run_record::start_run` takes the
+/// record's [`crate::custody::CustodyReceipt`], so a run start without a
+/// record does not compile. Each non-test file that mints a job id is
+/// listed with the file and call that record its custody, and each
+/// surface that launches is listed with the route it takes (recipe, plan,
+/// cookbook, exp trial and try, study, partition backfill, sweep,
+/// schedule (a `recipe run` of its own), exp driver, smoke, hpo, k8s,
+/// `blut run`, and both resumes, which judge into `resume-N`). A new
+/// minting path or route fails here until it is listed; nothing but the
+/// custody record writes either job marker. What each launch judges is
+/// held by behaviour tests (`cli::launch_custody_tests`,
+/// `k8s_run::custody_tests`, `custody::gate::tests`).
 #[test]
-fn every_job_minting_path_writes_its_launch_custody() {
+fn every_path_that_mints_a_job_writes_a_v2_record() {
     // (the file that mints, the file that records its custody, the call)
     const MINTING: &[(&str, &str, &str)] = &[
         // `prepare_compiled_plan_launch`: every recipe, plan, GUI plan,
-        // trial and preflight launch; `persist_launch_records` writes both.
+        // trial and preflight launch; it judges, and
+        // `persist_launch_records` records first.
         (
             "cli/recipe/launch.rs",
-            "cli/recipe.rs",
-            "write_launch_markers(",
+            "cli/recipe/launch.rs",
+            "judge_launch(",
         ),
-        ("cli/hpo.rs", "cli/hpo.rs", "write_launch_markers("),
-        ("cli/k8s_run.rs", "cli/k8s_run.rs", "write_launch_markers("),
+        ("cli/hpo.rs", "cli/hpo.rs", "custody\n        .record()"),
+        (
+            "cli/k8s_run.rs",
+            "cli/k8s_run.rs",
+            "custody\n        .record()",
+        ),
         // A trial and a smoke run mint the id, then launch through
         // `prepare_compiled_plan_launch` with it as a preset job id.
         (
@@ -1025,6 +1045,22 @@ fn every_job_minting_path_writes_its_launch_custody() {
             "exp/preflight/smoke.rs",
             "with_preset_job_id(",
         ),
+    ];
+    // (the surface, the route it launches by)
+    const ROUTES: &[(&str, &str)] = &[
+        ("cli/recipe/compile.rs", "prepare_compiled_plan_launch("),
+        ("cli/recipe/compile.rs", "launch_compiled_plan("),
+        ("cli/recipe.rs", "launch_compiled_plan("),
+        ("cli/recipe.rs", "run_one_recipe("),
+        ("cli/recipe/sweep.rs", "run_one_recipe("),
+        ("cli/cookbook.rs", "launch_compiled_plan("),
+        ("cli/run_cmd.rs", "launch_compiled_plan("),
+        ("cli/recipe/ticket.rs", "launch_compiled_plan("),
+        ("exp/driver/run.rs", "launch_trial_plan("),
+        ("exp/preflight/smoke.rs", "launch_preflight_plan("),
+        ("cli/study.rs", "hpo::run_hpo("),
+        ("cli/mod.rs", "recipe::judge_resume("),
+        ("cli/plan_resume_spec.rs", "recipe::judge_resume("),
     ];
     let sources = engine_sources();
     let text_of = |rel: &str| {
@@ -1043,7 +1079,7 @@ fn every_job_minting_path_writes_its_launch_custody() {
     listed.sort();
     assert_eq!(
         minting, listed,
-        "a file mints job ids; list how it records the launch custody"
+        "a file mints job ids; list how it records the custody"
     );
     for (rel, recorder, call) in MINTING {
         assert!(
@@ -1051,14 +1087,66 @@ fn every_job_minting_path_writes_its_launch_custody() {
             "{rel}: {recorder} has no `{call}`"
         );
     }
+    for (rel, route) in ROUTES {
+        assert!(
+            text_of(rel).contains(route),
+            "{rel} no longer calls {route}"
+        );
+    }
+    // Every route ends in the one judged launch: each named entry hands
+    // the plan on, `prepare_compiled_plan_launch` judges it before
+    // writing anything, and `persist_launch_records` records first.
+    let launch = text_of("cli/recipe/launch.rs");
+    let ticket = text_of("cli/recipe/ticket.rs");
+    let compile = text_of("cli/recipe/compile.rs");
+    for (text, entry, next) in [
+        (
+            launch,
+            "launch_compiled_plan",
+            "prepare_compiled_plan_launch(",
+        ),
+        (ticket, "launch_trial_plan", "launch_compiled_plan("),
+        (ticket, "launch_preflight_plan", "launch_compiled_plan("),
+        (compile, "run_one_recipe", "run_one_recipe_resolved("),
+        (compile, "run_one_recipe_resolved", "launch_compiled_plan("),
+        (launch, "prepare_compiled_plan_launch", "judge_launch("),
+    ] {
+        assert!(
+            body_of(text, entry).contains(next),
+            "{entry} no longer reaches {next}"
+        );
+    }
+    let persist = body_of(text_of("cli/recipe.rs"), "persist_launch_records");
+    match (persist.find(".record()"), persist.find("start_run(")) {
+        (Some(record), Some(start))
+            if record < persist.find("write_").unwrap_or(usize::MAX) && record < start => {}
+        _ => panic!("persist_launch_records does not record the custody first"),
+    }
+    // A run starts only where the custody was recorded first.
+    for (rel, text) in &sources {
+        if rel == "run_record.rs" || !text.contains("run_record::start_run(") {
+            continue;
+        }
+        let record = text.find(".record()");
+        let start = text.find("run_record::start_run(");
+        assert!(
+            matches!((record, start), (Some(r), Some(s)) if r < s),
+            "{rel} starts a run before recording its custody"
+        );
+    }
     for (rel, text) in &sources {
         if rel == "jobs.rs" {
             continue;
         }
-        for call in ["write_tenant(", "write_custody("] {
+        for call in [
+            "write_tenant(",
+            "write_custody(",
+            "write_launch_markers(",
+            "write_markers_in(",
+        ] {
             assert!(
                 !text.contains(call),
-                "{rel} calls `{call}`; write both markers with `write_launch_markers`"
+                "{rel} calls `{call}`; a launch records its custody (custody::gate)"
             );
         }
     }

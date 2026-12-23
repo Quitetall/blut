@@ -52,6 +52,10 @@ pub struct LaunchFlags {
     /// `blut run` DAG file).
     #[arg(long)]
     pub fail_fast: bool,
+    /// Refuse the launch, before any job exists, unless its custody is
+    /// Open (exit 77).
+    #[arg(long)]
+    pub require_open: bool,
     /// The scheduling flags (docs/HOST_SCHEDULING.md). Boxed: the
     /// subcommand enums that flatten these flags stay small.
     #[command(flatten)]
@@ -142,6 +146,8 @@ pub(crate) struct LaunchOptions {
     pub(crate) node_cpu_admission: bool,
     /// Keep the job directory this long after the job ends (`--retain`).
     pub(crate) retain: Option<Duration>,
+    /// Refuse the launch unless its custody is Open (`--require-open`).
+    pub(crate) require_open: bool,
 }
 
 /// `launch.json`: how a job was launched.
@@ -262,6 +268,7 @@ impl LaunchOptions {
             pools: flags.pools.clone(),
             wait: flags.wait.as_deref().map(parse_wait).transpose()?,
             ticket_meta: ticket_meta_of(&flags.sched)?,
+            require_open: flags.require_open,
             retain: flags
                 .sched
                 .retain
@@ -286,6 +293,42 @@ impl LaunchOptions {
     pub(crate) fn top_level(mut self) -> Self {
         self.top_level = true;
         self
+    }
+
+    /// Refuse the launch unless its custody is Open (`--require-open`).
+    pub(crate) fn with_require_open(mut self, require_open: bool) -> Self {
+        self.require_open = require_open;
+        self
+    }
+
+    /// What of these options a stage or the queue is handed, which the
+    /// launch's custody judges (docs/EXPORT_BOUNDARY.md §3.1,
+    /// `LaunchOptions`): the ticket's project, supersede key and `--after`
+    /// jobs, the class, the pools and the deadline. Null when none is set.
+    pub(crate) fn judged(&self) -> serde_json::Value {
+        let mut judged = serde_json::Map::new();
+        if let Ok(meta) = serde_json::to_value(&self.ticket_meta)
+            && meta.as_object().is_some_and(|meta| !meta.is_empty())
+        {
+            judged.insert("ticket".into(), meta);
+        }
+        if let Some(class) = self.class {
+            judged.insert("class".into(), serde_json::json!(class.as_str()));
+        }
+        if !self.pools.is_empty() {
+            judged.insert("pools".into(), serde_json::json!(self.pools));
+        }
+        if let Some(deadline) = self.deadline {
+            judged.insert(
+                "deadline_secs".into(),
+                serde_json::json!(deadline.as_secs()),
+            );
+        }
+        if judged.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::Object(judged)
+        }
     }
 
     /// Record the PlanSpec the job runs, so it can be resumed from it.

@@ -14,24 +14,29 @@ mod report;
 
 use admission::*;
 
-/// The launch custody of an hpo study, judged as a recipe launch's is
-/// ([`super::recipe::plan_launch_custody`]): the export boundary over the
+/// What an hpo study gives its stages (docs/EXPORT_BOUNDARY.md §3.1), as
+/// a recipe launch's inputs ([`super::recipe::plan_launch_inputs`]) over the
 /// merged plan of its initial trials (every node's and map template's
-/// arguments, each initial trial's recipe arguments among them), what its
-/// `marker` records (the study's own and source arguments, and what each
-/// registry handle resolved to), and its search space, whose choices (a path,
-/// a hash, a marker) a trial added at run time may still take. Restricted
-/// when the space cannot be judged.
-fn hpo_custody(
-    tenant: &crate::tenant::Tenant,
+/// arguments, each initial trial's recipe arguments among them) and what
+/// its `marker` records, plus its `trials` and search `space`: each initial
+/// trial's args, and each choice applied singly to `base` in the shape a
+/// trial that draws it runs with (a path, a hash, a marker a trial added
+/// at run time may still take), and the raw space.
+fn hpo_inputs(
     plan: &crate::framework::plan::CompiledPlan,
     marker: &RecipeMarker,
+    base: &serde_json::Value,
     space: &crate::hpo::SearchSpace,
-) -> crate::export::LaunchCustody {
-    match serde_json::to_value(space) {
-        Ok(space) => super::recipe::plan_launch_custody(tenant, plan, Some(marker), Some(space)),
-        Err(_) => crate::export::LaunchCustody::unjudged(),
-    }
+    trials: &[crate::hpo::TrialPlan],
+) -> Result<crate::custody::LaunchInputs> {
+    let mut inputs = super::recipe::plan_launch_inputs(
+        plan,
+        Some(marker),
+        &super::launch_options::LaunchOptions::default(),
+    )?;
+    let overlays: Vec<_> = trials.iter().map(|trial| trial.overlay.clone()).collect();
+    inputs.add_hpo(base, space, &overlays)?;
+    Ok(inputs)
 }
 
 #[cfg(test)]
@@ -372,24 +377,11 @@ pub(super) async fn run_hpo(
         resolved_handles,
         launcher: Some(launch_target.as_str().to_string()),
     };
-    // The launch custody: the job directory records it with everything it
-    // judged, every dispatch off the box obeys it, and a cluster launcher
-    // refuses a Restricted study.
-    let custody = hpo_custody(&tenant, &plan, &marker, &sp);
-    crate::export::require_placeable(
-        &tenant,
-        custody.class(),
-        launch_target,
-        &format!("study '{name}'"),
-    )
-    .map_err(|e| anyhow!("{e}"))?;
     let job_id = crate::jobs::new_job_id();
     let job_dir = crate::paths::jobs_dir()?.join(&job_id);
     let launch = super::launch_options::LaunchOptions::default().resolve()?;
     let mut ctx = launch.apply(ExecCtx::new(job_dir.clone()));
-    ctx = ctx
-        .with_tenant(tenant.clone())
-        .with_custody(custody.class());
+    ctx = ctx.with_tenant(tenant.clone());
     ctx = ctx.with_sync_io(sync_io);
 
     if let Some(budget) = tenant_admission
@@ -425,6 +417,23 @@ pub(super) async fn run_hpo(
     // second time.
     let plan = crate::framework::executor::prepare_plan_for_parallel_execution(plan, &mut ctx)
         .map_err(|error| anyhow!("hpo '{name}' execution preparation: {error}"))?;
+    // The study, judged after its plan's last launch-time change and before
+    // anything of it is written (docs/EXPORT_BOUNDARY.md §4.1): the job
+    // directory records it first, every dispatch off the box and the shared
+    // cache tiers obey it, and a cluster launcher refuses a study that is
+    // not Open.
+    let custody = super::recipe::judge_launch(
+        &job_id,
+        &tenant,
+        hpo_inputs(&plan, &marker, &base_args, &sp, &trials)?,
+        Some(&plan),
+        false,
+        launch_target,
+        &format!("study '{name}'"),
+    )?;
+    let run = custody.run_custody();
+    ctx = ctx.with_run_custody(run.clone());
+    ctx.cache = std::sync::Arc::new((*ctx.cache).clone().with_custody(run));
     let footprint = hpo_selected_footprint(
         &plan,
         &trial_recipe_args,
@@ -694,8 +703,9 @@ pub(super) async fn run_hpo(
     // to enter the same reservation/lock/execution path as a prepared recipe.
     let materialized_job_dir = crate::paths::job_dir(&job_id)?;
     debug_assert_eq!(materialized_job_dir, job_dir);
-    crate::jobs::write_launch_markers(&job_id, &tenant, &custody)
-        .with_context(|| format!("persist tenant and custody for {job_id}"))?;
+    let receipt = custody
+        .record()
+        .with_context(|| format!("record the custody of {job_id}"))?;
     crate::jobs::write_experiment(&job_id, experiment.as_deref().unwrap_or(&name))
         .with_context(|| format!("persist experiment for {job_id}"))?;
     // What a relative path in the args names (the launch folder): the
@@ -715,7 +725,7 @@ pub(super) async fn run_hpo(
         let run_facts =
             crate::run_record::surface_facts(reg, &name, crate::run_ledger::Intent::Probe);
         crate::run_record::start_run(
-            &job_id,
+            &receipt,
             &tenant,
             &crate::run_record::LaunchFacts {
                 recipe: &name,

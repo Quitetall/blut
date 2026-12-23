@@ -916,59 +916,97 @@ mod trial_launch_tests {
 #[cfg(test)]
 mod launch_custody_input_tests {
     use super::*;
+    use crate::custody::gate::{JudgedLaunch, testing::RuleJudge};
+    use crate::custody::{Origin, Verdict};
 
-    /// E10: the launch custody is put every argument a stage is given (the
-    /// recipe args, each compiled node's, each map template's) and what the
-    /// marker records (resolved and source args, resolved handles). A read
-    /// of a clinical record that only a node, only a map template or only a
-    /// resolved handle names makes the launch Restricted.
-    #[test]
-    fn the_custody_judges_every_node_template_and_marker_argument() {
-        use blut_types::trust::DataClass;
+    /// The origins of the reasons `plan` (with `marker`) is Restricted by,
+    /// judged by a rule that holds `ward` Restricted; empty when Open.
+    fn restricted_by(
+        ward: &std::path::Path,
+        plan: &crate::framework::plan::CompiledPlan,
+        marker: Option<&RecipeMarker>,
+    ) -> Vec<Origin> {
+        let judge = RuleJudge::new();
+        judge.restrict(ward.display().to_string());
+        let inputs = plan_launch_inputs(
+            plan,
+            marker,
+            &crate::cli::launch_options::LaunchOptions::default(),
+        )
+        .unwrap();
         let td = tempfile::tempdir().unwrap();
-        let stores = crate::export::Stores::under(td.path());
-        let ward = td.path().join("ward.jsonl");
-        let record = crate::datasets_db::DatasetRecord {
-            id: "id-ward".into(),
-            name: "ward".into(),
-            kind: "jsonl".into(),
-            source_path: ward.clone(),
-            sha256: "5".repeat(64),
-            n_examples: 1,
-            n_tokens: None,
-            created_at: 1,
-            metadata: Some(r#"{"clinical":true}"#.into()),
-        };
-        let registry = crate::datasets_db::open_at(&stores.datasets).unwrap();
-        crate::datasets_db::add(&registry, &record).unwrap();
-        let db = crate::lineage_db::LineageDb::open_at(&stores.lineage).unwrap();
-        let boundary = crate::export::ExportBoundary::open(&db, &stores).unwrap();
-        let tenant = crate::tenant::Tenant::parse("research/dev").unwrap();
+        let judged = JudgedLaunch::judge_by(
+            judge,
+            "job",
+            &td.path().join("job"),
+            &crate::tenant::Tenant::default(),
+            inputs,
+            Some(plan),
+        );
+        match judged.verdict() {
+            Verdict::Open => Vec::new(),
+            Verdict::Restricted(reasons) => {
+                reasons.iter().filter_map(|r| r.origin.clone()).collect()
+            }
+        }
+    }
+
+    fn plan(
+        nodes: Vec<serde_json::Value>,
+        template: Vec<serde_json::Value>,
+    ) -> crate::framework::plan::CompiledPlan {
+        crate::framework::plan::CompiledPlan::args_only_for_test(
+            serde_json::json!({ "lr": 1 }),
+            nodes,
+            template,
+        )
+    }
+
+    /// E10, X22: a `.star` recipe's args may be `{}` while the nodes its
+    /// code builds read a clinical path; the launch judged the recipe args
+    /// only. Every argument a stage is given is judged, each node's with
+    /// its own origin, so such a launch is Restricted by its node.
+    #[test]
+    fn a_star_recipe_whose_node_args_name_a_clinical_path_is_restricted() {
+        let ward = std::path::Path::new("/srv/ward/rec.edf");
+        let open = serde_json::json!({ "lr": 1 });
+        let star = crate::framework::plan::CompiledPlan::args_only_for_test(
+            serde_json::json!({}),
+            vec![open.clone(), serde_json::json!({ "data": ward })],
+            Vec::new(),
+        );
+        assert_eq!(
+            restricted_by(ward, &star, None),
+            vec![Origin::Node { id: "1".into() }]
+        );
+        assert!(restricted_by(ward, &plan(vec![open], Vec::new()), None).is_empty());
+    }
+
+    /// E14, X24: a restriction marker that only a map template carries (no
+    /// node has expanded it at launch) made nothing Restricted. Each
+    /// template node is judged with its own origin.
+    #[test]
+    fn a_marker_only_in_a_map_template_is_restricted() {
+        let ward = std::path::Path::new("/srv/ward");
+        let open = serde_json::json!({ "lr": 1 });
+        let marked = serde_json::json!({ "cfg": { "data_class": "clinical" } });
+        assert_eq!(
+            restricted_by(ward, &plan(vec![open.clone()], vec![marked]), None),
+            vec![Origin::Template {
+                expansion: "0".into(),
+                node: "0".into(),
+            }]
+        );
+        assert!(restricted_by(ward, &plan(vec![open.clone()], vec![open]), None).is_empty());
+    }
+
+    /// E10: what the marker records is judged too: a clinical path that only
+    /// a resolved handle or the marker's resolved args name makes the launch
+    /// Restricted.
+    #[test]
+    fn the_marker_args_and_resolved_handles_are_judged() {
+        let ward = std::path::Path::new("/srv/ward/copy.jsonl");
         let open = || serde_json::json!({ "lr": 1 });
-        let read = serde_json::json!({ "data": ward });
-        let class = |plan: &crate::framework::plan::CompiledPlan, marker: Option<&RecipeMarker>| {
-            let (args, source) = plan_launch_inputs(plan, marker, None).unwrap();
-            boundary
-                .launch_class(&tenant, &args, Some(&source))
-                .unwrap()
-        };
-        let plan = |nodes: Vec<serde_json::Value>, template: Vec<serde_json::Value>| {
-            crate::framework::plan::CompiledPlan::args_only_for_test(open(), nodes, template)
-        };
-        assert_eq!(
-            class(&plan(vec![open()], vec![open()]), None),
-            DataClass::Internal
-        );
-        assert_eq!(
-            class(&plan(vec![open(), read.clone()], vec![open()]), None),
-            DataClass::Restricted,
-            "only a compiled node reads it"
-        );
-        assert_eq!(
-            class(&plan(vec![open()], vec![read.clone()]), None),
-            DataClass::Restricted,
-            "only a map template reads it"
-        );
         let mut handles = crate::registry_args::ResolvedHandles::default();
         let resolved: crate::dataset_registry::DatasetResolution =
             serde_json::from_value(serde_json::json!({
@@ -978,7 +1016,7 @@ mod launch_custody_input_tests {
                 "dataset_id": "id-ward",
                 "source_name": "ward",
                 "manifest_sha256": "5".repeat(64),
-                "source_path": "/elsewhere/copy.jsonl",
+                "source_path": ward,
                 "kind": "jsonl",
                 "clinical": false,
                 "pinned_at": 1,
@@ -992,20 +1030,21 @@ mod launch_custody_input_tests {
             resolved_handles: handles,
             launcher: None,
         };
-        assert_eq!(
-            class(&plan(vec![open()], vec![]), Some(&marker)),
-            DataClass::Restricted,
-            "only a resolved handle names its bytes"
+        let only_nodes = plan(vec![open()], Vec::new());
+        let by = restricted_by(ward, &only_nodes, Some(&marker));
+        assert!(
+            by.iter().all(|o| matches!(o, Origin::Marker { .. })) && !by.is_empty(),
+            "only a resolved handle names its bytes: {by:?}"
         );
         let marker = RecipeMarker {
-            args: read,
+            args: serde_json::json!({ "data": ward }),
             resolved_handles: Default::default(),
             ..marker
         };
-        assert_eq!(
-            class(&plan(vec![open()], vec![]), Some(&marker)),
-            DataClass::Restricted,
-            "only the marker's resolved args read it"
+        let by = restricted_by(ward, &only_nodes, Some(&marker));
+        assert!(
+            by.iter().all(|o| matches!(o, Origin::Marker { .. })) && !by.is_empty(),
+            "only the marker's resolved args read it: {by:?}"
         );
     }
 }

@@ -410,6 +410,13 @@ pub(super) fn inject_spawn(
     let local_order = subplan
         .topo_order()
         .map_err(SpawnInjectionError::Structural)?;
+    // Spawn admission (docs/EXPORT_BOUNDARY.md §4.2): the sub-plan is judged
+    // and recorded before it is injected, and one that is not Open tightens
+    // an Open job, which runs on Restricted (O12). A run without a recorded
+    // custody is Restricted already.
+    if let Some(run) = env.custody.run() {
+        run.admit_spawn(&subplan);
+    }
     let base = (orig_n + appended.len()) as NodeId;
     // Resolve every declaring node from the SAME immutable launch witness as
     // the static plan. This happens before any structural mutation or ready-set

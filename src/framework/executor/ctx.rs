@@ -212,14 +212,18 @@ pub struct ExecCtx {
     /// itself declares, and a `cpu=` above this machine's cores is not an
     /// error: the kernel shares the CPU.
     pub(crate) node_cpu_admission: bool,
-    /// The launch custody (docs/EXPORT_BOUNDARY.md, "Launch custody"): what
-    /// the export boundary judged the launch to read. Every way off the box
-    /// (an execution adapter, an SSH host, a cluster launch target, a stage
-    /// that sends bytes itself) obeys it as well as the tenant. `None` until
-    /// the launcher sets it ([`with_custody`](Self::with_custody)); the
-    /// executor then has the boundary judge the plan's arguments, every
-    /// node's included, the first time anything asks.
+    /// A custody class the caller gave ([`with_custody`](Self::with_custody):
+    /// a test, a host that runs another host's node). A launch records its
+    /// custody instead ([`run_custody`](Self::run_custody)), which wins.
     pub(crate) custody: Option<blut_types::trust::DataClass>,
+    /// The custody the launch recorded (docs/EXPORT_BOUNDARY.md §4): its
+    /// record and log, the judged leaves the node-start gate checks, and
+    /// the judge the spawn and node-start gates ask. Every way off the box
+    /// (an execution adapter, an SSH host, a cluster launch target, a stage
+    /// that sends bytes itself, the remote cache tier) obeys it, as it is
+    /// when asked. With neither this nor a given class the run is
+    /// Restricted for every dispatch.
+    pub(crate) run_custody: Option<std::sync::Arc<crate::custody::gate::RunCustody>>,
 }
 
 /// What a failed node does to the rest of the plan (general runner, #137).
@@ -313,6 +317,7 @@ impl ExecCtx {
             node_class_settings: None,
             node_cpu_admission: false,
             custody: None,
+            run_custody: None,
         }
     }
 
@@ -369,15 +374,23 @@ impl ExecCtx {
         self
     }
 
-    /// The launch custody the export boundary judged
-    /// ([`crate::export::launch_custody`]), which the job directory records:
-    /// a node, a stage's own put or the whole plan leaves this machine only
-    /// when it and the tenant allow it
-    /// ([`blut_types::trust::custody_allows_off_box`]). Unset, the executor
-    /// has the boundary judge the plan's arguments the first time anything
-    /// asks.
+    /// Declare the custody class of a run that no launch recorded (a test,
+    /// a peer running another host's node): a node, a stage's own put or
+    /// the whole plan leaves this machine only when it and the tenant allow
+    /// it ([`blut_types::trust::custody_allows_off_box`]). A launch records
+    /// its custody instead ([`with_run_custody`](Self::with_run_custody)).
     pub fn with_custody(mut self, custody: blut_types::trust::DataClass) -> Self {
         self.custody = Some(custody);
+        self
+    }
+
+    /// The custody the launch recorded
+    /// ([`crate::custody::gate::JudgedLaunch::run_custody`]).
+    pub fn with_run_custody(
+        mut self,
+        run: std::sync::Arc<crate::custody::gate::RunCustody>,
+    ) -> Self {
+        self.run_custody = Some(run);
         self
     }
 

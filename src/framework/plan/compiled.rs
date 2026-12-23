@@ -181,24 +181,39 @@ impl CompiledPlan {
         &self.recipe_args
     }
 
-    /// Every argument a launch of this plan gives its stages, as one JSON
-    /// array: the recipe args, each node's args and the trial args it was
-    /// merged from (HPO), and each node of every map template, which runs
-    /// only when its parent's list arrives. What the launch custody judges
-    /// (docs/EXPORT_BOUNDARY.md).
-    pub(crate) fn launch_args(&self) -> serde_json::Value {
-        let mut all = vec![self.recipe_args.clone()];
-        let templates = self.expansions.iter().flat_map(|x| x.template.nodes.iter());
-        for node in self.nodes.iter().chain(templates) {
-            all.push(node.args.clone());
+    /// Every argument a launch of this plan gives its stages, each with
+    /// where it came from (docs/EXPORT_BOUNDARY.md §3.1): the recipe args
+    /// (`RecipeArgs`); each node's args, then the trial args it was merged
+    /// from (HPO: its admission recipe and scope args), under `Node{id}`;
+    /// and each node of each map template, which runs only when its
+    /// parent's list arrives, under `Template{expansion, node}` (a template
+    /// does not nest). What a launch's custody judges.
+    pub(crate) fn launch_inputs(&self) -> Vec<(crate::custody::Origin, serde_json::Value)> {
+        use crate::custody::Origin;
+        fn of_node(node: &PlanNode, origin: Origin, all: &mut Vec<(Origin, serde_json::Value)>) {
+            all.push((origin.clone(), node.args.clone()));
             for merged in [&node.admission_recipe_args, &node.admission_scope_args]
                 .into_iter()
                 .flatten()
             {
-                all.push((**merged).clone());
+                all.push((origin.clone(), (**merged).clone()));
             }
         }
-        serde_json::Value::Array(all)
+        let mut all = vec![(Origin::RecipeArgs, self.recipe_args.clone())];
+        for node in &self.nodes {
+            let id = node.id.to_string();
+            of_node(node, Origin::Node { id }, &mut all);
+        }
+        for (expansion, map) in self.expansions.iter().enumerate() {
+            for node in &map.template.nodes {
+                let origin = Origin::Template {
+                    expansion: expansion.to_string(),
+                    node: node.id.to_string(),
+                };
+                of_node(node, origin, &mut all);
+            }
+        }
+        all
     }
 
     /// Maximal semantic-node subchains selected by the flag-gated ADR 0102

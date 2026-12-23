@@ -130,17 +130,19 @@ pub(crate) struct LaunchFacts<'a> {
     pub(crate) handles: Option<&'a ResolvedHandles>,
 }
 
-/// Record the start of job `job_id`'s run, when its launch is a run
+/// Record the start of the run of the job whose custody `receipt` proves
+/// recorded (docs/EXPORT_BOUNDARY.md §4.1), when its launch is a run
 /// ([`records_run`]). Returns its `run_uid`, or `None` when nothing was
 /// written. Starting a run that already started writes nothing more.
 ///
 /// Call it after the job's launch provenance is written: the git SHA, the code
 /// identity and the start time come from there.
 pub(crate) fn start_run(
-    job_id: &str,
+    receipt: &crate::custody::CustodyReceipt,
     tenant: &Tenant,
     facts: &LaunchFacts<'_>,
 ) -> Result<Option<String>> {
+    let job_id = receipt.job_id();
     let Some(run_facts) = facts.run_facts.filter(|f| records_run(Some(*f))) else {
         return Ok(None);
     };
@@ -607,6 +609,22 @@ pub(crate) mod test_support {
             dir
         }
 
+        /// Record an Open custody for job `id` (as a launch does first) and
+        /// hand back its receipt: what [`crate::run_record::start_run`]
+        /// takes. Once per job: a custody record is created once.
+        pub(crate) fn custody(&self, id: &str) -> crate::custody::CustodyReceipt {
+            crate::custody::gate::JudgedLaunch::judge_by(
+                crate::custody::gate::testing::RuleJudge::new(),
+                id,
+                &crate::paths::jobs_dir().unwrap().join(id),
+                &crate::tenant::Tenant::default(),
+                crate::custody::LaunchInputs::default(),
+                None,
+            )
+            .record_in(&crate::lineage_db::LineageDb::empty().unwrap())
+            .unwrap()
+        }
+
         /// Every ledger line, as JSON.
         pub(crate) fn ledger(&self) -> Vec<Value> {
             std::fs::read_to_string(self.root().join("data").join("run-ledger.jsonl"))
@@ -669,7 +687,9 @@ mod tests {
         }
     }
 
-    fn start(job: &str, facts: &RunFacts) -> Option<String> {
+    /// Start job `job`'s run, recording its custody the first time, as a
+    /// launch does.
+    fn start(sandbox: &Sandbox, job: &str, facts: &RunFacts) -> Option<String> {
         let launch = LaunchFacts {
             recipe: "r",
             args: &json!({"seed": 4, "lr": 1}),
@@ -677,7 +697,18 @@ mod tests {
             run_facts: Some(facts),
             handles: None,
         };
-        start_run(job, &Tenant::default(), &launch).unwrap()
+        thread_local! {
+            static RECEIPTS: std::cell::RefCell<
+                std::collections::HashMap<std::path::PathBuf, crate::custody::CustodyReceipt>,
+            > = Default::default();
+        }
+        RECEIPTS.with(|receipts| {
+            let mut receipts = receipts.borrow_mut();
+            let receipt = receipts
+                .entry(sandbox.root().join(job))
+                .or_insert_with(|| sandbox.custody(job));
+            start_run(receipt, &Tenant::default(), &launch).unwrap()
+        })
     }
 
     #[test]
@@ -795,8 +826,8 @@ mod tests {
     async fn a_racing_cancel_ends_the_run_once() {
         let sandbox = Sandbox::new();
         sandbox.job("j1");
-        assert_eq!(start("j1", &plan_facts()), Some("j1".to_string()));
-        assert_eq!(start("j1", &plan_facts()), Some("j1".to_string()));
+        assert_eq!(start(&sandbox, "j1", &plan_facts()), Some("j1".to_string()));
+        assert_eq!(start(&sandbox, "j1", &plan_facts()), Some("j1".to_string()));
         assert_eq!(sandbox.records("run_started", "j1").len(), 1, "idempotent");
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
@@ -818,7 +849,7 @@ mod tests {
         // `blut cancel` of a job whose driver is gone ends its run killed,
         // and the launcher that ends it after that adds nothing.
         sandbox.job("j2");
-        start("j2", &plan_facts());
+        start(&sandbox, "j2", &plan_facts());
         crate::jobs::cancel_job("j2", std::time::Duration::ZERO)
             .await
             .unwrap();
@@ -833,7 +864,7 @@ mod tests {
     async fn recovery_fails_the_run_and_a_resume_closes_a_dangling_attempt() {
         let sandbox = Sandbox::new();
         let dir = sandbox.job("j3");
-        start("j3", &plan_facts());
+        start(&sandbox, "j3", &plan_facts());
         crate::broker::recover::fail_job("j3", &dir, "interrupted by reboot").unwrap();
         let ended = sandbox.records("run_ended", "j3");
         assert_eq!(ended.len(), 1);
@@ -854,7 +885,7 @@ mod tests {
         )
         .with_trial_attempt(2u32);
         crate::exp::marker::write_trial_marker(&dir, &marker).unwrap();
-        start("j4", &plan_facts());
+        start(&sandbox, "j4", &plan_facts());
         let env: BTreeMap<String, String> = resume_run("j4", &dir).unwrap().into_iter().collect();
         assert_eq!(sandbox.records("run_ended", "j4")[0]["outcome"], "failed");
         let started = sandbox.records("run_started", "j4~a2");

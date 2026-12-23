@@ -115,7 +115,7 @@ pub(super) fn prelude(mut ctx: ExecCtx, plan: &CompiledPlan) -> Result<Prelude, 
     } else {
         Vec::new()
     };
-    let custody = plan_custody(&ctx, plan);
+    let custody = plan_custody(&ctx);
     let env = Arc::new(NodeEnv {
         checkpoint_root,
         invocation: new_invocation_id(),
@@ -243,14 +243,11 @@ pub async fn execute_plan(plan: CompiledPlan, mut ctx: ExecCtx) -> Result<PlanRe
 /// machine while the job recorded the remote placement, which is what `recipe
 /// run --launcher p2p` did. A target that runs the whole plan off this
 /// machine (slurm, ray, cloud) is refused when the tenant or launch custody
-/// keeps it here ([`crate::export::require_placeable`]): slurm and ray were
-/// gated by the tenant and argument markers only. The CLI refuses these
+/// keeps it here ([`crate::custody::gate::require_placeable`]); a run
+/// without a recorded custody is Restricted (O8). The CLI refuses these
 /// targets earlier; this is the backstop for every path into the executor,
-/// library callers included. A custody it had to judge is kept in `ctx`.
-pub(super) fn refuse_unplaced_target(
-    ctx: &mut ExecCtx,
-    plan: &CompiledPlan,
-) -> Result<(), PlanError> {
+/// library callers included.
+pub(super) fn refuse_unplaced_target(ctx: &ExecCtx) -> Result<(), PlanError> {
     use crate::config::launcher::LaunchTarget;
     match ctx.launch_target {
         LaunchTarget::K8s => Err(PlanError::Other(
@@ -271,10 +268,14 @@ pub(super) fn refuse_unplaced_target(
         _ => Ok(()),
     }?;
     if ctx.launch_target.runs_plan_off_box() {
-        let custody = plan_custody(ctx, plan).class();
-        ctx.custody = Some(custody);
-        crate::export::require_placeable(&ctx.tenant, custody, ctx.launch_target, "this plan")
-            .map_err(|error| PlanError::Other(error.to_string()))?;
+        let custody = plan_custody(ctx).class();
+        crate::custody::gate::require_placeable(
+            &ctx.tenant,
+            custody,
+            ctx.launch_target,
+            "this plan",
+        )
+        .map_err(|error| PlanError::Other(error.to_string()))?;
     }
     Ok(())
 }
@@ -303,9 +304,9 @@ pub(super) fn has_execution_adapter(_ctx: &ExecCtx) -> bool {
 
 pub(super) async fn execute_prepared_plan(
     plan: CompiledPlan,
-    mut ctx: ExecCtx,
+    ctx: ExecCtx,
 ) -> Result<PlanResult, PlanError> {
-    refuse_unplaced_target(&mut ctx, &plan)?;
+    refuse_unplaced_target(&ctx)?;
     let mode = ctx
         .prepared_execution
         .as_ref()

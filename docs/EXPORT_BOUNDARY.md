@@ -395,7 +395,7 @@ any of its records is written, and nothing runs, when either:
 
 - it was given `--require-open` (the exec bridge and the GUI give it); or
 - its launcher runs the whole plan off the box (slurm, ray, k8s, cloud:
-  `export::require_placeable`).
+  `custody::gate::require_placeable`).
 
 A k8s named recipe is compiled locally in judge mode. If that compile fails,
 the launch is Restricted, so it is refused.
@@ -430,11 +430,16 @@ the launch is Restricted, so it is refused.
   process's bases into `custody-inputs.d/resume-N.json`, and appends
   `Resumed{verdict}`. The effective custody is the stricter of the two. A job
   without a v2 record stays withheld (§12).
-- **Remote nodes.** `node-exec`, SSH workers and cloud workers receive the
-  submitting job's record digest and effective custody. They refuse anything
-  that is not Open. Each writes `custody.remote.json`, which points at the
-  origin's record. A peer's own exports withhold that work, because the peer
-  cannot judge the origin's registry.
+- **Remote nodes.** `node-exec` and SSH workers receive the submitting
+  job's record digest and effective custody. They refuse anything that is
+  not Open, or that names no record. Each writes `custody.remote.json`, which
+  points at the origin's record. A peer's own exports withhold that work,
+  because the peer cannot judge the origin's registry. Cloud workers receive
+  the effective custody (the job's class at dispatch) and refuse anything
+  that is not Open; carrying the record digest to them needs a field on
+  `ExecutionRequest` and `CloudJob`, so they write no `custody.remote.json`
+  yet. A worker's stage directory is not a job directory: no export reads
+  it, and it is removed when the stage ends.
 
 ## 5. Records
 
@@ -983,15 +988,19 @@ The stage cache is partitioned so that Open work never reuses Restricted
 work:
 
 - **Remote tier.** Attached only to an Open launch, under the key prefix
-  `custody-v2/open/`. Entries written before this prefix existed are never
-  read.
+  `custody-v2/open/` (after the tenant's `cache/<tenant>/`). Entries written
+  before this prefix existed are never read. A job that tightens stops
+  reading and writing it.
 - **Global shared cache.** Namespaced
-  `<global>/<tenant>/custody-v2/{open,restricted}/`. An Open launch reads and
+  `<global>/<tenant>/custody-v2/{open,restricted}/` (the default tenant's
+  `<tenant>/` is empty, as for every tenant-scoped cache entry: its
+  partitions sit at `<global>/custody-v2/`). An Open launch reads and
   writes `open` only.
   - Every entry records the job that wrote it. A lookup accepts an `open`
     entry only while its writer is effectively Open.
   - A tightened job writes to `restricted` from then on.
-- **Command cache.** Partitioned the same way.
+- **Command cache.** Partitioned the same way: a command node's entry is
+  a stage-cache entry, in the same tiers.
 - **Cache keys.** The cache key of an Open launch's node also covers a digest
   of the node's resolved reads: canonical paths with their stat identity, and
   record ids. One argument text resolved in two folders therefore never

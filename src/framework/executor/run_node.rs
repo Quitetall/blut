@@ -35,6 +35,21 @@ pub(super) async fn run_node_with_admission(
     // the program has ended (#179, `KeyedExtras`). Everything #179 adds is
     // boxed or out of line: this future is held, and copied, by every frame
     // above it, and the p2p test build runs close to a 2 MiB thread stack.
+    //
+    // ── Node-start gate (docs/EXPORT_BOUNDARY.md §4.2, §10) ──────────
+    // Under Open custody the node's args are judged as they are now (a
+    // leaf the optimizer or admission rewrote is recorded as a delta) and
+    // its reads judged again; anything not Open tightens the job. While it
+    // stays Open, its key also covers the digest of its resolved reads, so
+    // one argument text resolved in two folders never shares an entry.
+    let reads_salt = env
+        .custody
+        .run()
+        .and_then(|run| run.gate_node(&task.node_id.to_string(), &task.args));
+    if let Some(salt) = &reads_salt {
+        task.prepared_cache_hit = None;
+        task.key = crate::framework::cache::salted_with_reads(task.key, salt);
+    }
     let mut keyed_extras: Option<Box<KeyedExtras>> = None;
     if task.stage.resolves_cache_extras() {
         task.prepared_cache_hit = None;
@@ -43,6 +58,9 @@ pub(super) async fn run_node_with_admission(
             .map_err(NodeFailure::Other)?;
         let mut keyed = KeyedExtras::new(&task);
         keyed.key(&mut task, extras);
+        if let Some(salt) = &reads_salt {
+            task.key = crate::framework::cache::salted_with_reads(task.key, salt);
+        }
         keyed_extras = Some(Box::new(keyed));
     }
     let mut cache_disabled = cache_disabled_for(&task);
@@ -266,7 +284,14 @@ pub(super) async fn run_node_with_admission(
                 )
                 .await;
                 match placed {
-                    Ok(placed) => placed,
+                    // The host is sent what it records of the origin
+                    // (§4.3): the job's record digest beside its custody.
+                    Ok(placed) => placed.map(|mut run| {
+                        run.request = run.request.with_origin_record(
+                            env.custody.run().and_then(|run| run.record_digest()),
+                        );
+                        run
+                    }),
                     Err(stop) => {
                         use crate::broker::placement::PlacementStop;
                         let _ = std::fs::remove_dir_all(&tmp_stage_dir);
@@ -694,6 +719,9 @@ pub(super) async fn run_node_with_admission(
                 }
                 Ok(AdmittedExtras::Same) => {}
                 Ok(AdmittedExtras::Rekeyed) => {
+                    if let Some(salt) = &reads_salt {
+                        task.key = crate::framework::cache::salted_with_reads(task.key, salt);
+                    }
                     cache_disabled = cache_disabled_for(&task);
                     stage_ctx.cache_key = task.key;
                     if let Some(request) = local_request.as_mut() {
