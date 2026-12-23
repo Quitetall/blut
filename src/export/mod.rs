@@ -57,10 +57,33 @@ pub const EXPORT_REFUSED: &str = "export refused";
 /// fall back to the tenant the lineage index recorded (D5).
 pub const TENANT_MARKER_CUTOVER: &str = "20261223-000000";
 
+thread_local! {
+    /// The detail of this thread's latest refusal, for a local caller that
+    /// must say why it fell back ([`launch_custody`]). Never part of an
+    /// export.
+    static REFUSAL_DETAIL: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
 /// The refusal of a whole view: [`EXPORT_REFUSED`], with `detail` logged.
 pub(crate) fn refused(detail: impl std::fmt::Display) -> TrainError {
+    let detail = detail.to_string();
     tracing::debug!("export refused: {detail}");
+    // A refusal refused again keeps its first, telling detail.
+    if detail != EXPORT_REFUSED {
+        REFUSAL_DETAIL.with(|slot| *slot.borrow_mut() = Some(detail));
+    }
     TrainError::other(EXPORT_REFUSED)
+}
+
+/// Why `error` refused: the detail its refusal logged when it is one (and
+/// was raised on this thread since [`REFUSAL_DETAIL`] was last cleared),
+/// else its text. For a local view, never an export.
+fn refusal_reason(error: &TrainError) -> String {
+    let detail = REFUSAL_DETAIL.with(|slot| slot.borrow_mut().take());
+    match detail {
+        Some(detail) if error.to_string() == EXPORT_REFUSED => detail,
+        _ => error.to_string(),
+    }
 }
 
 /// Where the stores an export reads live. [`Stores::from_env`] is the one
@@ -325,7 +348,9 @@ impl<'db> ExportBoundary<'db> {
 
 /// The custody of a launch on this host (docs/EXPORT_BOUNDARY.md §2.8):
 /// [`ExportBoundary::launch_class`] over this host's stores, read-only.
-/// Restricted when the stores cannot be read or judged (fail closed). The
+/// Restricted when the stores cannot be read or judged (fail closed), with a
+/// warning that names why: such a run gets no notification, tracking mirror,
+/// metrics scrape or remote stage-cache tier, whatever its arguments. The
 /// launch writes it to its job directory's custody marker
 /// (`blut_types::trust::CUSTODY_MARKER`), which the sidecars obey, and a
 /// Restricted launch attaches no remote stage-cache tier.
@@ -345,7 +370,37 @@ pub fn launch_custody(
         };
         ExportBoundary::open(&lineage, &stores)?.launch_class(tenant, args, source_args)
     };
-    judged().unwrap_or(blut_types::trust::DataClass::Restricted)
+    REFUSAL_DETAIL.with(|slot| slot.borrow_mut().take());
+    judged().unwrap_or_else(|error| {
+        tracing::warn!(
+            "launch custody: Restricted, because the export boundary could not judge this \
+             launch ({}); the run gets no notifications, tracking mirror, metrics scrape or \
+             remote stage-cache tier",
+            refusal_reason(&error)
+        );
+        blut_types::trust::DataClass::Restricted
+    })
+}
+
+/// The hash of the card [`ExportBoundary::card`] exports for `hash`, for a
+/// local view that shows it (`blut model show`): `None` when no card is
+/// exported, because the index holds none, the boundary withholds or does
+/// not know `hash`, or the stores refuse to be judged (logged, as every
+/// refusal is). A local view does not fail for want of an export.
+pub fn exported_card_hash(stores: &Stores, hash: &str) -> Option<String> {
+    let card = || -> Result<Option<String>> {
+        let Some(lineage) = stores.open_lineage()? else {
+            return Ok(None);
+        };
+        Ok(match ExportBoundary::open(&lineage, stores)?.card(hash)? {
+            Found::Shown(card) => Some(card.card.card_hash),
+            Found::Ambiguous(_) | Found::NotFound => None,
+        })
+    };
+    card().unwrap_or_else(|error| {
+        tracing::debug!("no exported card hash for {hash}: {error}");
+        None
+    })
 }
 
 /// Whether a bare tenant label may leave the box: the rule of

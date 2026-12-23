@@ -9,12 +9,13 @@
 //!
 //! The bytes `H` (a content id) are restricted data when a registry record
 //! of any of `B(H)` (H itself, the SHA-256 of each of its files, the
-//! records at its artifact paths) has restricted metadata, or when `H` has
-//! producers and none of them is clean. `H` is withheld when its bytes are
-//! restricted data, when some producer is not clean, when a binding of any
-//! of `B(H)` is restricted, when the model registry holds it under a
-//! restricted tenant, or when its file list is unknown while the registry
-//! withholds a record no artifact accounts for.
+//! records at its artifact paths) holds restricted bytes (its metadata is
+//! restricted, or a record with restricted metadata lies inside or around
+//! its path), or when `H` has producers and none of them is clean. `H` is
+//! withheld when its bytes are restricted data, when some producer is not
+//! clean, when a binding of any of `B(H)` is restricted, when the model
+//! registry holds it under a restricted tenant, or when its file list is
+//! unknown while the registry withholds a record no artifact accounts for.
 //!
 //! A run is clean when every tenant source agrees on one tenant that parses,
 //! is canonical and is not restricted (J1), its arguments carry no
@@ -160,16 +161,18 @@ impl ExportBoundary<'_> {
     }
 
     /// What the registry says of the bytes of `hash`: whether a record of
-    /// them has restricted metadata, and whether a binding of them is
-    /// restricted. `digests` is the hash's file list, when known.
+    /// them holds restricted bytes (its metadata, or a restricted record
+    /// inside or around its path) or a restricted record lies at, inside or
+    /// around an artifact directory of `hash`, and whether a binding of them
+    /// is restricted. `digests` is the hash's file list, when known.
     fn registry_verdict(&self, hash: &str) -> Result<(bool, bool, Option<Vec<String>>)> {
         let (shas, digests) = self.bytes_of(hash)?;
         let dirs = self.artifact_dirs(hash)?;
-        let mut content = shas.iter().any(|s| self.registry.metadata_restricted(s));
+        let mut content = shas.iter().any(|s| self.registry.bytes_restricted(s));
         let mut pinned = shas.iter().any(|s| self.registry.pin_restricted(s));
         for dir in &dirs {
+            content |= self.registry.restricted_near(dir);
             for record in self.registry.records_inside(dir) {
-                content |= record.restricted;
                 pinned |= self.registry.pin_restricted(&record.record.sha256);
             }
         }
@@ -467,14 +470,15 @@ impl ExportBoundary<'_> {
     /// launch, which has no run yet).
     pub(super) fn read_restricted(&self, read: &RunRead, reader: Option<&str>) -> Result<bool> {
         Ok(match read.kind {
-            // D3: a pin alone does not taint; the bytes' metadata does. With
-            // no registry nothing can judge them (D6): the view is refused.
+            // D3: a pin alone does not taint; the bytes' metadata, or a
+            // restricted record inside or around them, does. With no
+            // registry nothing can judge them (D6): the view is refused.
             ReadKind::Pin if !self.registry.present => {
                 return Err(refused(
                     "a run read a pinned dataset, and the registry is missing",
                 ));
             }
-            ReadKind::Pin => self.registry.metadata_restricted(&read.value),
+            ReadKind::Pin => self.registry.bytes_restricted(&read.value),
             ReadKind::Model | ReadKind::Hex => self.read_content_restricted(&read.value, reader)?,
             ReadKind::Run => reader != Some(read.value.as_str()) && !self.job_clean(&read.value)?,
             ReadKind::Path => self.path_restricted(Path::new(&read.value), reader)?,
@@ -487,7 +491,7 @@ impl ExportBoundary<'_> {
     /// is judged by its other reads).
     fn path_restricted(&self, path: &Path, reader: Option<&str>) -> Result<bool> {
         let path = canonical(&lexical(path));
-        if self.registry.records_near_path(&path).any(|r| r.restricted) {
+        if self.registry.restricted_near(&path) {
             return Ok(true);
         }
         if let Some(job) = self.owning_job(&path)
@@ -565,11 +569,17 @@ impl ExportBoundary<'_> {
         Ok(allowed)
     }
 
+    /// A record at `path` (canonical) holds the bytes of a restricted record
+    /// inside or around it: an open directory that holds a clinical record
+    /// is clinical data, and so is an open file in a clinical directory.
+    /// Another record at the same path is another version of what is there,
+    /// judged by its own metadata and bytes.
     fn judge_record(&self, record: &DatasetRecord, path: &Path, restricted: bool) -> Result<bool> {
         let sha = record.sha256.to_ascii_lowercase();
         let mut allowed = !restricted
             && !crate::dataset_registry::metadata_restricted(record.metadata.as_deref())
-            && !self.registry.metadata_restricted(&sha)
+            && !self.registry.restricted_nested(path)
+            && !self.registry.bytes_restricted(&sha)
             && !self.registry.pin_restricted(&sha);
         for cid in self.content_ids_at(record, path)? {
             allowed &= self.allows(super::Subject::Hash(&cid))?;
@@ -636,6 +646,12 @@ impl ExportBoundary<'_> {
                     if record.restricted {
                         out.push(format!(
                             "registry record '{}' holding {sha} is restricted",
+                            record.record.name
+                        ));
+                    } else if record.bytes_restricted {
+                        out.push(format!(
+                            "registry record '{}' holding {sha} lies inside or around a \
+                             restricted record",
                             record.record.name
                         ));
                     }

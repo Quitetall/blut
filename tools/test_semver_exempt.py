@@ -102,8 +102,42 @@ UNRELEASED_BREAKS = [
     ),
 ]
 
+# Breaks of the unreleased cycle that change behaviour, not a signature: no
+# lint reports them, so no row exempts them, and CHANGELOG.md's Unreleased
+# Breaking section must name each: the item, and what changed.
+UNRELEASED_BEHAVIOUR_BREAKS = [
+    ("`run_ledger::exportable`", '`"   "`'),
+    ("`run_ledger::exportable`", '`" lamquant"`'),
+    ("blut-web", "`withheld_restricted_rows`"),
+    ("blut-web", "`stdout` and `stderr`"),
+    ("blut-web", "drops `log`"),
+    ("blut-web", "`job is not exportable`"),
+    ("blut-web", "`no card for artifact`"),
+]
+
+
+def unreleased_breaking() -> list[str]:
+    """The entries of CHANGELOG.md's Unreleased Breaking section, each with
+    its whitespace collapsed."""
+    text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    unreleased = text.split("\n## [Unreleased]", 1)[1].split("\n## [", 1)[0]
+    breaking = unreleased.split("\n### Breaking\n", 1)[1].split("\n### ", 1)[0]
+    return [" ".join(entry.split()) for entry in breaking.split("\n- ")[1:]]
+
 
 class SemverExemptTest(unittest.TestCase):
+    def test_the_behaviour_breaks_of_the_unreleased_cycle_are_recorded(self) -> None:
+        entries = unreleased_breaking()
+        for item, change in UNRELEASED_BEHAVIOUR_BREAKS:
+            with self.subTest(item=item, change=change):
+                named = [e for e in entries if e.startswith("**") and item in e.split("**")[1]]
+                self.assertTrue(named, f"no Breaking entry names {item}")
+                change = " ".join(change.split())
+                self.assertTrue(
+                    any(change in entry for entry in named),
+                    f"the Breaking entry for {item} does not say {change}",
+                )
+
     def test_the_recorded_breaks_of_the_unreleased_cycle_are_exempt(self) -> None:
         result = check(UNRELEASED_BREAKS)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

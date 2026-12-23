@@ -671,6 +671,61 @@ fn model_show_lists_origins_pointers_and_verdicts() {
     assert!(err.contains("no model"), "{err}");
 }
 
+/// `model show` is a local view: where the export boundary refuses to judge
+/// the card (D6: an indexed run whose job directory resolved a dataset pin,
+/// and no dataset registry), it answers without the card hash instead of
+/// failing with `export refused`.
+#[test]
+fn model_show_answers_without_the_card_hash_the_boundary_refuses() {
+    let sb = Sandbox::new();
+    let _w = world(&sb);
+    let hash = h('9');
+    mr::register(&sb.registry(), &hash, "pinned", T, Some("by hand"), 1).unwrap();
+    let job = "job-pinned";
+    let db = LineageDb::open_at(sb.lineage_db()).unwrap();
+    db.record_run(&RunRow {
+        job_id: job.to_string(),
+        recipe: "train".into(),
+        tenant: T.to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    db.record_artifact(&ArtifactRow {
+        job_id: job.to_string(),
+        stage_idx: 0,
+        stage_name: "train".into(),
+        content_hash: hash.clone(),
+        kind: "test.checkpoint".into(),
+        schema_ver: 1,
+        sidecar_path: None,
+        produced_unix: Some(10),
+    })
+    .unwrap();
+    // Never scanned: the boundary reads the job directory, whose recipe
+    // resolved a dataset pin no registry can judge.
+    let dir = sb.root().join("jobs").join(job);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tenant"), T).unwrap();
+    std::fs::write(
+        dir.join("recipe.json"),
+        json!({ "resolved_handles": { "datasets": [{ "manifest_sha256": h('8') }] } }).to_string(),
+    )
+    .unwrap();
+    let stores = blut::export::Stores::from_env().unwrap();
+    assert!(!stores.datasets.exists(), "no dataset registry");
+    let boundary = blut::export::ExportBoundary::open(&db, &stores).unwrap();
+    let refusal = boundary.card(&hash).expect_err("the export is refused");
+    assert_eq!(refusal.to_string(), blut::export::EXPORT_REFUSED);
+
+    let shown = cli_json(&["model", "show", &hash, "--json"]);
+    assert_eq!(shown["model_hash"], hash.as_str());
+    assert_eq!(shown["name"], "pinned");
+    assert!(shown.get("card_hash").is_none(), "{shown:#}");
+    let (code, out, err) = cli(&["model", "show", &hash]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("card_hash   -"), "{out}");
+}
+
 // ── 3. reserved aliases ─────────────────────────────────────────────
 
 #[test]

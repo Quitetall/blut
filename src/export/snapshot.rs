@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Brian Lam
 //! The registries an export reads, loaded once per boundary, read-only.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, params};
@@ -15,6 +16,12 @@ pub(super) struct RegistryRecord {
     pub(super) record: DatasetRecord,
     /// Its metadata makes it restricted, or cannot be read (fail closed).
     pub(super) restricted: bool,
+    /// Its bytes are restricted data: it is restricted, or a restricted
+    /// record lies inside or around its path, so its bytes hold that
+    /// record's ([`RegistrySnapshot::restricted_nested`]). Another record at
+    /// the same path is another version of what is there, judged by its own
+    /// metadata and bytes.
+    pub(super) bytes_restricted: bool,
     /// `source_path`, canonical when it exists.
     pub(super) path: PathBuf,
 }
@@ -50,6 +57,9 @@ pub(super) struct RegistrySnapshot {
     by_string: HashMap<String, Vec<usize>>,
     /// Each record by its path, lexical and canonical.
     by_path: HashMap<PathBuf, Vec<usize>>,
+    /// The paths of the records with restricted metadata, in path order: the
+    /// paths inside one sort together, right after it.
+    restricted_paths: BTreeSet<PathBuf>,
 }
 
 impl RegistrySnapshot {
@@ -134,11 +144,25 @@ impl RegistrySnapshot {
                         slot.push(index);
                     }
                 }
+                if restricted {
+                    snap.restricted_paths.insert(path.clone());
+                }
                 snap.records.push(RegistryRecord {
                     record,
                     restricted,
+                    bytes_restricted: restricted,
                     path,
                 });
+            }
+            // A record inside or around a restricted one holds restricted
+            // bytes, as a read of its path reads them.
+            let nested: Vec<bool> = snap
+                .records
+                .iter()
+                .map(|r| snap.restricted_nested(&r.path))
+                .collect();
+            for (record, nested) in snap.records.iter_mut().zip(nested) {
+                record.bytes_restricted |= nested;
             }
         }
         if table_exists(&conn, "dataset_refs")? {
@@ -206,9 +230,11 @@ impl RegistrySnapshot {
             .map(|&i| &self.records[i])
     }
 
-    /// Whether a record holding the bytes `sha256` has restricted metadata.
-    pub(super) fn metadata_restricted(&self, sha256: &str) -> bool {
-        self.records_with_sha(sha256).any(|r| r.restricted)
+    /// Whether a record holding the bytes `sha256` holds restricted bytes:
+    /// its metadata is restricted, or a restricted record lies inside or
+    /// around its path.
+    pub(super) fn bytes_restricted(&self, sha256: &str) -> bool {
+        self.records_with_sha(sha256).any(|r| r.bytes_restricted)
     }
 
     /// Whether a binding of the bytes `sha256` is restricted.
@@ -218,14 +244,33 @@ impl RegistrySnapshot {
             .is_some_and(|pins| pins.iter().any(Pin::restricted))
     }
 
-    /// The records whose path is `path`, lies inside it, or contains it.
-    pub(super) fn records_near_path<'s>(
-        &'s self,
-        path: &'s Path,
-    ) -> impl Iterator<Item = &'s RegistryRecord> + 's {
-        self.records
-            .iter()
-            .filter(move |r| r.path.starts_with(path) || path.starts_with(&r.path))
+    /// Whether a record with restricted metadata lies at, inside or around
+    /// `path` (path components compared, as `Path::starts_with` does):
+    /// reading `path` reads its bytes. The rule a read of a path, and an
+    /// artifact directory, are judged by.
+    pub(super) fn restricted_near(&self, path: &Path) -> bool {
+        self.restricted_paths.contains(path) || self.restricted_nested(path)
+    }
+
+    /// Whether a record with restricted metadata lies inside or around
+    /// `path`, not at it: the bytes at `path` hold its bytes, or are part of
+    /// them. The rule the bytes of a record at `path` are judged by.
+    pub(super) fn restricted_nested(&self, path: &Path) -> bool {
+        // Around: an ancestor of `path`, the empty path included (every
+        // path starts with it), `path` itself not.
+        let mut ancestor = PathBuf::new();
+        for component in path.components() {
+            if self.restricted_paths.contains(&ancestor) {
+                return true;
+            }
+            ancestor.push(component.as_os_str());
+        }
+        // Inside: paths are ordered component by component, so those that
+        // start with `path` follow it, together.
+        self.restricted_paths
+            .range::<Path, _>((Bound::Excluded(path), Bound::Unbounded))
+            .next()
+            .is_some_and(|first| first.starts_with(path))
     }
 
     /// The records whose path lies inside `dir`.
@@ -236,13 +281,13 @@ impl RegistrySnapshot {
         self.records.iter().filter(move |r| r.path.starts_with(dir))
     }
 
-    /// Every restricted record's bytes: restricted metadata or a restricted
+    /// Every restricted record's bytes: restricted bytes or a restricted
     /// binding.
     pub(super) fn withheld_shas(&self) -> Vec<String> {
         let mut out: Vec<String> = self
             .records
             .iter()
-            .filter(|r| r.restricted)
+            .filter(|r| r.bytes_restricted)
             .map(|r| r.record.sha256.to_ascii_lowercase())
             .chain(
                 self.pins

@@ -155,3 +155,9 @@ blut	0.3.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::t
 blut	0.3.0-alpha.1	method_parameter_count_changed	blut::lineage_db::LineageDb::run_diff now takes 4 parameters instead of 3,
 blut	0.3.0-alpha.1	constructible_struct_adds_field	field ArtifactMetadata.files
 blut	0.3.0-alpha.1	constructible_struct_adds_field	field CacheHit.files
+
+# EXPORT-BOUNDARY behaviour breaks (CHANGELOG, Breaking): no lint reports a
+# changed behaviour, so these have no row; tools/test_semver_exempt.py holds
+# CHANGELOG.md to naming them. `run_ledger::exportable` now refuses a tenant
+# label that is not canonical ("   ", " lamquant"); blut-web's HTTP answers
+# (cost, cancel, launch, 404 texts) changed shape, and blut-web is unpublished.

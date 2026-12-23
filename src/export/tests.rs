@@ -721,6 +721,162 @@ fn a_withheld_record_cannot_be_projected_for_an_export() {
     assert!(b.catalog().unwrap().is_empty());
 }
 
+/// A registry of nested records: `eegall/` (open) holds `eegall/ward7/`
+/// (clinical), which holds `eegall/ward7/x.edf` (open metadata);
+/// `eegall/open/y.edf` (open) lies beside it, and `ward7-v2` is another
+/// version of `eegall/ward7/` (open). Their bytes are `1`, `2`, `3`, `4`
+/// and `7`.
+struct Nested {
+    w: World,
+    all: std::path::PathBuf,
+    ward: std::path::PathBuf,
+    beside: std::path::PathBuf,
+    records: Vec<(crate::datasets_db::DatasetRecord, bool)>,
+}
+
+fn nested() -> Nested {
+    let w = World::new();
+    let all = w._dir.path().join("eegall");
+    let ward = all.join("ward7");
+    let beside = all.join("open");
+    std::fs::create_dir_all(&ward).unwrap();
+    std::fs::create_dir_all(&beside).unwrap();
+    std::fs::write(ward.join("x.edf"), "eeg").unwrap();
+    std::fs::write(beside.join("y.edf"), "eeg").unwrap();
+    let mut records = Vec::new();
+    for (name, path, sha, metadata, allowed) in [
+        (
+            "eegall",
+            all.clone(),
+            '1',
+            Some(r#"{"modality":"eeg"}"#),
+            false,
+        ),
+        (
+            "ward7",
+            ward.clone(),
+            '2',
+            Some(r#"{"clinical":true}"#),
+            false,
+        ),
+        ("x", ward.join("x.edf"), '3', None, false),
+        ("y", beside.join("y.edf"), '4', None, true),
+        ("ward7-v2", ward.clone(), '7', None, true),
+    ] {
+        let record = record_at(name, path, &h(sha), metadata);
+        crate::datasets_db::add(&w.registry(), &record).unwrap();
+        records.push((record, allowed));
+    }
+    Nested {
+        w,
+        all,
+        ward,
+        beside,
+        records,
+    }
+}
+
+fn record_at(
+    name: &str,
+    path: std::path::PathBuf,
+    sha: &str,
+    metadata: Option<&str>,
+) -> crate::datasets_db::DatasetRecord {
+    crate::datasets_db::DatasetRecord {
+        id: format!("id-{name}"),
+        name: name.into(),
+        kind: "edf".into(),
+        source_path: path,
+        sha256: sha.into(),
+        n_examples: 1,
+        n_tokens: None,
+        created_at: 1,
+        metadata: metadata.map(str::to_string),
+    }
+}
+
+/// A record is judged by the path rule a read of its path is: an open
+/// directory that holds a clinical record is clinical data, and so is an
+/// open record inside a clinical directory. Their names and bytes are
+/// withheld, and a launch reading them is Restricted. An open record beside
+/// them still exports, and so does another version at the clinical
+/// record's path, judged by its own metadata and bytes (a launch reading
+/// that path reads whatever is there, and is Restricted).
+#[test]
+fn a_record_at_inside_or_around_a_restricted_record_is_withheld() {
+    let n = nested();
+    let b = n.w.boundary();
+    for (record, allowed) in &n.records {
+        assert_eq!(
+            b.allows(Subject::Dataset(record)).unwrap(),
+            *allowed,
+            "{}",
+            record.name
+        );
+    }
+    let names: Vec<String> = b.catalog().unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(
+        names,
+        ["ward7-v2", "y"],
+        "the catalog lists the open records"
+    );
+    for (sha, allowed) in [
+        ('1', false),
+        ('2', false),
+        ('3', false),
+        ('4', true),
+        ('7', true),
+    ] {
+        assert_eq!(b.allows(Subject::Hash(&h(sha))).unwrap(), allowed, "{sha}");
+    }
+    for (path, restricted) in [
+        (&n.all, true),
+        (&n.ward, true),
+        (&n.ward.join("x.edf"), true),
+        (&n.beside, false),
+    ] {
+        assert_eq!(
+            b.launch_restricted(&serde_json::json!({ "data": path }))
+                .unwrap(),
+            restricted,
+            "{}",
+            path.display()
+        );
+    }
+}
+
+/// A record the registry does not hold is judged by its own path too.
+#[test]
+fn a_record_outside_the_registry_is_judged_by_its_path() {
+    let n = nested();
+    let b = n.w.boundary();
+    let inside = record_at("z", n.ward.join("z.edf"), &h('5'), None);
+    assert!(!b.allows(Subject::Dataset(&inside)).unwrap());
+    let beside = record_at("v", n.beside.join("v.edf"), &h('6'), None);
+    assert!(b.allows(Subject::Dataset(&beside)).unwrap());
+}
+
+/// A run that pins a record holding restricted bytes read clinical data
+/// (J5), as a run that reads its path does; a pin of the open record
+/// beside it does not taint.
+#[test]
+fn a_run_that_pins_a_record_holding_restricted_bytes_is_tainted() {
+    let n = nested();
+    for (job, pinned, clean) in [
+        ("job-all", '1', false),
+        ("job-x", '3', false),
+        ("job-y", '4', true),
+        ("job-v2", '7', true),
+    ] {
+        n.w.run_reading(
+            job,
+            "research/dev",
+            &[RunRead::new(ReadKind::Pin, h(pinned))],
+        );
+        assert_eq!(n.w.clean(job), clean, "{job}");
+    }
+}
+
 #[test]
 fn a_view_refuses_a_boundary_over_another_index() {
     let w = open_world();
@@ -795,6 +951,99 @@ fn launch_custody_refuses_markers_and_restricted_reads() {
         b.launch_restricted(&serde_json::json!({"pin": {"sha256": h('5')}}))
             .unwrap()
     );
+}
+
+/// Everything an event the warning tests capture writes.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A launch the stores refuse to judge is Restricted (fail closed), and a
+/// warning names why: such a run is relayed nowhere and gets no remote
+/// cache, whatever it reads, and its operator must be able to tell.
+#[test]
+fn a_launch_the_stores_refuse_is_restricted_with_a_warning_naming_why() {
+    use blut_types::trust::DataClass;
+    let _g = crate::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    // D6: an indexed run read a pin, and this host has no registry.
+    let w = open_world();
+    w.run_reading("job-pin", "default", &[RunRead::new(ReadKind::Pin, h('1'))]);
+    assert!(ExportBoundary::open(&w.db, &w.stores).is_err());
+    let open = crate::tenant::Tenant::parse("research/dev").unwrap();
+    let logged = Captured::default();
+    let sink = logged.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let keys = [
+        "BLUT_TRAIN_DATA_DIR",
+        "LAMU_TRAIN_DATA_DIR",
+        "BLUT_TRAIN_JOBS_DIR",
+        "LAMU_TRAIN_JOBS_DIR",
+        "BLUT_REGISTRY_DB",
+        "BLUT_MEMORY_DB",
+        "LAMU_MEMORY_DB",
+    ];
+    let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+    // SAFETY: TEST_ENV_LOCK serializes env mutation; restored below.
+    unsafe {
+        for key in keys {
+            std::env::remove_var(key);
+        }
+        std::env::set_var("BLUT_TRAIN_DATA_DIR", w._dir.path());
+    }
+    let from_env = Stores::from_env();
+    let class = tracing::subscriber::with_default(subscriber, || {
+        launch_custody(&open, &serde_json::json!({ "lr": 1 }), None)
+    });
+    unsafe {
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+    assert_eq!(from_env.unwrap(), w.stores, "the launch judged this world");
+    assert_eq!(class, DataClass::Restricted);
+    let logged = String::from_utf8(logged.0.lock().unwrap().clone()).unwrap();
+    assert!(logged.contains("WARN"), "{logged}");
+    assert!(logged.contains("launch custody: Restricted"), "{logged}");
+    assert!(
+        logged.contains("is missing, and an indexed run read a pinned dataset"),
+        "the warning names the refusal's detail: {logged}"
+    );
+}
+
+/// The card hash a local view shows beside its own (`blut model show`): the
+/// exported card's, and none where no card is exported, the stores refusing
+/// to be judged included. A refusal never fails the local view.
+#[test]
+fn a_local_view_has_no_card_hash_where_the_boundary_refuses() {
+    let w = open_world();
+    let card = match w.boundary().card(&h('b')).unwrap() {
+        Found::Shown(card) => card.card.card_hash,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(exported_card_hash(&w.stores, &h('b')), Some(card));
+    assert_eq!(exported_card_hash(&w.stores, &h('f')), None, "unknown");
+    // D6: the boundary refuses every view.
+    w.run_reading("job-pin", "default", &[RunRead::new(ReadKind::Pin, h('1'))]);
+    assert!(ExportBoundary::open(&w.db, &w.stores).is_err());
+    assert_eq!(exported_card_hash(&w.stores, &h('b')), None);
 }
 
 #[test]

@@ -567,6 +567,7 @@ enum Shape {
     S19RecordInsideArtifact,
     S20HeldOnWithheldJob,
     S21PathInsideArgs,
+    S22RecordHoldsRestricted,
 }
 
 const SHAPES: &[Shape] = &[
@@ -591,6 +592,7 @@ const SHAPES: &[Shape] = &[
     Shape::S19RecordInsideArtifact,
     Shape::S20HeldOnWithheldJob,
     Shape::S21PathInsideArgs,
+    Shape::S22RecordHoldsRestricted,
 ];
 
 /// The shapes whose stores refuse every export.
@@ -957,6 +959,72 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 &ov.word(&format!("args-status-{fill}")),
             );
             std::fs::write(w.jobs().join(&r).join("args.json"), args.to_string()).unwrap();
+        }
+        Shape::S22RecordHoldsRestricted => {
+            // Registry records judged by the path rule a read is: an open
+            // directory record that holds a clinical directory record, and
+            // an open record inside that one, are clinical data; so is the
+            // output of an open run that pinned the directory.
+            let h = ov.hash(&hx("e6", fill));
+            let all = w.root.join("sources").join(format!("holds-{fill}"));
+            let ward = all.join(format!("ward-dir-{fill}"));
+            std::fs::create_dir_all(&ward).unwrap();
+            let file = ward.join("x.edf");
+            std::fs::write(&file, "eeg").unwrap();
+            let registry = blut::datasets_db::open_at(&w.root.join("conversations.db")).unwrap();
+            let mut add = |name: &str, path: &Path, sha: &str, metadata: serde_json::Value| {
+                let name = ov.word(name);
+                ov.word(&format!("id-{name}"));
+                ov.path(path);
+                let record = blut::datasets_db::DatasetRecord {
+                    id: format!("id-{name}"),
+                    name: name.clone(),
+                    kind: "edf".into(),
+                    source_path: path.to_path_buf(),
+                    sha256: ov.hash(sha),
+                    n_examples: 1,
+                    n_tokens: None,
+                    created_at: 1,
+                    metadata: Some(metadata.to_string()),
+                };
+                blut::datasets_db::add(&registry, &record).unwrap();
+                name
+            };
+            let holds = add(
+                &format!("holds-{fill}"),
+                &all,
+                &hx("f6", fill),
+                serde_json::json!({ "modality": "eeg" }),
+            );
+            add(
+                &format!("ward-dir-{fill}"),
+                &ward,
+                &hx("f7", fill),
+                serde_json::json!({ "clinical": true }),
+            );
+            add(
+                &format!("inside-x-{fill}"),
+                &file,
+                &hx("f9", fill),
+                serde_json::json!({ "modality": "eeg" }),
+            );
+            let tag = format!("tag-{fill}22");
+            w.tag(&holds, &tag);
+            ov.tags.push(tag);
+            let r = ov.word(&job(0));
+            w.run(
+                &r,
+                OPEN_TENANT,
+                None,
+                &[RunRead::new(ReadKind::Pin, hx("f6", fill))],
+            );
+            w.art(&r, 0, &ov.word(&format!("pin-stage-{fill}")), &h, &[]);
+            w.job_dir(
+                &r,
+                Some(OPEN_TENANT),
+                &ov.word(&format!("pin-status-{fill}")),
+            );
+            w.cost(&r, OPEN_TENANT, 5);
         }
     }
     // The champion of the open experiment is a hash this shape withholds:
@@ -1927,6 +1995,7 @@ shape_tests! {
     s19_record_inside_artifact => Shape::S19RecordInsideArtifact,
     s20_held_on_withheld_job => Shape::S20HeldOnWithheldJob,
     s21_path_inside_args => Shape::S21PathInsideArgs,
+    s22_record_holds_restricted => Shape::S22RecordHoldsRestricted,
 }
 
 // ── falsifying the probe ────────────────────────────────────────────
