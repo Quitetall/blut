@@ -173,7 +173,8 @@ mod tests {
     #[tokio::test]
     async fn a_tool_is_run_without_a_shell_and_stopped_when_late() {
         let td = tempfile::tempdir().unwrap();
-        let launcher = crate::program::Launcher::new(&td.path().join("ws"), None, td.path(), []);
+        let launcher =
+            crate::program::Launcher::new(&td.path().join("ws"), None, td.path(), []).unwrap();
         let out = run(
             &launcher,
             Path::new("/bin/sh"),

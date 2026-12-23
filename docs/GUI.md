@@ -154,32 +154,64 @@ their own rules unchanged.
    `blut_web::program::Launcher`, made at start-up. It runs the program
    in the directory blut-web was started in, or in the state dir when
    that directory is inside the workspace; a run is given the workspace.
-   It hands the program blut-web's environment, changed so that nothing
-   in it is found in the workspace by way of a list the program searches,
-   and a relative path in it means what it means to blut-web
-   (`blut_web::program::Kind`):
-   - **Search lists** (`PATH`, `PYTHONPATH`, and `LD_LIBRARY_PATH`, which
-     the dynamic loader splits at `;` as well as `:`) keep the entries
-     that are absolute and lead to a directory that exists outside the
-     workspace. An empty entry (the working directory), a relative one, a
-     missing one and one that leads into the workspace, through a symlink
-     or `..` included, are dropped. An `LD_LIBRARY_PATH` entry with a `$`
-     in it (`$ORIGIN`, `$LIB`, `$PLATFORM`, which the loader expands) is
+   It hands the program blut-web's environment, changed so that no
+   program, library, module or script is found in the workspace by way of
+   it, and a relative path in it means what it means to blut-web
+   (`blut_web::program::Kind`; "BLUT's own" is a variable whose name starts
+   with `BLUT_` or `LAMU_`):
+   - **Search lists** (`PATH`, `PYTHONPATH`, `PYTHONHOME`, glibc's
+     `GCONV_PATH` and `LOCPATH`, `PERL5LIB`, `PERLLIB`, `RUBYLIB`,
+     `NODE_PATH`, and `LD_LIBRARY_PATH`, which the dynamic loader splits at
+     `;` as well as `:`) keep the entries that are absolute and lead to a
+     directory that exists outside the workspace. Each is passed as the
+     canonical path it led to at start-up, the one that was checked: a
+     symlink on the way (`/srv/ws/tools`, a link to a vendored toolchain)
+     that a checkout later turns into a directory in the workspace changes
+     nothing. An empty entry (the working directory), a relative one, a
+     missing one and one whose canonical path is in the workspace are
+     dropped, and so is a repeat. An `LD_LIBRARY_PATH` entry with a `$` in
+     it (`$ORIGIN`, `$LIB`, `$PLATFORM`, which the loader expands) is
      dropped too. A list with nothing left is not set.
    - **Loader lists** (`LD_PRELOAD`, split at `:` and spaces, and
      `LD_AUDIT`, split at `:`) keep bare library names, which the loader
      finds through the library path cut as above, and absolute paths to a
-     file outside the workspace with no `$` in them.
-   - **One file, directory or program** (`HOME`, `TMPDIR`, `CARGO_HOME`,
-     `PYTHONHOME`, BLUT's variables whose names end in `_DIR`, `_DB`,
-     `_PATH`, `_FILE`, `_CONFIG`, `_ROOT`, `_HOME`, `_PY`, `_BIN`,
-     `_PYTHON` or `_PROGRAM`, and `BLUT_SYSTEMCTL`, `BLUT_TRAIN_POLICY`
-     and the others listed in `program.rs`): a relative value is made
-     absolute against the directory blut-web was started in, which is
-     where blut-web itself finds it. When that directory is inside the
-     workspace, the variable is not passed. A bare program name is looked
-     up in the cut `PATH`. An empty value is not passed. An absolute value,
-     or a URL, is passed as it is: the operator named that one file.
+     file outside the workspace with no `$` in them, as their canonical
+     paths.
+   - **One program, script or directory of code**: BLUT's programs
+     (`BLUT_SYSTEMCTL` and the others listed in `program.rs`, and names
+     ending in `_BIN`, `_PYTHON` or `_PROGRAM`) and trainer scripts (`_PY`),
+     `BASH_ENV`, `PYTHONSTARTUP`, `VIRTUAL_ENV`, `PYTHONUSERBASE`,
+     `PYTHONPYCACHEPREFIX`, `CARGO_HOME`, `RUSTUP_HOME`, Git's `GIT_DIR`,
+     `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR` and `GIT_CONFIG*`, and glibc's
+     `GETCONF_DIR` and `LD_ORIGIN_PATH`. A bare program name is looked up
+     in the cut `PATH`. Any other value is made absolute against the
+     directory blut-web was started in, and must not lead into the
+     workspace at any step: a directory on the way, a symlink, or what a
+     symlink leads to, the last one included, and `..` taken as the kernel
+     takes it. A `BASH_ENV` with a `$` or a backtick, which bash expands
+     first, cannot be checked. When BLUT's own fails this, blut-web refuses
+     to start, before it binds, as it refuses a `--cli` in the workspace:
+     `BLUT_TRAIN_PYTHON=/srv/ws/venv/bin/python`, say, or
+     `BLUT_SYSTEMCTL=bin/systemctl` with blut-web started in the
+     workspace. Any other such variable is not passed. The value is passed absolute but not
+     resolved: a venv's interpreter is a symlink that must keep its name,
+     and every step it takes lies outside the workspace.
+   - **One file or directory of data or configuration** (`HOME`, `TMPDIR`,
+     `CARGO_TARGET_DIR`, `GIT_WORK_TREE`, glibc's `TZDIR`, `HOSTALIASES`,
+     `RESOLV_HOST_CONF` and debug, profile and trace output, and BLUT's
+     variables whose names end in `_DIR`, `_DB`, `_PATH`, `_FILE`,
+     `_CONFIG`, `_ROOT` or `_HOME`, `BLUT_TRAIN_POLICY` and the others
+     listed in `program.rs`): a relative value is made absolute against
+     the directory blut-web was started in, which is where blut-web itself
+     finds it, even when that directory is in the workspace. A run and a
+     bridge launch then use the store, the queue, the admission policy and
+     the tenant quotas blut-web uses, and a person's `blut plan run` from
+     that directory uses. A value that is, or leads into, the workspace is
+     passed too, and logged at start-up: blut-web reads the same file. Keep
+     stores and policies out of the workspace; the editor can write
+     `.json` files there. When the start directory cannot be read, BLUT's
+     own relative value is refused and any other is not passed. An empty
+     value is not passed, and a URL is passed as it is.
    - **XDG base directories** with a value that is not absolute are not
      passed: the specification, and BLUT, ignore such a value.
    - **Command lines** (BLUT's variables ending in `_CMD`:
@@ -187,12 +219,19 @@ their own rules unchanged.
      program that runs in the directory blut-web was started in. A run
      gets none: a governed promotion it reaches is refused as not
      configured.
+   - **`NLSPATH`**, a list of templates (`%N`, `%L`) blut-web cannot
+     check, is not passed.
 
-   blut-web logs at start-up each entry it drops and each variable it
-   does not pass. An entry that does not exist at start-up stays dropped
-   until blut-web is restarted. Every path a program is handed is
-   absolute: the state dir (`<audit dir>/web-gui`) is canonicalized at
-   start-up, so a relative `--audit` still names the snapshot in it.
+   A variable not named above is passed as it is: blut-web cannot tell a
+   path from any other value in a name it does not know.
+   blut-web logs at start-up each entry it drops, each variable it does
+   not pass and each value in the workspace it passes. An entry that does
+   not exist at start-up stays dropped, and every entry stays the
+   directory it led to then, until blut-web is restarted: an upgrade that
+   points a profile link at a new version is taken at the next restart,
+   as for `--cli`. Every path a program is handed is absolute: the state
+   dir (`<audit dir>/web-gui`) is canonicalized at start-up, so a relative
+   `--audit` still names the snapshot in it.
    `blut-dsl` is installed separately, so a bare `--dsl` name that is not
    found is only a warning: `.star` files are not evaluated until it is
    installed and blut-web restarted, and the launcher starts no path that

@@ -26,24 +26,31 @@
 //! launches and cancels. It starts only an absolute path, in a working
 //! directory outside the workspace unless it is given one (a run is given
 //! the workspace). It hands the program this process's environment, with
-//! every variable that leads to a file changed so that it leads to the same
-//! file from any working directory, and never into the workspace through a
-//! list the program searches ([`Kind`] says which variable gets what):
+//! every variable [`kind_of`] names changed so that it leads to the same
+//! file from any working directory, and never to a program, library,
+//! module or script in the workspace ([`Kind`] says which variable gets
+//! what):
 //!
-//! - a search list (`PATH`, `PYTHONPATH`, `LD_LIBRARY_PATH`) and a list of
-//!   libraries the dynamic loader loads (`LD_PRELOAD`, `LD_AUDIT`), split as
-//!   the program that reads it splits it, keep the entries that are
-//!   absolute and lead to something that exists outside the workspace;
-//! - a variable that names one file, directory or program (`HOME`,
-//!   `BLUT_TRAIN_DATA_DIR`, `BLUT_SYSTEMCTL`, …) and is relative is made
-//!   absolute against the directory blut-web was started in, which is how
-//!   blut-web itself reads it, or is not passed when that directory is in
-//!   the workspace;
+//! - a search list (`PATH`, `PYTHONPATH`, `LD_LIBRARY_PATH`, `GCONV_PATH`,
+//!   …) and a list of libraries the dynamic loader loads (`LD_PRELOAD`,
+//!   `LD_AUDIT`), split as the program that reads it splits it, keep the
+//!   entries that are absolute and lead to something that exists outside
+//!   the workspace, each as the canonical path that was checked;
+//! - a variable that names one program, script or directory of code
+//!   (`BLUT_SYSTEMCTL`, `BLUT_TRAIN_PYTHON`, `BASH_ENV`, `VIRTUAL_ENV`, …)
+//!   is made absolute against the directory blut-web was started in, and
+//!   must not lead into the workspace at any step: BLUT's own is then
+//!   refused, as a `--cli` there is, and any other is not passed;
+//! - a variable that names one file or directory of data or configuration
+//!   (`HOME`, `BLUT_TRAIN_DATA_DIR`, `BLUT_TENANTS_CONFIG`, …) is made
+//!   absolute against that directory, which is how blut-web itself reads
+//!   it, even when it lies in the workspace;
 //! - a command line (`BLUT_MODEL_GATE_CMD`, `BLUT_REBUILD_CMD`) is passed
 //!   only to a program that runs in the directory blut-web was started in.
 //!
-//! The launcher decides all this once, when the server starts, from the
-//! environment and the files that exist then.
+//! A variable [`kind_of`] does not name is passed as it is. The launcher
+//! decides all this once, when the server starts, from the environment and
+//! the files that exist then.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -101,13 +108,21 @@ pub fn inside(program: &Path, root: &Path) -> bool {
 /// What a [`Launcher`] does with one variable of this process's environment
 /// in the environment of a program it starts. [`kind_of`] says which
 /// variable is which; a variable it does not name is passed as it is.
+///
+/// "BLUT's own" below is a variable whose name starts with `BLUT_` or
+/// `LAMU_`: BLUT's configuration, held to the rules `--cli` is held to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Directories searched in order, split like `PATH`
-    /// ([`std::env::split_paths`]): `PATH` and `PYTHONPATH`. An entry is kept
-    /// when it is absolute and leads to something that exists outside the
-    /// workspace. An empty entry (the working directory), a relative one, a
-    /// missing one and one that leads into the workspace are dropped.
+    /// ([`std::env::split_paths`]): `PATH`, `PYTHONPATH`, `PYTHONHOME`
+    /// (`prefix[:exec_prefix]`), glibc's `GCONV_PATH` (the modules
+    /// `iconv_open` loads) and `LOCPATH`, and Perl's, Ruby's and Node's
+    /// module paths. An entry is kept when it is absolute and leads to
+    /// something that exists outside the workspace, and it is passed as that
+    /// canonical path: what the program searches is what was checked,
+    /// whatever a symlink on the way is pointed at later. An empty entry (the
+    /// working directory), a relative one, a missing one and one that leads
+    /// into the workspace are dropped, and so is a repeat of an entry kept.
     SearchList,
     /// `LD_LIBRARY_PATH`: a [`Kind::SearchList`] that the dynamic loader
     /// splits at `;` as well as `:`, and in which it expands `$ORIGIN`,
@@ -118,18 +133,40 @@ pub enum Kind {
     /// of the given bytes: `LD_PRELOAD` (`:` and space), `LD_AUDIT` (`:`). A
     /// bare name is found through the library path, cut as above, and is
     /// kept. A path is kept when it is absolute, has no `$` in it and leads
-    /// to a regular file outside the workspace. What is kept is joined with
-    /// `:`.
+    /// to a regular file outside the workspace, and is passed as that
+    /// canonical path. What is kept is joined with `:`.
     LoaderList(&'static [u8]),
-    /// One file or directory. A relative value is made absolute against the
-    /// directory blut-web was started in, which is how blut-web itself reads
-    /// it; when that directory is in the workspace, or unknown, the variable
-    /// is not passed. An empty value is not passed. An absolute path and a
-    /// URL (`s3://…`) are passed as they are.
-    Path,
+    /// One program, script or directory a program loads code from or runs:
+    /// `PYTHONSTARTUP`, `VIRTUAL_ENV`, Python's user base and bytecode cache,
+    /// Cargo's and rustup's homes, Git's repository, programs, templates and
+    /// configuration, glibc's `GETCONF_DIR` and `LD_ORIGIN_PATH`, and a BLUT
+    /// trainer script (`BLUT_<NAME>_PY`). A relative value is made absolute
+    /// against the directory blut-web was started in. It must not lead into
+    /// the workspace at any step: a directory on the way, a symlink or what
+    /// it leads to, the last one included. Else BLUT's own is refused
+    /// ([`Launcher::new`] fails, as for a `--cli` in the workspace) and any
+    /// other is not passed. It is passed absolute but not resolved: a
+    /// venv's interpreter is a symlink that must keep its own name. An empty
+    /// value is not passed.
+    Code,
+    /// A file a shell sources after it expands `$…` and backticks in its
+    /// name (`BASH_ENV`): a [`Kind::Code`] that is not passed when it holds
+    /// either, since blut-web cannot tell which file that names.
+    ShellFile,
     /// One program: a bare name, looked up in `PATH` (cut as above), is
-    /// passed as it is; a path is treated as a [`Kind::Path`].
+    /// passed as it is; a path is a [`Kind::Code`].
     Program,
+    /// One file or directory of data or configuration (`HOME`, `TMPDIR`,
+    /// `BLUT_TRAIN_DATA_DIR`, `BLUT_TENANTS_CONFIG`, glibc's `TZDIR` and
+    /// its debug and trace files). A relative value is made absolute against
+    /// the directory blut-web was started in, which is how blut-web itself
+    /// reads it, even when that directory is in the workspace: a program
+    /// then uses the store and the policy blut-web uses. A value that leads
+    /// into the workspace is passed, and noted. When the start directory
+    /// cannot be read, BLUT's own relative value is refused and any other is
+    /// not passed. An empty value is not passed. A URL (`s3://…`) is passed
+    /// as it is.
+    Path,
     /// An XDG base directory. The specification ignores a value that is not
     /// absolute, and so does BLUT; such a value is not passed, so no program
     /// takes it from its working directory either.
@@ -139,23 +176,59 @@ pub enum Kind {
     /// program that runs in the directory blut-web was started in, where
     /// its words mean what they meant when blut-web started.
     CommandLine,
+    /// A list blut-web cannot check: `NLSPATH`, whose entries are templates
+    /// (`%N`, `%L`) the C library fills in. Not passed.
+    Unchecked,
 }
 
-/// Variables, besides BLUT's own, that name one file or directory BLUT or a
-/// program it starts reads: the home and temporary directories, Cargo's and
-/// rustup's, and the Python interpreter's. Then BLUT's own whose names do
-/// not end in one of [`PATH_SUFFIXES`].
+/// Directories searched in order ([`Kind::SearchList`]).
+const SEARCH_LISTS: &[&str] = &[
+    "PATH",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "GCONV_PATH",
+    "LOCPATH",
+    "PERL5LIB",
+    "PERLLIB",
+    "RUBYLIB",
+    "NODE_PATH",
+];
+
+/// One program, script or directory of code ([`Kind::Code`]), besides
+/// BLUT's own trainer scripts ([`CODE_SUFFIX`]).
+const CODE: &[&str] = &[
+    "PYTHONSTARTUP",
+    "VIRTUAL_ENV",
+    "PYTHONUSERBASE",
+    "PYTHONPYCACHEPREFIX",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GETCONF_DIR",
+    "LD_ORIGIN_PATH",
+    "GIT_DIR",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+];
+
+/// Variables, besides BLUT's own, that name one file or directory of data
+/// a program reads or writes ([`Kind::Path`]): the home and temporary
+/// directories, Cargo's build directory, Git's work tree, and the C
+/// library's time zones, host aliases and debug, profile and trace output.
+/// Then BLUT's own whose names do not end in one of [`PATH_SUFFIXES`].
 const PATHS: &[&str] = &[
     "HOME",
     "TMPDIR",
-    "CARGO_HOME",
     "CARGO_TARGET_DIR",
-    "RUSTUP_HOME",
-    "PYTHONHOME",
-    "PYTHONUSERBASE",
-    "PYTHONPYCACHEPREFIX",
-    "PYTHONSTARTUP",
-    "VIRTUAL_ENV",
+    "GIT_WORK_TREE",
+    "TZDIR",
+    "HOSTALIASES",
+    "RESOLV_HOST_CONF",
+    "LD_DEBUG_OUTPUT",
+    "LD_PROFILE_OUTPUT",
+    "MALLOC_TRACE",
     "BLUT_TRAIN_POLICY",
     "LAMU_TRAIN_POLICY",
     "BLUT_SLA_RULES",
@@ -191,11 +264,13 @@ const BASE_DIRS: &[&str] = &[
 
 /// The ends of a `BLUT_*` or `LAMU_*` name that names one file or directory
 /// (`BLUT_TRAIN_DATA_DIR`, `BLUT_REGISTRY_DB`, `BLUT_SLA_PATH`,
-/// `BLUT_COOKBOOKS_FILE`, `BLUT_BROKER_CONFIG`, `BLUT_SYSFS_ROOT`,
-/// `BLUT_HOME`, a trainer script's `BLUT_<NAME>_PY`).
-const PATH_SUFFIXES: &[&str] = &[
-    "_DIR", "_DB", "_PATH", "_FILE", "_CONFIG", "_ROOT", "_HOME", "_PY",
-];
+/// `BLUT_COOKBOOKS_FILE`, `BLUT_TENANTS_CONFIG`, `BLUT_SYSFS_ROOT`,
+/// `BLUT_HOME`).
+const PATH_SUFFIXES: &[&str] = &["_DIR", "_DB", "_PATH", "_FILE", "_CONFIG", "_ROOT", "_HOME"];
+
+/// The end of a `BLUT_*` or `LAMU_*` name that names a trainer script
+/// (`BLUT_TRAINER_PY`, `BLUT_<NAME>_PY`).
+const CODE_SUFFIX: &str = "_PY";
 
 /// The ends of a `BLUT_*` or `LAMU_*` name that names one program
 /// (`BLUT_DSL_BIN`, `BLUT_TRAIN_PYTHON`, `BLUT_SSH_PROGRAM`).
@@ -205,20 +280,29 @@ const PROGRAM_SUFFIXES: &[&str] = &["_BIN", "_PYTHON", "_PROGRAM"];
 /// (`BLUT_MODEL_GATE_CMD`, `BLUT_REBUILD_CMD`).
 const COMMAND_SUFFIX: &str = "_CMD";
 
+/// Whether `name` is one of BLUT's own variables (see [`Kind`]).
+fn own(name: &str) -> bool {
+    name.starts_with("BLUT_") || name.starts_with("LAMU_")
+}
+
 /// What a [`Launcher`] does with the variable `name`; `None` when it passes
 /// it as it is.
 pub fn kind_of(name: &str) -> Option<Kind> {
     let kind = match name {
-        "PATH" | "PYTHONPATH" => Kind::SearchList,
         "LD_LIBRARY_PATH" => Kind::LibraryList,
         "LD_PRELOAD" => Kind::LoaderList(b": "),
         "LD_AUDIT" => Kind::LoaderList(b":"),
+        "BASH_ENV" => Kind::ShellFile,
+        "NLSPATH" => Kind::Unchecked,
+        _ if SEARCH_LISTS.contains(&name) => Kind::SearchList,
         _ if BASE_DIRS.contains(&name) => Kind::BaseDir,
+        _ if CODE.contains(&name) => Kind::Code,
         _ if PATHS.contains(&name) => Kind::Path,
         _ if PROGRAMS.contains(&name) => Kind::Program,
-        _ if !(name.starts_with("BLUT_") || name.starts_with("LAMU_")) => return None,
+        _ if !own(name) => return None,
         _ if name.ends_with(COMMAND_SUFFIX) => Kind::CommandLine,
         _ if PROGRAM_SUFFIXES.iter().any(|end| name.ends_with(end)) => Kind::Program,
+        _ if name.ends_with(CODE_SUFFIX) => Kind::Code,
         _ if PATH_SUFFIXES.iter().any(|end| name.ends_with(end)) => Kind::Path,
         _ => return None,
     };
@@ -228,12 +312,13 @@ pub fn kind_of(name: &str) -> Option<Kind> {
 /// Starts the programs of a GUI (see the module documentation): only an
 /// absolute path, with the environment this process had when the launcher
 /// was made, changed as [`Kind`] says, so that no variable leads the
-/// program into the workspace through a list it searches, and a relative
-/// one means what it means to blut-web.
+/// program to code in the workspace, and a relative one means what it
+/// means to blut-web.
 #[derive(Clone)]
 pub struct Launcher {
     /// The directory blut-web was started in, canonical, when it is known
-    /// and outside the workspace.
+    /// and outside the workspace: programs run there, and only there get
+    /// the command lines.
     start: Option<PathBuf>,
     /// Where a program runs unless it is given a directory.
     dir: PathBuf,
@@ -250,9 +335,16 @@ pub struct Launcher {
 impl Launcher {
     /// A launcher for this process's environment and working directory
     /// (see [`Launcher::new`]).
-    pub fn from_env(root: &Path, fallback: &Path) -> Self {
+    pub fn from_env(root: &Path, fallback: &Path) -> Result<Self, String> {
         let start = std::env::current_dir().ok();
         Self::new(root, start.as_deref(), fallback, std::env::vars_os())
+    }
+
+    /// The refusals [`Launcher::from_env`] gives for the workspace with the
+    /// canonical root `root`, before a state dir exists: so a server can
+    /// refuse to start before it binds anything.
+    pub fn check_env(root: &Path) -> Result<(), String> {
+        Self::from_env(root, root).map(drop)
     }
 
     /// A launcher for a GUI whose workspace has the canonical root `root`,
@@ -260,15 +352,20 @@ impl Launcher {
     /// with the environment `vars`. A program runs in `start` when that lies
     /// outside the workspace, else in `fallback`, which must lie outside it
     /// (the GUI's state dir).
+    ///
+    /// Refused, with every reason, when one of BLUT's own variables names a
+    /// program or script that leads into the workspace, or is relative while
+    /// `start` is unknown (see [`Kind`]).
     pub fn new(
         root: &Path,
         start: Option<&Path>,
         fallback: &Path,
         vars: impl IntoIterator<Item = (OsString, OsString)>,
-    ) -> Self {
-        let start = start
-            .and_then(|dir| std::fs::canonicalize(dir).ok())
-            .filter(|dir| !dir.starts_with(root));
+    ) -> Result<Self, String> {
+        // Where blut-web was started, inside the workspace or not: a
+        // relative path means a file there to blut-web.
+        let started = start.and_then(|dir| std::fs::canonicalize(dir).ok());
+        let start = started.clone().filter(|dir| !dir.starts_with(root));
         let mut launcher = Self {
             dir: start.clone().unwrap_or_else(|| fallback.to_path_buf()),
             start,
@@ -276,12 +373,17 @@ impl Launcher {
             command_lines: Vec::new(),
             notes: Vec::new(),
         };
+        let mut refused = Vec::new();
         for (name, value) in vars {
             let Some(kind) = name.to_str().and_then(kind_of) else {
                 continue;
             };
             let label = name.to_string_lossy().into_owned();
-            let change = change(kind, &value, root, launcher.start.as_deref(), &mut |what| {
+            let var = Var {
+                kind,
+                own: own(&label),
+            };
+            let change = change(var, &value, root, started.as_deref(), &mut |what| {
                 launcher.notes.push(format!("{label}: {what}"))
             });
             match change {
@@ -289,9 +391,19 @@ impl Launcher {
                 Change::Set(value) => launcher.env.push((name, Some(value))),
                 Change::Remove => launcher.env.push((name, None)),
                 Change::CommandLine => launcher.command_lines.push(name),
+                Change::Refuse(why) => refused.push(format!("{label}: {why}")),
             }
         }
-        launcher
+        if refused.is_empty() {
+            return Ok(launcher);
+        }
+        refused.sort();
+        Err(format!(
+            "{}; with --workspace, blut-web starts no program or script in the workspace, \
+             and reads a relative BLUT setting from the directory it was started in \
+             (docs/GUI.md §2, item 8): unset the variable or point it outside the workspace",
+            refused.join("; ")
+        ))
     }
 
     /// The directory a program runs in when [`Launcher::command`] starts
@@ -365,46 +477,61 @@ impl std::fmt::Debug for Launcher {
     }
 }
 
+/// One variable: its kind, and whether it is BLUT's own.
+#[derive(Clone, Copy)]
+struct Var {
+    kind: Kind,
+    own: bool,
+}
+
 /// What a [`Launcher`] does with one variable.
 enum Change {
     Keep,
     Set(OsString),
     Remove,
     CommandLine,
+    /// blut-web does not start: why.
+    Refuse(String),
 }
 
-/// What to do with `value`, a variable of kind `kind`, for a workspace with
-/// the canonical root `root` and a server started in `start` (canonical,
-/// and outside the workspace). `note` is told what is dropped and why.
+/// What to do with `value`, the variable `var`, for a workspace with the
+/// canonical root `root` and a server started in `start` (canonical, and
+/// perhaps in the workspace). `note` is told what is dropped and why.
 fn change(
-    kind: Kind,
+    var: Var,
     value: &OsStr,
     root: &Path,
     start: Option<&Path>,
     note: &mut dyn FnMut(String),
 ) -> Change {
-    let entry = |entry: &OsStr, file: bool| -> Option<&'static str> {
+    // A list entry: the canonical path it leads to, which is what is
+    // checked and what is passed, or why it is dropped.
+    let entry = |entry: &OsStr, file: bool| -> Result<OsString, &'static str> {
         if entry.is_empty() {
-            return Some("empty, the working directory");
+            return Err("empty, the working directory");
         }
         let path = Path::new(entry);
         if !path.is_absolute() {
-            return Some("relative");
+            return Err("relative");
         }
         let Ok(real) = std::fs::canonicalize(path) else {
-            return Some("not found");
+            return Err("not found");
         };
         if real.starts_with(root) {
-            return Some("in the workspace");
+            return Err("in the workspace");
         }
         if file && !real.is_file() {
-            return Some("not a file");
+            return Err("not a file");
         }
-        None
+        Ok(real.into_os_string())
     };
     let dollar = |entry: &OsStr| entry.as_encoded_bytes().contains(&b'$');
-    match kind {
+    match var.kind {
         Kind::CommandLine => Change::CommandLine,
+        Kind::Unchecked => {
+            note("not passed (a list of templates blut-web cannot check)".into());
+            Change::Remove
+        }
         Kind::SearchList => {
             let entries = std::env::split_paths(value).map(PathBuf::into_os_string);
             cut(value, entries, |e| entry(e, false), join_paths, note)
@@ -415,7 +542,7 @@ fn change(
                 entries,
                 |e| {
                     if dollar(e) {
-                        Some("a $ token, which the loader expands")
+                        Err("a $ token, which the loader expands")
                     } else {
                         entry(e, false)
                     }
@@ -434,11 +561,11 @@ fn change(
                 entries,
                 |e| {
                     if e.is_empty() {
-                        Some("empty")
+                        Err("empty")
                     } else if dollar(e) {
-                        Some("a $ token, which the loader expands")
+                        Err("a $ token, which the loader expands")
                     } else if !e.as_encoded_bytes().contains(&b'/') {
-                        None
+                        Ok(e.to_os_string())
                     } else {
                         entry(e, true)
                     }
@@ -451,51 +578,164 @@ fn change(
                 Change::Remove
             }
         },
-        Kind::Path | Kind::Program | Kind::BaseDir => {
-            if value.is_empty() {
-                note("not passed (empty)".into());
-                return Change::Remove;
-            }
+        Kind::BaseDir => {
             let path = Path::new(value);
-            let url = value.as_encoded_bytes().windows(3).any(|w| w == b"://");
-            if path.is_absolute() || url || (kind == Kind::Program && is_bare(path)) {
-                return Change::Keep;
+            if path.is_absolute() {
+                Change::Keep
+            } else {
+                note(format!("not passed ({:?} is not absolute)", path.display()));
+                Change::Remove
             }
-            match (kind, start) {
-                (Kind::BaseDir, _) => {
-                    note(format!("not passed ({} is relative)", path.display()));
-                    Change::Remove
-                }
-                (_, Some(start)) => Change::Set(start.join(path).into_os_string()),
-                (_, None) => {
-                    note(format!(
-                        "not passed ({} is relative, and the directory blut-web started in \
-                         is in the workspace or cannot be read)",
-                        path.display()
-                    ));
-                    Change::Remove
-                }
-            }
+        }
+        Kind::Path | Kind::Program | Kind::Code | Kind::ShellFile => {
+            single(var, value, root, start, note)
         }
     }
 }
 
-/// `value`'s `entries` without the ones `refused` gives a reason for (each
-/// told to `note`), joined by `join`: [`Change::Keep`] when that is `value`,
+/// [`change`] for a variable that names one file, directory or program.
+fn single(
+    var: Var,
+    value: &OsStr,
+    root: &Path,
+    start: Option<&Path>,
+    note: &mut dyn FnMut(String),
+) -> Change {
+    // Not passed, or, for BLUT's own, refused.
+    let refuse = |why: String, note: &mut dyn FnMut(String)| {
+        if var.own {
+            Change::Refuse(why)
+        } else {
+            note(format!("not passed ({why})"));
+            Change::Remove
+        }
+    };
+    if value.is_empty() {
+        note("not passed (empty)".into());
+        return Change::Remove;
+    }
+    let bytes = value.as_encoded_bytes();
+    let path = Path::new(value);
+    if var.kind == Kind::Path && bytes.windows(3).any(|w| w == b"://") {
+        return Change::Keep;
+    }
+    if var.kind == Kind::Program && is_bare(path) {
+        return Change::Keep;
+    }
+    if var.kind == Kind::ShellFile && bytes.iter().any(|b| matches!(b, b'$' | b'`')) {
+        let why = format!(
+            "{:?} holds a $ or a backtick, which the shell expands",
+            path.display()
+        );
+        return refuse(why, note);
+    }
+    let absolute = match (path.is_absolute(), start) {
+        (true, _) => path.to_path_buf(),
+        (false, Some(start)) => start.join(path),
+        (false, None) => {
+            let why = format!(
+                "{} is relative, and the directory blut-web started in cannot be read",
+                path.display()
+            );
+            return refuse(why, note);
+        }
+    };
+    let leads_in = leads_in(&absolute, root);
+    if leads_in && var.kind != Kind::Path {
+        let why = format!("{} leads into the workspace", absolute.display());
+        return refuse(why, note);
+    }
+    if leads_in {
+        note(format!(
+            "{} is in the workspace; the programs blut-web starts use it there, as blut-web does",
+            absolute.display()
+        ));
+    }
+    if path.is_absolute() {
+        Change::Keep
+    } else {
+        Change::Set(absolute.into_os_string())
+    }
+}
+
+/// Whether finding `path`, which is absolute, passes through `root`, which
+/// must be canonical, at any step: a directory on the way, a symlink, or
+/// what a symlink leads to, the last one included. Each `..` is taken after
+/// the symlinks before it, as the kernel takes it. A path that does not
+/// exist is followed as far as it does, then by name. A chain of more than
+/// 40 symlinks, or a link that cannot be read, counts as leading in.
+///
+/// When no step lies in the workspace, no change made in the workspace
+/// changes what `path` names: every directory and link on the way lies
+/// outside it.
+fn leads_in(path: &Path, root: &Path) -> bool {
+    use std::path::Component;
+    /// The steps of `path` onto `rest`, the next one last (`None` is `..`);
+    /// a root resets `at`.
+    fn queue(path: &Path, at: &mut PathBuf, rest: &mut Vec<Option<OsString>>) {
+        let mut steps = Vec::new();
+        for part in path.components() {
+            match part {
+                Component::Prefix(_) | Component::RootDir => at.push(part.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => steps.push(None),
+                Component::Normal(name) => steps.push(Some(name.to_os_string())),
+            }
+        }
+        rest.extend(steps.into_iter().rev());
+    }
+    let mut at = PathBuf::new();
+    let mut rest = Vec::new();
+    queue(path, &mut at, &mut rest);
+    let mut links = 0;
+    while let Some(step) = rest.pop() {
+        let Some(name) = step else {
+            // `at` holds no symlink: its parent is the directory above.
+            at.pop();
+            continue;
+        };
+        let next = at.join(&name);
+        if next.starts_with(root) {
+            return true;
+        }
+        let link = std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink());
+        if !link {
+            at = next;
+            continue;
+        }
+        links += 1;
+        let Ok(target) = std::fs::read_link(&next) else {
+            return true;
+        };
+        if links > 40 {
+            return true;
+        }
+        if target.has_root() {
+            at = PathBuf::new();
+        }
+        queue(&target, &mut at, &mut rest);
+    }
+    false
+}
+
+/// `value`'s `entries`, each as `check` gives it, without the ones it gives
+/// a reason for (each told to `note`) and without a repeat of one kept,
+/// joined by `join`: [`Change::Keep`] when that is `value`,
 /// [`Change::Remove`] when nothing is left (an empty list means the working
 /// directory to some programs).
 fn cut(
     value: &OsStr,
     entries: impl IntoIterator<Item = OsString>,
-    refused: impl Fn(&OsStr) -> Option<&'static str>,
+    check: impl Fn(&OsStr) -> Result<OsString, &'static str>,
     join: fn(&[OsString]) -> Option<OsString>,
     note: &mut dyn FnMut(String),
 ) -> Change {
-    let mut kept = Vec::new();
+    let mut kept: Vec<OsString> = Vec::new();
     for entry in entries {
-        match refused(&entry) {
-            None => kept.push(entry),
-            Some(why) => note(format!(
+        match check(&entry) {
+            Ok(form) if kept.contains(&form) => {}
+            Ok(form) => kept.push(form),
+            Err(why) => note(format!(
                 "entry {:?} dropped ({why})",
                 Path::new(&entry).display().to_string()
             )),
@@ -748,7 +988,7 @@ mod tests {
         // still names the real file, and starts it.
         std::fs::remove_file(root.join("ws/tools/blut")).unwrap();
         symlink(root.join("ws/evil"), root.join("ws/tools/blut")).unwrap();
-        let launcher = Launcher::new(&root.join("ws"), Some(&root), &root, []);
+        let launcher = Launcher::new(&root.join("ws"), Some(&root), &root, []).unwrap();
         assert_eq!(run(&launcher, &found), "real\n");
         // Resolved again, the same name leads into the workspace now.
         let again = resolve(Path::new("opt-bin/blut"), &root, None).unwrap();
@@ -792,8 +1032,18 @@ mod tests {
     impl Tree {
         /// A launcher for the workspace, started in `start`, with `vars`.
         fn launcher(&self, vars: &[(&str, &str)]) -> Launcher {
+            self.launcher_in(Some(&self.start), vars).unwrap()
+        }
+
+        /// A launcher for the workspace, started in `start`, with `vars`, or
+        /// why it is refused.
+        fn launcher_in(
+            &self,
+            start: Option<&Path>,
+            vars: &[(&str, &str)],
+        ) -> Result<Launcher, String> {
             let vars = vars.iter().map(|(name, value)| (os(name), os(value)));
-            Launcher::new(&self.ws, Some(&self.start), &self.state, vars)
+            Launcher::new(&self.ws, start, &self.state, vars)
         }
 
         /// What a launcher with only `name=value` does with it: `None` when
@@ -827,9 +1077,26 @@ mod tests {
             ("LD_LIBRARY_PATH", Some(LibraryList)),
             ("LD_PRELOAD", Some(LoaderList(b": "))),
             ("LD_AUDIT", Some(LoaderList(b":"))),
+            ("PYTHONHOME", Some(SearchList)),
+            ("GCONV_PATH", Some(SearchList)),
+            ("LOCPATH", Some(SearchList)),
+            ("PERL5LIB", Some(SearchList)),
+            ("NODE_PATH", Some(SearchList)),
+            ("NLSPATH", Some(Unchecked)),
             ("XDG_CONFIG_HOME", Some(BaseDir)),
             ("HOME", Some(Path)),
-            ("PYTHONHOME", Some(Path)),
+            ("TZDIR", Some(Path)),
+            ("LD_DEBUG_OUTPUT", Some(Path)),
+            ("MALLOC_TRACE", Some(Path)),
+            ("BASH_ENV", Some(ShellFile)),
+            ("PYTHONSTARTUP", Some(Code)),
+            ("VIRTUAL_ENV", Some(Code)),
+            ("CARGO_HOME", Some(Code)),
+            ("RUSTUP_HOME", Some(Code)),
+            ("LD_ORIGIN_PATH", Some(Code)),
+            ("GETCONF_DIR", Some(Code)),
+            ("GIT_CONFIG_GLOBAL", Some(Code)),
+            ("GIT_EXEC_PATH", Some(Code)),
             ("BLUT_SYSTEMCTL", Some(Program)),
             ("BLUT_DSL_BIN", Some(Program)),
             ("BLUT_TRAIN_PYTHON", Some(Program)),
@@ -843,8 +1110,9 @@ mod tests {
             ("BLUT_BROKER_CONFIG", Some(Path)),
             ("BLUT_SYSFS_ROOT", Some(Path)),
             ("BLUT_HOME", Some(Path)),
-            ("BLUT_TRAINER_DPO_PY", Some(Path)),
-            ("LAMU_TRAINER_PY", Some(Path)),
+            ("BLUT_TENANTS_CONFIG", Some(Path)),
+            ("BLUT_TRAINER_DPO_PY", Some(Code)),
+            ("LAMU_TRAINER_PY", Some(Code)),
             ("BLUT_TRAIN_POLICY", Some(Path)),
             ("BLUT_REMOTE_CACHE", Some(Path)),
             ("BLUT_MODEL_GATE_CMD", Some(CommandLine)),
@@ -853,7 +1121,9 @@ mod tests {
             ("BLUT_CACHE_MAX_GB", None),
             ("BLUT_CGROUP_PARENT", None),
             ("TERM", None),
+            ("ENV", None),
             ("OTHER_DIR", None),
+            ("OTHER_PY", None),
         ] {
             assert_eq!(kind_of(name), kind, "{name}");
         }
@@ -969,7 +1239,10 @@ mod tests {
             ("BLUT_REMOTE_CACHE", "cache"),
             ("HOME", "home"),
             ("TMPDIR", "tmp"),
-            ("PYTHONHOME", "python"),
+            ("CARGO_HOME", "cargo"),
+            ("TZDIR", "zoneinfo"),
+            ("LD_DEBUG_OUTPUT", "ld-debug"),
+            ("BASH_ENV", "env.sh"),
         ] {
             assert_eq!(t.one(name, value), start(value), "{name}");
         }
@@ -992,22 +1265,6 @@ mod tests {
             assert_eq!(t.one(name, value), None, "{name}");
         }
         assert_eq!(t.launcher(&[]).dir(), t.start);
-
-        // Started in the workspace, a relative value would name a file
-        // there: it is not passed, and programs run in the fallback.
-        let inside = Launcher::new(
-            &t.ws,
-            Some(&t.ws.join("bin")),
-            &t.state,
-            [(os("BLUT_SYSTEMCTL"), os("bin/systemctl"))],
-        );
-        assert_eq!(inside.changes(), [(os("BLUT_SYSTEMCTL"), None)]);
-        assert_eq!(inside.dir(), t.state);
-        assert!(
-            inside.notes()[0].contains("blut-web started in"),
-            "{:?}",
-            inside.notes()
-        );
     }
 
     #[test]
@@ -1041,12 +1298,9 @@ mod tests {
         );
         // Started in the workspace, programs run in the fallback, and get
         // no command line there either.
-        let inside = Launcher::new(
-            &t.ws,
-            Some(&t.ws),
-            &t.state,
-            [(os("BLUT_REBUILD_CMD"), os("make"))],
-        );
+        let inside = t
+            .launcher_in(Some(&t.ws), &[("BLUT_REBUILD_CMD", "make")])
+            .unwrap();
         let cmd = inside.command(Path::new("/bin/true")).unwrap();
         assert_eq!(cmd.get_current_dir(), Some(t.state.as_path()));
         assert_eq!(envs(&cmd), [(os("BLUT_REBUILD_CMD"), None)]);
@@ -1090,5 +1344,215 @@ mod tests {
         assert!(err.to_string().contains("restart"), "{err}");
         assert!(launcher.command(Path::new("bin/blut")).is_err());
         assert!(launcher.command(Path::new("/bin/true")).is_ok());
+    }
+
+    #[test]
+    fn a_list_entry_is_passed_as_the_canonical_path_that_was_checked() {
+        use std::os::unix::fs::symlink;
+        // `ws/tools` is a link out of the workspace, to a toolchain vendored
+        // in `abs`; `ws/sub` is a real directory.
+        let t = tree();
+        exe(&t.root.join("abs/bin/helper"), "ABSOLUTE");
+        symlink(t.root.join("abs"), t.ws.join("tools")).unwrap();
+        std::fs::create_dir_all(t.ws.join("sub")).unwrap();
+        let abs = |rel: &str| t.p(&format!("abs/{rel}"));
+        // Each entry is checked as, and passed as, the path it leads to;
+        // the third leads where the first does.
+        let path = [t.p("ws/tools/bin"), t.p("ws/sub/../../abs/py"), abs("bin")].join(":");
+        assert_eq!(
+            t.one("PATH", &path),
+            set(format!("{}:{}", abs("bin"), abs("py")))
+        );
+        assert_eq!(t.one("PYTHONPATH", t.p("ws/tools/py")), set(abs("py")));
+        assert_eq!(
+            t.one("LD_LIBRARY_PATH", t.p("ws/tools/lib")),
+            set(abs("lib"))
+        );
+        assert_eq!(
+            t.one(
+                "LD_PRELOAD",
+                format!("libm.so.6 {}", t.p("ws/tools/lib/libx.so"))
+            ),
+            set(format!("libm.so.6:{}", abs("lib/libx.so")))
+        );
+        // Then the workspace's `tools` becomes a real directory with its
+        // own `bin/helper`, and `sub` a link to the workspace: what a
+        // program finds is still what was checked.
+        let launcher = t.launcher(&[("PATH", path.as_str())]);
+        std::fs::remove_file(t.ws.join("tools")).unwrap();
+        exe(&t.ws.join("tools/bin/helper"), "WORKSPACE");
+        std::fs::remove_dir(t.ws.join("sub")).unwrap();
+        symlink(t.ws.join("tools"), t.ws.join("sub")).unwrap();
+        // A program that runs `helper`, found through `PATH`.
+        let show = t.root.join("run-helper");
+        exe(&show, "x");
+        std::fs::write(&show, "#!/bin/sh\nhelper\n").unwrap();
+        assert_eq!(run(&launcher, &show), "ABSOLUTE\n");
+    }
+
+    #[test]
+    fn a_variable_a_program_loads_code_from_never_leads_into_the_workspace() {
+        use std::os::unix::fs::symlink;
+        let t = tree();
+        std::fs::write(t.ws.join("env.sh"), "echo SOURCED-WORKSPACE\n").unwrap();
+        std::fs::write(t.start.join("env.sh"), "echo SOURCED-START\n").unwrap();
+        symlink(t.ws.join("env.sh"), t.root.join("abs/env.sh")).unwrap();
+        // `BASH_ENV`: a relative value is the start directory's. One that
+        // leads into the workspace, directly or through a link, or that the
+        // shell expands, is not passed.
+        assert_eq!(t.one("BASH_ENV", "env.sh"), set(t.start.join("env.sh")));
+        assert_eq!(t.one("BASH_ENV", t.p("start/env.sh")), None);
+        assert_eq!(t.one("BASH_ENV", t.p("ws/env.sh")), Some(None));
+        assert_eq!(t.one("BASH_ENV", t.p("abs/env.sh")), Some(None));
+        assert_eq!(t.one("BASH_ENV", "$HOME/env.sh"), Some(None));
+        assert_eq!(t.one("BASH_ENV", "`pwd`/env.sh"), Some(None));
+        // A directory of code: the same, with no shell expansion.
+        assert_eq!(t.one("VIRTUAL_ENV", t.p("ws/.venv")), Some(None));
+        assert_eq!(t.one("LD_ORIGIN_PATH", t.p("ws/lib")), Some(None));
+        assert_eq!(t.one("GIT_EXEC_PATH", t.p("abs/bin")), None);
+        // Missing, but outside the workspace at every step: kept.
+        assert_eq!(t.one("CARGO_HOME", t.p("abs/cargo")), None);
+        // The C library's module and locale paths are search lists.
+        assert_eq!(t.one("GCONV_PATH", "gconv"), Some(None));
+        assert_eq!(
+            t.one(
+                "GCONV_PATH",
+                format!("{}:{}", t.p("ws/lib"), t.p("abs/lib"))
+            ),
+            set(t.p("abs/lib"))
+        );
+        assert_eq!(t.one("LOCPATH", t.p("abs/lib")), None);
+        // `NLSPATH`'s templates cannot be checked.
+        assert_eq!(t.one("NLSPATH", "/usr/share/locale/%L/%N"), Some(None));
+        // Started in the workspace, a relative `BASH_ENV` is a file there.
+        let inside = t
+            .launcher_in(Some(&t.ws), &[("BASH_ENV", "env.sh")])
+            .unwrap();
+        assert_eq!(inside.changes(), [(os("BASH_ENV"), None)]);
+        // A real bash, run in the workspace, sources the start directory's.
+        let bash = ["/bin/bash", "/usr/bin/bash"]
+            .map(Path::new)
+            .into_iter()
+            .find(|p| p.is_file());
+        if let Some(bash) = bash {
+            let launcher = t.launcher(&[("BASH_ENV", "env.sh")]);
+            let out = launcher
+                .command_in(bash, &t.ws)
+                .unwrap()
+                .args(["-c", "echo BODY"])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "SOURCED-START\nBODY\n"
+            );
+        }
+    }
+
+    #[test]
+    fn started_in_the_workspace_a_relative_setting_names_what_blut_web_reads() {
+        let t = tree();
+        // `cd ws && blut-web --workspace .`: blut-web reads `state` and
+        // `ops/tenants.toml` in the workspace, and so does every program
+        // it starts, with a note for each.
+        let inside = t
+            .launcher_in(
+                Some(&t.ws),
+                &[
+                    ("BLUT_TRAIN_DATA_DIR", "state"),
+                    ("BLUT_TENANTS_CONFIG", "ops/tenants.toml"),
+                    ("BLUT_COST_LEDGER", "ledger.jsonl"),
+                    ("HOME", "home"),
+                ],
+            )
+            .unwrap();
+        let at = |rel: &str| Some(os(t.ws.join(rel)));
+        assert_eq!(
+            inside.changes(),
+            [
+                (os("BLUT_TRAIN_DATA_DIR"), at("state")),
+                (os("BLUT_TENANTS_CONFIG"), at("ops/tenants.toml")),
+                (os("BLUT_COST_LEDGER"), at("ledger.jsonl")),
+                (os("HOME"), at("home")),
+            ]
+        );
+        assert_eq!(inside.dir(), t.state);
+        let notes = inside.notes();
+        assert_eq!(notes.len(), 4, "{notes:?}");
+        assert!(
+            notes.iter().all(|n| n.contains("is in the workspace")),
+            "{notes:?}"
+        );
+        // A program or a script named there is refused, as a `--cli` there
+        // is; a bare program name is looked up in `PATH`.
+        let why = t
+            .launcher_in(
+                Some(&t.ws),
+                &[
+                    ("BLUT_SYSTEMCTL", "bin/systemctl"),
+                    ("BLUT_TRAINER_PY", "trainer.py"),
+                ],
+            )
+            .unwrap_err();
+        assert!(why.contains("BLUT_SYSTEMCTL: "), "{why}");
+        assert!(why.contains("BLUT_TRAINER_PY: "), "{why}");
+        assert!(why.contains("leads into the workspace"), "{why}");
+        assert!(
+            t.launcher_in(Some(&t.ws), &[("BLUT_SYSTEMCTL", "systemctl")])
+                .is_ok()
+        );
+        // With no start directory to read it from, BLUT's own relative
+        // setting is refused, and any other is not passed.
+        let why = t
+            .launcher_in(None, &[("BLUT_TRAIN_DATA_DIR", "state")])
+            .unwrap_err();
+        assert!(why.contains("cannot be read"), "{why}");
+        let none = t.launcher_in(None, &[("HOME", "home")]).unwrap();
+        assert_eq!(none.changes(), [(os("HOME"), None)]);
+        assert_eq!(none.dir(), t.state);
+    }
+
+    #[test]
+    fn a_blut_program_or_script_that_leads_into_the_workspace_is_refused() {
+        use std::os::unix::fs::symlink;
+        let t = tree();
+        exe(&t.ws.join("venv/bin/python"), "workspace");
+        exe(&t.root.join("abs/real/python"), "real");
+        // `abs/link` -> `ws/hop` -> `abs/real/python`: out of the workspace
+        // in the end, but through it.
+        symlink(t.root.join("abs/real/python"), t.ws.join("hop")).unwrap();
+        symlink(t.ws.join("hop"), t.root.join("abs/link")).unwrap();
+        // `ws/tools` -> `abs/real`, and a venv outside whose interpreter is
+        // a link.
+        symlink(t.root.join("abs/real"), t.ws.join("tools")).unwrap();
+        std::fs::create_dir_all(t.root.join("abs/venv/bin")).unwrap();
+        symlink(
+            t.root.join("abs/real/python"),
+            t.root.join("abs/venv/bin/python"),
+        )
+        .unwrap();
+        for (name, value) in [
+            ("BLUT_TRAIN_PYTHON", t.p("ws/venv/bin/python")),
+            ("BLUT_SYSTEMCTL", t.p("abs/link")),
+            ("LAMU_TRAIN_PYTHON", t.p("ws/tools/python")),
+            ("BLUT_DSL_BIN", t.p("ws/sub/../../abs/real/python")),
+            ("BLUT_TRAINER_PY", t.p("ws/trainer.py")),
+        ] {
+            let why = t
+                .launcher_in(Some(&t.start), &[(name, value.as_str())])
+                .unwrap_err();
+            assert!(
+                why.starts_with(&format!("{name}: {value} leads into the workspace")),
+                "{why}"
+            );
+        }
+        // Outside the workspace at every step, a program is passed as it is
+        // named: a venv's interpreter keeps its own name.
+        assert_eq!(t.one("BLUT_TRAIN_PYTHON", t.p("abs/venv/bin/python")), None);
+        assert_eq!(t.one("BLUT_SYSTEMCTL", t.p("abs/real/python")), None);
+        // A variable that is not BLUT's own and names code there is not
+        // passed.
+        assert_eq!(t.one("VIRTUAL_ENV", t.p("ws/venv")), Some(None));
+        assert_eq!(t.one("PYTHONSTARTUP", t.p("abs/link")), Some(None));
     }
 }

@@ -202,6 +202,10 @@ async fn run_server(args: Serve) -> Result<()> {
                 .map_err(|e| anyhow!("workspace {}: {e}", dir.display()))?;
             let programs = blut_web::gui::programs(workspace.root(), &state.cli, &args.dsl)
                 .map_err(|e| anyhow!(e))?;
+            // And a BLUT setting that names a program or script in the
+            // workspace, or a relative one with no start directory to read
+            // it from (docs/GUI.md §2, item 8).
+            blut_web::program::Launcher::check_env(workspace.root()).map_err(|e| anyhow!(e))?;
             if let Some(why) = programs.dsl_missing {
                 tracing::warn!(
                     "{why}; .star files are not evaluated until it is installed \

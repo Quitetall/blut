@@ -95,8 +95,9 @@ pub struct GuiState {
 impl GuiState {
     /// The GUI for a server whose read side is `app`, started with `cfg`.
     /// Refuses an unsafe combination of options (see
-    /// [`security::Access::new`]), a workspace that is not a directory, and
-    /// a `--cli` or `--dsl` [`programs`] refuses. `app.cli` is resolved here
+    /// [`security::Access::new`]), a workspace that is not a directory, a
+    /// `--cli` or `--dsl` [`programs`] refuses, and an environment
+    /// [`crate::program::Launcher::new`] refuses. `app.cli` is resolved here
     /// too, from this process's directory and `PATH`, so a caller that
     /// passes it unresolved gets the file the binary would start, never one
     /// in the workspace.
@@ -135,7 +136,7 @@ impl GuiState {
                 state_dir.display()
             ));
         }
-        let launcher = crate::program::Launcher::from_env(workspace.root(), &state_dir);
+        let launcher = crate::program::Launcher::from_env(workspace.root(), &state_dir)?;
         Ok(Self {
             workspace,
             access,

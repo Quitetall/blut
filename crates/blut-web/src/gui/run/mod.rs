@@ -23,11 +23,14 @@
 //!    working directory never picks the file), with the workspace root as
 //!    its working directory, stdin closed and stdout and stderr in
 //!    `<launch>.log` (0600). Its environment is the launcher's: no search
-//!    or loader list leads into the workspace or to a relative entry, a
-//!    relative path in a variable is absolute, and a command line is not
-//!    passed ([`crate::program::Kind`]), so nothing it looks up is found in
-//!    the workspace by way of the environment. The snapshot it is handed is
-//!    absolute (the state dir is canonical):
+//!    or loader list leads into the workspace or to a relative entry, each
+//!    entry is the canonical path checked at start-up, no variable that
+//!    names a program, script or directory of code leads into the
+//!    workspace, a relative path in a variable is absolute, and a command
+//!    line is not passed ([`crate::program::Kind`]), so no program,
+//!    library, module or script it looks up is found in the workspace by
+//!    way of the environment. The snapshot it is handed is absolute (the
+//!    state dir is canonical):
 //!    - a **dry run** is `plan run SNAPSHOT --dry-run --tenant default`,
 //!      waited for (at most [`DRY_RUN_LIMIT`]) and answered 200 with its
 //!      [`RunStatus`];
