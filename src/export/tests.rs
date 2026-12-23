@@ -195,6 +195,26 @@ impl World {
         }
     }
 
+    /// A job directory for `job` in `research/dev` with `args`, launched
+    /// from `cwd` (its provenance records it as its folder and home), or
+    /// from a folder it did not record.
+    fn launched(&self, job: &str, args: serde_json::Value, cwd: Option<&std::path::Path>) {
+        self.job_dir(job, Some("research/dev"), Some(args));
+        if let Some(cwd) = cwd {
+            std::fs::write(
+                self.stores.jobs.join(job).join("provenance.json"),
+                serde_json::json!({
+                    "blut_build": "t",
+                    "started_unix": 1,
+                    "cwd": cwd,
+                    "home": cwd,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+    }
+
     fn boundary(&self) -> ExportBoundary<'_> {
         ExportBoundary::open(&self.db, &self.stores).unwrap()
     }
@@ -1391,6 +1411,7 @@ fn a_launch_judges_what_its_registry_handles_resolve_to() {
 /// classifier, failing closed, at any depth.
 #[test]
 fn the_argument_marker_rule_is_the_registrys() {
+    let mut wrong = Vec::new();
     for (args, marked) in [
         (serde_json::json!({ "clinical": true }), true),
         (serde_json::json!({ "x": { "Clinical": "yes" } }), true),
@@ -1408,29 +1429,46 @@ fn the_argument_marker_rule_is_the_registrys() {
         ),
         (serde_json::json!({ "classification": " PHI " }), true),
         (serde_json::json!({ "security_class": 3 }), true),
+        (serde_json::json!({ "data_class": true }), true),
+        // A null marker cannot say "not restricted" (R6).
+        (serde_json::json!({ "clinical": null }), true),
+        (serde_json::json!({ "restricted": null }), true),
+        (serde_json::json!({ "tenant": null }), true),
         (
-            serde_json::json!({ "restricted": false, "clinical": null }),
-            false,
+            serde_json::json!({ "classification": ["cat", "clinical"] }),
+            true,
         ),
+        (
+            serde_json::json!({ "classification": { "clinical": true } }),
+            true,
+        ),
+        (serde_json::json!({ "restricted": false }), false),
         (serde_json::json!({ "tenant": "research/dev" }), false),
-        (
-            serde_json::json!({ "tenant": null, "data_class": null }),
-            false,
-        ),
+        (serde_json::json!({ "data_class": null }), false),
         (serde_json::json!({ "classification": "internal" }), false),
         (
             serde_json::json!({ "task": "classification", "lr": 1 }),
             false,
         ),
+        // `classification` that is not a word is an ML setting (R8).
+        (serde_json::json!({ "classification": true }), false),
+        (
+            serde_json::json!({ "heads": { "classification": { "n_classes": 3 } } }),
+            false,
+        ),
+        (
+            serde_json::json!({ "classification": ["cat", "dog"] }),
+            false,
+        ),
     ] {
-        assert_eq!(args_marked(&args), marked, "{args}");
         let metadata = args.to_string();
-        assert_eq!(
-            crate::dataset_registry::metadata_restricted(Some(&metadata)),
-            marked,
-            "registry metadata {metadata}"
-        );
+        if args_marked(&args) != marked
+            || crate::dataset_registry::metadata_restricted(Some(&metadata)) != marked
+        {
+            wrong.push(format!("{args} should be marked: {marked}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     let w = World::new();
     let job = "20270101-000000-000000501";
     w.job_dir(
@@ -1441,12 +1479,19 @@ fn the_argument_marker_rule_is_the_registrys() {
     assert!(!w.clean(job), "J2");
 }
 
-/// Arguments with more reads than a scan records are unknown: restricted
-/// at launch, never clean in a run.
+/// Arguments with more distinct reads than a scan records are unknown:
+/// restricted at launch, never clean in a run. Below the bound, a long list
+/// of open files is judged file by file (R8).
 #[test]
 fn arguments_past_the_scan_bound_are_unknown() {
     let w = World::new();
-    let many: Vec<String> = (0..70_000).map(|i| format!("/srv/f{i}.edf")).collect();
+    let open: Vec<String> = (0..70_000).map(|i| format!("/srv/f{i}.edf")).collect();
+    let open = serde_json::json!({ "files": open, "again": vec!["/srv/f1.edf"; 100_000] });
+    assert!(!w.boundary().launch_restricted(&open).unwrap());
+    let listed = "20270101-000000-000000600";
+    w.job_dir(listed, Some("research/dev"), Some(open));
+    assert!(w.clean(listed));
+    let many: Vec<String> = (0..300_000).map(|i| format!("/srv/f{i}.edf")).collect();
     let args = serde_json::json!({ "files": many });
     assert!(
         crate::lineage_db::bridge::reads_in_args(
@@ -1505,4 +1550,326 @@ fn launch_class_judges_node_template_and_handle_args() {
         .unwrap(),
         DataClass::Internal
     );
+}
+
+/// R1: what an older scan recorded may be short (P3: it cut
+/// `<root>/EEG Exports/rec 1.edf` at its space), so it is not trusted: a
+/// run it scanned is scanned again from its job directory, and with its
+/// directory gone (minted before the cutover) judged by its recorded
+/// arguments with the older scan's reads besides.
+#[test]
+fn reads_an_older_scan_recorded_are_not_trusted() {
+    let w = World::new();
+    let path = w.root().join("EEG Exports").join("rec 1.edf");
+    w.record_at("ward", &h('5'), &path, Some(r#"{"clinical":true}"#));
+    let indexed = |job: &str, args: Option<serde_json::Value>, reads: &[RunRead], version| {
+        w.db.record_run(&RunRow {
+            job_id: job.into(),
+            recipe: "r".into(),
+            tenant: "research/dev".into(),
+            args_json: args.map(|a| a.to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        w.db.record_run_scan_as(job, false, reads, version).unwrap();
+    };
+    let cut = RunRead::new(ReadKind::Path, w.root().join("EEG").display().to_string());
+    let job = "20270101-000000-000000701";
+    w.job_dir(
+        job,
+        Some("research/dev"),
+        Some(serde_json::json!({ "data": path })),
+    );
+    indexed(job, None, std::slice::from_ref(&cut), 1);
+    assert!(!w.clean(job), "the directory is scanned again");
+    // Directory gone: the older scan's reads still count, beside the
+    // arguments the index recorded.
+    let whole = RunRead::new(ReadKind::Path, path.display().to_string());
+    let gone = "20261201-000000-000000702";
+    indexed(gone, Some(serde_json::json!({ "lr": 1 })), &[whole], 1);
+    assert!(!w.clean(gone));
+    let gone_open = "20261201-000000-000000703";
+    indexed(gone_open, Some(serde_json::json!({ "lr": 1 })), &[cut], 1);
+    assert!(w.clean(gone_open), "an open legacy run stays exportable");
+    let unknown = "20261201-000000-000000704";
+    indexed(unknown, None, &[], 1);
+    assert!(
+        !w.clean(unknown),
+        "no arguments recorded: its reads are unknown"
+    );
+}
+
+/// R1: an artifact file list an older scan recorded may be short (a symlink
+/// left out), so it is unknown (D2 while the registry withholds bytes no
+/// known list accounts for) until the current scan records it again; its
+/// files still count as files the artifact holds.
+#[test]
+fn a_file_list_an_older_scan_recorded_is_unknown() {
+    let w = World::new();
+    w.record("ward", &h('5'), Some(r#"{"clinical":true}"#));
+    let open_file = [FileDigestRow::new("f0", h('6'))];
+    w.run("job-b", "research/dev");
+    w.db.record_artifact(&ArtifactRow {
+        job_id: "job-b".into(),
+        stage_idx: 0,
+        stage_name: "s".into(),
+        content_hash: h('b'),
+        kind: "ckpt".into(),
+        schema_ver: 1,
+        sidecar_path: None,
+        produced_unix: Some(1),
+    })
+    .unwrap();
+    w.db.record_artifact_digests_as(&h('b'), &open_file, 1)
+        .unwrap();
+    assert!(!w.shows(&h('b')), "an older scan's list is unknown");
+    w.db.record_artifact_digests(&h('b'), &open_file).unwrap();
+    assert!(w.shows(&h('b')), "the current scan's list is trusted");
+    // A file an older scan recorded is still held by the artifact.
+    w.run("job-c", "research/dev");
+    w.db.record_artifact(&ArtifactRow {
+        job_id: "job-c".into(),
+        stage_idx: 0,
+        stage_name: "s".into(),
+        content_hash: h('c'),
+        kind: "ckpt".into(),
+        schema_ver: 1,
+        sidecar_path: None,
+        produced_unix: Some(1),
+    })
+    .unwrap();
+    w.db.record_artifact_digests_as(&h('c'), &[FileDigestRow::new("f0", h('5'))], 1)
+        .unwrap();
+    w.db.record_artifact_digests(&h('c'), &[]).unwrap();
+    assert!(!w.shows(&h('c')), "its clinical file still counts");
+}
+
+/// R3: a relative folder holding a restricted record is a read of it. With
+/// the launch folder unknown, by the records that hold it as whole
+/// components (P1); with it known, whatever the value's shape (P2): `.`
+/// from inside the record's folder, `..` from below it, its bare name from
+/// its parent, `~` with home there. An open folder, an open bare name and a
+/// bare name of an unknown folder stay open.
+#[test]
+fn a_relative_folder_holding_a_restricted_record_is_a_read() {
+    let w = World::new();
+    let site = w.root().join("site");
+    let ward = site.join("ward");
+    let below = ward.join("below");
+    let open_dir = site.join("open");
+    std::fs::create_dir_all(&below).unwrap();
+    std::fs::create_dir_all(&open_dir).unwrap();
+    w.record_at(
+        "ward",
+        &h('5'),
+        &ward.join("rec2.edf"),
+        Some(r#"{"clinical":true}"#),
+    );
+    w.record_at("open", &h('6'), &open_dir.join("a.edf"), None);
+    let (site, ward, below, open_dir) = (
+        site.as_path(),
+        ward.as_path(),
+        below.as_path(),
+        open_dir.as_path(),
+    );
+    let cases: [(serde_json::Value, Option<&std::path::Path>, bool); 15] = [
+        (serde_json::json!({ "data_dir": "site/ward" }), None, false),
+        (
+            serde_json::json!({ "data_dir": "./site/ward/" }),
+            None,
+            false,
+        ),
+        (
+            serde_json::json!({ "x": "--dir=../site/ward" }),
+            None,
+            false,
+        ),
+        (serde_json::json!({ "data_dir": "." }), Some(ward), false),
+        (serde_json::json!({ "data_dir": "./" }), Some(ward), false),
+        (serde_json::json!({ "data_dir": ".." }), Some(below), false),
+        (serde_json::json!({ "data_dir": "ward" }), Some(site), false),
+        (serde_json::json!({ "x": "--dir=ward" }), Some(site), false),
+        (serde_json::json!({ "data_dir": "~" }), Some(ward), false),
+        // Open.
+        (serde_json::json!({ "data_dir": "site/open" }), None, true),
+        (serde_json::json!({ "data_dir": "open" }), Some(site), true),
+        (serde_json::json!({ "data_dir": "." }), Some(open_dir), true),
+        (serde_json::json!({ "data_dir": "ward" }), None, true),
+        (
+            serde_json::json!({ "optimizer": "adam", "lr": "1e-3", "device": "cuda:0" }),
+            Some(site),
+            true,
+        ),
+        (serde_json::json!({ "data_dir": "~" }), Some(open_dir), true),
+    ];
+    let mut wrong = Vec::new();
+    for (k, (args, cwd, clean)) in cases.into_iter().enumerate() {
+        let job = format!("20270101-000000-0000008{k:02}");
+        w.launched(&job, args.clone(), cwd);
+        if w.clean(&job) != clean {
+            wrong.push(format!("{args} from {cwd:?} should be clean: {clean}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // A launch resolves against this process's folder, or the folder it
+    // runs in.
+    let here = std::env::current_dir().unwrap();
+    w.record_at(
+        "probe",
+        &h('7'),
+        &here.join("eb2-folder-probe").join("ward").join("rec.edf"),
+        Some(r#"{"clinical":true}"#),
+    );
+    let b = w.boundary();
+    for args in [
+        serde_json::json!({ "data_dir": "." }),
+        serde_json::json!({ "data_dir": "./" }),
+        serde_json::json!({ "data_dir": "eb2-folder-probe" }),
+        serde_json::json!({ "data_dir": "eb2-folder-probe/" }),
+        serde_json::json!({ "data_dir": "eb2-folder-probe/ward" }),
+    ] {
+        assert!(b.launch_restricted(&args).unwrap(), "{args}");
+    }
+    assert!(
+        !b.launch_restricted(&serde_json::json!({ "data_dir": "eb2-folder-probe-open" }))
+            .unwrap()
+    );
+    let default = crate::tenant::Tenant::default();
+    let bare = serde_json::json!({ "data": "rec2.edf" });
+    assert!(b.launch_restricted_in_dir(&default, &bare, ward).unwrap());
+    assert!(!b.launch_restricted(&bare).unwrap());
+    assert!(
+        !b.launch_restricted_in_dir(&default, &bare, open_dir)
+            .unwrap()
+    );
+}
+
+/// R4: a relative path is judged against the launch folder and, of two or
+/// more components, by the records that hold it wherever they are: a stage
+/// runs in its own folder (a cookbook trainer's, a command node's `cwd`),
+/// so the launch folder alone is not where it read. A command node's `cwd`
+/// is a folder its relative paths name.
+#[test]
+fn a_relative_path_is_judged_where_a_stage_may_read_it() {
+    let w = World::new();
+    let ward = w.root().join("site").join("ward");
+    let sub = ward.join("sub");
+    w.record_at(
+        "ward",
+        &h('5'),
+        &ward.join("rec2.edf"),
+        Some(r#"{"clinical":true}"#),
+    );
+    let elsewhere = w.root().join("x").join("y").join("launch");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    let node =
+        |argv: serde_json::Value| serde_json::json!({ "node": { "cwd": sub, "argv": argv } });
+    let cases = [
+        (serde_json::json!({ "data": "ward/rec2.edf" }), false),
+        (node(serde_json::json!(["prog", "../rec2.edf"])), false),
+        (node(serde_json::json!(["prog", "--in=.."])), false),
+        (serde_json::json!({ "data": "ward/rec3.edf" }), true),
+        (
+            node(serde_json::json!(["prog", "../rec3.edf", "--in=."])),
+            true,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (k, (args, clean)) in cases.into_iter().enumerate() {
+        let job = format!("20270101-000000-0000009{k:02}");
+        w.launched(&job, args.clone(), Some(&elsewhere));
+        if w.clean(&job) != clean {
+            wrong.push(format!("{args} should be clean: {clean}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let b = w.boundary();
+    assert!(
+        b.launch_restricted(&node(serde_json::json!(["prog", "../rec2.edf"])))
+            .unwrap()
+    );
+    assert!(
+        b.launch_restricted(&serde_json::json!({ "data": "./site/ward/rec2.edf" }))
+            .unwrap(),
+        "by the records that hold it, from any folder"
+    );
+}
+
+/// R2: an export judges a run by everything its launch custody judged
+/// (`launch-args.json`: each node's and map template's args, an HPO
+/// trial's and its search space), not only by `args.json` (the recipe
+/// args): a clinical read only a search space names, or a marker only a
+/// node carries, withholds the run, with no custody marker.
+#[test]
+fn a_run_is_judged_by_what_its_launch_custody_judged() {
+    use blut_types::trust::DataClass;
+    let w = World::new();
+    let ward = w.record("ward", &h('5'), Some(r#"{"clinical":true}"#));
+    let tenant = crate::tenant::Tenant::parse("research/dev").unwrap();
+    let launched = |job: &str, args: serde_json::Value| {
+        w.job_dir(
+            job,
+            Some("research/dev"),
+            Some(serde_json::json!({ "lr": 1 })),
+        );
+        let custody =
+            LaunchCustody::judged_by(&w.boundary(), &tenant, args, serde_json::json!({})).unwrap();
+        std::fs::write(
+            w.stores.jobs.join(job).join(crate::jobs::LAUNCH_ARGS_FILE),
+            custody.record().to_string(),
+        )
+        .unwrap();
+        custody.class()
+    };
+    let space = serde_json::json!({ "dims": { "data": {
+        "dist": "choice", "choices": [ward.source_path, "open"],
+    } } });
+    let searched = "20270101-000000-000001001";
+    let class = launched(
+        searched,
+        serde_json::json!([{ "lr": 1 }, { "data": "open" }, space]),
+    );
+    assert_eq!(class, DataClass::Restricted);
+    assert!(!w.clean(searched), "J4/J5: the search space is read");
+    let marked = "20270101-000000-000001002";
+    launched(
+        marked,
+        serde_json::json!([{ "lr": 1 }, { "cfg": { "clinical": true } }]),
+    );
+    assert!(!w.clean(marked), "J2: a node's marker");
+    let open = "20270101-000000-000001003";
+    assert_eq!(
+        launched(open, serde_json::json!([{ "lr": 1 }, { "data": "open" }])),
+        DataClass::Internal
+    );
+    assert!(w.clean(open));
+}
+
+/// J3: the launch custody a job directory records, when it records one, is
+/// what the boundary judged at launch, and the sidecars obey it: a
+/// Restricted one withholds the run, as does one that cannot be read; an
+/// Internal one, or none, leaves the run to the other clauses.
+#[test]
+fn a_restricted_launch_custody_withholds_its_run() {
+    let w = World::new();
+    let open = "20270101-000000-000001101";
+    w.job_dir(
+        open,
+        Some("research/dev"),
+        Some(serde_json::json!({ "lr": 1 })),
+    );
+    assert!(w.clean(open));
+    let marker = w
+        .stores
+        .jobs
+        .join(open)
+        .join(blut_types::trust::CUSTODY_MARKER);
+    std::fs::write(&marker, "restricted\n").unwrap();
+    assert!(!w.clean(open), "a Restricted custody marker");
+    std::fs::write(&marker, "internal\n").unwrap();
+    assert!(w.clean(open));
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+    assert!(!w.clean(open), "a custody marker that cannot be read");
 }

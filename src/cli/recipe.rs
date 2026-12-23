@@ -853,7 +853,7 @@ fn persist_launch_records(
     job_id: &str,
     job_dir: &std::path::Path,
     tenant: &crate::tenant::Tenant,
-    custody: blut_types::trust::DataClass,
+    custody: &crate::export::LaunchCustody,
     experiment: &str,
     marker: Option<RecipeMarker>,
     run: crate::run_record::LaunchFacts<'_>,

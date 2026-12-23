@@ -661,12 +661,13 @@ pub(super) async fn run_hpo(
         launcher: Some(launch_target.as_str().to_string()),
     };
     // The launch custody, judged as a recipe launch's is, over every trial's
-    // args and the search space a trial the policy adds later is drawn from.
+    // args and the search space a trial the policy adds later is drawn from;
+    // the job directory records it with everything it judged.
     let custody = match serde_json::to_value(&sp) {
         Ok(space) => super::recipe::plan_launch_custody(&tenant, &plan, Some(&marker), Some(space)),
-        Err(_) => blut_types::trust::DataClass::Restricted,
+        Err(_) => crate::export::LaunchCustody::unjudged(),
     };
-    crate::jobs::write_launch_markers(&job_id, &tenant, custody)
+    crate::jobs::write_launch_markers(&job_id, &tenant, &custody)
         .with_context(|| format!("persist tenant and custody for {job_id}"))?;
     crate::jobs::write_experiment(&job_id, experiment.as_deref().unwrap_or(&name))
         .with_context(|| format!("persist experiment for {job_id}"))?;

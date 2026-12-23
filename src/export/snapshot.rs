@@ -271,18 +271,20 @@ impl RegistrySnapshot {
         })
     }
 
-    /// The records whose path, as registered or canonical, ends with the
-    /// relative path `rel` (`ward/rec.edf` names `/srv/ward/rec.edf`), or
-    /// ends with a folder `rel` lies in, at a boundary ([`tail_names`]): how
-    /// a path relative to a folder the scan did not know is judged.
-    pub(super) fn records_ending_with<'s>(
+    /// The records a relative path `rel` names wherever the folder it is
+    /// relative to is: those whose path, as registered or canonical, holds
+    /// it as two or more whole components ([`relative_names`]):
+    /// `ward/rec.edf` names `/srv/ward/rec.edf` and a file in the folder
+    /// `/srv/site/ward`, and the folder `site/ward` names
+    /// `/srv/site/ward/rec.edf`.
+    pub(super) fn records_holding<'s>(
         &'s self,
         rel: &'s str,
     ) -> impl Iterator<Item = &'s RegistryRecord> + 's {
         self.records.iter().filter(move |r| {
             [&r.path, &r.given]
                 .into_iter()
-                .any(|at| tail_names(rel.as_bytes(), at.as_os_str().as_encoded_bytes()))
+                .any(|at| relative_names(rel.as_bytes(), at.as_os_str().as_encoded_bytes()))
         })
     }
 
@@ -332,23 +334,37 @@ pub(super) fn text_names(text: &[u8], record: &[u8]) -> bool {
     shared > 1 && ends(shared) && (record[shared] == b'/' || record[shared - 1] == b'/')
 }
 
-/// Whether the relative path text `rel` names the end of the registered
-/// path `record`: a tail of `record` of two or more components (after one
-/// of its `/`) that `rel` starts with, followed by nothing, `/` or a
-/// delimiter. One component alone (`rec.edf`, `ward/…`) would name every
-/// file or folder of that name anywhere.
-pub(super) fn tail_names(rel: &[u8], record: &[u8]) -> bool {
+/// Whether the relative path text `rel` (it may run on past its path into
+/// the rest of its argument) names the registered path `record` wherever the
+/// folder it is relative to is: from the start of one of `record`'s
+/// components, `record` goes on as `rel` does, over two or more whole
+/// components, until one of them ends. Either `rel` holds the rest of
+/// `record` (`record` is what `rel` names, or a folder it lies in: `rel`
+/// ends there, or goes on with `/` or a delimiter), or `rel` ends, or
+/// reaches a delimiter, where `record` goes on with `/` (`rel` names a folder
+/// `record` lies in). One component alone (`rec.edf`, `ward`) would name
+/// every file or folder of that name anywhere.
+pub(super) fn relative_names(rel: &[u8], record: &[u8]) -> bool {
+    let ends = |text: &[u8], at: usize| {
+        text.get(at)
+            .is_none_or(|&b| crate::lineage_db::bridge::ends_path_byte(b))
+    };
+    let components = |text: &[u8]| text.split(|&b| b == b'/').filter(|c| !c.is_empty()).count();
     record
         .iter()
         .enumerate()
         .filter(|&(_, &b)| b == b'/')
         .map(|(i, _)| &record[i + 1..])
-        .filter(|tail| tail.contains(&b'/'))
         .any(|tail| {
-            rel.starts_with(tail)
-                && rel
-                    .get(tail.len())
-                    .is_none_or(|&b| b == b'/' || crate::lineage_db::bridge::ends_path_byte(b))
+            let shared = rel.iter().zip(tail).take_while(|(a, b)| a == b).count();
+            if shared == tail.len() {
+                components(tail) >= 2 && (ends(rel, shared) || rel[shared] == b'/')
+            } else {
+                shared > 0
+                    && ends(rel, shared)
+                    && (tail[shared] == b'/' || tail[shared - 1] == b'/')
+                    && components(&rel[..shared]) >= 2
+            }
         })
 }
 

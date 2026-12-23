@@ -44,10 +44,10 @@ withholds nothing. `Visibility::All` is the local view of the box owner.
 | Run tenant | `runs.tenant` | J1 |
 | Job directory tenant marker | `<job>/tenant` | J1: must agree; missing after the cutover withholds (D5) |
 | Run ledger tenant | `RunStarted.tenant`, by `blut_job_id` | J1: must agree |
-| Argument markers | `runs.args_json`, `args.json`, `recipe.json` args | J2 |
-| What the run read | `run_reads` (pins, models, runs, paths, 64-hex values, whole or inside a longer argument or a key), scanned at ingest or from the job directory; for a run indexed before the cutover whose directory is gone, its recorded arguments | J4, J5 |
+| Argument markers | `runs.args_json`, `args.json`, `recipe.json` args, `launch-args.json` | J2 |
+| What the run read | `run_reads` (pins, models, runs, paths, 64-hex values, whole or inside a longer argument or a key), scanned at ingest by the current scan or from the job directory (`args.json`, `recipe.json`, `launch-args.json`); for a run indexed before the cutover whose directory is gone, its recorded arguments | J4, J5 |
 | The launch folder | `<job>/provenance.json` `cwd` and `home`, recorded at launch | what a relative or `~/` path in the arguments names |
-| Launch custody | `<job>/custody`, written at launch from `launch_custody` | the sidecars (notify, track, metrics) and the remote stage cache |
+| Launch custody | `<job>/custody` and `<job>/launch-args.json`, written at launch from `LaunchCustody` | J3; the sidecars (notify, track, metrics) and the remote stage cache |
 | Edge inputs | `lineage_edges` the run recorded | J6 |
 | File digests (the hash bridge) | sidecar `files`, `artifact_digests` | joins the registry to lineage |
 | Registry metadata | `datasets.metadata` | restricted content |
@@ -85,24 +85,32 @@ A run is **clean** when:
 - **J1** every tenant source that exists parses, is canonical, is not
   restricted, and all agree; with no source at all it is not clean;
 - **J2** no argument carries a marker, at any depth, by the one marker rule
-  a registry record's metadata is judged by too (`export::args_marked`;
-  keys in any case): `restricted` or `clinical` set to anything but `false`
-  or `null`; a `tenant` that is not a string, does not parse or is
-  restricted; a `classification`, `data_class`, `security_class` or
-  `access_class` of `restricted`, `clinical` or `phi`, or one that is not a
-  word (a list is marked when an entry is);
-- **J4** its reads are known: scanned at ingest, or scanned now from its job
-  directory; a run minted before `TENANT_MARKER_CUTOVER` whose directory is
-  gone and which was never scanned is judged by the arguments the index
-  recorded (none recorded: not clean; a `dataset://` or `model://` handle
-  among them resolved to bytes only its lost `recipe.json` named: not
-  clean); any other unscanned run with no directory is not clean; a scan
-  past its bound (65,536 reads or 16 MiB of them) is unknown;
+  a registry record's metadata is judged by too, and so whether its bytes
+  may be pinned into a tenant or resolved off the node
+  (`export::args_marked`; keys in any case): `restricted` or `clinical` set
+  to anything but `false` (`null` cannot say "not restricted"); a `tenant`
+  that is not a string (`null` included), does not parse or is restricted;
+  a `data_class`, `security_class` or `access_class` of `restricted`,
+  `clinical` or `phi`, or one that is not a word (a list is marked when an
+  entry is; `null` is no class); a `classification` that is such a word or a
+  list holding one (a `classification` that is not a word is an ML setting,
+  a model head's config: its members are judged like any object's);
+- **J3** the launch custody its job directory records, when it records one,
+  is not Restricted, and can be read;
+- **J4** its reads are known: scanned at ingest by the current scan
+  (`bridge::SCAN_VERSION`; a row an older scan wrote may be short and is not
+  trusted), or scanned now from its job directory; a run minted before
+  `TENANT_MARKER_CUTOVER` whose directory is gone is judged by the arguments
+  the index recorded, with an older scan's reads besides (none recorded: not
+  clean; a `dataset://`, `model://` or `model-path://` handle among them
+  resolved to bytes only its lost `recipe.json` named: not clean); any other
+  run with no current scan and no directory is not clean; a scan past its
+  bound (262,144 distinct reads or 32 MiB of them) is unknown;
 - **J5** no read is restricted data: a pin by its registry metadata only
   (D3), a model or 64-hex leaf by its content, a run by whether it is clean,
   a path by the registry records at, inside or around it and by the run whose
-  job directory holds it, a relative path whose launch folder is unknown by
-  the records whose path ends with it;
+  job directory holds it, a relative path of two or more components also by
+  the records that hold it as whole components wherever they are;
 - **J6** no edge input it recorded is restricted content (D1).
 
 A **dataset record** may be named when its metadata is not restricted, no
@@ -121,12 +129,20 @@ them already), and ingest copies them into `artifact_digests`; `lineage
 reindex` hashes the files still on disk for a sidecar written before. Ingest
 also records what each run read (`run_reads`) from its `recipe.json`
 (resolved dataset pins and models, source and compiled args) and `args.json`.
-The tables are additive (`CREATE TABLE IF NOT EXISTS`, no schema version
-bump), so an older binary still opens the index.
+The tables are additive (`CREATE TABLE IF NOT EXISTS`, an added column, no
+schema version bump), so an older binary still opens the index. Each run's
+reads and each artifact's file list record the scan that wrote them
+(`bridge::SCAN_VERSION`): an index an older scan wrote is judged as if it
+recorded nothing (each run is scanned again from its job directory, each
+file list is unknown, D2) until `blut lineage reindex` records it again;
+an index only an older binary has written is read without its bridge
+tables until a writer migrates it.
 
 A stage directory's file list is complete or unknown, never short: a
-symlink is hashed as the regular file it names, and one to a folder or to
-nothing, a FIFO, a socket or a device leaves the list unknown. A cache
+symlink is hashed as the regular file it names, one to a folder of the stage
+directory (`latest -> ckpt-3/`) adds nothing (its files are listed under
+their own names), and one to a folder elsewhere or to nothing, a FIFO, a
+socket or a device leaves the list unknown. A cache
 hit's stage directory, and that of an output a job minted from the cutover
 on did not persist (its sidecar records no files), is not its artifact: its
 files stay unknown (D2).
@@ -136,19 +152,27 @@ files stay unknown (D2).
 Arguments write paths in many ways, and the scan reads each as a path:
 absolute, whole or inside a longer string (`--data=/srv/x`, `in:/srv/x`),
 after `file://` or `file://localhost` (also percent-decoded), `@`, a glued
-short flag (`-i/srv/x`) or a run of slashes (`//srv/x`); `~/x` against the
-launch's home; and a relative path (`./x`, `../x`, `ward/x.edf`, a file
-name with an extension) against the folder the run was launched from, which
-the launch records in `provenance.json` (a launch judges against its own
-folder). A path may hold a space or a delimiter, so each is read cut at its
-first delimiter and also with the rest of its text, and the registry decides
-where it ends: a record whose path the text starts with, followed by a
-delimiter or `/`, is read (`/srv/EEG Exports/rec.edf --epochs 3`). Where the
-launch folder is unknown (a run launched before it was recorded), a relative
-path of two or more components is judged by the records whose path ends with
-it; a bare file name is not judged. A launch also judges what each registry
-handle (`dataset://`, `model://`, `model-path://`) resolves to in its tenant;
-one that resolves to nothing is unknown, so restricted.
+short flag (`-i/srv/x`) or a run of slashes (`//srv/x`); `~/x` and `~`
+against the launch's home; and a relative path (`./x`, `../x`, `ward/x.edf`,
+a file name with an extension, and, as a whole value or a flag's value,
+anything else: `.`, `..`, `ward`) against the folder the run was launched
+from, which the launch records in `provenance.json` (a launch judges against
+the folder it runs in: its own, or the GUI launcher's for a web launch), and
+against the folder an args object names for its own (a command node's
+`cwd`). A path may hold a space or a delimiter, so each is read cut at its
+first delimiter and also with the rest of its text up to where the next path
+starts, and the registry decides where it ends: a record whose path the text
+starts with, followed by a delimiter or `/`, is read (`/srv/EEG
+Exports/rec.edf --epochs 3`). A stage may run in a folder the scan does not
+know (a cookbook trainer runs in its own), so a relative path of two or more
+components is also judged by the records that hold it as whole components
+wherever they are (`site/ward` reads `/srv/site/ward/rec.edf`; an open run
+that names `data/train` relative to its own folder is withheld while a
+restricted record lies under some `…/data/train/`: name it absolutely). A
+read named twice counts once against the scan's bound. A launch also judges
+what each registry handle (`dataset://`, `model://`, `model-path://`)
+resolves to in its tenant; one that resolves to nothing is unknown, so
+restricted.
 
 ## Owner decisions in force
 
@@ -173,19 +197,23 @@ one that resolves to nothing is unknown, so restricted.
 ## Launch custody
 
 Every path that mints a job (a recipe, plan or GUI plan launch, an
-experiment trial, a smoke run, `hpo`, `k8s`) computes its custody with
-`export::launch_custody` and writes it with its tenant
-(`jobs::write_launch_markers`) before the run ledger records its start; a
-test lists every minting path. The boundary over this host's stores judges
-the tenant and every argument the launch gives a stage, as it judges a run's
-reads (a marker, a path, a hash, a job, a registry handle): the recipe args,
-each compiled node's and each map template's, the marker's resolved and
-source args and what each handle resolved to, an HPO search space, a
-cluster launch's file. A Restricted launch attaches no remote stage-cache
-tier, and its job directory records `custody` beside `tenant`. blut-notify (status lines), blut-track (the MLflow
-mirror) and blut-metrics (the scrape) obey it as well as the tenant marker;
-they link only blut-types, so the marker is the verdict they read. Exports
-judge again at read time.
+experiment trial, a smoke run, `hpo`, `k8s`) judges its custody
+(`export::LaunchCustody`, which only judging builds) and writes it with its
+tenant and everything it judged (`jobs::write_launch_markers`) before the
+run ledger records its start; a test lists every minting path, and a launch
+of each (recipe, `hpo`, `k8s` against a fake kubectl) is driven. The
+boundary over this host's stores judges the tenant and every argument the
+launch gives a stage, as it judges a run's reads (a marker, a path, a hash,
+a job, a registry handle): the recipe args, each compiled node's and each
+map template's, the marker's resolved and source args and what each handle
+resolved to, an HPO search space, a cluster launch's file. The job
+directory records `custody` beside `tenant`, and the judged arguments in
+`launch-args.json`, which an export reads as the run's (J2, J4), with the
+custody itself (J3). A Restricted launch attaches no remote stage-cache
+tier. blut-notify (status lines), blut-track (the MLflow mirror) and
+blut-metrics (the scrape) obey it as well as the tenant marker; they link
+only blut-types, so the marker is the verdict they read. Exports judge again
+at read time.
 
 ## Surfaces
 
@@ -214,7 +242,8 @@ code in both directions, and the export matrix drives every
   the index contradicts, a model registry tenant, a missing registry, a run
   ledger that contradicts the index, a restricted record inside an artifact
   directory, a job held on a withheld job, a restricted path, with a space and
-  delimiters in it, inside an argument or a key; and, downstream of each hash withheld by name only, an
+  delimiters in it, inside an argument or a key, launched relative to the
+  CLI's folder, the record or a folder holding it; and, downstream of each hash withheld by name only, an
   open artifact whose graph crosses it) in two worlds that differ only in
   their restricted overlay, B always holding more of everything (a job, a
   record, a pin, a model, an experiment, a trial's curve). Every world has
@@ -249,7 +278,8 @@ its output.
   answers the job id and log tail of a run the GUI started without asking
   the boundary about that job; the job's own routes (`/api/jobs/{id}/...`)
   do ask it.
-- Unregistered clinical files, a bare file name relative to a launch folder
-  that was not recorded, a relative path with spaces inside a longer
-  argument, free-form trainer output in status lines, and timing side
-  channels are not judged.
+- Unregistered clinical files, a bare name relative to a folder the scan
+  does not know (a launch folder that was not recorded, a cookbook stage's
+  own folder), a relative path with spaces inside a longer argument,
+  free-form trainer output in status lines, and timing side channels are
+  not judged.

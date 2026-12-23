@@ -164,8 +164,11 @@ pub fn pin(
 
 /// Resolve a URI in exactly one tenant. Restricted/clinical bindings are
 /// node-local: every non-local launcher is refused before a path is returned.
-/// The source file is re-hashed so a pinned name never silently follows changed
-/// bytes.
+/// Whether a binding is restricted is derived again on every resolve, by
+/// the one marker rule ([`crate::export::args_marked`]) over its source's metadata
+/// as it is now, and by its tenant: a binding pinned with its clinical bit
+/// clear is not trusted alone. The source file is re-hashed so a pinned name
+/// never silently follows changed bytes.
 pub fn resolve_uri(
     conn: &Connection,
     uri: &str,
@@ -256,14 +259,26 @@ fn query_resolution(
 ) -> Result<Option<DatasetResolution>> {
     conn.query_row(
         "SELECT r.tenant, r.name, r.version, r.dataset_id, d.name, d.source_path,
-                r.manifest_sha256, d.kind, r.clinical, r.pinned_at
+                r.manifest_sha256, d.kind, r.clinical, r.pinned_at, d.metadata
          FROM dataset_refs r
          JOIN datasets d ON d.id = r.dataset_id
          WHERE r.tenant = ?1 AND r.name = ?2 AND r.version = ?3",
         params![tenant, name, version],
         |row| {
+            let tenant: String = row.get(0)?;
+            // The clinical bit, the binding's tenant and the source's
+            // metadata now: any of them makes the binding restricted (a
+            // metadata value that is not text cannot be classified).
+            let metadata_now = match row.get::<_, rusqlite::types::Value>(10)? {
+                rusqlite::types::Value::Null => false,
+                rusqlite::types::Value::Text(text) => metadata_restricted(Some(&text)),
+                _ => true,
+            };
+            let clinical = row.get::<_, i64>(8)? != 0
+                || !crate::export::tenant_allowed(&tenant)
+                || metadata_now;
             Ok(DatasetResolution {
-                tenant: row.get(0)?,
+                tenant,
                 name: row.get(1)?,
                 version: row.get(2)?,
                 dataset_id: row.get(3)?,
@@ -271,7 +286,7 @@ fn query_resolution(
                 source_path: PathBuf::from(row.get::<_, String>(5)?),
                 manifest_sha256: row.get(6)?,
                 kind: row.get(7)?,
-                clinical: row.get::<_, i64>(8)? != 0,
+                clinical,
                 pinned_at: row.get(9)?,
             })
         },
@@ -280,7 +295,19 @@ fn query_resolution(
     .map_err(|e| TrainError::other(format!("resolve dataset: {e}")))
 }
 
+/// Whether the bytes of `source` are restricted in `tenant`, refusing a pin
+/// a tenant may not hold. Restricted by the one marker rule
+/// ([`metadata_restricted`], which the export boundary judges the record's
+/// bytes by: any key case, any depth, a class, metadata that is not JSON)
+/// and by the tenant; restricted bytes enter only a restricted tenant. A
+/// top-level `tenant` tag must name the binding's tenant.
 fn classify_source(source: &DatasetRecord, tenant: &Tenant) -> Result<bool> {
+    let restricted = metadata_restricted(source.metadata.as_deref());
+    if restricted && !tenant.is_restricted() {
+        return Err(TrainError::other(format!(
+            "dataset pin refused: a restricted source cannot enter non-restricted tenant '{tenant}'"
+        )));
+    }
     let meta: serde_json::Value = source
         .metadata
         .as_deref()
@@ -288,62 +315,35 @@ fn classify_source(source: &DatasetRecord, tenant: &Tenant) -> Result<bool> {
         .transpose()
         .map_err(|e| TrainError::other(format!("dataset metadata is not valid JSON: {e}")))?
         .unwrap_or(serde_json::Value::Null);
-    let tenant_tag = match meta.get("tenant") {
-        None => None,
-        Some(serde_json::Value::String(tag)) => Some(tag.as_str()),
+    match meta.get("tenant") {
+        None => {}
+        Some(serde_json::Value::String(tag)) => {
+            let tagged = Tenant::parse(tag).ok_or_else(|| {
+                TrainError::other(format!("dataset metadata carries invalid tenant '{tag}'"))
+            })?;
+            if &tagged != tenant {
+                return Err(TrainError::other(format!(
+                    "dataset pin refused: source tenant '{tagged}' does not match binding tenant '{tenant}'"
+                )));
+            }
+        }
         Some(other) => {
             return Err(TrainError::other(format!(
                 "dataset metadata field 'tenant' must be a string, got {other}"
             )));
         }
-    };
-    if let Some(tag) = tenant_tag {
-        let tagged = Tenant::parse(tag).ok_or_else(|| {
-            TrainError::other(format!("dataset metadata carries invalid tenant '{tag}'"))
-        })?;
-        if &tagged != tenant {
-            return Err(TrainError::other(format!(
-                "dataset pin refused: source tenant '{tagged}' does not match binding tenant '{tenant}'"
-            )));
-        }
     }
-    let explicit_clinical = metadata_restricted_flag(&meta)?;
-    if explicit_clinical && !tenant.is_restricted() {
-        return Err(TrainError::other(format!(
-            "dataset pin refused: a restricted source cannot enter non-restricted tenant '{tenant}'"
-        )));
-    }
-    Ok(explicit_clinical || tenant.is_restricted())
-}
-
-/// Whether dataset metadata marks the source restricted: `restricted` is the
-/// neutral spelling, `clinical` the older key; either set to `true` counts.
-/// Strict: a non-boolean value is an error. Callers that must fail closed
-/// (the cloud-surfaced catalog, a lineage export) use [`metadata_restricted`],
-/// which counts the error as restricted.
-pub(crate) fn metadata_restricted_flag(meta: &serde_json::Value) -> Result<bool> {
-    let mut flagged = false;
-    for key in ["restricted", "clinical"] {
-        match meta.get(key) {
-            None => {}
-            Some(serde_json::Value::Bool(flag)) => flagged |= *flag,
-            Some(other) => {
-                return Err(TrainError::other(format!(
-                    "dataset metadata field '{key}' must be a boolean, got {other}"
-                )));
-            }
-        }
-    }
-    Ok(flagged)
+    Ok(restricted || tenant.is_restricted())
 }
 
 /// Whether a record's `metadata` makes it restricted, failing closed: by the
 /// one marker rule recipe arguments are judged by
 /// ([`crate::export::args_marked`], at any depth): a restricted, unparseable
-/// or non-string `tenant` tag, `restricted` or `clinical` set to anything
-/// but `false` or `null`, a restricted or unclassifiable `classification`,
-/// `data_class`, `security_class` or `access_class`; and metadata that is not
-/// valid JSON. No metadata is not restricted.
+/// or non-string (`null` included) `tenant` tag, `restricted` or `clinical`
+/// set to anything but `false`, a restricted or unclassifiable `data_class`,
+/// `security_class` or `access_class`, a restricted `classification`; and
+/// metadata that is not valid JSON. No metadata is not restricted. Pinning
+/// (into which tenant) and resolving (for which launcher) ask it too.
 pub(crate) fn metadata_restricted(metadata: Option<&str>) -> bool {
     let Some(raw) = metadata else {
         return false;
@@ -443,11 +443,12 @@ mod tests {
             (Some(r#"{"tenant":"a/b/c"}"#), true),
             (Some(r#"{"tenant":7}"#), true),
             (Some("{\"restricted\":"), true),
-            // The one marker rule recipe arguments are judged by.
-            (
-                Some(r#"{"restricted":null,"clinical":null,"tenant":null}"#),
-                false,
-            ),
+            // The one marker rule recipe arguments are judged by: a null
+            // marker cannot say "not restricted".
+            (Some(r#"{"restricted":null}"#), true),
+            (Some(r#"{"clinical":null}"#), true),
+            (Some(r#"{"tenant":null}"#), true),
+            (Some(r#"{"restricted":false,"data_class":null}"#), false),
             (Some(r#"{"Clinical":true}"#), true),
             (Some(r#"{"data_class":"PHI"}"#), true),
             (Some(r#"{"classification":["internal","clinical"]}"#), true),
@@ -457,5 +458,67 @@ mod tests {
         ] {
             assert_eq!(metadata_restricted(metadata), restricted, "{metadata:?}");
         }
+    }
+
+    /// A source the boundary calls restricted, by any spelling of the one
+    /// marker rule, is never pinned into an open tenant, and a binding of
+    /// it pinned before (its clinical bit clear) resolves for this node
+    /// only: the bit is derived again from the metadata as it is now.
+    #[test]
+    fn a_source_restricted_by_the_one_marker_rule_stays_on_the_node() {
+        let td = tempfile::tempdir().unwrap();
+        let conn = datasets_db::open_at(&td.path().join("datasets.db")).unwrap();
+        let dev = Tenant::parse("research/dev").unwrap();
+        for (k, metadata) in [
+            r#"{"Clinical":true}"#,
+            r#"{"data_class":"PHI"}"#,
+            r#"{"provenance":{"clinical":true}}"#,
+            r#"{"restricted":null}"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("src{k}");
+            let path = td.path().join(format!("{name}.jsonl"));
+            std::fs::write(&path, format!("{{\"x\":{k}}}\n")).unwrap();
+            let rec = datasets_db::record_from_jsonl(&name, &path, "jsonl", Some(metadata.into()))
+                .unwrap();
+            datasets_db::add(&conn, &rec).unwrap();
+            let err = pin(&conn, &name, &format!("dataset://{name}@v1"), &dev, 1)
+                .expect_err("a restricted source enters no open tenant");
+            assert!(
+                err.to_string().contains("non-restricted tenant"),
+                "{metadata}: {err}"
+            );
+            // A binding an older rule let through, its clinical bit clear.
+            ensure_schema(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO dataset_refs VALUES ('research/dev', ?1, 'old', ?2, ?3, 0, 1)",
+                params![name, rec.id, rec.sha256],
+            )
+            .unwrap();
+            let uri = format!("dataset://{name}@old");
+            let refused = resolve_uri(&conn, &uri, &dev, LaunchTarget::Slurm)
+                .expect_err("restricted bytes do not resolve off the node");
+            assert!(
+                refused.to_string().contains("node-local"),
+                "{metadata}: {refused}"
+            );
+            assert!(
+                resolve_uri(&conn, &uri, &dev, LaunchTarget::Local)
+                    .unwrap()
+                    .clinical
+            );
+        }
+        // An open source pins into an open tenant and resolves anywhere.
+        let open = source(&conn, td.path(), "open", "{\"x\":9}\n");
+        let pinned = pin(&conn, "open", "dataset://open@v1", &dev, 1).unwrap();
+        assert!(!pinned.clinical);
+        assert_eq!(pinned.dataset_id, open.id);
+        assert!(
+            !resolve_uri(&conn, "dataset://open@v1", &dev, LaunchTarget::Slurm)
+                .unwrap()
+                .clinical
+        );
     }
 }

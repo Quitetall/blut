@@ -150,17 +150,36 @@ pub fn write_tenant(job_id: &str, tenant: &Tenant) -> Result<()> {
     std::fs::rename(&tmp, &path).map_err(|source| TrainError::Io { path, source })
 }
 
-/// Persist a starting job's tenant and launch custody, together: every path
-/// that mints a job writes both through this, before the run ledger records
-/// its start, so no job directory carries a tenant without the custody the
-/// sidecars obey (docs/EXPORT_BOUNDARY.md, launch custody).
+/// The file a job directory records every argument its launch gave its
+/// stages in, as the launch custody judged them
+/// ([`crate::export::LaunchCustody`]): each compiled node's and map
+/// template's, an HPO trial's and search space, a cluster launch's file. The
+/// export boundary reads it as the run's arguments (J2, J4).
+pub(crate) const LAUNCH_ARGS_FILE: &str = "launch-args.json";
+
+/// Persist a starting job's launch custody with everything it judged
+/// ([`LAUNCH_ARGS_FILE`]), and its tenant: every path that mints a job
+/// writes them through this, before the run ledger records its start, so no
+/// job directory carries a tenant without the custody the sidecars obey and
+/// the arguments an export judges (docs/EXPORT_BOUNDARY.md, launch custody).
+/// The arguments are written first: a job whose write failed has no tenant,
+/// which withholds it.
 pub(crate) fn write_launch_markers(
     job_id: &str,
     tenant: &Tenant,
-    custody: blut_types::trust::DataClass,
+    custody: &crate::export::LaunchCustody,
 ) -> Result<()> {
+    let path = paths::job_dir(job_id)?.join(LAUNCH_ARGS_FILE);
+    let body = serde_json::to_vec(&custody.record())
+        .map_err(|e| TrainError::other(format!("serialize {LAUNCH_ARGS_FILE}: {e}")))?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, body).map_err(|source| TrainError::Io {
+        path: tmp.clone(),
+        source,
+    })?;
+    std::fs::rename(&tmp, &path).map_err(|source| TrainError::Io { path, source })?;
     write_tenant(job_id, tenant)?;
-    write_custody(job_id, custody)
+    write_custody(job_id, custody.class())
 }
 
 /// Persist the job's launch custody (`blut_types::trust::CUSTODY_MARKER`):

@@ -18,7 +18,8 @@
 //!
 //! A run is clean when every tenant source agrees on one tenant that parses,
 //! is canonical and is not restricted (J1), its arguments carry no
-//! restriction marker (J2), its reads are known (J4), none of them is
+//! restriction marker (J2), the launch custody its job directory records is
+//! not Restricted (J3), its reads are known (J4), none of them is
 //! restricted data (J5), and none of its edge inputs is (J6).
 
 use std::path::{Component, Path, PathBuf};
@@ -44,14 +45,23 @@ pub(crate) fn tenant_label_internal(label: &str) -> bool {
 }
 
 /// Whether recipe arguments carry a restriction marker anywhere, at any
-/// depth, failing closed: an object (keys in any case) with `restricted` or
-/// `clinical` set to anything but `false` or `null`; a `tenant` that is not
-/// a string, does not parse, or is restricted; or a `classification`,
-/// `data_class`, `security_class` or `access_class` of `restricted`,
-/// `clinical` or `phi` (any case), or one that is not a word (a list is
-/// marked when an entry is). The one marker rule: a registry record's
-/// metadata, a partition cell's args and the export boundary's argument
-/// markers (J2) all ask it.
+/// depth, failing closed: an object (keys in any case) with
+///
+/// - `restricted` or `clinical` set to anything but `false` (`null`, a
+///   string or a number cannot say "not restricted");
+/// - a `tenant` that is not a string (`null` included), does not parse, or
+///   is restricted;
+/// - a `data_class`, `security_class` or `access_class` of `restricted`,
+///   `clinical` or `phi` (any case), or one that is not a word at all (a
+///   list is marked when an entry is; `null` is no class);
+/// - a `classification` that is such a word, or a list holding one. A
+///   `classification` that is not a word or a list of words is an ML
+///   setting (`{"classification": true}`, a model head's config), not a
+///   data class: its members are judged like any other object's.
+///
+/// The one marker rule: a registry record's metadata (and so whether its
+/// bytes may be pinned into a tenant or resolved off the box), a partition
+/// cell's args and the export boundary's argument markers (J2) all ask it.
 pub fn args_marked(args: &serde_json::Value) -> bool {
     let mut pending = vec![args];
     while let Some(value) = pending.pop() {
@@ -69,40 +79,42 @@ pub fn args_marked(args: &serde_json::Value) -> bool {
     false
 }
 
-/// Whether one object's own members mark it restricted, failing closed
-/// (keys in any case): `restricted` or `clinical` set to anything but
-/// `false` or `null`; a `tenant` that is not a string, does not parse, or
-/// is restricted; a `classification`, `data_class`, `security_class` or
-/// `access_class` of `restricted`, `clinical` or `phi` (any case), or one
-/// that is not a word at all (a list is marked when any of its entries is).
+/// Whether one object's own members mark it restricted ([`args_marked`]).
 fn object_marked(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    fn restricted_word(class: &str) -> bool {
+        matches!(
+            class.trim().to_ascii_lowercase().as_str(),
+            "restricted" | "clinical" | "phi"
+        )
+    }
     fn class_marked(value: &serde_json::Value) -> bool {
         match value {
             serde_json::Value::Null => false,
-            serde_json::Value::String(class) => matches!(
-                class.trim().to_ascii_lowercase().as_str(),
-                "restricted" | "clinical" | "phi"
-            ),
+            serde_json::Value::String(class) => restricted_word(class),
             serde_json::Value::Array(classes) => classes.iter().any(class_marked),
             _ => true,
         }
     }
+    fn classification_marked(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(class) => restricted_word(class),
+            serde_json::Value::Array(classes) => classes
+                .iter()
+                .any(|class| class.as_str().is_some_and(restricted_word)),
+            _ => false,
+        }
+    }
     object.iter().any(
         |(key, value)| match key.trim().to_ascii_lowercase().as_str() {
-            "restricted" | "clinical" => !matches!(
-                value,
-                serde_json::Value::Null | serde_json::Value::Bool(false)
-            ),
+            "restricted" | "clinical" => !matches!(value, serde_json::Value::Bool(false)),
             "tenant" => match value {
-                serde_json::Value::Null => false,
                 serde_json::Value::String(tag) => {
                     Tenant::parse(tag).is_none_or(|tenant| tenant.is_restricted())
                 }
                 _ => true,
             },
-            "classification" | "data_class" | "security_class" | "access_class" => {
-                class_marked(value)
-            }
+            "data_class" | "security_class" | "access_class" => class_marked(value),
+            "classification" => classification_marked(value),
             _ => false,
         },
     )
@@ -198,8 +210,14 @@ impl ExportBoundary<'_> {
         } else {
             None
         };
+        // Every file any scan recorded is a file of the artifact, its list
+        // complete or not.
         let mut shas = vec![hash.to_string()];
-        shas.extend(digests.iter().flatten().cloned());
+        if self.bridge {
+            shas.extend(self.lineage.recorded_file_digests(hash).map_err(refused)?);
+        }
+        shas.sort();
+        shas.dedup();
         Ok((shas, digests))
     }
 
@@ -409,12 +427,13 @@ impl ExportBoundary<'_> {
             .and_then(|tenants| tenants.get(job).cloned()))
     }
 
-    /// The argument records of `job`'s directory: `args.json`, and the
-    /// compiled and source args of `recipe.json`. `None` when one that
+    /// The argument records of `job`'s directory: `args.json`, the compiled
+    /// and source args of `recipe.json`, and every argument the launch gave
+    /// its stages ([`crate::jobs::LAUNCH_ARGS_FILE`]). `None` when one that
     /// exists cannot be read.
     fn job_dir_args(dir: &Path) -> Option<Vec<serde_json::Value>> {
         let mut out = Vec::new();
-        for name in ["args.json", "recipe.json"] {
+        for name in ["args.json", "recipe.json", crate::jobs::LAUNCH_ARGS_FILE] {
             match std::fs::read(dir.join(name)) {
                 Ok(body) => {
                     let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
@@ -477,39 +496,38 @@ impl ExportBoundary<'_> {
                 _ => return Ok(false),
             }
         }
-        // J4: its reads are known: scanned at ingest, or scanned now.
+        // J3: the launch custody its job directory records, when it records
+        // one, is not Restricted: what the boundary judged at launch (the
+        // sidecars obey it) an export does not contradict.
+        if let Some(dir) = &dir {
+            match std::fs::read_to_string(dir.join(blut_types::trust::CUSTODY_MARKER)) {
+                Ok(text)
+                    if blut_types::trust::DataClass::from_marker(&text)
+                        != blut_types::trust::DataClass::Restricted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Ok(false),
+            }
+        }
+        // J4: its reads are known: scanned at ingest by this scan, or
+        // scanned now. An older scan's reads may be short
+        // (`bridge::SCAN_VERSION`): the run is scanned again.
         let reads = match (scan, &dir, &run) {
-            (Some(scan), _, _) if scan.scanned => self.lineage.run_reads(job).map_err(refused)?,
+            (Some(scan), _, _) if scan.current() => self.lineage.run_reads(job).map_err(refused)?,
             (_, Some(dir), _) => match crate::lineage_db::bridge::scan_job_reads(dir) {
                 Some(reads) => reads,
                 None => return Ok(false),
             },
-            // A run indexed before reads were recorded, whose directory is
-            // gone (D5's cutover): judged by what the index recorded of it,
-            // its arguments, a relative path in them by its tail (the folder
-            // it was launched from is gone with the directory). With none
-            // recorded, its reads are unknown (J4): not clean. A registry
-            // handle in them resolved to bytes only `recipe.json` named,
-            // which is gone: not clean.
-            (_, None, Some(run)) if minted_before_cutover(job) => {
-                let Some(raw) = run.args_json.as_deref() else {
+            // A run minted before the cutover whose directory is gone (D5):
+            // judged by the arguments the index recorded, with whatever an
+            // older scan recorded of it.
+            (scan, None, Some(run)) if minted_before_cutover(job) => {
+                let Some(mut reads) = Self::legacy_reads(run) else {
                     return Ok(false);
                 };
-                let args: serde_json::Value = match serde_json::from_str(raw) {
-                    Ok(args) => args,
-                    Err(_) => return Ok(false),
-                };
-                if crate::lineage_db::bridge::names_registry_handle(&args) {
-                    return Ok(false);
+                if scan.is_some() {
+                    reads.extend(self.lineage.run_reads(job).map_err(refused)?);
                 }
-                let base = crate::lineage_db::bridge::PathBase {
-                    cwd: None,
-                    home: crate::lineage_db::bridge::PathBase::here().home,
-                };
-                match crate::lineage_db::bridge::reads_in_args(&args, &base) {
-                    Some(reads) => reads,
-                    None => return Ok(false),
-                }
+                reads
             }
             _ => return Ok(false),
         };
@@ -526,6 +544,24 @@ impl ExportBoundary<'_> {
             }
         }
         Ok(true)
+    }
+
+    /// The reads of a run minted before the cutover whose directory is
+    /// gone: the arguments the index recorded, a relative path in them by
+    /// its tail (the folder it was launched from is gone with the
+    /// directory). `None` (unknown, J4) with none recorded, with ones that
+    /// do not parse, and with a registry handle among them: what it resolved
+    /// to only the lost `recipe.json` named.
+    fn legacy_reads(run: &crate::lineage_db::RunRow) -> Option<Vec<RunRead>> {
+        let args: serde_json::Value = serde_json::from_str(run.args_json.as_deref()?).ok()?;
+        if crate::lineage_db::bridge::names_registry_handle(&args) {
+            return None;
+        }
+        let base = crate::lineage_db::bridge::PathBase {
+            cwd: None,
+            home: crate::lineage_db::bridge::PathBase::here().home,
+        };
+        crate::lineage_db::bridge::reads_in_args(&args, &base)
     }
 
     /// Whether one read taints the run `reader` that made it (`None`: a
@@ -545,7 +581,7 @@ impl ExportBoundary<'_> {
             ReadKind::Path => self.path_restricted(Path::new(&read.value), reader)?,
             ReadKind::Relative => self
                 .registry
-                .records_ending_with(&read.value)
+                .records_holding(&read.value)
                 .any(|r| r.restricted),
         })
     }

@@ -904,9 +904,25 @@ async fn run_recipe(
     }
     // The launch custody: a launch from the web runs in `default`, and may
     // not carry a restriction marker or read restricted data (an argument
-    // naming a restricted record's path or bytes, or a withheld run).
+    // naming a restricted record's path or bytes, or a withheld run). A
+    // relative path names one in the folder the CLI runs in: the GUI's
+    // launcher's, else this server's.
+    let launch_dir = match bridge.command(&state) {
+        Ok(cmd) => cmd.get_current_dir().map(std::path::Path::to_path_buf),
+        Err(e) => {
+            return err(
+                StatusCode::BAD_GATEWAY,
+                format!("exec {} failed: {e}", bridge.cli(&state).display()),
+            );
+        }
+    };
     let judged = args.clone();
-    match exported(&state, move |b| b.launch_restricted(&judged)).await {
+    let restricted = exported(&state, move |b| match &launch_dir {
+        Some(dir) => b.launch_restricted_in_dir(&blut::tenant::Tenant::default(), &judged, dir),
+        None => b.launch_restricted(&judged),
+    })
+    .await;
+    match restricted {
         Ok(false) => {}
         Ok(true) => {
             return err(

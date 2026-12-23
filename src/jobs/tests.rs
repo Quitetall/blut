@@ -992,12 +992,14 @@ fn engine_sources() -> Vec<(String, String)> {
 }
 
 /// E6: every path that mints a job writes its tenant and launch custody
-/// together ([`write_launch_markers`]) before the run ledger records its
+/// together ([`write_launch_markers`], which takes a judged
+/// [`crate::export::LaunchCustody`]) before the run ledger records its
 /// start, so no job directory carries a tenant without the custody the
 /// sidecars obey. Each non-test file that mints a job id is listed with
 /// the file and call that record its custody; a new minting path fails
 /// here until it is listed, and nothing but `write_launch_markers` writes
-/// either marker.
+/// either marker. What each launch judges is held by behaviour tests
+/// (`cli::launch_custody_tests`, `k8s_run::custody_tests`).
 #[test]
 fn every_job_minting_path_writes_its_launch_custody() {
     // (the file that mints, the file that records its custody, the call)
@@ -1049,7 +1051,6 @@ fn every_job_minting_path_writes_its_launch_custody() {
             "{rel}: {recorder} has no `{call}`"
         );
     }
-    assert!(text_of("cli/recipe/launch.rs").contains("plan_launch_custody("));
     for (rel, text) in &sources {
         if rel == "jobs.rs" {
             continue;
@@ -1067,4 +1068,22 @@ fn every_job_minting_path_writes_its_launch_custody() {
 fn test_items_are_left_out_of_a_source() {
     let text = "a\n#[cfg(test)]\nmod t;\nb\n#[cfg(test)]\n#[allow(x)]\nmod u {\n    fn f() {}\n}\nc\n#[cfg(test)]\nuse z::y;\nd\n";
     assert_eq!(without_test_items(text), "a\nb\nc\nd\n");
+}
+
+/// A launch's provenance records the folder it was launched from and its
+/// home: what a relative or `~/` path in its arguments names, which the
+/// export boundary resolves them against.
+#[test]
+fn launch_provenance_records_the_launch_folder_and_home() {
+    let sandbox = crate::run_record::test_support::Sandbox::new();
+    let job = "20270101-000000-000000901";
+    crate::paths::job_dir(job).unwrap();
+    write_provenance(job, None).unwrap();
+    let recorded = read_provenance(job).unwrap().expect("written");
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(recorded.cwd.as_deref(), here.to_str());
+    assert_eq!(
+        recorded.home.as_deref(),
+        sandbox.root().join("home").to_str()
+    );
 }

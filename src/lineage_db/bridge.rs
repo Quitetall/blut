@@ -12,11 +12,25 @@
 //! registry about all of them.
 //!
 //! These tables are derived like the rest of the index: `lineage reindex`
-//! rebuilds them from the job directories.
+//! rebuilds them from the job directories. Each row records the version of
+//! the scan that wrote it ([`SCAN_VERSION`]); the boundary trusts only a
+//! row the current scan wrote.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::*;
+
+/// The version of what ingest records for the export boundary: a run's reads
+/// (`run_custody.scanned`) and an artifact's file list
+/// (`artifact_digests_known.scanner`). A row an older scan wrote may be
+/// short (a path cut at a space, a relative path not read, a symlink left
+/// out of a stage directory), so the boundary judges it as never recorded:
+/// a run is scanned again from its job directory, and an artifact's file
+/// list is unknown, until `lineage reindex` records them again. 1: the
+/// first scan. 2: paths with spaces and delimiters, file URLs, home and
+/// relative paths, the launch's judged arguments; stage symlinks.
+pub(crate) const SCAN_VERSION: i64 = 2;
 
 /// The plain SHA-256 of one file of an artifact, by its path in the artifact.
 #[non_exhaustive]
@@ -56,9 +70,12 @@ pub enum ReadKind {
     Path,
     /// A 64-hex argument leaf: a content id or a file SHA-256.
     Hex,
-    /// A path of two or more components relative to a folder the scan did
-    /// not know (`ward/rec.edf`): judged by the registry records whose path
-    /// ends with it.
+    /// A relative path of two or more components (`site/ward`,
+    /// `ward/rec.edf`), `./`, `../` and repeated slashes folded away: the
+    /// folder it is relative to may not be the one the scan knows (a stage
+    /// runs in its own folder), so it is also judged by the registry records
+    /// whose path holds it as whole components, the record inside it or it
+    /// inside the record.
     Relative,
 }
 
@@ -109,10 +126,18 @@ impl RunRead {
 /// What the index knows about a run's scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RunScanRow {
-    /// Its reads were scanned from its job directory.
-    pub(crate) scanned: bool,
+    /// The version of the scan that recorded its reads ([`SCAN_VERSION`]).
+    pub(crate) version: i64,
     /// Its job directory held a tenant marker when it was scanned.
     pub(crate) tenant_marked: bool,
+}
+
+impl RunScanRow {
+    /// Its reads were recorded by this scan (or a later one): an older
+    /// scan's may be short.
+    pub(crate) fn current(&self) -> bool {
+        self.version >= SCAN_VERSION
+    }
 }
 
 impl LineageDb {
@@ -123,6 +148,17 @@ impl LineageDb {
         &self,
         content_hash: &str,
         files: &[FileDigestRow],
+    ) -> Result<()> {
+        self.record_artifact_digests_as(content_hash, files, SCAN_VERSION)
+    }
+
+    /// [`record_artifact_digests`](Self::record_artifact_digests) as the
+    /// scan `scanner` records them (a test stands in for an older one).
+    pub(crate) fn record_artifact_digests_as(
+        &self,
+        content_hash: &str,
+        files: &[FileDigestRow],
+        scanner: i64,
     ) -> Result<()> {
         let hash = content_hash.to_ascii_lowercase();
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
@@ -136,8 +172,9 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("record digest: {e}")))?;
         }
         tx.execute(
-            "INSERT OR IGNORE INTO artifact_digests_known (content_hash) VALUES (?1)",
-            params![hash],
+            "INSERT INTO artifact_digests_known (content_hash, scanner) VALUES (?1, ?2)
+             ON CONFLICT(content_hash) DO UPDATE SET scanner = max(scanner, excluded.scanner)",
+            params![hash, scanner],
         )
         .map_err(|e| TrainError::other(format!("record digests known: {e}")))?;
         tx.commit()
@@ -152,6 +189,35 @@ impl LineageDb {
         tenant_marked: bool,
         reads: &[RunRead],
     ) -> Result<()> {
+        self.record_run_scan_as(job_id, tenant_marked, reads, SCAN_VERSION)
+    }
+
+    /// Forget what the index recorded of the run `job_id`'s reads: its job
+    /// directory could not be scanned again, so the earlier scan no longer
+    /// stands for it.
+    pub(crate) fn forget_run_scan(&self, job_id: &str) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(|e| TrainError::other(format!("forget run scan: begin: {e}")))?;
+        for sql in [
+            "DELETE FROM run_reads WHERE job_id = ?1",
+            "DELETE FROM run_custody WHERE job_id = ?1",
+        ] {
+            tx.execute(sql, params![job_id])
+                .map_err(|e| TrainError::other(format!("forget run scan: {e}")))?;
+        }
+        tx.commit()
+            .map_err(|e| TrainError::other(format!("forget run scan: commit: {e}")))
+    }
+
+    /// [`record_run_scan`](Self::record_run_scan) as the scan `version`
+    /// records it (a test stands in for an older one).
+    pub(crate) fn record_run_scan_as(
+        &self,
+        job_id: &str,
+        tenant_marked: bool,
+        reads: &[RunRead],
+        version: i64,
+    ) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(|e| TrainError::other(format!("record run scan: begin: {e}")))?;
         tx.execute("DELETE FROM run_reads WHERE job_id = ?1", params![job_id])
@@ -165,9 +231,10 @@ impl LineageDb {
         }
         tx.execute(
             "INSERT INTO run_custody (job_id, scanned, tenant_marked, data_class)
-             VALUES (?1, 1, ?2, NULL)
-             ON CONFLICT(job_id) DO UPDATE SET scanned = 1, tenant_marked = excluded.tenant_marked",
-            params![job_id, tenant_marked],
+             VALUES (?1, ?3, ?2, NULL)
+             ON CONFLICT(job_id) DO UPDATE SET scanned = excluded.scanned,
+                 tenant_marked = excluded.tenant_marked",
+            params![job_id, tenant_marked, version],
         )
         .map_err(|e| TrainError::other(format!("record run custody: {e}")))?;
         tx.commit()
@@ -195,23 +262,35 @@ impl LineageDb {
                 return Ok(false);
             }
         }
-        Ok(true)
+        // A db only an older binary wrote has no scan version on its file
+        // lists: none of them can be trusted until a writer migrates it.
+        super::table_has_column(&self.conn, "artifact_digests_known", "scanner")
     }
 
     /// The file SHA-256s of `content_hash`, or `None` when its file list is
-    /// not known. Needs [`bridge_present`](Self::bridge_present).
+    /// not known: never recorded, or recorded by an older scan
+    /// ([`SCAN_VERSION`]). Needs [`bridge_present`](Self::bridge_present).
     pub(crate) fn file_digests(&self, content_hash: &str) -> Result<Option<Vec<String>>> {
         let hash = content_hash.to_ascii_lowercase();
         let known: bool = self
             .conn
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM artifact_digests_known WHERE content_hash = ?1)",
+                "SELECT EXISTS(SELECT 1 FROM artifact_digests_known
+                 WHERE content_hash = ?1 AND scanner >= ?2)",
             )
-            .and_then(|mut stmt| stmt.query_row(params![hash], |r| r.get(0)))
+            .and_then(|mut stmt| stmt.query_row(params![hash, SCAN_VERSION], |r| r.get(0)))
             .map_err(|e| TrainError::other(format!("digests known: {e}")))?;
         if !known {
             return Ok(None);
         }
+        self.recorded_file_digests(&hash).map(Some)
+    }
+
+    /// Every file SHA-256 any scan recorded for `content_hash`, its list
+    /// complete or not: each is a file the artifact holds. Distinct. Needs
+    /// [`bridge_present`](Self::bridge_present).
+    pub(crate) fn recorded_file_digests(&self, content_hash: &str) -> Result<Vec<String>> {
+        let hash = content_hash.to_ascii_lowercase();
         let mut stmt = self
             .conn
             .prepare_cached(
@@ -222,7 +301,6 @@ impl LineageDb {
             .query_map(params![hash], |r| r.get::<_, String>(0))
             .map_err(|e| TrainError::other(format!("digests query: {e}")))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map(Some)
             .map_err(|e| TrainError::other(format!("digests collect: {e}")))
     }
 
@@ -253,7 +331,7 @@ impl LineageDb {
             .and_then(|mut stmt| {
                 stmt.query_row(params![job_id], |r| {
                     Ok(RunScanRow {
-                        scanned: r.get::<_, i64>(0)? != 0,
+                        version: r.get::<_, i64>(0)?,
                         tenant_marked: r.get::<_, i64>(1)? != 0,
                     })
                 })
@@ -297,13 +375,21 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("any pin read: {e}")))
     }
 
-    /// Whether some artifact with a known file list holds a file with the
-    /// SHA-256 `file_sha256`. Needs [`bridge_present`](Self::bridge_present).
+    /// Whether some artifact whose file list is known (by the current scan)
+    /// holds a file with the SHA-256 `file_sha256`. Needs
+    /// [`bridge_present`](Self::bridge_present).
     pub(crate) fn digest_attributed(&self, file_sha256: &str) -> Result<bool> {
         self.conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM artifact_digests WHERE file_sha256 = ?1)")
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM artifact_digests d
+                 JOIN artifact_digests_known k ON k.content_hash = d.content_hash
+                 WHERE d.file_sha256 = ?1 AND k.scanner >= ?2)",
+            )
             .and_then(|mut stmt| {
-                stmt.query_row(params![file_sha256.to_ascii_lowercase()], |r| r.get(0))
+                stmt.query_row(
+                    params![file_sha256.to_ascii_lowercase(), SCAN_VERSION],
+                    |r| r.get(0),
+                )
             })
             .map_err(|e| TrainError::other(format!("digest attributed: {e}")))
     }
@@ -396,15 +482,17 @@ impl LineageDb {
 /// them. `None` (the files are unknown) when the directory holds nothing but
 /// the engine's own records (a cache hit keeps its artifact in the cache),
 /// cannot be read, or holds an entry whose bytes cannot be hashed as a file:
-/// a symlink is hashed as the regular file it names, and one that names a
-/// folder or nothing, or a FIFO, socket or device, leaves the list unknown
-/// rather than short.
+/// a symlink is hashed as the regular file it names; one to a folder of the
+/// stage directory (`latest -> ckpt-3/`) adds nothing, its files being
+/// listed under their own names; one to a folder elsewhere or to nothing,
+/// and a FIFO, socket or device, leave the list unknown rather than short.
 pub(crate) fn hash_stage_files(stage_dir: &Path) -> Option<Vec<FileDigestRow>> {
     const OWN: [&str; 3] = [
         "output.metadata.json",
         "cache-proof.json",
         ".lamu-meta.json",
     ];
+    let root = std::fs::canonicalize(stage_dir).ok()?;
     let mut out = Vec::new();
     let mut pending = vec![stage_dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -426,7 +514,11 @@ pub(crate) fn hash_stage_files(stage_dir: &Path) -> Option<Vec<FileDigestRow>> {
                 continue;
             }
             let regular = if kind.is_symlink() {
-                std::fs::metadata(&path).ok()?.is_file()
+                let target = std::fs::metadata(&path).ok()?;
+                if target.is_dir() && std::fs::canonicalize(&path).ok()?.starts_with(&root) {
+                    continue;
+                }
+                target.is_file()
             } else {
                 kind.is_file()
             };
@@ -581,16 +673,20 @@ pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
 /// No path is longer than this (Linux `PATH_MAX`): a read that runs on from
 /// a path into the rest of its argument keeps at most this much of it.
 const MAX_PATH_BYTES: usize = 4096;
-/// The most reads one scan records, and the most bytes they hold. Past
-/// either, what the run read is unknown, which is never clean (fail closed):
-/// a scan is bounded however its arguments are written.
-const MAX_READS: usize = 65_536;
-const MAX_READ_BYTES: usize = 16 << 20;
+/// The most distinct reads one scan records, and the most bytes they hold.
+/// Past either, what the run read is unknown, which is never clean (fail
+/// closed): a scan is bounded however its arguments are written. A read
+/// named twice counts once, and a path that runs on into the rest of its
+/// argument runs on only to where the next path starts (which is read on
+/// its own), so the bound counts what the arguments name.
+const MAX_READS: usize = 1 << 18;
+const MAX_READ_BYTES: usize = 32 << 20;
 
 /// Where a run's relative paths resolve: the folder it was launched from,
-/// and the home folder `~/` names. Either may be unknown: a path relative to
-/// an unknown folder is judged by the registry records whose path ends with
-/// it ([`ReadKind::Relative`]), when it has two or more components.
+/// and the home folder `~/` names. Either may be unknown, and the process
+/// that read a relative path may have run in another folder (a stage runs
+/// in its own), so a relative path of two or more components is also judged
+/// by the registry records that hold it ([`ReadKind::Relative`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PathBase {
     pub(crate) cwd: Option<PathBuf>,
@@ -607,12 +703,35 @@ impl PathBase {
                 .filter(|p| p.is_absolute()),
         }
     }
+
+    /// A launch that runs in the folder `dir`, with this process's home.
+    pub(crate) fn in_dir(dir: &Path) -> Self {
+        Self {
+            cwd: Some(dir.to_path_buf()).filter(|p| p.is_absolute()),
+            home: Self::here().home,
+        }
+    }
+}
+
+/// The keys of an args object that name the folder the object's relative
+/// paths are relative to: the command runner's `cwd` (a node runs its
+/// command there, not in the launch folder), any case.
+const DIR_KEYS: [&str; 4] = ["cwd", "workdir", "working_dir", "working_directory"];
+
+/// Where a string of the arguments stands: an object key, or a value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Key,
+    Value,
 }
 
 /// One scan of a run's arguments, bounded ([`MAX_READS`]).
 struct Scan<'b> {
     base: &'b PathBase,
-    reads: Vec<RunRead>,
+    /// The folder the object being read names for its relative paths
+    /// ([`DIR_KEYS`]).
+    dir: Option<PathBuf>,
+    reads: HashSet<RunRead>,
     bytes: usize,
     over: bool,
 }
@@ -621,7 +740,8 @@ impl<'b> Scan<'b> {
     fn new(base: &'b PathBase) -> Self {
         Self {
             base,
-            reads: Vec::new(),
+            dir: None,
+            reads: HashSet::new(),
             bytes: 0,
             over: false,
         }
@@ -632,9 +752,11 @@ impl<'b> Scan<'b> {
             return;
         }
         let read = RunRead::new(kind, value);
-        self.bytes += read.value.len();
-        self.reads.push(read);
-        self.over = self.reads.len() > MAX_READS || self.bytes > MAX_READ_BYTES;
+        let len = read.value.len();
+        if self.reads.insert(read) {
+            self.bytes += len;
+            self.over = self.reads.len() > MAX_READS || self.bytes > MAX_READ_BYTES;
+        }
     }
 
     /// An absolute path; from a file URL, also percent-decoded.
@@ -648,11 +770,30 @@ impl<'b> Scan<'b> {
         self.push(ReadKind::Path, raw);
     }
 
-    /// A path relative to `base` (the launch folder, or the home folder for
-    /// `~/`): made absolute when `base` is known, else judged by its tail.
-    fn relative_to(&mut self, base: Option<PathBuf>, raw: &str) {
-        match base {
-            Some(base) => self.push(ReadKind::Path, base.join(raw).to_string_lossy()),
+    /// A relative path: made absolute against the launch folder and the
+    /// folder its object names ([`DIR_KEYS`]), each when known; and, of two
+    /// or more components, also a [`ReadKind::Relative`] read, judged by the
+    /// records that hold it, since the process that read it may have run in
+    /// another folder.
+    fn relative(&mut self, raw: &str) {
+        for base in [self.base.cwd.clone(), self.dir.clone()]
+            .into_iter()
+            .flatten()
+        {
+            self.push(ReadKind::Path, base.join(raw).to_string_lossy());
+        }
+        if let Some(tail) = relative_tail(raw) {
+            self.push(ReadKind::Relative, tail);
+        }
+    }
+
+    /// A path in the home folder (`~/x`; `~` itself when `raw` is empty):
+    /// made absolute when the home folder is known, else judged as a
+    /// relative path of an unknown folder.
+    fn in_home(&mut self, raw: &str) {
+        match self.base.home.clone() {
+            Some(home) if raw.is_empty() => self.push(ReadKind::Path, home.to_string_lossy()),
+            Some(home) => self.push(ReadKind::Path, home.join(raw).to_string_lossy()),
             None => {
                 if let Some(tail) = relative_tail(raw) {
                     self.push(ReadKind::Relative, tail);
@@ -661,14 +802,34 @@ impl<'b> Scan<'b> {
         }
     }
 
+    /// The folder an args object names for its relative paths
+    /// ([`DIR_KEYS`]): absolute, in the home folder, or relative to the
+    /// launch folder.
+    fn object_dir(&self, object: &serde_json::Map<String, serde_json::Value>) -> Option<PathBuf> {
+        object.iter().find_map(|(key, value)| {
+            if !DIR_KEYS.contains(&key.trim().to_ascii_lowercase().as_str()) {
+                return None;
+            }
+            let dir = value.as_str()?.trim();
+            if dir.starts_with('/') {
+                return Some(PathBuf::from(dir));
+            }
+            if let Some(rest) = dir.strip_prefix("~/") {
+                return self.base.home.as_ref().map(|home| home.join(rest));
+            }
+            self.base.cwd.as_ref().map(|cwd| cwd.join(dir))
+        })
+    }
+
     /// The reads one string of a run's arguments names: a job id, a
     /// `run://` handle, a 64-hex value (a content id or a file SHA-256), and
     /// every path, the whole string or inside it (`--data=/srv/x.edf`,
     /// `file:///srv/x.edf`, `-i/srv/x.edf`, `~/x.edf`, `./x.edf`,
-    /// `data/x.edf`). A path is recorded cut at its first delimiter and, when
-    /// its text runs on, also with the rest of its text, since a path may
-    /// hold a space or a delimiter (`/srv/EEG Exports/Patient 001/rec.edf`).
-    fn text(&mut self, text: &str) {
+    /// `data/x.edf`, a value `.` or `ward`). A path is recorded cut at its
+    /// first delimiter and, when its text runs on, also with the rest of its
+    /// text up to where the next path starts, since a path may hold a space
+    /// or a delimiter (`/srv/EEG Exports/Patient 001/rec.edf`).
+    fn text(&mut self, text: &str, place: Place) {
         if self.over {
             return;
         }
@@ -690,22 +851,30 @@ impl<'b> Scan<'b> {
                 }
             }
         }
-        for range in paths_in(text) {
+        let ranges = paths_in(text);
+        for (i, range) in ranges.iter().enumerate() {
             if self.over {
                 return;
             }
             let file_url = ends_with_ci(&text[..range.start], "file://")
                 || ends_with_ci(&text[..range.start], "file://localhost");
             self.absolute(&text[range.clone()], file_url);
-            if range.end < text.len() {
-                self.absolute(rest_of(text, range.start), file_url);
+            let stop = ranges.get(i + 1).map_or(text.len(), |next| next.start);
+            if range.end < stop {
+                self.absolute(rest_of(&text[..stop], range.start), file_url);
             }
         }
-        self.words(text);
+        self.words(text, place);
     }
 
-    /// The home and relative paths that start a word of `text`.
-    fn words(&mut self, text: &str) {
+    /// The home and relative paths that start a word of `text`: a word that
+    /// reads as one (`./x`, `../x`, `ward/x.edf`, `x.edf`, `~/x`, `~`); and
+    /// the whole text and a flag's value (`--data=…`), which may be one path
+    /// with spaces or delimiters in it, and which in a value names a path in
+    /// the folder it is relative to whatever its shape (`.`, `..`, `ward`)
+    /// when the scan knows that folder.
+    fn words(&mut self, text: &str, place: Place) {
+        let known_dir = self.base.cwd.is_some() || self.dir.is_some();
         let mut before: Option<char> = None;
         // The next `/` and `://` at or after the word being read, found once
         // each however many words there are.
@@ -728,63 +897,78 @@ impl<'b> Scan<'b> {
             }
             let rest = &text[at..];
             let word = &rest[..rest.find(ends_path).unwrap_or(rest.len())];
+            if word == "~" {
+                self.in_home("");
+                continue;
+            }
             if let Some(home) = rest.strip_prefix("~/") {
-                let base = self.base.home.clone();
                 let cut = &word[2..];
                 if !cut.is_empty() {
-                    self.relative_to(base.clone(), cut);
+                    self.in_home(cut);
                 }
                 if word.len() < rest.len() {
-                    self.relative_to(base, rest_of(home, 0));
+                    self.in_home(rest_of(home, 0));
                 }
                 continue;
             }
-            if relative_like(word) {
-                self.relative_to(self.base.cwd.clone(), word);
-            }
-            // The whole text, and a flag's value (`--data=…`), may be one
-            // relative path with spaces or delimiters in it.
+            // The whole text, and a flag's value (`--data=…`).
             let whole = at == 0 || text[..at].ends_with('=');
+            let in_folder = whole && place == Place::Value && known_dir;
+            let scheme = rest[word.len()..].starts_with("://");
+            if relative_like(word) || (in_folder && !scheme && names_in_folder(word)) {
+                self.relative(word);
+            }
             if whole && word.len() < rest.len() && !word.starts_with(NOT_RELATIVE) {
                 let span = rest_of(rest, 0);
                 let end = at + span.len();
-                if next_slash.is_some_and(|i| i < end) && !next_scheme.is_some_and(|i| i < end) {
-                    self.relative_to(self.base.cwd.clone(), span);
+                let url = next_scheme.is_some_and(|i| i < end);
+                let slash = next_slash.is_some_and(|i| i < end);
+                if !url && (slash || in_folder) {
+                    self.relative(span);
                 }
             }
         }
     }
 
     /// The reads in `args`, wherever they are nested, in values and in
-    /// object keys.
+    /// object keys; a relative path in an object that names its folder
+    /// ([`DIR_KEYS`]) also against that folder.
     fn args(&mut self, args: &serde_json::Value) {
-        let mut pending = vec![args];
-        while let Some(value) = pending.pop() {
+        let mut pending: Vec<(&serde_json::Value, Option<PathBuf>)> = vec![(args, None)];
+        while let Some((value, dir)) = pending.pop() {
             if self.over {
-                return;
+                break;
             }
             match value {
                 serde_json::Value::Object(object) => {
+                    let dir = self.object_dir(object).or(dir);
+                    self.dir = dir.clone();
                     for (key, value) in object {
-                        self.text(key);
-                        pending.push(value);
+                        self.text(key, Place::Key);
+                        pending.push((value, dir.clone()));
                     }
                 }
-                serde_json::Value::Array(values) => pending.extend(values),
-                serde_json::Value::String(text) => self.text(text),
+                serde_json::Value::Array(values) => {
+                    pending.extend(values.iter().map(|value| (value, dir.clone())));
+                }
+                serde_json::Value::String(text) => {
+                    self.dir = dir;
+                    self.text(text, Place::Value);
+                }
                 _ => {}
             }
         }
+        self.dir = None;
     }
 
-    /// The reads, sorted and deduplicated; `None` past the bound.
-    fn finish(mut self) -> Option<Vec<RunRead>> {
+    /// The reads, sorted; `None` past the bound.
+    fn finish(self) -> Option<Vec<RunRead>> {
         if self.over {
             return None;
         }
-        self.reads.sort();
-        self.reads.dedup();
-        Some(self.reads)
+        let mut reads: Vec<RunRead> = self.reads.into_iter().collect();
+        reads.sort();
+        Some(reads)
     }
 }
 
@@ -853,23 +1037,37 @@ fn relative_like(word: &str) -> bool {
         && ext.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
-/// The part of a relative path a registry record's path can end with:
-/// without leading `./` and `../`, when two or more components remain (a
-/// bare file name would name every file of that name anywhere).
+/// Whether a whole argument value names a path in the folder it is relative
+/// to, whatever its shape (`.`, `..`, `ward`): anything but a flag, an
+/// absolute or home path (read otherwise), a URL, a number, a job id or a
+/// hash. What it names is judged against the registry, which ignores a path
+/// no record is at, in or around.
+fn names_in_folder(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with(NOT_RELATIVE)
+        && !word.contains("://")
+        && !is_job_id(word)
+        && !is_hex64(word)
+        && word.parse::<f64>().is_err()
+}
+
+/// The part of a relative path a registry record's path can hold, by whole
+/// components: empty and `.` components dropped, `..` folding the component
+/// before it when that is a plain one (a leading `..` names a folder the
+/// scan does not know, and is dropped), when two or more components remain
+/// (one alone would name every file or folder of that name anywhere).
 fn relative_tail(raw: &str) -> Option<String> {
-    let mut rest = raw;
-    loop {
-        if let Some(r) = rest.strip_prefix("./") {
-            rest = r;
-        } else if let Some(r) = rest.strip_prefix("../") {
-            rest = r;
-        } else {
-            break;
+    let mut parts: Vec<&str> = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_none_or(|last| !last.contains(ends_path)) => {
+                parts.pop();
+            }
+            part => parts.push(part),
         }
     }
-    let rest = rest.trim_start_matches('/');
-    let components = rest.split('/').filter(|c| !c.is_empty()).count();
-    (components >= 2).then(|| rest.to_string())
+    (parts.len() >= 2).then(|| parts.join("/"))
 }
 
 /// The reads in a run's arguments: the job ids, `run://` handles, paths and
@@ -883,11 +1081,16 @@ pub(crate) fn reads_in_args(args: &serde_json::Value, base: &PathBase) -> Option
     scan.finish()
 }
 
-/// Whether `args` names a registry handle (`dataset://`, `model://`) in a
-/// value or a key: what it resolved to is recorded only in the job
-/// directory's `recipe.json`.
+/// The registry handles a launch resolves (`dataset://`, `model://`,
+/// `model-path://`): one list, so what a launch resolves and what the
+/// boundary looks for cannot differ.
+const HANDLE_SCHEMES: [&str; 3] = ["dataset://", "model://", "model-path://"];
+
+/// Whether `args` names a registry handle ([`HANDLE_SCHEMES`]) in a value or
+/// a key: what it resolved to is recorded only in the job directory's
+/// `recipe.json`.
 pub(crate) fn names_registry_handle(args: &serde_json::Value) -> bool {
-    let named = |text: &str| text.contains("dataset://") || text.contains("model://");
+    let named = |text: &str| HANDLE_SCHEMES.iter().any(|scheme| text.contains(scheme));
     let mut pending = vec![args];
     while let Some(value) = pending.pop() {
         match value {
@@ -907,8 +1110,8 @@ pub(crate) fn names_registry_handle(args: &serde_json::Value) -> bool {
     false
 }
 
-/// The registry handles `args` names as whole string values, as a launch
-/// resolves them (`dataset://`, `model://`, `model-path://`).
+/// The registry handles `args` names as whole string values
+/// ([`HANDLE_SCHEMES`]), as a launch resolves them.
 pub(crate) fn registry_handles(args: &serde_json::Value) -> Vec<&str> {
     let mut out = Vec::new();
     let mut pending = vec![args];
@@ -917,9 +1120,7 @@ pub(crate) fn registry_handles(args: &serde_json::Value) -> Vec<&str> {
             serde_json::Value::Object(object) => pending.extend(object.values()),
             serde_json::Value::Array(values) => pending.extend(values),
             serde_json::Value::String(text)
-                if ["dataset://", "model://", "model-path://"]
-                    .iter()
-                    .any(|scheme| text.starts_with(scheme)) =>
+                if HANDLE_SCHEMES.iter().any(|scheme| text.starts_with(scheme)) =>
             {
                 out.push(text.as_str());
             }
@@ -930,8 +1131,11 @@ pub(crate) fn registry_handles(args: &serde_json::Value) -> Vec<&str> {
 }
 
 /// What the run in `job_dir` read: its `recipe.json` (resolved dataset pins
-/// and model hashes, and its source and compiled args) and its `args.json`,
-/// a relative path resolved against the folder and home its
+/// and model hashes, and its source and compiled args), its `args.json` and
+/// every argument its launch gave its stages
+/// ([`crate::jobs::LAUNCH_ARGS_FILE`]: each compiled node's and map
+/// template's, an HPO trial's and search space, a cluster launch's file), a
+/// relative path resolved against the folder and home its
 /// `provenance.json` recorded at launch. `None` when a record that exists
 /// cannot be read or parsed, or the reads are more than a scan records: a run
 /// whose reads are unknown cannot be judged clean.
@@ -987,8 +1191,10 @@ pub(crate) fn scan_job_reads(job_dir: &Path) -> Option<Vec<RunRead>> {
             }
         }
     }
-    if let Some(args) = read_json("args.json")? {
-        scan.args(&args);
+    for name in ["args.json", crate::jobs::LAUNCH_ARGS_FILE] {
+        if let Some(args) = read_json(name)? {
+            scan.args(&args);
+        }
     }
     scan.finish()
 }
@@ -998,8 +1204,10 @@ mod tests {
     use super::*;
 
     /// E3: a stage directory's file list is complete or unknown, never
-    /// short. A symlink to a file is hashed as that file's bytes; a symlink
-    /// to a folder or to nothing, and a FIFO, leave the list unknown.
+    /// short. A symlink to a file is hashed as that file's bytes; one to a
+    /// folder of the stage directory (`latest -> ckpt-3`) adds nothing, its
+    /// files listed once under their own names; one to a folder elsewhere
+    /// or to nothing, and a FIFO, leave the list unknown.
     #[cfg(unix)]
     #[test]
     fn a_stage_entry_that_is_not_a_regular_file_is_hashed_or_unknown() {
@@ -1025,6 +1233,13 @@ mod tests {
         let to_dir = stage("to-dir");
         std::os::unix::fs::symlink(td.path(), to_dir.join("all")).unwrap();
         assert_eq!(hash_stage_files(&to_dir), None);
+        let latest = stage("latest");
+        std::fs::create_dir_all(latest.join("ckpt-3")).unwrap();
+        std::fs::write(latest.join("ckpt-3").join("w.bin"), b"w3").unwrap();
+        std::os::unix::fs::symlink("ckpt-3", latest.join("latest")).unwrap();
+        let files = hash_stage_files(&latest).expect("a link inside the stage adds nothing");
+        let rels: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+        assert_eq!(rels, ["ckpt-3/w.bin", "model.bin"]);
         let dangling = stage("dangling");
         std::os::unix::fs::symlink(td.path().join("gone"), dangling.join("x")).unwrap();
         assert_eq!(hash_stage_files(&dangling), None);
@@ -1129,5 +1344,115 @@ mod tests {
             [RunRead::new(ReadKind::Relative, "ward/rec.edf")],
             "a bare name of an unknown folder names nothing"
         );
+    }
+
+    /// A read named twice counts once against the bound, and a path inside
+    /// a longer string runs on only to where the next path starts: a long
+    /// list of files, in one string or many, is judged path by path.
+    #[test]
+    fn the_scan_bound_counts_what_the_arguments_name() {
+        let base = PathBase::default();
+        let one: Vec<String> = (0..10_000).map(|i| format!("/srv/f{i}.edf")).collect();
+        let reads = reads_in_args(&serde_json::json!({ "files": one.join(" ") }), &base)
+            .expect("one string of ten thousand paths is within the bound");
+        assert!(reads.contains(&RunRead::new(ReadKind::Path, "/srv/f9999.edf")));
+        assert!(reads.contains(&RunRead::new(ReadKind::Path, "/srv/f1.edf ")));
+        assert!(
+            reads.iter().all(|r| r.value.len() < 64),
+            "a run-on read stops at the next path"
+        );
+        let same = vec!["/srv/ward/rec.edf"; 300_000];
+        let reads = reads_in_args(&serde_json::json!(same), &base).expect("one read");
+        assert_eq!(reads, [RunRead::new(ReadKind::Path, "/srv/ward/rec.edf")]);
+        let many: Vec<String> = (0..100_000).map(|i| format!("/srv/f{i}.edf")).collect();
+        assert!(reads_in_args(&serde_json::json!(many), &base).is_some());
+    }
+
+    #[test]
+    fn a_relative_tail_keeps_whole_components() {
+        for (raw, tail) in [
+            ("site/ward", Some("site/ward")),
+            ("./site/ward/", Some("site/ward")),
+            ("../../site//ward/./rec.edf", Some("site/ward/rec.edf")),
+            ("site/x/../ward", Some("site/ward")),
+            ("a/b --out ../c", Some("a/b --out ../c")),
+            ("ward", None),
+            ("./ward/", None),
+            ("..", None),
+        ] {
+            assert_eq!(relative_tail(raw).as_deref(), tail, "{raw}");
+        }
+    }
+
+    /// A relative path is read against the launch folder and the folder its
+    /// object names (a command node's `cwd`), and also kept by its tail; a
+    /// whole value of any shape (`.`, `..`, `ward`, `~`) names a path in a
+    /// folder the scan knows. A key, a number and a URL name none.
+    #[test]
+    fn a_relative_value_is_read_against_every_folder_it_may_name() {
+        let base = PathBase {
+            cwd: Some(PathBuf::from("/launch")),
+            home: Some(PathBuf::from("/home/u")),
+        };
+        let reads = reads_in_args(
+            &serde_json::json!({
+                "node": { "cwd": "/srv/site", "argv": ["prog", "ward/rec.edf", "rec2.edf"] },
+                "dot": ".",
+                "up": "..",
+                "bare": "ward",
+                "home": "~",
+                "flag": "--data=ward",
+                "lr": "1e-4",
+                "url": "https://host/x",
+                "site/key": 1,
+            }),
+            &base,
+        )
+        .unwrap();
+        for path in [
+            "/srv/site/ward/rec.edf",
+            "/srv/site/rec2.edf",
+            "/launch/ward/rec.edf",
+            "/launch/.",
+            "/launch/..",
+            "/launch/ward",
+            "/home/u",
+        ] {
+            assert!(
+                reads.contains(&RunRead::new(ReadKind::Path, path)),
+                "{path}: {reads:?}"
+            );
+        }
+        assert!(reads.contains(&RunRead::new(ReadKind::Relative, "ward/rec.edf")));
+        assert!(reads.contains(&RunRead::new(ReadKind::Relative, "site/key")));
+        for absent in [
+            "/launch/1e-4",
+            "/launch/https",
+            "/launch/lr",
+            "/launch/node",
+        ] {
+            assert!(
+                !reads.iter().any(|r| r.value == absent),
+                "{absent}: {reads:?}"
+            );
+        }
+        // With no folder known, a bare name names nothing.
+        let reads = reads_in_args(
+            &serde_json::json!({ "a": "ward", "b": "." }),
+            &PathBase::default(),
+        )
+        .unwrap();
+        assert_eq!(reads, []);
+    }
+
+    /// The registry handle schemes the boundary looks for are the ones a
+    /// launch resolves (`model-path://` among them).
+    #[test]
+    fn every_handle_scheme_names_a_registry_handle() {
+        for scheme in HANDLE_SCHEMES {
+            let args = serde_json::json!({ "m": format!("{scheme}x@y") });
+            assert!(names_registry_handle(&args), "{scheme}");
+            assert_eq!(registry_handles(&args).len(), 1, "{scheme}");
+        }
     }
 }

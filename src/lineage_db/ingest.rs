@@ -128,10 +128,14 @@ pub fn ingest_job(job_id: &str, recipe: &str, outcome: &str) -> Result<()> {
     }
     db.record_node_stages(job_id, &stages.into_iter().collect::<Vec<_>>())?;
     // What the run read, for the export boundary's taint rule. A job whose
-    // records cannot be read stays unscanned, and the boundary withholds it.
-    if let Some(reads) = super::bridge::scan_job_reads(&job_dir) {
-        let tenant_marked = job_dir.join("tenant").is_file();
-        db.record_run_scan(job_id, tenant_marked, &reads)?;
+    // records cannot be read is unscanned, an earlier scan forgotten, and
+    // the boundary withholds it.
+    match super::bridge::scan_job_reads(&job_dir) {
+        Some(reads) => {
+            let tenant_marked = job_dir.join("tenant").is_file();
+            db.record_run_scan(job_id, tenant_marked, &reads)?;
+        }
+        None => db.forget_run_scan(job_id)?,
     }
     Ok(())
 }

@@ -31,9 +31,10 @@ pub(in crate::cli) struct PreparedRecipeLaunch {
     cloud: Option<super::cloud::CloudRun>,
     /// General-runner launch options, recorded in `launch.json`.
     launch: super::launch_options::LaunchOptions,
-    /// What the export boundary judged the launch to read
-    /// ([`crate::export::launch_custody`]), recorded in the job directory.
-    custody: blut_types::trust::DataClass,
+    /// What the export boundary judged the launch to read, and every
+    /// argument it judged ([`crate::export::LaunchCustody`]), recorded in
+    /// the job directory.
+    custody: crate::export::LaunchCustody,
 }
 
 impl PreparedRecipeLaunch {
@@ -152,7 +153,7 @@ impl PreparedRecipeLaunch {
             &job_id,
             &job_dir,
             &tenant,
-            custody,
+            &custody,
             &experiment,
             marker,
             run,
@@ -412,7 +413,7 @@ pub(super) fn check_preset_job_id(job_id: &str) -> Result<()> {
 }
 
 /// The launch custody of `plan` in `tenant` (docs/EXPORT_BOUNDARY.md):
-/// [`crate::export::launch_custody`] over every argument the launch gives a
+/// [`crate::export::LaunchCustody`] over every argument the launch gives a
 /// stage ([`CompiledPlan::launch_args`](crate::framework::plan::CompiledPlan):
 /// the recipe args, each compiled node's and each map template's), what its
 /// marker records (the resolved and the source args, and what each registry
@@ -423,10 +424,10 @@ pub(in crate::cli) fn plan_launch_custody(
     plan: &crate::framework::plan::CompiledPlan,
     marker: Option<&RecipeMarker>,
     extra: Option<serde_json::Value>,
-) -> blut_types::trust::DataClass {
+) -> crate::export::LaunchCustody {
     match plan_launch_inputs(plan, marker, extra) {
-        Some((args, source)) => crate::export::launch_custody(tenant, &args, Some(&source)),
-        None => blut_types::trust::DataClass::Restricted,
+        Some((args, source)) => crate::export::LaunchCustody::judge(tenant, args, source),
+        None => crate::export::LaunchCustody::unjudged(),
     }
 }
 
@@ -592,9 +593,12 @@ pub(in crate::cli) fn prepare_compiled_plan_launch(
     // its stage outputs on this host: no remote stage-cache tier, which would
     // write them through off the box.
     let custody = plan_launch_custody(&tenant, &plan, marker.as_ref(), None);
-    if let Some(remote) =
-        remote_cache_for_launch(reg, &tenant, custody, std::env::var_os(REMOTE_CACHE_ENV))?
-    {
+    if let Some(remote) = remote_cache_for_launch(
+        reg,
+        &tenant,
+        custody.class(),
+        std::env::var_os(REMOTE_CACHE_ENV),
+    )? {
         let cache_handle = (*ctx.cache).clone().with_remote_tier(remote);
         ctx.cache = std::sync::Arc::new(cache_handle);
     }
