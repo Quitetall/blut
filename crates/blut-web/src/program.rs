@@ -35,12 +35,14 @@
 //!   …) and a list of libraries the dynamic loader loads (`LD_PRELOAD`,
 //!   `LD_AUDIT`), split as the program that reads it splits it, keep the
 //!   entries that are absolute and lead to something that exists outside
-//!   the workspace, each as the canonical path that was checked;
+//!   the workspace, each as the canonical path that was checked, when that
+//!   path holds no separator of its list;
 //! - a variable that names one program, script or directory of code
 //!   (`BLUT_SYSTEMCTL`, `BLUT_TRAIN_PYTHON`, `BASH_ENV`, `VIRTUAL_ENV`, …)
 //!   is made absolute against the directory blut-web was started in, and
-//!   must not lead into the workspace at any step: BLUT's own is then
-//!   refused, as a `--cli` there is, and any other is not passed;
+//!   must not lead into the workspace at any step, nor through `/proc` or
+//!   `/dev/fd`: BLUT's own is then refused, as a `--cli` there is, and any
+//!   other is not passed;
 //! - a variable that names one file or directory of data or configuration
 //!   (`HOME`, `BLUT_TRAIN_DATA_DIR`, `BLUT_TENANTS_CONFIG`, …) is made
 //!   absolute against that directory, which is how blut-web itself reads
@@ -121,19 +123,23 @@ pub enum Kind {
     /// something that exists outside the workspace, and it is passed as that
     /// canonical path: what the program searches is what was checked,
     /// whatever a symlink on the way is pointed at later. An empty entry (the
-    /// working directory), a relative one, a missing one and one that leads
-    /// into the workspace are dropped, and so is a repeat of an entry kept.
+    /// working directory), a relative one, a missing one, one that leads
+    /// into the workspace and one whose canonical path holds the list's
+    /// separator (a link to `/opt/a:lib`, which the program would split) are
+    /// dropped, and so is a repeat of an entry kept.
     SearchList,
     /// `LD_LIBRARY_PATH`: a [`Kind::SearchList`] that the dynamic loader
     /// splits at `;` as well as `:`, and in which it expands `$ORIGIN`,
-    /// `$LIB` and `$PLATFORM`. An entry with a `$` in it is dropped too, and
-    /// what is kept is joined with `:`.
+    /// `$LIB` and `$PLATFORM`. An entry with a `$` in it, or whose
+    /// canonical path holds a `$`, `:` or `;`, is dropped too, and what is
+    /// kept is joined with `:`.
     LibraryList,
     /// Libraries the dynamic loader loads into every program, split at each
     /// of the given bytes: `LD_PRELOAD` (`:` and space), `LD_AUDIT` (`:`). A
     /// bare name is found through the library path, cut as above, and is
     /// kept. A path is kept when it is absolute, has no `$` in it and leads
-    /// to a regular file outside the workspace, and is passed as that
+    /// to a regular file outside the workspace whose canonical path holds
+    /// neither a `$` nor one of the given bytes, and is passed as that
     /// canonical path. What is kept is joined with `:`.
     LoaderList(&'static [u8]),
     /// One program, script or directory a program loads code from or runs:
@@ -143,7 +149,9 @@ pub enum Kind {
     /// trainer script (`BLUT_<NAME>_PY`). A relative value is made absolute
     /// against the directory blut-web was started in. It must not lead into
     /// the workspace at any step: a directory on the way, a symlink or what
-    /// it leads to, the last one included. Else BLUT's own is refused
+    /// it leads to, the last one included; nor pass through `/proc` or
+    /// `/dev/fd`, whose links (`/proc/self/cwd`) each program resolves for
+    /// itself. Else BLUT's own is refused
     /// ([`Launcher::new`] fails, as for a `--cli` in the workspace) and any
     /// other is not passed. It is passed absolute but not resolved: a
     /// venv's interpreter is a symlink that must keep its own name. An empty
@@ -169,7 +177,8 @@ pub enum Kind {
     Path,
     /// An XDG base directory. The specification ignores a value that is not
     /// absolute, and so does BLUT; such a value is not passed, so no program
-    /// takes it from its working directory either.
+    /// takes it from its working directory either. An absolute value is
+    /// passed, and noted when it leads into the workspace.
     BaseDir,
     /// A command line, run through `sh -c` or split at whitespace: blut-web
     /// cannot tell which of its words are paths. It is passed only to a
@@ -505,8 +514,14 @@ fn change(
     note: &mut dyn FnMut(String),
 ) -> Change {
     // A list entry: the canonical path it leads to, which is what is
-    // checked and what is passed, or why it is dropped.
-    let entry = |entry: &OsStr, file: bool| -> Result<OsString, &'static str> {
+    // checked and what is passed, or why it is dropped. The program that
+    // reads the list splits that path, not the entry given, so it must
+    // hold none of the bytes `apart`: the list's separators, and `$` in a
+    // list the loader expands. Else a link to `/opt/Vendor Build/lib`
+    // would reach `LD_PRELOAD` as `/opt/Vendor` and a relative
+    // `Build/lib/…`, found in the working directory; such an entry is
+    // dropped, and the rest of its list kept.
+    let entry = |entry: &OsStr, file: bool, apart: &[u8]| -> Result<OsString, &'static str> {
         if entry.is_empty() {
             return Err("empty, the working directory");
         }
@@ -523,6 +538,13 @@ fn change(
         if file && !real.is_file() {
             return Err("not a file");
         }
+        let bytes = real.as_os_str().as_encoded_bytes();
+        if apart.contains(&b'$') && bytes.contains(&b'$') {
+            return Err("the path it leads to holds a $, which the loader expands");
+        }
+        if bytes.iter().any(|b| apart.contains(b)) {
+            return Err("the path it leads to holds a separator of the list");
+        }
         Ok(real.into_os_string())
     };
     let dollar = |entry: &OsStr| entry.as_encoded_bytes().contains(&b'$');
@@ -534,7 +556,13 @@ fn change(
         }
         Kind::SearchList => {
             let entries = std::env::split_paths(value).map(PathBuf::into_os_string);
-            cut(value, entries, |e| entry(e, false), join_paths, note)
+            cut(
+                value,
+                entries,
+                |e| entry(e, false, SEARCH_SEPARATORS),
+                join_paths,
+                note,
+            )
         }
         Kind::LibraryList => match split(value, b":;") {
             Some(entries) => cut(
@@ -544,7 +572,7 @@ fn change(
                     if dollar(e) {
                         Err("a $ token, which the loader expands")
                     } else {
-                        entry(e, false)
+                        entry(e, false, b":;$")
                     }
                 },
                 join_colons,
@@ -556,23 +584,26 @@ fn change(
             }
         },
         Kind::LoaderList(separators) => match split(value, separators) {
-            Some(entries) => cut(
-                value,
-                entries,
-                |e| {
-                    if e.is_empty() {
-                        Err("empty")
-                    } else if dollar(e) {
-                        Err("a $ token, which the loader expands")
-                    } else if !e.as_encoded_bytes().contains(&b'/') {
-                        Ok(e.to_os_string())
-                    } else {
-                        entry(e, true)
-                    }
-                },
-                join_colons,
-                note,
-            ),
+            Some(entries) => {
+                let apart: Vec<u8> = separators.iter().chain(b"$").copied().collect();
+                cut(
+                    value,
+                    entries,
+                    |e| {
+                        if e.is_empty() {
+                            Err("empty")
+                        } else if dollar(e) {
+                            Err("a $ token, which the loader expands")
+                        } else if !e.as_encoded_bytes().contains(&b'/') {
+                            Ok(e.to_os_string())
+                        } else {
+                            entry(e, true, &apart)
+                        }
+                    },
+                    join_colons,
+                    note,
+                )
+            }
             None => {
                 note("not passed (not UTF-8)".into());
                 Change::Remove
@@ -580,12 +611,14 @@ fn change(
         },
         Kind::BaseDir => {
             let path = Path::new(value);
-            if path.is_absolute() {
-                Change::Keep
-            } else {
+            if !path.is_absolute() {
                 note(format!("not passed ({:?} is not absolute)", path.display()));
-                Change::Remove
+                return Change::Remove;
             }
+            if leads_in(path, root, false) {
+                note(in_workspace(path));
+            }
+            Change::Keep
         }
         Kind::Path | Kind::Program | Kind::Code | Kind::ShellFile => {
             single(var, value, root, start, note)
@@ -640,16 +673,21 @@ fn single(
             return refuse(why, note);
         }
     };
-    let leads_in = leads_in(&absolute, root);
-    if leads_in && var.kind != Kind::Path {
+    let leads_in_root = leads_in(&absolute, root, false);
+    if leads_in_root && var.kind != Kind::Path {
         let why = format!("{} leads into the workspace", absolute.display());
         return refuse(why, note);
     }
-    if leads_in {
-        note(format!(
-            "{} is in the workspace; the programs blut-web starts use it there, as blut-web does",
+    if var.kind != Kind::Path && leads_in(&absolute, root, true) {
+        let why = format!(
+            "{} passes through /proc or /dev/fd, whose links each program \
+             resolves for itself (`/proc/self/cwd` is the workspace for a run)",
             absolute.display()
-        ));
+        );
+        return refuse(why, note);
+    }
+    if leads_in_root {
+        note(in_workspace(&absolute));
     }
     if path.is_absolute() {
         Change::Keep
@@ -658,17 +696,33 @@ fn single(
     }
 }
 
+/// The note for a data path `path` that is passed though it lies in the
+/// workspace.
+fn in_workspace(path: &Path) -> String {
+    format!(
+        "{} is in the workspace; the programs blut-web starts use it there, as blut-web does",
+        path.display()
+    )
+}
+
+/// The directories whose links each process resolves for itself:
+/// `/proc/self/cwd` and `/dev/fd/3` lead where the process that reads them
+/// is, into the workspace for a program that runs there.
+const MAGIC: &[&str] = &["/proc", "/dev/fd"];
+
 /// Whether finding `path`, which is absolute, passes through `root`, which
 /// must be canonical, at any step: a directory on the way, a symlink, or
 /// what a symlink leads to, the last one included. Each `..` is taken after
 /// the symlinks before it, as the kernel takes it. A path that does not
 /// exist is followed as far as it does, then by name. A chain of more than
-/// 40 symlinks, or a link that cannot be read, counts as leading in.
+/// 40 symlinks, or a link that cannot be read, counts as leading in; with
+/// `magic`, so does a step into one of the [`MAGIC`] directories, whose
+/// links blut-web cannot follow as another process would.
 ///
-/// When no step lies in the workspace, no change made in the workspace
-/// changes what `path` names: every directory and link on the way lies
-/// outside it.
-fn leads_in(path: &Path, root: &Path) -> bool {
+/// When no step lies in the workspace (or, with `magic`, in a [`MAGIC`]
+/// directory), no change made in the workspace changes what `path` names:
+/// every directory and link on the way lies outside it.
+fn leads_in(path: &Path, root: &Path, magic: bool) -> bool {
     use std::path::Component;
     /// The steps of `path` onto `rest`, the next one last (`None` is `..`);
     /// a root resets `at`.
@@ -695,7 +749,7 @@ fn leads_in(path: &Path, root: &Path) -> bool {
             continue;
         };
         let next = at.join(&name);
-        if next.starts_with(root) {
+        if next.starts_with(root) || (magic && MAGIC.iter().any(|dir| next.starts_with(dir))) {
             return true;
         }
         let link = std::fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink());
@@ -752,8 +806,17 @@ fn join_paths(entries: &[OsString]) -> Option<OsString> {
     std::env::join_paths(entries).ok()
 }
 
+/// The bytes a [`Kind::SearchList`] entry must not hold, which
+/// [`std::env::split_paths`] splits at, or which [`std::env::join_paths`]
+/// cannot join or would quote.
+#[cfg(unix)]
+const SEARCH_SEPARATORS: &[u8] = b":";
+#[cfg(not(unix))]
+const SEARCH_SEPARATORS: &[u8] = b";\"";
+
 /// `entries` joined with `:`, the separator every list the loader reads
-/// takes: what it splits is then exactly the entries that were checked.
+/// takes. No entry holds a separator of its list (see [`change`]), so what
+/// the loader splits is exactly the entries that were checked.
 fn join_colons(entries: &[OsString]) -> Option<OsString> {
     let mut joined = OsString::new();
     for (i, entry) in entries.iter().enumerate() {
@@ -1554,5 +1617,149 @@ mod tests {
         // passed.
         assert_eq!(t.one("VIRTUAL_ENV", t.p("ws/venv")), Some(None));
         assert_eq!(t.one("PYTHONSTARTUP", t.p("abs/link")), Some(None));
+    }
+
+    #[test]
+    fn a_list_entry_whose_canonical_path_its_reader_would_split_is_dropped() {
+        use std::os::unix::fs::symlink;
+        // Links outside the workspace, each to a directory outside whose
+        // name holds a space, a `:`, a `;` or a `$`, with a library in it.
+        let t = tree();
+        for (name, link) in [
+            ("Vendor Build", "space"),
+            ("a:lib", "colon"),
+            ("a;lib", "semi"),
+            ("a$LIB", "dollar"),
+        ] {
+            let dir = t.root.join("abs").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("libpre.so"), b"").unwrap();
+            symlink(&dir, t.root.join(link)).unwrap();
+        }
+        let real = |name: &str| t.p(&format!("abs/{name}"));
+        let lib = |link: &str| t.p(&format!("{link}/libpre.so"));
+        let bin = t.p("abs/bin");
+        // A search list is split at `:`: only that entry is dropped, and
+        // the rest of the list is kept.
+        assert_eq!(t.one("PATH", format!("{bin}:{}", t.p("colon"))), set(&bin));
+        assert_eq!(t.one("PATH", format!("{}:{bin}", t.p("colon"))), set(&bin));
+        assert_eq!(t.one("PATH", t.p("colon")), Some(None));
+        assert_eq!(
+            t.one("PYTHONPATH", format!("{}:{bin}", t.p("colon"))),
+            set(&bin)
+        );
+        assert_eq!(t.one("PATH", t.p("space")), set(real("Vendor Build")));
+        assert_eq!(t.one("PATH", t.p("semi")), set(real("a;lib")));
+        // `LD_LIBRARY_PATH` is split at `:` and `;`, and expands `$`.
+        let abs = t.p("abs/lib");
+        for link in ["colon", "semi", "dollar"] {
+            assert_eq!(
+                t.one("LD_LIBRARY_PATH", format!("{}:{abs}", t.p(link))),
+                set(&abs),
+                "{link}"
+            );
+        }
+        assert_eq!(
+            t.one("LD_LIBRARY_PATH", t.p("space")),
+            set(real("Vendor Build"))
+        );
+        // `LD_PRELOAD` is split at `:` and spaces, `LD_AUDIT` at `:`, and
+        // the loader expands a `$` in either.
+        for link in ["space", "colon", "dollar"] {
+            assert_eq!(
+                t.one("LD_PRELOAD", format!("libm.so.6 {}", lib(link))),
+                set("libm.so.6"),
+                "{link}"
+            );
+        }
+        assert_eq!(
+            t.one("LD_PRELOAD", lib("semi")),
+            set(real("a;lib/libpre.so"))
+        );
+        for link in ["colon", "dollar"] {
+            assert_eq!(t.one("LD_AUDIT", lib(link)), Some(None), "{link}");
+        }
+        assert_eq!(
+            t.one("LD_AUDIT", lib("space")),
+            set(real("Vendor Build/libpre.so"))
+        );
+        // The notes say which entry was dropped, and why.
+        let launcher = t.launcher(&[
+            ("LD_PRELOAD", lib("space").as_str()),
+            ("LD_LIBRARY_PATH", t.p("dollar").as_str()),
+        ]);
+        let notes = launcher.notes().join("\n");
+        assert!(
+            notes.contains("dropped (the path it leads to holds a separator of the list)"),
+            "{notes}"
+        );
+        assert!(
+            notes.contains("dropped (the path it leads to holds a $, which the loader expands)"),
+            "{notes}"
+        );
+    }
+
+    #[test]
+    fn a_code_variable_through_proc_or_dev_fd_is_refused_or_not_passed() {
+        use std::os::unix::fs::symlink;
+        // `/proc/self/cwd` and `/dev/fd/N` lead where the process that reads
+        // them is: into the workspace for a run, though not for blut-web.
+        let t = tree();
+        std::fs::write(t.ws.join("env.sh"), "echo SOURCED-WORKSPACE\n").unwrap();
+        symlink("/proc/self/cwd/env.sh", t.root.join("abs/magic.sh")).unwrap();
+        assert_eq!(t.one("BASH_ENV", "/proc/self/cwd/env.sh"), Some(None));
+        assert_eq!(t.one("BASH_ENV", t.p("abs/magic.sh")), Some(None));
+        assert_eq!(
+            t.one("VIRTUAL_ENV", "/proc/thread-self/cwd/venv"),
+            Some(None)
+        );
+        assert_eq!(t.one("PYTHONSTARTUP", "/dev/fd/3"), Some(None));
+        for (name, value) in [
+            ("BLUT_TRAIN_PYTHON", "/proc/self/cwd/venv/bin/python"),
+            ("BLUT_SYSTEMCTL", "/dev/fd/3"),
+            ("BLUT_TRAINER_PY", "/proc/self/root/srv/trainer.py"),
+        ] {
+            let why = t.launcher_in(Some(&t.start), &[(name, value)]).unwrap_err();
+            assert!(
+                why.starts_with(&format!("{name}: {value} passes through /proc or /dev/fd")),
+                "{why}"
+            );
+        }
+        // A data path there is passed: BLUT reads pressure from `/proc`.
+        assert_eq!(t.one("BLUT_PROC_PRESSURE", "/proc/pressure/cpu"), None);
+        let launcher = t.launcher(&[("BLUT_PROC_PRESSURE", "/proc/pressure/cpu")]);
+        assert!(launcher.notes().is_empty(), "{:?}", launcher.notes());
+        // A real bash, run in the workspace, sources nothing.
+        let bash = ["/bin/bash", "/usr/bin/bash"]
+            .map(Path::new)
+            .into_iter()
+            .find(|p| p.is_file());
+        if let Some(bash) = bash {
+            let launcher = t.launcher(&[("BASH_ENV", "/proc/self/cwd/env.sh")]);
+            let out = launcher
+                .command_in(bash, &t.ws)
+                .unwrap()
+                .args(["-c", "echo BODY"])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "BODY\n");
+        }
+    }
+
+    #[test]
+    fn an_xdg_base_directory_in_the_workspace_is_passed_and_noted() {
+        let t = tree();
+        assert_eq!(t.one("XDG_CONFIG_HOME", t.p("ws/.config")), None);
+        assert_eq!(t.one("XDG_DATA_HOME", t.p("abs/data")), None);
+        let launcher = t.launcher(&[
+            ("XDG_CONFIG_HOME", t.p("ws/.config").as_str()),
+            ("XDG_DATA_HOME", t.p("abs/data").as_str()),
+        ]);
+        let notes = launcher.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].starts_with("XDG_CONFIG_HOME: ") && notes[0].contains("is in the workspace"),
+            "{notes:?}"
+        );
     }
 }

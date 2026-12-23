@@ -183,7 +183,8 @@ their own rules unchanged.
    that directory is inside the workspace; a run is given the workspace.
    It hands the program blut-web's environment, changed so that no
    program, library, module or script is found in the workspace by way of
-   it, and a relative path in it means what it means to blut-web
+   a variable named below, and a relative path in it means what it means
+   to blut-web
    (`blut_web::program::Kind`; "BLUT's own" is a variable whose name starts
    with `BLUT_` or `LAMU_`):
    - **Search lists** (`PATH`, `PYTHONPATH`, `PYTHONHOME`, glibc's
@@ -196,14 +197,19 @@ their own rules unchanged.
      that a checkout later turns into a directory in the workspace changes
      nothing. An empty entry (the working directory), a relative one, a
      missing one and one whose canonical path is in the workspace are
-     dropped, and so is a repeat. An `LD_LIBRARY_PATH` entry with a `$` in
-     it (`$ORIGIN`, `$LIB`, `$PLATFORM`, which the loader expands) is
+     dropped, and so is a repeat. So is one whose canonical path holds a
+     separator of its list (a link to `/opt/a:lib`), which the program
+     would split into other entries; the rest of the list is kept. An
+     `LD_LIBRARY_PATH` entry with a `$` in it or in its canonical path
+     (`$ORIGIN`, `$LIB`, `$PLATFORM`, which the loader expands) is
      dropped too. A list with nothing left is not set.
    - **Loader lists** (`LD_PRELOAD`, split at `:` and spaces, and
      `LD_AUDIT`, split at `:`) keep bare library names, which the loader
      finds through the library path cut as above, and absolute paths to a
      file outside the workspace with no `$` in them, as their canonical
-     paths.
+     paths when those hold no `$` and no separator of the list: a link to
+     `/opt/Vendor Build/lib/libpre.so` in `LD_PRELOAD` is dropped, since
+     the loader would split it at the space.
    - **One program, script or directory of code**: BLUT's programs
      (`BLUT_SYSTEMCTL` and the others listed in `program.rs`, and names
      ending in `_BIN`, `_PYTHON` or `_PROGRAM`) and trainer scripts (`_PY`),
@@ -215,8 +221,10 @@ their own rules unchanged.
      directory blut-web was started in, and must not lead into the
      workspace at any step: a directory on the way, a symlink, or what a
      symlink leads to, the last one included, and `..` taken as the kernel
-     takes it. A `BASH_ENV` with a `$` or a backtick, which bash expands
-     first, cannot be checked. When BLUT's own fails this, blut-web refuses
+     takes it. Nor may it pass through `/proc` or `/dev/fd`, whose links
+     (`/proc/self/cwd`, `/dev/fd/3`) each program resolves for itself, into
+     the workspace for a run. A `BASH_ENV` with a `$` or a backtick,
+     which bash expands first, cannot be checked. When BLUT's own fails this, blut-web refuses
      to start, before it binds, as it refuses a `--cli` in the workspace:
      `BLUT_TRAIN_PYTHON=/srv/ws/venv/bin/python`, say, or
      `BLUT_SYSTEMCTL=bin/systemctl` with blut-web started in the
@@ -240,7 +248,8 @@ their own rules unchanged.
      own relative value is refused and any other is not passed. An empty
      value is not passed, and a URL is passed as it is.
    - **XDG base directories** with a value that is not absolute are not
-     passed: the specification, and BLUT, ignore such a value.
+     passed: the specification, and BLUT, ignore such a value. An absolute
+     one is passed, and logged when it is in the workspace.
    - **Command lines** (BLUT's variables ending in `_CMD`:
      `BLUT_MODEL_GATE_CMD`, `BLUT_REBUILD_CMD`) are passed only to a
      program that runs in the directory blut-web was started in. A run

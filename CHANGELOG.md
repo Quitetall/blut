@@ -596,8 +596,8 @@ release has had.
   comparison (`is_canonical` and the editor's), is reverted; the latter
   counts allocations.
 - **No program blut-web starts with the GUI on finds a program, library,
-  module or script in the workspace through its environment (blut-web
-  GUI).** Gaps were left in the cut search lists. The dynamic loader
+  module or script in the workspace through a variable blut-web names in
+  its environment (blut-web GUI).** Gaps were left in the cut search lists. The dynamic loader
   splits `LD_LIBRARY_PATH` at `;` as well as `:`, and blut-web split it at
   `:` only, so `/abs;lib` passed as one absolute entry and the loader then
   searched the relative `lib` in the workspace (and `/abs;` the workspace
@@ -619,13 +619,18 @@ release has had.
   and leads to a directory that exists outside the workspace, and is passed
   as that canonical path, so a link on the way that later becomes a
   directory in the workspace changes nothing. `LD_PRELOAD` and `LD_AUDIT`
-  keep bare names and absolute files outside the workspace, canonical. A
+  keep bare names and absolute files outside the workspace, canonical. An
+  entry whose canonical path holds a separator of its list, or a `$` the
+  loader expands, is dropped and the rest of the list kept: a link to
+  `/opt/Vendor Build/lib/libpre.so` in `LD_PRELOAD` would be split at the
+  space, and one to `/opt/a:lib` would leave `PATH` unset. A
   variable that names one program, script or directory of code (BLUT's
   programs and trainer scripts, `BASH_ENV`, `VIRTUAL_ENV`, Python's,
   Cargo's, rustup's and Git's code paths, glibc's `GETCONF_DIR` and
   `LD_ORIGIN_PATH`) is made absolute against the directory blut-web was
   started in and must not lead into the workspace at any step, a symlink
-  or `..` included: blut-web refuses to start when one of BLUT's own does
+  or `..` included, nor through `/proc` or `/dev/fd`, whose links
+  (`/proc/self/cwd`) each program resolves for itself: blut-web refuses to start when one of BLUT's own does
   (`BLUT_TRAIN_PYTHON=/srv/ws/venv/bin/python`), as it refuses a `--cli`
   there, and does not pass any other. A variable that names data or
   configuration (the home and temporary directories, BLUT's stores and
@@ -633,8 +638,9 @@ release has had.
   itself reads it, even when blut-web was started in the workspace, so a
   run uses the store, queue and tenant quotas blut-web uses. Such a value
   in the workspace is passed and logged, since blut-web reads the same
-  file: keep stores and policies out of the workspace. A relative XDG base
-  directory and `NLSPATH` are not passed, and a command line
+  file: keep stores and policies out of the workspace. So is an XDG base
+  directory there. A relative XDG base directory and `NLSPATH` are not
+  passed, and a command line
   (`BLUT_MODEL_GATE_CMD`, `BLUT_REBUILD_CMD`) reaches only a program that
   runs in the directory blut-web was started in. The exec bridge and the
   editor's tools run there, or in the state dir when blut-web was started
