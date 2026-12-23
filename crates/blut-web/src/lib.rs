@@ -1426,11 +1426,12 @@ pub fn build_app(state: AppState, gui: Option<gui::GuiState>) -> Router {
 
 /// Serve `app` on `listener`, recording each connection's peer address for
 /// the GUI guard, which accepts a loopback host name only from a loopback
-/// peer (docs/GUI.md §2).
+/// peer (docs/GUI.md §2). An answer without a stamp is refused here too,
+/// whatever was added to `app` after it was built.
 pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
     axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        routes::served(app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .await
 }

@@ -6,8 +6,8 @@
 //! decides its stamp (docs/EXPORT_BOUNDARY.md §7.1, §8):
 //!
 //! - `NoTenantData`: the route's answer is stamped [`NoTenantStamp`]
-//!   (`stamp::no_tenant`);
-//! - `Workspace`: the answer passes `stamp::workspace` (local on a loopback
+//!   (`stamp::mint_no_tenant`);
+//! - `Workspace`: the answer passes `stamp::mint_workspace` (local on a loopback
 //!   bind, judged with `--allow-remote-gui`);
 //! - `Export`: nothing is stamped for it; its handler answers through
 //!   `CloudResponse`, or the whole-app middleware refuses it.
@@ -137,9 +137,9 @@ fn stamped<S: Clone + Send + Sync + 'static>(
 ) -> Option<MethodRouter<S>> {
     match class {
         Class::Export(_) => Some(route),
-        Class::NoTenantData(_) => Some(route.layer(from_fn(stamp::no_tenant))),
+        Class::NoTenantData(_) => Some(route.layer(from_fn(stamp::mint_no_tenant))),
         Class::Workspace(_) => {
-            gui.map(|gui| route.layer(from_fn_with_state(gui.clone(), stamp::workspace)))
+            gui.map(|gui| route.layer(from_fn_with_state(gui.clone(), stamp::mint_workspace)))
         }
         Class::Local(_) | Class::Custody(_) => None,
     }
@@ -188,7 +188,7 @@ pub(crate) fn table(state: AppState, bridge: Bridge, gui: Option<Arc<GuiState>>)
                 if gui.is_some() {
                     continue;
                 }
-                let method = any(gui::off).layer(from_fn(stamp::no_tenant));
+                let method = any(gui::off).layer(from_fn(stamp::mint_no_tenant));
                 off_routes = off_routes.route(route.path, method);
             }
         }
@@ -208,14 +208,20 @@ pub(crate) fn finish(routes: Router) -> Router {
         .layer(from_fn(stamp::require))
 }
 
+/// `app` as it is served: the whole-app middleware once more over all of
+/// it, so a route a caller merged after [`app`] finished it is refused too.
+pub(crate) fn served(app: Router) -> Router {
+    app.layer(from_fn(stamp::require))
+}
+
 /// The GUI's guard, whose own refusals hold no tenant data and are stamped
-/// so ([`stamp::guarded`]).
+/// so ([`stamp::mint_guarded`]).
 async fn guard(
     axum::extract::State(gui): axum::extract::State<Arc<GuiState>>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    stamp::guarded(request, |request| {
+    stamp::mint_guarded(request, |request| {
         gui::security::guard(axum::extract::State(gui), request, next)
     })
     .await
@@ -226,6 +232,213 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    use proc_macro2::{Delimiter, TokenStream, TokenTree};
+    use syn::visit::Visit;
+
+    /// The router methods only this file calls: each adds a route or a
+    /// service, or wraps what is there.
+    const BUILDERS: &[&str] = &[
+        "route",
+        "route_service",
+        "nest",
+        "nest_service",
+        "merge",
+        "fallback",
+        "fallback_service",
+        "layer",
+        "route_layer",
+    ];
+    /// The router types, whose functions (`Router::new`, `Router::route`)
+    /// only this file calls.
+    const ROUTERS: &[&str] = &["Router", "MethodRouter"];
+    /// The middleware that mint a stamp for whatever a route answers: only
+    /// this file names them.
+    const MINTERS: &[&str] = &["mint_no_tenant", "mint_guarded", "mint_workspace"];
+
+    /// What `source` does that only this file may, read as code (`syn`):
+    /// a call of a router method, a router type's function in an
+    /// expression, a `mint_*` middleware named, inside a macro's tokens
+    /// too. Only an item marked `#[cfg(test)]` is skipped.
+    fn router_code(source: &str) -> Vec<String> {
+        let file = syn::parse_file(source).unwrap_or_else(|e| panic!("does not parse: {e}"));
+        let mut scan = Scan::default();
+        scan.visit_file(&file);
+        scan.found
+    }
+
+    #[derive(Default)]
+    struct Scan {
+        found: Vec<String>,
+    }
+
+    /// Whether `attrs` mark an item `#[cfg(test)]`.
+    fn test_only(attrs: &[syn::Attribute]) -> bool {
+        attrs.iter().any(|attr| {
+            attr.path().is_ident("cfg")
+                && attr
+                    .parse_args::<syn::Ident>()
+                    .is_ok_and(|cfg| cfg == "test")
+        })
+    }
+
+    fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+        match item {
+            syn::Item::Const(i) => &i.attrs,
+            syn::Item::Enum(i) => &i.attrs,
+            syn::Item::ExternCrate(i) => &i.attrs,
+            syn::Item::Fn(i) => &i.attrs,
+            syn::Item::ForeignMod(i) => &i.attrs,
+            syn::Item::Impl(i) => &i.attrs,
+            syn::Item::Macro(i) => &i.attrs,
+            syn::Item::Mod(i) => &i.attrs,
+            syn::Item::Static(i) => &i.attrs,
+            syn::Item::Struct(i) => &i.attrs,
+            syn::Item::Trait(i) => &i.attrs,
+            syn::Item::TraitAlias(i) => &i.attrs,
+            syn::Item::Type(i) => &i.attrs,
+            syn::Item::Union(i) => &i.attrs,
+            syn::Item::Use(i) => &i.attrs,
+            _ => &[],
+        }
+    }
+
+    impl Scan {
+        fn named(&mut self, name: &str) {
+            if MINTERS.contains(&name) {
+                self.found.push(format!("names {name}"));
+            }
+        }
+
+        /// A macro's tokens: `.builder(`, `Router::` and a `mint_*` name.
+        fn tokens(&mut self, tokens: TokenStream) {
+            let trees: Vec<TokenTree> = tokens.into_iter().collect();
+            for (i, tree) in trees.iter().enumerate() {
+                match tree {
+                    TokenTree::Group(group) => self.tokens(group.stream()),
+                    TokenTree::Ident(ident) => {
+                        let name = ident.to_string();
+                        self.named(&name);
+                        let after_dot = i > 0
+                            && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == '.');
+                        let called = matches!(
+                            trees.get(i + 1),
+                            Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis
+                        );
+                        if after_dot && called && BUILDERS.contains(&name.as_str()) {
+                            self.found.push(format!(".{name}( in a macro"));
+                        }
+                        let pathed = matches!(
+                            trees.get(i + 1),
+                            Some(TokenTree::Punct(p)) if p.as_char() == ':'
+                        );
+                        if pathed && ROUTERS.contains(&name.as_str()) {
+                            self.found.push(format!("{name}:: in a macro"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    impl<'ast> Visit<'ast> for Scan {
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            if !test_only(item_attrs(item)) {
+                syn::visit::visit_item(self, item);
+            }
+        }
+
+        fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+            if !test_only(&item.attrs) {
+                syn::visit::visit_impl_item_fn(self, item);
+            }
+        }
+
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            let name = call.method.to_string();
+            if BUILDERS.contains(&name.as_str()) {
+                self.found.push(format!(".{name}("));
+            }
+            syn::visit::visit_expr_method_call(self, call);
+        }
+
+        fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+            let router_type = expr.qself.as_ref().is_some_and(|q| {
+                matches!(&*q.ty, syn::Type::Path(t)
+                    if t.path.segments.iter().any(|s| ROUTERS.contains(&s.ident.to_string().as_str())))
+            });
+            let segments = expr.path.segments.len();
+            let router_fn = expr
+                .path
+                .segments
+                .iter()
+                .take(segments.saturating_sub(1))
+                .any(|s| ROUTERS.contains(&s.ident.to_string().as_str()));
+            if router_type || router_fn {
+                self.found.push("a router type's function".into());
+            }
+            syn::visit::visit_expr_path(self, expr);
+        }
+
+        fn visit_path_segment(&mut self, segment: &'ast syn::PathSegment) {
+            self.named(&segment.ident.to_string());
+            syn::visit::visit_path_segment(self, segment);
+        }
+
+        fn visit_use_name(&mut self, name: &'ast syn::UseName) {
+            self.named(&name.ident.to_string());
+        }
+
+        fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+            self.named(&rename.ident.to_string());
+        }
+
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            self.tokens(mac.tokens.clone());
+            syn::visit::visit_macro(self, mac);
+        }
+    }
+
+    /// G13: the scan reads the code, not its text: a route, a merge, a
+    /// service or a layer outside the table is found after any
+    /// `#[cfg(test)]` item and inside a macro, and so is a stamp middleware
+    /// named anywhere but here; only an item marked `#[cfg(test)]` is
+    /// skipped.
+    #[test]
+    fn the_scan_finds_router_code_wherever_it_is() {
+        let planted = [
+            // After a test item (pages.rs has one near its top).
+            "#[cfg(test)]\nmod early {}\n\
+             pub(crate) fn leak() -> axum::Router {\n\
+                 axum::Router::new().route(\"/api/leak\", get(|| async { Json(rows()) }))\n\
+             }\n",
+            // Merged after the table is finished.
+            "pub fn build_router(state: AppState) -> Router {\n\
+                 routes::app(state, Bridge::default(), None).merge(pages::leak())\n\
+             }\n",
+            "fn f(r: Router) -> Router { r.route_service(\"/x\", svc()) }\n",
+            "fn f(r: Router) -> Router { r.nest_service(\"/x\", svc()) }\n",
+            "fn f(r: Router) -> Router { r.fallback_service(svc()) }\n",
+            "fn f(m: MethodRouter) -> MethodRouter { m.route_layer(l()) }\n",
+            // A stamp minted for content outside the table.
+            "fn f() -> MethodRouter { get(rows).layer(from_fn(stamp::mint_no_tenant)) }\n",
+            "use crate::stamp::mint_guarded as g;\n",
+            "fn f() { let _ = crate::stamp::mint_workspace; }\n",
+            // Inside a macro's tokens.
+            "fn f(r: Router) { tokio::spawn(async move { m!(r.merge(other())) }); }\n",
+            // Called by its path.
+            "fn f(r: Router) -> Router { Router::route(r, \"/x\", get(h)) }\n",
+        ];
+        for source in planted {
+            assert!(!router_code(source).is_empty(), "missed in:\n{source}");
+        }
+        // An item marked `#[cfg(test)]` is skipped, and so is a doc link.
+        let clean = "#[cfg(test)]\nmod tests { fn t(r: Router) { r.route(\"/x\", get(h)); } }\n\
+                     /// Judged by [`crate::stamp::mint_workspace`].\n\
+                     fn f(gui: &GuiState) -> bool { gui.workspace.is_remote() }\n";
+        assert_eq!(router_code(clean), Vec::<String>::new());
+    }
 
     /// Every route is in the table, and the table is `WEB_ROUTES`: the same
     /// paths, each with a class this server serves. An answer of a route
@@ -247,9 +460,10 @@ mod tests {
                 assert!(matches!(class, Class::NoTenantData(_)), "{}", route.path);
             }
         }
-        // The source builds the router only here: no other `.route(` in
-        // the crate's own sources.
+        // The source builds the router only here: no other file of the
+        // crate's own sources builds or layers a router, or mints a stamp.
         let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let this_file = std::path::Path::new(src).join("routes.rs");
         let mut stray = Vec::new();
         let mut pending = vec![std::path::PathBuf::from(src)];
         while let Some(dir) = pending.pop() {
@@ -257,13 +471,10 @@ mod tests {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     pending.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs")
-                    && !path.ends_with("routes.rs")
-                {
+                } else if path.extension().is_some_and(|e| e == "rs") && path != this_file {
                     let text = std::fs::read_to_string(&path).unwrap();
-                    let code = text.split("#[cfg(test)]").next().unwrap_or_default();
-                    if code.contains(".route(") || code.contains(".nest(") {
-                        stray.push(path.display().to_string());
+                    for found in router_code(&text) {
+                        stray.push(format!("{}: {found}", path.display()));
                     }
                 }
             }

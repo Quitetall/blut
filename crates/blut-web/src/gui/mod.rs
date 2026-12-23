@@ -92,7 +92,7 @@ pub struct GuiState {
     pub launcher: crate::program::Launcher,
     /// Whether the server is bound to an address other machines reach
     /// (`--allow-remote-gui`): then every answer of a workspace route is
-    /// judged before it leaves ([`crate::stamp::workspace`], O9).
+    /// judged before it leaves (`crate::stamp::mint_workspace`, O9).
     pub remote: bool,
 }
 
