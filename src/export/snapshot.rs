@@ -26,6 +26,8 @@ pub(super) struct RegistryRecord {
     /// holds. A file version is its own bytes, which a pin checks against
     /// the live file.
     pub(super) dir: bool,
+    /// `source_path` as registered, `.` and `..` folded away.
+    pub(super) given: PathBuf,
 }
 
 /// One `dataset://` binding of some bytes.
@@ -51,6 +53,9 @@ pub(super) struct RegistrySnapshot {
     pub(super) records: Vec<RegistryRecord>,
     by_sha: HashMap<String, Vec<usize>>,
     pins: HashMap<String, Vec<Pin>>,
+    /// Each `dataset://<name>@<version>` binding by `(tenant, name,
+    /// version)`: the bytes it pins and the id of their record.
+    bindings: HashMap<(String, String, String), (String, String)>,
     /// Each record by its id.
     by_id: HashMap<String, usize>,
     /// Each record by every string that names it: its name, the name before
@@ -145,8 +150,8 @@ impl RegistrySnapshot {
                 for name in names {
                     snap.by_string.entry(name).or_default().push(index);
                 }
-                let lexical = super::judge::lexical(&record.source_path);
-                for at in [lexical, path.clone()] {
+                let given = super::judge::lexical(&record.source_path);
+                for at in [given.clone(), path.clone()] {
                     let slot = snap.by_path.entry(at).or_default();
                     if !slot.contains(&index) {
                         slot.push(index);
@@ -159,13 +164,17 @@ impl RegistrySnapshot {
                     bytes_restricted: false,
                     path,
                     dir,
+                    given,
                 });
             }
             snap.judge_bytes();
         }
         if table_exists(&conn, "dataset_refs")? {
             let mut stmt = conn
-                .prepare("SELECT tenant, manifest_sha256, clinical FROM dataset_refs")
+                .prepare(
+                    "SELECT tenant, manifest_sha256, clinical, name, version, dataset_id
+                     FROM dataset_refs",
+                )
                 .map_err(|e| TrainError::other(format!("bindings prepare: {e}")))?;
             let rows = stmt
                 .query_map([], |row| {
@@ -173,14 +182,20 @@ impl RegistrySnapshot {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, i64>(2)? != 0,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
                     ))
                 })
                 .map_err(|e| TrainError::other(format!("bindings query: {e}")))?;
             for row in rows {
-                let (tenant, sha, clinical) =
+                let (tenant, sha, clinical, name, version, dataset_id) =
                     row.map_err(|e| TrainError::other(format!("bindings row: {e}")))?;
+                let sha = sha.to_ascii_lowercase();
+                snap.bindings
+                    .insert((tenant.clone(), name, version), (sha.clone(), dataset_id));
                 snap.pins
-                    .entry(sha.to_ascii_lowercase())
+                    .entry(sha)
                     .or_default()
                     .push(Pin { tenant, clinical });
             }
@@ -314,12 +329,16 @@ impl RegistrySnapshot {
             );
         }
         let (mut restricted_paths, mut holding_paths) = (BTreeSet::new(), BTreeSet::new());
+        // Each by its path canonical and as registered: a read that names
+        // the registered path is judged by it when the two differ.
         for (index, record) in records.iter().enumerate() {
             if whole[index] {
                 restricted_paths.insert(record.path.clone());
+                restricted_paths.insert(record.given.clone());
             }
             if holding[index] {
                 holding_paths.insert(record.path.clone());
+                holding_paths.insert(record.given.clone());
             }
         }
         self.restricted_paths = restricted_paths;
@@ -361,6 +380,54 @@ impl RegistrySnapshot {
             || (dir && self.holding_paths.contains(path))
     }
 
+    /// What `dataset://<name>@<version>` names in `tenant`: the bytes it
+    /// pins and their record, when the binding exists.
+    pub(super) fn binding(
+        &self,
+        tenant: &str,
+        name: &str,
+        version: &str,
+    ) -> Option<(&str, Option<&RegistryRecord>)> {
+        let (sha, id) =
+            self.bindings
+                .get(&(tenant.to_string(), name.to_string(), version.to_string()))?;
+        Some((sha, self.by_id.get(id).map(|&i| &self.records[i])))
+    }
+
+    /// Whether a path read, given in each of its `forms` (as written, and
+    /// with the symlinks of its longest existing ancestor resolved), reads
+    /// restricted data by the path rule ([`restricted_near`](Self::restricted_near)).
+    /// A read may run on past its path into the rest of its argument
+    /// (`/srv/EEG Exports/rec.edf --epochs 3`), so each prefix of its text
+    /// that ends before a delimiter is a path it may name too
+    /// ([`text_prefixes`]).
+    pub(super) fn read_restricted_near(&self, forms: &[PathBuf]) -> bool {
+        forms.iter().any(|form| {
+            self.restricted_near(form) || text_prefixes(form).any(|at| self.restricted_near(at))
+        })
+    }
+
+    /// Whether a relative path `rel` reads restricted data wherever the
+    /// folder it is relative to is: a record whose path, as registered or
+    /// canonical, holds it as two or more whole components
+    /// ([`relative_names`]), and whose bytes are, or hold, restricted data
+    /// when `rel` names it or a folder it lies in, or are restricted data
+    /// whole when `rel` lies inside it (the path rule of
+    /// [`restricted_near`](Self::restricted_near)). `ward/rec.edf` names
+    /// `/srv/ward/rec.edf` and a file in the folder `/srv/site/ward`, and
+    /// the folder `site/ward` names `/srv/site/ward/rec.edf`.
+    pub(super) fn relative_restricted(&self, rel: &str) -> bool {
+        self.records.iter().any(|r| {
+            [&r.path, &r.given].into_iter().any(|at| {
+                match relative_names(rel.as_bytes(), at.as_os_str().as_encoded_bytes()) {
+                    Some(Named::AtOrAround) => r.bytes_restricted,
+                    Some(Named::Inside) => self.restricted_paths.contains(at.as_path()),
+                    None => false,
+                }
+            })
+        })
+    }
+
     /// The records whose path lies inside `dir`.
     pub(super) fn records_inside<'s>(
         &'s self,
@@ -390,10 +457,86 @@ impl RegistrySnapshot {
     }
 }
 
+/// The prefixes of the path text `path` that end where a path may end,
+/// before a delimiter ([`crate::lineage_db::bridge::ends_path_byte`]): the
+/// paths a read whose text runs on past its path into the rest of its
+/// argument may name. The root alone names nothing; a path that is not text
+/// has none.
+fn text_prefixes(path: &Path) -> impl Iterator<Item = &Path> {
+    let text = path.to_str().unwrap_or_default();
+    text.bytes()
+        .enumerate()
+        .skip(2)
+        .filter(|&(_, b)| crate::lineage_db::bridge::ends_path_byte(b))
+        .map(move |(at, _)| Path::new(&text[..at]))
+}
+
+/// How a relative path names a registered path ([`relative_names`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Named {
+    /// The registered path, or a folder it lies in.
+    AtOrAround,
+    /// A path inside the registered path.
+    Inside,
+}
+
+/// How the relative path text `rel` (it may run on past its path into the
+/// rest of its argument) names the registered path `record` wherever the
+/// folder it is relative to is: from the start of one of `record`'s
+/// components, `record` goes on as `rel` does, over two or more whole
+/// components, until one of them ends. Either `rel` holds the rest of
+/// `record` (`record` is what `rel` names, [`Named::AtOrAround`], when `rel`
+/// ends there, or goes on with a delimiter or only `/`; or a folder it lies
+/// in, [`Named::Inside`], when `rel` goes on with `/` and more), or `rel`
+/// ends, or reaches a delimiter, where `record` goes on with `/` (`rel` names
+/// a folder `record` lies in, [`Named::AtOrAround`]). One component alone
+/// (`rec.edf`, `ward`) would name every file or folder of that name
+/// anywhere. Named both ways, it is [`Named::AtOrAround`].
+pub(super) fn relative_names(rel: &[u8], record: &[u8]) -> Option<Named> {
+    let ends = |text: &[u8], at: usize| {
+        text.get(at)
+            .is_none_or(|&b| crate::lineage_db::bridge::ends_path_byte(b))
+    };
+    let components = |text: &[u8]| text.split(|&b| b == b'/').filter(|c| !c.is_empty()).count();
+    let mut named = None;
+    for tail in record
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b'/')
+        .map(|(i, _)| &record[i + 1..])
+    {
+        let shared = rel.iter().zip(tail).take_while(|(a, b)| a == b).count();
+        let how = if shared == tail.len() {
+            let past = shared + rel[shared..].iter().take_while(|&&b| b == b'/').count();
+            (components(tail) >= 2 && (ends(rel, shared) || rel[shared] == b'/')).then_some(
+                if ends(rel, past) {
+                    Named::AtOrAround
+                } else {
+                    Named::Inside
+                },
+            )
+        } else {
+            (shared > 0
+                && ends(rel, shared)
+                && (tail[shared] == b'/' || tail[shared - 1] == b'/')
+                && components(&rel[..shared]) >= 2)
+                .then_some(Named::AtOrAround)
+        };
+        match how {
+            Some(Named::AtOrAround) => return how,
+            Some(Named::Inside) => named = how,
+            None => {}
+        }
+    }
+    named
+}
+
 /// The model registry's tenant of each model hash.
 #[derive(Default)]
 pub(super) struct ModelSnapshot {
     tenants: HashMap<String, Vec<String>>,
+    /// Each `model://<name>@<alias>` pointer by `(tenant, name, alias)`.
+    pointers: HashMap<(String, String, String), String>,
 }
 
 impl ModelSnapshot {
@@ -420,7 +563,32 @@ impl ModelSnapshot {
                 .or_default()
                 .push(tenant);
         }
+        if table_exists(&conn, "model_pointers")? {
+            let mut stmt = conn
+                .prepare("SELECT tenant, name, alias, model_hash FROM model_pointers")
+                .map_err(|e| TrainError::other(format!("pointers prepare: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        (row.get::<_, String>(0)?, row.get(1)?, row.get(2)?),
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| TrainError::other(format!("pointers query: {e}")))?;
+            for row in rows {
+                let (key, hash) =
+                    row.map_err(|e| TrainError::other(format!("pointers row: {e}")))?;
+                snap.pointers.insert(key, super::judge::normal_hash(&hash));
+            }
+        }
         Ok(snap)
+    }
+
+    /// The checkpoint `model://<name>@<alias>` names in `tenant`.
+    pub(super) fn pointer(&self, tenant: &str, name: &str, alias: &str) -> Option<&str> {
+        self.pointers
+            .get(&(tenant.to_string(), name.to_string(), alias.to_string()))
+            .map(String::as_str)
     }
 
     /// The tenants `hash` is registered under (any case, with or without

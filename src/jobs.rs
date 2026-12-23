@@ -148,6 +148,13 @@ pub fn write_tenant(job_id: &str, tenant: &Tenant) -> Result<()> {
     )
 }
 
+/// The file a job directory records every argument its launch gave its
+/// stages in, as the launch custody judged them
+/// ([`crate::export::LaunchCustody`]): each compiled node's and map
+/// template's, an HPO trial's and search space, a cluster launch's file. The
+/// export boundary reads it as the run's arguments (J2, J4).
+pub(crate) const LAUNCH_ARGS_FILE: &str = "launch-args.json";
+
 /// Persist the job's launch custody (`blut_types::trust::CUSTODY_MARKER`):
 /// what the export boundary judged its launch to read
 /// ([`crate::export::launch_custody`]). The sidecars that relay a job off
@@ -173,17 +180,24 @@ fn write_marker(dir: &std::path::Path, name: &str, text: &str) -> Result<()> {
 
 /// Write the markers every launch records before its run starts: the owning
 /// tenant and the launch custody (what [`crate::export::launch_custody`]
-/// judged the launch to read). The sidecars that relay a job off the box
-/// (notify, track, metrics) read both by one rule
-/// ([`blut_types::trust::JobCustody::of_markers`]), and a job without both
-/// stays on the box. Every path that mints a job writes them through this
-/// one function.
-pub fn write_launch_markers(
+/// judged the launch to read), with every argument the custody judged
+/// ([`LAUNCH_ARGS_FILE`], which an export reads as the run's arguments). The
+/// sidecars that relay a job off the box (notify, track, metrics) read both
+/// markers by one rule ([`blut_types::trust::JobCustody::of_markers`]), and a
+/// job without both stays on the box. Every path that mints a job writes
+/// them through this one function (docs/EXPORT_BOUNDARY.md, launch custody).
+/// The arguments are written first: a job whose write failed has no tenant,
+/// which withholds it.
+pub(crate) fn write_launch_markers(
     job_id: &str,
     tenant: &Tenant,
-    custody: blut_types::trust::DataClass,
+    custody: &crate::export::LaunchCustody,
 ) -> Result<()> {
-    write_markers_in(&paths::job_dir(job_id)?, tenant, custody)
+    let dir = paths::job_dir(job_id)?;
+    let body = serde_json::to_string(&custody.record())
+        .map_err(|e| TrainError::other(format!("serialize {LAUNCH_ARGS_FILE}: {e}")))?;
+    write_marker(&dir, LAUNCH_ARGS_FILE, &body)?;
+    write_markers_in(&dir, tenant, custody.class())
 }
 
 /// [`write_launch_markers`] in the job directory `dir`, which a host that
@@ -305,6 +319,14 @@ pub(crate) struct LaunchProvenance {
     /// before it was recorded. Duration history is keyed on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// The folder the job was launched from: what a relative path in its
+    /// arguments names (the export boundary resolves them against it).
+    /// Absent on jobs launched before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The home folder of the launch, what `~/` in its arguments names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
 }
 
 const PROVENANCE_FILE: &str = "provenance.json";
@@ -316,12 +338,15 @@ pub(crate) fn write_provenance(job_id: &str, git_sha: Option<String>) -> Result<
     if path.exists() {
         return Ok(());
     }
+    let base = crate::lineage_db::bridge::PathBase::here();
     let record = LaunchProvenance {
         git_sha,
         blut_build: env!("BLUT_GIT_HASH").to_string(),
         code_identity: Some(crate::framework::code_identity::current().clone()),
         started_unix: jiff::Timestamp::now().as_second(),
         repo: crate::broker::history::launch_repo(),
+        cwd: base.cwd.map(|p| p.to_string_lossy().into_owned()),
+        home: base.home.map(|p| p.to_string_lossy().into_owned()),
     };
     let body = serde_json::to_vec_pretty(&record)
         .map_err(|e| TrainError::other(format!("serialize {PROVENANCE_FILE}: {e}")))?;

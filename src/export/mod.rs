@@ -43,6 +43,7 @@ mod views;
 mod tests;
 
 pub use judge::args_marked;
+pub(crate) use judge::minted_before_cutover;
 pub use redact::WITHHELD;
 pub use views::TraceView;
 
@@ -308,16 +309,68 @@ impl<'db> ExportBoundary<'db> {
             .and_then(|label| crate::tenant::Tenant::parse(&label)))
     }
 
-    /// Whether a launch with `args` would carry restricted data off the
-    /// launching view: a restriction marker in them, or a read they name (an
-    /// absolute path, a 64-hex leaf, a job id) that is restricted data, as
-    /// the taint rule judges a run's reads.
+    /// Whether a launch with `args` in the default tenant (a web launch's)
+    /// would carry restricted data off the launching view
+    /// ([`launch_restricted_in`](Self::launch_restricted_in)).
     pub fn launch_restricted(&self, args: &serde_json::Value) -> Result<bool> {
+        self.launch_restricted_in(&crate::tenant::Tenant::default(), args)
+    }
+
+    /// Whether a launch in `tenant` with `args`, run in this process's
+    /// folder, would carry restricted data off the launching view: a
+    /// restriction marker in them, or a read they name that is restricted
+    /// data, as the taint rule judges a run's reads: a path (absolute,
+    /// `file://`, `~/`, or relative to the launch folder, whole or inside a
+    /// longer string, spaces and delimiters included, and by the records a
+    /// relative one holds wherever they are), a 64-hex leaf, a job id, and
+    /// what each registry handle (`dataset://`, `model://`, `model-path://`)
+    /// resolves to in `tenant`. Arguments whose reads are unknown (a handle
+    /// that resolves to nothing, more reads than a scan records) are
+    /// restricted.
+    pub fn launch_restricted_in(
+        &self,
+        tenant: &crate::tenant::Tenant,
+        args: &serde_json::Value,
+    ) -> Result<bool> {
+        self.launch_restricted_at(tenant, args, &crate::lineage_db::bridge::PathBase::here())
+    }
+
+    /// [`launch_restricted_in`](Self::launch_restricted_in) for a launch
+    /// that runs in the folder `dir` (a web launch through the GUI's
+    /// launcher runs the CLI in its own folder): a relative path in `args`
+    /// names a path there.
+    pub fn launch_restricted_in_dir(
+        &self,
+        tenant: &crate::tenant::Tenant,
+        args: &serde_json::Value,
+        dir: &Path,
+    ) -> Result<bool> {
+        self.launch_restricted_at(
+            tenant,
+            args,
+            &crate::lineage_db::bridge::PathBase::in_dir(dir),
+        )
+    }
+
+    fn launch_restricted_at(
+        &self,
+        tenant: &crate::tenant::Tenant,
+        args: &serde_json::Value,
+        base: &crate::lineage_db::bridge::PathBase,
+    ) -> Result<bool> {
         if args_marked(args) {
             return Ok(true);
         }
-        let mut reads = Vec::new();
-        crate::lineage_db::bridge::reads_in_args(args, &mut reads);
+        let Some(mut reads) = crate::lineage_db::bridge::reads_in_args(args, base) else {
+            return Ok(true);
+        };
+        let tenant = tenant.to_string();
+        for handle in crate::lineage_db::bridge::registry_handles(args) {
+            match self.handle_reads(&tenant, handle) {
+                Some(found) => reads.extend(found),
+                None => return Ok(true),
+            }
+        }
         for read in &reads {
             if self.read_restricted(read, None)? {
                 return Ok(true);
@@ -336,9 +389,9 @@ impl<'db> ExportBoundary<'db> {
         args: &serde_json::Value,
         source_args: Option<&serde_json::Value>,
     ) -> Result<blut_types::trust::DataClass> {
-        let mut restricted = tenant.is_restricted() || self.launch_restricted(args)?;
+        let mut restricted = tenant.is_restricted() || self.launch_restricted_in(tenant, args)?;
         if let Some(source) = source_args {
-            restricted |= self.launch_restricted(source)?;
+            restricted |= self.launch_restricted_in(tenant, source)?;
         }
         Ok(if restricted {
             blut_types::trust::DataClass::Restricted
@@ -482,29 +535,17 @@ pub fn require_placeable(
 }
 
 /// What a launch of `plan` is judged by beside its recipe arguments: every
-/// node's arguments, and the `source_args` the launch was given.
+/// argument the plan gives a stage
+/// ([`CompiledPlan::launch_args`](crate::framework::plan::CompiledPlan):
+/// each node's and each map template's), and the `source_args` the launch
+/// was given.
 pub(crate) fn plan_judged_args(
     plan: &crate::framework::plan::CompiledPlan,
     source_args: Option<&serde_json::Value>,
 ) -> serde_json::Value {
-    let view = plan.exec_view();
-    let mut judged: Vec<serde_json::Value> = view.nodes.iter().map(|n| n.args.clone()).collect();
+    let mut judged = vec![plan.launch_args()];
     judged.extend(source_args.cloned());
     serde_json::Value::Array(judged)
-}
-
-/// [`launch_custody`] over a compiled `plan`: its recipe arguments and every
-/// node's, with the `source_args` the launch was given.
-pub(crate) fn plan_launch_custody(
-    tenant: &crate::tenant::Tenant,
-    plan: &crate::framework::plan::CompiledPlan,
-    source_args: Option<&serde_json::Value>,
-) -> blut_types::trust::DataClass {
-    launch_custody(
-        tenant,
-        plan.exec_view().recipe_args,
-        Some(&plan_judged_args(plan, source_args)),
-    )
 }
 
 /// The custody a resumed job runs under, recorded in its job directory: the
@@ -598,6 +639,74 @@ pub fn record_legacy_custody(stores: &Stores) -> Result<LegacyCustody> {
         }
     }
     Ok(done)
+}
+
+/// A launch's custody and everything it judged (docs/EXPORT_BOUNDARY.md,
+/// launch custody): built only by judging, so no launch path can record a
+/// class it did not compute. The launch writes both to its job directory
+/// (`jobs::write_launch_markers`): the class to the custody marker the
+/// sidecars obey, the arguments to `launch-args.json`, which an export reads
+/// as the run's arguments (J2, J4), so it judges the run by what its launch
+/// was judged by.
+#[derive(Clone, Debug)]
+pub(crate) struct LaunchCustody {
+    class: blut_types::trust::DataClass,
+    args: serde_json::Value,
+    source: serde_json::Value,
+}
+
+impl LaunchCustody {
+    /// Judge a launch in `tenant` that gives its stages `args`, given
+    /// `source` ([`launch_custody`], over this host's stores).
+    pub(crate) fn judge(
+        tenant: &crate::tenant::Tenant,
+        args: serde_json::Value,
+        source: serde_json::Value,
+    ) -> Self {
+        let class = launch_custody(tenant, &args, Some(&source));
+        Self {
+            class,
+            args,
+            source,
+        }
+    }
+
+    /// A launch whose arguments could not be put to the boundary:
+    /// Restricted (fail closed), and nothing recorded for an export to read.
+    pub(crate) fn unjudged() -> Self {
+        Self {
+            class: blut_types::trust::DataClass::Restricted,
+            args: serde_json::Value::Null,
+            source: serde_json::Value::Null,
+        }
+    }
+
+    /// [`judge`](Self::judge) by `boundary` (a test's stores).
+    #[cfg(test)]
+    pub(crate) fn judged_by(
+        boundary: &ExportBoundary<'_>,
+        tenant: &crate::tenant::Tenant,
+        args: serde_json::Value,
+        source: serde_json::Value,
+    ) -> Result<Self> {
+        let class = boundary.launch_class(tenant, &args, Some(&source))?;
+        Ok(Self {
+            class,
+            args,
+            source,
+        })
+    }
+
+    /// The class the launch was judged to read.
+    pub(crate) fn class(&self) -> blut_types::trust::DataClass {
+        self.class
+    }
+
+    /// What the job directory's `launch-args.json` records: every argument
+    /// judged.
+    pub(crate) fn record(&self) -> serde_json::Value {
+        serde_json::json!({ "args": self.args, "source": self.source })
+    }
 }
 
 /// Whether a bare tenant label may leave the box: the rule of

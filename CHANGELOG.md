@@ -973,6 +973,34 @@ release has had.
   boundary when first asked, a host running another's node refuses a
   restricted one and records its markers, and a resume records the stricter
   custody it runs under.
+- **The export boundary reads every way an argument names a path, and every
+  job-minting launch records its custody (docs/EXPORT_BOUNDARY.md, reading
+  the arguments).** A run or launch that read a clinical record was judged
+  clean when its arguments wrote the path with a space or delimiter in it
+  (`/srv/EEG Exports/Patient 001/rec.edf`, `--data=… --epochs 3`), as
+  `file://…`, `-i/…`, `@/…`, `//…`, `~/…`, `~` or a relative path or
+  folder (`site/ward`, `.`, `..`, a bare folder name), or named it through
+  a `dataset://` or `model://` handle at a web launch; each is now a read,
+  a relative one resolved against the launch folder (`provenance.json`
+  records `cwd` and `home`; a web launch, the folder its CLI runs in), a
+  command node's `cwd`, and, of two or more components, the records that
+  hold it wherever they are (a stage runs in its own folder). The argument
+  marker rule is the registry's (`args_marked`), and pinning and resolving
+  a `dataset://` binding obey it too: `clinical`, keys in any case, a
+  restricted, unparseable or `null` `tenant`, `null` markers and a class
+  that is not a word mark, while a `classification` that is not a word (an
+  ML setting) does not; a binding pinned with its clinical bit clear no
+  longer resolves off the node when its source is restricted now. Every
+  launch (`plan run`, GUI runs, `hpo` over its search space, `k8s`)
+  records its custody over every argument it gives a stage, and
+  `launch-args.json` with what it judged, which an export reads as the
+  run's arguments; a Restricted custody withholds the run (J3). The reads
+  and file lists an older scan recorded are no longer trusted: such a run
+  is scanned again from its job directory and such a file list is unknown
+  (D2) until `blut lineage reindex` records them again (run it after
+  upgrading). A legacy run with no recorded arguments and no directory is
+  no longer clean (J4); the scan bound counts distinct reads; a stage file
+  list with a FIFO or an outside link is unknown rather than short.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 

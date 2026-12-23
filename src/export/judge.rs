@@ -20,7 +20,8 @@
 //!
 //! A run is clean when every tenant source agrees on one tenant that parses,
 //! is canonical and is not restricted (J1), its arguments carry no
-//! restriction marker (J2), its reads are known (J4), none of them is
+//! restriction marker (J2), the launch custody its job directory records is
+//! not Restricted (J3), its reads are known (J4), none of them is
 //! restricted data (J5), and none of its edge inputs is (J6).
 
 use std::path::{Component, Path, PathBuf};
@@ -45,37 +46,80 @@ pub(crate) fn tenant_label_internal(label: &str) -> bool {
     }
 }
 
-/// Whether recipe arguments carry a restriction marker anywhere:
-/// `restricted: true`, or a `classification`, `data_class`, `security_class`
-/// or `access_class` of `restricted`, `clinical` or `phi` (any case).
+/// Whether recipe arguments carry a restriction marker anywhere, at any
+/// depth, failing closed: an object (keys in any case) with
+///
+/// - `restricted` or `clinical` set to anything but `false` (`null`, a
+///   string or a number cannot say "not restricted");
+/// - a `tenant` that is not a string (`null` included), does not parse, or
+///   is restricted;
+/// - a `data_class`, `security_class` or `access_class` of `restricted`,
+///   `clinical` or `phi` (any case), or one that is not a word at all (a
+///   list is marked when an entry is; `null` is no class);
+/// - a `classification` that is such a word, or a list holding one. A
+///   `classification` that is not a word or a list of words is an ML
+///   setting (`{"classification": true}`, a model head's config), not a
+///   data class: its members are judged like any other object's.
+///
+/// The one marker rule: a registry record's metadata (and so whether its
+/// bytes may be pinned into a tenant or resolved off the box), a partition
+/// cell's args and the export boundary's argument markers (J2) all ask it.
 pub fn args_marked(args: &serde_json::Value) -> bool {
     let mut pending = vec![args];
     while let Some(value) = pending.pop() {
         match value {
             serde_json::Value::Object(object) => {
-                for (key, value) in object {
-                    let key = key.to_ascii_lowercase();
-                    if (key == "restricted" && value.as_bool() == Some(true))
-                        || (matches!(
-                            key.as_str(),
-                            "classification" | "data_class" | "security_class" | "access_class"
-                        ) && value.as_str().is_some_and(|class| {
-                            matches!(
-                                class.to_ascii_lowercase().as_str(),
-                                "restricted" | "clinical" | "phi"
-                            )
-                        }))
-                    {
-                        return true;
-                    }
-                    pending.push(value);
+                if object_marked(object) {
+                    return true;
                 }
+                pending.extend(object.values());
             }
             serde_json::Value::Array(values) => pending.extend(values),
             _ => {}
         }
     }
     false
+}
+
+/// Whether one object's own members mark it restricted ([`args_marked`]).
+fn object_marked(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    fn restricted_word(class: &str) -> bool {
+        matches!(
+            class.trim().to_ascii_lowercase().as_str(),
+            "restricted" | "clinical" | "phi"
+        )
+    }
+    fn class_marked(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(class) => restricted_word(class),
+            serde_json::Value::Array(classes) => classes.iter().any(class_marked),
+            _ => true,
+        }
+    }
+    fn classification_marked(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(class) => restricted_word(class),
+            serde_json::Value::Array(classes) => classes
+                .iter()
+                .any(|class| class.as_str().is_some_and(restricted_word)),
+            _ => false,
+        }
+    }
+    object.iter().any(
+        |(key, value)| match key.trim().to_ascii_lowercase().as_str() {
+            "restricted" | "clinical" => !matches!(value, serde_json::Value::Bool(false)),
+            "tenant" => match value {
+                serde_json::Value::String(tag) => {
+                    Tenant::parse(tag).is_none_or(|tenant| tenant.is_restricted())
+                }
+                _ => true,
+            },
+            "data_class" | "security_class" | "access_class" => class_marked(value),
+            "classification" => classification_marked(value),
+            _ => false,
+        },
+    )
 }
 
 /// `hash` as the boundary keys it: trimmed, without a `sha256:` prefix
@@ -104,9 +148,33 @@ pub(super) fn lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// `path` with the symlinks of its longest existing ancestor resolved: a
+/// path whose last components do not exist (an output not yet written, or a
+/// read that runs on into the rest of its argument) is still judged where it
+/// leads. At most 64 ancestors are tried.
+pub(super) fn canonical_prefix(path: &Path) -> PathBuf {
+    if let Ok(found) = std::fs::canonicalize(path) {
+        return found;
+    }
+    let mut below = Vec::new();
+    let mut at = path;
+    for _ in 0..64 {
+        let (Some(parent), Some(name)) = (at.parent(), at.file_name()) else {
+            break;
+        };
+        below.push(name);
+        if let Ok(mut found) = std::fs::canonicalize(parent) {
+            found.extend(below.iter().rev());
+            return found;
+        }
+        at = parent;
+    }
+    path.to_path_buf()
+}
+
 /// Whether a job id was minted before tenant markers were required: the
 /// sidecars' rule ([`blut_types::trust::minted_before_marker_cutover`]).
-fn minted_before_cutover(job: &str) -> bool {
+pub(crate) fn minted_before_cutover(job: &str) -> bool {
     blut_types::trust::minted_before_marker_cutover(job)
 }
 
@@ -142,8 +210,14 @@ impl ExportBoundary<'_> {
         } else {
             None
         };
+        // Every file any scan recorded is a file of the artifact, its list
+        // complete or not.
         let mut shas = vec![hash.to_string()];
-        shas.extend(digests.iter().flatten().cloned());
+        if self.bridge {
+            shas.extend(self.lineage.recorded_file_digests(hash).map_err(refused)?);
+        }
+        shas.sort();
+        shas.dedup();
         Ok((shas, digests))
     }
 
@@ -389,12 +463,13 @@ impl ExportBoundary<'_> {
             .and_then(|tenants| tenants.get(job).cloned()))
     }
 
-    /// The argument records of `job`'s directory: `args.json`, and the
-    /// compiled and source args of `recipe.json`. `None` when one that
+    /// The argument records of `job`'s directory: `args.json`, the compiled
+    /// and source args of `recipe.json`, and every argument the launch gave
+    /// its stages ([`crate::jobs::LAUNCH_ARGS_FILE`]). `None` when one that
     /// exists cannot be read.
     fn job_dir_args(dir: &Path) -> Option<Vec<serde_json::Value>> {
         let mut out = Vec::new();
-        for name in ["args.json", "recipe.json"] {
+        for name in ["args.json", "recipe.json", crate::jobs::LAUNCH_ARGS_FILE] {
             match std::fs::read(dir.join(name)) {
                 Ok(body) => {
                     let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
@@ -459,28 +534,36 @@ impl ExportBoundary<'_> {
                 _ => return Ok(false),
             }
         }
-        // J4: its reads are known: scanned at ingest, or scanned now.
+        // J3: the launch custody its job directory records, when it records
+        // one, is not Restricted: what the boundary judged at launch (the
+        // sidecars obey it) an export does not contradict.
+        if let Some(dir) = &dir {
+            match std::fs::read_to_string(dir.join(blut_types::trust::CUSTODY_MARKER)) {
+                Ok(text)
+                    if blut_types::trust::DataClass::from_marker(&text)
+                        != blut_types::trust::DataClass::Restricted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Ok(false),
+            }
+        }
+        // J4: its reads are known: scanned at ingest by this scan, or
+        // scanned now. An older scan's reads may be short
+        // (`bridge::SCAN_VERSION`): the run is scanned again.
         let reads = match (scan, &dir, &run) {
-            (Some(scan), _, _) if scan.scanned => self.lineage.run_reads(job).map_err(refused)?,
+            (Some(scan), _, _) if scan.current() => self.lineage.run_reads(job).map_err(refused)?,
             (_, Some(dir), _) => match crate::lineage_db::bridge::scan_job_reads(dir) {
                 Some(reads) => reads,
                 None => return Ok(false),
             },
-            // A run indexed before reads were recorded, whose directory is
-            // gone (D5's cutover): judged by what the index recorded of it,
-            // its arguments. A registry handle in them resolved to bytes
-            // only `recipe.json` named, which is gone: not clean.
-            (_, None, Some(run)) if minted_before_cutover(job) => {
-                let mut reads = Vec::new();
-                if let Some(raw) = run.args_json.as_deref() {
-                    let args: serde_json::Value = match serde_json::from_str(raw) {
-                        Ok(args) => args,
-                        Err(_) => return Ok(false),
-                    };
-                    if crate::lineage_db::bridge::names_registry_handle(&args) {
-                        return Ok(false);
-                    }
-                    crate::lineage_db::bridge::reads_in_args(&args, &mut reads);
+            // A run minted before the cutover whose directory is gone (D5):
+            // judged by the arguments the index recorded, with whatever an
+            // older scan recorded of it.
+            (scan, None, Some(run)) if minted_before_cutover(job) => {
+                let Some(mut reads) = Self::legacy_reads(run) else {
+                    return Ok(false);
+                };
+                if scan.is_some() {
+                    reads.extend(self.lineage.run_reads(job).map_err(refused)?);
                 }
                 reads
             }
@@ -505,6 +588,24 @@ impl ExportBoundary<'_> {
         Ok(true)
     }
 
+    /// The reads of a run minted before the cutover whose directory is
+    /// gone: the arguments the index recorded, a relative path in them by
+    /// its tail (the folder it was launched from is gone with the
+    /// directory). `None` (unknown, J4) with none recorded, with ones that
+    /// do not parse, and with a registry handle among them: what it resolved
+    /// to only the lost `recipe.json` named.
+    fn legacy_reads(run: &crate::lineage_db::RunRow) -> Option<Vec<RunRead>> {
+        let args: serde_json::Value = serde_json::from_str(run.args_json.as_deref()?).ok()?;
+        if crate::lineage_db::bridge::names_registry_handle(&args) {
+            return None;
+        }
+        let base = crate::lineage_db::bridge::PathBase {
+            cwd: None,
+            home: crate::lineage_db::bridge::PathBase::here().home,
+        };
+        crate::lineage_db::bridge::reads_in_args(&args, &base)
+    }
+
     /// Whether one read taints the run `reader` that made it (`None`: a
     /// launch, which has no run yet).
     pub(super) fn read_restricted(&self, read: &RunRead, reader: Option<&str>) -> Result<bool> {
@@ -522,31 +623,42 @@ impl ExportBoundary<'_> {
             ReadKind::Model | ReadKind::Hex => self.read_content_restricted(&read.value, reader)?,
             ReadKind::Run => reader != Some(read.value.as_str()) && !self.job_clean(&read.value)?,
             ReadKind::Path => self.path_restricted(Path::new(&read.value), reader, true)?,
+            ReadKind::Relative => self.registry.relative_restricted(&read.value),
         })
     }
 
     /// Whether reading `path` reads restricted data: the registry's path rule
-    /// (`RegistrySnapshot::restricted_near`), or a job directory at, inside
-    /// or around it of a run that is not clean
+    /// (`RegistrySnapshot::read_restricted_near`, also when the read runs on
+    /// past its path into the rest of its argument), or a job directory at,
+    /// inside or around it of a run that is not clean
     /// ([`jobs_restricted_near`](Self::jobs_restricted_near); around the job
-    /// directories only when `around`).
+    /// directories only when `around`). Judged as written and with the
+    /// symlinks of its longest existing ancestor resolved.
     fn path_restricted(&self, path: &Path, reader: Option<&str>, around: bool) -> Result<bool> {
-        let path = canonical(&lexical(path));
-        if self.registry.restricted_near(&path) {
+        let lexical = lexical(path);
+        let canonical = canonical_prefix(&lexical);
+        let forms = [lexical, canonical];
+        if self.registry.read_restricted_near(&forms) {
             return Ok(true);
         }
-        self.jobs_restricted_near(&path, reader, around)
+        for form in &forms {
+            if self.jobs_restricted_near(form, reader, around)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    /// Whether a job directory at, inside or around `path` (canonical) is
-    /// that of a run that is not clean: reading `path` reads it, as reading
-    /// an open directory that holds a clinical record reads that. The
-    /// reader's own directory is judged by its other reads. Around the job
-    /// directories (the directory that holds them, the data directory, any
-    /// ancestor), every directory in them is read, each judged apart from its
-    /// own reads of them ([`job_clean_apart`](Self::job_clean_apart)); not
-    /// `around` leaves that case out, for a run judged so. A directory there
-    /// whose name is not text cannot be judged: restricted.
+    /// Whether a job directory at, inside or around `path` (as written, or
+    /// canonical) is that of a run that is not clean: reading `path` reads
+    /// it, as reading an open directory that holds a clinical record reads
+    /// that. The reader's own directory is judged by its other reads. Around
+    /// the job directories (the directory that holds them, the data
+    /// directory, any ancestor), every directory in them is read, each judged
+    /// apart from its own reads of them
+    /// ([`job_clean_apart`](Self::job_clean_apart)); not `around` leaves that
+    /// case out, for a run judged so. A directory there whose name is not
+    /// text cannot be judged: restricted.
     fn jobs_restricted_near(
         &self,
         path: &Path,
@@ -603,6 +715,29 @@ impl ExportBoundary<'_> {
         dirs.sort();
         self.memo.borrow_mut().job_dirs = Some(dirs.clone());
         Ok(dirs)
+    }
+
+    /// The reads the registry handle `handle` names when a launch in
+    /// `tenant` resolves it, as `registry_args` does: a `dataset://` pin's
+    /// bytes and their record's path, a `model://` or `model-path://`
+    /// pointer's checkpoint. `None` when it names nothing in `tenant` (its
+    /// reads are unknown).
+    pub(super) fn handle_reads(&self, tenant: &str, handle: &str) -> Option<Vec<RunRead>> {
+        if let Some((name, version)) = crate::dataset_registry::parse_dataset_uri(handle) {
+            let (sha, record) = self.registry.binding(tenant, name, version)?;
+            let mut reads = vec![
+                RunRead::new(ReadKind::Pin, sha),
+                RunRead::new(ReadKind::Hex, sha),
+            ];
+            if let Some(record) = record {
+                reads.push(RunRead::new(ReadKind::Path, record.path.to_string_lossy()));
+            }
+            return Some(reads);
+        }
+        let (name, alias) = crate::model_registry::parse_model_uri(handle)
+            .or_else(|| crate::model_registry::parse_model_path_uri(handle))?;
+        let hash = self.models.pointer(tenant, name, alias)?;
+        Some(vec![RunRead::new(ReadKind::Model, hash)])
     }
 
     /// The job whose directory `path` is in.

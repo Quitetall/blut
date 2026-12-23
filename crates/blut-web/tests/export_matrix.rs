@@ -177,6 +177,19 @@ impl World {
     /// A registry record `name` of the file bytes `sha`.
     fn record(&self, name: &str, sha: &str, metadata: serde_json::Value) -> PathBuf {
         let path = self.root.join("sources").join(format!("{name}.jsonl"));
+        self.record_at(name, sha, &path, metadata)
+    }
+
+    /// A registry record `name` of the bytes `sha` at `path` (which need not
+    /// exist).
+    fn record_at(
+        &self,
+        name: &str,
+        sha: &str,
+        path: &Path,
+        metadata: serde_json::Value,
+    ) -> PathBuf {
+        let path = path.to_path_buf();
         let record = blut::datasets_db::DatasetRecord {
             id: format!("id-{name}"),
             name: name.into(),
@@ -948,17 +961,23 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
             ov.word(clinical);
         }
         Shape::S21PathInsideArgs => {
-            // An open run names a clinical record's path inside a longer
-            // argument (A) or as an object key (B); it was never scanned, so
+            // An open run names a clinical record's path, which holds a
+            // space and delimiters, inside a longer argument with more text
+            // after it (A) or as an object key (B); it was never scanned, so
             // the boundary reads its job directory's arguments.
             let r = ov.word(&job(0));
             let h = ov.hash(&hx("ea", fill));
             let file = ov.hash(&hx("fa", fill));
             let name = ov.word(&format!("icu-{fill}"));
-            let path = w.record(&name, &file, serde_json::json!({ "clinical": true }));
+            let at = w
+                .root
+                .join("sources")
+                .join(format!("EEG Exports (ward={fill})"))
+                .join(format!("{name}.jsonl"));
+            let path = w.record_at(&name, &file, &at, serde_json::json!({ "clinical": true }));
             let path = ov.path(&path);
             let args = if variant == 0 {
-                serde_json::json!({ "extra": format!("--data={path}"), "lr": 1 })
+                serde_json::json!({ "extra": format!("--data={path} --epochs 3"), "lr": 1 })
             } else {
                 serde_json::json!({ "mix": { path.clone(): 1.0 }, "lr": 1 })
             };
@@ -1462,21 +1481,34 @@ fn drive(surface: ExportSurface, probe: &Probe) -> Vec<(Ask, Check)> {
                     ),
                 ],
                 // A launch that reads a restricted record, whole, inside an
-                // argument, or as a key, is refused where the record is.
-                Probe::Path(path, world) => vec![
-                    (
-                        run(serde_json::json!({ "data": path })),
-                        Check::RefusedIn(*world),
-                    ),
-                    (
-                        run(serde_json::json!({ "extra": format!("--data={path}") })),
-                        Check::RefusedIn(*world),
-                    ),
-                    (
-                        run(serde_json::json!({ "mix": { path.clone(): 1 } })),
-                        Check::RefusedIn(*world),
-                    ),
-                ],
+                // argument with more text after it, as a key, as a file URL,
+                // a glued flag or after a run of slashes, or relative to the
+                // folder the CLI runs in (the child's, `<root>`), the record
+                // or a folder it lies in, however that folder is written
+                // (`sources`, `./sources/`, a folder with a space), is
+                // refused where the record is.
+                Probe::Path(path, world) => {
+                    let rel = path.strip_prefix("<root>/").unwrap_or(path).to_string();
+                    let folder = rel.rsplit_once('/').map_or(".", |(dir, _)| dir).to_string();
+                    let top = rel.split('/').next().unwrap_or(".").to_string();
+                    [
+                        serde_json::json!({ "data": path }),
+                        serde_json::json!({ "extra": format!("--data={path}") }),
+                        serde_json::json!({ "extra": format!("--data={path} --epochs 3") }),
+                        serde_json::json!({ "mix": { path.clone(): 1 } }),
+                        serde_json::json!({ "data": format!("file://{path}") }),
+                        serde_json::json!({ "argv": ["train", format!("-i{path}")] }),
+                        serde_json::json!({ "data": format!("/{path}") }),
+                        serde_json::json!({ "data": rel }),
+                        serde_json::json!({ "extra": format!("--data=./{rel} --epochs 3") }),
+                        serde_json::json!({ "data_dir": folder }),
+                        serde_json::json!({ "data_dir": format!("./{folder}/") }),
+                        serde_json::json!({ "data_dir": top }),
+                    ]
+                    .into_iter()
+                    .map(|args| (run(args), Check::RefusedIn(*world)))
+                    .collect()
+                }
                 Probe::Model(..) => Vec::new(),
             }
         }

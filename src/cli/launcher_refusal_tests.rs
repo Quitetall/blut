@@ -80,7 +80,7 @@ impl crate::framework::Stage for ProbeStage {
 
 impl crate::framework::Compatible<crate::backends::LamuTrainerBackend> for ProbeStage {}
 
-fn compile_probe(
+pub(super) fn compile_probe(
     raw: serde_json::Value,
 ) -> std::result::Result<crate::framework::plan::CompiledPlan, crate::framework::RecipeError> {
     let args: ProbeArgs =
@@ -130,7 +130,7 @@ impl crate::framework::Cookbook for ProbeCookbook {
     }
 }
 
-fn registry() -> crate::framework::Catalog {
+pub(super) fn registry() -> crate::framework::Catalog {
     let mut registry = crate::framework::Catalog::new();
     registry.register(Box::new(ProbeCookbook));
     registry
@@ -139,13 +139,13 @@ fn registry() -> crate::framework::Catalog {
 /// Points every job, data, cache and partition directory into a temp dir for
 /// the test's lifetime, and restores the environment on drop. Hold
 /// `TEST_ENV_LOCK` for the guard's whole life.
-struct Sandbox {
-    dir: tempfile::TempDir,
+pub(super) struct Sandbox {
+    pub(super) dir: tempfile::TempDir,
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
 
 impl Sandbox {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let vars: [(&'static str, std::ffi::OsString); 12] = [
             // No cloud queue configured: the cloud cases below are refusals.
@@ -177,7 +177,7 @@ impl Sandbox {
         Self { dir, saved }
     }
 
-    fn marker(&self) -> std::path::PathBuf {
+    pub(super) fn marker(&self) -> std::path::PathBuf {
         self.dir.path().join("stage-ran")
     }
 
@@ -226,7 +226,7 @@ impl Sandbox {
         .unwrap_or_default()
     }
 
-    fn args(&self) -> String {
+    pub(super) fn args(&self) -> String {
         json!({ "marker": self.marker() }).to_string()
     }
 
@@ -254,7 +254,7 @@ impl Drop for Sandbox {
     }
 }
 
-fn lock() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn lock() -> std::sync::MutexGuard<'static, ()> {
     crate::TEST_ENV_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -933,8 +933,8 @@ async fn plan_resume_records_the_custody_it_runs_under() {
     // Launched open; its arguments now read a clinical record.
     let job = crate::jobs::new_job_id();
     launch(&job, json!({ "marker": sandbox.marker(), "tag": clinical }));
-    crate::jobs::write_launch_markers(
-        &job,
+    crate::jobs::write_markers_in(
+        &crate::paths::job_dir(&job).unwrap(),
         &crate::tenant::Tenant::default(),
         blut_types::trust::DataClass::Internal,
     )

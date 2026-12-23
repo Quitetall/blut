@@ -929,3 +929,161 @@ fn in_job_scopes_the_job_dir_to_its_task() {
         assert_eq!(current_job_dir(), None);
     });
 }
+
+/// The source of `text` without its test items: each `#[cfg(test)]` item,
+/// a block (brace-matched) or one line, is left out.
+fn without_test_items(text: &str) -> String {
+    let mut out = String::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if line.trim() != "#[cfg(test)]" {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let mut depth = 0i64;
+        for item in lines.by_ref() {
+            depth += item.matches('{').count() as i64 - item.matches('}').count() as i64;
+            let trimmed = item.trim();
+            if trimmed.starts_with("#[") && depth == 0 {
+                continue;
+            }
+            if depth <= 0 && (trimmed.ends_with(';') || trimmed.ends_with('}')) {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Every non-test source file under `src`, by its path relative to `src`.
+fn engine_sources() -> Vec<(String, String)> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut out = Vec::new();
+    let mut pending = vec![root.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "tests" {
+                    pending.push(path);
+                }
+                continue;
+            }
+            let test_file = name == "tests.rs"
+                || name.starts_with("tests_")
+                || name.ends_with("_tests.rs")
+                || name.contains("_tests_");
+            if !name.ends_with(".rs") || test_file {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = without_test_items(&std::fs::read_to_string(&path).unwrap());
+            out.push((rel, text));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// E6: every path that mints a job writes its tenant and launch custody
+/// together ([`write_launch_markers`], which takes a judged
+/// [`crate::export::LaunchCustody`]) before the run ledger records its
+/// start, so no job directory carries a tenant without the custody the
+/// sidecars obey. Each non-test file that mints a job id is listed with
+/// the file and call that record its custody; a new minting path fails
+/// here until it is listed, and nothing but `write_launch_markers` writes
+/// either marker. What each launch judges is held by behaviour tests
+/// (`cli::launch_custody_tests`, `k8s_run::custody_tests`).
+#[test]
+fn every_job_minting_path_writes_its_launch_custody() {
+    // (the file that mints, the file that records its custody, the call)
+    const MINTING: &[(&str, &str, &str)] = &[
+        // `prepare_compiled_plan_launch`: every recipe, plan, GUI plan,
+        // trial and preflight launch; `persist_launch_records` writes both.
+        (
+            "cli/recipe/launch.rs",
+            "cli/recipe.rs",
+            "write_launch_markers(",
+        ),
+        ("cli/hpo.rs", "cli/hpo.rs", "write_launch_markers("),
+        ("cli/k8s_run.rs", "cli/k8s_run.rs", "write_launch_markers("),
+        // A trial and a smoke run mint the id, then launch through
+        // `prepare_compiled_plan_launch` with it as a preset job id.
+        (
+            "exp/driver/run.rs",
+            "exp/driver/gates.rs",
+            "with_preset_job_id(",
+        ),
+        (
+            "exp/preflight/smoke.rs",
+            "exp/preflight/smoke.rs",
+            "with_preset_job_id(",
+        ),
+    ];
+    let sources = engine_sources();
+    let text_of = |rel: &str| {
+        sources
+            .iter()
+            .find(|(path, _)| path == rel)
+            .map(|(_, text)| text.as_str())
+            .unwrap_or_else(|| panic!("{rel} is not an engine source"))
+    };
+    let minting: Vec<&str> = sources
+        .iter()
+        .filter(|(rel, text)| rel != "jobs.rs" && text.contains("new_job_id()"))
+        .map(|(rel, _)| rel.as_str())
+        .collect();
+    let mut listed: Vec<&str> = MINTING.iter().map(|(rel, _, _)| *rel).collect();
+    listed.sort();
+    assert_eq!(
+        minting, listed,
+        "a file mints job ids; list how it records the launch custody"
+    );
+    for (rel, recorder, call) in MINTING {
+        assert!(
+            text_of(recorder).contains(call),
+            "{rel}: {recorder} has no `{call}`"
+        );
+    }
+    for (rel, text) in &sources {
+        if rel == "jobs.rs" {
+            continue;
+        }
+        for call in ["write_tenant(", "write_custody("] {
+            assert!(
+                !text.contains(call),
+                "{rel} calls `{call}`; write both markers with `write_launch_markers`"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_items_are_left_out_of_a_source() {
+    let text = "a\n#[cfg(test)]\nmod t;\nb\n#[cfg(test)]\n#[allow(x)]\nmod u {\n    fn f() {}\n}\nc\n#[cfg(test)]\nuse z::y;\nd\n";
+    assert_eq!(without_test_items(text), "a\nb\nc\nd\n");
+}
+
+/// A launch's provenance records the folder it was launched from and its
+/// home: what a relative or `~/` path in its arguments names, which the
+/// export boundary resolves them against.
+#[test]
+fn launch_provenance_records_the_launch_folder_and_home() {
+    let sandbox = crate::run_record::test_support::Sandbox::new();
+    let job = "20270101-000000-000000901";
+    crate::paths::job_dir(job).unwrap();
+    write_provenance(job, None).unwrap();
+    let recorded = read_provenance(job).unwrap().expect("written");
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(recorded.cwd.as_deref(), here.to_str());
+    assert_eq!(
+        recorded.home.as_deref(),
+        sandbox.root().join("home").to_str()
+    );
+}

@@ -123,7 +123,8 @@ impl LaunchCustody {
     }
 
     /// The custody of a run of `plan` in `tenant` that no launcher judged:
-    /// [`crate::export::plan_launch_custody`], when first asked.
+    /// [`crate::export::launch_custody`] over its recipe arguments and
+    /// [`crate::export::plan_judged_args`], when first asked.
     pub(crate) fn of_plan(
         tenant: &crate::tenant::Tenant,
         plan: &crate::framework::plan::CompiledPlan,

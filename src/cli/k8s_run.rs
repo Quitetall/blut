@@ -91,15 +91,23 @@ pub(super) async fn run_recipe_on_k8s(
         .find(name)
         .ok_or_else(|| anyhow!("recipe '{name}' not in catalog (see `blut recipe list`)"))?;
     validate_for_cluster(def, &raw)?;
-    // The launch custody of its arguments: the whole plan runs on the cluster.
-    let custody = crate::export::launch_custody(&crate::tenant::Tenant::default(), &raw, None);
     let source = ClusterSource::Recipe {
         name: name.to_string(),
         args: raw,
     };
     // Boxed: the follower's future holds it across every status read.
     let run_facts = Box::new(crate::run_record::surface_facts(reg, name, intent));
-    submit_and_follow(settings, name, source, custody, dry_run, Some(run_facts)).await
+    // Its launch custody is judged over its arguments: the whole plan runs on
+    // the cluster.
+    submit_and_follow(
+        settings,
+        name,
+        source,
+        serde_json::Value::Null,
+        dry_run,
+        Some(run_facts),
+    )
+    .await
 }
 
 /// `recipe declare <file> --run --launcher k8s`: ship the recipe file inline
@@ -146,9 +154,10 @@ pub(super) async fn run_file_on_k8s(
         crate::config::launcher::LaunchTarget::Local,
     )
     .map_err(|e| anyhow!("{e:#}"))?;
-    // The launch custody of what it compiles to here: every node's arguments
+    // The launch custody judges what it compiles to here beside the file:
+    // every argument the plan gives a stage (each node's and map template's)
     // and those it was given. The whole plan runs on the cluster.
-    let custody = crate::export::plan_launch_custody(&tenant, &plan, Some(&parsed_args));
+    let compiled = serde_json::json!([plan.launch_args(), parsed_args]);
     let source = ClusterSource::File {
         filename: filename.clone(),
         content,
@@ -159,7 +168,7 @@ pub(super) async fn run_file_on_k8s(
         .map(|(stem, _)| stem.to_string())
         .unwrap_or(filename);
     // `recipe declare --run` records no run (D10), here as on this machine.
-    submit_and_follow(settings, &label, source, custody, false, None).await
+    submit_and_follow(settings, &label, source, compiled, false, None).await
 }
 
 /// Check a named recipe's args here, before anything reaches the cluster:
@@ -189,12 +198,14 @@ fn refuse_registry_handles(args: &serde_json::Value) -> Result<()> {
 
 /// Preflight the cluster, record a local job, create the plan, follow it.
 /// The local job's run is recorded when `run_facts` says the launch is one.
-/// A launch whose `custody` keeps it on this machine is refused first.
+/// The launch custody is judged over everything the launch gives the plan
+/// ([`cluster_launch_args`]) and what the caller `compiled` from it here, and
+/// a launch it keeps on this machine is refused first.
 async fn submit_and_follow(
     settings: ClusterSettings,
     label: &str,
     source: ClusterSource,
-    custody: blut_types::trust::DataClass,
+    compiled: serde_json::Value,
     dry_run: bool,
     run_facts: Option<Box<crate::run_facts::RunFacts>>,
 ) -> Result<()> {
@@ -216,7 +227,12 @@ async fn submit_and_follow(
     }
 
     let tenant = crate::tenant::Tenant::default();
-    let custody = cluster_custody(label, &tenant, custody)?;
+    let custody = crate::export::LaunchCustody::judge(
+        &tenant,
+        serde_json::json!([cluster_launch_args(&source), compiled]),
+        serde_json::json!({}),
+    );
+    cluster_custody(label, &tenant, custody.class())?;
     let kubectl = Kubectl::from_settings(&settings);
     {
         let k = kubectl.clone();
@@ -242,10 +258,12 @@ async fn submit_and_follow(
 
     let manifest = render_plan(&settings, &plan, &namespace, &source, &job_id);
     let job_dir = crate::paths::job_dir(&job_id)?;
-    // Every job directory carries its tenant and launch custody: the export
-    // boundary withholds a job minted without a tenant (D5), and the
-    // sidecars keep one without either on the box (docs/EXPORT_BOUNDARY.md).
-    crate::jobs::write_launch_markers(&job_id, &tenant, custody)
+    // Every job directory carries its tenant and launch custody, with every
+    // argument the custody judged: the export boundary withholds a job
+    // minted without a tenant (D5) and judges it by those arguments, and the
+    // sidecars keep one without either marker on the box
+    // (docs/EXPORT_BOUNDARY.md).
+    crate::jobs::write_launch_markers(&job_id, &tenant, &custody)
         .with_context(|| format!("write the tenant and custody of {job_id}"))?;
     crate::jobs::write_state(&job_id, JobState::Running)
         .with_context(|| format!("write Running state for {job_id}"))?;
@@ -341,6 +359,25 @@ async fn submit_and_follow(
                  be running: `kubectl get blutplan {plan} -n {namespace}`; delete it with \
                  `blut cancel {job_id}`"
             ))
+        }
+    }
+}
+
+/// Every argument a cluster launch of `source` gives the plan: a recipe's
+/// args, or an inline file's text (and its parsed JSON, when it is JSON) and
+/// its `--args`. What its launch custody judges.
+fn cluster_launch_args(source: &ClusterSource) -> serde_json::Value {
+    let parsed = |text: &str| {
+        let mut forms = vec![serde_json::Value::String(text.to_string())];
+        forms.extend(serde_json::from_str::<serde_json::Value>(text).ok());
+        forms
+    };
+    match source {
+        ClusterSource::Recipe { args, .. } => args.clone(),
+        ClusterSource::File { content, args, .. } => {
+            let mut all = parsed(content);
+            all.extend(args.as_deref().into_iter().flat_map(parsed));
+            serde_json::Value::Array(all)
         }
     }
 }
@@ -650,5 +687,146 @@ mod run_record_tests {
         assert!(sandbox.records("run_started", "k-file").is_empty());
         assert_eq!(crate::jobs::read_state("k-file").unwrap(), JobState::Done);
         sandbox.verify().await;
+    }
+}
+
+#[cfg(test)]
+mod custody_tests {
+    use super::{ClusterSettings, ClusterSource, submit_and_follow};
+    use crate::run_record::test_support::Sandbox;
+
+    /// A kubectl that answers the preflight, creates the plan and reports it
+    /// done: no cluster is reached. A probe run exits at once (see below).
+    const FAKE_KUBECTL: &str = r#"#!/bin/sh
+[ -n "$FAKE_KUBECTL_PROBE" ] && exit 0
+case "$*" in
+  *current-context*) echo test ;;
+  *api-resources*) echo blutplans.blut.lamquant.dev ;;
+  *"config view"*) echo blut ;;
+  *create*) cat > /dev/null; echo blutplan/p ;;
+  *"get blutplan"*) echo '{"status":{"phase":"Succeeded"}}' ;;
+esac
+exit 0
+"#;
+
+    /// A cluster launch judges its custody over everything it gives the plan
+    /// (an inline file's text and its `--args`): a file whose only clinical
+    /// read is a node's path is Restricted, and refused, since the whole plan
+    /// runs on the cluster. An open one records its custody with the
+    /// arguments it judged, and an export judges the job by them: once the
+    /// path its node names is recorded clinical, the job is withheld though
+    /// its marker records it open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cluster_launch_records_the_custody_of_its_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let sandbox = Sandbox::new();
+        let kubectl = sandbox.root().join("kubectl");
+        std::fs::write(&kubectl, FAKE_KUBECTL).unwrap();
+        std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Another test thread that forked while the script was open for
+        // writing holds that descriptor until its child execs, and running
+        // the script meanwhile fails with ETXTBSY: one probe run that
+        // succeeds proves no such copy is left.
+        for attempt in 0.. {
+            match std::process::Command::new(&kubectl)
+                .env("FAKE_KUBECTL_PROBE", "1")
+                .status()
+            {
+                Ok(_) => break,
+                Err(e) if e.raw_os_error() == Some(26) && attempt < 100 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("fake kubectl probe: {e}"),
+            }
+        }
+        let stores = crate::export::Stores::from_env().unwrap();
+        std::fs::create_dir_all(stores.datasets.parent().unwrap()).unwrap();
+        let record = |id: &str, path: &std::path::Path, digit: &str| {
+            crate::datasets_db::add(
+                &crate::datasets_db::open_at(&stores.datasets).unwrap(),
+                &crate::datasets_db::DatasetRecord {
+                    id: id.into(),
+                    name: id.into(),
+                    kind: "edf".into(),
+                    source_path: path.to_path_buf(),
+                    sha256: digit.repeat(64),
+                    n_examples: 1,
+                    n_tokens: None,
+                    created_at: 1,
+                    metadata: Some(r#"{"clinical":true}"#.into()),
+                },
+            )
+            .unwrap();
+        };
+        let settings = || {
+            ClusterSettings::from_lookup(|key| match key {
+                "BLUT_K8S_IMAGE" => Some("cookbook:1".into()),
+                "BLUT_K8S_NAMESPACE" => Some("blut".into()),
+                "BLUT_KUBECTL" => Some(kubectl.display().to_string()),
+                _ => None,
+            })
+            .unwrap()
+        };
+        let naming = |path: &std::path::Path| ClusterSource::File {
+            filename: "p.json".into(),
+            content: serde_json::json!({
+                "name": "p",
+                "nodes": [{ "id": "a", "stage": "s", "args": { "data": path } }],
+            })
+            .to_string(),
+            args: None,
+        };
+        let ward = sandbox.root().join("ward").join("rec.edf");
+        record("id-ward", &ward, "5");
+        let refused = submit_and_follow(
+            settings(),
+            "p",
+            naming(&ward),
+            serde_json::Value::Null,
+            false,
+            None,
+        )
+        .await
+        .expect_err("a restricted cluster launch is refused")
+        .to_string();
+        assert!(
+            refused.contains("launch custody is restricted"),
+            "{refused}"
+        );
+        assert!(
+            crate::jobs::list_jobs().unwrap().is_empty(),
+            "no job minted"
+        );
+
+        let later = sandbox.root().join("later").join("rec.edf");
+        submit_and_follow(
+            settings(),
+            "p",
+            naming(&later),
+            serde_json::Value::Null,
+            false,
+            None,
+        )
+        .await
+        .expect("the fake cluster runs the plan");
+        let jobs = crate::jobs::list_jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        let job = jobs[0].id.clone();
+        let dir = stores.jobs.join(&job);
+        let custody = std::fs::read_to_string(dir.join(blut_types::trust::CUSTODY_MARKER)).unwrap();
+        assert_eq!(custody.trim(), "internal");
+        let judged = std::fs::read_to_string(dir.join(crate::jobs::LAUNCH_ARGS_FILE)).unwrap();
+        assert!(judged.contains(&later.display().to_string()), "{judged}");
+        let clean = || {
+            let db = crate::lineage_db::LineageDb::empty().unwrap();
+            crate::export::ExportBoundary::open(&db, &stores)
+                .unwrap()
+                .allows(crate::export::Subject::Job(&job))
+                .unwrap()
+        };
+        assert!(clean(), "an open cluster launch is exported");
+        record("id-later", &later, "6");
+        assert!(!clean(), "an export reads what the custody judged");
     }
 }

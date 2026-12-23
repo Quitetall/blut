@@ -14,28 +14,30 @@ mod report;
 
 use admission::*;
 
-/// The launch custody of an hpo study, as a recipe launch's
-/// ([`crate::export::plan_launch_custody`]): the export boundary over the
-/// merged plan of its initial trials, every node's arguments included, the
-/// study's own and source arguments, every initial trial's recipe
-/// arguments, and its search space, whose choices (a path, a hash, a
-/// marker) a trial added at run time may still take. Restricted when the
-/// space cannot be judged.
+/// The launch custody of an hpo study, judged as a recipe launch's is
+/// ([`super::recipe::plan_launch_custody`]): the export boundary over the
+/// merged plan of its initial trials, every node's and map template's
+/// arguments included, what its `marker` records (the study's own and source
+/// arguments, and what each registry handle resolved to), every initial
+/// trial's recipe arguments, and its search space, whose choices (a path, a
+/// hash, a marker) a trial added at run time may still take. Restricted when
+/// the space cannot be judged.
 fn hpo_custody(
     tenant: &crate::tenant::Tenant,
     plan: &crate::framework::plan::CompiledPlan,
-    source_args: &serde_json::Value,
+    marker: &RecipeMarker,
     space: &crate::hpo::SearchSpace,
     trials: &[std::sync::Arc<serde_json::Value>],
-) -> blut_types::trust::DataClass {
+) -> crate::export::LaunchCustody {
     let Ok(space) = serde_json::to_value(space) else {
-        return blut_types::trust::DataClass::Restricted;
+        return crate::export::LaunchCustody::unjudged();
     };
     let trials: Vec<&serde_json::Value> = trials.iter().map(|args| args.as_ref()).collect();
-    crate::export::plan_launch_custody(
+    super::recipe::plan_launch_custody(
         tenant,
         plan,
-        Some(&serde_json::json!({ "source": source_args, "space": space, "trials": trials })),
+        Some(marker),
+        Some(serde_json::json!({ "space": space, "trials": trials })),
     )
 }
 
@@ -370,16 +372,31 @@ pub(super) async fn run_hpo(
 
     // Job + ExecCtx — mirror run_one_recipe while retaining one immutable HPO
     // admission witness for both initial and runtime-injected trials.
-    // The launch custody: the job records it, every dispatch off the box
-    // obeys it, and a cluster launcher refuses a Restricted study.
-    let custody = hpo_custody(&tenant, &plan, &source_args, &sp, &trial_recipe_args);
-    crate::export::require_placeable(&tenant, custody, launch_target, &format!("study '{name}'"))
-        .map_err(|e| anyhow!("{e}"))?;
+    let marker = RecipeMarker {
+        name: name.to_string(),
+        args: base_args.clone(),
+        source_args: Some(source_args),
+        resolved_handles,
+        launcher: Some(launch_target.as_str().to_string()),
+    };
+    // The launch custody: the job directory records it with everything it
+    // judged, every dispatch off the box obeys it, and a cluster launcher
+    // refuses a Restricted study.
+    let custody = hpo_custody(&tenant, &plan, &marker, &sp, &trial_recipe_args);
+    crate::export::require_placeable(
+        &tenant,
+        custody.class(),
+        launch_target,
+        &format!("study '{name}'"),
+    )
+    .map_err(|e| anyhow!("{e}"))?;
     let job_id = crate::jobs::new_job_id();
     let job_dir = crate::paths::jobs_dir()?.join(&job_id);
     let launch = super::launch_options::LaunchOptions::default().resolve()?;
     let mut ctx = launch.apply(ExecCtx::new(job_dir.clone()));
-    ctx = ctx.with_tenant(tenant.clone()).with_custody(custody);
+    ctx = ctx
+        .with_tenant(tenant.clone())
+        .with_custody(custody.class());
     ctx = ctx.with_sync_io(sync_io);
 
     if let Some(budget) = tenant_admission
@@ -684,23 +701,20 @@ pub(super) async fn run_hpo(
     // to enter the same reservation/lock/execution path as a prepared recipe.
     let materialized_job_dir = crate::paths::job_dir(&job_id)?;
     debug_assert_eq!(materialized_job_dir, job_dir);
-    crate::jobs::write_launch_markers(&job_id, &tenant, custody)
+    crate::jobs::write_launch_markers(&job_id, &tenant, &custody)
         .with_context(|| format!("persist tenant and custody for {job_id}"))?;
     crate::jobs::write_experiment(&job_id, experiment.as_deref().unwrap_or(&name))
         .with_context(|| format!("persist experiment for {job_id}"))?;
+    // What a relative path in the args names (the launch folder): the
+    // export boundary resolves them against it.
+    crate::jobs::write_provenance(&job_id, crate::lineage_db::git_head_sha())
+        .with_context(|| format!("persist provenance for {job_id}"))?;
     hpo_manifest
         .write_to(&job_dir)
         .with_context(|| format!("write hpo manifest for {job_id}"))?;
 
     // A block, so nothing here is held across the awaits below.
     {
-        let marker = RecipeMarker {
-            name: name.to_string(),
-            args: base_args.clone(),
-            source_args: Some(source_args),
-            resolved_handles,
-            launcher: Some(launch_target.as_str().to_string()),
-        };
         marker.write_to(&job_dir)?;
         crate::jobs::write_state(&job_id, JobState::Running)
             .with_context(|| format!("write Running state for {job_id}"))?;

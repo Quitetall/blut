@@ -185,7 +185,10 @@ CREATE TABLE IF NOT EXISTS node_stages (
 -- version bump: a bump makes every older binary refuse the db. The plain
 -- SHA-256 of each file of an artifact, the domain the dataset registry keys
 -- records by, beside the artifact's content id. A content id is in
--- `artifact_digests_known` once its file list is known, which may be empty.
+-- `artifact_digests_known` once its file list is known, which may be empty;
+-- `scanner` is the scan that knew it (`bridge::SCAN_VERSION`), and so is
+-- `run_custody.scanned` of a run's reads: only the current scan's are
+-- trusted.
 CREATE TABLE IF NOT EXISTS artifact_digests (
     content_hash TEXT NOT NULL,
     rel          TEXT NOT NULL,
@@ -194,7 +197,8 @@ CREATE TABLE IF NOT EXISTS artifact_digests (
 );
 CREATE INDEX IF NOT EXISTS idx_digests_sha ON artifact_digests(file_sha256);
 CREATE TABLE IF NOT EXISTS artifact_digests_known (
-    content_hash TEXT PRIMARY KEY
+    content_hash TEXT PRIMARY KEY,
+    scanner      INTEGER NOT NULL DEFAULT 1
 );
 -- What each indexed run read, scanned from its job directory at ingest:
 -- pinned dataset digests, model hashes, run ids, absolute paths and 64-hex
@@ -388,6 +392,17 @@ impl LineageDb {
             )
             .map_err(|e| {
                 TrainError::other(format!("migrate partition_status.input_fingerprint: {e}"))
+            })?;
+        }
+        // Additive: a file list an older scan recorded is scan 1, which the
+        // export boundary does not trust (`bridge::SCAN_VERSION`).
+        if !table_has_column(&conn, "artifact_digests_known", "scanner")? {
+            conn.execute(
+                "ALTER TABLE artifact_digests_known ADD COLUMN scanner INTEGER NOT NULL DEFAULT 1",
+                [],
+            )
+            .map_err(|e| {
+                TrainError::other(format!("migrate artifact_digests_known.scanner: {e}"))
             })?;
         }
         // Additive: rows indexed before it read as produced (0) until reindexed.

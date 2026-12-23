@@ -1284,6 +1284,8 @@ mod stage_logs;
 mod status;
 
 #[cfg(test)]
+mod launch_custody_tests;
+#[cfg(test)]
 mod launcher_refusal_tests;
 
 mod examples;

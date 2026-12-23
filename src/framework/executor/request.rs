@@ -20,8 +20,9 @@ pub(super) const STAYS_FOR_CUSTODY: &str =
 /// ([`NodeEnv::may_leave_box`], `StageContext::may_leave_box`): the launch
 /// custody the launcher recorded ([`ExecCtx::with_custody`]). A caller that
 /// gave none (a library caller of `execute_plan`) gets the export boundary's
-/// judgement of the plan's arguments, every node's included
-/// ([`crate::export::plan_launch_custody`], Restricted when it cannot judge),
+/// judgement of the plan's arguments, every node's and map template's
+/// included ([`crate::export::launch_custody`] over
+/// [`crate::export::plan_judged_args`], Restricted when it cannot judge),
 /// made the first time a dispatch, a cluster launch target or a stage asks
 /// whether anything may leave.
 pub(super) fn plan_custody(
