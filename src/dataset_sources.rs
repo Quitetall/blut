@@ -271,9 +271,13 @@ fn records_of(
 ) -> Result<Vec<crate::datasets_db::DatasetRecord>> {
     match visibility {
         Visibility::All => {
+            // Every file any scan recorded is a file of the node, its list
+            // complete or not (an older scan's list is not trusted as
+            // complete): a declaration reached through one counts, as the
+            // boundary's `records_of_content` counts it.
             let mut shas = vec![node.to_string()];
             if lineage.bridge_present()? {
-                shas.extend(lineage.file_digests(node)?.into_iter().flatten());
+                shas.extend(lineage.recorded_file_digests(node)?);
             }
             let mut out: Vec<crate::datasets_db::DatasetRecord> = Vec::new();
             for sha in shas {
@@ -416,6 +420,87 @@ mod tests {
             sha256: None,
             rows: None,
         }
+    }
+
+    /// A file list an older scan recorded (`scanner` 1: every list after
+    /// the migration until `blut lineage reindex`, and for good when the
+    /// job directory is gone) is not trusted as complete, but each file on
+    /// it is the artifact's: the declaration of a record of one of them
+    /// counts. Read only from the trusted list, a restrictive licence was
+    /// dropped from the card.
+    #[test]
+    fn a_declaration_reached_through_an_older_scans_file_counts() {
+        use crate::lineage_db::{ArtifactRow, EdgeRow, FileDigestRow, LineageDb, RunRow};
+        let h = |c: char| c.to_string().repeat(64);
+        let file = |c: char| format!("f{}", c.to_string().repeat(63));
+        let td = tempfile::tempdir().unwrap();
+        let lineage = LineageDb::open_at(td.path().join("lineage.db")).unwrap();
+        lineage
+            .record_run(&RunRow {
+                job_id: "job".into(),
+                recipe: "train".into(),
+                tenant: "research/dev".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        lineage.record_run_scan("job", true, &[]).unwrap();
+        for (idx, stage, c) in [(0, "load", 'a'), (1, "mix", 'm')] {
+            lineage
+                .record_artifact(&ArtifactRow {
+                    job_id: "job".into(),
+                    stage_idx: idx,
+                    stage_name: stage.into(),
+                    content_hash: h(c),
+                    kind: "dataset.jsonl".into(),
+                    schema_ver: 1,
+                    sidecar_path: None,
+                    produced_unix: Some(1000 + idx),
+                })
+                .unwrap();
+        }
+        lineage
+            .record_artifact_digests(&h('a'), &[FileDigestRow::new("data.jsonl", file('a'))])
+            .unwrap();
+        lineage
+            .record_edge(&EdgeRow {
+                job_id: "job".into(),
+                to_idx: 1,
+                input_hash: h('a'),
+                output_hash: h('m'),
+            })
+            .unwrap();
+        let datasets = crate::datasets_db::open_at(&td.path().join("datasets.db")).unwrap();
+        for (name, sha, licence) in [
+            ("corpus", file('a'), "CC0-1.0"),
+            ("ward", file('m'), "CC-BY-NC-4.0"),
+        ] {
+            let path = td.path().join(format!("{name}.jsonl"));
+            std::fs::write(&path, "{\"text\":\"x\"}\n").unwrap();
+            let metadata =
+                format!(r#"{{"sources":[{{"id":"{name}-src","licence":"{licence}"}}]}}"#);
+            let mut record =
+                crate::datasets_db::record_from_jsonl(name, &path, "jsonl", Some(metadata))
+                    .unwrap();
+            record.sha256 = sha;
+            crate::datasets_db::add(&datasets, &record).unwrap();
+        }
+        let licences = |lineage: &LineageDb| {
+            upstream_licences(lineage, &datasets, &h('m'), Visibility::All)
+                .unwrap()
+                .licences
+                .into_iter()
+                .map(|l| l.licence)
+                .collect::<Vec<_>>()
+        };
+        lineage
+            .record_artifact_digests_as(&h('m'), &[FileDigestRow::new("data.jsonl", file('m'))], 1)
+            .unwrap();
+        assert_eq!(lineage.file_digests(&h('m')).unwrap(), None);
+        assert_eq!(licences(&lineage), ["CC-BY-NC-4.0", "CC0-1.0"]);
+        lineage
+            .record_artifact_digests(&h('m'), &[FileDigestRow::new("data.jsonl", file('m'))])
+            .unwrap();
+        assert_eq!(licences(&lineage), ["CC-BY-NC-4.0", "CC0-1.0"]);
     }
 
     #[test]
