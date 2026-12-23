@@ -776,9 +776,12 @@ impl Home {
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join("ws")).unwrap();
         std::fs::write(root.join("ws/plan.json"), PLAN).unwrap();
-        executable(&root.join("start/bin/blut"), "#!/bin/sh\necho RAN-START\n");
-        executable(&root.join("ws/bin/blut"), "#!/bin/sh\necho RAN-WORKSPACE\n");
-        executable(&root.join("abs/blut"), "#!/bin/sh\necho RAN-ABSOLUTE\n");
+        executable(&root.join("start/bin/blut"), &fake_blut(&root, "RAN-START"));
+        executable(
+            &root.join("ws/bin/blut"),
+            &fake_blut(&root, "RAN-WORKSPACE"),
+        );
+        executable(&root.join("abs/blut"), &fake_blut(&root, "RAN-ABSOLUTE"));
         std::fs::write(
             root.join("tokens.toml"),
             format!(
@@ -1224,7 +1227,7 @@ fn a_run_gets_no_relative_path_or_loader_entry_from_the_environment() {
     let home = Home::new();
     let root = &home.root;
     let cli = root.join("cli/blut");
-    executable(&cli, SHOW_ENV_CLI);
+    executable(&cli, &bridge_cli(root, SHOW_ENV_CLI));
     let start = root.join("start");
     let tokens = root.join("tokens.toml");
     let env: Vec<(&str, std::ffi::OsString)> = vec![
@@ -1274,7 +1277,10 @@ fn a_run_gets_no_relative_path_or_loader_entry_from_the_environment() {
     );
     // The exec bridge runs in the start directory, where the command line
     // means what it meant, and gets it.
-    let printed: Vec<String> = bridge_cancel(port).lines().map(String::from).collect();
+    let printed: Vec<String> = bridge_cancel(root, port)
+        .lines()
+        .map(String::from)
+        .collect();
     assert_eq!(printed, expected(&start, "python gate.py"));
 }
 
@@ -1295,9 +1301,12 @@ fn with_the_gui_the_exec_bridge_runs_outside_the_workspace_with_the_runs_environ
     let cli = root.join("cli/blut");
     executable(
         &cli,
-        "#!/bin/sh\nfound=$(helper 2>/dev/null || echo NO-HELPER)\n\
-         printf '%s\\nCWD=%s\\nPATH=%s\\nPY=%s\\n' \"$found\" \"$(pwd)\" \"$PATH\" \
-         \"${PYTHONPATH-unset}\"\n",
+        &bridge_cli(
+            root,
+            "#!/bin/sh\nfound=$(helper 2>/dev/null || echo NO-HELPER)\n\
+             printf '%s\\nCWD=%s\\nPATH=%s\\nPY=%s\\n' \"$found\" \"$(pwd)\" \"$PATH\" \
+             \"${PYTHONPATH-unset}\"\n",
+        ),
     );
     let path = std::ffi::OsString::from("bin:/usr/bin:/bin");
     let py = std::ffi::OsString::from("py:.");
@@ -1326,15 +1335,15 @@ fn with_the_gui_the_exec_bridge_runs_outside_the_workspace_with_the_runs_environ
     // own outside the workspace, in the state dir. Neither finds the
     // workspace's helper.
     assert_eq!(dry_run_output(port, &token).join("\n") + "\n", printed(&ws));
-    assert_eq!(bridge_cancel(port), printed(&state));
-    assert_eq!(bridge_launch(port), printed(&state));
+    assert_eq!(bridge_cancel(root, port), printed(&state));
+    assert_eq!(bridge_launch(root, port), printed(&state));
     drop(server);
 
     // Without the GUI there is no workspace to keep it out of: the bridge
     // runs in blut-web's directory with its environment, as in 0.4.
     let (_server, port) = home.serve_bridge(&ws, cli.as_os_str(), &env);
     assert_eq!(
-        bridge_cancel(port),
+        bridge_cancel(root, port),
         format!(
             "RAN-WORKSPACE-HELPER\nCWD={}\nPATH=bin:/usr/bin:/bin\nPY=py:.\n",
             ws.display()
@@ -1369,27 +1378,67 @@ fn a_relative_audit_path_still_hands_the_cli_a_snapshot_it_can_read() {
     assert_eq!(printed, ["ABSOLUTE", "SNAPSHOT-READ"], "{printed:?}");
 }
 
-/// `POST /api/jobs/j1/cancel` through the exec bridge, as [`OPERATOR`]:
-/// what the CLI printed. Cancel runs the CLI and waits for it.
-fn bridge_cancel(port: u16) -> String {
+/// `script`, a `#!/bin/sh` CLI, which started as `blut cancel` prints to
+/// `<root>/cancelled` instead: the exec bridge relays nothing the CLI
+/// prints (docs/EXPORT_BOUNDARY.md), so [`bridge_cancel`] reads it there.
+fn bridge_cli(root: &Path, script: &str) -> String {
+    let body = script
+        .strip_prefix("#!/bin/sh\n")
+        .expect("a #!/bin/sh script");
+    format!(
+        "#!/bin/sh\nif [ \"$1\" = cancel ]; then exec > '{}'; fi\n{body}",
+        root.join("cancelled").display()
+    )
+}
+
+/// A fake `blut` that prints `name` ([`bridge_cli`]).
+fn fake_blut(root: &Path, name: &str) -> String {
+    bridge_cli(root, &format!("#!/bin/sh\necho {name}\n"))
+}
+
+/// `POST /api/jobs/j1/cancel` through the exec bridge, as [`OPERATOR`],
+/// for a job `j1` of `default` that the export boundary allows: what the
+/// CLI, a [`bridge_cli`], printed. Cancel runs the CLI and waits for it, and
+/// relays none of its output.
+fn bridge_cancel(root: &Path, port: u16) -> String {
+    let job = root.join("data/train-jobs/j1");
+    std::fs::create_dir_all(&job).unwrap();
+    std::fs::write(job.join("tenant"), "default\n").unwrap();
+    let cancelled = root.join("cancelled");
+    let _ = std::fs::remove_file(&cancelled);
     let (code, answer) = post(port, "/api/jobs/j1/cancel", OPERATOR, &json!({}));
     assert_eq!(code, 200, "{answer}");
-    answer["stdout"].as_str().unwrap().to_string()
+    assert_eq!(answer["job"], "j1", "{answer}");
+    assert!(answer.get("stdout").is_none(), "relayed: {answer}");
+    std::fs::read_to_string(&cancelled).unwrap()
 }
 
 /// `POST /api/jobs {"recipe": "r"}` through the exec bridge, as
-/// [`OPERATOR`]: what the CLI, started detached, wrote to its log.
-fn bridge_launch(port: u16) -> String {
+/// [`OPERATOR`]: what the CLI, started detached, wrote to its log in
+/// `state/web-launches` (the answer does not name the log).
+fn bridge_launch(root: &Path, port: u16) -> String {
     let (code, answer) = post(port, "/api/jobs", OPERATOR, &json!({"recipe": "r"}));
     assert_eq!(code, 202, "{answer}");
-    let log = PathBuf::from(answer["log"].as_str().unwrap());
+    let dir = root.join("state/web-launches");
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let text = dir
+            .read_dir()
+            .ok()
+            .and_then(|d| {
+                d.map(|e| e.unwrap().path())
+                    .find(|p| p.to_string_lossy().ends_with("-r.log"))
+            })
+            .and_then(|log| std::fs::read_to_string(log).ok())
+            .unwrap_or_default();
         if text.ends_with('\n') {
             return text;
         }
-        assert!(Instant::now() < deadline, "{} stayed empty", log.display());
+        assert!(
+            Instant::now() < deadline,
+            "no finished launch log in {}",
+            dir.display()
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -1423,7 +1472,7 @@ fn a_symlink_retargeted_after_start_up_changes_nothing_that_runs() {
     std::fs::remove_file(root.join("ws/tools/blut")).unwrap();
     symlink(root.join("ws/bin/blut"), root.join("ws/tools/blut")).unwrap();
     assert_eq!(dry_run_output(port, &token), ["RAN-ABSOLUTE"]);
-    assert_eq!(bridge_cancel(port), "RAN-ABSOLUTE\n");
+    assert_eq!(bridge_cancel(root, port), "RAN-ABSOLUTE\n");
 }
 
 #[cfg(unix)]
@@ -1448,8 +1497,8 @@ fn the_exec_bridge_starts_the_cli_resolved_at_start_up() {
     );
     // The GUI, a cancel and a recipe launch: one file.
     assert_eq!(dry_run_output(port, &token), ["RAN-ABSOLUTE"]);
-    assert_eq!(bridge_cancel(port), "RAN-ABSOLUTE\n");
-    assert_eq!(bridge_launch(port), "RAN-ABSOLUTE\n");
+    assert_eq!(bridge_cancel(&home.root, port), "RAN-ABSOLUTE\n");
+    assert_eq!(bridge_launch(&home.root, port), "RAN-ABSOLUTE\n");
 }
 
 #[cfg(unix)]
@@ -1461,17 +1510,17 @@ fn without_the_gui_the_exec_bridge_starts_the_cli_by_the_name_given() {
     // the bridge looks the name up each time, as in 0.4, and follows it.
     let home = Home::new();
     let root = &home.root;
-    executable(&root.join("v1/blut"), "#!/bin/sh\necho V1\n");
-    executable(&root.join("v2/blut"), "#!/bin/sh\necho V2\n");
+    executable(&root.join("v1/blut"), &fake_blut(root, "V1"));
+    executable(&root.join("v2/blut"), &fake_blut(root, "V2"));
     std::fs::create_dir_all(root.join("opt")).unwrap();
     let link = root.join("opt/blut");
     symlink(root.join("v1/blut"), &link).unwrap();
     let (_server, port) = home.serve_bridge(&root.join("start"), link.as_os_str(), &[]);
-    assert_eq!(bridge_cancel(port), "V1\n");
+    assert_eq!(bridge_cancel(root, port), "V1\n");
     std::fs::remove_file(&link).unwrap();
     symlink(root.join("v2/blut"), &link).unwrap();
-    assert_eq!(bridge_cancel(port), "V2\n");
-    assert_eq!(bridge_launch(port), "V2\n");
+    assert_eq!(bridge_cancel(root, port), "V2\n");
+    assert_eq!(bridge_launch(root, port), "V2\n");
 }
 
 /// A port held by this test on loopback for as long as the listener lives.
@@ -1558,8 +1607,11 @@ fn started_in_the_workspace_a_run_uses_the_files_blut_web_reads() {
     let cli = root.join("cli/blut");
     executable(
         &cli,
-        "#!/bin/sh\nprintf 'RECIPES=%s\\nLEDGER=%s\\n' \"${BLUT_USER_RECIPES_DIR-unset}\" \
-         \"${BLUT_COST_LEDGER-unset}\"\n",
+        &bridge_cli(
+            root,
+            "#!/bin/sh\nprintf 'RECIPES=%s\\nLEDGER=%s\\n' \"${BLUT_USER_RECIPES_DIR-unset}\" \
+             \"${BLUT_COST_LEDGER-unset}\"\n",
+        ),
     );
     let tokens = root.join("tokens.toml");
     let env: [(&str, &std::ffi::OsStr); 2] = [
@@ -1583,7 +1635,7 @@ fn started_in_the_workspace_a_run_uses_the_files_blut_web_reads() {
         ws.join("ledger.jsonl").display()
     );
     assert_eq!(dry_run_output(port, &token).join("\n") + "\n", expected);
-    assert_eq!(bridge_cancel(port), expected);
+    assert_eq!(bridge_cancel(root, port), expected);
 }
 
 #[cfg(unix)]

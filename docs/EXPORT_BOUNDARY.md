@@ -208,5 +208,9 @@ its output.
   nothing.
 - **The SSE stream** builds a boundary for each batch of new lines, on a
   blocking thread; it does not keep one across batches.
+- **The GUI's run status** (`GET /api/plan/runs/{launch}`, docs/GUI.md §4)
+  answers the job id and log tail of a run the GUI started without asking
+  the boundary about that job; the job's own routes (`/api/jobs/{id}/...`)
+  do ask it.
 - Unregistered clinical files read by a relative path, free-form trainer
   output in status lines, and timing side channels are not judged.

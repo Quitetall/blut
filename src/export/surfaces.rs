@@ -323,11 +323,17 @@ pub const WEB_ROUTES: &[(&str, Class)] = &[
     ),
     (
         "/api/plan/run",
-        NoTenantData("a stub; a run would launch through the launch custody"),
+        NoTenantData(
+            "starts a workspace plan as `plan run --tenant default`, through the launch \
+             custody; answers its launch id, or a dry run's log tail",
+        ),
     ),
     (
         "/api/plan/runs/{launch}",
-        NoTenantData("a stub; a run log would pass the boundary as a job"),
+        NoTenantData(
+            "the job id and log tail of a run this GUI started; not yet judged by the \
+             boundary as its job (owed)",
+        ),
     ),
     (
         "/api/comfy/import",
