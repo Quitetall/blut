@@ -125,6 +125,111 @@ fn stubborn_tree_script(pidfile: &Path) -> Vec<String> {
     vec!["sh".into(), "-c".into(), script]
 }
 
+/// The names of the user manager's environment that a stage can go
+/// without: not the ones `systemd-run` needs to reach the manager, nor
+/// `PATH`, `HOME`, the locale or the temporary directory.
+fn spare_manager_variables() -> Vec<String> {
+    let out = std::process::Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .output()
+        .expect("systemctl --user show-environment");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_string()))
+        .filter(|name| {
+            !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !name.starts_with("LC_")
+                && !name.starts_with("XDG_")
+                && ![
+                    "PATH",
+                    "HOME",
+                    "USER",
+                    "LOGNAME",
+                    "LANG",
+                    "TMPDIR",
+                    "DBUS_SESSION_BUS_ADDRESS",
+                ]
+                .contains(&name.as_str())
+        })
+        .collect()
+}
+
+/// The line `NAME=${NAME-unset}` that a stage prints, `NAME` being `name`:
+/// a stage of a clean request when `clean`, else one that inherits this
+/// process's environment.
+async fn seen_in_a_stage(launcher: &LocalSystemd, dir: &Path, name: &str, clean: bool) -> String {
+    let inner = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        format!("echo \"{name}=${{{name}-unset}}\" >&2"),
+    ];
+    let mut request = SpawnRequest::new("blut-systemd-test", &inner, dir);
+    if clean {
+        request = request.with_env_mode(blut::config::launcher::EnvMode::Clean);
+    }
+    let mut child = launcher
+        .spawn_contained_with(request, |c| {
+            c.stderr(std::process::Stdio::piped());
+        })
+        .await
+        .expect("spawn_contained_with");
+    let unit = child.unit().to_string();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&lines);
+    assert!(child.pump_stderr(move |l| sink.lock().unwrap().push(l)));
+    let status = tokio::time::timeout(Duration::from_secs(60), child.wait())
+        .await
+        .expect("exited")
+        .expect("wait");
+    assert!(status.success(), "{status:?}");
+    wait_unit_gone(&unit).await;
+    let text = lines.lock().unwrap().join("\n");
+    text.lines()
+        .find(|l| l.starts_with(&format!("{name}=")))
+        .unwrap_or_else(|| panic!("no {name} line: {text}"))
+        .to_string()
+}
+
+/// Step 1a of the test below.
+async fn manager_variables_stay_out(launcher: &LocalSystemd, dir: &Path) {
+    let spare = spare_manager_variables();
+    let [removed, kept, ..] = spare.as_slice() else {
+        eprintln!(
+            "skipped 1a: the user manager's environment holds fewer than two \
+             variables a stage can go without"
+        );
+        return;
+    };
+    let had = std::env::var_os(kept);
+    // SAFETY: the only test in this binary.
+    unsafe {
+        std::env::remove_var(removed);
+        std::env::set_var(kept, "from-the-driver");
+    }
+    assert_eq!(
+        seen_in_a_stage(launcher, dir, removed, false).await,
+        format!("{removed}=unset"),
+        "the manager's value reached the stage"
+    );
+    assert_eq!(
+        seen_in_a_stage(launcher, dir, kept, false).await,
+        format!("{kept}=from-the-driver")
+    );
+    assert_eq!(
+        seen_in_a_stage(launcher, dir, kept, true).await,
+        format!("{kept}=unset"),
+        "a clean request got the manager's value"
+    );
+    // SAFETY: as above.
+    unsafe {
+        match had {
+            Some(value) => std::env::set_var(kept, value),
+            None => std::env::remove_var(kept),
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_systemd_backend_contains_reports_and_tears_down() {
     let require_live = std::env::var_os("BLUT_REQUIRE_SYSTEMD_LIVE").is_some_and(|v| !v.is_empty());
@@ -207,6 +312,12 @@ async fn the_systemd_backend_contains_reports_and_tears_down() {
         "a failed exit the kernel did not OOM-kill is not an OOM"
     );
     wait_unit_gone(&unit).await;
+
+    // 1a. A unit starts from the user manager's environment, and `--setenv`
+    // only adds to it: a variable of the manager's that this process does
+    // not have (one blut-web removed, say) does not reach the stage, nor,
+    // in a clean request, one it has but does not pass.
+    manager_variables_stay_out(&launcher, tmp.path()).await;
 
     // 1b. A tree the kernel OOM-kills at the cap says so. Almost no swap
     // (zero is not expressible: it means "default"), or it would page out

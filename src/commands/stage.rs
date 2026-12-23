@@ -23,7 +23,8 @@
 //! variables, then the literal `env`, then what the engine sets: the checkpoint
 //! directory of a node with `checkpoint`, and the variables that identify the
 //! run. `command_gpu` sets `CUDA_VISIBLE_DEVICES` to the devices the node was
-//! granted.
+//! granted. Under the `systemd` backend, nothing of the user manager's own
+//! environment is added ([`EnvMode::Clean`]).
 //!
 //! Its stdout, stderr and exit code are written under
 //! `<job_dir>/logs/<node_idx>-<stage>/attempt-<n>/` (`stdout.log`,
