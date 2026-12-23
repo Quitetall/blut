@@ -109,12 +109,7 @@ pub(super) async fn resume(
     let mut ctx = launch
         .apply(ExecCtx::new(job_dir.to_path_buf()))
         .with_tenant(tenant.clone())
-        .with_custody(crate::export::resume_custody(
-            job_id,
-            &tenant,
-            &recipe_args,
-            None,
-        ))
+        .with_custody(crate::export::resume_custody(job_id, &tenant, &plan, None))
         .with_sync_io(false);
     if let Some(budget) = tenant_admission
         .executor_budget_gib(crate::broker::admission::DEFAULT_FLOOR_GIB)

@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 mod atomic_outputs;
 mod cache_key;
 mod control_kill;
+mod custody;
 mod divergence;
 mod gpu_sampler_leak;
 mod lifecycle;
@@ -367,9 +368,10 @@ fn dag_opt_advanced_gate_pipeline_cancel_after_cache_rename_rolls_back_before_li
         job_dir: ctx.job_dir,
         cache: ctx.cache,
         tenant: ctx.tenant,
-        custody: ctx
-            .custody
-            .unwrap_or(blut_types::trust::DataClass::Internal),
+        custody: crate::framework::stage::LaunchCustody::given(
+            ctx.custody
+                .unwrap_or(blut_types::trust::DataClass::Internal),
+        ),
         status: ctx.status,
         cancel: ctx.cancel,
         resources: ctx.resources,
@@ -502,9 +504,10 @@ fn ordinary_speculation_cache_insert_is_the_cancellation_linearization_point() {
         job_dir: ctx.job_dir,
         cache: ctx.cache,
         tenant: ctx.tenant,
-        custody: ctx
-            .custody
-            .unwrap_or(blut_types::trust::DataClass::Internal),
+        custody: crate::framework::stage::LaunchCustody::given(
+            ctx.custody
+                .unwrap_or(blut_types::trust::DataClass::Internal),
+        ),
         status: ctx.status,
         cancel: ctx.cancel,
         resources: ctx.resources,
@@ -631,9 +634,10 @@ fn speculative_external_reference_succeeds_without_portable_cache() {
         job_dir: ctx.job_dir,
         cache: ctx.cache,
         tenant: ctx.tenant,
-        custody: ctx
-            .custody
-            .unwrap_or(blut_types::trust::DataClass::Internal),
+        custody: crate::framework::stage::LaunchCustody::given(
+            ctx.custody
+                .unwrap_or(blut_types::trust::DataClass::Internal),
+        ),
         status: ctx.status,
         cancel: ctx.cancel,
         resources: ctx.resources,

@@ -19,7 +19,7 @@ pub(super) struct NodeEnv {
     pub(super) tenant: crate::tenant::Tenant,
     /// The launch custody every dispatch off the box obeys with the tenant
     /// ([`plan_custody`](super::request::plan_custody)).
-    pub(super) custody: blut_types::trust::DataClass,
+    pub(super) custody: crate::framework::stage::LaunchCustody,
     pub(super) status: Arc<StatusHub>,
     pub(super) cancel: CancellationToken,
     pub(super) resources: HashMap<Resource, Arc<tokio::sync::Semaphore>>,
@@ -100,7 +100,7 @@ impl NodeEnv {
     /// and the launch custody. Every dispatch off the box (p2p, cloud, SSH)
     /// asks it first.
     pub(super) fn may_leave_box(&self) -> bool {
-        blut_types::trust::custody_allows_off_box(&self.tenant, self.custody)
+        self.custody.allows_off_box(&self.tenant)
     }
 
     /// The host-admission query of node `idx`: its label, needs and class,

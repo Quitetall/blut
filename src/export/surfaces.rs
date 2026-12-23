@@ -356,8 +356,9 @@ pub const SIDECAR_ROUTES: &[(&str, &str, Class)] = &[
         "/metrics",
         Custody(
             "OpenMetrics of the status files the operator names; a job whose markers \
-             (JobCustody::of_markers: tenant and launch custody, either missing after the \
-             cutover) keep it on the box, and a restricted line, are not scraped",
+             (JobCustody::of_markers: tenant and launch custody; no custody marker, or no \
+             tenant marker after the cutover) keep it on the box, and a restricted line, are \
+             not scraped",
         ),
     ),
     ("crates/blut-metrics", "/healthz", NoTenantData("liveness")),
@@ -369,7 +370,10 @@ pub const SIDECAR_ROUTES: &[(&str, &str, Class)] = &[
 pub const PROGRAMS: &[(&str, Class)] = &[
     (
         "sbatch",
-        Custody("slurm submits the job to a cluster; launch custody over its reads is owed"),
+        Custody(
+            "slurm submits the job to a cluster, refused when its tenant or launch custody is \
+             restricted",
+        ),
     ),
     (
         "kubectl",
@@ -377,7 +381,10 @@ pub const PROGRAMS: &[(&str, Class)] = &[
     ),
     (
         "ray",
-        Custody("ray submits the job to a cluster; launch custody over its reads is owed"),
+        Custody(
+            "ray submits the job to a cluster, refused when its tenant or launch custody is \
+             restricted",
+        ),
     ),
     (
         "squeue",
@@ -408,9 +415,9 @@ pub const PROGRAMS: &[(&str, Class)] = &[
 
 /// Every off-box primitive, by the file that calls it and the call, and
 /// what gates it. Held to the source by a scan for the primitives: a new
-/// call site fails until it is listed. Launch custody (one `RunCustody`
-/// computed by the boundary at launch, docs/EXPORT_BOUNDARY.md §2.8) is owed
-/// to every `Custody` entry that says so.
+/// call site fails until it is listed. A dispatch obeys the launch custody
+/// the boundary judged (docs/EXPORT_BOUNDARY.md, "Launch custody"); an entry
+/// that says something is owed names what is not yet gated.
 pub const EGRESS: &[(&str, &str, Class)] = &[
     (
         "crates/blut-web/src/lib.rs",
@@ -503,7 +510,10 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
     (
         "src/config/launcher/slurm.rs",
         "Command::new(\"sbatch\")",
-        Custody("slurm refuses a restricted tenant; launch custody over its reads is owed"),
+        Custody(
+            "reached only by a stage of a launch whose tenant and launch custody allow it off \
+             the box (export::require_placeable, at launch and in the executor)",
+        ),
     ),
     (
         "src/config/launcher/slurm.rs",
@@ -528,7 +538,10 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
     (
         "src/config/launcher/ray.rs",
         "Command::new(\"ray\")",
-        Custody("ray refuses a restricted tenant; launch custody over its reads is owed"),
+        Custody(
+            "reached only by a stage of a launch whose tenant and launch custody allow it off \
+             the box (export::require_placeable, at launch and in the executor)",
+        ),
     ),
     (
         "crates/blut-notify/src/lib.rs",
@@ -545,8 +558,9 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         "deliver(",
         Custody(
             "status lines by the job's markers (JobCustody::of_markers: tenant and launch \
-             custody, either missing after the cutover Restricted) and each line's class; SLA \
-             breaches by the boundary's verdict on their job (sla::judged_observations) and \
+             custody; no custody marker, or no tenant marker after the cutover, Restricted) and \
+             each line's class; SLA \
+             breaches by the boundary's verdict on their job (sla::judge_breaches) and \
              its markers; experiment-ledger lines by their tenant (a withheld champion hash in \
              a line of an open experiment is owed)",
         ),

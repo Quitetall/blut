@@ -66,9 +66,11 @@ pub const TENANT_MARKER: &str = "tenant";
 
 /// Job ids minted from this time on (UTC, `YYYYMMDD-HHMMSS`) carry both job
 /// markers, [`TENANT_MARKER`] and [`CUSTODY_MARKER`], written by every launch
-/// before its run starts. A job without one is Restricted to every sidecar
-/// ([`JobCustody::of_markers`]), and the engine's export boundary withholds
-/// it (D5, docs/EXPORT_BOUNDARY.md).
+/// before its run starts. A job without its tenant marker is Restricted to
+/// every sidecar ([`JobCustody::of_markers`]), and the engine's export
+/// boundary withholds it (D5, docs/EXPORT_BOUNDARY.md). A job without its
+/// custody marker is Restricted whenever it was minted: an older one until
+/// the engine judges it and writes the marker (`blut lineage reindex`).
 pub const MARKER_CUTOVER: &str = "20261223-000000";
 
 /// Whether `job_id` is a job id (`YYYYMMDD-HHMMSS-NNNNNNNNN`) minted before
@@ -128,12 +130,15 @@ impl JobCustody {
     /// The custody of `job_id` (its directory's name) from what reading its
     /// tenant and custody markers found.
     ///
-    /// - The tenant marker: empty is the `default` tenant; any other text
-    ///   must parse and be canonical (`Tenant::parse(t).to_string() == t`,
-    ///   a trailing line break allowed). Missing reads as `default` (ADR
-    ///   0096) only for a job minted before [`MARKER_CUTOVER`].
-    /// - The custody marker: [`DataClass::from_marker`]. Missing reads as
-    ///   Internal only for a job minted before [`MARKER_CUTOVER`].
+    /// - The tenant marker must parse and be canonical
+    ///   (`Tenant::parse(t).to_string() == t`, a trailing line break
+    ///   allowed); an empty one is not, as the engine refuses it. Missing
+    ///   reads as `default` (ADR 0096) only for a job minted before
+    ///   [`MARKER_CUTOVER`].
+    /// - The custody marker: [`DataClass::from_marker`]. Missing is
+    ///   Restricted for every job: one minted before [`MARKER_CUTOVER`]
+    ///   stays on the box until the engine's export boundary judges it and
+    ///   writes its marker (`blut lineage reindex`).
     ///
     /// Anything else, an unreadable marker included, is Restricted.
     pub fn of_markers(job_id: &str, tenant: MarkerRead<'_>, custody: MarkerRead<'_>) -> Self {
@@ -141,14 +146,13 @@ impl JobCustody {
         let tenant = match tenant {
             MarkerRead::Text(text) => {
                 let label = text.trim_end_matches(['\n', '\r']);
-                Tenant::parse(label).filter(|t| label.is_empty() || t.to_string() == label)
+                Tenant::parse(label).filter(|t| !label.is_empty() && t.to_string() == label)
             }
             MarkerRead::Missing if legacy => Some(Tenant::default()),
             MarkerRead::Missing | MarkerRead::Unreadable => None,
         };
         let class = match custody {
             MarkerRead::Text(text) => DataClass::from_marker(text),
-            MarkerRead::Missing if legacy => DataClass::Internal,
             MarkerRead::Missing | MarkerRead::Unreadable => DataClass::Restricted,
         };
         let class = match &tenant {
@@ -271,9 +275,12 @@ mod tests {
     /// A job minted from the cutover on carries both markers; one without
     /// is Restricted. Every launch path used to write the tenant marker only,
     /// or nothing, and the sidecars read a missing custody marker as
-    /// Internal, so such a job's lines left the box whatever it read.
+    /// Internal, so such a job's lines left the box whatever it read. A job
+    /// minted before the cutover was Internal without one too, whatever it
+    /// read, and nothing judged it: it now stays on the box until the engine
+    /// writes its marker.
     #[test]
-    fn a_job_missing_a_marker_after_the_cutover_is_restricted() {
+    fn a_job_missing_a_marker_is_restricted() {
         use MarkerRead::{Missing, Text, Unreadable};
         let new = "20261223-000001-000000001";
         let old = "20261222-235959-999999999";
@@ -283,13 +290,14 @@ mod tests {
         // Both markers, open: the job may leave, before and after.
         assert!(open(new, Text("research/dev"), Text("internal")));
         assert!(open(old, Text("research/dev"), Text("internal\n")));
-        assert!(open(new, Text(""), Text("public")));
-        // A missing custody marker: Internal for a legacy job only.
+        assert!(open(new, Text("default"), Text("public")));
+        // A missing custody marker: Restricted, a legacy job's too.
         assert!(!open(new, Text("research/dev"), Missing));
-        assert!(open(old, Text("research/dev"), Missing));
+        assert!(!open(old, Text("research/dev"), Missing));
+        assert!(!open(old, Missing, Missing));
         // A missing tenant marker: `default` for a legacy job only.
         assert!(!open(new, Missing, Text("internal")));
-        assert!(open(old, Missing, Missing));
+        assert!(open(old, Missing, Text("internal")));
         assert_eq!(
             JobCustody::of_markers(old, Missing, Missing).tenant,
             Some(Tenant::default())
@@ -298,6 +306,11 @@ mod tests {
         assert!(!open("j1", Text("research/dev"), Missing));
         assert!(!open("j1", Missing, Text("internal")));
         assert!(open("j1", Text("research/dev"), Text("internal")));
+        // An empty tenant marker is refused, as the engine refuses it.
+        assert_eq!(
+            JobCustody::of_markers(old, Text(""), Text("internal")).tenant,
+            None
+        );
         // Unreadable, restricted, unparseable or non-canonical: Restricted.
         for (tenant, custody) in [
             (Unreadable, Text("internal")),
@@ -307,6 +320,8 @@ mod tests {
             (Text("research/dev"), Text("bogus")),
             (Text("a/b/c"), Text("internal")),
             (Text(" research"), Text("internal")),
+            (Text(""), Text("internal")),
+            (Text("\n"), Text("public")),
         ] {
             assert!(!open(new, tenant, custody), "{tenant:?} {custody:?}");
             assert!(!open(old, tenant, custody), "{tenant:?} {custody:?}");

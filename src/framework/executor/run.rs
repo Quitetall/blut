@@ -241,9 +241,16 @@ pub async fn execute_plan(plan: CompiledPlan, mut ctx: ExecCtx) -> Result<PlanRe
 /// p2p and cloud place stages only through an installed [`ExecutionAdapter`]
 /// (`ExecCtx::with_execution_adapter`). Without one every stage ran on this
 /// machine while the job recorded the remote placement, which is what `recipe
-/// run --launcher p2p` did. The CLI refuses these targets earlier; this is the
-/// backstop for every path into the executor, library callers included.
-pub(super) fn refuse_unplaced_target(ctx: &ExecCtx) -> Result<(), PlanError> {
+/// run --launcher p2p` did. A target that runs the whole plan off this
+/// machine (slurm, ray, cloud) is refused when the tenant or launch custody
+/// keeps it here ([`crate::export::require_placeable`]): slurm and ray were
+/// gated by the tenant and argument markers only. The CLI refuses these
+/// targets earlier; this is the backstop for every path into the executor,
+/// library callers included. A custody it had to judge is kept in `ctx`.
+pub(super) fn refuse_unplaced_target(
+    ctx: &mut ExecCtx,
+    plan: &CompiledPlan,
+) -> Result<(), PlanError> {
     use crate::config::launcher::LaunchTarget;
     match ctx.launch_target {
         LaunchTarget::K8s => Err(PlanError::Other(
@@ -262,7 +269,14 @@ pub(super) fn refuse_unplaced_target(ctx: &ExecCtx) -> Result<(), PlanError> {
                 .into(),
         )),
         _ => Ok(()),
+    }?;
+    if ctx.launch_target.runs_plan_off_box() {
+        let custody = plan_custody(ctx, plan).class();
+        ctx.custody = Some(custody);
+        crate::export::require_placeable(&ctx.tenant, custody, ctx.launch_target, "this plan")
+            .map_err(|error| PlanError::Other(error.to_string()))?;
     }
+    Ok(())
 }
 
 #[cfg(feature = "p2p")]
@@ -289,9 +303,9 @@ pub(super) fn has_execution_adapter(_ctx: &ExecCtx) -> bool {
 
 pub(super) async fn execute_prepared_plan(
     plan: CompiledPlan,
-    ctx: ExecCtx,
+    mut ctx: ExecCtx,
 ) -> Result<PlanResult, PlanError> {
-    refuse_unplaced_target(&ctx)?;
+    refuse_unplaced_target(&mut ctx, &plan)?;
     let mode = ctx
         .prepared_execution
         .as_ref()

@@ -370,7 +370,7 @@ mod tests {
         let attempt = |tenant: &str, custody: DataClass| {
             let mut ctx = StageContext::for_test(td.path().into(), td.path().join("s"));
             ctx.tenant = crate::tenant::Tenant::parse(tenant).unwrap();
-            ctx.custody = custody;
+            ctx.custody = crate::framework::stage::LaunchCustody::given(custody);
             let (input, args) = (input.clone(), args.clone());
             async move {
                 ObjectStore

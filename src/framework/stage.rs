@@ -50,7 +50,7 @@ use crate::framework::status::StageEvent;
 mod context;
 mod erased;
 
-pub use context::StageContext;
+pub use context::{LaunchCustody, StageContext};
 pub(crate) use context::{PipelineEmission, PipelineEmitter, pipeline_channel};
 pub use erased::{ErasedStageCtor, StageDyn};
 

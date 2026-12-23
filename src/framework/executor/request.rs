@@ -16,25 +16,22 @@ pub(super) const SEEDED_STAYS_LOCAL: &str =
 pub(super) const STAYS_FOR_CUSTODY: &str =
     "its tenant or launch custody is restricted, and restricted data never leaves this machine";
 
-/// The custody every dispatch of `plan` off the box obeys, with the tenant
-/// ([`NodeEnv::may_leave_box`]): the launch custody the launcher recorded
-/// ([`ExecCtx::with_custody`]). A caller that installed a way off the box (an
-/// execution adapter, SSH hosts) without one gets the export boundary's
+/// The custody every way of `plan` off the box obeys, with the tenant
+/// ([`NodeEnv::may_leave_box`], `StageContext::may_leave_box`): the launch
+/// custody the launcher recorded ([`ExecCtx::with_custody`]). A caller that
+/// gave none (a library caller of `execute_plan`) gets the export boundary's
 /// judgement of the plan's arguments, every node's included
-/// ([`crate::export::plan_launch_custody`], Restricted when it cannot judge).
-/// With no way off the box nothing leaves, and the tenant alone decides.
-pub(super) fn plan_custody(ctx: &ExecCtx, plan: &CompiledPlan) -> blut_types::trust::DataClass {
-    if let Some(custody) = ctx.custody {
-        return custody;
+/// ([`crate::export::plan_launch_custody`], Restricted when it cannot judge),
+/// made the first time a dispatch, a cluster launch target or a stage asks
+/// whether anything may leave.
+pub(super) fn plan_custody(
+    ctx: &ExecCtx,
+    plan: &CompiledPlan,
+) -> crate::framework::stage::LaunchCustody {
+    match ctx.custody {
+        Some(custody) => crate::framework::stage::LaunchCustody::given(custody),
+        None => crate::framework::stage::LaunchCustody::of_plan(&ctx.tenant, plan),
     }
-    #[cfg(feature = "p2p")]
-    let adapter = ctx.execution_adapter.is_some();
-    #[cfg(not(feature = "p2p"))]
-    let adapter = false;
-    if !adapter && ctx.remote.is_none() {
-        return blut_types::trust::DataClass::Internal;
-    }
-    crate::export::plan_launch_custody(&ctx.tenant, plan, None)
 }
 
 pub(super) fn execution_deadline(task: &NodeTask, env: &NodeEnv) -> ExecutionDeadline {
@@ -46,6 +43,20 @@ pub(super) fn execution_deadline(task: &NodeTask, env: &NodeEnv) -> ExecutionDea
         hard = hard.min(remaining);
     }
     ExecutionDeadline::from_now(task.timeout.soft, hard)
+}
+
+/// The class a request that runs here carries: Restricted when the tenant is
+/// restricted or the launch custody is known to be. It never leaves, and the
+/// local adapter does not act on it, so it does not have the boundary judge
+/// a run whose launcher gave no custody.
+pub(super) fn local_class(env: &NodeEnv) -> DataClassification {
+    let restricted = env.tenant.is_restricted()
+        || env.custody.known() == Some(blut_types::trust::DataClass::Restricted);
+    if restricted {
+        DataClassification::Restricted
+    } else {
+        DataClassification::Internal
+    }
 }
 
 pub(super) fn build_local_request(
@@ -76,11 +87,7 @@ pub(super) fn build_local_request(
             gpu: resources.contains(&Resource::Gpu),
             gpu_vram_gib: None,
         },
-        data_class: if env.may_leave_box() {
-            DataClassification::Internal
-        } else {
-            DataClassification::Restricted
-        },
+        data_class: local_class(env),
         deadline: execution_deadline(task, env),
         queue_class: Some(env.class),
     }

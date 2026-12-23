@@ -375,8 +375,13 @@ fn cluster_custody(
     tenant: &crate::tenant::Tenant,
     custody: blut_types::trust::DataClass,
 ) -> Result<blut_types::trust::DataClass> {
-    crate::export::require_off_box(tenant, custody, &format!("k8s cannot submit '{label}'"))
-        .map_err(|e| anyhow!("{e}"))?;
+    crate::export::require_placeable(
+        tenant,
+        custody,
+        crate::config::launcher::LaunchTarget::K8s,
+        &format!("'{label}'"),
+    )
+    .map_err(|e| anyhow!("{e}"))?;
     Ok(custody)
 }
 

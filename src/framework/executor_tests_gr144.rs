@@ -1600,7 +1600,8 @@ async fn a_remote_that_ignores_its_closed_input_is_killed_after_the_grace() {
         BOUND,
         remote.run(
             &remote.targets()[0].clone(),
-            &NodeExecRequest::new("job-gr144-deaf", 0, "gr144.wait", text("")),
+            &NodeExecRequest::new("job-gr144-deaf", 0, "gr144.wait", text(""))
+                .with_custody(crate::tenant::Tenant::default(), DataClass::Internal),
             &status,
             &cancel,
         ),

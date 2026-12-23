@@ -289,9 +289,9 @@ fn render_float(value: f64) -> String {
 /// The tenant parses, is canonical and is not restricted; the custody (what
 /// the engine's export boundary judged the launch to read) is not
 /// Restricted. A marker that cannot be read fails closed, and so does a
-/// missing one, except on a job minted before
-/// [`blut_types::trust::MARKER_CUTOVER`] (no tenant: `default`, ADR 0096; no
-/// custody: Internal).
+/// missing one, except a missing tenant marker of a job minted before
+/// [`blut_types::trust::MARKER_CUTOVER`] (`default`, ADR 0096). Such a job
+/// has no custody marker until the engine judges it.
 pub fn status_exportable(status: &std::path::Path) -> bool {
     use blut_types::trust::{CUSTODY_MARKER, JobCustody, MarkerRead, TENANT_MARKER};
     let Some(job_dir) = status.parent() else {
@@ -589,13 +589,25 @@ mod custody_tests {
             }
             dir.join("status.jsonl")
         };
-        // A job minted before the marker cutover may lack both markers.
+        // A job minted before the marker cutover may lack its tenant
+        // marker, but not its custody: the engine judges it and writes one.
+        // Without it, it was scraped whatever it read.
         let legacy = "20261201-120000-000000001";
-        assert!(super::status_exportable(&job(legacy, None, None)));
-        assert!(super::status_exportable(&job(
+        assert!(!super::status_exportable(&job(legacy, None, None)));
+        assert!(!super::status_exportable(&job(
             "20261201-120000-000000002",
             Some("research/dev"),
             None
+        )));
+        assert!(super::status_exportable(&job(
+            "20261201-120000-000000003",
+            None,
+            Some("internal")
+        )));
+        assert!(!super::status_exportable(&job(
+            "20261201-120000-000000004",
+            Some(""),
+            Some("internal")
         )));
         // One minted after it may not: hpo and k8s launches wrote no custody
         // marker, and a missing one read as Internal.

@@ -276,7 +276,7 @@ impl ExportBoundary<'_> {
     }
 
     /// The job directory of `job`, when the id can name one and it exists.
-    fn job_dir(&self, job: &str) -> Option<PathBuf> {
+    pub(super) fn job_dir(&self, job: &str) -> Option<PathBuf> {
         let dir = self.jobs_dir.join(job);
         (safe_job_component(job) && dir.is_dir()).then_some(dir)
     }

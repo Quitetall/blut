@@ -122,6 +122,12 @@ impl crate::framework::Cookbook for ProbeCookbook {
         static RECIPES: &[&crate::recipes::recipe::RecipeDef] = &[&PROBE_DEF];
         RECIPES
     }
+
+    fn stages_erased(&self) -> &'static [(&'static str, crate::framework::stage::ErasedStageCtor)] {
+        static ERASED: &[(&str, crate::framework::stage::ErasedStageCtor)] =
+            &[("launcher_probe_stage", || std::sync::Arc::new(ProbeStage))];
+        ERASED
+    }
 }
 
 fn registry() -> crate::framework::Catalog {
@@ -173,6 +179,51 @@ impl Sandbox {
 
     fn marker(&self) -> std::path::PathBuf {
         self.dir.path().join("stage-ran")
+    }
+
+    /// Set `key` to `value` until the sandbox drops.
+    fn set(&mut self, key: &'static str, value: impl AsRef<std::ffi::OsStr>) {
+        self.saved.push((key, std::env::var_os(key)));
+        // SAFETY: the caller holds TEST_ENV_LOCK for this guard's lifetime.
+        unsafe { std::env::set_var(key, value) };
+    }
+
+    /// A file the sandbox's dataset registry records as clinical: a launch
+    /// whose arguments name its path reads clinical data.
+    fn clinical_record(&self) -> std::path::PathBuf {
+        let path = self.dir.path().join("ward7").join("rec.edf");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"eeg").unwrap();
+        let registry = crate::datasets_db::registry_location().unwrap();
+        std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
+        let conn = crate::datasets_db::open_at(&registry).unwrap();
+        crate::datasets_db::add(
+            &conn,
+            &crate::datasets_db::DatasetRecord {
+                id: "id-ward".into(),
+                name: "ward".into(),
+                kind: "edf".into(),
+                source_path: path.clone(),
+                sha256: "5".repeat(64),
+                n_examples: 1,
+                n_tokens: None,
+                created_at: 1,
+                metadata: Some(r#"{"clinical":true}"#.into()),
+            },
+        )
+        .unwrap();
+        path
+    }
+
+    /// The custody marker of `job`, empty when it has none.
+    fn custody(&self, job: &str) -> String {
+        std::fs::read_to_string(
+            crate::paths::jobs_dir()
+                .unwrap()
+                .join(job)
+                .join(blut_types::trust::CUSTODY_MARKER),
+        )
+        .unwrap_or_default()
     }
 
     fn args(&self) -> String {
@@ -669,4 +720,234 @@ async fn the_probe_recipe_runs_and_writes_its_marker_locally() {
         .await
         .expect("a local run of the probe succeeds");
     assert!(sandbox.marker().exists(), "the local run wrote its marker");
+}
+
+// ── launch custody ─────────────────────────────────────────────────────
+
+/// `--launcher k8s` submits the whole plan to a cluster. A launch whose
+/// arguments read a record marked clinical must be refused before kubectl
+/// is asked anything, whether it names a recipe or a recipe file; an open
+/// one goes on to the cluster (here, a kubectl that does not exist).
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn k8s_refuses_a_launch_whose_custody_is_restricted_before_kubectl() {
+    let _lock = lock();
+    let reg = registry();
+    let mut sandbox = Sandbox::new();
+    sandbox.set("BLUT_K8S_IMAGE", "img:1");
+    sandbox.set("BLUT_KUBECTL", sandbox.dir.path().join("no-kubectl"));
+    let clinical = sandbox.clinical_record();
+    let file = |name: &str, tag: &std::path::Path| {
+        let path = sandbox.dir.path().join(name);
+        let spec = json!({
+            "name": "probe_file",
+            "version": 1,
+            "edges": [],
+            "nodes": [{
+                "stage": "launcher_probe_stage",
+                "args": { "marker": sandbox.marker(), "tag": tag },
+            }],
+        });
+        std::fs::write(&path, spec.to_string()).unwrap();
+        path.display().to_string()
+    };
+    let open_tag = sandbox.dir.path().join("open-tag");
+    for (restricted, tag) in [(true, clinical.as_path()), (false, open_tag.as_path())] {
+        let args = json!({ "marker": sandbox.marker(), "tag": tag }).to_string();
+        let spec = file(if restricted { "c.json" } else { "o.json" }, tag);
+        let runs: [Vec<&str>; 2] = [
+            vec![
+                "blut",
+                "recipe",
+                "run",
+                "launcher_probe",
+                "--args",
+                args.as_str(),
+            ],
+            vec!["blut", "recipe", "declare", spec.as_str(), "--run"],
+        ];
+        for mut argv in runs {
+            argv.extend(["--launcher", "k8s"]);
+            let err = super::run_recipe(&reg, recipe_cmd(&argv))
+                .await
+                .expect_err("no cluster here")
+                .to_string();
+            if restricted {
+                assert!(
+                    err.contains("--launcher k8s cannot place")
+                        && err.contains("launch custody is restricted")
+                        && err.contains("Nothing ran"),
+                    "{argv:?}: {err}"
+                );
+            } else {
+                assert!(!err.contains("launch custody"), "{argv:?}: {err}");
+            }
+            sandbox.assert_nothing_ran(&format!("{argv:?}"));
+        }
+    }
+}
+
+/// `--launcher slurm` and `--launcher ray` hand the plan's stages to a
+/// cluster, and were gated by the tenant and argument markers only: a launch
+/// that read a record marked clinical by path was submitted. It is refused
+/// before a job exists; an open launch runs.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn ray_refuses_a_launch_whose_custody_is_restricted() {
+    let _lock = lock();
+    let reg = registry();
+    let sandbox = Sandbox::new();
+    let clinical = sandbox.clinical_record();
+    let args = json!({ "marker": sandbox.marker(), "tag": clinical }).to_string();
+    let argv = [
+        "blut",
+        "recipe",
+        "run",
+        "launcher_probe",
+        "--args",
+        args.as_str(),
+        "--launcher",
+        "ray",
+    ];
+    let err = super::run_recipe(&reg, recipe_cmd(&argv))
+        .await
+        .expect_err("refused")
+        .to_string();
+    assert!(
+        err.contains("--launcher ray cannot place 'launcher_probe'")
+            && err.contains("launch custody is restricted")
+            && err.contains("Nothing ran"),
+        "{err}"
+    );
+    sandbox.assert_nothing_ran("a restricted ray launch");
+    let open = json!({ "marker": sandbox.marker(), "tag": "a" }).to_string();
+    let argv = [
+        "blut",
+        "recipe",
+        "run",
+        "launcher_probe",
+        "--args",
+        open.as_str(),
+        "--launcher",
+        "ray",
+    ];
+    super::run_recipe(&reg, recipe_cmd(&argv)).await.unwrap();
+    assert!(sandbox.marker().exists(), "an open ray launch ran");
+}
+
+/// An hpo study records its launch custody, judged over its search space as
+/// well as its arguments: a choice that names a record marked clinical makes
+/// the study Restricted, even when the trials drawn so far did not take it.
+/// Nothing but a call writing the markers held this; an Internal custody
+/// passed every test.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn an_hpo_study_records_the_custody_of_its_search_space() {
+    let _lock = lock();
+    let reg = registry();
+    for restricted in [true, false] {
+        let sandbox = Sandbox::new();
+        let clinical = sandbox.clinical_record();
+        let args = sandbox.args();
+        let param = if restricted {
+            format!("tag=choice(a,{})", clinical.display())
+        } else {
+            "tag=choice(a,b)".to_string()
+        };
+        let argv = [
+            "blut",
+            "hpo",
+            "run",
+            "launcher_probe",
+            "--args",
+            args.as_str(),
+            "--param",
+            param.as_str(),
+            "--algo",
+            "random",
+            "--max-trials",
+            "1",
+            "--metric",
+            "m.loss",
+            "--mode",
+            "min",
+        ];
+        let cmd = match Cli::try_parse_from(argv).expect("parse").command {
+            Some(Command::Hpo { cmd }) => cmd,
+            other => panic!("expected hpo, got {other:?}"),
+        };
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            super::run_hpo(&reg, cmd),
+        )
+        .await
+        .expect("the study ends");
+        let jobs = crate::jobs::list_jobs().unwrap();
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        let want = if restricted { "restricted" } else { "internal" };
+        assert_eq!(sandbox.custody(&jobs[0].id), want, "{param}");
+    }
+}
+
+/// `plan resume` judged a job stricter than its launch did (its arguments
+/// now read a record marked clinical) and kept its nodes here, but never
+/// recorded it: notify, track and metrics relayed the resumed run under the
+/// old `internal` marker. A job launched before the marker cutover with no
+/// custody marker was read as Internal too. Both are recorded now, and the
+/// legacy job's open data is judged open.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn plan_resume_records_the_custody_it_runs_under() {
+    let _lock = lock();
+    let reg = registry();
+    let sandbox = Sandbox::new();
+    let clinical = sandbox.clinical_record();
+    let resume = |job: String| {
+        let reg = &reg;
+        async move {
+            super::run_plan_cmd(
+                reg,
+                super::PlanCommand::Resume {
+                    id: job,
+                    shared_cache: false,
+                    sync_io: false,
+                    json: false,
+                },
+            )
+            .await
+        }
+    };
+    let launch = |job: &str, args: serde_json::Value| {
+        let dir = crate::paths::job_dir(job).unwrap();
+        super::RecipeMarker {
+            name: "launcher_probe".into(),
+            args: args.clone(),
+            source_args: Some(args),
+            resolved_handles: Default::default(),
+            launcher: None,
+        }
+        .write_to(&dir)
+        .unwrap();
+        crate::jobs::write_state(job, crate::jobs::JobState::Failed).unwrap();
+    };
+    // Launched open; its arguments now read a clinical record.
+    let job = crate::jobs::new_job_id();
+    launch(&job, json!({ "marker": sandbox.marker(), "tag": clinical }));
+    crate::jobs::write_launch_markers(
+        &job,
+        &crate::tenant::Tenant::default(),
+        blut_types::trust::DataClass::Internal,
+    )
+    .unwrap();
+    resume(job.clone()).await.unwrap();
+    assert_eq!(sandbox.custody(&job), "restricted");
+    // Launched before the cutover, recording nothing; its data is open.
+    let legacy = "20261201-000000-000000001";
+    launch(
+        legacy,
+        json!({ "marker": sandbox.dir.path().join("legacy-ran") }),
+    );
+    assert_eq!(sandbox.custody(legacy), "");
+    resume(legacy.to_string()).await.unwrap();
+    assert_eq!(sandbox.custody(legacy), "internal");
 }

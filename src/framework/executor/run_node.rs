@@ -240,6 +240,12 @@ pub(super) async fn run_node_with_admission(
                     class: env.class,
                     timeout: task.timeout,
                     pinned,
+                    tenant: &env.tenant,
+                    // Judged only for a node that may still go somewhere.
+                    custody: match pinned {
+                        Some(_) => blut_types::trust::DataClass::Restricted,
+                        None => env.custody.class(),
+                    },
                 };
                 let wait = crate::broker::placement::HoldWait {
                     node_idx: idx,
@@ -420,7 +426,7 @@ pub(super) async fn run_node_with_admission(
             cancel: stage_cancel.clone(),
             cache: env.cache.clone(),
             tenant: env.tenant.clone(),
-            custody: env.custody,
+            custody: env.custody.clone(),
             recipe_name: env.recipe_name.clone(),
             launch_target: env.launch_target,
             device_index: env.device_index,

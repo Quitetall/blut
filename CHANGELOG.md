@@ -911,20 +911,24 @@ release has had.
 - **The sidecars, SLA breaches and every dispatch off the box obey the launch
   custody (docs/EXPORT_BOUNDARY.md, "Launch custody").** hpo and k8s
   launches wrote no custody marker, and notify, track and metrics read a
-  missing one as Internal, so a research study that read clinical data had
-  its status lines posted, mirrored and scraped; they now read both job
-  markers by one rule (`blut_types::trust::JobCustody::of_markers`), under
-  which a job minted from the cutover on without both is Restricted, and every
-  path that mints a job writes both (`jobs::write_launch_markers`). An SLA
-  breach took its class from the run's tenant only and notify never read the
-  job's marker, so a breach of a job the boundary withholds posted its job id
-  off the box; `sla check` now asks the boundary about each job and notify
-  adds the job's markers, and a breach whose tenant is not canonical stays on
-  the box. p2p, cloud and SSH placement and `--launcher cloud` checked only
-  the tenant, k8s nothing, and `connector_store` put a job's bytes with no
-  check at all; each now refuses a launch whose custody is Restricted
-  (`ExecCtx::with_custody`, `StageContext::may_leave_box`), and a resume runs
-  under no looser a custody than its job recorded.
+  missing one as Internal, for every job launched before the cutover too, so
+  a study or run that read clinical data had its status lines posted,
+  mirrored and scraped; they now read both job markers by one rule
+  (`blut_types::trust::JobCustody::of_markers`), under which a missing
+  custody marker and an empty tenant marker are Restricted, every path that
+  mints a job writes both (`jobs::write_launch_markers`), and `blut lineage
+  reindex` judges each older job as an export of its job and writes its
+  marker. An SLA breach took its class from the run's tenant only; `sla
+  check` now evaluates first and asks the boundary about each job in breach,
+  once, and notify adds the job's markers. p2p, cloud and SSH placement
+  checked only the tenant, slurm and ray only the tenant and argument
+  markers, k8s nothing, and `connector_store` put a job's bytes unchecked,
+  with no custody at all for a library caller; each now obeys the launch
+  custody (`ExecCtx::with_custody`, `export::require_placeable`,
+  `StageContext::may_leave_box`), a run no launcher judged is judged by the
+  boundary when first asked, a host running another's node refuses a
+  restricted one and records its markers, and a resume records the stricter
+  custody it runs under.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 

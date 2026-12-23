@@ -89,7 +89,7 @@ pub(super) async fn prepare_private(
         job_dir: scratch_root.clone(),
         cache: Arc::new(CacheHandle::job_local(scratch_root.join("_cache"))),
         tenant: canonical_env.tenant.clone(),
-        custody: canonical_env.custody,
+        custody: canonical_env.custody.clone(),
         status,
         cancel,
         resources: canonical_env.resources.clone(),

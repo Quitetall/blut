@@ -550,7 +550,11 @@ pub(in crate::cli) fn prepare_compiled_plan_launch(
         &plan_args,
         marker.as_ref().and_then(|m| m.source_args.as_ref()),
     );
-    // Every dispatch off the box (p2p, cloud, SSH hosts) obeys it too.
+    // Every dispatch off the box (p2p, cloud, SSH hosts) obeys it too, and
+    // a target that runs the whole plan elsewhere (slurm, ray, cloud) is
+    // refused here, before a job exists.
+    crate::export::require_placeable(&tenant, custody, launch_target, &format!("'{name}'"))
+        .map_err(|e| anyhow!("{e}"))?;
     ctx = ctx.with_custody(custody);
     if let Some(remote) =
         remote_cache_for_launch(reg, &tenant, custody, std::env::var_os(REMOTE_CACHE_ENV))?

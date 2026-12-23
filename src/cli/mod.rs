@@ -673,10 +673,18 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
                 &marker.name,
             )?;
 
-            // What its launch recorded and what its arguments read now, the
-            // stricter: every dispatch off the box obeys it.
+            // What its launch recorded and what its plan reads now, the
+            // stricter, recorded in its job directory: every dispatch off
+            // the box and every sidecar obeys it.
             let custody =
-                crate::export::resume_custody(&job_id, &tenant, &args, marker.source_args.as_ref());
+                crate::export::resume_custody(&job_id, &tenant, &plan, marker.source_args.as_ref());
+            crate::export::require_placeable(
+                &tenant,
+                custody,
+                launch_target,
+                &format!("`plan resume` of {job_id}"),
+            )
+            .map_err(|e| anyhow!("{e}"))?;
             let mut ctx = launch.apply(ExecCtx::new(job_dir.clone()));
             ctx = ctx
                 .with_tenant(tenant.clone())

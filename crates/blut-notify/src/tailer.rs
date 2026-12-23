@@ -779,11 +779,13 @@ mod tests {
         report.custody_refused
     }
 
-    /// A job minted after the marker cutover with no custody marker (hpo,
-    /// k8s and others wrote the tenant only) was read as Internal, and its
-    /// status lines left the box. A legacy job keeps the old reading.
+    /// A job with no custody marker was read as Internal, and its status
+    /// lines left the box: one minted after the marker cutover (hpo, k8s and
+    /// others wrote the tenant only), and every job minted before it,
+    /// whatever it read. Each stays on the box until its marker says
+    /// otherwise; a legacy job's is written when the engine judges it.
     #[test]
-    fn a_job_minted_after_the_cutover_without_a_custody_marker_stays_on_the_box() {
+    fn a_job_without_a_custody_marker_stays_on_the_box() {
         let new = "20261223-120000-000000001";
         let old = "20261201-120000-000000001";
         let research = [("tenant", "research/dev")];
@@ -791,8 +793,12 @@ mod tests {
         assert_eq!(refused_off_box(new, &research, &[]), 1);
         assert_eq!(refused_off_box(new, &[("custody", "internal")], &[]), 1);
         assert_eq!(refused_off_box(new, &both, &[]), 0);
-        assert_eq!(refused_off_box(old, &research, &[]), 0);
-        assert_eq!(refused_off_box(old, &[], &[]), 0);
+        assert_eq!(refused_off_box(old, &research, &[]), 1);
+        assert_eq!(refused_off_box(old, &[], &[]), 1);
+        // Judged and recorded open: a legacy job with no tenant marker is the
+        // `default` tenant's (ADR 0096).
+        assert_eq!(refused_off_box(old, &both, &[]), 0);
+        assert_eq!(refused_off_box(old, &[("custody", "internal")], &[]), 0);
     }
 
     /// An SLA breach went out by its own tenant and class only, never
@@ -816,11 +822,20 @@ mod tests {
             0
         );
         assert_eq!(refused_off_box(job, &open, &[(job, "shared", internal)]), 1);
-        // A legacy job with no tenant marker has nothing to disagree with.
+        // A legacy job with no tenant marker has nothing to disagree with,
+        // once its custody is recorded; until then its breach stays here.
         let old = "20261201-120000-000000001";
         assert_eq!(
-            refused_off_box(old, &[], &[(old, "research/dev", internal)]),
+            refused_off_box(
+                old,
+                &[("custody", "internal")],
+                &[(old, "research/dev", internal)]
+            ),
             0
+        );
+        assert_eq!(
+            refused_off_box(old, &[], &[(old, "research/dev", internal)]),
+            2
         );
         assert_eq!(
             refused_off_box(job, &open, &[(job, "research/dev", DataClass::Restricted)]),

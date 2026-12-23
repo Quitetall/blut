@@ -103,8 +103,9 @@ impl Custody {
     /// ([`blut_types::trust::JobCustody::of_markers`]): its custody marker
     /// (what the engine's export boundary judged its launch to read) and its
     /// tenant marker, which must name this run's tenant. A marker that
-    /// cannot be read is Restricted, and so is a job minted after
-    /// [`blut_types::trust::MARKER_CUTOVER`] that lacks one.
+    /// cannot be read is Restricted, and so is a missing custody marker, or
+    /// a missing tenant marker of a job minted from
+    /// [`blut_types::trust::MARKER_CUTOVER`] on.
     pub fn with_job_marker(mut self, job_dir: &Path) -> Self {
         use blut_types::trust::{CUSTODY_MARKER, JobCustody, MarkerRead, TENANT_MARKER};
         let job_id = job_dir

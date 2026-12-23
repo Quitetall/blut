@@ -648,6 +648,65 @@ fn sla_check_sees_indexed_runs() {
     assert_eq!(report.breaches.len(), 1, "{:?}", report.breaches);
 }
 
+/// `sla check`, the pass sensord and `schedule sla check` run, wrote each
+/// breach with the class of its run's tenant, so notify posted the job id of
+/// a run whose launch custody was Restricted. It then judged every indexed
+/// run on every pass, whatever breached. It now judges each job in breach
+/// once, as an export of its job, and no other.
+#[test]
+fn sla_check_judges_each_breaching_job_and_no_other() {
+    use blut_types::trust::DataClass;
+    let _g = crate::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let dirs = IsolatedDirs::new();
+    let launch = |job: &str, tenant: &str, custody: DataClass, recipe: &str| {
+        let tenant = crate::tenant::Tenant::parse(tenant).unwrap();
+        crate::jobs::write_launch_markers(job, &tenant, custody).unwrap();
+        crate::jobs::write_provenance(job, None).unwrap();
+        let path = crate::paths::job_dir(job).unwrap().join("provenance.json");
+        let mut rec = crate::jobs::read_provenance(job).unwrap().unwrap();
+        rec.started_unix -= 600;
+        std::fs::write(&path, serde_json::to_vec(&rec).unwrap()).unwrap();
+        crate::jobs::write_state(job, crate::jobs::JobState::Done).unwrap();
+        ingest_job(job, recipe, "done").unwrap();
+    };
+    let open = "20261223-010203-000000011";
+    let tainted = "20261223-010203-000000012";
+    let other = "20261223-010203-000000013";
+    launch(open, "research/a", DataClass::Internal, "train");
+    launch(tainted, "research/b", DataClass::Restricted, "train");
+    launch(other, "research/c", DataClass::Internal, "other");
+    let rules = dirs._td.path().join("sla.toml");
+    std::fs::write(
+        &rules,
+        "[[rule]]\nname = \"cap\"\nrecipe = \"train\"\nmax_runtime_secs = 60\n",
+    )
+    .unwrap();
+    let out = dirs._td.path().join("sla.jsonl");
+    crate::sla::JUDGED.with(|count| count.set(0));
+    let report = crate::sla::check_paths(&rules, &out).unwrap();
+    assert_eq!(report.run_count, 3);
+    assert_eq!(crate::sla::JUDGED.with(|count| count.get()), 2);
+    let written: std::collections::BTreeMap<String, DataClass> = std::fs::read_to_string(&out)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let breach = crate::sla::SlaBreach::from_line(line).unwrap();
+            (breach.job_id, breach.data_class)
+        })
+        .collect();
+    assert_eq!(
+        written,
+        [
+            (open.to_string(), DataClass::Internal),
+            (tainted.to_string(), DataClass::Restricted),
+        ]
+        .into_iter()
+        .collect()
+    );
+}
+
 #[test]
 fn freshness_verdict_classifies_code_drift() {
     // Same SHA → FRESH.

@@ -381,6 +381,15 @@ where
             request.stage
         ));
     }
+    // Nor does a node of a job whose tenant or launch custody is restricted,
+    // whatever the submitter decided: the same second check.
+    if !blut_types::trust::custody_allows_off_box(&request.tenant, request.custody) {
+        return Err(format!(
+            "job {}'s tenant or launch custody is restricted, and restricted data never runs \
+             on another host",
+            request.job_id
+        ));
+    }
     let input = match &request.input {
         Some(_) => None,
         None => {
@@ -395,6 +404,11 @@ where
         }
     };
     let job_dir = create_job_dir(&cfg.jobs_root, &request.job_id, request.node_idx)?;
+    // The node's directory records the submitting job's tenant and custody,
+    // as every job directory does: this host's sidecars relay its lines by
+    // them, and keep a directory without them on the box.
+    crate::jobs::write_markers_in(&job_dir, &request.tenant, request.custody)
+        .map_err(|e| format!("record the custody of {}: {e}", job_dir.display()))?;
     let input = match (input, &request.input) {
         (Some(unit), _) => unit,
         (None, Some(stored)) => crate::framework::artifact_store::restore(
@@ -423,6 +437,8 @@ where
     }
 
     let mut ctx = crate::framework::ExecCtx::new(job_dir.clone())
+        .with_tenant(request.tenant.clone())
+        .with_custody(request.custody)
         .with_class(request.class)
         .with_host_admission(cfg.admission.clone());
     if let Some(broker) = &cfg.broker {
@@ -803,6 +819,20 @@ mod tests {
         }
     }
 
+    /// [`NodeExecRequest::new`] of a job in the default tenant whose launch
+    /// custody lets it leave, as the executor sends only such a node.
+    fn open_request(
+        job_id: &str,
+        node_idx: u32,
+        stage: &str,
+        args: serde_json::Value,
+    ) -> NodeExecRequest {
+        NodeExecRequest::new(job_id, node_idx, stage, args).with_custody(
+            crate::tenant::Tenant::default(),
+            blut_types::trust::DataClass::Internal,
+        )
+    }
+
     impl Drop for Sandbox {
         fn drop(&mut self) {
             for (name, value) in self.prev.drain(..) {
@@ -872,7 +902,7 @@ mod tests {
             BOUND,
             remote.run(
                 &target(),
-                &NodeExecRequest::new(
+                &open_request(
                     "job-1",
                     2,
                     "ssh-test.say",
@@ -894,7 +924,7 @@ mod tests {
             BOUND,
             remote.run(
                 &target(),
-                &NodeExecRequest::new("job-1", 3, "ssh-test.upper", serde_json::json!({}))
+                &open_request("job-1", 3, "ssh-test.upper", serde_json::json!({}))
                     .with_input(said.output.clone()),
                 &status,
                 &cancel,
@@ -918,6 +948,28 @@ mod tests {
         let jobs = sandbox.dir.path().join("remote-jobs");
         assert!(jobs.join("job-1.n2").join("status.jsonl").is_file());
         assert!(jobs.join("job-1.n3").is_dir());
+        // Each records the submitting job's tenant and custody, which the
+        // host's sidecars read: a directory without them stays on the box,
+        // and these had none.
+        for node in ["job-1.n2", "job-1.n3"] {
+            let dir = jobs.join(node);
+            let read = |name: &str| std::fs::read_to_string(dir.join(name));
+            let (tenant, custody) = (
+                read(blut_types::trust::TENANT_MARKER),
+                read(blut_types::trust::CUSTODY_MARKER),
+            );
+            assert_eq!(tenant.as_deref().ok(), Some("default"), "{node}");
+            assert_eq!(custody.as_deref().ok(), Some("internal"), "{node}");
+            assert!(
+                blut_types::trust::JobCustody::of_markers(
+                    node,
+                    blut_types::trust::MarkerRead::of(&tenant),
+                    blut_types::trust::MarkerRead::of(&custody),
+                )
+                .allows_off_box(),
+                "{node}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -930,7 +982,7 @@ mod tests {
             BOUND,
             executor(&transport, &other).run(
                 &target(),
-                &NodeExecRequest::new("job-2", 0, "ssh-test.say", serde_json::json!({})),
+                &open_request("job-2", 0, "ssh-test.say", serde_json::json!({})),
                 &status,
                 &CancellationToken::new(),
             ),
@@ -1001,7 +1053,7 @@ mod tests {
         .unwrap();
         protocol::write_line(
             &mut stdin,
-            &ClientMsg::NodeExecRequest(Box::new(NodeExecRequest::new(
+            &ClientMsg::NodeExecRequest(Box::new(open_request(
                 "job-3",
                 0,
                 "ssh-test.wait",
@@ -1045,7 +1097,7 @@ mod tests {
             BOUND,
             executor(&transport, IDENTITY).run(
                 &target(),
-                &NodeExecRequest::new("job-4", 0, "ssh-test.wait", serde_json::json!({})),
+                &open_request("job-4", 0, "ssh-test.wait", serde_json::json!({})),
                 &status,
                 &cancel,
             ),
@@ -1072,7 +1124,7 @@ mod tests {
             BOUND,
             executor(&transport, IDENTITY).run(
                 &target(),
-                &NodeExecRequest::new(
+                &open_request(
                     "job-5",
                     7,
                     "ssh-test.say",
@@ -1197,20 +1249,40 @@ mod tests {
         let cancel = CancellationToken::new();
         for (request, expect) in [
             (
-                NodeExecRequest::new("job-6", 0, "ssh-test.nope", serde_json::json!({})),
+                open_request("job-6", 0, "ssh-test.nope", serde_json::json!({})),
                 "no stage named 'ssh-test.nope' is registered on loopback-host",
             ),
             (
-                NodeExecRequest::new("../escape", 0, "ssh-test.say", serde_json::json!({})),
+                open_request("../escape", 0, "ssh-test.say", serde_json::json!({})),
                 "is not a plain name",
             ),
             (
-                NodeExecRequest::new("job-6", 0, "ssh-test.upper", serde_json::json!({})),
+                open_request("job-6", 0, "ssh-test.upper", serde_json::json!({})),
                 "takes 'ssh-test.note', but the request carries no input",
             ),
             (
-                NodeExecRequest::new("job-6", 0, "ssh-test.secret", serde_json::json!({})),
+                open_request("job-6", 0, "ssh-test.secret", serde_json::json!({})),
                 "restricted data",
+            ),
+            // A node of a job whose custody is restricted, or that names
+            // none, is refused here too, whatever the submitter decided.
+            (
+                open_request("job-6", 0, "ssh-test.say", serde_json::json!({})).with_custody(
+                    crate::tenant::Tenant::default(),
+                    blut_types::trust::DataClass::Restricted,
+                ),
+                "launch custody is restricted",
+            ),
+            (
+                NodeExecRequest::new("job-6", 0, "ssh-test.say", serde_json::json!({})),
+                "launch custody is restricted",
+            ),
+            (
+                open_request("job-6", 0, "ssh-test.say", serde_json::json!({})).with_custody(
+                    crate::tenant::Tenant::parse("clinical/prod").unwrap(),
+                    blut_types::trust::DataClass::Internal,
+                ),
+                "launch custody is restricted",
             ),
         ] {
             let err =
@@ -1239,7 +1311,7 @@ mod tests {
             BOUND,
             executor(&refusing, IDENTITY).run(
                 &target(),
-                &NodeExecRequest::new("job-7", 0, "ssh-test.say", serde_json::json!({})),
+                &open_request("job-7", 0, "ssh-test.say", serde_json::json!({})),
                 &status,
                 &cancel,
             ),

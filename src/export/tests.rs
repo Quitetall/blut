@@ -1172,15 +1172,33 @@ fn an_sla_breach_is_judged_by_the_boundary_and_the_recorded_custody() {
         "restricted",
     )
     .unwrap();
-    assert!(w.clean(open) && w.clean(recorded) && !w.clean(tainted));
+    // `legacy` was launched before the marker cutover and records no
+    // custody: the boundary allows it, but nothing judged it yet.
+    let legacy = "20260101-000000-000000045";
+    started(legacy, "research/dev");
+    w.db.record_run_scan(legacy, false, &[]).unwrap();
+    w.job_dir(legacy, Some("research/dev"), None);
+    assert!(w.clean(open) && w.clean(recorded) && w.clean(legacy) && !w.clean(tainted));
     let class = |stores: Option<&Stores>| {
-        let mut got: Vec<(String, DataClass)> = crate::sla::judged_observations(&w.db, stores, 10)
-            .unwrap()
+        let mut breaches: Vec<crate::sla::SlaBreach> = [open, tainted, recorded, clinical, legacy]
             .into_iter()
-            .map(|o| (o.job_id, o.data_class))
+            .map(|job| crate::sla::SlaBreach {
+                rule: "cap".into(),
+                kind: crate::sla::SlaKind::MaxRuntime,
+                job_id: job.into(),
+                tenant: "research/dev".into(),
+                data_class: DataClass::Internal,
+                observed_secs: 2,
+                limit_secs: 1,
+                summary: format!("max_runtime breach on job {job}"),
+                detected_unix: 10,
+            })
             .collect();
-        got.sort_by(|a, b| a.0.cmp(&b.0));
-        got
+        crate::sla::judge_breaches(&w.db, stores, &mut breaches);
+        breaches
+            .into_iter()
+            .map(|b| (b.job_id, b.data_class))
+            .collect::<Vec<_>>()
     };
     assert_eq!(
         class(Some(&w.stores)),
@@ -1189,10 +1207,87 @@ fn an_sla_breach_is_judged_by_the_boundary_and_the_recorded_custody() {
             (tainted.to_string(), DataClass::Restricted),
             (recorded.to_string(), DataClass::Restricted),
             (clinical.to_string(), DataClass::Restricted),
+            (legacy.to_string(), DataClass::Restricted),
         ]
     );
     // No stores to judge by: every breach stays on the box.
     assert!(class(None).iter().all(|(_, c)| *c == DataClass::Restricted));
+    // Once the engine judged the legacy job, its breach may leave.
+    let b = w.boundary();
+    assert_eq!(
+        b.record_legacy_custody(legacy).unwrap(),
+        Some(DataClass::Internal)
+    );
+    drop(b);
+    assert!(
+        class(Some(&w.stores))
+            .iter()
+            .any(|(job, c)| job == legacy && *c == DataClass::Internal)
+    );
+}
+
+/// A job launched before the marker cutover records no custody, and the
+/// sidecars read that as Internal whatever the job read: a research run of
+/// 2026-12-15 that read a clinical record by path was posted, mirrored and
+/// scraped. The engine now judges each such job as an export of its job and
+/// writes the verdict; until then the sidecars keep it on the box.
+#[test]
+fn a_legacy_job_without_a_custody_marker_is_judged_and_recorded() {
+    use blut_types::trust::{CUSTODY_MARKER, DataClass, JobCustody, MarkerRead};
+    let w = World::new();
+    let ward = w.record("ward", &h('5'), Some(r#"{"clinical":true}"#));
+    let open = "20261215-000000-000000001";
+    let tainted = "20261215-000000-000000002";
+    let marked = "20261215-000000-000000003";
+    let new = "20261223-000000-000000004";
+    w.run(open, "research/dev");
+    w.run_reading(
+        tainted,
+        "research/dev",
+        &[RunRead::new(
+            ReadKind::Path,
+            ward.source_path.display().to_string(),
+        )],
+    );
+    w.run(marked, "research/dev");
+    w.run(new, "research/dev");
+    for job in [open, tainted, marked, new] {
+        w.job_dir(job, Some("research/dev"), None);
+    }
+    std::fs::write(w.stores.jobs.join(marked).join(CUSTODY_MARKER), "internal").unwrap();
+    let sidecar = |job: &str| {
+        let dir = w.stores.jobs.join(job);
+        let read = |name: &str| std::fs::read_to_string(dir.join(name));
+        let (tenant, custody) = (read("tenant"), read(CUSTODY_MARKER));
+        JobCustody::of_markers(job, MarkerRead::of(&tenant), MarkerRead::of(&custody))
+            .allows_off_box()
+    };
+    // Before the engine judged them, the sidecars keep both legacy jobs here.
+    assert!(!sidecar(open) && !sidecar(tainted));
+    let done = record_legacy_custody(&w.stores).unwrap();
+    assert_eq!((done.judged, done.restricted), (2, 1));
+    let marker = |job: &str| std::fs::read_to_string(w.stores.jobs.join(job).join(CUSTODY_MARKER));
+    assert_eq!(marker(open).unwrap(), "internal");
+    assert_eq!(marker(tainted).unwrap(), "restricted");
+    // Open legacy data still leaves; the tainted job does not.
+    assert!(sidecar(open) && !sidecar(tainted));
+    // A recorded marker is never rewritten, and a job minted from the
+    // cutover on is not legacy: it stays as its launch left it.
+    assert_eq!(marker(marked).unwrap(), "internal");
+    assert!(marker(new).is_err());
+    assert_eq!(w.boundary().record_legacy_custody(open).unwrap(), None);
+    assert_eq!(
+        record_legacy_custody(&w.stores).unwrap(),
+        LegacyCustody::default()
+    );
+    // A recorded custody is only ever made stricter.
+    let dir = w.stores.jobs.join(open);
+    assert!(!crate::jobs::record_custody_at(&dir, DataClass::Public).unwrap());
+    assert_eq!(marker(open).unwrap(), "internal");
+    assert!(crate::jobs::record_custody_at(&dir, DataClass::Restricted).unwrap());
+    assert_eq!(marker(open).unwrap(), "restricted");
+    assert!(!crate::jobs::record_custody_at(&dir, DataClass::Internal).unwrap());
+    assert_eq!(marker(open).unwrap(), "restricted");
 }
 
 /// Every path that mints a job writes both job markers before its run
