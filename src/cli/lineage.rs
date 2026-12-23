@@ -191,7 +191,9 @@ pub(super) fn run_lineage_card(hash: &str, json: bool) -> Result<()> {
     if json {
         json_out::emit_export(&boundary, "blut.model-card/v1", &card)?;
     } else {
-        let text = boundary.scrub(&card.render()).map_err(|e| anyhow!("{e}"))?;
+        let text = boundary
+            .scrub_rendered(&card.render(), &card)
+            .map_err(|e| anyhow!("{e}"))?;
         print!("{text}");
     }
     Ok(())

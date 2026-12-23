@@ -166,18 +166,14 @@ fn respond(
     format: Format,
 ) -> blut::error::Result<Response> {
     match format {
-        Format::Json => {
-            let text = serde_json::to_string(snap)
-                .map_err(|e| blut::error::TrainError::other(e.to_string()))?;
-            Ok((
-                [(header::CONTENT_TYPE, "application/json")],
-                b.redact_json_text(&text)?,
-            )
-                .into_response())
-        }
+        Format::Json => Ok((
+            [(header::CONTENT_TYPE, "application/json")],
+            b.export_json(snap)?,
+        )
+            .into_response()),
         Format::Text => Ok((
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            b.scrub(&blut::queue::render::frame(snap, None))?,
+            b.scrub_rendered(&blut::queue::render::frame(snap, None), snap)?,
         )
             .into_response()),
     }

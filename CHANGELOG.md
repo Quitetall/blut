@@ -444,6 +444,24 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **The export backstop replaces what it missed, and keeps what it must
+  not replace.** `redact` and `scrub` now replace a withheld registry
+  record's path or name where spaces or delimiters are in it
+  (`--data=/srv/EEG Exports/rec.edf`, `trained on Ward 7 ICU`) and any path
+  inside its directory, a withheld job glued into a longer token (a Slurm
+  name `blut-<job>-0`, a lease `l-<job>`), and a withheld hash with more hex
+  after it. A record's name before `@` and a source id it declares are
+  withheld only when no record an export may show shares them (an open
+  `tuh@v3` exported as `[withheld]@v3` beside a withheld `tuh@v1`); the bare
+  words `clinical` and `restricted` stay as a key or inside text (every
+  catalog entry lost its `clinical` field, and licence names were cut); a
+  view keeps its type's own field and variant names (a restricted record
+  named `train@v1` made every experiment view answer 503); and a model card
+  is redacted before its hashes are taken (`lineage card` and `GET
+  /api/lineage/card` printed cards that failed their own verification, and
+  whose hash depended on what was withheld). Every `--json` export and every
+  web JSON route is redacted as its type serializes it
+  (`ExportBoundary::export_json`).
 - **One fail-closed export boundary for every surface that leaves the box
   (`blut::export::ExportBoundary`, docs/EXPORT_BOUNDARY.md).** Restricted
   data leaked through one export path after another, each fixed on its own.

@@ -618,7 +618,12 @@ pub(crate) async fn run_card(_reg: &Catalog, args: CardArgs) -> Result<()> {
                 text.push_str(&format!("  {pointer}\n"));
             }
         }
-        print!("{}", boundary.scrub(&text).map_err(|e| anyhow!("{e}"))?);
+        print!(
+            "{}",
+            boundary
+                .scrub_rendered(&text, &card)
+                .map_err(|e| anyhow!("{e}"))?
+        );
         Ok(())
     })
     .map_err(classified)

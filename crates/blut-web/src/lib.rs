@@ -98,14 +98,14 @@ async fn exported<T: Send + 'static>(
     }
 }
 
-/// `value` as JSON, through the boundary's redaction.
+/// `value` as JSON, through the boundary's redaction of it as its type
+/// serializes it ([`blut::export::ExportBoundary::export_json`]): the CLI's
+/// `--json` of the same view, compact.
 fn export_json<T: serde::Serialize>(
     boundary: &blut::export::ExportBoundary<'_>,
     value: &T,
 ) -> blut::error::Result<Response> {
-    let text =
-        serde_json::to_string(value).map_err(|e| blut::error::TrainError::other(e.to_string()))?;
-    let text = boundary.redact_json_text(&text)?;
+    let text = boundary.export_json(value)?;
     Ok((
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         text,

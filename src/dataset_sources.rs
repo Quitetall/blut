@@ -386,23 +386,25 @@ pub(crate) fn licensed_card(
         return Ok(None);
     };
     let graph = lineage.graph_upstream(&card.content.model_hash, visibility)?;
-    let licences = match visibility {
-        Visibility::Export(boundary) => licences_over(&graph, &|node: &str| {
-            let mut out = Vec::new();
-            for record in boundary.records_of_content(node)? {
-                if boundary.allows(crate::export::Subject::Dataset(&record))? {
-                    out.push(record);
-                }
-            }
-            Ok(out)
-        })?,
-        Visibility::All => {
-            return Err(TrainError::other(
-                "a licensed card without an export boundary needs the dataset registry",
-            ));
-        }
+    let Visibility::Export(boundary) = visibility else {
+        return Err(TrainError::other(
+            "a licensed card without an export boundary needs the dataset registry",
+        ));
     };
-    Ok(Some(LicensedModelCard::new(card, licences)))
+    let licences = licences_over(&graph, &|node: &str| {
+        let mut out = Vec::new();
+        for record in boundary.records_of_content(node)? {
+            if boundary.allows(crate::export::Subject::Dataset(&record))? {
+                out.push(record);
+            }
+        }
+        Ok(out)
+    })?;
+    // Its hashes are taken over what the export shows: redacted after
+    // hashing, a card would not verify, and its hash would depend on what
+    // the export withholds.
+    let card = boundary.card_as_shown(&LicensedModelCard::new(card, licences))?;
+    Ok(Some(card))
 }
 
 #[cfg(test)]

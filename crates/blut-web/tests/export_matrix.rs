@@ -66,6 +66,9 @@ fn new_job(n: u32) -> String {
 
 const OPEN_TENANT: &str = "research/dev";
 const OPEN_MODEL_NAME: &str = "openmodel";
+/// An open corpus's name before `@`, and the source it declares.
+const OPEN_CORPUS: &str = "eegcorpus";
+const OPEN_SOURCE: &str = "eeg-src";
 
 /// The open world, the same in A and B.
 struct Open {
@@ -110,10 +113,22 @@ impl World {
 
     /// A scanned run of `tenant` that read `reads`, with `args`.
     fn run(&self, job: &str, tenant: &str, args: Option<serde_json::Value>, reads: &[RunRead]) {
+        self.run_recipe(job, tenant, "demo", args, reads);
+    }
+
+    /// [`run`](Self::run), its recipe `recipe` (a text a model card shows).
+    fn run_recipe(
+        &self,
+        job: &str,
+        tenant: &str,
+        recipe: &str,
+        args: Option<serde_json::Value>,
+        reads: &[RunRead],
+    ) {
         self.db
             .record_run(&RunRow {
                 job_id: job.into(),
-                recipe: "demo".into(),
+                recipe: recipe.into(),
                 tenant: tenant.into(),
                 started_unix: Some(1),
                 ended_unix: Some(2),
@@ -494,6 +509,14 @@ fn build_open(w: &World) {
         serde_json::json!({ "modality": "eeg", "fs": 256 }),
     );
     w.tag("open-corpus", "open-tag");
+    // The open version of a corpus whose other versions are restricted in
+    // every overlay: its name before `@` and its source are shared with
+    // them, and shown (the model card's licences name it).
+    w.record(
+        &format!("{OPEN_CORPUS}@v3"),
+        &o.src_file,
+        serde_json::json!({ "sources": [{ "id": OPEN_SOURCE, "licence": "CC-BY-4.0" }] }),
+    );
     w.model(&o.model, OPEN_MODEL_NAME, OPEN_TENANT);
     w.cost(&o.o1, OPEN_TENANT, 100);
     w.cost("open-run", "shared", 50);
@@ -506,6 +529,13 @@ fn build_open(w: &World) {
 const DOWN_JOB: u32 = 3;
 fn down_hash() -> String {
     hx("d0de", '4')
+}
+
+/// The open run whose arguments name restricted data in free text (S21),
+/// and its artifact: the same in A and B, and exportable.
+const NOTED_JOB: u32 = 42;
+fn noted_hash() -> String {
+    hx("ab1e", '5')
 }
 
 /// What one overlay adds, and the strings no export may show.
@@ -602,7 +632,9 @@ fn refuses_everything(shape: Shape) -> bool {
 /// exportable [`down_hash`].
 fn consume_downstream(w: &World, ov: &mut Overlay, h: &str) {
     let job = old_job(DOWN_JOB);
-    w.run(&job, OPEN_TENANT, None, &[]);
+    // Its recipe text names the hash: the card shows it redacted, and the
+    // card's hash is taken over what it shows.
+    w.run_recipe(&job, OPEN_TENANT, &format!("demo --init {h}"), None, &[]);
     w.art(&job, 20, "downstream", &down_hash(), &[]);
     w.edge(&job, 20, h, &down_hash());
     ov.shown.push(down_hash());
@@ -957,11 +989,57 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
                 &ov.word(&format!("args-status-{fill}")),
             );
             std::fs::write(w.jobs().join(&r).join("args.json"), args.to_string()).unwrap();
+            // An open run (the same in both worlds) whose arguments name, in
+            // free text, a clinical record's path and name with spaces, the
+            // withheld job inside a Slurm name and a lease, and the withheld
+            // hash with more hex after it: what the backstop replaces.
+            let spaced = ov.word(&format!("EEG Exports {fill}"));
+            let spaced_sha = ov.word(&hx("f3", fill));
+            let spaced_path = w.record(
+                &spaced,
+                &spaced_sha,
+                serde_json::json!({ "clinical": true }),
+            );
+            ov.word(&spaced_path.display().to_string());
+            ov.word(&format!("id-{spaced}"));
+            let noted = old_job(NOTED_JOB);
+            w.run(
+                &noted,
+                OPEN_TENANT,
+                Some(serde_json::json!({
+                    "extra": format!("--data={}", spaced_path.display()),
+                    "note": format!("trained on {spaced}."),
+                    "slurm": format!("blut-{r}-0"),
+                    "lease": format!("l-{r}"),
+                    "ckpt": format!("{h}00"),
+                })),
+                &[],
+            );
+            w.art(&noted, 0, "noted", &noted_hash(), &[]);
+            ov.shown.push(noted_hash());
         }
     }
     // The champion of the open experiment is a hash this shape withholds:
     // one of the shape's own, the same kind in A and B.
     let shape_hashes = ov.hashes.clone();
+    // Every world: a restricted version of the open corpus, declaring its
+    // source (the open version keeps both names), and a restricted record
+    // named like a trial's role (a typed view keeps its type's words).
+    for (name, sha) in [
+        (format!("{OPEN_CORPUS}@v1{fill}"), hx("f2", fill)),
+        (format!("eval@v{fill}"), hx("f9", fill)),
+    ] {
+        let path = w.record(
+            &ov.word(&name),
+            &ov.word(&sha),
+            serde_json::json!({
+                "clinical": true,
+                "sources": [{ "id": OPEN_SOURCE, "licence": "CC-BY-4.0" }],
+            }),
+        );
+        ov.word(&path.display().to_string());
+        ov.word(&format!("id-{name}"));
+    }
     // Every world: a trial of the open experiment run by a restricted job,
     // whose curve is longer in B.
     let trial_job = ov.word(&old_job(971 + variant * 10));
@@ -1685,6 +1763,39 @@ fn refused_view(answer: &Answer) -> bool {
     answer.raw.starts_with("503") || answer.raw.contains(blut::export::EXPORT_REFUSED)
 }
 
+/// The JSON object an answer printed or served, if it is one: the CLI's
+/// stdout, the web's body.
+fn answer_json(answer: &Answer) -> Option<serde_json::Value> {
+    let (_, rest) = answer.raw.split_once('\n')?;
+    let body = rest.split("\n--stderr--\n").next()?.trim();
+    body.starts_with('{')
+        .then(|| serde_json::from_str(body).ok())
+        .flatten()
+}
+
+/// Why a card `answer` shows does not verify, if it shows one that does not.
+fn unverified_card(answer: &Answer) -> Option<String> {
+    let licensed = matches!(answer.surface.as_str(), "CliLineageCard" | "WebLineageCard");
+    if !licensed && answer.surface != "CliExpCard" {
+        return None;
+    }
+    let json = answer_json(answer)?;
+    json.get("card_hash")?;
+    let verified = if licensed {
+        serde_json::from_value::<blut::lineage_report::LicensedModelCard>(json)
+            .is_ok_and(|card| card.verify())
+    } else {
+        serde_json::from_value::<blut::lineage_report::ModelCard>(json)
+            .is_ok_and(|card| card.verify())
+    };
+    (!verified).then(|| {
+        format!(
+            "{} {}: the card does not verify\n{}",
+            answer.surface, answer.ask, answer.raw
+        )
+    })
+}
+
 /// One shape: both worlds, every surface, every probe.
 fn run_shape(shape: Shape) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
@@ -1831,7 +1942,57 @@ fn run_shape(shape: Shape) -> Vec<String> {
                 "CliExpCard",
                 "\"ctrl\"".into(),
             ),
+            // The open version of a corpus keeps the name before `@` and the
+            // source it shares with restricted versions, in the catalog and
+            // in a card's licences; an entry keeps its `clinical` field.
+            (
+                format!("\"name\": \"{OPEN_CORPUS}\""),
+                "CliCatalogSearchCloud",
+                "hash:f11\"".into(),
+            ),
+            (
+                "\"clinical\": false".into(),
+                "CliCatalogSearchCloud",
+                "hash:f11\"".into(),
+            ),
+            (
+                format!("{OPEN_CORPUS}@v3/{OPEN_SOURCE}"),
+                "CliLineageCard",
+                o.model.clone(),
+            ),
+            // A trial's role is a word of the board's type, whatever a
+            // restricted record is called.
+            (
+                "\"role\":\"eval\"".into(),
+                "WebExp",
+                "/api/exp/digits\"".into(),
+            ),
         ];
+        // An open card whose recipe names a hash withheld by name shows it
+        // redacted.
+        if overlays[0].shown.contains(&down_hash()) {
+            wanted.push((
+                "demo --init [withheld]".into(),
+                "CliLineageCard",
+                down_hash(),
+            ));
+        }
+        // An open run's free-text arguments name restricted data: the
+        // backstop replaces each where it stands.
+        if shape == Shape::S21PathInsideArgs {
+            for needle in ["--data=[withheld]", "trained on [withheld]."] {
+                wanted.push((needle.into(), "CliLineageTrace", noted_hash()));
+            }
+        }
+        // Every card an export shows verifies: its hashes are taken over
+        // what it shows.
+        for world in &answers {
+            for answer in world {
+                if let Some(problem) = unverified_card(answer) {
+                    problems.push(format!("{shape:?}: {problem}"));
+                }
+            }
+        }
         // An artifact downstream of a hash withheld by name: its graph,
         // card and trace cross the withheld hop.
         for down in &overlays[0].shown {
@@ -1977,6 +2138,56 @@ fn fixtures_hold_what_they_withhold() {
                 "{shape:?}: {down} downstream of a hash withheld by name is withheld"
             );
         }
+    }
+}
+
+/// A shown card that does not verify is caught, on the CLI and the web; one
+/// that verifies, a text card and a refusal are not.
+#[test]
+fn detector_catches_a_card_that_does_not_verify() {
+    let card = blut::lineage_report::LicensedModelCard::new(
+        blut::lineage_report::ModelCard::new(blut::lineage_report::CardContent::new(hx(
+            "0de1", '1',
+        ))),
+        Default::default(),
+    );
+    let good = serde_json::to_string_pretty(&card).unwrap();
+    let mut tampered: serde_json::Value = serde_json::from_str(&good).unwrap();
+    tampered["recipe"] = serde_json::json!("demo --init [withheld]");
+    let answer = |surface: &str, raw: String| Answer {
+        surface: surface.into(),
+        raw,
+        ..Default::default()
+    };
+    for (surface, raw) in [
+        ("CliLineageCard", format!("0\n{tampered}\n\n--stderr--\n")),
+        (
+            "WebLineageCard",
+            format!("200 OK application/json\n{tampered}"),
+        ),
+    ] {
+        assert!(
+            unverified_card(&answer(surface, raw)).is_some(),
+            "{surface}"
+        );
+    }
+    for (surface, raw) in [
+        ("CliLineageCard", format!("0\n{good}\n\n--stderr--\n")),
+        ("WebLineageCard", format!("200 OK application/json\n{good}")),
+        (
+            "CliLineageCard",
+            "0\nmodel     : 0de1\n\n--stderr--\n".into(),
+        ),
+        (
+            "WebLineageCard",
+            "404 Not Found application/json\n{\"error\":\"x\"}".into(),
+        ),
+        ("WebJobs", format!("200 OK application/json\n{tampered}")),
+    ] {
+        assert!(
+            unverified_card(&answer(surface, raw)).is_none(),
+            "{surface}"
+        );
     }
 }
 

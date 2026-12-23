@@ -45,17 +45,18 @@ pub(crate) fn emit<T: Serialize>(schema: &str, body: T) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// [`emit`] for an export (docs/EXPORT_BOUNDARY.md §2.7): the output passes
-/// [`crate::export::ExportBoundary::redact_json_text`] before it is printed.
-/// Every export command prints its `--json` through this, never [`emit`].
+/// [`emit`] for an export (docs/EXPORT_BOUNDARY.md §2.7): the envelope is
+/// printed through [`crate::export::ExportBoundary::export_json_pretty`],
+/// which redacts it as its type serializes it, the type's own field and
+/// variant names kept. Every export command prints its `--json` through
+/// this, never [`emit`].
 pub(crate) fn emit_export<T: Serialize>(
     boundary: &crate::export::ExportBoundary<'_>,
     schema: &str,
     body: T,
 ) -> anyhow::Result<()> {
-    let text = pretty(schema, body)?;
     let text = boundary
-        .redact_json_text(&text)
+        .export_json_pretty(&Envelope::new(schema, body))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     println!("{text}");
     super::error_report::note_stdout_json();

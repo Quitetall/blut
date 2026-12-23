@@ -22,14 +22,36 @@ what is unknown and for what is withheld alike; an ambiguous prefix lists the
 withholds. `redact` (JSON) and `scrub` (text) replace any withheld identifier
 a view still carries: a backstop, not the defence. They scrub every string
 the same way, a JSON value, a key or running text: a string that is wholly a
-withheld identifier is replaced; inside a longer string a withheld absolute
-path (or one in a withheld job's directory), a withheld hash, job id or
-12-character hash prefix, a restricted tenant label and the name of a
-withheld registry record are replaced where they stand (`after:[withheld]`,
-`waits for job [withheld]`, `--data=[withheld]`); an object member whose key
-names something withheld is dropped; JSON keeps its key order. Views whose
-HTML is drawn from a value (the experiment fragments) redact the value
-first (`redact_typed`) and render the redacted value.
+withheld identifier is replaced; inside a longer string these are replaced
+where they stand: the path, name or id of a withheld registry record, spaces
+and delimiters included, and any path inside its directory
+(`--data=[withheld]`, `trained on [withheld]`); any other absolute path in a
+withheld record or job directory; a withheld job id, also glued into a
+longer token (`after:[withheld]`, `waits for job [withheld]`, a Slurm name
+`blut-<job>-0`, a lease `l-<job>`); a withheld hash, also with more hex
+glued on, and its 12-character prefix; a restricted tenant label with its
+domain (`clinical/icu`). An object member whose key names something
+withheld is dropped; JSON keeps its key order.
+
+A record's name before `@` and the source ids it declares may be shared by
+other records: such a string is withheld only when no record an export may
+show shares it, so an open `tuh@v3` keeps `tuh` and its source beside a
+withheld `tuh@v1`. The bare words `clinical` and `restricted` are a tenant
+label only where they stand alone as a value; as a key or a word in text
+they stay (a catalog entry's `clinical` field, a licence named `Restricted
+...`). A view with a type is redacted as its type serializes it
+(`redact_typed`, `export_json`; every `--json` export, every web JSON route,
+the experiment views): the type's own field and variant names (a trial's
+role `train`) name nothing whatever a record is called, and are kept; a
+flattened struct's fields and an internally tagged enum's tag reach the
+backstop as a key and a string, and are judged. Views whose HTML is drawn
+from a value (the experiment fragments) redact the value first and scrub
+the rendering, keeping the words the value's type spells
+(`scrub_rendered`). A model card is redacted before its hashes are taken,
+in the shape it is printed, so an exported card verifies and its hash
+depends on nothing withheld. A restricted record whose name is an ordinary
+word is withheld wherever that word stands alone as data: name restricted
+records distinctly.
 
 `Visibility::Export(&boundary)` is how a lineage view (`graph_upstream`,
 `model_card`, `trace`, `run_diff`, `catalog::build_index`) is put behind the

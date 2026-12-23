@@ -37,6 +37,7 @@ mod redact;
 mod snapshot;
 #[doc(hidden)]
 pub mod surfaces;
+mod tree;
 mod views;
 
 #[cfg(test)]

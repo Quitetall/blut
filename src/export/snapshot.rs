@@ -19,6 +19,16 @@ pub(super) struct RegistryRecord {
     pub(super) path: PathBuf,
 }
 
+/// How a string names a registry record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Naming {
+    /// A string another record may share: the name before `@` (`tuh` of
+    /// `tuh@v1`), a declared source id.
+    Alias,
+    /// The record's own name, id or path.
+    Identity,
+}
+
 /// One `dataset://` binding of some bytes.
 pub(super) struct Pin {
     pub(super) tenant: String,
@@ -44,10 +54,17 @@ pub(super) struct RegistrySnapshot {
     pins: HashMap<String, Vec<Pin>>,
     /// Each record by its id.
     by_id: HashMap<String, usize>,
-    /// Each record by every string that names it: its name, the name before
-    /// `@`, its id, its paths as written and canonical, its declared source
-    /// ids.
-    by_string: HashMap<String, Vec<usize>>,
+    /// Each record by every string that names it, and how: its name, its
+    /// id and its paths (as written, lexical and canonical) are its own; the
+    /// name before `@` and its declared source ids it may share with other
+    /// records ([`Naming::Alias`]).
+    by_string: HashMap<String, Vec<(usize, Naming)>>,
+    /// Each string of [`by_string`](Self::by_string) that is not one token
+    /// (a path, a name with a space): by the first token it holds, longest
+    /// first, so running text is searched only for those it could hold.
+    phrases: HashMap<String, Vec<String>>,
+    /// Such strings that hold no token at all.
+    bare_phrases: Vec<String>,
     /// Each record by its path, lexical and canonical.
     by_path: HashMap<PathBuf, Vec<usize>>,
 }
@@ -107,27 +124,33 @@ impl RegistrySnapshot {
                     .or_default()
                     .push(index);
                 snap.by_id.entry(record.id.clone()).or_insert(index);
+                let lexical = super::judge::lexical(&record.source_path);
                 let mut names = vec![
-                    record.name.clone(),
-                    record.id.clone(),
-                    record.source_path.display().to_string(),
-                    path.display().to_string(),
+                    (record.name.clone(), Naming::Identity),
+                    (record.id.clone(), Naming::Identity),
+                    (record.source_path.display().to_string(), Naming::Identity),
+                    (lexical.display().to_string(), Naming::Identity),
+                    (path.display().to_string(), Naming::Identity),
                 ];
                 if let Some((base, _)) = record.name.split_once('@') {
-                    names.push(base.to_string());
+                    names.push((base.to_string(), Naming::Alias));
                 }
                 if let Ok(Some(sources)) =
                     crate::dataset_sources::from_metadata(record.metadata.as_deref())
                 {
-                    names.extend(sources.into_iter().map(|s| s.id));
+                    names.extend(sources.into_iter().map(|s| (s.id, Naming::Alias)));
                 }
-                names.retain(|n| !n.is_empty());
-                names.sort();
-                names.dedup();
-                for name in names {
-                    snap.by_string.entry(name).or_default().push(index);
+                for (name, naming) in names {
+                    if name.trim().is_empty() {
+                        continue;
+                    }
+                    let slot = snap.by_string.entry(name).or_default();
+                    match slot.iter_mut().find(|(i, _)| *i == index) {
+                        // A string that is both: the record's own.
+                        Some((_, was)) => *was = (*was).max(naming),
+                        None => slot.push((index, naming)),
+                    }
                 }
-                let lexical = super::judge::lexical(&record.source_path);
                 for at in [lexical, path.clone()] {
                     let slot = snap.by_path.entry(at).or_default();
                     if !slot.contains(&index) {
@@ -141,6 +164,7 @@ impl RegistrySnapshot {
                 });
             }
         }
+        snap.index_phrases();
         if table_exists(&conn, "dataset_refs")? {
             let mut stmt = conn
                 .prepare("SELECT tenant, manifest_sha256, clinical FROM dataset_refs")
@@ -176,9 +200,43 @@ impl RegistrySnapshot {
     }
 
     /// The records a whole string names (a name, an id, a path, a declared
-    /// source id).
-    pub(super) fn records_named(&self, text: &str) -> &[usize] {
+    /// source id), and how.
+    pub(super) fn records_named(&self, text: &str) -> &[(usize, Naming)] {
         self.by_string.get(text).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The record strings that are not one token and begin with the token
+    /// `token` (their first), longest first.
+    pub(super) fn phrases_from(&self, token: &str) -> &[String] {
+        self.phrases.get(token).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The record strings that hold no token at all.
+    pub(super) fn bare_phrases(&self) -> &[String] {
+        &self.bare_phrases
+    }
+
+    /// Index every record string that is not one token by its first token.
+    fn index_phrases(&mut self) {
+        let is_token = super::redact::is_token_char;
+        for text in self.by_string.keys() {
+            if text.chars().all(is_token) {
+                continue;
+            }
+            match text.split(|c: char| !is_token(c)).find(|t| !t.is_empty()) {
+                Some(first) => self
+                    .phrases
+                    .entry(first.to_string())
+                    .or_default()
+                    .push(text.clone()),
+                None => self.bare_phrases.push(text.clone()),
+            }
+        }
+        let longest_first = |list: &mut Vec<String>| {
+            list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        };
+        self.phrases.values_mut().for_each(longest_first);
+        longest_first(&mut self.bare_phrases);
     }
 
     /// The records whose path is exactly `path`.
