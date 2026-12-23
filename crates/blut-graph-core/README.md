@@ -213,6 +213,13 @@ whose 0.3.0 compile stayed inside the search limits, keeps its `PlanId`.
   validated once; `decode_authorized_plan` does the same with
   `PlanLimits::max_contract_entries`. `max_feedback_edges` is checked before
   the search, not after it.
+- **The graph's contract is bounded.** The new
+  `CompileLimits::max_contract_labels` (default 1,024) and
+  `max_contract_bytes` (default 64 KiB) bound the entries of
+  `Graph::required_proofs` and `Graph::policy`, counted together, and their
+  bytes; a larger contract fails with `CompileLimitExceeded`. The semantic
+  pass holds each label once and a node's state as one bit per label, where
+  0.3.0 copied the whole contract into every node's input and output state.
 
 `decode_authorized_plan` cannot repeat the first two checks, because a plan
 does not carry its graph's contract; the trusted `PlanId`, which binds the

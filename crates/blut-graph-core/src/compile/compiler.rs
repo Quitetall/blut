@@ -49,6 +49,14 @@ pub struct CompileLimits {
     /// work by graph size as well as by candidate count.
     pub max_region_states: usize,
     pub max_semantic_nodes: usize,
+    /// Labels in the graph's own contract: its `required_proofs` and `policy`
+    /// entries, counted together. The semantic pass holds a set of labels at
+    /// every node's input and output, one bit per distinct label, and solves
+    /// a feedback cycle one proof label at a time, so this bounds both.
+    pub max_contract_labels: usize,
+    /// Bytes of those labels, summed. Each label is stored once, whatever the
+    /// graph's size.
+    pub max_contract_bytes: usize,
     pub max_steps: usize,
     pub max_buffers: usize,
     pub max_subgraph_depth: usize,
@@ -71,6 +79,8 @@ impl CompileLimits {
         max_conversion_states: 1 << 20,
         max_region_states: 1 << 20,
         max_semantic_nodes: 65_536,
+        max_contract_labels: 1024,
+        max_contract_bytes: 64 * 1024,
         max_steps: 65_536,
         max_buffers: 262_144,
         max_subgraph_depth: 16,
@@ -141,11 +151,23 @@ impl<'a> Compiler<'a> {
         {
             return Err(CompileError::InvalidGraphContract);
         }
-        // Checked before any work that grows with the feedback edges: the
-        // assignment search aligns every feedback edge for every kernel
-        // assignment it lowers.
+        // Checked before any work that grows with the feedback edges or the
+        // graph's contract: the assignment search aligns every feedback edge
+        // for every kernel assignment it lowers, and the semantic pass holds a
+        // set of the contract's labels at every node.
+        let contract_labels = graph
+            .required_proofs
+            .len()
+            .saturating_add(graph.policy.len());
+        let contract_bytes = graph
+            .required_proofs
+            .iter()
+            .chain(&graph.policy)
+            .fold(0usize, |bytes, label| bytes.saturating_add(label.len()));
         if graph.nodes.len() > self.limits.max_semantic_nodes
             || graph.feedback.len() > self.limits.max_feedback_edges
+            || contract_labels > self.limits.max_contract_labels
+            || contract_bytes > self.limits.max_contract_bytes
         {
             return Err(CompileError::CompileLimitExceeded);
         }
@@ -631,6 +653,46 @@ mod tests {
         assert_eq!(
             Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
             Err(CompileError::InvalidGraphContract)
+        );
+    }
+
+    #[test]
+    fn graph_contract_size_is_limited_before_the_semantic_pass() {
+        let (registry, mut graph) = fixture(false);
+        // Three labels of five bytes each.
+        graph.required_proofs = vec!["proof".to_string()];
+        graph.policy = vec!["label".to_string(), "other".to_string()];
+        let compile = |graph: &crate::Graph, max_contract_labels, max_contract_bytes| {
+            Compiler::new(&registry, ExecutionRealm::HostStream)
+                .with_limits(CompileLimits {
+                    max_contract_labels,
+                    max_contract_bytes,
+                    ..CompileLimits::default()
+                })
+                .compile(graph)
+        };
+        assert!(compile(&graph, 3, 15).is_ok());
+        assert_eq!(
+            compile(&graph, 2, 15),
+            Err(CompileError::CompileLimitExceeded)
+        );
+        assert_eq!(
+            compile(&graph, 3, 14),
+            Err(CompileError::CompileLimitExceeded)
+        );
+
+        // The defaults refuse one label longer than 64 KiB.
+        graph.required_proofs.clear();
+        graph.policy = vec!["x".repeat(64 * 1024 + 1)];
+        assert_eq!(
+            Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
+            Err(CompileError::CompileLimitExceeded)
+        );
+        graph.policy[0].pop();
+        assert!(
+            Compiler::new(&registry, ExecutionRealm::HostStream)
+                .compile(&graph)
+                .is_ok()
         );
     }
 
