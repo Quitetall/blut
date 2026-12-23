@@ -8,10 +8,15 @@
 //! The engine RE-EXPORTS these at their old paths, so moving a type here is
 //! zero-churn downstream (ADR 0083 §2).
 
+// `#[derive(Classified)]` names `::blut_types::cloud::Classified`, so the
+// derive also works on this crate's own types.
+extern crate self as blut_types;
+
 #[macro_use]
 mod builder;
 
 pub mod admission;
+pub mod cloud;
 pub mod cookbook;
 pub mod cost;
 pub mod envelope;

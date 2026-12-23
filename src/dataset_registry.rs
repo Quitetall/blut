@@ -165,7 +165,7 @@ pub fn pin(
 /// Resolve a URI in exactly one tenant. Restricted/clinical bindings are
 /// node-local: every non-local launcher is refused before a path is returned.
 /// Whether a binding is restricted is derived again on every resolve, by
-/// the one marker rule ([`crate::export::args_marked`]) over its source's metadata
+/// the one marker rule ([`crate::custody::markers::marked`]) over its source's metadata
 /// as it is now, and by its tenant: a binding pinned with its clinical bit
 /// clear is not trusted alone. The source file is re-hashed so a pinned name
 /// never silently follows changed bytes.
@@ -246,7 +246,7 @@ pub(crate) fn source_name_for_version(
     .map_err(|e| TrainError::other(format!("resolve dataset version: {e}")))
 }
 
-fn ensure_schema(conn: &Connection) -> Result<()> {
+pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(CREATE_SCHEMA)
         .map_err(|e| TrainError::other(format!("create dataset registry schema: {e}")))
 }
@@ -338,10 +338,10 @@ fn classify_source(source: &DatasetRecord, tenant: &Tenant) -> Result<bool> {
 
 /// Whether a record's `metadata` makes it restricted, failing closed: by the
 /// one marker rule recipe arguments are judged by
-/// ([`crate::export::args_marked`], at any depth): a restricted, unparseable
-/// or non-string (`null` included) `tenant` tag, `restricted` or `clinical`
-/// set to anything but `false`, a restricted or unclassifiable `data_class`,
-/// `security_class` or `access_class`, a restricted `classification`; and
+/// ([`crate::custody::markers::marked`], at any depth): a restricted,
+/// unparseable or non-string (`null` included) `tenant` tag, `restricted` or
+/// `clinical` set to anything but `false`, a restricted or unclassifiable
+/// `classification`, `data_class`, `security_class` or `access_class`; and
 /// metadata that is not valid JSON. No metadata is not restricted. Pinning
 /// (into which tenant) and resolving (for which launcher) ask it too.
 pub(crate) fn metadata_restricted(metadata: Option<&str>) -> bool {

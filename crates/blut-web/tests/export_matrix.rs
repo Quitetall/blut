@@ -3891,9 +3891,12 @@ fn store_reads_in(index: &CodeIndex<'_>, class_of: &dyn Fn(&str) -> Option<Class
             .filter(|rel| *rel == module || (module.ends_with('/') && rel.starts_with(module)))
             .map(String::as_str)
             .collect();
-        let whole = uses.iter().all(|u| matches!(u.2, Class::NoTenantData(_)));
+        // A workspace route reads no store either (O9).
+        let storeless =
+            |class: &Class| matches!(class, Class::NoTenantData(_) | Class::Workspace(_));
+        let whole = uses.iter().all(|u| storeless(&u.2));
         for (route, function, class) in uses {
-            if !matches!(class, Class::NoTenantData(_)) {
+            if !storeless(class) {
                 continue;
             }
             let start: Vec<(&str, (usize, usize))> = if whole {

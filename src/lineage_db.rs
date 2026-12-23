@@ -359,6 +359,10 @@ impl LineageDb {
         refuse_newer_schema(&conn)?;
         conn.execute_batch(CREATE_SCHEMA)
             .map_err(|e| TrainError::other(format!("create lineage schema: {e}")))?;
+        // The custody tables (docs/EXPORT_BOUNDARY.md §5.6): additive, so the
+        // schema version is unchanged and an older binary still opens it.
+        conn.execute_batch(crate::custody::schema::LINEAGE)
+            .map_err(|e| TrainError::other(format!("create lineage custody schema: {e}")))?;
         // v2→v3 (ADR 0096): add `runs.tenant` to a pre-existing v2 db. CREATE
         // TABLE IF NOT EXISTS can't alter an extant table, so ADD COLUMN here.
         // Probe `PRAGMA table_info` for the column rather than string-matching the
@@ -417,6 +421,17 @@ impl LineageDb {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(|e| TrainError::other(format!("set user_version: {e}")))?;
         Ok(Self { conn })
+    }
+
+    /// Mirror a job's custody record into the index's custody tables
+    /// (docs/EXPORT_BOUNDARY.md §5.6): [`crate::custody::schema::mirror`].
+    pub fn mirror_custody(
+        &self,
+        record: &crate::custody::CustodyRecordV2,
+        record_digest: &str,
+        effective: crate::custody::VerdictWord,
+    ) -> Result<()> {
+        crate::custody::schema::mirror(&self.conn, record, record_digest, effective)
     }
 
     /// An empty index in memory: what an export judges against when this host

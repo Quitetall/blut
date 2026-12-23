@@ -512,6 +512,7 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **The allowlist export boundary's seam.** One restriction-marker classifier (`custody::markers`) serves the registry, partitions and the launch judge, and now marks a `classification` that is not a word as every class key does (`{"classification": true}` withholds, as `data_class: true` did); `docs/EXPORT_BOUNDARY.md` is the allowlist design, and the custody record types, the registry triggers, the typed emission classes and `Open<K>` land without changing what an export shows. A job's custody files are owner-only (0400 in a 0700 job directory) and keep an environment value only as its digest; the launch writes the record into the lineage index before the run; the sidecars hold to the judge floor and read the validation before the record; a tightening that gives no reasons can no longer be loosened.
 - **The export backstop replaces what it missed, and keeps what it must
   not replace.** `redact` and `scrub` now replace a withheld registry
   record's path or name where spaces or delimiters are in it

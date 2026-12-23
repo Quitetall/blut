@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! The surface registry (docs/EXPORT_BOUNDARY.md §5.4): every CLI command,
+//! The surface registry (docs/EXPORT_BOUNDARY.md §8): every CLI command,
 //! every web route and every off-box primitive, each classified. A test
 //! holds each table to the code in both directions (a new command, route or
 //! primitive fails until it is classified; an entry that names nothing
@@ -67,17 +67,25 @@ pub enum Class {
     /// it: the export matrix requires that its handler, and the whole of a
     /// module every route of which is so classified, reaches no store.
     NoTenantData(&'static str),
-    /// Bytes leave the box by dispatch, not by a view: gated by the run's
-    /// custody at launch, not by this predicate (what gates it today).
+    /// The GUI's workspace files (O9): no store, held to that as
+    /// [`NoTenantData`](Class::NoTenantData) is (why). Served on a loopback
+    /// bind; with `--allow-remote-gui`, each answer is judged by the launch
+    /// judge over the file, its name and content, the workspace as base,
+    /// and refused unless Open (docs/EXPORT_BOUNDARY.md §8).
+    Workspace(&'static str),
+    /// Bytes leave the box by dispatch, not by a view: gated by the job's
+    /// effective custody (docs/EXPORT_BOUNDARY.md §10), not by this
+    /// predicate (what gates it).
     Custody(&'static str),
 }
 
-use Class::{Custody, Export, Local, NoTenantData};
+use Class::{Custody, Export, Local, NoTenantData, Workspace};
 use ExportSurface as S;
 
 const LOCAL: Class = Local("a local view of this box, for its owner");
 const WRITE: Class = Local("a local write or control verb; prints only what it was given");
-const DISPATCH: Class = Custody("dispatch: bytes leave by launch custody (EGRESS), not by a view");
+const DISPATCH: Class =
+    Custody("dispatch: bytes leave by the job's effective custody (EGRESS), not by a view");
 const ENGINE: Class = NoTenantData("engine, host or cookbook state; no tenant data");
 
 /// Every leaf command of `blut`, by the words after `blut`, plus the flags
@@ -262,6 +270,28 @@ pub const CLI_COMMANDS: &[(&str, Class)] = &[
     ("cache stats", LOCAL),
 ];
 
+/// Every `blut export` command, the owner's tools for the allowlist
+/// (docs/EXPORT_BOUNDARY.md §5.5, §12), classified ahead of the commands:
+/// [`CLI_COMMANDS`] takes each in once it exists, since its stale check
+/// refuses a command that does not. All are local; none is a web route.
+pub const EXPORT_COMMANDS: &[(&str, Class)] = &[
+    (
+        "export why",
+        Local("a job's, hash's or record's reason codes, for the box owner"),
+    ),
+    (
+        "export audit",
+        Local("everything the allowlist withholds, with reason codes, for the box owner"),
+    ),
+    ("export rejudge", WRITE),
+    ("export attest", WRITE),
+    ("export sweep", WRITE),
+    ("export migrate", WRITE),
+    ("export open-root add", WRITE),
+    ("export open-root rm", WRITE),
+    ("export open-root list", LOCAL),
+];
+
 /// Every route of the web sidecar (`crates/blut-web/src`), by its path.
 pub const WEB_ROUTES: &[(&str, Class)] = &[
     ("/api/jobs", Export(S::WebJobs)),
@@ -303,27 +333,27 @@ pub const WEB_ROUTES: &[(&str, Class)] = &[
     ),
     (
         "/api/plan/files",
-        NoTenantData("the editor workspace's plan files; gui/editor reads no store"),
+        Workspace("the editor workspace's plan files; gui/editor reads no store"),
     ),
     (
         "/api/plan/file",
-        NoTenantData("the editor workspace's plan files; gui/editor reads no store"),
+        Workspace("the editor workspace's plan files; gui/editor reads no store"),
     ),
     (
         "/api/plan/apply",
-        NoTenantData("edits the buffer it is sent; gui/editor reads no store"),
+        Workspace("edits the buffer it is sent; gui/editor reads no store"),
     ),
     (
         "/api/plan/check",
-        NoTenantData("relays `plan check` (ENGINE) on the buffer it is sent"),
+        Workspace("relays `plan check` (ENGINE) on the buffer it is sent"),
     ),
     (
         "/api/plan/catalog",
-        NoTenantData("relays `catalog export` (ENGINE): the stage catalog"),
+        Workspace("relays `catalog export` (ENGINE): the stage catalog"),
     ),
     (
         "/api/plan/star",
-        NoTenantData("evaluates a workspace `.star` file out of process; reads no store"),
+        Workspace("evaluates a workspace `.star` file out of process; reads no store"),
     ),
     ("/api/plan/run", Export(S::WebPlanRun)),
     ("/api/plan/runs/{launch}", Export(S::WebPlanRun)),
@@ -347,10 +377,9 @@ pub const SIDECAR_ROUTES: &[(&str, &str, Class)] = &[
         "crates/blut-metrics",
         "/metrics",
         Custody(
-            "OpenMetrics of the status files the operator names; a job whose markers \
-             (JobCustody::of_markers: tenant and launch custody; no custody marker, or no \
-             tenant marker after the cutover) keep it on the box, and a restricted line, are \
-             not scraped",
+            "OpenMetrics of the status files the operator names: only a job \
+             JobCustody::of_record admits is scraped, labelled by job, stage Label and metric \
+             Name (§8, §9)",
         ),
     ),
     ("crates/blut-metrics", "/healthz", NoTenantData("liveness")),
@@ -363,19 +392,21 @@ pub const PROGRAMS: &[(&str, Class)] = &[
     (
         "sbatch",
         Custody(
-            "slurm submits the job to a cluster, refused when its tenant or launch custody is \
-             restricted",
+            "slurm submits the job to a cluster, refused before minting unless its custody is \
+             Open",
         ),
     ),
     (
         "kubectl",
-        Custody("k8s applies the job to a cluster, refused when its launch custody is restricted"),
+        Custody(
+            "k8s applies the job to a cluster, refused before minting unless its custody is Open",
+        ),
     ),
     (
         "ray",
         Custody(
-            "ray submits the job to a cluster, refused when its tenant or launch custody is \
-             restricted",
+            "ray submits the job to a cluster, refused before minting unless its custody is \
+             Open",
         ),
     ),
     (
@@ -407,54 +438,57 @@ pub const PROGRAMS: &[(&str, Class)] = &[
 
 /// Every off-box primitive, by the file that calls it and the call, and
 /// what gates it. Held to the source by a scan for the primitives: a new
-/// call site fails until it is listed. A dispatch obeys the launch custody
-/// the boundary judged (docs/EXPORT_BOUNDARY.md, "Launch custody"); an entry
-/// that says something is owed names what is not yet gated.
+/// call site fails until it is listed. A dispatch obeys the job's effective
+/// custody (docs/EXPORT_BOUNDARY.md §10); an entry that says something is
+/// owed names what is not yet gated.
 pub const EGRESS: &[(&str, &str, Class)] = &[
     (
         "crates/blut-web/src/lib.rs",
         "Command::new(&state.cli)",
         Custody(
-            "the exec bridge: a launch's args pass the boundary's launch check; a cancel names \
-             only a job the boundary allows; no CLI output is relayed",
+            "the exec bridge: a launch runs as `recipe run` or `plan run` with --require-open, \
+             after the launch judge (§4.1); a cancel names only an admitted job; no CLI output \
+             is relayed",
         ),
     ),
     (
         "src/cli/cloud.rs",
         "CloudSubmitter",
         Custody(
-            "a cloud launch is refused when its tenant or launch custody is restricted, and each \
-             stage leaves only when both allow it (NodeEnv::may_leave_box)",
+            "a cloud launch is refused before minting unless its custody is Open \
+             (export::require_placeable), and each stage leaves only when the job's effective \
+             custody allows it (NodeEnv::may_leave_box)",
         ),
     ),
     (
         "src/cloud/submitter.rs",
         "CloudSubmitter",
         Custody(
-            "reached only through a stage the executor lets leave: its tenant and launch \
-             custody allow it (NodeEnv::may_leave_box)",
+            "reached only through a stage the executor lets leave: the job's effective custody \
+             allows it (NodeEnv::may_leave_box)",
         ),
     ),
     (
         "src/framework/cache.rs",
         ".put_if_absent(",
         Custody(
-            "remote stage-cache write-through: a recipe launch attaches it only when its launch \
-             custody (export::launch_custody) is not Restricted",
+            "remote stage-cache write-through: attached only to an Open launch, under the key \
+             prefix custody-v2/open/ (§10)",
         ),
     ),
     (
         "src/framework/store_backend.rs",
         ".put_if_absent(",
         Custody(
-            "the object store the remote stage cache writes through, attached by launch custody",
+            "the object store the remote stage cache writes through, attached only to an Open \
+             launch (§10)",
         ),
     ),
     (
         "src/p2p/peer_exec.rs",
         "send_blob(",
         Custody(
-            "p2p dispatch: a stage leaves only when its tenant and launch custody allow it \
+            "p2p dispatch: a stage leaves only when the job's effective custody allows it \
              (NodeEnv::may_leave_box) and it is not Remote{Restricted}",
         ),
     ),
@@ -462,14 +496,14 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         "src/p2p/peer_exec.rs",
         "send_task(",
         Custody(
-            "p2p dispatch: a stage leaves only when its tenant and launch custody allow it \
+            "p2p dispatch: a stage leaves only when the job's effective custody allows it \
              (NodeEnv::may_leave_box) and it is not Remote{Restricted}",
         ),
     ),
     (
         "src/cli/recipe/launch.rs",
         "with_remote_tier(",
-        Custody("attached only when the launch custody (export::launch_custody) allows it"),
+        Custody("attached only to an Open launch, under the key prefix custody-v2/open/ (§10)"),
     ),
     (
         "src/framework/store_backend.rs",
@@ -480,31 +514,30 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         "src/p2p/transport/client.rs",
         "Endpoint::client",
         Custody(
-            "the p2p QUIC client; a stage reaches it only when its tenant and launch custody \
-             allow it",
+            "the p2p QUIC client; a stage reaches it only when the job's effective custody \
+             allows it",
         ),
     ),
     (
         "src/config/k8s.rs",
         "Command::new(\"kubectl\")",
-        Custody(
-            "a k8s launch is refused when its launch custody (export::launch_custody) is restricted",
-        ),
+        Custody("a k8s launch is refused before minting unless its custody is Open (§4.1)"),
     ),
     (
         "src/connectors/mod.rs",
         "Command::new(&args.tool)",
         Custody(
-            "connector_store's `put` runs only when the job's tenant and launch custody allow it \
-             (StageContext::may_leave_box); connector_fetch's `get` sends the URI its args name",
+            "connector_store's `put` runs only when the job's effective custody allows it \
+             (StageContext::may_leave_box); connector_fetch's `get` sends the URI its args name, \
+             a read judged at launch (§3.3)",
         ),
     ),
     (
         "src/config/launcher/slurm.rs",
         "Command::new(\"sbatch\")",
         Custody(
-            "reached only by a stage of a launch whose tenant and launch custody allow it off \
-             the box (export::require_placeable, at launch and in the executor)",
+            "reached only by a launch whose custody is Open (export::require_placeable, refused \
+             before minting) and a stage the executor lets leave",
         ),
     ),
     (
@@ -531,14 +564,17 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         "src/config/launcher/ray.rs",
         "Command::new(\"ray\")",
         Custody(
-            "reached only by a stage of a launch whose tenant and launch custody allow it off \
-             the box (export::require_placeable, at launch and in the executor)",
+            "reached only by a launch whose custody is Open (export::require_placeable, refused \
+             before minting) and a stage the executor lets leave",
         ),
     ),
     (
         "crates/blut-notify/src/lib.rs",
         "deliver(",
-        Custody("notify sinks: the custody of the envelope (tenant, line class, custody marker)"),
+        Custody(
+            "notify sinks: a job's lines leave only for a SidecarJob of an Open, validated v2 \
+             record (JobCustody::of_record), as ExportLine (§9)",
+        ),
     ),
     (
         "crates/blut-notify/src/main.rs",
@@ -549,12 +585,10 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         "crates/blut-notify/src/tailer.rs",
         "deliver(",
         Custody(
-            "status lines by the job's markers (JobCustody::of_markers: tenant and launch \
-             custody; no custody marker, or no tenant marker after the cutover, Restricted) and \
-             each line's class; SLA \
-             breaches by the boundary's verdict on their job (sla::judge_breaches) and \
-             its markers; experiment-ledger lines by their tenant (a withheld champion hash in \
-             a line of an open experiment is owed)",
+            "status lines as ExportLine of a job JobCustody::of_record admits (a v2 record, \
+             Open, its tenant the marker's, validated by the sweep; §9); SLA breaches by \
+             sla::judge_breaches, then of_record; experiment-ledger lines by their tenant, the \
+             event kind and the arm Name, a trial's job only as a SidecarJob",
         ),
     ),
     (
@@ -566,8 +600,8 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         "crates/blut-track/src/tail.rs",
         "deliver(",
         Custody(
-            "MLflow mirror: the run's tenant and its job's markers (JobCustody::of_markers), \
-             which must agree",
+            "MLflow mirror: a job JobCustody::of_record admits, whose tenants agree; parameters \
+             by the Name grammar, metrics as a Name and a number (§8)",
         ),
     ),
     (
@@ -584,3 +618,63 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         ),
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// [`EXPORT_COMMANDS`] is every `blut export` command the governing doc
+    /// names, and no other, each once. None leaves the box: `why`, `audit`
+    /// and `open-root list` are the owner's views, the rest local writes.
+    /// A command that exists already is classified alike in
+    /// [`CLI_COMMANDS`].
+    #[test]
+    fn export_commands_are_the_docs_and_stay_local() {
+        let doc = include_str!("../../docs/EXPORT_BOUNDARY.md");
+        let word = |text: &str| -> String {
+            text.chars()
+                .take_while(|c| c.is_ascii_lowercase() || matches!(c, '-' | '|'))
+                .collect()
+        };
+        let mut named = BTreeSet::new();
+        for (at, _) in doc.match_indices("blut export ") {
+            let rest = &doc[at + "blut export ".len()..];
+            let verbs = word(rest);
+            for verb in verbs.split('|').filter(|verb| !verb.is_empty()) {
+                if verb == "open-root" {
+                    let after = rest[verbs.len()..].trim_start();
+                    for sub in word(after).split('|') {
+                        named.insert(format!("export open-root {sub}"));
+                    }
+                } else {
+                    named.insert(format!("export {verb}"));
+                }
+            }
+        }
+        let table: BTreeSet<String> = EXPORT_COMMANDS
+            .iter()
+            .map(|(command, _)| command.to_string())
+            .collect();
+        assert_eq!(table.len(), EXPORT_COMMANDS.len(), "a command twice");
+        assert_eq!(
+            table, named,
+            "the doc and EXPORT_COMMANDS name other commands"
+        );
+        let views = ["export why", "export audit", "export open-root list"];
+        for (command, class) in EXPORT_COMMANDS {
+            let Local(why) = class else {
+                panic!("{command} must be local: {class:?}");
+            };
+            assert_eq!(
+                views.contains(command),
+                !why.starts_with("a local write"),
+                "{command}: {why}"
+            );
+            if let Some((_, cli)) = CLI_COMMANDS.iter().find(|(c, _)| c == command) {
+                assert_eq!(cli, class, "{command}");
+            }
+        }
+    }
+}

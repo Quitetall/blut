@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Result, TrainError};
 
-const CREATE_SCHEMA: &str = "
+pub(crate) const CREATE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS datasets (
     id           TEXT PRIMARY KEY,
     name         TEXT NOT NULL UNIQUE,

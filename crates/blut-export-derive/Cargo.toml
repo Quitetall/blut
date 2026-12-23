@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# blut-export-derive — `#[derive(Classified)]` for the export boundary's
+# typed emission (docs/EXPORT_BOUNDARY.md §7.1). blut-types re-exports it as
+# `blut_types::cloud::Classified`, beside the trait of that name; depend on
+# blut-types, not on this crate. It is the root of the publish chain
+# (RELEASING.md): no in-repo path dependency.
+[package]
+name = "blut-export-derive"
+version = "0.4.0-alpha.1"
+edition = "2024"
+rust-version = "1.100"
+publish = ["crates-io"]
+authors = ["Brian Lam"]
+license = "AGPL-3.0-or-later"
+description = "The Classified derive of BLUT's export boundary: a field without a class does not compile."
+repository = "https://github.com/Quitetall/blut"
+documentation = "https://docs.rs/blut-export-derive"
+readme = "README.md"
+include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE"]
+
+[lib]
+proc-macro = true
+path = "src/lib.rs"
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = "2"
+
+[dev-dependencies]
+# The compile-fail cases (tests/compile_fail.rs) build against the real trait.
+blut-types = { path = "../blut-types" }
+serde = { version = "1", features = ["derive"] }
+trybuild = "1"

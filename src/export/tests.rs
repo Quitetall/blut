@@ -2192,11 +2192,12 @@ fn the_argument_marker_rule_is_the_registrys() {
             serde_json::json!({ "task": "classification", "lr": 1 }),
             false,
         ),
-        // `classification` that is not a word is an ML setting (R8).
-        (serde_json::json!({ "classification": true }), false),
+        // A `classification` that is not a word marks, as every class key
+        // does (E5, docs/EXPORT_BOUNDARY.md §3.3); a list of words does not.
+        (serde_json::json!({ "classification": true }), true),
         (
             serde_json::json!({ "heads": { "classification": { "n_classes": 3 } } }),
-            false,
+            true,
         ),
         (
             serde_json::json!({ "classification": ["cat", "dog"] }),

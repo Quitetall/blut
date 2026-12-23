@@ -1,0 +1,20 @@
+error[E0308]: mismatched types
+ --> tests/ui/fail_capturing_sum.rs:8:29
+  |
+8 |     let _ = Agg::sum(&rows, |row| *row + outside);
+  |             --------        ^^^^^^^^^^^^^^^^^^^^ expected fn pointer, found closure
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected fn pointer `for<'a> fn(&'a u64) -> u64`
+                found closure `{closure@$DIR/tests/ui/fail_capturing_sum.rs:8:29: 8:34}`
+note: closures can only be coerced to `fn` types if they do not capture any variables
+ --> tests/ui/fail_capturing_sum.rs:8:42
+  |
+8 |     let _ = Agg::sum(&rows, |row| *row + outside);
+  |                                          ^^^^^^^ `outside` captured here
+note: associated function defined here
+ --> $WORKSPACE/crates/blut-types/src/cloud/classes.rs
+  |
+  |     pub fn sum<R>(rows: &[Admitted<R>], of: fn(&R) -> T) -> Self
+  |            ^^^

@@ -1,12 +1,14 @@
 # BLUT Release Procedure
 
-Public preview train: `blut-types` → `blut-stats` → `blut-notify` → `blut` →
-`blut-dsl`, then
+Public preview train: `blut-export-derive` → `blut-types` → `blut-stats` →
+`blut-notify` → `blut` → `blut-dsl`, then
 `blut-operator` and `blut-tui`, which are published last only so they never
 hold up the engine chain.
-`blut-types` is the single chain ROOT (no in-repo path deps); `blut-notify` and
-`blut` depend on it, so it must be indexed on crates.io before either will
-package — otherwise `no matching package named 'blut-types' found`.
+`blut-export-derive` is the single chain ROOT (no in-repo path deps; the
+`Classified` derive of the export boundary, which `blut-types` depends on and
+re-exports). `blut-notify` and `blut` depend on `blut-types`, so it must be
+indexed on crates.io before either will package — otherwise `no matching
+package named 'blut-types' found`.
 `blut-notify` goes before `blut`: the root package declares it as a
 dev-dependency with a version (`Cargo.toml`), and `cargo publish` resolves that
 requirement against the registry. Publishing `blut` first fails with
@@ -132,6 +134,11 @@ Each publish is irreversible. Confirm package contents before removing
 `--dry-run`.
 
 ```bash
+(cd crates/blut-export-derive && cargo publish --dry-run --locked)
+(cd crates/blut-export-derive && cargo publish --locked)
+# Wait until crates.io resolves blut-export-derive: blut-types depends on it
+# at the exact preview version.
+
 (cd crates/blut-types && cargo publish --dry-run --locked)
 (cd crates/blut-types && cargo publish --locked)
 # Wait until crates.io resolves blut-types at the exact preview version.

@@ -92,7 +92,7 @@ pub use names::*;
 pub use origin::*;
 pub use pointers::*;
 
-const CREATE_SCHEMA: &str = "
+pub(crate) const CREATE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS models (
     model_hash   TEXT PRIMARY KEY,
     name         TEXT NOT NULL,

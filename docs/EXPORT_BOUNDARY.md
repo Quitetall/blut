@@ -1,500 +1,1200 @@
 # The export boundary
 
-Restricted (clinical) data never leaves the machine through an export or a
-cloud-surfaced view (ADR 0061, ADR 0096). This page is the rule every such
-view follows, the authorities the rule asks, and the registry of surfaces
-that holds new code to it. The code is `blut::export`.
+Restricted (clinical) data never leaves this machine through an export or a
+cloud-surfaced view (ADR 0061, ADR 0096). Since the owner decision of
+2026-12-23 the boundary is an **allowlist**. A view that leaves the box emits
+an identifier, a path, a hash, a job, a run, a dataset, a model, a tenant,
+text or an aggregate only when that thing is positively known to be open.
+Anything unknown, unresolvable or unjudgeable is withheld, exactly as anything
+restricted is.
 
-## One predicate
+This page covers:
 
-Every export asks one question about each thing it would name:
-`ExportBoundary::allows(Subject)`. A boundary is built for one command or one
-request (`ExportBoundary::open(&lineage, &Stores::from_env()?)`), reads the
-registries once, read-only, and memoizes its answers. The memo caches
-answers; it never skips a question. Any store error refuses the whole view
-with one fixed text, `export refused`; details go to local tracing only.
+- the rule;
+- where it is judged;
+- the records it rests on;
+- every surface it covers;
+- what it does not judge.
 
-Each export view exists once, on the boundary, and the CLI, the web sidecar
-and the experiment views share it: `resolve`, `graph`, `card` (with
-licences), `trace`, `diff`, `catalog`. A view answers `Found::NotFound` for
-what is unknown and for what is withheld alike; an ambiguous prefix lists the
-16-character prefixes of the exportable matches only. No view counts what it
-withholds. `redact` (JSON) and `scrub` (text) replace any withheld identifier
-a view still carries: a backstop, not the defence. They scrub every string
-the same way, a JSON value, a key or running text: a string that is wholly a
-withheld identifier is replaced; inside a longer string these are replaced
-where they stand:
+The code is in two modules:
 
-- the path, name or id of a withheld registry record, spaces and delimiters
-  included (`--data=[withheld]`, `trained on [withheld]`);
-- a path inside a withheld record's directory that covers what lies inside
-  it, and any other absolute path an export withholds (below), to the end
-  of its argument: a file
-  name may hold spaces and brackets, so the path runs to a quote (`'` only
-  when one opened it), a line end, a markup bracket, a closing bracket it
-  did not open, or white space or a list separator before another argument
-  (a flag `-x` or `--x`, a path, a URL), less a sentence's end
-  (`--data=[withheld] --epochs 3` for `--data=<dir>/Jane Doe 1999.edf
-  --epochs 3`);
-- a withheld job id, also glued into a longer token (`after:[withheld]`,
-  `waits for job [withheld]`, a Slurm name `blut-<job>-0`, a lease
-  `l-<job>`);
-- a withheld hash, and its first 8 or more characters, wherever they stand
-  in a run of hex (`<hash>00`, `00<hash>`, `<prefix>00`), 12 or more (a
-  rendered prefix) after other hex (`00<prefix>`): a run that is a whole
-  hash an authority holds is judged by itself, by indexed look-ups of it;
-  any other run is judged against the hashes an authority knows whose first
-  8 characters occur in it, the index's found through its indexes but an
-  edge's input, found by one scan of the edges per run;
-- a restricted tenant label with its domain (`clinical/icu`), also after an
-  `@` (`alice@clinical/icu`).
+- `blut::custody`: the launch judgement and its records;
+- `blut::export`: the predicate and the export views.
 
-A path is matched however it is written: percent-encoded (`EEG%20Exports`),
-shell-escaped (`EEG\ Exports`), as a `file://` URL, with `//`, `/./` or
-`/x/..` in it, read as the registry's lexical form reads it; what is
-replaced is the text as written. The text as written is read too, so a
-later `..` does not fold a withheld path or job id out of what is read
-(`--data=<dir> && cd ../..`), and a withheld directory's path stays
-withheld when the path written after it steps out of it (`<dir>/../x`). An object member whose key names something
-withheld is dropped; JSON keeps its key order.
+Local views for the box owner are unaffected (§11).
 
-A path is withheld when it is a withheld record's path, lies inside a record
-whose bytes are restricted data whole (the path rule below) or inside a
-withheld record that covers what lies inside it, or lies in a withheld job's
-directory. A directory withheld only for the restricted records it holds
-covers nothing else inside it, unless a binding of its bytes is restricted:
-an open file beside a clinical directory is shown whole, its holder's path
-and name included where they are that path's own start or component (the
-name standing anywhere else is replaced).
+## 1. The rule
 
-A record's name before `@` and the source ids it declares may be shared by
-other records: such a string is withheld only when no record an export may
-show shares it, so an open `tuh@v3` keeps `tuh` and its source beside a
-withheld `tuh@v1`. The bare words `clinical` and `restricted` are a tenant
-label where they stand whole as data, a value or a map's key (a cost
-rollup's `by_tenant`); inside text they are words (a licence named
-`Restricted ...`). A view with a type is redacted as its type serializes it
-(`redact_typed`, `export_json`; every `--json` export, every web JSON route,
-the experiment views), and its type's own words name nothing whatever a
-record is called, so they are kept: its field and variant names (a trial's
-role `train`, a catalog entry's `clinical` field), and the words serde
-writes through the calls data takes, a flattened struct's field names (a
-model card's fields, every key of a `--json` envelope) and an internally
-tagged enum's tag (a queue estimate's `kind`). serde writes those as a `str`
-literal, and derived data never reaches the serializer so; a `Serialize`
-impl a view uses must not write data as a borrowed `str` field value, map
-key or map value. An untyped value (a `serde_json::Value` or JSON text: run
-arguments, ledger lines, an object a route builds with `json!`) has no such
-words: every key is data. A typed view is refused (`export refused`) only
-when data the backstop replaced no longer reads as its field's type. Views
-drawn as text from a value (the experiment fragments, the queue page, the
-text of `lineage card` and `exp card`) render the value redacted and scrub
-the rendering, keeping the words the value's type spells
-(`export_rendered`): the redacted value holds no data that spells such a
-word and names something withheld. A model card is redacted before its
-hashes are taken, in the shape it is printed, so an exported card verifies
-and its hash depends on nothing withheld. A restricted record whose name is
-an ordinary word is withheld wherever that word stands alone as data: name
-restricted records distinctly.
+A thing is **open** when all three of these hold:
 
-`Visibility::Export(&boundary)` is how a lineage view (`graph_upstream`,
-`model_card`, `trace`, `run_diff`, `catalog::build_index`) is put behind the
-boundary; there is no closure form, so no caller can pass a judge that
-withholds nothing. `Visibility::All` is the local view of the box owner.
+1. **Its tenant is open.** Every tenant source agrees on one label that
+   parses, is canonical (`Tenant::parse(l).to_string() == l`) and is not
+   restricted (`clinical`, `restricted`, any case). The empty label is the
+   flat default and is open.
+2. **Every read of every producer resolves to open data.** That means one of:
+   - a registry record the predicate allows;
+   - an owner-declared open root;
+   - open lineage: the directory or output of a job whose custody is Open.
 
-## Authorities
+   In each case nothing restricted may lie at, inside or around the read.
+3. **Its custody record was written at launch from the full argument set,**
+   before the run started. That set covers:
+   - every compiled node;
+   - every map template;
+   - every HPO trial, and every value of the search space;
+   - every runtime sub-plan;
+   - every overlay and launch option;
+   - every environment value a stage is handed by name.
 
-| Authority | Source | Rule |
+Two working rules follow from these.
+
+- **Judge once, at launch, and record the result.** The launch judge resolves
+  every argument against the filesystem and the registries, then writes an
+  immutable custody record. Exports never parse an argument, a path or a line
+  of text. They read the records and revalidate them against the stores as
+  they are now.
+- **Emit only typed values the boundary admitted.** Nothing is scrubbed or
+  rewritten after the fact, and there is no redaction backstop. Text that is
+  not a typed field of an admitted subject does not leave.
+
+Unknown and withheld get one answer. A view answers `NotFound` (HTTP 404) for
+both. It draws no placeholder, and it counts neither.
+
+## 2. Terms
+
+| Term | Meaning |
+|---|---|
+| Leaf | One string value or one object key of the launch's arguments |
+| Read | What a leaf names that a stage may read: an existing path, a write target, a registry record, a pin, a model, another job, a hash, a remote URL |
+| Grant | Why a read is open (§3.4) |
+| Verdict | `open`, or `restricted` with reasons |
+| Custody record | `<job>/custody.json` and the inputs it was judged on (§5) |
+| Effective custody | The record's verdict after its append-only log has tightened it (§5.3) |
+| Admitted | A value an export may carry. The boundary mints it, and only after the predicate allowed it (§7) |
+
+## 3. The launch judge
+
+`custody::judge_launch(base, inputs, tenant, stores) -> Judgement` judges one
+launch: a `Judgement` is its `Verdict`, with the grants and reads behind it and
+each leaf's class (§3.3), which `custody::record::record_launch` records. It runs after the plan's last launch-time change and before anything
+runs (§4.1). Its inputs and its verdict are recorded (§5).
+
+### 3.1 The full argument set
+
+`LaunchInputs` is a list of `(Origin, serde_json::Value)`. `Origin` is matched
+without a wildcard arm everywhere, so a new source of arguments does not
+compile until it is judged.
+
+| Origin | What it carries |
+|---|---|
+| `RecipeArgs` | The recipe args |
+| `Node{id}` | Each compiled node's args, plus its admission recipe and scope args (`CompiledPlan::launch_args`) |
+| `Template{expansion, node}` | Each node of each map template, walked recursively if templates nest |
+| `Marker{part}` (`args`, `source-args`, `handles`) | The recipe marker's resolved args, source args and resolved handles |
+| `PlanSpec` | The PlanSpec of a `plan run` or GUI launch: each node and template node, at any depth |
+| `HpoTrial{n}` | Each initial trial, with its overlay applied |
+| `HpoChoice{dim, i}` | For each value of each choice dimension, the base args with that one choice applied (`hpo::apply_overlay`). A continuous dimension gives numbers |
+| `HpoSpace` | The raw search-space JSON |
+| `Overlay{name}` | Each launch overlay that reaches stage args (default needs, PBT base) |
+| `LaunchOptions` | `--after` jobs, project, class, deadline, control-policy args |
+| `Cluster` | A k8s launch: either the named recipe compiled locally in judge mode, or the file's text, its parsed JSON and `--args` |
+| `Env{name}` | The value of each `env_pass` name of each command node, and of each name in the owner's `judged_env` list |
+| `Config{path}` | The leaves of a config file a read names (§3.3) |
+| `Spawn{seq}`, `Delta{node}`, `Resume{seq}` | Runtime additions (§4.2, §4.3) |
+
+### 3.2 Bases
+
+Relative text is resolved against every base a stage might resolve it
+against:
+
+- the launch's working directory (canonical);
+- the job's own directory;
+- the GUI workspace, for a GUI launch (the working directory of the CLI
+  child);
+- each node's own working directory:
+  - a command node's `cwd`;
+  - a DAG-file node's `cwd`;
+  - a containment `cwd`;
+  - an experiment script target's root;
+- each leaf of the same origin that resolves to an existing directory (a
+  `root` beside a `sub`);
+- for the leaves of a config file, the folder that file is in.
+
+A leading `~` resolves against the launch's home. The stage environment is
+the launch environment plus the run-facts variables. The record keeps the
+names of these variables and a digest of their values, never the values
+themselves, and the inputs keep an `Env` value only as its digest (§5.2).
+
+Under Open custody, the executor refuses to start a stage process in a working
+directory that is not one of these bases.
+
+### 3.3 Classifying a leaf
+
+Numbers, booleans and null are inert. Every string value and every object key
+is a leaf, and every form of a leaf must pass. The forms are:
+
+- the leaf as written;
+- the leaf percent-decoded, when it holds `%XX`;
+- the leaf JSON-unescaped, when it holds a backslash escape;
+- the leaf with `\` read as `/`, when it holds `\`;
+- the leaf shell-unquoted (POSIX quotes and backslashes), when it holds a
+  quote or a backslash, and always for the `shell` and `argv` fields of a
+  command node;
+- the leaf with `$NAME` and `${NAME}` expanded from the stage environment. An
+  unset variable expands to empty. Any other `$` form (`$(`, a backquote,
+  `${NAME:-x}`) makes the leaf unjudgeable;
+- the leaf with a leading `~` or `~user` expanded.
+
+Forms compose, up to 16 per leaf.
+
+**Spans.** In each form the judge finds every span that names something:
+
+1. **Handles.** A handle is `dataset://`, `model://`, `model-path://` or
+   `run://`, at any offset and in any case. These come from one table,
+   `custody::HANDLE_SCHEMES`.
+   - The registry's name index decides where the name ends: the longest
+     registered name wins.
+   - A handle resolves in the launch tenant. `dataset_registry::resolve_uri`
+     re-derives restriction from the record's current metadata and never
+     trusts a stored clinical bit.
+   - A handle that resolves to nothing is unjudgeable.
+2. **Remote URLs.** Any other `scheme://` is a remote URL. It is open only
+   when an owner-declared open URL prefix is a byte prefix of the text from
+   the scheme on (scheme and host compared without case).
+   - `file:` in any spelling (`file:/p`, `file://localhost/p`, `file:///p`)
+     is a path, not a URL.
+   - `file://` with any other host is unjudgeable.
+3. **Identifiers.**
+   - Every 25-character window shaped as a job id (`YYYYMMDD-HHMMSS-NNNNNNNNN`),
+     at any offset, is a run read.
+   - Every 64-character window of a hex run 64 or more characters long is a
+     hash read.
+   - A hex run of 12 to 63 characters is a read of each hash it begins that
+     the lineage index, the dataset registry or the model registry knows. When
+     it begins none, it is inert, so a git SHA is inert.
+4. **Filesystem walks.** The filesystem, not a delimiter grammar, decides
+   where a path ends.
+   - **Starts.**
+     - Every `/` starts a walk from `/`; repeated slashes collapse.
+     - A `~` at the start of a word walks from that home.
+     - A relative walk starts from every base: at the start of the leaf,
+       after any character that is not a letter or a digit, and right after a
+       glued short flag (`-i`).
+   - **Matching.** At each step the walk matches each entry of the current
+     directory that is a prefix of the remaining text and ends where a name
+     may end: at the end of the text, at `/`, or before a character outside
+     `[A-Za-z0-9_.-]`. Each match is its own branch, so both `a` and `a b`
+     are followed.
+   - **Dots.** `./` stays in place. `../` is taken twice: once to the
+     canonical parent (what the kernel does), once lexically (what
+     `os.path.normpath` does).
+   - **Symlinks.** A symlink is followed to its canonical target. The walk is
+     unresolvable if it hits:
+     - a loop;
+     - a permission error, an I/O error or a stale handle;
+     - a target under `/proc`, `/dev/fd` or `/dev`.
+   - **Results.** A walk that ends on an entry is an *existing read* of it. A
+     walk that stops inside a directory `A` with text left over is an *absent
+     span* `(A, rest)`; the rest runs to the end of the word.
+   - **Large directories.** A directory of up to 65,536 entries is listed
+     once and cached. Larger directories, and case-insensitive filesystems,
+     are probed with `lstat` on each candidate prefix instead.
+5. **Registry names.** These are record reads wherever they occur in the
+   leaf, matched without case at word boundaries, multi-word names included
+   (`Ward 7 ICU`). One function, `custody::record_spellings`, lists them,
+   and `Authorities::names_in` must find each:
+   - each record's name, and its name before `@`;
+   - its id (a UUID, which the hex rule of item 3 does not catch);
+   - each source id it declares (`sources[*].id` in its metadata);
+   - the base name of its path.
+6. **Tokens.** The leaf is split into words on white space, after
+   shell-unquoting. Leading `(["'` and trailing `)]"',.;:!?` are stripped from
+   each word. Each word is looked up with `lstat` under every base, and an
+   entry that exists is an existing read.
+7. **Config files.** An existing read that is a regular file of at most 1 MiB
+   named `.json`, `.yaml`, `.yml` or `.toml` is parsed. Its leaves are judged
+   as origin `Config{path}`, with its own folder added as a base, two levels
+   deep. A config that does not parse is unjudgeable.
+
+**Coverage.** Every `/` and `\` of the form must lie inside one of:
+
+- an open existing read;
+- an open handle or URL span;
+- an open write target (§3.4).
+
+Every word that no span covers must be one of these:
+
+- a token, matching `[A-Za-z0-9_][A-Za-z0-9_.+-]*`;
+- a flag (`-x`, `--name`);
+- a flag with a value (`--name=V`, `-xV`, `@V`, `key=V`, `key:V`), whose value
+  is judged as a word;
+- a shell operator, in a `shell` field.
+
+Anything else makes the leaf unjudgeable. That includes:
+
+- a glob outside a span;
+- a control character;
+- `cd`, `pushd`, `popd`, `$PWD` or `$OLDPWD` in a shell script, since each
+  moves the base.
+
+**Markers.** One classifier, `custody::markers`, is shared with the registry.
+A marker makes the launch Restricted. It runs over every object of every
+origin, each HPO choice shape included. Keys are matched trimmed, in any case. Marked means any of:
+
+- `restricted` or `clinical` set to anything but `false` (`null` included: it
+  cannot say "not restricted", as registry metadata has always read it);
+- a `classification`, `data_class`, `security_class` or `access_class` of
+  `restricted`, `clinical` or `phi` (trimmed, any case), or of a value that is
+  not a word (`[A-Za-z0-9_][A-Za-z0-9_.+-]*`): a number, a boolean, an object,
+  text with a space. A list is judged entry by entry, and `null` is no class;
+- a `tenant` that is restricted, does not parse or is not a string (`null`
+  included).
+
+**What is recorded.** Each leaf is recorded by its JSON pointer into
+`custody-inputs.json` (§5.2), with one class:
+
+- `token`: a single word that names nothing;
+- `text`: several words that name nothing;
+- `reads`: the reads it names.
+
+### 3.4 When a read is open
+
+**An existing read of a path `P`** is open when a positive grant covers it and
+nothing negative lies near it.
+
+The grants:
+
+- **Record grant.** `P` is the canonical path of a record the predicate allows
+  (§6.4), or lies inside an allowed directory record. For a file record, the
+  live file must hold the record's bytes: either its stat identity (device,
+  inode, size, mtime) matches the registry's stat cache, or its SHA-256 is
+  recomputed and matches. Otherwise the read is unjudgeable (`drifted`).
+- **Open-root grant.** `P` is at or inside an owner-declared open root,
+  compared canonically. The built-in open roots are `/usr`, `/bin`, `/sbin`,
+  `/lib`, `/lib64`, `/nix/store` and blut's install prefix.
+- **Job grant.** `P` is in the job's own directory (`self`), or in the
+  directory of a job whose effective custody is Open.
+
+The negative checks, all of which must hold:
+
+- No registry record the predicate refuses lies at, inside or around `P`. This
+  is the registry's whole-and-holding rule: an open file beside a clinical
+  folder stays open, but the folder that holds both does not.
+- `P` is not in, and does not hold, the directory of a job that is not Open
+  (its own job aside). It is not at or around the jobs root or the data
+  directory, unless every job directory inside is its own or Open.
+- When `P` is a directory, every symlink inside it is judged as a read of its
+  target. At most 65,536 entries are scanned; past that the read is
+  unjudgeable (`bound`).
+
+**An absent span `(A, rest)`** is a write target. It is open when all of these
+hold:
+
+- `A` is in the job's own directory, in an open root, or in an allowed
+  directory record;
+- `rest` has no `..`, glob or control character;
+- no withheld record path (deleted but still registered ones included) and no
+  directory of a job that is not Open is named by `A/rest` at a component
+  boundary. The registry's path trie decides this.
+
+Otherwise the span is unjudgeable.
+
+The other reads:
+
+| Read | Open when |
+|---|---|
+| Run `j` | `j` is its own job or is effectively Open (§6.2). An unknown job is unjudgeable |
+| Hash | The hash is content-open (§6.3) |
+| Record or pin | The record is allowed (§6.4). A record whose bytes are restricted, or that holds restricted bytes, is Restricted |
+| Model | Registered only under open tenants, and its bytes are content-open |
+| URL | A declared prefix covers it |
+
+### 3.5 The verdict
+
+A launch is **Open** when all of these hold:
+
+- its tenant is open;
+- no marker is set;
+- every read in every form of every leaf of every origin is open;
+- nothing is unjudgeable;
+- the judge stayed within its bounds.
+
+Otherwise it is **Restricted**, with reasons. Each reason is
+`{code, origin, pointer}`, where `code` is one of:
+
+- `marker`
+- `tenant`
+- `restricted-record`
+- `withheld-job`
+- `unknown-path`
+- `unknown-hash`
+- `unknown-job`
+- `unknown-handle`
+- `unknown-remote`
+- `drifted`
+- `unresolvable`
+- `unjudgeable`
+- `bound`
+- `store`
+
+Reasons are kept for local diagnosis only.
+
+Every launch prints its verdict on stderr:
+
+- `custody: open`, or
+- `custody: restricted (<first three reasons>; blut export why <job>)`.
+
+### 3.6 Bounds and failures
+
+The judge's bounds:
+
+- 16 MiB of string bytes;
+- 65,536 leaves;
+- 65,536 candidate spans;
+- nesting depth 256;
+- 16 forms per leaf;
+- a deadline of 30 s.
+
+Past any bound the launch is Restricted (`bound`). A store the judge cannot
+read makes the launch Restricted (`store`).
+
+## 4. Where it runs
+
+### 4.1 At launch
+
+**Who judges.** Every path that mints a job:
+
+- through `prepare_compiled_plan_launch`:
+  - `recipe run`, `plan run`, `cookbook run`;
+  - `exp trial run`, `exp try`, `study run`;
+  - `recipe partition backfill` and scheduled launches;
+  - the experiment driver's trials and preflight smoke, which pass preset job
+    ids through the same launch;
+- `hpo run`;
+- k8s launches;
+- `plan resume` (§4.3).
+
+The exec bridge and the GUI also reach this path. `POST /api/jobs` reaches
+`recipe run`, and `POST /api/plan/run` reaches `plan run`, both with
+`--require-open`.
+
+**When.** After the plan's last launch-time change (default needs,
+training-I/O admission) and before anything runs. The job id may be chosen
+earlier, but the job directory records nothing until the judgement exists.
+
+**What is written.** `custody::record_launch` is the only writer of
+`custody.json`, `custody-inputs.json`, the `tenant` marker and the `custody`
+word. Before it returns, it also writes the record's rows into the lineage
+index (§5.6), so the sweep finds the job while it runs (§9).
+`run_record::start_run` takes the `CustodyReceipt` that `record_launch`
+returns, so no run start is recorded without a custody record. If any of
+these writes fails, the launch is refused.
+
+**Refusals before the record.** A launch that is not Open is refused before
+any of its records is written, and nothing runs, when either:
+
+- it was given `--require-open` (the exec bridge and the GUI give it); or
+- its launcher runs the whole plan off the box (slurm, ray, k8s, cloud:
+  `export::require_placeable`).
+
+A k8s named recipe is compiled locally in judge mode. If that compile fails,
+the launch is Restricted, so it is refused.
+
+### 4.2 At runtime
+
+- **Spawn admission.** `executor::spawn::inject_spawn` judges each sub-plan
+  (HPO TPE, PBT and surrogate suggestions; map shards) with the record's bases
+  before it injects it. It writes the sub-plan to
+  `custody-inputs.d/spawn-N.json`. Under Open custody, a sub-plan that is not
+  Open **tightens** the job: the log gets `Tightened{spawn}`, and the job runs
+  on under Restricted custody. From then on it has no off-box dispatch and no
+  remote cache, and exports withhold it.
+- **Node-start gate.** Under Open custody the executor checks each node just
+  before it starts:
+  - every string leaf of the node's args must be judged, by digest;
+  - any leaf that was not judged is judged now as a `Delta`, because the DAG
+    optimizer and training-I/O admission may rewrite args;
+  - the node's reads are re-judged against the filesystem and the registries
+    as they are now.
+
+  A delta or a re-judgement that is not Open tightens the job the same way
+  (`Tightened{node}`).
+- **Working directory.** Under Open custody, a stage process may start only in
+  one of the record's bases (§3.2).
+- **No record.** A run whose launcher gave no record (a library caller of
+  `execute_plan`) is Restricted for every dispatch.
+
+### 4.3 Resume and remote nodes
+
+- **Resume.** `plan resume` judges the resumed plan with the resuming
+  process's bases into `custody-inputs.d/resume-N.json`, and appends
+  `Resumed{verdict}`. The effective custody is the stricter of the two. A job
+  without a v2 record stays withheld (§12).
+- **Remote nodes.** `node-exec`, SSH workers and cloud workers receive the
+  submitting job's record digest and effective custody. They refuse anything
+  that is not Open. Each writes `custody.remote.json`, which points at the
+  origin's record. A peer's own exports withhold that work, because the peer
+  cannot judge the origin's registry.
+
+## 5. Records
+
+### 5.1 `<job>/custody.json` (immutable)
+
+The file is created with `O_EXCL`, mode 0400, before the run starts. The job
+directory is held to mode 0700: only the owner reads a job's custody files.
+
+```json
+{"schema":"blut.custody/v2","judge":1,"resolver":1,"job_id":"…","tenant":"research/dev",
+ "minted_unix":0,"verdict":"open","reasons":[],
+ "base":{"cwd":"/abs","home":"/abs","workspace":null,"node_cwds":["/abs"],
+         "env_names":["…"],"env_digest":"…","host_id":"…"},
+ "inputs_digest":"<sha256 of custody-inputs.json>",
+ "grants":[{"record":{"id":"…","sha256":"…"}},{"root":"/abs"},{"url":"https://…"},
+           {"job":"…"},{"hash":{"h":"…","via_job":"…"}},"self"],
+ "reads":[{"kind":"path","value":"/canonical","stat":{"dev":0,"ino":0,"size":0,"mtime_ns":0}},
+          {"kind":"write","value":"/canonical-ancestor","rest":"out/x"},
+          {"kind":"record","value":"<id>"},{"kind":"run","value":"…"},
+          {"kind":"hash","value":"…"},{"kind":"model","value":"…"},{"kind":"url","value":"…"}],
+ "restriction_epoch":0}
+```
+
+A reason is `{"code":"unknown-path","origin":{"source":"node","id":"3"},
+"pointer":"/data"}`. A reader refuses a record whose verdict is `open` with
+reasons, or `restricted` without.
+
+### 5.2 `<job>/custody-inputs.json` and `<job>/custody-inputs.d/`
+
+This file holds the canonical full argument set with origins, plus each leaf's
+class (§3.3), keyed by JSON pointer:
+`{"schema":"blut.custody-inputs/v2","job_id":"…","inputs":[{"origin":…,"value":…}],
+"leaves":{"/<entry index><pointer>":{"class":"token"}}}`. It is written as
+canonical JSON (every object's keys sorted, no whitespace), created once,
+mode 0400, before `custody.json`. It is content-addressed: its digest, the
+SHA-256 of its bytes, is `inputs_digest`, and a reader refuses inputs that do
+not hash to it.
+
+**Environment values are never stored.** An `Env` value is as often as not a
+secret (an API token handed to a stage by `env_pass`). Its entry holds
+`"value":null` and `"digest"`, the SHA-256 of the value's canonical JSON,
+which a node-start gate compares a value against. What the judge found in it
+stays as its leaves' classes: paths, records, runs, hashes and models are not
+secrets. A URL one of its leaves names may carry a credential, so it is kept
+as `sha256:<hex>` of its text, in the leaf's class and among the record's
+reads. It never matches an open URL prefix again, so a rejudge keeps the
+stricter verdict for it.
+
+Runtime additions are separate immutable files of the same shape, environment
+values stored as above, under `custody-inputs.d/` (mode 0700), numbered from
+1, each created once, mode 0400:
+
+- `spawn-N.json`;
+- `delta-N.json`;
+- `resume-N.json`.
+
+Together they make a job's custody re-judgeable when the judge changes, and
+they are where an export reads an Open run's arguments from (§7.2).
+
+### 5.3 `<job>/custody.log.jsonl` and effective custody
+
+The log is append-only. Its entries:
+
+| Entry | Written by |
+|---|---|
+| `Tightened{cause, reasons}` (cause: `spawn{seq}` or `node{node}`) | The spawn gate and the node-start gate |
+| `Revoked{epoch, reasons}` | The sweep (§9) |
+| `Resumed{seq, verdict, reasons}` | `plan resume` |
+| `Rejudged{verdict, judge, by, reasons}` | The owner, with `blut export rejudge` only |
+| `Attested{note, by}` | The owner, with `blut export attest` only, local CLI only, never the web |
+
+Each entry also carries `at_unix`. A log line that does not parse fails the
+whole log, and its reader treats the job as Restricted. So does a line whose
+verdict and reasons disagree, as a record's may not: a `Tightened` or
+`Revoked` without reasons, a restricted `Resumed` or `Rejudged` without
+reasons, an open one with reasons.
+
+`effective(record, log)` starts from the record's verdict. Any `Tightened`,
+`Revoked` or `Resumed{restricted}` makes it Restricted.
+
+Only an owner act may loosen it, and only in these cases:
+
+- `Attested` may open a job that has no v2 record (legacy). It may also open
+  a v2 record whose reasons are all `unknown-*`, `unjudgeable` or `bound`.
+- `Rejudged{open}` reruns the current judge over the persisted inputs and
+  bases. It may loosen:
+  - reasons of those kinds;
+  - `Tightened` and `Revoked` entries whose cause no longer holds, provided
+    every read involved still has the stat identity recorded at launch.
+
+Neither ever loosens `marker`, `tenant`, `restricted-record` or
+`withheld-job`, nor `drifted`, `unresolvable` or `store`, nor a tightening
+that gives no reasons (what it could not name may be any of those). So a
+`Rejudged{open}` clears the tightenings before it only when every reason the
+record and the log hold so far is given and of a loosenable kind, and an
+`Attested` never undoes a tightening. Whether a cause still holds, and whether
+every read keeps its stat identity, is checked by `blut export rejudge` before
+it writes the entry.
+
+**The judge floor.** `MIN_ACCEPTED_JUDGE` lives in `blut_types::trust`, so the
+sidecars hold to it as the engine does, and `effective` applies it. A v2
+record written by an older judge is Restricted until a `Rejudged` entry by an
+accepted judge follows it; the latest `Rejudged` entry's judge stands, and an
+`Attested` does not lift the floor.
+
+### 5.4 The `custody` word marker
+
+The one-word `custody` file now holds `v2`. `DataClass::from_marker` reads
+any word other than `public` or `internal` as Restricted. So a sidecar or tool
+that still reads the word sees every v2 job as Restricted and stays silent.
+Current readers ignore the word and read `custody.json`.
+
+### 5.5 Registry additions
+
+These live in the dataset registry database. They are created with
+`IF NOT EXISTS` and are additive.
+
+- **`open_roots(kind 'path'|'url', value, note, added_at)`.** Managed with
+  `blut export open-root add|rm|list`.
+- **`judged_env(name)`.** The owner's list of inherited environment variables
+  to judge as sources.
+- **`blut_restriction_epoch(id = 1, epoch)` and `blut_registry_changes(epoch,
+  tbl, row, sha256, path, name)`.** These are filled by triggers on insert,
+  update and delete of `datasets`, `dataset_refs`, `open_roots` and
+  `judged_env`: each write bumps the epoch and writes a change row (an update
+  writes one for the old row and one for the new). The model registry has its
+  own epoch and change tables, with the same triggers on `models`. Triggers
+  are named `blut_epoch_v<N>_<table>_{ai,au,ad}`, so a changed body takes a
+  new name. Triggers fire for every writer of the database, not only blut. A
+  missing trigger makes the epoch unknown (`custody::schema::restriction_epoch`
+  answers none), and the sidecars then hold (§9).
+- **`dataset_stat(sha256, dev, ino, size, mtime_ns)`.** The stat cache for
+  file records (§3.4).
+
+### 5.6 Lineage index
+
+The index gains these tables:
+
+- `custody_records(job_id, schema, judge, verdict, effective, tenant,
+  record_digest, inputs_digest, epoch)`;
+- `custody_reads(job_id, kind, value)`, indexed for prefix queries;
+- `custody_grants(job_id, kind, value)`.
+
+One writer fills them, `custody::schema::mirror`, one transaction per record.
+`record_launch` calls it before the run starts, so a running job is in them
+(§4.1, §9); ingest and `blut lineage reindex` call it again from the job
+directories, and the rows mirror `custody.json` after a job directory is
+pruned. The index holds one record per job: a row with another record digest
+is refused.
+
+- A read's `kind` is its kind (`path`, `write`, `record`, `run`, `hash`,
+  `model`, `url`). A write target's value is its ancestor joined with the
+  rest, so a prefix query finds it as a path.
+- A grant's rows: `record` (the id) and `sha256` (its bytes) for a record
+  grant; `root`; `url`; `job`; `hash` and `job` (its `via_job`) for a hash
+  grant; `self`.
+
+The old `run_reads` and `run_custody` tables are kept so an older binary still
+opens the index, but nothing reads them.
+
+### 5.7 `<data>/custody-validated.json`
+
+The sweep (§9) writes this file last, by atomic rename. It holds:
+
+- the epoch it validated of each store, by path (`epochs`);
+- the stat fingerprint (device, inode, size, mtime) of each registry and
+  model-registry database file and its `-wal`, by path (`files`); a `-wal`
+  that did not exist is recorded as `null`, and must still not exist;
+- the time (`validated_unix`), under `"schema":"blut.custody-validated/v1"`.
+
+## 6. The allow predicate
+
+### 6.1 The boundary
+
+`ExportBoundary::open(&lineage, &Stores::from_env()?)` is built per command or
+per request. It reads these once, read-only:
+
+- the lineage index, with its custody tables;
+- the dataset registry, with its open roots and stat cache;
+- the model registry;
+- the run ledger's tenants.
+
+It reads each job's custody record lazily and checks it against the index
+mirror's digest. Answers are memoized. A cycle withholds. Any store error
+refuses the whole view with one fixed text, `export refused`; the details go
+to local tracing only.
+
+`allows(Subject)` is the predicate. The views do not use it as a bare bool:
+they use `admit_*`, which returns an admitted value (§7).
+
+A missing registry refuses every view whenever a custody record or an index
+row names a record or a pin (D6). Otherwise the registry counts as empty.
+
+### 6.2 Job
+
+`allows(Job j)` holds when all of these hold:
+
+1. **Record.** `custody.json` exists, from the job directory or the index
+   mirror, with schema `blut.custody/v2` and judge at least
+   `MIN_ACCEPTED_JUDGE`, or rejudged by such a judge (§5.3). Where both
+   copies exist, their digests agree.
+   `inputs_digest` matches the inputs file. When an index `runs.args_json`
+   exists, it matches the inputs.
+2. **Effective.** `effective(record, log)` is Open.
+3. **Tenant (J1).** The record's tenant, the `tenant` marker, the run
+   ledger's `RunStarted` tenant and the index tenant all agree on one open
+   label. A job minted from `TENANT_MARKER_CUTOVER` on must carry its tenant
+   marker (D5).
+4. **Grants revalidate against the stores as they are now.**
+   - `record`: the record still exists, with the same SHA-256, and is allowed.
+   - `root`, `url`: still declared.
+   - `job{j2}`: `allows(Job j2)` holds.
+   - `hash{h, via_job}`: `h` is still content-open, and `allows(Job via_job)`
+     holds.
+   - `self`: nothing more to check.
+5. **The recorded reads stay clean.** No record the predicate refuses lies
+   at, inside or around any recorded path read. No job directory that is not
+   Open lies at or inside one. This is one merge walk over sorted paths.
+6. **Inputs (J6).** Every edge input the run recorded is content-open (§6.3),
+   or is one of its own outputs.
+
+An attested legacy job (§12) has no grants and no recorded reads. It still
+needs 1 (in its legacy form, with no v2 record), 2, 3 and 6, and every output
+it produced must pass the record and location rules of §6.3.
+
+### 6.3 Hash
+
+A hash has two judgements.
+
+**Content-open** (whether reading it taints the reader) holds when all of
+these hold:
+
+- one of the following is true:
+  - **at least one computing producer** (an artifact row with `reused = 0`,
+    or an edge writer) is an allowed job;
+  - it has no producer, but it is the SHA-256 of an allowed record;
+  - it has no producer, but it is a model registered only under open
+    tenants;
+- no registry record of its bytes is restricted whole;
+- its file list is known (D2).
+
+Its bytes are the hash itself, the SHA-256 of each of its files, and the
+records at its artifact directories. A cache-hit row never makes bytes
+content-open.
+
+**Name-open** (`allows(Hash h)`) holds when all of these hold:
+
+- it is content-open;
+- **every** producer, cache hits included, is allowed;
+- no binding of its bytes is restricted (D3);
+- every model-registry tenant of it is open.
+
+A hash that no authority knows is neither (D9 reversed).
+
+The registry part of these judgements works as follows:
+
+- Restricted metadata makes a record restricted whole.
+- The registry's whole-and-holding rule (`judge_bytes`) spreads that to:
+  - records inside a whole-restricted record;
+  - directory records at its path;
+  - every record with the same bytes.
+- **Location taint (X29).** A record that lies in the directory of a job
+  that is not Open makes its bytes restricted whole. The exception: when an
+  allowed record of the same bytes, outside every job directory, was
+  registered earlier. A clinical copy of bytes that were already open
+  reveals nothing.
+
+### 6.4 Dataset record
+
+`allows(Dataset r)` holds when all of these hold:
+
+- its metadata classifies open under the one classifier: unmarked is open
+  (O1), and unparseable is restricted;
+- no record of its bytes is restricted;
+- no binding of its bytes is restricted. A pin's restriction is re-derived
+  from the tenant and the current metadata; the stored clinical bit is not
+  trusted alone;
+- no restricted record lies inside or around it (`restricted_near`);
+- it is not in the directory of a job that is not Open;
+- every content id holding its bytes is name-open.
+
+### 6.5 Model, experiment and tenant
+
+- `allows(Model{t, h})`: tenant `t` is open, the model registry holds `h`
+  under exactly `t`, and `h` is name-open.
+- `allows(Experiment{t})` and `allows(Tenant t)`: the tenant rule (§1).
+
+### 6.6 Paths and text
+
+Paths and text are never subjects.
+
+A path leaves only as an admitted `Open<Path>`. That is either the path of an
+allowed record (or a path inside an allowed directory record), a path in an
+open root, or a path in an Open job's directory, and in every case the §3.4
+negative checks must pass.
+
+Text leaves only as §7 allows.
+
+## 7. Emission
+
+### 7.1 Admitted values
+
+Every value that leaves the box has one of these types, from
+`blut_types::cloud` and `blut::export::token`:
+
+| Type | What it holds | Who makes it |
 |---|---|---|
-| Producers of the bytes | every artifact row (cache hits included) and every edge writer | each must be a clean run |
-| Run tenant | `runs.tenant` | J1 |
-| Job directory tenant marker | `<job>/tenant` | J1: must agree; missing after the cutover withholds (D5) |
-| Run ledger tenant | `RunStarted.tenant`, by `blut_job_id` | J1: must agree |
-| Argument markers | `runs.args_json`, `args.json`, `recipe.json` args, `launch-args.json` | J2 |
-| What the run read | `run_reads` (pins, models, runs, paths, 64-hex values, whole or inside a longer argument or a key), scanned at ingest by the current scan or from the job directory (`args.json`, `recipe.json`, `launch-args.json`); for a run indexed before the cutover whose directory is gone, its recorded arguments | J4, J5 |
-| The launch folder | `<job>/provenance.json` `cwd` and `home`, recorded at launch | what a relative or `~/` path in the arguments names |
-| Launch custody | `<job>/custody` and `<job>/launch-args.json`, written with `<job>/tenant` by every path that mints a job, from `LaunchCustody` | J3; the sidecars (notify, track, metrics), every dispatch off the box and the remote stage cache |
-| Edge inputs | `lineage_edges` the run recorded | J6 |
-| File digests (the hash bridge) | sidecar `files`, `artifact_digests` | joins the registry to lineage |
-| Registry metadata | `datasets.metadata` | restricted content |
-| Registry bindings | `dataset_refs` tenant and clinical bit | withheld by name (D3) |
-| Registry presence | the registry file | D6 |
-| Model registry | `models.tenant` | withheld by name |
+| `Open<K>` (K: `Job`, `Hash`, `Record`, `Model`, `Tenant`, `Experiment`, `Path`) | An id the predicate allowed | Only `ExportBoundary::admit_*`. No public constructor |
+| `SidecarJob` | A job id | Only `JobCustody::of_record` (§9) |
+| `Word` | A code literal or an enum variant | `word!("…")`, or `Word::of::<L: Literal>()`: a `const`, which no run-time text can become, leaked or not |
+| `Label<V>` | Membership in a vocabulary: catalog stages, recipes and kinds; configured hosts, pools, sinks and providers; an Open run's recorded tokens. One word (`[A-Za-z0-9_][A-Za-z0-9_.+-]*`, at most 64 bytes) with no id-shaped part, whatever the vocabulary holds | Vocabulary lookup |
+| `Name<G>` | A name of an admitted subject that matches its grammar: experiment, arm, model pointer, metric name, parameter key (O10) | Grammar check |
+| `Measure<T>` | A number of one admitted row | `Admitted<R>::measure(fn(&R) -> T)` |
+| `Agg<T>` | A count, sum, max or rank over admitted rows | `Agg::sum/count/max/rank(&[Admitted<R>], fn(&R) -> T)` |
+| `Digest` | A hash over emitted content, or an admitted row's recorded fingerprint | `Digest::of(&impl Classified)`, or `Admitted<R: Fingerprinted>::digest()`, the one fingerprint the row's type declares |
+| `Template` | Fixed text (`held`, `failed`, `refused`, `text`, `withheld`, ...) | A constant, `template!("…")` or `Template::of::<L: Literal>()` |
 
-A tenant label may leave the box when it is empty (the flat default) or
-parses, is canonical (`Tenant::parse(l).to_string() == l`) and is not
-restricted (`clinical`, `restricted`, any case). Anything else is restricted.
+`Admitted<R>` is minted only by `ExportBoundary::admit(row)`, which admits a
+row only when the boundary allows every subject its type names
+(`Admissible::subjects`; a row about nothing is not admitted), so no caller
+admits a withheld job's row under an open tenant. It mints through
+`export::token`, a child module of `export::admit`, whose minting functions
+only that parent reaches. `Admitted` itself is no class: classes are drawn
+from it. `Agg::count` takes `fn(&R) -> bool` and `Agg::rank` a key
+`fn(&R) -> K` and the row's index.
 
-## The rule
+An `ExportLine` names its job by an admitted id only (`AdmittedJob`:
+`Open<Job>` or `SidecarJob`), and only `ExportLine::of` makes one, from a
+status line.
+The grammar of metric names and parameter keys (`Ident`) is O10 with no
+id-shaped part: no run of 8 or more digits, nor of 12 or more hex digits. No
+class implements `Deserialize`.
 
-A hash has two judgements: whether it may be **named**, and whether its
-**content** is restricted data, which taints any run that reads it. They
-differ for bytes an open run and a clinical run both produced: withheld by
-name, but reproducible from open data, so they taint nothing downstream.
+`Measure`, `Agg` and `Digest` take function pointers, not closures. A summary
+therefore cannot capture a value from outside the admitted rows.
 
-The bytes of a hash `H` are `H` itself, the SHA-256 of each of its files,
-and the registry records at its artifact paths.
+Three mechanisms enforce these types:
 
-A registry record's bytes are **restricted data whole** when its metadata is
-restricted (fail closed: metadata that cannot be read or classified counts),
-when it lies inside a record whose bytes are, when it is a directory at such
-a record's path (the same directory holds the same files), or when a record
-whose bytes are has its SHA-256 (the same bytes under another name or path:
-the registry takes them). Its bytes **hold restricted data** when they are
-restricted data whole, when it lies around (holds inside it) a record whose
-bytes hold restricted data, when it is a directory at such a record's path,
-or when such a record has its SHA-256. A file at a clinical file's path is
-another version of what is there: its own bytes, which a pin checks against
-the live file. Only bytes that are restricted data whole make what lies
-inside them restricted, so an open file beside a clinical directory, in an
-open directory that holds both, stays open.
+- `#[derive(Classified)]` (crate `blut-export-derive`) refuses to compile a
+  field without a class, and every serde attribute that routes a value
+  through a function or type of its own (`with`, `serialize_with`, `getter`,
+  `into`, `remote`). Every emitter is generic over `T: Classified`.
+- In tests and debug builds, the `Gatekeeper` serializer fails on any scalar
+  or string leaf that is not inside a class.
+- What visibility cannot hold across crates, the source guard holds to listed
+  files (§15): `Admitted::admitted_by_the_boundary` is public in blut-types
+  only because the engine is another crate.
 
-**The path rule**: reading a path reads restricted data when a record whose
-bytes hold restricted data lies at or inside it, or one whose bytes are
-restricted data whole lies around it.
+The routes and commands that export enforce them too:
 
-- **Content restricted** when a registry record of its bytes holds
-  restricted data; when an artifact directory of `H` reads restricted data
-  by the path rule; or when `H` has producers and none of them is clean.
-- **Withheld** when its content is restricted, when any producer is not
-  clean, when a binding of its bytes is restricted (a pin into a restricted
-  or unparseable tenant, or the clinical bit), when the model registry holds
-  it under a restricted tenant, or when its files are unknown while the
-  registry withholds a record no artifact with known files accounts for (D2).
-  A cycle withholds. A hash no authority knows is allowed (D9); views still
-  find nothing for it.
+- **Web.**
+  - Answers go through `CloudResponse::{json, html(Rendered), not_found,
+    refused}`, which stamps them (`CloudStamp`).
+  - Workspace answers carry `WorkspaceStamp`; static and tenant-free answers
+    carry `NoTenantStamp`.
+  - A middleware over the whole app turns any unstamped answer into 500
+    `export refused`.
+  - The router is built from one table, `blut_web::routes::ROUTES`, which a
+    test holds equal to `export::surfaces::WEB_ROUTES`.
+- **CLI.** The only printers of export commands are
+  `json_out::emit_export<T: Classified>` and `print_cloud(Rendered)`.
 
-A run is **clean** when:
+### 7.2 The arguments of an Open run
 
-- **J1** every tenant source that exists parses, is canonical, is not
-  restricted, and all agree; with no source at all it is not clean;
-- **J2** no argument carries a marker, at any depth, by the one marker rule
-  a registry record's metadata is judged by too, and so whether its bytes
-  may be pinned into a tenant or resolved off the node
-  (`export::args_marked`; keys in any case): `restricted` or `clinical` set
-  to anything but `false` (`null` cannot say "not restricted"); a `tenant`
-  that is not a string (`null` included), does not parse or is restricted;
-  a `data_class`, `security_class` or `access_class` of `restricted`,
-  `clinical` or `phi`, or one that is not a word (a list is marked when an
-  entry is; `null` is no class); a `classification` that is such a word or a
-  list holding one (a `classification` that is not a word is an ML setting,
-  a model head's config: its members are judged like any object's);
-- **J3** the launch custody its job directory records, when it records one,
-  is not Restricted, and can be read;
-- **J4** its reads are known: scanned at ingest by the current scan
-  (`bridge::SCAN_VERSION`; a row an older scan wrote may be short and is not
-  trusted), or scanned now from its job directory; a run minted before
-  `TENANT_MARKER_CUTOVER` whose directory is gone is judged by the arguments
-  the index recorded, with an older scan's reads besides (none recorded: not
-  clean; a `dataset://`, `model://` or `model-path://` handle among them
-  resolved to bytes only its lost `recipe.json` named: not clean); any other
-  run with no current scan and no directory is not clean; a scan past its
-  bound (262,144 distinct reads or 32 MiB of them) is unknown;
-- **J5** no read is restricted data: a pin by its registry records only
-  (D3: whether they hold restricted data), a model or 64-hex leaf by its
-  content, a run by whether it is clean, a path by the path rule and by the
-  job directories at, inside or around it: each must be a clean run's (the
-  reader's own is judged by its other reads), and a path around the job
-  directories (the directory that holds them, the data directory) reads
-  every one of them, each judged apart from its own reads of them, which
-  read the same directories; a path is judged as written and with the
-  symlinks of its longest existing ancestor resolved, and, when it runs on
-  into the rest of its argument, by each prefix that ends before a
-  delimiter; a relative path of two or more components also by the records
-  that hold it as whole components wherever they are, by the path rule (it
-  names such a record, or a folder one lies in, whose bytes hold restricted
-  data, or lies inside one whose bytes are restricted data whole);
-- **J6** no edge input it recorded is restricted content (D1).
+`CloudArgs` is built from the run's custody inputs, leaf by leaf:
 
-A **dataset record** may be named when its bytes hold no restricted data
-(above: an open directory that holds a clinical record is clinical data, and
-so is an open record inside a clinical directory, a directory at its path
-and the same bytes under another name; a record the registry does not hold
-is judged by its path alike), no binding of its bytes is restricted, every
-artifact holding its bytes may be named, and no job directory at, inside or
-around its path is that of a run that is not clean (as J5 judges a read). A
-**model** may be named in tenant `t` when `t` may, the model registry holds
-it under exactly `t`, and its hash may be named. An **experiment** or a bare
-**tenant** label follows the tenant rule.
+- **Numbers and booleans** become `Measure`s.
+- **A token** (O11) leaves as `Label<RunVocab>`, unless it now matches, without
+  case, one of these, checked against the stores as they are now:
+  - the name, id, source id or base name of a record that is not allowed;
+  - a job id;
+  - a hash prefix.
 
-Within an experiment the boundary allows, its export (`exp::view::*_export`,
-the web's experiment routes) leaves out, before any row, state, count or
-sum is drawn, a **trial** any of whose jobs it withholds (one revision's
-trial, judged by its own jobs; with its refusals and the scorecards of what
-its jobs trained: no row, no part of its arm's state, the budget or the
-count of live trials), a **scorecard** whose checkpoint, eval job or (for a
-trial's checkpoint) training run it withholds (a trial it scored still
-reads as scored, naming no scorecard or score; a scorecard diff shows no
-value or row of that side, names a withheld champion for the redaction and
-no withheld challenger), a **verdict** whose champion it withholds, that is
-computed from a scorecard left out, or that names a seed of a trial left
-out (its sentence is drawn from them; one that rejects an arm for a seed
-that diverged lists no scorecard of it), and a **preflight** any of whose
-jobs it withholds, with a refusal for a failed preflight that may be drawn
-from it. Champion moves stay, their checkpoints redacted, naming no verdict
-left out. The model card (`exp card`) keeps a verdict whose champion
-alone it withholds (its id and decision, the champion `[withheld]`), and
-leaves out, as the export does, a scorecard or verdict drawn from a job
-it withholds.
+  That check is a lookup, not parsing. A token that matches becomes
+  `withheld`.
+- **Multi-word text** becomes the fixed word `text`.
+- **A read** becomes the admitted `Open<…>`. A read that is content-open but
+  not name-open (D3) becomes `withheld`.
 
-## The hash bridge
+### 7.3 Text that never leaves
 
-Lineage names an artifact by its content id; the registry names a file by its
-plain SHA-256. The executor now records each persisted output's files in its
-sidecar (`ArtifactMetadata::files`, from the store's capture, which hashed
-them already), and ingest copies them into `artifact_digests`; `lineage
-reindex` hashes the files still on disk for a sidecar written before. Ingest
-also records what each run read (`run_reads`) from its `recipe.json`
-(resolved dataset pins and models, source and compiled args) and `args.json`.
-The tables are additive (`CREATE TABLE IF NOT EXISTS`, an added column, no
-schema version bump), so an older binary still opens the index. Each run's
-reads and each artifact's file list record the scan that wrote them
-(`bridge::SCAN_VERSION`): an index an older scan wrote is judged as if it
-recorded nothing (each run is scanned again from its job directory, each
-file list is unknown, D2) until `blut lineage reindex` records it again;
-an index only an older binary has written is read without its bridge
-tables until a writer migrates it.
+None of the following leaves the box:
 
-A stage directory's file list is complete or unknown, never short: a
-symlink is hashed as the regular file it names, one to a folder of the stage
-directory (`latest -> ckpt-3/`) adds nothing (its files are listed under
-their own names), and one to a folder elsewhere or to nothing, a FIFO, a
-socket or a device leaves the list unknown. A cache
-hit's stage directory, and that of an output a job minted from the cutover
-on did not persist (its sidecar records no files), is not its artifact: its
-files stay unknown (D2).
+- log tails and log lines (job logs, GUI runs);
+- error text (failed stages, refusals);
+- SLA summaries;
+- the rule and reason text of queue holds, and any other project's name;
+- experiment hypotheses and arm reasons;
+- stored verdict sentences, which are rebuilt from typed fields;
+- the amounts in budget refusals;
+- plan node labels, output names, pids and supersede tags;
+- multi-word argument text;
+- the output of the CLI behind the exec bridge.
 
-## Reading the arguments
+The local views keep all of it.
 
-Arguments write paths in many ways, and the scan reads each as a path:
-absolute, whole or inside a longer string (`--data=/srv/x`, `in:/srv/x`),
-after `file://` or `file://localhost` (also percent-decoded), `@`, a glued
-short flag (`-i/srv/x`) or a run of slashes (`//srv/x`); `~/x` and `~`
-against the launch's home; and a relative path (`./x`, `../x`, `ward/x.edf`,
-a file name with an extension, and, as a whole value or a flag's value,
-anything else: `.`, `..`, `ward`) against the folder the run was launched
-from, which the launch records in `provenance.json` (a launch judges against
-the folder it runs in: its own, or the GUI launcher's for a web launch), and
-against the folder an args object names for its own (a command node's
-`cwd`). A path may hold a space or a delimiter, so each is read cut at its
-first delimiter and also with the rest of its text up to where the next path
-starts, and the registry decides where it ends: a record whose path the text
-starts with, followed by a delimiter or `/`, is read (`/srv/EEG
-Exports/rec.edf --epochs 3`). A stage may run in a folder the scan does not
-know (a cookbook trainer runs in its own), so a relative path of two or more
-components is also judged by the records that hold it as whole components
-wherever they are (`site/ward` reads `/srv/site/ward/rec.edf`; an open run
-that names `data/train` relative to its own folder is withheld while a
-restricted record lies under some `…/data/train/`: name it absolutely). A
-read named twice counts once against the scan's bound. A launch also judges
-what each registry handle (`dataset://`, `model://`, `model-path://`)
-resolves to in its tenant; one that resolves to nothing is unknown, so
-restricted.
+### 7.4 Aggregates
 
-## Owner decisions in force
+Aggregates are computed only over admitted rows (`Agg`). Nothing carries a
+count, flag or total of withheld rows: no `partial`, `withheld_*`, `hidden_*`
+or `legacy_used`. A queue position ranks a node among the nodes shown. A
+pool's `used` counts the grants of shown jobs only (O6). Capacity is a host
+fact.
 
-- **D1** content restriction propagates through each run's reads and inputs.
-- **D2** an artifact with unknown files is withheld by name while the
-  registry withholds a record nothing accounts for.
-- **D3** a pin into a restricted tenant withholds the bytes by name only.
-- **D5** a job minted from `TENANT_MARKER_CUTOVER` on must carry a tenant
-  marker; an older job without one falls back to the index and the run
-  ledger, and reads as `default` (ADR 0096) only when neither names a tenant.
-- **D6** a missing registry refuses every export when an indexed run read a
-  pin, and judging any pin read with no registry (a run scanned from its
-  directory, an index without the bridge tables) refuses the view;
-  otherwise it counts as empty.
-- **D7** no export carries a count of what it withholds: a queue position
-  ranks the waiting nodes the export shows, and a queue hold reads `behind
-  higher-priority work`. Pool usage stays (an aggregate of capacity, an
-  owner decision).
-- **D8** the web card is the CLI's: one builder, licences included.
-- **D9** a hash no authority knows is not withheld.
+### 7.5 Cards
 
-## Launch custody
+A card (lineage card, web card, `exp card`) has one builder. The builder uses
+admitted content only, and licences only from allowed records. The card is
+hashed once, on the shape that is emitted, in the local card's hash domain. It
+therefore verifies, and its hash equals the local card's only when nothing was
+left out.
 
-Every path that mints a job (a recipe, plan or GUI plan launch, an
-experiment trial, a smoke run, `hpo`, `k8s`) judges its custody
-(`export::LaunchCustody`, which only judging builds, by
-`export::launch_custody`): the boundary over this host's stores judges the
-tenant and every argument the launch gives a stage as it judges a run's
-reads (a marker, a path, a hash, a job, a registry handle). A recipe launch
-judges the recipe args, each compiled node's and each map template's, and
-what its marker records (the resolved and source args, and what each handle
-resolved to); an hpo study also every initial trial's args and its search
-space; a k8s launch the recipe args or the file it submits (its text and
-what it compiles to here); and a resume (`plan resume`) the plan it
-resumes, every node's and map template's arguments included. Where the
-stores cannot be read or judged (D6, an unmigrated index, no data
-directory), the launch is Restricted, and a warning names why: such a run
-gets no notification, mirror, scrape or remote cache, and no part of it is
-placed off this machine, whatever it reads. Every path that mints a job
-writes both job markers, `tenant` and `custody`, with the judged arguments
-in `launch-args.json`, through one function (`jobs::write_launch_markers`)
-before its run starts; an export reads `launch-args.json` as the run's
-arguments (J2, J4), with the custody itself (J3). Tests list every minting
-path, and a launch of each (recipe, `hpo`, `k8s` against a fake kubectl) is
-driven. A resume runs under the stricter of what its job recorded and what
-it judges now, and records it (`export::resume_custody`): a marker is only
-ever made stricter (`jobs::record_custody_at`).
+`blut model show` is a local view: it shows `card_hash: None` when the card
+is refused.
 
-The custody gates what leaves by dispatch, by the one rule
-`custody_allows_off_box(tenant, custody)`:
+## 8. Surfaces
 
-- a Restricted launch attaches no remote stage-cache tier;
-- a launcher that runs the whole plan off the box (slurm, ray, k8s, cloud:
-  `LaunchTarget::runs_plan_off_box`) refuses a Restricted launch before
-  anything ran (`export::require_placeable`), at launch and again in the
-  executor for every path into it;
-- the executor carries it (`ExecCtx::with_custody`) and keeps every node of
-  a Restricted launch on this machine: p2p and cloud placement, and SSH
-  hosts (`NodeEnv::may_leave_box`). A host that runs another host's node
-  (`blut node-exec`) refuses one whose custody is restricted, and records
-  the submitting job's tenant and custody in the node's directory;
-- `connector_store` refuses to `put` the bytes of a Restricted launch
-  (`StageContext::may_leave_box`).
+`blut::export::surfaces` classifies these, each as one class:
 
-A run whose launcher gave no custody (a library caller of `execute_plan`)
-has the boundary judge its plan's arguments, every node's included, the
-first time a dispatch, a cluster launch target or a stage asks
-(`LaunchCustody`); a request that runs here only reports what is known.
+- every CLI command (`CLI_COMMANDS`);
+- every web route (`WEB_ROUTES`) and every other sidecar route
+  (`SIDECAR_ROUTES`);
+- every program run by name (`PROGRAMS`);
+- every off-box primitive (`EGRESS`).
 
-blut-notify (status lines and SLA breaches), blut-track (the MLflow mirror)
-and blut-metrics (the scrape) read the job markers by one rule,
-`blut_types::trust::JobCustody::of_markers`; they link only blut-types, so
-the markers are the verdict they read. A missing custody marker, a marker
-that cannot be read, an empty or non-canonical tenant and an unknown custody
-word are Restricted; a job minted before `MARKER_CUTOVER` (the D5 cutover)
-reads a missing tenant marker as `default`. A job launched before the
-cutover recorded no custody, so it stays on the box until the engine judges
-it as an export of its job (`ExportBoundary::record_legacy_custody`) and
-writes its marker: `blut lineage reindex` judges every such job, and `plan
-resume` the one it resumes. A job's lines still reach local sinks.
-blut-track also requires the job's tenant marker to name the run ledger's
-tenant.
+The classes are:
 
-An SLA breach names its job id and tenant, and notify may post it off the
-box. `blut schedule sla check` evaluates the rules first and then judges
-each job in breach, once, as an export of its job: a breach is Restricted
-unless the boundary allows the job and its recorded custody may leave
-(`sla::judge_breaches`), and when the stores cannot be judged every breach
-is Restricted. No other run is judged, so a pass does not grow with the
-history. Notify makes a breach stricter still by its job's markers, and
-keeps one whose tenant is not canonical on the box. Exports judge again at
-read time.
+| Class | Meaning |
+|---|---|
+| `Export(surface)` | It leaves the box |
+| `Local` | A view for the box owner |
+| `NoTenantData` | It shows no tenant data |
+| `Workspace` | The GUI's workspace files; held, like `NoTenantData`, to reaching no store |
+| `Custody` | A dispatch gated by effective custody |
 
-A launch from the web is refused (403, a text that names nothing) when the
-boundary judges it to read restricted data: the exec bridge's `POST
-/api/jobs` judges its arguments, and the GUI's `POST /api/plan/run` the
-whole PlanSpec it would run, every node's and every expansion template's
-args included (a file that is not JSON is refused). The GUI's run status
-(`GET /api/plan/runs/{launch}`, and a dry run's answer) is an export: a
-launch whose plan the boundary would refuse, or whose job it withholds,
-reads as one that does not exist; the log's lines pass the scrub, and none
-is shown before the CLI names its job unless it already exited.
+Tests hold each table to the code in both directions. The `blut export`
+commands are classified in `EXPORT_COMMANDS` until they exist, since the
+`CLI_COMMANDS` check refuses a command that does not.
 
-## Surfaces
+| Surface | Under the allowlist |
+|---|---|
+| CLI `lineage graph`, web `/api/lineage/graph/{hash}` | Nodes are admitted hashes. An edge is drawn only between two shown nodes. A withheld hop ends the walk, with no placeholder |
+| CLI `lineage card`, web `/api/lineage/card/{hash}`, CLI `exp card` | One builder (§7.5) |
+| CLI `lineage trace` | The chain of admitted artifacts, cut at the first withheld hop. Each run is admitted, and its args go out as `CloudArgs`. No sidecar paths. `matched` counts admitted matches only |
+| Web `/api/lineage/diff/{a}/{b}` | Both runs admitted. Deltas over `CloudArgs`. Input hashes are admitted, or `withheld` |
+| CLI `dataset catalog search --cloud` | Admitted records, each with every field of its catalog entry, `clinical: false` included. Consumers and `produced_by` are admitted |
+| Web `/api/models/{name}/{alias}` | `Model{tenant, hash}` for the pointer and for each history entry |
+| Web `/api/exp*` (list, board, runs, curves, scorecard, verdicts) | See the experiment rules below |
+| Web `/api/jobs` | Admitted jobs: id, state, last loss and step |
+| Web `/api/jobs/{id}/status`, `/events` (SSE) | An admitted job. Lines go out as `ExportLine` (§9). SSE admits the job again for each batch |
+| Web `POST /api/jobs/{id}/cancel` | An admitted job. Fixed text |
+| Web `POST /api/jobs` | Judged first with the CLI child's base, then run as `recipe run --require-open`. The CLI's judgement is the authority. A refusal is 403 with fixed text. No CLI output is relayed |
+| Web `/api/queue` (JSON and text) | Admitted jobs, with typed holds and ranks among shown nodes. Pools show capacity, and `used` over shown jobs only. The text frame is drawn from the cloud type |
+| Web `/api/cost` | Rows of admitted jobs in open tenants. A row whose run id is not a job id is dropped. Totals and the forecast are `Agg` |
+| Web `POST /api/plan/run` | Judged over the PlanSpec with the workspace as base, then run as `plan run --require-open` in the workspace. 403 or 422 with fixed text |
+| Web `GET /api/plan/runs/{launch}` | `{launch, state, job: admitted or none, exit_code}`. No log tail. A withheld job answers 404 |
+| Web workspace routes (`/api/plan/files`, `/file`, `/apply`, `/check`, `/star`, `/catalog`) | `Workspace` (O9). Local on a loopback bind. With `--allow-remote-gui`, each answer is judged by the launch judge over the file, name and content, with the workspace as base, and is refused unless Open |
+| notify: status lines | `of_record` Open. Lines go out as `ExportLine`. The job is a `SidecarJob` |
+| notify: SLA breaches | `sla::judge_breaches` over the predicate, then `of_record`. Typed `{rule, kind, job, observed, limit}`. The summary text stays local |
+| notify: experiment ledger | The experiment's tenant is open. The event kind and the arm `Name`. A trial's job appears only as a `SidecarJob`. Hashes never leave |
+| track (MLflow) | `of_record` Open, and the tenants agree. A parameter leaves when its key matches the `Name` grammar and its value is a number, a boolean or one of the job's recorded tokens. Metrics as `Name` and number. Tags: job, recipe `Label`, tenant |
+| metrics (OpenMetrics) | `of_record` Open. Labels: job, stage `Label`, metric `Name` |
+| Every dispatch off the box | §10 |
 
-`blut::export::surfaces` classifies every CLI command (`CLI_COMMANDS`), every
-web route (`WEB_ROUTES`) and every other sidecar's route (`SIDECAR_ROUTES`),
-every program run by name (`PROGRAMS`) and every off-box primitive (`EGRESS`)
-as an export (`Class::Export(surface)`), a local view, a surface with no
-tenant data, or a dispatch gated by custody. Tests hold each table to the
-code in both directions, and the export matrix drives every
-`ExportSurface`:
+The experiment routes use the engine's export forms (`view::*_export`):
 
-- `src/cli/export_surface_tests.rs` walks the whole command tree;
-- `crates/blut-web/tests/export_matrix.rs` scans the sidecars for routes
-  (`.route("…")`; a route whose path is not a literal, and a router
-  combinator such as `.nest` or `.fallback`, fails until classified), checks
-  that every route and command classified as an export is one its driver
-  asks, holds every web route classified as reading no tenant data to code
-  that reaches no store (its handler, or all of a module every route of
-  which is so classified, and every function of the crate either calls or
-  names, followed by its file's own functions, imports and paths; a name
-  imported from a store counts as reaching it), and requires every route
-  classified as an export to fail that check if classified otherwise,
-  scans the engine and the sidecars for off-box
-  calls (network
-  clients, sink deliveries, the remote cache, p2p, and each program
-  `PROGRAMS` classifies as sending work off the box), and scans the
-  functions behind every export command for calls that bypass the boundary;
-- the matrix runs every surface against every leak shape (a restricted
-  producer, a second producer, an edge-only producer, produced bytes the
-  registry restricts, a registry pin, an unparseable tenant, a missing run,
-  legacy capitals unmigrated and migrated, ambiguous prefixes, an argument
-  marker, a tainted reader, a restricted input, a missing marker, a marker
-  the index contradicts, a model registry tenant, a missing registry, a run
-  ledger that contradicts the index, a restricted record inside an artifact
-  directory, a job held on a withheld job, a restricted path, with a space
-  and delimiters in it, inside an argument or a key, launched relative to
-  the CLI's folder, the record or a folder holding it, an open record that
-  holds a restricted one (and an open record inside a restricted one, a
-  directory version of it, and a run that pins it), an open record of a
-  restricted record's bytes and a run that read its path, runs that read the
-  job directories and the data directory around a restricted run's; and,
-  downstream of each hash withheld by name only, an open artifact whose
-  graph crosses it) in two worlds that differ only in their restricted
-  overlay, B always holding more of everything (a job, a record, a pin, a
-  model, an experiment, a trial's curve). Every world has
-  an open experiment whose champion is a hash the shape withholds and one of
-  whose trials ran in a restricted job (in B, that job also measured the
-  champion, which a verdict lists, a verdict rejects the arm for that
-  trial's seed, and it ran a failed preflight a trial was refused for), and
-  GUI launches whose job, plan
-  (a marker or a restricted path in an expansion template) or not-yet-named
-  job the boundary must keep out of their status. It requires no restricted
-  identifier in either world, byte-identical answers, a refused launch
-  where the launch reads restricted data, a refusal on every surface where
-  the stores refuse, the open world shown, and no store changed by any
-  export.
+- A trial any of whose jobs is not admitted is left out before any row,
+  count or sum is drawn.
+- A scorecard is shown only when it names its producing job, and that job
+  (any role, champion-eval included) and its checkpoint are admitted.
+- A verdict is shown only when its champion and every scorecard it was
+  computed from are admitted. Its label is rebuilt from typed fields.
+- Arm hypotheses and reasons are never shown.
+- A refusal is a kind plus fixed text.
+- Budget limits are numbers; `spent` is an `Agg` over the trials shown.
 
-The local views (`lineage show`, `catalog show`, `model show`, the TUI, the
-CLI experiment views, ...) are for the box owner, who is trusted with every
-tenant; each names `Visibility::All` or no boundary, and no sidecar relays
-its output. A local view that shows something an export computes (`model
-show`'s card hash, `export::exported_card_hash`) leaves it out where the
-boundary withholds it or refuses to judge it; it does not fail.
+A queue hold is `{kind, resource Label, current, limit, unit}`. A dependency
+hold names its job only as an `Open<Job>`; otherwise it reads "waits for an
+earlier job". A project appears only as the job's own, and only for an
+admitted job.
 
-## Not yet covered
+## 9. Sidecars and the restriction epoch
 
-- **The custody marker is written at launch**, and made stricter only by a
-  resume. The sidecars do not see a later judgement of the boundary, such as
-  a registry record marked clinical after the launch of a job nothing
-  resumes; exports and SLA breaches judge again when they are made.
-- **A job launched before the marker cutover** stays on the box for the
-  sidecars until `blut lineage reindex` (or a resume) judges it; nothing
-  judges it unasked.
-- **A file list an older scan recorded** stays unknown (D2) until `blut
-  lineage reindex` records it again, and reindex walks only the job
-  directories that exist. The list of an artifact whose producing job
-  directory is gone (pruned under `--retain`), and that no later cache hit
-  records again, stays unknown, so D2 withholds that open artifact while
-  the registry withholds a record no known list accounts for (the usual
-  state of a clinical install). Its files are still each held by it. The
-  content store's manifests are not yet read to record such a list again.
-- **The experiment-ledger notifier** (blut-notify) judges a line by its
-  experiment's tenant; a champion hash in a line of an open experiment that
-  the boundary withholds is not yet marked.
-- **A launch refusal** (`POST /api/jobs`, `POST /api/plan/run`) tells the
-  launcher that what it would run reads restricted data; that is its
-  purpose, and its text names nothing.
-- **The SSE stream** builds a boundary for each batch of new lines, on a
-  blocking thread; it does not keep one across batches.
-- Unregistered clinical files, a bare name relative to a folder the scan
-  does not know (a launch folder that was not recorded, a cookbook stage's
-  own folder), a relative path with spaces inside a longer argument,
-  free-form trainer output in status lines, and timing side channels are
-  not judged.
-- **The backstop's reading of free text** ends a withheld path at the end of
-  its argument as above: a file name that holds white space followed by a
-  flag, a path or a URL (`Jane -i.edf`, `a /b.edf`), or a `'` inside a path
-  a `'` opened, or a `"`, `|`, `<`, `>` or backtick, or a closing bracket
-  it did not open, is cut there, and the rest of the name passes. A
-  withheld file's path with more after it (`rec.edf.gz`, a sidecar
-  `rec.edf.json`) is not that file's path, and passes unless it lies inside
-  a withheld directory. A path the reading cut short runs on to the end of
-  its argument, prose after it included (`failed reading [withheld]` for
-  `failed reading <dir>/x.edf: permission denied`). A path spelled with `+`
-  for a space (form encoding) or with HTML entities is not read as the
-  path.
+blut-notify, blut-track and blut-metrics link only blut-types. They read the
+records through one rule, `blut_types::trust::JobCustody::of_record`. The
+caller does the reading, and `of_record` asks for each file itself, in a fixed
+order (`CustodyFile::ORDER`): `custody-validated.json` first, then the
+record, the `tenant` marker and the log, and it stats the store files last.
+The sweep appends `Revoked` before it rewrites the validation, so a reader in
+that order cannot pair a clean log with a validation newer than the change
+it revoked for. A job may leave the box only when all of these hold:
+
+- `custody.json` is v2, reads and parses, is this job's, and its tenant is
+  canonical, open and equal to the `tenant` marker;
+- its effective custody is Open, the judge floor included (§5.3), and the
+  log, which must parse, holds no `Tightened`, `Revoked` or
+  `Resumed{restricted}`;
+- `custody-validated.json` reads and names at least one store file;
+- the current stat fingerprints of the registry and model-registry files it
+  names (each `-wal` included) equal the ones it recorded.
+
+Anything else holds the job's lines on the box: a missing record, an
+unreadable one, a legacy job, a record below the judge floor or a stale
+validation. Local sinks still get
+them. The `custody` word marker is ignored.
+
+**The sweep.** `custody::sweep` makes revocation reach the sidecars. It runs:
+
+- in the same command as every registry or model-registry write blut makes;
+- on every `blut schedule daemon` tick;
+- as a quick check at every launch;
+- on `blut lineage reindex` and `blut export sweep`;
+- from a held sidecar, which may run `blut export sweep --quick` at most once
+  per poll interval (O14).
+
+Each run of the sweep:
+
+1. Reads the epoch and the change rows written since the last validation.
+2. Finds the Open jobs those changes affect:
+   - by path, with a prefix query on `custody_reads`;
+   - by record id, SHA-256 or job, through `custody_grants`;
+   - by name: new or renamed record names are matched in the custody inputs
+     of Open jobs;
+   - through job grants, the jobs that depend on those.
+3. Re-judges those jobs' recorded reads, and appends `Revoked` to each one
+   that is no longer Open.
+4. Writes `custody-validated.json` last.
+
+A crash part-way leaves the validation stale, so the sidecars hold. Exports
+were never stale: they revalidate on every request (§6.2).
+
+## 10. Dispatch and the stage cache
+
+Every way bytes leave by dispatch obeys the job's effective custody, by the
+one rule `custody_allows_off_box(tenant, custody)`:
+
+- p2p and cloud placement, and SSH hosts (`NodeEnv::may_leave_box`);
+- slurm, ray, k8s and cloud launchers, which are refused before minting
+  (§4.1);
+- `node-exec`;
+- `connector_store`'s `put` (`StageContext::may_leave_box`).
+
+`connector_fetch` URIs are reads, judged at launch (§3.3).
+
+The stage cache is partitioned so that Open work never reuses Restricted
+work:
+
+- **Remote tier.** Attached only to an Open launch, under the key prefix
+  `custody-v2/open/`. Entries written before this prefix existed are never
+  read.
+- **Global shared cache.** Namespaced
+  `<global>/<tenant>/custody-v2/{open,restricted}/`. An Open launch reads and
+  writes `open` only.
+  - Every entry records the job that wrote it. A lookup accepts an `open`
+    entry only while its writer is effectively Open.
+  - A tightened job writes to `restricted` from then on.
+- **Command cache.** Partitioned the same way.
+- **Cache keys.** The cache key of an Open launch's node also covers a digest
+  of the node's resolved reads: canonical paths with their stat identity, and
+  record ids. One argument text resolved in two folders therefore never
+  shares an entry.
+
+## 11. Local views
+
+The box owner is trusted with every tenant. These views are local: `lineage
+show`, `catalog show`, `model show`, `queue view`, `exp board` and the other
+CLI experiment views, the TUI, `blut logs`, and `blut export why|audit`. Each
+reads the stores directly, with no boundary, and no sidecar relays its
+output.
+
+Readers that skip the boundary need a `LocalOnly` capability. blut-web cannot
+construct one: the constructor is in blut-web's `disallowed-methods`. These
+readers include:
+
+- `jobs::list_jobs`;
+- the unfiltered lineage readers: `runs_for_experiment_tenant`,
+  `top_runs_by_metric`, `metric_series`, `params`, `final_metrics` and the
+  walkers.
+
+## 12. Legacy jobs and recovery
+
+A job without a v2 custody record is withheld from every export and every
+sidecar. That covers every job minted before this boundary, including those
+whose `custody` word reads `internal`.
+
+There is no reconstruction from partial records. A recipe launch's
+`args.json` and `recipe.json` do not hold the compiled node args, and
+`args_summary` drops nested args. A run judged from them could look open
+while it read restricted data.
+
+Ways back, all of them local owner acts:
+
+- **Re-run the work.** Cache hits from the `open` namespace keep this cheap
+  once the namespace is warm.
+- **`blut export attest <job> --open --note TEXT`.** The job opens on the
+  owner's word (§5.3, §6.2).
+  - Bulk attestation (`--before DATE --tenant T`) first prints every job it
+    would open, and requires `--yes`.
+  - `blut export why <job>` shows what the legacy records name, to inform
+    the decision. It never decides for the owner.
+- **`blut export rejudge <job|--all>`.** For v2 jobs: reruns the current
+  judge over the persisted inputs (§5.3). A judge bug fix raises
+  `MIN_ACCEPTED_JUDGE`, and older records are withheld until rejudged.
+- **`blut export audit`.** Lists every job, hash and record the allowlist
+  withholds, with its reason codes. Run it before the boundary goes live, and
+  after any open-root change.
+- **`blut export migrate`** (also run by the first `lineage reindex`):
+  - installs the registry tables and triggers;
+  - rewrites every existing `custody` word to `restricted`;
+  - writes the first `custody-validated.json`.
+
+## 13. Owner decisions
+
+### 13.1 Decisions in force
+
+| Decision | State |
+|---|---|
+| D1 | Content restriction propagates through each run's reads and inputs. Kept |
+| D2 | An artifact whose file list is unknown is neither content-open nor nameable. Now unconditional |
+| D3 | A pin into a restricted tenant withholds the bytes by name only. Kept |
+| D5 | A job minted from `TENANT_MARKER_CUTOVER` on must carry its tenant marker. Kept |
+| D6 | A missing registry refuses the view when anything names a record or a pin. Kept |
+| D7 | No export carries a count of what it withholds. Pool `used` counts shown jobs only (O6) |
+| D8 | The web card is the CLI's: one builder. Kept |
+| D9 | A hash no authority knows is withheld, and in launch args it makes the launch Restricted. Reversed |
+
+### 13.2 Decisions to confirm (defaults in force until changed)
+
+| | Decision | Default |
+|---|---|---|
+| O1 | An unmarked registry record is open | Yes |
+| O2 | D9 reversed (above) | Yes |
+| O3 | Open roots and open URL prefixes are owner-declared local policy; built-in roots as in §3.4 | Yes |
+| O4 | Write targets (absent paths) are open only in the job's directory, an open root or an allowed directory record | Yes |
+| O5 | Legacy jobs are withheld; recovery by re-run or per-job attestation; bulk attestation lists first and needs `--yes` | Yes |
+| O6 | Pool `used` counts shown jobs only (drops D7's exception) | Yes |
+| O7 | A k8s named recipe must compile locally in judge mode, or it is refused | Yes |
+| O8 | A library `execute_plan` call without a record is Restricted for dispatch | Yes |
+| O9 | Workspace routes are local on loopback, and judged per answer with `--allow-remote-gui` | Yes |
+| O10 | Metric names and parameter keys leave only when they match `^[A-Za-z_][A-Za-z0-9_]{0,31}([./-][A-Za-z0-9_]{1,31}){0,3}$`, at most 64 bytes, with no id-shaped part | Yes |
+| O11 | Single-word tokens of an Open run's args leave (multi-word text never) | Yes |
+| O12 | Drift at a spawn or at node start tightens the job (rather than dropping the spawn) | Yes |
+| O13 | Config files named in args (JSON, YAML, TOML) are parsed and judged | Yes |
+| O14 | A held sidecar may run `blut export sweep --quick` | Yes |
+
+## 14. Not judged
+
+These risks remain:
+
+- **Undeclared reads.** Stage code may read things that nothing the judge
+  sees names: not the stage's args, its config files, its `env_pass` and
+  `judged_env` values, nor its working directory. Examples: hard-coded paths,
+  other inherited environment variables, network fetches by code, config
+  composition beyond the named files.
+- **Filesystem changes after the check.** A file can change inside a node
+  after its start gate. Files can be added under an open root or an open
+  directory record after launch.
+- **Unregistered copies.** Restricted bytes copied into an open root without
+  being registered, including by a restricted job writing there.
+- **Owner mistakes.** A record registered open by mistake, or an open root
+  declared over restricted data that is not registered. A registered
+  restricted record inside an open root still vetoes reads of it.
+- **Single-word literals** authored into an Open launch's args (O11).
+- **Attested legacy jobs.** Their reads were never judged; the attestation is
+  the owner's word.
+- **Peer hosts** cannot judge another host's registry.
+- **Timing and resource side channels.**
+
+## 15. Guards and tests
+
+- **Judge conformance corpus** (`src/custody/tests`). Every restricted record
+  and job is reached by every form. These cases must make the launch
+  Restricted:
+  - **Path spellings:**
+    - spaces;
+    - each delimiter;
+    - a leading `//`;
+    - `file:` in every spelling;
+    - `%20` and ` `;
+    - `~/`, `$VAR/` and `${VAR}`;
+    - a glued `-i`, `@`, `--x=` and `key:`.
+  - **Relative paths and links:**
+    - relative paths, with and without a base entry;
+    - `..` across delimiters and `link/..`;
+    - symlinks, dangling symlinks and `/proc/self/cwd`;
+    - `{"root":…,"sub":"../…"}`;
+    - a command node's relative input.
+  - **Names and absent paths:**
+    - bare, numeric and glob names;
+    - the absent child of a clinical folder;
+    - a deleted but registered path;
+    - a record name in prose, and a record base name.
+  - **Identifiers and handles:**
+    - hashes, and hex runs longer than 64;
+    - job ids glued by `-`, `_` or `.`;
+    - every handle, an unknown scheme, a URL.
+  - **Shell and code:**
+    - `cd` scripts and `python -c` concatenation;
+    - printf templates;
+    - an `env_pass` value and a config file.
+  - **HPO, templates and spawns:**
+    - HPO `choice()` markers and paths;
+    - a marker only in a map template;
+    - a spawned sub-plan.
+
+  The open controls must stay Open. The count of controls is asserted, so the
+  corpus cannot pass vacuously.
+- **Property tests.**
+  - The launch judge: a restricted path or name, embedded in random JSON
+    with random encodings, separators and prefixes, never judges Open.
+  - The export side: random and adversarial strings (path tricks, encodings,
+    separators, id shapes, multi-word names) are placed in args, record names
+    and paths, file names, log lines, hold reasons, hypotheses and refusals.
+    The test then checks every surface's answer:
+    - it serializes through the `Gatekeeper`;
+    - every admitted id in it is in the boundary's test `ApprovalLog`;
+    - no restricted identifier, nor any encoding of one, appears in it.
+- **Export matrix** (`crates/blut-web/tests/export_matrix.rs`).
+  - It has three worlds: Ø (open data only), A and B. A and B add only
+    restricted data:
+    - jobs, records, pins and models;
+    - trials, cost rows in open tenants and queue entries;
+    - pool grants and malformed ledger lines;
+    - an extra upstream hop behind a withheld hash.
+  - Every surface must answer A and B byte for byte as it answers Ø.
+  - No store may change.
+  - Each launch surface (`WebRun`, `WebPlanRun`, the CLI) is driven with
+    every read kind and form, and with an unknown reference, and each must
+    refuse.
+- **Source guards.**
+  - Route, program and egress scans parse with `syn` and skip only items
+    marked `#[cfg(test)]`.
+  - The web router is the route table, and the stamp middleware is exercised
+    by a planted unstamped route.
+  - Off-box crates (`reqwest`, `lettre`, `object_store`, `quinn`, the cloud
+    SDKs and any other `cargo metadata` lists) and `Command::new` with a
+    non-literal program may be used only in the files `EGRESS` lists. Clippy
+    `disallowed-types` and `disallowed-methods` enforce this across the
+    workspace.
+  - `Open<K>` may be constructed only in `src/export/token.rs`, and only
+    `export::admit`, its parent, reaches its minting function.
+  - The typed emission's guard (`the_typed_emission_is_held_to_its_files`,
+    over every shipped source, test code left out):
+    `Admitted::admitted_by_the_boundary` is called only in
+    `src/export/token.rs`; `serialize_class` and `ClassTag` appear only in
+    the class files and there; a manual `impl Classified` or
+    `impl AdmittedJob` only in `cloud/classes.rs` and there; an
+    `impl Vocabulary` only in the files it lists (none ships yet). A file
+    that needs one adds itself to the list, where review sees it.
+  - No engine source but `custody::markers` spells a class key, so the
+    registry and partitions cannot keep a copy of the classifier; each
+    caller answers the whole marker table as it does.
+  - Every `Authorities` implementation passes
+    `custody::conformance::names_in_misses`: it finds a record by each of
+    `custody::record_spellings` (§3.3 item 5).
+  - A test enumerates every path that mints a job.
+- **Plant tests in CI.** Each plant must make a test fail:
+  - a cloud builder calling a local walker;
+  - the cost filter dropped;
+  - the spawn gate or the node-start gate removed;
+  - `--require-open` dropped;
+  - a route outside the table;
+  - a `partial` flag on a list.

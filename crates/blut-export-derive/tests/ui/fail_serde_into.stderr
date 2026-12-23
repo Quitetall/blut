@@ -1,0 +1,5 @@
+error: #[serde(into)] on the type serializes through a function of its own, which could write any text: an export emits only classes (docs/EXPORT_BOUNDARY.md §7.1)
+ --> tests/ui/fail_serde_into.rs:5:9
+  |
+5 | #[serde(into = "String")]
+  |         ^^^^

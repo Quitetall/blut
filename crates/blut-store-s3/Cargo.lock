@@ -228,6 +228,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blut-export-derive"
+version = "0.4.0-alpha.1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "blut-stats"
 version = "0.4.0-alpha.1"
 dependencies = [
@@ -255,6 +264,7 @@ dependencies = [
 name = "blut-types"
 version = "0.4.0-alpha.1"
 dependencies = [
+ "blut-export-derive",
  "faster-hex",
  "schemars",
  "serde",
