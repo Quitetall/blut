@@ -169,7 +169,9 @@ jobs:
             echo "::error::the blut package ships files it must not (listed above)"
             exit 1
           fi
-          cargo publish --dry-run --locked --manifest-path crates/blut-types/Cargo.toml
+          # The chain root: blut-types depends on it (the Classified derive),
+          # so it is the one crate that verifies against crates.io alone.
+          cargo publish --dry-run --locked --manifest-path crates/blut-export-derive/Cargo.toml
           cargo package --locked --list --manifest-path crates/blut-dsl/Cargo.toml > /tmp/blut-dsl-package.txt
           # The engine chain, packaged and verified together in publish order:
           # each tarball builds against the chain's other tarballs (cargo's
@@ -179,7 +181,7 @@ jobs:
           # published crates: after a release, the first engine change that
           # used something newer in blut-types failed here (2026-12-22,
           # `blut_types::history::UNKNOWN_PROFILE`).
-          cargo package --locked -p blut-types -p blut-stats -p blut-notify -p blut
+          cargo package --locked -p blut-export-derive -p blut-types -p blut-stats -p blut-notify -p blut
           # `cargo info <name>@<ver>` must be asked from OUTSIDE this workspace.
           # Run inside it, cargo answers from the local PATH member and exits 0
           # for a version that was never published, so the guard below always

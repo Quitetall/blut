@@ -28,6 +28,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::snapshot::canonical;
 use super::{ExportBoundary, HashVerdict, refused, safe_job_component};
+use crate::custody::markers::marked as args_marked;
 use crate::datasets_db::DatasetRecord;
 use crate::error::Result;
 use crate::lineage_db::bridge::{ReadKind, RunRead};
@@ -44,82 +45,6 @@ pub(crate) fn tenant_label_internal(label: &str) -> bool {
         Some(tenant) => tenant.to_string() == label && !tenant.is_restricted(),
         None => false,
     }
-}
-
-/// Whether recipe arguments carry a restriction marker anywhere, at any
-/// depth, failing closed: an object (keys in any case) with
-///
-/// - `restricted` or `clinical` set to anything but `false` (`null`, a
-///   string or a number cannot say "not restricted");
-/// - a `tenant` that is not a string (`null` included), does not parse, or
-///   is restricted;
-/// - a `data_class`, `security_class` or `access_class` of `restricted`,
-///   `clinical` or `phi` (any case), or one that is not a word at all (a
-///   list is marked when an entry is; `null` is no class);
-/// - a `classification` that is such a word, or a list holding one. A
-///   `classification` that is not a word or a list of words is an ML
-///   setting (`{"classification": true}`, a model head's config), not a
-///   data class: its members are judged like any other object's.
-///
-/// The one marker rule: a registry record's metadata (and so whether its
-/// bytes may be pinned into a tenant or resolved off the box), a partition
-/// cell's args and the export boundary's argument markers (J2) all ask it.
-pub fn args_marked(args: &serde_json::Value) -> bool {
-    let mut pending = vec![args];
-    while let Some(value) = pending.pop() {
-        match value {
-            serde_json::Value::Object(object) => {
-                if object_marked(object) {
-                    return true;
-                }
-                pending.extend(object.values());
-            }
-            serde_json::Value::Array(values) => pending.extend(values),
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Whether one object's own members mark it restricted ([`args_marked`]).
-fn object_marked(object: &serde_json::Map<String, serde_json::Value>) -> bool {
-    fn restricted_word(class: &str) -> bool {
-        matches!(
-            class.trim().to_ascii_lowercase().as_str(),
-            "restricted" | "clinical" | "phi"
-        )
-    }
-    fn class_marked(value: &serde_json::Value) -> bool {
-        match value {
-            serde_json::Value::Null => false,
-            serde_json::Value::String(class) => restricted_word(class),
-            serde_json::Value::Array(classes) => classes.iter().any(class_marked),
-            _ => true,
-        }
-    }
-    fn classification_marked(value: &serde_json::Value) -> bool {
-        match value {
-            serde_json::Value::String(class) => restricted_word(class),
-            serde_json::Value::Array(classes) => classes
-                .iter()
-                .any(|class| class.as_str().is_some_and(restricted_word)),
-            _ => false,
-        }
-    }
-    object.iter().any(
-        |(key, value)| match key.trim().to_ascii_lowercase().as_str() {
-            "restricted" | "clinical" => !matches!(value, serde_json::Value::Bool(false)),
-            "tenant" => match value {
-                serde_json::Value::String(tag) => {
-                    Tenant::parse(tag).is_none_or(|tenant| tenant.is_restricted())
-                }
-                _ => true,
-            },
-            "data_class" | "security_class" | "access_class" => class_marked(value),
-            "classification" => classification_marked(value),
-            _ => false,
-        },
-    )
 }
 
 /// `hash` as the boundary keys it: trimmed, without a `sha256:` prefix

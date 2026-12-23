@@ -470,6 +470,7 @@ release has had.
   written and the others are stale (409).
 
 ### Security
+- **The allowlist export boundary's seam.** One restriction-marker classifier (`custody::markers`) serves the registry, partitions and the launch judge, and now marks a `classification` that is not a word as every class key does (`{"classification": true}` withholds, as `data_class: true` did); `docs/EXPORT_BOUNDARY.md` is the allowlist design, and the custody record types, the registry triggers, the typed emission classes and `Open<K>` land without changing what an export shows.
 - **The export backstop replaces what it missed, and keeps what it must
   not replace.** `redact` and `scrub` now replace a withheld registry
   record's path or name where spaces or delimiters are in it
