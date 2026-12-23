@@ -17,6 +17,9 @@ pub(super) struct NodeEnv {
     pub(super) job_dir: PathBuf,
     pub(super) cache: Arc<CacheHandle>,
     pub(super) tenant: crate::tenant::Tenant,
+    /// The launch custody every dispatch off the box obeys with the tenant
+    /// ([`plan_custody`](super::request::plan_custody)).
+    pub(super) custody: blut_types::trust::DataClass,
     pub(super) status: Arc<StatusHub>,
     pub(super) cancel: CancellationToken,
     pub(super) resources: HashMap<Resource, Arc<tokio::sync::Semaphore>>,
@@ -92,6 +95,14 @@ pub(super) struct NodeEnv {
 }
 
 impl NodeEnv {
+    /// Whether a node of this plan may leave the machine: the one custody
+    /// rule ([`blut_types::trust::custody_allows_off_box`]) over the tenant
+    /// and the launch custody. Every dispatch off the box (p2p, cloud, SSH)
+    /// asks it first.
+    pub(super) fn may_leave_box(&self) -> bool {
+        blut_types::trust::custody_allows_off_box(&self.tenant, self.custody)
+    }
+
     /// The host-admission query of node `idx`: its label, needs and class,
     /// and the scheduling facts (ticket metadata, estimate, critical path,
     /// hard timeout, parent lease).

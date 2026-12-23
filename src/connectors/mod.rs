@@ -213,6 +213,15 @@ impl Stage for ObjectStore {
         // The REAL destination the object lands at (returned so a later
         // `connector_fetch` can round-trip it). Defaults to the content-addressed
         // sink only when the recipe didn't name one.
+        // The put sends the job's bytes off the box: only when its tenant and
+        // launch custody allow it, as every dispatch off the box asks.
+        if !ctx.may_leave_box() {
+            return Err(StageError::Backend(anyhow::anyhow!(
+                "connector '{}' put refused: this job's tenant or launch custody is \
+                 restricted, and restricted data never leaves this machine",
+                args.tool
+            )));
+        }
         let uri = args
             .dest_uri
             .clone()
@@ -338,6 +347,52 @@ mod tests {
     use super::*;
     use crate::framework::artifact_store::{ArtifactRole, bundle};
     use crate::framework::stage::ErasedArtifact;
+
+    /// `connector_store` puts the job's bytes to an object store off the
+    /// box. It ran `<tool> put` whatever the job's tenant and launch custody.
+    #[tokio::test]
+    async fn connector_store_puts_only_what_may_leave_the_box() {
+        use blut_types::trust::DataClass;
+        let td = tempfile::tempdir().unwrap();
+        let data = td.path().join("data");
+        std::fs::write(&data, b"bytes").unwrap();
+        let input = DatasetRef {
+            content_hash: ContentHash::of_bytes(b"bytes"),
+            path: data,
+        };
+        // A tool that does not exist: a launch the gate lets through fails
+        // to spawn it, one it refuses never tries.
+        let args = ToolArgs {
+            tool: td.path().join("no-such-tool").display().to_string(),
+            dest_uri: Some("s3://bucket/key".into()),
+            extra: Vec::new(),
+        };
+        let attempt = |tenant: &str, custody: DataClass| {
+            let mut ctx = StageContext::for_test(td.path().into(), td.path().join("s"));
+            ctx.tenant = crate::tenant::Tenant::parse(tenant).unwrap();
+            ctx.custody = custody;
+            let (input, args) = (input.clone(), args.clone());
+            async move {
+                ObjectStore
+                    .run(&ctx, input, &args)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+            }
+        };
+        for (tenant, custody) in [
+            ("research/dev", DataClass::Restricted),
+            ("clinical/prod", DataClass::Internal),
+        ] {
+            let error = attempt(tenant, custody).await;
+            assert!(
+                error.contains("put refused"),
+                "{tenant} {custody:?}: {error}"
+            );
+        }
+        let error = attempt("research/dev", DataClass::Internal).await;
+        assert!(error.contains("spawn connector tool"), "{error}");
+    }
 
     #[test]
     fn connector_kinds_are_distinct_and_closed() {

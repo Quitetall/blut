@@ -908,6 +908,23 @@ release has had.
   square of that count per decode attempt. Bindings are now indexed once per
   decode, and a buffer's consumers, already checked sorted, are searched by
   bisection.
+- **The sidecars, SLA breaches and every dispatch off the box obey the launch
+  custody (docs/EXPORT_BOUNDARY.md, "Launch custody").** hpo and k8s
+  launches wrote no custody marker, and notify, track and metrics read a
+  missing one as Internal, so a research study that read clinical data had
+  its status lines posted, mirrored and scraped; they now read both job
+  markers by one rule (`blut_types::trust::JobCustody::of_markers`), under
+  which a job minted from the cutover on without both is Restricted, and every
+  path that mints a job writes both (`jobs::write_launch_markers`). An SLA
+  breach took its class from the run's tenant only and notify never read the
+  job's marker, so a breach of a job the boundary withholds posted its job id
+  off the box; `sla check` now asks the boundary about each job and notify
+  adds the job's markers, and a breach whose tenant is not canonical stays on
+  the box. p2p, cloud and SSH placement and `--launcher cloud` checked only
+  the tenant, k8s nothing, and `connector_store` put a job's bytes with no
+  check at all; each now refuses a launch whose custody is Restricted
+  (`ExecCtx::with_custody`, `StageContext::may_leave_box`), and a resume runs
+  under no looser a custody than its job recorded.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 

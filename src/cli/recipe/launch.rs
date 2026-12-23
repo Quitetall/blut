@@ -550,6 +550,8 @@ pub(in crate::cli) fn prepare_compiled_plan_launch(
         &plan_args,
         marker.as_ref().and_then(|m| m.source_args.as_ref()),
     );
+    // Every dispatch off the box (p2p, cloud, SSH hosts) obeys it too.
+    ctx = ctx.with_custody(custody);
     if let Some(remote) =
         remote_cache_for_launch(reg, &tenant, custody, std::env::var_os(REMOTE_CACHE_ENV))?
     {
@@ -558,8 +560,14 @@ pub(in crate::cli) fn prepare_compiled_plan_launch(
     }
     #[cfg(feature = "cloud")]
     let cloud = if launch_target == crate::config::launcher::LaunchTarget::Cloud {
-        let (with_cloud, cloud) =
-            super::cloud::install_cloud_launch(reg, ctx, &job_dir, &tenant, &format!("'{name}'"))?;
+        let (with_cloud, cloud) = super::cloud::install_cloud_launch(
+            reg,
+            ctx,
+            &job_dir,
+            &tenant,
+            custody,
+            &format!("'{name}'"),
+        )?;
         ctx = with_cloud;
         Some(cloud)
     } else {

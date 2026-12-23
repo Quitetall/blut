@@ -30,6 +30,7 @@ use crate::ssh::transport::loopback::{KILLED, LoopbackTransport};
 use crate::ssh::transport::{ChildOutput, ChildStdin, RemoteChild, SshTarget, Transport};
 use async_trait::async_trait;
 use blut_types::admission::{HoldKind, HoldReason, NodeLaunch, QueueClass, ResourceNeeds};
+use blut_types::trust::DataClass;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
@@ -1047,8 +1048,10 @@ fn text(text: &str) -> serde_json::Value {
     serde_json::json!({ "text": text })
 }
 
+/// A context for `job` with SSH hosts `remote`, launched with an Internal
+/// custody (the launcher's verdict, which these tests do not judge).
 fn context(job: &Path, remote: Option<Arc<RemoteExecutor>>) -> ExecCtx {
-    let mut ctx = ExecCtx::new(job.to_path_buf());
+    let mut ctx = ExecCtx::new(job.to_path_buf()).with_custody(DataClass::Internal);
     ctx.dag_optimizer = None;
     ctx.remote = remote;
     ctx
@@ -1239,6 +1242,71 @@ async fn an_ssh_node_that_cannot_go_there_fails_and_auto_keeps_it_here() {
     assert_eq!(placed.len(), 1);
     assert_eq!(placed[0]["target"], "local");
     assert!(transport.spawned().is_empty());
+}
+
+/// A launch whose custody the export boundary judged Restricted (its
+/// arguments read clinical data, whatever its tenant) never sends a node to
+/// an SSH host: placement asked only whether the tenant was restricted. A
+/// context with no custody has the plan's arguments judged by the executor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restricted_launch_custody_keeps_every_node_off_ssh_hosts() {
+    let sandbox = Sandbox::new();
+    let transport = sandbox.host(None);
+    let plan = |recipe_args: serde_json::Value, launch: NodeLaunch| {
+        let mut plan = CompiledPlan::from_erased_graph(
+            "gr144",
+            recipe_args,
+            vec![(Arc::new(Where) as Arc<dyn StageDyn>, text("a"))],
+            vec![],
+        )
+        .unwrap();
+        plan.nodes[0].control.launch = Some(launch);
+        plan
+    };
+
+    // An explicit host fails the node, naming the custody; nothing is sent.
+    let job = sandbox.job("job-gr144-custody-ssh");
+    let ctx = context(&job, Some(remote(&transport))).with_custody(DataClass::Restricted);
+    let (result, lines) = run(plan(serde_json::Value::Null, ssh(&["gpu"])), ctx).await;
+    assert!(result.is_err(), "{lines:?}");
+    let error = failure(&lines, 0);
+    assert!(error.contains("launch custody is restricted"), "{error}");
+    assert!(transport.spawned().is_empty(), "nothing was sent anywhere");
+
+    // auto keeps it here.
+    let job = sandbox.job("job-gr144-custody-auto");
+    let ctx = context(&job, Some(remote(&transport)))
+        .with_custody(DataClass::Restricted)
+        .with_resource_limit(Resource::Cpu, 0)
+        .with_deadline(Duration::from_secs(1));
+    let (_, lines) = run(plan(serde_json::Value::Null, NodeLaunch::Auto), ctx).await;
+    let placed = of_kind(&lines, "stage_placed");
+    assert_eq!(placed.len(), 1, "{lines:?}");
+    assert_eq!(placed[0]["target"], "local");
+    assert!(transport.spawned().is_empty(), "no host was asked");
+
+    // No custody given: the executor judges the plan's arguments, and a
+    // restriction marker in them keeps the node here.
+    let job = sandbox.job("job-gr144-custody-judged");
+    let mut ctx = context(&job, Some(remote(&transport)));
+    ctx.custody = None;
+    let marked = serde_json::json!({ "data_class": "clinical" });
+    let (result, lines) = run(plan(marked, ssh(&["gpu"])), ctx).await;
+    assert!(result.is_err(), "{lines:?}");
+    assert!(
+        failure(&lines, 0).contains("launch custody is restricted"),
+        "{lines:?}"
+    );
+    assert!(transport.spawned().is_empty(), "nothing was sent anywhere");
+
+    // An Internal custody still places it on the host.
+    let job = sandbox.job("job-gr144-custody-open");
+    let (result, _) = run(
+        plan(serde_json::Value::Null, ssh(&["gpu"])),
+        context(&job, Some(remote(&transport))),
+    )
+    .await;
+    assert_eq!(final_note(&result), "a@job-gr144-custody-open.n0");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

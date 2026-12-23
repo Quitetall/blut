@@ -2482,6 +2482,7 @@ fn egress_primitives() -> Vec<String> {
         "send_blob(",
         "CloudSubmitter",
         "Command::new(&state.cli)",
+        "Command::new(&args.tool)",
         "deliver(",
         "reqwest::",
         "Endpoint::client",

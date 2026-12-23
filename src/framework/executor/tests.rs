@@ -367,6 +367,9 @@ fn dag_opt_advanced_gate_pipeline_cancel_after_cache_rename_rolls_back_before_li
         job_dir: ctx.job_dir,
         cache: ctx.cache,
         tenant: ctx.tenant,
+        custody: ctx
+            .custody
+            .unwrap_or(blut_types::trust::DataClass::Internal),
         status: ctx.status,
         cancel: ctx.cancel,
         resources: ctx.resources,
@@ -499,6 +502,9 @@ fn ordinary_speculation_cache_insert_is_the_cancellation_linearization_point() {
         job_dir: ctx.job_dir,
         cache: ctx.cache,
         tenant: ctx.tenant,
+        custody: ctx
+            .custody
+            .unwrap_or(blut_types::trust::DataClass::Internal),
         status: ctx.status,
         cancel: ctx.cancel,
         resources: ctx.resources,
@@ -625,6 +631,9 @@ fn speculative_external_reference_succeeds_without_portable_cache() {
         job_dir: ctx.job_dir,
         cache: ctx.cache,
         tenant: ctx.tenant,
+        custody: ctx
+            .custody
+            .unwrap_or(blut_types::trust::DataClass::Internal),
         status: ctx.status,
         cancel: ctx.cancel,
         resources: ctx.resources,
@@ -955,9 +964,12 @@ impl Stage for AdvisoryGate {
 }
 impl Compatible<LamuTrainerBackend> for AdvisoryGate {}
 
+/// A context in a new directory, launched with an Internal custody (the
+/// launcher's verdict, which these tests do not judge).
 fn fresh_ctx() -> (tempfile::TempDir, ExecCtx) {
     let td = tempfile::tempdir().unwrap();
-    let ctx = ExecCtx::new(td.path().to_path_buf());
+    let ctx =
+        ExecCtx::new(td.path().to_path_buf()).with_custody(blut_types::trust::DataClass::Internal);
     (td, ctx)
 }
 

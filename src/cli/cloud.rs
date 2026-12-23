@@ -260,12 +260,16 @@ pub(super) struct CloudRun {
 /// Install the cloud adapter on `ctx`: a `CloudSubmitter` over the queue in
 /// `$BLUT_CLOUD_QUEUE`, with the pickup window and a record of every job it
 /// enqueues in `job_dir`. Opens nothing remote yet ([`CloudRun::probe`] does).
+/// Refused, before anything ran, when the tenant or the launch `custody`
+/// ([`crate::export::launch_custody`]) keeps the run on this machine: every
+/// stage of a cloud run leaves it.
 #[cfg(feature = "cloud")]
 pub(super) fn install_cloud_launch(
     reg: &crate::framework::Catalog,
     ctx: crate::framework::ExecCtx,
     job_dir: &std::path::Path,
     tenant: &crate::tenant::Tenant,
+    custody: crate::trust::DataClass,
     surface: &str,
 ) -> Result<(crate::framework::ExecCtx, CloudRun)> {
     use crate::cloud::location::CloudLocation;
@@ -273,13 +277,13 @@ pub(super) fn install_cloud_launch(
     use crate::config::launcher::{CLOUD_QUEUE_ENV, check_cloud_launch, cloud_pickup_window};
     use std::sync::Arc;
 
+    crate::export::require_off_box(
+        tenant,
+        custody,
+        &format!("--launcher cloud cannot place {surface}"),
+    )
+    .map_err(|e| anyhow!("{e}"))?;
     check_cloud_launch(surface).map_err(|e| anyhow!("{e}"))?;
-    if tenant.is_restricted() {
-        return Err(anyhow!(
-            "--launcher cloud cannot place {surface}: tenant '{tenant}' is restricted, and \
-             restricted data never leaves this machine. Nothing ran"
-        ));
-    }
     let spec = std::env::var(CLOUD_QUEUE_ENV).unwrap_or_default();
     let pickup = cloud_pickup_window().map_err(|e| anyhow!("{e}"))?;
     let location = CloudLocation::open(&spec, ObjectQueueOptions::default())
@@ -762,5 +766,40 @@ mod flat_error_tests {
         }
         let shown = format!("{:?}", super::flat_error("submit cloud job", Wrapper(Leaf)));
         assert_eq!(shown.matches("NoSuchBucket").count(), 1, "{shown}");
+    }
+}
+
+#[cfg(all(test, feature = "cloud"))]
+mod tests {
+    /// `--launcher cloud` sends every stage to the workers, and it refused
+    /// only a restricted tenant: a launch whose arguments read restricted
+    /// data was placed off the box.
+    #[test]
+    fn a_cloud_launch_whose_custody_is_restricted_is_refused_before_anything_ran() {
+        use blut_types::trust::DataClass;
+        let td = tempfile::tempdir().unwrap();
+        let reg = crate::framework::Catalog::new();
+        let open = crate::tenant::Tenant::parse("research/dev").unwrap();
+        let install = |custody| {
+            super::install_cloud_launch(
+                &reg,
+                crate::framework::ExecCtx::new(td.path().to_path_buf()),
+                td.path(),
+                &open,
+                custody,
+                "'x'",
+            )
+            .err()
+            .map(|e| e.to_string())
+        };
+        let refused = install(DataClass::Restricted).expect("refused");
+        assert!(
+            refused.contains("launch custody is restricted") && refused.contains("Nothing ran"),
+            "{refused}"
+        );
+        // An open launch passes the custody check (and needs a queue next).
+        if let Some(error) = install(DataClass::Internal) {
+            assert!(!error.contains("launch custody"), "{error}");
+        }
     }
 }

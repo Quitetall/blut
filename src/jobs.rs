@@ -164,6 +164,50 @@ pub fn write_custody(job_id: &str, custody: blut_types::trust::DataClass) -> Res
     std::fs::rename(&tmp, &path).map_err(|source| TrainError::Io { path, source })
 }
 
+/// Write the markers every launch records before its run starts: the owning
+/// tenant and the launch custody (what [`crate::export::launch_custody`]
+/// judged the launch to read). The sidecars that relay a job off the box
+/// (notify, track, metrics) read both by one rule
+/// ([`blut_types::trust::JobCustody::of_markers`]), and a job minted from
+/// [`blut_types::trust::MARKER_CUTOVER`] on without both stays on the box.
+/// Every path that mints a job writes them through this one function.
+pub fn write_launch_markers(
+    job_id: &str,
+    tenant: &Tenant,
+    custody: blut_types::trust::DataClass,
+) -> Result<()> {
+    write_tenant(job_id, tenant)?;
+    write_custody(job_id, custody)
+}
+
+/// The custody the job directory `job_id` under `jobs_dir` records, read by
+/// the sidecars' rule ([`blut_types::trust::JobCustody::of_markers`]).
+/// `None` when there is no such directory; a name that could not be one
+/// (a separator, a traversal) is Restricted. Reads only: creates nothing.
+pub fn recorded_custody_in(
+    jobs_dir: &std::path::Path,
+    job_id: &str,
+) -> Option<blut_types::trust::JobCustody> {
+    use blut_types::trust::{CUSTODY_MARKER, DataClass, JobCustody, MarkerRead, TENANT_MARKER};
+    if !crate::export::safe_job_component(job_id) {
+        return Some(JobCustody {
+            tenant: None,
+            class: DataClass::Restricted,
+        });
+    }
+    let dir = jobs_dir.join(job_id);
+    if !dir.is_dir() {
+        return None;
+    }
+    let read = |name: &str| std::fs::read_to_string(dir.join(name));
+    let (tenant, custody) = (read(TENANT_MARKER), read(CUSTODY_MARKER));
+    Some(JobCustody::of_markers(
+        job_id,
+        MarkerRead::of(&tenant),
+        MarkerRead::of(&custody),
+    ))
+}
+
 /// Read a job's owning tenant. Jobs created before ADR 0096 have no marker and
 /// belong to the flat `default` namespace. A present but invalid marker is
 /// refused fail-closed; it is never silently coerced to default.

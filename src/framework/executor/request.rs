@@ -11,6 +11,32 @@ use super::*;
 pub(super) const SEEDED_STAYS_LOCAL: &str =
     "it is seeded, and a remote run would not be given its seed";
 
+/// Why a node of a launch whose tenant or launch custody is restricted never
+/// leaves this machine ([`NodeEnv::may_leave_box`]).
+pub(super) const STAYS_FOR_CUSTODY: &str =
+    "its tenant or launch custody is restricted, and restricted data never leaves this machine";
+
+/// The custody every dispatch of `plan` off the box obeys, with the tenant
+/// ([`NodeEnv::may_leave_box`]): the launch custody the launcher recorded
+/// ([`ExecCtx::with_custody`]). A caller that installed a way off the box (an
+/// execution adapter, SSH hosts) without one gets the export boundary's
+/// judgement of the plan's arguments, every node's included
+/// ([`crate::export::plan_launch_custody`], Restricted when it cannot judge).
+/// With no way off the box nothing leaves, and the tenant alone decides.
+pub(super) fn plan_custody(ctx: &ExecCtx, plan: &CompiledPlan) -> blut_types::trust::DataClass {
+    if let Some(custody) = ctx.custody {
+        return custody;
+    }
+    #[cfg(feature = "p2p")]
+    let adapter = ctx.execution_adapter.is_some();
+    #[cfg(not(feature = "p2p"))]
+    let adapter = false;
+    if !adapter && ctx.remote.is_none() {
+        return blut_types::trust::DataClass::Internal;
+    }
+    crate::export::plan_launch_custody(&ctx.tenant, plan, None)
+}
+
 pub(super) fn execution_deadline(task: &NodeTask, env: &NodeEnv) -> ExecutionDeadline {
     let plan_remaining = env
         .deadline
@@ -50,10 +76,10 @@ pub(super) fn build_local_request(
             gpu: resources.contains(&Resource::Gpu),
             gpu_vram_gib: None,
         },
-        data_class: if env.tenant.is_restricted() {
-            DataClassification::Restricted
-        } else {
+        data_class: if env.may_leave_box() {
             DataClassification::Internal
+        } else {
+            DataClassification::Restricted
         },
         deadline: execution_deadline(task, env),
         queue_class: Some(env.class),
@@ -90,8 +116,8 @@ pub(super) fn build_remote_request(
         );
         Ok(None)
     };
-    if env.tenant.is_restricted() {
-        return stays("its tenant is restricted");
+    if !env.may_leave_box() {
+        return stays(STAYS_FOR_CUSTODY);
     }
     if task.seed.is_some() {
         return stays(SEEDED_STAYS_LOCAL);
@@ -159,11 +185,8 @@ pub(super) fn cloud_unplaceable_reason(task: &NodeTask, env: &NodeEnv) -> String
     if env.execution_adapter.is_none() || env.dispatch_policy.is_none() {
         return "no cloud execution adapter is installed".into();
     }
-    if env.tenant.is_restricted() {
-        return format!(
-            "tenant '{}' is restricted, and restricted data never leaves this machine",
-            env.tenant
-        );
+    if !env.may_leave_box() {
+        return STAYS_FOR_CUSTODY.into();
     }
     if task.seed.is_some() {
         return SEEDED_STAYS_LOCAL.into();

@@ -88,6 +88,35 @@ fn a_restricted_custody_marker_keeps_a_research_run_off_a_remote_sink() {
     assert_eq!(stub.lock().runs.len(), 2, "the loopback sink still mirrors");
 }
 
+/// A run minted after the marker cutover whose job directory has no custody
+/// marker (hpo and k8s launches wrote none) was mirrored off the box: a
+/// missing marker read as Internal. So was a run whose job directory names
+/// another tenant than its ledger. A legacy run keeps the old reading.
+#[test]
+fn a_run_missing_a_custody_marker_after_the_cutover_stays_off_a_remote_sink() {
+    use blut_types::trust::{CUSTODY_MARKER, TENANT_MARKER};
+    let fx = Fixture::new();
+    let new = "20261223-120000-000000001";
+    let other = "20261223-130000-000000001";
+    let old = "20261201-120000-000000001";
+    for job in [new, other, old] {
+        fx.ledger(&fx.started(job, "research", json!({})));
+        fx.point(job, 1, 1, json!({"loss": 1.0}));
+    }
+    std::fs::remove_file(fx.jobs.join(new).join(CUSTODY_MARKER)).unwrap();
+    std::fs::remove_file(fx.jobs.join(old).join(CUSTODY_MARKER)).unwrap();
+    std::fs::write(fx.jobs.join(other).join(TENANT_MARKER), "shared").unwrap();
+    let mut poller = fx.poller(fx.config(
+        &[("remote", "http://blut-track-test.invalid")],
+        "\n[[track.route]]\nname = \"all\"\nsinks = [\"remote\"]\n",
+    ));
+    let report = fx.poll(&mut poller);
+    assert_eq!(report.refused, 2, "{:?}", report.errors);
+    // The legacy run passed custody: it tried, and the host does not exist.
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert!(report.errors[0].starts_with(old), "{:?}", report.errors);
+}
+
 #[test]
 fn a_research_tenant_passes_custody_for_a_remote_sink() {
     let fx = Fixture::new();

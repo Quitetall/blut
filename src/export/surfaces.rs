@@ -355,8 +355,9 @@ pub const SIDECAR_ROUTES: &[(&str, &str, Class)] = &[
         "crates/blut-metrics",
         "/metrics",
         Custody(
-            "OpenMetrics of the status files the operator names; a job whose tenant or custody \
-             marker is restricted, and a restricted line, are not scraped",
+            "OpenMetrics of the status files the operator names; a job whose markers \
+             (JobCustody::of_markers: tenant and launch custody, either missing after the \
+             cutover) keep it on the box, and a restricted line, are not scraped",
         ),
     ),
     ("crates/blut-metrics", "/healthz", NoTenantData("liveness")),
@@ -372,7 +373,7 @@ pub const PROGRAMS: &[(&str, Class)] = &[
     ),
     (
         "kubectl",
-        Custody("k8s applies the job to a cluster; launch custody over its reads is owed"),
+        Custody("k8s applies the job to a cluster, refused when its launch custody is restricted"),
     ),
     (
         "ray",
@@ -423,14 +424,16 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         "src/cli/cloud.rs",
         "CloudSubmitter",
         Custody(
-            "cloud dispatch refuses a restricted tenant; launch custody over its reads is owed",
+            "a cloud launch is refused when its tenant or launch custody is restricted, and each \
+             stage leaves only when both allow it (NodeEnv::may_leave_box)",
         ),
     ),
     (
         "src/cloud/submitter.rs",
         "CloudSubmitter",
         Custody(
-            "cloud dispatch refuses a restricted tenant; launch custody over its reads is owed",
+            "reached only through a stage the executor lets leave: its tenant and launch \
+             custody allow it (NodeEnv::may_leave_box)",
         ),
     ),
     (
@@ -451,12 +454,18 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
     (
         "src/p2p/peer_exec.rs",
         "send_blob(",
-        Custody("p2p dispatch refuses Remote{Restricted} stages; custody over reads is owed"),
+        Custody(
+            "p2p dispatch: a stage leaves only when its tenant and launch custody allow it \
+             (NodeEnv::may_leave_box) and it is not Remote{Restricted}",
+        ),
     ),
     (
         "src/p2p/peer_exec.rs",
         "send_task(",
-        Custody("p2p dispatch refuses Remote{Restricted} stages; custody over reads is owed"),
+        Custody(
+            "p2p dispatch: a stage leaves only when its tenant and launch custody allow it \
+             (NodeEnv::may_leave_box) and it is not Remote{Restricted}",
+        ),
     ),
     (
         "src/cli/recipe/launch.rs",
@@ -471,12 +480,25 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
     (
         "src/p2p/transport/client.rs",
         "Endpoint::client",
-        Custody("the p2p QUIC client; dispatch refuses Remote{Restricted} stages"),
+        Custody(
+            "the p2p QUIC client; a stage reaches it only when its tenant and launch custody \
+             allow it",
+        ),
     ),
     (
         "src/config/k8s.rs",
         "Command::new(\"kubectl\")",
-        Custody("k8s refuses a restricted tenant; launch custody over its reads is owed"),
+        Custody(
+            "a k8s launch is refused when its launch custody (export::launch_custody) is restricted",
+        ),
+    ),
+    (
+        "src/connectors/mod.rs",
+        "Command::new(&args.tool)",
+        Custody(
+            "connector_store's `put` runs only when the job's tenant and launch custody allow it \
+             (StageContext::may_leave_box); connector_fetch's `get` sends the URI its args name",
+        ),
     ),
     (
         "src/config/launcher/slurm.rs",
@@ -522,9 +544,11 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
         "crates/blut-notify/src/tailer.rs",
         "deliver(",
         Custody(
-            "status lines by the job's tenant and custody marker and each line's class; \
-             experiment-ledger lines by their tenant (a withheld champion hash in a line of \
-             an open experiment is owed)",
+            "status lines by the job's markers (JobCustody::of_markers: tenant and launch \
+             custody, either missing after the cutover Restricted) and each line's class; SLA \
+             breaches by the boundary's verdict on their job (sla::judged_observations) and \
+             its markers; experiment-ledger lines by their tenant (a withheld champion hash in \
+             a line of an open experiment is owed)",
         ),
     ),
     (
@@ -535,7 +559,10 @@ pub const EGRESS: &[(&str, &str, Class)] = &[
     (
         "crates/blut-track/src/tail.rs",
         "deliver(",
-        Custody("MLflow mirror: the run's tenant and its job's custody marker"),
+        Custody(
+            "MLflow mirror: the run's tenant and its job's markers (JobCustody::of_markers), \
+             which must agree",
+        ),
     ),
     (
         "crates/blut-track/src/sinks/mlflow.rs",

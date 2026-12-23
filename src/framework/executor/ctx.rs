@@ -212,6 +212,13 @@ pub struct ExecCtx {
     /// itself declares, and a `cpu=` above this machine's cores is not an
     /// error: the kernel shares the CPU.
     pub(crate) node_cpu_admission: bool,
+    /// The launch custody (docs/EXPORT_BOUNDARY.md, "Launch custody"): what
+    /// the export boundary judged the launch to read. Every dispatch off the
+    /// box (an execution adapter, an SSH host) obeys it as well as the
+    /// tenant. `None` until the launcher sets it
+    /// ([`with_custody`](Self::with_custody)); the executor then has the
+    /// boundary judge the plan's arguments before any node may leave.
+    pub(crate) custody: Option<blut_types::trust::DataClass>,
 }
 
 /// What a failed node does to the rest of the plan (general runner, #137).
@@ -304,6 +311,7 @@ impl ExecCtx {
             ticket_meta: blut_types::sched::TicketMeta::default(),
             node_class_settings: None,
             node_cpu_admission: false,
+            custody: None,
         }
     }
 
@@ -357,6 +365,16 @@ impl ExecCtx {
     /// Bind this execution to a tenant (ADR 0096).
     pub fn with_tenant(mut self, tenant: crate::tenant::Tenant) -> Self {
         self.tenant = tenant;
+        self
+    }
+
+    /// The launch custody the export boundary judged
+    /// ([`crate::export::launch_custody`]), which the job directory records:
+    /// a node leaves this machine only when it and the tenant allow it
+    /// ([`blut_types::trust::custody_allows_off_box`]). Unset, the executor
+    /// judges the plan's arguments itself when a node could leave.
+    pub fn with_custody(mut self, custody: blut_types::trust::DataClass) -> Self {
+        self.custody = Some(custody);
         self
     }
 

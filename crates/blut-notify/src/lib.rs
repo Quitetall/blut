@@ -96,16 +96,27 @@ pub fn deliver(
 /// Build a notification envelope from an SLA breach. The breach `summary` is
 /// already PHI-free (redacted at the producer, `blut schedule sla check`), so this is a
 /// pure field lift — a `restricted` breach carries no patient content into the
-/// envelope, only job id + seconds. An unparseable tenant string falls back to
-/// the default tenant (never a panic on operator data).
+/// envelope, only job id + seconds. Its class is the producer's verdict, the
+/// engine's export boundary on the breach's job. A tenant that does not parse
+/// or is not canonical becomes the default tenant (never a panic on operator
+/// data) with Restricted data, so it never leaves the box.
 pub fn breach_to_envelope(breach: &SlaBreach) -> NotificationEnvelope {
-    let tenant = Tenant::parse(&breach.tenant)
-        .unwrap_or_else(|| Tenant::parse("default").expect("default tenant parses"));
+    let label = breach.tenant.as_str();
+    let tenant = Tenant::parse(label).filter(|t| label.is_empty() || t.to_string() == label);
+    let data_class = match &tenant {
+        Some(_) => breach.data_class,
+        None => DataClass::Restricted,
+    };
     NotificationEnvelope {
-        tenant,
-        data_class: breach.data_class,
+        tenant: tenant.unwrap_or_default(),
+        data_class,
         summary: breach.summary.clone(),
     }
+}
+
+/// Whether `name` can name a job directory: no separator, no traversal.
+pub(crate) fn safe_job_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
 }
 
 /// Read `sla.jsonl` breach rows (absent file ⇒ no breaches). Malformed lines are
@@ -277,6 +288,46 @@ mod tests {
         assert!(env.tenant.is_restricted());
         assert_eq!(env.summary, breach.summary);
         assert!(!env.summary.contains("patient"));
+    }
+
+    /// A breach whose tenant does not parse used to become the default
+    /// tenant with its own class, so an off-box sink took it.
+    #[test]
+    fn a_breach_whose_tenant_is_not_canonical_stays_on_the_box() {
+        for tenant in ["a/b/c", " research", "research/", "Research/../x"] {
+            let breach = SlaBreach {
+                rule: "cap".into(),
+                kind: blut_types::sla::SlaKind::MaxRuntime,
+                job_id: "job-9".into(),
+                tenant: tenant.into(),
+                data_class: DataClass::Internal,
+                observed_secs: 4200,
+                limit_secs: 3600,
+                summary: "max_runtime breach on job job-9".into(),
+                detected_unix: 1,
+            };
+            let env = breach_to_envelope(&breach);
+            assert_eq!(env.data_class, DataClass::Restricted, "{tenant:?}");
+            let mut sink = CountingSink {
+                boundary: SinkBoundary::OffBox,
+                calls: 0,
+            };
+            assert!(deliver(&mut sink, &env).is_err(), "{tenant:?}");
+            assert_eq!(sink.calls, 0);
+        }
+        // An open tenant keeps the producer's verdict.
+        let breach = SlaBreach {
+            rule: "cap".into(),
+            kind: blut_types::sla::SlaKind::MaxRuntime,
+            job_id: "job-9".into(),
+            tenant: "research/dev".into(),
+            data_class: DataClass::Internal,
+            observed_secs: 4200,
+            limit_secs: 3600,
+            summary: "max_runtime breach on job job-9".into(),
+            detected_unix: 1,
+        };
+        assert_eq!(breach_to_envelope(&breach).data_class, DataClass::Internal);
     }
 
     #[test]

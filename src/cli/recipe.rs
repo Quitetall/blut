@@ -858,10 +858,8 @@ fn persist_launch_records(
     marker: Option<RecipeMarker>,
     run: crate::run_record::LaunchFacts<'_>,
 ) -> Result<()> {
-    crate::jobs::write_tenant(job_id, tenant)
-        .with_context(|| format!("persist tenant for {job_id}"))?;
-    crate::jobs::write_custody(job_id, custody)
-        .with_context(|| format!("persist custody for {job_id}"))?;
+    crate::jobs::write_launch_markers(job_id, tenant, custody)
+        .with_context(|| format!("persist tenant and custody for {job_id}"))?;
     crate::jobs::write_experiment(job_id, experiment)
         .with_context(|| format!("persist experiment for {job_id}"))?;
     crate::jobs::write_provenance(job_id, crate::lineage_db::git_head_sha())

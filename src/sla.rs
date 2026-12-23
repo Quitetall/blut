@@ -379,13 +379,15 @@ pub fn check_paths(
     }
     let db = crate::lineage_db::LineageDb::open()?;
     let now = now_unix();
-    let source_runs = db.all_runs()?;
-    let mut observations = Vec::new();
-    for run in &source_runs {
-        if let Some(observation) = observation_from_run_with_db(&db, run, now)? {
-            observations.push(observation);
-        }
-    }
+    let stores = crate::export::Stores::from_env()
+        .inspect_err(|error| {
+            tracing::warn!(
+                "sla: this host's stores cannot be resolved ({error}); every breach is \
+                 restricted and stays on this machine"
+            )
+        })
+        .ok();
+    let observations = judged_observations(&db, stores.as_ref(), now)?;
     require_freshness_measurements(&rules, &observations)
         .map_err(crate::error::TrainError::other)?;
     let breaches = evaluate(&rules, &observations, now);
@@ -440,6 +442,51 @@ pub fn observation_from_run_with_db(
         .freshest_artifact_unix(&run.job_id)?
         .map(|produced| now.saturating_sub(produced).max(0));
     Ok(Some(observation))
+}
+
+/// Every indexed run's observation at `now`, each judged by the export
+/// boundary over `stores` as an export of its job: a breach names its job id
+/// and tenant, and the notify sidecar may send it off the box. Its class is
+/// Restricted unless the boundary allows the job
+/// ([`Subject::Job`](crate::export::Subject::Job)) and the custody its job
+/// directory records, when it still has one, may leave the box
+/// ([`crate::jobs::recorded_custody_in`]). With no stores, or a boundary that
+/// cannot open, every observation is Restricted: its breaches still reach a
+/// local sink.
+pub(crate) fn judged_observations(
+    db: &crate::lineage_db::LineageDb,
+    stores: Option<&crate::export::Stores>,
+    now: i64,
+) -> crate::error::Result<Vec<RunObservation>> {
+    let boundary = stores.and_then(|stores| {
+        crate::export::ExportBoundary::open(db, stores)
+            .inspect_err(|_| {
+                tracing::warn!(
+                    "sla: the export boundary cannot judge this host's runs; every breach is \
+                     restricted and stays on this machine"
+                )
+            })
+            .ok()
+    });
+    let mut observations = Vec::new();
+    for run in db.all_runs()? {
+        let Some(mut observation) = observation_from_run_with_db(db, &run, now)? else {
+            continue;
+        };
+        let allowed = boundary.as_ref().is_some_and(|boundary| {
+            boundary
+                .allows(crate::export::Subject::Job(&run.job_id))
+                .unwrap_or(false)
+        });
+        let recorded = stores
+            .and_then(|stores| crate::jobs::recorded_custody_in(&stores.jobs, &run.job_id))
+            .is_none_or(|custody| custody.allows_off_box());
+        if !(allowed && recorded) {
+            observation.data_class = DataClass::Restricted;
+        }
+        observations.push(observation);
+    }
+    Ok(observations)
 }
 
 /// Current wall-clock unix seconds (SLA evaluation's `now`).

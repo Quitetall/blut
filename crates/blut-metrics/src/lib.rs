@@ -284,29 +284,27 @@ fn render_float(value: f64) -> String {
 }
 
 /// Whether the job whose `status.jsonl` is at `status` may be scraped off
-/// the box: its job directory's tenant marker (none: the `default` tenant,
-/// ADR 0096) parses, is canonical and is not restricted, and its custody
-/// marker (`blut_types::trust::CUSTODY_MARKER`, what the engine's export
-/// boundary judged its launch to read; none: Internal) is not Restricted.
-/// A marker that cannot be read fails closed.
+/// the box: its job directory's tenant and custody markers, read by the one
+/// rule every sidecar follows ([`blut_types::trust::JobCustody::of_markers`]).
+/// The tenant parses, is canonical and is not restricted; the custody (what
+/// the engine's export boundary judged the launch to read) is not
+/// Restricted. A marker that cannot be read fails closed, and so does a
+/// missing one, except on a job minted before
+/// [`blut_types::trust::MARKER_CUTOVER`] (no tenant: `default`, ADR 0096; no
+/// custody: Internal).
 pub fn status_exportable(status: &std::path::Path) -> bool {
-    use blut_types::trust::{CUSTODY_MARKER, DataClass};
+    use blut_types::trust::{CUSTODY_MARKER, JobCustody, MarkerRead, TENANT_MARKER};
     let Some(job_dir) = status.parent() else {
         return false;
     };
-    let tenant_ok = match std::fs::read_to_string(job_dir.join("tenant")) {
-        Ok(written) => {
-            let written = written.trim();
-            blut_types::tenant::Tenant::parse(written)
-                .is_some_and(|t| t.to_string() == written && !t.is_restricted())
-        }
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-    };
-    let custody_ok = match std::fs::read_to_string(job_dir.join(CUSTODY_MARKER)) {
-        Ok(marker) => DataClass::from_marker(&marker) != DataClass::Restricted,
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-    };
-    tenant_ok && custody_ok
+    let job_id = job_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let read = |name: &str| std::fs::read_to_string(job_dir.join(name));
+    let (tenant, custody) = (read(TENANT_MARKER), read(CUSTODY_MARKER));
+    JobCustody::of_markers(job_id, MarkerRead::of(&tenant), MarkerRead::of(&custody))
+        .allows_off_box()
 }
 
 /// Whether one status line may be scraped off the box: it carries no
@@ -591,7 +589,33 @@ mod custody_tests {
             }
             dir.join("status.jsonl")
         };
-        assert!(super::status_exportable(&job("legacy", None, None)));
+        // A job minted before the marker cutover may lack both markers.
+        let legacy = "20261201-120000-000000001";
+        assert!(super::status_exportable(&job(legacy, None, None)));
+        assert!(super::status_exportable(&job(
+            "20261201-120000-000000002",
+            Some("research/dev"),
+            None
+        )));
+        // One minted after it may not: hpo and k8s launches wrote no custody
+        // marker, and a missing one read as Internal.
+        let new = "20261223-120000-000000001";
+        assert!(!super::status_exportable(&job(
+            new,
+            Some("research/dev"),
+            None
+        )));
+        assert!(!super::status_exportable(&job(
+            "20261223-120000-000000002",
+            None,
+            Some("internal")
+        )));
+        assert!(super::status_exportable(&job(
+            "20261223-120000-000000003",
+            Some("research/dev"),
+            Some("internal")
+        )));
+        assert!(!super::status_exportable(&job("unnamed", None, None)));
         assert!(super::status_exportable(&job(
             "open",
             Some("research/dev"),

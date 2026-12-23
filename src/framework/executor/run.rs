@@ -115,6 +115,7 @@ pub(super) fn prelude(mut ctx: ExecCtx, plan: &CompiledPlan) -> Result<Prelude, 
     } else {
         Vec::new()
     };
+    let custody = plan_custody(&ctx, plan);
     let env = Arc::new(NodeEnv {
         checkpoint_root,
         invocation: new_invocation_id(),
@@ -122,6 +123,7 @@ pub(super) fn prelude(mut ctx: ExecCtx, plan: &CompiledPlan) -> Result<Prelude, 
         job_dir: ctx.job_dir,
         cache: ctx.cache,
         tenant: ctx.tenant,
+        custody,
         status: ctx.status,
         cancel: ctx.cancel,
         resources: ctx.resources,

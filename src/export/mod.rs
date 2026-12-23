@@ -54,8 +54,10 @@ pub const EXPORT_REFUSED: &str = "export refused";
 
 /// Job ids minted from this time on (UTC, `YYYYMMDD-HHMMSS`) must carry a
 /// tenant marker in their job directory: one without is withheld. Older jobs
-/// fall back to the tenant the lineage index recorded (D5).
-pub const TENANT_MARKER_CUTOVER: &str = "20261223-000000";
+/// fall back to the tenant the lineage index recorded (D5). The sidecars
+/// read the same cutover for both job markers
+/// ([`blut_types::trust::MARKER_CUTOVER`]).
+pub const TENANT_MARKER_CUTOVER: &str = blut_types::trust::MARKER_CUTOVER;
 
 /// The refusal of a whole view: [`EXPORT_REFUSED`], with `detail` logged.
 pub(crate) fn refused(detail: impl std::fmt::Display) -> TrainError {
@@ -348,6 +350,62 @@ pub fn launch_custody(
     judged().unwrap_or(blut_types::trust::DataClass::Restricted)
 }
 
+/// Refuse a launch that sends its whole plan off the box (`--launcher cloud`,
+/// k8s) when its tenant or launch `custody` keeps it on this machine, by the
+/// one custody rule ([`blut_types::trust::custody_allows_off_box`]). `what`
+/// opens the refusal (`k8s cannot submit 'x'`).
+pub fn require_off_box(
+    tenant: &crate::tenant::Tenant,
+    custody: blut_types::trust::DataClass,
+    what: &str,
+) -> Result<()> {
+    if blut_types::trust::custody_allows_off_box(tenant, custody) {
+        return Ok(());
+    }
+    Err(TrainError::other(format!(
+        "{what}: its tenant '{tenant}' or its launch custody is restricted, and restricted \
+         data never leaves this machine. Nothing ran"
+    )))
+}
+
+/// [`launch_custody`] over a compiled `plan`: its recipe arguments and every
+/// node's, with the `source_args` the launch was given.
+pub(crate) fn plan_launch_custody(
+    tenant: &crate::tenant::Tenant,
+    plan: &crate::framework::plan::CompiledPlan,
+    source_args: Option<&serde_json::Value>,
+) -> blut_types::trust::DataClass {
+    let view = plan.exec_view();
+    let mut judged: Vec<serde_json::Value> = view.nodes.iter().map(|n| n.args.clone()).collect();
+    judged.extend(source_args.cloned());
+    launch_custody(
+        tenant,
+        view.recipe_args,
+        Some(&serde_json::Value::Array(judged)),
+    )
+}
+
+/// The custody a resumed job runs under: the stricter of what its job
+/// directory records ([`crate::jobs::recorded_custody_in`], the sidecars'
+/// rule) and [`launch_custody`] over the arguments it resumes with. A job
+/// launched Restricted stays Restricted, and so does one minted after the
+/// marker cutover without its markers.
+pub fn resume_custody(
+    job_id: &str,
+    tenant: &crate::tenant::Tenant,
+    args: &serde_json::Value,
+    source_args: Option<&serde_json::Value>,
+) -> blut_types::trust::DataClass {
+    let recorded = match crate::paths::jobs_dir() {
+        Ok(jobs) => crate::jobs::recorded_custody_in(&jobs, job_id)
+            .map_or(blut_types::trust::DataClass::Restricted, |custody| {
+                custody.class
+            }),
+        Err(_) => blut_types::trust::DataClass::Restricted,
+    };
+    launch_custody(tenant, args, source_args).stricter(recorded)
+}
+
 /// Whether a bare tenant label may leave the box: the rule of
 /// [`Subject::Tenant`] and [`Subject::Experiment`], which needs no stores.
 /// Empty (the flat default namespace), or a label that parses, is canonical
@@ -363,6 +421,6 @@ pub fn looks_like_job_id(value: &str) -> bool {
 
 /// Whether `value` is a job id the boundary can resolve to a directory: no
 /// separator, no traversal.
-fn safe_job_component(value: &str) -> bool {
+pub(crate) fn safe_job_component(value: &str) -> bool {
     !value.is_empty() && value != "." && value != ".." && !value.contains(['/', '\\', '\0'])
 }

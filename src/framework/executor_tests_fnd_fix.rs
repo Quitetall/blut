@@ -224,6 +224,9 @@ fn node_env(ctx: ExecCtx) -> NodeEnv {
         job_dir: ctx.job_dir,
         cache: ctx.cache,
         tenant: ctx.tenant,
+        custody: ctx
+            .custody
+            .unwrap_or(blut_types::trust::DataClass::Internal),
         status: ctx.status,
         cancel: ctx.cancel,
         resources: ctx.resources,

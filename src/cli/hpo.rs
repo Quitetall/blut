@@ -344,11 +344,30 @@ pub(super) async fn run_hpo(
 
     // Job + ExecCtx — mirror run_one_recipe while retaining one immutable HPO
     // admission witness for both initial and runtime-injected trials.
+    // The launch custody, as a recipe launch's: the export boundary over the
+    // study's arguments, its search space (a choice may name data) and every
+    // initial trial's. The job records it, and every dispatch off the box
+    // obeys it.
+    let custody = match serde_json::to_value(&sp) {
+        Ok(space) => crate::export::launch_custody(
+            &tenant,
+            &base_args,
+            Some(&serde_json::json!({
+                "source": &source_args,
+                "space": space,
+                "trials": trial_recipe_args
+                    .iter()
+                    .map(|args| args.as_ref().clone())
+                    .collect::<Vec<_>>(),
+            })),
+        ),
+        Err(_) => blut_types::trust::DataClass::Restricted,
+    };
     let job_id = crate::jobs::new_job_id();
     let job_dir = crate::paths::jobs_dir()?.join(&job_id);
     let launch = super::launch_options::LaunchOptions::default().resolve()?;
     let mut ctx = launch.apply(ExecCtx::new(job_dir.clone()));
-    ctx = ctx.with_tenant(tenant.clone());
+    ctx = ctx.with_tenant(tenant.clone()).with_custody(custody);
     ctx = ctx.with_sync_io(sync_io);
 
     if let Some(budget) = tenant_admission
@@ -653,8 +672,8 @@ pub(super) async fn run_hpo(
     // to enter the same reservation/lock/execution path as a prepared recipe.
     let materialized_job_dir = crate::paths::job_dir(&job_id)?;
     debug_assert_eq!(materialized_job_dir, job_dir);
-    crate::jobs::write_tenant(&job_id, &tenant)
-        .with_context(|| format!("persist tenant for {job_id}"))?;
+    crate::jobs::write_launch_markers(&job_id, &tenant, custody)
+        .with_context(|| format!("persist tenant and custody for {job_id}"))?;
     crate::jobs::write_experiment(&job_id, experiment.as_deref().unwrap_or(&name))
         .with_context(|| format!("persist experiment for {job_id}"))?;
     hpo_manifest

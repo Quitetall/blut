@@ -129,6 +129,12 @@ pub struct StageContext {
     /// sidecars use this single axis for tenant-scoped persistence and egress
     /// policy. Defaults to the flat `default` namespace in test/legacy paths.
     pub tenant: crate::tenant::Tenant,
+    /// The launch custody of the job (docs/EXPORT_BOUNDARY.md, "Launch
+    /// custody"): what the export boundary judged the launch to read. A
+    /// stage that sends bytes off the box itself asks
+    /// [`may_leave_box`](Self::may_leave_box) first. Internal in test and
+    /// peer contexts.
+    pub custody: blut_types::trust::DataClass,
     /// Name of the recipe this plan was compiled from. Transitional cookbook
     /// compatibility code may use it to build a recipe-scoped calibration key;
     /// the generic engine admission path uses typed stage declarations instead.
@@ -230,6 +236,13 @@ impl StageContext {
         crate::jobs::slurm_job_name(&self.job_dir, self.node_idx)
     }
 
+    /// Whether this stage may send its job's bytes off the machine: the one
+    /// custody rule ([`blut_types::trust::custody_allows_off_box`]) over the
+    /// tenant and the launch custody, as the executor's dispatch asks it.
+    pub fn may_leave_box(&self) -> bool {
+        blut_types::trust::custody_allows_off_box(&self.tenant, self.custody)
+    }
+
     /// Test-friendly constructor. `node_idx` defaults to 0 since
     /// most unit tests run a single stage at a time.
     pub fn for_test(job_dir: PathBuf, stage_dir: PathBuf) -> Self {
@@ -241,6 +254,7 @@ impl StageContext {
             cancel: CancellationToken::new(),
             cache: Arc::new(CacheHandle::job_local(PathBuf::from("/tmp/_cache_test"))),
             tenant: crate::tenant::Tenant::default(),
+            custody: blut_types::trust::DataClass::Internal,
             recipe_name: String::new(),
             launch_target: crate::config::launcher::LaunchTarget::Local,
             device_index: None,
@@ -285,6 +299,7 @@ impl StageContext {
             cancel: CancellationToken::new(),
             cache,
             tenant: crate::tenant::Tenant::default(),
+            custody: blut_types::trust::DataClass::Internal,
             recipe_name: String::new(),
             launch_target: crate::config::launcher::LaunchTarget::Local,
             device_index: None,
