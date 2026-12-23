@@ -190,9 +190,10 @@ impl Exported for blut_types::experiment::view::VerdictHistory {
 
 /// Read a view over this host's stores on a blocking thread (the views read
 /// the ledger, the host queue, the lineage index and the registry), pass it
-/// through the export boundary ([`Exported`], then the boundary's redaction
-/// or scrub), and serve it in `format`. `None` from `read` is `absent`'s
-/// 404; a refusal is the one fixed refusal.
+/// through the export boundary ([`Exported`], whose redaction is the JSON
+/// form; the fragment drawn from it is scrubbed too), and serve it in
+/// `format`. `None` from `read` is `absent`'s 404; a refusal is the one
+/// fixed refusal.
 async fn serve<T, F>(
     format: Format,
     absent: &'static str,
@@ -202,7 +203,7 @@ async fn serve<T, F>(
 ) -> Response
 where
     F: FnOnce(&Sources) -> blut::error::Result<Option<T>> + Send + 'static,
-    T: Exported + Send + 'static,
+    T: Exported + serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
 {
     let done = tokio::task::spawn_blocking(move || -> blut::error::Result<Option<String>> {
         let src = Sources::from_env()?;
@@ -211,12 +212,15 @@ where
         };
         let stores = blut::export::Stores::from_env()?;
         crate::with_boundary(&stores, |b| {
+            // `export` redacted the value as its type: its JSON is what the
+            // export shows, its type's own words (a trial's role) kept, and
+            // the fragment is drawn from it, keeping them too.
             value.export(b)?;
             Ok(Some(match format {
-                Format::Json => b.redact_json_text(
-                    &json_of(&value).map_err(|e| blut::error::TrainError::other(e.to_string()))?,
-                )?,
-                Format::Html => b.scrub(&html_of(&value))?,
+                Format::Json => {
+                    json_of(&value).map_err(|e| blut::error::TrainError::other(e.to_string()))?
+                }
+                Format::Html => b.export_rendered(&value, html_of)?,
             }))
         })
     })

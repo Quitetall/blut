@@ -22,22 +22,75 @@ what is unknown and for what is withheld alike; an ambiguous prefix lists the
 withholds. `redact` (JSON) and `scrub` (text) replace any withheld identifier
 a view still carries: a backstop, not the defence. They scrub every string
 the same way, a JSON value, a key or running text: a string that is wholly a
-withheld identifier is replaced; inside a longer string a withheld absolute
-path (or one in a withheld job's directory), a withheld hash, job id or
-12-character hash prefix, a restricted tenant label and the name of a
-withheld registry record are replaced where they stand (`after:[withheld]`,
-`waits for job [withheld]`, `--data=[withheld]`); an object member whose key
-names something withheld is dropped; JSON keeps its key order. A path is
-withheld when it is a withheld record's path, lies inside a record whose
-bytes are restricted data whole (the path rule below) or inside a withheld
-record that covers what lies inside it, or lies in a withheld job's
+withheld identifier is replaced; inside a longer string these are replaced
+where they stand:
+
+- the path, name or id of a withheld registry record, spaces and delimiters
+  included (`--data=[withheld]`, `trained on [withheld]`);
+- a path inside a withheld record's directory that covers what lies inside
+  it, and any other absolute path an export withholds (below), to the end
+  of its argument: a file
+  name may hold spaces and brackets, so the path runs to a quote (`'` only
+  when one opened it), a line end, a markup bracket, a closing bracket it
+  did not open, or white space or a list separator before another argument
+  (a flag `-x` or `--x`, a path, a URL), less a sentence's end
+  (`--data=[withheld] --epochs 3` for `--data=<dir>/Jane Doe 1999.edf
+  --epochs 3`);
+- a withheld job id, also glued into a longer token (`after:[withheld]`,
+  `waits for job [withheld]`, a Slurm name `blut-<job>-0`, a lease
+  `l-<job>`);
+- a withheld hash, and its first 8 or more characters, wherever they stand
+  in a run of hex (`<hash>00`, `00<hash>`, `<prefix>00`), 12 or more (a
+  rendered prefix) after other hex (`00<prefix>`): the hashes judged are
+  those an authority knows whose first 8 characters occur in the run, one
+  index look-up per run whatever its length;
+- a restricted tenant label with its domain (`clinical/icu`), also after an
+  `@` (`alice@clinical/icu`).
+
+A path is matched however it is written: percent-encoded (`EEG%20Exports`),
+shell-escaped (`EEG\ Exports`), as a `file://` URL, with `//`, `/./` or
+`/x/..` in it, read as the registry's lexical form reads it; what is
+replaced is the text as written. An object member whose key names something
+withheld is dropped; JSON keeps its key order.
+
+A path is withheld when it is a withheld record's path, lies inside a record
+whose bytes are restricted data whole (the path rule below) or inside a
+withheld record that covers what lies inside it, or lies in a withheld job's
 directory. A directory withheld only for the restricted records it holds
 covers nothing else inside it, unless a binding of its bytes is restricted:
-an open file beside a clinical directory is shown whole, its holder's name
-included where it is that path's own component (the name standing anywhere
-else is replaced). Views whose HTML is drawn from a value (the experiment
-fragments) redact the value first (`redact_typed`) and render the redacted
-value.
+an open file beside a clinical directory is shown whole, its holder's path
+and name included where they are that path's own start or component (the
+name standing anywhere else is replaced).
+
+A record's name before `@` and the source ids it declares may be shared by
+other records: such a string is withheld only when no record an export may
+show shares it, so an open `tuh@v3` keeps `tuh` and its source beside a
+withheld `tuh@v1`. The bare words `clinical` and `restricted` are a tenant
+label where they stand whole as data, a value or a map's key (a cost
+rollup's `by_tenant`); inside text they are words (a licence named
+`Restricted ...`). A view with a type is redacted as its type serializes it
+(`redact_typed`, `export_json`; every `--json` export, every web JSON route,
+the experiment views), and its type's own words name nothing whatever a
+record is called, so they are kept: its field and variant names (a trial's
+role `train`, a catalog entry's `clinical` field), and the words serde
+writes through the calls data takes, a flattened struct's field names (a
+model card's fields, every key of a `--json` envelope) and an internally
+tagged enum's tag (a queue estimate's `kind`). serde writes those as a `str`
+literal, and derived data never reaches the serializer so; a `Serialize`
+impl a view uses must not write data as a borrowed `str` field value, map
+key or map value. An untyped value (a `serde_json::Value` or JSON text: run
+arguments, ledger lines, an object a route builds with `json!`) has no such
+words: every key is data. A typed view is refused (`export refused`) only
+when data the backstop replaced no longer reads as its field's type. Views
+drawn as text from a value (the experiment fragments, the queue page, the
+text of `lineage card` and `exp card`) render the value redacted and scrub
+the rendering, keeping the words the value's type spells
+(`export_rendered`): the redacted value holds no data that spells such a
+word and names something withheld. A model card is redacted before its
+hashes are taken, in the shape it is printed, so an exported card verifies
+and its hash depends on nothing withheld. A restricted record whose name is
+an ordinary word is withheld wherever that word stands alone as data: name
+restricted records distinctly.
 
 `Visibility::Export(&boundary)` is how a lineage view (`graph_upstream`,
 `model_card`, `trace`, `run_diff`, `catalog::build_index`) is put behind the
@@ -392,3 +445,9 @@ boundary withholds it or refuses to judge it; it does not fail.
   own folder), a relative path with spaces inside a longer argument,
   free-form trainer output in status lines, and timing side channels are
   not judged.
+- **The backstop's reading of free text** ends a withheld path at the end of
+  its argument as above: a file name that holds white space followed by a
+  flag, a path or a URL (`Jane -i.edf`, `a /b.edf`), or a `'` inside a path
+  a `'` opened, is cut there, and the rest of the name passes. A path
+  spelled with `+` for a space (form encoding) or with HTML entities is not
+  read as the path.

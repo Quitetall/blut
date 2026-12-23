@@ -1255,7 +1255,7 @@ mod cookbook;
 mod error_report;
 pub(crate) mod exit;
 mod exp;
-mod json_out;
+pub(crate) mod json_out;
 mod model;
 mod moved;
 mod shared;

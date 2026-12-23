@@ -893,7 +893,7 @@ impl ExportBoundary<'_> {
     /// holds at known places inside it (a record the path rule judges), whose
     /// other paths are judged on their own. Such a directory still covers
     /// its inside when a binding of its bytes is restricted.
-    fn covers_inside(&self, index: usize) -> Result<bool> {
+    pub(super) fn covers_inside(&self, index: usize) -> Result<bool> {
         if self.record_allowed(index)? {
             return Ok(false);
         }
