@@ -59,17 +59,28 @@ release has had.
   (`export::tenant_allowed`): a label must also be canonical, so `"   "`
   and `" lamquant"`, which were exportable, are not. A behaviour change no
   lint reports (noted in `scripts/semver_exemptions.tsv`).
-- **blut-web's answers changed with the export boundary.** `GET /api/cost`
-  drops `withheld_restricted_rows`. `POST /api/jobs/{id}/cancel` answers
-  `message` in place of the CLI's `stdout` and `stderr`, and `404 no such
-  job` for a job it does not know or the boundary withholds. `POST
-  /api/jobs` drops `log`, and answers 403 for a launch that reads
-  restricted data. The job routes answer `no such job` where they answered
-  `job is not exportable`, the lineage card `unknown artifact` where it
-  answered `no card for artifact`, and the run diff `unknown run` for every
-  refusal. The experiment views and the queue answer `503 export refused`
-  where they answered 500 with the engine's error, and a launch or cancel
-  that cannot be spawned answers a fixed 502 text without the CLI's path.
+- **blut-web's answers changed with the export boundary.** Every route that
+  reads through it (each route `export::surfaces::WEB_ROUTES` classifies as
+  an export: the job list, a job's status, events and cancel, a launch, the
+  lineage graph, card and run diff, the model pointer, cost, the queue and
+  the experiment views) answers `503 export refused` where the stores cannot
+  be read or judged. In 0.4.0-alpha.1 the job list, a job's status and
+  events, the lineage graph and card, the model pointer, the queue and the
+  experiment views answered 500 with the engine's error there, the run diff
+  404 with the engine's error, and cost, a launch and a cancel judged
+  nothing. `GET /api/cost` drops `withheld_restricted_rows`. `POST
+  /api/jobs/{id}/cancel` answers `message` in place of the CLI's `stdout`
+  and `stderr`, and `404 no such job` for a job it does not know or the
+  boundary withholds. `POST /api/jobs` drops `log`, and answers 403 for a
+  launch that reads restricted data. The job
+  routes answer `no such job` where they answered `job is not exportable`,
+  the lineage card `unknown artifact` where it answered `no card for
+  artifact`, and the run diff `404 unknown run` for a run it does not know
+  or the boundary withholds, where it answered the engine's error. A launch
+  or cancel whose CLI process fails to start answers 502 with a fixed text
+  where it answered `exec <cli> failed: <error>`; in the GUI (`blut-web
+  --workspace`, new in this cycle), a CLI that was not found when blut-web
+  started is still named in that answer.
 - **`p2p::cluster::status` takes a key check, and `StatusRow` gains
   `indirect`, `via` and `age_secs`** (gossip of adverts, see Added). The
   check is `&cluster::KeyChecker`, what this machine makes of a node identity

@@ -113,6 +113,21 @@ UNRELEASED_BEHAVIOUR_BREAKS = [
     ("blut-web", "drops `log`"),
     ("blut-web", "`job is not exportable`"),
     ("blut-web", "`no card for artifact`"),
+    # Every route the export boundary judges refuses alike; the export
+    # matrix holds each to a 503 where the stores refuse.
+    ("blut-web", "`export::surfaces::WEB_ROUTES` classifies as an export"),
+    ("blut-web", "answers `503 export refused` where the stores cannot be read or judged"),
+    ("blut-web", "the run diff 404 with the engine's error"),
+    ("blut-web", "`404 unknown run` for a run it does not know or the boundary withholds"),
+    ("blut-web", "a CLI that was not found when blut-web started is still named"),
+]
+
+# What a Breaking entry once claimed and the code does not do: the run diff
+# answers `503 export refused` where the boundary refuses, and a GUI
+# launcher names a CLI it could not find.
+UNRELEASED_BEHAVIOUR_MISSTATEMENTS = [
+    ("blut-web", "`unknown run` for every refusal"),
+    ("blut-web", "a fixed 502 text without the CLI's path"),
 ]
 
 
@@ -126,6 +141,17 @@ def unreleased_breaking() -> list[str]:
 
 
 class SemverExemptTest(unittest.TestCase):
+    def test_no_breaking_entry_claims_what_the_code_does_not_do(self) -> None:
+        entries = unreleased_breaking()
+        for item, claim in UNRELEASED_BEHAVIOUR_MISSTATEMENTS:
+            with self.subTest(item=item, claim=claim):
+                named = [e for e in entries if e.startswith("**") and item in e.split("**")[1]]
+                self.assertTrue(named, f"no Breaking entry names {item}")
+                self.assertFalse(
+                    any(claim in entry for entry in named),
+                    f"the Breaking entry for {item} still says {claim}",
+                )
+
     def test_the_behaviour_breaks_of_the_unreleased_cycle_are_recorded(self) -> None:
         entries = unreleased_breaking()
         for item, change in UNRELEASED_BEHAVIOUR_BREAKS:
