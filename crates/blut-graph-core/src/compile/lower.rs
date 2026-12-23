@@ -305,7 +305,10 @@ fn lower_semantic_regions(
     let mut nodes = Vec::new();
     let mut semantic_steps = alloc::vec![StepId(0); semantic_regions.len()];
     let mut conversion_steps: BTreeMap<(usize, usize), Vec<StepId>> = BTreeMap::new();
-    for (region_index, routes) in routes_into.iter().enumerate() {
+    // Each region moves into the plan; nothing it holds is copied.
+    for ((region_index, routes), mut semantic) in
+        routes_into.iter().enumerate().zip(semantic_regions)
+    {
         for &(group_index, route_index) in routes {
             spend(work, 1);
             let group = &groups[group_index];
@@ -365,7 +368,6 @@ fn lower_semantic_regions(
             }
             conversion_steps.insert((group_index, route_index), steps);
         }
-        let mut semantic = semantic_regions[region_index].clone();
         semantic.id = StepId(nodes.len() as u32);
         semantic_steps[region_index] = semantic.id;
         nodes.push(semantic);
@@ -376,7 +378,7 @@ fn lower_semantic_regions(
     invocation_ports.dedup();
     for (invocation_index, invocation) in invocation_ports.iter().enumerate() {
         let region = owner[&invocation.node];
-        let semantic = &semantic_regions[region];
+        let semantic = &nodes[semantic_steps[region].0 as usize];
         if semantic.semantic_nodes.first() != Some(&invocation.node) {
             return Err(CompileError::DuplicateInput(
                 invocation.node,

@@ -45,8 +45,11 @@ pub struct CompileLimits {
     /// candidate takes time linear in the graph, up to a logarithmic factor:
     /// in its nodes, and in its edges and feedback edges, each of which binds
     /// a distinct input port. A region stands for at most as many nodes as the
-    /// longest registered fused kernel implements, so this bounds the search's
-    /// work by graph size as well as by candidate count.
+    /// longest registered fused kernel implements, and copies only what the
+    /// registry declares for its kernel and node types (names, port contracts,
+    /// the lowering), never an instance's configuration, which only the
+    /// selected plan receives. So this bounds the search's work by the size of
+    /// the graph and of the registry, as well as by candidate count.
     pub max_region_states: usize,
     pub max_semantic_nodes: usize,
     /// Labels in the graph's own contract: its `required_proofs` and `policy`
@@ -274,6 +277,16 @@ impl<'a> Compiler<'a> {
             target,
             spent,
         )?;
+        // The search builds its candidates without configuration, which is
+        // as large as each schema allows; the selected plan's steps get their
+        // nodes' configurations here, once.
+        for step in &mut compiled_nodes {
+            step.semantic_configs = step
+                .semantic_nodes
+                .iter()
+                .map(|id| nodes[id].config.clone())
+                .collect();
+        }
         let (feedback, feedback_bytes) = lower_feedback(
             &normalized_graph,
             &mut compiled_nodes,

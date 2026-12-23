@@ -270,7 +270,10 @@ fn semantic_region(
                 version: instances[id].descriptor_version,
             })
             .collect(),
-        semantic_configs: ids.iter().map(|id| instances[id].config.clone()).collect(),
+        // Filled in for the selected plan only (`Compiler::compile`): an
+        // instance's configuration is as large as its schema allows, and the
+        // search builds many candidate regions per node.
+        semantic_configs: Vec::new(),
         kernel: kernel.id,
         implementation_id: kernel.implementation_id,
         resources: kernel.resources.clone(),

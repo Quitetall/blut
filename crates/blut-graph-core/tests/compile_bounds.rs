@@ -8,11 +8,11 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use blut_graph_core::{
-    Capability, Compiler, ConfigField, ConfigSchema, ConfigType, Determinism, Edge, Effect,
-    ExecutionRealm, FailureContract, FidelityContract, Graph, ImplementationId, KernelDescriptor,
-    KernelId, KernelRegistry, Layout, NodeDescriptor, NodeId, NodeInstance, NodeTypeRef,
-    Partiality, PolicyContract, PortDescriptor, PortRef, ProofContract, ResourceEnvelope,
-    StateContract, Target,
+    Capability, Compiler, ConfigField, ConfigSchema, ConfigType, ConfigValue, Determinism, Edge,
+    Effect, ExecutionRealm, FailureContract, FidelityContract, Graph, ImplementationId,
+    KernelDescriptor, KernelId, KernelRegistry, Layout, NodeDescriptor, NodeId, NodeInstance,
+    NodeTypeRef, Partiality, PolicyContract, PortDescriptor, PortRef, ProofContract,
+    ResourceEnvelope, StateContract, Target,
 };
 
 thread_local! {
@@ -240,5 +240,62 @@ fn the_graph_contract_is_held_once_not_at_every_node() {
     assert!(
         growth <= 8 * label_bytes,
         "a {label_bytes}-byte policy label grew the compile's peak heap by {growth} bytes"
+    );
+}
+
+/// `count` independent `source -> process` pairs, every node configured with
+/// a `blob` of `blob_bytes` bytes (none when zero). Each pair is fused or
+/// not, so the search lowers `2^count` partitions.
+fn configured_pairs(count: u32, blob_bytes: usize) -> Graph {
+    let configured = |id, descriptor| {
+        let mut node = node(id, descriptor);
+        if blob_bytes > 0 {
+            node.config
+                .insert("blob".into(), ConfigValue::Bytes(vec![7; blob_bytes]));
+        }
+        node
+    };
+    let nodes = (0..count)
+        .flat_map(|pair| {
+            [
+                configured(2 * pair, "source"),
+                configured(2 * pair + 1, "process"),
+            ]
+        })
+        .collect();
+    graph(
+        nodes,
+        (0..count).map(|pair| (2 * pair, 2 * pair + 1)).collect(),
+    )
+}
+
+/// Every candidate region copied its nodes' configurations, twice, and a
+/// configuration is as large as its schema allows, so `max_region_states`
+/// bounded the regions built but not the bytes they copied. Candidates now
+/// carry no configuration, and the selected plan's steps get it once.
+#[test]
+fn candidate_regions_do_not_copy_instance_configuration() {
+    let registry = registry();
+    let allocated = |blob_bytes: usize| {
+        let graph = configured_pairs(8, blob_bytes);
+        let (plan, _, allocated) =
+            measure(|| Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph));
+        let plan = plan.unwrap();
+        for step in &plan.nodes {
+            assert_eq!(step.semantic_configs.len(), step.semantic_nodes.len());
+            for config in &step.semantic_configs {
+                assert_eq!(config.contains_key("blob"), blob_bytes > 0);
+            }
+        }
+        allocated
+    };
+    let blob_bytes = 4 * 1024;
+    let configured_bytes = 16 * blob_bytes;
+    let growth = allocated(blob_bytes).saturating_sub(allocated(0));
+    // The search lowers 256 partitions of 8 to 16 regions each; the compile
+    // copies the configuration a few times, not once per region.
+    assert!(
+        growth <= 16 * configured_bytes,
+        "{configured_bytes} bytes of configuration made the compile allocate {growth} more bytes"
     );
 }

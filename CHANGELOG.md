@@ -456,6 +456,16 @@ depend on this crate.
   one bit per label, and the new `CompileLimits::max_contract_labels` (1,024)
   and `max_contract_bytes` (64 KiB) refuse a larger contract with
   `CompileLimitExceeded` before any other pass.
+- **`blut-graph-core` 0.4.0 no longer copies node configuration into every
+  candidate.** `max_region_states` charges one per semantic region the search
+  builds, but each region copied its nodes' configurations twice, and a
+  configuration may be as large as its schema allows (a `Bytes` or `Text`
+  field up to 4 GiB), so the budget bounded regions, not the bytes copied: 8
+  fusible pairs with 4 KiB configurations made a compile allocate 39 MB more
+  than with none (`tests/compile_bounds.rs` against the old code).
+  Candidates now carry no configuration, regions are moved into the plan
+  rather than cloned, and the selected plan's steps receive their nodes'
+  configurations once. Plans and `PlanId`s are unchanged.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 

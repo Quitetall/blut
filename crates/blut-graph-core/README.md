@@ -207,7 +207,9 @@ whose 0.3.0 compile stayed inside the search limits, keeps its `PlanId`.
   literal must name the new field or use `..CompileLimits::default()`.
   Lowering a candidate takes time linear in the graph (placing conversion
   steps, aliasing buffers, judging fusion windows and finding feedback ports
-  were quadratic), so the region budget bounds the work it stands for.
+  were quadratic), and a candidate's regions carry no instance
+  configuration, which only the selected plan's steps receive, so the region
+  budget bounds the work it stands for.
   `max_subgraph_entries` is spent across the whole compile too, where 0.3.0
   reset it for every node instance, and a lowering used by many instances is
   validated once; `decode_authorized_plan` does the same with
