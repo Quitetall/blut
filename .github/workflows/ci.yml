@@ -163,7 +163,12 @@ jobs:
       - name: Staged public package surface and tarballs
         run: |
           cargo package --locked --list > /tmp/blut-package.txt
-          ! grep -E '^(\.claude/|docker/|docs/|scripts/(k8s_kind|minio)_smoke\.sh)' /tmp/blut-package.txt
+          # Not `! grep ...`: bash -e does not stop on a negated command, so
+          # that line passed whatever the package listed.
+          if grep -E '^(\.claude/|docker/|docs/|scripts/(k8s_kind|minio)_smoke\.sh)' /tmp/blut-package.txt; then
+            echo "::error::the blut package ships files it must not (listed above)"
+            exit 1
+          fi
           cargo publish --dry-run --locked --manifest-path crates/blut-types/Cargo.toml
           cargo package --locked --list --manifest-path crates/blut-dsl/Cargo.toml > /tmp/blut-dsl-package.txt
           # The engine chain, packaged and verified together in publish order:

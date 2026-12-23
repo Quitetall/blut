@@ -210,7 +210,9 @@ depend on this crate.
   `blut-types` (`history::UNKNOWN_PROFILE`) failed the step. It now runs
   `cargo package -p blut-types -p blut-stats -p blut-notify -p blut`, which
   builds each tarball against the others; blut-dsl's still waits for `blut`
-  to be indexed.
+  to be indexed. The same step's check that the package ships no `docs/`,
+  `docker/` or `.claude/` file was `! grep ...`, which `bash -e` never stops
+  on, so it passed whatever was listed; it now fails the step.
 - **The secret scan accepts the blut-web tests' fake launch token.**
   `gitleaks` flagged the counting sequence `0011…eeff` cut to 63 characters
   in `crates/blut-web/src/pages.rs` (commit 4e49fe6f) as a
