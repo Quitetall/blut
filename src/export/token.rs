@@ -546,8 +546,15 @@ mod tests {
             ("impl Classified", &[CLASSES, TOKEN]),
             // What an export line names its job by.
             ("impl AdmittedJob", &[CLASSES, TOKEN]),
-            // A label's vocabulary: none ships yet.
-            ("impl Vocabulary", &[]),
+            // A label's vocabulary: the queue's configured pools and
+            // resources, and the web's providers.
+            (
+                "impl Vocabulary",
+                &[
+                    "crates/blut-types/src/cloud/queue.rs",
+                    "crates/blut-web/src/lib.rs",
+                ],
+            ),
         ];
         let watch = source_guard::Watch {
             idents: &["admitted_by_the_boundary", "serialize_class", "ClassTag"],
