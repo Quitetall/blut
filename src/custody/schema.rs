@@ -5,7 +5,7 @@
 //! still opens what this wrote, and this opens what an older binary wrote.
 //!
 //! - [`LINEAGE`]: the lineage index's custody tables, created by
-//!   `LineageDb::open_at`.
+//!   `LineageDb::open_at`, and [`mirror`], the one writer of their rows.
 //! - [`install`]: the dataset registry's and the model registry's tables,
 //!   and the triggers that bump a store's restriction epoch and write a
 //!   change row on every insert, update and delete of a table the
@@ -14,10 +14,19 @@
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 
+use super::{CustodyRecordV2, Grant, Read, VerdictWord};
 use crate::error::{Result, TrainError};
 
 /// The lineage index's custody tables (§5.6): `custody_records`, and the
-/// reads and grants of each record, indexed for prefix queries.
+/// reads and grants of each record, indexed for prefix queries. [`mirror`]
+/// writes a record's rows:
+///
+/// - `custody_reads.kind` is the read's kind (`path`, `write`, `record`,
+///   `run`, `hash`, `model`, `url`); a write target's value is its ancestor
+///   joined with the rest, so a prefix query finds it as a path.
+/// - `custody_grants.kind` is `record` (the id) and `sha256` (its bytes)
+///   for a record grant, `root`, `url`, `job`, `hash` and `job` (its
+///   `via_job`) for a hash grant, and `self`.
 pub const LINEAGE: &str = "
 CREATE TABLE IF NOT EXISTS custody_records (
     job_id        TEXT PRIMARY KEY,
@@ -45,6 +54,109 @@ CREATE TABLE IF NOT EXISTS custody_grants (
 );
 CREATE INDEX IF NOT EXISTS idx_custody_grants_value ON custody_grants(kind, value);
 ";
+
+/// Mirror a job's custody record into the lineage index (§5.6): its row in
+/// `custody_records`, with `record_digest` (the SHA-256 of its bytes) and
+/// its `effective` custody, and its reads and grants. One transaction.
+/// [`super::record::record_launch`] calls it before the run starts, so the
+/// sweep's prefix queries see a running job (§9); ingest and reindex call
+/// it again from the job directory. The index keeps one record per job: a
+/// row with another record digest is refused.
+pub fn mirror(
+    conn: &Connection,
+    record: &CustodyRecordV2,
+    record_digest: &str,
+    effective: VerdictWord,
+) -> Result<()> {
+    let fail = |e: rusqlite::Error| TrainError::other(format!("mirror custody record: {e}"));
+    let word = |verdict: VerdictWord| match verdict {
+        VerdictWord::Open => "open",
+        VerdictWord::Restricted => "restricted",
+    };
+    let text = |path: &std::path::Path| {
+        path.to_str().map(str::to_string).ok_or_else(|| {
+            TrainError::other(format!(
+                "mirror custody record: {} is not UTF-8",
+                path.display()
+            ))
+        })
+    };
+    let tx = conn.unchecked_transaction().map_err(fail)?;
+    let held: Option<String> = tx
+        .query_row(
+            "SELECT record_digest FROM custody_records WHERE job_id = ?1",
+            params![record.job_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(fail)?;
+    if held.as_deref().is_some_and(|held| held != record_digest) {
+        return Err(TrainError::other(format!(
+            "mirror custody record: the index holds another record for job {}",
+            record.job_id
+        )));
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO custody_records (job_id, schema, judge, verdict, effective, \
+         tenant, record_digest, inputs_digest, epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            record.job_id,
+            record.schema,
+            record.judge,
+            word(record.verdict),
+            word(effective),
+            record.tenant,
+            record_digest,
+            record.inputs_digest,
+            i64::try_from(record.restriction_epoch)
+                .map_err(|_| TrainError::other("mirror custody record: epoch out of range"))?,
+        ],
+    )
+    .map_err(fail)?;
+    for table in ["custody_reads", "custody_grants"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE job_id = ?1"),
+            params![record.job_id],
+        )
+        .map_err(fail)?;
+    }
+    for read in &record.reads {
+        let (kind, value) = match read {
+            Read::Path { value, .. } => ("path", text(value)?),
+            Read::Write { value, rest } => ("write", text(&value.join(rest))?),
+            Read::Record { value } => ("record", value.clone()),
+            Read::Run { value } => ("run", value.clone()),
+            Read::Hash { value } => ("hash", value.clone()),
+            Read::Model { value } => ("model", value.clone()),
+            Read::Url { value } => ("url", value.clone()),
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO custody_reads (job_id, kind, value) VALUES (?1, ?2, ?3)",
+            params![record.job_id, kind, value],
+        )
+        .map_err(fail)?;
+    }
+    for grant in &record.grants {
+        let rows = match grant {
+            Grant::Record { id, sha256 } => {
+                vec![("record", id.clone()), ("sha256", sha256.clone())]
+            }
+            Grant::Root(root) => vec![("root", text(root)?)],
+            Grant::Url(prefix) => vec![("url", prefix.clone())],
+            Grant::Job(job) => vec![("job", job.clone())],
+            Grant::Hash { h, via_job } => vec![("hash", h.clone()), ("job", via_job.clone())],
+            Grant::OwnJob => vec![("self", String::new())],
+        };
+        for (kind, value) in rows {
+            tx.execute(
+                "INSERT OR IGNORE INTO custody_grants (job_id, kind, value) VALUES (?1, ?2, ?3)",
+                params![record.job_id, kind, value],
+            )
+            .map_err(fail)?;
+        }
+    }
+    tx.commit().map_err(fail)
+}
 
 /// The epoch and change tables every registry store carries.
 const EPOCH: &str = "
@@ -389,15 +501,31 @@ mod tests {
         );
         assert_eq!(changes[0].path.as_deref(), Some("/srv/m.gguf"));
 
-        // The dataset registry: as `datasets_db::open_at` makes it, with
-        // `dataset_refs` created by the install when no pin made it yet.
+        // The dataset registry the previous release wrote, as a box that
+        // never pinned has it (no `dataset_refs`): it keeps every row and
+        // object, the install creates `dataset_refs`, and the current
+        // binary opens it.
         let registry = dir.path().join("datasets.db");
-        let conn = crate::datasets_db::open_at(&registry).unwrap();
+        load(
+            &registry,
+            include_str!("../../tests/fixtures/stores/datasets_v04.sql"),
+        );
+        let conn = Connection::open(&registry).unwrap();
+        let before = tables(&conn);
+        assert!(!before.iter().any(|(name, _)| name == "dataset_refs"));
+        let rows = count(&conn, "SELECT COUNT(*) FROM datasets");
+        assert_eq!(rows, 2);
         assert_eq!(restriction_epoch(&conn, Store::Registry).unwrap(), None);
         install(&conn, Store::Registry).unwrap();
         let installed = tables(&conn);
+        for table in &before {
+            assert!(installed.contains(table), "{} changed", table.0);
+        }
+        assert!(installed.iter().any(|(name, _)| name == "dataset_refs"));
         install(&conn, Store::Registry).unwrap();
         assert_eq!(tables(&conn), installed);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM datasets"), rows);
+        crate::datasets_db::open_at(&registry).unwrap();
         assert_eq!(restriction_epoch(&conn, Store::Registry).unwrap(), Some(0));
         // Raw SQL, as another writer of the database would.
         let writes = [
@@ -413,7 +541,7 @@ mod tests {
             "INSERT INTO judged_env VALUES ('DATA_DIR')",
             "UPDATE judged_env SET name = 'DATA_ROOT'",
             "DELETE FROM judged_env",
-            "DELETE FROM datasets",
+            "DELETE FROM datasets WHERE id = 'd1'",
         ];
         for (i, sql) in writes.iter().enumerate() {
             conn.execute(sql, []).unwrap();
