@@ -38,6 +38,11 @@ toml = "0.8"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 dirs = "5"
+# Checks a job's custody inputs against its record's digest before their
+# recorded tokens may leave (docs/EXPORT_BOUNDARY.md §5.2). The versions
+# blut-types already locks.
+sha2 = "0.10"
+faster-hex = "0.10.1"
 # The same client blut-notify uses: blocking, rustls, no OpenSSL.
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 

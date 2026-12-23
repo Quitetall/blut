@@ -4,7 +4,10 @@
 // (PHI-free) notification through a local sink — and that same restricted
 // breach is REFUSED at an off-box sink (clinical content never leaves the box).
 
-use blut_notify::{NotificationEnvelope, NotifySink, SinkBoundary, notify_breaches, read_breaches};
+use blut_notify::custody::Custodian;
+use blut_notify::{
+    NotificationEnvelope, NotifySink, Payload, SinkBoundary, notify_breaches, read_breaches,
+};
 use blut_types::sla::{SlaBreach, SlaKind};
 use blut_types::trust::DataClass;
 
@@ -18,8 +21,11 @@ impl NotifySink for CapturingSink {
     fn boundary(&self) -> SinkBoundary {
         self.boundary
     }
-    fn send(&mut self, envelope: &NotificationEnvelope) -> Result<(), String> {
-        self.seen.push(envelope.clone());
+    fn send(&mut self, payload: Payload<'_>) -> Result<(), String> {
+        match payload {
+            Payload::Local(envelope) => self.seen.push(envelope.clone()),
+            Payload::OffBox(_) => panic!("a restricted breach reached an off-box sink"),
+        }
         Ok(())
     }
 }
@@ -41,6 +47,7 @@ fn sla_breach_writes_a_row_and_notifies_once_redacted() {
         limit_secs: 3600,
         summary: "max_runtime breach on job job-eeg-77: 4200s vs limit 3600s".into(),
         detected_unix: 1_700_000_000,
+        admitted: false,
     };
     // Write the sla.jsonl row (proving the shared keystone format round-trips
     // from producer to consumer).
@@ -60,7 +67,9 @@ fn sla_breach_writes_a_row_and_notifies_once_redacted() {
         boundary: SinkBoundary::Local,
         seen: Vec::new(),
     };
-    let delivered = notify_breaches(&mut local, &breaches).unwrap();
+    let jobs = td.path().join("jobs");
+    let mut custodian = Custodian::new(Some(td.path().to_path_buf()));
+    let delivered = notify_breaches(&mut local, &breaches, &jobs, &mut custodian).unwrap();
     assert_eq!(
         delivered, 1,
         "exactly one redacted notification for the breach"
@@ -80,7 +89,7 @@ fn sla_breach_writes_a_row_and_notifies_once_redacted() {
         boundary: SinkBoundary::OffBox,
         seen: Vec::new(),
     };
-    let delivered_off = notify_breaches(&mut offbox, &breaches).unwrap();
+    let delivered_off = notify_breaches(&mut offbox, &breaches, &jobs, &mut custodian).unwrap();
     assert_eq!(delivered_off, 0, "a restricted breach never leaves the box");
     assert!(offbox.seen.is_empty(), "off-box sink saw no payload");
 }
@@ -100,6 +109,7 @@ fn notifier_daemon_tails_sla_rule_once_into_exec_sink() {
         limit_secs: 10,
         summary: "max_runtime breach on job job-1: 20s vs limit 10s".into(),
         detected_unix: 100,
+        admitted: false,
     };
     std::fs::write(&sla_path, format!("{}\n", breach.to_line())).unwrap();
     // The sink appends its stdin to `output`. The path is its own argument in
@@ -122,6 +132,7 @@ name = "local"
 kind = "exec"
 program = "{program}"
 args = [{program_args}, '{}']
+boundary = "local"
 
 [[rule]]
 name = "sla-cap"

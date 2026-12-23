@@ -38,20 +38,24 @@ fn restricted_cli_refuses_before_payload_reaches_output() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(visible.contains("node-local"));
+    assert!(visible.contains("held on this machine"));
     assert!(!visible.contains(secret));
 }
 
+/// An envelope's summary is free text: an off-box declaration refuses it
+/// whatever its tenant and class, and a local one delivers it.
 #[test]
-fn nonrestricted_cli_delivers_serialized_envelope() {
-    let output = run(
-        serde_json::json!({
-            "tenant": "research/dev",
-            "data_class": "Internal",
-            "summary": "training-complete",
-        }),
-        "off-box",
-    );
+fn an_envelope_reaches_a_local_boundary_only() {
+    let envelope = serde_json::json!({
+        "tenant": "research/dev",
+        "data_class": "Internal",
+        "summary": "training-complete",
+    });
+    let output = run(envelope.clone(), "off-box");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("training-complete"));
+    let output = run(envelope, "local");
     assert!(output.status.success());
     let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(body["tenant"], "research/dev");

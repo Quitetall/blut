@@ -120,9 +120,11 @@ dependencies = [
  "blut-types",
  "clap",
  "dirs",
+ "faster-hex",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml",
 ]

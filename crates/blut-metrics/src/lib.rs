@@ -9,9 +9,13 @@
 //! listener and the collector connection, which is the whole reason this code
 //! lives outside the engine (ADR 0034/0083).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
+use blut_types::cloud::{Ident, Name, Vocabulary};
 use blut_types::telemetry::{Label, SpanContext, SpanStatus, TelemetryRecord};
+use blut_types::trust::SidecarJob;
 
 /// Histogram bucket upper bounds in seconds. Fixed rather than configurable:
 /// a scrape endpoint whose buckets change between restarts produces
@@ -156,6 +160,22 @@ impl MetricStore {
         }
     }
 
+    /// Ingest one status line of the admitted `job` (docs/EXPORT_BOUNDARY.md
+    /// §8): a series keeps only the `job` label and, when its value is one of
+    /// `stages`, the `stage` label, and is skipped when its name is not a
+    /// `Name`; a span is skipped unless its name is one of `stages`; a
+    /// restricted line is skipped.
+    fn ingest_admitted(&mut self, job: &SidecarJob, stages: &Stages, line: &str) {
+        let admitted = line_exportable(line)
+            .then(|| TelemetryRecord::from_line(line))
+            .flatten()
+            .and_then(|record| admit(record, job, stages));
+        match admitted {
+            Some(record) => self.ingest(record),
+            None => self.skipped += 1,
+        }
+    }
+
     pub fn spans(&self) -> &[Span] {
         &self.spans
     }
@@ -233,6 +253,67 @@ impl MetricStore {
     }
 }
 
+/// `record` as the scrape may show it of the admitted `job`, or `None`.
+fn admit(record: TelemetryRecord, job: &SidecarJob, stages: &Stages) -> Option<TelemetryRecord> {
+    use blut_types::cloud::Label as Word;
+    let named =
+        |name: &blut_types::telemetry::MetricName| Name::<Ident>::parse(name.as_str()).is_some();
+    let labels = |labels: Vec<Label>| -> Option<Vec<Label>> {
+        let stage = labels
+            .iter()
+            .filter(|label| label.name == "stage")
+            .find_map(|label| Word::lookup(stages, &label.value));
+        let mut out = vec![Label::new("job", job.id())?];
+        if let Some(stage) = stage {
+            out.push(Label::new("stage", stage.as_str())?);
+        }
+        Some(out)
+    };
+    match record {
+        TelemetryRecord::Counter {
+            name,
+            value,
+            labels: l,
+        } if named(&name) => Some(TelemetryRecord::Counter {
+            name,
+            value,
+            labels: labels(l)?,
+        }),
+        TelemetryRecord::Gauge {
+            name,
+            value,
+            labels: l,
+        } if named(&name) => Some(TelemetryRecord::Gauge {
+            name,
+            value,
+            labels: labels(l)?,
+        }),
+        TelemetryRecord::Duration {
+            name,
+            seconds,
+            labels: l,
+        } if named(&name) => Some(TelemetryRecord::Duration {
+            name,
+            seconds,
+            labels: labels(l)?,
+        }),
+        TelemetryRecord::SpanEnd {
+            ctx,
+            name,
+            end_unix_nanos,
+            duration_nanos,
+            status,
+        } if Word::lookup(stages, &name).is_some() => Some(TelemetryRecord::SpanEnd {
+            ctx,
+            name,
+            end_unix_nanos,
+            duration_nanos,
+            status,
+        }),
+        _ => None,
+    }
+}
+
 fn render_labels(labels: &[(String, String)]) -> String {
     render_labels_with(labels, None)
 }
@@ -283,28 +364,258 @@ fn render_float(value: f64) -> String {
     }
 }
 
-/// Whether the job whose `status.jsonl` is at `status` may be scraped off
-/// the box: its job directory's tenant and custody markers, read by the one
-/// rule every sidecar follows ([`blut_types::trust::JobCustody::of_markers`]).
-/// The tenant parses, is canonical and is not restricted; the custody (what
-/// the engine's export boundary judged the launch to read) is not
-/// Restricted. A marker that cannot be read fails closed, and so does a
-/// missing one, except a missing tenant marker of a job minted before
-/// [`blut_types::trust::MARKER_CUTOVER`] (`default`, ADR 0096). Such a job
-/// has no custody marker until the engine judges it.
-pub fn status_exportable(status: &std::path::Path) -> bool {
-    use blut_types::trust::{CUSTODY_MARKER, JobCustody, MarkerRead, TENANT_MARKER};
-    let Some(job_dir) = status.parent() else {
-        return false;
+/// The stages the operator names (`--stage`): the vocabulary of the `stage`
+/// label.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stages(BTreeSet<String>);
+
+impl Stages {
+    /// The vocabulary of `stages`.
+    pub fn new<I: IntoIterator<Item = String>>(stages: I) -> Self {
+        Self(stages.into_iter().collect())
+    }
+}
+
+impl Vocabulary for Stages {
+    fn contains(&self, word: &str) -> bool {
+        self.0.contains(word)
+    }
+}
+
+/// The engine's data directory, which holds the sweep's
+/// `custody-validated.json`, by the engine's `blut::paths::data_dir` rule
+/// (as blut-notify and blut-track read it): `$BLUT_TRAIN_DATA_DIR` (or
+/// `$LAMU_TRAIN_DATA_DIR`) when it is set, else
+/// `<data_local>/blut/train-data`, or the pre-0.4
+/// `<data_local>/lamu/train-data` while only that exists. `None` when there
+/// is neither a variable nor a `data_local`.
+pub fn data_dir_from(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    data_local: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let own = env("BLUT_TRAIN_DATA_DIR");
+    if own.as_ref().is_some_and(|v| !v.is_empty()) {
+        return own.map(PathBuf::from);
+    }
+    if let Some(dir) = env("LAMU_TRAIN_DATA_DIR").or(own) {
+        return Some(PathBuf::from(dir));
+    }
+    let base = data_local?;
+    let (new, legacy) = (base.join("blut/train-data"), base.join("lamu/train-data"));
+    let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    Some(if !exists(&new) && exists(&legacy) {
+        legacy
+    } else {
+        new
+    })
+}
+
+/// The job whose `status.jsonl` is at `status`, when
+/// [`JobCustody::of_record`](blut_types::trust::JobCustody::of_record)
+/// admits it (docs/EXPORT_BOUNDARY.md §9), with the sweep's validation in
+/// `data_dir`.
+pub fn status_job(status: &Path, data_dir: &Path) -> Option<SidecarJob> {
+    custody::of_job(status.parent()?, data_dir).job().cloned()
+}
+
+/// One scrape pass: a fresh store of the telemetry of each status file whose
+/// job is admitted (docs/EXPORT_BOUNDARY.md §8). The job is judged after its
+/// status file is read, so a job revoked while the pass reads it is not
+/// scraped. A series is labelled with the job, and with its stage when the
+/// stage is one of `stages`; every other label is dropped, and so is a
+/// series whose name is not a `Name`, a span whose name is not a stage, and
+/// a restricted line. A job held while the validation is stale runs
+/// `sweeper`, when it is due, and is judged again after it.
+pub fn scrape_pass(
+    statuses: &[PathBuf],
+    data_dir: &Path,
+    stages: &Stages,
+    sweeper: Option<&mut custody::Sweeper>,
+) -> MetricStore {
+    scrape_with(statuses, data_dir, stages, sweeper, &mut |status| {
+        std::fs::read_to_string(status).ok()
+    })
+}
+
+/// [`scrape_pass`], reading each status file with `read`.
+fn scrape_with(
+    statuses: &[PathBuf],
+    data_dir: &Path,
+    stages: &Stages,
+    mut sweeper: Option<&mut custody::Sweeper>,
+    read: &mut dyn FnMut(&Path) -> Option<String>,
+) -> MetricStore {
+    let mut store = MetricStore::new();
+    for status in statuses {
+        let Some(text) = read(status) else {
+            continue;
+        };
+        let mut job = status_job(status, data_dir);
+        if job.is_none()
+            && !custody::validation_fresh(data_dir)
+            && sweeper
+                .as_deref_mut()
+                .is_some_and(|sweeper| sweeper.run(Instant::now()))
+        {
+            job = status_job(status, data_dir);
+        }
+        let Some(job) = job else {
+            continue;
+        };
+        for line in text.lines() {
+            store.ingest_admitted(&job, stages, line);
+        }
+    }
+    store
+}
+
+/// How the sidecar reads a job's custody: by
+/// [`JobCustody::of_record`](blut_types::trust::JobCustody::of_record) over
+/// its v2 record, its log, its tenant marker and the sweep's
+/// `custody-validated.json`; and from a held job, `blut export sweep
+/// --quick` at most once per interval (O14).
+pub mod custody {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use blut_types::trust::{
+        CUSTODY_VALIDATED, CUSTODY_VALIDATED_SCHEMA, CustodyFile, CustodyValidated, FileRead,
+        JobCustody, RecordCustody, StatIdentity, StatRead,
     };
-    let job_id = job_dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    let read = |name: &str| std::fs::read_to_string(job_dir.join(name));
-    let (tenant, custody) = (read(TENANT_MARKER), read(CUSTODY_MARKER));
-    JobCustody::of_markers(job_id, MarkerRead::of(&tenant), MarkerRead::of(&custody))
-        .allows_off_box()
+
+    /// How long one `blut export sweep --quick` may run.
+    pub const SWEEP_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// The stat identity of `path` (following a link), as the sweep records
+    /// it: device, inode, size and mtime in nanoseconds.
+    pub fn stat(path: &Path) -> StatRead {
+        match std::fs::metadata(path) {
+            Ok(metadata) => identity(&metadata).map_or(StatRead::Unreadable, StatRead::Found),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => StatRead::Missing,
+            Err(_) => StatRead::Unreadable,
+        }
+    }
+
+    #[cfg(unix)]
+    fn identity(metadata: &std::fs::Metadata) -> Option<StatIdentity> {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(StatIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.len(),
+            mtime_ns: metadata
+                .mtime()
+                .checked_mul(1_000_000_000)?
+                .checked_add(metadata.mtime_nsec())?,
+        })
+    }
+
+    /// No stat identity off unix: every validation is stale, so every job
+    /// is held.
+    #[cfg(not(unix))]
+    fn identity(_: &std::fs::Metadata) -> Option<StatIdentity> {
+        None
+    }
+
+    /// The custody of the job whose directory is `job_dir` (its name is the
+    /// job id), with the validation in `data_dir`.
+    pub fn of_job(job_dir: &Path, data_dir: &Path) -> RecordCustody {
+        let job_id = job_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let mut read =
+            |file: CustodyFile| FileRead::of(std::fs::read_to_string(file.path(job_dir, data_dir)));
+        JobCustody::of_record(job_id, &mut read, &stat)
+    }
+
+    /// Whether `<data_dir>/custody-validated.json` reads, names a store file
+    /// and still matches every file it names.
+    pub fn validation_fresh(data_dir: &Path) -> bool {
+        let Ok(text) = std::fs::read_to_string(data_dir.join(CUSTODY_VALIDATED)) else {
+            return false;
+        };
+        let Ok(validated) = serde_json::from_str::<CustodyValidated>(&text) else {
+            return false;
+        };
+        validated.schema == CUSTODY_VALIDATED_SCHEMA
+            && !validated.files.is_empty()
+            && validated
+                .files
+                .iter()
+                .all(|file| match (stat(&file.path), file.stat) {
+                    (StatRead::Found(now), Some(then)) => now == then,
+                    (StatRead::Missing, None) => true,
+                    _ => false,
+                })
+    }
+
+    /// `<cli> export sweep --quick`, at most once per `interval` (O14).
+    #[derive(Clone, Debug)]
+    pub struct Sweeper {
+        cli: PathBuf,
+        interval: Duration,
+        last: Option<Instant>,
+    }
+
+    impl Sweeper {
+        /// A sweeper that runs `cli` at most once per `interval`.
+        pub fn new(cli: impl Into<PathBuf>, interval: Duration) -> Self {
+            Self {
+                cli: cli.into(),
+                interval,
+                last: None,
+            }
+        }
+
+        /// Whether a sweep may run at `now`.
+        pub fn due(&self, now: Instant) -> bool {
+            self.last
+                .is_none_or(|last| now.saturating_duration_since(last) >= self.interval)
+        }
+
+        /// Run the sweep when it is due at `now`, and wait for it at most
+        /// [`SWEEP_TIMEOUT`]. Whether it ran.
+        pub fn run(&mut self, now: Instant) -> bool {
+            if !self.due(now) {
+                return false;
+            }
+            self.last = Some(now);
+            let mut command = std::process::Command::new(&self.cli);
+            command
+                .args(["export", "sweep", "--quick"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            // ETXTBSY: a program just written (an update in progress) is
+            // briefly busy; try a few times.
+            let mut tries = 0;
+            let mut child = loop {
+                match command.spawn() {
+                    Ok(child) => break child,
+                    Err(error) if error.raw_os_error() == Some(26) && tries < 10 => {
+                        tries += 1;
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(_) => return true,
+                }
+            };
+            let deadline = Instant::now() + SWEEP_TIMEOUT;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return true,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return true;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Whether one status line may be scraped off the box: it carries no
@@ -573,82 +884,381 @@ mod tests {
 
 #[cfg(test)]
 mod custody_tests {
-    /// A job whose tenant or custody marker is restricted is not scraped;
-    /// a restricted status line is not either.
-    #[test]
-    fn a_restricted_job_or_line_is_not_scraped() {
-        let td = tempfile::tempdir().unwrap();
-        let job = |name: &str, tenant: Option<&str>, custody: Option<&str>| {
-            let dir = td.path().join(name);
+    use std::path::{Path, PathBuf};
+
+    use blut_types::telemetry::TelemetryRecord;
+    use blut_types::telemetry::{Label, MetricName, SpanContext, SpanId, SpanStatus, TraceId};
+    use blut_types::trust::{
+        CUSTODY_LOG, CUSTODY_MARKER, CUSTODY_RECORD, CUSTODY_SCHEMA_V2, CUSTODY_VALIDATED,
+        CUSTODY_VALIDATED_SCHEMA, CUSTODY_WORD_V2, CustodyRecordV2, CustodyValidated,
+        FileFingerprint, Grant, LaunchBase, LogEntry, Reason, ReasonCode, StatRead, StoreEpoch,
+        TENANT_MARKER, VerdictWord,
+    };
+
+    use super::custody::Sweeper;
+    use super::{Stages, scrape_pass};
+
+    const JOB: &str = "20261224-120000-000000001";
+
+    /// The engine's data and jobs directories, with the sweep's validation
+    /// of one store file.
+    struct World(tempfile::TempDir);
+
+    impl World {
+        fn new() -> Self {
+            let w = Self(tempfile::tempdir().unwrap());
+            std::fs::create_dir_all(w.data()).unwrap();
+            std::fs::write(w.registry(), b"registry").unwrap();
+            w.validate();
+            w
+        }
+
+        fn data(&self) -> PathBuf {
+            self.0.path().join("data")
+        }
+
+        fn registry(&self) -> PathBuf {
+            self.data().join("datasets.db")
+        }
+
+        fn job(&self, job: &str) -> PathBuf {
+            let dir = self.0.path().join("jobs").join(job);
             std::fs::create_dir_all(&dir).unwrap();
-            if let Some(t) = tenant {
-                std::fs::write(dir.join("tenant"), t).unwrap();
-            }
-            if let Some(c) = custody {
-                std::fs::write(dir.join(blut_types::trust::CUSTODY_MARKER), c).unwrap();
-            }
-            dir.join("status.jsonl")
-        };
-        // A job minted before the marker cutover may lack its tenant
-        // marker, but not its custody: the engine judges it and writes one.
-        // Without it, it was scraped whatever it read.
+            dir
+        }
+
+        fn validate(&self) {
+            let stat = |path: &Path| match super::custody::stat(path) {
+                StatRead::Found(identity) => Some(identity),
+                _ => None,
+            };
+            let wal = PathBuf::from(format!("{}-wal", self.registry().display()));
+            let validated = CustodyValidated {
+                schema: CUSTODY_VALIDATED_SCHEMA.into(),
+                epochs: vec![StoreEpoch {
+                    path: self.registry(),
+                    epoch: 1,
+                }],
+                files: vec![
+                    FileFingerprint {
+                        path: self.registry(),
+                        stat: stat(&self.registry()),
+                    },
+                    FileFingerprint {
+                        stat: stat(&wal),
+                        path: wal,
+                    },
+                ],
+                validated_unix: 1,
+            };
+            std::fs::write(
+                self.data().join(CUSTODY_VALIDATED),
+                serde_json::to_vec(&validated).unwrap(),
+            )
+            .unwrap();
+        }
+
+        /// An Open v2 job of `research/dev`.
+        fn open_job(&self, job: &str) -> PathBuf {
+            let dir = self.job(job);
+            let record = CustodyRecordV2 {
+                schema: CUSTODY_SCHEMA_V2.into(),
+                judge: 1,
+                resolver: 1,
+                job_id: job.into(),
+                tenant: "research/dev".into(),
+                minted_unix: 0,
+                verdict: VerdictWord::Open,
+                reasons: vec![],
+                base: LaunchBase::default(),
+                inputs_digest: "0".repeat(64),
+                grants: vec![Grant::OwnJob],
+                reads: vec![],
+                restriction_epoch: 1,
+            };
+            std::fs::write(
+                dir.join(CUSTODY_RECORD),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(dir.join(TENANT_MARKER), "research/dev").unwrap();
+            std::fs::write(dir.join(CUSTODY_MARKER), CUSTODY_WORD_V2).unwrap();
+            dir
+        }
+
+        /// `job`'s status file, holding a few telemetry lines.
+        fn status(&self, job: &str) -> PathBuf {
+            let gauge = |name: &str, labels: Vec<Label>| {
+                TelemetryRecord::Gauge {
+                    name: MetricName::parse(name).unwrap(),
+                    value: 1.0,
+                    labels,
+                }
+                .to_line()
+            };
+            let span = |name: &str| {
+                TelemetryRecord::SpanEnd {
+                    ctx: SpanContext::root(
+                        TraceId::parse("4bf92f3577b34da6a3ce929d0e0e4736").unwrap(),
+                        SpanId::parse("00f067aa0ba902b7").unwrap(),
+                    ),
+                    name: name.into(),
+                    end_unix_nanos: 1,
+                    duration_nanos: 1,
+                    status: SpanStatus::Ok,
+                }
+                .to_line()
+            };
+            let label = |name: &str, value: &str| Label::new(name, value).unwrap();
+            let mut restricted: serde_json::Value =
+                serde_json::from_str(&gauge("blut_restricted", vec![])).unwrap();
+            restricted["data_class"] = "restricted".into();
+            let lines = [
+                gauge(
+                    "blut_stage_active",
+                    vec![label("stage", "train"), label("host", "ward7")],
+                ),
+                gauge("blut_odd_stage", vec![label("stage", "patient_alice")]),
+                gauge("blut_patient_20261224_loss", vec![]),
+                restricted.to_string(),
+                span("train"),
+                span("/srv/clinical/ward7"),
+            ];
+            let path = self.job(job).join("status.jsonl");
+            std::fs::write(&path, lines.join("\n")).unwrap();
+            path
+        }
+    }
+
+    fn stages() -> Stages {
+        Stages::new(["train".to_string()])
+    }
+
+    /// E6, G8 for the scrape: each way the sidecar cannot be sure a job is
+    /// open keeps its telemetry out of the scrape body.
+    #[test]
+    fn of_record_in_each_sidecar() {
         let legacy = "20261201-120000-000000001";
-        assert!(!super::status_exportable(&job(legacy, None, None)));
-        assert!(!super::status_exportable(&job(
-            "20261201-120000-000000002",
-            Some("research/dev"),
-            None
-        )));
-        assert!(super::status_exportable(&job(
-            "20261201-120000-000000003",
+        let marked = |w: &World, job: &str, word: Option<&str>| {
+            std::fs::write(w.job(job).join(TENANT_MARKER), "research/dev").unwrap();
+            if let Some(word) = word {
+                std::fs::write(w.job(job).join(CUSTODY_MARKER), word).unwrap();
+            }
+        };
+        let revoked = LogEntry::Revoked {
+            at_unix: 2,
+            epoch: 2,
+            reasons: vec![Reason {
+                code: ReasonCode::RestrictedRecord,
+                origin: None,
+                pointer: String::new(),
+            }],
+        };
+        type Setup<'a> = Box<dyn Fn(&World) + 'a>;
+        let cases: Vec<(&str, &str, Setup<'_>)> = vec![
+            ("a missing record", JOB, Box::new(|w| marked(w, JOB, None))),
+            (
+                "a legacy job",
+                legacy,
+                Box::new(move |w| marked(w, legacy, Some("internal"))),
+            ),
+            (
+                "the word internal without a v2 record",
+                JOB,
+                Box::new(|w| marked(w, JOB, Some("internal"))),
+            ),
+            (
+                "a Revoked log",
+                JOB,
+                Box::new(move |w| {
+                    w.open_job(JOB);
+                    let line = format!("{}\n", serde_json::to_string(&revoked).unwrap());
+                    std::fs::write(w.job(JOB).join(CUSTODY_LOG), line).unwrap();
+                }),
+            ),
+            (
+                "a stale custody-validated.json",
+                JOB,
+                Box::new(|w| {
+                    w.open_job(JOB);
+                    std::fs::write(w.registry(), b"registry, changed").unwrap();
+                }),
+            ),
+            (
+                "a missing custody-validated.json",
+                JOB,
+                Box::new(|w| {
+                    w.open_job(JOB);
+                    std::fs::remove_file(w.data().join(CUSTODY_VALIDATED)).unwrap();
+                }),
+            ),
+            (
+                "a registry -wal stat change",
+                JOB,
+                Box::new(|w| {
+                    w.open_job(JOB);
+                    std::fs::write(format!("{}-wal", w.registry().display()), b"wal").unwrap();
+                }),
+            ),
+        ];
+        for (case, job, setup) in cases {
+            let w = World::new();
+            setup(&w);
+            let status = w.status(job);
+            let body = scrape_pass(&[status], &w.data(), &stages(), None).render_openmetrics();
+            assert_eq!(body, "# EOF\n", "{case}");
+        }
+    }
+
+    /// Labels are the job, the stage when it is a named stage, and the
+    /// metric `Name`; a restricted line and a span that is no stage are
+    /// dropped.
+    #[test]
+    fn an_admitted_jobs_series_carry_only_job_stage_and_name() {
+        let w = World::new();
+        w.open_job(JOB);
+        let status = w.status(JOB);
+        let store = scrape_pass(&[status], &w.data(), &stages(), None);
+        let body = store.render_openmetrics();
+        assert_eq!(
+            body,
+            format!(
+                "# TYPE blut_odd_stage gauge\nblut_odd_stage{{job=\"{JOB}\"}} 1\n\
+                 # TYPE blut_stage_active gauge\n\
+                 blut_stage_active{{job=\"{JOB}\",stage=\"train\"}} 1\n# EOF\n"
+            )
+        );
+        assert_eq!(
+            store
+                .spans()
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["train"]
+        );
+    }
+
+    /// O14 for the scrape: a held job while the validation is stale runs
+    /// `blut export sweep --quick` at most once per interval.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_sidecar_runs_sweep_quick_at_most_once_per_interval() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let w = World::new();
+        w.open_job(JOB);
+        std::fs::write(w.registry(), b"registry, changed").unwrap();
+        let status = w.status(JOB);
+        let calls = w.0.path().join("calls");
+        let cli = w.0.path().join("blut");
+        std::fs::write(
+            &cli,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\n", calls.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut sweeper = Sweeper::new(&cli, std::time::Duration::from_secs(3600));
+        for _ in 0..3 {
+            let store = scrape_pass(
+                std::slice::from_ref(&status),
+                &w.data(),
+                &stages(),
+                Some(&mut sweeper),
+            );
+            assert_eq!(store.render_openmetrics(), "# EOF\n");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap(),
+            "export sweep --quick\n"
+        );
+        w.validate();
+        let store = scrape_pass(&[status], &w.data(), &stages(), Some(&mut sweeper));
+        assert_ne!(store.render_openmetrics(), "# EOF\n");
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+    }
+
+    /// Without `--data-dir` or a variable, the sidecar reads the engine's
+    /// default data directory, as blut-notify and blut-track do.
+    #[test]
+    fn the_data_dir_follows_the_engines_rule() {
+        use std::ffi::OsString;
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| OsString::from(v))
+            }
+        };
+        let td = tempfile::tempdir().unwrap();
+        let local = td.path().to_path_buf();
+        let of = |pairs, local: Option<PathBuf>| super::data_dir_from(&env(pairs), local);
+        assert_eq!(
+            of(&[("BLUT_TRAIN_DATA_DIR", "/a")], Some(local.clone())),
+            Some(PathBuf::from("/a"))
+        );
+        assert_eq!(
+            of(
+                &[("BLUT_TRAIN_DATA_DIR", ""), ("LAMU_TRAIN_DATA_DIR", "/b")],
+                None
+            ),
+            Some(PathBuf::from("/b"))
+        );
+        assert_eq!(
+            of(&[], Some(local.clone())),
+            Some(local.join("blut/train-data"))
+        );
+        std::fs::create_dir_all(local.join("lamu/train-data")).unwrap();
+        assert_eq!(
+            of(&[], Some(local.clone())),
+            Some(local.join("lamu/train-data")),
+            "the pre-0.4 directory while only it exists"
+        );
+        std::fs::create_dir_all(local.join("blut/train-data")).unwrap();
+        assert_eq!(
+            of(&[], Some(local.clone())),
+            Some(local.join("blut/train-data"))
+        );
+        assert_eq!(of(&[], None), None);
+    }
+
+    /// AL-S2: the job is judged after its status file is read, so a job
+    /// revoked while the pass reads it is not scraped.
+    #[test]
+    fn a_job_revoked_while_its_status_is_read_is_not_scraped() {
+        let w = World::new();
+        w.open_job(JOB);
+        let status = w.status(JOB);
+        let revoked = LogEntry::Revoked {
+            at_unix: 2,
+            epoch: 2,
+            reasons: vec![Reason {
+                code: ReasonCode::RestrictedRecord,
+                origin: None,
+                pointer: String::new(),
+            }],
+        };
+        let mut read = |path: &Path| {
+            let text = std::fs::read_to_string(path).ok();
+            let line = format!("{}\n", serde_json::to_string(&revoked).unwrap());
+            std::fs::write(w.job(JOB).join(CUSTODY_LOG), line).unwrap();
+            text
+        };
+        let store = super::scrape_with(
+            std::slice::from_ref(&status),
+            &w.data(),
+            &stages(),
             None,
-            Some("internal")
-        )));
-        assert!(!super::status_exportable(&job(
-            "20261201-120000-000000004",
-            Some(""),
-            Some("internal")
-        )));
-        // One minted after it may not: hpo and k8s launches wrote no custody
-        // marker, and a missing one read as Internal.
-        let new = "20261223-120000-000000001";
-        assert!(!super::status_exportable(&job(
-            new,
-            Some("research/dev"),
-            None
-        )));
-        assert!(!super::status_exportable(&job(
-            "20261223-120000-000000002",
-            None,
-            Some("internal")
-        )));
-        assert!(super::status_exportable(&job(
-            "20261223-120000-000000003",
-            Some("research/dev"),
-            Some("internal")
-        )));
-        assert!(!super::status_exportable(&job("unnamed", None, None)));
-        assert!(super::status_exportable(&job(
-            "open",
-            Some("research/dev"),
-            Some("internal")
-        )));
-        assert!(!super::status_exportable(&job(
-            "clinical",
-            Some("clinical/prod"),
-            None
-        )));
-        assert!(!super::status_exportable(&job("odd", Some("a/b/c"), None)));
-        assert!(!super::status_exportable(&job(
-            "tainted",
-            Some("research/dev"),
-            Some("restricted")
-        )));
-        assert!(!super::status_exportable(&job(
-            "bogus",
-            None,
-            Some("bogus")
-        )));
+            &mut read,
+        );
+        assert_eq!(store.render_openmetrics(), "# EOF\n");
+        // Unrevoked, the same pass scrapes it.
+        std::fs::remove_file(w.job(JOB).join(CUSTODY_LOG)).unwrap();
+        let store = scrape_pass(&[status], &w.data(), &stages(), None);
+        assert_ne!(store.render_openmetrics(), "# EOF\n");
+    }
+
+    #[test]
+    fn a_restricted_line_is_not_scraped() {
         assert!(super::line_exportable(r#"{"kind":"stage_step"}"#));
         assert!(super::line_exportable(r#"{"data_class":"Internal"}"#));
         assert!(!super::line_exportable(r#"{"data_class":"restricted"}"#));

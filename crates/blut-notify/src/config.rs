@@ -144,7 +144,9 @@ pub enum SinkSpec {
         program: String,
         #[serde(default)]
         args: Vec<String>,
-        #[serde(default = "local_boundary")]
+        /// Where the program's output goes. It may post anywhere, so it is
+        /// off-box unless the config says `local`.
+        #[serde(default = "off_box_boundary")]
         boundary: SinkBoundary,
     },
 }
@@ -161,8 +163,8 @@ impl SinkSpec {
     }
 }
 
-const fn local_boundary() -> SinkBoundary {
-    SinkBoundary::Local
+const fn off_box_boundary() -> SinkBoundary {
+    SinkBoundary::OffBox
 }
 
 /// Which stream a rule reads. More sources may follow, so a `match` on it
@@ -289,6 +291,7 @@ password = { name = "SMTP_PASSWORD" }
 name = "local"
 kind = "exec"
 program = "/usr/bin/logger"
+boundary = "local"
 
 [[rule]]
 name = "failed"
@@ -331,6 +334,7 @@ sinks = ["missing"]
 name = "local"
 kind = "exec"
 program = "/usr/bin/logger"
+boundary = "local"
 "#;
 
     #[test]

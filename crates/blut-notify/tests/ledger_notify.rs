@@ -3,8 +3,11 @@
 //! Experiment-ledger notifications end to end: the `blut-notify` binary tails
 //! `exp-ledger.jsonl` and routes verdicts and champion moves to exec sinks,
 //! one declared local and one declared off-box, through the custody
-//! chokepoint. The sinks are `sh` appending stdin to a file, so this is Unix
-//! only.
+//! chokepoint. The local sink gets each summary; the off-box one gets typed
+//! notices only, and none of a verdict or champion move with no admitted
+//! scorecard behind it, which every line here is (a backed one:
+//! `tailer::tests::a_verdict_leaves_only_with_its_backing_in_the_ledger`).
+//! The sinks are `sh` appending stdin to a file, so this is Unix only.
 #![cfg(unix)]
 
 use std::io::Write as _;
@@ -84,6 +87,9 @@ impl Bench {
             .arg(self.path("sla.jsonl"))
             .arg("--cursor")
             .arg(self.path("state/cursors.json"))
+            // A held job's sweep must not run a real `blut`.
+            .arg("--cli")
+            .arg(self.path("no-blut"))
             .args(extra);
         if let Some(ledger) = ledger {
             command.arg("--ledger").arg(ledger);
@@ -244,26 +250,18 @@ fn verdicts_and_champion_moves_reach_sinks_under_custody() {
         Report {
             lines: 4,
             matched: 4,
-            delivered: 6,
-            custody_refused: 2,
+            delivered: 4,
+            custody_refused: 4,
             malformed: 0,
         }
     );
+    // No scorecard in this ledger backs the verdict, and so the move it
+    // names: both are held from the off-box sink.
     let remote = bench.received("remote");
-    assert_eq!(remote.len(), 2, "{remote:?}");
-    assert_eq!(remote[0]["tenant"], "default");
-    assert_eq!(
-        remote[0]["summary"],
-        "rule 'exp-verdict': verdict on experiment 'lr-sweep' arm 'warmup': promote, \
-         champion moves automatically"
-    );
-    assert_eq!(
-        remote[1]["summary"],
-        "rule 'champion-moved': champion of model 'eeg-net' (experiment 'lr-sweep') moved \
-         by promote from model-0 to model-9 (arm 'warmup'), verdict v-warmup"
-    );
+    assert!(remote.is_empty(), "{remote:?}");
     let local = bench.received("local");
     assert_eq!(local.len(), 4, "{local:?}");
+    assert_eq!(local[0]["data_class"], "Restricted");
     assert_eq!(local[2]["tenant"], "clinical/prod");
     assert_eq!(local[2]["data_class"], "Restricted");
     assert!(
@@ -280,9 +278,16 @@ fn verdicts_and_champion_moves_reach_sinks_under_custody() {
         local[3]["summary"],
         "rule 'exp-verdict': ledger event verdict_recorded for experiment 'lr-sweep'"
     );
-    for envelope in &remote {
-        let summary = envelope["summary"].as_str().unwrap();
-        assert!(!summary.contains("clinic-arm") && !summary.contains("ledger event"));
+    let remote = serde_json::to_string(&remote).unwrap();
+    for text in [
+        "clinic-arm",
+        "model-9",
+        "model-0",
+        "v-warmup",
+        "eeg-net",
+        "promote",
+    ] {
+        assert!(!remote.contains(text), "{text} in {remote}");
     }
 }
 
@@ -334,7 +339,7 @@ fn reason_text_is_withheld_unless_asked_for() {
     };
     bench.append_record(verdict("default", "a", reject(), VerdictAction::None));
     bench.run_default();
-    let summaries = bench.summaries("remote");
+    let summaries = bench.summaries("local");
     assert_eq!(
         summaries,
         vec![
@@ -347,14 +352,21 @@ fn reason_text_is_withheld_unless_asked_for() {
     bench.append_record(verdict("default", "b", reject(), VerdictAction::None));
     bench.append_record(verdict("clinical/prod", "c", reject(), VerdictAction::None));
     bench.run(Some(&bench.ledger()), &[], &["--include-error-text"]);
-    let remote = bench.summaries("remote");
+    let local = bench.summaries("local");
     assert_eq!(
-        remote[1],
+        local[1],
         "rule 'exp-verdict': verdict on experiment 'lr-sweep' arm 'b': reject \
          — guardrail_fail(metric=subject-17 latency)"
     );
-    assert_eq!(remote.len(), 2, "the clinical verdict stays on the box");
-    let local = bench.summaries("local");
+    // The reason text reaches local sinks only; these verdicts have no
+    // scorecard behind them, so no notice of them leaves either.
+    let remote = bench.received("remote");
+    assert!(remote.is_empty(), "{remote:?}");
+    assert!(
+        !serde_json::to_string(&remote)
+            .unwrap()
+            .contains("subject-17")
+    );
     assert!(
         local[2].ends_with("(reasons withheld: restricted data)"),
         "{}",
@@ -382,7 +394,7 @@ fn the_cursor_resumes_and_a_partial_last_line_waits() {
     let (head, tail) = line.split_at(line.len() / 2);
     bench.append(head);
     let first = bench.run_default();
-    assert_eq!((first.lines, first.delivered), (1, 2));
+    assert_eq!((first.lines, first.delivered), (1, 1));
 
     // A new process resumes from the durable cursor: nothing is replayed, and
     // the half-written line still waits.
@@ -391,10 +403,10 @@ fn the_cursor_resumes_and_a_partial_last_line_waits() {
 
     bench.append(&format!("{tail}\n"));
     let finished = bench.run_default();
-    assert_eq!((finished.lines, finished.delivered), (1, 2));
-    let remote = bench.summaries("remote");
-    assert_eq!(remote.len(), 2);
-    assert!(remote[1].contains("arm 'second'"));
+    assert_eq!((finished.lines, finished.delivered), (1, 1));
+    let local = bench.summaries("local");
+    assert_eq!(local.len(), 2);
+    assert!(local[1].contains("arm 'second'"), "{}", local[1]);
 
     // Malformed lines are counted and skipped, never fatal.
     bench.append("not json\n[1,2]\n");
@@ -417,7 +429,7 @@ fn the_default_ledger_is_where_the_engine_writes_it() {
     .unwrap();
     std::fs::write(&ledger, format!("{line}\n")).unwrap();
     let report = bench.run(None, &[("LAMU_TRAIN_DATA_DIR", &data_dir)], &[]);
-    assert_eq!((report.lines, report.delivered), (1, 2));
+    assert_eq!((report.lines, report.delivered), (1, 1));
 
     // Without $LAMU_TRAIN_DATA_DIR: <data_local_dir>/lamu/train-data, which is
     // $XDG_DATA_HOME on Linux.
@@ -428,7 +440,7 @@ fn the_default_ledger_is_where_the_engine_writes_it() {
         let line = line.replace("'env'", "'xdg'").replace("\"env\"", "\"xdg\"");
         std::fs::write(engine_dir.join("exp-ledger.jsonl"), format!("{line}\n")).unwrap();
         let report = bench.run(None, &[("XDG_DATA_HOME", &xdg)], &[]);
-        assert_eq!((report.lines, report.delivered), (1, 2));
-        assert!(bench.summaries("remote")[1].contains("arm 'xdg'"));
+        assert_eq!((report.lines, report.delivered), (1, 1));
+        assert!(bench.summaries("local")[1].contains("arm 'xdg'"));
     }
 }

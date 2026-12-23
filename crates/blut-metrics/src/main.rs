@@ -11,7 +11,8 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use blut_metrics::MetricStore;
+use blut_metrics::custody::Sweeper;
+use blut_metrics::{MetricStore, Stages, data_dir_from};
 use clap::Parser;
 
 // ADR 0097.
@@ -31,6 +32,20 @@ struct Args {
     /// Re-read cadence, milliseconds.
     #[arg(long, default_value_t = 1000)]
     interval_ms: u64,
+    /// The engine's data directory, which holds the sweep's
+    /// `custody-validated.json`. Defaults to `$BLUT_TRAIN_DATA_DIR` (or
+    /// `$LAMU_TRAIN_DATA_DIR`), else `<data_local_dir>/blut/train-data`, as
+    /// the engine resolves it.
+    #[arg(long)]
+    data_dir: Option<std::path::PathBuf>,
+    /// A stage name the `stage` label may carry. Repeatable; any other stage
+    /// label is dropped from the scrape.
+    #[arg(long = "stage")]
+    stages: Vec<String>,
+    /// The `blut` a held job runs `export sweep --quick` with, at most once
+    /// per interval.
+    #[arg(long, default_value = "blut")]
+    cli: std::path::PathBuf,
 }
 
 #[tokio::main]
@@ -41,6 +56,12 @@ async fn main() -> Result<()> {
         )
         .init();
     let args = Args::parse();
+    let data_dir = args
+        .data_dir
+        .clone()
+        .or_else(|| data_dir_from(&|name| std::env::var_os(name), dirs::data_local_dir()))
+        .context("no data directory: name it with --data-dir or $BLUT_TRAIN_DATA_DIR")?;
+    let stages = Stages::new(args.stages.clone());
     let store = Arc::new(Mutex::new(MetricStore::new()));
 
     // Re-read from the top each pass: the store is idempotent for gauges and
@@ -50,21 +71,20 @@ async fn main() -> Result<()> {
         let store = store.clone();
         let paths = args.status.clone();
         let interval = std::time::Duration::from_millis(args.interval_ms.max(50));
+        // A sweep at most once per interval, and at most once a second.
+        let mut sweeper = Sweeper::new(
+            args.cli.clone(),
+            interval.max(std::time::Duration::from_secs(1)),
+        );
         tokio::spawn(async move {
             loop {
-                let mut fresh = MetricStore::new();
-                for path in &paths {
-                    // A job whose custody keeps it on the box is not scraped
-                    // (docs/EXPORT_BOUNDARY.md §2.8).
-                    if !blut_metrics::status_exportable(path) {
-                        continue;
-                    }
-                    if let Ok(text) = std::fs::read_to_string(path) {
-                        for line in text.lines().filter(|l| blut_metrics::line_exportable(l)) {
-                            fresh.ingest_line(line);
-                        }
-                    }
-                }
+                // Only a job JobCustody::of_record admits is scraped, and
+                // only its job, stage and metric names (docs/EXPORT_BOUNDARY.md
+                // §8, §9). A sweep may block, so the pass runs off the
+                // runtime's async threads.
+                let fresh = tokio::task::block_in_place(|| {
+                    blut_metrics::scrape_pass(&paths, &data_dir, &stages, Some(&mut sweeper))
+                });
                 if let Ok(mut guard) = store.lock() {
                     *guard = fresh;
                 }

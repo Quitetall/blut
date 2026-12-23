@@ -547,6 +547,13 @@ any word other than `public` or `internal` as Restricted. So a sidecar or tool
 that still reads the word sees every v2 job as Restricted and stays silent.
 Current readers ignore the word and read `custody.json`.
 
+`sla.jsonl` keeps older readers silent the same way. `sla::judge_breaches`
+writes every breach as `data_class: Restricted`, and marks one whose job the
+predicate admits with `admitted: true`. blut-notify 0.4.0-alpha.1 acts on
+`data_class` alone, so it keeps a breach without `admitted` on the box, and
+it refuses a line with `admitted` whole (`SlaBreach` denies unknown fields).
+Current readers require `admitted`.
+
 ### 5.5 Registry additions
 
 These live in the dataset registry database. They are created with
@@ -892,11 +899,11 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | Web `POST /api/plan/run` | Judged over the PlanSpec with the workspace as base, then run as `plan run --require-open` in the workspace. 403 or 422 with fixed text |
 | Web `GET /api/plan/runs/{launch}` | `{launch, state, job: admitted or none, exit_code}`. No log tail. A withheld job answers 404 |
 | Web workspace routes (`/api/plan/files`, `/file`, `/apply`, `/check`, `/star`, `/catalog`) | `Workspace` (O9). Local on a loopback bind. With `--allow-remote-gui`, each answer is judged by the launch judge over the file, name and content, with the workspace as base, and is refused unless Open |
-| notify: status lines | `of_record` Open. Lines go out as `ExportLine`. The job is a `SidecarJob` |
-| notify: SLA breaches | `sla::judge_breaches` over the predicate, then `of_record`. Typed `{rule, kind, job, observed, limit}`. The summary text stays local |
-| notify: experiment ledger | The experiment's tenant is open. The event kind and the arm `Name`. A trial's job appears only as a `SidecarJob`. Hashes never leave |
-| track (MLflow) | `of_record` Open, and the tenants agree. A parameter leaves when its key matches the `Name` grammar and its value is a number, a boolean or one of the job's recorded tokens. Metrics as `Name` and number. Tags: job, recipe `Label`, tenant |
-| metrics (OpenMetrics) | `of_record` Open. Labels: job, stage `Label`, metric `Name` |
+| notify: status lines | `of_record` Open, judged after the job's lines are read. Lines go out as `ExportLine`. The job is a `SidecarJob`. A line held from an off-box sink while the validation is stale is owed to it, with every later line of its file, until a poll finds the validation fresh and judges each again; one held under a fresh validation is held for good. The same holds for SLA and ledger lines |
+| notify: SLA breaches | `sla::judge_breaches` over the predicate marks the breach `admitted` (§5.4), then `of_record`. Typed `{rule, kind, job, observed, limit}`. The summary text stays local |
+| notify: experiment ledger | The experiment's tenant is open. The event kind and the arm `Name`. A trial's job appears only as a `SidecarJob`, and a line naming a job that is not admitted is held. A verdict leaves only when every job behind it is admitted, as on the web: the eval job and trained run of each scorecard it names, every job of the trials of its seeds, and its champion only as a checkpoint its champion scorecards scored. A champion move needs such a verdict, and goes only between checkpoints it scored; an arm disposition that cites a verdict needs it too. Hashes never leave |
+| track (MLflow) | `of_record` Open, and the tenants agree, judged at each off-box call after what it sends was read; a refused call ends the run's poll without moving its cursor. A parameter leaves when its key matches the `Name` grammar and its value is a JSON number, a JSON boolean, or a JSON string that is one of the job's recorded tokens (a string is never read as a number). Metrics as `Name` and number. Tags: job, recipe `Label` (of the recipes the routes name), tenant, and the mirror's own numbers (`blut.seq`, `blut.attempt`, `blut.track.gap_dropped`). The run is named by its job; a project leaves only as a `Name` |
+| metrics (OpenMetrics) | `of_record` Open, judged after the status file is read. Labels: job, stage `Label` (of the `--stage` names), metric `Name`. A span leaves only when its name is a stage |
 | Every dispatch off the box | §10 |
 
 The experiment routes use the engine's export forms (`view::*_export`):

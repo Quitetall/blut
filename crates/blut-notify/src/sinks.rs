@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Brian Lam
-//! Concrete out-of-process notification sinks (ADR 0094).
+//! Concrete out-of-process notification sinks (ADR 0094). Slack, Discord,
+//! ntfy and SMTP are off-box: each sends a typed notice's JSON
+//! ([`OffBoxBody`]) and refuses anything else.
 
 use blut_types::secrets::SecretRef;
 
 use crate::config::SinkSpec;
-use crate::{ExecSink, NotificationEnvelope, NotifySink, SinkBoundary};
+use crate::{ExecSink, NotifySink, OffBoxBody, Payload, SinkBoundary};
+
+/// The typed body of `payload`: an off-box sink sends nothing else.
+fn off_box_body(payload: Payload<'_>) -> Result<&OffBoxBody, String> {
+    match payload {
+        Payload::OffBox(body) => Ok(body),
+        Payload::Local(_) => Err("an off-box sink takes only a typed notice".to_string()),
+    }
+}
 
 pub fn build_sink(spec: &SinkSpec) -> Result<Box<dyn NotifySink>, String> {
     match spec {
@@ -145,7 +155,8 @@ impl NotifySink for HttpSink {
         SinkBoundary::OffBox
     }
 
-    fn send(&mut self, envelope: &NotificationEnvelope) -> Result<(), String> {
+    fn send(&mut self, payload: Payload<'_>) -> Result<(), String> {
+        let body = off_box_body(payload)?.as_str();
         let endpoint = match &self.endpoint {
             HttpEndpoint::Public(endpoint) => endpoint.clone(),
             HttpEndpoint::Secret(reference) => resolve_secret(reference)?,
@@ -160,15 +171,15 @@ impl NotifySink for HttpSink {
         let request = match self.kind {
             HttpKind::Slack => client
                 .post(&endpoint)
-                .json(&serde_json::json!({"text": envelope.summary})),
+                .json(&serde_json::json!({"text": body})),
             HttpKind::Discord => client
                 .post(&endpoint)
-                .json(&serde_json::json!({"content": envelope.summary})),
+                .json(&serde_json::json!({"content": body})),
             HttpKind::Ntfy => {
                 let mut request = client
                     .post(&endpoint)
                     .header("content-type", "text/plain; charset=utf-8")
-                    .body(envelope.summary.clone());
+                    .body(body.to_string());
                 if let Some(reference) = &self.token {
                     let token = resolve_secret(reference)?;
                     request = request.bearer_auth(token);
@@ -204,9 +215,10 @@ impl NotifySink for SmtpSink {
         SinkBoundary::OffBox
     }
 
-    fn send(&mut self, envelope: &NotificationEnvelope) -> Result<(), String> {
+    fn send(&mut self, payload: Payload<'_>) -> Result<(), String> {
         use lettre::{Message, SmtpTransport, Transport as _};
 
+        let body = off_box_body(payload)?.as_str().to_string();
         let from = self
             .from
             .parse()
@@ -218,7 +230,7 @@ impl NotifySink for SmtpSink {
                 .map_err(|_| "invalid SMTP recipient address".to_string())?);
         }
         let message = builder
-            .body(envelope.summary.clone())
+            .body(body)
             .map_err(|_| "build SMTP notification".to_string())?;
         let mut transport = SmtpTransport::relay(&self.server)
             .map_err(|_| "build TLS SMTP transport".to_string())?;
@@ -259,6 +271,63 @@ mod tests {
             boundary: SinkBoundary::Local,
         };
         assert_eq!(build_sink(&exec).unwrap().boundary(), SinkBoundary::Local);
+    }
+
+    /// An exec sink runs a program this sidecar cannot see into, which may
+    /// post anywhere: one that does not say `boundary = "local"` is off-box,
+    /// and gets only typed notices.
+    #[test]
+    fn an_exec_sink_is_off_box_unless_it_says_local() {
+        let config = |boundary: &str| {
+            crate::config::NotifyConfig::parse(&format!(
+                "[[sink]]\nname = \"hook\"\nkind = \"exec\"\nprogram = \"true\"\n{boundary}"
+            ))
+            .unwrap()
+        };
+        for (boundary, expected) in [
+            ("", SinkBoundary::OffBox),
+            ("boundary = \"off_box\"\n", SinkBoundary::OffBox),
+            ("boundary = \"local\"\n", SinkBoundary::Local),
+        ] {
+            let spec = &config(boundary).sink[0];
+            assert_eq!(
+                build_sink(spec).unwrap().boundary(),
+                expected,
+                "{boundary:?}"
+            );
+        }
+    }
+
+    /// An off-box sink handed a local message refuses it before any
+    /// request: no free text reaches the network, even past `deliver`.
+    #[test]
+    fn an_off_box_sink_refuses_free_text() {
+        let envelope = crate::NotificationEnvelope {
+            tenant: blut_types::tenant::Tenant::default(),
+            data_class: blut_types::trust::DataClass::Internal,
+            summary: "patient Alice".into(),
+        };
+        for spec in [
+            SinkSpec::Slack {
+                name: "slack".into(),
+                webhook: SecretRef::new("BLUT_NOTIFY_TEST_UNSET"),
+            },
+            SinkSpec::Smtp {
+                name: "mail".into(),
+                server: "smtp.invalid".into(),
+                port: None,
+                from: "a@b.invalid".into(),
+                to: vec!["c@d.invalid".into()],
+                username: None,
+                password: None,
+            },
+        ] {
+            let error = build_sink(&spec)
+                .unwrap()
+                .send(Payload::Local(&envelope))
+                .unwrap_err();
+            assert_eq!(error, "an off-box sink takes only a typed notice");
+        }
     }
 
     #[test]

@@ -399,6 +399,36 @@ pub struct Fixture {
     pub started: i64,
 }
 
+/// Write the sweep's validation of `<data>/datasets.db` as it is now.
+pub fn validate(data: &Path) {
+    use blut_track::sinks::custody::stat;
+    use blut_types::trust::{
+        CUSTODY_VALIDATED, CUSTODY_VALIDATED_SCHEMA, CustodyValidated, FileFingerprint, StatRead,
+        StoreEpoch,
+    };
+    let registry = data.join("datasets.db");
+    let StatRead::Found(identity) = stat(&registry) else {
+        panic!("the registry stats");
+    };
+    let validated = CustodyValidated {
+        schema: CUSTODY_VALIDATED_SCHEMA.into(),
+        epochs: vec![StoreEpoch {
+            path: registry.clone(),
+            epoch: 1,
+        }],
+        files: vec![FileFingerprint {
+            path: registry,
+            stat: Some(identity),
+        }],
+        validated_unix: 1,
+    };
+    std::fs::write(
+        data.join(CUSTODY_VALIDATED),
+        serde_json::to_vec(&validated).unwrap(),
+    )
+    .unwrap();
+}
+
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -414,6 +444,9 @@ impl Fixture {
         let state = dir.path().join("state");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&jobs).unwrap();
+        // A store the sweep validated, so a held run does not run the sweep.
+        std::fs::write(data.join("datasets.db"), b"registry").unwrap();
+        validate(&data);
         let link_log = dir.path().join("links.log");
         let blut = dir.path().join("blut");
         // A stub `blut`: records its arguments; refuses when `refuse` exists.
@@ -487,13 +520,10 @@ impl Fixture {
     }
 
     /// A `RunStarted` line of `run_uid` in `tenant`. Its job directory gets
-    /// the markers every engine launch writes before its run starts: the
-    /// tenant, and an `internal` custody.
+    /// what every engine launch writes before its run starts: the tenant
+    /// marker and an Open v2 custody record.
     pub fn started(&self, run_uid: &str, tenant: &str, track: Value) -> Value {
-        let dir = self.jobs.join(run_uid);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(blut_types::trust::TENANT_MARKER), tenant).unwrap();
-        std::fs::write(dir.join(blut_types::trust::CUSTODY_MARKER), "internal").unwrap();
+        self.custody(run_uid, tenant, blut_types::trust::VerdictWord::Open);
         json!({
             "kind": "run_started", "schema": "blut.run-ledger/v1", "run_uid": run_uid,
             "recipe": "train", "intent": "probe", "started_unix": self.started,
@@ -501,6 +531,56 @@ impl Fixture {
             "identity": {"blut_job_id": run_uid}, "track": track,
             "some_future_field": {"x": 1},
         })
+    }
+
+    /// Write `job`'s tenant marker and a v2 custody record of `verdict`,
+    /// over recipe args whose `optimizer` is a recorded token.
+    pub fn custody(&self, job: &str, tenant: &str, verdict: blut_types::trust::VerdictWord) {
+        use blut_types::trust::{
+            CUSTODY_INPUTS, CUSTODY_INPUTS_SCHEMA_V2, CUSTODY_MARKER, CUSTODY_RECORD,
+            CUSTODY_SCHEMA_V2, CUSTODY_WORD_V2, CustodyRecordV2, Grant, LaunchBase, Reason,
+            ReasonCode, TENANT_MARKER, VerdictWord,
+        };
+        use sha2::Digest as _;
+        let dir = self.jobs.join(job);
+        std::fs::create_dir_all(&dir).unwrap();
+        let inputs = serde_json::to_vec(&json!({
+            "schema": CUSTODY_INPUTS_SCHEMA_V2, "job_id": job,
+            "inputs": [{"origin": {"source": "recipe-args"}, "value": {"optimizer": "adamw"}}],
+            "leaves": {"/0/optimizer": {"class": "token"}},
+        }))
+        .unwrap();
+        std::fs::write(dir.join(CUSTODY_INPUTS), &inputs).unwrap();
+        let reasons = match verdict {
+            VerdictWord::Open => vec![],
+            VerdictWord::Restricted => vec![Reason {
+                code: ReasonCode::UnknownPath,
+                origin: None,
+                pointer: String::new(),
+            }],
+        };
+        let record = CustodyRecordV2 {
+            schema: CUSTODY_SCHEMA_V2.into(),
+            judge: 1,
+            resolver: 1,
+            job_id: job.into(),
+            tenant: tenant.into(),
+            minted_unix: 0,
+            verdict,
+            reasons,
+            base: LaunchBase::default(),
+            inputs_digest: faster_hex::hex_string(&sha2::Sha256::digest(&inputs)),
+            grants: vec![Grant::OwnJob],
+            reads: vec![],
+            restriction_epoch: 1,
+        };
+        std::fs::write(
+            dir.join(CUSTODY_RECORD),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join(TENANT_MARKER), tenant).unwrap();
+        std::fs::write(dir.join(CUSTODY_MARKER), CUSTODY_WORD_V2).unwrap();
     }
 
     pub fn resumed(&self, job: &str, attempt: u32) -> Value {

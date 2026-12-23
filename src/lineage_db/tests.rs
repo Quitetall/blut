@@ -708,7 +708,9 @@ fn sla_check_sees_indexed_runs() {
 /// breach with the class of its run's tenant, so notify posted the job id of
 /// a run whose launch custody was Restricted. It then judged every indexed
 /// run on every pass, whatever breached. It now judges each job in breach
-/// once, as an export of its job, and no other.
+/// once, as an export of its job, and no other. The judgement is
+/// `admitted`; every breach is written Restricted, which a notifier from
+/// before `admitted` keeps on the box.
 #[test]
 fn sla_check_judges_each_breaching_job_and_no_other() {
     use blut_types::trust::DataClass;
@@ -745,19 +747,20 @@ fn sla_check_judges_each_breaching_job_and_no_other() {
     let report = crate::sla::check_paths(&rules, &out).unwrap();
     assert_eq!(report.run_count, 3);
     assert_eq!(crate::sla::JUDGED.with(|count| count.get()), 2);
-    let written: std::collections::BTreeMap<String, DataClass> = std::fs::read_to_string(&out)
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let breach = crate::sla::SlaBreach::from_line(line).unwrap();
-            (breach.job_id, breach.data_class)
-        })
-        .collect();
+    let written: std::collections::BTreeMap<String, (DataClass, bool)> =
+        std::fs::read_to_string(&out)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let breach = crate::sla::SlaBreach::from_line(line).unwrap();
+                (breach.job_id, (breach.data_class, breach.admitted))
+            })
+            .collect();
     assert_eq!(
         written,
         [
-            (open.to_string(), DataClass::Internal),
-            (tainted.to_string(), DataClass::Restricted),
+            (open.to_string(), (DataClass::Restricted, true)),
+            (tainted.to_string(), (DataClass::Restricted, false)),
         ]
         .into_iter()
         .collect()

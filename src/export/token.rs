@@ -546,8 +546,16 @@ mod tests {
             ("impl Classified", &[CLASSES, TOKEN]),
             // What an export line names its job by.
             ("impl AdmittedJob", &[CLASSES, TOKEN]),
-            // A label's vocabulary: none ships yet.
-            ("impl Vocabulary", &[]),
+            // A label's vocabulary: the sidecars' own, each read from its
+            // configuration or a job's recorded tokens.
+            (
+                "impl Vocabulary",
+                &[
+                    "crates/blut-metrics/src/lib.rs",
+                    "crates/blut-notify/src/lib.rs",
+                    "crates/blut-track/src/sinks/mod.rs",
+                ],
+            ),
         ];
         let watch = source_guard::Watch {
             idents: &["admitted_by_the_boundary", "serialize_class", "ClassTag"],
@@ -577,6 +585,7 @@ mod tests {
             ("impl Classified", CLASSES),
             ("impl AdmittedJob", TOKEN),
             ("ClassTag", GATEKEEPER),
+            ("impl Vocabulary", "crates/blut-notify/src/lib.rs"),
         ] {
             assert!(
                 seen.contains(&(what.to_string(), file.to_string())),

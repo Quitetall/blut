@@ -94,6 +94,7 @@ fn breach(
         limit_secs: limit,
         summary,
         detected_unix: now,
+        admitted: false,
     }
 }
 
@@ -456,14 +457,20 @@ pub fn observation_from_run_with_db(
 }
 
 /// Judge each breach by the export boundary over `stores` as an export of
-/// its job: a breach names its job id and tenant, and the notify sidecar may
-/// send it off the box. A breach becomes Restricted unless the boundary
-/// allows its job ([`Subject::Job`](crate::export::Subject::Job)) and the
-/// custody its job directory records, when it still has one, may leave the
-/// box ([`crate::jobs::recorded_custody_in`], the sidecars' rule). With no
-/// stores, or a boundary that cannot open, every breach is Restricted: it
-/// still reaches a local sink. Each job in breach is judged once, and no
-/// other run is judged at all ([`evaluate`] does not read a run's class).
+/// its job: a breach names its job id and tenant. A breach is `admitted`
+/// only when the boundary admits its job
+/// ([`ExportBoundary::admit_job`](crate::export::ExportBoundary::admit_job),
+/// the allowlist predicate over the job's v2 custody record). With no
+/// stores, or a boundary that cannot open, no breach is: it still reaches a
+/// local sink. The notify sidecar then requires `JobCustody::of_record`
+/// before a typed notice of it leaves the box, and the summary never does.
+///
+/// Every judged breach is written Restricted, admitted or not: a notifier
+/// from before `admitted` acts on `data_class` alone and would send an
+/// Internal breach's summary off the box. It refuses an admitted line
+/// whole, and keeps the rest local (docs/EXPORT_BOUNDARY.md §5.4). Each job
+/// in breach is judged once, and no other run is judged at all
+/// ([`evaluate`] does not read a run's class).
 pub(crate) fn judge_breaches(
     db: &crate::lineage_db::LineageDb,
     stores: Option<&crate::export::Stores>,
@@ -484,19 +491,12 @@ pub(crate) fn judge_breaches(
         let leaves = *judged.entry(breach.job_id.clone()).or_insert_with(|| {
             #[cfg(test)]
             JUDGED.with(|count| count.set(count.get() + 1));
-            let allowed = boundary.as_ref().is_some_and(|boundary| {
-                boundary
-                    .allows(crate::export::Subject::Job(&breach.job_id))
-                    .unwrap_or(false)
-            });
-            let recorded = stores
-                .and_then(|stores| crate::jobs::recorded_custody_in(&stores.jobs, &breach.job_id))
-                .is_none_or(|custody| custody.allows_off_box());
-            allowed && recorded
+            boundary
+                .as_ref()
+                .is_some_and(|boundary| matches!(boundary.admit_job(&breach.job_id), Ok(Some(_))))
         });
-        if !leaves {
-            breach.data_class = DataClass::Restricted;
-        }
+        breach.data_class = DataClass::Restricted;
+        breach.admitted = leaves;
     }
 }
 

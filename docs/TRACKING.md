@@ -119,14 +119,30 @@ ones.
 
 ## Custody
 
-A run whose tenant is `clinical` or `restricted` (any case), or whose tenant
-does not parse, or is not written in its canonical form, never reaches a sink
-off this machine: not its tags, not its params, not its link. It may reach a
-sink on a loopback address (`localhost`, `127.0.0.0/8`, `::1`). Any other host,
-including a name that might resolve to loopback, counts as off this machine.
+A run reaches a sink off this machine only when its job's custody, read by
+`JobCustody::of_record` (docs/EXPORT_BOUNDARY.md §9), admits it: the job's v2
+`custody.json` is Open and this job's, its tenant marker agrees with it and
+with the run's tenant, its custody log holds no `Tightened`, `Revoked` or
+restricted `Resumed`, and the sweep's `custody-validated.json` still matches
+the store files it names. A job without a v2 record (every job launched
+before it), a clinical or restricted tenant, and a stale validation all hold
+the run here: not its tags, not its params, not its link. It may reach a sink
+on a loopback address (`localhost`, `127.0.0.0/8`, `::1`), which gets
+everything. Any other host, including a name that might resolve to loopback,
+counts as off this machine.
 
-The refusal is recorded in the state (`blut track status` shows it), and the
-run is not tried again for that sink.
+An off-box sink gets only what a tracker may hold (§8): the run, named by its
+job; parameters whose key matches the `Name` grammar and whose value is a
+number, a boolean or one of the job's recorded tokens (`custody-inputs.json`,
+checked against the record's digest); metrics whose key is a `Name`; and the
+tags `blut.run_uid` (the job), `blut.tenant`, `blut.recipe` when a route
+names the recipe, and the mirror's numbers (`blut.seq`, `blut.attempt`,
+`blut.track.gap_dropped`). A project leaves only when it is a `Name`.
+
+A held run is recorded in the state (`blut track status` shows it) and judged
+again at the next poll. While a run is held and the validation is stale, the
+sidecar runs `<blut> export sweep --quick` (`track.blut`) with a 30-second
+timeout, at most once per `poll_secs`.
 
 ## Paths
 
