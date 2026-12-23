@@ -549,6 +549,23 @@ pub mod custody {
             }
         }
 
+        /// Whether the sweep's validation is fresh now. A stale one runs
+        /// the sweep, when it is due, and is read again after it.
+        pub fn fresh(&mut self) -> bool {
+            if self.validation_fresh() {
+                return true;
+            }
+            self.sweeper
+                .as_mut()
+                .is_some_and(|sweeper| sweeper.run(Instant::now()))
+                && self.validation_fresh()
+        }
+
+        /// Whether the sweep's validation is fresh now, without a sweep.
+        pub fn validation_fresh(&self) -> bool {
+            validation_fresh(self.data_dir.as_deref())
+        }
+
         /// The job `job_id` in `jobs_dir`, when it is admitted.
         pub fn admit(&mut self, jobs_dir: &Path, job_id: &str) -> Option<SidecarJob> {
             if !crate::safe_job_name(job_id) {
@@ -802,22 +819,27 @@ mod tests {
         }
     }
 
-    fn breach(job: &str, tenant: &str, class: DataClass) -> SlaBreach {
+    /// A breach as the producer writes it: Restricted, and `admitted` when
+    /// its export boundary admitted the job.
+    fn breach(job: &str, tenant: &str, admitted: bool) -> SlaBreach {
         SlaBreach {
             rule: "cap".into(),
             kind: SlaKind::MaxRuntime,
             job_id: job.into(),
             tenant: tenant.into(),
-            data_class: class,
+            data_class: DataClass::Restricted,
             observed_secs: 4200,
             limit_secs: 3600,
             summary: format!("max_runtime breach on job {job}: 4200s vs limit 3600s"),
             detected_unix: 1,
+            admitted,
         }
     }
 
     /// G2: a breach of a withheld or tightened job stays local, whatever the
     /// producer judged; an open one is posted typed, with no summary text.
+    /// So does a breach the producer did not admit, and a breach written
+    /// before `admitted`, whatever its class.
     #[test]
     fn sla_breach_of_a_withheld_or_tightened_job_stays_local() {
         use crate::fixture::{JOB, World};
@@ -829,20 +851,21 @@ mod tests {
         w.v2_job(tightened, "research/dev", VerdictWord::Open);
         w.revoke(tightened);
         let mut custodian = custody::Custodian::new(Some(w.data()));
-        let internal = DataClass::Internal;
+        let unjudged = SlaBreach {
+            data_class: DataClass::Internal,
+            ..breach(JOB, "research/dev", false)
+        };
         for (case, held) in [
-            ("withheld", breach(withheld, "research/dev", internal)),
-            ("tightened", breach(tightened, "research/dev", internal)),
+            ("withheld", breach(withheld, "research/dev", true)),
+            ("tightened", breach(tightened, "research/dev", true)),
             (
                 "no job",
-                breach("20261224-120000-000000009", "research/dev", internal),
+                breach("20261224-120000-000000009", "research/dev", true),
             ),
-            (
-                "producer",
-                breach(JOB, "research/dev", DataClass::Restricted),
-            ),
-            ("other tenant", breach(JOB, "research/other", internal)),
-            ("path", breach("../x", "research/dev", internal)),
+            ("producer", breach(JOB, "research/dev", false)),
+            ("written before admitted", unjudged),
+            ("other tenant", breach(JOB, "research/other", true)),
+            ("path", breach("../x", "research/dev", true)),
         ] {
             let mut off = sink(SinkBoundary::OffBox);
             let sent = notify_breaches(
@@ -863,7 +886,7 @@ mod tests {
             .unwrap();
             assert_eq!(local.seen, [held.summary], "{case}");
         }
-        let open = breach(JOB, "research/dev", internal);
+        let open = breach(JOB, "research/dev", true);
         let mut off = sink(SinkBoundary::OffBox);
         assert_eq!(
             notify_breaches(&mut off, &[open], &w.jobs(), &mut custodian),

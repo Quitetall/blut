@@ -1,11 +1,12 @@
 # blut-notify
 
 `blut-notify` is BLUT's out-of-process notification boundary
-(docs/EXPORT_BOUNDARY.md §8, §9). A local sink (`exec`, stdout) gets the
-full message: its tenant, class and free-text summary. An off-box sink
-(Slack, Discord, ntfy, SMTP) gets only a typed notice of a job that
-`JobCustody::of_record` admits, and never a summary. Everything else is held
-on this machine.
+(docs/EXPORT_BOUNDARY.md §8, §9). A local sink (stdout, or an `exec` sink
+that says `boundary = "local"`) gets the full message: its tenant, class and
+free-text summary. An off-box sink (Slack, Discord, ntfy, SMTP, and an
+`exec` sink that does not say `local`) gets only a typed notice of a job
+that `JobCustody::of_record` admits, and never a summary. Everything else is
+held on this machine.
 
 A job is admitted only when its v2 `custody.json` is Open and this job's, its
 tenant marker agrees and is open, its `custody.log.jsonl` holds no
@@ -14,7 +15,12 @@ tenant marker agrees and is open, its `custody.log.jsonl` holds no
 it names (`-wal` included). The `custody` word is not read. While a job is
 held and the validation is stale, the daemon runs `blut export sweep --quick`
 (`--cli`, default `blut`) with a 30-second timeout, at most once per poll
-interval, and judges the job again.
+interval, and judges the job again. A line held from off-box sinks while the
+validation is stale is owed to them, not dropped: local sinks get it at
+once, and off-box sinks get it, and what came after it in its file, in
+order, once the validation is fresh and its job is admitted. The debt is
+kept in the cursor file. A line held under a fresh validation is held for
+good.
 
 The one-envelope stdin mode is for local composition. An envelope arrives as
 JSON on stdin, never as a command-line payload, and reaches a local boundary
@@ -38,6 +44,14 @@ single-writer locked; delivery is at-least-once. Network credentials are
 name = "ops"
 kind = "slack"
 webhook = { name = "BLUT_SLACK_WEBHOOK" }
+
+# A program that only writes on this machine. Without `boundary = "local"`
+# an exec sink is off-box: it is handed only typed notices.
+[[sink]]
+name = "journal"
+kind = "exec"
+program = "/usr/bin/systemd-cat"
+boundary = "local"
 
 [[rule]]
 name = "stage-failed"
@@ -83,9 +97,11 @@ job or a `restricted` line it stays out whatever the setting: the summary
 ends `(error withheld: restricted data)`.
 
 An SLA breach is judged by the engine's export boundary (`blut schedule sla
-check`), and the daemon admits its job by `of_record` again. An off-box sink
-gets `{"rule":…,"event":{"sla":{"rule","kind","job","observed","limit"}}}`;
-the breach's summary stays local.
+check`), which marks it `"admitted":true` when it admits the breach's job,
+and the daemon admits the job by `of_record` again. An off-box sink gets
+`{"rule":…,"event":{"sla":{"rule","kind","job","observed","limit"}}}`; the
+breach's summary stays local. The engine writes every breach Restricted, so
+blut-notify 0.4.0-alpha.1, which reads only the class, keeps it on the box.
 
 ## Experiment notifications
 
@@ -136,8 +152,15 @@ cautions, are reason text: local only, withheld unless
 An off-box sink gets `{"rule":…,"event":{"ledger":{"tenant","kind","arm"}}}`:
 the line's tenant, the event kind and the arm when it is a `Name`. A trial's
 job appears only when `of_record` admits it (as `"job"`), and a line about a
-trial, scorecard or preflight whose job is not admitted is held. No
-experiment name, model, checkpoint, hash or reason leaves.
+trial, scorecard or preflight whose job is not admitted is held. A verdict
+leaves only when every job behind it is admitted: the evaluation job and
+trained run of each scorecard it names, and every job of the trials of its
+seeds; its champion must be a checkpoint its champion's scorecards scored.
+A champion move leaves only with such a verdict behind it, between
+checkpoints that verdict scored, so a rollback, a re-pin or a move outside
+`blut exp` is held. An arm disposition that cites a verdict needs that
+verdict too. The daemon reads the whole ledger to find what a line rests
+on. No experiment name, model, checkpoint, hash or reason leaves.
 
 The tenant is the line's own `tenant`. A `clinical`/`restricted` tenant, or a
 line whose tenant is missing or does not parse, is restricted data: it reaches

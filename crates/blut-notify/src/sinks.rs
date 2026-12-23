@@ -273,6 +273,31 @@ mod tests {
         assert_eq!(build_sink(&exec).unwrap().boundary(), SinkBoundary::Local);
     }
 
+    /// An exec sink runs a program this sidecar cannot see into, which may
+    /// post anywhere: one that does not say `boundary = "local"` is off-box,
+    /// and gets only typed notices.
+    #[test]
+    fn an_exec_sink_is_off_box_unless_it_says_local() {
+        let config = |boundary: &str| {
+            crate::config::NotifyConfig::parse(&format!(
+                "[[sink]]\nname = \"hook\"\nkind = \"exec\"\nprogram = \"true\"\n{boundary}"
+            ))
+            .unwrap()
+        };
+        for (boundary, expected) in [
+            ("", SinkBoundary::OffBox),
+            ("boundary = \"off_box\"\n", SinkBoundary::OffBox),
+            ("boundary = \"local\"\n", SinkBoundary::Local),
+        ] {
+            let spec = &config(boundary).sink[0];
+            assert_eq!(
+                build_sink(spec).unwrap().boundary(),
+                expected,
+                "{boundary:?}"
+            );
+        }
+    }
+
     /// An off-box sink handed a local message refuses it before any
     /// request: no free text reaches the network, even past `deliver`.
     #[test]

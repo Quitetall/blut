@@ -7,7 +7,8 @@
 //! only as a typed [`Notice`] of a job [`Custodian`] admits: a status line
 //! as an [`ExportLine`], a breach as an `SlaNotice`, a ledger line as a
 //! [`LedgerNotice`](crate::ledger::LedgerNotice) (docs/EXPORT_BOUNDARY.md
-//! §8, §9).
+//! §8, §9). A line held from off-box sinks while the sweep's validation is
+//! stale is owed to them until a poll finds it fresh, and judges it anew.
 
 use std::io::{Read as _, Seek as _};
 
@@ -19,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{NotifyConfig, NotifyRule, NotifySource};
 use crate::custody::Custodian;
 use crate::{
-    Event, Notice, Notification, NotificationEnvelope, NotifyError, NotifySink, Words, deliver,
+    Event, Notice, Notification, NotificationEnvelope, NotifyError, NotifySink, SinkBoundary,
+    Words, deliver,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,7 +42,121 @@ struct CursorFile {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Cursor {
     identity: String,
+    /// Where the next new line starts: every sink is done with what is
+    /// before it.
     offset: u64,
+    /// Where the first line off-box sinks are owed starts: they were held
+    /// from it, and what follows it, while the validation was stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<u64>,
+}
+
+/// One source file's lines this poll.
+struct Lines {
+    /// The file's cursor key.
+    key: String,
+    /// Where the first line off-box sinks were owed starts, as the poll
+    /// found it.
+    pending: Option<u64>,
+    /// Whether the owed lines were read again: the validation is fresh.
+    replay: bool,
+    /// The lines off-box sinks are owed, read again. Local sinks had them.
+    owed: Vec<Line>,
+    /// The lines after the cursor.
+    new: Vec<Line>,
+}
+
+impl Lines {
+    fn is_empty(&self) -> bool {
+        self.owed.is_empty() && self.new.is_empty()
+    }
+
+    /// Each line, owed ones first, in file order.
+    fn each(&self) -> impl Iterator<Item = (&Line, Phase)> {
+        let owed = self.owed.iter().map(|line| (line, Phase::Owed));
+        owed.chain(self.new.iter().map(|line| (line, Phase::New)))
+    }
+}
+
+/// One complete line and where it starts.
+struct Line {
+    start: u64,
+    text: String,
+}
+
+/// Whether a line was read before, and is owed to off-box sinks, or is new.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Owed,
+    New,
+}
+
+/// Which sinks a line goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// Every sink of each rule it matches.
+    All,
+    /// Local sinks only: off-box sinks are owed it.
+    Local,
+    /// Off-box sinks only: they were owed it, and local sinks had it.
+    OffBox,
+}
+
+/// From which line of one file off-box sinks are owed what follows.
+///
+/// A line held from an off-box sink while the sweep's validation is stale
+/// may be held only for that, which `of_record` does not say. So it is not
+/// dropped: off-box sinks are owed it and every later line of its file, in
+/// order, until a poll finds the validation fresh. That poll reads them
+/// again for off-box sinks only, and judges each one anew; a line held
+/// under a fresh validation is held for good.
+struct Owing {
+    /// The start of the first owed line; `None` while nothing is owed.
+    from: Option<u64>,
+    /// Whether the validation is stale, read at the first held line.
+    stale: Option<bool>,
+}
+
+impl Owing {
+    /// What `lines` owes as the poll begins: nothing when its owed lines
+    /// are read again.
+    fn of(lines: &Lines) -> Self {
+        Self {
+            from: if lines.replay { None } else { lines.pending },
+            stale: None,
+        }
+    }
+
+    /// Which sinks a line of `phase` goes to; `None` for an owed line
+    /// still owed.
+    fn reach(&self, phase: Phase) -> Option<Reach> {
+        match (phase, self.from.is_some()) {
+            (Phase::Owed, true) => None,
+            (Phase::Owed, false) => Some(Reach::OffBox),
+            (Phase::New, true) => Some(Reach::Local),
+            (Phase::New, false) => Some(Reach::All),
+        }
+    }
+
+    /// The line at `start` was `held` from an off-box sink: while the
+    /// validation is stale, off-box sinks are owed it and what follows.
+    fn held(&mut self, held: bool, start: u64, custodian: &Custodian) {
+        if held
+            && self.from.is_none()
+            && *self
+                .stale
+                .get_or_insert_with(|| !custodian.validation_fresh())
+        {
+            self.from = Some(start);
+        }
+    }
+
+    /// Record the debt in the cursor of `key`.
+    fn settle(self, key: &str, cursors: &mut CursorFile) {
+        if let Some(cursor) = cursors.file.get_mut(key) {
+            cursor.pending = self.from;
+        }
+    }
 }
 
 struct LockGuard {
@@ -199,6 +315,9 @@ impl Notifier {
         sla_path: &std::path::Path,
     ) -> Result<RunReport, String> {
         let mut report = RunReport::default();
+        // Whether the sweep's validation is fresh, read once a poll and only
+        // when some file owes off-box sinks a line.
+        let mut fresh = None;
         let mut jobs: Vec<std::path::PathBuf> = match std::fs::read_dir(jobs_dir) {
             Ok(entries) => entries
                 .filter_map(|entry| entry.ok())
@@ -217,109 +336,140 @@ impl Notifier {
             else {
                 continue;
             };
-            let mut lines = Vec::new();
+            let mut files = Vec::new();
             for status_path in [job_dir.join("status.jsonl.1"), job_dir.join("status.jsonl")] {
-                lines.extend(self.read_new_lines(&status_path)?);
+                files.extend(self.read_lines(&status_path, &mut fresh)?);
             }
-            if lines.is_empty() {
+            if files.iter().all(Lines::is_empty) {
                 continue;
             }
-            // The job's custody, by its v2 record (§9): its tenant marker,
-            // and the job when it may leave the box.
+            // The job's custody, by its v2 record (§9), judged after its
+            // lines were read: its tenant marker, and the job when it may
+            // leave the box.
             let custody = self.custodian.job(&job_dir);
             let tenant = custody.tenant().cloned().unwrap_or_default();
-            for line in lines {
-                report.lines_read += 1;
-                let value: serde_json::Value = match serde_json::from_str(&line) {
-                    Ok(value) => value,
+            for lines in files {
+                let mut owing = Owing::of(&lines);
+                for (line, phase) in lines.each() {
+                    let Some(reach) = owing.reach(phase) else {
+                        continue;
+                    };
+                    report.lines_read += usize::from(phase == Phase::New);
+                    let value: serde_json::Value = match serde_json::from_str(&line.text) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            report.malformed += usize::from(phase == Phase::New);
+                            continue;
+                        }
+                    };
+                    let marked_restricted = value.get("data_class").is_some_and(|class| {
+                        class
+                            .as_str()
+                            .map(DataClass::from_marker)
+                            .is_none_or(|class| class == DataClass::Restricted)
+                    });
+                    let job = custody.job().filter(|_| !marked_restricted);
+                    let class = if job.is_some() {
+                        DataClass::Internal
+                    } else {
+                        DataClass::Restricted
+                    };
+                    let local = NotificationEnvelope {
+                        tenant: tenant.clone(),
+                        data_class: class,
+                        summary: status_summary(&job_id, &value, class, self.include_error_text),
+                    };
+                    let stages = &self.stages;
+                    let held = route(
+                        &self.rules,
+                        &self.rule_names,
+                        &mut self.sinks,
+                        NotifySource::Status,
+                        &value,
+                        &local,
+                        &|| {
+                            job.and_then(|job| ExportLine::of(job.clone(), &value, stages))
+                                .map(Event::Status)
+                        },
+                        reach,
+                        &mut report,
+                    )?;
+                    owing.held(held, line.start, &self.custodian);
+                }
+                owing.settle(&lines.key, &mut self.cursors);
+            }
+        }
+
+        if let Some(lines) = self.read_lines(sla_path, &mut fresh)? {
+            let mut owing = Owing::of(&lines);
+            for (line, phase) in lines.each() {
+                let Some(reach) = owing.reach(phase) else {
+                    continue;
+                };
+                report.lines_read += usize::from(phase == Phase::New);
+                let breach = match SlaBreach::from_line(&line.text) {
+                    Ok(breach) => breach,
                     Err(_) => {
-                        report.malformed += 1;
+                        report.malformed += usize::from(phase == Phase::New);
                         continue;
                     }
                 };
-                let marked_restricted = value.get("data_class").is_some_and(|class| {
-                    class
-                        .as_str()
-                        .map(DataClass::from_marker)
-                        .is_none_or(|class| class == DataClass::Restricted)
-                });
-                let job = custody.job().filter(|_| !marked_restricted);
-                let class = if job.is_some() {
-                    DataClass::Internal
-                } else {
-                    DataClass::Restricted
+                let value = serde_json::to_value(&breach)
+                    .map_err(|_| "serialize SLA breach for matching".to_string())?;
+                // The producer judged the breach by the export boundary; it
+                // leaves only typed, for a job `of_record` admits too (G2).
+                let job = self.custodian.admit(jobs_dir, &breach.job_id);
+                let notice = || {
+                    job.clone()
+                        .and_then(|job| blut_types::sla::SlaNotice::of(job, &breach))
                 };
-                let local = NotificationEnvelope {
-                    tenant: tenant.clone(),
-                    data_class: class,
-                    summary: status_summary(&job_id, &value, class, self.include_error_text),
-                };
-                let stages = &self.stages;
-                route(
+                let local = crate::breach_envelope(&breach, notice().is_some());
+                let held = route(
                     &self.rules,
                     &self.rule_names,
                     &mut self.sinks,
-                    NotifySource::Status,
+                    NotifySource::Sla,
                     &value,
                     &local,
-                    &|| {
-                        job.and_then(|job| ExportLine::of(job.clone(), &value, stages))
-                            .map(Event::Status)
-                    },
+                    &|| notice().map(Event::Sla),
+                    reach,
                     &mut report,
                 )?;
+                owing.held(held, line.start, &self.custodian);
             }
+            owing.settle(&lines.key, &mut self.cursors);
         }
 
-        for line in self.read_new_lines(sla_path)? {
-            report.lines_read += 1;
-            let breach = match SlaBreach::from_line(&line) {
-                Ok(breach) => breach,
-                Err(_) => {
-                    report.malformed += 1;
-                    continue;
-                }
+        if let Some(ledger) = self.ledger.clone()
+            && let Some(lines) = self.read_lines(&ledger, &mut fresh)?
+        {
+            // What a verdict, a champion move or an arm disposition rests
+            // on, from the whole ledger as it is now.
+            let backing = if lines.is_empty() {
+                crate::ledger::Backing::default()
+            } else {
+                crate::ledger::Backing::read(&ledger)
             };
-            let value = serde_json::to_value(&breach)
-                .map_err(|_| "serialize SLA breach for matching".to_string())?;
-            // The producer judged the breach by the export boundary; it
-            // leaves only typed, for a job `of_record` admits too (G2).
-            let job = self.custodian.admit(jobs_dir, &breach.job_id);
-            let export = job
-                .clone()
-                .and_then(|job| blut_types::sla::SlaNotice::of(job, &breach))
-                .is_some();
-            let local = crate::breach_envelope(&breach, export);
-            route(
-                &self.rules,
-                &self.rule_names,
-                &mut self.sinks,
-                NotifySource::Sla,
-                &value,
-                &local,
-                &|| {
-                    job.clone()
-                        .and_then(|job| blut_types::sla::SlaNotice::of(job, &breach))
-                        .map(Event::Sla)
-                },
-                &mut report,
-            )?;
-        }
-
-        if let Some(ledger) = self.ledger.clone() {
-            for line in self.read_new_lines(&ledger)? {
-                report.lines_read += 1;
-                let value = match serde_json::from_str::<serde_json::Value>(&line) {
+            let mut owing = Owing::of(&lines);
+            for (line, phase) in lines.each() {
+                let Some(reach) = owing.reach(phase) else {
+                    continue;
+                };
+                report.lines_read += usize::from(phase == Phase::New);
+                let value = match serde_json::from_str::<serde_json::Value>(&line.text) {
                     Ok(value) if value.is_object() => value,
                     _ => {
-                        report.malformed += 1;
+                        report.malformed += usize::from(phase == Phase::New);
                         continue;
                     }
                 };
                 let (tenant, class) = crate::ledger::ledger_custody(&value);
                 let custodian = &mut self.custodian;
-                let notice =
-                    crate::ledger::ledger_notice(&value, &mut |job| custodian.admit(jobs_dir, job));
+                let notice = crate::ledger::ledger_notice(
+                    &value,
+                    &mut |job| custodian.admit(jobs_dir, job),
+                    &backing,
+                );
                 let local = NotificationEnvelope {
                     summary: crate::ledger::ledger_summary(
                         &value,
@@ -334,7 +484,7 @@ impl Notifier {
                         DataClass::Restricted
                     },
                 };
-                route(
+                let held = route(
                     &self.rules,
                     &self.rule_names,
                     &mut self.sinks,
@@ -342,62 +492,105 @@ impl Notifier {
                     &value,
                     &local,
                     &|| notice.clone().map(Event::Ledger),
+                    reach,
                     &mut report,
                 )?;
+                owing.held(held, line.start, &self.custodian);
             }
+            owing.settle(&lines.key, &mut self.cursors);
         }
 
         self.save_cursors()?;
         Ok(report)
     }
 
-    fn read_new_lines(&mut self, path: &std::path::Path) -> Result<Vec<String>, String> {
+    /// The lines of `path` this poll: those off-box sinks are owed, read
+    /// again only when the validation is fresh (`fresh`, read once a poll,
+    /// running the sweep when it is stale and due), and the complete lines
+    /// after the cursor, which moves past them. `None` when there is no
+    /// such file.
+    fn read_lines(
+        &mut self,
+        path: &std::path::Path,
+        fresh: &mut Option<bool>,
+    ) -> Result<Option<Lines>, String> {
         let metadata = match std::fs::metadata(path) {
             Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => return Ok(Vec::new()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(format!("stat notification source {}", path.display())),
         };
         let key = path.to_string_lossy().into_owned();
         let identity = file_identity(&metadata);
         // Rotation renames `status.jsonl` to `status.jsonl.1`. Carry the
-        // inode/file-identity cursor across that path change so rotation does
-        // not systematically redeliver the entire old stream.
-        let inherited_offset = self
+        // inode/file-identity cursor, and what it owes, across that path
+        // change so rotation neither redelivers the old stream nor drops a
+        // debt.
+        let inherited = self
             .cursors
             .file
             .values()
             .filter(|cursor| cursor.identity == identity)
-            .map(|cursor| cursor.offset)
-            .max()
-            .unwrap_or(0);
-        let cursor = self.cursors.file.entry(key).or_default();
+            .max_by_key(|cursor| cursor.offset)
+            .map(|cursor| (cursor.offset, cursor.pending))
+            .unwrap_or_default();
+        let Self {
+            cursors, custodian, ..
+        } = self;
+        let cursor = cursors.file.entry(key.clone()).or_default();
         if cursor.identity != identity {
             cursor.identity = identity;
-            cursor.offset = inherited_offset;
+            (cursor.offset, cursor.pending) = inherited;
         }
         if cursor.offset > metadata.len() {
-            cursor.offset = 0; // copy-truncate or corrupt/stale cursor
+            // copy-truncate or corrupt/stale cursor
+            cursor.offset = 0;
+            cursor.pending = None;
         }
+        let owed_from = cursor
+            .pending
+            .filter(|_| *fresh.get_or_insert_with(|| custodian.fresh()));
+        let from = owed_from.unwrap_or(cursor.offset);
         let mut file = std::fs::File::open(path)
             .map_err(|_| format!("open notification source {}", path.display()))?;
-        file.seek(std::io::SeekFrom::Start(cursor.offset))
+        file.seek(std::io::SeekFrom::Start(from))
             .map_err(|_| format!("seek notification source {}", path.display()))?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(|_| format!("read notification source {}", path.display()))?;
-        let Some(last_newline) = bytes.iter().rposition(|byte| *byte == b'\n') else {
-            return Ok(Vec::new()); // keep incomplete tail for next poll
+        // Keep an incomplete tail for the next poll.
+        let complete = match bytes.iter().rposition(|byte| *byte == b'\n') {
+            Some(last_newline) => &bytes[..=last_newline],
+            None => &[][..],
         };
-        let complete = &bytes[..=last_newline];
         let text = std::str::from_utf8(complete)
             .map_err(|_| format!("notification source {} is not UTF-8", path.display()))?;
-        cursor.offset += complete.len() as u64;
-        Ok(text
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(str::to_string)
-            .collect())
+        let mut lines = Lines {
+            key,
+            pending: cursor.pending,
+            replay: owed_from.is_some(),
+            owed: Vec::new(),
+            new: Vec::new(),
+        };
+        let mut start = from;
+        for raw in text.split_inclusive('\n') {
+            let line = Line {
+                start,
+                text: raw.trim_end_matches(['\n', '\r']).to_string(),
+            };
+            let owed = start < cursor.offset;
+            start += raw.len() as u64;
+            if line.text.trim().is_empty() {
+                continue;
+            }
+            if owed {
+                lines.owed.push(line);
+            } else {
+                lines.new.push(line);
+            }
+        }
+        cursor.offset = cursor.offset.max(from + complete.len() as u64);
+        Ok(Some(lines))
     }
 
     fn save_cursors(&self) -> Result<(), String> {
@@ -423,10 +616,12 @@ impl Notifier {
     }
 }
 
-/// Route one line to the sinks of every rule that matches it: each sink
-/// gets `local`, prefixed with the rule, when it is local, and the notice
-/// of `event()` when it is off-box and `event()` gives one. A held
-/// delivery counts as `custody_refused`.
+/// Route one line to the sinks of every rule that matches it, within
+/// `reach`: each sink gets `local`, prefixed with the rule, when it is
+/// local, and the notice of `event()` when it is off-box and `event()`
+/// gives one. A held delivery, and an off-box one `reach` leaves out,
+/// counts as `custody_refused`. `Ok(true)` when some off-box sink was
+/// held.
 #[allow(clippy::too_many_arguments)]
 fn route(
     rules: &[NotifyRule],
@@ -436,13 +631,17 @@ fn route(
     value: &serde_json::Value,
     local: &NotificationEnvelope,
     event: &dyn Fn() -> Option<Event>,
+    reach: Reach,
     report: &mut RunReport,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut held = false;
     for rule in rules {
         if !rule.matches(source, value) {
             continue;
         }
-        report.matched += 1;
+        if reach != Reach::OffBox {
+            report.matched += 1;
+        }
         let mut envelope = local.clone();
         envelope.summary = format!("rule '{}': {}", rule.name, local.summary);
         let notice = event().map(|event| Notice::new(Label::lookup(rule_names, &rule.name), event));
@@ -451,16 +650,28 @@ fn route(
             let sink = sinks
                 .get_mut(name)
                 .ok_or_else(|| format!("rule references unavailable sink {name:?}"))?;
+            match (reach, sink.boundary()) {
+                (Reach::Local, SinkBoundary::OffBox) => {
+                    held = true;
+                    report.custody_refused += 1;
+                    continue;
+                }
+                (Reach::OffBox, SinkBoundary::Local) => continue,
+                _ => {}
+            }
             match deliver(sink.as_mut(), &notification) {
                 Ok(()) => report.delivered += 1,
-                Err(NotifyError::Held) => report.custody_refused += 1,
+                Err(NotifyError::Held) => {
+                    held = true;
+                    report.custody_refused += 1;
+                }
                 Err(NotifyError::Sink(error)) => {
                     return Err(format!("sink {name:?} failed: {error}"));
                 }
             }
         }
     }
-    Ok(())
+    Ok(held)
 }
 
 /// The longest error excerpt a status summary carries, in characters.
@@ -548,8 +759,8 @@ mod tests {
     use blut_types::trust::VerdictWord;
 
     use super::*;
+    use crate::Payload;
     use crate::fixture::{JOB, World, held_cases};
-    use crate::{Payload, SinkBoundary};
 
     /// What a sink was handed: the local summary, or the off-box body.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -873,11 +1084,12 @@ mod tests {
                 kind: SlaKind::MaxRuntime,
                 job_id: job.into(),
                 tenant: "research/dev".into(),
-                data_class: DataClass::Internal,
+                data_class: DataClass::Restricted,
                 observed_secs: 20,
                 limit_secs: 10,
                 summary: format!("max_runtime breach on job {job}: 20s vs limit 10s"),
                 detected_unix: 1,
+                admitted: true,
             };
             append(&sla, &breach.to_line());
         }
@@ -960,6 +1172,159 @@ mod tests {
         );
         assert_eq!(rig.poll(&w).custody_refused, 1);
         assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 2);
+    }
+
+    /// A line held from off-box sinks only because the validation is stale
+    /// is owed to them, not consumed: once the validation is fresh, they get
+    /// it, once and in order, and local sinks do not get it again. The debt
+    /// survives a restart. A line held under a fresh validation is held for
+    /// good.
+    #[test]
+    fn a_line_held_by_a_stale_validation_leaves_once_it_is_fresh() {
+        let w = World::new();
+        w.v2_job(JOB, "research/dev", VerdictWord::Open);
+        let restricted = "20261224-120000-000000002";
+        w.v2_job(restricted, "research/dev", VerdictWord::Restricted);
+        std::fs::write(w.registry(), b"registry, changed").unwrap();
+        let status = w.job(JOB).join("status.jsonl");
+        let line = |node: u32| format!(r#"{{"kind":"stage_failed","node_idx":{node}}}"#);
+        append(&status, &line(1));
+        append(&w.job(restricted).join("status.jsonl"), &line(7));
+        let mut rig = Rig::new(&w, vec![status_rule()]);
+        assert_eq!(rig.poll(&w).custody_refused, 2);
+        append(&status, &line(2));
+        rig.poll(&w);
+        assert!(rig.remote().is_empty());
+        assert_eq!(rig.local().len(), 3);
+        // A restart keeps what the off-box sinks are owed.
+        drop(rig);
+        let mut rig = Rig::new(&w, vec![status_rule()]);
+        assert_eq!(rig.poll(&w).custody_refused, 0);
+        w.validate();
+        rig.poll(&w);
+        let sent = |node: u32| {
+            Seen::OffBox(format!(
+                r#"{{"rule":"failed","event":{{"status":{{"job":"{JOB}","kind":"stage_failed","node":{node}}}}}}}"#
+            ))
+        };
+        assert_eq!(rig.remote(), [sent(1), sent(2)]);
+        assert!(rig.local().is_empty(), "local sinks had them already");
+        // Paid once; the restricted job's line is held for good.
+        append(&status, &line(3));
+        rig.poll(&w);
+        assert_eq!(rig.remote(), [sent(1), sent(2), sent(3)]);
+        assert_eq!(rig.local().len(), 1);
+    }
+
+    /// The tailer finds what a verdict rests on in the whole ledger: a
+    /// verdict whose scorecards' jobs are admitted leaves, one with no
+    /// scorecard behind it is held, as is a champion move with no verdict.
+    #[test]
+    fn a_verdict_leaves_only_with_its_backing_in_the_ledger() {
+        use blut_types::experiment::{
+            ChampionChanged, ChampionRef, ChangeCause, Decision, ExpRecord, ExpVerdict,
+            ScoreProvenance, Scorecard, ScorecardRecorded, ScoredSubject, StatsLevel,
+            VerdictAction, VerdictRecorded,
+        };
+        let eval = "20261224-120000-000000004";
+        let w = World::new();
+        for job in [JOB, eval] {
+            w.v2_job(job, "research/dev", VerdictWord::Open);
+        }
+        let ledger = w.td.path().join("exp-ledger.jsonl");
+        let line = |record: ExpRecord| serde_json::to_string(&record).unwrap();
+        let card = |id: &str, subject: ScoredSubject| {
+            line(ExpRecord::from(ScorecardRecorded::new(
+                1,
+                id,
+                Scorecard::new(
+                    "lr-sweep",
+                    "research/dev",
+                    subject,
+                    "suite",
+                    Default::default(),
+                    ScoreProvenance::new(eval, Vec::new()),
+                ),
+            )))
+        };
+        let verdict = |id: &str, cards: &[&str]| {
+            let to = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+            let verdict = ExpVerdict::new(
+                "lr-sweep",
+                "research/dev",
+                "warmup",
+                "fp-1",
+                StatsLevel::Checkpoint,
+                "m-0",
+                Decision::Promote,
+            )
+            .with_champion_scorecards(to(&cards[..cards.len().min(1)]))
+            .with_challenger_scorecards(to(&cards[cards.len().min(1)..]));
+            line(ExpRecord::from(VerdictRecorded::new(
+                2,
+                id,
+                verdict,
+                VerdictAction::Auto,
+                "auto",
+            )))
+        };
+        let moved = line(ExpRecord::from(ChampionChanged::new(
+            "research/dev",
+            "lr-sweep",
+            3,
+            "eeg-net",
+            ChangeCause::Rollback,
+            ChampionRef::new("m-0"),
+            1,
+        )));
+        for text in [
+            card(
+                "c-0",
+                ScoredSubject::Champion {
+                    model_id: "m-0".into(),
+                    config_fingerprint: String::new(),
+                },
+            ),
+            card(
+                "c-1",
+                ScoredSubject::Trial {
+                    arm: "warmup".into(),
+                    trial_id: "lr-sweep.warmup.s1".into(),
+                    seed: 1,
+                    seed_index: 0,
+                    run_uid: JOB.into(),
+                    model_id: "m-1".into(),
+                    config_fingerprint: "fp-1".into(),
+                },
+            ),
+            verdict("v-1", &["c-0", "c-1"]),
+            verdict("v-2", &[]),
+            moved,
+        ] {
+            append(&ledger, &text);
+        }
+        let ledger_rule = |kind: &str| NotifyRule {
+            name: kind.into(),
+            ..rule(NotifySource::Ledger, "kind", kind)
+        };
+        let mut rig = Rig::new(
+            &w,
+            vec![
+                ledger_rule("verdict_recorded"),
+                ledger_rule("champion_changed"),
+            ],
+        );
+        rig.notifier.ledger = Some(ledger);
+        let report = rig.poll(&w);
+        assert_eq!(
+            rig.remote(),
+            [Seen::OffBox(
+                r#"{"rule":"verdict_recorded","event":{"ledger":{"tenant":"research/dev","kind":"verdict_recorded","arm":"warmup"}}}"#
+                    .into()
+            )]
+        );
+        assert_eq!(rig.local().len(), 3);
+        assert_eq!(report.custody_refused, 2);
     }
 
     #[test]
