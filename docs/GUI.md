@@ -293,7 +293,15 @@ their own rules unchanged.
      check, is not passed.
 
    A variable not named above is passed as it is: blut-web cannot tell a
-   path from any other value in a name it does not know.
+   path from any other value in a name it does not know. A stage BLUT
+   runs in a systemd unit (the default containment on Linux) gets this
+   environment too: the unit starts from the user manager's environment,
+   so the engine unsets each variable there that the run does not have,
+   and a variable not passed here does not come back with the value the
+   manager imported from the login session (docs/GENERAL_RUNNER.md §15).
+   A job that `blut queue recover` resumes after a reboot
+   (`blut-recover-<job>`) starts from the user manager's environment
+   instead, not from blut-web's.
    blut-web logs at start-up each entry it drops, each variable it does
    not pass and each value in the workspace it passes. An entry that does
    not exist at start-up stays dropped, and every entry stays the

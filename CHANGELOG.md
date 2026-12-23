@@ -859,6 +859,23 @@ release has had.
   data path through `/proc/self`, `/proc/thread-self`, `/proc/<pid>` or
   `/dev/fd` is now logged. The guarantee still covers only the variables
   blut-web names, as docs/GUI.md item 8 lists them.
+- **A stage in a systemd unit gets no variable of the user manager's that
+  its run lacks.** A `systemd-run --user` unit starts from the user
+  manager's environment, and `--setenv` only adds to it. So a variable
+  blut-web's launcher removed from a GUI run (`TMPDIR`, `HF_HOME` or
+  `VIRTUAL_ENV` in the workspace, a `PYTHONPATH` or `LD_PRELOAD` left with
+  nothing) reached the trainer's unit with the value the manager had
+  imported from the login session, which blut-web never checked. A
+  command stage passes only `PATH`, `HOME`, `USER`, `LANG`, `TMPDIR` and
+  its `env_pass`, so it got every other variable of the manager's, even a
+  `PYTHONPATH` the launcher had cut. Now the engine reads the manager's
+  environment (`systemctl --user show-environment`) before it starts a
+  unit and unsets (`UnsetEnvironment=`) each variable there that the unit
+  is not given, except those systemd sets to describe the unit
+  (`INVOCATION_ID`, …). It starts no unit when that environment cannot be
+  read. A command stage under systemd now gets what it gets under the
+  other backends: a variable it needs from the session (`DISPLAY`,
+  `DBUS_SESSION_BUS_ADDRESS`) must be in its `env_pass`.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send
