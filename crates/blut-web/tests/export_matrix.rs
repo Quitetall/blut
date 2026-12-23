@@ -33,7 +33,7 @@
 //! without a wildcard, so a new surface does not compile until it is driven.
 //! The guards at the end hold the surface registry to the code.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use blut::export::surfaces::{
@@ -394,13 +394,15 @@ fn exp_fixtures() -> PathBuf {
 const EXP_CHAMPION: &str = "a0";
 const EXP_FIRST_CHAMPION: &str = "c0";
 const EXP_CTRL: &str = "b0";
-/// The fixture's open trial jobs with directories, and without.
+/// The fixture's open trial jobs with directories, and without (the last
+/// the first champion's eval job, which scored it).
 const EXP_JOB_DIRS: &[&str] = &["20261201-100100-000000001", "20261201-100200-000000003"];
 const EXP_JOBS_GONE: &[&str] = &[
     "20261201-100300-000000005",
     "20261201-100400-000000006",
     "20261201-101100-000000002",
     "20261201-101200-000000004",
+    "20261201-100900-000000008",
 ];
 /// The `ctrl` train job whose directory is the restricted trial's template.
 const EXP_CTRL_JOB: &str = "20261201-100200-000000003";
@@ -409,11 +411,86 @@ fn repeated(pair: &str) -> String {
     pair.repeat(32)
 }
 
+/// World B's records of the open experiment drawn from what the boundary
+/// withholds there, each of which an export leaves out: a scorecard of the
+/// champion (`champion`, or the fixture's) that the restricted job
+/// `trial_job` measured, newer than any other; a verdict of `ctrl` listing
+/// it; a verdict that rejects `ctrl` for its restricted trial's seed, which
+/// diverged, listing no scorecard; and a failed preflight of `conv` run by
+/// `trial_job`, newer than the fixture's, with the refusal of a `conv`
+/// trial for it.
+fn exp_drawn_from_restricted(champion: Option<&str>, trial_job: &str) -> String {
+    let id = |pair: &str| format!("sha256:{}", repeated(pair));
+    let champion = format!(
+        "sha256:{}",
+        champion
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| repeated(EXP_CHAMPION))
+    );
+    let head = |kind: &str, at: u64| {
+        format!(
+            "{{\"kind\":\"{kind}\",\"schema\":\"blut.exp-ledger/v1\",\"tenant\":\"default\",\
+             \"experiment\":\"digits\",\"at_unix\":{at},"
+        )
+    };
+    let verdict = |d: &str, cards: &str, seeds: &str, decision: &str| {
+        format!(
+            "{}\"verdict_id\":\"{}\",\"verdict\":{{\"schema\":\"blut.exp-verdict/v1\",\
+             \"experiment\":\"digits\",\"tenant\":\"default\",\"arm\":\"ctrl\",\
+             \"config_fingerprint\":\"{}\",\"level\":\"checkpoint\",\
+             \"champion_model_id\":\"{champion}\",\"champion_scorecards\":{cards},\
+             \"suite_hash\":\"{}\",\"policy_hash\":\"\",\"algo\":\"\",\"rng_seed\":0,\
+             \"resamples\":0,\"look\":2,\"consumes_look\":true,\"evidence_digest\":\"\",\
+             \"family_size\":1,\"alpha_effective\":0.0,\"seeds\":{seeds},\
+             \"decision\":{decision}}},\"action\":\"none\",\"by\":\"blut\"}}\n",
+            head("verdict_recorded", 1_796_121_100),
+            id(d),
+            id("f2"),
+            id("5a"),
+        )
+    };
+    [
+        format!(
+            "{}\"scorecard_id\":\"{}\",\"scorecard\":{{\"schema\":\"blut.scorecard/v2\",\
+             \"experiment\":\"digits\",\"tenant\":\"default\",\
+             \"subject\":{{\"champion\":{{\"model_id\":\"{champion}\"}}}},\
+             \"suite_hash\":\"{}\",\"metrics\":{{\"accuracy\":{{\"value\":0.6,\
+             \"status\":\"measured\",\"n\":1000,\"aggregate\":\"mean\"}}}},\
+             \"provenance\":{{\"eval_job_id\":\"{trial_job}\"}}}}}}\n",
+            head("scorecard_recorded", 1_796_121_000),
+            id("e7"),
+            id("5a"),
+        ),
+        verdict("d7", &format!("[\"{}\"]", id("e7")), "[]", "\"reported\""),
+        verdict(
+            "d8",
+            "[]",
+            "[{\"seed\":1,\"seed_index\":1,\"outcome\":\"diverged\"}]",
+            "{\"reject\":{\"reasons\":[{\"diverged\":{\"seed\":1}}]}}",
+        ),
+        format!(
+            "{}\"by\":\"ana\",\"arm\":\"conv\",\"config_fingerprint\":\"{}\",\
+             \"suite_hash\":\"{}\",\"outcome\":\"failed\",\"job_ids\":[\"{trial_job}\"],\
+             \"host\":\"gpu-1\",\"gpu_ms\":0}}\n",
+            head("preflight_recorded", 1_796_121_200),
+            id("f1"),
+            id("5a"),
+        ),
+        format!(
+            "{}\"trial_id\":\"digits.conv.s9\",\
+             \"reason\":{{\"preflight\":{{\"codes\":[\"E901\"]}}}}}}\n",
+            head("trial_refused", 1_796_121_201),
+        ),
+    ]
+    .concat()
+}
+
 /// The open experiment `digits` of tenant `default` (the fixture's ledger,
-/// registry pointers, trial jobs and their curves), whose champion is
-/// `champion` (a hash the boundary withholds, in a shape that has one), with
-/// one trial of arm `ctrl` run by the restricted job `trial_job` (marked
-/// `trial_tenant`), whose curve has `extra_steps` more points in world B.
+/// registry pointers, trial jobs and their curves, and one more `conv`
+/// trial, queued), whose champion is `champion` (a hash the boundary
+/// withholds, in a shape that has one), with one trial of arm `ctrl` run by
+/// the restricted job `trial_job` (marked `trial_tenant`), whose curve has
+/// `extra_steps` more points in world B.
 fn build_exp(
     w: &World,
     champion: Option<&str>,
@@ -448,6 +525,16 @@ fn build_exp(
         }
     }
     ledger.push_str(&extra);
+    // One more `conv` trial, queued; B's ledger refuses it for a preflight
+    // that ran in a restricted job.
+    let queued = ledger
+        .lines()
+        .find(|l| l.contains("\"kind\":\"trial_queued\"") && l.contains("digits.conv.s2"))
+        .unwrap()
+        .replace("digits.conv.s2", "digits.conv.s9")
+        .replace("\"seed\":2,\"seed_index\":2", "\"seed\":9,\"seed_index\":9");
+    ledger.push_str(&queued);
+    ledger.push('\n');
     std::fs::write(w.root.join("exp-ledger.jsonl"), ledger).unwrap();
     // The open trial jobs.
     for job in EXP_JOB_DIRS {
@@ -1145,6 +1232,7 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
         let mut text = std::fs::read_to_string(&ledger).unwrap();
         text.push_str(&declared);
         text.push('\n');
+        text.push_str(&exp_drawn_from_restricted(champion.as_deref(), &trial_job));
         std::fs::write(&ledger, text).unwrap();
     }
     if shape == Shape::S17RegistryAbsent {
@@ -2051,6 +2139,17 @@ fn run_shape(shape: Shape) -> Vec<String> {
                 wanted.push(("behind higher-priority work".into(), surface, held.clone()));
             }
         }
+        // The open experiment's preflight; and, where its champion is open,
+        // its verdicts, which list a scorecard of it by an open eval job.
+        wanted.push((
+            "\"preflight\":\"passed\"".into(),
+            "WebExp",
+            "/api/exp/digits".into(),
+        ));
+        if !overlays[0].champion_withheld {
+            wanted.push(("d1d1d1d1".into(), "WebExp", "/verdicts".into()));
+            wanted.push(("d2d2d2d2".into(), "WebExp", "/verdicts".into()));
+        }
         // The GUI runs an open plan, and shows an open launch with its job
         // and its log, the line naming a withheld job scrubbed.
         wanted.push((
@@ -2692,15 +2791,644 @@ fn handler_module(sources: &BTreeMap<String, String>, from: &str, name: &str) ->
     }
 }
 
+/// `text` with every comment and the contents of every string and character
+/// literal blanked (spaces; line breaks kept), so offsets agree with `text`
+/// and a scan of code sees no text.
+fn blank_literals(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for b in &mut out[from.min(bytes.len())..to.min(bytes.len())] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    };
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        if rest.starts_with(b"//") {
+            let end = rest
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len(), |p| i + p);
+            blank(&mut out, i, end);
+            i = end;
+            continue;
+        }
+        if rest.starts_with(b"/*") {
+            let (mut depth, mut j) = (0usize, i);
+            while j < bytes.len() {
+                if bytes[j..].starts_with(b"/*") {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j..].starts_with(b"*/") {
+                    depth -= 1;
+                    j += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            blank(&mut out, i, j);
+            i = j;
+            continue;
+        }
+        let raw = if rest.starts_with(b"br") {
+            Some(2)
+        } else if rest.starts_with(b"r") {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(skip) = raw.filter(|_| i == 0 || !ident(bytes[i - 1])) {
+            let hashes = rest[skip..].iter().take_while(|&&b| b == b'#').count();
+            if rest.get(skip + hashes) == Some(&b'"') {
+                let start = i + skip + hashes + 1;
+                let mut close = vec![b'"'];
+                close.extend(std::iter::repeat_n(b'#', hashes));
+                let end = bytes[start..]
+                    .windows(close.len())
+                    .position(|w| w == close.as_slice())
+                    .map_or(bytes.len(), |p| start + p);
+                blank(&mut out, start, end);
+                i = end + close.len();
+                continue;
+            }
+        }
+        match bytes[i] {
+            b'"' => {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    j += if bytes[j] == b'\\' { 2 } else { 1 };
+                }
+                blank(&mut out, i + 1, j);
+                i = j + 1;
+                continue;
+            }
+            // A character literal; a lifetime is left alone.
+            b'\'' if rest.get(1) == Some(&b'\\') => {
+                let end = bytes
+                    .get(i + 3..)
+                    .and_then(|tail| tail.iter().position(|&b| b == b'\''))
+                    .map_or(bytes.len(), |p| i + 3 + p);
+                blank(&mut out, i + 1, end);
+                i = end + 1;
+                continue;
+            }
+            b'\'' => {
+                if let Some(c) = text[i + 1..].chars().next() {
+                    let after = i + 1 + c.len_utf8();
+                    if bytes.get(after) == Some(&b'\'') {
+                        blank(&mut out, i + 1, after);
+                        i = after + 1;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    String::from_utf8(out).expect("only whole characters are blanked")
+}
+
+/// The end (one past the `}`) of the block that opens at `open` in blanked
+/// code.
+fn block_end(code: &str, open: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, c) in code[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return open + i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    code.len()
+}
+
+/// Where the block of the item whose keyword is at `at` in blanked code
+/// opens: its first `{` outside brackets, unless a `;` ends it first (a
+/// declaration without a body).
+fn item_open(code: &str, at: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in code[at..].char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            '{' if depth == 0 => return Some(at + i),
+            ';' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Each identifier of blanked `code`, with where it starts.
+fn identifiers(code: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start = None;
+    for (i, c) in code
+        .char_indices()
+        .chain(std::iter::once((code.len(), ' ')))
+    {
+        match (start, is_ident(c)) {
+            (None, true) => start = Some(i),
+            (Some(s), false) => {
+                if !code[s..].starts_with(|c: char| c.is_ascii_digit()) {
+                    out.push((s, &code[s..i]));
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The text before `at`, without trailing whitespace.
+fn before(code: &str, at: usize) -> &str {
+    code[..at].trim_end()
+}
+
+/// The text from `at`, without leading whitespace.
+fn after(code: &str, at: usize) -> &str {
+    code[at..].trim_start()
+}
+
+/// Each name a `use` brings into scope in blanked `code`, with the path it
+/// names (`use a::{b::{self, c as d}, e}`: `a::b` as `b`, `a::b::c` as `d`,
+/// `a::e` as `e`; a glob as `*`).
+fn imports_in(code: &str) -> Vec<(String, String)> {
+    fn walk(prefix: &str, tree: &str, out: &mut Vec<(String, String)>) {
+        let tree = tree.trim();
+        if tree.is_empty() {
+            return;
+        }
+        let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
+            (true, _) => b.to_string(),
+            (_, true) => a.to_string(),
+            _ => format!("{a}::{b}"),
+        };
+        if let (Some(open), Some(close)) = (tree.find('{'), tree.rfind('}')) {
+            let base = join(prefix, tree[..open].trim().trim_end_matches("::").trim());
+            let (mut depth, mut from) = (0usize, open + 1);
+            for (i, c) in tree[open + 1..close].char_indices() {
+                let i = open + 1 + i;
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    ',' if depth == 0 => {
+                        walk(&base, &tree[from..i], out);
+                        from = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            walk(&base, &tree[from..close], out);
+            return;
+        }
+        let (path, alias) = match tree.split_once(" as ") {
+            Some((path, alias)) => (path.trim(), Some(alias.trim())),
+            None => (tree, None),
+        };
+        let path: String = path.split_whitespace().collect();
+        let (full, last) = if path == "self" {
+            let last = prefix.rsplit("::").next().unwrap_or(prefix);
+            (prefix.to_string(), last.to_string())
+        } else {
+            let last = path.rsplit("::").next().unwrap_or(&path);
+            (join(prefix, &path), last.to_string())
+        };
+        out.push((full, alias.map_or(last, str::to_string)));
+    }
+    let mut out = Vec::new();
+    for (at, word) in identifiers(code) {
+        if word != "use" {
+            continue;
+        }
+        let start = at + "use".len();
+        if let Some(end) = code[start..].find(';') {
+            walk("", &code[start..start + end], &mut out);
+        }
+    }
+    out
+}
+
+/// A `fn` with a body in the code a guard reads: its file, name and span,
+/// and the type whose `impl` (or the trait) holds it.
+struct FnItem {
+    file: String,
+    name: String,
+    span: (usize, usize),
+    owner: Option<String>,
+}
+
+/// The code a reach is followed through: every source, blanked, with what
+/// each imports and the modules it declares; its functions (and which by
+/// name) and types; and the crate root's directory.
+struct CodeIndex<'s> {
+    sources: &'s BTreeMap<String, String>,
+    blanked: BTreeMap<&'s str, String>,
+    imports: BTreeMap<&'s str, Vec<(String, String)>>,
+    modules: BTreeMap<&'s str, BTreeSet<String>>,
+    fns: Vec<FnItem>,
+    by_name: BTreeMap<String, Vec<usize>>,
+    types: BTreeSet<String>,
+    root: String,
+}
+
+impl<'s> CodeIndex<'s> {
+    fn new(sources: &'s BTreeMap<String, String>) -> Self {
+        let blanked: BTreeMap<&str, String> = sources
+            .iter()
+            .map(|(rel, code)| (rel.as_str(), blank_literals(code)))
+            .collect();
+        let mut fns = Vec::new();
+        let mut types = BTreeSet::new();
+        for (&file, code) in &blanked {
+            // The blocks of `impl` and `trait` items, by the type they are of.
+            let mut blocks: Vec<(usize, usize, String)> = Vec::new();
+            let words = identifiers(code);
+            for (k, &(at, word)) in words.iter().enumerate() {
+                if matches!(word, "struct" | "enum" | "trait" | "type" | "union")
+                    && let Some(&(_, name)) = words.get(k + 1)
+                {
+                    types.insert(name.to_string());
+                }
+                if word == "fn"
+                    && let Some(&(name_at, name)) = words.get(k + 1)
+                {
+                    let rest = after(code, name_at + name.len());
+                    if !(rest.starts_with('(') || rest.starts_with('<')) {
+                        continue;
+                    }
+                    let Some(open) = item_open(code, at) else {
+                        continue;
+                    };
+                    let span = (at, block_end(code, open));
+                    let owner = blocks
+                        .iter()
+                        .rfind(|(s, e, _)| *s < at && at < *e)
+                        .map(|(_, _, ty)| ty.clone());
+                    fns.push(FnItem {
+                        file: file.to_string(),
+                        name: name.to_string(),
+                        span,
+                        owner,
+                    });
+                }
+                // An item `impl` or `trait`, not `impl Trait` in a signature.
+                let item = before(code, at).is_empty()
+                    || before(code, at).ends_with(['}', ';', '{', ']'])
+                    || ["pub", "unsafe", ")"]
+                        .iter()
+                        .any(|w| before(code, at).ends_with(*w));
+                if !(matches!(word, "impl" | "trait") && item) {
+                    continue;
+                }
+                let Some(open) = item_open(code, at) else {
+                    continue;
+                };
+                let mut head = code[at + word.len()..open].trim();
+                if word == "impl" && head.starts_with('<') {
+                    let mut depth = 0usize;
+                    for (i, c) in head.char_indices() {
+                        match c {
+                            '<' => depth += 1,
+                            '>' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    head = &head[i + 1..];
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let head = head.rsplit(" for ").next().unwrap_or(head);
+                let head = head.split(" where ").next().unwrap_or(head);
+                let head = head.split('<').next().unwrap_or(head);
+                let owner = if word == "trait" {
+                    identifiers(head).first().map(|(_, w)| w.to_string())
+                } else {
+                    identifiers(head).last().map(|(_, w)| w.to_string())
+                };
+                if let Some(owner) = owner {
+                    blocks.push((at, block_end(code, open), owner));
+                }
+            }
+        }
+        let root = sources
+            .keys()
+            .filter_map(|rel| rel.strip_suffix("/lib.rs"))
+            .min_by_key(|dir| dir.len())
+            .unwrap_or("")
+            .to_string();
+        let imports = blanked
+            .iter()
+            .map(|(&file, code)| (file, imports_in(code)))
+            .collect();
+        let modules = blanked
+            .iter()
+            .map(|(&file, code)| {
+                let words = identifiers(code);
+                let declared = words
+                    .windows(2)
+                    .filter(|w| {
+                        w[0].1 == "mod" && after(code, w[1].0 + w[1].1.len()).starts_with(';')
+                    })
+                    .map(|w| w[1].1.to_string())
+                    .collect();
+                (file, declared)
+            })
+            .collect();
+        let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, f) in fns.iter().enumerate() {
+            by_name.entry(f.name.clone()).or_default().push(i);
+        }
+        Self {
+            sources,
+            blanked,
+            imports,
+            modules,
+            fns,
+            by_name,
+            types,
+            root,
+        }
+    }
+
+    /// The functions named `name`.
+    fn named(&self, name: &str) -> &[usize] {
+        self.by_name.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The module path of `file` under the crate root.
+    fn module_of(&self, file: &str) -> Vec<String> {
+        let rel = file
+            .strip_prefix(&self.root)
+            .unwrap_or(file)
+            .trim_start_matches('/')
+            .trim_end_matches(".rs");
+        let mut segs: Vec<String> = rel.split('/').map(str::to_string).collect();
+        if matches!(
+            segs.last().map(String::as_str),
+            Some("lib" | "main" | "mod")
+        ) {
+            segs.pop();
+        }
+        segs
+    }
+
+    /// The source file of module `segs`.
+    fn file_of(&self, segs: &[String]) -> Option<&'s str> {
+        let path = segs.join("/");
+        let candidates = if segs.is_empty() {
+            vec![format!("{}/lib.rs", self.root)]
+        } else {
+            vec![
+                format!("{}/{path}.rs", self.root),
+                format!("{}/{path}/mod.rs", self.root),
+            ]
+        };
+        candidates
+            .iter()
+            .find_map(|c| self.sources.get_key_value(c).map(|(k, _)| k.as_str()))
+    }
+
+    /// The module `segs` names in `file`, when it is one of this crate's.
+    fn module_path(&self, file: &str, segs: &[String]) -> Option<Vec<String>> {
+        let mut base = self.module_of(file);
+        let first = segs.first()?;
+        match first.as_str() {
+            "crate" => Some(segs[1..].to_vec()),
+            "self" => Some([base, segs[1..].to_vec()].concat()),
+            "super" => {
+                let ups = segs.iter().take_while(|s| *s == "super").count();
+                for _ in 0..ups {
+                    base.pop();
+                }
+                Some([base, segs[ups..].to_vec()].concat())
+            }
+            m if self.modules[file].contains(m) => Some([base, segs.to_vec()].concat()),
+            _ => None,
+        }
+    }
+
+    fn free_fns(&self, file: &str, name: &str) -> Vec<usize> {
+        self.named(name)
+            .iter()
+            .copied()
+            .filter(|&i| self.fns[i].file == file && self.fns[i].owner.is_none())
+            .collect()
+    }
+
+    /// The methods `name` of `owner` (of any type when `None`), in `file`
+    /// (in any file when `None`).
+    fn methods(&self, name: &str, owner: Option<&str>, file: Option<&str>) -> Vec<usize> {
+        self.named(name)
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let f = &self.fns[i];
+                f.owner.is_some()
+                    && owner.is_none_or(|o| f.owner.as_deref() == Some(o))
+                    && file.is_none_or(|file| f.file == file)
+            })
+            .collect()
+    }
+
+    /// The functions `qualifier::name` can be, called in `file`.
+    fn qualified(&self, file: &str, qualifier: &[String], name: &str) -> Vec<usize> {
+        let Some(first) = qualifier.first() else {
+            return self.bare(file, name);
+        };
+        if first == "Self" {
+            return self.methods(name, None, Some(file));
+        }
+        if let Some(module) = self.module_path(file, qualifier) {
+            if let Some(target) = self.file_of(&module) {
+                return self.free_fns(target, name);
+            }
+            // A type's associated function (`crate::m::Type::f`).
+            return match qualifier.last() {
+                Some(ty) if self.types.contains(ty) => self.methods(name, Some(ty.as_str()), None),
+                _ => Vec::new(),
+            };
+        }
+        // A name `file` imports: a module of this crate, or a type.
+        let mut out = Vec::new();
+        for (path, alias) in &self.imports[file] {
+            if alias == first {
+                let path: Vec<String> = path.split("::").map(str::to_string).collect();
+                if matches!(path[0].as_str(), "crate" | "self" | "super") {
+                    out.extend(self.qualified(
+                        file,
+                        &[path, qualifier[1..].to_vec()].concat(),
+                        name,
+                    ));
+                }
+            }
+        }
+        if qualifier.len() == 1 && self.types.contains(first) {
+            out.extend(self.methods(name, Some(first.as_str()), None));
+        }
+        out
+    }
+
+    /// The functions a bare `name` can be in `file`: its own, or one it
+    /// imports.
+    fn bare(&self, file: &str, name: &str) -> Vec<usize> {
+        let own = self.free_fns(file, name);
+        if !own.is_empty() {
+            return own;
+        }
+        let mut out = Vec::new();
+        for (path, alias) in &self.imports[file] {
+            let mut segs: Vec<String> = path.split("::").map(str::to_string).collect();
+            if alias == name {
+                let last = segs.pop().unwrap_or_default();
+                out.extend(self.qualified(file, &segs, &last));
+            } else if alias == "*" {
+                segs.pop();
+                if let Some(target) = self
+                    .module_path(file, &segs)
+                    .and_then(|module| self.file_of(&module))
+                {
+                    out.extend(self.free_fns(target, name));
+                }
+            }
+        }
+        out
+    }
+
+    /// The functions of this crate that blanked `code` of `file` calls or
+    /// names as a value. A method call (`.f(`) may be any method `f`.
+    fn callees(&self, file: &str, code: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (at, word) in identifiers(code) {
+            let next = after(code, at + word.len());
+            let prev = before(code, at);
+            // A definition is no call.
+            if prev
+                .strip_suffix("fn")
+                .is_some_and(|p| !p.ends_with(is_ident))
+            {
+                continue;
+            }
+            if next.starts_with('(') || next.starts_with("::<") {
+                if prev.ends_with('.') {
+                    out.extend(self.methods(word, None, None));
+                } else if prev.ends_with("::") {
+                    let mut qualifier = Vec::new();
+                    let mut rest = prev;
+                    while let Some(head) = rest.strip_suffix("::") {
+                        let head = head.trim_end();
+                        let from = head.rfind(|c: char| !is_ident(c)).map_or(0, |i| i + 1);
+                        if from == head.len() {
+                            break;
+                        }
+                        qualifier.insert(0, head[from..].to_string());
+                        rest = head[..from].trim_end();
+                    }
+                    out.extend(self.qualified(file, &qualifier, word));
+                } else {
+                    out.extend(self.bare(file, word));
+                }
+            } else if (prev.ends_with('(') || prev.ends_with(','))
+                && (next.starts_with(')') || next.starts_with(','))
+            {
+                out.extend(self.bare(file, word));
+            }
+        }
+        out
+    }
+
+    /// What reaches a store from `start` (spans of files) and from every
+    /// function of this crate it reaches: a [`STORE_READERS`] entry in its
+    /// text, or a name its file imports from a store. Each once, by file,
+    /// with the functions it was first reached by.
+    fn store_reaches<'x>(
+        &'x self,
+        start: Vec<(&'x str, (usize, usize))>,
+    ) -> Vec<(String, String, String)> {
+        let mut out: BTreeMap<(String, String), String> = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        let mut work: Vec<(&'x str, (usize, usize), String)> = start
+            .into_iter()
+            .map(|(f, s)| (f, s, String::new()))
+            .collect();
+        while let Some((file, (from, to), via)) = work.pop() {
+            let raw = &self.sources[file][from..to];
+            let code = &self.blanked[file][from..to];
+            for reader in STORE_READERS {
+                if raw.contains(reader) {
+                    out.entry((file.to_string(), reader.to_string()))
+                        .or_insert_with(|| via.clone());
+                }
+            }
+            let words = identifiers(code);
+            for (path, alias) in &self.imports[file] {
+                let from_store = STORE_READERS
+                    .iter()
+                    .any(|r| (r.contains("::") || *r == "LineageDb") && path.contains(r));
+                let named = alias == "*"
+                    || words.iter().any(|&(at, word)| {
+                        let prev = before(code, at);
+                        word == alias && !prev.ends_with('.') && !prev.ends_with("::")
+                    });
+                if from_store && named {
+                    out.entry((file.to_string(), format!("use {path}")))
+                        .or_insert_with(|| via.clone());
+                }
+            }
+            for i in self.callees(file, code) {
+                if seen.insert(i) {
+                    let f = &self.fns[i];
+                    work.push((f.file.as_str(), f.span, format!("{via} -> fn {}", f.name)));
+                }
+            }
+        }
+        out.into_iter()
+            .map(|((file, reader), via)| (file, reader, via))
+            .collect()
+    }
+}
+
 /// Every reach of a store from a route `class_of` classifies as reading no
-/// tenant data, in `sources` (path, non-test code): its handler's body, or,
-/// when every route its module handles is so classified, any of the
-/// module's code.
+/// tenant data, in `sources` (path, non-test code): from its handler, or,
+/// when every route its module handles is so classified, from any of the
+/// module's code; and from every function of the crate either calls or
+/// names, by way of its file's names (its own functions, what it imports,
+/// `crate::`, `super::` and `Self::` paths, a type's associated functions;
+/// a method call may be any method of that name). A store is reached by a
+/// [`STORE_READERS`] entry in the text, or by a name the file imports from a
+/// store (`use blut::exp::view`, then `view::board(…)`).
 fn store_reads(
     sources: &BTreeMap<String, String>,
     class_of: &dyn Fn(&str) -> Option<Class>,
 ) -> Vec<String> {
+    store_reads_in(&CodeIndex::new(sources), class_of)
+}
+
+/// [`store_reads`] over the code `index` holds.
+fn store_reads_in(index: &CodeIndex<'_>, class_of: &dyn Fn(&str) -> Option<Class>) -> Vec<String> {
     type Use = (String, String, Class);
+    let sources = index.sources;
     let mut by_module: BTreeMap<String, Vec<Use>> = BTreeMap::new();
     for (rel, code) in sources {
         for (route, handlers) in routes_with_handlers(code) {
@@ -2719,35 +3447,42 @@ fn store_reads(
     }
     let mut problems = Vec::new();
     for (module, uses) in &by_module {
-        let code: String = sources
-            .iter()
-            .filter(|(rel, _)| *rel == module || (module.ends_with('/') && rel.starts_with(module)))
-            .map(|(_, code)| code.as_str())
+        let files: Vec<&str> = sources
+            .keys()
+            .filter(|rel| *rel == module || (module.ends_with('/') && rel.starts_with(module)))
+            .map(String::as_str)
             .collect();
         let whole = uses.iter().all(|u| matches!(u.2, Class::NoTenantData(_)));
         for (route, function, class) in uses {
             if !matches!(class, Class::NoTenantData(_)) {
                 continue;
             }
-            let scanned = if whole {
-                code.as_str()
+            let start: Vec<(&str, (usize, usize))> = if whole {
+                files.iter().map(|f| (*f, (0, sources[*f].len()))).collect()
             } else {
-                match fn_body(&code, function) {
-                    Some(body) => body,
-                    None => {
-                        problems.push(format!("{route}: no fn {function} in {module}"));
-                        continue;
-                    }
-                }
+                index
+                    .fns
+                    .iter()
+                    .filter(|f| {
+                        f.owner.is_none() && f.name == *function && files.contains(&f.file.as_str())
+                    })
+                    .map(|f| (f.file.as_str(), f.span))
+                    .collect()
             };
-            for reader in STORE_READERS {
-                if scanned.contains(reader) {
-                    problems.push(format!(
-                        "{route} is classified as reading no tenant data, but {} {function} \
-                         in {module} reaches a store ({reader}): classify it as an export",
-                        if whole { "the module of" } else { "fn" }
-                    ));
-                }
+            if start.is_empty() {
+                problems.push(format!("{route}: no fn {function} in {module}"));
+                continue;
+            }
+            let what = if whole {
+                format!("the module {module}")
+            } else {
+                format!("fn {function} in {module}")
+            };
+            for (file, reader, via) in index.store_reaches(start) {
+                problems.push(format!(
+                    "{route} is classified as reading no tenant data, but {what}{via} reaches \
+                     a store ({reader}, in {file}): classify it as an export"
+                ));
             }
         }
     }
@@ -2825,6 +3560,110 @@ fn no_tenant_data_route_reaches_a_store() {
     assert_eq!(
         store_reads(&planted("PAGE.respond()", "LineageDb::open()"), &class_of).len(),
         1
+    );
+
+    // In a module with export routes the handler is followed: a store
+    // reached by a name the module imports, by a helper of the module, of
+    // another file or of a type, by a method, or by a function passed as a
+    // value, is caught; text that only mentions one is not.
+    let mixed = |shell: &str| {
+        let sources = BTreeMap::from([
+            (
+                "s/lib.rs".to_string(),
+                format!(
+                    "use blut::exp::view;\nuse crate::other::deep as deeper;\nmod other;\n\
+                     fn router() {{ x.route(\"/api/x\", get(x)).route(\"/\", get(shell)) }}\n\
+                     fn x() {{ view::board() }}\nfn shell() {{ {shell} }}\n\
+                     fn helper() {{ blut::jobs::list_jobs() }}\nstruct State;\n\
+                     impl State {{ fn read(&self) {{ LineageDb::open() }} \
+                     fn load() {{ blut::queue::read() }} }}\n"
+                ),
+            ),
+            (
+                "s/other.rs".to_string(),
+                "pub fn deep() { blut::run_ledger::read() }\n".to_string(),
+            ),
+        ]);
+        store_reads(&sources, &class_of)
+    };
+    for shell in [
+        "PAGE.respond()",
+        "let s = \"view::board() helper()\"; s.len()",
+        "/* helper() */ PAGE.respond()",
+        "x.view + y::view",
+    ] {
+        assert!(mixed(shell).is_empty(), "{shell}: {:?}", mixed(shell));
+    }
+    for shell in [
+        "view::board()",
+        "helper()",
+        "crate::other::deep()",
+        "other::deep()",
+        "deeper()",
+        "STATE.read()",
+        "State::load()",
+        "Some(1).map(helper)",
+    ] {
+        let problems = mixed(shell);
+        assert!(
+            problems.iter().any(|p| p.starts_with("/ is classified")),
+            "{shell}: {problems:?}"
+        );
+    }
+
+    // Every route the registry classifies as an export reaches a store:
+    // classified as reading no tenant data instead, each fails here. The
+    // board (`/api/exp/{exp}`) reaches one only by `view`, a name its module
+    // imports, and by helpers.
+    let registered: Vec<String> = sources.values().flat_map(|code| routes_in(code)).collect();
+    let index = CodeIndex::new(&sources);
+    let mut exports = 0;
+    for &(route, class) in WEB_ROUTES {
+        if !matches!(class, Class::Export(_)) || !registered.iter().any(|r| r == route) {
+            continue;
+        }
+        let reclassified = |r: &str| {
+            if r == route {
+                Some(Class::NoTenantData("planted"))
+            } else {
+                WEB_ROUTES.iter().find(|(x, _)| *x == r).map(|(_, c)| *c)
+            }
+        };
+        let problems = store_reads_in(&index, &reclassified);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with(&format!("{route} is classified"))),
+            "{route}, classified as reading no tenant data, passes: {problems:?}"
+        );
+        exports += 1;
+    }
+    assert!(exports >= 18, "{exports} export routes");
+}
+
+/// The guard's code scan sees code, not text: comments and the contents of
+/// string and character literals are blanked, offsets kept.
+#[test]
+fn the_code_scan_blanks_comments_and_literals() {
+    let code = "fn f() { // helper()\n  let s = \"a(b)\"; let r = r#\"q\"(\"#; \
+                let c = '{'; let e = '\\''; let l: &'static str = x; /* g() */ h() }";
+    let blanked = blank_literals(code);
+    assert_eq!(blanked.len(), code.len());
+    for gone in ["helper", "a(b)", "q\"(", "'{'", "g()"] {
+        assert!(!blanked.contains(gone), "{gone} in {blanked}");
+    }
+    for kept in ["fn f()", "let s", "'static", "h() }"] {
+        assert!(blanked.contains(kept), "{kept} not in {blanked}");
+    }
+    assert_eq!(block_end(&blanked, blanked.find('{').unwrap()), code.len());
+    assert_eq!(
+        imports_in("use a::{b::{self, c as d}, e}; use crate::x::*;"),
+        [
+            ("a::b".to_string(), "b".to_string()),
+            ("a::b::c".to_string(), "d".to_string()),
+            ("a::e".to_string(), "e".to_string()),
+            ("crate::x::*".to_string(), "*".to_string()),
+        ]
     );
 }
 

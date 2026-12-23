@@ -916,14 +916,20 @@ release has had.
   withheld champion; and the scorecard diff showed a withheld side's
   scorecard and scores. The views now have export forms
   (`blut::exp::view::*_export`) that leave such trials, scorecards and
-  verdicts out before anything is drawn. `POST /api/plan/run` now judges
+  verdicts out before anything is drawn, and also a scorecard whose eval
+  job the boundary withholds, a verdict that names a withheld trial's seed,
+  and a preflight whose job it withholds (with the refusal drawn from it);
+  a trial is judged by its own revision's jobs; `exp card` leaves out the
+  scorecards and verdicts drawn from a job the boundary withholds too.
+  `POST /api/plan/run` now judges
   the whole PlanSpec, expansion templates included, and refuses (403) one
   that reads restricted data, as `POST /api/jobs` does; `GET
   /api/plan/runs/{launch}` and a dry run's answer withhold a launch whose
   plan or job the boundary withholds (404), scrub the log, and show no line
-  before the job is named. Both routes are export surfaces driven by the
-  matrix, and a web route classified as reading no tenant data now fails a
-  test if its code reaches a store.
+  before the job is named (the editor keeps asking while the stores refuse,
+  503). Both routes are export surfaces driven by the matrix, and a web
+  route classified as reading no tenant data now fails a test if its code,
+  or any function it reaches, reaches a store.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 

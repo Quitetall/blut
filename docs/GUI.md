@@ -403,7 +403,10 @@ The status, and a dry run's answer, is an export: a launch whose snapshot
 the boundary would refuse now (or cannot read), or whose job it withholds,
 is the 404 of a launch that does not exist; every log line passes the
 boundary's scrub; and a launch that has not named its job shows no line
-until it exits.
+until it exits. Where the boundary cannot read its stores the status is a
+503, and the page asks again, less often each time (up to every 15 s),
+rather than giving up on a run that goes on; any other refusal ends the
+polling.
 
 ## 5. ComfyUI
 

@@ -26,10 +26,12 @@
 //! Each view has an export form (`*_export`), which takes the export
 //! boundary ([`ExportBoundary`], docs/EXPORT_BOUNDARY.md) and leaves out of
 //! the experiment, before anything is drawn from it, a trial any of whose
-//! jobs the boundary withholds (with its refusals and scorecards) and a
-//! verdict whose champion it withholds or that is computed from a scorecard
-//! left out. So no row, state, count or sum of an export counts them. A
-//! scorecard diff shows no scorecard of a checkpoint the boundary withholds.
+//! jobs the boundary withholds (with its refusals and scorecards), a
+//! scorecard whose checkpoint, eval job or training run it withholds, a
+//! verdict whose champion it withholds or that is drawn from a scorecard or
+//! a trial left out, and a preflight whose job it withholds (with the
+//! refusals drawn from it). So no row, state, count or sum of an export
+//! counts them. A scorecard diff shows no scorecard left out.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -415,11 +417,12 @@ pub fn scorecard_diff(
     scorecard_diff_in(src, exp, arm, opts, None)
 }
 
-/// [`scorecard_diff`] for an export (module docs): a side whose checkpoint
-/// `boundary` withholds has no scorecard, no value and no row of its own,
-/// and the two are not comparable. A withheld champion is still named (the
-/// export's redaction shows it withheld, as the board does); a withheld
-/// challenger, or a trial `boundary` withholds, is no challenger.
+/// [`scorecard_diff`] for an export (module docs): a side whose scorecard
+/// `boundary` withholds (its checkpoint, the eval job that measured it, or
+/// the run that trained it) has no scorecard, no value and no row of its
+/// own, and the two are not comparable. A withheld champion is still named
+/// (the export's redaction shows it withheld, as the board does); a
+/// withheld challenger, or a trial `boundary` withholds, is no challenger.
 pub fn scorecard_diff_export(
     src: &Sources,
     exp: &str,
@@ -540,9 +543,10 @@ pub fn verdicts(src: &Sources, exp: &str, opts: &ViewOptions) -> Result<Option<V
 }
 
 /// [`verdicts`] for an export (module docs): no verdict whose champion
-/// `boundary` withholds, or that is computed from a scorecard of a trial it
-/// withholds. Every champion move stays; the export's redaction shows a
-/// checkpoint it withholds as withheld.
+/// `boundary` withholds, that is computed from a scorecard it withholds, or
+/// that names a seed of a trial it withholds. Every champion move stays,
+/// naming no verdict left out; the export's redaction shows a checkpoint it
+/// withholds as withheld.
 pub fn verdicts_export(
     src: &Sources,
     exp: &str,
@@ -576,7 +580,7 @@ fn verdicts_in(
             )
         })
         .collect();
-    let moves = f.moves.iter().map(|(_, c)| change_row(c)).collect();
+    let moves = f.moves.iter().map(|(_, c)| change_row(f, c)).collect();
     Ok(Some(VerdictHistory::new(
         &declared.experiment,
         entries,
@@ -799,6 +803,12 @@ struct Fold<'a> {
     current: HashMap<&'a str, usize>,
     /// The scorecards an export leaves out ([`withhold`]).
     cards_out: BTreeSet<&'a str>,
+    /// The verdicts an export leaves out ([`withhold`]).
+    verdicts_out: BTreeSet<&'a str>,
+    /// Of those, the scorecards and verdicts left out for a job they were
+    /// drawn from, not only for a checkpoint ([`withheld_for_jobs`]).
+    cards_job_out: BTreeSet<&'a str>,
+    verdicts_job_out: BTreeSet<&'a str>,
 }
 
 #[derive(Default)]
@@ -806,7 +816,7 @@ struct ArmFold<'a> {
     name: &'a str,
     revisions: Vec<&'a ArmCreated>,
     disposition: Option<&'a ArmDisposition>,
-    preflights: Vec<&'a PreflightRecorded>,
+    preflights: Vec<(usize, &'a PreflightRecorded)>,
 }
 
 /// One trial of one revision: its newest `TrialQueued` and what followed.
@@ -816,7 +826,8 @@ struct TrialFold<'a> {
     approved_pos: Option<usize>,
     starts: Vec<(usize, &'a TrialStarted)>,
     ends: Vec<(usize, &'a TrialEnded)>,
-    refused: Option<(usize, &'a TrialRefused)>,
+    /// Every refusal of this trial, oldest first.
+    refusals: Vec<(usize, &'a TrialRefused)>,
 }
 
 /// Tracker links by (tenant, root run).
@@ -843,6 +854,9 @@ fn fold_experiments<'a>(read: &'a ExpLedgerRead, wanted: &[&'a ExperimentDeclare
             paused: false,
             current: HashMap::new(),
             cards_out: BTreeSet::new(),
+            verdicts_out: BTreeSet::new(),
+            cards_job_out: BTreeSet::new(),
+            verdicts_job_out: BTreeSet::new(),
         })
         .collect();
     let by_exp: HashMap<(&str, &str), usize> = wanted
@@ -914,64 +928,206 @@ fn fold_judged<'a>(
 /// it:
 ///
 /// - a trial any of whose jobs the boundary withholds: its row would show
-///   the job's phase, holds, host, times, outcome and score. Its refusals
-///   and the scorecards of its checkpoints go with it;
-/// - a scorecard of a checkpoint the boundary withholds: a trial it scored
-///   still reads as scored, without it;
-/// - a verdict whose champion the boundary withholds, or that is computed
-///   from a scorecard that went: its sentence is drawn from those scores.
+///   the job's phase, holds, host, times, outcome and score. A trial is one
+///   revision's, judged by its own jobs: another revision's trial of the
+///   same id is not it. Its refusals and the scorecards of the checkpoints
+///   its jobs trained go with it;
+/// - a scorecard the boundary withholds a part of: its checkpoint, the eval
+///   job that measured it, or the run that trained a trial's checkpoint. A
+///   trial it scored still reads as scored, without it;
+/// - a verdict whose champion the boundary withholds, that is computed from
+///   a scorecard that went, or that names a seed of a trial that went (one
+///   that rejects an arm for a seed that diverged or stopped early lists no
+///   scorecard of it): its sentence is drawn from them;
+/// - a preflight any of whose jobs the boundary withholds, and a refusal
+///   for a failed preflight that may be drawn from it: the refusal names the
+///   codes of the newest preflight of the trial's config on a suite and a
+///   host before it, and which host is not recorded, so any.
 fn withhold<'a>(f: &mut Fold<'a>, boundary: &ExportBoundary<'_>) -> Result<()> {
-    let mut trials = Vec::with_capacity(f.trials.len());
-    let mut trials_out: BTreeSet<&'a str> = BTreeSet::new();
-    let mut jobs_out: BTreeSet<&'a str> = BTreeSet::new();
-    for t in std::mem::take(&mut f.trials) {
-        let mut shown = true;
-        for &(_, start) in &t.starts {
-            if !boundary.allows(Subject::Job(&start.job_id))? {
-                shown = false;
-                jobs_out.insert(start.job_id.as_str());
+    let job_shown = |job: &str| boundary.allows(Subject::Job(job));
+    // Preflights first: a refusal may be drawn from one.
+    let mut preflights: Vec<(usize, &'a PreflightRecorded, bool)> = Vec::new();
+    for arm in f.arms.values_mut() {
+        let mut kept = Vec::with_capacity(arm.preflights.len());
+        for (pos, p) in std::mem::take(&mut arm.preflights) {
+            let mut shown = true;
+            for job in &p.record.job_ids {
+                if !job_shown(job.as_str())? {
+                    shown = false;
+                    break;
+                }
+            }
+            preflights.push((pos, p, shown));
+            if shown {
+                kept.push((pos, p));
             }
         }
-        if shown {
-            trials.push(t);
-        } else {
-            trials_out.insert(t.queued.trial_id.as_str());
+        arm.preflights = kept;
+    }
+    // Whether a refusal at `pos` of a trial of config `fp` (of arm `arm`,
+    // when the config is not known) for a failed preflight may be drawn
+    // from a preflight that went.
+    let from_preflight_out = |pos: usize, fp: Option<&str>, arm: &str| {
+        let mut newest: BTreeMap<(&str, &str), (usize, bool)> = BTreeMap::new();
+        for &(at, p, shown) in &preflights {
+            let r = &p.record;
+            let of_config = fp.map_or(r.arm == arm, |fp| r.config_fingerprint == fp);
+            if at < pos && of_config {
+                let slot = newest
+                    .entry((r.suite_hash.as_str(), r.host.as_str()))
+                    .or_insert((at, shown));
+                if at > slot.0 {
+                    *slot = (at, shown);
+                }
+            }
         }
+        newest.values().any(|&(_, shown)| !shown)
+    };
+    let preflight_refusal = |r: &TrialRefused| matches!(r.reason, TrialRefusal::Preflight { .. });
+
+    let mut trials = Vec::with_capacity(f.trials.len());
+    // The jobs of the trials that go, and each such trial by arm, config
+    // and seed, with where its first job started.
+    let mut jobs_out: BTreeSet<&'a str> = BTreeSet::new();
+    let mut seeds_out: Vec<(&'a str, &'a str, u64, usize)> = Vec::new();
+    let mut refusals_out: BTreeSet<usize> = BTreeSet::new();
+    for mut t in std::mem::take(&mut f.trials) {
+        let mut shown = true;
+        for &(_, start) in &t.starts {
+            if !job_shown(start.job_id.as_str())? {
+                shown = false;
+                break;
+            }
+        }
+        let q = t.queued;
+        if !shown {
+            jobs_out.extend(t.starts.iter().map(|&(_, s)| s.job_id.as_str()));
+            let first = t.starts.first().map_or(t.queued_pos, |&(pos, _)| pos);
+            seeds_out.push((q.arm.as_str(), q.config_fingerprint.as_str(), q.seed, first));
+            refusals_out.extend(t.refusals.iter().map(|&(pos, _)| pos));
+            continue;
+        }
+        t.refusals.retain(|&(pos, r)| {
+            let out = preflight_refusal(r)
+                && from_preflight_out(pos, Some(q.config_fingerprint.as_str()), q.arm.as_str());
+            if out {
+                refusals_out.insert(pos);
+            }
+            !out
+        });
+        trials.push(t);
     }
     f.trials = trials;
     // Folding is over: the index of each trial's fold is not used again.
     f.current.clear();
-    f.refusals
-        .retain(|(_, r)| !trials_out.contains(r.trial_id.as_str()));
+    let of_trials: BTreeSet<usize> = f
+        .trials
+        .iter()
+        .flat_map(|t| t.refusals.iter().map(|&(pos, _)| pos))
+        .collect();
+    f.refusals.retain(|&(pos, r)| {
+        if of_trials.contains(&pos) {
+            return true;
+        }
+        if refusals_out.contains(&pos) {
+            return false;
+        }
+        // A refusal of no trial the ledger queued: its config is not known.
+        !preflight_refusal(r)
+            || parse_trial_id(&r.trial_id)
+                .is_some_and(|(_, arm, _)| !from_preflight_out(pos, None, arm))
+    });
+
     let mut cards = Vec::with_capacity(f.scorecards.len());
     for r in std::mem::take(&mut f.scorecards) {
-        let of_trial_out = match &r.scorecard.subject {
-            ScoredSubject::Trial {
-                trial_id, run_uid, ..
-            } => trials_out.contains(trial_id.as_str()) || jobs_out.contains(run_uid.as_str()),
+        let card = &r.scorecard;
+        let trained_out = match &card.subject {
+            ScoredSubject::Trial { run_uid, .. } => {
+                jobs_out.contains(run_uid.as_str()) || !job_shown(run_uid.as_str())?
+            }
             _ => false,
         };
-        if of_trial_out || !boundary.allows(Subject::Hash(r.scorecard.subject.model_id()))? {
-            f.cards_out.insert(r.scorecard_id.as_str());
-        } else {
+        let job_out = trained_out || !job_shown(card.provenance.eval_job_id.as_str())?;
+        if !job_out && boundary.allows(Subject::Hash(card.subject.model_id()))? {
             cards.push(r);
+        } else {
+            f.cards_out.insert(r.scorecard_id.as_str());
+            if job_out {
+                f.cards_job_out.insert(r.scorecard_id.as_str());
+            }
         }
     }
+    // The same measurement recorded by another job is the same scorecard:
+    // one record the boundary allows shows it.
+    for r in &cards {
+        f.cards_out.remove(r.scorecard_id.as_str());
+        f.cards_job_out.remove(r.scorecard_id.as_str());
+    }
     f.scorecards = cards;
+
     let mut verdicts = Vec::with_capacity(f.verdicts.len());
     for (pos, v) in std::mem::take(&mut f.verdicts) {
-        let from_cards_out = v
-            .verdict
-            .champion_scorecards
-            .iter()
-            .chain(&v.verdict.challenger_scorecards)
-            .any(|id| f.cards_out.contains(id.as_str()));
-        if !from_cards_out && boundary.allows(Subject::Hash(&v.verdict.champion_model_id))? {
+        let verdict = &v.verdict;
+        let cards = || {
+            verdict
+                .champion_scorecards
+                .iter()
+                .chain(&verdict.challenger_scorecards)
+                .chain(verdict.seeds.iter().filter_map(|s| s.scorecard_id.as_ref()))
+        };
+        let from_cards_out = cards().any(|id| f.cards_out.contains(id.as_str()));
+        let from_job_out = cards().any(|id| f.cards_job_out.contains(id.as_str()));
+        let from_trials_out = verdict.seeds.iter().any(|s| {
+            seeds_out.iter().any(|&(arm, fp, seed, first)| {
+                arm == verdict.arm
+                    && fp == verdict.config_fingerprint
+                    && seed == s.seed
+                    && first < pos
+            })
+        });
+        if !from_cards_out
+            && !from_trials_out
+            && boundary.allows(Subject::Hash(&verdict.champion_model_id))?
+        {
             verdicts.push((pos, v));
+        } else {
+            f.verdicts_out.insert(v.verdict_id.as_str());
+            if from_trials_out || from_job_out {
+                f.verdicts_job_out.insert(v.verdict_id.as_str());
+            }
         }
     }
     f.verdicts = verdicts;
     Ok(())
+}
+
+/// What an export of experiment `declared` leaves out ([`withhold`]) for a
+/// job it was drawn from: the scorecards measured by an eval job, or of a
+/// checkpoint trained by a run, the boundary withholds (or of a trial it
+/// withholds), and the verdicts computed from them or naming a seed of a
+/// trial it withholds. The model card (`exp card`) leaves them out too; a
+/// verdict whose champion (or a scorecard whose checkpoint) alone the
+/// boundary withholds it keeps, that checkpoint redacted.
+pub(crate) struct WithheldForJobs {
+    /// Scorecard ids.
+    pub(crate) cards: BTreeSet<String>,
+    /// Verdict ids.
+    pub(crate) verdicts: BTreeSet<String>,
+}
+
+/// [`WithheldForJobs`] of `declared`, as `boundary` judges it.
+pub(crate) fn withheld_for_jobs(
+    read: &ExpLedgerRead,
+    declared: &ExperimentDeclared,
+    boundary: &ExportBoundary<'_>,
+) -> Result<WithheldForJobs> {
+    let mut ledger = fold_experiments(read, &[declared]);
+    let f = &mut ledger.folds[0];
+    withhold(f, boundary)?;
+    Ok(WithheldForJobs {
+        cards: f.cards_job_out.iter().map(|id| id.to_string()).collect(),
+        verdicts: f.verdicts_job_out.iter().map(|id| id.to_string()).collect(),
+    })
 }
 
 impl<'a> Fold<'a> {
@@ -989,7 +1145,9 @@ impl<'a> Fold<'a> {
         match record {
             ExpRecord::ArmCreated(a) => self.arm_mut(&a.arm).revisions.push(a),
             ExpRecord::ArmDisposition(d) => self.arm_mut(&d.arm).disposition = Some(d),
-            ExpRecord::PreflightRecorded(p) => self.arm_mut(&p.record.arm).preflights.push(p),
+            ExpRecord::PreflightRecorded(p) => {
+                self.arm_mut(&p.record.arm).preflights.push((pos, p));
+            }
             ExpRecord::TrialQueued(q) => {
                 let same =
                     self.current.get(q.trial_id.as_str()).copied().filter(|&i| {
@@ -1009,7 +1167,7 @@ impl<'a> Fold<'a> {
                             approved_pos: None,
                             starts: Vec::new(),
                             ends: Vec::new(),
-                            refused: None,
+                            refusals: Vec::new(),
                         });
                     }
                 }
@@ -1032,7 +1190,7 @@ impl<'a> Fold<'a> {
             ExpRecord::TrialRefused(r) => {
                 self.refusals.push((pos, r));
                 if let Some(t) = self.trial_mut(&r.trial_id) {
-                    t.refused = Some((pos, r));
+                    t.refusals.push((pos, r));
                 }
             }
             ExpRecord::ScorecardRecorded(s) => self.scorecards.push(s),
@@ -1130,7 +1288,7 @@ impl<'a> TrialFold<'a> {
 
     /// The refusal, when nothing was queued, started or ended after it.
     fn refusal(&self) -> Option<&'a TrialRefused> {
-        let (pos, r) = self.refused?;
+        let &(pos, r) = self.refusals.last()?;
         let last = [
             Some(self.queued_pos),
             self.starts.last().map(|(p, _)| *p),
@@ -1305,11 +1463,17 @@ fn brief(f: &Fold<'_>, pos: usize, v: &VerdictRecorded) -> VerdictBrief {
     .with_stale(stale)
 }
 
-fn change_row(c: &ChampionChanged) -> ChampionChangeRow {
+/// A move of the champion. One that rests on a verdict an export leaves
+/// out ([`withhold`]) names no verdict.
+fn change_row(f: &Fold<'_>, c: &ChampionChanged) -> ChampionChangeRow {
+    let verdict_id = c
+        .verdict_id
+        .clone()
+        .filter(|id| !f.verdicts_out.contains(id.as_str()));
     ChampionChangeRow::new(c.at_unix, c.cause, &c.to.model_id)
         .with_from(c.from.as_ref().map(|r| r.model_id.clone()))
         .with_arm(c.to.arm.clone())
-        .with_verdict_id(c.verdict_id.clone())
+        .with_verdict_id(verdict_id)
 }
 
 fn budget(f: &Fold<'_>) -> BudgetView {
@@ -1419,8 +1583,8 @@ fn arm_row(ctx: &Ctx<'_, '_>, arm: &ArmFold<'_>, registry: &Registry) -> Result<
         .preflights
         .iter()
         .rev()
-        .find(|p| p.record.config_fingerprint == fp)
-        .map(|p| p.record.outcome.clone());
+        .find(|(_, p)| p.record.config_fingerprint == fp)
+        .map(|(_, p)| p.record.outcome.clone());
     let code = current
         .resolved
         .target
@@ -1704,7 +1868,8 @@ fn job_curves(
 mod tests {
     use super::*;
 
-    /// The trial jobs of the engine's experiment fixture.
+    /// The jobs of the engine's experiment fixture: its trial jobs and the
+    /// champion's eval job.
     const FIXTURE_JOBS: &[&str] = &[
         "20261201-100100-000000001",
         "20261201-101100-000000002",
@@ -1713,9 +1878,16 @@ mod tests {
         "20261201-100300-000000005",
         "20261201-100400-000000006",
         "20261201-103000-000000007",
+        CHAMPION_EVAL_JOB,
     ];
     /// `ctrl`'s seed 0 eval job, whose scorecard `ctrl`'s verdict uses.
     const CTRL_EVAL_JOB: &str = "20261201-101200-000000004";
+    /// The eval job of the first champion's scorecard, which every verdict
+    /// of the fixture lists.
+    const CHAMPION_EVAL_JOB: &str = "20261201-100900-000000008";
+    /// `conv`'s seed 0 eval job, and `wide`'s seed 0 train job.
+    const CONV_EVAL_JOB: &str = "20261201-101100-000000002";
+    const WIDE_TRAIN_JOB: &str = "20261201-100300-000000005";
     /// The champion every verdict of the fixture compares against, and the
     /// champion now (conv's checkpoint), and ctrl's checkpoint.
     const FIRST_CHAMPION: &str = "c0";
@@ -1816,6 +1988,21 @@ mod tests {
             Self { dir, src }
         }
 
+        /// Index `jobs`, each run in its tenant, as the fixture's own are.
+        fn index(&self, jobs: &[(&str, &str)]) {
+            let db = LineageDb::open_at(self.dir.path().join("lineage.db")).unwrap();
+            for (job, tenant) in jobs {
+                db.record_run(&crate::lineage_db::RunRow {
+                    job_id: (*job).into(),
+                    recipe: "train_digits".into(),
+                    tenant: (*tenant).into(),
+                    ..Default::default()
+                })
+                .unwrap();
+                db.record_run_scan(job, true, &[]).unwrap();
+            }
+        }
+
         /// `view` with the export boundary over this fixture's stores.
         fn exported<T>(&self, view: impl FnOnce(&Sources, &ExportBoundary<'_>) -> Result<T>) -> T {
             let stores = crate::export::Stores::under(self.dir.path());
@@ -1834,6 +2021,63 @@ mod tests {
 
     fn arm<'b>(board: &'b ExpBoard, name: &str) -> &'b ArmRow {
         board.arms.iter().find(|a| a.arm == name).unwrap()
+    }
+
+    /// The content id `sha256:` and 32 repetitions of `pair`.
+    fn id(pair: &str) -> String {
+        format!("sha256:{}", hash(pair))
+    }
+
+    fn verdict_ids(history: &VerdictHistory) -> Vec<&str> {
+        history
+            .verdicts
+            .iter()
+            .map(|v| v.verdict.verdict_id.as_str())
+            .collect()
+    }
+
+    /// A `verdict_recorded` line of experiment `digits`: verdict `d` of
+    /// `arm` at config `f` against the champion `c`, listing the champion's
+    /// scorecards `champion` and the arm's `challenger`, its `seeds` (JSON)
+    /// and its `decision` (JSON).
+    #[allow(clippy::too_many_arguments)]
+    fn verdict_line(
+        d: &str,
+        arm: &str,
+        f: &str,
+        c: &str,
+        champion: &[&str],
+        challenger: &[&str],
+        seeds: &str,
+        decision: &str,
+    ) -> String {
+        let ids = |cards: &[&str]| {
+            serde_json::to_string(&cards.iter().map(|e| id(e)).collect::<Vec<_>>()).unwrap()
+        };
+        format!(
+            concat!(
+                "{{\"kind\":\"verdict_recorded\",\"schema\":\"blut.exp-ledger/v1\",",
+                "\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122100,",
+                "\"verdict_id\":\"{d}\",\"verdict\":{{\"schema\":\"blut.exp-verdict/v1\",",
+                "\"experiment\":\"digits\",\"tenant\":\"default\",\"arm\":\"{arm}\",",
+                "\"config_fingerprint\":\"{f}\",\"level\":\"checkpoint\",",
+                "\"champion_model_id\":\"{c}\",\"champion_scorecards\":{champion},",
+                "\"challenger_scorecards\":{challenger},\"suite_hash\":\"{s}\",",
+                "\"policy_hash\":\"\",\"algo\":\"\",\"rng_seed\":0,\"resamples\":0,",
+                "\"look\":1,\"consumes_look\":true,\"evidence_digest\":\"\",",
+                "\"family_size\":1,\"alpha_effective\":0.0,\"seeds\":{seeds},",
+                "\"decision\":{decision}}},\"action\":\"none\",\"by\":\"blut\"}}\n"
+            ),
+            d = id(d),
+            arm = arm,
+            f = id(f),
+            c = id(c),
+            champion = ids(champion),
+            challenger = ids(challenger),
+            s = id("5a"),
+            seeds = seeds,
+            decision = decision,
+        )
     }
 
     /// E8: a trial one of whose jobs the boundary withholds has no row in an
@@ -1973,7 +2217,23 @@ mod tests {
             .exported(|src, b| verdicts_export(src, "digits", &opts(), b))
             .unwrap();
         assert!(exported.verdicts.is_empty(), "{:?}", exported.verdicts);
-        assert_eq!(exported.champion_changes, local.champion_changes);
+        // Every move stays; the promotion names no verdict left out.
+        let promoted: Vec<_> = local
+            .champion_changes
+            .iter()
+            .map(|c| {
+                let mut c = c.clone();
+                c.verdict_id = None;
+                c
+            })
+            .collect();
+        assert!(
+            local
+                .champion_changes
+                .iter()
+                .any(|c| c.verdict_id.is_some())
+        );
+        assert_eq!(exported.champion_changes, promoted);
         let board = fx
             .exported(|src, b| board_export(src, "digits", &opts(), b))
             .unwrap();
@@ -2044,6 +2304,363 @@ mod tests {
                 "e2e2e2e2"
             }));
         }
+    }
+
+    /// A scorecard whose eval job the boundary withholds is left out though
+    /// its checkpoint is open, with every verdict that lists it: the
+    /// champion's, which the champion's eval job measured, and a trial's,
+    /// which another trial's eval job measured (a config rescore). With
+    /// that job open, both are shown.
+    #[test]
+    fn an_export_leaves_out_a_scorecard_whose_eval_job_the_boundary_withholds() {
+        // No promotion: the champion is c0, which e0 scores.
+        let unpromoted = |ledger: String| -> String {
+            ledger
+                .lines()
+                .filter(|l| !l.contains("\"cause\":\"promote\""))
+                .map(|l| format!("{l}\n"))
+                .collect()
+        };
+        let open = ExportFixture::with_ledger(&[], &[], unpromoted);
+        let fx = ExportFixture::with_ledger(&[CHAMPION_EVAL_JOB], &[], unpromoted);
+        assert!(!fx.exported(|_, b| b.allows(Subject::Job(CHAMPION_EVAL_JOB))));
+        let diff_of = |fx: &ExportFixture| {
+            fx.exported(|src, b| scorecard_diff_export(src, "digits", "ctrl", &opts(), b))
+                .unwrap()
+        };
+        let verdicts_of = |fx: &ExportFixture| {
+            fx.exported(|src, b| verdicts_export(src, "digits", &opts(), b))
+                .unwrap()
+        };
+        let shown = diff_of(&open);
+        assert_eq!(shown.champion_scorecard, Some(id("e0")));
+        assert!(shown.comparable && shown.rows.iter().any(|r| r.champion.is_some()));
+        assert_eq!(verdict_ids(&verdicts_of(&open)), [id("d2"), id("d1")]);
+        let diff = diff_of(&fx);
+        assert_eq!(diff.champion_model, Some(id(FIRST_CHAMPION)), "named");
+        assert!(
+            diff.champion_scorecard.is_none() && !diff.comparable,
+            "{diff:?}"
+        );
+        assert!(diff.rows.iter().all(|r| r.champion.is_none()), "{diff:?}");
+        assert_eq!(diff.challenger_scorecard, shown.challenger_scorecard);
+        let verdicts = verdicts_of(&fx);
+        assert!(verdicts.verdicts.is_empty(), "{:?}", verdicts.verdicts);
+        let board = fx
+            .exported(|src, b| board_export(src, "digits", &opts(), b))
+            .unwrap();
+        assert!(board.experiment.last_verdict.is_none());
+        assert!(board.arms.iter().all(|a| a.verdict.is_none()));
+        let text = [
+            serde_json::to_string(&diff).unwrap(),
+            serde_json::to_string(&verdicts).unwrap(),
+            serde_json::to_string(&board).unwrap(),
+        ]
+        .concat();
+        for withheld in ["e0e0e0e0", "d1d1d1d1", "d2d2d2d2", "0.875", "12.0"] {
+            assert!(!text.contains(withheld), "{withheld} in {text}");
+        }
+
+        // `conv`'s scorecard, recorded by a rescore's eval job.
+        let rescore = "20261201-104000-000000009";
+        let rescored = |ledger: String| {
+            let from = format!("\"provenance\":{{\"eval_job_id\":\"{CONV_EVAL_JOB}\"}}");
+            assert_eq!(ledger.matches(&from).count(), 1);
+            ledger.replace(
+                &from,
+                &format!("\"provenance\":{{\"eval_job_id\":\"{rescore}\"}}"),
+            )
+        };
+        let conv_of = |tenant: &str| {
+            let fx = ExportFixture::with_ledger(&[], &[], rescored);
+            fx.index(&[(rescore, tenant)]);
+            let board = fx
+                .exported(|src, b| board_export(src, "digits", &opts(), b))
+                .unwrap();
+            (arm(&board, "conv").trials[0].clone(), verdicts_of(&fx))
+        };
+        let (trial, verdicts) = conv_of("default");
+        assert_eq!(trial.scored, Some(id("e1")));
+        assert_eq!(verdict_ids(&verdicts), [id("d2"), id("d1")]);
+        let (trial, verdicts) = conv_of("clinical/icu");
+        assert_eq!(trial.state, TrialState::Scored, "its own jobs are open");
+        assert!(
+            trial.scored.is_none() && trial.headline.is_none(),
+            "{trial:?}"
+        );
+        assert_eq!(verdict_ids(&verdicts), [id("d2")], "d1 lists e1");
+
+        // The same measurement recorded again by the withheld job is the
+        // same scorecard: its open record shows it.
+        let twice = |ledger: String| {
+            let line = ledger
+                .lines()
+                .find(|l| l.contains("\"kind\":\"scorecard_recorded\"") && l.contains(&id("e1")))
+                .unwrap()
+                .replace(CONV_EVAL_JOB, rescore);
+            ledger + &line + "\n"
+        };
+        let fx = ExportFixture::with_ledger(&[], &[], twice);
+        fx.index(&[(rescore, "clinical/icu")]);
+        let board = fx
+            .exported(|src, b| board_export(src, "digits", &opts(), b))
+            .unwrap();
+        assert_eq!(arm(&board, "conv").trials[0].scored, Some(id("e1")));
+        assert_eq!(verdict_ids(&verdicts_of(&fx)), [id("d2"), id("d1")]);
+    }
+
+    /// A verdict that names a seed of a trial the boundary withholds is left
+    /// out, though it lists no scorecard of it: one that rejects an arm for
+    /// a seed that diverged.
+    #[test]
+    fn an_export_leaves_out_a_verdict_drawn_from_a_withheld_trial() {
+        let diverged = verdict_line(
+            "d3",
+            "wide",
+            "f3",
+            FIRST_CHAMPION,
+            &["e0"],
+            &[],
+            r#"[{"seed":0,"seed_index":0,"outcome":"diverged"}]"#,
+            r#"{"reject":{"reasons":[{"diverged":{"seed":0}}]}}"#,
+        );
+        let fixture = |clinical: &[&str]| {
+            let line = diverged.clone();
+            ExportFixture::with_ledger(clinical, &[], move |ledger| ledger + &line)
+        };
+        let local = fixture(&[]);
+        let local = verdicts(&local.src, "digits", &opts()).unwrap().unwrap();
+        assert!(verdict_ids(&local).contains(&id("d3").as_str()), "parsed");
+        let open = fixture(&[]);
+        let shown = open
+            .exported(|src, b| verdicts_export(src, "digits", &opts(), b))
+            .unwrap();
+        assert_eq!(verdict_ids(&shown), [id("d2"), id("d1"), id("d3")]);
+        let board = open
+            .exported(|src, b| board_export(src, "digits", &opts(), b))
+            .unwrap();
+        assert_eq!(
+            arm(&board, "wide")
+                .verdict
+                .as_ref()
+                .map(|v| v.verdict_id.as_str()),
+            Some(id("d3").as_str())
+        );
+
+        let fx = fixture(&[WIDE_TRAIN_JOB]);
+        let board = fx
+            .exported(|src, b| board_export(src, "digits", &opts(), b))
+            .unwrap();
+        let wide = arm(&board, "wide");
+        assert!(wide.trials.iter().all(|t| t.trial_id != "digits.wide.s0"));
+        assert!(
+            wide.verdict.is_none() && wide.headline.is_none(),
+            "{wide:?}"
+        );
+        assert_ne!(
+            board
+                .experiment
+                .last_verdict
+                .as_ref()
+                .map(|v| v.verdict_id.as_str()),
+            Some(id("d3").as_str())
+        );
+        let verdicts = fx
+            .exported(|src, b| verdicts_export(src, "digits", &opts(), b))
+            .unwrap();
+        assert_eq!(verdict_ids(&verdicts), [id("d2"), id("d1")]);
+        let text = serde_json::to_string(&board).unwrap();
+        assert!(!text.contains("d3d3d3d3"), "{text}");
+    }
+
+    /// A trial is judged by its own jobs. A new revision's trial, which
+    /// reuses the id of an old revision's trial whose job the boundary
+    /// withholds, is shown with its scorecard and its verdict; the old one
+    /// and its verdict are not.
+    #[test]
+    fn an_export_judges_a_trial_by_its_own_revision() {
+        let train = "20261202-100000-000000010";
+        let eval = "20261202-100000-000000011";
+        let mut extra = format!(
+            concat!(
+                "{{\"kind\":\"arm_created\",\"schema\":\"blut.exp-ledger/v1\",\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122001,\"arm\":\"ctrl\",\"revision\":2,\"control\":true,\"parent\":{{\"reference\":\"@champion\"}},\"config_fingerprint\":\"{f4}\",\"hypothesis\":\"again\",\"author\":{{\"kind\":\"user\",\"id\":\"ana\"}},\"resolved\":{{\"schema\":\"blut.arm-resolved/v1\",\"exp\":\"digits\",\"arm\":\"ctrl\",\"target_id\":\"recipe:train_digits\",\"args\":{{}},\"fingerprint\":\"{f4}\",\"parent\":{{\"reference\":\"@champion\"}},\"target\":{{\"recipe\":\"train_digits\",\"model_stage\":\"train\",\"trial\":{{\"seed_arg\":\"seed\"}}}}}}}}\n",
+                "{{\"kind\":\"trial_queued\",\"schema\":\"blut.exp-ledger/v1\",\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122002,\"arm\":\"ctrl\",\"trial_id\":\"digits.ctrl.s0\",\"seed\":0,\"seed_index\":0,\"purpose\":\"challenger\",\"config_fingerprint\":\"{f4}\",\"projected_gpu_ms\":600000,\"approval\":\"granted\",\"suite_hash\":\"{s}\"}}\n",
+                "{{\"kind\":\"trial_started\",\"schema\":\"blut.exp-ledger/v1\",\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122003,\"trial_id\":\"digits.ctrl.s0\",\"attempt\":1,\"job_id\":\"{train}\",\"role\":\"train\",\"host\":\"gpu-1\",\"reserved_gpu_ms\":3600000,\"ceiling_ms\":0}}\n",
+                "{{\"kind\":\"trial_ended\",\"schema\":\"blut.exp-ledger/v1\",\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122004,\"trial_id\":\"digits.ctrl.s0\",\"attempt\":1,\"job_id\":\"{train}\",\"role\":\"train\",\"outcome\":\"completed\",\"gpu_ms\":1000,\"wall_ms\":1000}}\n",
+                "{{\"kind\":\"trial_started\",\"schema\":\"blut.exp-ledger/v1\",\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122005,\"trial_id\":\"digits.ctrl.s0\",\"attempt\":1,\"job_id\":\"{eval}\",\"role\":\"eval\",\"host\":\"gpu-1\",\"reserved_gpu_ms\":3600000,\"ceiling_ms\":0}}\n",
+                "{{\"kind\":\"scorecard_recorded\",\"schema\":\"blut.exp-ledger/v1\",\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122006,\"scorecard_id\":\"{e3}\",\"scorecard\":{{\"schema\":\"blut.scorecard/v2\",\"experiment\":\"digits\",\"tenant\":\"default\",\"subject\":{{\"trial\":{{\"arm\":\"ctrl\",\"trial_id\":\"digits.ctrl.s0\",\"seed\":0,\"seed_index\":0,\"run_uid\":\"{train}\",\"model_id\":\"{b1}\",\"config_fingerprint\":\"{f4}\"}}}},\"suite_hash\":\"{s}\",\"metrics\":{{\"accuracy\":{{\"value\":0.5,\"status\":\"measured\",\"n\":1000,\"aggregate\":\"mean\"}}}},\"provenance\":{{\"eval_job_id\":\"{eval}\"}}}}}}\n",
+                "{{\"kind\":\"trial_ended\",\"schema\":\"blut.exp-ledger/v1\",\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122007,\"trial_id\":\"digits.ctrl.s0\",\"attempt\":1,\"job_id\":\"{eval}\",\"role\":\"eval\",\"outcome\":\"completed\",\"gpu_ms\":1000,\"wall_ms\":1000,\"scorecard_id\":\"{e3}\"}}\n",
+            ),
+            f4 = id("f4"),
+            s = id("5a"),
+            e3 = id("e3"),
+            b1 = id("b1"),
+            train = train,
+            eval = eval,
+        );
+        extra.push_str(&verdict_line(
+            "d4",
+            "ctrl",
+            "f4",
+            CHAMPION,
+            &[],
+            &["e3"],
+            &format!(
+                r#"[{{"seed":0,"seed_index":0,"outcome":"completed","scorecard_id":"{}"}}]"#,
+                id("e3")
+            ),
+            r#""reported""#,
+        ));
+        let fixture = |clinical: &[&str]| {
+            let extra = extra.clone();
+            let fx = ExportFixture::with_ledger(clinical, &[], move |ledger| ledger + &extra);
+            fx.index(&[(train, "default"), (eval, "default")]);
+            fx
+        };
+        let board_of = |fx: &ExportFixture, opts: &ViewOptions| {
+            fx.exported(|src, b| board_export(src, "digits", opts, b))
+                .unwrap()
+        };
+        let open = fixture(&[]);
+        let shown = board_of(&open, &opts());
+        let trials = &arm(&shown, "ctrl").trials;
+        assert_eq!(trials.len(), 1);
+        assert_eq!(trials[0].scored, Some(id("e3")));
+        assert!(trials[0].headline.is_some());
+
+        // The OLD revision's eval job withheld.
+        let fx = fixture(&[CTRL_EVAL_JOB]);
+        assert!(
+            fx.exported(|_, b| Ok(b.allows(Subject::Job(train))? && b.allows(Subject::Job(eval))?))
+        );
+        let board = board_of(&fx, &opts());
+        let ctrl = arm(&board, "ctrl");
+        assert_eq!(
+            ctrl.trials, *trials,
+            "the new revision's trial is unrelated"
+        );
+        assert_eq!(
+            ctrl.verdict.as_ref().map(|v| v.verdict_id.as_str()),
+            Some(id("d4").as_str())
+        );
+        // Every revision: the old revision's trial is not shown.
+        let every = board_of(&fx, &opts().with_all_revisions(true));
+        assert_eq!(arm(&every, "ctrl").trials, *trials);
+        assert_eq!(
+            arm(&board_of(&open, &opts().with_all_revisions(true)), "ctrl")
+                .trials
+                .len(),
+            2
+        );
+        let verdicts = fx
+            .exported(|src, b| verdicts_export(src, "digits", &opts(), b))
+            .unwrap();
+        assert_eq!(verdict_ids(&verdicts), [id("d1"), id("d4")], "d2 lists e2");
+    }
+
+    /// A preflight any of whose jobs the boundary withholds is left out of
+    /// an export: its outcome on the arm, and the refusal of a trial for its
+    /// failure, whose text names its codes. A refusal drawn from a newer
+    /// preflight the boundary allows is shown.
+    #[test]
+    fn an_export_leaves_out_a_preflight_whose_job_the_boundary_withholds() {
+        let old = "20261201-100050-000000020";
+        let new = "20261201-100060-000000021";
+        let preflight = |job: &str, at: u32| {
+            format!(
+                concat!(
+                    "{{\"kind\":\"preflight_recorded\",\"schema\":\"blut.exp-ledger/v1\",",
+                    "\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":{at},",
+                    "\"by\":\"ana\",\"arm\":\"conv\",\"config_fingerprint\":\"{f1}\",",
+                    "\"suite_hash\":\"{s}\",\"outcome\":\"failed\",\"job_ids\":[\"{job}\"],",
+                    "\"host\":\"gpu-1\",\"gpu_ms\":0}}\n"
+                ),
+                at = at,
+                f1 = id("f1"),
+                s = id("5a"),
+                job = job,
+            )
+        };
+        let refused = |code: &str| {
+            format!(
+                concat!(
+                    "{{\"kind\":\"trial_queued\",\"schema\":\"blut.exp-ledger/v1\",",
+                    "\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122200,",
+                    "\"arm\":\"conv\",\"trial_id\":\"digits.conv.s3\",\"seed\":3,\"seed_index\":3,",
+                    "\"purpose\":\"challenger\",\"config_fingerprint\":\"{f1}\",",
+                    "\"projected_gpu_ms\":600000,\"approval\":\"granted\",\"suite_hash\":\"{s}\"}}\n",
+                    "{{\"kind\":\"trial_refused\",\"schema\":\"blut.exp-ledger/v1\",",
+                    "\"tenant\":\"default\",\"experiment\":\"digits\",\"at_unix\":1796122201,",
+                    "\"trial_id\":\"digits.conv.s3\",\"reason\":{{\"preflight\":{{\"codes\":[\"{code}\"]}}}}}}\n"
+                ),
+                f1 = id("f1"),
+                s = id("5a"),
+                code = code,
+            )
+        };
+        // The fixture's `conv` preflight failed, run by `old`; a trial was
+        // refused for it; and, in `newer`, a newer preflight run by `new`
+        // failed too, before the refusal.
+        let fixture = |clinical: &str, newer: bool| {
+            let fx = ExportFixture::with_ledger(&[], &[], move |ledger| {
+                let mut out = String::new();
+                for line in ledger.lines() {
+                    if line.contains("\"kind\":\"preflight_recorded\"") {
+                        out.push_str(&preflight(old, 1_796_119_220));
+                    } else {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+                if newer {
+                    out.push_str(&preflight(new, 1_796_122_100));
+                }
+                out + &refused(if newer { "E002" } else { "E001" })
+            });
+            fx.index(&[(old, clinical), (new, "default")]);
+            fx
+        };
+        let conv_of = |fx: &ExportFixture| {
+            let board = fx
+                .exported(|src, b| board_export(src, "digits", &opts(), b))
+                .unwrap();
+            arm(&board, "conv").clone()
+        };
+        let state_of = |conv: &ArmRow| {
+            conv.trials
+                .iter()
+                .find(|t| t.trial_id == "digits.conv.s3")
+                .map(|t| t.state)
+        };
+        let failed = Some(blut_types::experiment::PreflightOutcome::Failed);
+        let open = fixture("default", false);
+        let conv = conv_of(&open);
+        assert_eq!(conv.preflight, failed);
+        assert_eq!(
+            conv.reason.as_deref(),
+            Some("refused: the preflight failed (E001)")
+        );
+        assert_eq!(state_of(&conv), Some(TrialState::Refused));
+
+        let fx = fixture("clinical/icu", false);
+        let conv = conv_of(&fx);
+        assert!(
+            conv.preflight.is_none() && conv.reason.is_none(),
+            "{conv:?}"
+        );
+        assert_eq!(state_of(&conv), Some(TrialState::Queued));
+        let text = serde_json::to_string(&conv).unwrap();
+        assert!(!text.contains("E001") && !text.contains(old), "{text}");
+
+        // A refusal drawn from the newer preflight, which is open.
+        let fx = fixture("clinical/icu", true);
+        let conv = conv_of(&fx);
+        assert_eq!(conv.preflight, failed);
+        assert_eq!(
+            conv.reason.as_deref(),
+            Some("refused: the preflight failed (E002)")
+        );
+        assert_eq!(state_of(&conv), Some(TrialState::Refused));
     }
 
     #[test]

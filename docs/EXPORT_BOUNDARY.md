@@ -107,16 +107,23 @@ named. An **experiment** or a bare **tenant** label follows the tenant rule.
 
 Within an experiment the boundary allows, its export (`exp::view::*_export`,
 the web's experiment routes) leaves out, before any row, state, count or
-sum is drawn, a **trial** any of whose jobs it withholds (with its refusals
-and scorecards: no row, no part of its arm's state, the budget or the count
-of live trials), a **scorecard** of a checkpoint it withholds (a trial it
-scored still reads as scored, naming no scorecard or score; a scorecard
-diff shows no value or row of that side, names a withheld champion for the
-redaction and no withheld challenger), and a **verdict** whose champion it
-withholds or that is computed from a scorecard left out (its sentence is
-drawn from those scores). Champion moves stay, their checkpoints redacted.
-The model card (`exp card`) keeps such a verdict's id and decision, with
-its champion `[withheld]`.
+sum is drawn, a **trial** any of whose jobs it withholds (one revision's
+trial, judged by its own jobs; with its refusals and the scorecards of what
+its jobs trained: no row, no part of its arm's state, the budget or the
+count of live trials), a **scorecard** whose checkpoint, eval job or (for a
+trial's checkpoint) training run it withholds (a trial it scored still
+reads as scored, naming no scorecard or score; a scorecard diff shows no
+value or row of that side, names a withheld champion for the redaction and
+no withheld challenger), a **verdict** whose champion it withholds, that is
+computed from a scorecard left out, or that names a seed of a trial left
+out (its sentence is drawn from them; one that rejects an arm for a seed
+that diverged lists no scorecard of it), and a **preflight** any of whose
+jobs it withholds, with a refusal for a failed preflight that may be drawn
+from it. Champion moves stay, their checkpoints redacted, naming no verdict
+left out. The model card (`exp card`) keeps a verdict whose champion
+alone it withholds (its id and decision, the champion `[withheld]`), and
+leaves out, as the export does, a scorecard or verdict drawn from a job
+it withholds.
 
 ## The hash bridge
 
@@ -188,7 +195,11 @@ code in both directions, and the export matrix drives every
   that every route and command classified as an export is one its driver
   asks, holds every web route classified as reading no tenant data to code
   that reaches no store (its handler, or all of a module every route of
-  which is so classified), scans the engine and the sidecars for off-box
+  which is so classified, and every function of the crate either calls or
+  names, followed by its file's own functions, imports and paths; a name
+  imported from a store counts as reaching it), and requires every route
+  classified as an export to fail that check if classified otherwise,
+  scans the engine and the sidecars for off-box
   calls (network
   clients, sink deliveries, the remote cache, p2p, and each program
   `PROGRAMS` classifies as sending work off the box), and scans the
@@ -206,7 +217,10 @@ code in both directions, and the export matrix drives every
   their restricted overlay, B always holding more of everything (a job, a
   record, a pin, a model, an experiment, a trial's curve). Every world has
   an open experiment whose champion is a hash the shape withholds and one of
-  whose trials ran in a restricted job, and GUI launches whose job, plan
+  whose trials ran in a restricted job (in B, that job also measured the
+  champion, which a verdict lists, a verdict rejects the arm for that
+  trial's seed, and it ran a failed preflight a trial was refused for), and
+  GUI launches whose job, plan
   (a marker or a restricted path in an expansion template) or not-yet-named
   job the boundary must keep out of their status. It requires no restricted
   identifier in either world, byte-identical answers, a refused launch

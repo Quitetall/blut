@@ -750,4 +750,23 @@ mod tests {
             assert!(!page.contains(banned), "the page uses {banned}");
         }
     }
+
+    /// A run's status the server cannot give just now (503: the stores the
+    /// export boundary judges it by refused; or no answer) is asked for
+    /// again, less often each time and at a bounded interval; any other
+    /// refusal ends the polling.
+    #[test]
+    fn the_run_status_is_asked_for_again_while_the_server_cannot_give_it() {
+        let page = include_str!("page.html");
+        let at = page.find("async function pollRun(").expect("pollRun");
+        let body = &page[at..at + page[at..].find("\n}\n").expect("its end")];
+        let again = body.find("r.status === 503").expect("a 503 is told apart");
+        let ends = body.find("if (!r.ok)").expect("any other refusal");
+        assert!(again < ends, "{body}");
+        let branch = &body[again..ends];
+        for needed in ["r.status === 0", "setTimeout(pollRun,", "15000", "return;"] {
+            assert!(branch.contains(needed), "{needed}: {branch}");
+        }
+        assert!(!branch.contains("class: \"bad\""), "{branch}");
+    }
 }
