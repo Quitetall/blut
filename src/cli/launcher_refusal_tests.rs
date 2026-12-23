@@ -893,8 +893,9 @@ async fn an_hpo_study_records_the_custody_of_its_search_space() {
 /// now read a record marked clinical) and kept its nodes here, but never
 /// recorded it: notify, track and metrics relayed the resumed run under the
 /// old `internal` marker. A job launched before the marker cutover with no
-/// custody marker was read as Internal too. Both are recorded now, and the
-/// legacy job's open data is judged open.
+/// custody marker was read as Internal too. Both are recorded now: a job
+/// without a v2 custody record stays withheld when it resumes, whatever its
+/// data (docs/EXPORT_BOUNDARY.md §4.3, §12).
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn plan_resume_records_the_custody_it_runs_under() {
@@ -941,7 +942,8 @@ async fn plan_resume_records_the_custody_it_runs_under() {
     .unwrap();
     resume(job.clone()).await.unwrap();
     assert_eq!(sandbox.custody(&job), "restricted");
-    // Launched before the cutover, recording nothing; its data is open.
+    // Launched before the cutover, recording nothing; its data is open, and
+    // it is still withheld.
     let legacy = "20261201-000000-000000001";
     launch(
         legacy,
@@ -949,5 +951,5 @@ async fn plan_resume_records_the_custody_it_runs_under() {
     );
     assert_eq!(sandbox.custody(legacy), "");
     resume(legacy.to_string()).await.unwrap();
-    assert_eq!(sandbox.custody(legacy), "internal");
+    assert_eq!(sandbox.custody(legacy), "restricted");
 }

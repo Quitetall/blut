@@ -338,15 +338,21 @@ pub(crate) fn write_provenance(job_id: &str, git_sha: Option<String>) -> Result<
     if path.exists() {
         return Ok(());
     }
-    let base = crate::lineage_db::bridge::PathBase::here();
+    let absolute = |p: std::path::PathBuf| p.is_absolute().then_some(p);
     let record = LaunchProvenance {
         git_sha,
         blut_build: env!("BLUT_GIT_HASH").to_string(),
         code_identity: Some(crate::framework::code_identity::current().clone()),
         started_unix: jiff::Timestamp::now().as_second(),
         repo: crate::broker::history::launch_repo(),
-        cwd: base.cwd.map(|p| p.to_string_lossy().into_owned()),
-        home: base.home.map(|p| p.to_string_lossy().into_owned()),
+        cwd: std::env::current_dir()
+            .ok()
+            .and_then(absolute)
+            .map(|p| p.to_string_lossy().into_owned()),
+        home: std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .and_then(absolute)
+            .map(|p| p.to_string_lossy().into_owned()),
     };
     let body = serde_json::to_vec_pretty(&record)
         .map_err(|e| TrainError::other(format!("serialize {PROVENANCE_FILE}: {e}")))?;

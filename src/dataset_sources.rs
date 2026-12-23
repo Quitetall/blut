@@ -445,7 +445,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        lineage.record_run_scan("job", true, &[]).unwrap();
+        lineage.mirror_open_custody("job").unwrap();
         for (idx, stage, c) in [(0, "load", 'a'), (1, "mix", 'm')] {
             lineage
                 .record_artifact(&ArtifactRow {

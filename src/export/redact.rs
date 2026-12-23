@@ -55,11 +55,12 @@ use std::ops::Range;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::snapshot::{Naming, head_in};
+use super::snapshot::{Naming, canonical};
 use super::tree::Tree;
 use super::{ExportBoundary, Subject, refused};
+use crate::custody::Authorities;
 use crate::error::Result;
-use crate::lineage_db::bridge::{is_hex64, is_job_id, paths_in};
+use crate::lineage_db::bridge::{is_hex64, is_job_id};
 use crate::lineage_report::{LicensedModelCard, ModelCard};
 
 /// What a withheld identifier is replaced with.
@@ -300,8 +301,8 @@ impl ExportBoundary<'_> {
         Ok((spliced.is_some() || uncounted != replaced).then_some(uncounted))
     }
 
-    /// Whether the whole string `text` names something withheld: a hash
-    /// (`sha256:` or not), a job, a restricted tenant label, or a registry
+    /// Whether the whole string `text` names something withheld: a hash an
+    /// authority knows (`sha256:` or not), a job, a restricted tenant label, or a registry
     /// record (by its name, id or path, or by a name it shares,
     /// [`name_withheld`](Self::name_withheld)).
     fn whole_withheld(&self, text: &str, place: Place) -> Result<bool> {
@@ -314,7 +315,7 @@ impl ExportBoundary<'_> {
     fn whole_withheld_at(&self, text: &str, place: Place, at: Option<&str>) -> Result<bool> {
         let hash = super::judge::normal_hash(text);
         if is_hex64(&hash) {
-            return Ok(!self.allows(Subject::Hash(&hash))?);
+            return self.known_hash_withheld(&hash);
         }
         if is_job_id(text) || self.memo.borrow().jobs.contains_key(text) {
             return Ok(!self.allows(Subject::Job(text))?);
@@ -334,7 +335,7 @@ impl ExportBoundary<'_> {
     /// an export may show ([`path_withheld`](Self::path_withheld)).
     fn name_withheld(&self, text: &str, at: Option<&str>) -> Result<bool> {
         let (mut shared_withheld, mut shown) = (false, false);
-        for &(index, naming) in self.registry.records_named(text) {
+        for (index, naming) in self.registry.records_named(text) {
             if at.is_some_and(|at| self.record_lies_at(index, at)) {
                 continue;
             }
@@ -369,19 +370,15 @@ impl ExportBoundary<'_> {
         if text.chars().all(is_token_char) {
             return Ok(());
         }
-        let mut candidates: Vec<&str> = Vec::new();
-        for run in text.split(|c: char| !is_token_char(c)) {
-            if run.is_empty() {
-                continue;
-            }
-            for first in [run, run.trim_end_matches('.')] {
-                candidates.extend(self.registry.phrases_from(first).iter().map(String::as_str));
-            }
-        }
-        candidates.extend(self.registry.bare_phrases().iter().map(String::as_str));
+        let mut candidates: Vec<String> = self
+            .registry
+            .spellings()
+            .filter(|phrase| !phrase.chars().all(is_token_char) && text.contains(phrase.as_str()))
+            .collect();
         candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         candidates.dedup();
-        for phrase in candidates {
+        for phrase in &candidates {
+            let phrase = phrase.as_str();
             // A path may follow any character (`-i/srv/x`, `x=/srv/x`); a
             // name begins a word.
             let path = phrase.starts_with('/');
@@ -415,11 +412,11 @@ impl ExportBoundary<'_> {
     }
 
     /// Whether a withheld record the path `phrase` names withholds every
-    /// path inside its own ([`covers_inside`](Self::covers_inside)), also one
+    /// path inside its own ([`record_covers`](Self::record_covers)), also one
     /// written to step out of it again (`<dir>/../x`).
     fn covers_inside_of(&self, phrase: &str) -> Result<bool> {
-        for &(index, _) in self.registry.records_named(phrase) {
-            if self.covers_inside(index)? {
+        for (index, _) in self.registry.records_named(phrase) {
+            if self.record_covers(index)? {
                 return Ok(true);
             }
         }
@@ -560,40 +557,34 @@ impl ExportBoundary<'_> {
     /// judged are those an authority knows (the index, the model registry,
     /// the dataset registry, this boundary's judgements) whose first 8
     /// characters occur in the run (the index's through its indexes, but an
-    /// edge's input: `LineageDb::known_hashes_in`).
+    /// edge's input: [`Authorities::hashes_known_with_prefix`] of each 8
+    /// characters of it).
     ///
-    /// A run that is a whole hash is judged by itself first: a withheld one
-    /// is withheld, and one an authority holds and an export may show is
-    /// shown, by indexed look-ups of it alone. Such a hash holds another's
-    /// prefix only by chance: 12 characters after other hex, or a shared
-    /// start, which it begins too. Memoized.
+    /// A run that is a whole hash an authority knows (an artifact, an
+    /// edge's input or output, a registered record or model) is judged by
+    /// itself first, by indexed look-ups of it alone: withheld unless the
+    /// predicate allows it. Such a hash holds another's prefix only by
+    /// chance: 12 characters after other hex, or a shared start, which it
+    /// begins too. A whole hash no authority knows is no subject of the
+    /// predicate here (a digest over emitted content, such as a card's
+    /// hash); it is judged by the prefixes it holds.
     fn hex_withheld(&self, run: &str) -> Result<bool> {
         let run = run.to_ascii_lowercase();
-        if let Some(known) = self.memo.borrow().hex_runs.get(&run) {
-            return Ok(*known);
+        if is_hex64(&run) && self.hash_known(&run)? {
+            return Ok(!self.allows(Subject::Hash(&run))?);
         }
-        if is_hex64(&run) {
-            let verdict = if !self.allows(Subject::Hash(&run))? {
-                Some(true)
-            } else if self.hash_held(&run)? {
-                Some(false)
-            } else {
-                None
-            };
-            if let Some(verdict) = verdict {
-                self.memo.borrow_mut().hex_runs.insert(run, verdict);
-                return Ok(verdict);
+        let mut known = Vec::new();
+        for at in 0..=run.len().saturating_sub(8) {
+            if let Some(head) = run.get(at..at + 8) {
+                known.extend(self.hashes_known_with_prefix(head)?);
             }
         }
-        let mut known = self.lineage.known_hashes_in(&run).map_err(refused)?;
-        known.extend(self.models.hashes_in(&run));
-        known.extend(self.registry.shas_in(&run));
         let judged: Vec<String> = self
             .memo
             .borrow()
             .hashes
             .keys()
-            .filter(|hash| head_in(hash, &run))
+            .filter(|hash| hash.get(..8).is_some_and(|head| run.contains(head)))
             .cloned()
             .collect();
         known.extend(judged);
@@ -628,7 +619,6 @@ impl ExportBoundary<'_> {
                 from = at + 1;
             }
         }
-        let mut verdict = false;
         for prefix in prefixes {
             let (mut withheld, mut shown) = (false, false);
             for hash in known.iter().filter(|hash| hash.starts_with(prefix)) {
@@ -639,12 +629,38 @@ impl ExportBoundary<'_> {
                 }
             }
             if withheld && !shown {
-                verdict = true;
-                break;
+                return Ok(true);
             }
         }
-        self.memo.borrow_mut().hex_runs.insert(run, verdict);
-        Ok(verdict)
+        Ok(false)
+    }
+
+    /// Whether an export withholds the absolute path `raw`: reading it
+    /// would read what is withheld ([`path_fails`](Self::path_fails)).
+    fn path_withheld(&self, raw: &str) -> Result<bool> {
+        Ok(self.path_fails(std::path::Path::new(raw), None)?.is_some())
+    }
+
+    /// Whether the record `index` lies at the path `at`, as written or
+    /// canonical.
+    fn record_lies_at(&self, index: usize, at: &str) -> bool {
+        let at = std::path::Path::new(at);
+        self.registry.records_at(at).contains(&index)
+            || self.registry.records_at(&canonical(at)).contains(&index)
+    }
+
+    /// Whether the whole hash `hash` (lowercase) is one an authority knows
+    /// and the predicate withholds. A hash no authority knows is no subject
+    /// here: a digest over emitted content, such as a card's hash.
+    fn known_hash_withheld(&self, hash: &str) -> Result<bool> {
+        Ok(self.hash_known(hash)? && !self.allows(Subject::Hash(hash))?)
+    }
+
+    /// Whether an authority knows the hash `hash` (lowercase): it holds it
+    /// ([`hash_held`](Self::hash_held)), or the index records it as an
+    /// edge's input.
+    fn hash_known(&self, hash: &str) -> Result<bool> {
+        Ok(self.hash_held(hash)? || !self.lineage.consumers_of(hash).map_err(refused)?.is_empty())
     }
 
     /// Whether an authority holds the hash `hash` (lowercase): the model
@@ -655,6 +671,104 @@ impl ExportBoundary<'_> {
             || self.registry.records_with_sha(hash).next().is_some()
             || !self.lineage.producers_of(hash).map_err(refused)?.is_empty())
     }
+}
+
+/// Whether `c` ends an absolute path inside running text.
+fn ends_path(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | ','
+                | ';'
+                | ':'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '|'
+                | '='
+        )
+}
+
+/// Whether `text` ends with the ASCII `suffix`, any case.
+fn ends_with_ci(text: &str, suffix: &str) -> bool {
+    text.len() >= suffix.len()
+        && text.as_bytes()[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// Whether a word may start right after `before`.
+fn word_starts_after(before: &str) -> bool {
+    before.chars().next_back().is_none_or(ends_path)
+}
+
+/// Whether the `/` that follows `before` starts an absolute path because of
+/// a prefix that names one: `file://`, `file://localhost`, `@` or a glued
+/// short flag (`-i/srv/x.edf`), each at the start of a word.
+fn prefixed_path_start(before: &str) -> bool {
+    for prefix in ["file://", "file://localhost"] {
+        if ends_with_ci(before, prefix) {
+            return word_starts_after(&before[..before.len() - prefix.len()]);
+        }
+    }
+    match before.as_bytes() {
+        [.., b'@'] => word_starts_after(&before[..before.len() - 1]),
+        [.., b'-', flag] if flag.is_ascii_alphabetic() => {
+            word_starts_after(&before[..before.len() - 2])
+        }
+        _ => false,
+    }
+}
+
+/// The byte ranges of the absolute paths inside `text`: a `/` at the start
+/// of a word, after a run of slashes that starts one other than after `:`,
+/// or after a prefix ([`prefixed_path_start`]), up to the next delimiter;
+/// trailing `.` and `,` are not part of a path.
+fn paths_in(text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut prev: Option<char> = None;
+    let mut slash_run_starts_word = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if c != '/' {
+            prev = Some(c);
+            continue;
+        }
+        if prev != Some('/') {
+            slash_run_starts_word = prev.is_none_or(|p| ends_path(p) && p != ':');
+        }
+        let starts = chars
+            .peek()
+            .is_some_and(|&(_, next)| next != '/' && !ends_path(next))
+            && (prev.is_none_or(ends_path)
+                || (prev == Some('/') && slash_run_starts_word)
+                || prefixed_path_start(&text[..at]));
+        if !starts {
+            prev = Some(c);
+            continue;
+        }
+        let mut end = text.len();
+        let mut last = c;
+        while let Some(&(i, next)) = chars.peek() {
+            if ends_path(next) {
+                end = i;
+                break;
+            }
+            last = next;
+            chars.next();
+        }
+        let path = text[at..end].trim_end_matches(['.', ',']);
+        if path.len() > 1 {
+            out.push(at..at + path.len());
+        }
+        prev = Some(last);
+    }
+    out
 }
 
 /// Whether `text` is a restricted tenant label: a restricted project with a
@@ -794,13 +908,6 @@ fn starts_argument(rest: &str) -> bool {
         }),
         _ => false,
     }
-}
-
-/// `text` as the backstop reads it ([`Projection`]): how a registry record's
-/// strings are indexed too, so a name or a path that holds `%20` or `\ `
-/// literally is found in text read so.
-pub(super) fn projected(text: &str) -> String {
-    Projection::of(text).text
 }
 
 /// A text as the backstop reads it for identifiers, and where each of its

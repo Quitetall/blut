@@ -4,12 +4,248 @@
 //! as it was, so the launch and the predicate work on separate files
 //! (docs/EXPORT_BOUNDARY.md §4). The launch judge (`custody::judge_launch`)
 //! replaces what here is not kept.
+//!
+//! Until it lands, [`ExportBoundary::launch_class`] asks the predicate's
+//! authorities ([`crate::custody::Authorities`]) about every argument leaf
+//! that names a read, with the denylist's reach: a leaf is Restricted when
+//! the authorities withhold what it names for a restriction (a marker, a
+//! tenant, a restricted record, a withheld job, drifted bytes), or when it
+//! names a registry handle that resolves to nothing. A read they do not
+//! know stays as the denylist judged it; the launch judge closes that.
+
+use std::path::{Path, PathBuf};
 
 use super::{
     ExportBoundary, REFUSAL_DETAIL, Stores, args_marked, refusal_reason, safe_job_component,
 };
+use crate::custody::{Answer, Authorities, JobScope, Read, ReasonCode};
 use crate::error::{Result, TrainError};
 use crate::lineage_db::LineageDb;
+
+/// The schemes a registry handle is spelled with.
+const HANDLES: [&str; 4] = ["dataset://", "model://", "model-path://", "run://"];
+
+/// Whether the authorities' `answer` restricts a launch under the
+/// denylist's reach (module docs): withheld for anything but not knowing it.
+fn restricts(answer: &Answer) -> bool {
+    match answer {
+        Answer::Open(_) => false,
+        Answer::Withheld(code) => !matches!(
+            code,
+            ReasonCode::UnknownPath
+                | ReasonCode::UnknownHash
+                | ReasonCode::UnknownJob
+                | ReasonCode::UnknownRemote
+                | ReasonCode::Unresolvable
+        ),
+    }
+}
+
+/// Every string an argument tree holds, its keys included.
+fn leaves<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::String(text) => out.push(text),
+        serde_json::Value::Array(items) => items.iter().for_each(|item| leaves(item, out)),
+        serde_json::Value::Object(map) => {
+            for (key, item) in map {
+                out.push(key);
+                leaves(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl ExportBoundary<'_> {
+    /// Whether a launch with `args` in the default tenant (a web launch's)
+    /// would carry restricted data off the launching view
+    /// ([`launch_restricted_in`](Self::launch_restricted_in)).
+    pub fn launch_restricted(&self, args: &serde_json::Value) -> Result<bool> {
+        self.launch_restricted_in(&crate::tenant::Tenant::default(), args)
+    }
+
+    /// Whether a launch in `tenant` with `args`, run in this process's
+    /// folder, would carry restricted data off the launching view: a
+    /// restriction marker in them, or a leaf that names a read the
+    /// authorities do not open (the module doc).
+    pub fn launch_restricted_in(
+        &self,
+        tenant: &crate::tenant::Tenant,
+        args: &serde_json::Value,
+    ) -> Result<bool> {
+        let cwd = std::env::current_dir().ok();
+        self.launch_restricted_from(tenant, args, cwd.as_deref())
+    }
+
+    /// [`launch_restricted_in`](Self::launch_restricted_in) for a launch
+    /// that runs in the folder `dir`: a relative path in `args` names a path
+    /// there.
+    pub fn launch_restricted_in_dir(
+        &self,
+        tenant: &crate::tenant::Tenant,
+        args: &serde_json::Value,
+        dir: &Path,
+    ) -> Result<bool> {
+        self.launch_restricted_from(tenant, args, Some(dir))
+    }
+
+    fn launch_restricted_from(
+        &self,
+        tenant: &crate::tenant::Tenant,
+        args: &serde_json::Value,
+        cwd: Option<&Path>,
+    ) -> Result<bool> {
+        if args_marked(args) {
+            return Ok(true);
+        }
+        let scope = JobScope {
+            job_id: String::new(),
+            job_dir: PathBuf::new(),
+        };
+        let mut texts = Vec::new();
+        leaves(args, &mut texts);
+        for text in texts {
+            if self.leaf_restricted(tenant, text, cwd, &scope)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether one argument leaf names a read the authorities do not open.
+    fn leaf_restricted(
+        &self,
+        tenant: &crate::tenant::Tenant,
+        text: &str,
+        cwd: Option<&Path>,
+        scope: &JobScope,
+    ) -> Result<bool> {
+        let open = |answer: Answer| !restricts(&answer);
+        for scheme in HANDLES {
+            for (at, _) in text.match_indices(scheme) {
+                let rest = &text[at + scheme.len()..];
+                let Some(found) = self.handle(scheme, rest, tenant)? else {
+                    return Ok(true);
+                };
+                for read in found.reads {
+                    let opened = match read {
+                        Read::Hash { value } => open(self.hash(&value)?),
+                        Read::Record { value } => open(self.record(&value)?),
+                        Read::Model { value } => open(self.model(tenant, &value)?),
+                        Read::Run { value } => open(self.job(&value, scope)?),
+                        _ => false,
+                    };
+                    if !opened {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        if let Some(at) = text.find("://")
+            && !HANDLES
+                .iter()
+                .any(|scheme| text[..at + 3].ends_with(scheme))
+        {
+            let start = text[..at]
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
+                .map_or(0, |i| i + 1);
+            let url = text[start..].split_whitespace().next().unwrap_or_default();
+            let opened = match url.strip_prefix("file://") {
+                Some(path) => open(self.path(Path::new(path), scope)?),
+                None => open(self.url(url)?),
+            };
+            if !opened {
+                return Ok(true);
+            }
+        }
+        if !text.contains("://")
+            && (text.starts_with('/') || text.starts_with('~') || text.contains(['/', '\\']))
+            && self.path_restricted(text, cwd, scope)?
+        {
+            return Ok(true);
+        }
+        for run in text
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .filter(|run| run.len() >= 12)
+        {
+            for hash in self.hashes_known_with_prefix(run)? {
+                if !open(self.hash(&hash)?) {
+                    return Ok(true);
+                }
+            }
+        }
+        for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+            if crate::lineage_db::bridge::is_job_id(word) && !open(self.job(word, scope)?) {
+                return Ok(true);
+            }
+        }
+        for name in self.names_in(text)? {
+            if !open(self.record(&name.record_id)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the path `text` names is a read the authorities do not open:
+    /// an existing path by [`Authorities::path`], an absolute one not there
+    /// yet as a write below its nearest existing ancestor. A relative text
+    /// that names nothing under `cwd` is not a path.
+    fn path_restricted(&self, text: &str, cwd: Option<&Path>, scope: &JobScope) -> Result<bool> {
+        let open = |answer: Answer| !restricts(&answer);
+        let (path, relative) = match text.strip_prefix("~/") {
+            Some(rest) => match std::env::var_os("HOME") {
+                Some(home) => (PathBuf::from(home).join(rest), false),
+                None => return Ok(true),
+            },
+            None if Path::new(text).is_absolute() => (PathBuf::from(text), false),
+            None => match cwd {
+                Some(cwd) => (cwd.join(text), true),
+                None => return Ok(false),
+            },
+        };
+        if std::fs::symlink_metadata(&path).is_ok() {
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            return Ok(!open(self.path(&path, scope)?));
+        }
+        if relative {
+            return Ok(false);
+        }
+        let Some(ancestor) = path.ancestors().skip(1).find(|at| at.exists()) else {
+            return Ok(true);
+        };
+        let Ok(rest) = path.strip_prefix(ancestor) else {
+            return Ok(true);
+        };
+        Ok(!open(self.write_target(
+            ancestor,
+            &rest.to_string_lossy(),
+            scope,
+        )?))
+    }
+
+    /// The custody of a launch in `tenant` with `args` (and, for a recipe,
+    /// the arguments it was given, `source_args`): Restricted when the tenant
+    /// is restricted or the arguments carry a restriction marker or name a
+    /// read the authorities do not open
+    /// ([`launch_restricted_in`](Self::launch_restricted_in)).
+    pub fn launch_class(
+        &self,
+        tenant: &crate::tenant::Tenant,
+        args: &serde_json::Value,
+        source_args: Option<&serde_json::Value>,
+    ) -> Result<blut_types::trust::DataClass> {
+        let mut restricted = tenant.is_restricted() || self.launch_restricted_in(tenant, args)?;
+        if let Some(source) = source_args {
+            restricted |= self.launch_restricted_in(tenant, source)?;
+        }
+        Ok(if restricted {
+            blut_types::trust::DataClass::Restricted
+        } else {
+            blut_types::trust::DataClass::Internal
+        })
+    }
+}
 
 /// The custody of a launch on this host (docs/EXPORT_BOUNDARY.md §2.8):
 /// [`ExportBoundary::launch_class`] over this host's stores, read-only.
@@ -105,9 +341,7 @@ pub(crate) fn plan_judged_args(
 /// The custody a resumed job runs under, recorded in its job directory: the
 /// stricter of what the directory records ([`crate::jobs::recorded_custody_in`],
 /// the sidecars' rule) and the boundary's judgement of the `plan` it resumes,
-/// every node's arguments and `source_args` included. A job launched before
-/// the marker cutover that records none is judged first
-/// ([`ExportBoundary::record_legacy_custody`]). When the custody is stricter
+/// every node's arguments and `source_args` included. When the custody is stricter
 /// than the job's marker, the marker is rewritten, so the sidecars relay the
 /// resumed run's lines under the custody its nodes run under. Restricted
 /// when the stores cannot be judged.
@@ -125,7 +359,6 @@ pub(crate) fn resume_custody(
             None => LineageDb::empty()?,
         };
         let boundary = ExportBoundary::open(&lineage, &stores)?;
-        boundary.record_legacy_custody(job_id)?;
         let recorded = crate::jobs::recorded_custody_in(&stores.jobs, job_id)
             .map_or(DataClass::Restricted, |custody| custody.class);
         let fresh = boundary.launch_class(
@@ -191,22 +424,6 @@ impl LaunchCustody {
             args: serde_json::Value::Null,
             source: serde_json::Value::Null,
         }
-    }
-
-    /// [`judge`](Self::judge) by `boundary` (a test's stores).
-    #[cfg(test)]
-    pub(crate) fn judged_by(
-        boundary: &ExportBoundary<'_>,
-        tenant: &crate::tenant::Tenant,
-        args: serde_json::Value,
-        source: serde_json::Value,
-    ) -> Result<Self> {
-        let class = boundary.launch_class(tenant, &args, Some(&source))?;
-        Ok(Self {
-            class,
-            args,
-            source,
-        })
     }
 
     /// The class the launch was judged to read.

@@ -18,9 +18,12 @@
 //! The wire types (the v2 record, its log, `effective`) live in
 //! `blut_types::trust`, so the sidecars read records without the engine.
 
+pub mod attest;
 pub mod markers;
 pub mod record;
+pub mod roots;
 pub mod schema;
+pub mod sweep;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -180,6 +180,11 @@ pub(super) enum Command {
         #[command(subcommand)]
         cmd: LineageCommand,
     },
+    /// Explain and manage what the export boundary withholds (local only)
+    Export {
+        #[command(subcommand)]
+        cmd: ExportCommand,
+    },
     /// Name checkpoints and move their aliases, with an audit trail.
     Model {
         #[command(subcommand)]

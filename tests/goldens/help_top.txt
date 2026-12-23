@@ -29,6 +29,7 @@ Results:
   model             Name checkpoints and move their aliases, with an audit trail
   artifact          List and inspect the artifacts a job produced
   dataset           Register, pin, resolve and search datasets
+  export            Explain and manage what the export boundary withholds (local only)
 
 Queue:
   queue             Show and manage this host's job queue

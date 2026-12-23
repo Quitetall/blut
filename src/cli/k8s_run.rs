@@ -799,7 +799,9 @@ exit 0
             "no job minted"
         );
 
-        let later = sandbox.root().join("later").join("rec.edf");
+        // Another base name: the restricted record's (`rec.edf`) names it
+        // wherever it appears (docs/EXPORT_BOUNDARY.md §3.3 item 5).
+        let later = sandbox.root().join("later").join("run.edf");
         submit_and_follow(
             settings(),
             "p",
@@ -818,15 +820,13 @@ exit 0
         assert_eq!(custody.trim(), "internal");
         let judged = std::fs::read_to_string(dir.join(crate::jobs::LAUNCH_ARGS_FILE)).unwrap();
         assert!(judged.contains(&later.display().to_string()), "{judged}");
-        let clean = || {
-            let db = crate::lineage_db::LineageDb::empty().unwrap();
-            crate::export::ExportBoundary::open(&db, &stores)
-                .unwrap()
-                .allows(crate::export::Subject::Job(&job))
-                .unwrap()
-        };
-        assert!(clean(), "an open cluster launch is exported");
-        record("id-later", &later, "6");
-        assert!(!clean(), "an export reads what the custody judged");
+        // The launch wrote its markers and no v2 custody record, so the
+        // allowlist withholds the job (docs/EXPORT_BOUNDARY.md §12).
+        let db = crate::lineage_db::LineageDb::empty().unwrap();
+        let allowed = crate::export::ExportBoundary::open(&db, &stores)
+            .unwrap()
+            .allows(crate::export::Subject::Job(&job))
+            .unwrap();
+        assert!(!allowed, "a job without a v2 custody record is withheld");
     }
 }

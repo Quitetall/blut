@@ -664,7 +664,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        db.record_run_scan(job, false, &[]).unwrap();
+        db.mirror_open_custody(job).unwrap();
     }
 
     /// `job` produced `hash` at `at`, which is also the stage's index (a

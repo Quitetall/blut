@@ -325,6 +325,7 @@ async fn run_parsed(
         Some(Command::Status(args)) => status::run(&reg, args).await,
         Some(Command::Init(args)) => init::run(&reg, args, &shared).await,
         Some(Command::Lineage { cmd }) => run_lineage_cmd(cmd),
+        Some(Command::Export { cmd }) => run_export_cmd(cmd, shared.yes),
         Some(Command::Hpo { cmd }) => {
             // `hpo run --json` reports its job as the other run commands do.
             let json = matches!(cmd, hpo::HpoCommand::Run { json: true, .. });
@@ -1184,6 +1185,8 @@ mod cache_cmd;
 use cache_cmd::*;
 mod dataset_cmd;
 use dataset_cmd::*;
+mod export_cmd;
+use export_cmd::*;
 mod external;
 use external::*;
 mod footprint_cmd;

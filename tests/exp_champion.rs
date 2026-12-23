@@ -861,7 +861,7 @@ fn indexed_runs(sb: &Sandbox, runs: &[(&str, &str)]) {
             ..Default::default()
         })
         .unwrap();
-        db.record_run_scan(job, true, &[]).unwrap();
+        db.mirror_open_custody(job).unwrap();
     }
 }
 
@@ -885,9 +885,9 @@ fn lineage_artifact(sb: &Sandbox, job: &str, hash: &str) {
         produced_unix: Some(10),
     })
     .unwrap();
-    // Scanned at ingest, with a known file list: the export boundary judges
-    // the run clean and the checkpoint exportable.
-    db.record_run_scan(job, true, &[]).unwrap();
+    // An Open v2 custody record and a known file list: the export boundary
+    // allows the run and the checkpoint.
+    db.mirror_open_custody(job).unwrap();
     db.record_artifact_digests(hash, &[]).unwrap();
 }
 
@@ -1377,7 +1377,7 @@ fn a_card_takes_its_origin_job_only_from_the_experiments_tenant() {
                 wall_unix: None,
             }])
             .unwrap();
-            db.record_run_scan("job-conv-s7", true, &[]).unwrap();
+            db.mirror_open_custody("job-conv-s7").unwrap();
         }
         if let (Some(db), true) = (&db, artifact) {
             db.record_artifact(&ArtifactRow {

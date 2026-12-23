@@ -169,10 +169,52 @@ impl Sandbox {
                 .unwrap();
             lineage.record_metrics(&rows).unwrap();
         }
-        // The trial jobs whose directories are gone, and the eval job of
-        // the first champion's scorecard, indexed in the experiment's
-        // tenant: the export boundary names a job, and shows what it
-        // measured, only when a record gives its tenant.
+        // The export boundary names a job, and shows what it measured, only
+        // when an Open custody record vouches for it: the jobs that kept
+        // their directories carry one there, and the rest (the trial jobs
+        // whose directories are gone, and the eval job of the first
+        // champion's scorecard) in the index alone.
+        for job in [J1, J3, J7] {
+            lineage
+                .record_run(&blut::lineage_db::RunRow {
+                    job_id: job.into(),
+                    recipe: "train_digits".into(),
+                    tenant: TENANT.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            lineage
+                .record_open_custody(&sb.root().join("jobs").join(job))
+                .unwrap();
+        }
+        // Each checkpoint was computed by an open run whose file list is
+        // known: the boundary withholds a hash it cannot trace.
+        let producer = "20261130-000000-000000901";
+        lineage
+            .record_run(&blut::lineage_db::RunRow {
+                job_id: producer.into(),
+                recipe: "train_digits".into(),
+                tenant: TENANT.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        lineage.mirror_open_custody(producer).unwrap();
+        for (i, model) in ["c0", "a0", "b0"].into_iter().enumerate() {
+            let hash = model.repeat(32);
+            lineage
+                .record_artifact(&blut::lineage_db::ArtifactRow {
+                    job_id: producer.into(),
+                    stage_idx: i as i64,
+                    stage_name: "train".into(),
+                    content_hash: hash.clone(),
+                    kind: "ckpt".into(),
+                    schema_ver: 1,
+                    sidecar_path: None,
+                    produced_unix: Some(1),
+                })
+                .unwrap();
+            lineage.record_artifact_digests(&hash, &[]).unwrap();
+        }
         for job in [
             "20261201-100300-000000005",
             "20261201-100400-000000006",
@@ -188,7 +230,7 @@ impl Sandbox {
                     ..Default::default()
                 })
                 .unwrap();
-            lineage.record_run_scan(job, true, &[]).unwrap();
+            lineage.mirror_open_custody(job).unwrap();
         }
         sb
     }
@@ -436,10 +478,22 @@ async fn the_fragments_escape_every_string_and_drop_javascript_links() {
     // Experiment `xss`: a metric, a hypothesis and a reason that are markup,
     // and a trial whose tracker links are `javascript:` and https.
     let job = "20261201-120000-000000010";
-    // Its job carries its tenant, as every launch writes it: the export
-    // shows no trial of a job no record gives a tenant.
-    std::fs::create_dir_all(sb.root().join("jobs").join(job)).unwrap();
-    std::fs::write(sb.root().join("jobs").join(job).join("tenant"), TENANT).unwrap();
+    // Its job carries an Open v2 custody record, as a launch writes it: the
+    // export shows no trial of a job no record vouches for.
+    let job_dir = sb.root().join("jobs").join(job);
+    std::fs::create_dir_all(&job_dir).unwrap();
+    let lineage =
+        blut::lineage_db::LineageDb::open_at(sb.root().join("data").join("lineage.db")).unwrap();
+    lineage
+        .record_run(&blut::lineage_db::RunRow {
+            job_id: job.into(),
+            recipe: "train_digits".into(),
+            tenant: TENANT.into(),
+            ..Default::default()
+        })
+        .unwrap();
+    lineage.record_open_custody(&job_dir).unwrap();
+    drop(lineage);
     let fp = content_id("ee");
     let metrics = MetricSet::new(vec![MetricPolicy::new(
         HOSTILE,

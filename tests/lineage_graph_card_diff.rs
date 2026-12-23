@@ -73,9 +73,9 @@ fn fixture_with(clinical_input: bool) -> (LineageDb, tempfile::TempDir, String) 
     research_run.recipe = "train_joint".into();
     db.record_run(&research_run).unwrap();
     db.record_run(&run("job_c", "clinical/prod")).unwrap();
-    // Both were scanned at ingest and read nothing else.
+    // Both carry an Open v2 custody record that read nothing else.
     for job in ["job_r", "job_c"] {
-        db.record_run_scan(job, true, &[]).unwrap();
+        db.mirror_open_custody(job).unwrap();
     }
 
     db.record_artifact(&artifact("job_r", 0, "gen", &src))
@@ -86,6 +86,10 @@ fn fixture_with(clinical_input: bool) -> (LineageDb, tempfile::TempDir, String) 
         .unwrap();
     db.record_artifact(&artifact("job_c", 0, "phi_source", &clin))
         .unwrap();
+    // Each stage's file list is known (D2).
+    for hash in [&src, &mid, &leaf, &clin] {
+        db.record_artifact_digests(hash, &[]).unwrap();
+    }
 
     db.record_edge(&edge("job_r", 1, &src, &mid)).unwrap();
     db.record_edge(&edge("job_r", 2, &mid, &leaf)).unwrap();
@@ -382,7 +386,7 @@ fn sandbox() -> tempfile::TempDir {
         ("job-clin", "clinical/prod"),
     ] {
         db.record_run(&run(job, tenant)).unwrap();
-        db.record_run_scan(job, true, &[]).unwrap();
+        db.mirror_open_custody(job).unwrap();
     }
     for (job, stage, hash, at) in [
         ("job-open", "train", hx("abd", '0'), 10),
@@ -534,7 +538,10 @@ fn catalog_search_cloud_lists_only_what_an_export_shows() {
             sha256: sha256.to_string(),
             n_examples: 1,
             n_tokens: None,
-            created_at: 1,
+            // Registered after the runs produced its bytes: a clinical run's
+            // artifact holding them withholds it (docs/EXPORT_BOUNDARY.md
+            // §6.4; one produced later only copied them).
+            created_at: 2_000,
             metadata: Some(eeg.clone()),
         };
     let file = root.join("pinned.jsonl");
