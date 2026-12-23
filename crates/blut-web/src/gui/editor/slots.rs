@@ -16,8 +16,9 @@
 //! The editor's kinds ([`Capacity`]): `intake`, for request bodies being
 //! read; `tools`, for the tools it runs (`plan check`, `catalog export`,
 //! `blut-dsl`); and `work`, for the plans it parses, checks, edits and
-//! renders in process, a run's plan judged on the export boundary
-//! included. That work runs on the blocking pool, off the server's async
+//! renders in process, a run's plan judged on the export boundary and a
+//! ComfyUI import or export included. The ComfyUI routes read their bodies
+//! in the intake slots too. That work runs on the blocking pool, off the server's async
 //! workers, and keeps its slot until it is done, even when the client has
 //! gone.
 
@@ -131,10 +132,11 @@ impl Slot {
 pub struct Capacity {
     /// For `plan check`, `catalog export` and `blut-dsl`.
     pub tools: Slots,
-    /// For parsing, checking, editing and rendering plans in process, and
-    /// for judging a run's plan (gui-run).
+    /// For parsing, checking, editing and rendering plans in process, for
+    /// judging a run's plan (gui-run), and for a ComfyUI import or export
+    /// (gui-comfy).
     pub work: Slots,
-    /// For reading a request's body.
+    /// For reading a request's body: the editor's and the ComfyUI routes'.
     pub intake: Slots,
     /// How long a request's body has to arrive ([`BODY_TIMEOUT`]).
     pub body_timeout: Duration,

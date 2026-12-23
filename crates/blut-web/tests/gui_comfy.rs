@@ -42,6 +42,7 @@ use blut_web::gui::comfy::client::{
     ServerUrl,
 };
 use blut_web::gui::comfy::convert::{self, DEFAULT_SERVER, DEFAULT_TIMEOUT, ObjectInfo};
+use blut_web::gui::editor::slots::{CONCURRENT_INTAKE, CONCURRENT_WORK, Capacity};
 use blut_web::gui::security::LaunchToken;
 use blut_web::gui::types::{
     COMFY_STAGE, ComfyFormat, ComfyPromptArgs, Diagnostic, Exported, Imported, MAX_FILE_BYTES,
@@ -439,6 +440,80 @@ fn a_prompt_over_the_limit_is_refused_before_its_nodes_are_checked() {
     );
 }
 
+/// An API-format prompt of one node whose `n` inputs are each arrays nested
+/// `depth` deep: small as compact JSON, and many times larger as pretty
+/// JSON, which indents each level once more.
+fn deep_prompt(n: usize, depth: usize) -> Value {
+    let chain: Value =
+        serde_json::from_str(&format!("{}{}", "[".repeat(depth), "]".repeat(depth))).unwrap();
+    let inputs: serde_json::Map<String, Value> =
+        (0..n).map(|i| (format!("a{i}"), chain.clone())).collect();
+    json!({"9": {"class_type": "SaveImage", "inputs": inputs}})
+}
+
+/// A one-node plan delegating `prompt`.
+fn comfy_plan(prompt: Value) -> PlanSpec {
+    serde_json::from_value(json!({
+        "name": "deep", "nodes": [{"stage": COMFY_STAGE, "args": {"prompt": prompt}}]
+    }))
+    .unwrap()
+}
+
+/// A prompt within the 120 KiB limit as compact JSON can still be many
+/// times the 2 MiB limit of a file as pretty JSON: 100 levels of nesting
+/// indent its innermost brackets 200 spaces. Export rendered it whole, with
+/// no budget (14.8 MB of text for a 120 KiB prompt, 121 times it, and 40
+/// MiB held to make it), and import rendered the plan's canonical text the
+/// same way. Each now renders through a budget of a file's size and refuses
+/// what does not fit, which no file could hold anyway.
+#[test]
+fn a_prompt_whose_text_is_over_a_files_limit_is_refused_not_rendered() {
+    let prompt = deep_prompt(500, 100);
+    let compact = serde_json::to_vec(&prompt).unwrap();
+    assert!(
+        compact.len() <= convert::MAX_PROMPT_BYTES,
+        "{}",
+        compact.len()
+    );
+
+    let problems = convert::export(&comfy_plan(prompt.clone())).unwrap_err();
+    assert_eq!(problems.len(), 1, "{:#?}", first(&problems));
+    assert!(
+        has(
+            &problems,
+            Some(0),
+            Some("args.prompt"),
+            &format!("over the {MAX_FILE_BYTES}-byte limit")
+        ),
+        "{problems:#?}"
+    );
+
+    let problems = convert::import("deep.json", &compact, None, None).unwrap_err();
+    assert_eq!(problems.len(), 1, "{:#?}", first(&problems));
+    assert!(
+        has(
+            &problems,
+            None,
+            None,
+            &format!("over the {MAX_FILE_BYTES}-byte limit")
+        ),
+        "{problems:#?}"
+    );
+
+    // Shallower, the same prompt renders: the budget refuses only text no
+    // file could hold, and the text is what `to_string_pretty` writes.
+    let prompt = deep_prompt(500, 20);
+    let exported = convert::export(&comfy_plan(prompt.clone())).unwrap();
+    assert_eq!(
+        exported.text,
+        format!("{}\n", serde_json::to_string_pretty(&prompt).unwrap())
+    );
+    assert!(exported.text.len() <= MAX_FILE_BYTES);
+    let compact = serde_json::to_vec(&prompt).unwrap();
+    let imported = convert::import("deep.json", &compact, None, None).unwrap();
+    assert_eq!(imported.text, canonical_text(&imported.spec));
+}
+
 // ── what an import costs in time ────────────────────────────────────
 
 /// Far above what each import below takes (well under a second, in a debug
@@ -586,6 +661,9 @@ const HOST: &str = "127.0.0.1:7838";
 struct Web {
     _dir: tempfile::TempDir,
     app: Router,
+    /// The editor's slots, which the ComfyUI routes share: a test can take
+    /// them to fill.
+    capacity: Capacity,
 }
 
 fn web() -> Web {
@@ -616,6 +694,7 @@ fn web() -> Web {
     )
     .unwrap();
     Web {
+        capacity: gui.editor.clone(),
         app: blut_web::build_app(state, Some(gui)),
         _dir: dir,
     }
@@ -765,6 +844,164 @@ async fn a_body_that_is_not_the_request_is_refused_in_a_few_bytes() {
     assert!(error.contains("invalid type: string \"\\u{7f}"), "{error}");
     assert!(error.contains(" bytes left out ...] "), "{error}");
     assert!(error.contains("expected a sequence"), "{error}");
+}
+
+/// [`call`], with the answer's size in bytes.
+async fn call_sized(web: &Web, uri: &str, body: String) -> (StatusCode, usize, Value) {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("host", HOST)
+        .header("origin", "http://127.0.0.1:7838")
+        .header("sec-fetch-site", "same-origin")
+        .header(header::AUTHORIZATION, format!("Bearer {HEX}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let response = web.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        bytes.len(),
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// What either route answers is bounded: an export's answer is the prompt
+/// (at most 120 KiB as compact JSON) and its text (at most a file, 2 MiB,
+/// which the answer escapes to at most twice that), and a prompt whose text
+/// would be longer is refused in a few bytes. Before, a prompt of nested
+/// arrays was answered with 200 and all of its text, 121 times the prompt
+/// for 119 levels, and an import of it with its canonical text whole.
+#[tokio::test]
+async fn a_prompt_whose_text_is_over_a_files_limit_is_refused_by_the_routes_in_a_few_bytes() {
+    let web = web();
+    let deep = deep_prompt(500, 100);
+    let body = json!({"spec": comfy_plan(deep.clone())}).to_string();
+    let (status, size, answer) = call_sized(&web, "/api/comfy/export", body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer:#}");
+    assert!(size < 4096, "{size} bytes");
+    assert_eq!(
+        answer["diagnostics"][0]["field"], "args.prompt",
+        "{answer:#}"
+    );
+
+    std::fs::write(
+        web._dir.path().join("ws/flows/deep.json"),
+        serde_json::to_vec(&deep).unwrap(),
+    )
+    .unwrap();
+    let body = json!({"path": "flows/deep.json"}).to_string();
+    let (status, size, answer) = call_sized(&web, "/api/comfy/import", body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer:#}");
+    assert!(size < 4096, "{size} bytes");
+
+    // The largest answer an export gives: the text near its limit, all of
+    // it newlines and indentation, each newline escaped to two bytes.
+    let shallow = deep_prompt(500, 34);
+    let body = json!({"spec": comfy_plan(shallow.clone())}).to_string();
+    let (status, size, answer) = call_sized(&web, "/api/comfy/export", body).await;
+    assert_eq!(status, StatusCode::OK, "{answer:#}");
+    let text = answer["text"].as_str().unwrap();
+    assert!(text.len() > MAX_FILE_BYTES / 2, "{}", text.len());
+    assert!(text.len() <= MAX_FILE_BYTES, "{}", text.len());
+    assert!(
+        size <= convert::MAX_PROMPT_BYTES + 2 * MAX_FILE_BYTES + 1024,
+        "{size} bytes"
+    );
+}
+
+/// The two routes take the editor's slots, as its own routes do: a body is
+/// read in an intake slot, then parsed, converted and rendered only in a
+/// work slot, on the blocking pool. With every work slot taken, an import
+/// or an export is refused (503) before its body is parsed, so a body that
+/// is not a request at all is refused as busy too; with every intake slot
+/// taken, before its body is read. Before, both parsed and converted on the
+/// server's async workers, as many at once as were sent, and eight exports
+/// of a 120 KiB prompt held 165 MiB together.
+#[tokio::test]
+async fn the_routes_read_and_work_in_the_editors_slots() {
+    let web = web();
+    let spec = import(API, None).spec;
+    let requests = [
+        (
+            "/api/comfy/import",
+            json!({"path": "flows/txt2img.api.json"}).to_string(),
+            StatusCode::OK,
+        ),
+        (
+            "/api/comfy/export",
+            json!({"spec": spec}).to_string(),
+            StatusCode::OK,
+        ),
+        // Not a request: refused when parsed, which is done only in a slot.
+        (
+            "/api/comfy/import",
+            r#"{"path": 5}"#.to_string(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/api/comfy/export",
+            "{}".to_string(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ];
+    for (slots, n, what) in [
+        (&web.capacity.work, CONCURRENT_WORK, "work"),
+        (&web.capacity.intake, CONCURRENT_INTAKE, "intake"),
+    ] {
+        let held: Vec<_> = (0..n).map(|_| slots.take().unwrap()).collect();
+        for (uri, body, _) in &requests {
+            let (status, answer) = call(&web, uri, body).await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{what}: {uri} {body}: {answer:#}"
+            );
+            assert!(
+                answer["error"].as_str().unwrap().contains("busy"),
+                "{what}: {uri}: {answer:#}"
+            );
+        }
+        drop(held);
+        // Free again: each is answered for what it is.
+        for (uri, body, want) in &requests {
+            let (status, answer) = call(&web, uri, body).await;
+            assert_eq!(status, *want, "{what}: {uri} {body}: {answer:#}");
+        }
+        assert_eq!(web.capacity.work.free(), CONCURRENT_WORK);
+        assert_eq!(web.capacity.intake.free(), CONCURRENT_INTAKE);
+    }
+}
+
+/// The page sends the buffer it holds as the export's `spec`, as it is, and
+/// a buffer may be a whole file: the export route reads a body of a file
+/// and 64 KiB. Before, it read at most 2 MiB, so a buffer of 2 MiB was
+/// refused (413) for the 9 bytes around it. A larger body still is.
+#[tokio::test]
+async fn a_buffer_as_large_as_a_file_can_be_exported() {
+    let web = web();
+    let mut text = canonical_text(&import(API, None).spec);
+    text.push_str(&" ".repeat(MAX_FILE_BYTES - text.len()));
+    let (status, answer) = call(&web, "/api/comfy/export", &format!("{{\"spec\":{text}}}")).await;
+    assert_eq!(status, StatusCode::OK, "{answer:#}");
+    assert_eq!(answer["prompt"], fixture_json(API));
+
+    let over = format!(
+        "{{\"spec\":{text}{}}}",
+        " ".repeat(blut_web::gui::comfy::EXPORT_BODY_LIMIT - text.len())
+    );
+    let (status, answer) = call(&web, "/api/comfy/export", &over).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{answer:#}");
+    let over = format!(
+        "{{\"path\":\"flows/txt2img.api.json\"{}}}",
+        " ".repeat(blut_web::gui::comfy::IMPORT_BODY_LIMIT)
+    );
+    let (status, answer) = call(&web, "/api/comfy/import", &over).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{answer:#}");
 }
 
 // ── the commands ────────────────────────────────────────────────────
@@ -990,6 +1227,16 @@ impl Fake {
             ]),
             seen: Mutex::new(Seen::default()),
         })
+    }
+
+    /// [`Fake::new`], serving a file under each of `names` too.
+    fn serving(script: Script, names: &[&str]) -> Arc<Self> {
+        let mut fake = Arc::into_inner(Self::new(script)).unwrap();
+        for name in names {
+            fake.files
+                .insert(name.to_string(), format!("PNG {name}").into_bytes());
+        }
+        Arc::new(fake)
     }
 
     fn seen<T>(&self, f: impl FnOnce(&Seen) -> T) -> T {
@@ -1888,6 +2135,100 @@ async fn a_servers_file_name_with_the_joiners_ordinary_text_needs_is_fetched() {
         assert_eq!(bytes, fake.files[name]);
         assert_eq!(file.sha256, sha256(&bytes));
     }
+}
+
+/// Run against a server whose history lists `names` as outputs of node 9,
+/// into `out`; what the run ended with, and how many files it fetched.
+async fn run_naming(names: &[&str], out: &Path) -> (Result<RunResult, RunError>, usize) {
+    let images: Vec<Value> = names
+        .iter()
+        .map(|name| json!({"filename": name, "subfolder": "", "type": "output"}))
+        .collect();
+    let fake = Fake::serving(
+        Script::Success {
+            pending: 0,
+            outputs: json!({"9": {"images": images}}),
+        },
+        names,
+    );
+    let server = serve(fake.clone()).await;
+    let ran = run_here(
+        &server,
+        out,
+        Duration::from_secs(60),
+        Limits::default(),
+        never(),
+    )
+    .await;
+    (ran, fake.seen(|s| s.views.len()))
+}
+
+/// A file name from the server that starts or ends with a space (of any
+/// kind), so that it sits beside the name without it looking the same, or
+/// that Windows would not write as named (a trailing dot it drops, a device
+/// such as `NUL` or `con.txt`), is not a plain name: the run is refused
+/// before any file is fetched. Each was fetched before.
+#[tokio::test]
+async fn a_servers_file_name_with_a_space_at_an_end_a_trailing_dot_or_a_device_is_refused() {
+    for name in [
+        "lighthouse_00001_.png ",
+        " lighthouse_00001_.png",
+        "lighthouse_00001_.png\u{a0}",
+        "\u{3000}lighthouse_00001_.png",
+        "x.exe.",
+        "NUL",
+        "con.txt",
+        "Com1.png",
+        "lpt\u{b9}.tar.gz",
+        "CONOUT$",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("outputs");
+        let (ran, views) = run_naming(&["lighthouse_00001_.png", name], &out).await;
+        let err = ran.unwrap_err();
+        let shown = err.to_string();
+        assert!(matches!(err, RunError::Protocol(_)), "{name:?}: {shown}");
+        assert!(shown.contains("not a plain file name"), "{shown}");
+        assert!(!unsafe_on_a_terminal(&shown), "{shown:?}");
+        assert_eq!(views, 0, "{name:?}");
+        assert!(!out.exists(), "{name:?}");
+    }
+}
+
+/// Two outputs of one node whose names differ only in the invisible
+/// characters a plain name keeps (a joiner, a variation selector, the
+/// combining grapheme joiner, a Mongolian selector) or in which space they
+/// use would sit in one folder looking the same: the run is refused before
+/// any file is fetched. Each pair was fetched before, as two files.
+#[tokio::test]
+async fn two_outputs_of_a_node_whose_names_look_the_same_are_refused() {
+    for (first, second) in [
+        ("x.png", "x\u{fe0f}.png"),
+        ("x.png", "x\u{200d}.png"),
+        ("x.png", "x\u{200c}.png"),
+        ("x.png", "x\u{34f}.png"),
+        ("x.png", "x\u{180b}.png"),
+        ("x.png", "x.png\u{e0100}"),
+        ("a b.png", "a\u{a0}b.png"),
+        ("\u{2764}\u{fe0f}.png", "\u{2764}.png"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("outputs");
+        let (ran, views) = run_naming(&[first, second], &out).await;
+        let err = ran.unwrap_err();
+        let shown = err.to_string();
+        assert!(matches!(err, RunError::Protocol(_)), "{second:?}: {shown}");
+        assert!(shown.contains("which look the same"), "{shown}");
+        assert!(!unsafe_on_a_terminal(&shown), "{shown:?}");
+        assert_eq!(views, 0, "{second:?}");
+        assert!(!out.exists(), "{second:?}");
+    }
+    // Names that differ where it shows are two files, as before.
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("outputs");
+    let (ran, views) = run_naming(&["a b.png", "ab.png", "a\u{a0}.png"], &out).await;
+    let result = ran.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((result.files.len(), views), (3, 3));
 }
 
 /// When writing an output here fails (a file of that name is there
