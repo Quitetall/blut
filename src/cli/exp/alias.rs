@@ -13,7 +13,7 @@
 use std::path::Path;
 
 use anyhow::{Result, anyhow};
-use blut_types::experiment::{ChampionRef, Decision, ExpRecord};
+use blut_types::experiment::{ChampionRef, ExpRecord};
 use serde::Serialize;
 
 use crate::cli::CliExit;
@@ -569,66 +569,16 @@ pub(crate) struct CardArgs {
     pub json: bool,
 }
 
-/// A decision in one word.
-fn decision_word(decision: &Decision) -> &'static str {
-    match decision {
-        Decision::Promote => "promote",
-        Decision::Reject { .. } => "reject",
-        Decision::Indeterminate { .. } => "indeterminate",
-        Decision::NotComparable { .. } => "not comparable",
-        Decision::Reported => "reported",
-        _ => "unknown",
-    }
-}
-
-/// The text of an experiment's model card: the lineage card, then the
-/// experiment's part and the pointers.
-fn render_card(card: &crate::lineage_report::ModelCard) -> String {
-    let mut text = card.render();
-    if let Some(e) = &card.content.experiment {
-        text.push_str(&format!(
-            "experiment: {} arm {} seed {}\n",
-            e.experiment, e.arm, e.seed
-        ));
-        if !e.scorecard_id.is_empty() {
-            text.push_str(&format!(
-                "  scorecard {} on suite {}\n",
-                e.scorecard_id, e.suite_hash
-            ));
-        }
-        for v in &e.verdicts {
-            let against = v.champion_hash.get(..12).unwrap_or(&v.champion_hash);
-            text.push_str(&format!(
-                "  verdict {}: {} against {against}\n",
-                v.verdict_id,
-                decision_word(&v.decision)
-            ));
-        }
-    }
-    if !card.pointers.is_empty() {
-        text.push_str("pointers:\n");
-        for pointer in &card.pointers {
-            text.push_str(&format!("  {pointer}\n"));
-        }
-    }
-    text
-}
-
 pub(crate) async fn run_card(_reg: &Catalog, args: CardArgs) -> Result<()> {
     let tenant = tenant(args.tenant.as_deref())?;
     let src = Sources::from_env()?;
     let alias = champion::alias_of(args.arm.as_deref(), args.seed);
-    // An export: the card is printed through the boundary that judged it,
-    // its JSON redacted and its text scrubbed.
-    champion::card_with(&src, tenant, &args.exp, &alias, |boundary, card| {
-        if args.json {
-            return crate::cli::json_out::emit_export(boundary, "blut.model-card/v1", &card);
-        }
-        let text = boundary
-            .export_rendered(&card, render_card)
-            .map_err(|e| anyhow!("{e}"))?;
-        print!("{text}");
-        Ok(())
-    })
-    .map_err(classified)
+    // An export: the card is built of what the boundary admits, and printed
+    // as it was built.
+    let card = champion::card(&src, tenant, &args.exp, &alias).map_err(classified)?;
+    if args.json {
+        return crate::cli::json_out::emit_export(blut_types::word!("blut.model-card/v1"), &card);
+    }
+    crate::cli::json_out::print_cloud(card.render());
+    Ok(())
 }

@@ -18,17 +18,15 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use blut_types::experiment::{
-    ArmCreated, ArmDisposition, ArmState, CHAMPION_ALIAS, CardExperiment, CardVerdict,
-    ChampionChanged, ChampionPins, Decider, Decision, ExpRecord, ExpVerdict, ExperimentDeclared,
-    ModelClaimed, PromotionPolicy, ScorecardRecorded, ScoredSubject, TrialEnded, TrialOutcome,
-    TrialQueued, TrialRole, TrialStarted, VerdictAction, VerdictRecorded, arm_alias,
-    arm_seed_alias,
+    ArmCreated, ArmDisposition, ArmState, CHAMPION_ALIAS, ChampionChanged, ChampionPins, Decider,
+    Decision, ExpRecord, ExpVerdict, ExperimentDeclared, ModelClaimed, PromotionPolicy,
+    ScorecardRecorded, ScoredSubject, TrialEnded, TrialOutcome, TrialQueued, TrialRole,
+    TrialStarted, VerdictAction, VerdictRecorded, arm_alias, arm_seed_alias,
 };
 use rusqlite::Connection;
 
 use crate::exp::ids::pins_digest;
 use crate::exp::ledger::{ExpLedger, ExpLedgerRead};
-use crate::lineage_report::{CardContent, ModelCard};
 use crate::model_registry::{
     self as mr, ChampionEvidence, ChampionExpectation, ChampionMove, ChampionMoveError, GateVerdict,
 };
@@ -1113,44 +1111,30 @@ pub fn alias_of(arm: Option<&str>, seed: Option<u64>) -> String {
     }
 }
 
-/// The model card of the checkpoint that `alias` of `exp`'s model points at,
-/// with its experiment section: the arm and seed it came from, its scorecard
-/// on the experiment's suite, and the verdicts on its arm. `pointers` lists
-/// every alias that points at it now; they are not part of `card_hash`. A
-/// checkpoint with no arm and seed (set by bare hash) gets no experiment
-/// section.
+/// The model card an export shows of the checkpoint that `alias` of
+/// `exp`'s model points at, with its experiment section: the arm and seed
+/// it came from, its scorecard on the experiment's suite, and the verdicts
+/// on its arm. `pointers` lists every alias that points at it now; they are
+/// not part of `card_hash`. A checkpoint with no arm and seed (set by bare
+/// hash) gets no experiment section.
 ///
-/// An export: the experiment, the checkpoint and the run part pass the
-/// export boundary ([`crate::export::ExportBoundary`]). An experiment the
-/// boundary withholds reads as no experiment, and a checkpoint it withholds
-/// as an alias that points at nothing. The run part is the lineage card of
-/// the checkpoint, or else the run of its origin job
-/// (`model_origins.job_id`) when the boundary allows that job and the index
-/// holds its run in the experiment's tenant. The experiment section has no
-/// scorecard or verdict that an export of the experiment leaves out for a
-/// job it was drawn from (a scorecard an eval job the boundary withholds
-/// measured, a verdict computed from one or naming a seed of a trial it
-/// withholds).
-pub fn card(src: &Sources, tenant: Option<&str>, exp: &str, alias: &str) -> Result<ModelCard> {
-    card_with(src, tenant, exp, alias, |_, card| Ok(card))
-}
-
-/// [`card`], handed to `emit` with the export boundary that judged it, so
-/// whatever prints the card passes the boundary's backstop too (`blut exp
-/// card` prints its JSON through `emit_export` and its text through
-/// `export_rendered`). The card passed the boundary's redaction, in the
-/// shape it is printed, before its hash was taken (the boundary's
-/// `model_card_as_shown`): a verdict's champion the boundary withholds, and
-/// any identifier it withholds in the decisions, read `[withheld]`, so the
-/// card and its hash are the same whatever is withheld, and the printed
-/// card verifies.
-pub fn card_with<T>(
+/// It is built of what the export boundary
+/// ([`crate::export::ExportBoundary`]) admits, by the lineage card's
+/// builder ([`crate::export::cloud::card::build_card`]), and hashed once, as
+/// it is printed. An experiment the boundary withholds reads as no
+/// experiment, and a checkpoint it withholds as an alias that points at
+/// nothing. The run part is that of the checkpoint's origin job
+/// (`model_origins.job_id`) when the boundary admits it and the index holds
+/// its run in the experiment's tenant, else that of the job that produced
+/// it. The experiment section has no scorecard or verdict that an export of
+/// the experiment leaves out ([`super::view`]), and no verdict whose
+/// champion the boundary withholds.
+pub fn card(
     src: &Sources,
     tenant: Option<&str>,
     exp: &str,
     alias: &str,
-    emit: impl FnOnce(&crate::export::ExportBoundary<'_>, ModelCard) -> Result<T>,
-) -> Result<T> {
+) -> Result<crate::export::cloud::Card> {
     let read = read_ledger(src)?;
     // A store the export cannot read refuses it with the one fixed text: a
     // path or a store's own error in it is a leak.
@@ -1178,22 +1162,14 @@ pub fn card_with<T>(
     let points_at_nothing = || not_found(format!("model://{model}@{alias} points at nothing"));
     let registry = mr::open_read_only(&src.registry_db)?.ok_or_else(points_at_nothing)?;
     let hash = mr::resolve_pointer(&registry, t, model, alias)?.ok_or_else(points_at_nothing)?;
-    if !boundary.allows(crate::export::Subject::Model {
-        tenant: t,
-        hash: &hash,
-    })? {
+    if boundary.admit_model(t, &hash)?.is_none() {
         return Err(points_at_nothing());
     }
+    let root = boundary.admit_hash(&hash)?.ok_or_else(points_at_nothing)?;
     let origin = mr::origins(&registry, &hash)?
         .into_iter()
         .rev()
         .find(|o| o.experiment.as_deref() == Some(exp));
-    let mut content = lineage_content(
-        &boundary,
-        t,
-        &hash,
-        origin.as_ref().map(|o| o.job_id.as_str()),
-    )?;
     let (arm, seed) = match &origin {
         Some(o) => (o.arm.clone(), o.seed),
         None => {
@@ -1206,17 +1182,19 @@ pub fn card_with<T>(
             )
         }
     };
-    if let (Some(arm), Some(seed)) = (arm, seed) {
-        content = content.with_experiment(Some(card_experiment(&f, &hash, &arm, seed)));
-    }
-    let mut card = ModelCard::new(content);
-    card.pointers = mr::list_pointers(&registry, Some(t), Some(model))?
+    let experiment = match (arm, seed) {
+        (Some(arm), Some(seed)) => card_experiment(&boundary, &f, &hash, &arm, seed)?,
+        _ => None,
+    };
+    let pointers = mr::list_pointers(&registry, Some(t), Some(model))?
         .into_iter()
         .filter(|p| p.model_hash == hash)
-        .map(|p| format!("model://{model}@{}", p.alias))
+        .filter_map(|p| blut_types::cloud::Name::parse(&format!("model://{model}@{}", p.alias)))
         .collect();
-    let card = boundary.model_card_as_shown(&card)?;
-    emit(&boundary, card)
+    let origin = origin.as_ref().map(|o| (o.job_id.as_str(), t));
+    let (card, _) =
+        crate::export::cloud::card::build_card(&boundary, &root, origin, experiment, pointers)?;
+    Ok(card)
 }
 
 /// The declaration of `exp` an export may show: [`find`] among the
@@ -1253,51 +1231,30 @@ fn find_exported<'a>(
     }
 }
 
-/// The lineage part of a card: the lineage card of `hash` through the
-/// boundary, or, when the index has none, the run of `job`, the
-/// checkpoint's origin. `job` comes from the model registry, so it counts
-/// only when the boundary allows it and the index holds its run in
-/// `tenant`, the experiment's. A checkpoint no index knows gets a card that
-/// names only its hash: the boundary judged that hash already.
-fn lineage_content(
+/// The experiment section of the card of `hash`, seed `seed` of `arm`, of
+/// what `boundary` admits: `None` when it does not admit the experiment or
+/// the arm is not a name.
+fn card_experiment(
     boundary: &crate::export::ExportBoundary<'_>,
-    tenant: &str,
+    f: &Folded<'_>,
     hash: &str,
-    job: Option<&str>,
-) -> Result<CardContent> {
-    let db = boundary.lineage();
-    let mut content = db
-        .model_card(hash, crate::lineage_db::Visibility::Export(boundary))?
-        .map(|card| card.content)
-        .unwrap_or_else(|| CardContent::new(hash));
-    if let Some(job) = job
-        && content.job_id.as_deref() != Some(job)
-        && let Some(run) = boundary.run(job)?
-        && same_tenant(&run.tenant, tenant)
-    {
-        let mut metrics = db.final_metrics(job)?;
-        metrics.sort_by(|a, b| a.0.cmp(&b.0));
-        content = content
-            .with_job_id(Some(job.to_string()))
-            .with_recipe(Some(run.recipe))
-            .with_config_fingerprint(run.config_fingerprint)
-            .with_gate_outcome(run.outcome)
-            .with_metrics(metrics);
-    }
-    Ok(content)
-}
-
-/// Whether a run's tenant `run_tenant` is `tenant`. A tenant that does not
-/// parse is no tenant, so it is never the same.
-fn same_tenant(run_tenant: &str, tenant: &str) -> bool {
-    matches!(
-        (crate::tenant::Tenant::parse(run_tenant), crate::tenant::Tenant::parse(tenant)),
-        (Some(run), Some(experiment)) if run == experiment
-    )
-}
-
-/// The experiment section of the card of `hash`, seed `seed` of `arm`.
-fn card_experiment(f: &Folded<'_>, hash: &str, arm: &str, seed: u64) -> CardExperiment {
+    arm: &str,
+    seed: u64,
+) -> Result<Option<crate::export::cloud::card::Experiment>> {
+    use crate::export::Subject;
+    use blut_types::cloud::experiment::Worded as _;
+    let d = f.declared;
+    let Some(experiment) = boundary.admit_experiment(&d.tenant, &d.experiment) else {
+        return Ok(None);
+    };
+    let Some(arm_name) = blut_types::cloud::Name::parse(arm) else {
+        return Ok(None);
+    };
+    let facts = super::view::Typer::new(boundary, &d.tenant);
+    let of_hash = [Subject::Hash(hash)];
+    let Some(seed) = facts.num(&of_hash, seed)? else {
+        return Ok(None);
+    };
     let mine: Vec<&ScorecardRecorded> = f
         .scorecards
         .iter()
@@ -1307,27 +1264,38 @@ fn card_experiment(f: &Folded<'_>, hash: &str, arm: &str, seed: u64) -> CardExpe
     let card = mine
         .iter()
         .rev()
-        .find(|s| s.scorecard.suite_hash == f.declared.suite_hash)
+        .find(|s| s.scorecard.suite_hash == d.suite_hash)
         .or_else(|| mine.last());
-    let verdicts: Vec<CardVerdict> = f
-        .verdicts
-        .iter()
-        .filter(|(_, v)| v.verdict.arm == arm)
-        .map(|(_, v)| {
-            CardVerdict::new(
-                &v.verdict_id,
-                v.verdict.decision.clone(),
-                &v.verdict.champion_model_id,
-            )
-        })
-        .collect();
-    CardExperiment::new(&f.declared.experiment, arm, seed)
-        .with_scorecard_id(card.map(|c| c.scorecard_id.clone()).unwrap_or_default())
-        .with_suite_hash(
-            card.map(|c| c.scorecard.suite_hash.clone())
-                .unwrap_or_default(),
-        )
-        .with_verdicts(verdicts)
+    let (scorecard_id, suite_hash) = match card {
+        Some(c) => (
+            facts.digest(&of_hash, &c.scorecard_id)?,
+            facts.digest(&of_hash, &c.scorecard.suite_hash)?,
+        ),
+        None => (None, None),
+    };
+    let mut verdicts = Vec::new();
+    for (_, v) in f.verdicts.iter().filter(|(_, v)| v.verdict.arm == arm) {
+        let champion = v.verdict.champion_model_id.as_str();
+        let Some(champion_hash) = boundary.admit_model(&d.tenant, champion)? else {
+            continue;
+        };
+        let Some(verdict_id) = facts.digest(&[Subject::Hash(champion)], &v.verdict_id)? else {
+            continue;
+        };
+        verdicts.push(crate::export::cloud::card::Verdict {
+            verdict_id,
+            decision: v.verdict.decision.word(),
+            champion_hash,
+        });
+    }
+    Ok(Some(crate::export::cloud::card::Experiment {
+        experiment,
+        arm: arm_name,
+        seed,
+        scorecard_id,
+        suite_hash,
+        verdicts,
+    }))
 }
 
 pub(crate) fn now_unix() -> i64 {

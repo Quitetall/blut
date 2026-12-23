@@ -745,8 +745,8 @@ Every value that leaves the box has one of these types, from
 | `Open<K>` (K: `Job`, `Hash`, `Record`, `Model`, `Tenant`, `Experiment`, `Path`) | An id the predicate allowed | Only `ExportBoundary::admit_*`. No public constructor |
 | `SidecarJob` | A job id | Only `JobCustody::of_record` (§9) |
 | `Word` | A code literal or an enum variant | `word!("…")`, or `Word::of::<L: Literal>()`: a `const`, which no run-time text can become, leaked or not |
-| `Label<V>` | Membership in a vocabulary: catalog stages, recipes and kinds; configured hosts, pools, sinks and providers; an Open run's recorded tokens. One word (`[A-Za-z0-9_][A-Za-z0-9_.+-]*`, at most 64 bytes) with no id-shaped part, whatever the vocabulary holds | Vocabulary lookup |
-| `Name<G>` | A name of an admitted subject that matches its grammar: experiment, arm, model pointer, metric name, parameter key (O10) | Grammar check |
+| `Label<V>` | Membership in a vocabulary: catalog stages, recipes and kinds, and a record's name, version, kind, modality and dtype, as an admitted row recorded them (`cloud::vocab::Recorded`); configured hosts, pools, sinks and providers; an Open run's recorded tokens. One word (`[A-Za-z0-9_][A-Za-z0-9_.+-]*`, at most 64 bytes) with no id-shaped part, whatever the vocabulary holds | Vocabulary lookup |
+| `Name<G>` | A name of an admitted subject that matches its grammar: experiment, arm, model pointer (`model://<name>@<alias>`), metric name, parameter key (O10), a licence's name and its source (`<record>/<source id>`) | Grammar check |
 | `Measure<T>` | A number of one admitted row | `Admitted<R>::measure(fn(&R) -> T)` |
 | `Agg<T>` | A count, sum, max or rank over admitted rows | `Agg::sum/count/max/rank(&[Admitted<R>], fn(&R) -> T)` |
 | `Digest` | A hash over emitted content, or an admitted row's recorded fingerprint | `Digest::of(&impl Classified)`, or `Admitted<R: Fingerprinted>::digest()`, the one fingerprint the row's type declares |
@@ -841,11 +841,17 @@ fact.
 
 ### 7.5 Cards
 
-A card (lineage card, web card, `exp card`) has one builder. The builder uses
-admitted content only, and licences only from allowed records. The card is
-hashed once, on the shape that is emitted, in the local card's hash domain. It
-therefore verifies, and its hash equals the local card's only when nothing was
-left out.
+A card (lineage card, web card, `exp card`) has one builder
+(`export::cloud::card`). The builder uses admitted content only, and licences
+only from allowed records; a licence's name or source its grammar does not
+admit reads `text`. The card is hashed once, on the shape that is emitted, in
+the local card's hash domain. It therefore verifies (`Card::verify`), and its
+hash equals the local card's only when nothing was left out.
+
+An `exp card` adds the experiment section: the arm, the seed, the scorecard
+and suite as digests, and the verdicts whose champion the boundary admits,
+each with its decision as a word. The scorecard is the newest one whose
+producing jobs and checkpoint are admitted (§8).
 
 `blut model show` is a local view: it shows `card_hash: None` when the card
 is refused.
@@ -899,17 +905,25 @@ commands are classified in `EXPORT_COMMANDS` until they exist, since the
 | metrics (OpenMetrics) | `of_record` Open. Labels: job, stage `Label`, metric `Name` |
 | Every dispatch off the box | §10 |
 
-The experiment routes use the engine's export forms (`view::*_export`):
+The experiment routes use the engine's export forms (`exp::view::*_export`),
+whose types are in `blut_types::cloud::experiment`:
 
 - A trial any of whose jobs is not admitted is left out before any row,
   count or sum is drawn.
 - A scorecard is shown only when it names its producing job, and that job
-  (any role, champion-eval included) and its checkpoint are admitted.
+  (any role, champion-eval included) and its checkpoint are admitted. A
+  scorecard with no producer is withheld.
 - A verdict is shown only when its champion and every scorecard it was
   computed from are admitted. Its label is rebuilt from typed fields.
+- A champion change is shown only when the checkpoint it moved to is
+  admitted.
 - Arm hypotheses and reasons are never shown.
-- A refusal is a kind plus fixed text.
+- A refusal is a kind plus fixed text (`{kind, text}`), with no amount, code
+  or reason.
 - Budget limits are numbers; `spent` is an `Agg` over the trials shown.
+- A trial shows no host, phase, holds, project, queue position, estimate or
+  tracker link. An arm shows no parent, preflight code, argument deltas or
+  headline. The board shows no queue error and no ledger counts.
 
 A queue hold is `{kind, resource Label, current, limit, unit}`. A dependency
 hold names its job only as an `Open<Job>`; otherwise it reads "waits for an
@@ -1182,8 +1196,8 @@ These risks remain:
     `src/export/token.rs`; `serialize_class` and `ClassTag` appear only in
     the class files and there; a manual `impl Classified` or
     `impl AdmittedJob` only in `cloud/classes.rs` and there; an
-    `impl Vocabulary` only in the files it lists (none ships yet). A file
-    that needs one adds itself to the list, where review sees it.
+    `impl Vocabulary` only in `src/export/cloud/vocab.rs`. A file that needs
+    one adds itself to the list, where review sees it.
   - No engine source but `custody::markers` spells a class key, so the
     registry and partitions cannot keep a copy of the classifier; each
     caller answers the whole marker table as it does.

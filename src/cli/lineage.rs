@@ -167,37 +167,31 @@ fn not_shown<T>(found: crate::export::Found<T>) -> Result<T> {
 
 /// ADR 0099: emit an artifact's transitive UPSTREAM provenance graph — DOT by
 /// default (pipe to `dot -Tsvg` or a sidecar), typed JSON with `--json`. An
-/// EXPORT: what the export boundary withholds is left out, and a hash it
-/// withholds reads as unknown ([`crate::export::ExportBoundary::graph`]).
+/// EXPORT: the walk ends at the first hop the export boundary withholds, and
+/// a hash it withholds reads as unknown ([`crate::export::cloud::graph`]).
 pub(super) fn run_lineage_graph(hash: &str, json: bool) -> Result<()> {
     let (db, stores) = export_stores()?;
     let boundary = crate::export::ExportBoundary::open(&db, &stores).map_err(|e| anyhow!("{e}"))?;
     let graph = not_shown(boundary.graph(hash).map_err(|e| anyhow!("{e}"))?)?;
     if json {
-        json_out::emit_export(&boundary, "blut.lineage-graph/v1", &graph)?;
+        json_out::emit_export(blut_types::word!("blut.lineage-graph/v1"), &graph)?;
     } else {
-        let dot = boundary
-            .scrub(&graph.to_dot())
-            .map_err(|e| anyhow!("{e}"))?;
-        print!("{dot}");
+        json_out::print_cloud(graph.to_dot());
     }
     Ok(())
 }
 
 /// ADR 0099: emit a model artifact's deterministic content-addressed card,
 /// with the licences declared upstream. An EXPORT
-/// ([`crate::export::ExportBoundary::card`]).
+/// ([`crate::export::cloud::card`]).
 pub(super) fn run_lineage_card(hash: &str, json: bool) -> Result<()> {
     let (db, stores) = export_stores()?;
     let boundary = crate::export::ExportBoundary::open(&db, &stores).map_err(|e| anyhow!("{e}"))?;
     let card = not_shown(boundary.card(hash).map_err(|e| anyhow!("{e}"))?)?;
     if json {
-        json_out::emit_export(&boundary, "blut.model-card/v1", &card)?;
+        json_out::emit_export(blut_types::word!("blut.model-card/v1"), &card)?;
     } else {
-        let text = boundary
-            .export_rendered(&card, |card| card.render())
-            .map_err(|e| anyhow!("{e}"))?;
-        print!("{text}");
+        json_out::print_cloud(card.render());
     }
     Ok(())
 }
@@ -208,9 +202,7 @@ pub(super) fn run_lineage_diff(a_query: &str, b_query: &str, json: bool) -> Resu
     let b = crate::jobs::resolve_job_id(b_query).map_err(|e| anyhow!("{e}"))?;
     let db = crate::lineage_db::LineageDb::open().map_err(|e| anyhow!("{e}"))?;
     // A local view: the generic refusals of `run_diff` apply.
-    let diff = db
-        .run_diff(&a, &b, crate::lineage_db::Visibility::All)
-        .map_err(|e| anyhow!("{e}"))?;
+    let diff = db.run_diff(&a, &b).map_err(|e| anyhow!("{e}"))?;
     if json {
         json_out::emit("blut.lineage-diff/v1", &diff)?;
         return Ok(());
@@ -376,58 +368,23 @@ pub(super) fn run_lineage_freshness(
 
 /// Reproducibility query: the full upstream provenance chain that produced a
 /// checkpoint, by content-hash prefix, from the LineageDB. An EXPORT
-/// ([`crate::export::ExportBoundary::trace`]): only exportable artifacts are
-/// counted or chosen, and the chain ends at the first one the boundary
-/// withholds.
+/// ([`crate::export::cloud::trace`]): only admitted artifacts are counted or
+/// chosen, and the chain ends at the first one the boundary withholds.
 pub(super) fn run_lineage_trace(hash: &str, json: bool) -> Result<()> {
     let (db, stores) = export_stores()?;
     let boundary = crate::export::ExportBoundary::open(&db, &stores).map_err(|e| anyhow!("{e}"))?;
-    let view = not_shown(boundary.trace(hash).map_err(|e| anyhow!("{e}"))?)?;
-    if view.matched > 1 {
+    let trace = not_shown(boundary.trace(hash).map_err(|e| anyhow!("{e}"))?)?;
+    if trace.matched > 1 {
         eprintln!(
             "note: {} exportable artifacts match that prefix; tracing the most recent",
-            view.matched
+            trace.matched
         );
     }
-    let chain = view.chain;
     if json {
-        json_out::emit_list_export(&boundary, "blut.lineage-trace/v1", "steps", &chain)?;
-        return Ok(());
+        json_out::emit_export(blut_types::word!("blut.lineage-trace/v1"), &trace)?;
+    } else {
+        json_out::print_cloud(trace.render());
     }
-    let short = |h: &str| h.get(..16).unwrap_or(h).to_string();
-    let mut text = format!(
-        "provenance trace for {} — {} hop(s), upstream:\n",
-        short(&chain[0].artifact.content_hash),
-        chain.len()
-    );
-    for (i, step) in chain.iter().enumerate() {
-        let a = &step.artifact;
-        text.push_str(&format!(
-            "  [{i}] {} :: {} = {}\n",
-            a.stage_name,
-            a.kind,
-            short(&a.content_hash)
-        ));
-        if let Some(run) = &step.run {
-            // `?` for unrecorded hardware — NOT `0` (which reads as "zero RAM").
-            let ram = run
-                .ram_gib
-                .map(|g| format!("{g}G"))
-                .unwrap_or_else(|| "?".into());
-            let vram = run
-                .vram_mib
-                .map(|m| format!("{m}M"))
-                .unwrap_or_else(|| "?".into());
-            text.push_str(&format!(
-                "      job={} recipe={} git={} ram={ram} vram={vram} outcome={}\n",
-                run.job_id,
-                run.recipe,
-                run.git_sha.as_deref().unwrap_or("?"),
-                run.outcome.as_deref().unwrap_or("?"),
-            ));
-        }
-    }
-    print!("{}", boundary.scrub(&text).map_err(|e| anyhow!("{e}"))?);
     Ok(())
 }
 
