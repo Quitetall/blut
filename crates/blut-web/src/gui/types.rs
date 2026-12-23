@@ -69,9 +69,18 @@ pub fn sniff(path: &str, bytes: &[u8]) -> FileKind {
     if path.ends_with(".star") {
         return FileKind::Starlark;
     }
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return FileKind::Unknown;
-    };
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(value) => sniff_value(path, &value),
+        Err(_) => FileKind::Unknown,
+    }
+}
+
+/// [`sniff`] of a file already parsed as JSON, `value`: a caller that holds
+/// the parsed file does not parse it a second time, nor hold two copies.
+pub fn sniff_value(path: &str, value: &serde_json::Value) -> FileKind {
+    if path.ends_with(".star") {
+        return FileKind::Starlark;
+    }
     let Some(object) = value.as_object() else {
         return FileKind::OtherJson;
     };

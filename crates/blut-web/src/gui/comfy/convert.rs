@@ -34,9 +34,13 @@
 //! have without writing them. A primitive's value fed to thousands of inputs
 //! is refused at the limit, never copied thousands of times first. A prompt
 //! is measured before its nodes are checked, so one over the limit makes no
-//! message per node. A name from the file (a node's class or id) is cut
-//! short where a message repeats it, so messages do not copy it once per
-//! problem either.
+//! message per node. A name from the file (a node's class or id, an input's
+//! name) is quoted, escaped and cut to [`NAME_BYTES`] of escaped text in a
+//! message, so messages do not copy it once per problem, and a character
+//! that escapes long (`\u{e0001}`) cannot make the cut text grow.
+//! And a refusal, or a list of warnings, keeps its first [`MAX_DIAGNOSTICS`]
+//! and counts the rest ([`Diagnostics`]): a file of many small faults (a
+//! node with a hundred thousand bad inputs) makes a bounded list.
 //!
 //! **Time** goes with the size of the files, however they are shaped: each
 //! link is followed through its reroutes once, whatever number of inputs it
@@ -53,10 +57,11 @@ use serde::Serialize;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
+use super::cli::is_unsafe;
 use super::client::ServerUrl;
 use crate::gui::types::{
-    COMFY_STAGE, ComfyFormat, ComfyPromptArgs, Diagnostic, Exported, FileKind, Imported,
-    canonical_text, sniff,
+    COMFY_STAGE, ComfyFormat, ComfyPromptArgs, Diagnostic, Exported, FileKind, Imported, Severity,
+    canonical_text, sniff_value,
 };
 
 /// The largest prompt, as compact JSON, that an import accepts. The prompt
@@ -84,17 +89,155 @@ const MODE_BYPASS: u64 = 4;
 /// The arguments of a [`COMFY_STAGE`] node.
 const PROMPT_ARGS: &[&str] = &["prompt", "server", "timeout"];
 
-/// Whether `name` is a plain base name: not empty, not `.` or `..`, and free
-/// of `/`, `\` and control characters. Node ids name output folders and the
-/// server names output files, so both must be plain names.
+/// The most diagnostics of one kind (the problems of a refusal, or the
+/// warnings of an import) that are kept; the rest are counted.
+pub const MAX_DIAGNOSTICS: usize = 100;
+
+/// The most bytes of a name from the file that a message holds, escaped.
+pub const NAME_BYTES: usize = 80;
+
+/// The diagnostics of one kind that an import or an export makes: the
+/// first [`MAX_DIAGNOSTICS`], and a count of the rest. A file can hold a
+/// fault for every few bytes of it, and each message is longer than the
+/// bytes that caused it, so a list of them all could be many times the
+/// file; this one is bounded whatever the file holds.
+///
+/// It derefs to the diagnostics kept. [`Diagnostics::total`] counts them
+/// all, and [`Diagnostics::into_vec`] gives what is shown: those kept and,
+/// when there were more, one more that says how many.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostics {
+    severity: Severity,
+    kept: Vec<Diagnostic>,
+    more: usize,
+}
+
+impl Diagnostics {
+    /// An empty list of errors.
+    pub fn errors() -> Self {
+        Self {
+            severity: Severity::Error,
+            kept: Vec::new(),
+            more: 0,
+        }
+    }
+
+    /// An empty list of warnings.
+    pub fn warnings() -> Self {
+        Self {
+            severity: Severity::Warning,
+            ..Self::errors()
+        }
+    }
+
+    /// Add `d`: kept while fewer than [`MAX_DIAGNOSTICS`] are, else counted.
+    pub fn push(&mut self, d: Diagnostic) {
+        if self.kept.len() < MAX_DIAGNOSTICS {
+            self.kept.push(d);
+        } else {
+            self.more += 1;
+        }
+    }
+
+    /// How many there were, kept or not.
+    pub fn total(&self) -> usize {
+        self.kept.len() + self.more
+    }
+
+    /// Whether there were none.
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+
+    /// How many were counted and not kept.
+    pub fn omitted(&self) -> usize {
+        self.more
+    }
+
+    /// The diagnostics kept and, when some were not, one more saying how
+    /// many: what a refusal or an import shows.
+    pub fn into_vec(self) -> Vec<Diagnostic> {
+        let mut list = self.kept;
+        if self.more > 0 {
+            let (noun, plural) = match self.severity {
+                Severity::Error => ("problem", "problems"),
+                Severity::Warning => ("warning", "warnings"),
+            };
+            let message = format!(
+                "and {} more {}, not listed: only the first {MAX_DIAGNOSTICS} are",
+                self.more,
+                if self.more == 1 { noun } else { plural }
+            );
+            list.push(Diagnostic {
+                severity: self.severity,
+                ..Diagnostic::error(message)
+            });
+        }
+        list
+    }
+}
+
+impl std::ops::Deref for Diagnostics {
+    type Target = [Diagnostic];
+
+    fn deref(&self) -> &[Diagnostic] {
+        &self.kept
+    }
+}
+
+impl From<Diagnostic> for Diagnostics {
+    /// A list of one, of `d`'s kind.
+    fn from(d: Diagnostic) -> Self {
+        Self {
+            severity: d.severity,
+            kept: vec![d],
+            more: 0,
+        }
+    }
+}
+
+/// `text`, a name from the file, quoted and escaped as `{:?}` writes it,
+/// and cut after at most [`NAME_BYTES`] of escaped text, with `…` where it
+/// was cut. The bound is on the escaped bytes, so a character that escapes
+/// long (`\u{e0001}`, nine bytes for its four) cannot make the cut text
+/// grow, and only the part kept is escaped. One long name named in many
+/// messages is not copied whole into each.
+fn quoted(text: &str) -> String {
+    let mut out = String::with_capacity(NAME_BYTES + 8);
+    out.push('"');
+    for c in text.chars() {
+        let before = out.len();
+        // `{:?}` of a string escapes as `char::escape_debug` does, except
+        // that it leaves a single quote as it is.
+        if c == '\'' {
+            out.push(c);
+        } else {
+            out.extend(c.escape_debug());
+        }
+        if out.len() - 1 > NAME_BYTES {
+            out.truncate(before);
+            out.push('…');
+            break;
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Whether `name` is a plain base name: not empty, at most 255 bytes, not
+/// `.` or `..`, not starting with `-` (a file name read as an option), and
+/// free of `/`, `\` and every [unsafe character](is_unsafe): a control
+/// character, or one that reorders or hides the text around it, such as a
+/// text-direction override that makes `invoice\u{202e}fdp.exe` look like
+/// `invoiceexe.pdf`. Node ids name output folders and the server names
+/// output files, so both must be plain names.
 pub fn is_plain_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
         && name != "."
         && name != ".."
-        && !name
-            .chars()
-            .any(|c| c == '/' || c == '\\' || c.is_control())
+        && !name.starts_with('-')
+        && !name.chars().any(|c| c == '/' || c == '\\' || is_unsafe(c))
 }
 
 // ── import ──────────────────────────────────────────────────────────
@@ -102,18 +245,20 @@ pub fn is_plain_name(name: &str) -> bool {
 /// The one-node PlanSpec that delegates the ComfyUI workflow in `bytes` (the
 /// file `path`, UI or API format) to `server` (default [`DEFAULT_SERVER`]).
 /// `info` names the widget values of a UI-format workflow that does not name
-/// them itself. Every problem is reported at once.
+/// them itself. Every problem is reported at once, the first
+/// [`MAX_DIAGNOSTICS`] of them with a count of the rest.
 pub fn import(
     path: &str,
     bytes: &[u8],
     info: Option<&ObjectInfo>,
     server: Option<&str>,
-) -> Result<Imported, Vec<Diagnostic>> {
+) -> Result<Imported, Diagnostics> {
     let server = ServerUrl::parse(server.unwrap_or(DEFAULT_SERVER))
-        .map_err(|why| vec![Diagnostic::error(why).at_field("server")])?;
+        .map_err(|why| Diagnostic::error(why).at_field("server"))?;
     let value: Value = serde_json::from_slice(bytes)
-        .map_err(|e| vec![Diagnostic::error(format!("the file is not JSON: {e}"))])?;
-    let (source_format, prompt, warnings) = match sniff(path, bytes) {
+        .map_err(|e| Diagnostic::error(format!("the file is not JSON: {e}")))?;
+    // The file is parsed once: its kind is read from the parsed value.
+    let (source_format, prompt, warnings) = match sniff_value(path, &value) {
         FileKind::ComfyUi => {
             let (prompt, warnings) = ui_to_api(&value, info)?;
             (ComfyFormat::Ui, prompt, warnings)
@@ -124,18 +269,20 @@ pub fn import(
                 Value::Object(nodes) => nodes,
                 _ => Map::new(),
             };
-            (ComfyFormat::Api, prompt, Vec::new())
+            (ComfyFormat::Api, prompt, Diagnostics::warnings())
         }
         FileKind::PlanSpec => {
-            return Err(vec![Diagnostic::error(
+            return Err(Diagnostic::error(
                 "this file is a PlanSpec already: open it in the editor, or export it",
-            )]);
+            )
+            .into());
         }
         _ => {
-            return Err(vec![Diagnostic::error(
+            return Err(Diagnostic::error(
                 "not a ComfyUI workflow: expected the UI format (`nodes` and `links`) or the \
                  API format (an object of nodes, each with a `class_type`)",
-            )]);
+            )
+            .into());
         }
     };
     let prompt = Value::Object(prompt);
@@ -146,12 +293,10 @@ pub fn import(
     // as `1000000000.0`.)
     let size = compact_len(&prompt, usize::MAX).unwrap_or(usize::MAX);
     if size > MAX_PROMPT_BYTES {
-        return Err(vec![too_big(Some(size))]);
+        return Err(too_big(Some(size)).into());
     }
-    let errors: Vec<Diagnostic> = check_prompt(&prompt)
-        .into_iter()
-        .map(Problem::in_workflow)
-        .collect();
+    let mut errors = Diagnostics::errors();
+    check_prompt(&prompt, &mut |problem| errors.push(problem.in_workflow()));
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -174,7 +319,7 @@ pub fn import(
         source_format,
         spec,
         text,
-        warnings,
+        warnings: warnings.into_vec(),
     })
 }
 
@@ -205,9 +350,16 @@ fn too_big(size: Option<usize>) -> Diagnostic {
 
 /// Counts the bytes written to it and fails once they pass `limit`, so a
 /// value is measured without building its text, and no further than needed.
-struct Counter {
+pub(super) struct Counter {
     written: usize,
     limit: usize,
+}
+
+impl Counter {
+    /// A counter that fails past `limit` bytes.
+    pub(super) fn new(limit: usize) -> Self {
+        Self { written: 0, limit }
+    }
 }
 
 impl io::Write for Counter {
@@ -226,7 +378,7 @@ impl io::Write for Counter {
 
 /// The size of `value` as compact JSON, or `None` when that is over `limit`.
 fn compact_len<T: Serialize + ?Sized>(value: &T, limit: usize) -> Option<usize> {
-    let mut counter = Counter { written: 0, limit };
+    let mut counter = Counter::new(limit);
     serde_json::to_writer(&mut counter, value).ok()?;
     Some(counter.written)
 }
@@ -280,22 +432,14 @@ impl Budget {
     }
 }
 
-/// `text` cut to 80 characters, for a message that repeats a name from the
-/// file: one long name named in many messages is not copied whole into each.
-fn cut(text: &str) -> Cow<'_, str> {
-    match text.char_indices().nth(80) {
-        Some((at, _)) => Cow::Owned(format!("{}…", &text[..at])),
-        None => Cow::Borrowed(text),
-    }
-}
-
 // ── export ──────────────────────────────────────────────────────────
 
 /// The API-format prompt of `spec`, which must be exactly one
 /// [`COMFY_STAGE`] node with no BLUT knob set; otherwise one diagnostic per
-/// thing a prompt cannot express.
-pub fn export(spec: &PlanSpec) -> Result<Exported, Vec<Diagnostic>> {
-    let mut errors = Vec::new();
+/// thing a prompt cannot express (the first [`MAX_DIAGNOSTICS`], with a
+/// count of the rest).
+pub fn export(spec: &PlanSpec) -> Result<Exported, Diagnostics> {
+    let mut errors = Diagnostics::errors();
 
     // The plan: any field beyond one node is something ComfyUI cannot hold.
     // Read from the serialized plan, so a field added to PlanSpec later is
@@ -339,8 +483,8 @@ pub fn export(spec: &PlanSpec) -> Result<Exported, Vec<Diagnostic>> {
         if node.stage != COMFY_STAGE {
             errors.push(
                 Diagnostic::error(format!(
-                    "node {i} is stage {:?}, not {COMFY_STAGE}; ComfyUI cannot run it",
-                    node.stage
+                    "node {i} is stage {}, not {COMFY_STAGE}; ComfyUI cannot run it",
+                    quoted(&node.stage)
                 ))
                 .at_node(at)
                 .at_field("stage"),
@@ -362,23 +506,16 @@ pub fn export(spec: &PlanSpec) -> Result<Exported, Vec<Diagnostic>> {
                 );
             }
         }
-        match prompt_arg(&node.args) {
-            Ok(found) => {
-                // Measured before it is checked, as on import: a prompt over
-                // the limit could not run (it travels as one argument), and
-                // checking it would make a message per bad node and input.
-                let size = compact_len(found, usize::MAX).unwrap_or(usize::MAX);
-                if size > MAX_PROMPT_BYTES {
-                    errors.push(too_big(Some(size)).at_node(at).at_field("args.prompt"));
-                } else {
-                    for problem in check_prompt(found) {
-                        errors.push(problem.in_plan(at));
-                    }
-                    prompt = Some(found.clone());
-                }
-            }
-            Err(problems) => {
-                errors.extend(problems.into_iter().map(|d| d.at_node(at)));
+        if let Some(found) = prompt_arg(&node.args, at, &mut errors) {
+            // Measured before it is checked, as on import: a prompt over the
+            // limit could not run (it travels as one argument), and checking
+            // it would make a message per bad node and input.
+            let size = compact_len(found, usize::MAX).unwrap_or(usize::MAX);
+            if size > MAX_PROMPT_BYTES {
+                errors.push(too_big(Some(size)).at_node(at).at_field("args.prompt"));
+            } else {
+                check_prompt(found, &mut |problem| errors.push(problem.in_plan(at)));
+                prompt = Some(found.clone());
             }
         }
     }
@@ -393,39 +530,43 @@ pub fn export(spec: &PlanSpec) -> Result<Exported, Vec<Diagnostic>> {
     }
 }
 
-/// The `prompt` argument of a [`COMFY_STAGE`] node's `args`.
-fn prompt_arg(args: &Value) -> Result<&Value, Vec<Diagnostic>> {
+/// The `prompt` argument of the `args` of [`COMFY_STAGE`] node `at`, when
+/// they are in order; otherwise each problem with them goes to `errors`.
+fn prompt_arg<'a>(args: &'a Value, at: u64, errors: &mut Diagnostics) -> Option<&'a Value> {
     let Some(object) = args.as_object() else {
-        return Err(vec![
+        errors.push(
             Diagnostic::error(format!(
                 "the arguments are not an object holding `prompt`: {}",
                 short(args)
             ))
+            .at_node(at)
             .at_field("args"),
-        ]);
+        );
+        return None;
     };
-    let mut errors: Vec<Diagnostic> = object
-        .keys()
-        .filter(|k| !PROMPT_ARGS.contains(&k.as_str()))
-        .map(|k| {
+    let mut fine = true;
+    for k in object.keys().filter(|k| !PROMPT_ARGS.contains(&k.as_str())) {
+        fine = false;
+        errors.push(
             Diagnostic::error(format!(
-                "`{k}` is not an argument of {COMFY_STAGE} ({}); remove it to export",
+                "{} is not an argument of {COMFY_STAGE} ({}); remove it to export",
+                quoted(k),
                 PROMPT_ARGS.join(", ")
             ))
-            .at_field(format!("args.{k}"))
-        })
-        .collect();
+            .at_node(at)
+            .at_field(format!("args.{k}")),
+        );
+    }
     let prompt = object.get("prompt");
     if prompt.is_none() {
+        fine = false;
         errors.push(
             Diagnostic::error(format!("{COMFY_STAGE} needs its `prompt` argument"))
+                .at_node(at)
                 .at_field("args.prompt"),
         );
     }
-    match prompt {
-        Some(prompt) if errors.is_empty() => Ok(prompt),
-        _ => Err(errors),
-    }
+    prompt.filter(|_| fine)
 }
 
 /// `value` as compact JSON, cut short for a message.
@@ -441,23 +582,24 @@ fn short(value: &Value) -> String {
 
 /// One problem with an API-format prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Problem {
-    /// The prompt's node id, when the problem is in one node.
-    node: Option<String>,
+struct Problem<'a> {
+    /// The prompt's node id, when the problem is in one node: borrowed, and
+    /// [`quoted`] (cut short) only where a message names it.
+    node: Option<&'a str>,
     /// The field inside that node, such as `inputs.seed`.
     field: Option<String>,
     message: String,
 }
 
-impl Problem {
+impl Problem<'_> {
     /// As a diagnostic about an imported workflow: pinned to the ComfyUI
     /// node's id when it is a number.
     fn in_workflow(self) -> Diagnostic {
-        let mut d = Diagnostic::error(match &self.node {
-            Some(id) => format!("ComfyUI node {id:?}: {}", self.message),
+        let mut d = Diagnostic::error(match self.node {
+            Some(id) => format!("ComfyUI node {}: {}", quoted(id), self.message),
             None => self.message,
         });
-        if let Some(id) = self.node.as_deref().and_then(|id| id.parse::<u64>().ok()) {
+        if let Some(id) = self.node.and_then(|id| id.parse::<u64>().ok()) {
             d = d.at_node(id);
         }
         if let Some(field) = self.field {
@@ -468,8 +610,8 @@ impl Problem {
 
     /// As a diagnostic about the `prompt` argument of plan node `index`.
     fn in_plan(self, index: u64) -> Diagnostic {
-        let message = match &self.node {
-            Some(id) => format!("prompt node {id:?}: {}", self.message),
+        let message = match self.node {
+            Some(id) => format!("prompt node {}: {}", quoted(id), self.message),
             None => format!("the prompt: {}", self.message),
         };
         let field = match &self.field {
@@ -485,47 +627,50 @@ fn is_link(value: &Value) -> bool {
     matches!(value.as_array().map(Vec::as_slice), Some([Value::String(_), slot]) if slot.is_u64())
 }
 
-/// Everything wrong with an API-format prompt's shape: it must be an object
-/// of nodes, each with a plain-name id, a `class_type` and an object of
-/// `inputs`, whose links name nodes of the prompt. The values themselves are
-/// ComfyUI's to judge.
+/// Everything wrong with an API-format prompt's shape, each problem handed
+/// to `report`: it must be an object of nodes, each with a plain-name id, a
+/// `class_type` and an object of `inputs`, whose links name nodes of the
+/// prompt. The values themselves are ComfyUI's to judge.
 ///
 /// Its problems grow with the prompt, so it is given only a prompt within
-/// [`MAX_PROMPT_BYTES`]: [`import`] and [`export`] measure first.
-fn check_prompt(prompt: &Value) -> Vec<Problem> {
-    // The node id is cut short: a node with a long id and many inputs would
-    // otherwise copy the id into every problem.
-    let problem = |node: Option<&str>, field: Option<&str>, message: String| Problem {
-        node: node.map(|id| cut(id).into_owned()),
+/// [`MAX_PROMPT_BYTES`]: [`import`] and [`export`] measure first, and hand
+/// the problems on to a [`Diagnostics`], which keeps a bounded number.
+fn check_prompt<'a>(prompt: &'a Value, report: &mut dyn FnMut(Problem<'a>)) {
+    // The node id is borrowed, not copied into each problem: a node with a
+    // long id and many inputs would otherwise copy the id into every one.
+    let problem = |node: Option<&'a str>, field: Option<&str>, message: String| Problem {
+        node,
         field: field.map(str::to_string),
         message,
     };
     let Some(nodes) = prompt.as_object() else {
-        return vec![problem(
+        report(problem(
             None,
             None,
             format!(
                 "an API-format prompt is an object of node id to node, not {}",
                 short(prompt)
             ),
-        )];
+        ));
+        return;
     };
     if nodes.is_empty() {
-        return vec![problem(None, None, "the prompt has no node".to_string())];
+        report(problem(None, None, "the prompt has no node".to_string()));
+        return;
     }
-    let mut problems = Vec::new();
     for (id, node) in nodes {
         if !is_plain_name(id) {
-            problems.push(problem(
+            report(problem(
                 Some(id),
                 None,
-                "the node id is not a plain name (no `/`, `\\`, `..` or control character): \
-                 it names the folder the node's outputs are fetched into"
+                "the node id is not a plain name (no `/`, `\\`, `..`, leading `-`, control \
+                 character or text-direction or zero-width character): it names the folder \
+                 the node's outputs are fetched into"
                     .to_string(),
             ));
         }
         let Some(node) = node.as_object() else {
-            problems.push(problem(
+            report(problem(
                 Some(id),
                 None,
                 format!("a node is an object, not {}", short(node)),
@@ -534,14 +679,14 @@ fn check_prompt(prompt: &Value) -> Vec<Problem> {
         };
         match node.get("class_type") {
             Some(Value::String(class)) if !class.is_empty() => {}
-            _ => problems.push(problem(
+            _ => report(problem(
                 Some(id),
                 Some("class_type"),
                 "the node has no `class_type`".to_string(),
             )),
         }
         let Some(inputs) = node.get("inputs").and_then(Value::as_object) else {
-            problems.push(problem(
+            report(problem(
                 Some(id),
                 Some("inputs"),
                 "the node has no object of `inputs`".to_string(),
@@ -552,16 +697,18 @@ fn check_prompt(prompt: &Value) -> Vec<Problem> {
             if is_link(value) {
                 let from = value[0].as_str().unwrap_or_default();
                 if !nodes.contains_key(from) {
-                    problems.push(problem(
+                    report(problem(
                         Some(id),
                         Some(&format!("inputs.{name}")),
-                        format!("the input links to node {from:?}, which is not in the prompt"),
+                        format!(
+                            "the input links to node {}, which is not in the prompt",
+                            quoted(from)
+                        ),
                     ));
                 }
             }
         }
     }
-    problems
 }
 
 // ── /object_info ────────────────────────────────────────────────────
@@ -856,7 +1003,7 @@ impl<'a> UiNode<'a> {
 
     /// The node's class, quoted, escaped and cut short, for a message.
     fn what(&self) -> String {
-        format!("{:?}", cut(self.class))
+        quoted(self.class)
     }
 
     fn error(&self, message: impl fmt::Display) -> Diagnostic {
@@ -1001,24 +1148,23 @@ fn parse_link(raw: &Value) -> Result<(u64, u64, u64), String> {
 }
 
 /// An API-format prompt, and the warnings about how it was made.
-pub type Converted = (Map<String, Value>, Vec<Diagnostic>);
+pub type Converted = (Map<String, Value>, Diagnostics);
 
 /// Convert a UI-format workflow to an API-format prompt, as the ComfyUI
 /// editor does when it queues one (see the module documentation). Returns
-/// the prompt and the warnings, or every error.
-pub fn ui_to_api(
-    workflow: &Value,
-    info: Option<&ObjectInfo>,
-) -> Result<Converted, Vec<Diagnostic>> {
-    let mut errors = Vec::new();
-    let mut warnings = Vec::new();
+/// the prompt and the warnings, or every error (each list the first
+/// [`MAX_DIAGNOSTICS`], with a count of the rest).
+pub fn ui_to_api(workflow: &Value, info: Option<&ObjectInfo>) -> Result<Converted, Diagnostics> {
+    let mut errors = Diagnostics::errors();
+    let mut warnings = Diagnostics::warnings();
     let (Some(raw_nodes), Some(raw_links)) = (
         workflow.get("nodes").and_then(Value::as_array),
         workflow.get("links").and_then(Value::as_array),
     ) else {
-        return Err(vec![Diagnostic::error(
+        return Err(Diagnostic::error(
             "a UI-format workflow is an object with a `nodes` and a `links` array",
-        )]);
+        )
+        .into());
     };
     let subgraphs: BTreeSet<&str> = workflow
         .get("definitions")
@@ -1082,15 +1228,14 @@ pub fn ui_to_api(
             // Converted first, borrowing every value, so that a widget value
             // a link replaces is never counted; then copied part by part
             // while the budget lasts.
-            Role::Real => match ui.convert(node, info, &mut warnings) {
-                Ok(converted) => {
+            Role::Real => {
+                if let Some(converted) = ui.convert(node, info, &mut errors, &mut warnings) {
                     let id = node.id.to_string();
                     if let Some(converted) = converted.build(&id, &mut budget) {
                         prompt.insert(id, converted);
                     }
                 }
-                Err(mut problems) => errors.append(&mut problems),
-            },
+            }
         }
     }
     if budget.over {
@@ -1141,14 +1286,20 @@ impl ApiNode<'_> {
 }
 
 impl<'a> Ui<'a> {
-    /// The API-format node for `node`, its values still borrowed.
+    /// The API-format node for `node`, its values still borrowed; `None`
+    /// when it has errors, which go to `errors`.
     fn convert(
         &self,
         node: &UiNode<'a>,
         info: Option<&'a ObjectInfo>,
-        warnings: &mut Vec<Diagnostic>,
-    ) -> Result<ApiNode<'a>, Vec<Diagnostic>> {
-        let mut errors = Vec::new();
+        errors: &mut Diagnostics,
+        warnings: &mut Diagnostics,
+    ) -> Option<ApiNode<'a>> {
+        let mut fine = true;
+        let mut error = |d: Diagnostic| {
+            fine = false;
+            errors.push(d);
+        };
         let mut inputs = BTreeMap::new();
         match self.widget_values(node, info, warnings) {
             Ok(named) => inputs.extend(
@@ -1156,7 +1307,7 @@ impl<'a> Ui<'a> {
                     .into_iter()
                     .map(|(name, value)| (name, Cow::Borrowed(value))),
             ),
-            Err(d) => errors.push(d),
+            Err(d) => error(d),
         }
         for input in node.inputs() {
             let link = match input.get("link") {
@@ -1164,13 +1315,16 @@ impl<'a> Ui<'a> {
                 Some(link) => link.as_u64(),
             };
             let Some(name) = input.get("name").and_then(Value::as_str) else {
-                errors.push(node.error("an input has no `name`").at_field("inputs"));
+                error(node.error("an input has no `name`").at_field("inputs"));
                 continue;
             };
             let Some(link) = link else {
-                errors.push(
-                    node.error(format!("input {name:?}: its `link` is not a link id"))
-                        .at_field(format!("inputs.{name}")),
+                error(
+                    node.error(format!(
+                        "input {}: its `link` is not a link id",
+                        quoted(name)
+                    ))
+                    .at_field(format!("inputs.{name}")),
                 );
                 continue;
             };
@@ -1191,23 +1345,24 @@ impl<'a> Ui<'a> {
                     inputs.remove(name);
                     warnings.push(
                         node.warning(format!(
-                            "input {name:?} comes from muted node {from}, so it is left out"
+                            "input {} comes from muted node {from}, so it is left out",
+                            quoted(name)
                         ))
                         .at_field(format!("inputs.{name}")),
                     );
                 }
                 Ok(Source::Refused) => {}
-                Err(d) => errors.push(d),
+                Err(d) => error(d),
             }
         }
-        if !errors.is_empty() {
-            return Err(errors);
+        if !fine {
+            return None;
         }
         let title = node.title.or_else(|| {
             info.and_then(|i| i.classes.get(node.class))
                 .and_then(|c| c.display_name.as_deref())
         });
-        Ok(ApiNode {
+        Some(ApiNode {
             class: node.class,
             title,
             inputs,
@@ -1219,7 +1374,7 @@ impl<'a> Ui<'a> {
         &self,
         node: &UiNode<'a>,
         info: Option<&'a ObjectInfo>,
-        warnings: &mut Vec<Diagnostic>,
+        warnings: &mut Diagnostics,
     ) -> Result<Vec<(Cow<'a, str>, &'a Value)>, Diagnostic> {
         let from_info = info.and_then(|i| i.classes.get(node.class));
         match node.widgets_values() {
@@ -1281,7 +1436,8 @@ impl<'a> Ui<'a> {
                     } else {
                         warnings.push(
                             node.warning(format!(
-                                "saved value {name:?} is not one of its widgets; dropped"
+                                "saved value {} is not one of its widgets; dropped",
+                                quoted(name)
                             ))
                             .at_field(format!("widgets_values.{name}")),
                         );
@@ -1303,6 +1459,8 @@ impl<'a> Ui<'a> {
     /// link was followed once, for every input it feeds ([`follow_links`]).
     fn resolve(&self, node: &UiNode<'a>, name: &str, link: u64) -> Result<Source<'a>, Diagnostic> {
         let field = || format!("inputs.{name}");
+        // Quoted, escaped and cut short once, for whichever message names it.
+        let input = quoted(name);
         // A node an end names is one of `nodes`: it was found there.
         let at = |id: u64| &self.nodes.get(&id).expect("an end names a node it found").0;
         match self.ends.get(&link).copied().unwrap_or(End::NoLink(link)) {
@@ -1316,32 +1474,32 @@ impl<'a> Ui<'a> {
                     .map(Source::Value)
                     .ok_or_else(|| {
                         from.error(format!(
-                            "the primitive has no value to give input {name:?} of node {}",
+                            "the primitive has no value to give input {input} of node {}",
                             node.id
                         ))
                     })
             }
             End::NoLink(missing) => Err(node
                 .error(format!(
-                    "input {name:?} uses link {missing}, which is not in the workflow's links"
+                    "input {input} uses link {missing}, which is not in the workflow's links"
                 ))
                 .at_field(field())),
             End::NoNode(origin) => Err(node
                 .error(format!(
-                    "input {name:?} comes from node {origin}, which is not in the workflow"
+                    "input {input} comes from node {origin}, which is not in the workflow"
                 ))
                 .at_field(field())),
             End::Note(origin) => Err(node
                 .error(format!(
-                    "input {name:?} comes from a note (node {origin}), which has no output"
+                    "input {input} comes from a note (node {origin}), which has no output"
                 ))
                 .at_field(field())),
             End::Unconnected(reroute) => Err(at(reroute).error(format!(
-                "the reroute feeding input {name:?} of node {} is not connected to anything",
+                "the reroute feeding input {input} of node {} is not connected to anything",
                 node.id
             ))),
             End::Loop => Err(node
-                .error(format!("input {name:?} goes through a loop of reroutes"))
+                .error(format!("input {input} goes through a loop of reroutes"))
                 .at_field(field())),
         }
     }
@@ -1478,7 +1636,15 @@ mod tests {
 
     #[test]
     fn plain_names() {
-        for good in ["9", "12:3", "ComfyUI_00001_.png", ".hidden", "a b.png"] {
+        for good in [
+            "9",
+            "12:3",
+            "ComfyUI_00001_.png",
+            ".hidden",
+            "a b.png",
+            "a-b.png",
+            "é.png",
+        ] {
             assert!(is_plain_name(good), "{good}");
         }
         for bad in [
@@ -1490,6 +1656,21 @@ mod tests {
             "a\\b",
             "x\u{1b}[2J",
             "nul\0",
+            "c1\u{9b}2J",
+            // Read as an option by whatever is given the name.
+            "-rf",
+            "--help",
+            // A text-direction override: shown as `invoiceexe.pdf`.
+            "invoice\u{202e}fdp.exe",
+            // Isolates, the Arabic letter mark, zero-width characters, the
+            // byte-order mark and the line separator.
+            "x\u{2066}y",
+            "x\u{61c}y",
+            "a\u{200b}b.png",
+            "a\u{2060}b",
+            "\u{feff}z",
+            "a\u{2028}b",
+            "a\u{fff9}b",
         ] {
             assert!(!is_plain_name(bad), "{bad:?}");
         }
@@ -1551,13 +1732,70 @@ mod tests {
         assert!(budget.over && !budget.take(0) && !budget.take_json(""));
     }
 
+    /// A name in a message is quoted and escaped as `{:?}` writes it, and
+    /// cut by the bytes of its escaped text: however the name is made, the
+    /// message holds at most [`NAME_BYTES`] of it.
     #[test]
-    fn long_names_are_cut_in_messages() {
-        assert_eq!(cut("short"), "short");
-        let long = "é".repeat(200);
-        let shown = cut(&long);
-        assert_eq!(shown.chars().count(), 81);
-        assert!(shown.ends_with('…'));
+    fn names_in_messages_are_quoted_escaped_and_cut_by_bytes() {
+        for short in [
+            "short",
+            "it's \"q\"",
+            "a\u{1b}[2J\n",
+            "e\u{301}\u{202e}",
+            "é\\",
+        ] {
+            assert_eq!(quoted(short), format!("{short:?}"));
+        }
+        for c in ['x', 'é', '\u{20000}', '\u{e0001}', '\u{1b}', '"'] {
+            let long: String = std::iter::repeat_n(c, 200).collect();
+            let shown = quoted(&long);
+            // The quotes, at most `NAME_BYTES` of the name, and the `…`.
+            assert!(shown.len() <= NAME_BYTES + 2 + '…'.len_utf8(), "{shown}");
+            assert!(shown.ends_with("…\""), "{shown}");
+            // Never cut inside an escape.
+            assert!(
+                format!("{long:?}").starts_with(shown.trim_end_matches("…\"")),
+                "{shown}"
+            );
+        }
+        // Exactly `NAME_BYTES` is not cut.
+        let full = "x".repeat(NAME_BYTES);
+        assert_eq!(quoted(&full), format!("{full:?}"));
+    }
+
+    /// The first `MAX_DIAGNOSTICS` are kept, the rest counted, and what is
+    /// shown says how many more there were, in the list's own kind.
+    #[test]
+    fn diagnostics_keep_their_first_and_count_the_rest() {
+        let mut errors = Diagnostics::errors();
+        for i in 0..MAX_DIAGNOSTICS + 7 {
+            errors.push(Diagnostic::error(format!("e{i}")));
+        }
+        assert_eq!(errors.len(), MAX_DIAGNOSTICS);
+        assert_eq!(errors.total(), MAX_DIAGNOSTICS + 7);
+        assert_eq!(errors.omitted(), 7);
+        let shown = errors.into_vec();
+        assert_eq!(shown.len(), MAX_DIAGNOSTICS + 1);
+        let last = shown.last().unwrap();
+        assert_eq!(last.severity, Severity::Error);
+        assert!(
+            last.message.starts_with("and 7 more problems, not listed"),
+            "{last:?}"
+        );
+
+        let mut warnings = Diagnostics::warnings();
+        for _ in 0..=MAX_DIAGNOSTICS {
+            warnings.push(Diagnostic::warning("w"));
+        }
+        let shown = warnings.into_vec();
+        let last = shown.last().unwrap();
+        assert_eq!(last.severity, Severity::Warning);
+        assert!(last.message.starts_with("and 1 more warning,"), "{last:?}");
+
+        // Under the limit, nothing is added.
+        let one: Diagnostics = Diagnostic::error("x").into();
+        assert_eq!((one.total(), one.into_vec().len()), (1, 1));
+        assert!(Diagnostics::errors().is_empty());
     }
 
     /// A UI node whose input `text` is linked keeps its old widget value in
@@ -1707,7 +1945,8 @@ mod tests {
             "3": {"inputs": {}},
             "4": 5
         });
-        let problems = check_prompt(&prompt);
+        let mut problems = Vec::new();
+        check_prompt(&prompt, &mut |p| problems.push(p));
         let text: Vec<String> = problems
             .iter()
             .map(|p| format!("{:?} {:?} {}", p.node, p.field, p.message))
@@ -1717,8 +1956,11 @@ mod tests {
         assert!(text.iter().any(|t| t.contains("\"../2\"")), "{text:#?}");
         assert!(text.iter().any(|t| t.contains("class_type")), "{text:#?}");
         assert!(text.iter().any(|t| t.contains("\"4\"")), "{text:#?}");
-        assert_eq!(check_prompt(&json!({})).len(), 1);
-        assert_eq!(check_prompt(&json!([1])).len(), 1);
+        for prompt in [json!({}), json!([1])] {
+            let mut count = 0;
+            check_prompt(&prompt, &mut |_| count += 1);
+            assert_eq!(count, 1, "{prompt}");
+        }
     }
 
     #[test]

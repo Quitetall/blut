@@ -411,6 +411,35 @@ depend on this crate.
   (serde_json escapes only the controls below U+0020); each is now a JSON
   escape, and the text parses to the same value. A file name from the server
   in a `comfy run` write error is escaped too.
+- **What a ComfyUI server or file says costs a bounded amount to show, and a
+  server's file name cannot pass for another (blut-web GUI).** A `comfy run`
+  refused with HTTP 400 wrote one line per node error, with no cap, and
+  escaped the node's whole id again for each line before cutting it, in a
+  step neither the timeout nor SIGTERM could interrupt: an answer of a few
+  hundred KB could print hundreds of MB and run on past `--timeout`. It now
+  lists the first 50 errors and counts the rest, escapes each id and class
+  once, and escapes (or writes out, for a JSON value) only the part of any
+  server text it keeps. `comfy object-info` pretty-printed the whole answer
+  into one string and then made an escaped copy; two spaces of indent per
+  level make an answer nested 126 deep about 128 times larger, so the 64 MiB
+  the client reads could become GiB in memory. It now writes the text as it
+  is serialized, escaping as it goes, after measuring it by writing nowhere,
+  and past 256 MiB prints nothing and exits 1; `import` and `export` print
+  their JSON without the copy too. An import cut a class or node id to 80
+  characters before escaping it, so a character that escapes long
+  (`\u{e0001}`, nine bytes for four) made each message 766 bytes; it kept a
+  message per bad input; and it parsed the file twice, once to tell its
+  format, holding both (259 MB for a 2 MiB file that parses to 130 MB), in
+  `comfy import` and in the 422 of `POST /api/comfy/import`. A name from the
+  file is now cut after it is escaped, by its bytes (80), a refusal, or an
+  import's warnings, keeps the first 100 and ends with one that counts the
+  rest (the command's "refused, N problems" and the route's message still
+  count them all), and the file is parsed once. And a plain name, which a
+  server's output file and a prompt's node id must be, now also refuses a
+  leading `-` and every character that reorders or hides text
+  (text-direction overrides and isolates, zero-width characters, the
+  byte-order mark): a server could name an output `invoice\u{202e}fdp.exe`,
+  written to disk under that name and shown as `invoiceexe.pdf`.
 - **Accepting a rotated p2p key by hand needs a fingerprint read on that
   machine, pins the key inputs are sealed to, and is offered only for a
   hand-over the node's own key signed, while its key keeps its trust.**

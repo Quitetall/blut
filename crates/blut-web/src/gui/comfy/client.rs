@@ -16,9 +16,11 @@
 //! 3. `GET /view?filename&subfolder&type` for each output file, into
 //!    `<out>/<node id>/<file name>`. The server is not trusted for names:
 //!    every node must be one of the prompt's and every file name a plain base
-//!    name, all checked before the first file is fetched. Nor for amounts:
-//!    one run fetches at most [`Limits::max_files`] files (also checked
-//!    before the first) and [`Limits::max_bytes`] bytes over all of them.
+//!    name ([`is_plain_name`]: no path, no leading `-`, nothing that reorders
+//!    or hides text), all checked before the first file is fetched. Nor for
+//!    amounts: one run fetches at most [`Limits::max_files`] files (also
+//!    checked before the first) and [`Limits::max_bytes`] bytes over all of
+//!    them.
 //! 4. `<out>/comfy-result.json` ([`RESULT_SCHEMA`]): the server, the prompt
 //!    id, and each file with its size and SHA-256.
 //!
@@ -29,7 +31,9 @@
 //! When the timeout passes, or the process is told to stop, a prompt still
 //! queued is deleted from the queue and a running one is interrupted
 //! (`POST /interrupt` naming it). Text from the server is escaped wherever it
-//! is printed.
+//! is printed, and cut short before it is escaped; a refusal lists at most
+//! [`MAX_ERROR_LINES`] node errors and counts the rest, so what a server says
+//! costs a bounded amount to print.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -173,22 +177,67 @@ pub fn encode(text: &str) -> String {
     out
 }
 
+/// The most bytes of escaped server text [`shown`] gives, before its `…`.
+const SHOWN_BYTES: usize = 2000;
+
 /// `text` from the server, escaped for a terminal or a log: control
-/// characters, quotes and backslashes are written as escapes, and long text
-/// is cut.
+/// characters, quotes and backslashes are written as escapes, and text whose
+/// escaped form passes [`SHOWN_BYTES`] is cut there. Only the part that is
+/// kept is escaped, so the cost goes with what is shown, not with `text`.
 fn shown(text: &str) -> String {
-    let escaped: String = text.escape_debug().collect();
-    match escaped.char_indices().nth(2000) {
-        Some((cut, _)) => format!("{}…", &escaped[..cut]),
-        None => escaped,
+    let mut out = String::new();
+    for c in text.escape_debug() {
+        if out.len() + c.len_utf8() > SHOWN_BYTES {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Keeps the first `limit` bytes written to it, and fails past them.
+struct Prefix {
+    kept: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for Prefix {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let room = self.limit - self.kept.len();
+        if buf.len() > room {
+            self.kept.extend_from_slice(&buf[..room]);
+            return Err(std::io::Error::other("the prefix is full"));
+        }
+        self.kept.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
-/// A JSON value from the server as one escaped line.
+/// A JSON value from the server as one escaped line. Only as much of it is
+/// written out as [`shown`] can keep: every character escapes to at least
+/// its own bytes, so a prefix one character longer than [`SHOWN_BYTES`]
+/// (after a character cut in two is dropped) is always cut with its `…`.
 fn shown_json(value: &Value) -> String {
     match value {
         Value::String(s) => shown(s),
-        other => shown(&serde_json::to_string(other).unwrap_or_default()),
+        other => {
+            let mut prefix = Prefix {
+                kept: Vec::new(),
+                limit: SHOWN_BYTES + 4,
+            };
+            // Stopped at the limit, the error is the cut: what was kept is shown.
+            let _ = serde_json::to_writer(&mut prefix, other);
+            let text = match std::str::from_utf8(&prefix.kept) {
+                Ok(text) => text,
+                Err(e) => std::str::from_utf8(&prefix.kept[..e.valid_up_to()]).unwrap_or_default(),
+            };
+            shown(text)
+        }
     }
 }
 
@@ -255,9 +304,9 @@ impl std::fmt::Display for RunError {
 
 impl std::error::Error for RunError {}
 
-/// A failure to write `path` here. Its file name is the server's (a plain
-/// name may still hold a text-direction override or a zero-width
-/// character), so the path is [`shown`] like all text from the server.
+/// A failure to write `path` here. Its file name is the server's, and its
+/// directory the caller's: neither is printed raw, so the path is [`shown`]
+/// like all text from the server.
 fn local(context: &str, path: &Path, e: std::io::Error) -> RunError {
     RunError::Local(format!(
         "{context} {}: {e}",
@@ -563,7 +612,15 @@ async fn submit(http: &Http, prompt: &Value) -> Result<String, RunError> {
     }
 }
 
-/// ComfyUI's validation errors, one line each, escaped.
+/// The most node errors a refusal ([`RunError::Refused`]) lists, one line
+/// each; the rest are counted.
+pub const MAX_ERROR_LINES: usize = 50;
+
+/// ComfyUI's validation errors, one line each, escaped: the first
+/// [`MAX_ERROR_LINES`], then how many more there are. A node's id and class
+/// are escaped once for all its lines, and an error past the limit is only
+/// counted, so the work and the text are bounded however many errors the
+/// server reports.
 fn node_errors(answer: &Value) -> String {
     let mut lines = Vec::new();
     if let Some(error) = answer.get("error") {
@@ -575,20 +632,27 @@ fn node_errors(answer: &Value) -> String {
             format!("{message}: {details}")
         });
     }
+    let mut listed = 0;
+    let mut more = 0;
     if let Some(nodes) = answer.get("node_errors").and_then(Value::as_object) {
         for (node, report) in nodes {
-            let class = report.get("class_type").map(shown_json).unwrap_or_default();
-            for error in report
+            let errors = report
                 .get("errors")
                 .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+                .map_or(&[][..], Vec::as_slice);
+            let room = MAX_ERROR_LINES - listed;
+            more += errors.len().saturating_sub(room);
+            let errors = &errors[..errors.len().min(room)];
+            if errors.is_empty() {
+                continue;
+            }
+            let node = shown(node);
+            let class = report.get("class_type").map(shown_json).unwrap_or_default();
+            for error in errors {
                 let message = error.get("message").map(shown_json).unwrap_or_default();
                 let details = error.get("details").map(shown_json).unwrap_or_default();
                 lines.push(format!(
-                    "  node {} ({class}): {message}{}",
-                    shown(node),
+                    "  node {node} ({class}): {message}{}",
                     if details.is_empty() {
                         String::new()
                     } else {
@@ -596,7 +660,14 @@ fn node_errors(answer: &Value) -> String {
                     }
                 ));
             }
+            listed += errors.len();
         }
+    }
+    if more > 0 {
+        lines.push(format!(
+            "  and {more} more node error{}, not listed",
+            if more == 1 { "" } else { "s" }
+        ));
     }
     if lines.is_empty() {
         lines.push(shown_json(answer));
@@ -983,6 +1054,84 @@ mod tests {
         assert_eq!(shown("ok"), "ok");
         assert_eq!(shown("a\u{1b}[2Jb\nc\u{9b}"), "a\\u{1b}[2Jb\\nc\\u{9b}");
         assert!(shown(&"x".repeat(5000)).ends_with('…'));
+        assert_eq!(shown_json(&json!([1, "a\u{1b}"])), "[1,\\\"a\\\\u001b\\\"]");
+        // Cut by the bytes of the escaped text, whatever the characters.
+        for long in [
+            "x".repeat(5000),
+            "\u{20000}".repeat(5000),
+            "\u{e0001}".repeat(5000),
+        ] {
+            let cut = shown(&long);
+            assert!(cut.len() <= SHOWN_BYTES + '…'.len_utf8(), "{}", cut.len());
+            assert!(cut.ends_with('…'));
+            let json = shown_json(&json!([long]));
+            assert!(json.len() <= SHOWN_BYTES + '…'.len_utf8(), "{}", json.len());
+            assert!(json.ends_with('…'), "{json}");
+        }
+    }
+
+    /// Text far longer than what is shown costs what is shown: only the
+    /// part kept is escaped (or, for a JSON value, written out). Each call
+    /// below escaped all of its 4 MiB of text, or wrote out all of its
+    /// million-item list, before it was cut, a minute or more for the lot in
+    /// a debug build; now it takes milliseconds.
+    #[test]
+    fn only_what_is_shown_of_server_text_is_escaped() {
+        let text = "\u{e0001}".repeat(1 << 20);
+        let value = Value::Array(vec![Value::String("\u{e0001}".into()); 1 << 20]);
+        let start = std::time::Instant::now();
+        for _ in 0..500 {
+            assert!(shown(&text).ends_with('…'));
+            assert!(shown_json(&value).ends_with('…'));
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(10), "took {took:?}");
+        }
+    }
+
+    /// One line per node error up to [`MAX_ERROR_LINES`], then a count: a
+    /// node with a long id and thousands of errors is neither written out
+    /// nor escaped once per error.
+    #[test]
+    fn node_errors_list_at_most_their_limit_and_count_the_rest() {
+        let node = "\u{20000}".repeat(10_000);
+        let errors: Vec<Value> = (0..10_000)
+            .map(|i| json!({"message": format!("bad {i}")}))
+            .collect();
+        // "7" first both in the order written and in key order.
+        let answer = json!({
+            "node_errors": {
+                "7": {"class_type": "K", "errors": [{"message": "also bad"}]},
+                node: {"class_type": "C".repeat(5000), "errors": errors}
+            }
+        });
+        let start = std::time::Instant::now();
+        let text = node_errors(&answer);
+        let took = start.elapsed();
+        let head = |s: &str| s.chars().take(200).collect::<String>();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), MAX_ERROR_LINES + 1, "{}", head(&text));
+        assert_eq!(lines[0], "  node 7 (K): also bad");
+        assert!(lines[1].ends_with("…): bad 0"), "{}", head(lines[1]));
+        assert_eq!(
+            lines[MAX_ERROR_LINES],
+            format!(
+                "  and {} more node errors, not listed",
+                10_001 - MAX_ERROR_LINES
+            )
+        );
+        assert!(
+            text.len() < MAX_ERROR_LINES * 3 * SHOWN_BYTES,
+            "{}",
+            text.len()
+        );
+        assert!(took < Duration::from_secs(10), "took {took:?}");
+        // One more is "error", not "errors".
+        let errors: Vec<Value> = (0..=MAX_ERROR_LINES).map(|_| json!({})).collect();
+        let text = node_errors(&json!({"node_errors": {"1": {"errors": errors}}}));
+        assert!(
+            text.ends_with("and 1 more node error, not listed"),
+            "{text}"
+        );
     }
 
     #[test]
