@@ -9,11 +9,45 @@ use crate::config::{ConfigSchema, ConfigValue};
 
 macro_rules! id_type {
     ($name:ident) => {
-        #[derive(
-            Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-        )]
+        #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+        #[cfg_attr(not(test), derive(PartialEq, Eq, PartialOrd, Ord, Hash))]
         #[serde(transparent)]
         pub struct $name(pub u32);
+
+        // Unit tests count every comparison of an identifier
+        // (`crate::probe`); the order and equality are the derived ones.
+        #[cfg(test)]
+        impl PartialEq for $name {
+            fn eq(&self, other: &Self) -> bool {
+                crate::probe::compared();
+                self.0 == other.0
+            }
+        }
+
+        #[cfg(test)]
+        impl Eq for $name {}
+
+        #[cfg(test)]
+        impl PartialOrd for $name {
+            fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        #[cfg(test)]
+        impl Ord for $name {
+            fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+                crate::probe::compared();
+                self.0.cmp(&other.0)
+            }
+        }
+
+        #[cfg(test)]
+        impl core::hash::Hash for $name {
+            fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+                self.0.hash(state);
+            }
+        }
     };
 }
 

@@ -10,6 +10,9 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+// Unit tests run on a host, and `probe` keeps a thread-local count.
+#[cfg(all(test, not(feature = "std")))]
+extern crate std;
 
 mod compile;
 mod config;
@@ -17,6 +20,8 @@ mod execute;
 mod mcu;
 mod model;
 mod plugin;
+#[cfg(test)]
+mod probe;
 mod wire;
 
 pub use compile::{CompileError, CompileLimits, Compiler, KernelRegistry, subgraph_identity};

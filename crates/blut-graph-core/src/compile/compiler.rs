@@ -15,7 +15,7 @@ use super::identity::{hash_graph, hash_plan};
 use super::lower::{PhysicalLowering, PhysicalSearchLimits, SearchSpent, lower_physical_plan};
 use super::passes::{propagate_contracts, topological_order};
 use super::registry::KernelRegistry;
-use super::subgraph::{validate_subgraph_lowering, validate_subgraph_path};
+use super::subgraph::{SubgraphBudget, validate_subgraph_lowering, validate_subgraph_path};
 use crate::model::{
     AuthorizedPlan, BufferPlan, CompiledNode, CompiledPlan, ExecutionRealm, Graph, GraphId,
     KernelDescriptor, KernelId, NodeDescriptor, NodeId, NodeTypeRef, PlanId, PortDescriptor,
@@ -41,10 +41,25 @@ pub struct CompileLimits {
     /// candidate lowering.
     pub max_conversion_states: usize,
     /// Semantic regions built, summed over every candidate lowering. Each
-    /// candidate costs one region per physical step it would have, so this
-    /// bounds the search's work by graph size as well as by candidate count.
+    /// candidate costs one region per semantic step it would have. Lowering a
+    /// candidate takes time linear in the graph, up to a logarithmic factor:
+    /// in its nodes, and in its edges and feedback edges, each of which binds
+    /// a distinct input port. A region stands for at most as many nodes as the
+    /// longest registered fused kernel implements, and copies only what the
+    /// registry declares for its kernel and node types (names, port contracts,
+    /// the lowering), never an instance's configuration, which only the
+    /// selected plan receives. So this bounds the search's work by the size of
+    /// the graph and of the registry, as well as by candidate count.
     pub max_region_states: usize,
     pub max_semantic_nodes: usize,
+    /// Labels in the graph's own contract: its `required_proofs` and `policy`
+    /// entries, counted together. The semantic pass holds a set of labels at
+    /// every node's input and output, one bit per distinct label, and solves
+    /// a feedback cycle one proof label at a time, so this bounds both.
+    pub max_contract_labels: usize,
+    /// Bytes of those labels, summed. Each label is stored once, whatever the
+    /// graph's size.
+    pub max_contract_bytes: usize,
     pub max_steps: usize,
     pub max_buffers: usize,
     pub max_subgraph_depth: usize,
@@ -67,6 +82,8 @@ impl CompileLimits {
         max_conversion_states: 1 << 20,
         max_region_states: 1 << 20,
         max_semantic_nodes: 65_536,
+        max_contract_labels: 1024,
+        max_contract_bytes: 64 * 1024,
         max_steps: 65_536,
         max_buffers: 262_144,
         max_subgraph_depth: 16,
@@ -109,6 +126,16 @@ impl<'a> Compiler<'a> {
     }
 
     pub fn compile(&self, graph: &Graph) -> Result<AuthorizedPlan, CompileError> {
+        self.compile_spending(graph, &mut SearchSpent::default())
+    }
+
+    /// [`Self::compile`], recording in `spent` what the compile spent. `spent`
+    /// starts empty; tests read it.
+    pub(super) fn compile_spending(
+        &self,
+        graph: &Graph,
+        spent: &mut SearchSpent,
+    ) -> Result<AuthorizedPlan, CompileError> {
         if graph.version != 3 {
             return Err(CompileError::UnsupportedGraphVersion(graph.version));
         }
@@ -127,7 +154,24 @@ impl<'a> Compiler<'a> {
         {
             return Err(CompileError::InvalidGraphContract);
         }
-        if graph.nodes.len() > self.limits.max_semantic_nodes {
+        // Checked before any work that grows with the feedback edges or the
+        // graph's contract: the assignment search aligns every feedback edge
+        // for every kernel assignment it lowers, and the semantic pass holds a
+        // set of the contract's labels at every node.
+        let contract_labels = graph
+            .required_proofs
+            .len()
+            .saturating_add(graph.policy.len());
+        let contract_bytes = graph
+            .required_proofs
+            .iter()
+            .chain(&graph.policy)
+            .fold(0usize, |bytes, label| bytes.saturating_add(label.len()));
+        if graph.nodes.len() > self.limits.max_semantic_nodes
+            || graph.feedback.len() > self.limits.max_feedback_edges
+            || contract_labels > self.limits.max_contract_labels
+            || contract_bytes > self.limits.max_contract_bytes
+        {
             return Err(CompileError::CompileLimitExceeded);
         }
 
@@ -142,6 +186,13 @@ impl<'a> Compiler<'a> {
         let mut descriptors = BTreeMap::new();
         let target = self.realm.target();
         let required_caps: BTreeSet<_> = graph.required_capabilities.iter().collect();
+        // Every subgraph walk in this compile spends from one budget, and a
+        // lowering is validated once, however many instances use it.
+        let mut subgraph_budget = SubgraphBudget::new(
+            self.limits.max_subgraph_depth,
+            self.limits.max_subgraph_entries,
+        );
+        let mut validated_lowerings = BTreeSet::new();
         for node in &normalized_graph.nodes {
             let key = (node.descriptor.clone(), node.descriptor_version);
             let descriptor = self
@@ -164,12 +215,13 @@ impl<'a> Compiler<'a> {
             {
                 return Err(CompileError::InvalidState(node.id));
             }
-            if let Some(lowering) = &descriptor.subgraph {
+            if let Some(lowering) = &descriptor.subgraph
+                && validated_lowerings.insert((descriptor.type_name.as_str(), descriptor.version))
+            {
                 validate_subgraph_path(
                     &self.registry.subgraphs,
                     lowering.subgraph,
-                    self.limits.max_subgraph_depth,
-                    self.limits.max_subgraph_entries,
+                    &mut subgraph_budget,
                 )?;
                 validate_subgraph_lowering(
                     descriptor,
@@ -216,13 +268,30 @@ impl<'a> Compiler<'a> {
         let invocation_ports = self.verify_edges(&normalized_graph, &descriptors)?;
         let order = topological_order(&normalized_graph)?;
         let (proofs, policy, fidelity) =
-            propagate_contracts(&normalized_graph, &order, &descriptors)?;
-        let (mut compiled_nodes, buffers, peak_bytes) =
-            self.select_and_lower(&normalized_graph, &order, &nodes, &descriptors, target)?;
+            propagate_contracts(&normalized_graph, &order, &descriptors, &mut spent.work)?;
+        let (mut compiled_nodes, buffers, peak_bytes) = self.select_and_lower(
+            &normalized_graph,
+            &order,
+            &nodes,
+            &descriptors,
+            target,
+            spent,
+        )?;
+        // The search builds its candidates without configuration, which is
+        // as large as each schema allows; the selected plan's steps get their
+        // nodes' configurations here, once.
+        for step in &mut compiled_nodes {
+            step.semantic_configs = step
+                .semantic_nodes
+                .iter()
+                .map(|id| nodes[id].config.clone())
+                .collect();
+        }
         let (feedback, feedback_bytes) = lower_feedback(
             &normalized_graph,
             &mut compiled_nodes,
             self.limits.max_feedback_edges,
+            &mut spent.work,
         )?;
         let node_state_bytes = compiled_nodes
             .iter()
@@ -432,6 +501,7 @@ impl<'a> Compiler<'a> {
         instances: &BTreeMap<NodeId, &crate::model::NodeInstance>,
         descriptors: &BTreeMap<NodeId, &NodeDescriptor>,
         target: Target,
+        spent: &mut SearchSpent,
     ) -> Result<(Vec<CompiledNode>, Vec<BufferPlan>, u64), CompileError> {
         let candidates = self.kernel_candidates(order, instances, target)?;
         let assignment_count = order.iter().try_fold(1usize, |count, node| {
@@ -454,9 +524,9 @@ impl<'a> Compiler<'a> {
         let mut saw_layout_failure = false;
         let mut saw_feedback_failure = false;
         let mut saw_resource_failure = false;
-        // One budget for the whole search: every assignment's lowering spends
-        // from it, so the limits bound the compile, not each call.
-        let mut spent = SearchSpent::default();
+        // One budget for the whole search (`spent`, created by the compile):
+        // every assignment's lowering spends from it, so the limits bound the
+        // compile, not each call.
         for ordinal in 0..assignment_count {
             let mut remainder = ordinal;
             let mut selected = alloc::vec![0usize; order.len()];
@@ -487,18 +557,24 @@ impl<'a> Compiler<'a> {
                     max_steps: self.limits.max_steps,
                     max_buffers: self.limits.max_buffers,
                 },
-                &mut spent,
+                spent,
             ) {
                 Ok((mut nodes, buffers, peak))
                     if peak <= self.max_peak_bytes
                         && nodes.len() <= self.limits.max_steps
                         && buffers.len() <= self.limits.max_buffers =>
                 {
-                    if !align_feedback_layouts(graph, descriptors, self.registry, &mut nodes)? {
+                    if !align_feedback_layouts(
+                        graph,
+                        descriptors,
+                        self.registry,
+                        &mut nodes,
+                        &mut spent.work,
+                    )? {
                         saw_feedback_failure = true;
                         continue;
                     }
-                    if !feedback_physical_compatible(graph, &nodes)? {
+                    if !feedback_physical_compatible(graph, &nodes, &mut spent.work)? {
                         saw_feedback_failure = true;
                         continue;
                     }
@@ -590,6 +666,46 @@ mod tests {
         assert_eq!(
             Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
             Err(CompileError::InvalidGraphContract)
+        );
+    }
+
+    #[test]
+    fn graph_contract_size_is_limited_before_the_semantic_pass() {
+        let (registry, mut graph) = fixture(false);
+        // Three labels of five bytes each.
+        graph.required_proofs = vec!["proof".to_string()];
+        graph.policy = vec!["label".to_string(), "other".to_string()];
+        let compile = |graph: &crate::Graph, max_contract_labels, max_contract_bytes| {
+            Compiler::new(&registry, ExecutionRealm::HostStream)
+                .with_limits(CompileLimits {
+                    max_contract_labels,
+                    max_contract_bytes,
+                    ..CompileLimits::default()
+                })
+                .compile(graph)
+        };
+        assert!(compile(&graph, 3, 15).is_ok());
+        assert_eq!(
+            compile(&graph, 2, 15),
+            Err(CompileError::CompileLimitExceeded)
+        );
+        assert_eq!(
+            compile(&graph, 3, 14),
+            Err(CompileError::CompileLimitExceeded)
+        );
+
+        // The defaults refuse one label longer than 64 KiB.
+        graph.required_proofs.clear();
+        graph.policy = vec!["x".repeat(64 * 1024 + 1)];
+        assert_eq!(
+            Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
+            Err(CompileError::CompileLimitExceeded)
+        );
+        graph.policy[0].pop();
+        assert!(
+            Compiler::new(&registry, ExecutionRealm::HostStream)
+                .compile(&graph)
+                .is_ok()
         );
     }
 

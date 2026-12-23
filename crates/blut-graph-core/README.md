@@ -168,12 +168,16 @@ whose 0.3.0 compile stayed inside the search limits, keeps its `PlanId`.
   as well as to the feedback source's port contract.
   `KernelRegistry::materialize_subgraph` now puts into the reference graph's
   contract the proof and policy requirements that every outer input port
-  shares, besides the outer node's own: those held of every value entering the
-  subgraph. A requirement of only some outer ports is not assumed, since a
-  graph has one contract for all of its invocation inputs and one port's
-  guarantee says nothing about its siblings' values; an interface port that
-  requires it makes the reference graph fail with
-  `InvocationContractMismatch`.
+  shares, besides the outer node's own proof requirements: those held of every
+  value entering the subgraph. A requirement of only some outer ports is not
+  assumed, since a graph has one contract for all of its invocation inputs and
+  one port's guarantee says nothing about its siblings' values; an interface
+  port that requires it makes the reference graph fail with
+  `InvocationContractMismatch`. Nor is the outer node's own policy requirement
+  assumed when it has inputs, because the semantic pass joins policy labels by
+  union and meets that requirement when any one input carries the label; a
+  node without inputs keeps it, since it starts from the outer graph's
+  contract alone.
 - **The semantic pass is exact for invocation inputs and feedback.** A node
   with an invocation-bound input also meets the graph's contract, where 0.3.0
   took only its edge predecessors and so credited the invocation value with
@@ -201,6 +205,23 @@ whose 0.3.0 compile stayed inside the search limits, keeps its `PlanId`.
   either fails the compile with `SearchLimitExceeded` rather than returning the
   best of a partial search. Code that builds `CompileLimits` with a struct
   literal must name the new field or use `..CompileLimits::default()`.
+  Lowering a candidate takes time linear in the graph (placing conversion
+  steps, aliasing buffers, judging fusion windows and finding feedback ports
+  were quadratic), and a candidate's regions carry no instance
+  configuration, which only the selected plan's steps receive, so the region
+  budget bounds the work it stands for.
+  `max_subgraph_entries` is spent across the whole compile too, where 0.3.0
+  reset it for every node instance, and a lowering used by many instances is
+  validated once; `decode_authorized_plan` does the same with
+  `PlanLimits::max_contract_entries`. `max_feedback_edges` is checked before
+  the search, not after it.
+- **The graph's contract is bounded.** The new
+  `CompileLimits::max_contract_labels` (default 1,024) and
+  `max_contract_bytes` (default 64 KiB) bound the entries of
+  `Graph::required_proofs` and `Graph::policy`, counted together, and their
+  bytes; a larger contract fails with `CompileLimitExceeded`. The semantic
+  pass holds each label once and a node's state as one bit per label, where
+  0.3.0 copied the whole contract into every node's input and output state.
 
 `decode_authorized_plan` cannot repeat the first two checks, because a plan
 does not carry its graph's contract; the trusted `PlanId`, which binds the

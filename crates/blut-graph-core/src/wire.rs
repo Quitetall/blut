@@ -5,7 +5,9 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::compile::hash_plan;
-use crate::model::{CompiledPlan, Effect, ExecutionRealm, InputBinding, OutputBinding, PlanId};
+use crate::model::{
+    BufferId, CompiledPlan, Effect, ExecutionRealm, InputBinding, OutputBinding, PlanId, StepId,
+};
 
 const MAGIC: &[u8; 4] = b"BGP3";
 
@@ -218,6 +220,26 @@ impl CompiledPlan {
         {
             return Err(PlanDecodeError::InvalidPlan);
         }
+        // The ports at which each step binds each buffer, indexed once.
+        // Checking every buffer against a scan of its producer's outputs and
+        // of each consumer's inputs was quadratic in a step's fan-in or
+        // fan-out, and these checks run on untrusted bytes before any
+        // authorization.
+        let mut output_ports: BTreeMap<(StepId, BufferId), usize> = BTreeMap::new();
+        let mut input_ports: BTreeMap<(BufferId, StepId), Vec<usize>> = BTreeMap::new();
+        for (index, node) in plan.nodes.iter().enumerate() {
+            let step = StepId(index as u32);
+            for (port, binding) in node.output_bindings.iter().enumerate() {
+                if let OutputBinding::Buffer(buffer) = binding {
+                    output_ports.entry((step, *buffer)).or_insert(port);
+                }
+            }
+            for (port, binding) in node.input_bindings.iter().enumerate() {
+                if let InputBinding::Buffer(buffer) = binding {
+                    input_ports.entry((*buffer, step)).or_default().push(port);
+                }
+            }
+        }
         let mut buffer_bytes = 0u64;
         for (index, buffer) in plan.buffers.iter().enumerate() {
             // Compiler output uses dense, ID-ordered buffers so executor lookup
@@ -238,14 +260,11 @@ impl CompiledPlan {
                     .consumers
                     .iter()
                     .any(|consumer| *consumer <= buffer.producer)
-                || !plan.nodes[buffer.producer.0 as usize]
-                    .output_bindings
-                    .contains(&OutputBinding::Buffer(buffer.id))
-                || buffer.consumers.iter().any(|consumer| {
-                    !plan.nodes[consumer.0 as usize]
-                        .input_bindings
-                        .contains(&InputBinding::Buffer(buffer.id))
-                })
+                || !output_ports.contains_key(&(buffer.producer, buffer.id))
+                || buffer
+                    .consumers
+                    .iter()
+                    .any(|consumer| !input_ports.contains_key(&(buffer.id, *consumer)))
                 || buffer.aliases.is_some_and(|alias| {
                     alias.0 >= buffer.id.0
                         || plan.buffers[alias.0 as usize].aliases.is_some()
@@ -393,8 +412,9 @@ impl CompiledPlan {
                 || (node.effect == Effect::AtMostOnce && node.retry_limit > 0)
                 || !crate::compile::valid_state_contract(&node.state)
                 || node.subgraph_path.len() > limits.max_subgraph_depth
+                // Every buffer's consumers were checked sorted above.
                 || node.input_bindings.iter().any(|binding| {
-                    matches!(binding, InputBinding::Buffer(buffer) if !plan.buffers[buffer.0 as usize].consumers.contains(&node.id))
+                    matches!(binding, InputBinding::Buffer(buffer) if plan.buffers[buffer.0 as usize].consumers.binary_search(&node.id).is_err())
                 })
                 || node.output_bindings.iter().any(|binding| {
                     matches!(binding, OutputBinding::Buffer(buffer) if plan.buffers[buffer.0 as usize].producer != node.id)
@@ -479,28 +499,22 @@ impl CompiledPlan {
         }
         for buffer in &plan.buffers {
             let producer = &plan.nodes[buffer.producer.0 as usize];
-            let producer_contract = producer
-                .output_bindings
-                .iter()
-                .position(|binding| *binding == OutputBinding::Buffer(buffer.id))
-                .and_then(|port| producer.output_contracts.get(port))
+            let producer_contract = output_ports
+                .get(&(buffer.producer, buffer.id))
+                .and_then(|port| producer.output_contracts.get(*port))
                 .ok_or(PlanDecodeError::InvalidPlan)?;
             for consumer in &buffer.consumers {
+                let ports = input_ports
+                    .get(&(buffer.id, *consumer))
+                    .ok_or(PlanDecodeError::InvalidPlan)?;
                 let consumer = &plan.nodes[consumer.0 as usize];
-                let mut matched = false;
-                for (port, binding) in consumer.input_bindings.iter().enumerate() {
-                    if *binding == InputBinding::Buffer(buffer.id) {
-                        matched = true;
-                        if !crate::compile::compiled_port_contract_satisfies(
-                            producer_contract,
-                            &consumer.input_contracts[port],
-                        ) {
-                            return Err(PlanDecodeError::InvalidPlan);
-                        }
+                for port in ports {
+                    if !crate::compile::compiled_port_contract_satisfies(
+                        producer_contract,
+                        &consumer.input_contracts[*port],
+                    ) {
+                        return Err(PlanDecodeError::InvalidPlan);
                     }
-                }
-                if !matched {
-                    return Err(PlanDecodeError::InvalidPlan);
                 }
             }
         }

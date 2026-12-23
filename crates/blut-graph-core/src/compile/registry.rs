@@ -14,8 +14,8 @@ use super::contracts::{
 use super::error::CompileError;
 use super::identity::subgraph_identity;
 use super::subgraph::{
-    subgraph_implements_descriptor, subgraph_is_acyclic, validate_subgraph_lowering,
-    validate_subgraph_path,
+    SubgraphBudget, subgraph_implements_descriptor, subgraph_is_acyclic,
+    validate_subgraph_lowering, validate_subgraph_path,
 };
 use crate::model::{
     AuthorizedPlan, CompiledPlan, KernelDescriptor, KernelId, NodeDescriptor, NodeTypeRef,
@@ -275,15 +275,22 @@ impl KernelRegistry {
     ///
     /// The interface inputs become the reference graph's invocation inputs,
     /// and its contract is what every one of the outer node's input values
-    /// was guaranteed to carry: the outer node's own proof and policy
-    /// requirements, plus the requirements that every outer input port shares,
-    /// which the outer edge (or the outer graph's contract, for an
-    /// invocation-bound port) discharged. A graph has one contract for all of
-    /// its invocation inputs, so a requirement of only some ports is not
-    /// assumed: it vouches for that port's value, not for its siblings'. An
-    /// interface port that requires more than every outer input port shares is
-    /// therefore refused (`InvocationContractMismatch`) when the reference
-    /// graph is compiled.
+    /// was guaranteed to carry. That is the proof and policy requirements
+    /// every outer input port shares, which the outer edge (or the outer
+    /// graph's contract, for an invocation-bound port) discharged, and the
+    /// outer node's own proof requirements, which the semantic pass checks
+    /// against what every input carries. The outer node's own policy
+    /// requirements are not included when it has inputs: the semantic pass
+    /// joins policy labels by union, so such a requirement is met when any
+    /// one input carries the label. A node without inputs starts from the
+    /// outer graph's contract alone, so its own policy requirements are
+    /// included.
+    ///
+    /// A graph has one contract for all of its invocation inputs, so a
+    /// requirement of only some ports is not assumed: it vouches for that
+    /// port's value, not for its siblings'. An interface port that requires
+    /// more than that contract is therefore refused
+    /// (`InvocationContractMismatch`) when the reference graph is compiled.
     pub fn materialize_subgraph(
         &self,
         instance: &crate::NodeInstance,
@@ -385,10 +392,17 @@ impl KernelRegistry {
             }
             shared
         };
+        // The semantic pass meets proofs by intersection, so the outer node's
+        // own proof requirements held of every value it received. It joins
+        // policy labels by union, so the outer node's own policy requirement
+        // held only of some value, unless the node has no inputs: then the
+        // only value it started from was the outer graph's contract.
         let mut required_proofs = descriptor.proof.requires.clone();
         required_proofs.extend(shared(|port| &port.proof.requires));
-        let mut policy = descriptor.policy.requires.clone();
-        policy.extend(shared(|port| &port.policy.requires));
+        let mut policy = shared(|port| &port.policy.requires);
+        if descriptor.inputs.is_empty() {
+            policy.extend(descriptor.policy.requires.iter().cloned());
+        }
         required_proofs.sort_unstable();
         required_proofs.dedup();
         policy.sort_unstable();
@@ -438,6 +452,11 @@ impl KernelRegistry {
     ) -> Result<AuthorizedPlan, crate::PlanDecodeError> {
         let plan = CompiledPlan::from_authorized_aot_bytes(bytes, limits, authorization)?;
         let target = plan.realm.target();
+        // As in `Compiler::compile`: one subgraph budget for the whole plan,
+        // and each lowering validated once however many steps use it.
+        let mut subgraph_budget =
+            SubgraphBudget::new(limits.max_subgraph_depth, limits.max_contract_entries);
+        let mut validated_lowerings = BTreeSet::new();
         for node in &plan.nodes {
             let kernel = self
                 .kernels
@@ -570,12 +589,13 @@ impl KernelRegistry {
                 {
                     return Err(crate::PlanDecodeError::UnauthorizedPlan);
                 }
-                if let Some(lowering) = &first.subgraph {
+                if let Some(lowering) = &first.subgraph
+                    && validated_lowerings.insert((first.type_name.as_str(), first.version))
+                {
                     validate_subgraph_path(
                         &self.subgraphs,
                         lowering.subgraph,
-                        limits.max_subgraph_depth,
-                        limits.max_contract_entries,
+                        &mut subgraph_budget,
                     )
                     .map_err(|_| crate::PlanDecodeError::UnauthorizedPlan)?;
                     validate_subgraph_lowering(first, lowering, &self.subgraphs, &self.descriptors)
@@ -610,13 +630,124 @@ impl KernelRegistry {
 mod tests {
     use alloc::string::{String, ToString};
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use super::KernelRegistry;
-    use crate::compile::test_support::{descriptor, fixture};
+    use crate::compile::test_support::{descriptor, fixture, lower_onto_leaf};
     use crate::compile::{CompileError, Compiler, hash_plan};
     use crate::model::{
-        CompiledPlan, DomainToken, DomainType, ExecutionRealm, KernelId, NodeTypeRef, PlanId,
+        CompiledPlan, DomainToken, DomainType, Edge, ExecutionRealm, KernelId, NodeId,
+        NodeInstance, NodeTypeRef, PlanId, PortDescriptor, PortRef,
     };
+
+    /// `from_aot_bytes` checks untrusted bytes before anything authorizes
+    /// them, so its checks must cost the plan's size, not its square. A step
+    /// with many outputs or inputs, or a buffer with many consumers, was
+    /// checked by scanning the step's bindings or the buffer's consumers once
+    /// per buffer or binding. Counted are comparisons of step and buffer
+    /// identifiers (`crate::probe`), which a scan makes however it is written.
+    #[test]
+    fn plan_decode_is_linear_in_fan_in_and_fan_out() {
+        // `source` with `width` outputs, each read by its own input of `sink`.
+        let wide = |width: usize| {
+            let (mut registry, mut graph) = fixture(false);
+            let ports = |prefix: &str| {
+                (0..width)
+                    .map(|index| {
+                        PortDescriptor::opaque(
+                            alloc::format!("{prefix}{index}"),
+                            "sample.block",
+                            64,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            registry
+                .descriptors
+                .get_mut(&("source".to_string(), 1))
+                .unwrap()
+                .outputs = ports("out");
+            registry
+                .descriptors
+                .get_mut(&("sink".to_string(), 1))
+                .unwrap()
+                .inputs = ports("in");
+            graph.nodes.retain(|node| node.id != NodeId(1));
+            graph.edges = (0..width)
+                .map(|index| Edge {
+                    from: PortRef {
+                        node: NodeId(0),
+                        port: alloc::format!("out{index}"),
+                    },
+                    to: PortRef {
+                        node: NodeId(2),
+                        port: alloc::format!("in{index}"),
+                    },
+                })
+                .collect();
+            (registry, graph)
+        };
+        // `source` read by `width` sinks through one buffer.
+        let fan_out = |width: usize| {
+            let (registry, mut graph) = fixture(false);
+            let source = graph.nodes[0].clone();
+            let sink = graph.nodes[2].clone();
+            graph.nodes = core::iter::once(source)
+                .chain((1..=width as u32).map(|id| NodeInstance {
+                    id: NodeId(id),
+                    ..sink.clone()
+                }))
+                .collect();
+            graph.edges = (1..=width as u32)
+                .map(|id| Edge {
+                    from: PortRef {
+                        node: NodeId(0),
+                        port: "out".to_string(),
+                    },
+                    to: PortRef {
+                        node: NodeId(id),
+                        port: "in".to_string(),
+                    },
+                })
+                .collect();
+            (registry, graph)
+        };
+        let comparisons = |(registry, graph): (KernelRegistry, crate::Graph)| {
+            let bytes = Compiler::new(&registry, ExecutionRealm::HostStream)
+                .compile(&graph)
+                .unwrap()
+                .to_aot_bytes()
+                .unwrap();
+            let limits = crate::PlanLimits {
+                max_bytes: 16 << 20,
+                ..crate::PlanLimits::default()
+            };
+            let (plan, compared) =
+                crate::probe::comparisons(|| CompiledPlan::from_aot_bytes(&bytes, limits));
+            plan.unwrap();
+            compared
+        };
+        let measured = [
+            ("wide", comparisons(wide(16)), comparisons(wide(2048))),
+            (
+                "fan-out",
+                comparisons(fan_out(16)),
+                comparisons(fan_out(2048)),
+            ),
+        ];
+        for (shape, small, large) in measured {
+            std::eprintln!("{shape}: {small} comparisons at width 16, {large} at 2048");
+        }
+        for (shape, small, large) in measured {
+            // 128 times the width may cost up to six times the comparisons per
+            // unit of width, for the logarithm of an index lookup; a scan per
+            // binding costs far more.
+            assert!(
+                large <= 6 * 128 * small,
+                "{shape}: {large} comparisons at width 2048, {small} at 16"
+            );
+        }
+    }
 
     #[test]
     fn descriptor_lookup_returns_normalized_registered_contract_only() {
@@ -728,6 +859,33 @@ mod tests {
         let mut foreign = descriptor("foreign-domain-vocabulary", false);
         foreign.outputs[0].domain = DomainType::new("dicom-series", "frame");
         assert!(registry.register_descriptor(foreign).is_ok());
+    }
+
+    #[test]
+    fn decode_spends_one_subgraph_budget_for_the_whole_plan() {
+        let (mut registry, graph) = fixture(false);
+        lower_onto_leaf(&mut registry, "process");
+        lower_onto_leaf(&mut registry, "sink");
+        let plan = Compiler::new(&registry, ExecutionRealm::HostStream)
+            .compile(&graph)
+            .unwrap();
+        let bytes = plan.to_aot_bytes().unwrap();
+        let decode = |max_contract_entries| {
+            registry.decode_authorized_plan(
+                &bytes,
+                crate::PlanLimits {
+                    max_contract_entries,
+                    ..crate::PlanLimits::default()
+                },
+                crate::PlanAuthorization {
+                    expected_realm: plan.realm,
+                    expected_plan_id: plan.plan_id,
+                },
+            )
+        };
+        // Two lowerings of three entries each.
+        assert_eq!(decode(5), Err(crate::PlanDecodeError::UnauthorizedPlan));
+        assert_eq!(decode(6).unwrap(), plan);
     }
 
     #[test]

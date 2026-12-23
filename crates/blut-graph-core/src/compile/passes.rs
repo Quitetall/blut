@@ -3,10 +3,11 @@
 //! policy and fidelity propagation.
 
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::error::CompileError;
+use super::lower::spend;
 use crate::model::{Edge, Graph, NodeDescriptor, NodeId};
 
 pub(super) fn topological_order(graph: &Graph) -> Result<Vec<NodeId>, CompileError> {
@@ -52,11 +53,113 @@ pub(super) fn topological_order(graph: &Graph) -> Result<Vec<NodeId>, CompileErr
     Ok(result)
 }
 
+/// Every label the semantic pass can meet, sorted: the graph contract's
+/// required proofs and policy, and every proof and policy label the nodes'
+/// descriptors require, provide, add or invalidate. A set of labels is a
+/// bitset over this table ([`LabelSet`]), so the state at a node costs one
+/// bit per distinct label however long the labels are, and each label's
+/// bytes are held once, here, not copied into every node's state.
+struct Labels<'a> {
+    names: Vec<&'a str>,
+}
+
+impl<'a> Labels<'a> {
+    fn new(graph: &'a Graph, descriptors: &BTreeMap<NodeId, &'a NodeDescriptor>) -> Self {
+        let mut names: BTreeSet<&'a str> = graph
+            .required_proofs
+            .iter()
+            .chain(&graph.policy)
+            .map(String::as_str)
+            .collect();
+        for descriptor in descriptors.values() {
+            names.extend(
+                descriptor
+                    .proof
+                    .requires
+                    .iter()
+                    .chain(&descriptor.proof.provides)
+                    .chain(&descriptor.proof.invalidates)
+                    .chain(&descriptor.policy.requires)
+                    .chain(&descriptor.policy.adds)
+                    .map(String::as_str),
+            );
+        }
+        Self {
+            names: names.into_iter().collect(),
+        }
+    }
+
+    /// The number of a label the table holds.
+    fn index(&self, name: &str) -> usize {
+        self.names
+            .binary_search(&name)
+            .expect("the table holds every label the pass meets")
+    }
+
+    fn empty(&self) -> LabelSet {
+        LabelSet(alloc::vec![0; self.names.len().div_ceil(64)])
+    }
+
+    fn set<'n>(&self, names: impl IntoIterator<Item = &'n String>) -> LabelSet {
+        let mut set = self.empty();
+        for name in names {
+            set.insert(self.index(name));
+        }
+        set
+    }
+
+    /// The labels of `set`, in sorted order.
+    fn names(&self, set: &LabelSet) -> Vec<String> {
+        set.iter()
+            .map(|label| self.names[label].to_string())
+            .collect()
+    }
+}
+
+/// A set of labels of one [`Labels`] table, one bit per label.
+#[derive(Clone)]
+struct LabelSet(Vec<u64>);
+
+impl LabelSet {
+    fn contains(&self, label: usize) -> bool {
+        self.0[label / 64] & (1 << (label % 64)) != 0
+    }
+
+    fn insert(&mut self, label: usize) {
+        self.0[label / 64] |= 1 << (label % 64);
+    }
+
+    fn remove(&mut self, label: usize) {
+        self.0[label / 64] &= !(1 << (label % 64));
+    }
+
+    fn union_with(&mut self, other: &Self) {
+        for (word, other) in self.0.iter_mut().zip(&other.0) {
+            *word |= other;
+        }
+    }
+
+    fn intersect_with(&mut self, other: &Self) {
+        for (word, other) in self.0.iter_mut().zip(&other.0) {
+            *word &= other;
+        }
+    }
+
+    /// The labels in the set, in ascending order.
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(index, word)| {
+            (0..64)
+                .filter(move |bit| word & (1 << bit) != 0)
+                .map(move |bit| index * 64 + bit)
+        })
+    }
+}
+
 /// What the semantic pass knows about the values at one point in the graph.
 #[derive(Clone)]
 struct State {
-    proofs: BTreeSet<String>,
-    policy: BTreeSet<String>,
+    proofs: LabelSet,
+    policy: LabelSet,
     fidelity: u16,
 }
 
@@ -66,7 +169,7 @@ impl State {
     /// weakest fidelity wins.
     fn meet(&mut self, other: &State) {
         self.meet_feedback(other);
-        self.policy.extend(other.policy.iter().cloned());
+        self.policy.union_with(&other.policy);
     }
 
     /// Fold in a value that arrives over a feedback edge. Its proofs and
@@ -76,23 +179,25 @@ impl State {
     /// over terminals) already holds every label the feedback source holds,
     /// because that source reaches a terminal along edges.
     fn meet_feedback(&mut self, other: &State) {
-        self.proofs.retain(|proof| other.proofs.contains(proof));
+        self.proofs.intersect_with(&other.proofs);
         self.fidelity = self.fidelity.min(other.fidelity);
     }
 
     /// The state of a node's outputs given the state of its inputs.
-    fn transfer(&self, descriptor: &NodeDescriptor) -> State {
+    fn transfer(&self, descriptor: &NodeDescriptor, labels: &Labels<'_>) -> State {
         let mut state = self.clone();
         state.fidelity = state
             .fidelity
             .saturating_sub(descriptor.fidelity.maximum_loss);
         for invalidated in &descriptor.proof.invalidates {
-            state.proofs.remove(invalidated);
+            state.proofs.remove(labels.index(invalidated));
         }
-        state
-            .proofs
-            .extend(descriptor.proof.provides.iter().cloned());
-        state.policy.extend(descriptor.policy.adds.iter().cloned());
+        for provided in &descriptor.proof.provides {
+            state.proofs.insert(labels.index(provided));
+        }
+        for added in &descriptor.policy.adds {
+            state.policy.insert(labels.index(added));
+        }
         state
     }
 }
@@ -113,14 +218,16 @@ struct Sources {
     from_initial: BTreeSet<NodeId>,
 }
 
-pub(super) fn propagate_contracts(
-    graph: &Graph,
+pub(super) fn propagate_contracts<'a>(
+    graph: &'a Graph,
     order: &[NodeId],
-    descriptors: &BTreeMap<NodeId, &NodeDescriptor>,
+    descriptors: &BTreeMap<NodeId, &'a NodeDescriptor>,
+    work: &mut usize,
 ) -> Result<(Vec<String>, Vec<String>, u16), CompileError> {
+    let labels = Labels::new(graph, descriptors);
     let initial = State {
-        proofs: graph.required_proofs.iter().cloned().collect(),
-        policy: graph.policy.iter().cloned().collect(),
+        proofs: labels.set(&graph.required_proofs),
+        policy: labels.set(&graph.policy),
         fidelity: u16::MAX,
     };
     let mut sources = Sources {
@@ -139,12 +246,19 @@ pub(super) fn propagate_contracts(
         has_successor.insert(edge.from.node);
         connected_outputs.insert((edge.from.node, edge.from.port.as_str()));
     }
+    // Nodes that feed themselves: a component of one node is a cycle only
+    // then.
+    let mut self_fed = BTreeSet::new();
     for edge in &graph.feedback {
+        spend(work, 1);
         sources
             .feedback
             .entry(edge.to.node)
             .or_default()
             .push(edge.from.node);
+        if edge.from.node == edge.to.node {
+            self_fed.insert(edge.to.node);
+        }
     }
     for values in sources
         .edges
@@ -175,19 +289,17 @@ pub(super) fn propagate_contracts(
     let mut inputs: BTreeMap<NodeId, State> = BTreeMap::new();
     let mut outputs: BTreeMap<NodeId, State> = BTreeMap::new();
     for component in components(graph, order) {
-        let cyclic = component.len() > 1
-            || graph
-                .feedback
-                .iter()
-                .any(|edge| edge.from.node == component[0] && edge.to.node == component[0]);
+        let cyclic = component.len() > 1 || self_fed.contains(&component[0]);
         if cyclic {
             solve_cycle(
                 &component,
                 &sources,
                 &initial,
                 descriptors,
+                &labels,
                 &mut inputs,
                 &mut outputs,
+                work,
             );
             continue;
         }
@@ -209,7 +321,7 @@ pub(super) fn propagate_contracts(
         for predecessor in sources.feedback.get(&id).into_iter().flatten() {
             state.meet_feedback(&outputs[predecessor]);
         }
-        outputs.insert(id, state.transfer(descriptors[&id]));
+        outputs.insert(id, state.transfer(descriptors[&id], &labels));
         inputs.insert(id, state);
     }
 
@@ -217,12 +329,12 @@ pub(super) fn propagate_contracts(
         let descriptor = descriptors[id];
         let state = &inputs[id];
         for required in &descriptor.proof.requires {
-            if !state.proofs.contains(required) {
+            if !state.proofs.contains(labels.index(required)) {
                 return Err(CompileError::ProofMissing(*id, required.clone()));
             }
         }
         for required in &descriptor.policy.requires {
-            if !state.policy.contains(required) {
+            if !state.policy.contains(labels.index(required)) {
                 return Err(CompileError::PolicyMissing(*id, required.clone()));
             }
         }
@@ -252,8 +364,8 @@ pub(super) fn propagate_contracts(
         ));
     }
     Ok((
-        result.proofs.into_iter().collect(),
-        result.policy.into_iter().collect(),
+        labels.names(&result.proofs),
+        labels.names(&result.policy),
         result.fidelity,
     ))
 }
@@ -342,64 +454,68 @@ fn components(graph: &Graph, order: &[NodeId]) -> Vec<Vec<NodeId>> {
 /// Solve one cyclic component exactly: the greatest fixed point of the meet
 /// over edges, feedback edges and the graph contract, given the final states
 /// of everything upstream. `component` is listed in topological `order`.
+#[allow(clippy::too_many_arguments)]
 fn solve_cycle(
     component: &[NodeId],
     sources: &Sources,
     initial: &State,
     descriptors: &BTreeMap<NodeId, &NodeDescriptor>,
+    labels: &Labels<'_>,
     inputs: &mut BTreeMap<NodeId, State>,
     outputs: &mut BTreeMap<NodeId, State>,
+    work: &mut usize,
 ) {
-    let members: BTreeSet<NodeId> = component.iter().copied().collect();
+    // Members are numbered by their place in `component`.
+    let member: BTreeMap<NodeId, usize> = component
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (*id, index))
+        .collect();
     let edge_sources = |id: &NodeId| sources.edges.get(id).into_iter().flatten();
     let feedback_sources = |id: &NodeId| sources.feedback.get(id).into_iter().flatten();
 
     // Policy flows along edges only, and edges are acyclic, so one pass in
     // topological order is exact.
-    let mut policy_out: BTreeMap<NodeId, BTreeSet<String>> = BTreeMap::new();
-    let mut policy_in: BTreeMap<NodeId, BTreeSet<String>> = BTreeMap::new();
+    let mut policy_out: Vec<LabelSet> = Vec::with_capacity(component.len());
+    let mut policy_in: Vec<LabelSet> = Vec::with_capacity(component.len());
     for id in component {
-        let mut policy = BTreeSet::new();
+        let mut policy = labels.empty();
         for predecessor in edge_sources(id) {
-            policy.extend(
-                policy_out
-                    .get(predecessor)
-                    .unwrap_or_else(|| &outputs[predecessor].policy)
-                    .iter()
-                    .cloned(),
-            );
+            policy.union_with(match member.get(predecessor) {
+                Some(index) => &policy_out[*index],
+                None => &outputs[predecessor].policy,
+            });
         }
         if sources.from_initial.contains(id) {
-            policy.extend(initial.policy.iter().cloned());
+            policy.union_with(&initial.policy);
         }
         let mut out = policy.clone();
-        out.extend(descriptors[id].policy.adds.iter().cloned());
-        policy_out.insert(*id, out);
-        policy_in.insert(*id, policy);
+        for added in &descriptors[id].policy.adds {
+            out.insert(labels.index(added));
+        }
+        policy_out.push(out);
+        policy_in.push(policy);
     }
 
     // What reaches each member from outside the component. `None` proofs is
     // the top of the lattice: nothing from outside constrains that member.
-    let mut outside_proofs: BTreeMap<NodeId, Option<BTreeSet<String>>> = BTreeMap::new();
+    let mut outside_proofs: Vec<Option<LabelSet>> = Vec::with_capacity(component.len());
     let mut outside_fidelity = u16::MAX;
     for id in component {
-        let mut proofs: Option<BTreeSet<String>> = None;
+        let mut proofs: Option<LabelSet> = None;
         let external = edge_sources(id)
             .chain(feedback_sources(id))
-            .filter(|predecessor| !members.contains(*predecessor))
+            .filter(|predecessor| !member.contains_key(*predecessor))
             .map(|predecessor| &outputs[predecessor])
             .chain(sources.from_initial.contains(id).then_some(initial));
         for state in external {
-            proofs = Some(match proofs {
-                None => state.proofs.clone(),
-                Some(mut held) => {
-                    held.retain(|proof| state.proofs.contains(proof));
-                    held
-                }
-            });
+            match &mut proofs {
+                None => proofs = Some(state.proofs.clone()),
+                Some(held) => held.intersect_with(&state.proofs),
+            }
             outside_fidelity = outside_fidelity.min(state.fidelity);
         }
-        outside_proofs.insert(*id, proofs);
+        outside_proofs.push(proofs);
     }
 
     // Fidelity. Every member lies on a cycle through every other, so with no
@@ -416,71 +532,71 @@ fn solve_cycle(
     // of a member feeding it. It is missing at an output unless the member
     // provides it, if it was missing at the input or the member invalidates
     // it. The least set closed under those rules is exact.
-    let mut internal_successors: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-    for id in component {
+    let mut internal_successors: Vec<Vec<usize>> = alloc::vec![Vec::new(); component.len()];
+    for (index, id) in component.iter().enumerate() {
         for predecessor in edge_sources(id).chain(feedback_sources(id)) {
-            if members.contains(predecessor) {
-                internal_successors
-                    .entry(*predecessor)
-                    .or_default()
-                    .push(*id);
+            if let Some(from) = member.get(predecessor) {
+                internal_successors[*from].push(index);
             }
         }
     }
-    let mut names: BTreeSet<&String> = BTreeSet::new();
-    for id in component {
-        names.extend(outside_proofs[id].iter().flatten());
-        names.extend(descriptors[id].proof.provides.iter());
+    let provides: Vec<LabelSet> = component
+        .iter()
+        .map(|id| labels.set(&descriptors[id].proof.provides))
+        .collect();
+    let invalidates: Vec<LabelSet> = component
+        .iter()
+        .map(|id| labels.set(&descriptors[id].proof.invalidates))
+        .collect();
+    let mut names = labels.empty();
+    for (held, provided) in outside_proofs.iter().zip(&provides) {
+        if let Some(held) = held {
+            names.union_with(held);
+        }
+        names.union_with(provided);
     }
-    let mut proofs_in: BTreeMap<NodeId, BTreeSet<String>> =
-        component.iter().map(|id| (*id, BTreeSet::new())).collect();
-    for name in names {
-        let provides = |id: &NodeId| descriptors[id].proof.provides.contains(name);
-        let mut missing_in: BTreeSet<NodeId> = component
-            .iter()
-            .copied()
-            .filter(|id| {
-                outside_proofs[id]
-                    .as_ref()
-                    .is_some_and(|held| !held.contains(name))
-            })
-            .collect();
-        let mut missing_out: BTreeSet<NodeId> = component
-            .iter()
-            .copied()
-            .filter(|id| {
-                !provides(id)
-                    && (missing_in.contains(id) || descriptors[id].proof.invalidates.contains(name))
-            })
-            .collect();
-        let mut queue: Vec<NodeId> = missing_out.iter().copied().collect();
-        while let Some(id) = queue.pop() {
-            for successor in internal_successors.get(&id).into_iter().flatten() {
-                if missing_in.insert(*successor)
-                    && !provides(successor)
-                    && missing_out.insert(*successor)
-                {
-                    queue.push(*successor);
+    let mut proofs_in: Vec<LabelSet> = alloc::vec![labels.empty(); component.len()];
+    let mut missing_in = alloc::vec![false; component.len()];
+    let mut missing_out = alloc::vec![false; component.len()];
+    let mut queue = Vec::new();
+    for name in names.iter() {
+        spend(work, component.len());
+        for index in 0..component.len() {
+            missing_in[index] = outside_proofs[index]
+                .as_ref()
+                .is_some_and(|held| !held.contains(name));
+            missing_out[index] = !provides[index].contains(name)
+                && (missing_in[index] || invalidates[index].contains(name));
+            if missing_out[index] {
+                queue.push(index);
+            }
+        }
+        while let Some(index) = queue.pop() {
+            for successor in &internal_successors[index] {
+                spend(work, 1);
+                if !missing_in[*successor] {
+                    missing_in[*successor] = true;
+                    if !provides[*successor].contains(name) && !missing_out[*successor] {
+                        missing_out[*successor] = true;
+                        queue.push(*successor);
+                    }
                 }
             }
         }
-        for id in component {
-            if !missing_in.contains(id) {
-                proofs_in
-                    .get_mut(id)
-                    .expect("every member has an entry")
-                    .insert(name.clone());
+        for (index, proofs) in proofs_in.iter_mut().enumerate() {
+            if !missing_in[index] {
+                proofs.insert(name);
             }
         }
     }
 
-    for id in component {
+    for ((id, proofs), policy) in component.iter().zip(proofs_in).zip(policy_in) {
         let state = State {
-            proofs: proofs_in.remove(id).expect("every member has an entry"),
-            policy: policy_in.remove(id).expect("every member has an entry"),
+            proofs,
+            policy,
             fidelity,
         };
-        outputs.insert(*id, state.transfer(descriptors[id]));
+        outputs.insert(*id, state.transfer(descriptors[id], labels));
         inputs.insert(*id, state);
     }
 }
@@ -808,6 +924,58 @@ mod tests {
         assert_eq!(
             plan.propagated_proofs,
             strings(&["process.verified", "source.verified"])
+        );
+    }
+
+    /// Label sets are bitsets over the labels the pass meets; a contract of
+    /// many labels spans several words of them.
+    #[test]
+    fn many_contract_labels_propagate_exactly() {
+        let (mut registry, mut graph) = fixture(false);
+        graph.required_proofs = (0..200).map(|index| format!("p{index:03}")).collect();
+        let process = descriptor(&mut registry, "process");
+        process.proof.requires.push("p150".to_string());
+        process.proof.invalidates.push("p199".to_string());
+        let plan = Compiler::new(&registry, ExecutionRealm::HostStream)
+            .compile(&graph)
+            .unwrap();
+        let mut expected: Vec<String> = (0..199).map(|index| format!("p{index:03}")).collect();
+        expected.extend(strings(&[
+            "process.verified",
+            "sink.verified",
+            "source.verified",
+        ]));
+        assert_eq!(plan.propagated_proofs, expected);
+
+        descriptor(&mut registry, "sink")
+            .proof
+            .requires
+            .push("p199".to_string());
+        assert_eq!(
+            Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
+            Err(CompileError::ProofMissing(NodeId(2), "p199".to_string()))
+        );
+
+        // The same labels through a feedback cycle.
+        let (mut registry, mut graph) = fixture(false);
+        feed_back(&mut registry, &mut graph, NodeId(1), NodeId(0), "source");
+        graph.required_proofs = (0..200).map(|index| format!("p{index:03}")).collect();
+        descriptor(&mut registry, "source")
+            .proof
+            .requires
+            .push("p130".to_string());
+        assert!(
+            Compiler::new(&registry, ExecutionRealm::HostStream)
+                .compile(&graph)
+                .is_ok()
+        );
+        descriptor(&mut registry, "process")
+            .proof
+            .invalidates
+            .push("p130".to_string());
+        assert_eq!(
+            Compiler::new(&registry, ExecutionRealm::HostStream).compile(&graph),
+            Err(CompileError::ProofMissing(NodeId(0), "p130".to_string()))
         );
     }
 

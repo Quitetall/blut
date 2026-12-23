@@ -101,26 +101,46 @@ pub(super) fn subgraph_is_acyclic(schema: &crate::SubgraphSchema) -> bool {
     visited == schema.nodes.len()
 }
 
+/// What walking subgraph schemas may spend, and has spent, in one compile or
+/// one plan decode. It is created once and passed by `&mut` to every
+/// [`validate_subgraph_path`] call, so the entry limit bounds the whole
+/// compile; a fresh count per node instance would let a graph multiply its
+/// way past it with many instances.
+pub(super) struct SubgraphBudget {
+    max_depth: usize,
+    max_entries: usize,
+    searched: usize,
+}
+
+impl SubgraphBudget {
+    pub(super) const fn new(max_depth: usize, max_entries: usize) -> Self {
+        Self {
+            max_depth,
+            max_entries,
+            searched: 0,
+        }
+    }
+}
+
 pub(super) fn validate_subgraph_path(
     schemas: &BTreeMap<crate::SubgraphId, crate::SubgraphSchema>,
     root: crate::SubgraphId,
-    max_depth: usize,
-    max_entries: usize,
+    budget: &mut SubgraphBudget,
 ) -> Result<(), CompileError> {
     let mut pending = alloc::vec![(root, 1usize, BTreeSet::new())];
-    let mut searched = 0usize;
     while let Some((id, depth, mut ancestors)) = pending.pop() {
         let schema = schemas.get(&id).ok_or(CompileError::UnknownSubgraph(id))?;
-        searched = searched
+        budget.searched = budget
+            .searched
             .checked_add(schema.nodes.len())
             .and_then(|count| count.checked_add(schema.edges.len()))
             .and_then(|count| count.checked_add(schema.inputs.len()))
             .and_then(|count| count.checked_add(schema.outputs.len()))
             .ok_or(CompileError::SubgraphEntryLimitExceeded)?;
-        if searched > max_entries {
+        if budget.searched > budget.max_entries {
             return Err(CompileError::SubgraphEntryLimitExceeded);
         }
-        if depth > max_depth {
+        if depth > budget.max_depth {
             return Err(CompileError::SubgraphDepthExceeded);
         }
         if !ancestors.insert(id) {
@@ -308,9 +328,61 @@ mod tests {
     use alloc::collections::BTreeMap;
     use alloc::vec;
 
-    use crate::compile::test_support::fixture;
+    use crate::compile::test_support::{fixture, lower_onto_leaf};
     use crate::compile::{CompileError, CompileLimits, Compiler, subgraph_identity};
-    use crate::model::{ExecutionRealm, NodeId, NodeTypeRef, PortRef};
+    use crate::model::{Edge, ExecutionRealm, NodeId, NodeInstance, NodeTypeRef, PortRef};
+
+    #[test]
+    fn subgraph_entry_limit_bounds_the_whole_compile() {
+        let (mut registry, mut graph) = fixture(false);
+        lower_onto_leaf(&mut registry, "process");
+        let compile = |registry: &crate::compile::KernelRegistry,
+                       graph: &crate::Graph,
+                       max_subgraph_entries| {
+            Compiler::new(registry, ExecutionRealm::HostStream)
+                .with_limits(CompileLimits {
+                    max_subgraph_entries,
+                    ..CompileLimits::default()
+                })
+                .compile(graph)
+        };
+        // The leaf costs three entries.
+        assert_eq!(
+            compile(&registry, &graph, 2),
+            Err(CompileError::SubgraphEntryLimitExceeded)
+        );
+        compile(&registry, &graph, 3).unwrap();
+
+        // Fifty more instances of the lowered node: the lowering is validated
+        // once, so they cost nothing more.
+        for id in 3..53 {
+            graph.nodes.push(NodeInstance {
+                id: NodeId(id),
+                descriptor: "process".into(),
+                descriptor_version: 1,
+                config: BTreeMap::new(),
+            });
+            graph.edges.push(Edge {
+                from: PortRef {
+                    node: NodeId(0),
+                    port: "out".into(),
+                },
+                to: PortRef {
+                    node: NodeId(id),
+                    port: "in".into(),
+                },
+            });
+        }
+        assert_eq!(compile(&registry, &graph, 3).unwrap().nodes.len(), 53);
+
+        // A second lowering spends from the same budget.
+        lower_onto_leaf(&mut registry, "sink");
+        assert_eq!(
+            compile(&registry, &graph, 5),
+            Err(CompileError::SubgraphEntryLimitExceeded)
+        );
+        compile(&registry, &graph, 6).unwrap();
+    }
 
     #[test]
     fn hierarchical_lowering_identity_and_depth_are_bounded() {

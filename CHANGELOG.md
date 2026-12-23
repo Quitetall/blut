@@ -861,6 +861,53 @@ release has had.
   deleting from the queue are not read at all. The same answers now hold
   5.1 to 5.4 MB (`tests/gui_comfy_memory.rs`, debug build, counting
   allocations).
+- **`blut-graph-core` 0.4.0 no longer lowers a candidate in quadratic time,
+  and a subgraph's reference graph no longer assumes the outer node's own
+  policy requirement.** The semantic pass meets a node's policy requirement
+  when any one input carries the label, so `materialize_subgraph` no longer
+  puts that requirement into the contract of a node with inputs; an interface
+  port that requires the label of another input is now refused
+  (`InvocationContractMismatch`). Lowering a candidate was quadratic in the
+  graph (conversion steps were placed once per region per route, buffers
+  aliased by scanning every slot, fusion windows and feedback ports found by
+  scanning every edge or step), so `max_region_states` did not bound the work
+  it charged for; each is now linear up to a logarithmic factor.
+  `max_subgraph_entries` was reset for every node instance, and
+  `decode_authorized_plan`'s `max_contract_entries` for every plan step: both
+  are now spent across the whole compile or decode, and a lowering used by
+  many instances is validated once. `max_feedback_edges` was checked only
+  after the assignment search had aligned every feedback edge for every
+  assignment; it is now checked first. Wire and `PlanId`s are unchanged.
+- **`blut-graph-core` 0.4.0 bounds the graph's contract.** The semantic pass
+  copied the graph's required proofs and policy labels into the state at
+  every node's input and output, and nothing bounded their number or length,
+  so a graph of a few megabytes with one long label could make a compile
+  hold gigabytes (twice the node count times the label's bytes, measured),
+  and a feedback cycle with many proofs was solved over every label held as
+  a string at every member. Labels are now held once and a node's state is
+  one bit per label, and the new `CompileLimits::max_contract_labels` (1,024)
+  and `max_contract_bytes` (64 KiB) refuse a larger contract with
+  `CompileLimitExceeded` before any other pass.
+- **`blut-graph-core` 0.4.0 no longer copies node configuration into every
+  candidate.** `max_region_states` charges one per semantic region the search
+  builds, but each region copied its nodes' configurations twice, and a
+  configuration may be as large as its schema allows (a `Bytes` or `Text`
+  field up to 4 GiB), so the budget bounded regions, not the bytes copied: 8
+  fusible pairs with 4 KiB configurations made a compile allocate 39 MB more
+  than with none (`tests/compile_bounds.rs` against the old code).
+  Candidates now carry no configuration, regions are moved into the plan
+  rather than cloned, and the selected plan's steps receive their nodes'
+  configurations once. Plans and `PlanId`s are unchanged.
+- **`blut-graph-core`'s plan decoder no longer takes time quadratic in a
+  step's fan-in or fan-out.** `CompiledPlan::from_aot_bytes`, which
+  `from_authorized_aot_bytes` and `decode_authorized_plan` run on untrusted
+  bytes before they compare the `PlanId`, checked each buffer by scanning its
+  producer's output bindings and each consumer's input bindings, and each
+  input binding by scanning its buffer's consumers, so a forged plan in which
+  one step binds, or one buffer feeds, tens of thousands of others cost the
+  square of that count per decode attempt. Bindings are now indexed once per
+  decode, and a buffer's consumers, already checked sorted, are searched by
+  bisection.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 
