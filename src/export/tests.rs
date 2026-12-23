@@ -128,6 +128,51 @@ impl World {
         record
     }
 
+    /// A registry record `name` of the bytes `sha` at `path` (which need
+    /// not exist) with `metadata`.
+    fn record_at(
+        &self,
+        name: &str,
+        sha: &str,
+        path: &std::path::Path,
+        metadata: Option<&str>,
+    ) -> crate::datasets_db::DatasetRecord {
+        let record = crate::datasets_db::DatasetRecord {
+            id: format!("id-{name}"),
+            name: name.into(),
+            kind: "jsonl".into(),
+            source_path: path.to_path_buf(),
+            sha256: sha.into(),
+            n_examples: 1,
+            n_tokens: None,
+            created_at: 1,
+            metadata: metadata.map(str::to_string),
+        };
+        crate::datasets_db::add(&self.registry(), &record).unwrap();
+        record
+    }
+
+    /// The `dataset://<name>@<version>` binding of `record` in `tenant`.
+    fn bind(
+        &self,
+        tenant: &str,
+        name: &str,
+        version: &str,
+        record: &crate::datasets_db::DatasetRecord,
+    ) {
+        self.registry()
+            .execute(
+                "INSERT INTO dataset_refs VALUES (?1, ?2, ?3, ?4, ?5, 0, 1)",
+                rusqlite::params![tenant, name, version, record.id, record.sha256],
+            )
+            .unwrap();
+    }
+
+    /// The data directory's root.
+    fn root(&self) -> &std::path::Path {
+        self._dir.path()
+    }
+
     /// A binding of the bytes `sha` into `tenant`.
     fn pin(&self, tenant: &str, sha: &str, clinical: bool) {
         self.registry()
@@ -902,7 +947,10 @@ fn a_legacy_run_without_a_directory_is_judged_by_its_recorded_arguments() {
     };
     let plain = "20260519-091316-528412513";
     legacy(plain, None);
-    assert!(w.clean(plain), "no arguments recorded, no directory: clean");
+    assert!(
+        !w.clean(plain),
+        "J4: no arguments recorded and no directory, so its reads are unknown"
+    );
     let args = "20260519-091316-528412514";
     legacy(args, Some(serde_json::json!({ "lr": 1, "out": "/tmp/x" })));
     assert!(w.clean(args));
@@ -915,6 +963,20 @@ fn a_legacy_run_without_a_directory_is_judged_by_its_recorded_arguments() {
         !w.clean(reads_ward),
         "its recorded arguments read a clinical record"
     );
+    // The folder it was launched from is gone with its directory: a relative
+    // path of two or more components is judged by the records it ends.
+    let relative = "20260519-091316-528412518";
+    let tail = ward
+        .source_path
+        .strip_prefix(ward.source_path.parent().unwrap().parent().unwrap())
+        .unwrap()
+        .display()
+        .to_string();
+    legacy(
+        relative,
+        Some(serde_json::json!({ "data": format!("./{tail}") })),
+    );
+    assert!(!w.clean(relative), "{tail}");
     let handle = "20260519-091316-528412516";
     legacy(
         handle,
@@ -965,11 +1027,11 @@ fn a_path_inside_an_argument_or_a_key_is_a_read() {
     ] {
         assert!(!w.boundary().launch_restricted(&open).unwrap(), "{open}");
     }
-    let mut reads = Vec::new();
-    crate::lineage_db::bridge::reads_in_args(
+    let reads = crate::lineage_db::bridge::reads_in_args(
         &serde_json::json!({ "resume": "run://20260101-000000-000000001", "x": "a=/srv/d.edf." }),
-        &mut reads,
-    );
+        &crate::lineage_db::bridge::PathBase::default(),
+    )
+    .unwrap();
     assert!(reads.contains(&RunRead::new(ReadKind::Run, "20260101-000000-000000001")));
     assert!(reads.contains(&RunRead::new(ReadKind::Path, "/srv/d.edf")));
 }
@@ -1123,5 +1185,324 @@ fn launch_class_follows_tenant_markers_and_reads() {
     assert_eq!(
         b.launch_class(&open, &args, Some(&reads)).unwrap(),
         DataClass::Restricted
+    );
+}
+
+// ── argument scanning (E2, E5, E9) ────────────────────────────────────
+
+/// A path may hold a space or a delimiter, and arguments write paths in
+/// many ways: each names the clinical record as a read, in a scanned run
+/// and in a launch. A path beside it in the same folder stays open.
+#[test]
+fn a_path_with_spaces_or_delimiters_is_a_read_however_it_is_written() {
+    let w = World::new();
+    let ward_dir = w.root().join("EEG Exports").join("Patient (001)=a:b");
+    let ward = w.record_at(
+        "ward",
+        &h('5'),
+        &ward_dir.join("rec 1.edf"),
+        Some(r#"{"clinical":true}"#),
+    );
+    w.record_at("open", &h('6'), &ward_dir.join("open.edf"), None);
+    let path = ward.source_path.display().to_string();
+    let url = format!("file://{}", path.replace(' ', "%20"));
+    let shapes = [
+        serde_json::json!({ "data": path }),
+        serde_json::json!({ "extra": format!("--data={path}") }),
+        serde_json::json!({ "extra": format!("--data={path} --epochs 3") }),
+        serde_json::json!({ "cmd": format!("train in:{path}") }),
+        serde_json::json!({ "cmd": format!("load({path})") }),
+        serde_json::json!({ "data": format!("/{path}") }),
+        serde_json::json!({ "data": format!("file://{path}") }),
+        serde_json::json!({ "data": url }),
+        serde_json::json!({ "data": format!("file://localhost{path}") }),
+        serde_json::json!(["train", format!("-i{path}")]),
+        serde_json::json!({ "argv": format!("@{path}") }),
+        serde_json::json!({ "dir": ward_dir.display().to_string() }),
+        serde_json::json!({ "dir": format!("{} --x", ward_dir.display()) }),
+    ];
+    for (k, args) in shapes.into_iter().enumerate() {
+        let job = format!("20270101-000000-0000002{k:02}");
+        w.job_dir(&job, Some("research/dev"), Some(args.clone()));
+        assert!(!w.clean(&job), "{args}");
+        assert!(w.boundary().launch_restricted(&args).unwrap(), "{args}");
+    }
+    let open = ward_dir.join("open.edf").display().to_string();
+    for (k, args) in [
+        serde_json::json!({ "data": open }),
+        serde_json::json!({ "extra": format!("--data={open} --epochs 3") }),
+        serde_json::json!({ "data": format!("file://{open}") }),
+        serde_json::json!({ "url": "https://host/EEG Exports/a" }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!w.boundary().launch_restricted(&args).unwrap(), "{args}");
+        let job = format!("20270101-000000-0000003{k:02}");
+        w.job_dir(&job, Some("research/dev"), Some(args.clone()));
+        assert!(w.clean(&job), "{args}");
+    }
+}
+
+/// A relative path names a file in the folder the run was launched from
+/// (recorded in its provenance), `~/` one in its home; with neither known,
+/// a relative path of two or more components is judged by the records it
+/// ends. A bare file name of an unknown folder is not judged.
+#[test]
+fn a_relative_or_home_path_is_a_read() {
+    let w = World::new();
+    let site = w.root().join("site");
+    let ward_dir = site.join("ward");
+    w.record_at(
+        "ward",
+        &h('5'),
+        &ward_dir.join("rec2.edf"),
+        Some(r#"{"clinical":true}"#),
+    );
+    let launched = |job: &str, args: serde_json::Value, cwd: Option<&std::path::Path>| {
+        w.job_dir(job, Some("research/dev"), Some(args));
+        if let Some(cwd) = cwd {
+            std::fs::write(
+                w.stores.jobs.join(job).join("provenance.json"),
+                serde_json::json!({
+                    "blut_build": "t",
+                    "started_unix": 1,
+                    "cwd": cwd,
+                    "home": cwd,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+    };
+    let (site, ward_dir) = (site.as_path(), ward_dir.as_path());
+    let cases: [(serde_json::Value, Option<&std::path::Path>, bool); 9] = [
+        (
+            serde_json::json!({ "data": "ward/rec2.edf" }),
+            Some(site),
+            false,
+        ),
+        (
+            serde_json::json!({ "data": "./ward/rec2.edf" }),
+            Some(site),
+            false,
+        ),
+        (
+            serde_json::json!({ "x": "--data=../ward/rec2.edf" }),
+            Some(ward_dir),
+            false,
+        ),
+        (
+            serde_json::json!({ "data": "rec2.edf" }),
+            Some(ward_dir),
+            false,
+        ),
+        (
+            serde_json::json!({ "data": "~/ward/rec2.edf" }),
+            Some(site),
+            false,
+        ),
+        (serde_json::json!({ "data": "ward/rec2.edf" }), None, false),
+        (
+            serde_json::json!({ "data": "./site/ward/rec2.edf" }),
+            None,
+            false,
+        ),
+        // Open: another file, and a bare name with no folder to resolve it.
+        (
+            serde_json::json!({ "data": "ward/rec3.edf" }),
+            Some(site),
+            true,
+        ),
+        (serde_json::json!({ "data": "rec2.edf" }), None, true),
+    ];
+    for (k, (args, cwd, clean)) in cases.into_iter().enumerate() {
+        let job = format!("20270101-000000-0000004{k:02}");
+        launched(&job, args.clone(), cwd);
+        assert_eq!(w.clean(&job), clean, "{args} from {cwd:?}");
+    }
+    // A launch resolves against this process's folder.
+    let here = std::env::current_dir().unwrap();
+    let probe = here.join("eb2-relative-probe").join("ward");
+    w.record_at(
+        "probe",
+        &h('7'),
+        &probe.join("rec.edf"),
+        Some(r#"{"clinical":true}"#),
+    );
+    let b = w.boundary();
+    for args in [
+        serde_json::json!({ "data": "eb2-relative-probe/ward/rec.edf" }),
+        serde_json::json!({ "data": "./eb2-relative-probe/ward/rec.edf" }),
+        serde_json::json!({ "x": "--data=eb2-relative-probe/ward/rec.edf" }),
+    ] {
+        assert!(b.launch_restricted(&args).unwrap(), "{args}");
+    }
+    assert!(
+        !b.launch_restricted(&serde_json::json!({ "data": "eb2-relative-probe/ward/x.edf" }))
+            .unwrap()
+    );
+}
+
+/// A launch's registry handles are judged by what they resolve to in its
+/// tenant; one that names nothing is unknown, so restricted.
+#[test]
+fn a_launch_judges_what_its_registry_handles_resolve_to() {
+    let w = open_world();
+    let ward = w.record("ward", &h('5'), Some(r#"{"clinical":true}"#));
+    let open = w.record("open", &h('6'), None);
+    w.bind("default", "ward", "v1", &ward);
+    w.bind("default", "open", "v1", &open);
+    w.bind("research/dev", "open", "v2", &open);
+    // A model pointer to bytes a clinical run produced, and one to open bytes.
+    w.run("job-clin", "clinical/prod");
+    w.art("job-clin", 0, &h('c'));
+    let models = crate::model_registry::open_at(&w.stores.models).unwrap();
+    for (alias, hash) in [("champion", h('c')), ("open", h('b'))] {
+        models
+            .execute(
+                "INSERT INTO model_pointers (tenant, name, alias, model_hash, updated_at)
+                 VALUES ('default', 'm', ?1, ?2, 1)",
+                rusqlite::params![alias, hash],
+            )
+            .unwrap();
+    }
+    let b = w.boundary();
+    let restricted = |handle: &str| {
+        b.launch_restricted(&serde_json::json!({ "data": handle }))
+            .unwrap()
+    };
+    assert!(restricted("dataset://ward@v1"));
+    assert!(!restricted("dataset://open@v1"));
+    assert!(restricted("dataset://open@v2"), "bound in another tenant");
+    assert!(restricted("dataset://nope@v1"), "names nothing");
+    assert!(restricted("model://m@champion"));
+    assert!(restricted("model-path://m@champion"));
+    assert!(!restricted("model://m@open"));
+    assert!(restricted("model://m@gone"));
+    let dev = crate::tenant::Tenant::parse("research/dev").unwrap();
+    assert!(
+        !b.launch_restricted_in(&dev, &serde_json::json!({ "d": "dataset://open@v2" }))
+            .unwrap()
+    );
+}
+
+/// The argument marker rule is the registry's metadata rule (E5): one
+/// classifier, failing closed, at any depth.
+#[test]
+fn the_argument_marker_rule_is_the_registrys() {
+    for (args, marked) in [
+        (serde_json::json!({ "clinical": true }), true),
+        (serde_json::json!({ "x": { "Clinical": "yes" } }), true),
+        (serde_json::json!({ "restricted": 1 }), true),
+        (serde_json::json!({ "tenant": "clinical/ward" }), true),
+        (serde_json::json!({ "tenant": "a/b/c" }), true),
+        (serde_json::json!({ "tenant": 7 }), true),
+        (
+            serde_json::json!({ "data_class": ["internal", "clinical"] }),
+            true,
+        ),
+        (
+            serde_json::json!({ "access_class": { "level": "phi" } }),
+            true,
+        ),
+        (serde_json::json!({ "classification": " PHI " }), true),
+        (serde_json::json!({ "security_class": 3 }), true),
+        (
+            serde_json::json!({ "restricted": false, "clinical": null }),
+            false,
+        ),
+        (serde_json::json!({ "tenant": "research/dev" }), false),
+        (
+            serde_json::json!({ "tenant": null, "data_class": null }),
+            false,
+        ),
+        (serde_json::json!({ "classification": "internal" }), false),
+        (
+            serde_json::json!({ "task": "classification", "lr": 1 }),
+            false,
+        ),
+    ] {
+        assert_eq!(args_marked(&args), marked, "{args}");
+        let metadata = args.to_string();
+        assert_eq!(
+            crate::dataset_registry::metadata_restricted(Some(&metadata)),
+            marked,
+            "registry metadata {metadata}"
+        );
+    }
+    let w = World::new();
+    let job = "20270101-000000-000000501";
+    w.job_dir(
+        job,
+        Some("research/dev"),
+        Some(serde_json::json!({ "src": { "clinical": "yes" } })),
+    );
+    assert!(!w.clean(job), "J2");
+}
+
+/// Arguments with more reads than a scan records are unknown: restricted
+/// at launch, never clean in a run.
+#[test]
+fn arguments_past_the_scan_bound_are_unknown() {
+    let w = World::new();
+    let many: Vec<String> = (0..70_000).map(|i| format!("/srv/f{i}.edf")).collect();
+    let args = serde_json::json!({ "files": many });
+    assert!(
+        crate::lineage_db::bridge::reads_in_args(
+            &args,
+            &crate::lineage_db::bridge::PathBase::default()
+        )
+        .is_none()
+    );
+    assert!(w.boundary().launch_restricted(&args).unwrap());
+    let job = "20270101-000000-000000601";
+    w.job_dir(job, Some("research/dev"), Some(args));
+    assert!(!w.clean(job));
+}
+
+/// The launch custody of a plan judges every argument its stages are given
+/// and its marker records (E10): a restricted read only in a node, only in
+/// a map template, only in the marker's resolved handles, is Restricted.
+#[test]
+fn launch_class_judges_node_template_and_handle_args() {
+    use blut_types::trust::DataClass;
+    let w = World::new();
+    let ward = w.record("ward", &h('5'), Some(r#"{"clinical":true}"#));
+    let b = w.boundary();
+    let open = crate::tenant::Tenant::parse("research/dev").unwrap();
+    let read = serde_json::json!({ "data": ward.source_path });
+    for (args, source) in [
+        (
+            serde_json::json!([{ "lr": 1 }, read.clone()]),
+            serde_json::json!({}),
+        ),
+        (
+            serde_json::json!([{ "lr": 1 }, { "nested": [read.clone()] }]),
+            serde_json::json!({}),
+        ),
+        (
+            serde_json::json!([{ "lr": 1 }]),
+            serde_json::json!({ "resolved_handles": { "datasets": [{
+                "tenant": "research/dev", "name": "ward", "version": "v1",
+                "manifest_sha256": h('5'), "source_path": "/elsewhere/x.jsonl",
+                "clinical": false,
+            }]}}),
+        ),
+    ] {
+        assert_eq!(
+            b.launch_class(&open, &args, Some(&source)).unwrap(),
+            DataClass::Restricted,
+            "{args} {source}"
+        );
+    }
+    assert_eq!(
+        b.launch_class(
+            &open,
+            &serde_json::json!([{ "lr": 1 }]),
+            Some(&serde_json::json!({}))
+        )
+        .unwrap(),
+        DataClass::Internal
     );
 }

@@ -912,3 +912,100 @@ mod trial_launch_tests {
         assert_eq!(class(asked), Some(QueueClass::Ci));
     }
 }
+
+#[cfg(test)]
+mod launch_custody_input_tests {
+    use super::*;
+
+    /// E10: the launch custody is put every argument a stage is given (the
+    /// recipe args, each compiled node's, each map template's) and what the
+    /// marker records (resolved and source args, resolved handles). A read
+    /// of a clinical record that only a node, only a map template or only a
+    /// resolved handle names makes the launch Restricted.
+    #[test]
+    fn the_custody_judges_every_node_template_and_marker_argument() {
+        use blut_types::trust::DataClass;
+        let td = tempfile::tempdir().unwrap();
+        let stores = crate::export::Stores::under(td.path());
+        let ward = td.path().join("ward.jsonl");
+        let record = crate::datasets_db::DatasetRecord {
+            id: "id-ward".into(),
+            name: "ward".into(),
+            kind: "jsonl".into(),
+            source_path: ward.clone(),
+            sha256: "5".repeat(64),
+            n_examples: 1,
+            n_tokens: None,
+            created_at: 1,
+            metadata: Some(r#"{"clinical":true}"#.into()),
+        };
+        let registry = crate::datasets_db::open_at(&stores.datasets).unwrap();
+        crate::datasets_db::add(&registry, &record).unwrap();
+        let db = crate::lineage_db::LineageDb::open_at(&stores.lineage).unwrap();
+        let boundary = crate::export::ExportBoundary::open(&db, &stores).unwrap();
+        let tenant = crate::tenant::Tenant::parse("research/dev").unwrap();
+        let open = || serde_json::json!({ "lr": 1 });
+        let read = serde_json::json!({ "data": ward });
+        let class = |plan: &crate::framework::plan::CompiledPlan, marker: Option<&RecipeMarker>| {
+            let (args, source) = plan_launch_inputs(plan, marker, None).unwrap();
+            boundary
+                .launch_class(&tenant, &args, Some(&source))
+                .unwrap()
+        };
+        let plan = |nodes: Vec<serde_json::Value>, template: Vec<serde_json::Value>| {
+            crate::framework::plan::CompiledPlan::args_only_for_test(open(), nodes, template)
+        };
+        assert_eq!(
+            class(&plan(vec![open()], vec![open()]), None),
+            DataClass::Internal
+        );
+        assert_eq!(
+            class(&plan(vec![open(), read.clone()], vec![open()]), None),
+            DataClass::Restricted,
+            "only a compiled node reads it"
+        );
+        assert_eq!(
+            class(&plan(vec![open()], vec![read.clone()]), None),
+            DataClass::Restricted,
+            "only a map template reads it"
+        );
+        let mut handles = crate::registry_args::ResolvedHandles::default();
+        let resolved: crate::dataset_registry::DatasetResolution =
+            serde_json::from_value(serde_json::json!({
+                "tenant": "research/dev",
+                "name": "ward",
+                "version": "v1",
+                "dataset_id": "id-ward",
+                "source_name": "ward",
+                "manifest_sha256": "5".repeat(64),
+                "source_path": "/elsewhere/copy.jsonl",
+                "kind": "jsonl",
+                "clinical": false,
+                "pinned_at": 1,
+            }))
+            .unwrap();
+        handles.datasets.push(resolved);
+        let marker = RecipeMarker {
+            name: "r".into(),
+            args: open(),
+            source_args: Some(open()),
+            resolved_handles: handles,
+            launcher: None,
+        };
+        assert_eq!(
+            class(&plan(vec![open()], vec![]), Some(&marker)),
+            DataClass::Restricted,
+            "only a resolved handle names its bytes"
+        );
+        let marker = RecipeMarker {
+            args: read,
+            resolved_handles: Default::default(),
+            ..marker
+        };
+        assert_eq!(
+            class(&plan(vec![open()], vec![]), Some(&marker)),
+            DataClass::Restricted,
+            "only the marker's resolved args read it"
+        );
+    }
+}

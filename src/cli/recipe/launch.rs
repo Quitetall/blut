@@ -411,6 +411,51 @@ pub(super) fn check_preset_job_id(job_id: &str) -> Result<()> {
     }
 }
 
+/// The launch custody of `plan` in `tenant` (docs/EXPORT_BOUNDARY.md):
+/// [`crate::export::launch_custody`] over every argument the launch gives a
+/// stage ([`CompiledPlan::launch_args`](crate::framework::plan::CompiledPlan):
+/// the recipe args, each compiled node's and each map template's), what its
+/// marker records (the resolved and the source args, and what each registry
+/// handle resolved to) and `extra` (an HPO search space). Restricted when one
+/// of them cannot be put to the boundary.
+pub(in crate::cli) fn plan_launch_custody(
+    tenant: &crate::tenant::Tenant,
+    plan: &crate::framework::plan::CompiledPlan,
+    marker: Option<&RecipeMarker>,
+    extra: Option<serde_json::Value>,
+) -> blut_types::trust::DataClass {
+    match plan_launch_inputs(plan, marker, extra) {
+        Some((args, source)) => crate::export::launch_custody(tenant, &args, Some(&source)),
+        None => blut_types::trust::DataClass::Restricted,
+    }
+}
+
+/// What [`plan_launch_custody`] puts to the boundary: the args a stage is
+/// given (with the marker's resolved args and `extra`), and what the launch
+/// was given (the marker's source args and resolved handles). `None` when
+/// the resolved handles cannot be written as JSON.
+pub(in crate::cli) fn plan_launch_inputs(
+    plan: &crate::framework::plan::CompiledPlan,
+    marker: Option<&RecipeMarker>,
+    extra: Option<serde_json::Value>,
+) -> Option<(serde_json::Value, serde_json::Value)> {
+    let mut args = vec![plan.launch_args()];
+    args.extend(extra);
+    let mut source = serde_json::Map::new();
+    if let Some(marker) = marker {
+        args.push(marker.args.clone());
+        if let Some(given) = &marker.source_args {
+            source.insert("source_args".into(), given.clone());
+        }
+        let handles = serde_json::to_value(&marker.resolved_handles).ok()?;
+        source.insert("resolved_handles".into(), handles);
+    }
+    Some((
+        serde_json::Value::Array(args),
+        serde_json::Value::Object(source),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::cli) fn prepare_compiled_plan_launch(
     reg: &crate::framework::Catalog,
@@ -543,13 +588,10 @@ pub(in crate::cli) fn prepare_compiled_plan_launch(
         ctx.cache = std::sync::Arc::new(cache_handle);
     }
     // The launch custody: what the export boundary judges the launch to
-    // read. A Restricted launch keeps its stage outputs on this host: no
-    // remote stage-cache tier, which would write them through off the box.
-    let custody = crate::export::launch_custody(
-        &tenant,
-        &plan_args,
-        marker.as_ref().and_then(|m| m.source_args.as_ref()),
-    );
+    // read, over every argument it gives a stage. A Restricted launch keeps
+    // its stage outputs on this host: no remote stage-cache tier, which would
+    // write them through off the box.
+    let custody = plan_launch_custody(&tenant, &plan, marker.as_ref(), None);
     if let Some(remote) =
         remote_cache_for_launch(reg, &tenant, custody, std::env::var_os(REMOTE_CACHE_ENV))?
     {

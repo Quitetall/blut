@@ -110,6 +110,63 @@ impl CompiledTemplate {
     }
 }
 
+#[cfg(test)]
+impl CompiledPlan {
+    /// A plan that is never run, for the tests of what a launch judges: one
+    /// stand-in node per entry of `node_args`, carrying it, and one map
+    /// template under node 0 whose nodes carry `template_args`.
+    pub(crate) fn args_only_for_test(
+        recipe_args: serde_json::Value,
+        node_args: Vec<serde_json::Value>,
+        template_args: Vec<serde_json::Value>,
+    ) -> Self {
+        let node = |id: NodeId, args: serde_json::Value| PlanNode {
+            id,
+            stage: Arc::new(crate::checks::Assert),
+            args,
+            canon_args: Vec::new(),
+            admission_recipe_args: None,
+            admission_scope_args: None,
+            retry: None,
+            timeout: None,
+            priority: None,
+            pure: false,
+            partition: None,
+            seed: None,
+            control: Default::default(),
+        };
+        let nodes = |all: Vec<serde_json::Value>| -> Vec<PlanNode> {
+            all.into_iter()
+                .enumerate()
+                .map(|(i, args)| node(i as NodeId, args))
+                .collect()
+        };
+        let template = CompiledTemplate {
+            root: 0,
+            nodes: nodes(template_args),
+            edges: Vec::new(),
+            elem_kind: "test.element".into(),
+        };
+        Self {
+            name: "args_only".into(),
+            nodes: nodes(node_args),
+            edges: Vec::new(),
+            initial: HashMap::new(),
+            recipe_args,
+            expansions: vec![MapExpansion {
+                parent: 0,
+                template: Arc::new(template),
+                label: None,
+                pipeline: false,
+            }],
+            fused_subchains: Vec::new(),
+            speculation_candidates: Vec::new(),
+            condition_gates: Vec::new(),
+            seed: None,
+        }
+    }
+}
+
 impl CompiledPlan {
     pub fn name(&self) -> &str {
         &self.name
@@ -122,6 +179,26 @@ impl CompiledPlan {
     }
     pub fn recipe_args(&self) -> &serde_json::Value {
         &self.recipe_args
+    }
+
+    /// Every argument a launch of this plan gives its stages, as one JSON
+    /// array: the recipe args, each node's args and the trial args it was
+    /// merged from (HPO), and each node of every map template, which runs
+    /// only when its parent's list arrives. What the launch custody judges
+    /// (docs/EXPORT_BOUNDARY.md).
+    pub(crate) fn launch_args(&self) -> serde_json::Value {
+        let mut all = vec![self.recipe_args.clone()];
+        let templates = self.expansions.iter().flat_map(|x| x.template.nodes.iter());
+        for node in self.nodes.iter().chain(templates) {
+            all.push(node.args.clone());
+            for merged in [&node.admission_recipe_args, &node.admission_scope_args]
+                .into_iter()
+                .flatten()
+            {
+                all.push((**merged).clone());
+            }
+        }
+        serde_json::Value::Array(all)
     }
 
     /// Maximal semantic-node subchains selected by the flag-gated ADR 0102

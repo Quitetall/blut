@@ -71,8 +71,12 @@ pub fn ingest_job(job_id: &str, recipe: &str, outcome: &str) -> Result<()> {
         // The hash bridge: each file of the artifact by its plain SHA-256,
         // the domain the dataset registry keys records by. A sidecar written
         // before sidecars recorded them is bridged from the files still in
-        // its stage directory; a cache hit's artifact is in the cache, and
-        // the job that produced it records them.
+        // its stage directory. A cache hit's artifact is in the cache (the
+        // job that produced it records them), and a sidecar written since
+        // with no files is of an output that was not persisted: its stage
+        // directory is not the artifact, so its files stay unknown.
+        let derivable =
+            !reused.contains(&stage_idx) && crate::export::minted_before_cutover(job_id);
         let files = match &rec.meta.files {
             Some(files) => Some(
                 files
@@ -80,10 +84,11 @@ pub fn ingest_job(job_id: &str, recipe: &str, outcome: &str) -> Result<()> {
                     .map(|f| super::FileDigestRow::new(f.rel.clone(), f.sha256.clone()))
                     .collect(),
             ),
-            None => rec
+            None if derivable => rec
                 .sidecar_path
                 .parent()
                 .and_then(super::bridge::hash_stage_files),
+            None => None,
         };
         if let Some(files) = files {
             db.record_artifact_digests(&content_id.to_hex(), &files)?;

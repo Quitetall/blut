@@ -653,23 +653,33 @@ pub(super) async fn run_hpo(
     // to enter the same reservation/lock/execution path as a prepared recipe.
     let materialized_job_dir = crate::paths::job_dir(&job_id)?;
     debug_assert_eq!(materialized_job_dir, job_dir);
-    crate::jobs::write_tenant(&job_id, &tenant)
-        .with_context(|| format!("persist tenant for {job_id}"))?;
+    let marker = RecipeMarker {
+        name: name.to_string(),
+        args: base_args.clone(),
+        source_args: Some(source_args),
+        resolved_handles,
+        launcher: Some(launch_target.as_str().to_string()),
+    };
+    // The launch custody, judged as a recipe launch's is, over every trial's
+    // args and the search space a trial the policy adds later is drawn from.
+    let custody = match serde_json::to_value(&sp) {
+        Ok(space) => super::recipe::plan_launch_custody(&tenant, &plan, Some(&marker), Some(space)),
+        Err(_) => blut_types::trust::DataClass::Restricted,
+    };
+    crate::jobs::write_launch_markers(&job_id, &tenant, custody)
+        .with_context(|| format!("persist tenant and custody for {job_id}"))?;
     crate::jobs::write_experiment(&job_id, experiment.as_deref().unwrap_or(&name))
         .with_context(|| format!("persist experiment for {job_id}"))?;
+    // What a relative path in the args names (the launch folder): the
+    // export boundary resolves them against it.
+    crate::jobs::write_provenance(&job_id, crate::lineage_db::git_head_sha())
+        .with_context(|| format!("persist provenance for {job_id}"))?;
     hpo_manifest
         .write_to(&job_dir)
         .with_context(|| format!("write hpo manifest for {job_id}"))?;
 
     // A block, so nothing here is held across the awaits below.
     {
-        let marker = RecipeMarker {
-            name: name.to_string(),
-            args: base_args.clone(),
-            source_args: Some(source_args),
-            resolved_handles,
-            launcher: Some(launch_target.as_str().to_string()),
-        };
         marker.write_to(&job_dir)?;
         crate::jobs::write_state(&job_id, JobState::Running)
             .with_context(|| format!("write Running state for {job_id}"))?;

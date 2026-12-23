@@ -580,6 +580,62 @@ fn ingest_records_launch_provenance_not_the_indexing_process() {
     assert!(old.ended_unix.is_some());
 }
 
+/// E3: ingest bridges a sidecar without files from its stage directory only
+/// when that directory is the artifact: a stage the job produced, in a job
+/// minted before sidecars recorded files. A cache hit's directory, and a
+/// later job's output that recorded no files (it was not persisted), leave
+/// the files unknown, never a list of whatever else is in the directory.
+#[test]
+fn ingest_bridges_files_only_from_a_stage_directory_that_is_the_artifact() {
+    use crate::framework::artifact::{ArtifactContentId, ArtifactMetadata, ContentHash};
+    let _g = crate::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _dirs = IsolatedDirs::new();
+    let stage = |job: &str, dir: &str, seed: &[u8]| -> String {
+        let id = ArtifactContentId::from_digest(ContentHash::of_bytes(seed));
+        let at = crate::paths::job_dir(job).unwrap().join("stages").join(dir);
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("log.txt"), seed).unwrap();
+        ArtifactMetadata::new("ckpt", 1, id)
+            .write_to(&at.join("output.metadata.json"))
+            .unwrap();
+        id.to_hex()
+    };
+    let legacy = "20261023-010203-000000021";
+    let produced = stage(legacy, "0-make", b"made");
+    let hit = stage(legacy, "1-hit", b"hit");
+    std::fs::write(
+        crate::paths::job_dir(legacy).unwrap().join("status.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "kind": "stage_skipped", "node_idx": 1, "stage_name": "hit",
+                "invocation_key": "ab".repeat(32),
+            })
+        ),
+    )
+    .unwrap();
+    let late = "20270101-000000-000000022";
+    let unpersisted = stage(late, "0-make", b"late");
+    for job in [legacy, late] {
+        crate::jobs::write_state(job, crate::jobs::JobState::Done).unwrap();
+        ingest_job(job, "r", "done").unwrap();
+    }
+    let db = LineageDb::open().unwrap();
+    assert_eq!(
+        db.file_digests(&produced).unwrap().map(|f| f.len()),
+        Some(1),
+        "a produced stage of a legacy job is bridged from its directory"
+    );
+    assert_eq!(db.file_digests(&hit).unwrap(), None, "a cache hit");
+    assert_eq!(
+        db.file_digests(&unpersisted).unwrap(),
+        None,
+        "an output that recorded no files"
+    );
+}
+
 /// `lineage freshness` and partition staleness compared the HEAD of the
 /// launch directory with the HEAD of the current one, and reported STALE
 /// ("a re-run re-executes") for a run a re-run then served from cache.

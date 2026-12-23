@@ -908,6 +908,26 @@ release has had.
   square of that count per decode attempt. Bindings are now indexed once per
   decode, and a buffer's consumers, already checked sorted, are searched by
   bisection.
+- **The export boundary reads every way an argument names a path, and every
+  job-minting launch records its custody (docs/EXPORT_BOUNDARY.md, reading
+  the arguments).** A run or launch that read a clinical record was judged
+  clean when its arguments wrote the path with a space or delimiter in it
+  (`/srv/EEG Exports/Patient 001/rec.edf`, `--data=… --epochs 3`), as
+  `file://…`, `-i/…`, `@/…`, `//…`, `~/…` or a relative path, or named it
+  through a `dataset://` or `model://` handle at a web launch; each is now
+  a read, a relative one resolved against the launch folder
+  (`provenance.json` records `cwd` and `home`), and a handle that resolves
+  to nothing is restricted. The argument marker rule is the registry's
+  (`args_marked`): `clinical`, keys in any case, a restricted or
+  unparseable `tenant`, and a class that is not a word now mark;
+  `restricted: null` no longer marks registry metadata. A recipe launch's
+  custody judged only its recipe args, so a plan whose clinical read was
+  in a compiled node, a map template or a resolved handle (every `plan
+  run` and GUI run) was Internal; `hpo` and `k8s` launches wrote no custody
+  marker. A legacy run with no recorded arguments and no directory is no
+  longer clean (J4), a stage file list with a symlink or FIFO is unknown
+  rather than short, and a cache hit's or unpersisted output's stage
+  directory no longer stands for its files.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 

@@ -337,11 +337,13 @@ pub(crate) fn metadata_restricted_flag(meta: &serde_json::Value) -> Result<bool>
     Ok(flagged)
 }
 
-/// Whether a record's `metadata` makes it restricted, failing closed: a
-/// restricted `tenant` tag or `restricted`/`clinical: true`
-/// ([`metadata_restricted_flag`]), and anything that cannot be classified:
-/// metadata that is not valid JSON, a `tenant` tag that is not a string or
-/// does not parse, a non-boolean marker. No metadata is not restricted.
+/// Whether a record's `metadata` makes it restricted, failing closed: by the
+/// one marker rule recipe arguments are judged by
+/// ([`crate::export::args_marked`], at any depth): a restricted, unparseable
+/// or non-string `tenant` tag, `restricted` or `clinical` set to anything
+/// but `false` or `null`, a restricted or unclassifiable `classification`,
+/// `data_class`, `security_class` or `access_class`; and metadata that is not
+/// valid JSON. No metadata is not restricted.
 pub(crate) fn metadata_restricted(metadata: Option<&str>) -> bool {
     let Some(raw) = metadata else {
         return false;
@@ -349,14 +351,7 @@ pub(crate) fn metadata_restricted(metadata: Option<&str>) -> bool {
     let Ok(meta) = serde_json::from_str::<serde_json::Value>(raw) else {
         return true;
     };
-    let tenant_restricted = match meta.get("tenant") {
-        None => false,
-        Some(serde_json::Value::String(tag)) => {
-            Tenant::parse(tag).is_none_or(|tenant| tenant.is_restricted())
-        }
-        Some(_) => true,
-    };
-    tenant_restricted || metadata_restricted_flag(&meta).unwrap_or(true)
+    crate::export::args_marked(&meta)
 }
 
 fn verify_source(source: &DatasetRecord) -> Result<()> {
@@ -448,6 +443,17 @@ mod tests {
             (Some(r#"{"tenant":"a/b/c"}"#), true),
             (Some(r#"{"tenant":7}"#), true),
             (Some("{\"restricted\":"), true),
+            // The one marker rule recipe arguments are judged by.
+            (
+                Some(r#"{"restricted":null,"clinical":null,"tenant":null}"#),
+                false,
+            ),
+            (Some(r#"{"Clinical":true}"#), true),
+            (Some(r#"{"data_class":"PHI"}"#), true),
+            (Some(r#"{"classification":["internal","clinical"]}"#), true),
+            (Some(r#"{"access_class":{"level":"clinical"}}"#), true),
+            (Some(r#"{"classification":"internal"}"#), false),
+            (Some(r#"{"provenance":{"clinical":true}}"#), true),
         ] {
             assert_eq!(metadata_restricted(metadata), restricted, "{metadata:?}");
         }

@@ -7,14 +7,14 @@
 //! ever asked about hashes it could not hold: a produced artifact that someone
 //! registered as clinical was still exported. Ingest now records, beside each
 //! content id, the SHA-256 of each of its files, and, beside each run, what it
-//! read (pinned dataset digests, model hashes, run ids, absolute paths and
-//! 64-hex argument leaves). [`crate::export::ExportBoundary`] asks the
+//! read (pinned dataset digests, model hashes, run ids, paths and 64-hex
+//! argument leaves). [`crate::export::ExportBoundary`] asks the
 //! registry about all of them.
 //!
 //! These tables are derived like the rest of the index: `lineage reindex`
 //! rebuilds them from the job directories.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::*;
 
@@ -48,10 +48,18 @@ pub enum ReadKind {
     Model,
     /// The job id of another run (a `run://` handle resolves to one).
     Run,
-    /// An absolute path in the run's arguments.
+    /// A path the run's arguments name: absolute, or made absolute against
+    /// the folder the run was launched from or the home folder (`~/`). It
+    /// may run on past the path into the rest of its argument
+    /// (`/srv/EEG Exports/rec.edf --epochs 3`): a path may hold a space or
+    /// a delimiter, so where it ends is decided against the registry.
     Path,
     /// A 64-hex argument leaf: a content id or a file SHA-256.
     Hex,
+    /// A path of two or more components relative to a folder the scan did
+    /// not know (`ward/rec.edf`): judged by the registry records whose path
+    /// ends with it.
+    Relative,
 }
 
 impl ReadKind {
@@ -62,6 +70,7 @@ impl ReadKind {
             Self::Run => "run",
             Self::Path => "path",
             Self::Hex => "hex",
+            Self::Relative => "relative",
         }
     }
 
@@ -72,6 +81,7 @@ impl ReadKind {
             "run" => Self::Run,
             "path" => Self::Path,
             "hex" => Self::Hex,
+            "relative" => Self::Relative,
             _ => return None,
         })
     }
@@ -90,7 +100,7 @@ impl RunRead {
         let value = value.into();
         let value = match kind {
             ReadKind::Pin | ReadKind::Model | ReadKind::Hex => value.to_ascii_lowercase(),
-            ReadKind::Run | ReadKind::Path => value,
+            ReadKind::Run | ReadKind::Path | ReadKind::Relative => value,
         };
         Self { kind, value }
     }
@@ -383,8 +393,12 @@ impl LineageDb {
 
 /// The files of an artifact's stage directory, each by its plain SHA-256:
 /// how `lineage reindex` bridges a sidecar written before sidecars recorded
-/// them. `None` when the directory holds nothing but the engine's own
-/// records (a cache hit keeps its artifact in the cache), or cannot be read.
+/// them. `None` (the files are unknown) when the directory holds nothing but
+/// the engine's own records (a cache hit keeps its artifact in the cache),
+/// cannot be read, or holds an entry whose bytes cannot be hashed as a file:
+/// a symlink is hashed as the regular file it names, and one that names a
+/// folder or nothing, or a FIFO, socket or device, leaves the list unknown
+/// rather than short.
 pub(crate) fn hash_stage_files(stage_dir: &Path) -> Option<Vec<FileDigestRow>> {
     const OWN: [&str; 3] = [
         "output.metadata.json",
@@ -403,9 +417,6 @@ pub(crate) fn hash_stage_files(stage_dir: &Path) -> Option<Vec<FileDigestRow>> {
                 pending.push(path);
                 continue;
             }
-            if !kind.is_file() {
-                continue;
-            }
             let rel = path
                 .strip_prefix(stage_dir)
                 .ok()?
@@ -413,6 +424,14 @@ pub(crate) fn hash_stage_files(stage_dir: &Path) -> Option<Vec<FileDigestRow>> {
                 .replace('\\', "/");
             if OWN.contains(&rel.as_str()) {
                 continue;
+            }
+            let regular = if kind.is_symlink() {
+                std::fs::metadata(&path).ok()?.is_file()
+            } else {
+                kind.is_file()
+            };
+            if !regular {
+                return None;
             }
             let sha = crate::datasets_db::compute_file_sha256(&path).ok()?;
             out.push(FileDigestRow::new(rel, sha));
@@ -441,7 +460,7 @@ pub(crate) fn is_hex64(value: &str) -> bool {
 }
 
 /// Whether `c` ends an absolute path inside running text.
-fn ends_path(c: char) -> bool {
+pub(crate) fn ends_path(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
@@ -463,22 +482,72 @@ fn ends_path(c: char) -> bool {
         )
 }
 
-/// The byte ranges of the absolute paths inside `text`: a `/` at the start,
-/// or after a delimiter (`=`, `:`, a quote, a bracket, white space, ...),
+/// [`ends_path`] of one byte of UTF-8 text: only an ASCII byte is one.
+pub(crate) fn ends_path_byte(b: u8) -> bool {
+    b.is_ascii() && ends_path(char::from(b))
+}
+
+/// Whether `text` ends with the ASCII `suffix`, any case.
+fn ends_with_ci(text: &str, suffix: &str) -> bool {
+    text.len() >= suffix.len()
+        && text.as_bytes()[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// Whether a word may start right after `before`: at the start of the text
+/// or after a delimiter.
+fn word_starts_after(before: &str) -> bool {
+    before.chars().next_back().is_none_or(ends_path)
+}
+
+/// Whether the `/` that follows `before` starts an absolute path because of a
+/// prefix that names one: `file://` or `file://localhost` (a file URL),
+/// `@` (`@/args.txt`) or a glued short flag (`-i/srv/x.edf`), each at the
+/// start of a word.
+fn prefixed_path_start(before: &str) -> bool {
+    for prefix in ["file://", "file://localhost"] {
+        if ends_with_ci(before, prefix) {
+            return word_starts_after(&before[..before.len() - prefix.len()]);
+        }
+    }
+    let bytes = before.as_bytes();
+    match bytes {
+        [.., b'@'] => word_starts_after(&before[..before.len() - 1]),
+        [.., b'-', flag] if flag.is_ascii_alphabetic() => {
+            word_starts_after(&before[..before.len() - 2])
+        }
+        _ => false,
+    }
+}
+
+/// The byte ranges of the absolute paths inside `text`: a `/` at the start
+/// of a word (the start of the text, or after a delimiter: `=`, `:`, a
+/// quote, a bracket, white space, ...), after a run of slashes that starts a
+/// word other than after `:` (`//srv/x` is `/srv/x`), after `file://` or
+/// `file://localhost`, after `@`, or after a glued short flag (`-i/srv/x`),
 /// followed by a character that is neither `/` nor a delimiter, up to the
 /// next delimiter. `--data=/srv/x.edf` holds `/srv/x.edf`; `km/h`, `a / b`
-/// and the `//host` of a URL hold none. Trailing `.` and `,` are not part
-/// of a path.
+/// and the `//host` of a URL hold none. Trailing `.` and `,` are not part of
+/// a path.
 pub(crate) fn paths_in(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let mut prev: Option<char> = None;
+    // Whether the run of slashes being read started a word (not after `:`).
+    let mut slash_run_starts_word = false;
     let mut chars = text.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
-        let starts = c == '/'
-            && prev.is_none_or(ends_path)
-            && chars
-                .peek()
-                .is_some_and(|&(_, next)| next != '/' && !ends_path(next));
+        if c != '/' {
+            prev = Some(c);
+            continue;
+        }
+        if prev != Some('/') {
+            slash_run_starts_word = prev.is_none_or(|p| ends_path(p) && p != ':');
+        }
+        let starts = chars
+            .peek()
+            .is_some_and(|&(_, next)| next != '/' && !ends_path(next))
+            && (prev.is_none_or(ends_path)
+                || (prev == Some('/') && slash_run_starts_word)
+                || prefixed_path_start(&text[..at]));
         if !starts {
             prev = Some(c);
             continue;
@@ -509,51 +578,309 @@ pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
         .filter(|t| !t.is_empty())
 }
 
-/// The reads one string of a run's arguments names: a job id, a `run://`
-/// handle, a 64-hex value (a content id or a file SHA-256), and every
-/// absolute path, the whole string or inside it (`--data=/srv/x.edf`).
-fn reads_in_text(text: &str, out: &mut Vec<RunRead>) {
-    let text = text.trim();
-    if let Some(job) = text.strip_prefix("run://")
-        && is_job_id(job)
-    {
-        out.push(RunRead::new(ReadKind::Run, job));
-    }
-    for token in tokens(text) {
-        for part in token.split(['.', '_']) {
-            if is_job_id(part) {
-                out.push(RunRead::new(ReadKind::Run, part));
-            }
+/// No path is longer than this (Linux `PATH_MAX`): a read that runs on from
+/// a path into the rest of its argument keeps at most this much of it.
+const MAX_PATH_BYTES: usize = 4096;
+/// The most reads one scan records, and the most bytes they hold. Past
+/// either, what the run read is unknown, which is never clean (fail closed):
+/// a scan is bounded however its arguments are written.
+const MAX_READS: usize = 65_536;
+const MAX_READ_BYTES: usize = 16 << 20;
+
+/// Where a run's relative paths resolve: the folder it was launched from,
+/// and the home folder `~/` names. Either may be unknown: a path relative to
+/// an unknown folder is judged by the registry records whose path ends with
+/// it ([`ReadKind::Relative`]), when it has two or more components.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PathBase {
+    pub(crate) cwd: Option<PathBuf>,
+    pub(crate) home: Option<PathBuf>,
+}
+
+impl PathBase {
+    /// This process's: its working folder and `$HOME`, each when absolute.
+    pub(crate) fn here() -> Self {
+        Self {
+            cwd: std::env::current_dir().ok().filter(|p| p.is_absolute()),
+            home: std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute()),
         }
-        for run in token.split(|c: char| !c.is_ascii_hexdigit()) {
-            if is_hex64(run) {
-                out.push(RunRead::new(ReadKind::Hex, run));
-            }
-        }
-    }
-    for range in paths_in(text) {
-        out.push(RunRead::new(ReadKind::Path, &text[range]));
     }
 }
 
-/// The reads in a run's arguments: the job ids, `run://` handles, absolute
-/// paths and 64-hex values of `args`, wherever they are nested, in values
-/// and in object keys, whole or inside a longer string.
-pub(crate) fn reads_in_args(args: &serde_json::Value, out: &mut Vec<RunRead>) {
-    let mut pending = vec![args];
-    while let Some(value) = pending.pop() {
-        match value {
-            serde_json::Value::Object(object) => {
-                for (key, value) in object {
-                    reads_in_text(key, out);
-                    pending.push(value);
-                }
-            }
-            serde_json::Value::Array(values) => pending.extend(values),
-            serde_json::Value::String(text) => reads_in_text(text, out),
-            _ => {}
+/// One scan of a run's arguments, bounded ([`MAX_READS`]).
+struct Scan<'b> {
+    base: &'b PathBase,
+    reads: Vec<RunRead>,
+    bytes: usize,
+    over: bool,
+}
+
+impl<'b> Scan<'b> {
+    fn new(base: &'b PathBase) -> Self {
+        Self {
+            base,
+            reads: Vec::new(),
+            bytes: 0,
+            over: false,
         }
     }
+
+    fn push(&mut self, kind: ReadKind, value: impl Into<String>) {
+        if self.over {
+            return;
+        }
+        let read = RunRead::new(kind, value);
+        self.bytes += read.value.len();
+        self.reads.push(read);
+        self.over = self.reads.len() > MAX_READS || self.bytes > MAX_READ_BYTES;
+    }
+
+    /// An absolute path; from a file URL, also percent-decoded.
+    fn absolute(&mut self, raw: &str, file_url: bool) {
+        if file_url
+            && raw.contains('%')
+            && let Some(decoded) = percent_decoded(raw)
+        {
+            self.push(ReadKind::Path, decoded);
+        }
+        self.push(ReadKind::Path, raw);
+    }
+
+    /// A path relative to `base` (the launch folder, or the home folder for
+    /// `~/`): made absolute when `base` is known, else judged by its tail.
+    fn relative_to(&mut self, base: Option<PathBuf>, raw: &str) {
+        match base {
+            Some(base) => self.push(ReadKind::Path, base.join(raw).to_string_lossy()),
+            None => {
+                if let Some(tail) = relative_tail(raw) {
+                    self.push(ReadKind::Relative, tail);
+                }
+            }
+        }
+    }
+
+    /// The reads one string of a run's arguments names: a job id, a
+    /// `run://` handle, a 64-hex value (a content id or a file SHA-256), and
+    /// every path, the whole string or inside it (`--data=/srv/x.edf`,
+    /// `file:///srv/x.edf`, `-i/srv/x.edf`, `~/x.edf`, `./x.edf`,
+    /// `data/x.edf`). A path is recorded cut at its first delimiter and, when
+    /// its text runs on, also with the rest of its text, since a path may
+    /// hold a space or a delimiter (`/srv/EEG Exports/Patient 001/rec.edf`).
+    fn text(&mut self, text: &str) {
+        if self.over {
+            return;
+        }
+        let text = text.trim();
+        if let Some(job) = text.strip_prefix("run://")
+            && is_job_id(job)
+        {
+            self.push(ReadKind::Run, job);
+        }
+        for token in tokens(text) {
+            for part in token.split(['.', '_']) {
+                if is_job_id(part) {
+                    self.push(ReadKind::Run, part);
+                }
+            }
+            for run in token.split(|c: char| !c.is_ascii_hexdigit()) {
+                if is_hex64(run) {
+                    self.push(ReadKind::Hex, run);
+                }
+            }
+        }
+        for range in paths_in(text) {
+            if self.over {
+                return;
+            }
+            let file_url = ends_with_ci(&text[..range.start], "file://")
+                || ends_with_ci(&text[..range.start], "file://localhost");
+            self.absolute(&text[range.clone()], file_url);
+            if range.end < text.len() {
+                self.absolute(rest_of(text, range.start), file_url);
+            }
+        }
+        self.words(text);
+    }
+
+    /// The home and relative paths that start a word of `text`.
+    fn words(&mut self, text: &str) {
+        let mut before: Option<char> = None;
+        // The next `/` and `://` at or after the word being read, found once
+        // each however many words there are.
+        let mut next_slash = text.find('/');
+        let mut next_scheme = text.find("://");
+        for (at, c) in text.char_indices() {
+            let starts = before.is_none_or(ends_path) && !ends_path(c);
+            before = Some(c);
+            if !starts {
+                continue;
+            }
+            if self.over {
+                return;
+            }
+            if next_slash.is_some_and(|i| i < at) {
+                next_slash = text[at..].find('/').map(|i| at + i);
+            }
+            if next_scheme.is_some_and(|i| i < at) {
+                next_scheme = text[at..].find("://").map(|i| at + i);
+            }
+            let rest = &text[at..];
+            let word = &rest[..rest.find(ends_path).unwrap_or(rest.len())];
+            if let Some(home) = rest.strip_prefix("~/") {
+                let base = self.base.home.clone();
+                let cut = &word[2..];
+                if !cut.is_empty() {
+                    self.relative_to(base.clone(), cut);
+                }
+                if word.len() < rest.len() {
+                    self.relative_to(base, rest_of(home, 0));
+                }
+                continue;
+            }
+            if relative_like(word) {
+                self.relative_to(self.base.cwd.clone(), word);
+            }
+            // The whole text, and a flag's value (`--data=…`), may be one
+            // relative path with spaces or delimiters in it.
+            let whole = at == 0 || text[..at].ends_with('=');
+            if whole && word.len() < rest.len() && !word.starts_with(NOT_RELATIVE) {
+                let span = rest_of(rest, 0);
+                let end = at + span.len();
+                if next_slash.is_some_and(|i| i < end) && !next_scheme.is_some_and(|i| i < end) {
+                    self.relative_to(self.base.cwd.clone(), span);
+                }
+            }
+        }
+    }
+
+    /// The reads in `args`, wherever they are nested, in values and in
+    /// object keys.
+    fn args(&mut self, args: &serde_json::Value) {
+        let mut pending = vec![args];
+        while let Some(value) = pending.pop() {
+            if self.over {
+                return;
+            }
+            match value {
+                serde_json::Value::Object(object) => {
+                    for (key, value) in object {
+                        self.text(key);
+                        pending.push(value);
+                    }
+                }
+                serde_json::Value::Array(values) => pending.extend(values),
+                serde_json::Value::String(text) => self.text(text),
+                _ => {}
+            }
+        }
+    }
+
+    /// The reads, sorted and deduplicated; `None` past the bound.
+    fn finish(mut self) -> Option<Vec<RunRead>> {
+        if self.over {
+            return None;
+        }
+        self.reads.sort();
+        self.reads.dedup();
+        Some(self.reads)
+    }
+}
+
+/// `text` from byte `start` on, at most [`MAX_PATH_BYTES`] of it, without
+/// trailing `.` or `,`.
+fn rest_of(text: &str, start: usize) -> &str {
+    let rest = &text[start..];
+    let mut end = rest.len().min(MAX_PATH_BYTES);
+    while !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    rest[..end].trim_end_matches(['.', ','])
+}
+
+/// `raw` with its `%XX` escapes decoded; `None` when the result is not UTF-8.
+fn percent_decoded(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| char::from(b).to_digit(16);
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// How a word that is not a relative path starts: an absolute path, a home
+/// path, a flag, an `@` file.
+const NOT_RELATIVE: [char; 4] = ['/', '~', '-', '@'];
+
+/// Whether a word of an argument reads as a relative path: `./x`, `../x`, a
+/// word with a `/` in it (`ward/rec.edf`), or a file name with an extension
+/// (`rec.edf`); not a URL, a flag, a number, a job id or a hash.
+fn relative_like(word: &str) -> bool {
+    if word.is_empty()
+        || word.starts_with(NOT_RELATIVE)
+        || word.contains("://")
+        || is_job_id(word)
+        || is_hex64(word)
+    {
+        return false;
+    }
+    if word.contains('/') {
+        return true;
+    }
+    // A file name: a stem, a dot, and an extension of 1 to 10 letters and
+    // digits with a letter in it (`0.5` and `1.5e3` are numbers).
+    let Some((stem, ext)) = word.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && !stem.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && (1..=10).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && ext.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+/// The part of a relative path a registry record's path can end with:
+/// without leading `./` and `../`, when two or more components remain (a
+/// bare file name would name every file of that name anywhere).
+fn relative_tail(raw: &str) -> Option<String> {
+    let mut rest = raw;
+    loop {
+        if let Some(r) = rest.strip_prefix("./") {
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("../") {
+            rest = r;
+        } else {
+            break;
+        }
+    }
+    let rest = rest.trim_start_matches('/');
+    let components = rest.split('/').filter(|c| !c.is_empty()).count();
+    (components >= 2).then(|| rest.to_string())
+}
+
+/// The reads in a run's arguments: the job ids, `run://` handles, paths and
+/// 64-hex values of `args`, wherever they are nested, in values and in
+/// object keys, whole or inside a longer string; a relative path resolved
+/// against `base`. `None` when they are more than a scan records: what the
+/// run read is then unknown.
+pub(crate) fn reads_in_args(args: &serde_json::Value, base: &PathBase) -> Option<Vec<RunRead>> {
+    let mut scan = Scan::new(base);
+    scan.args(args);
+    scan.finish()
 }
 
 /// Whether `args` names a registry handle (`dataset://`, `model://`) in a
@@ -580,10 +907,34 @@ pub(crate) fn names_registry_handle(args: &serde_json::Value) -> bool {
     false
 }
 
+/// The registry handles `args` names as whole string values, as a launch
+/// resolves them (`dataset://`, `model://`, `model-path://`).
+pub(crate) fn registry_handles(args: &serde_json::Value) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut pending = vec![args];
+    while let Some(value) = pending.pop() {
+        match value {
+            serde_json::Value::Object(object) => pending.extend(object.values()),
+            serde_json::Value::Array(values) => pending.extend(values),
+            serde_json::Value::String(text)
+                if ["dataset://", "model://", "model-path://"]
+                    .iter()
+                    .any(|scheme| text.starts_with(scheme)) =>
+            {
+                out.push(text.as_str());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// What the run in `job_dir` read: its `recipe.json` (resolved dataset pins
-/// and model hashes, and its source and compiled args) and its `args.json`.
-/// `None` when a record that exists cannot be read or parsed: a run whose
-/// reads are unknown cannot be judged clean.
+/// and model hashes, and its source and compiled args) and its `args.json`,
+/// a relative path resolved against the folder and home its
+/// `provenance.json` recorded at launch. `None` when a record that exists
+/// cannot be read or parsed, or the reads are more than a scan records: a run
+/// whose reads are unknown cannot be judged clean.
 pub(crate) fn scan_job_reads(job_dir: &Path) -> Option<Vec<RunRead>> {
     let read_json = |name: &str| -> Option<Option<serde_json::Value>> {
         match std::fs::read(job_dir.join(name)) {
@@ -592,7 +943,22 @@ pub(crate) fn scan_job_reads(job_dir: &Path) -> Option<Vec<RunRead>> {
             Err(_) => None,
         }
     };
-    let mut reads = Vec::new();
+    let provenance = crate::jobs::read_provenance_at(job_dir).ok()?;
+    let here = PathBase::here();
+    let base = PathBase {
+        cwd: provenance
+            .as_ref()
+            .and_then(|p| p.cwd.as_deref())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute()),
+        home: provenance
+            .as_ref()
+            .and_then(|p| p.home.as_deref())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or(here.home),
+    };
+    let mut scan = Scan::new(&base);
     if let Some(marker) = read_json("recipe.json")? {
         let handles = marker.get("resolved_handles");
         let list = |key: &str| {
@@ -604,27 +970,164 @@ pub(crate) fn scan_job_reads(job_dir: &Path) -> Option<Vec<RunRead>> {
         };
         for dataset in list("datasets") {
             if let Some(sha) = dataset.get("manifest_sha256").and_then(|v| v.as_str()) {
-                reads.push(RunRead::new(ReadKind::Pin, sha));
+                scan.push(ReadKind::Pin, sha);
             }
             if let Some(path) = dataset.get("source_path").and_then(|v| v.as_str()) {
-                reads.push(RunRead::new(ReadKind::Path, path));
+                scan.push(ReadKind::Path, path);
             }
         }
         for model in list("models") {
             if let Some(hash) = model.get("hash").and_then(|v| v.as_str()) {
-                reads.push(RunRead::new(ReadKind::Model, hash));
+                scan.push(ReadKind::Model, hash);
             }
         }
         for key in ["args", "source_args"] {
             if let Some(args) = marker.get(key) {
-                reads_in_args(args, &mut reads);
+                scan.args(args);
             }
         }
     }
     if let Some(args) = read_json("args.json")? {
-        reads_in_args(&args, &mut reads);
+        scan.args(&args);
     }
-    reads.sort();
-    reads.dedup();
-    Some(reads)
+    scan.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// E3: a stage directory's file list is complete or unknown, never
+    /// short. A symlink to a file is hashed as that file's bytes; a symlink
+    /// to a folder or to nothing, and a FIFO, leave the list unknown.
+    #[cfg(unix)]
+    #[test]
+    fn a_stage_entry_that_is_not_a_regular_file_is_hashed_or_unknown() {
+        let td = tempfile::tempdir().unwrap();
+        let outside = td.path().join("outside.bin");
+        std::fs::write(&outside, b"clinical bytes").unwrap();
+        let stage = |name: &str| {
+            let dir = td.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("model.bin"), b"weights").unwrap();
+            std::fs::write(dir.join("output.metadata.json"), b"{}").unwrap();
+            dir
+        };
+        let linked = stage("linked");
+        std::os::unix::fs::symlink(&outside, linked.join("data.bin")).unwrap();
+        let files = hash_stage_files(&linked).expect("a symlink to a file is hashed");
+        let rels: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+        assert_eq!(rels, ["data.bin", "model.bin"]);
+        assert_eq!(
+            files[0].sha256,
+            crate::datasets_db::compute_file_sha256(&outside).unwrap()
+        );
+        let to_dir = stage("to-dir");
+        std::os::unix::fs::symlink(td.path(), to_dir.join("all")).unwrap();
+        assert_eq!(hash_stage_files(&to_dir), None);
+        let dangling = stage("dangling");
+        std::os::unix::fs::symlink(td.path().join("gone"), dangling.join("x")).unwrap();
+        assert_eq!(hash_stage_files(&dangling), None);
+        let fifo = stage("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(fifo.join("pipe"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert_eq!(hash_stage_files(&fifo), None);
+        assert_eq!(hash_stage_files(&stage("plain")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn paths_start_after_a_url_flag_or_slash_run() {
+        let found = |text: &str| -> Vec<String> {
+            paths_in(text)
+                .into_iter()
+                .map(|r| text[r].to_string())
+                .collect()
+        };
+        assert_eq!(found("file:///srv/x.edf"), ["/srv/x.edf"]);
+        assert_eq!(found("FILE://localhost/srv/x.edf"), ["/srv/x.edf"]);
+        assert_eq!(found("-i/srv/x.edf"), ["/srv/x.edf"]);
+        assert_eq!(found("@/srv/args.txt"), ["/srv/args.txt"]);
+        assert_eq!(found("//srv/x.edf"), ["/srv/x.edf"]);
+        assert_eq!(found("a=//srv/x"), ["/srv/x"]);
+        for none in [
+            "https://host/a/b",
+            "s3://bucket/key",
+            "km/h",
+            "a / b",
+            "x-i/srv",
+            "user@/srv",
+            "a//b",
+        ] {
+            assert!(found(none).is_empty(), "{none}");
+        }
+    }
+
+    #[test]
+    fn a_path_is_recorded_cut_and_with_the_rest_of_its_text() {
+        let reads = reads_in_args(
+            &serde_json::json!({ "x": "--data=/srv/EEG Exports/a.edf --n 3." }),
+            &PathBase::default(),
+        )
+        .unwrap();
+        let paths: Vec<&str> = reads
+            .iter()
+            .filter(|r| r.kind == ReadKind::Path)
+            .map(|r| r.value.as_str())
+            .collect();
+        assert!(paths.contains(&"/srv/EEG"), "{paths:?}");
+        assert!(paths.contains(&"/srv/EEG Exports/a.edf --n 3"), "{paths:?}");
+        // A file URL is also read percent-decoded.
+        let reads = reads_in_args(
+            &serde_json::json!("file:///srv/EEG%20Exports/a.edf"),
+            &PathBase::default(),
+        )
+        .unwrap();
+        assert!(reads.contains(&RunRead::new(ReadKind::Path, "/srv/EEG Exports/a.edf")));
+    }
+
+    #[test]
+    fn relative_paths_resolve_against_the_base_or_keep_their_tail() {
+        let base = PathBase {
+            cwd: Some(PathBuf::from("/launch")),
+            home: Some(PathBuf::from("/home/u")),
+        };
+        let reads = reads_in_args(
+            &serde_json::json!({
+                "a": "ward/rec.edf",
+                "b": "--data=rec2.edf",
+                "c": "~/x/y.edf",
+                "d": "EEG Exports/Patient 1/rec.edf",
+                "lr": "0.5",
+                "url": "https://host/a/b",
+            }),
+            &base,
+        )
+        .unwrap();
+        for path in [
+            "/launch/ward/rec.edf",
+            "/launch/rec2.edf",
+            "/home/u/x/y.edf",
+            "/launch/EEG Exports/Patient 1/rec.edf",
+        ] {
+            assert!(
+                reads.contains(&RunRead::new(ReadKind::Path, path)),
+                "{path}: {reads:?}"
+            );
+        }
+        assert!(!reads.iter().any(|r| r.value.contains("0.5")));
+        assert!(!reads.iter().any(|r| r.value.contains("host")));
+        let unknown = reads_in_args(
+            &serde_json::json!({ "a": "../ward/rec.edf", "b": "rec2.edf" }),
+            &PathBase::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            unknown,
+            [RunRead::new(ReadKind::Relative, "ward/rec.edf")],
+            "a bare name of an unknown folder names nothing"
+        );
+    }
 }

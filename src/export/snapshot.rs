@@ -17,6 +17,8 @@ pub(super) struct RegistryRecord {
     pub(super) restricted: bool,
     /// `source_path`, canonical when it exists.
     pub(super) path: PathBuf,
+    /// `source_path` as registered, `.` and `..` folded away.
+    pub(super) given: PathBuf,
 }
 
 /// One `dataset://` binding of some bytes.
@@ -42,6 +44,9 @@ pub(super) struct RegistrySnapshot {
     pub(super) records: Vec<RegistryRecord>,
     by_sha: HashMap<String, Vec<usize>>,
     pins: HashMap<String, Vec<Pin>>,
+    /// Each `dataset://<name>@<version>` binding by `(tenant, name,
+    /// version)`: the bytes it pins and the id of their record.
+    bindings: HashMap<(String, String, String), (String, String)>,
     /// Each record by its id.
     by_id: HashMap<String, usize>,
     /// Each record by every string that names it: its name, the name before
@@ -127,8 +132,8 @@ impl RegistrySnapshot {
                 for name in names {
                     snap.by_string.entry(name).or_default().push(index);
                 }
-                let lexical = super::judge::lexical(&record.source_path);
-                for at in [lexical, path.clone()] {
+                let given = super::judge::lexical(&record.source_path);
+                for at in [given.clone(), path.clone()] {
                     let slot = snap.by_path.entry(at).or_default();
                     if !slot.contains(&index) {
                         slot.push(index);
@@ -138,12 +143,16 @@ impl RegistrySnapshot {
                     record,
                     restricted,
                     path,
+                    given,
                 });
             }
         }
         if table_exists(&conn, "dataset_refs")? {
             let mut stmt = conn
-                .prepare("SELECT tenant, manifest_sha256, clinical FROM dataset_refs")
+                .prepare(
+                    "SELECT tenant, manifest_sha256, clinical, name, version, dataset_id
+                     FROM dataset_refs",
+                )
                 .map_err(|e| TrainError::other(format!("bindings prepare: {e}")))?;
             let rows = stmt
                 .query_map([], |row| {
@@ -151,14 +160,20 @@ impl RegistrySnapshot {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, i64>(2)? != 0,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
                     ))
                 })
                 .map_err(|e| TrainError::other(format!("bindings query: {e}")))?;
             for row in rows {
-                let (tenant, sha, clinical) =
+                let (tenant, sha, clinical, name, version, dataset_id) =
                     row.map_err(|e| TrainError::other(format!("bindings row: {e}")))?;
+                let sha = sha.to_ascii_lowercase();
+                snap.bindings
+                    .insert((tenant.clone(), name, version), (sha.clone(), dataset_id));
                 snap.pins
-                    .entry(sha.to_ascii_lowercase())
+                    .entry(sha)
                     .or_default()
                     .push(Pin { tenant, clinical });
             }
@@ -218,14 +233,57 @@ impl RegistrySnapshot {
             .is_some_and(|pins| pins.iter().any(Pin::restricted))
     }
 
-    /// The records whose path is `path`, lies inside it, or contains it.
+    /// What `dataset://<name>@<version>` names in `tenant`: the bytes it
+    /// pins and their record, when the binding exists.
+    pub(super) fn binding(
+        &self,
+        tenant: &str,
+        name: &str,
+        version: &str,
+    ) -> Option<(&str, Option<&RegistryRecord>)> {
+        let (sha, id) =
+            self.bindings
+                .get(&(tenant.to_string(), name.to_string(), version.to_string()))?;
+        Some((sha, self.by_id.get(id).map(|&i| &self.records[i])))
+    }
+
+    /// The records a path read names, given in each of its `forms` (as
+    /// written, and canonical): those whose path, as registered or
+    /// canonical, is the read's path, lies inside it or contains it; and,
+    /// since a read may run on past its path into the rest of its argument
+    /// (`/srv/EEG Exports/rec.edf --epochs 3`), those whose path the read's
+    /// text starts with at a boundary ([`text_names`]).
     pub(super) fn records_near_path<'s>(
         &'s self,
-        path: &'s Path,
+        forms: &'s [PathBuf],
     ) -> impl Iterator<Item = &'s RegistryRecord> + 's {
-        self.records
-            .iter()
-            .filter(move |r| r.path.starts_with(path) || path.starts_with(&r.path))
+        self.records.iter().filter(move |r| {
+            forms.iter().any(|path| {
+                [&r.path, &r.given].into_iter().any(|at| {
+                    at.starts_with(path)
+                        || path.starts_with(at)
+                        || text_names(
+                            path.as_os_str().as_encoded_bytes(),
+                            at.as_os_str().as_encoded_bytes(),
+                        )
+                })
+            })
+        })
+    }
+
+    /// The records whose path, as registered or canonical, ends with the
+    /// relative path `rel` (`ward/rec.edf` names `/srv/ward/rec.edf`), or
+    /// ends with a folder `rel` lies in, at a boundary ([`tail_names`]): how
+    /// a path relative to a folder the scan did not know is judged.
+    pub(super) fn records_ending_with<'s>(
+        &'s self,
+        rel: &'s str,
+    ) -> impl Iterator<Item = &'s RegistryRecord> + 's {
+        self.records.iter().filter(move |r| {
+            [&r.path, &r.given]
+                .into_iter()
+                .any(|at| tail_names(rel.as_bytes(), at.as_os_str().as_encoded_bytes()))
+        })
     }
 
     /// The records whose path lies inside `dir`.
@@ -257,10 +315,49 @@ impl RegistrySnapshot {
     }
 }
 
+/// Whether the path text `text`, which may run on past its path into the
+/// rest of its argument, names the registered path `record` or a path in it
+/// (`text` starts with `record`, then ends, or goes on with `/` or a
+/// delimiter), or a folder `record` is in (`text` stops, or reaches a
+/// delimiter, where `record` goes on with `/`). The root alone names nothing.
+pub(super) fn text_names(text: &[u8], record: &[u8]) -> bool {
+    let ends = |at: usize| {
+        text.get(at)
+            .is_none_or(|&b| crate::lineage_db::bridge::ends_path_byte(b))
+    };
+    let shared = text.iter().zip(record).take_while(|(a, b)| a == b).count();
+    if shared == record.len() {
+        return shared > 1 && (ends(shared) || text[shared] == b'/');
+    }
+    shared > 1 && ends(shared) && (record[shared] == b'/' || record[shared - 1] == b'/')
+}
+
+/// Whether the relative path text `rel` names the end of the registered
+/// path `record`: a tail of `record` of two or more components (after one
+/// of its `/`) that `rel` starts with, followed by nothing, `/` or a
+/// delimiter. One component alone (`rec.edf`, `ward/…`) would name every
+/// file or folder of that name anywhere.
+pub(super) fn tail_names(rel: &[u8], record: &[u8]) -> bool {
+    record
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b'/')
+        .map(|(i, _)| &record[i + 1..])
+        .filter(|tail| tail.contains(&b'/'))
+        .any(|tail| {
+            rel.starts_with(tail)
+                && rel
+                    .get(tail.len())
+                    .is_none_or(|&b| b == b'/' || crate::lineage_db::bridge::ends_path_byte(b))
+        })
+}
+
 /// The model registry's tenant of each model hash.
 #[derive(Default)]
 pub(super) struct ModelSnapshot {
     tenants: HashMap<String, Vec<String>>,
+    /// Each `model://<name>@<alias>` pointer by `(tenant, name, alias)`.
+    pointers: HashMap<(String, String, String), String>,
 }
 
 impl ModelSnapshot {
@@ -287,7 +384,32 @@ impl ModelSnapshot {
                 .or_default()
                 .push(tenant);
         }
+        if table_exists(&conn, "model_pointers")? {
+            let mut stmt = conn
+                .prepare("SELECT tenant, name, alias, model_hash FROM model_pointers")
+                .map_err(|e| TrainError::other(format!("pointers prepare: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        (row.get::<_, String>(0)?, row.get(1)?, row.get(2)?),
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| TrainError::other(format!("pointers query: {e}")))?;
+            for row in rows {
+                let (key, hash) =
+                    row.map_err(|e| TrainError::other(format!("pointers row: {e}")))?;
+                snap.pointers.insert(key, super::judge::normal_hash(&hash));
+            }
+        }
         Ok(snap)
+    }
+
+    /// The checkpoint `model://<name>@<alias>` names in `tenant`.
+    pub(super) fn pointer(&self, tenant: &str, name: &str, alias: &str) -> Option<&str> {
+        self.pointers
+            .get(&(tenant.to_string(), name.to_string(), alias.to_string()))
+            .map(String::as_str)
     }
 
     /// The tenants `hash` is registered under (any case, with or without

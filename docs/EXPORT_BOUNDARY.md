@@ -46,6 +46,7 @@ withholds nothing. `Visibility::All` is the local view of the box owner.
 | Run ledger tenant | `RunStarted.tenant`, by `blut_job_id` | J1: must agree |
 | Argument markers | `runs.args_json`, `args.json`, `recipe.json` args | J2 |
 | What the run read | `run_reads` (pins, models, runs, paths, 64-hex values, whole or inside a longer argument or a key), scanned at ingest or from the job directory; for a run indexed before the cutover whose directory is gone, its recorded arguments | J4, J5 |
+| The launch folder | `<job>/provenance.json` `cwd` and `home`, recorded at launch | what a relative or `~/` path in the arguments names |
 | Launch custody | `<job>/custody`, written at launch from `launch_custody` | the sidecars (notify, track, metrics) and the remote stage cache |
 | Edge inputs | `lineage_edges` the run recorded | J6 |
 | File digests (the hash bridge) | sidecar `files`, `artifact_digests` | joins the registry to lineage |
@@ -83,19 +84,25 @@ A run is **clean** when:
 
 - **J1** every tenant source that exists parses, is canonical, is not
   restricted, and all agree; with no source at all it is not clean;
-- **J2** no argument carries a marker (`restricted: true`, or a
-  `classification`, `data_class`, `security_class` or `access_class` of
-  `restricted`, `clinical` or `phi`);
+- **J2** no argument carries a marker, at any depth, by the one marker rule
+  a registry record's metadata is judged by too (`export::args_marked`;
+  keys in any case): `restricted` or `clinical` set to anything but `false`
+  or `null`; a `tenant` that is not a string, does not parse or is
+  restricted; a `classification`, `data_class`, `security_class` or
+  `access_class` of `restricted`, `clinical` or `phi`, or one that is not a
+  word (a list is marked when an entry is);
 - **J4** its reads are known: scanned at ingest, or scanned now from its job
   directory; a run minted before `TENANT_MARKER_CUTOVER` whose directory is
   gone and which was never scanned is judged by the arguments the index
-  recorded (a `dataset://` or `model://` handle among them resolved to bytes
-  only its lost `recipe.json` named: not clean); any other unscanned run
-  with no directory is not clean;
+  recorded (none recorded: not clean; a `dataset://` or `model://` handle
+  among them resolved to bytes only its lost `recipe.json` named: not
+  clean); any other unscanned run with no directory is not clean; a scan
+  past its bound (65,536 reads or 16 MiB of them) is unknown;
 - **J5** no read is restricted data: a pin by its registry metadata only
   (D3), a model or 64-hex leaf by its content, a run by whether it is clean,
   a path by the registry records at, inside or around it and by the run whose
-  job directory holds it;
+  job directory holds it, a relative path whose launch folder is unknown by
+  the records whose path ends with it;
 - **J6** no edge input it recorded is restricted content (D1).
 
 A **dataset record** may be named when its metadata is not restricted, no
@@ -116,6 +123,32 @@ also records what each run read (`run_reads`) from its `recipe.json`
 (resolved dataset pins and models, source and compiled args) and `args.json`.
 The tables are additive (`CREATE TABLE IF NOT EXISTS`, no schema version
 bump), so an older binary still opens the index.
+
+A stage directory's file list is complete or unknown, never short: a
+symlink is hashed as the regular file it names, and one to a folder or to
+nothing, a FIFO, a socket or a device leaves the list unknown. A cache
+hit's stage directory, and that of an output a job minted from the cutover
+on did not persist (its sidecar records no files), is not its artifact: its
+files stay unknown (D2).
+
+## Reading the arguments
+
+Arguments write paths in many ways, and the scan reads each as a path:
+absolute, whole or inside a longer string (`--data=/srv/x`, `in:/srv/x`),
+after `file://` or `file://localhost` (also percent-decoded), `@`, a glued
+short flag (`-i/srv/x`) or a run of slashes (`//srv/x`); `~/x` against the
+launch's home; and a relative path (`./x`, `../x`, `ward/x.edf`, a file
+name with an extension) against the folder the run was launched from, which
+the launch records in `provenance.json` (a launch judges against its own
+folder). A path may hold a space or a delimiter, so each is read cut at its
+first delimiter and also with the rest of its text, and the registry decides
+where it ends: a record whose path the text starts with, followed by a
+delimiter or `/`, is read (`/srv/EEG Exports/rec.edf --epochs 3`). Where the
+launch folder is unknown (a run launched before it was recorded), a relative
+path of two or more components is judged by the records whose path ends with
+it; a bare file name is not judged. A launch also judges what each registry
+handle (`dataset://`, `model://`, `model-path://`) resolves to in its tenant;
+one that resolves to nothing is unknown, so restricted.
 
 ## Owner decisions in force
 
@@ -139,11 +172,17 @@ bump), so an older binary still opens the index.
 
 ## Launch custody
 
-A recipe launch computes its custody with `export::launch_custody`: the
-boundary over this host's stores judges the launch's arguments as it judges
-a run's reads (a marker, a path, a hash, a job), and the tenant. A Restricted
-launch attaches no remote stage-cache tier, and its job directory records
-`custody` beside `tenant`. blut-notify (status lines), blut-track (the MLflow
+Every path that mints a job (a recipe, plan or GUI plan launch, an
+experiment trial, a smoke run, `hpo`, `k8s`) computes its custody with
+`export::launch_custody` and writes it with its tenant
+(`jobs::write_launch_markers`) before the run ledger records its start; a
+test lists every minting path. The boundary over this host's stores judges
+the tenant and every argument the launch gives a stage, as it judges a run's
+reads (a marker, a path, a hash, a job, a registry handle): the recipe args,
+each compiled node's and each map template's, the marker's resolved and
+source args and what each handle resolved to, an HPO search space, a
+cluster launch's file. A Restricted launch attaches no remote stage-cache
+tier, and its job directory records `custody` beside `tenant`. blut-notify (status lines), blut-track (the MLflow
 mirror) and blut-metrics (the scrape) obey it as well as the tenant marker;
 they link only blut-types, so the marker is the verdict they read. Exports
 judge again at read time.
@@ -174,8 +213,8 @@ code in both directions, and the export matrix drives every
   marker, a tainted reader, a restricted input, a missing marker, a marker
   the index contradicts, a model registry tenant, a missing registry, a run
   ledger that contradicts the index, a restricted record inside an artifact
-  directory, a job held on a withheld job, a restricted path inside an
-  argument or a key; and, downstream of each hash withheld by name only, an
+  directory, a job held on a withheld job, a restricted path, with a space and
+  delimiters in it, inside an argument or a key; and, downstream of each hash withheld by name only, an
   open artifact whose graph crosses it) in two worlds that differ only in
   their restricted overlay, B always holding more of everything (a job, a
   record, a pin, a model, an experiment, a trial's curve). Every world has
@@ -195,9 +234,7 @@ its output.
 
 - **Dispatch off the box** (cloud, p2p, ssh, k8s, slurm, ray, connectors) is
   gated by tenant and stage placement, not yet by the launch custody; each
-  such call is listed in `EGRESS` as owed. Only recipe launches write the
-  custody marker (hpo, k8s, the experiment driver and smoke runs write the
-  tenant marker only, which the sidecars still obey).
+  such call is listed in `EGRESS` as owed.
 - **The experiment-ledger notifier** (blut-notify) judges a line by its
   experiment's tenant; a champion hash in a line of an open experiment that
   the boundary withholds is not yet marked.
@@ -212,5 +249,7 @@ its output.
   answers the job id and log tail of a run the GUI started without asking
   the boundary about that job; the job's own routes (`/api/jobs/{id}/...`)
   do ask it.
-- Unregistered clinical files read by a relative path, free-form trainer
-  output in status lines, and timing side channels are not judged.
+- Unregistered clinical files, a bare file name relative to a launch folder
+  that was not recorded, a relative path with spaces inside a longer
+  argument, free-form trainer output in status lines, and timing side
+  channels are not judged.

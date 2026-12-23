@@ -233,10 +233,13 @@ async fn submit_and_follow(
 
     let manifest = render_plan(&settings, &plan, &namespace, &source, &job_id);
     let job_dir = crate::paths::job_dir(&job_id)?;
-    // Every job directory carries its tenant: the export boundary withholds
-    // a job minted without one (docs/EXPORT_BOUNDARY.md, D5).
-    crate::jobs::write_tenant(&job_id, &crate::tenant::Tenant::default())
-        .with_context(|| format!("write the tenant of {job_id}"))?;
+    // Every job directory carries its tenant (the export boundary withholds
+    // a job minted without one, D5) and its launch custody, which the
+    // sidecars obey (docs/EXPORT_BOUNDARY.md).
+    let tenant = crate::tenant::Tenant::default();
+    let custody = crate::export::launch_custody(&tenant, &cluster_launch_args(&source), None);
+    crate::jobs::write_launch_markers(&job_id, &tenant, custody)
+        .with_context(|| format!("write the tenant and custody of {job_id}"))?;
     crate::jobs::write_state(&job_id, JobState::Running)
         .with_context(|| format!("write Running state for {job_id}"))?;
     start_cluster_run(&job_id, label, &source, run_facts.as_deref())?;
@@ -338,6 +341,25 @@ async fn submit_and_follow(
 /// Record the start of cluster job `job_id`'s run in the run ledger, when
 /// `run_facts` says the launch is one. The config fingerprint is taken over a
 /// recipe's args; a recipe file's are its content and `--args`.
+/// Every argument a cluster launch of `source` gives the plan: a recipe's
+/// args, or an inline file's text (and its parsed JSON, when it is JSON) and
+/// its `--args`. What its launch custody judges.
+fn cluster_launch_args(source: &ClusterSource) -> serde_json::Value {
+    let parsed = |text: &str| {
+        let mut forms = vec![serde_json::Value::String(text.to_string())];
+        forms.extend(serde_json::from_str::<serde_json::Value>(text).ok());
+        forms
+    };
+    match source {
+        ClusterSource::Recipe { args, .. } => args.clone(),
+        ClusterSource::File { content, args, .. } => {
+            let mut all = parsed(content);
+            all.extend(args.as_deref().into_iter().flat_map(parsed));
+            serde_json::Value::Array(all)
+        }
+    }
+}
+
 fn start_cluster_run(
     job_id: &str,
     label: &str,

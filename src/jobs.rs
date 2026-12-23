@@ -150,6 +150,19 @@ pub fn write_tenant(job_id: &str, tenant: &Tenant) -> Result<()> {
     std::fs::rename(&tmp, &path).map_err(|source| TrainError::Io { path, source })
 }
 
+/// Persist a starting job's tenant and launch custody, together: every path
+/// that mints a job writes both through this, before the run ledger records
+/// its start, so no job directory carries a tenant without the custody the
+/// sidecars obey (docs/EXPORT_BOUNDARY.md, launch custody).
+pub(crate) fn write_launch_markers(
+    job_id: &str,
+    tenant: &Tenant,
+    custody: blut_types::trust::DataClass,
+) -> Result<()> {
+    write_tenant(job_id, tenant)?;
+    write_custody(job_id, custody)
+}
+
 /// Persist the job's launch custody (`blut_types::trust::CUSTODY_MARKER`):
 /// what the export boundary judged its launch to read
 /// ([`crate::export::launch_custody`]). The sidecars that relay a job off
@@ -218,6 +231,14 @@ pub(crate) struct LaunchProvenance {
     /// before it was recorded. Duration history is keyed on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// The folder the job was launched from: what a relative path in its
+    /// arguments names (the export boundary resolves them against it).
+    /// Absent on jobs launched before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The home folder of the launch, what `~/` in its arguments names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
 }
 
 const PROVENANCE_FILE: &str = "provenance.json";
@@ -229,12 +250,15 @@ pub(crate) fn write_provenance(job_id: &str, git_sha: Option<String>) -> Result<
     if path.exists() {
         return Ok(());
     }
+    let base = crate::lineage_db::bridge::PathBase::here();
     let record = LaunchProvenance {
         git_sha,
         blut_build: env!("BLUT_GIT_HASH").to_string(),
         code_identity: Some(crate::framework::code_identity::current().clone()),
         started_unix: jiff::Timestamp::now().as_second(),
         repo: crate::broker::history::launch_repo(),
+        cwd: base.cwd.map(|p| p.to_string_lossy().into_owned()),
+        home: base.home.map(|p| p.to_string_lossy().into_owned()),
     };
     let body = serde_json::to_vec_pretty(&record)
         .map_err(|e| TrainError::other(format!("serialize {PROVENANCE_FILE}: {e}")))?;

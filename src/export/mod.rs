@@ -43,6 +43,7 @@ mod views;
 mod tests;
 
 pub use judge::args_marked;
+pub(crate) use judge::minted_before_cutover;
 pub use redact::WITHHELD;
 pub use views::TraceView;
 
@@ -277,16 +278,41 @@ impl<'db> ExportBoundary<'db> {
             .and_then(|label| crate::tenant::Tenant::parse(&label)))
     }
 
-    /// Whether a launch with `args` would carry restricted data off the
-    /// launching view: a restriction marker in them, or a read they name (an
-    /// absolute path, a 64-hex leaf, a job id) that is restricted data, as
-    /// the taint rule judges a run's reads.
+    /// Whether a launch with `args` in the default tenant (a web launch's)
+    /// would carry restricted data off the launching view
+    /// ([`launch_restricted_in`](Self::launch_restricted_in)).
     pub fn launch_restricted(&self, args: &serde_json::Value) -> Result<bool> {
+        self.launch_restricted_in(&crate::tenant::Tenant::default(), args)
+    }
+
+    /// Whether a launch in `tenant` with `args` would carry restricted data
+    /// off the launching view: a restriction marker in them, or a read they
+    /// name that is restricted data, as the taint rule judges a run's reads:
+    /// a path (absolute, `file://`, `~/`, or relative to this process's
+    /// folder, whole or inside a longer string, spaces and delimiters
+    /// included), a 64-hex leaf, a job id, and what each registry handle
+    /// (`dataset://`, `model://`, `model-path://`) resolves to in `tenant`.
+    /// Arguments whose reads are unknown (a handle that resolves to nothing,
+    /// more reads than a scan records) are restricted.
+    pub fn launch_restricted_in(
+        &self,
+        tenant: &crate::tenant::Tenant,
+        args: &serde_json::Value,
+    ) -> Result<bool> {
         if args_marked(args) {
             return Ok(true);
         }
-        let mut reads = Vec::new();
-        crate::lineage_db::bridge::reads_in_args(args, &mut reads);
+        let base = crate::lineage_db::bridge::PathBase::here();
+        let Some(mut reads) = crate::lineage_db::bridge::reads_in_args(args, &base) else {
+            return Ok(true);
+        };
+        let tenant = tenant.to_string();
+        for handle in crate::lineage_db::bridge::registry_handles(args) {
+            match self.handle_reads(&tenant, handle) {
+                Some(found) => reads.extend(found),
+                None => return Ok(true),
+            }
+        }
         for read in &reads {
             if self.read_restricted(read, None)? {
                 return Ok(true);
@@ -305,9 +331,9 @@ impl<'db> ExportBoundary<'db> {
         args: &serde_json::Value,
         source_args: Option<&serde_json::Value>,
     ) -> Result<blut_types::trust::DataClass> {
-        let mut restricted = tenant.is_restricted() || self.launch_restricted(args)?;
+        let mut restricted = tenant.is_restricted() || self.launch_restricted_in(tenant, args)?;
         if let Some(source) = source_args {
-            restricted |= self.launch_restricted(source)?;
+            restricted |= self.launch_restricted_in(tenant, source)?;
         }
         Ok(if restricted {
             blut_types::trust::DataClass::Restricted
