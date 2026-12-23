@@ -34,25 +34,37 @@
 //! is printed, and cut short before it is escaped; a refusal lists at most
 //! [`MAX_ERROR_LINES`] node errors and counts the rest, so what a server says
 //! costs a bounded amount to print.
+//!
+//! No answer is parsed into a [`serde_json::Value`], which can take a
+//! hundred times the bytes of its text: each is read once, as it is parsed,
+//! keeping only what the client uses (the prompt id, the first node errors,
+//! the prompt's status and output files, whether it is queued), and each
+//! request reads at most its own number of bytes. The answers to
+//! `POST /interrupt` and to deleting from the queue are not read at all:
+//! only their status is used. What one answer costs is its bytes and what
+//! is kept.
 
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use http_body_util::{BodyExt as _, Full, Limited};
+use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode, Uri, header};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::ser::CompactFormatter;
+use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::Instant;
 
 use super::convert::is_plain_name;
+use super::stream::{self, Field, IsObject, Leaf, LeafPick, Lenient, Pick, Sink, Transcode};
 
 /// The schema of `comfy-result.json`.
 pub const RESULT_SCHEMA: &str = "blut.comfy-result/v1";
@@ -68,8 +80,18 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// The first wait before asking for the prompt's history, and the longest.
 const FIRST_POLL: Duration = Duration::from_millis(100);
 const LONGEST_POLL: Duration = Duration::from_secs(2);
-/// The largest JSON answer read (`/history` echoes the prompt; a full
-/// `/object_info` is a few MiB).
+/// The most bytes read of an answer to `POST /prompt`. ComfyUI gives an
+/// error for each bad input, and a value-not-in-list error quotes every
+/// choice the server has, so a refusal can run to MiB; a message lists only
+/// the first [`MAX_ERROR_LINES`] errors.
+const MAX_PROMPT_ANSWER: usize = 8 * 1024 * 1024;
+/// The most bytes read of a `/history/{id}` answer: the prompt it echoes (at
+/// most 128 KiB, one command-line argument) and the descriptions of up to
+/// [`MAX_OUTPUT_FILES`] files.
+const MAX_HISTORY_ANSWER: usize = 16 * 1024 * 1024;
+/// The most bytes read of a `/queue` answer, which holds each waiting
+/// prompt whole, or of an `/object_info` answer, a few MiB for a full
+/// server.
 const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
 /// The most output files one run fetches ([`Limits::max_files`]).
 pub const MAX_OUTPUT_FILES: usize = 10_000;
@@ -202,6 +224,16 @@ struct Prefix {
     limit: usize,
 }
 
+impl Prefix {
+    /// What was kept, without a character cut in two at its end.
+    fn text(&self) -> &str {
+        match std::str::from_utf8(&self.kept) {
+            Ok(text) => text,
+            Err(e) => std::str::from_utf8(&self.kept[..e.valid_up_to()]).unwrap_or_default(),
+        }
+    }
+}
+
 impl std::io::Write for Prefix {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let room = self.limit - self.kept.len();
@@ -218,26 +250,88 @@ impl std::io::Write for Prefix {
     }
 }
 
-/// A JSON value from the server as one escaped line. Only as much of it is
-/// written out as [`shown`] can keep: every character escapes to at least
-/// its own bytes, so a prefix one character longer than [`SHOWN_BYTES`]
-/// (after a character cut in two is dropped) is always cut with its `…`.
-fn shown_json(value: &Value) -> String {
-    match value {
-        Value::String(s) => shown(s),
-        other => {
-            let mut prefix = Prefix {
-                kept: Vec::new(),
-                limit: SHOWN_BYTES + 4,
-            };
-            // Stopped at the limit, the error is the cut: what was kept is shown.
-            let _ = serde_json::to_writer(&mut prefix, other);
-            let text = match std::str::from_utf8(&prefix.kept) {
-                Ok(text) => text,
-                Err(e) => std::str::from_utf8(&prefix.kept[..e.valid_up_to()]).unwrap_or_default(),
-            };
-            shown(text)
-        }
+/// A whole answer as [`shown`] shows it, as the server wrote it, JSON or
+/// not. Every character escapes to at least its own bytes, so a prefix a
+/// character longer than [`SHOWN_BYTES`] is always cut with its `…`, and
+/// only that prefix is read.
+fn shown_answer(answer: &[u8]) -> String {
+    if answer.iter().all(u8::is_ascii_whitespace) {
+        return "an empty answer".to_string();
+    }
+    let prefix = &answer[..answer.len().min(SHOWN_BYTES + 4)];
+    shown(&String::from_utf8_lossy(prefix))
+}
+
+/// A JSON value from the server as [`shown`] shows it, made as the value
+/// is read: a string escaped and cut, any other value written out as
+/// compact JSON only until it passes what is shown, then escaped and cut.
+/// Nothing of the value is held but what is shown.
+struct Shown;
+
+impl Shown {
+    /// What `write` writes as compact JSON, cut and escaped. Every character
+    /// escapes to at least its own bytes, so a prefix one character longer
+    /// than [`SHOWN_BYTES`] is always cut with its `…`.
+    fn compact<E>(
+        write: impl FnOnce(Transcode<'_, '_, Prefix, CompactFormatter>) -> Result<(), E>,
+    ) -> Result<String, E> {
+        let mut prefix = Prefix {
+            kept: Vec::new(),
+            limit: SHOWN_BYTES + 4,
+        };
+        let mut sink = Sink::new(&mut prefix, CompactFormatter);
+        write(Transcode(&mut sink))?;
+        // A write that failed is the cut: what was kept is shown.
+        let _ = sink.finish();
+        Ok(shown(prefix.text()))
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Shown {
+    type Value = String;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Shown {
+    type Value = String;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
+        Ok(shown(v))
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<String, E> {
+        Self::compact(|t| t.visit_bool(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<String, E> {
+        Self::compact(|t| t.visit_i64(v))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<String, E> {
+        Self::compact(|t| t.visit_u64(v))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<String, E> {
+        Self::compact(|t| t.visit_f64(v))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<String, E> {
+        Self::compact(|t| t.visit_unit())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<String, A::Error> {
+        Self::compact(|t| t.visit_seq(seq))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<String, A::Error> {
+        Self::compact(|t| t.visit_map(map))
     }
 }
 
@@ -360,31 +454,41 @@ impl Http {
         })
     }
 
-    /// A JSON request; the status and the answer (`Value::Null` when the
-    /// body is empty).
-    async fn json(
+    /// A request, and its answer's bytes: at most `max` of them, all within
+    /// [`REQUEST_TIMEOUT`]. The answer is not parsed here: each caller reads
+    /// from it only what it uses.
+    async fn fetch(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
-    ) -> Result<(StatusCode, Value), RunError> {
+        max: usize,
+    ) -> Result<(StatusCode, Vec<u8>), RunError> {
         let exchange = async {
             let response = self.send(method, path, body).await?;
             let status = response.status();
-            let bytes = Limited::new(response.into_body(), MAX_JSON_BYTES)
-                .collect()
-                .await
-                .map_err(|e| RunError::Protocol(format!("{path}: reading the answer: {e}")))?
-                .to_bytes();
-            if bytes.iter().all(u8::is_ascii_whitespace) {
-                return Ok((status, Value::Null));
+            // Room for the length the server gives, within `max`; without
+            // one, the answer is read in growing steps.
+            let length = response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut bytes = Vec::with_capacity(length.min(max));
+            let mut body = response.into_body();
+            while let Some(frame) = body.frame().await {
+                let frame = frame
+                    .map_err(|e| RunError::Protocol(format!("{path}: reading the answer: {e}")))?;
+                if let Ok(data) = frame.into_data() {
+                    if data.len() > max - bytes.len() {
+                        return Err(RunError::Protocol(format!(
+                            "{path}: the answer is longer than {max} bytes, the most read of it"
+                        )));
+                    }
+                    bytes.extend_from_slice(&data);
+                }
             }
-            let value = serde_json::from_slice(&bytes).map_err(|e| {
-                RunError::Protocol(format!(
-                    "{path}: HTTP {status}, and the answer is not JSON: {e}"
-                ))
-            })?;
-            Ok((status, value))
+            Ok((status, bytes))
         };
         tokio::time::timeout(REQUEST_TIMEOUT, exchange)
             .await
@@ -537,9 +641,9 @@ pub async fn run(
     };
     eprintln!("blut-web comfy run: queued prompt {}", shown(&prompt_id));
 
-    // 2. Wait.
-    let entry = tokio::select! {
-        done = wait(&http, &prompt_id) => done?,
+    // 2. Wait. The outputs it reports are checked before any is fetched.
+    let wanted = tokio::select! {
+        done = wait(&http, &prompt_id, nodes, request.limits.max_files) => done?,
         () = tokio::time::sleep_until(deadline) => {
             let stopped = stop(&http, &prompt_id).await;
             return Err(RunError::Timeout { stopped });
@@ -555,7 +659,7 @@ pub async fn run(
     // timeout or a stop, which drop the future mid-file, can remove it too.
     let mut made = Made::default();
     let fetched = tokio::select! {
-        fetched = fetch(&http, nodes, &entry, &request.out, request.limits, &mut made) => fetched,
+        fetched = fetch(&http, wanted, &request.out, request.limits.max_bytes, &mut made) => fetched,
         () = tokio::time::sleep_until(deadline) => Err(RunError::Timeout { stopped: false }),
         () = &mut cancel => Err(RunError::Cancelled),
     };
@@ -582,32 +686,37 @@ async fn submit(http: &Http, prompt: &Value) -> Result<String, RunError> {
     let mut id = [0u8; 16];
     getrandom::getrandom(&mut id).map_err(|e| RunError::Local(format!("make a client id: {e}")))?;
     let body = json!({"prompt": prompt, "client_id": faster_hex::hex_string(&id)});
-    let (status, answer) = http.json(Method::POST, "/prompt", Some(&body)).await?;
-    if status == StatusCode::BAD_REQUEST {
-        return Err(RunError::Refused(node_errors(&answer)));
-    }
-    if status != StatusCode::OK {
+    let (status, bytes) = http
+        .fetch(Method::POST, "/prompt", Some(&body), MAX_PROMPT_ANSWER)
+        .await?;
+    if status != StatusCode::OK && status != StatusCode::BAD_REQUEST {
         return Err(RunError::Protocol(format!(
             "/prompt: HTTP {status}: {}",
-            shown_json(&answer)
+            shown_answer(&bytes)
         )));
     }
-    if let Some(errors) = answer.get("node_errors").and_then(Value::as_object)
-        && !errors.is_empty()
-    {
+    let answer = stream::read(&bytes, Lenient(PromptAnswerPick)).map_err(|e| {
+        RunError::Protocol(format!(
+            "/prompt: HTTP {status}, and the answer is not JSON: {e}"
+        ))
+    })?;
+    if status == StatusCode::BAD_REQUEST {
+        return Err(RunError::Refused(answer.node_errors(&bytes)));
+    }
+    if answer.nodes > 0 {
         // Queued, but some outputs were left out as invalid.
         eprintln!(
             "blut-web comfy run: ComfyUI queued the prompt without some outputs:\n{}",
-            node_errors(&answer)
+            answer.node_errors(&bytes)
         );
     }
-    match answer.get("prompt_id").and_then(Value::as_str) {
-        Some(id) if !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control) => {
-            Ok(id.to_string())
+    match answer.prompt_id {
+        Leaf::Str(id) if !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control) => {
+            Ok(id)
         }
         _ => Err(RunError::Protocol(format!(
             "/prompt: no usable prompt_id in {}",
-            shown_json(&answer)
+            shown_answer(&bytes)
         ))),
     }
 }
@@ -616,129 +725,451 @@ async fn submit(http: &Http, prompt: &Value) -> Result<String, RunError> {
 /// each; the rest are counted.
 pub const MAX_ERROR_LINES: usize = 50;
 
-/// ComfyUI's validation errors, one line each, escaped: the first
-/// [`MAX_ERROR_LINES`], then how many more there are. A node's id and class
-/// are escaped once for all its lines, and an error past the limit is only
-/// counted, so the work and the text are bounded however many errors the
-/// server reports.
-fn node_errors(answer: &Value) -> String {
-    let mut lines = Vec::new();
-    if let Some(error) = answer.get("error") {
-        let message = error.get("message").map(shown_json).unwrap_or_default();
-        let details = error.get("details").map(shown_json).unwrap_or_default();
-        lines.push(if details.is_empty() {
-            message
-        } else {
-            format!("{message}: {details}")
-        });
-    }
-    let mut listed = 0;
-    let mut more = 0;
-    if let Some(nodes) = answer.get("node_errors").and_then(Value::as_object) {
-        for (node, report) in nodes {
-            let errors = report
-                .get("errors")
-                .and_then(Value::as_array)
-                .map_or(&[][..], Vec::as_slice);
-            let room = MAX_ERROR_LINES - listed;
-            more += errors.len().saturating_sub(room);
-            let errors = &errors[..errors.len().min(room)];
-            if errors.is_empty() {
-                continue;
-            }
-            let node = shown(node);
-            let class = report.get("class_type").map(shown_json).unwrap_or_default();
-            for error in errors {
-                let message = error.get("message").map(shown_json).unwrap_or_default();
-                let details = error.get("details").map(shown_json).unwrap_or_default();
-                lines.push(format!(
-                    "  node {node} ({class}): {message}{}",
-                    if details.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {details}")
-                    }
-                ));
-            }
-            listed += errors.len();
-        }
-    }
-    if more > 0 {
-        lines.push(format!(
-            "  and {more} more node error{}, not listed",
-            if more == 1 { "" } else { "s" }
-        ));
-    }
-    if lines.is_empty() {
-        lines.push(shown_json(answer));
-    }
-    lines.join("\n")
+/// What the client reads of an answer to `POST /prompt`: the prompt id and
+/// ComfyUI's validation errors, as the lines a message lists. The first
+/// [`MAX_ERROR_LINES`] node errors are kept, each [`Shown`] as it is read,
+/// and the rest only counted, so what is held is bounded however many
+/// errors the server reports.
+#[derive(Default)]
+struct PromptAnswer {
+    prompt_id: Leaf,
+    /// `error`, as one line, when the answer has one.
+    error: Option<String>,
+    /// How many nodes `node_errors` names.
+    nodes: usize,
+    /// A line for each node error listed.
+    lines: Vec<String>,
+    /// How many node errors are not listed.
+    more: usize,
 }
 
-/// Poll `/history/{id}` until the prompt completes; its history entry.
-async fn wait(http: &Http, prompt_id: &str) -> Result<Value, RunError> {
+impl PromptAnswer {
+    /// The validation errors, one line each: `error`, the node errors
+    /// listed, and how many more there are. When the answer holds none of
+    /// these, it is shown as the server wrote it (`answer`, its bytes).
+    fn node_errors(&self, answer: &[u8]) -> String {
+        let mut lines: Vec<String> = self.error.iter().chain(&self.lines).cloned().collect();
+        if self.more > 0 {
+            lines.push(format!(
+                "  and {} more node error{}, not listed",
+                self.more,
+                if self.more == 1 { "" } else { "s" }
+            ));
+        }
+        if lines.is_empty() {
+            lines.push(shown_answer(answer));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Reads a [`PromptAnswer`].
+struct PromptAnswerPick;
+
+impl<'de> Pick<'de> for PromptAnswerPick {
+    type Value = PromptAnswer;
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<PromptAnswer, A::Error> {
+        let mut answer = PromptAnswer::default();
+        while let Some(field) = map.next_key_seed(Field(&["prompt_id", "error", "node_errors"]))? {
+            match field {
+                Some(0) => answer.prompt_id = map.next_value_seed(Lenient(LeafPick))?,
+                Some(1) => answer.error = Some(map.next_value_seed(Lenient(MessagePick))?.line()),
+                Some(_) => {
+                    // A key given twice counts once, its last value, as in
+                    // a parsed object.
+                    answer.nodes = 0;
+                    answer.lines.clear();
+                    answer.more = 0;
+                    map.next_value_seed(Lenient(NodeErrorsPick(&mut answer)))?;
+                }
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(answer)
+    }
+}
+
+/// An error's `message` and `details`, each [`Shown`].
+#[derive(Default)]
+struct Message {
+    message: String,
+    details: String,
+}
+
+impl Message {
+    /// `message: details`, or the message alone when there are no details.
+    fn line(&self) -> String {
+        if self.details.is_empty() {
+            self.message.clone()
+        } else {
+            format!("{}: {}", self.message, self.details)
+        }
+    }
+}
+
+/// Reads a [`Message`].
+struct MessagePick;
+
+impl<'de> Pick<'de> for MessagePick {
+    type Value = Message;
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<Message, A::Error> {
+        let mut message = Message::default();
+        while let Some(field) = map.next_key_seed(Field(&["message", "details"]))? {
+            match field {
+                Some(0) => message.message = map.next_value_seed(Shown)?,
+                Some(_) => message.details = map.next_value_seed(Shown)?,
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(message)
+    }
+}
+
+/// Reads `node_errors` into a [`PromptAnswer`]: a line for each error while
+/// there is room, a count past it. A node's id is escaped once, for all its
+/// lines, and only when it has a line.
+struct NodeErrorsPick<'a>(&'a mut PromptAnswer);
+
+impl<'de> Pick<'de> for NodeErrorsPick<'_> {
+    type Value = ();
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let answer = self.0;
+        while let Some(node) = map.next_key::<String>()? {
+            answer.nodes += 1;
+            let room = MAX_ERROR_LINES - answer.lines.len();
+            let report = map.next_value_seed(Lenient(ReportPick { room }))?;
+            answer.more += report.unlisted;
+            if report.errors.is_empty() {
+                continue;
+            }
+            let node = shown(&node);
+            for error in &report.errors {
+                answer.lines.push(format!(
+                    "  node {node} ({}): {}",
+                    report.class,
+                    error.line()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One node's report in `node_errors`: its class, [`Shown`], its first
+/// errors, and how many more it has.
+#[derive(Default)]
+struct Report {
+    class: String,
+    errors: Vec<Message>,
+    unlisted: usize,
+}
+
+/// Reads a [`Report`], keeping at most `room` errors.
+struct ReportPick {
+    room: usize,
+}
+
+impl<'de> Pick<'de> for ReportPick {
+    type Value = Report;
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<Report, A::Error> {
+        let mut report = Report::default();
+        while let Some(field) = map.next_key_seed(Field(&["class_type", "errors"]))? {
+            match field {
+                Some(0) => report.class = map.next_value_seed(Shown)?,
+                Some(_) => {
+                    (report.errors, report.unlisted) =
+                        map.next_value_seed(Lenient(ErrorsPick { room: self.room }))?;
+                }
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// A node's `errors`: the first `room` of them, and how many more.
+struct ErrorsPick {
+    room: usize,
+}
+
+impl<'de> Pick<'de> for ErrorsPick {
+    type Value = (Vec<Message>, usize);
+
+    fn seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(Vec<Message>, usize), A::Error> {
+        let mut listed = Vec::new();
+        let mut more = 0;
+        loop {
+            if listed.len() < self.room {
+                match seq.next_element_seed(Lenient(MessagePick))? {
+                    Some(error) => listed.push(error),
+                    None => break,
+                }
+            } else if seq.next_element::<IgnoredAny>()?.is_some() {
+                more += 1;
+            } else {
+                break;
+            }
+        }
+        Ok((listed, more))
+    }
+}
+
+/// Poll `/history/{id}` until the prompt completes; its output files,
+/// checked ([`OutputsSeed`]).
+async fn wait(
+    http: &Http,
+    prompt_id: &str,
+    nodes: &Map<String, Value>,
+    max_files: usize,
+) -> Result<Vec<Output>, RunError> {
     let path = format!("/history/{}", encode(prompt_id));
     let mut delay = FIRST_POLL;
     loop {
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(LONGEST_POLL);
-        let (status, answer) = http.json(Method::GET, &path, None).await?;
+        let (status, bytes) = http
+            .fetch(Method::GET, &path, None, MAX_HISTORY_ANSWER)
+            .await?;
         if status != StatusCode::OK {
             return Err(RunError::Protocol(format!(
                 "{path}: HTTP {status}: {}",
-                shown_json(&answer)
+                shown_answer(&bytes)
             )));
         }
-        let Some(entry) = answer.get(prompt_id) else {
-            continue; // Still queued or running.
+        let history = HistoryPick {
+            prompt_id,
+            nodes,
+            max_files,
         };
-        let state = entry.get("status");
-        if state
-            .and_then(|s| s.get("status_str"))
-            .and_then(Value::as_str)
-            == Some("error")
-        {
-            return Err(RunError::Execution(execution_error(entry)));
-        }
-        if state
-            .and_then(|s| s.get("completed"))
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            return Ok(entry.clone());
+        let progress = stream::read(&bytes, Lenient(history)).map_err(|e| {
+            RunError::Protocol(format!(
+                "{path}: HTTP {status}, and the answer is not JSON: {e}"
+            ))
+        })?;
+        match progress {
+            Progress::Waiting => {}
+            Progress::Failed(why) => return Err(RunError::Execution(why)),
+            Progress::Done(outputs) => return outputs,
         }
     }
 }
 
-/// What a failed history entry says went wrong, escaped.
-fn execution_error(entry: &Value) -> String {
-    let messages = entry
-        .get("status")
-        .and_then(|s| s.get("messages"))
-        .and_then(Value::as_array);
-    for message in messages.into_iter().flatten() {
-        let (Some(kind), Some(data)) = (message.get(0).and_then(Value::as_str), message.get(1))
-        else {
-            continue;
-        };
-        match kind {
-            "execution_error" => {
-                let field = |key: &str| data.get(key).map(shown_json).unwrap_or_default();
-                return format!(
-                    "node {} ({}): {}: {}",
-                    field("node_id"),
-                    field("node_type"),
-                    field("exception_type"),
-                    field("exception_message")
-                );
+/// Where a prompt is, as its `/history/{id}` answer says.
+#[derive(Default)]
+enum Progress {
+    /// Not in the history: still queued or running.
+    #[default]
+    Waiting,
+    /// Its status is `error`; what went wrong, escaped.
+    Failed(String),
+    /// It completed: its output files, checked, or why they are refused.
+    Done(Result<Vec<Output>, RunError>),
+}
+
+/// Reads a `/history/{id}` answer: of all it holds, only the entry of
+/// `prompt_id`, and of that only its status and its output files.
+struct HistoryPick<'a> {
+    prompt_id: &'a str,
+    nodes: &'a Map<String, Value>,
+    max_files: usize,
+}
+
+impl<'de> Pick<'de> for HistoryPick<'_> {
+    type Value = Progress;
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<Progress, A::Error> {
+        let mut progress = Progress::Waiting;
+        let ours = std::slice::from_ref(&self.prompt_id);
+        while let Some(field) = map.next_key_seed(Field(ours))? {
+            if field.is_some() {
+                let entry = EntryPick {
+                    nodes: self.nodes,
+                    max_files: self.max_files,
+                };
+                progress = map.next_value_seed(Lenient(entry))?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
             }
-            "execution_interrupted" => {
-                return "the prompt was interrupted on the server".to_string();
-            }
-            _ => {}
         }
+        Ok(progress)
     }
-    "the prompt's status is error".to_string()
+}
+
+/// Reads one prompt's history entry.
+struct EntryPick<'a> {
+    nodes: &'a Map<String, Value>,
+    max_files: usize,
+}
+
+impl<'de> Pick<'de> for EntryPick<'_> {
+    type Value = Progress;
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<Progress, A::Error> {
+        let mut status = Status::default();
+        let mut outputs = Ok(Vec::new());
+        while let Some(field) = map.next_key_seed(Field(&["status", "outputs"]))? {
+            match field {
+                Some(0) => status = map.next_value_seed(Lenient(StatusPick))?,
+                Some(_) => {
+                    outputs = map.next_value_seed(OutputsSeed {
+                        nodes: self.nodes,
+                        max_files: self.max_files,
+                    })?;
+                }
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        // An error is reported before the outputs are looked at.
+        Ok(if status.status_str.as_str() == Some("error") {
+            Progress::Failed(
+                status
+                    .failure
+                    .unwrap_or_else(|| "the prompt's status is error".to_string()),
+            )
+        } else if status.completed == Leaf::Bool(true) {
+            Progress::Done(outputs)
+        } else {
+            Progress::Waiting
+        })
+    }
+}
+
+/// An entry's `status`: `status_str`, `completed`, and what the first
+/// failure among its `messages` says.
+#[derive(Default)]
+struct Status {
+    status_str: Leaf,
+    completed: Leaf,
+    failure: Option<String>,
+}
+
+/// Reads a [`Status`].
+struct StatusPick;
+
+impl<'de> Pick<'de> for StatusPick {
+    type Value = Status;
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<Status, A::Error> {
+        let mut status = Status::default();
+        while let Some(field) =
+            map.next_key_seed(Field(&["status_str", "completed", "messages"]))?
+        {
+            match field {
+                Some(0) => status.status_str = map.next_value_seed(Lenient(LeafPick))?,
+                Some(1) => status.completed = map.next_value_seed(Lenient(LeafPick))?,
+                Some(_) => status.failure = map.next_value_seed(Lenient(MessagesPick))?,
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(status)
+    }
+}
+
+/// A status's `messages`: what the first failure among them says, an
+/// `execution_error` or an `execution_interrupted`. The messages after it
+/// are read and dropped.
+struct MessagesPick;
+
+impl<'de> Pick<'de> for MessagesPick {
+    type Value = Option<String>;
+
+    fn seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<String>, A::Error> {
+        while let Some(failure) = seq.next_element_seed(Lenient(StatusMessagePick))? {
+            if failure.is_some() {
+                stream::skip_rest(seq)?;
+                return Ok(failure);
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// One status message, `[kind, data]`: what it says went wrong, when it is
+/// a failure.
+struct StatusMessagePick;
+
+impl<'de> Pick<'de> for StatusMessagePick {
+    type Value = Option<String>;
+
+    fn seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<String>, A::Error> {
+        let kind = seq
+            .next_element_seed(Lenient(LeafPick))?
+            .unwrap_or_default();
+        let failure = match kind.as_str() {
+            Some("execution_error") => seq
+                .next_element_seed(Lenient(ExecutionErrorPick))?
+                .map(|error| error.line()),
+            Some("execution_interrupted") => seq
+                .next_element::<IgnoredAny>()?
+                .map(|_| "the prompt was interrupted on the server".to_string()),
+            _ => None,
+        };
+        stream::skip_rest(seq)?;
+        Ok(failure)
+    }
+}
+
+/// An `execution_error`'s data, each field [`Shown`].
+#[derive(Default)]
+struct ExecutionError {
+    node_id: String,
+    node_type: String,
+    exception_type: String,
+    exception_message: String,
+}
+
+impl ExecutionError {
+    fn line(&self) -> String {
+        format!(
+            "node {} ({}): {}: {}",
+            self.node_id, self.node_type, self.exception_type, self.exception_message
+        )
+    }
+}
+
+/// Reads an [`ExecutionError`].
+struct ExecutionErrorPick;
+
+impl<'de> Pick<'de> for ExecutionErrorPick {
+    type Value = ExecutionError;
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<ExecutionError, A::Error> {
+        let mut error = ExecutionError::default();
+        let fields = [
+            "node_id",
+            "node_type",
+            "exception_type",
+            "exception_message",
+        ];
+        while let Some(field) = map.next_key_seed(Field(&fields))? {
+            let slot = match field {
+                Some(0) => &mut error.node_id,
+                Some(1) => &mut error.node_type,
+                Some(2) => &mut error.exception_type,
+                Some(_) => &mut error.exception_message,
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+            };
+            *slot = map.next_value_seed(Shown)?;
+        }
+        Ok(error)
+    }
 }
 
 /// Stop the prompt `id`: delete it from the queue while it waits, interrupt
@@ -747,29 +1178,29 @@ fn execution_error(entry: &Value) -> String {
 /// sent and accepted. Failures are reported and otherwise ignored: the run
 /// is ending anyway.
 async fn stop(http: &Http, prompt_id: &str) -> bool {
-    let in_list = |queue: &Value, list: &str| {
-        queue
-            .get(list)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .any(|item| item.get(1).and_then(Value::as_str) == Some(prompt_id))
+    let queue = tokio::time::timeout(
+        STOP_TIMEOUT,
+        http.fetch(Method::GET, "/queue", None, MAX_JSON_BYTES),
+    )
+    .await;
+    let queued = match queue {
+        Ok(Ok((StatusCode::OK, bytes))) => stream::read(&bytes, Lenient(QueuePick(prompt_id))).ok(),
+        _ => None,
     };
-    let queue = tokio::time::timeout(STOP_TIMEOUT, http.json(Method::GET, "/queue", None)).await;
-    let (path, body) = match queue {
-        Ok(Ok((StatusCode::OK, queue))) if in_list(&queue, "queue_pending") => {
-            ("/queue", json!({"delete": [prompt_id]}))
-        }
-        Ok(Ok((StatusCode::OK, queue))) if !in_list(&queue, "queue_running") => {
-            // Neither waiting nor running: it has just ended.
-            return false;
-        }
+    let (path, body) = match queued {
+        Some(queued) if queued.pending => ("/queue", json!({"delete": [prompt_id]})),
+        // Neither waiting nor running: it has just ended.
+        Some(queued) if !queued.running => return false,
         _ => ("/interrupt", json!({"prompt_id": prompt_id})),
     };
-    match tokio::time::timeout(STOP_TIMEOUT, http.json(Method::POST, path, Some(&body))).await {
-        Ok(Ok((StatusCode::OK, _))) => true,
-        Ok(Ok((status, _))) => {
-            eprintln!("blut-web comfy run: POST {path} answered HTTP {status}");
+    // Only the status is used: the answer is not read.
+    match tokio::time::timeout(STOP_TIMEOUT, http.send(Method::POST, path, Some(&body))).await {
+        Ok(Ok(response)) if response.status() == StatusCode::OK => true,
+        Ok(Ok(response)) => {
+            eprintln!(
+                "blut-web comfy run: POST {path} answered HTTP {}",
+                response.status()
+            );
             false
         }
         Ok(Err(e)) => {
@@ -783,6 +1214,76 @@ async fn stop(http: &Http, prompt_id: &str) -> bool {
     }
 }
 
+/// Whether a prompt is waiting or running, as `/queue` says.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Queued {
+    pending: bool,
+    running: bool,
+}
+
+/// Reads a `/queue` answer, which lists each prompt waiting or running as
+/// `[number, id, prompt, …]`: whether the prompt with this id is among
+/// either. Nothing else is kept.
+struct QueuePick<'a>(&'a str);
+
+impl<'de> Pick<'de> for QueuePick<'_> {
+    type Value = Queued;
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<Queued, A::Error> {
+        let mut queued = Queued::default();
+        while let Some(field) = map.next_key_seed(Field(&["queue_pending", "queue_running"]))? {
+            match field {
+                Some(0) => queued.pending = map.next_value_seed(Lenient(ListsPrompt(self.0)))?,
+                Some(_) => queued.running = map.next_value_seed(Lenient(ListsPrompt(self.0)))?,
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(queued)
+    }
+}
+
+/// Whether a list of queue items holds the prompt with this id.
+struct ListsPrompt<'a>(&'a str);
+
+impl<'de> Pick<'de> for ListsPrompt<'_> {
+    type Value = bool;
+
+    fn seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        let mut found = false;
+        while let Some(this) = seq.next_element_seed(Lenient(IsPrompt(self.0)))? {
+            found |= this;
+        }
+        Ok(found)
+    }
+}
+
+/// Whether a queue item, `[number, id, …]`, is the prompt with this id.
+struct IsPrompt<'a>(&'a str);
+
+impl<'de> Pick<'de> for IsPrompt<'_> {
+    type Value = bool;
+
+    fn seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        let is = seq.next_element::<IgnoredAny>()?.is_some()
+            && seq.next_element_seed(Lenient(Equals(self.0)))? == Some(true);
+        stream::skip_rest(seq)?;
+        Ok(is)
+    }
+}
+
+/// Whether a value is this string; nothing is copied.
+struct Equals<'a>(&'a str);
+
+impl<'de> Pick<'de> for Equals<'_> {
+    type Value = bool;
+
+    fn str<E: de::Error>(self, text: &str) -> Result<bool, E> {
+        Ok(text == self.0)
+    }
+}
+
 /// One output the server reported.
 struct Output {
     node: String,
@@ -791,81 +1292,221 @@ struct Output {
     kind: String,
 }
 
-/// The output files a history entry lists, checked: every node is one of
+/// A history entry's `outputs`, checked as it is read: every node is one of
 /// the prompt's, every file name a plain base name, no two files of a node
-/// share a name, and there are at most `max_files`. Linear in the entry's
-/// size, and it stops at the first file past `max_files`.
-fn outputs(
-    nodes: &serde_json::Map<String, Value>,
-    entry: &Value,
+/// share a name, and there are at most `max_files`. Each list of a node
+/// (`images`, `gifs`, `audio`, …) holds file descriptions; anything else
+/// (text, flags) is not a file. Past the first problem the rest is read and
+/// dropped, so what is kept is at most `max_files` descriptions however
+/// much the server lists. Linear in the answer's size.
+struct OutputsSeed<'a> {
+    nodes: &'a Map<String, Value>,
     max_files: usize,
-) -> Result<Vec<Output>, RunError> {
-    let mut found: Vec<Output> = Vec::new();
-    let mut names: HashSet<(&str, &str)> = HashSet::new();
-    let Some(by_node) = entry.get("outputs") else {
-        return Ok(found);
-    };
-    let Some(by_node) = by_node.as_object() else {
-        return Err(RunError::Protocol(format!(
-            "the history's outputs are not an object: {}",
-            shown_json(by_node)
-        )));
-    };
-    for (node, lists) in by_node {
-        if !nodes.contains_key(node) {
-            return Err(RunError::Protocol(format!(
-                "the server reported outputs of node {}, which is not in the prompt",
-                shown(node)
-            )));
-        }
-        // Each list (`images`, `gifs`, `audio`, …) holds file descriptions;
-        // anything else (text, flags) is not a file.
-        for item in lists
-            .as_object()
-            .into_iter()
-            .flat_map(|o| o.values())
-            .filter_map(Value::as_array)
-            .flatten()
-        {
-            let Some(filename) = item.get("filename").and_then(Value::as_str) else {
-                continue;
-            };
-            if !is_plain_name(filename) {
-                return Err(RunError::Protocol(format!(
-                    "the server named an output of node {} \"{}\", which is not a plain file \
-                     name; refused",
-                    shown(node),
-                    shown(filename)
-                )));
-            }
-            if !names.insert((node.as_str(), filename)) {
-                return Err(RunError::Protocol(format!(
-                    "two outputs of node {} are both named \"{}\"",
-                    shown(node),
-                    shown(filename)
-                )));
-            }
-            if found.len() == max_files {
-                return Err(RunError::Protocol(format!(
-                    "the server reported more than {max_files} output files, the most one run \
-                     fetches; refused before fetching any"
-                )));
-            }
-            let text = |key: &str, default: &str| {
-                item.get(key)
-                    .and_then(Value::as_str)
-                    .unwrap_or(default)
-                    .to_string()
-            };
-            found.push(Output {
-                node: node.clone(),
-                filename: filename.to_string(),
-                subfolder: text("subfolder", ""),
-                kind: text("type", "output"),
-            });
-        }
+}
+
+impl OutputsSeed<'_> {
+    /// `outputs` is not an object: refused, shown as it is.
+    fn not_an_object<E>(shown: String) -> Result<Result<Vec<Output>, RunError>, E> {
+        Ok(Err(RunError::Protocol(format!(
+            "the history's outputs are not an object: {shown}"
+        ))))
     }
-    Ok(found)
+}
+
+impl<'de> DeserializeSeed<'de> for OutputsSeed<'_> {
+    type Value = Result<Vec<Output>, RunError>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for OutputsSeed<'_> {
+    type Value = Result<Vec<Output>, RunError>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an object of node id to outputs")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut found = Found {
+            files: Vec::new(),
+            names: HashSet::new(),
+            max_files: self.max_files,
+            problem: None,
+        };
+        while let Some(node) = map.next_key::<String>()? {
+            if found.problem.is_none() && !self.nodes.contains_key(&node) {
+                found.problem = Some(RunError::Protocol(format!(
+                    "the server reported outputs of node {}, which is not in the prompt",
+                    shown(&node)
+                )));
+            }
+            if found.problem.is_some() {
+                map.next_value::<IgnoredAny>()?;
+                continue;
+            }
+            map.next_value_seed(Lenient(NodeOutputs {
+                node: &node,
+                found: &mut found,
+            }))?;
+        }
+        Ok(match found.problem {
+            Some(problem) => Err(problem),
+            None => Ok(found.files),
+        })
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Self::not_an_object(Shown.visit_bool(v)?)
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Self::not_an_object(Shown.visit_i64(v)?)
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Self::not_an_object(Shown.visit_u64(v)?)
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Self::not_an_object(Shown.visit_f64(v)?)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Self::not_an_object(Shown.visit_str(v)?)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Self::not_an_object(Shown.visit_unit()?)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        Self::not_an_object(Shown.visit_seq(seq)?)
+    }
+}
+
+/// The output files found so far, the names each node has used, and the
+/// first problem.
+struct Found {
+    files: Vec<Output>,
+    names: HashSet<(String, String)>,
+    max_files: usize,
+    problem: Option<RunError>,
+}
+
+impl Found {
+    /// Take the file `item` describes, of `node`, or note why it is refused.
+    /// A description without a file name is not a file.
+    fn add(&mut self, node: &str, item: Item) {
+        let Leaf::Str(filename) = item.filename else {
+            return;
+        };
+        if !is_plain_name(&filename) {
+            self.problem = Some(RunError::Protocol(format!(
+                "the server named an output of node {} \"{}\", which is not a plain file name; \
+                 refused",
+                shown(node),
+                shown(&filename)
+            )));
+            return;
+        }
+        if !self.names.insert((node.to_string(), filename.clone())) {
+            self.problem = Some(RunError::Protocol(format!(
+                "two outputs of node {} are both named \"{}\"",
+                shown(node),
+                shown(&filename)
+            )));
+            return;
+        }
+        if self.files.len() == self.max_files {
+            self.problem = Some(RunError::Protocol(format!(
+                "the server reported more than {} output files, the most one run fetches; \
+                 refused before fetching any",
+                self.max_files
+            )));
+            return;
+        }
+        self.files.push(Output {
+            node: node.to_string(),
+            filename,
+            subfolder: item.subfolder.into_str().unwrap_or_default(),
+            kind: item.kind.into_str().unwrap_or_else(|| "output".to_string()),
+        });
+    }
+}
+
+/// One node's outputs: an object of lists.
+struct NodeOutputs<'a> {
+    node: &'a str,
+    found: &'a mut Found,
+}
+
+impl<'de> Pick<'de> for NodeOutputs<'_> {
+    type Value = ();
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_key::<IgnoredAny>()?.is_some() {
+            map.next_value_seed(Lenient(FileList {
+                node: self.node,
+                found: &mut *self.found,
+            }))?;
+        }
+        Ok(())
+    }
+}
+
+/// One list of a node's outputs, whose items may describe files.
+struct FileList<'a> {
+    node: &'a str,
+    found: &'a mut Found,
+}
+
+impl<'de> Pick<'de> for FileList<'_> {
+    type Value = ();
+
+    fn seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while self.found.problem.is_none() {
+            match seq.next_element_seed(Lenient(ItemPick))? {
+                Some(item) => self.found.add(self.node, item),
+                None => return Ok(()),
+            }
+        }
+        stream::skip_rest(seq)
+    }
+}
+
+/// An item of an output list: a file's description, when it has a
+/// `filename`.
+#[derive(Default)]
+struct Item {
+    filename: Leaf,
+    subfolder: Leaf,
+    kind: Leaf,
+}
+
+/// Reads an [`Item`].
+struct ItemPick;
+
+impl<'de> Pick<'de> for ItemPick {
+    type Value = Item;
+
+    fn map<A: MapAccess<'de>>(self, mut map: A) -> Result<Item, A::Error> {
+        let mut item = Item::default();
+        while let Some(field) = map.next_key_seed(Field(&["filename", "subfolder", "type"]))? {
+            let slot = match field {
+                Some(0) => &mut item.filename,
+                Some(1) => &mut item.subfolder,
+                Some(_) => &mut item.kind,
+                None => {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+            };
+            *slot = map.next_value_seed(Lenient(LeafPick))?;
+        }
+        Ok(item)
+    }
 }
 
 /// What one run may still fetch, of [`Limits::max_bytes`].
@@ -939,19 +1580,17 @@ impl Made {
     }
 }
 
-/// Fetch every output file into `out`, at most `limits`, noting in `made`
-/// each file and directory it makes.
+/// Fetch each of the `wanted` output files into `out`, at most `max_bytes`
+/// over all of them, noting in `made` each file and directory it makes.
 async fn fetch(
     http: &Http,
-    nodes: &serde_json::Map<String, Value>,
-    entry: &Value,
+    wanted: Vec<Output>,
     out: &Path,
-    limits: Limits,
+    max_bytes: u64,
     made: &mut Made,
 ) -> Result<Vec<FetchedFile>, RunError> {
-    let wanted = outputs(nodes, entry, limits.max_files)?;
     made.create_dirs(out)?;
-    let mut budget = Budget::new(limits.max_bytes);
+    let mut budget = Budget::new(max_bytes);
     let mut files = Vec::with_capacity(wanted.len());
     for output in wanted {
         let dir = out.join(&output.node);
@@ -994,11 +1633,16 @@ fn write_result(out: &Path, result: &RunResult) -> Result<(), RunError> {
     written
 }
 
-/// `GET /object_info`: the server's node definitions.
-pub async fn object_info(server: &ServerUrl) -> Result<Value, RunError> {
+/// `GET /object_info`: the server's node definitions, the bytes it sent,
+/// checked to be one JSON object. They are not parsed into a value, which
+/// could take a hundred times their size: `object-info` writes them out as
+/// it reads them ([`super::cli::print_object_info`]).
+pub async fn object_info(server: &ServerUrl) -> Result<Vec<u8>, RunError> {
     let http = Http::new(server);
-    let (status, answer) = http.json(Method::GET, "/object_info", None).await?;
-    if status != StatusCode::OK || !answer.is_object() {
+    let (status, answer) = http
+        .fetch(Method::GET, "/object_info", None, MAX_JSON_BYTES)
+        .await?;
+    if status != StatusCode::OK || stream::read(&answer, IsObject).is_err() {
         return Err(RunError::Protocol(format!(
             "/object_info: HTTP {status}, not an object of node definitions"
         )));
@@ -1049,12 +1693,57 @@ mod tests {
         assert_eq!(encode(""), "");
     }
 
+    /// `value`, as the server would send it, [`Shown`].
+    fn shown_json(value: &Value) -> String {
+        stream::read(&serde_json::to_vec(value).unwrap(), Shown).unwrap()
+    }
+
+    /// The refusal an answer to `POST /prompt` gives.
+    fn node_errors(answer: &Value) -> String {
+        let bytes = serde_json::to_vec(answer).unwrap();
+        stream::read(&bytes, Lenient(PromptAnswerPick))
+            .unwrap()
+            .node_errors(&bytes)
+    }
+
+    /// What a `/history/{id}` answer of `answer` says of the prompt `p`.
+    fn progress(nodes: &Map<String, Value>, answer: &Value, max_files: usize) -> Progress {
+        let bytes = serde_json::to_vec(answer).unwrap();
+        let history = HistoryPick {
+            prompt_id: "p",
+            nodes,
+            max_files,
+        };
+        stream::read(&bytes, Lenient(history)).unwrap()
+    }
+
+    /// The output files a completed history entry lists, checked.
+    fn outputs(
+        nodes: &Map<String, Value>,
+        entry: &Value,
+        max_files: usize,
+    ) -> Result<Vec<Output>, RunError> {
+        let mut entry = entry.clone();
+        entry["status"] = json!({"completed": true});
+        match progress(nodes, &json!({"p": entry}), max_files) {
+            Progress::Done(outputs) => outputs,
+            _ => panic!("the entry did not complete"),
+        }
+    }
+
     #[test]
     fn server_text_is_escaped() {
         assert_eq!(shown("ok"), "ok");
         assert_eq!(shown("a\u{1b}[2Jb\nc\u{9b}"), "a\\u{1b}[2Jb\\nc\\u{9b}");
         assert!(shown(&"x".repeat(5000)).ends_with('…'));
         assert_eq!(shown_json(&json!([1, "a\u{1b}"])), "[1,\\\"a\\\\u001b\\\"]");
+        assert_eq!(
+            shown_json(&json!({"k": [null, true, -2, 2.5]})),
+            "{\\\"k\\\":[null,true,-2,2.5]}"
+        );
+        assert_eq!(shown_json(&json!("a\nb")), "a\\nb");
+        assert_eq!(shown_answer(b"  \n"), "an empty answer");
+        assert_eq!(shown_answer(b"<h1>502\x1b</h1>"), "<h1>502\\u{1b}</h1>");
         // Cut by the bytes of the escaped text, whatever the characters.
         for long in [
             "x".repeat(5000),
@@ -1071,21 +1760,25 @@ mod tests {
     }
 
     /// Text far longer than what is shown costs what is shown: only the
-    /// part kept is escaped (or, for a JSON value, written out). Each call
-    /// below escaped all of its 4 MiB of text, or wrote out all of its
-    /// million-item list, before it was cut, a minute or more for the lot in
-    /// a debug build; now it takes milliseconds.
+    /// part kept is escaped. Each call below escaped all of its 4 MiB of
+    /// text before it was cut, a minute or more for the lot in a debug
+    /// build; now it takes milliseconds. A JSON value is read once, and
+    /// written out only as far as it is shown; an answer is shown from its
+    /// first bytes alone.
     #[test]
     fn only_what_is_shown_of_server_text_is_escaped() {
         let text = "\u{e0001}".repeat(1 << 20);
-        let value = Value::Array(vec![Value::String("\u{e0001}".into()); 1 << 20]);
         let start = std::time::Instant::now();
         for _ in 0..500 {
             assert!(shown(&text).ends_with('…'));
-            assert!(shown_json(&value).ends_with('…'));
+            assert!(shown_answer(text.as_bytes()).ends_with('…'));
             let took = start.elapsed();
             assert!(took < Duration::from_secs(10), "took {took:?}");
         }
+        let value = Value::Array(vec![Value::String("\u{e0001}".into()); 1 << 20]);
+        let json = shown_json(&value);
+        assert!(json.ends_with('…'), "{json}");
+        assert!(json.len() <= SHOWN_BYTES + '…'.len_utf8(), "{}", json.len());
     }
 
     /// One line per node error up to [`MAX_ERROR_LINES`], then a count: a
@@ -1152,6 +1845,20 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains('\u{1b}'), "{text}");
+        // Read in one pass, in the server's order: the summary still comes
+        // first, and a class after its errors still names them.
+        let bytes = br#"{"node_errors": {"4": {"errors": [{"message": "m"}], "class_type": "C"}},
+            "prompt_id": 7, "error": {"message": "first", "details": ""}}"#;
+        let answer = stream::read(bytes, Lenient(PromptAnswerPick)).unwrap();
+        assert_eq!(answer.node_errors(bytes), "first\n  node 4 (C): m");
+        assert_eq!((answer.nodes, answer.prompt_id), (1, Leaf::Other));
+        // Nothing to list: the answer as the server wrote it.
+        let bytes = br#"{"node_errors": {}, "other": "x\u001b"}"#;
+        let answer = stream::read(bytes, Lenient(PromptAnswerPick)).unwrap();
+        assert_eq!(
+            answer.node_errors(bytes),
+            r#"{\"node_errors\": {}, \"other\": \"x\\u001b\"}"#
+        );
     }
 
     fn prompt_nodes() -> serde_json::Map<String, Value> {
@@ -1198,6 +1905,109 @@ mod tests {
             ),
             ("a.png", "s", "temp")
         );
+    }
+
+    /// Of a history answer only the prompt's entry is read. Its status is
+    /// looked at before its outputs, and the first failure among its
+    /// messages is what is said; whatever else the server put there is read
+    /// and dropped.
+    #[test]
+    fn a_history_answer_says_where_the_prompt_is() {
+        let nodes = prompt_nodes();
+        for answer in [
+            json!({}),
+            json!([]),
+            json!({"q": {"status": {"completed": true}}}),
+            json!({"p": 7}),
+            json!({"p": {"status": {"completed": false}}}),
+            json!({"p": {"status": {"completed": "true"}}}),
+        ] {
+            assert!(
+                matches!(progress(&nodes, &answer, 10), Progress::Waiting),
+                "{answer}"
+            );
+        }
+        let failed = |status: Value| match progress(
+            &nodes,
+            &json!({"p": {"outputs": {"../x": {}}, "status": status}}),
+            10,
+        ) {
+            Progress::Failed(why) => why,
+            _ => panic!("not failed"),
+        };
+        let messages = json!([
+            ["execution_start", {}], "junk", [], [7, {}], ["execution_error"],
+            ["execution_error", {"node_id": "3", "node_type": "K\u{1b}", "exception_type": "E",
+              "exception_message": ["m"], "traceback": [[1, 2]]}],
+            ["execution_interrupted", {}]
+        ]);
+        assert_eq!(
+            failed(json!({"status_str": "error", "messages": messages})),
+            "node 3 (K\\u{1b}): E: [\\\"m\\\"]"
+        );
+        assert_eq!(
+            failed(json!({"status_str": "error", "messages": [["execution_interrupted", 0]]})),
+            "the prompt was interrupted on the server"
+        );
+        assert_eq!(
+            failed(json!({"status_str": "error", "completed": true, "messages": {}})),
+            "the prompt's status is error"
+        );
+        assert_eq!(
+            failed(json!({"status_str": "error", "messages": [["execution_error", 5]]})),
+            "node  (): : "
+        );
+
+        // Outputs that are not an object are refused, shown as they are;
+        // text, flags and descriptions without a file name are not files.
+        let err = outputs(&nodes, &json!({"outputs": [1, "a"]}), 10)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("not an object: [1,\\\"a\\\"]"), "{err}");
+        let entry = json!({"outputs": {"9": {
+            "text": ["hi", 3], "animated": [true], "x": 1,
+            "images": [{"subfolder": "s"}, 5, {"filename": 7}, {"filename": "a.png", "type": 2}]}}});
+        let found = outputs(&nodes, &entry, 10).unwrap();
+        assert_eq!(found.len(), 1);
+        let file = &found[0];
+        assert_eq!((file.node.as_str(), file.filename.as_str()), ("9", "a.png"));
+        assert_eq!(
+            (file.subfolder.as_str(), file.kind.as_str()),
+            ("", "output")
+        );
+    }
+
+    /// Of a queue answer only whether the prompt waits or runs is read.
+    #[test]
+    fn a_queue_answer_says_whether_the_prompt_waits_or_runs() {
+        let queued = |answer: Value| {
+            let bytes = serde_json::to_vec(&answer).unwrap();
+            stream::read(&bytes, Lenient(QueuePick("p"))).unwrap()
+        };
+        let waiting = json!({"queue_running": [[1, "q", {}]],
+            "queue_pending": [[2, "p", {"9": {"inputs": [1, 2]}}, {}, ["9"]]]});
+        assert_eq!(
+            queued(waiting),
+            Queued {
+                pending: true,
+                running: false
+            }
+        );
+        assert_eq!(
+            queued(json!({"queue_running": [[1, "p"]], "queue_pending": []})),
+            Queued {
+                pending: false,
+                running: true
+            }
+        );
+        for nowhere in [
+            json!({"queue_running": ["p", [], [1], [1, 2], {"1": "p"}], "queue_pending": 3}),
+            json!([]),
+            json!(null),
+        ] {
+            assert_eq!(queued(nowhere.clone()), Queued::default(), "{nowhere}");
+        }
     }
 
     #[test]

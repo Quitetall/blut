@@ -9,13 +9,27 @@
 //! a file of many small faults made a message for each, each larger than
 //! the bytes that caused it: hundreds of MB from a file under 2 MiB.
 //!
+//!
+//! The same holds for what `blut-web comfy run` and `object-info` read
+//! from a server: an answer is never parsed into a `serde_json::Value`,
+//! which for an answer of many small values is about a hundred times its
+//! bytes. Each was, up to the client's 64 MiB limit: GiB in one process,
+//! for a stage that declares 256 MiB.
+//!
 //! Its own test binary, because it installs a global allocator: one that
 //! counts the bytes each thread holds, so a test measures the thread that
-//! imports, whatever the other tests are doing.
+//! imports, or that runs the client, whatever the other tests are doing.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::time::Duration;
 
+use axum::Router;
+use axum::body::Bytes;
+use axum::http::header;
+use axum::routing::any;
+use blut_web::gui::comfy::cli;
+use blut_web::gui::comfy::client::{self, Limits, RunError, RunRequest, ServerUrl};
 use blut_web::gui::comfy::convert::{self, MAX_DIAGNOSTICS, MAX_PROMPT_BYTES, NAME_BYTES};
 use blut_web::gui::types::MAX_FILE_BYTES;
 use serde_json::{Map, Value, json};
@@ -248,5 +262,160 @@ fn many_problems_about_a_class_that_escapes_long_make_a_bounded_list() {
     assert!(
         peak < parsing + CEILING,
         "the import held {peak} bytes at once, parsing the file {parsing}"
+    );
+}
+
+// ── what a server's answers hold ────────────────────────────────────
+
+/// The bytes of each answer below: more than a real answer of its kind
+/// needs, and few enough that a debug build reads them in moments.
+const ANSWER: usize = 4 << 20;
+
+/// What reading one answer may hold at once: its bytes, room for them
+/// twice over, and little else. Parsed into a `serde_json::Value`, each
+/// answer here held about a hundred times its bytes.
+const ANSWER_CEILING: usize = 3 * ANSWER;
+
+/// About `bytes` of a JSON array of the smallest objects: `{"":0}` is 7
+/// bytes of text and some 640 as a `serde_json::Value`.
+fn tiny_objects(bytes: usize) -> String {
+    let mut text = String::with_capacity(bytes + 8);
+    text.push('[');
+    while text.len() < bytes {
+        text.push_str("{\"\":0},");
+    }
+    text.push_str("{\"\":0}]");
+    text
+}
+
+/// A fake ComfyUI on a thread of its own, so what it holds is not counted
+/// here: each path answers its text with 200, whatever the method. Its
+/// address.
+fn fake_comfy(answers: Vec<(&'static str, String)>) -> ServerUrl {
+    let (tx, address) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let mut app = Router::new();
+            for (path, text) in answers {
+                let body = Bytes::from(text);
+                app = app.route(
+                    path,
+                    any(move || {
+                        let body = body.clone();
+                        async move { ([(header::CONTENT_TYPE, "application/json")], body) }
+                    }),
+                );
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(listener.local_addr().unwrap()).unwrap();
+            axum::serve(listener, app).await.unwrap();
+        });
+    });
+    ServerUrl::parse(&format!("http://{}", address.recv().unwrap())).unwrap()
+}
+
+/// A runtime on this thread, so what the client holds is counted here.
+fn here() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// `blut-web comfy object-info` against an answer of many small values:
+/// read and printed as it is parsed, it holds the answer's bytes and no
+/// more.
+#[test]
+fn object_info_of_many_small_values_is_printed_without_parsing_it_into_a_value() {
+    let server = fake_comfy(vec![(
+        "/object_info",
+        format!("{{\"Node\":{}}}", tiny_objects(ANSWER)),
+    )]);
+    let runtime = here();
+    let (printed, peak) = peak_during(|| {
+        runtime.block_on(async {
+            let info = client::object_info(&server).await?;
+            cli::print_object_info(&info, &mut std::io::sink(), cli::MAX_OBJECT_INFO_TEXT)
+        })
+    });
+    printed.unwrap();
+    println!("object-info held {peak} bytes at once for an answer of {ANSWER}");
+    assert!(
+        peak < ANSWER_CEILING,
+        "object-info held {peak} bytes at once for an answer of {ANSWER}"
+    );
+}
+
+/// The prompt `comfy run` sends: one node, which saves nothing.
+fn run_request(server: ServerUrl, out: std::path::PathBuf, timeout: Duration) -> RunRequest {
+    RunRequest {
+        server,
+        prompt: json!({"9": {"class_type": "SaveImage", "inputs": {}}}),
+        timeout,
+        out,
+        limits: Limits::default(),
+    }
+}
+
+/// `comfy run` against a server whose answer to `POST /prompt` and whose
+/// history are many small values besides what the client uses: each is
+/// read for the prompt id, the status and the output files, and the rest
+/// is dropped as it is read.
+#[test]
+fn a_runs_answers_of_many_small_values_are_read_without_parsing_them_into_values() {
+    let junk = tiny_objects(ANSWER / 3);
+    let prompt =
+        format!("{{\"prompt_id\":\"p\",\"number\":1,\"node_errors\":{{}},\"junk\":{junk}}}");
+    let history = format!(
+        "{{\"p\":{{\"prompt\":{junk},\"outputs\":{{\"9\":{{\"images\":{junk}}}}},\
+         \"status\":{{\"status_str\":\"success\",\"completed\":true,\"messages\":{junk}}}}}}}"
+    );
+    let server = fake_comfy(vec![("/prompt", prompt), ("/history/{id}", history)]);
+    let dir = tempfile::tempdir().unwrap();
+    let request = run_request(server, dir.path().join("out"), Duration::from_secs(60));
+    let runtime = here();
+    let (ran, peak) =
+        peak_during(|| runtime.block_on(client::run(&request, std::future::pending())));
+    let result = ran.unwrap_or_else(|e| panic!("{e}"));
+    assert!(result.files.is_empty(), "{:?}", result.files);
+    println!("the run held {peak} bytes at once for answers of {ANSWER}");
+    assert!(
+        peak < ANSWER_CEILING,
+        "the run held {peak} bytes at once for answers of {ANSWER}"
+    );
+}
+
+/// A run that times out reads the queue to stop its prompt, and is
+/// answered with many small values; the answer to `POST /interrupt` is not
+/// read at all, only its status.
+#[test]
+fn a_stopped_runs_answers_of_many_small_values_are_read_without_parsing_them_into_values() {
+    let junk = tiny_objects(ANSWER);
+    let server = fake_comfy(vec![
+        (
+            "/prompt",
+            r#"{"prompt_id": "p", "node_errors": {}}"#.to_string(),
+        ),
+        ("/history/{id}", "{}".to_string()),
+        (
+            "/queue",
+            format!("{{\"queue_pending\":[],\"queue_running\":[[1,\"p\",{junk}]]}}"),
+        ),
+        ("/interrupt", junk.clone()),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let request = run_request(server, dir.path().join("out"), Duration::from_secs(1));
+    let runtime = here();
+    let (ran, peak) =
+        peak_during(|| runtime.block_on(client::run(&request, std::future::pending())));
+    assert_eq!(ran.unwrap_err(), RunError::Timeout { stopped: true });
+    println!("the stopped run held {peak} bytes at once for answers of {ANSWER}");
+    assert!(
+        peak < ANSWER_CEILING,
+        "the run held {peak} bytes at once for answers of {ANSWER}"
     );
 }

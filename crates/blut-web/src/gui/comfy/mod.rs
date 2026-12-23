@@ -11,6 +11,8 @@
 //!   `object-info`. The routes here never call ComfyUI, so the web server
 //!   opens no request to an address a client chose.
 //! - [`cli`]: the `blut-web comfy` commands.
+//! - `stream`: the server's JSON read as it is parsed, never built as a
+//!   value, for the client and `object-info`.
 //! - The `comfy` manifest cookbook (`crates/blut-web/cookbooks/comfy`)
 //!   declares the stage, whose program is `blut-web comfy run`.
 //!
@@ -32,6 +34,7 @@ use super::{ApiError, GuiState};
 pub mod cli;
 pub mod client;
 pub mod convert;
+mod stream;
 
 /// `POST /api/comfy/import` ([`super::types::ImportRequest`] →
 /// [`super::types::Imported`]): 422 with a diagnostic per problem when the

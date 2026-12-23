@@ -30,10 +30,12 @@
 //! escapes. A refusal lists its first problems and counts the rest
 //! ([`convert::Diagnostics`]).
 //!
-//! `object-info` prints the server's node definitions as they are written,
-//! never as one string: pretty-printing a deeply nested answer multiplies
-//! its size by the depth. It measures them first, by writing nowhere, and
-//! refuses, printing nothing, past [`MAX_OBJECT_INFO_TEXT`].
+//! `object-info` prints the server's node definitions as it reads them,
+//! never parsed into a value (which can take a hundred times the answer's
+//! bytes) and never built as one string (pretty-printing a deeply nested
+//! answer multiplies its size by the depth). It measures them first, by
+//! writing nowhere, and refuses, printing nothing, past
+//! [`MAX_OBJECT_INFO_TEXT`].
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -44,12 +46,11 @@ use std::time::Duration;
 
 use blut::cli as table;
 use blut::framework::plan_spec::PlanSpec;
-use serde::Serialize as _;
-use serde_json::Value;
 use serde_json::ser::{Formatter, PrettyFormatter};
 
 use super::client::{self, RunError, RunRequest, ServerUrl};
 use super::convert::{self, Counter, DEFAULT_SERVER, Diagnostics, ObjectInfo};
+use super::stream::{self, Object, Sink, Transcode};
 use crate::gui::types::{Diagnostic, MAX_FILE_BYTES, Severity};
 
 /// The most bytes `blut-web comfy object-info` prints: four times the
@@ -289,18 +290,29 @@ async fn object_info(server: &str) -> u8 {
     }
 }
 
-/// Write `info`, a server's `/object_info`, to `out` as pretty JSON and a
-/// newline, each [unsafe character](is_unsafe) in it a JSON escape. It is
-/// written as it is serialized, never built as one string: two spaces of
-/// indent per level make an answer nested a hundred deep a hundred times
-/// larger. It is measured first, by writing nowhere, and refused before a
-/// byte is written when it comes to more than `limit` bytes.
+/// Write `info`, the text of a server's `/object_info` (one JSON object), to
+/// `out` as pretty JSON and a newline, each [unsafe character](is_unsafe)
+/// in it a JSON escape. It is written as it is read: never parsed into a
+/// value, which could take a hundred times its bytes, and never built as
+/// one string, since two spaces of indent per level make an answer nested a
+/// hundred deep a hundred times larger. Its members keep the server's
+/// order. It is measured first, by writing nowhere, and refused before a
+/// byte is written when it is not one JSON object or comes to more than
+/// `limit` bytes.
 pub fn print_object_info(
-    info: &Value,
+    info: &[u8],
     out: &mut impl io::Write,
     limit: usize,
 ) -> Result<(), RunError> {
-    if write_pretty(info, &mut Counter::new(limit)).is_err() {
+    let not_definitions = |e: serde_json::Error| {
+        RunError::Protocol(format!(
+            "/object_info: not an object of node definitions: {e}"
+        ))
+    };
+    if write_pretty(info, &mut Counter::new(limit))
+        .map_err(not_definitions)?
+        .is_err()
+    {
         return Err(RunError::Protocol(format!(
             "/object_info: the node definitions come to more than {limit} bytes as printed \
              JSON; refused, and nothing was printed"
@@ -308,22 +320,27 @@ pub fn print_object_info(
     }
     let mut out = io::BufWriter::with_capacity(64 * 1024, out);
     write_pretty(info, &mut out)
+        .map_err(not_definitions)?
         .and_then(|()| out.write_all(b"\n"))
         .and_then(|()| out.flush())
         .map_err(|e| RunError::Local(format!("writing to stdout: {e}")))
 }
 
-/// `value` as pretty JSON through [`Printable`].
-fn write_pretty(value: &Value, out: &mut impl io::Write) -> io::Result<()> {
-    let mut serializer =
-        serde_json::Serializer::with_formatter(out, Printable(PrettyFormatter::new()));
-    value.serialize(&mut serializer).map_err(io::Error::from)
+/// `text`, one JSON object, written to `out` as pretty JSON through
+/// [`Printable`] as it is read. The outer result is the reading's, the
+/// inner one the writing's: after a failed write the text is still read to
+/// its end, so a measure that passes its limit still checks the JSON.
+fn write_pretty(text: &[u8], out: &mut impl io::Write) -> serde_json::Result<io::Result<()>> {
+    let mut sink = Sink::new(out, Printable(PrettyFormatter::new()));
+    stream::read(text, Object(Transcode(&mut sink)))?;
+    Ok(sink.finish())
 }
 
 /// serde_json's pretty formatter, but each [unsafe character](is_unsafe) in
 /// a string is written as a JSON escape, as [`write_printable_json`] writes
-/// it. A string reaches the formatter in fragments, between the escapes
-/// serde_json writes itself, so the characters left are all here.
+/// it. A string reaches the formatter in fragments, between the escapes of
+/// the quote, the backslash and the controls below U+0020, so the
+/// characters left are all here.
 struct Printable(PrettyFormatter<'static>);
 
 impl Formatter for Printable {
@@ -511,6 +528,8 @@ fn refused(command: &str, problems: Diagnostics) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     /// A problem's field and message carry names from the file: each
@@ -549,7 +568,7 @@ mod tests {
     /// The value as `object-info` prints it, within `limit`.
     fn printed(value: &Value, limit: usize) -> Result<String, RunError> {
         let mut out = Vec::new();
-        print_object_info(value, &mut out, limit)?;
+        print_object_info(&serde_json::to_vec(value).unwrap(), &mut out, limit)?;
         Ok(String::from_utf8(out).unwrap())
     }
 
@@ -600,12 +619,35 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), deep);
 
         let mut out = Vec::new();
-        let err = print_object_info(&deep, &mut out, text.len() - 2).unwrap_err();
+        let deep_text = serde_json::to_vec(&deep).unwrap();
+        let err = print_object_info(&deep_text, &mut out, text.len() - 2).unwrap_err();
         assert!(matches!(err, RunError::Protocol(_)), "{err}");
         assert!(err.to_string().contains("nothing was printed"), "{err}");
         assert!(out.is_empty(), "{} bytes printed", out.len());
         // The limit counts the text, not its final newline.
         assert_eq!(printed(&deep, text.len() - 1).unwrap(), text);
+    }
+
+    /// The text is printed as the server wrote it, member by member, in its
+    /// order and with every member it gives; what is not one JSON object is
+    /// refused before anything is printed.
+    #[test]
+    fn object_info_prints_the_servers_text_in_its_order_and_refuses_other_json() {
+        let text = br#"{"Zeta": {"input": {}}, "Alpha": [1, 2.5, null], "Zeta": "again"}"#;
+        let mut out = Vec::new();
+        print_object_info(text, &mut out, MAX_OBJECT_INFO_TEXT).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\n  \"Zeta\": {\n    \"input\": {}\n  },\n  \"Alpha\": [\n    1,\n    2.5,\n    \
+             null\n  ],\n  \"Zeta\": \"again\"\n}\n"
+        );
+        for not in ["[1]", "{\"a\": 1", "{} {}", "7", ""] {
+            let mut out = Vec::new();
+            let err =
+                print_object_info(not.as_bytes(), &mut out, MAX_OBJECT_INFO_TEXT).unwrap_err();
+            assert!(err.to_string().contains("not an object"), "{err}");
+            assert!(out.is_empty());
+        }
     }
 
     /// docs/CLI_STANDARD.md §5: one table. No exit of `blut-web comfy` means

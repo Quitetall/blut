@@ -359,11 +359,24 @@ HTTP/1.1 over hyper, which axum already depends on (§7, Q6). The web routes
 never call ComfyUI, so the page opens no server-side request to an address a
 client chose.
 `blut-web comfy object-info --server URL` saves the node definitions a UI-format
-import may need. It prints them as it writes them, never as one string, after
-measuring them by writing nowhere: pretty-printing multiplies an answer nested
-deep by its depth, so past 256 MiB of printed text it prints nothing and
-exits 1. What a server says is cut short before it is escaped, and a 400
-lists at most 50 node errors and counts the rest.
+import may need. It prints them as it reads them, never parsed into a value
+and never built as one string, after measuring them by writing nowhere:
+pretty-printing multiplies an answer nested deep by its depth, so past
+256 MiB of printed text it prints nothing and exits 1. What a server says is
+cut short before it is escaped, and a 400 lists at most 50 node errors and
+counts the rest.
+
+**What an answer costs.** The client never parses an answer into a
+`serde_json::Value`: one of many small values (`{"":0}`, 7 bytes of text, is
+some 640 bytes as a `Value`) would take about a hundred times its bytes. Each
+answer is read once, as it is parsed, for what the client uses: the prompt
+id and the first 50 node errors of `POST /prompt` (8 MiB at most), the
+prompt's status and output files of `/history/{id}` (16 MiB), whether the
+prompt waits or runs in `/queue` (64 MiB, since it holds each waiting prompt
+whole), and `/object_info` (64 MiB), written out as it is read. The answers
+to `POST /interrupt` and to deleting from the queue are not read: only
+their status is used. So a run holds an answer's bytes and what it keeps,
+within the 256 MiB the `comfy.prompt` stage declares.
 
 **Tests use a fake ComfyUI.** An axum server in the test implements `/prompt`,
 `/history/{id}`, `/view` and `/interrupt`, with scripted outcomes. No real
@@ -455,6 +468,9 @@ the ROADMAP's GUI status.
     - a path that cannot be written here is escaped in the message;
     - `object-info` refuses, printing nothing, an answer whose printed text
       would pass its limit;
+    - answers of many small values, to `object-info`, to `POST /prompt`, in
+      the history, in the queue and to `/interrupt`, are read holding about
+      their bytes (`tests/gui_comfy_memory.rs` counts the allocations);
     - a timeout sends `/interrupt` and gives exit 1;
     - a server that cannot be reached gives exit 75.
   - The manifest loads with no findings (`blut::cookbooks::manifest`), and an

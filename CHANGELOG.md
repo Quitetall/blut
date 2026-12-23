@@ -422,10 +422,11 @@ depend on this crate.
   server text it keeps. `comfy object-info` pretty-printed the whole answer
   into one string and then made an escaped copy; two spaces of indent per
   level make an answer nested 126 deep about 128 times larger, so the 64 MiB
-  the client reads could become GiB in memory. It now writes the text as it
-  is serialized, escaping as it goes, after measuring it by writing nowhere,
-  and past 256 MiB prints nothing and exits 1; `import` and `export` print
-  their JSON without the copy too. An import cut a class or node id to 80
+  the client reads could become GiB of text. It now writes the text as it
+  is read, escaping as it goes, after measuring it by writing nowhere, and
+  past 256 MiB prints nothing and exits 1; `import` and `export` print their
+  JSON without the copy too. (Parsing the answer was its own GiB problem,
+  fixed in the entry below.) An import cut a class or node id to 80
   characters before escaping it, so a character that escapes long
   (`\u{e0001}`, nine bytes for four) made each message 766 bytes; it kept a
   message per bad input; and it parsed the file twice, once to tell its
@@ -450,6 +451,25 @@ depend on this crate.
   combining grapheme joiner. A plain name can still look like another
   (letters of two scripts, or a joiner where it changes nothing); it cannot
   fake its extension.
+- **A ComfyUI server's answer costs `comfy run` and `object-info` its bytes,
+  not a hundred times them (blut-web GUI).** The client parsed every answer
+  of up to 64 MiB into a `serde_json::Value`, which for many small values
+  (`{"":0}`, 7 bytes of text, is some 640 as a `Value`) holds about a
+  hundred times the answer, in a parse the timeout could not interrupt:
+  for 4 MiB answers `object-info` held 417 MB at once, `comfy run` 802 MB,
+  and a run stopped at its timeout 829 MB (the history poll, the queue read
+  to stop the prompt and the answer to `/interrupt` each parsed again), for
+  a `comfy.prompt` stage that declares 256 MiB; the 64 MiB limit allowed
+  GiB. Now no answer is parsed into a value: each is read once, as it is
+  parsed, keeping only what the client uses (the prompt id and the first 50
+  node errors, the prompt's status and its output files, checked as they
+  are read, whether it is queued), and `object-info` writes the definitions
+  out as it reads them, in the server's order. Each request reads at most
+  its own limit: 8 MiB for `POST /prompt`, 16 MiB for the history, 64 MiB
+  for the queue and `/object_info`. The answers to `POST /interrupt` and to
+  deleting from the queue are not read at all. The same answers now hold
+  5.1 to 5.4 MB (`tests/gui_comfy_memory.rs`, debug build, counting
+  allocations).
 - **Accepting a rotated p2p key by hand needs a fingerprint read on that
   machine, pins the key inputs are sealed to, and is offered only for a
   hand-over the node's own key signed, while its key keeps its trust.**
