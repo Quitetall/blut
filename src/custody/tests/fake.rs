@@ -39,6 +39,8 @@ pub(super) struct Fake {
     pub names: NameIndex,
     /// Every store fails.
     pub broken: bool,
+    /// Write targets below these ancestors fail as a store would.
+    pub write_errors: Vec<PathBuf>,
 }
 
 impl Fake {
@@ -101,6 +103,13 @@ impl Authorities for Fake {
 
     fn write_target(&self, ancestor: &Path, rest: &str, scope: &JobScope) -> Result<Answer> {
         self.check()?;
+        if self
+            .write_errors
+            .iter()
+            .any(|dir| ancestor.starts_with(dir))
+        {
+            return Err(TrainError::other("the fake store failed this write target"));
+        }
         let target = ancestor.join(rest);
         if let Some(code) = self.refused_near(&target) {
             return Ok(Answer::Withheld(code));

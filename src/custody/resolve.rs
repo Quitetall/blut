@@ -9,10 +9,12 @@
 //!   of its target; past [`walk::MAX_LISTED`] entries the read is past the
 //!   bound.
 //! - A write target `(ancestor, rest)` is open when the stores grant it and
-//!   its rest is one or more plain names ([`rest_is_plain`]). The stores'
-//!   path trie refuses a rest that names a withheld record or a job that is
-//!   not Open; that refusal always counts. Any other refusal only leaves
-//!   the target's `/` uncovered (§3.3).
+//!   its rest is one or more plain names ([`rest_is_plain`]). A refusal
+//!   that says only that the target is not open (`unknown-path`,
+//!   `unresolvable`, `unjudgeable`) leaves the target's `/` uncovered
+//!   (§3.3); every other refusal counts: the stores' path trie naming a
+//!   withheld record or a job that is not Open, and a store that cannot be
+//!   read.
 //! - A run is open when it is the job's own; anything else, and every
 //!   other read, is the stores' answer.
 //!
@@ -33,8 +35,8 @@ pub(super) enum Judged {
     Open(Vec<Grant>),
     /// Not open: a reason the launch is Restricted.
     Withheld(ReasonCode),
-    /// A write target that is not open but names nothing withheld: it
-    /// covers no `/`, and is no reason by itself.
+    /// A write target that is only not open: it covers no `/`, and is no
+    /// reason by itself.
     Unknown(ReasonCode),
 }
 
@@ -51,10 +53,25 @@ impl Judged {
     }
 }
 
-/// The reasons a write target's refusal always counts for: its rest names
-/// something withheld.
-fn names_withheld(code: ReasonCode) -> bool {
-    matches!(code, ReasonCode::RestrictedRecord | ReasonCode::WithheldJob)
+/// Whether a write target's refusal says only that it is not open (no
+/// grant covers it, or its rest is not plain names), which is no reason by
+/// itself. Any other refusal counts: a withheld record or a job that is not
+/// Open named by the rest, a store that cannot be read, anything new.
+fn only_not_open(code: ReasonCode) -> bool {
+    match code {
+        ReasonCode::UnknownPath | ReasonCode::Unresolvable | ReasonCode::Unjudgeable => true,
+        ReasonCode::Marker
+        | ReasonCode::Tenant
+        | ReasonCode::RestrictedRecord
+        | ReasonCode::WithheldJob
+        | ReasonCode::UnknownHash
+        | ReasonCode::UnknownJob
+        | ReasonCode::UnknownHandle
+        | ReasonCode::UnknownRemote
+        | ReasonCode::Drifted
+        | ReasonCode::Bound
+        | ReasonCode::Store => false,
+    }
 }
 
 /// Judges reads for one launch.
@@ -137,8 +154,10 @@ impl<'a> Resolver<'a> {
                 match Judged::of(self.stores.write_target(value, rest, self.scope)) {
                     Judged::Open(grants) if rest_is_plain(rest) => Judged::Open(grants),
                     Judged::Open(_) => Judged::Unknown(ReasonCode::Unjudgeable),
-                    Judged::Withheld(code) if names_withheld(code) => Judged::Withheld(code),
-                    Judged::Withheld(code) | Judged::Unknown(code) => Judged::Unknown(code),
+                    Judged::Withheld(code) | Judged::Unknown(code) if only_not_open(code) => {
+                        Judged::Unknown(code)
+                    }
+                    Judged::Withheld(code) | Judged::Unknown(code) => Judged::Withheld(code),
                 }
             }
             Read::Run { value } if *value == self.scope.job_id => Judged::Open(vec![Grant::OwnJob]),

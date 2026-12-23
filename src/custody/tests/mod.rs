@@ -8,10 +8,12 @@
 //! - `acceptance`: the conformance corpus, the open controls and the rest of
 //!   the package's acceptance tests;
 //! - `findings`: one test per finding the resolver closes;
-//! - `properties`: the property tests.
+//! - `properties`: the property tests;
+//! - `review`: one test per gap the resolver's adversarial review found.
 
 mod acceptance;
 mod fake;
 mod findings;
 mod properties;
+mod review;
 mod world;

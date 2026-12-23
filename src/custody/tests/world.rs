@@ -240,6 +240,7 @@ impl World {
             ],
             names: NameIndex::of_records(&records),
             broken: false,
+            write_errors: Vec::new(),
         };
         let env = BTreeMap::from([
             ("DATA".to_string(), path_text(&ward)),

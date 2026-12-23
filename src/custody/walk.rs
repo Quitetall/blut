@@ -19,8 +19,9 @@
 //! is a strict prefix of the rest's first name (the path glued to more text)
 //! or when that name is a prefix of it that ends where the entry's name has
 //! a character other than a letter or a digit (the path cut short at a
-//! delimiter). A loop, an error other than not-found, and anything under
-//! `/proc` or `/dev` is unresolvable.
+//! delimiter). A loop, an error other than not-found (a directory that may
+//! be searched but not listed included), and anything under `/proc` or
+//! `/dev` is unresolvable.
 //!
 //! Directories of up to [`MAX_LISTED`] entries are listed once and cached;
 //! larger ones are probed with `lstat` on each candidate name. A directory
@@ -591,11 +592,10 @@ fn keep(start: Start, depth: u32, kind: &HitKind) -> bool {
 fn list(dir: &Path) -> Listing {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        // Searchable but not listable: each name is probed.
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Listing::Probe;
-        }
         Err(error) if absent(&error) => return Listing::Probe,
+        // A permission error (a directory that may be searched but not
+        // listed included), an I/O error or a stale handle: the walk cannot
+        // see what the text names in it, nor what the text cuts short.
         Err(_) => return Listing::Unresolvable,
     };
     let mut names = BTreeSet::new();

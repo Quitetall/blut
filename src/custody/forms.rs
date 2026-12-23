@@ -10,7 +10,8 @@
 //!    `\f`, `\n`, `\r`, `\t`, `\uXXXX`);
 //! 3. `\` read as `/`, when it holds `\`;
 //! 4. shell-unquoted ([`super::shell::unquote`]), when it holds a quote or
-//!    `\`, and always for a shell field;
+//!    `\`, and always for a shell script or an `argv` element; an unbalanced
+//!    quote runs to the end;
 //! 5. `$NAME` and `${NAME}` expanded from the stage environment, when it
 //!    holds `$` (an unset name expands to nothing);
 //! 6. a leading `~` or `~user` expanded.
@@ -18,7 +19,7 @@
 //! A backquote anywhere, a `$` form other than `$NAME` and `${NAME}`
 //! (`$(`, `${NAME:-x}`, `$1`, `$'…'`), an unknown `~user`, a `~` with no
 //! home, a percent escape that decodes to bytes that are not UTF-8, and an
-//! unbalanced shell field make the leaf unjudgeable. More than the bound's
+//! unbalanced shell script make the leaf unjudgeable. More than the bound's
 //! forms is past the bound.
 
 use std::collections::BTreeMap;
@@ -33,6 +34,39 @@ pub(super) enum FormError {
     Bound,
 }
 
+/// What reads a leaf (§3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Field {
+    /// Any leaf but a command node's `shell` and `argv`.
+    Plain,
+    /// An element of a command node's `argv` that no shell reads: it is
+    /// exec'd as it is.
+    Argv,
+    /// A shell script: a command node's `shell`, an element of an `argv`
+    /// that runs a shell ([`shell::runs_shell`]), or an `argv` element that
+    /// holds a command list ([`shell::holds_commands`]).
+    Script,
+}
+
+impl Field {
+    /// Whether shell operators and redirections may stand in it.
+    pub fn operators(self) -> bool {
+        match self {
+            Self::Plain => false,
+            Self::Argv | Self::Script => true,
+        }
+    }
+}
+
+/// One form of a leaf.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Form {
+    pub text: String,
+    /// Whether a `$NAME` expansion put text of the stage environment in it:
+    /// what it names is kept without that text (§5.2).
+    pub from_env: bool,
+}
+
 /// What the forms expand from.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Expansion<'a> {
@@ -43,21 +77,27 @@ pub(super) struct Expansion<'a> {
     pub home: Option<&'a Path>,
 }
 
-/// Every form of `leaf`, the leaf as written first, at most `max`.
-/// `shell` marks a shell field (a command node's `shell` or `argv`).
+/// Every form of `leaf`, the leaf as written first, at most `max`, read as
+/// `field` reads it.
 pub(super) fn forms(
     leaf: &str,
-    shell: bool,
+    field: Field,
     expansion: Expansion<'_>,
     max: usize,
-) -> Result<Vec<String>, FormError> {
+) -> Result<Vec<Form>, FormError> {
     if leaf.contains('`') {
         return Err(FormError::Unjudgeable);
     }
-    let mut forms = vec![leaf.to_string()];
-    let add = |forms: &mut Vec<String>, form: String| {
-        if !forms.contains(&form) {
-            forms.push(form);
+    let mut forms = vec![Form {
+        text: leaf.to_string(),
+        from_env: false,
+    }];
+    let add = |forms: &mut Vec<Form>, form: Form| {
+        match forms.iter_mut().find(|known| known.text == form.text) {
+            // Text a form holds without the environment is not the
+            // environment's.
+            Some(known) => known.from_env &= form.from_env,
+            None => forms.push(form),
         }
         if forms.len() > max {
             Err(FormError::Bound)
@@ -67,24 +107,39 @@ pub(super) fn forms(
     };
     for step in Step::ALL {
         for i in 0..forms.len() {
-            let form = &forms[i];
+            let Form {
+                text: form,
+                from_env,
+            } = &forms[i];
+            // Each step's form, and whether the environment filled it.
             let next = match step {
-                Step::Percent if has_percent_escape(form) => {
-                    Some(percent_decode(form).ok_or(FormError::Unjudgeable)?)
+                Step::Percent if has_percent_escape(form) => Some((
+                    percent_decode(form).ok_or(FormError::Unjudgeable)?,
+                    *from_env,
+                )),
+                Step::Json if has_json_escape(form) => Some((json_unescape(form), *from_env)),
+                Step::Backslash if form.contains('\\') => {
+                    Some((form.replace('\\', "/"), *from_env))
                 }
-                Step::Json if has_json_escape(form) => Some(json_unescape(form)),
-                Step::Backslash if form.contains('\\') => Some(form.replace('\\', "/")),
-                Step::Shell if shell || form.contains(['\'', '"', '\\']) => {
+                Step::Shell if field != Field::Plain || form.contains(['\'', '"', '\\']) => {
                     match shell::unquote(form) {
-                        Ok(read) => Some(read),
-                        // A shell field a shell cannot read is unjudgeable;
-                        // any other leaf has no shell reading.
-                        Err(shell::Unbalanced) if shell => return Err(FormError::Unjudgeable),
-                        Err(shell::Unbalanced) => None,
+                        Ok(read) => Some((read, *from_env)),
+                        // A script a shell cannot read is unjudgeable: it
+                        // runs line by line up to the open quote. Any other
+                        // leaf is read with the open quote run to the end.
+                        Err(shell::Unbalanced(_)) if field == Field::Script => {
+                            return Err(FormError::Unjudgeable);
+                        }
+                        Err(shell::Unbalanced(read)) => Some((read, *from_env)),
                     }
                 }
-                Step::Vars if form.contains('$') => Some(expand_vars(form, expansion.env)?),
-                Step::Tilde if form.starts_with('~') => Some(expand_tilde(form, expansion.home)?),
+                Step::Vars if form.contains('$') => {
+                    let (text, inserted) = expand_vars(form, expansion.env)?;
+                    Some((text, *from_env || inserted))
+                }
+                Step::Tilde if form.starts_with('~') => {
+                    Some((expand_tilde(form, expansion.home)?, *from_env))
+                }
                 Step::Percent
                 | Step::Json
                 | Step::Backslash
@@ -92,8 +147,8 @@ pub(super) fn forms(
                 | Step::Vars
                 | Step::Tilde => None,
             };
-            if let Some(next) = next {
-                add(&mut forms, next)?;
+            if let Some((text, from_env)) = next {
+                add(&mut forms, Form { text, from_env })?;
             }
         }
     }
@@ -227,12 +282,12 @@ fn json_escape_at(tail: &str) -> (Option<char>, usize) {
 }
 
 /// Whether `c` may begin a variable name.
-fn name_start(c: u8) -> bool {
+pub(super) fn name_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_'
 }
 
 /// Whether `c` may continue a variable name.
-fn name_char(c: u8) -> bool {
+pub(super) fn name_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
 
@@ -262,9 +317,10 @@ pub(super) fn var_ref(text: &str) -> Result<Option<(&str, usize)>, FormError> {
 }
 
 /// `text` with each `$NAME` and `${NAME}` replaced by its value in `env`
-/// (empty when unset).
-fn expand_vars(text: &str, env: &BTreeMap<String, String>) -> Result<String, FormError> {
+/// (empty when unset), and whether any value put text in it.
+fn expand_vars(text: &str, env: &BTreeMap<String, String>) -> Result<(String, bool), FormError> {
     let mut out = String::with_capacity(text.len());
+    let mut inserted = false;
     let mut rest = text;
     while let Some(at) = rest.find('$') {
         out.push_str(&rest[..at]);
@@ -273,6 +329,7 @@ fn expand_vars(text: &str, env: &BTreeMap<String, String>) -> Result<String, For
             Some((name, len)) => {
                 if let Some(value) = env.get(name) {
                     out.push_str(value);
+                    inserted |= !value.is_empty();
                 }
                 rest = &tail[len..];
             }
@@ -283,7 +340,7 @@ fn expand_vars(text: &str, env: &BTreeMap<String, String>) -> Result<String, For
         }
     }
     out.push_str(rest);
-    Ok(out)
+    Ok((out, inserted))
 }
 
 /// The home `~user` names: `home` for an empty user, else the user's home
@@ -335,47 +392,48 @@ mod tests {
         ])
     }
 
-    fn all(leaf: &str, shell: bool) -> Result<Vec<String>, FormError> {
+    fn all(leaf: &str, field: Field) -> Result<Vec<String>, FormError> {
         let env = env();
         forms(
             leaf,
-            shell,
+            field,
             Expansion {
                 env: &env,
                 home: Some(Path::new("/home/u")),
             },
             16,
         )
+        .map(|forms| forms.into_iter().map(|form| form.text).collect())
     }
 
     #[test]
     fn each_form_is_added_when_it_applies() {
-        assert_eq!(all("adamw", false).unwrap(), ["adamw"]);
+        assert_eq!(all("adamw", Field::Plain).unwrap(), ["adamw"]);
         assert_eq!(
-            all("/srv/EEG%20Exports/x", false).unwrap(),
+            all("/srv/EEG%20Exports/x", Field::Plain).unwrap(),
             ["/srv/EEG%20Exports/x", "/srv/EEG Exports/x"]
         );
         assert_eq!(
-            all(r"\/srv\/ward7", false).unwrap(),
+            all(r"\/srv\/ward7", Field::Plain).unwrap(),
             [r"\/srv\/ward7", "/srv/ward7", "//srv//ward7"]
         );
         assert_eq!(
-            all("$DATA/rec.edf", false).unwrap(),
+            all("$DATA/rec.edf", Field::Plain).unwrap(),
             ["$DATA/rec.edf", "/srv/ward7/rec.edf"]
         );
         assert_eq!(
-            all("${DATA}/x $UNSET$EMPTY.", false).unwrap(),
+            all("${DATA}/x $UNSET$EMPTY.", Field::Plain).unwrap(),
             ["${DATA}/x $UNSET$EMPTY.", "/srv/ward7/x ."]
         );
-        assert_eq!(all("~/x", false).unwrap(), ["~/x", "/home/u/x"]);
+        assert_eq!(all("~/x", Field::Plain).unwrap(), ["~/x", "/home/u/x"]);
         assert_eq!(
-            all("'/srv/ward 7'", false).unwrap(),
+            all("'/srv/ward 7'", Field::Plain).unwrap(),
             ["'/srv/ward 7'", "/srv/ward 7"]
         );
         // A shell field is always read as a shell reads it.
-        assert_eq!(all("cat x", true).unwrap(), ["cat x"]);
+        assert_eq!(all("cat x", Field::Script).unwrap(), ["cat x"]);
         // The forms compose: percent, then shell, then variables.
-        let composed = all("'%24DATA'/x", false).unwrap();
+        let composed = all("'%24DATA'/x", Field::Plain).unwrap();
         assert!(
             composed.contains(&"/srv/ward7/x".to_string()),
             "{composed:?}"
@@ -394,13 +452,18 @@ mod tests {
             "~nosuchuser-blut/x",
             "~+/x",
         ] {
-            assert_eq!(all(leaf, false), Err(FormError::Unjudgeable), "{leaf}");
+            assert_eq!(
+                all(leaf, Field::Plain),
+                Err(FormError::Unjudgeable),
+                "{leaf}"
+            );
         }
-        assert_eq!(all("it's", true), Err(FormError::Unjudgeable));
-        // Outside a shell field, an unbalanced quote has no shell reading.
-        assert_eq!(all("it's", false).unwrap(), ["it's"]);
+        assert_eq!(all("it's", Field::Script), Err(FormError::Unjudgeable));
+        // Anywhere else, an unbalanced quote runs to the end.
+        assert_eq!(all("it's", Field::Plain).unwrap(), ["it's", "its"]);
+        assert_eq!(all("it's", Field::Argv).unwrap(), ["it's", "its"]);
         // A trailing or spaced `$` is literal.
-        assert_eq!(all("5 $ x $", false).unwrap(), ["5 $ x $"]);
+        assert_eq!(all("5 $ x $", Field::Plain).unwrap(), ["5 $ x $"]);
     }
 
     #[test]
@@ -411,12 +474,39 @@ mod tests {
             home: Some(Path::new("/home/u")),
         };
         let leaf = r#"~/a%20\"b\" $DATA"#;
-        let many = forms(leaf, false, expansion, 64).unwrap();
+        let many = forms(leaf, Field::Plain, expansion, 64).unwrap();
         assert!(many.len() > 4, "{many:?}");
         assert_eq!(
-            forms(leaf, false, expansion, many.len() - 1),
+            forms(leaf, Field::Plain, expansion, many.len() - 1),
             Err(FormError::Bound)
         );
+    }
+
+    #[test]
+    fn forms_the_environment_filled_are_marked() {
+        let env = env();
+        let expansion = Expansion {
+            env: &env,
+            home: Some(Path::new("/home/u")),
+        };
+        let marked = |leaf: &str| -> Vec<(String, bool)> {
+            forms(leaf, Field::Plain, expansion, 16)
+                .unwrap()
+                .into_iter()
+                .map(|form| (form.text, form.from_env))
+                .collect()
+        };
+        assert_eq!(
+            marked("$DATA/x"),
+            [("$DATA/x".into(), false), ("/srv/ward7/x".into(), true)]
+        );
+        // An unset or empty variable puts nothing in.
+        assert_eq!(
+            marked("$EMPTY$UNSET/x"),
+            [("$EMPTY$UNSET/x".into(), false), ("/x".into(), false)]
+        );
+        // Later forms of a marked form are marked.
+        assert!(marked("'$DATA'/x").contains(&("/srv/ward7/x".into(), true)));
     }
 
     #[test]

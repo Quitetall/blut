@@ -8,6 +8,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
+use super::forms::Field;
 use super::{Authorities, HANDLE_SCHEMES, Read, ReasonCode};
 use crate::error::Result;
 use crate::tenant::Tenant;
@@ -84,10 +85,28 @@ fn scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-')
 }
 
+/// Where a URL whose `://` is at byte `at` ends: before white space, a
+/// control character, or a character a URL does not hold unencoded or a
+/// stage may split on (a quote, a backquote, `<`, `>`, `\`, `^`, a brace,
+/// `|`, `,`, `;` or a parenthesis), and in a shell script before `&` too;
+/// trailing punctuation stripped. So a URL never covers a path glued after
+/// it (`https://h/a.csv,/srv/x`).
+fn url_end(form: &str, at: usize, field: Field) -> usize {
+    let end = form[at..]
+        .find(|c: char| {
+            c.is_whitespace()
+                || c.is_control()
+                || "\"'<>\\^`{}|,;()".contains(c)
+                || (field == Field::Script && c == '&')
+        })
+        .map_or(form.len(), |i| at + i);
+    super::walk::strip_trailing(form, at, end).max(at)
+}
+
 /// Every remote URL: a `scheme://` other than a handle or `file`, from its
-/// scheme to the end of its word. Open only when a declared prefix covers
-/// it.
-pub(super) fn urls(form: &str) -> Vec<Finding> {
+/// scheme to where a URL ends ([`url_end`]). Open only when a declared
+/// prefix covers it.
+pub(super) fn urls(form: &str, field: Field) -> Vec<Finding> {
     let bytes = form.as_bytes();
     let mut found = Vec::new();
     for (at, _) in form.match_indices("://") {
@@ -106,7 +125,7 @@ pub(super) fn urls(form: &str) -> Vec<Finding> {
         if scheme == "file" || HANDLE_SCHEMES.contains(&with_sep.as_str()) {
             continue;
         }
-        let end = word_end(form, at);
+        let end = url_end(form, at, field);
         found.push(Finding::reads(
             start..end,
             vec![Read::Url {
@@ -286,15 +305,40 @@ pub(super) fn glued_values(form: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Whether byte `at` of `form` comes right after a cluster of glued short
+/// flags that begins its word (`-i`, `-xvf`), where a value begins: a `/`
+/// there starts a walk from the root, and a `~` one from the home.
+pub(super) fn after_short_flags(form: &str, at: usize) -> bool {
+    let start = form[..at]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let mut cluster = form[start..at].trim_start_matches(LEADING).chars();
+    cluster.next() == Some('-')
+        && cluster.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && cluster.all(|c| c.is_ascii_alphanumeric())
+}
+
 /// The characters stripped from a word's start (§3.3 item 6).
 const LEADING: &[char] = &['(', '[', '{', '"', '\''];
 
-/// `word` with its leading and trailing punctuation stripped.
-pub(super) fn stripped(form: &str, word: Range<usize>) -> Range<usize> {
+/// `word` with its leading and trailing punctuation stripped. A `?` is a
+/// glob, not punctuation, in a shell script and right after bytes a span
+/// claims (`/srv/open/ic?`): there it stays.
+fn stripped(form: &str, word: Range<usize>, cover: &Cover, field: Field) -> Range<usize> {
     let text = &form[word.clone()];
     let start = word.start + (text.len() - text.trim_start_matches(LEADING).len());
-    let end = super::walk::strip_trailing(form, start, word.end);
-    start..end.max(start)
+    let mut end = word.end;
+    while let Some(c) = form[start..end].chars().next_back() {
+        let glob =
+            c == '?' && (field == Field::Script || (end - 1 > start && cover.claimed[end - 2]));
+        if glob || !super::walk::TRAILING.contains(&c) {
+            break;
+        }
+        end -= c.len_utf8();
+    }
+    start..end
 }
 
 /// What the spans of one form account for: the bytes any span claims
@@ -373,29 +417,31 @@ const MAX_NESTING: u32 = 8;
 ///   (a path, a URL, a handle, an id, a name);
 /// - `@V`, `K=V` and `K:V` with `K` plain and `V` a word (`--name=V`);
 /// - a list `A,B,C` of words, and a call `NAME(A,B)` of them;
-/// - in a shell field, a shell operator, or a redirection and its target;
+/// - in a shell script or an `argv` element, a shell operator, or a
+///   redirection and its target;
 /// - each of these with leading `( [ { " '` and trailing
-///   `) ] } " ' , . ; : ! ?` stripped.
+///   `) ] } " ' , . ; : ! ?` stripped, but for a `?` in a shell script or
+///   right after a span ([`stripped`]).
 ///
 /// Anything else (a glob, a quote inside a word, `#`, `*`, a pipe outside
 /// a shell field, code) is unjudgeable: a stage may read it as a path the
 /// judge did not.
-pub(super) fn grammar_holds(form: &str, cover: &Cover, shell: bool) -> bool {
+pub(super) fn grammar_holds(form: &str, cover: &Cover, field: Field) -> bool {
     words(form)
         .into_iter()
-        .all(|word| word_ok(form, word, cover, shell, 0))
+        .all(|word| word_ok(form, word, cover, field, 0))
 }
 
-fn word_ok(form: &str, word: Range<usize>, cover: &Cover, shell: bool, depth: u32) -> bool {
+fn word_ok(form: &str, word: Range<usize>, cover: &Cover, field: Field, depth: u32) -> bool {
     if word.is_empty() || plain(form, word.clone(), cover) {
         return true;
     }
     if depth >= MAX_NESTING {
         return false;
     }
-    let next = |range: Range<usize>| word_ok(form, range, cover, shell, depth + 1);
+    let next = |range: Range<usize>| word_ok(form, range, cover, field, depth + 1);
     let text = &form[word.clone()];
-    if shell {
+    if field.operators() {
         if super::shell::is_operator(text) {
             return true;
         }
@@ -406,7 +452,7 @@ fn word_ok(form: &str, word: Range<usize>, cover: &Cover, shell: bool, depth: u3
             return true;
         }
     }
-    let inner = stripped(form, word.clone());
+    let inner = stripped(form, word.clone(), cover, field);
     if inner != word && next(inner) {
         return true;
     }
@@ -590,8 +636,32 @@ mod tests {
     }
 
     #[test]
+    fn values_after_glued_short_flags() {
+        for (text, at) in [
+            ("-i/srv", 2),
+            ("-xvf/srv", 4),
+            ("x -O2~/a", 5),
+            ("(-d/x", 3),
+        ] {
+            assert!(after_short_flags(text, at), "{text}");
+        }
+        for (text, at) in [
+            ("--in/srv", 4),
+            ("out/x", 3),
+            ("a-i/x", 3),
+            ("-/x", 1),
+            ("-1/x", 2),
+        ] {
+            assert!(!after_short_flags(text, at), "{text}");
+        }
+    }
+
+    #[test]
     fn urls_and_file_urls() {
-        let found = urls("--model=hf://org/x, see https://Example.com/a?b=1.");
+        let found = urls(
+            "--model=hf://org/x, see https://Example.com/a?b=1.",
+            Field::Plain,
+        );
         let texts: Vec<&str> = found
             .iter()
             .map(|f| match &f.kind {
@@ -603,7 +673,31 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["hf://org/x", "https://Example.com/a?b=1"]);
-        assert!(urls("dataset://x run://y file:///z ://q").is_empty());
+        assert!(urls("dataset://x run://y file:///z ://q", Field::Plain).is_empty());
+        // A URL ends where a URL cannot go on, `&` too in a shell script.
+        let ends = |text: &str, field| -> Vec<String> {
+            urls(text, field)
+                .into_iter()
+                .filter_map(|f| match f.kind {
+                    FindingKind::Reads { reads, .. } => match &reads[0] {
+                        Read::Url { value } => Some(value.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        for (text, url) in [
+            ("https://h/a.csv,/srv/x", "https://h/a.csv"),
+            ("https://h/a;cat</srv/x", "https://h/a"),
+            ("https://h/a|x", "https://h/a"),
+            ("'https://h/a'", "https://h/a"),
+            ("f(https://h/a)", "https://h/a"),
+            ("https://h/a?x=1&y=2", "https://h/a?x=1&y=2"),
+        ] {
+            assert_eq!(ends(text, Field::Plain), [url], "{text}");
+        }
+        assert_eq!(ends("curl https://h/a&x", Field::Script), ["https://h/a"]);
 
         let (paths, bad) = file_urls("a file:/p FILE:///p file://localhost/p file://Host/p file:x");
         assert_eq!(

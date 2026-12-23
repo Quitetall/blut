@@ -17,15 +17,19 @@
 //!    prefixes (`super::spans`), and registry names;
 //! 4. every read is judged (`super::resolve`), every `/` and `\` must lie in
 //!    an open span, and every word must be a token, a flag, a flag with a
-//!    value, a list or call of words, or (in a shell field) a shell
-//!    operator (`super::spans::grammar_holds`);
+//!    value, a list or call of words, or (in a command's `shell` or `argv`)
+//!    a shell operator (`super::spans::grammar_holds`); a shell script that
+//!    moves its base or may bind a variable it reads is unjudgeable
+//!    (`super::shell`);
 //! 5. a config file a read names is parsed and judged as its own origin
 //!    (`super::config_files`).
 //!
 //! Relative text resolves against the launch's working directory, the job's
 //! directory, the GUI workspace, each node's working directory, each leaf of
-//! the same origin that is an existing directory (a `root` beside a `sub`),
-//! and, for a config's leaves, the config's folder (§3.2).
+//! any origin, a config's included, that is an existing directory (a `root`
+//! in the environment beside a `sub` in the args), and, for a config's
+//! leaves, the config's folder (§3.2). When a config names a directory no
+//! base was, the judge starts over with it as a base.
 //!
 //! The judge reads nothing but the filesystem and the stores, writes
 //! nothing, and keeps to [`Bounds`]: past any bound, or when a store cannot
@@ -37,8 +41,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::config_files::{self, Config};
-use super::forms::{self, Expansion, FormError};
+use super::config_files::{self, Config, Format};
+use super::forms::{self, Expansion, Field, Form, FormError};
 use super::resolve::{Judged, Resolver};
 use super::spans::{self, Finding, FindingKind};
 use super::walk::{self, At, Budget, Exceeded, Fs, Hit, HitKind, Start};
@@ -121,6 +125,10 @@ pub fn judge_launch(
     judge.finish(halted)
 }
 
+/// How many times the judge may start over because a config named a
+/// directory no base was (§3.2); past it the launch is Restricted (`bound`).
+const MAX_ROUNDS: usize = 4;
+
 /// A bound was passed: the judge stops.
 #[derive(Debug)]
 struct Halt;
@@ -136,8 +144,8 @@ impl From<Exceeded> for Halt {
 struct Leaf<'v> {
     pointer: String,
     text: &'v str,
-    /// A command node's `shell` field or an entry of its `argv`.
-    shell: bool,
+    /// What reads it: a shell script, an `argv` element, or anything else.
+    field: Field,
 }
 
 /// What judging one form found.
@@ -146,14 +154,16 @@ struct FormVerdict {
     reads: Vec<Read>,
     grants: Vec<Grant>,
     codes: Vec<ReasonCode>,
-    /// Open existing paths it reads that are named as configs.
-    files: Vec<PathBuf>,
+    /// Open existing paths it reads that are named as configs, each with
+    /// the format its name says.
+    files: Vec<(PathBuf, Format)>,
 }
 
 /// A config file waiting to be judged.
 #[derive(Debug)]
 struct PendingConfig {
     path: PathBuf,
+    format: Format,
     level: u32,
     origin: Origin,
     pointer: String,
@@ -174,14 +184,16 @@ struct Judge<'a> {
     leaves: BTreeMap<String, LeafClass>,
     string_bytes: usize,
     leaf_count: usize,
-    forms: HashMap<(String, bool), Result<Vec<String>, FormError>>,
+    forms: HashMap<(String, Field), Result<Vec<Form>, FormError>>,
     base_free: HashMap<String, Vec<Hit>>,
     relative: HashMap<(String, At), Vec<Hit>>,
     names: HashMap<String, Option<Vec<NameMatch>>>,
     base_sets: Vec<Vec<At>>,
-    verdicts: HashMap<(String, usize, bool), FormVerdict>,
+    verdicts: HashMap<(String, usize, Field, bool), FormVerdict>,
     configs: VecDeque<PendingConfig>,
-    configs_seen: HashSet<PathBuf>,
+    configs_seen: HashSet<(PathBuf, Format)>,
+    /// Directories the leaves of configs name that no base was.
+    config_dirs: Vec<At>,
 }
 
 impl<'a> Judge<'a> {
@@ -212,6 +224,7 @@ impl<'a> Judge<'a> {
             verdicts: HashMap::new(),
             configs: VecDeque::new(),
             configs_seen: HashSet::new(),
+            config_dirs: Vec::new(),
         }
     }
 
@@ -226,20 +239,60 @@ impl<'a> Judge<'a> {
         }
     }
 
+    /// Judge `inputs`: every existing directory a leaf of any origin names
+    /// is a base for every leaf. When the configs name a directory no base
+    /// was, the judge starts over with it as a base, at most
+    /// [`MAX_ROUNDS`] times; its caches carry over.
     fn run(&mut self, inputs: &LaunchInputs) -> Result<(), Halt> {
-        if self.tenant.is_restricted() {
-            self.reason(ReasonCode::Tenant, None, "");
-        }
-        self.locate_bases();
         let mut origins = Vec::with_capacity(inputs.values.len());
         for (index, (origin, value)) in inputs.values.iter().enumerate() {
             let leaves = self.collect(value)?;
             origins.push((index, origin, value, leaves));
         }
-        for (index, origin, value, leaves) in &origins {
-            self.judge_origin(Some(*index), origin, value, leaves, Vec::new(), 0)?;
+        let counted = (self.leaf_count, self.string_bytes);
+        let mut named: Vec<At> = Vec::new();
+        for _ in 0..MAX_ROUNDS {
+            self.start_round(counted);
+            if self.tenant.is_restricted() {
+                self.reason(ReasonCode::Tenant, None, "");
+            }
+            self.locate_bases();
+            let mut bases = std::mem::take(&mut self.bases);
+            for at in &named {
+                if !bases.contains(at) {
+                    bases.push(at.clone());
+                }
+            }
+            let leaves: Vec<&Leaf<'_>> = origins
+                .iter()
+                .flat_map(|(_, _, _, leaves)| leaves)
+                .collect();
+            self.grow(&mut bases, &leaves)?;
+            self.bases = bases;
+            for (index, origin, value, leaves) in &origins {
+                self.judge_origin(Some(*index), origin, value, leaves, Vec::new(), 0)?;
+            }
+            self.judge_configs()?;
+            if self.config_dirs.is_empty() {
+                return Ok(());
+            }
+            named.append(&mut self.config_dirs);
         }
-        self.judge_configs()
+        Err(Halt)
+    }
+
+    /// Clear what a round found, keeping the caches; the inputs' leaves
+    /// and bytes stay counted (`counted`).
+    fn start_round(&mut self, counted: (usize, usize)) {
+        (self.leaf_count, self.string_bytes) = counted;
+        self.bases.clear();
+        self.reasons.clear();
+        self.reads.clear();
+        self.grants.clear();
+        self.leaves.clear();
+        self.configs.clear();
+        self.configs_seen.clear();
+        self.config_dirs.clear();
     }
 
     fn finish(mut self, halted: bool) -> Judgement {
@@ -284,12 +337,6 @@ impl<'a> Judge<'a> {
 
     /// Every leaf of `value`, within the string, leaf and depth bounds.
     fn collect<'v>(&mut self, value: &'v Value) -> Result<Vec<Leaf<'v>>, Halt> {
-        #[derive(Clone, Copy, PartialEq)]
-        enum Field {
-            Plain,
-            Shell,
-            Argv,
-        }
         let mut leaves = Vec::new();
         let mut pending = vec![(value, String::new(), 0usize, Field::Plain)];
         while let Some((value, pointer, depth, field)) = pending.pop() {
@@ -299,10 +346,15 @@ impl<'a> Judge<'a> {
             match value {
                 Value::String(text) => {
                     self.count(text)?;
+                    let field = if field == Field::Argv && shell::holds_commands(text) {
+                        Field::Script
+                    } else {
+                        field
+                    };
                     leaves.push(Leaf {
                         pointer,
                         text,
-                        shell: field != Field::Plain,
+                        field,
                     });
                 }
                 Value::Object(object) => {
@@ -312,10 +364,11 @@ impl<'a> Judge<'a> {
                         leaves.push(Leaf {
                             pointer: key_pointer(&member_pointer),
                             text: key,
-                            shell: false,
+                            field: Field::Plain,
                         });
                         let field = match key.as_str() {
-                            "shell" => Field::Shell,
+                            "shell" => Field::Script,
+                            "argv" if argv_runs_shell(member) => Field::Script,
                             "argv" => Field::Argv,
                             _ => Field::Plain,
                         };
@@ -323,11 +376,7 @@ impl<'a> Judge<'a> {
                     }
                 }
                 Value::Array(values) => {
-                    let field = if field == Field::Argv {
-                        Field::Argv
-                    } else {
-                        Field::Plain
-                    };
+                    // A shell script's or an argv's entries are read as it is.
                     for (i, member) in values.iter().enumerate() {
                         pending.push((member, format!("{pointer}/{i}"), depth + 1, field));
                     }
@@ -364,18 +413,39 @@ impl<'a> Judge<'a> {
             self.reason(ReasonCode::Marker, Some(origin), "");
         }
         let mut bases = self.bases.clone();
-        for at in extra {
-            if !bases.contains(&at) {
-                bases.push(at);
+        for at in &extra {
+            if !bases.contains(at) {
+                bases.push(at.clone());
             }
         }
-        // A leaf that is an existing directory is a base for its siblings,
-        // until no leaf adds one.
+        // The launch's bases already hold every directory its inputs name;
+        // a config's leaves may name more, which are bases for every leaf.
+        let refs: Vec<&Leaf<'_>> = leaves.iter().collect();
+        self.grow(&mut bases, &refs)?;
+        for at in &bases {
+            if !self.bases.contains(at) && !extra.contains(at) && !self.config_dirs.contains(at) {
+                self.config_dirs.push(at.clone());
+            }
+        }
+        let set = self.base_set(bases);
+        for leaf in leaves {
+            let class = self.judge_leaf(origin, leaf, set, level)?;
+            if let Some(index) = index {
+                self.leaves
+                    .insert(format!("/{index}{}", leaf.pointer), class);
+            }
+        }
+        Ok(())
+    }
+
+    /// Add to `bases` every existing directory a form of `leaves` names
+    /// against them, until none adds one.
+    fn grow(&mut self, bases: &mut Vec<At>, leaves: &[&Leaf<'_>]) -> Result<(), Halt> {
         loop {
             let mut added = false;
             for leaf in leaves {
                 for form in self.forms_of(leaf) {
-                    for hit in self.hits(&form, &bases)? {
+                    for hit in self.hits(&form.text, bases)? {
                         if let HitKind::Existing {
                             path, dir: true, ..
                         } = hit.kind
@@ -389,18 +459,9 @@ impl<'a> Judge<'a> {
                 }
             }
             if !added {
-                break;
+                return Ok(());
             }
         }
-        let set = self.base_set(bases);
-        for leaf in leaves {
-            let class = self.judge_leaf(origin, leaf, set, level)?;
-            if let Some(index) = index {
-                self.leaves
-                    .insert(format!("/{index}{}", leaf.pointer), class);
-            }
-        }
-        Ok(())
     }
 
     /// The id of the base set `bases`.
@@ -415,21 +476,24 @@ impl<'a> Judge<'a> {
     /// The forms of `leaf`, the leaf alone when it has no complete set (the
     /// leaf is then unjudgeable or past the bound, which
     /// [`Self::judge_leaf`] records).
-    fn forms_of(&mut self, leaf: &Leaf<'_>) -> Vec<String> {
+    fn forms_of(&mut self, leaf: &Leaf<'_>) -> Vec<Form> {
         match self.forms_result(leaf) {
             Ok(forms) => forms,
-            Err(_) => vec![leaf.text.to_string()],
+            Err(_) => vec![Form {
+                text: leaf.text.to_string(),
+                from_env: false,
+            }],
         }
     }
 
-    fn forms_result(&mut self, leaf: &Leaf<'_>) -> Result<Vec<String>, FormError> {
-        let key = (leaf.text.to_string(), leaf.shell);
+    fn forms_result(&mut self, leaf: &Leaf<'_>) -> Result<Vec<Form>, FormError> {
+        let key = (leaf.text.to_string(), leaf.field);
         if let Some(forms) = self.forms.get(&key) {
             return forms.clone();
         }
         let forms = forms::forms(
             leaf.text,
-            leaf.shell,
+            leaf.field,
             Expansion {
                 env: self.env,
                 home: self.launch.home.as_deref(),
@@ -458,17 +522,24 @@ impl<'a> Judge<'a> {
         {
             codes.push(ReasonCode::Unjudgeable);
         }
-        if leaf.shell && shell::moves_base(leaf.text) {
-            codes.push(ReasonCode::Unjudgeable);
-        }
         match self.forms_result(leaf) {
             Ok(_) => {}
             Err(FormError::Unjudgeable) => codes.push(ReasonCode::Unjudgeable),
             Err(FormError::Bound) => codes.push(ReasonCode::Bound),
         }
+        let forms = self.forms_of(leaf);
+        // A script that moves its base, or may bind a variable it reads, in
+        // any reading a shell may give it (`c'd'`, `D=…; cat $D`).
+        if leaf.field == Field::Script
+            && forms.iter().any(|form| {
+                shell::moves_base(&form.text) || shell::binds_what_it_reads(&form.text, self.env)
+            })
+        {
+            codes.push(ReasonCode::Unjudgeable);
+        }
         let mut reads: Vec<Read> = Vec::new();
-        for form in self.forms_of(leaf) {
-            let verdict = self.judge_form(&form, set, leaf.shell)?;
+        for form in &forms {
+            let verdict = self.judge_form(form, set, leaf.field)?;
             for read in verdict.reads {
                 if !reads.contains(&read) {
                     reads.push(read);
@@ -480,10 +551,11 @@ impl<'a> Judge<'a> {
                     self.grants.push(grant);
                 }
             }
-            for path in verdict.files {
-                if !self.configs_seen.contains(&path) {
+            for (path, format) in verdict.files {
+                if !self.configs_seen.contains(&(path.clone(), format)) {
                     self.configs.push_back(PendingConfig {
                         path,
+                        format,
                         level: level + 1,
                         origin: origin.clone(),
                         pointer: leaf.pointer.clone(),
@@ -511,17 +583,23 @@ impl<'a> Judge<'a> {
     /// Judge the configs the reads named, level by level.
     fn judge_configs(&mut self) -> Result<(), Halt> {
         while let Some(pending) = self.configs.pop_front() {
-            if !self.configs_seen.insert(pending.path.clone()) {
+            if !self
+                .configs_seen
+                .insert((pending.path.clone(), pending.format))
+            {
                 continue;
             }
-            match config_files::read(&pending.path) {
-                Config::Other => {}
-                Config::Unparseable => {
+            match config_files::read(&pending.path, pending.format) {
+                Config::Directory => {}
+                Config::Unjudgeable => {
                     self.reason(
                         ReasonCode::Unjudgeable,
                         Some(&pending.origin),
                         &pending.pointer,
                     );
+                }
+                Config::TooLarge => {
+                    self.reason(ReasonCode::Bound, Some(&pending.origin), &pending.pointer);
                 }
                 Config::Parsed(_) if pending.level > config_files::MAX_CONFIG_DEPTH => {
                     self.reason(ReasonCode::Bound, Some(&pending.origin), &pending.pointer);
@@ -566,10 +644,13 @@ impl<'a> Judge<'a> {
             if b != b'/' || (i > 0 && bytes[i - 1] == b'/') {
                 continue;
             }
+            // A `/` inside a name is a guess; one that begins a glued short
+            // flag's value (`-d/data`) is not inside a name.
             let inside_name = form[..i]
                 .chars()
                 .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+                && !spans::after_short_flags(form, i);
             let start = if inside_name {
                 Start::Interior
             } else {
@@ -594,7 +675,8 @@ impl<'a> Judge<'a> {
             let word_start = form[..i]
                 .chars()
                 .next_back()
-                .is_none_or(|c| c.is_whitespace() || "=:([{\"',".contains(c));
+                .is_none_or(|c| c.is_whitespace() || "=:([{\"',".contains(c))
+                || spans::after_short_flags(form, i);
             if !word_start {
                 continue;
             }
@@ -670,12 +752,14 @@ impl<'a> Judge<'a> {
         found
     }
 
-    /// Judge one form against base set `set`.
-    fn judge_form(&mut self, form: &str, set: usize, shell: bool) -> Result<FormVerdict, Halt> {
-        let key = (form.to_string(), set, shell);
+    /// Judge one form of a leaf `field` reads against base set `set`.
+    fn judge_form(&mut self, form: &Form, set: usize, field: Field) -> Result<FormVerdict, Halt> {
+        let key = (form.text.clone(), set, field, form.from_env);
         if let Some(verdict) = self.verdicts.get(&key) {
             return Ok(verdict.clone());
         }
+        let from_env = form.from_env;
+        let form = form.text.as_str();
         let bases = self.base_sets[set].clone();
         let mut verdict = FormVerdict::default();
         let mut findings: Vec<Finding> = self
@@ -704,7 +788,7 @@ impl<'a> Judge<'a> {
                 verdict.codes.push(ReasonCode::Store);
             }
         }
-        findings.extend(spans::urls(form));
+        findings.extend(spans::urls(form, field));
         findings.extend(spans::job_ids(form));
         let resolver = &mut self.resolver;
         match spans::hashes(form, |prefix| resolver.known_hashes(prefix)) {
@@ -734,7 +818,7 @@ impl<'a> Judge<'a> {
         }
         let mut cover = spans::Cover::new(form.len());
         for finding in findings {
-            self.evaluate(finding, &mut verdict, &mut cover)?;
+            self.evaluate(form, from_env, finding, &mut verdict, &mut cover)?;
         }
         // Each link inside a directory read is a read of its own, with its
         // own reason.
@@ -749,7 +833,7 @@ impl<'a> Judge<'a> {
             }
         }
         verdict.codes.extend(cover.uncovered(form));
-        if !spans::grammar_holds(form, &cover, shell) {
+        if !spans::grammar_holds(form, &cover, field) {
             verdict.codes.push(ReasonCode::Unjudgeable);
         }
         verdict.codes.sort();
@@ -758,9 +842,13 @@ impl<'a> Judge<'a> {
         Ok(verdict)
     }
 
-    /// Judge one finding's reads into `verdict`, and what it covers.
+    /// Judge one finding of `form` into `verdict`, and what it covers. A
+    /// URL of a form the environment filled is kept as `sha256:<hex>` of its
+    /// text, so no environment value reaches the record (§3.2, §5.2).
     fn evaluate(
         &mut self,
+        form: &str,
+        from_env: bool,
         finding: Finding,
         verdict: &mut FormVerdict,
         cover: &mut spans::Cover,
@@ -777,10 +865,13 @@ impl<'a> Judge<'a> {
                     match self.resolver.judge(&mut self.fs, &read, &self.budget)? {
                         Judged::Open(grants) => {
                             verdict.grants.extend(grants);
+                            // A config by the name the leaf spells it with,
+                            // or by its target's.
                             if let Read::Path { value, .. } = &read
-                                && config_files::named_as_config(value)
+                                && let Some(format) =
+                                    config_files::config_format(&form[finding.span.clone()], value)
                             {
-                                verdict.files.push(value.clone());
+                                verdict.files.push((value.clone(), format));
                             }
                         }
                         Judged::Withheld(code) | Judged::Unknown(code) => {
@@ -788,7 +879,7 @@ impl<'a> Judge<'a> {
                             withheld.get_or_insert(code);
                         }
                     }
-                    record(verdict, read);
+                    record(verdict, kept(read, from_env));
                 }
                 cover.claim(finding.span.clone());
                 if covers {
@@ -829,6 +920,27 @@ impl<'a> Judge<'a> {
     }
 }
 
+/// What the record keeps of `read`: a URL of a form the environment filled
+/// as `sha256:<hex>` of its text, anything else as it is.
+fn kept(read: Read, from_env: bool) -> Read {
+    match read {
+        Read::Url { value } if from_env => Read::Url {
+            value: format!("sha256:{}", sha256_hex(value.as_bytes())),
+        },
+        other => other,
+    }
+}
+
+/// Whether a command's `argv` (`member`) runs a shell, so its entries are
+/// shell scripts (§3.3).
+fn argv_runs_shell(member: &Value) -> bool {
+    match member {
+        Value::Array(entries) => shell::runs_shell(entries.iter().filter_map(Value::as_str)),
+        Value::String(text) => shell::runs_shell([text.as_str()]),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => false,
+    }
+}
+
 /// Where relative walks begin in `form` (§3.3 item 4): the start of the
 /// leaf, after every character that is not a letter, a digit or `.` (no
 /// path begins inside a name at a dot), and after a glued short flag
@@ -849,6 +961,15 @@ fn relative_starts(form: &str) -> Vec<usize> {
         }
     }
     starts
+}
+
+/// The SHA-256 of `bytes`, as lowercase hex.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// `key` escaped as one JSON pointer token (RFC 6901).
