@@ -429,8 +429,8 @@ pub struct PresenceView {
     pub profile: Option<Text>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<Text>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frozen: Option<u64>,
+    // Not `frozen`: the CLI's host-wide count of frozen nodes counts jobs
+    // the export boundary withholds (D7). Unknown fields are dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_until_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

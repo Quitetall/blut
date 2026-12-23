@@ -706,18 +706,21 @@ then the launch token or a store token.
 - A change is `rbac::Action::HostPresence` (operator), audited allowed or
   denied as `host_presence` before its body is read. A viewer's token sees
   the page with its buttons off.
-- A change takes its slot (one at a time) before it reads at most 1 KiB of
-  `application/json`; the request is typed (`deny_unknown_fields`), its
-  duration 60 s to 24 h, and becomes one fixed argv. Nothing goes through a
-  shell. Reads take one of four slots. A request that finds none is refused
-  (503), not queued.
+- A change takes one of four intake slots before it reads at most 1 KiB of
+  `application/json`, which must arrive within 5 s (408 after); only then
+  does it take the one slot the CLI runs in, so a stalled body holds no
+  change back. The request is typed (`deny_unknown_fields`), its duration
+  60 s to 24 h, and becomes one fixed argv. Nothing goes through a shell.
+  Reads take one of four slots. A request that finds none is refused (503),
+  not queued.
 - The CLI's answer is untrusted: read within 20 s and 1 MiB, parsed into
   typed, bounded structs (unknown fields dropped, strings at most 2 KiB, job
   ids checked), re-serialized, with `<`, `>` and `&` escaped. A CLI that
   fails, hangs or prints something else answers a fixed text (502); its
   stderr stays in blut-web's log.
 - The view is an export: a job the boundary withholds (one that read
-  restricted data, such as TUH) is left out, uncounted. The page says, in a
+  restricted data, such as TUH) is left out, uncounted, and so is the
+  CLI's host-wide count of frozen nodes, which counts such jobs. The page says, in a
   fixed sentence, that `blut host presence show` on the machine lists every
   job. The buttons act on the whole machine either way.
 - The page builds every element with `textContent`; it never parses data as
@@ -740,7 +743,11 @@ install -Dm644 contrib/desktop/blut.svg ~/.local/share/icons/hicolor/scalable/ap
 `http://127.0.0.1:7838`. If nothing answers, it starts `blut-web --computer`
 there in the background (its log is `web-gui/open.log` beside the audit log,
 `~/.local/state/blut/` by default) and waits for it. Then it opens the
-Computer page in the default browser with `xdg-open`. Another blut-web
+Computer page in the default browser: it writes a private page,
+`web-gui/open.html` (mode 0600), that forwards the browser to the page's URL,
+and hands `xdg-open` that file, so the token is on no command line. A
+browser confined away from `~/.local/state` (a snap or a flatpak) cannot read
+it; use `blut-web open --print-url` and paste the URL. Another blut-web
 already there is used as it is. `--print-url` prints the URL instead,
 `--bind` and `--cli` choose another address or CLI (`--cli lqt` for a
 cookbook), and something other than blut-web on the address is an error.

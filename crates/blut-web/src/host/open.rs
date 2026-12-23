@@ -15,11 +15,15 @@
 //!    `GET /api/host/session` with its token.
 //!    A token the server does not take (a file an earlier server left) is
 //!    not used: the page opens without it and says how to get one.
-//! 3. It opens the URL with `xdg-open`, or prints it (`--print-url`).
+//! 3. It writes a private page, `web-gui/open.html` (mode 0600, in the 0700
+//!    directory), that sends the browser on to the URL, and opens that file
+//!    with `xdg-open`; or it prints the URL (`--print-url`).
 //!
-//! The token travels in the URL's fragment, which a browser never sends to
-//! a server. It is on `xdg-open`'s command line for a moment, which another
-//! user of this machine could read from the process table.
+//! The token is on no command line: not `xdg-open`'s, not the browser's,
+//! not the server's (every local account can read those from `/proc`). It
+//! travels in the URL's fragment, which a browser never sends to a server.
+//! A browser confined away from `~/.local/state` (a snap or a flatpak)
+//! cannot read the page: `--print-url`, and paste.
 
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -311,9 +315,10 @@ pub async fn run(args: OpenArgs, default_audit: PathBuf) -> anyhow::Result<()> {
         println!("{url}");
         return Ok(());
     }
+    let page = launch_page(&dir, &url).context("write the page that opens the Computer page")?;
     let mut opener = std::process::Command::new("xdg-open");
     opener
-        .arg(&url)
+        .arg(&page)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -328,8 +333,57 @@ pub async fn run(args: OpenArgs, default_audit: PathBuf) -> anyhow::Result<()> {
         Err(_) => false,
     };
     if !opened {
-        eprintln!("blut-web open: could not open a browser; open this URL in one:");
-        println!("{url}");
+        use std::io::IsTerminal as _;
+        eprintln!(
+            "blut-web open: could not open a browser; open {} in one",
+            page.display()
+        );
+        // The URL itself only to a terminal, never to a log.
+        if std::io::stdout().is_terminal() {
+            println!("{url}");
+        }
     }
     Ok(())
+}
+
+/// The page `xdg-open` is given: `state_dir/open.html` (mode 0600), which
+/// sends the browser on to `url`. `url` is one this module built (an
+/// address, a path and hex), so it needs no escaping; anything else is
+/// refused.
+fn launch_page(state_dir: &Path, url: &str) -> std::io::Result<PathBuf> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || ":/.#=[]".contains(c);
+    if !url.chars().all(plain) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a URL blut-web open builds",
+        ));
+    }
+    let path = state_dir.join("open.html");
+    let tmp = state_dir.join(format!(".open.html.{}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    {
+        let mut file = options.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        write!(
+            file,
+            "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n\
+             <meta name=\"referrer\" content=\"no-referrer\">\n\
+             <meta http-equiv=\"refresh\" content=\"0; url={url}\">\n\
+             <title>BLUT</title></head>\n\
+             <body><p><a href=\"{url}\">Open the Computer page</a></p></body></html>\n"
+        )?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
 }

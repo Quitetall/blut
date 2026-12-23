@@ -39,6 +39,10 @@ const NOW: u64 = 1_798_059_600_000;
 
 const FAKE_CLI: &str = r#"#!/bin/sh
 fx=$(dirname "$0")
+if [ "$(basename "$0")" = xdg-open ]; then
+  for a in "$@"; do printf '%s\n' "$a"; done > "$fx/xdg-open.args"
+  exit 0
+fi
 { echo "---"; for a in "$@"; do printf '%s\n' "$a"; done; } >> "$fx/calls"
 if [ -e "$fx/sleep" ]; then sleep "$(cat "$fx/sleep")"; fi
 case "$3" in
@@ -134,6 +138,11 @@ fn store() -> blut::rbac::TokenStore {
 }
 
 fn fixture_with(mode: Mode, timeout: Option<Duration>) -> Fixture {
+    fixture_timed(mode, timeout, None)
+}
+
+/// [`fixture_with`], a change's body given `body` to arrive.
+fn fixture_timed(mode: Mode, timeout: Option<Duration>, body: Option<Duration>) -> Fixture {
     stores();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -154,6 +163,9 @@ fn fixture_with(mode: Mode, timeout: Option<Duration>) -> Fixture {
                 blut_web::host::Computer::standalone(&state, HOST.parse().unwrap(), token).unwrap();
             if let Some(t) = timeout {
                 computer = computer.with_timeout(t);
+            }
+            if let Some(t) = body {
+                computer = computer.with_body_timeout(t);
             }
             blut_web::build_app_with(state, None, Some(computer))
         }
@@ -867,11 +879,10 @@ async fn bad_bodies_and_durations_are_refused_before_the_cli_runs() {
     assert!(fx.calls().is_empty(), "nothing ran: {:?}", fx.calls());
 }
 
-/// The slot is taken before the body is read: while one change runs, a
-/// second is refused busy (503) before its body, oversize here, is looked
-/// at.
+/// One change runs the CLI at a time: a second, while the first's CLI
+/// runs, is refused busy (503) and runs nothing.
 #[tokio::test]
-async fn a_change_takes_its_slot_before_its_body_is_read() {
+async fn a_busy_cli_refuses_a_second_change() {
     let fx = fixture(Mode::Alone);
     fx.put("sleep", "2");
     let slow = fx.change(json!({"action": "automatic"}));
@@ -883,14 +894,105 @@ async fn a_change_takes_its_slot_before_its_body_is_read() {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let huge = "x".repeat(blut_web::host::BODY_LIMIT * 4);
-        fx.call("POST", "/api/host/presence", Some(&huge), Some(HEX))
+        fx.change(json!({"action": "give-back", "for_secs": 3600}))
             .await
     };
     let ((first, _), (busy, text)) = tokio::join!(slow, second);
     assert_eq!(first, StatusCode::OK);
     assert_eq!(busy, StatusCode::SERVICE_UNAVAILABLE, "{text}");
     assert_eq!(fx.calls().len(), 1);
+}
+
+/// The head of a change whose body is `sent` of the `promised` bytes.
+fn stalled_change(promised: usize, sent: &str) -> String {
+    format!(
+        "POST /api/host/presence HTTP/1.1\r\nHost: {HOST}\r\nOrigin: http://{HOST}\r\n\
+         Sec-Fetch-Site: same-origin\r\nAuthorization: Bearer {HEX}\r\n\
+         Content-Type: application/json\r\nContent-Length: {promised}\r\n\r\n{sent}"
+    )
+}
+
+/// What a raw connection got back, within `limit`.
+async fn answer_of(stream: &mut tokio::net::TcpStream, limit: Duration) -> String {
+    use tokio::io::AsyncReadExt as _;
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(limit, stream.read_to_end(&mut out)).await;
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A change whose body stalls holds no slot: a second change goes through
+/// at once while it waits, and the stalled one is refused (408) when its
+/// time is up, having run nothing.
+#[tokio::test]
+async fn a_stalled_body_holds_no_slot() {
+    use tokio::io::AsyncWriteExt as _;
+    let fx = fixture_timed(Mode::Alone, None, Some(Duration::from_secs(2)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(blut_web::serve(listener, fx.app.clone()));
+    let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stalled
+        .write_all(stalled_change(64, "{\"action\":").as_bytes())
+        .await
+        .unwrap();
+    // It is in the handler once its change is on the audit record.
+    for _ in 0..300 {
+        if !fx.audit_rows().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fx.audit_rows().len(), 1);
+    let started = std::time::Instant::now();
+    let (status, answer) = fx.change(json!({"action": "automatic"})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "it waited for the stalled body"
+    );
+    let text = answer_of(&mut stalled, Duration::from_secs(10)).await;
+    assert!(text.starts_with("HTTP/1.1 408"), "{text}");
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(fx.calls().len(), 1, "only the whole change ran");
+    server.abort();
+}
+
+/// Change bodies are read in a few intake slots, each taken before its
+/// body is read: with every one held by a stalled body, another change is
+/// refused busy (503) before its body, oversize here, is looked at, and
+/// the stalled ones are refused (408) in time.
+#[tokio::test]
+async fn change_bodies_take_an_intake_slot_before_they_are_read() {
+    use tokio::io::AsyncWriteExt as _;
+    let fx = fixture_timed(Mode::Alone, None, Some(Duration::from_secs(2)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(blut_web::serve(listener, fx.app.clone()));
+    let mut stalled = Vec::new();
+    for _ in 0..blut_web::host::CONCURRENT_INTAKE {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(stalled_change(64, "{").as_bytes())
+            .await
+            .unwrap();
+        stalled.push(s);
+    }
+    for _ in 0..300 {
+        if fx.audit_rows().len() == blut_web::host::CONCURRENT_INTAKE {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let huge = "x".repeat(blut_web::host::BODY_LIMIT * 4);
+    let (busy, text) = fx
+        .call("POST", "/api/host/presence", Some(&huge), Some(HEX))
+        .await;
+    assert_eq!(busy, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    for s in &mut stalled {
+        let text = answer_of(s, Duration::from_secs(10)).await;
+        assert!(text.starts_with("HTTP/1.1 408"), "{text}");
+    }
+    assert!(fx.calls().is_empty());
+    server.abort();
 }
 
 // ── the CLI's answer is untrusted ──────────────────────────────────
@@ -971,7 +1073,8 @@ async fn hostile_cli_output_is_refused_or_escaped() {
 // ── the export boundary ────────────────────────────────────────────
 
 /// A job the boundary withholds is left out, uncounted: a host with one
-/// clinical job and a host with two answer byte for byte the same.
+/// clinical job and a host with two answer byte for byte the same, though
+/// the host-wide count of frozen nodes (which counts withheld jobs) differs.
 #[tokio::test]
 async fn withheld_jobs_are_left_out_uncounted() {
     let mut answers = Vec::new();
@@ -986,6 +1089,7 @@ async fn withheld_jobs_are_left_out_uncounted() {
         jobs.push(job(OPEN_B, "waiting_for_gpu", json!({})));
         let mut shown = view("away", json!({}), jobs);
         shown["why"] = json!(format!("stopping {}", clinical[0]));
+        shown["frozen"] = json!(clinical.len() + 1);
         fx.put("show.json", &shown.to_string());
         let (status, mut body) = fx.show().await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -995,6 +1099,10 @@ async fn withheld_jobs_are_left_out_uncounted() {
             assert!(!text.contains(id), "{id} leaked: {text}");
         }
         assert!(text.contains(OPEN_A) && text.contains(OPEN_B), "{text}");
+        assert!(
+            !text.contains("frozen"),
+            "a host-wide count is served: {text}"
+        );
         answers.push(text);
     }
     assert_eq!(
@@ -1247,6 +1355,66 @@ fn open_uses_the_editors_token_when_the_gui_serves() {
             .exists(),
         "one launch URL file per server"
     );
+}
+
+/// The launch token is on no command line: `xdg-open` gets a private page
+/// (0600, in the 0700 state directory) that sends the browser on, and the
+/// server `open` starts gets none either.
+#[test]
+fn open_keeps_the_token_out_of_every_command_line() {
+    let home = OpenHome::new();
+    let bin = home.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::hard_link(fake_cli(), bin.join("xdg-open")).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = home
+        .command(&["open", "--wait", "30"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let pid = stderr
+        .split("(pid ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .and_then(|pid| pid.parse::<u32>().ok());
+    let _server = Server::Pid(pid);
+    assert!(out.status.success(), "{stderr}");
+    let port = home.bind.rsplit(':').next().unwrap();
+    let dir = home.root.join("state/web-gui");
+    let url = std::fs::read_to_string(dir.join(format!("computer-{port}.url"))).unwrap();
+    let token = home.token_of(url.trim());
+    let args = std::fs::read_to_string(bin.join("xdg-open.args")).unwrap();
+    assert!(
+        !args.contains(&token),
+        "xdg-open's command line has the token: {args}"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let cmdline = std::fs::read(format!("/proc/{}/cmdline", pid.unwrap())).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&cmdline).contains(&token),
+            "the server's command line has the token"
+        );
+    }
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(&token));
+    assert!(!stderr.contains(&token));
+    // What xdg-open got: a private page that sends the browser to the URL.
+    let page = PathBuf::from(args.trim());
+    assert_eq!(page.parent().unwrap(), dir.as_path(), "{args}");
+    let html = std::fs::read_to_string(&page).unwrap();
+    assert!(html.contains(&format!("url={}", url.trim())), "{html}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&page), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+    }
 }
 
 #[test]

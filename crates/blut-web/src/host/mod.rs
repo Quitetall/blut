@@ -24,9 +24,16 @@
 //! fetch metadata and the origin, then the launch token (the local operator)
 //! or a store token. A change authorizes `host_presence` (operator) with
 //! `rbac::enforce`, audited allow or deny, before the body is read; then it
-//! takes a slot, then it reads at most [`BODY_LIMIT`] bytes of JSON. Only a
-//! few reads and one change run at once; a request that finds no free slot is
-//! refused (503).
+//! takes one of [`CONCURRENT_INTAKE`] intake slots and reads at most
+//! [`BODY_LIMIT`] bytes of JSON within [`BODY_TIMEOUT`] (408 after), and
+//! only then takes the one slot the CLI runs in. Only a few reads and one
+//! change run at once; a request that finds no free slot is refused (503).
+//!
+//! **No count of what is withheld.** The view drops the host-wide count of
+//! frozen nodes, which counts jobs the boundary withholds. What else it
+//! serves is host configuration (caps, release mode), readings (idle time,
+//! the lock, a trigger's metric) and the override, none drawn from jobs, and
+//! the GPU jobs the boundary allows.
 //!
 //! **The CLI's answer is untrusted.** It is read within a time and size limit
 //! ([`cli`]), parsed into typed structs and served only as they serialize
@@ -67,8 +74,14 @@ pub const OFF: &str = "the Computer page's controls are off: start blut-web with
 /// The largest request body a change reads.
 pub const BODY_LIMIT: usize = 1024;
 
+/// How long a change's body has to arrive.
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Presence reads at once.
 pub const CONCURRENT_READS: usize = 4;
+
+/// Change requests whose bodies are read at once.
+pub const CONCURRENT_INTAKE: usize = 4;
 
 /// Presence changes at once.
 pub const CONCURRENT_CHANGES: usize = 1;
@@ -118,8 +131,10 @@ pub struct Computer {
     audit_path: PathBuf,
     state_dir: PathBuf,
     reads: Slots,
+    intake: Slots,
     changes: Slots,
     timeout: Duration,
+    body_timeout: Duration,
 }
 
 impl std::fmt::Debug for Computer {
@@ -194,14 +209,23 @@ impl Computer {
             audit_path: app.audit_path.clone(),
             state_dir,
             reads: Slots::new("presence reads", CONCURRENT_READS),
+            intake: Slots::new("change requests", CONCURRENT_INTAKE),
             changes: Slots::new("a presence change", CONCURRENT_CHANGES),
             timeout: cli::TIMEOUT,
+            body_timeout: BODY_TIMEOUT,
         }
     }
 
     /// This, with the CLI given `timeout` instead of [`cli::TIMEOUT`].
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// This, with a change's body given `timeout` to arrive instead of
+    /// [`BODY_TIMEOUT`].
+    pub fn with_body_timeout(mut self, timeout: Duration) -> Self {
+        self.body_timeout = timeout;
         self
     }
 
@@ -378,9 +402,22 @@ async fn change_presence(
     if !decision.allowed {
         return Err(ApiError::new(StatusCode::FORBIDDEN, decision.reason));
     }
-    // A slot before the body is read, so a flood holds nothing.
+    // An intake slot before the body is read, so a flood holds nothing,
+    // and the body within `body_timeout`, so a stalled one holds its intake
+    // slot that long at most and never the CLI's.
+    let request: view::ChangeRequest = {
+        let _intake = computer.intake.take()?;
+        tokio::time::timeout(computer.body_timeout, json_body(request))
+            .await
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "the request body did not arrive in time",
+                )
+            })??
+    };
+    // The CLI's slot, only around the CLI, itself within its time limit.
     let _slot = computer.changes.take()?;
-    let request: view::ChangeRequest = json_body(request).await?;
     let reason = format!("blut-web Computer page ({})", principal.token_id);
     let argv = request
         .argv(&reason)

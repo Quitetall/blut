@@ -301,7 +301,6 @@ function model(view) {
   if (view.release) facts.push(["sitting down", "training stops " + (RELEASE[view.release] || RELEASE.other)]);
   const caps = capsLines(view.caps);
   if (caps.length) facts.push(["caps", caps.join("; ")]);
-  if (typeof view.frozen === "number" && view.frozen > 0) facts.push(["frozen", view.frozen + " node(s)"]);
 
   let gpu;
   const has = (s) => raw.some((j) => j.state === s);

@@ -125,10 +125,13 @@ release has had.
   drain. The `/api/host` routes are on with `--workspace` or with the new
   `--computer` (loopback only, its own launch token), behind the GUI's
   guard; a change is audited as `host_presence` before its body is read,
-  and the CLI's answer is parsed into typed, bounded structs, re-serialized
-  and escaped. GPU jobs the export boundary withholds are left out,
-  uncounted. `blut-web open` starts `blut-web --computer` when nothing serves
-  127.0.0.1:7838 and opens the page with `xdg-open`;
+  its body (1 KiB, 5 s) is read in an intake slot and only the CLI run holds
+  the change slot, and the CLI's answer is parsed into typed, bounded
+  structs, re-serialized and escaped. GPU jobs the export boundary withholds
+  are left out, uncounted, and the host-wide frozen count is not served.
+  `blut-web open` starts `blut-web --computer` when nothing serves
+  127.0.0.1:7838 and opens the page through a private 0600 page handed to
+  `xdg-open`, so the token is on no command line;
   `contrib/desktop/blut.desktop` (with an icon) and
   `contrib/systemd/blut-web.service` (a user unit, not enabled) make it an
   app.
