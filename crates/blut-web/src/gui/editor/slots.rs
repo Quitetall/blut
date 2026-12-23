@@ -6,18 +6,23 @@
 //! edits it carries, and a tool's output, time and address space. [`Slots`]
 //! bound how many such requests run together, so those bounds are not
 //! multiplied by however many requests a client sends at once. A request
-//! reads its body as bytes before it takes a slot, so a client that sends
-//! slowly holds none, and parses it only after: parsing can cost many times
-//! the body. A request that finds every slot of its kind taken is refused
-//! (503) at once, not queued, so a flood holds no more than its bodies.
+//! reads its body as bytes in an `intake` slot, within [`BODY_TIMEOUT`],
+//! before it takes any other: a client that sends slowly holds one intake
+//! slot for that long at most, and a flood holds at most
+//! [`CONCURRENT_INTAKE`] bodies being read. It parses the body only once it
+//! holds its slot: parsing can cost many times the body. A request that
+//! finds every slot of its kind taken is refused (503) at once, not queued.
 //!
-//! The editor has two kinds ([`Capacity`]): `tools`, for the tools it runs
-//! (`plan check`, `catalog export`, `blut-dsl`), and `work`, for the plans
-//! it parses, checks, edits and renders in process. That work runs on the
-//! blocking pool, off the server's async workers, and keeps its slot until
-//! it is done, even when the client has gone.
+//! The editor's kinds ([`Capacity`]): `intake`, for request bodies being
+//! read; `tools`, for the tools it runs (`plan check`, `catalog export`,
+//! `blut-dsl`); and `work`, for the plans it parses, checks, edits and
+//! renders in process, a run's plan judged on the export boundary
+//! included. That work runs on the blocking pool, off the server's async
+//! workers, and keeps its slot until it is done, even when the client has
+//! gone.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -29,6 +34,16 @@ pub const CONCURRENT_TOOLS: usize = 4;
 
 /// Plans the editor works on in process at once.
 pub const CONCURRENT_WORK: usize = 4;
+
+/// Request bodies the editor reads at once: one for each tool and work slot
+/// a request could go on to take. Each holds at most the body limit (4 MiB),
+/// perhaps twice while it is gathered into one buffer.
+pub const CONCURRENT_INTAKE: usize = CONCURRENT_TOOLS + CONCURRENT_WORK;
+
+/// How long a request's body has to arrive once its headers have: the
+/// largest body (4 MiB) at about 1.2 Mbit/s. A body still arriving then is
+/// refused (408), and its intake slot freed.
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// At most `n` of one kind of work at once.
 #[derive(Debug, Clone)]
@@ -72,6 +87,18 @@ impl Slots {
             })
     }
 
+    /// A slot, once one is free: for work that must be done once begun,
+    /// such as answering for a run that already ran. Waiting holds nothing.
+    pub async fn wait(&self) -> Slot {
+        let permit = self
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("a slot's semaphore is never closed");
+        Slot { _permit: permit }
+    }
+
     /// How many slots are free.
     pub fn free(&self) -> usize {
         self.semaphore.available_permits()
@@ -104,8 +131,13 @@ impl Slot {
 pub struct Capacity {
     /// For `plan check`, `catalog export` and `blut-dsl`.
     pub tools: Slots,
-    /// For parsing, checking, editing and rendering plans in process.
+    /// For parsing, checking, editing and rendering plans in process, and
+    /// for judging a run's plan (gui-run).
     pub work: Slots,
+    /// For reading a request's body.
+    pub intake: Slots,
+    /// How long a request's body has to arrive ([`BODY_TIMEOUT`]).
+    pub body_timeout: Duration,
 }
 
 impl Default for Capacity {
@@ -113,6 +145,8 @@ impl Default for Capacity {
         Self {
             tools: Slots::new("tool runs", CONCURRENT_TOOLS),
             work: Slots::new("plans", CONCURRENT_WORK),
+            intake: Slots::new("request bodies", CONCURRENT_INTAKE),
+            body_timeout: BODY_TIMEOUT,
         }
     }
 }

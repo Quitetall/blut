@@ -115,7 +115,10 @@ fn refused(problems: convert::Diagnostics) -> ApiError {
     .with_diagnostics(problems.into_vec())
 }
 
-/// A body that is not the request's JSON, answered like every GUI error.
+/// A body that is not the request's JSON, answered like every GUI error,
+/// with axum's message cut ([`super::types::bounded`]): it holds serde's,
+/// which quotes a string it did not expect in full, up to 7 times its
+/// length.
 fn bad_body(rejection: &JsonRejection) -> Response {
-    ApiError::new(rejection.status(), rejection.body_text()).into_response()
+    ApiError::new(rejection.status(), super::types::bounded(rejection)).into_response()
 }

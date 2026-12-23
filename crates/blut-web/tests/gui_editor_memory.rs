@@ -14,7 +14,9 @@
 //!
 //! A request body is parsed only in a slot, and parsing can cost about 60
 //! times the body (a `serde_json` value of nested arrays), so a request that
-//! finds no free slot costs about its body.
+//! finds no free slot costs about its body. What a request only passes on,
+//! or what is past a limit, is not parsed even in its slot: a script's
+//! `args`, and edits too many or too long.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
@@ -254,4 +256,63 @@ fn a_request_that_finds_no_free_slot_costs_about_its_body() {
         assert!(peak <= 2 * size + MIB, "{uri}: {} MiB", peak / MIB);
     }
     drop(held);
+}
+
+/// With its slot free, a request still parses only what it may. `star`
+/// never parses a script's `args`, and refuses them (413) over the 64 KiB a
+/// command-line argument can hold. `apply` counts its edits without
+/// holding each one sent, and refuses edits longer than a file together
+/// (413) before it parses one. Before, `star` parsed 4 MiB of nested
+/// `args` (322 MiB), `apply` kept each of two million edits to count them
+/// (66 MiB), and parsed one 4 MiB edit (258 MiB).
+#[test]
+fn a_request_parses_only_what_it_may_with_its_slot_free() {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (app, capacity, _dir) = app();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let zeros = {
+        let limit = 2 * MAX_FILE_BYTES + 64 * 1024;
+        let n = (limit - 64) / 2;
+        format!(r#"{{"text":"{{}}","ops":[{}]}}"#, vec!["0"; n].join(","))
+    };
+    for (uri, body, says) in [
+        (
+            "/api/plan/star",
+            nested_body(r#"{"path":"plans/s.star","args":{"a":["#, "]}}"),
+            "args is over",
+        ),
+        ("/api/plan/apply", zeros, "edits in one request"),
+        (
+            "/api/plan/apply",
+            nested_body(
+                r#"{"text":"{}","ops":[{"op":"add_node","node":{"stage":"s","args":["#,
+                "]}}]}",
+            ),
+            "bytes of JSON",
+        ),
+    ] {
+        let size = body.len();
+        let request = request("POST", uri, body);
+        let app = app.clone();
+        let ((status, answer), peak) = peak_of(|| {
+            runtime.block_on(async move {
+                let res = app.oneshot(request).await.unwrap();
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), MIB).await.unwrap();
+                (status, String::from_utf8(bytes.to_vec()).unwrap())
+            })
+        });
+        eprintln!("{uri}: body {size} bytes, peak {} KiB", peak / 1024);
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{uri}: {answer}");
+        assert!(answer.contains(says), "{uri}: {answer}");
+        // The body, perhaps copied once as it is read, and the answer.
+        assert!(peak <= 2 * size + MIB, "{uri}: {} MiB", peak / MIB);
+    }
+    assert_eq!(
+        (capacity.work.free(), capacity.tools.free()),
+        (
+            blut_web::gui::editor::slots::CONCURRENT_WORK,
+            blut_web::gui::editor::slots::CONCURRENT_TOOLS
+        )
+    );
 }

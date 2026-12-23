@@ -139,6 +139,14 @@ impl Fx {
 
     /// The app, and its editor's slots, which a test can take to fill.
     fn app_with_capacity(&self) -> (axum::Router, blut_web::gui::editor::slots::Capacity) {
+        self.app_with(|_| {})
+    }
+
+    /// [`Fx::app_with_capacity`], with the GUI changed by `tune` first.
+    fn app_with(
+        &self,
+        tune: impl FnOnce(&mut GuiState),
+    ) -> (axum::Router, blut_web::gui::editor::slots::Capacity) {
         let tokens = self.store.then(|| {
             std::sync::Arc::new(
                 blut::rbac::TokenStore::parse(&format!(
@@ -157,7 +165,7 @@ impl Fx {
             audit_path: self.audit.clone(),
             triggers: Default::default(),
         };
-        let gui = GuiState::new(
+        let mut gui = GuiState::new(
             &state,
             GuiConfig {
                 workspace: self.ws.clone(),
@@ -169,6 +177,7 @@ impl Fx {
             LaunchToken::from_hex(HEX).unwrap(),
         )
         .unwrap();
+        tune(&mut gui);
         let capacity = gui.editor.clone();
         (blut_web::build_app(state, Some(gui)), capacity)
     }
@@ -1140,6 +1149,77 @@ async fn apply_refuses_more_edits_than_one_request_carries() {
     );
 }
 
+/// `apply` checks the buffer's size, and counts and measures its edits, on
+/// the text sent, before it parses an edit: a request past a limit is
+/// refused as such (413) whatever its edits hold, since an edit's args
+/// parse to about 60 times their text. Before, the edits were parsed as the
+/// body was, and these were refused (422) for the edit that is not one,
+/// after it was parsed with the rest.
+#[tokio::test]
+async fn apply_judges_its_limits_before_it_parses_an_edit() {
+    use blut_web::gui::editor::ops::{MAX_EDIT_BYTES, MAX_OPS};
+    let fx = Fx::new();
+    let knobs = golden("gui_plan_knobs.json");
+    let not_an_edit = json!({"op": "no_such_edit"});
+    let rename = |i: usize| json!({"op": "set_name", "name": format!("n{i}")});
+    // A buffer over the file limit.
+    let big = format!("{knobs}{}", " ".repeat(MAX_FILE));
+    // More edits than one request carries, the first not an edit.
+    let many: Vec<Value> = std::iter::once(not_an_edit.clone())
+        .chain((0..MAX_OPS).map(rename))
+        .collect();
+    // Edits longer together than the limit, the first not an edit.
+    let long = vec![
+        not_an_edit.clone(),
+        json!({"op": "set_name", "name": "x".repeat(MAX_EDIT_BYTES)}),
+    ];
+    for (text, ops, says) in [
+        (&big, json!([not_an_edit]), "the plan is over"),
+        (&knobs, Value::from(many), "edits in one request"),
+        (&knobs, Value::from(long), "bytes of JSON"),
+    ] {
+        let (status, why) = apply(&fx, text, ops).await;
+        assert_eq!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{says}: {}",
+            why["error"]
+        );
+        assert!(
+            why["error"].as_str().unwrap().contains(says),
+            "{says}: {}",
+            why["error"]
+        );
+    }
+    // Within the limits, the edit that is not one is refused for what it is.
+    let (status, why) = apply(&fx, &knobs, json!([rename(0), not_an_edit])).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{why}");
+    assert!(
+        why["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("bad request body: edit 1: "),
+        "{why}"
+    );
+    // Edits up to the limit are applied: their length is the text sent.
+    let edit = |len: usize| {
+        let head = r#"{"op":"set_name","name":"n""#;
+        format!("{head}{}}}", " ".repeat(len - head.len() - 1))
+    };
+    for (len, want) in [
+        (MAX_EDIT_BYTES, StatusCode::OK),
+        (MAX_EDIT_BYTES + 1, StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let body = format!(
+            r#"{{"text":{},"ops":[{}]}}"#,
+            json!(knobs.as_str()),
+            edit(len)
+        );
+        let (status, why) = send(fx.app(), "POST", "/api/plan/apply", Some(body), None).await;
+        assert_eq!(status, want, "{len}: {}", why["error"]);
+    }
+}
+
 #[tokio::test]
 async fn many_problems_are_capped_with_one_saying_so() {
     let fx = Fx::new();
@@ -1284,10 +1364,12 @@ async fn a_parse_message_is_cut_in_every_answer() {
     assert!(size < SMALL, "{size}");
     assert!(cut(saved["diagnostics"][0]["message"].as_str().unwrap()));
 
-    // A request body that does not parse, and an edit in one.
+    // A request body that does not parse, and an edit in one (half the
+    // length, as edits are at most a file's length together).
+    let half = "\u{7f}".repeat(MAX_FILE / 2);
     for body in [
         json!({"text": "{}", "ops": text}),
-        json!({"text": "{}", "ops": [{"op": "remove_node", "index": text}]}),
+        json!({"text": "{}", "ops": [{"op": "remove_node", "index": half}]}),
     ] {
         let (status, size, why) = send_sized(
             fx.app(),
@@ -1479,7 +1561,8 @@ fn quoted_most() -> String {
 /// a 2 MiB buffer of U+007F gave the installed CLI a verdict of 14,679,612
 /// bytes and 12,582,425 bytes of stderr, and the editor refused it (502),
 /// verdict lost, at its 9 MiB limit. The verdict is the answer, and stderr
-/// only goes with it.
+/// only goes with it. Both are cut in the answer, as every parse message
+/// is: the verdict was answered whole before, 14.7 MB of it.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_check_whose_cli_quotes_the_buffer_back_keeps_its_verdict() {
@@ -1518,7 +1601,34 @@ async fn a_check_whose_cli_quotes_the_buffer_back_keeps_its_verdict() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", checked["error"]);
-    assert_eq!(checked["verdict"], verdict);
+    let kept = &checked["verdict"];
+    for field in ["schema", "accepted", "spec", "recipes_registered"] {
+        assert_eq!(kept[field], verdict[field], "{field}");
+    }
+    assert_eq!(
+        kept.as_object().unwrap().len(),
+        5,
+        "{:?}",
+        kept.as_object().map(|o| o.keys().collect::<Vec<_>>())
+    );
+    let error = kept["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("PlanSpec JSON does not parse: invalid type: string \"\\u{7f}\\u{7f}"),
+        "{error}"
+    );
+    assert!(error.contains(" bytes left out ...] "), "{error}");
+    assert!(
+        error.ends_with(&format!(
+            "expected a sequence at line 1 column {}",
+            e.column()
+        )),
+        "{error}"
+    );
+    assert!(
+        error.len() <= blut_web::gui::types::MAX_MESSAGE_BYTES + 64,
+        "{}",
+        error.len()
+    );
     assert_eq!(checked["exit_code"], 1);
     let stderr = checked["stderr"].as_str().unwrap();
     assert!(
@@ -1533,7 +1643,8 @@ async fn a_check_whose_cli_quotes_the_buffer_back_keeps_its_verdict() {
         e.column()
     )));
     assert!(stderr.contains("bytes of stderr left out"));
-    assert!(size < printed.len() + 128 * 1024, "{size}");
+    // The verdict's error and stderr's 64 KiB, escaped once more.
+    assert!(size < 128 * 1024, "{size}");
 }
 
 /// Every slot taken: a request that needs one is refused before it does
@@ -1709,6 +1820,84 @@ async fn a_body_is_parsed_only_once_its_request_holds_a_slot() {
         assert_eq!(status, want, "{uri} {body}: {why}");
     }
     assert!(!fx.tools().join("dsl-argv").exists(), "no script ran");
+}
+
+/// A request's body is read in one of a few intake slots, and within a
+/// deadline: with every intake slot taken a request is refused (503) before
+/// its body is read, and a body that stops arriving is refused (408) once
+/// the deadline passes, its slot freed. Before, any number of bodies were
+/// read at once, each for as long as its client took, up to 4 MiB each.
+#[tokio::test]
+async fn bodies_are_read_a_few_at_a_time_and_within_a_deadline() {
+    use blut_web::gui::editor::slots::CONCURRENT_INTAKE;
+    let fx = Fx::new();
+    fx.put_file("plans/s.star", b"def build(args):\n    pass\n");
+    let deadline = std::time::Duration::from_millis(300);
+    let (app, capacity) = fx.app_with(|gui| gui.editor.body_timeout = deadline);
+    let requests = [
+        ("POST", "/api/plan/apply", json!({"text": "{}", "ops": []})),
+        (
+            "PUT",
+            "/api/plan/file",
+            json!({"path": "plans/new.json", "text": "{}"}),
+        ),
+        ("POST", "/api/plan/check", json!({"text": "{}"})),
+        ("POST", "/api/plan/star", json!({"path": "plans/s.star"})),
+    ];
+    let held: Vec<_> = (0..CONCURRENT_INTAKE)
+        .map(|_| capacity.intake.take().unwrap())
+        .collect();
+    for (method, uri, body) in &requests {
+        let (status, why) = send(app.clone(), method, uri, Some(body.to_string()), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {why}");
+        assert!(
+            why["error"].as_str().unwrap().contains("busy"),
+            "{uri}: {why}"
+        );
+    }
+    assert!(!fx.ws.join("plans/new.json").exists(), "nothing was saved");
+    assert!(
+        !fx.tools().join("check-argv").exists(),
+        "nothing was checked"
+    );
+    drop(held);
+
+    // A body that stops arriving halfway, on every route that reads one.
+    for (method, uri, _) in &requests {
+        let stalled = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{\"text\":"));
+            std::future::pending::<()>().await;
+        };
+        let req = Request::builder()
+            .method(*method)
+            .uri(*uri)
+            .header("host", HOST)
+            .header("origin", "http://127.0.0.1:7838")
+            .header("sec-fetch-site", "same-origin")
+            .header(header::AUTHORIZATION, format!("Bearer {HEX}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(stalled))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let res =
+            tokio::time::timeout(std::time::Duration::from_secs(10), app.clone().oneshot(req))
+                .await
+                .unwrap_or_else(|_| panic!("{uri}: no answer while the body stalled"))
+                .unwrap();
+        assert_eq!(res.status(), StatusCode::REQUEST_TIMEOUT, "{uri}");
+        assert!(started.elapsed() >= deadline, "{uri}");
+        assert_eq!(capacity.intake.free(), CONCURRENT_INTAKE, "{uri}");
+    }
+    // And a body that arrives is read as before.
+    let (status, why) = send(
+        app.clone(),
+        "POST",
+        "/api/plan/apply",
+        Some(json!({"text": "{\"name\":\"p\",\"nodes\":[]}", "ops": []}).to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{why}");
 }
 
 /// Many star requests at once run at most [`CONCURRENT_TOOLS`] `blut-dsl`

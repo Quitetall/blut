@@ -799,6 +799,35 @@ release has had.
   the largest buffer and 1 MiB. A 413 from `apply` or `star` lists the
   diagnostics `open` lists. New tests fail when any of these is reverted;
   the one for the slots counts allocations.
+- **The GUI cuts every parse message it answers with, parses a run's plan
+  only in a slot, and reads request bodies a few at a time within 30 s
+  (blut-web GUI).** The verdict `check` answered with carried the CLI's
+  refusal whole: 14.7 MB for 2 MiB of U+007F, and the page put about 27
+  million characters of it into the DOM. `POST /api/comfy/export` answered
+  a body that was not its request with axum's whole message (14.0 MB for a
+  2 MB body), and `POST /api/plan/run` with serde's (14.0 MB). Each status
+  of a run (`GET /api/plan/runs/{launch}`, any admitted token) parsed the
+  launch's plan, up to 2 MiB and about 60 times that as a `serde_json`
+  value, with no bound on how many at once, and so did each launch.
+  `apply` kept one boxed edit for each element sent before counting them
+  (66 MiB for 2 million) and parsed one edit of 4 MiB of nested args (258
+  MiB) although no plan it shows could hold it. And editor bodies were
+  read before any slot, as many at once as were sent and for as long as
+  each client took. Now the verdict's `error`, the export rejection and
+  the run request's message keep their first and last 512 bytes
+  (`gui::types::bounded`). A run's plan is parsed and judged in one of the
+  editor's 4 work slots: a status or launch that finds none free is
+  refused (503), and a dry run's answer waits for one. `apply` keeps the
+  first 64 edits as text borrowed from the body, counts the rest without
+  keeping them, and refuses edits over 2 MiB of JSON together (413) before
+  it parses one. `star` refuses `args` over 64 KiB (413), which no command
+  line could pass to `blut-dsl`. An editor body is read in one of 8 intake
+  slots (503 when none is free) and within 30 s (408). New tests fail when
+  any of these is reverted, two of them counting allocations: `star` and
+  `apply` with a free slot, and `apply` refused for its limits (413), not
+  for an edit it parsed (422). An answer is still held until its client
+  reads it, and blut-web caps neither connections nor write time
+  (docs/GUI.md §7, Q12).
 - **No program blut-web starts with the GUI on finds a program, library,
   module or script in the workspace through a variable blut-web names in
   its environment (blut-web GUI).** Gaps were left in the cut search lists. The dynamic loader

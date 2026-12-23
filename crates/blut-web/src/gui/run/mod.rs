@@ -20,7 +20,10 @@
 //!    no restriction marker and name no restricted read (a path, a hash, a
 //!    job). One that does is refused (403) and nothing is copied or
 //!    started; a file that is not JSON is a 422; stores the boundary cannot
-//!    read refuse it (503).
+//!    read refuse it (503). The plan is parsed and judged in one of the
+//!    editor's `work` slots ([`super::editor::slots`]; 503 when none is
+//!    free), as every plan parsed in process is: a `serde_json` value of
+//!    nested arrays takes about 60 times their text.
 //! 4. Copy the bytes that were compared to
 //!    `<state dir>/runs/<launch>.planspec.json` (0600, created fresh). That
 //!    is what runs, so the file can be edited on while the run goes.
@@ -58,7 +61,9 @@
 //! launch whose plan the boundary would refuse now, or whose job it
 //! withholds, reads as a launch that does not exist (404); the log's lines
 //! pass the boundary's scrub; and until the CLI names its job no line is
-//! shown, unless it already exited.
+//! shown, unless it already exited. Each judges the plan again, in a `work`
+//! slot: a status asked for when none is free is refused (503), and a dry
+//! run's answer waits for one.
 //!
 //! Nothing here sees the launch token: it is in no argv, environment, file
 //! or answer of a run.
@@ -366,8 +371,12 @@ async fn start_authorized(
     body: &[u8],
 ) -> Result<Response, ApiError> {
     require_json(headers)?;
-    let request: RunRequest = serde_json::from_slice(body)
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("not a run request: {e}")))?;
+    let request: RunRequest = serde_json::from_slice(body).map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("not a run request: {}", super::types::bounded(&e)),
+        )
+    })?;
     let sha = request.sha256.to_ascii_lowercase();
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ApiError::new(
@@ -393,15 +402,27 @@ async fn start_authorized(
             ),
         ));
     }
-    // The launch custody, before anything is copied or started.
-    let plan: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
-        ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("{} is not JSON: {e}", request.path),
-        )
-    })?;
-    if on_boundary(move |b| b.launch_restricted(&plan)).await? {
-        return Err(launch_refused());
+    // The launch custody, before anything is copied or started. The plan is
+    // parsed only in a work slot, which the judgement keeps to its end.
+    let slot = gui.editor.work.take()?;
+    let (bytes, judged) = on_boundary(move |b| {
+        let _slot = slot;
+        let judged = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(plan) => Ok(b.launch_restricted(&plan)?),
+            Err(e) => Err(super::types::bounded(&e)),
+        };
+        Ok((bytes, judged))
+    })
+    .await?;
+    match judged {
+        Err(why) => {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("{} is not JSON: {why}", request.path),
+            ));
+        }
+        Ok(true) => return Err(launch_refused()),
+        Ok(false) => {}
     }
 
     let dir = runs_dir(gui).map_err(|e| internal("the runs dir", e))?;
@@ -456,9 +477,16 @@ async fn start_authorized(
             record_exit(&launch, code).map_err(|e| internal("the exit code", e))?;
         }
         // The answer is the status export, as `GET /api/plan/runs/{launch}`
-        // gives it. A plan the boundary refuses now was refused above a
-        // moment ago.
-        return match on_boundary(move |b| export_status(b, &launch)).await? {
+        // gives it, in a work slot (it parses the plan). The dry run has
+        // run, so its answer waits for one rather than be lost. A plan the
+        // boundary refuses now was refused above a moment ago.
+        let slot = gui.editor.work.wait().await;
+        return match on_boundary(move |b| {
+            let _slot = slot;
+            export_status(b, &launch)
+        })
+        .await?
+        {
             Some(status) => Ok(Json(status).into_response()),
             None => Err(launch_refused()),
         };
@@ -659,6 +687,9 @@ fn export_status(
 }
 
 /// `GET /api/plan/runs/{launch}` ([`RunStatus`], through [`export_status`]).
+/// Judging the launch parses its plan, so it runs in one of the editor's
+/// `work` slots, and a status asked for when none is free is refused (503),
+/// which the page asks again after.
 pub(crate) async fn status(
     State(gui): State<Arc<GuiState>>,
     AxPath(launch): AxPath<String>,
@@ -667,9 +698,18 @@ pub(crate) async fn status(
         return ApiError::new(StatusCode::BAD_REQUEST, "invalid launch id").into_response();
     }
     let launch = Launch::new(gui.state_dir.join("runs"), launch);
+    let slot = match gui.editor.work.take() {
+        Ok(slot) => slot,
+        Err(busy) => return busy.into_response(),
+    };
     // The boundary first: where the stores refuse, a launch that exists and
     // one that does not are refused alike.
-    match on_boundary(move |b| export_status(b, &launch)).await {
+    match on_boundary(move |b| {
+        let _slot = slot;
+        export_status(b, &launch)
+    })
+    .await
+    {
         Ok(Some(status)) => Json(status).into_response(),
         Ok(None) => ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_LAUNCH).into_response(),
         Err(refused) => refused.into_response(),
