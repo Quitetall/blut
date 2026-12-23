@@ -149,9 +149,10 @@ Forms compose, up to 16 per leaf.
 
 **Spans.** In each form the judge finds every span that names something:
 
-1. **Handles.** A handle is `dataset://`, `model://`, `model-path://` or
-   `run://`, at any offset and in any case. These come from one table,
-   `custody::HANDLE_SCHEMES`.
+1. **Handles.** A handle is `dataset://`, `model://`, `model-path://`,
+   `run://` or `experiment://` (the run scheme before 0.4, which the engine
+   still resolves), at any offset and in any case. These come from one
+   table, `custody::HANDLE_SCHEMES`.
    - The registry's name index decides where the name ends: the longest
      registered name wins.
    - A handle resolves in the launch tenant. `dataset_registry::resolve_uri`

@@ -59,8 +59,15 @@ const _: () = assert!(MIN_ACCEPTED_JUDGE <= JUDGE_VERSION);
 pub const RESOLVER_VERSION: u32 = 1;
 
 /// The registry handle schemes, the one table every reader of a handle asks
-/// (§3.3). Matched at any offset, in any case.
-pub const HANDLE_SCHEMES: [&str; 4] = ["dataset://", "model://", "model-path://", "run://"];
+/// (§3.3): the run scheme before 0.4 (`experiment://`), which the engine
+/// still resolves, among them. Matched at any offset, in any case.
+pub const HANDLE_SCHEMES: [&str; 5] = [
+    "dataset://",
+    "model://",
+    "model-path://",
+    crate::experiment_registry::RUN_SCHEME,
+    crate::experiment_registry::LEGACY_RUN_SCHEME,
+];
 
 /// A launch's full argument set: every value a stage may be handed, with
 /// where it came from (§3.1).
