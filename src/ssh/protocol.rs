@@ -97,11 +97,28 @@ pub(crate) struct NodeExecRequest {
     /// The node's timeout; `None` keeps the stage's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<StageTimeout>,
+    /// The submitting job's tenant. The server runs the node in it and
+    /// records it in the node's job directory, which its sidecars read.
+    #[serde(default)]
+    pub tenant: crate::tenant::Tenant,
+    /// The submitting job's launch custody (docs/EXPORT_BOUNDARY.md, "Launch
+    /// custody"). The submitter sends only a node it may leave with; the
+    /// server refuses one whose tenant or custody is restricted, and records
+    /// it beside the tenant. Missing reads Restricted.
+    #[serde(default = "restricted")]
+    pub custody: blut_types::trust::DataClass,
+}
+
+/// A request that names no custody is Restricted.
+fn restricted() -> blut_types::trust::DataClass {
+    blut_types::trust::DataClass::Restricted
 }
 
 impl NodeExecRequest {
     /// Node `node_idx` of `job_id`, running `stage` with `args` on the graph
-    /// input, with derived needs, the default class and the stage's timeout.
+    /// input, with derived needs, the default class and the stage's timeout,
+    /// in the default tenant under a Restricted custody until
+    /// [`with_custody`](Self::with_custody) says otherwise.
     pub(crate) fn new(
         job_id: impl Into<String>,
         node_idx: u32,
@@ -117,7 +134,20 @@ impl NodeExecRequest {
             needs: None,
             class: QueueClass::default(),
             timeout: None,
+            tenant: crate::tenant::Tenant::default(),
+            custody: restricted(),
         }
+    }
+
+    /// Run in `tenant` under the launch `custody` of the submitting job.
+    pub(crate) fn with_custody(
+        mut self,
+        tenant: crate::tenant::Tenant,
+        custody: blut_types::trust::DataClass,
+    ) -> Self {
+        self.tenant = tenant;
+        self.custody = custody;
+        self
     }
 
     /// Run on `input`.
@@ -415,7 +445,11 @@ mod tests {
             .with_timeout(StageTimeout {
                 soft: None,
                 hard: Some(std::time::Duration::from_secs(5)),
-            });
+            })
+            .with_custody(
+                crate::tenant::Tenant::parse("research/dev").unwrap(),
+                blut_types::trust::DataClass::Internal,
+            );
         let borrowed = serde_json::to_value(RequestLine::new(&request)).unwrap();
         let msg = ClientMsg::NodeExecRequest(Box::new(request));
         let json = serde_json::to_value(&msg).unwrap();
@@ -435,6 +469,8 @@ mod tests {
                 assert_eq!(back.needs.unwrap().cpu_millis, 2000);
                 assert_eq!(back.class, QueueClass::Batch);
                 assert!(back.timeout.unwrap().hard.is_some());
+                assert_eq!(back.tenant.to_string(), "research/dev");
+                assert_eq!(back.custody, blut_types::trust::DataClass::Internal);
             }
             other => panic!("{other:?}"),
         }
@@ -447,6 +483,9 @@ mod tests {
             ClientMsg::NodeExecRequest(r) => {
                 assert!(r.input.is_none() && r.needs.is_none() && r.timeout.is_none());
                 assert_eq!(r.class, QueueClass::default());
+                // A request that names no custody is Restricted.
+                assert!(r.tenant.is_default());
+                assert_eq!(r.custody, blut_types::trust::DataClass::Restricted);
             }
             other => panic!("{other:?}"),
         }

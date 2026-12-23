@@ -896,6 +896,7 @@ async fn restricted_data_stays_here_and_an_ssh_launch_is_refused() {
         poll: std::time::Duration::from_millis(10),
     };
     let job_dir = PathBuf::from("/nonexistent-job");
+    let tenant = crate::tenant::Tenant::default();
     let place = |launch: NodeLaunch| {
         let site = NodeSite {
             launch: Box::leak(Box::new(launch)),
@@ -909,6 +910,8 @@ async fn restricted_data_stays_here_and_an_ssh_launch_is_refused() {
             class: QueueClass::Interactive,
             timeout: crate::framework::retry::StageTimeout::NONE,
             pinned: None,
+            tenant: &tenant,
+            custody: blut_types::trust::DataClass::Internal,
         };
         place_node(site, None, None, &wait)
     };

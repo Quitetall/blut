@@ -13,6 +13,32 @@ mod admission;
 mod report;
 
 use admission::*;
+
+/// The launch custody of an hpo study, as a recipe launch's
+/// ([`crate::export::plan_launch_custody`]): the export boundary over the
+/// merged plan of its initial trials, every node's arguments included, the
+/// study's own and source arguments, every initial trial's recipe
+/// arguments, and its search space, whose choices (a path, a hash, a
+/// marker) a trial added at run time may still take. Restricted when the
+/// space cannot be judged.
+fn hpo_custody(
+    tenant: &crate::tenant::Tenant,
+    plan: &crate::framework::plan::CompiledPlan,
+    source_args: &serde_json::Value,
+    space: &crate::hpo::SearchSpace,
+    trials: &[std::sync::Arc<serde_json::Value>],
+) -> blut_types::trust::DataClass {
+    let Ok(space) = serde_json::to_value(space) else {
+        return blut_types::trust::DataClass::Restricted;
+    };
+    let trials: Vec<&serde_json::Value> = trials.iter().map(|args| args.as_ref()).collect();
+    crate::export::plan_launch_custody(
+        tenant,
+        plan,
+        Some(&serde_json::json!({ "source": source_args, "space": space, "trials": trials })),
+    )
+}
+
 #[cfg(test)]
 use report::reproduce_args;
 pub(super) use report::{resolve_hpo_job, run_hpo_best, run_hpo_show};
@@ -344,11 +370,16 @@ pub(super) async fn run_hpo(
 
     // Job + ExecCtx — mirror run_one_recipe while retaining one immutable HPO
     // admission witness for both initial and runtime-injected trials.
+    // The launch custody: the job records it, every dispatch off the box
+    // obeys it, and a cluster launcher refuses a Restricted study.
+    let custody = hpo_custody(&tenant, &plan, &source_args, &sp, &trial_recipe_args);
+    crate::export::require_placeable(&tenant, custody, launch_target, &format!("study '{name}'"))
+        .map_err(|e| anyhow!("{e}"))?;
     let job_id = crate::jobs::new_job_id();
     let job_dir = crate::paths::jobs_dir()?.join(&job_id);
     let launch = super::launch_options::LaunchOptions::default().resolve()?;
     let mut ctx = launch.apply(ExecCtx::new(job_dir.clone()));
-    ctx = ctx.with_tenant(tenant.clone());
+    ctx = ctx.with_tenant(tenant.clone()).with_custody(custody);
     ctx = ctx.with_sync_io(sync_io);
 
     if let Some(budget) = tenant_admission
@@ -653,8 +684,8 @@ pub(super) async fn run_hpo(
     // to enter the same reservation/lock/execution path as a prepared recipe.
     let materialized_job_dir = crate::paths::job_dir(&job_id)?;
     debug_assert_eq!(materialized_job_dir, job_dir);
-    crate::jobs::write_tenant(&job_id, &tenant)
-        .with_context(|| format!("persist tenant for {job_id}"))?;
+    crate::jobs::write_launch_markers(&job_id, &tenant, custody)
+        .with_context(|| format!("persist tenant and custody for {job_id}"))?;
     crate::jobs::write_experiment(&job_id, experiment.as_deref().unwrap_or(&name))
         .with_context(|| format!("persist experiment for {job_id}"))?;
     hpo_manifest

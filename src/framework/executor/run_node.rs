@@ -194,8 +194,8 @@ pub(super) async fn run_node_with_admission(
                     || fused_handoff
                 {
                     Some("it runs in a fused chain or with a lease admitted ahead of it")
-                } else if env.tenant.is_restricted() {
-                    Some("its tenant is restricted, and restricted data never leaves this machine")
+                } else if !env.may_leave_box() {
+                    Some(STAYS_FOR_CUSTODY)
                 } else if env.training_io_node(task.node_id).is_some() {
                     Some("it uses this machine's admitted training I/O")
                 } else if task.seed.is_some() {
@@ -240,6 +240,12 @@ pub(super) async fn run_node_with_admission(
                     class: env.class,
                     timeout: task.timeout,
                     pinned,
+                    tenant: &env.tenant,
+                    // Judged only for a node that may still go somewhere.
+                    custody: match pinned {
+                        Some(_) => blut_types::trust::DataClass::Restricted,
+                        None => env.custody.class(),
+                    },
                 };
                 let wait = crate::broker::placement::HoldWait {
                     node_idx: idx,
@@ -420,6 +426,7 @@ pub(super) async fn run_node_with_admission(
             cancel: stage_cancel.clone(),
             cache: env.cache.clone(),
             tenant: env.tenant.clone(),
+            custody: env.custody.clone(),
             recipe_name: env.recipe_name.clone(),
             launch_target: env.launch_target,
             device_index: env.device_index,

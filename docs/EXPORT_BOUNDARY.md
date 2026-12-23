@@ -46,7 +46,7 @@ withholds nothing. `Visibility::All` is the local view of the box owner.
 | Run ledger tenant | `RunStarted.tenant`, by `blut_job_id` | J1: must agree |
 | Argument markers | `runs.args_json`, `args.json`, `recipe.json` args | J2 |
 | What the run read | `run_reads` (pins, models, runs, paths, 64-hex values, whole or inside a longer argument or a key), scanned at ingest or from the job directory; for a run indexed before the cutover whose directory is gone, its recorded arguments | J4, J5 |
-| Launch custody | `<job>/custody`, written at launch from `launch_custody` | the sidecars (notify, track, metrics) and the remote stage cache |
+| Launch custody | `<job>/custody`, written with `<job>/tenant` by every path that mints a job, from `launch_custody` | the sidecars (notify, track, metrics), every dispatch off the box and the remote stage cache |
 | Edge inputs | `lineage_edges` the run recorded | J6 |
 | File digests (the hash bridge) | sidecar `files`, `artifact_digests` | joins the registry to lineage |
 | Registry metadata | `datasets.metadata` | restricted content |
@@ -139,14 +139,63 @@ bump), so an older binary still opens the index.
 
 ## Launch custody
 
-A recipe launch computes its custody with `export::launch_custody`: the
+Every launch computes its custody with `export::launch_custody`: the
 boundary over this host's stores judges the launch's arguments as it judges
-a run's reads (a marker, a path, a hash, a job), and the tenant. A Restricted
-launch attaches no remote stage-cache tier, and its job directory records
-`custody` beside `tenant`. blut-notify (status lines), blut-track (the MLflow
-mirror) and blut-metrics (the scrape) obey it as well as the tenant marker;
-they link only blut-types, so the marker is the verdict they read. Exports
-judge again at read time.
+a run's reads (a marker, a path, a hash, a job), and the tenant. A recipe
+launch judges its compiled and source arguments, an hpo study its merged
+plan (every initial trial's nodes), its arguments and its search space, a
+k8s launch the recipe or file it submits, and a resume (`plan resume`) the
+plan it resumes, every node's arguments included. Every path that mints a
+job writes both job markers, `tenant` and `custody`, through one function
+(`jobs::write_launch_markers`) before its run starts; a test enumerates
+those paths. A resume runs under the stricter of what its job recorded and
+what it judges now, and records it (`export::resume_custody`): a marker is
+only ever made stricter (`jobs::record_custody_at`).
+
+The custody gates what leaves by dispatch, by the one rule
+`custody_allows_off_box(tenant, custody)`:
+
+- a Restricted launch attaches no remote stage-cache tier;
+- a launcher that runs the whole plan off the box (slurm, ray, k8s, cloud:
+  `LaunchTarget::runs_plan_off_box`) refuses a Restricted launch before
+  anything ran (`export::require_placeable`), at launch and again in the
+  executor for every path into it;
+- the executor carries it (`ExecCtx::with_custody`) and keeps every node of
+  a Restricted launch on this machine: p2p and cloud placement, and SSH
+  hosts (`NodeEnv::may_leave_box`). A host that runs another host's node
+  (`blut node-exec`) refuses one whose custody is restricted, and records
+  the submitting job's tenant and custody in the node's directory;
+- `connector_store` refuses to `put` the bytes of a Restricted launch
+  (`StageContext::may_leave_box`).
+
+A run whose launcher gave no custody (a library caller of `execute_plan`)
+has the boundary judge its plan's arguments, every node's included, the
+first time a dispatch, a cluster launch target or a stage asks
+(`LaunchCustody`); a request that runs here only reports what is known.
+
+blut-notify (status lines and SLA breaches), blut-track (the MLflow mirror)
+and blut-metrics (the scrape) read the job markers by one rule,
+`blut_types::trust::JobCustody::of_markers`; they link only blut-types, so
+the markers are the verdict they read. A missing custody marker, a marker
+that cannot be read, an empty or non-canonical tenant and an unknown custody
+word are Restricted; a job minted before `MARKER_CUTOVER` (the D5 cutover)
+reads a missing tenant marker as `default`. A job launched before the
+cutover recorded no custody, so it stays on the box until the engine judges
+it as an export of its job (`ExportBoundary::record_legacy_custody`) and
+writes its marker: `blut lineage reindex` judges every such job, and `plan
+resume` the one it resumes. A job's lines still reach local sinks.
+blut-track also requires the job's tenant marker to name the run ledger's
+tenant.
+
+An SLA breach names its job id and tenant, and notify may post it off the
+box. `blut schedule sla check` evaluates the rules first and then judges
+each job in breach, once, as an export of its job: a breach is Restricted
+unless the boundary allows the job and its recorded custody may leave
+(`sla::judge_breaches`), and when the stores cannot be judged every breach
+is Restricted. No other run is judged, so a pass does not grow with the
+history. Notify makes a breach stricter still by its job's markers, and
+keeps one whose tenant is not canonical on the box. Exports judge again at
+read time.
 
 ## Surfaces
 
@@ -193,11 +242,13 @@ its output.
 
 ## Not yet covered
 
-- **Dispatch off the box** (cloud, p2p, ssh, k8s, slurm, ray, connectors) is
-  gated by tenant and stage placement, not yet by the launch custody; each
-  such call is listed in `EGRESS` as owed. Only recipe launches write the
-  custody marker (hpo, k8s, the experiment driver and smoke runs write the
-  tenant marker only, which the sidecars still obey).
+- **The custody marker is written at launch**, and made stricter only by a
+  resume. The sidecars do not see a later judgement of the boundary, such as
+  a registry record marked clinical after the launch of a job nothing
+  resumes; exports and SLA breaches judge again when they are made.
+- **A job launched before the marker cutover** stays on the box for the
+  sidecars until `blut lineage reindex` (or a resume) judges it; nothing
+  judges it unasked.
 - **The experiment-ledger notifier** (blut-notify) judges a line by its
   experiment's tenant; a champion hash in a line of an open experiment that
   the boundary withholds is not yet marked.

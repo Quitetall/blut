@@ -644,6 +644,10 @@ pub(crate) struct NodeSite<'a> {
     /// Why the node must stay on this host whatever its stage says, if it
     /// must (a restricted tenant, a fused chain, ...).
     pub pinned: Option<&'static str>,
+    /// The job's tenant, which the host runs the node in.
+    pub tenant: &'a crate::tenant::Tenant,
+    /// The job's launch custody, which the host records with the tenant.
+    pub custody: blut_types::trust::DataClass,
 }
 
 /// An SSH placement: where the node runs and the request that runs it.
@@ -836,7 +840,8 @@ fn exec_request(site: &NodeSite<'_>) -> Result<NodeExecRequest, String> {
     let mut request =
         NodeExecRequest::new(site.job_id, site.node_idx, stage.name(), site.args.clone())
             .with_class(site.class)
-            .with_timeout(site.timeout);
+            .with_timeout(site.timeout)
+            .with_custody(site.tenant.clone(), site.custody);
     if let Some(needs) = site.needs {
         request = request.with_needs(needs.clone());
     }

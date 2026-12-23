@@ -1125,3 +1125,260 @@ fn launch_class_follows_tenant_markers_and_reads() {
         DataClass::Restricted
     );
 }
+
+// ── sidecars, SLA and dispatch ─────────────────────────────────────────
+
+/// An SLA breach names its job id and tenant, and notify may post it off
+/// the box. Its class came from the run's tenant only: a research run that
+/// read a clinical record, or whose launch was recorded Restricted, breached
+/// as Internal.
+#[test]
+fn an_sla_breach_is_judged_by_the_boundary_and_the_recorded_custody() {
+    use blut_types::trust::DataClass;
+    let w = World::new();
+    let ward = w.record("ward", &h('5'), Some(r#"{"clinical":true}"#));
+    let started = |job: &str, tenant: &str| {
+        w.db.record_run(&RunRow {
+            job_id: job.into(),
+            recipe: "r".into(),
+            tenant: tenant.into(),
+            started_unix: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    };
+    let path_read =
+        |path: &std::path::Path| RunRead::new(ReadKind::Path, path.display().to_string());
+    let open = "20260101-000000-000000041";
+    let tainted = "20260101-000000-000000042";
+    let recorded = "20260101-000000-000000043";
+    let clinical = "20260101-000000-000000044";
+    for job in [open, tainted, recorded] {
+        started(job, "research/dev");
+    }
+    started(clinical, "clinical/prod");
+    for job in [open, recorded, clinical] {
+        w.db.record_run_scan(job, false, &[]).unwrap();
+    }
+    w.db.record_run_scan(tainted, false, &[path_read(&ward.source_path)])
+        .unwrap();
+    // `recorded`'s launch was judged Restricted; its directory says so.
+    w.job_dir(recorded, Some("research/dev"), None);
+    std::fs::write(
+        w.stores
+            .jobs
+            .join(recorded)
+            .join(blut_types::trust::CUSTODY_MARKER),
+        "restricted",
+    )
+    .unwrap();
+    // `legacy` was launched before the marker cutover and records no
+    // custody: the boundary allows it, but nothing judged it yet.
+    let legacy = "20260101-000000-000000045";
+    started(legacy, "research/dev");
+    w.db.record_run_scan(legacy, false, &[]).unwrap();
+    w.job_dir(legacy, Some("research/dev"), None);
+    assert!(w.clean(open) && w.clean(recorded) && w.clean(legacy) && !w.clean(tainted));
+    let class = |stores: Option<&Stores>| {
+        let mut breaches: Vec<crate::sla::SlaBreach> = [open, tainted, recorded, clinical, legacy]
+            .into_iter()
+            .map(|job| crate::sla::SlaBreach {
+                rule: "cap".into(),
+                kind: crate::sla::SlaKind::MaxRuntime,
+                job_id: job.into(),
+                tenant: "research/dev".into(),
+                data_class: DataClass::Internal,
+                observed_secs: 2,
+                limit_secs: 1,
+                summary: format!("max_runtime breach on job {job}"),
+                detected_unix: 10,
+            })
+            .collect();
+        crate::sla::judge_breaches(&w.db, stores, &mut breaches);
+        breaches
+            .into_iter()
+            .map(|b| (b.job_id, b.data_class))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        class(Some(&w.stores)),
+        [
+            (open.to_string(), DataClass::Internal),
+            (tainted.to_string(), DataClass::Restricted),
+            (recorded.to_string(), DataClass::Restricted),
+            (clinical.to_string(), DataClass::Restricted),
+            (legacy.to_string(), DataClass::Restricted),
+        ]
+    );
+    // No stores to judge by: every breach stays on the box.
+    assert!(class(None).iter().all(|(_, c)| *c == DataClass::Restricted));
+    // Once the engine judged the legacy job, its breach may leave.
+    let b = w.boundary();
+    assert_eq!(
+        b.record_legacy_custody(legacy).unwrap(),
+        Some(DataClass::Internal)
+    );
+    drop(b);
+    assert!(
+        class(Some(&w.stores))
+            .iter()
+            .any(|(job, c)| job == legacy && *c == DataClass::Internal)
+    );
+}
+
+/// A job launched before the marker cutover records no custody, and the
+/// sidecars read that as Internal whatever the job read: a research run of
+/// 2026-12-15 that read a clinical record by path was posted, mirrored and
+/// scraped. The engine now judges each such job as an export of its job and
+/// writes the verdict; until then the sidecars keep it on the box.
+#[test]
+fn a_legacy_job_without_a_custody_marker_is_judged_and_recorded() {
+    use blut_types::trust::{CUSTODY_MARKER, DataClass, JobCustody, MarkerRead};
+    let w = World::new();
+    let ward = w.record("ward", &h('5'), Some(r#"{"clinical":true}"#));
+    let open = "20261215-000000-000000001";
+    let tainted = "20261215-000000-000000002";
+    let marked = "20261215-000000-000000003";
+    let new = "20261223-000000-000000004";
+    w.run(open, "research/dev");
+    w.run_reading(
+        tainted,
+        "research/dev",
+        &[RunRead::new(
+            ReadKind::Path,
+            ward.source_path.display().to_string(),
+        )],
+    );
+    w.run(marked, "research/dev");
+    w.run(new, "research/dev");
+    for job in [open, tainted, marked, new] {
+        w.job_dir(job, Some("research/dev"), None);
+    }
+    std::fs::write(w.stores.jobs.join(marked).join(CUSTODY_MARKER), "internal").unwrap();
+    let sidecar = |job: &str| {
+        let dir = w.stores.jobs.join(job);
+        let read = |name: &str| std::fs::read_to_string(dir.join(name));
+        let (tenant, custody) = (read("tenant"), read(CUSTODY_MARKER));
+        JobCustody::of_markers(job, MarkerRead::of(&tenant), MarkerRead::of(&custody))
+            .allows_off_box()
+    };
+    // Before the engine judged them, the sidecars keep both legacy jobs here.
+    assert!(!sidecar(open) && !sidecar(tainted));
+    let done = record_legacy_custody(&w.stores).unwrap();
+    assert_eq!((done.judged, done.restricted), (2, 1));
+    let marker = |job: &str| std::fs::read_to_string(w.stores.jobs.join(job).join(CUSTODY_MARKER));
+    assert_eq!(marker(open).unwrap(), "internal");
+    assert_eq!(marker(tainted).unwrap(), "restricted");
+    // Open legacy data still leaves; the tainted job does not.
+    assert!(sidecar(open) && !sidecar(tainted));
+    // A recorded marker is never rewritten, and a job minted from the
+    // cutover on is not legacy: it stays as its launch left it.
+    assert_eq!(marker(marked).unwrap(), "internal");
+    assert!(marker(new).is_err());
+    assert_eq!(w.boundary().record_legacy_custody(open).unwrap(), None);
+    assert_eq!(
+        record_legacy_custody(&w.stores).unwrap(),
+        LegacyCustody::default()
+    );
+    // A recorded custody is only ever made stricter.
+    let dir = w.stores.jobs.join(open);
+    assert!(!crate::jobs::record_custody_at(&dir, DataClass::Public).unwrap());
+    assert_eq!(marker(open).unwrap(), "internal");
+    assert!(crate::jobs::record_custody_at(&dir, DataClass::Restricted).unwrap());
+    assert_eq!(marker(open).unwrap(), "restricted");
+    assert!(!crate::jobs::record_custody_at(&dir, DataClass::Internal).unwrap());
+    assert_eq!(marker(open).unwrap(), "restricted");
+}
+
+/// Every path that mints a job writes both job markers before its run
+/// starts, through one function: hpo and k8s wrote the tenant only, and
+/// the sidecars read a missing custody marker as Internal. A new path that
+/// mints a job fails here until it is listed with the call that writes its
+/// markers.
+#[test]
+fn every_path_that_mints_a_job_writes_both_markers() {
+    // Each file that mints a job id, and the call through which the job's
+    // markers are written: itself, or the recipe launch it hands the id to.
+    const MINTERS: &[(&str, &str)] = &[
+        ("src/cli/recipe/launch.rs", "persist_launch_records("),
+        ("src/cli/hpo.rs", "jobs::write_launch_markers("),
+        ("src/cli/k8s_run.rs", "jobs::write_launch_markers("),
+        ("src/exp/driver/run.rs", "launch_trial_plan("),
+        ("src/exp/preflight/smoke.rs", "launch_preflight_plan("),
+    ];
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    let calls = |text: &str, call: &str| {
+        text.lines()
+            .filter(|l| !l.trim_start().starts_with("//") && l.contains(call) && !l.contains("fn "))
+            .count()
+    };
+    let mut minters = Vec::new();
+    let mut problems = Vec::new();
+    for file in &files {
+        let rel = file.strip_prefix(root).unwrap().display().to_string();
+        if rel.contains("test") {
+            continue;
+        }
+        let text = std::fs::read_to_string(file).unwrap();
+        if calls(&text, "new_job_id()") > 0 {
+            minters.push(rel.clone());
+        }
+        // Only the one writer writes a marker on its own.
+        if rel != "src/jobs.rs"
+            && (calls(&text, "write_tenant(") > 0 || calls(&text, "write_custody(") > 0)
+        {
+            problems.push(format!("{rel} writes one job marker without the other"));
+        }
+        // A run starts only where both markers were written first.
+        if rel != "src/run_record.rs" && calls(&text, "run_record::start_run(") > 0 {
+            let first = |call: &str| text.lines().position(|l| l.contains(call));
+            match (
+                first("jobs::write_launch_markers("),
+                first("run_record::start_run("),
+            ) {
+                (Some(markers), Some(start)) if markers < start => {}
+                _ => problems.push(format!("{rel} starts a run before writing its markers")),
+            }
+        }
+    }
+    minters.sort();
+    let mut listed: Vec<String> = MINTERS.iter().map(|(f, _)| f.to_string()).collect();
+    listed.sort();
+    assert_eq!(
+        minters, listed,
+        "list each file that mints a job in MINTERS"
+    );
+    for (file, route) in MINTERS {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        if calls(&text, route) == 0 {
+            problems.push(format!("{file} no longer calls {route}"));
+        }
+    }
+    // The recipe launch writes both, before its run starts.
+    let recipe = std::fs::read_to_string(root.join("src/cli/recipe.rs")).unwrap();
+    let body = recipe
+        .split("fn persist_launch_records(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .unwrap_or_default();
+    match (
+        body.find("jobs::write_launch_markers("),
+        body.find("run_record::start_run("),
+    ) {
+        (Some(markers), Some(start)) if markers < start => {}
+        _ => problems.push("persist_launch_records does not write both markers first".into()),
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}

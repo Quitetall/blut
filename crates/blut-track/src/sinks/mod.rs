@@ -98,15 +98,27 @@ impl Custody {
         Self { tenant, class }
     }
 
-    /// This custody, Restricted when the run's job directory `job_dir`
-    /// records a Restricted custody (`blut_types::trust::CUSTODY_MARKER`):
-    /// what the engine's export boundary judged its launch to read. A
-    /// marker that cannot be read is Restricted; no marker changes nothing.
+    /// This custody, made stricter by what the run's job directory
+    /// `job_dir` records, read by the one rule every sidecar follows
+    /// ([`blut_types::trust::JobCustody::of_markers`]): its custody marker
+    /// (what the engine's export boundary judged its launch to read) and its
+    /// tenant marker, which must name this run's tenant. A marker that
+    /// cannot be read is Restricted, and so is a missing custody marker, or
+    /// a missing tenant marker of a job minted from
+    /// [`blut_types::trust::MARKER_CUTOVER`] on.
     pub fn with_job_marker(mut self, job_dir: &Path) -> Self {
-        match std::fs::read_to_string(job_dir.join(blut_types::trust::CUSTODY_MARKER)) {
-            Ok(marker) => self.class = self.class.stricter(DataClass::from_marker(&marker)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => self.class = DataClass::Restricted,
+        use blut_types::trust::{CUSTODY_MARKER, JobCustody, MarkerRead, TENANT_MARKER};
+        let job_id = job_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let read = |name: &str| std::fs::read_to_string(job_dir.join(name));
+        let (tenant, custody) = (read(TENANT_MARKER), read(CUSTODY_MARKER));
+        let job = JobCustody::of_markers(job_id, MarkerRead::of(&tenant), MarkerRead::of(&custody));
+        self.class = self.class.stricter(job.class);
+        // The job directory's tenant marker and the run's tenant must agree.
+        if tenant.is_ok() && job.tenant != self.tenant {
+            self.class = DataClass::Restricted;
         }
         self
     }

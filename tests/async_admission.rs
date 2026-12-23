@@ -799,6 +799,7 @@ async fn p2p_never_dispatches_a_locally_selected_bounded_profile() {
             .with_memory_budget(2)
             .with_admitted_workers(3)
             .with_training_io_selection_budget_bytes(2 * 1024 * MIB)
+            .with_custody(blut::trust::DataClass::Internal)
             .with_execution_adapter(
                 Arc::new(ProfileDispatchPolicy),
                 Arc::new(RefuseProfileAdapter {

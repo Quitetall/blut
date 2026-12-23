@@ -673,9 +673,22 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
                 &marker.name,
             )?;
 
+            // What its launch recorded and what its plan reads now, the
+            // stricter, recorded in its job directory: every dispatch off
+            // the box and every sidecar obeys it.
+            let custody =
+                crate::export::resume_custody(&job_id, &tenant, &plan, marker.source_args.as_ref());
+            crate::export::require_placeable(
+                &tenant,
+                custody,
+                launch_target,
+                &format!("`plan resume` of {job_id}"),
+            )
+            .map_err(|e| anyhow!("{e}"))?;
             let mut ctx = launch.apply(ExecCtx::new(job_dir.clone()));
             ctx = ctx
                 .with_tenant(tenant.clone())
+                .with_custody(custody)
                 .with_sync_io(sync_io)
                 .with_launch_target(launch_target);
             if let Some(budget) = tenant_admission
@@ -709,6 +722,7 @@ async fn run_plan_cmd(reg: &crate::framework::Catalog, cmd: PlanCommand) -> Resu
                     ctx,
                     &job_dir,
                     &tenant,
+                    custody,
                     &format!("`plan resume` of {job_id}"),
                 )?;
                 ctx = with_cloud;

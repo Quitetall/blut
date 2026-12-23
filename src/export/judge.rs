@@ -102,12 +102,10 @@ pub(super) fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Whether a job id was minted before tenant markers were required.
+/// Whether a job id was minted before tenant markers were required: the
+/// sidecars' rule ([`blut_types::trust::minted_before_marker_cutover`]).
 fn minted_before_cutover(job: &str) -> bool {
-    crate::lineage_db::bridge::is_job_id(job)
-        && job
-            .get(..15)
-            .is_some_and(|stamp| stamp < super::TENANT_MARKER_CUTOVER)
+    blut_types::trust::minted_before_marker_cutover(job)
 }
 
 impl ExportBoundary<'_> {
@@ -278,7 +276,7 @@ impl ExportBoundary<'_> {
     }
 
     /// The job directory of `job`, when the id can name one and it exists.
-    fn job_dir(&self, job: &str) -> Option<PathBuf> {
+    pub(super) fn job_dir(&self, job: &str) -> Option<PathBuf> {
         let dir = self.jobs_dir.join(job);
         (safe_job_component(job) && dir.is_dir()).then_some(dir)
     }

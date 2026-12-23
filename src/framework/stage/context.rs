@@ -95,6 +95,78 @@ pub(crate) fn pipeline_channel(
     )
 }
 
+/// The launch custody of one run (docs/EXPORT_BOUNDARY.md, "Launch
+/// custody"): what the export boundary judged its launch to read, which
+/// every way off the machine obeys with the tenant
+/// ([`blut_types::trust::custody_allows_off_box`]). The launcher gives it
+/// (`ExecCtx::with_custody`); a run started without one has the boundary
+/// judge its plan's arguments, every node's included, the first time
+/// anything asks, and keeps that answer for the whole run. Cloning shares
+/// the one judgement.
+#[derive(Clone)]
+pub struct LaunchCustody(Arc<CustodyCell>);
+
+struct CustodyCell {
+    class: std::sync::OnceLock<blut_types::trust::DataClass>,
+    /// What the boundary judges when no custody was given: the tenant, the
+    /// plan's recipe arguments and every node's.
+    unjudged: Option<(crate::tenant::Tenant, serde_json::Value, serde_json::Value)>,
+}
+
+impl LaunchCustody {
+    /// The custody a launcher judged.
+    pub fn given(class: blut_types::trust::DataClass) -> Self {
+        Self(Arc::new(CustodyCell {
+            class: std::sync::OnceLock::from(class),
+            unjudged: None,
+        }))
+    }
+
+    /// The custody of a run of `plan` in `tenant` that no launcher judged:
+    /// [`crate::export::plan_launch_custody`], when first asked.
+    pub(crate) fn of_plan(
+        tenant: &crate::tenant::Tenant,
+        plan: &crate::framework::plan::CompiledPlan,
+    ) -> Self {
+        Self(Arc::new(CustodyCell {
+            class: std::sync::OnceLock::new(),
+            unjudged: Some((
+                tenant.clone(),
+                plan.exec_view().recipe_args.clone(),
+                crate::export::plan_judged_args(plan, None),
+            )),
+        }))
+    }
+
+    /// The custody's class, judged now if nothing judged it yet.
+    pub fn class(&self) -> blut_types::trust::DataClass {
+        *self.0.class.get_or_init(|| match &self.0.unjudged {
+            Some((tenant, args, nodes)) => crate::export::launch_custody(tenant, args, Some(nodes)),
+            None => blut_types::trust::DataClass::Restricted,
+        })
+    }
+
+    /// The class when it is known, without judging it.
+    pub(crate) fn known(&self) -> Option<blut_types::trust::DataClass> {
+        self.0.class.get().copied()
+    }
+
+    /// Whether a run in `tenant` under this custody may send anything off
+    /// the machine. A restricted tenant answers without a judgement.
+    pub fn allows_off_box(&self, tenant: &crate::tenant::Tenant) -> bool {
+        !tenant.is_restricted() && blut_types::trust::custody_allows_off_box(tenant, self.class())
+    }
+}
+
+impl std::fmt::Debug for LaunchCustody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.known() {
+            Some(class) => f.debug_tuple("LaunchCustody").field(&class).finish(),
+            None => f.write_str("LaunchCustody(unjudged)"),
+        }
+    }
+}
+
 /// Per-stage execution context. Holds everything `Stage::run`
 /// needs that isn't its own typed input + args.
 ///
@@ -129,6 +201,14 @@ pub struct StageContext {
     /// sidecars use this single axis for tenant-scoped persistence and egress
     /// policy. Defaults to the flat `default` namespace in test/legacy paths.
     pub tenant: crate::tenant::Tenant,
+    /// The launch custody of the job (docs/EXPORT_BOUNDARY.md, "Launch
+    /// custody"): what the export boundary judged the launch to read. A
+    /// stage that sends bytes off the box itself asks
+    /// [`may_leave_box`](Self::may_leave_box) first. A run whose launcher
+    /// set none has the boundary judge its plan's arguments the first time
+    /// it is asked. Internal in test contexts; a peer's is the one its
+    /// coordinator sent.
+    pub custody: LaunchCustody,
     /// Name of the recipe this plan was compiled from. Transitional cookbook
     /// compatibility code may use it to build a recipe-scoped calibration key;
     /// the generic engine admission path uses typed stage declarations instead.
@@ -230,6 +310,13 @@ impl StageContext {
         crate::jobs::slurm_job_name(&self.job_dir, self.node_idx)
     }
 
+    /// Whether this stage may send its job's bytes off the machine: the one
+    /// custody rule ([`blut_types::trust::custody_allows_off_box`]) over the
+    /// tenant and the launch custody, as the executor's dispatch asks it.
+    pub fn may_leave_box(&self) -> bool {
+        self.custody.allows_off_box(&self.tenant)
+    }
+
     /// Test-friendly constructor. `node_idx` defaults to 0 since
     /// most unit tests run a single stage at a time.
     pub fn for_test(job_dir: PathBuf, stage_dir: PathBuf) -> Self {
@@ -241,6 +328,7 @@ impl StageContext {
             cancel: CancellationToken::new(),
             cache: Arc::new(CacheHandle::job_local(PathBuf::from("/tmp/_cache_test"))),
             tenant: crate::tenant::Tenant::default(),
+            custody: LaunchCustody::given(blut_types::trust::DataClass::Internal),
             recipe_name: String::new(),
             launch_target: crate::config::launcher::LaunchTarget::Local,
             device_index: None,
@@ -285,6 +373,7 @@ impl StageContext {
             cancel: CancellationToken::new(),
             cache,
             tenant: crate::tenant::Tenant::default(),
+            custody: LaunchCustody::given(blut_types::trust::DataClass::Internal),
             recipe_name: String::new(),
             launch_target: crate::config::launcher::LaunchTarget::Local,
             device_index: None,

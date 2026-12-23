@@ -184,21 +184,24 @@ impl Notifier {
             else {
                 continue;
             };
-            let Some(tenant) = read_tenant(&job_dir) else {
-                report.malformed += 1; // fail closed on invalid custody marker
-                continue;
-            };
             // The job's custody: its tenant, and what the engine's export
             // boundary judged its launch to read (the custody marker). A
             // research run that read a clinical record by path is
-            // Restricted although its tenant is not.
-            let data_class = if tenant.is_restricted() {
-                DataClass::Restricted
-            } else {
-                read_custody(&job_dir)
-                    .unwrap_or(DataClass::Internal)
-                    .stricter(DataClass::Internal)
+            // Restricted although its tenant is not, and a job minted after
+            // the cutover without both markers is Restricted.
+            let (custody, tenant_marked) = job_custody(&job_dir, &job_id);
+            let tenant = match custody.tenant.clone() {
+                Some(tenant) => tenant,
+                // No tenant marker where one is required: the job's lines
+                // still reach a local sink, Restricted, under the flat
+                // namespace's label.
+                None if !tenant_marked => Tenant::default(),
+                None => {
+                    report.malformed += 1; // fail closed on an invalid tenant marker
+                    continue;
+                }
             };
+            let data_class = custody.class;
             for status_path in [job_dir.join("status.jsonl.1"), job_dir.join("status.jsonl")] {
                 for line in self.read_new_lines(&status_path)? {
                     report.lines_read += 1;
@@ -248,7 +251,22 @@ impl Notifier {
             };
             let value = serde_json::to_value(&breach)
                 .map_err(|_| "serialize SLA breach for matching".to_string())?;
-            let envelope = crate::breach_to_envelope(&breach);
+            // The breach's class is the engine's export boundary's verdict on
+            // its job; the job's own markers can only make it stricter.
+            let mut envelope = crate::breach_to_envelope(&breach);
+            if !crate::safe_job_name(&breach.job_id) {
+                envelope.data_class = DataClass::Restricted;
+            } else {
+                let job_dir = jobs_dir.join(&breach.job_id);
+                if job_dir.is_dir() {
+                    let (custody, tenant_marked) = job_custody(&job_dir, &breach.job_id);
+                    // The job's tenant marker must name the breach's tenant.
+                    if tenant_marked && custody.tenant.as_ref() != Some(&envelope.tenant) {
+                        envelope.data_class = DataClass::Restricted;
+                    }
+                    envelope.data_class = envelope.data_class.stricter(custody.class);
+                }
+            }
             self.route(
                 NotifySource::Sla,
                 &value,
@@ -460,26 +478,19 @@ pub(crate) fn excerpt(text: &str, max: usize) -> String {
     cut
 }
 
-/// The custody marker of `job_dir` (`blut_types::trust::CUSTODY_MARKER`):
-/// `None` when the job has none (launched before custody was recorded); a
-/// marker that cannot be read is Restricted.
-fn read_custody(job_dir: &std::path::Path) -> Option<DataClass> {
-    match std::fs::read_to_string(job_dir.join(blut_types::trust::CUSTODY_MARKER)) {
-        Ok(value) => Some(DataClass::from_marker(&value)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => Some(DataClass::Restricted),
-    }
-}
-
-fn read_tenant(job_dir: &std::path::Path) -> Option<Tenant> {
-    match std::fs::read_to_string(job_dir.join("tenant")) {
-        Ok(value) => {
-            let value = value.trim();
-            Tenant::parse(value).filter(|tenant| tenant.to_string() == value)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Tenant::default()),
-        Err(_) => None,
-    }
+/// The custody of the job `job_id` whose directory is `job_dir`: its tenant
+/// and custody markers, read by the one rule every sidecar follows
+/// ([`blut_types::trust::JobCustody::of_markers`]), and whether it has a
+/// tenant marker at all.
+fn job_custody(job_dir: &std::path::Path, job_id: &str) -> (blut_types::trust::JobCustody, bool) {
+    use blut_types::trust::{CUSTODY_MARKER, JobCustody, MarkerRead, TENANT_MARKER};
+    let read = |name: &str| std::fs::read_to_string(job_dir.join(name));
+    let (tenant, custody) = (read(TENANT_MARKER), read(CUSTODY_MARKER));
+    let tenant = MarkerRead::of(&tenant);
+    (
+        JobCustody::of_markers(job_id, tenant, MarkerRead::of(&custody)),
+        tenant != MarkerRead::Missing,
+    )
 }
 
 #[cfg(unix)]
@@ -704,6 +715,146 @@ mod tests {
             assert_eq!(report.custody_refused, refused, "{marker}");
             assert_eq!(seen.lock().unwrap().is_empty(), refused == 1, "{marker}");
         }
+    }
+
+    /// One status line of `job` (with `markers` written in its directory),
+    /// and one SLA breach line per `breaches` entry, through an off-box
+    /// sink: how many deliveries custody refused.
+    fn refused_off_box(
+        job: &str,
+        markers: &[(&str, &str)],
+        breaches: &[(&str, &str, DataClass)],
+    ) -> usize {
+        let td = tempfile::tempdir().unwrap();
+        let dir = td.path().join("jobs").join(job);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in markers {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        std::fs::write(dir.join("status.jsonl"), "{\"kind\":\"failed\"}\n").unwrap();
+        let mut lines = String::new();
+        for (job_id, tenant, class) in breaches {
+            let breach = SlaBreach {
+                rule: "cap".into(),
+                kind: blut_types::sla::SlaKind::MaxRuntime,
+                job_id: (*job_id).into(),
+                tenant: (*tenant).into(),
+                data_class: *class,
+                observed_secs: 20,
+                limit_secs: 10,
+                summary: format!("max_runtime breach on job {job_id}"),
+                detected_unix: 1,
+            };
+            lines.push_str(&breach.to_line());
+            lines.push('\n');
+        }
+        std::fs::write(td.path().join("sla.jsonl"), lines).unwrap();
+        let mut sinks: std::collections::HashMap<String, Box<dyn NotifySink>> =
+            std::collections::HashMap::new();
+        sinks.insert(
+            "capture".into(),
+            Box::new(Capture {
+                boundary: SinkBoundary::OffBox,
+                seen: Arc::new(Mutex::new(Vec::new())),
+            }),
+        );
+        let sla = NotifyRule {
+            name: "sla".into(),
+            source: NotifySource::Sla,
+            field: "rule".into(),
+            equals: "cap".into(),
+            sinks: vec!["capture".into()],
+            also: Vec::new(),
+        };
+        let mut notifier =
+            Notifier::with_sinks(vec![rule(), sla], sinks, td.path().join("cursor.json")).unwrap();
+        let report = notifier
+            .run_once(&td.path().join("jobs"), &td.path().join("sla.jsonl"))
+            .unwrap();
+        assert_eq!(report.malformed, 0);
+        assert_eq!(
+            report.delivered + report.custody_refused,
+            1 + breaches.len()
+        );
+        report.custody_refused
+    }
+
+    /// A job with no custody marker was read as Internal, and its status
+    /// lines left the box: one minted after the marker cutover (hpo, k8s and
+    /// others wrote the tenant only), and every job minted before it,
+    /// whatever it read. Each stays on the box until its marker says
+    /// otherwise; a legacy job's is written when the engine judges it.
+    #[test]
+    fn a_job_without_a_custody_marker_stays_on_the_box() {
+        let new = "20261223-120000-000000001";
+        let old = "20261201-120000-000000001";
+        let research = [("tenant", "research/dev")];
+        let both = [("tenant", "research/dev"), ("custody", "internal")];
+        assert_eq!(refused_off_box(new, &research, &[]), 1);
+        assert_eq!(refused_off_box(new, &[("custody", "internal")], &[]), 1);
+        assert_eq!(refused_off_box(new, &both, &[]), 0);
+        assert_eq!(refused_off_box(old, &research, &[]), 1);
+        assert_eq!(refused_off_box(old, &[], &[]), 1);
+        // Judged and recorded open: a legacy job with no tenant marker is the
+        // `default` tenant's (ADR 0096).
+        assert_eq!(refused_off_box(old, &both, &[]), 0);
+        assert_eq!(refused_off_box(old, &[("custody", "internal")], &[]), 0);
+    }
+
+    /// An SLA breach went out by its own tenant and class only, never
+    /// reading the job's custody marker: a research job whose launch read
+    /// clinical data had its job id posted off the box.
+    #[test]
+    fn an_sla_breach_obeys_its_jobs_custody_marker() {
+        let job = "20261223-120000-000000001";
+        let tainted = [("tenant", "research/dev"), ("custody", "restricted")];
+        let open = [("tenant", "research/dev"), ("custody", "internal")];
+        let internal = DataClass::Internal;
+        // Status line and breach both refused for the tainted job.
+        assert_eq!(
+            refused_off_box(job, &tainted, &[(job, "research/dev", internal)]),
+            2
+        );
+        // The open job's breach goes, unless its tenant disagrees with the
+        // job's marker, or the producer judged it Restricted.
+        assert_eq!(
+            refused_off_box(job, &open, &[(job, "research/dev", internal)]),
+            0
+        );
+        assert_eq!(refused_off_box(job, &open, &[(job, "shared", internal)]), 1);
+        // A legacy job with no tenant marker has nothing to disagree with,
+        // once its custody is recorded; until then its breach stays here.
+        let old = "20261201-120000-000000001";
+        assert_eq!(
+            refused_off_box(
+                old,
+                &[("custody", "internal")],
+                &[(old, "research/dev", internal)]
+            ),
+            0
+        );
+        assert_eq!(
+            refused_off_box(old, &[], &[(old, "research/dev", internal)]),
+            2
+        );
+        assert_eq!(
+            refused_off_box(job, &open, &[(job, "research/dev", DataClass::Restricted)]),
+            1
+        );
+        // A breach naming no job directory: the producer's verdict, unless
+        // its job id could name none.
+        assert_eq!(
+            refused_off_box(
+                job,
+                &open,
+                &[("20261223-130000-000000001", "research/dev", internal)]
+            ),
+            0
+        );
+        assert_eq!(
+            refused_off_box(job, &open, &[("../x", "research/dev", internal)]),
+            1
+        );
     }
 
     #[test]

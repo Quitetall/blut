@@ -62,7 +62,10 @@ pub(super) enum LineageCommand {
     },
     /// Rebuild the lineage index from the job directories.
     ///
-    /// The index is derived, so deleting it and rebuilding is safe.
+    /// The index is derived, so deleting it and rebuilding is safe. It then
+    /// judges the custody of every job launched before 2026-12-23 that
+    /// records none: notify, track and metrics keep such a job on this
+    /// machine until then.
     Reindex {
         /// Print the counts as JSON.
         #[arg(long)]
@@ -428,9 +431,10 @@ pub(super) fn run_lineage_trace(hash: &str, json: bool) -> Result<()> {
 
 /// Rebuild the lineage index from the job dirs. The DB is a DERIVED index, so
 /// this is always safe (idempotent ingest); use it after deleting `lineage.db`
-/// or to backfill runs that predate the index.
-/// Rebuild the lineage index from the job directories: how many runs were
-/// indexed and how many skipped.
+/// or to backfill runs that predate the index. Then judge the custody of
+/// every job launched before the marker cutover that records none
+/// ([`crate::export::record_legacy_custody`]). How many runs were indexed and
+/// how many skipped.
 pub(super) fn run_lineage_reindex() -> Result<(u32, u32)> {
     // Opening the index for writing migrates one a binary from before ingest
     // lowercased hashes wrote, and adds the export boundary's tables: the
@@ -486,6 +490,21 @@ pub(super) fn run_lineage_reindex() -> Result<(u32, u32)> {
         }
     }
     eprintln!("reindexed {indexed} run(s), skipped {skipped}");
+    // A job launched before the marker cutover records no custody, and the
+    // sidecars keep it on the box until the export boundary judges it.
+    let judged = crate::export::Stores::from_env()
+        .and_then(|stores| crate::export::record_legacy_custody(&stores));
+    match judged {
+        Ok(done) if done.judged > 0 => eprintln!(
+            "judged the custody of {} job(s) launched before the marker cutover ({} restricted)",
+            done.judged, done.restricted
+        ),
+        Ok(_) => {}
+        Err(error) => eprintln!(
+            "warning: the custody of jobs launched before the marker cutover was not judged \
+             ({error}); notify, track and metrics keep them on this machine"
+        ),
+    }
     Ok((indexed, skipped))
 }
 
@@ -495,7 +514,9 @@ mod reindex_tests {
 
     /// `lineage reindex` failed on a fresh install ("No such file or
     /// directory"), and skipped every job launched from a plan file, so a
-    /// deleted index could not be rebuilt for them.
+    /// deleted index could not be rebuilt for them. Nothing judged a job
+    /// launched before the marker cutover that records no custody, which
+    /// the sidecars read as Internal whatever it read; reindex now does.
     #[test]
     fn reindex_handles_no_jobs_and_plan_file_jobs() {
         let _g = crate::TEST_ENV_LOCK
@@ -523,11 +544,25 @@ mod reindex_tests {
         .write_to(&dir)
         .unwrap();
         crate::jobs::write_state(job, crate::jobs::JobState::Done).unwrap();
+        // A job launched before the marker cutover with no custody marker,
+        // whose arguments carry a restriction marker: the sidecars read it
+        // as Internal, and nothing judged it.
+        let marked = "20261023-000000-000000010";
+        let marked_dir = crate::paths::job_dir(marked).unwrap();
+        std::fs::write(
+            marked_dir.join("args.json"),
+            r#"{"data":{"data_class":"clinical"}}"#,
+        )
+        .unwrap();
         let indexed = run_lineage_reindex();
         let row = crate::lineage_db::LineageDb::open()
             .unwrap()
             .get_run(job)
             .unwrap();
+        let custody = |dir: &std::path::Path| {
+            std::fs::read_to_string(dir.join(blut_types::trust::CUSTODY_MARKER)).unwrap_or_default()
+        };
+        let (open_custody, marked_custody) = (custody(&dir), custody(&marked_dir));
         unsafe {
             for (k, v) in prev {
                 match v {
@@ -541,6 +576,9 @@ mod reindex_tests {
         let row = row.expect("a plan-file job is indexed");
         assert_eq!(row.recipe, "spec_from_file");
         assert_eq!(row.outcome.as_deref(), Some("done"));
+        // Reindex judged both legacy jobs: open data still leaves.
+        assert_eq!(open_custody, "internal");
+        assert_eq!(marked_custody, "restricted");
     }
 }
 

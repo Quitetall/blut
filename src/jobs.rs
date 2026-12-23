@@ -141,13 +141,11 @@ pub fn read_spec(job_id: &str) -> Result<TrainSpec> {
 /// records. Lineage is a rebuildable index, so it must be able to recover the
 /// tenant from disk rather than from an in-memory launch argument.
 pub fn write_tenant(job_id: &str, tenant: &Tenant) -> Result<()> {
-    let path = paths::job_dir(job_id)?.join("tenant");
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, tenant.to_string()).map_err(|source| TrainError::Io {
-        path: tmp.clone(),
-        source,
-    })?;
-    std::fs::rename(&tmp, &path).map_err(|source| TrainError::Io { path, source })
+    write_marker(
+        &paths::job_dir(job_id)?,
+        blut_types::trust::TENANT_MARKER,
+        &tenant.to_string(),
+    )
 }
 
 /// Persist the job's launch custody (`blut_types::trust::CUSTODY_MARKER`):
@@ -155,13 +153,102 @@ pub fn write_tenant(job_id: &str, tenant: &Tenant) -> Result<()> {
 /// ([`crate::export::launch_custody`]). The sidecars that relay a job off
 /// the box (notify, track, metrics) obey it as well as the tenant.
 pub fn write_custody(job_id: &str, custody: blut_types::trust::DataClass) -> Result<()> {
-    let path = paths::job_dir(job_id)?.join(blut_types::trust::CUSTODY_MARKER);
+    write_marker(
+        &paths::job_dir(job_id)?,
+        blut_types::trust::CUSTODY_MARKER,
+        custody.marker(),
+    )
+}
+
+/// Write `text` to the marker `name` of the job directory `dir`, atomically.
+fn write_marker(dir: &std::path::Path, name: &str, text: &str) -> Result<()> {
+    let path = dir.join(name);
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, custody.marker()).map_err(|source| TrainError::Io {
+    std::fs::write(&tmp, text).map_err(|source| TrainError::Io {
         path: tmp.clone(),
         source,
     })?;
     std::fs::rename(&tmp, &path).map_err(|source| TrainError::Io { path, source })
+}
+
+/// Write the markers every launch records before its run starts: the owning
+/// tenant and the launch custody (what [`crate::export::launch_custody`]
+/// judged the launch to read). The sidecars that relay a job off the box
+/// (notify, track, metrics) read both by one rule
+/// ([`blut_types::trust::JobCustody::of_markers`]), and a job without both
+/// stays on the box. Every path that mints a job writes them through this
+/// one function.
+pub fn write_launch_markers(
+    job_id: &str,
+    tenant: &Tenant,
+    custody: blut_types::trust::DataClass,
+) -> Result<()> {
+    write_markers_in(&paths::job_dir(job_id)?, tenant, custody)
+}
+
+/// [`write_launch_markers`] in the job directory `dir`, which a host that
+/// runs another host's node names after that node (`blut node-exec`).
+pub(crate) fn write_markers_in(
+    dir: &std::path::Path,
+    tenant: &Tenant,
+    custody: blut_types::trust::DataClass,
+) -> Result<()> {
+    write_marker(dir, blut_types::trust::TENANT_MARKER, &tenant.to_string())?;
+    write_marker(dir, blut_types::trust::CUSTODY_MARKER, custody.marker())
+}
+
+/// Record `custody` in the existing job directory `dir` unless its custody
+/// marker already records one at least as strict: a recorded custody is
+/// only ever made stricter, never looser. A resume that judged its job
+/// stricter than its launch did, and the export boundary's judgement of a
+/// job launched before the marker cutover that records none, are what the
+/// sidecars then read. Whether it wrote.
+pub(crate) fn record_custody_at(
+    dir: &std::path::Path,
+    custody: blut_types::trust::DataClass,
+) -> Result<bool> {
+    use blut_types::trust::{CUSTODY_MARKER, DataClass};
+    let path = dir.join(CUSTODY_MARKER);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let recorded = DataClass::from_marker(&text);
+            if recorded.stricter(custody) == recorded {
+                return Ok(false);
+            }
+        }
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => return Err(TrainError::Io { path, source }),
+    }
+    write_marker(dir, CUSTODY_MARKER, custody.marker())?;
+    Ok(true)
+}
+
+/// The custody the job directory `job_id` under `jobs_dir` records, read by
+/// the sidecars' rule ([`blut_types::trust::JobCustody::of_markers`]).
+/// `None` when there is no such directory; a name that could not be one
+/// (a separator, a traversal) is Restricted. Reads only: creates nothing.
+pub fn recorded_custody_in(
+    jobs_dir: &std::path::Path,
+    job_id: &str,
+) -> Option<blut_types::trust::JobCustody> {
+    use blut_types::trust::{CUSTODY_MARKER, DataClass, JobCustody, MarkerRead, TENANT_MARKER};
+    if !crate::export::safe_job_component(job_id) {
+        return Some(JobCustody {
+            tenant: None,
+            class: DataClass::Restricted,
+        });
+    }
+    let dir = jobs_dir.join(job_id);
+    if !dir.is_dir() {
+        return None;
+    }
+    let read = |name: &str| std::fs::read_to_string(dir.join(name));
+    let (tenant, custody) = (read(TENANT_MARKER), read(CUSTODY_MARKER));
+    Some(JobCustody::of_markers(
+        job_id,
+        MarkerRead::of(&tenant),
+        MarkerRead::of(&custody),
+    ))
 }
 
 /// Read a job's owning tenant. Jobs created before ADR 0096 have no marker and

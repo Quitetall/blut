@@ -11,6 +11,29 @@ use super::*;
 pub(super) const SEEDED_STAYS_LOCAL: &str =
     "it is seeded, and a remote run would not be given its seed";
 
+/// Why a node of a launch whose tenant or launch custody is restricted never
+/// leaves this machine ([`NodeEnv::may_leave_box`]).
+pub(super) const STAYS_FOR_CUSTODY: &str =
+    "its tenant or launch custody is restricted, and restricted data never leaves this machine";
+
+/// The custody every way of `plan` off the box obeys, with the tenant
+/// ([`NodeEnv::may_leave_box`], `StageContext::may_leave_box`): the launch
+/// custody the launcher recorded ([`ExecCtx::with_custody`]). A caller that
+/// gave none (a library caller of `execute_plan`) gets the export boundary's
+/// judgement of the plan's arguments, every node's included
+/// ([`crate::export::plan_launch_custody`], Restricted when it cannot judge),
+/// made the first time a dispatch, a cluster launch target or a stage asks
+/// whether anything may leave.
+pub(super) fn plan_custody(
+    ctx: &ExecCtx,
+    plan: &CompiledPlan,
+) -> crate::framework::stage::LaunchCustody {
+    match ctx.custody {
+        Some(custody) => crate::framework::stage::LaunchCustody::given(custody),
+        None => crate::framework::stage::LaunchCustody::of_plan(&ctx.tenant, plan),
+    }
+}
+
 pub(super) fn execution_deadline(task: &NodeTask, env: &NodeEnv) -> ExecutionDeadline {
     let plan_remaining = env
         .deadline
@@ -20,6 +43,20 @@ pub(super) fn execution_deadline(task: &NodeTask, env: &NodeEnv) -> ExecutionDea
         hard = hard.min(remaining);
     }
     ExecutionDeadline::from_now(task.timeout.soft, hard)
+}
+
+/// The class a request that runs here carries: Restricted when the tenant is
+/// restricted or the launch custody is known to be. It never leaves, and the
+/// local adapter does not act on it, so it does not have the boundary judge
+/// a run whose launcher gave no custody.
+pub(super) fn local_class(env: &NodeEnv) -> DataClassification {
+    let restricted = env.tenant.is_restricted()
+        || env.custody.known() == Some(blut_types::trust::DataClass::Restricted);
+    if restricted {
+        DataClassification::Restricted
+    } else {
+        DataClassification::Internal
+    }
 }
 
 pub(super) fn build_local_request(
@@ -50,11 +87,7 @@ pub(super) fn build_local_request(
             gpu: resources.contains(&Resource::Gpu),
             gpu_vram_gib: None,
         },
-        data_class: if env.tenant.is_restricted() {
-            DataClassification::Restricted
-        } else {
-            DataClassification::Internal
-        },
+        data_class: local_class(env),
         deadline: execution_deadline(task, env),
         queue_class: Some(env.class),
     }
@@ -90,8 +123,8 @@ pub(super) fn build_remote_request(
         );
         Ok(None)
     };
-    if env.tenant.is_restricted() {
-        return stays("its tenant is restricted");
+    if !env.may_leave_box() {
+        return stays(STAYS_FOR_CUSTODY);
     }
     if task.seed.is_some() {
         return stays(SEEDED_STAYS_LOCAL);
@@ -159,11 +192,8 @@ pub(super) fn cloud_unplaceable_reason(task: &NodeTask, env: &NodeEnv) -> String
     if env.execution_adapter.is_none() || env.dispatch_policy.is_none() {
         return "no cloud execution adapter is installed".into();
     }
-    if env.tenant.is_restricted() {
-        return format!(
-            "tenant '{}' is restricted, and restricted data never leaves this machine",
-            env.tenant
-        );
+    if !env.may_leave_box() {
+        return STAYS_FOR_CUSTODY.into();
     }
     if task.seed.is_some() {
         return SEEDED_STAYS_LOCAL.into();

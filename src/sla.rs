@@ -364,6 +364,9 @@ fn validate_rules(rules: &[SlaRule]) -> Result<(), String> {
 
 /// Evaluate the configured rules over live lineage and append new breach rows.
 /// This is the single implementation used by the CLI and long-running daemon.
+/// Every breach is judged by the export boundary as an export of its job
+/// before it is written; only breaching jobs are judged, so a pass costs the
+/// history's observations plus one judgement per job in breach.
 pub fn check_paths(
     rules_path: &std::path::Path,
     out_path: &std::path::Path,
@@ -379,16 +382,26 @@ pub fn check_paths(
     }
     let db = crate::lineage_db::LineageDb::open()?;
     let now = now_unix();
-    let source_runs = db.all_runs()?;
     let mut observations = Vec::new();
-    for run in &source_runs {
-        if let Some(observation) = observation_from_run_with_db(&db, run, now)? {
+    for run in db.all_runs()? {
+        if let Some(observation) = observation_from_run_with_db(&db, &run, now)? {
             observations.push(observation);
         }
     }
     require_freshness_measurements(&rules, &observations)
         .map_err(crate::error::TrainError::other)?;
-    let breaches = evaluate(&rules, &observations, now);
+    let mut breaches = evaluate(&rules, &observations, now);
+    if !breaches.is_empty() {
+        let stores = crate::export::Stores::from_env()
+            .inspect_err(|error| {
+                tracing::warn!(
+                    "sla: this host's stores cannot be resolved ({error}); every breach is \
+                     restricted and stays on this machine"
+                )
+            })
+            .ok();
+        judge_breaches(&db, stores.as_ref(), &mut breaches);
+    }
     let new_rows = append_breaches(out_path, &breaches)?;
     Ok(SlaCheckReport {
         rule_count: rules.len(),
@@ -440,6 +453,57 @@ pub fn observation_from_run_with_db(
         .freshest_artifact_unix(&run.job_id)?
         .map(|produced| now.saturating_sub(produced).max(0));
     Ok(Some(observation))
+}
+
+/// Judge each breach by the export boundary over `stores` as an export of
+/// its job: a breach names its job id and tenant, and the notify sidecar may
+/// send it off the box. A breach becomes Restricted unless the boundary
+/// allows its job ([`Subject::Job`](crate::export::Subject::Job)) and the
+/// custody its job directory records, when it still has one, may leave the
+/// box ([`crate::jobs::recorded_custody_in`], the sidecars' rule). With no
+/// stores, or a boundary that cannot open, every breach is Restricted: it
+/// still reaches a local sink. Each job in breach is judged once, and no
+/// other run is judged at all ([`evaluate`] does not read a run's class).
+pub(crate) fn judge_breaches(
+    db: &crate::lineage_db::LineageDb,
+    stores: Option<&crate::export::Stores>,
+    breaches: &mut [SlaBreach],
+) {
+    let boundary = stores.and_then(|stores| {
+        crate::export::ExportBoundary::open(db, stores)
+            .inspect_err(|_| {
+                tracing::warn!(
+                    "sla: the export boundary cannot judge this host's runs; every breach is \
+                     restricted and stays on this machine"
+                )
+            })
+            .ok()
+    });
+    let mut judged: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for breach in breaches.iter_mut() {
+        let leaves = *judged.entry(breach.job_id.clone()).or_insert_with(|| {
+            #[cfg(test)]
+            JUDGED.with(|count| count.set(count.get() + 1));
+            let allowed = boundary.as_ref().is_some_and(|boundary| {
+                boundary
+                    .allows(crate::export::Subject::Job(&breach.job_id))
+                    .unwrap_or(false)
+            });
+            let recorded = stores
+                .and_then(|stores| crate::jobs::recorded_custody_in(&stores.jobs, &breach.job_id))
+                .is_none_or(|custody| custody.allows_off_box());
+            allowed && recorded
+        });
+        if !leaves {
+            breach.data_class = DataClass::Restricted;
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many jobs [`judge_breaches`] judged on this thread.
+    pub(crate) static JUDGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Current wall-clock unix seconds (SLA evaluation's `now`).

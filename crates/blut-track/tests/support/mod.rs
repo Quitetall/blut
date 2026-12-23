@@ -486,7 +486,14 @@ impl Fixture {
         self.append(&self.data.join("exp-ledger.jsonl"), line);
     }
 
+    /// A `RunStarted` line of `run_uid` in `tenant`. Its job directory gets
+    /// the markers every engine launch writes before its run starts: the
+    /// tenant, and an `internal` custody.
     pub fn started(&self, run_uid: &str, tenant: &str, track: Value) -> Value {
+        let dir = self.jobs.join(run_uid);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(blut_types::trust::TENANT_MARKER), tenant).unwrap();
+        std::fs::write(dir.join(blut_types::trust::CUSTODY_MARKER), "internal").unwrap();
         json!({
             "kind": "run_started", "schema": "blut.run-ledger/v1", "run_uid": run_uid,
             "recipe": "train", "intent": "probe", "started_unix": self.started,

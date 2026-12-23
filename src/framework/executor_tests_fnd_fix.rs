@@ -224,6 +224,10 @@ fn node_env(ctx: ExecCtx) -> NodeEnv {
         job_dir: ctx.job_dir,
         cache: ctx.cache,
         tenant: ctx.tenant,
+        custody: crate::framework::stage::LaunchCustody::given(
+            ctx.custody
+                .unwrap_or(blut_types::trust::DataClass::Internal),
+        ),
         status: ctx.status,
         cancel: ctx.cancel,
         resources: ctx.resources,
@@ -452,4 +456,34 @@ async fn reading_admission_state_creates_no_directory() {
     crate::pause::record_pause(job, 0, &crate::pause::PauseRecord::new(None)).unwrap();
     assert!(crate::pause::is_paused(job, 0));
     assert!(admission.is_dir());
+}
+
+/// A request that runs here carried a class from the tenant alone: a launch
+/// whose custody was Restricted was Internal to the local adapter. It now
+/// carries the launch custody, without having the boundary judge a run no
+/// launcher judged.
+#[test]
+fn a_local_request_carries_the_launch_custody() {
+    use crate::framework::execution::DataClassification;
+    use blut_types::trust::DataClass;
+    let td = tempfile::tempdir().unwrap();
+    let class = |ctx: ExecCtx| super::request::local_class(&node_env(ctx));
+    let ctx = || ExecCtx::new(td.path().to_path_buf());
+    assert_eq!(
+        class(ctx().with_custody(DataClass::Restricted)),
+        DataClassification::Restricted
+    );
+    assert_eq!(
+        class(ctx().with_custody(DataClass::Internal)),
+        DataClassification::Internal
+    );
+    let clinical = crate::tenant::Tenant::parse("clinical/prod").unwrap();
+    assert_eq!(
+        class(
+            ctx()
+                .with_tenant(clinical)
+                .with_custody(DataClass::Internal)
+        ),
+        DataClassification::Restricted
+    );
 }
