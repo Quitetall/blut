@@ -183,8 +183,8 @@ their own rules unchanged.
    that directory is inside the workspace; a run is given the workspace.
    It hands the program blut-web's environment, changed so that no
    program, library, module or script is found in the workspace by way of
-   a variable named below, and a relative path in it means what it means
-   to blut-web
+   a variable named below, nor under a home or XDG base directory there,
+   and a relative path in it means what it means to blut-web
    (`blut_web::program::Kind`; "BLUT's own" is a variable whose name starts
    with `BLUT_` or `LAMU_`):
    - **Search lists** (`PATH`, `PYTHONPATH`, `PYTHONHOME`, glibc's
@@ -213,10 +213,23 @@ their own rules unchanged.
    - **One program, script or directory of code**: BLUT's programs
      (`BLUT_SYSTEMCTL` and the others listed in `program.rs`, and names
      ending in `_BIN`, `_PYTHON` or `_PROGRAM`) and trainer scripts (`_PY`),
+     the llama.cpp checkout BLUT runs tools from (`BLUT_LLAMACPP_DIR`),
+     BLUT's data root, code store and installed cookbooks
+     (`BLUT_TRAIN_DATA_DIR`, under which the other two lie unless set,
+     `BLUT_CODE_DIR`, `BLUT_COOKBOOKS_FILE`), its containment script and
+     the directory it writes that to (`BLUT_RUN_CONTAINED`, `BLUT_HOME`),
      `BASH_ENV`, `PYTHONSTARTUP`, `VIRTUAL_ENV`, `PYTHONUSERBASE`,
      `PYTHONPYCACHEPREFIX`, `CARGO_HOME`, `RUSTUP_HOME`, Git's `GIT_DIR`,
-     `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR` and `GIT_CONFIG*`, and glibc's
-     `GETCONF_DIR` and `LD_ORIGIN_PATH`. A bare program name is looked up
+     `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR` and `GIT_CONFIG*`, the programs
+     Git and ssh run (`GIT_SSH`, `GIT_ASKPASS`, `SSH_ASKPASS`), the caches
+     PyTorch, Triton, CUDA and Numba load compiled code from
+     (`TORCHINDUCTOR_CACHE_DIR`, `TORCH_EXTENSIONS_DIR`,
+     `TRITON_CACHE_DIR`, `TRITON_HOME`, `CUDA_CACHE_PATH`,
+     `NUMBA_CACHE_DIR`, and `TMPDIR`, under which TorchInductor keeps its
+     by default), Hugging Face's and Torch Hub's remote code (`HF_HOME`,
+     `HF_MODULES_CACHE`, `TORCH_HOME`), OpenSSL's `OPENSSL_CONF`,
+     `OPENSSL_MODULES` and `OPENSSL_ENGINES`, and glibc's `GETCONF_DIR`
+     and `LD_ORIGIN_PATH`. A bare program name is looked up
      in the cut `PATH`. Any other value is made absolute against the
      directory blut-web was started in, and must not lead into the
      workspace at any step: a directory on the way, a symlink, or what a
@@ -231,28 +244,49 @@ their own rules unchanged.
      workspace. Any other such variable is not passed. The value is passed absolute but not
      resolved: a venv's interpreter is a symlink that must keep its name,
      and every step it takes lies outside the workspace.
-   - **One file or directory of data or configuration** (`HOME`, `TMPDIR`,
-     `CARGO_TARGET_DIR`, `GIT_WORK_TREE`, glibc's `TZDIR`, `HOSTALIASES`,
+   - **The home directory and the XDG base directories** (`HOME`,
+     `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`,
+     `XDG_STATE_HOME`, `XDG_RUNTIME_DIR`), under which programs find code
+     by name: Python's user site (`~/.local`, whose `.pth` files it runs),
+     Git's configuration, BLUT's default interpreter
+     (`~/local-llm/.venv/bin/python`), llama.cpp checkout, data root and
+     code store, its containment script, and Hugging Face's remote code. Each is held to the rule above, and blut-web refuses to
+     start when one fails it, though none is BLUT's own: a program with no
+     `HOME`, or an empty one, takes the home directory from the user
+     database, and one with no XDG directory takes the one under `HOME`,
+     which would give it another store than blut-web's. So `HOME=/srv/ws`
+     or `XDG_CONFIG_HOME=/srv/ws/.config` stops blut-web before it binds.
+     With `HOME` unset or empty, the home directory the user database
+     gives is held to the rule too. An XDG base directory that is not
+     absolute is not passed: the specification, and BLUT, ignore such a
+     value.
+   - **One file or directory of data or configuration**
+     (`CARGO_TARGET_DIR`, `GIT_WORK_TREE`, glibc's `TZDIR`, `HOSTALIASES`,
      `RESOLV_HOST_CONF` and debug, profile and trace output, and BLUT's
      variables whose names end in `_DIR`, `_DB`, `_PATH`, `_FILE`,
-     `_CONFIG`, `_ROOT` or `_HOME`, `BLUT_TRAIN_POLICY` and the others
-     listed in `program.rs`): a relative value is made absolute against
+     `_CONFIG`, `_ROOT` or `_HOME` and are not named above,
+     `BLUT_TRAIN_POLICY` and the others listed in `program.rs`;
+     `BLUT_USER_RECIPES_DIR` is data, since a declarative recipe chains
+     registered stages as a plan does): a relative value is made absolute against
      the directory blut-web was started in, which is where blut-web itself
      finds it, even when that directory is in the workspace. A run and a
      bridge launch then use the store, the queue, the admission policy and
      the tenant quotas blut-web uses, and a person's `blut plan run` from
      that directory uses. A value that is, or leads into, the workspace is
-     passed too, and logged at start-up: blut-web reads the same file. Keep
+     passed too, and logged at start-up: blut-web reads the same file. So
+     is one that passes through `/proc/self`, `/proc/thread-self`,
+     `/proc/<pid>` or `/dev/fd`, which a program resolves for itself
+     (`/proc/self/cwd` is the workspace for a run); the rest of `/proc`
+     (`BLUT_PROC_PRESSURE=/proc/pressure/cpu`) is the same for every
+     program. Keep
      stores and policies out of the workspace; the editor can write
      `.json` files there. When the start directory cannot be read, BLUT's
      own relative value is refused and any other is not passed. An empty
      value is not passed, and a URL is passed as it is.
-   - **XDG base directories** with a value that is not absolute are not
-     passed: the specification, and BLUT, ignore such a value. An absolute
-     one is passed, and logged when it is in the workspace.
    - **Command lines** (BLUT's variables ending in `_CMD`:
-     `BLUT_MODEL_GATE_CMD`, `BLUT_REBUILD_CMD`) are passed only to a
-     program that runs in the directory blut-web was started in. A run
+     `BLUT_MODEL_GATE_CMD`, `BLUT_REBUILD_CMD`, and Git's
+     `GIT_SSH_COMMAND`, which it runs through the shell) are passed only to
+     a program that runs in the directory blut-web was started in. A run
      gets none: a governed promotion it reaches is refused as not
      configured.
    - **`NLSPATH`**, a list of templates (`%N`, `%L`) blut-web cannot

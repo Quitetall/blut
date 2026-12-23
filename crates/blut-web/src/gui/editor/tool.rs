@@ -402,7 +402,8 @@ mod tests {
     async fn run(program: &Path, args: &[OsString], limits: &Limits) -> Result<Ran, ApiError> {
         let td = tempfile::tempdir().unwrap();
         let launcher =
-            crate::program::Launcher::new(&td.path().join("ws"), None, td.path(), []).unwrap();
+            crate::program::Launcher::new(&td.path().join("ws"), None, td.path(), [], None)
+                .unwrap();
         let slot = Slots::new("tool runs", 1).take().unwrap();
         super::run(&slot, &launcher, program, args, limits).await
     }

@@ -1897,6 +1897,23 @@ fn the_binary_refuses_a_blut_program_or_script_in_the_workspace_before_binding()
     );
     assert!(why.contains(&expect), "{why}");
     assert!(!why.contains("in use"), "it bound first: {why}");
+    // The llama.cpp checkout BLUT runs tools from, the home directory
+    // (Python's user site) and Git's configuration directory, there.
+    for (name, value) in [
+        ("BLUT_LLAMACPP_DIR", ws.join("llama.cpp")),
+        ("HOME", ws.clone()),
+        ("XDG_CONFIG_HOME", ws.join(".config")),
+    ] {
+        let why = home.refused_in(
+            &root.join("start"),
+            port,
+            &args,
+            &[(name, value.as_os_str())],
+        );
+        let expect = format!("{name}: {} leads into the workspace", value.display());
+        assert!(why.contains(&expect), "{why}");
+        assert!(!why.contains("in use"), "it bound first: {why}");
+    }
     // The control: a bare name gets as far as the bind.
     let why = home.refused_in(
         &ws,

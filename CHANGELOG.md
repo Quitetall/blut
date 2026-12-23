@@ -813,14 +813,16 @@ release has had.
   or `..` included, nor through `/proc` or `/dev/fd`, whose links
   (`/proc/self/cwd`) each program resolves for itself: blut-web refuses to start when one of BLUT's own does
   (`BLUT_TRAIN_PYTHON=/srv/ws/venv/bin/python`), as it refuses a `--cli`
-  there, and does not pass any other. A variable that names data or
-  configuration (the home and temporary directories, BLUT's stores and
-  policies) is made absolute against that directory, which is how blut-web
+  there, and does not pass any other. The home directory and the XDG base
+  directories are held to the same rule, and blut-web refuses to start
+  when one fails it (see the next entry). A variable that names data or
+  configuration (BLUT's stores and policies) is made absolute against that
+  directory, which is how blut-web
   itself reads it, even when blut-web was started in the workspace, so a
   run uses the store, queue and tenant quotas blut-web uses. Such a value
   in the workspace is passed and logged, since blut-web reads the same
-  file: keep stores and policies out of the workspace. So is an XDG base
-  directory there. A relative XDG base directory and `NLSPATH` are not
+  file: keep stores and policies out of the workspace. A relative XDG base
+  directory and `NLSPATH` are not
   passed, and a command line
   (`BLUT_MODEL_GATE_CMD`, `BLUT_REBUILD_CMD`) reaches only a program that
   runs in the directory blut-web was started in. The exec bridge and the
@@ -828,6 +830,35 @@ release has had.
   in the workspace. blut-web logs each entry and variable it drops. A
   variable the launcher does not name is passed as it is. Without the GUI
   the exec bridge is unchanged from 0.4.
+- **The GUI's programs find no code under a home directory, BLUT data
+  root or code cache in the workspace (blut-web GUI).** The launcher above
+  sorted these variables as data, passed them with a note, and passed some
+  with no note at all. Yet programs find code under each by name. With
+  `HOME=/srv/ws` a run's Python ran a `.pth` from `/srv/ws/.local`, and
+  BLUT would run `$HOME/local-llm/.venv/bin/python`, though
+  `BLUT_TRAIN_PYTHON` naming that same file was refused.
+  `XDG_CONFIG_HOME` and `XDG_DATA_HOME` there gave Git a global
+  configuration and BLUT a code store from the workspace. Both were
+  passed, while `GIT_CONFIG_GLOBAL` naming the same file was not.
+  `BLUT_LLAMACPP_DIR`, whose `build/bin` tools BLUT runs, was passed into
+  the workspace with a note, and through `/proc/self/cwd` with none. Now
+  `HOME` and the XDG base directories are held to the rule for code: they
+  must not lead into the workspace or through `/proc` or `/dev/fd`, and
+  blut-web refuses to start when one does. Not passing them would not
+  help: a program with no `HOME` takes the user database's home
+  directory, which blut-web also checks when `HOME` is unset or empty.
+  The following are now code too, so BLUT's own is refused and any other
+  is not passed: `BLUT_LLAMACPP_DIR`; BLUT's data root, code store and
+  installed cookbooks (`BLUT_TRAIN_DATA_DIR`, `BLUT_CODE_DIR`,
+  `BLUT_COOKBOOKS_FILE`); its containment script and the directory it is
+  written to (`BLUT_RUN_CONTAINED`, `BLUT_HOME`); the caches PyTorch,
+  Triton, CUDA and Numba load compiled code from, and `TMPDIR`, under
+  which TorchInductor keeps its by default; Hugging Face's and Torch Hub's remote code; and OpenSSL's
+  configuration, providers and engines. `GIT_SSH`, `GIT_ASKPASS` and
+  `SSH_ASKPASS` are programs, and `GIT_SSH_COMMAND` is a command line. A
+  data path through `/proc/self`, `/proc/thread-self`, `/proc/<pid>` or
+  `/dev/fd` is now logged. The guarantee still covers only the variables
+  blut-web names, as docs/GUI.md item 8 lists them.
 - **The plan editor accepts its loopback host names only from this machine
   (blut-web GUI).** On a wildcard bind (`--bind 0.0.0.0:PORT
   --allow-remote-gui`), a client on another machine could send
