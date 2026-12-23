@@ -630,13 +630,124 @@ impl KernelRegistry {
 mod tests {
     use alloc::string::{String, ToString};
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use super::KernelRegistry;
     use crate::compile::test_support::{descriptor, fixture, lower_onto_leaf};
     use crate::compile::{CompileError, Compiler, hash_plan};
     use crate::model::{
-        CompiledPlan, DomainToken, DomainType, ExecutionRealm, KernelId, NodeTypeRef, PlanId,
+        CompiledPlan, DomainToken, DomainType, Edge, ExecutionRealm, KernelId, NodeId,
+        NodeInstance, NodeTypeRef, PlanId, PortDescriptor, PortRef,
     };
+
+    /// `from_aot_bytes` checks untrusted bytes before anything authorizes
+    /// them, so its checks must cost the plan's size, not its square. A step
+    /// with many outputs or inputs, or a buffer with many consumers, was
+    /// checked by scanning the step's bindings or the buffer's consumers once
+    /// per buffer or binding. Counted are comparisons of step and buffer
+    /// identifiers (`crate::probe`), which a scan makes however it is written.
+    #[test]
+    fn plan_decode_is_linear_in_fan_in_and_fan_out() {
+        // `source` with `width` outputs, each read by its own input of `sink`.
+        let wide = |width: usize| {
+            let (mut registry, mut graph) = fixture(false);
+            let ports = |prefix: &str| {
+                (0..width)
+                    .map(|index| {
+                        PortDescriptor::opaque(
+                            alloc::format!("{prefix}{index}"),
+                            "sample.block",
+                            64,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            registry
+                .descriptors
+                .get_mut(&("source".to_string(), 1))
+                .unwrap()
+                .outputs = ports("out");
+            registry
+                .descriptors
+                .get_mut(&("sink".to_string(), 1))
+                .unwrap()
+                .inputs = ports("in");
+            graph.nodes.retain(|node| node.id != NodeId(1));
+            graph.edges = (0..width)
+                .map(|index| Edge {
+                    from: PortRef {
+                        node: NodeId(0),
+                        port: alloc::format!("out{index}"),
+                    },
+                    to: PortRef {
+                        node: NodeId(2),
+                        port: alloc::format!("in{index}"),
+                    },
+                })
+                .collect();
+            (registry, graph)
+        };
+        // `source` read by `width` sinks through one buffer.
+        let fan_out = |width: usize| {
+            let (registry, mut graph) = fixture(false);
+            let source = graph.nodes[0].clone();
+            let sink = graph.nodes[2].clone();
+            graph.nodes = core::iter::once(source)
+                .chain((1..=width as u32).map(|id| NodeInstance {
+                    id: NodeId(id),
+                    ..sink.clone()
+                }))
+                .collect();
+            graph.edges = (1..=width as u32)
+                .map(|id| Edge {
+                    from: PortRef {
+                        node: NodeId(0),
+                        port: "out".to_string(),
+                    },
+                    to: PortRef {
+                        node: NodeId(id),
+                        port: "in".to_string(),
+                    },
+                })
+                .collect();
+            (registry, graph)
+        };
+        let comparisons = |(registry, graph): (KernelRegistry, crate::Graph)| {
+            let bytes = Compiler::new(&registry, ExecutionRealm::HostStream)
+                .compile(&graph)
+                .unwrap()
+                .to_aot_bytes()
+                .unwrap();
+            let limits = crate::PlanLimits {
+                max_bytes: 16 << 20,
+                ..crate::PlanLimits::default()
+            };
+            let (plan, compared) =
+                crate::probe::comparisons(|| CompiledPlan::from_aot_bytes(&bytes, limits));
+            plan.unwrap();
+            compared
+        };
+        let measured = [
+            ("wide", comparisons(wide(16)), comparisons(wide(2048))),
+            (
+                "fan-out",
+                comparisons(fan_out(16)),
+                comparisons(fan_out(2048)),
+            ),
+        ];
+        for (shape, small, large) in measured {
+            std::eprintln!("{shape}: {small} comparisons at width 16, {large} at 2048");
+        }
+        for (shape, small, large) in measured {
+            // 128 times the width may cost up to six times the comparisons per
+            // unit of width, for the logarithm of an index lookup; a scan per
+            // binding costs far more.
+            assert!(
+                large <= 6 * 128 * small,
+                "{shape}: {large} comparisons at width 2048, {small} at 16"
+            );
+        }
+    }
 
     #[test]
     fn descriptor_lookup_returns_normalized_registered_contract_only() {

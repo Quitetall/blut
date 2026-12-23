@@ -466,6 +466,16 @@ depend on this crate.
   Candidates now carry no configuration, regions are moved into the plan
   rather than cloned, and the selected plan's steps receive their nodes'
   configurations once. Plans and `PlanId`s are unchanged.
+- **`blut-graph-core`'s plan decoder no longer takes time quadratic in a
+  step's fan-in or fan-out.** `CompiledPlan::from_aot_bytes`, which
+  `from_authorized_aot_bytes` and `decode_authorized_plan` run on untrusted
+  bytes before they compare the `PlanId`, checked each buffer by scanning its
+  producer's output bindings and each consumer's input bindings, and each
+  input binding by scanning its buffer's consumers, so a forged plan in which
+  one step binds, or one buffer feeds, tens of thousands of others cost the
+  square of that count per decode attempt. Bindings are now indexed once per
+  decode, and a buffer's consumers, already checked sorted, are searched by
+  bisection.
 
 ## [0.4.0-alpha.1] — 2026-12-21
 
