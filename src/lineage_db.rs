@@ -359,6 +359,10 @@ impl LineageDb {
         refuse_newer_schema(&conn)?;
         conn.execute_batch(CREATE_SCHEMA)
             .map_err(|e| TrainError::other(format!("create lineage schema: {e}")))?;
+        // The custody tables (docs/EXPORT_BOUNDARY.md §5.6): additive, so the
+        // schema version is unchanged and an older binary still opens it.
+        conn.execute_batch(crate::custody::schema::LINEAGE)
+            .map_err(|e| TrainError::other(format!("create lineage custody schema: {e}")))?;
         // v2→v3 (ADR 0096): add `runs.tenant` to a pre-existing v2 db. CREATE
         // TABLE IF NOT EXISTS can't alter an extant table, so ADD COLUMN here.
         // Probe `PRAGMA table_info` for the column rather than string-matching the

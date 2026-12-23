@@ -50,6 +50,7 @@ pub mod containment;
 pub mod cookbooks;
 pub mod cost;
 mod cron_schedule;
+pub mod custody;
 pub mod dataset_registry;
 pub mod dataset_sources;
 pub mod datasets_db;

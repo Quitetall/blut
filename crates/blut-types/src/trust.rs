@@ -20,10 +20,12 @@ pub enum TrustLevel {
     Trusted,
 }
 
-/// The file a job directory records its custody in, beside its `tenant`
-/// marker: the class the engine's export boundary judged the launch's
-/// reads to be (docs/EXPORT_BOUNDARY.md §2.8). A sidecar that relays a job
-/// off the box obeys it as well as the tenant.
+/// The one-word file a job directory records its custody in, beside its
+/// `tenant` marker. A v2 job's holds [`CUSTODY_WORD_V2`], which
+/// [`DataClass::from_marker`] reads as Restricted: a reader that still
+/// reads the word keeps the job on the box, and current readers read
+/// [`CUSTODY_RECORD`] instead ([`JobCustody::of_record`];
+/// docs/EXPORT_BOUNDARY.md §5.4).
 pub const CUSTODY_MARKER: &str = "custody";
 
 impl DataClass {
@@ -168,6 +170,594 @@ impl JobCustody {
         self.tenant
             .as_ref()
             .is_some_and(|tenant| custody_allows_off_box(tenant, self.class))
+    }
+}
+
+// ── The v2 custody record (docs/EXPORT_BOUNDARY.md §5, §9) ────────────
+
+/// The schema of a v2 custody record.
+pub const CUSTODY_SCHEMA_V2: &str = "blut.custody/v2";
+/// The schema of the inputs a v2 record was judged on.
+pub const CUSTODY_INPUTS_SCHEMA_V2: &str = "blut.custody-inputs/v2";
+/// The schema of `custody-validated.json`.
+pub const CUSTODY_VALIDATED_SCHEMA: &str = "blut.custody-validated/v1";
+/// A job's immutable custody record, beside its [`TENANT_MARKER`].
+pub const CUSTODY_RECORD: &str = "custody.json";
+/// The full argument set the record was judged on (§5.2).
+pub const CUSTODY_INPUTS: &str = "custody-inputs.json";
+/// The runtime additions to the inputs (`spawn-N.json`, `delta-N.json`,
+/// `resume-N.json`).
+pub const CUSTODY_INPUTS_DIR: &str = "custody-inputs.d";
+/// A job's append-only custody log (§5.3).
+pub const CUSTODY_LOG: &str = "custody.log.jsonl";
+/// The sweep's last validation, in the data directory (§5.7).
+pub const CUSTODY_VALIDATED: &str = "custody-validated.json";
+/// What a host that runs another host's node records (§4.3).
+pub const CUSTODY_REMOTE: &str = "custody.remote.json";
+/// The word a v2 job's [`CUSTODY_MARKER`] holds. [`DataClass::from_marker`]
+/// reads it as Restricted, so a reader that still reads the word keeps
+/// every v2 job on the box (§5.4).
+pub const CUSTODY_WORD_V2: &str = "v2";
+
+/// A verdict as a record spells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VerdictWord {
+    Open,
+    Restricted,
+}
+
+/// Why a launch is Restricted (§3.5). Kept for local diagnosis only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReasonCode {
+    Marker,
+    Tenant,
+    RestrictedRecord,
+    WithheldJob,
+    UnknownPath,
+    UnknownHash,
+    UnknownJob,
+    UnknownHandle,
+    UnknownRemote,
+    Drifted,
+    Unresolvable,
+    Unjudgeable,
+    Bound,
+    Store,
+}
+
+impl ReasonCode {
+    /// Whether an owner act may loosen a verdict for this reason (§5.3):
+    /// `unknown-*`, `unjudgeable` and `bound`. Never `marker`, `tenant`,
+    /// `restricted-record` or `withheld-job`, and not `drifted`,
+    /// `unresolvable` or `store` either.
+    pub fn loosenable(self) -> bool {
+        matches!(
+            self,
+            Self::UnknownPath
+                | Self::UnknownHash
+                | Self::UnknownJob
+                | Self::UnknownHandle
+                | Self::UnknownRemote
+                | Self::Unjudgeable
+                | Self::Bound
+        )
+    }
+}
+
+/// Which part of the recipe marker a value is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MarkerPart {
+    Args,
+    SourceArgs,
+    Handles,
+}
+
+/// Where a value of a launch's full argument set came from (§3.1). Matched
+/// without a wildcard arm, so a new source of arguments does not compile
+/// until it is judged.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Origin {
+    /// The recipe args.
+    RecipeArgs,
+    /// A compiled node's args, admission recipe and scope args.
+    Node { id: String },
+    /// A node of a map template.
+    Template { expansion: String, node: String },
+    /// The recipe marker's resolved args, source args or resolved handles.
+    Marker { part: MarkerPart },
+    /// The PlanSpec of a `plan run` or GUI launch.
+    PlanSpec,
+    /// An initial HPO trial, its overlay applied.
+    HpoTrial { n: u32 },
+    /// The base args with one value of one choice dimension applied.
+    HpoChoice { dim: String, i: u32 },
+    /// The raw HPO search space.
+    HpoSpace,
+    /// A launch overlay that reaches stage args (default needs, PBT base).
+    Overlay { name: String },
+    /// `--after` jobs, project, class, deadline, control-policy args.
+    LaunchOptions,
+    /// A k8s launch: its local compile, or its file and args.
+    Cluster,
+    /// An environment value a stage is handed by name.
+    Env { name: String },
+    /// The leaves of a config file a read names.
+    Config { path: String },
+    /// A runtime sub-plan.
+    Spawn { seq: u32 },
+    /// A node's args the executor rewrote before it started.
+    Delta { node: String },
+    /// The plan a resume judged.
+    Resume { seq: u32 },
+}
+
+/// One reason a launch is Restricted: its code, and where (§3.5).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reason {
+    pub code: ReasonCode,
+    /// The origin of the leaf, when the reason is about one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    /// The leaf's JSON pointer into its origin's value (empty when none).
+    #[serde(default)]
+    pub pointer: String,
+}
+
+/// The stat identity of a file: what a read was judged against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_ns: i64,
+}
+
+/// Every base relative text was resolved against (§3.2). Environment values
+/// are kept only as a digest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchBase {
+    pub cwd: std::path::PathBuf,
+    pub home: Option<std::path::PathBuf>,
+    pub workspace: Option<std::path::PathBuf>,
+    pub node_cwds: Vec<std::path::PathBuf>,
+    pub env_names: Vec<String>,
+    pub env_digest: String,
+    pub host_id: String,
+}
+
+/// Why a read is open (§3.4).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Grant {
+    /// An allowed registry record of these bytes.
+    Record { id: String, sha256: String },
+    /// An owner-declared open root.
+    Root(std::path::PathBuf),
+    /// An owner-declared open URL prefix.
+    Url(String),
+    /// The directory or output of a job whose custody is Open.
+    Job(String),
+    /// Content-open bytes, through an allowed job that computed them.
+    Hash { h: String, via_job: String },
+    /// The job's own directory.
+    #[serde(rename = "self")]
+    OwnJob,
+}
+
+/// What a leaf named that a stage may read (§2, §5.1).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Read {
+    /// An existing path, canonical, with the stat identity it had.
+    Path {
+        value: std::path::PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stat: Option<StatIdentity>,
+    },
+    /// A write target: an existing canonical ancestor and the rest.
+    Write {
+        value: std::path::PathBuf,
+        rest: String,
+    },
+    /// A registry record or pin, by id.
+    Record { value: String },
+    /// Another job.
+    Run { value: String },
+    /// A content hash.
+    Hash { value: String },
+    /// A registered model, by hash.
+    Model { value: String },
+    /// A remote URL.
+    Url { value: String },
+}
+
+/// `<job>/custody.json`, written once at launch (§5.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustodyRecordV2 {
+    pub schema: String,
+    pub judge: u32,
+    pub resolver: u32,
+    pub job_id: String,
+    pub tenant: String,
+    pub minted_unix: i64,
+    pub verdict: VerdictWord,
+    pub reasons: Vec<Reason>,
+    pub base: LaunchBase,
+    pub inputs_digest: String,
+    pub grants: Vec<Grant>,
+    pub reads: Vec<Read>,
+    pub restriction_epoch: u64,
+}
+
+/// Why a record could not be read as a v2 custody record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordError {
+    /// It does not parse (an unknown field included).
+    Parse,
+    /// Its schema is not [`CUSTODY_SCHEMA_V2`].
+    Schema,
+    /// Its verdict and its reasons disagree (Open with reasons, or
+    /// Restricted without).
+    Verdict,
+}
+
+impl std::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Parse => "the custody record does not parse",
+            Self::Schema => "the custody record's schema is not blut.custody/v2",
+            Self::Verdict => "the custody record's verdict and reasons disagree",
+        })
+    }
+}
+
+impl std::error::Error for RecordError {}
+
+impl CustodyRecordV2 {
+    /// Parse a record: its schema must be [`CUSTODY_SCHEMA_V2`], and its
+    /// verdict Open exactly when it has no reasons.
+    pub fn parse(text: &str) -> Result<Self, RecordError> {
+        let record: Self = serde_json::from_str(text).map_err(|_| RecordError::Parse)?;
+        if record.schema != CUSTODY_SCHEMA_V2 {
+            return Err(RecordError::Schema);
+        }
+        if (record.verdict == VerdictWord::Open) != record.reasons.is_empty() {
+            return Err(RecordError::Verdict);
+        }
+        Ok(record)
+    }
+}
+
+/// What made a job's custody tighter while it ran (§4.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "at", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Cause {
+    /// A spawned sub-plan (`custody-inputs.d/spawn-N.json`).
+    Spawn { seq: u32 },
+    /// A node's start gate.
+    Node { node: String },
+}
+
+/// One entry of `<job>/custody.log.jsonl` (§5.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "entry", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum LogEntry {
+    /// The spawn gate or the node-start gate found something not Open.
+    Tightened {
+        at_unix: i64,
+        cause: Cause,
+        reasons: Vec<Reason>,
+    },
+    /// The sweep found a recorded read no longer Open.
+    Revoked {
+        at_unix: i64,
+        epoch: u64,
+        reasons: Vec<Reason>,
+    },
+    /// `plan resume` judged the resumed plan.
+    Resumed {
+        at_unix: i64,
+        seq: u32,
+        verdict: VerdictWord,
+        reasons: Vec<Reason>,
+    },
+    /// The owner reran the current judge (`blut export rejudge`).
+    Rejudged {
+        at_unix: i64,
+        verdict: VerdictWord,
+        judge: u32,
+        by: String,
+        reasons: Vec<Reason>,
+    },
+    /// The owner opened the job on their word (`blut export attest`).
+    Attested {
+        at_unix: i64,
+        note: String,
+        by: String,
+    },
+}
+
+impl LogEntry {
+    /// Whether the entry tightens: `Tightened`, `Revoked` or a restricted
+    /// `Resumed`. The sidecars hold a job whose log holds one (§9).
+    pub fn tightens(&self) -> bool {
+        match self {
+            Self::Tightened { .. } | Self::Revoked { .. } => true,
+            Self::Resumed { verdict, .. } => *verdict == VerdictWord::Restricted,
+            Self::Rejudged { .. } | Self::Attested { .. } => false,
+        }
+    }
+}
+
+/// Parse a custody log, one entry per line (blank lines skipped). Any line
+/// that does not parse fails the whole log: the caller fails closed.
+pub fn parse_log(text: &str) -> Result<Vec<LogEntry>, RecordError> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).map_err(|_| RecordError::Parse))
+        .collect()
+}
+
+/// A job's effective custody (§5.3): the record's verdict as its log has
+/// tightened it. `record` is `None` for a job with no v2 record (a legacy
+/// job).
+///
+/// - `Tightened`, `Revoked` and a restricted `Resumed` make it Restricted.
+/// - Only an owner act loosens it. `Attested` opens a legacy job, or a v2
+///   record whose reasons are all [`loosenable`](ReasonCode::loosenable);
+///   it does not undo a later tightening. `Rejudged{open}` opens a v2
+///   record whose every reason so far, the log's included, is loosenable,
+///   and clears the tightenings before it.
+/// - Nothing loosens `marker`, `tenant`, `restricted-record` or
+///   `withheld-job`, nor `drifted`, `unresolvable` or `store`.
+pub fn effective(record: Option<&CustodyRecordV2>, log: &[LogEntry]) -> VerdictWord {
+    let soft = |reasons: &[Reason]| reasons.iter().all(|reason| reason.code.loosenable());
+    // The record's own verdict, and whether an owner act may open it.
+    let (mut record_open, record_soft) = match record {
+        Some(record) => (record.verdict == VerdictWord::Open, soft(&record.reasons)),
+        None => (false, true),
+    };
+    let mut tightened = false;
+    let mut hard = !record_soft;
+    for entry in log {
+        match entry {
+            LogEntry::Tightened { reasons, .. }
+            | LogEntry::Revoked { reasons, .. }
+            | LogEntry::Resumed {
+                verdict: VerdictWord::Restricted,
+                reasons,
+                ..
+            } => {
+                tightened = true;
+                hard |= !soft(reasons);
+            }
+            LogEntry::Resumed {
+                verdict: VerdictWord::Open,
+                ..
+            } => {}
+            LogEntry::Rejudged {
+                verdict: VerdictWord::Restricted,
+                reasons,
+                ..
+            } => {
+                record_open = false;
+                hard |= !soft(reasons);
+            }
+            LogEntry::Rejudged {
+                verdict: VerdictWord::Open,
+                ..
+            } => {
+                if record.is_some() && !hard {
+                    record_open = true;
+                    tightened = false;
+                }
+            }
+            LogEntry::Attested { .. } => {
+                if record_soft && !hard {
+                    record_open = true;
+                }
+            }
+        }
+    }
+    if record_open && !tightened {
+        VerdictWord::Open
+    } else {
+        VerdictWord::Restricted
+    }
+}
+
+/// The stat fingerprint of one store file, by path (§5.7). `stat` is
+/// `None` for a file that did not exist (a `-wal` between checkpoints).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileFingerprint {
+    pub path: std::path::PathBuf,
+    pub stat: Option<StatIdentity>,
+}
+
+/// A store's restriction epoch, by its path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreEpoch {
+    pub path: std::path::PathBuf,
+    pub epoch: u64,
+}
+
+/// `<data>/custody-validated.json`: what the sweep last validated (§5.7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustodyValidated {
+    pub schema: String,
+    pub epochs: Vec<StoreEpoch>,
+    pub files: Vec<FileFingerprint>,
+    pub validated_unix: i64,
+}
+
+/// What a stat of a store file found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatRead {
+    /// There is no such file.
+    Missing,
+    /// It could not be stat'ed.
+    Unreadable,
+    /// Its stat identity.
+    Found(StatIdentity),
+}
+
+/// What reading a job's custody files found, for
+/// [`JobCustody::of_record`]. The caller reads; this crate touches no file.
+#[derive(Clone, Copy, Debug)]
+pub struct RecordFiles<'a> {
+    /// `<job>/custody.json`.
+    pub record: MarkerRead<'a>,
+    /// `<job>/tenant`.
+    pub tenant: MarkerRead<'a>,
+    /// `<job>/custody.log.jsonl`.
+    pub log: MarkerRead<'a>,
+    /// `<data>/custody-validated.json`.
+    pub validated: MarkerRead<'a>,
+}
+
+/// A job a sidecar may relay off the box: only [`JobCustody::of_record`]
+/// mints one. It serializes as its id, a class an export may carry
+/// (`crate::cloud`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SidecarJob {
+    id: String,
+    tenant: Tenant,
+}
+
+impl SidecarJob {
+    /// The job id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The tenant its record and its marker agree on.
+    pub fn tenant(&self) -> &Tenant {
+        &self.tenant
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            tenant: Tenant::default(),
+        }
+    }
+}
+
+/// A job's custody as its v2 record, its log and the sweep's validation
+/// record it ([`JobCustody::of_record`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordCustody {
+    tenant: Option<Tenant>,
+    job: Option<SidecarJob>,
+}
+
+impl RecordCustody {
+    /// The tenant the job's marker names, canonical, when it reads.
+    pub fn tenant(&self) -> Option<&Tenant> {
+        self.tenant.as_ref()
+    }
+
+    /// The job, when it may leave the box.
+    pub fn job(&self) -> Option<&SidecarJob> {
+        self.job.as_ref()
+    }
+
+    /// Whether the job may leave the box.
+    pub fn allows_off_box(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// Its data class: Internal when it may leave the box, else Restricted.
+    pub fn class(&self) -> DataClass {
+        if self.job.is_some() {
+            DataClass::Internal
+        } else {
+            DataClass::Restricted
+        }
+    }
+}
+
+impl JobCustody {
+    /// The custody of `job_id` (its directory's name) for a sidecar that
+    /// relays it off the box (§9), from its v2 record. The job may leave
+    /// only when all of these hold:
+    ///
+    /// - `custody.json` reads and parses as a v2 record of this job
+    ///   ([`CustodyRecordV2::parse`]), and its tenant is canonical, open and
+    ///   equal to the tenant marker's;
+    /// - its effective custody ([`effective`]) is Open, and its log, which
+    ///   must parse, holds no `Tightened`, `Revoked` or restricted `Resumed`;
+    /// - `custody-validated.json` reads and parses, names at least one store
+    ///   file, and `stat` finds each file it names as it recorded it.
+    ///
+    /// Anything else holds the job on the box: a missing or unreadable
+    /// record, a legacy job, a stale validation. The `custody` word is not
+    /// read.
+    pub fn of_record(
+        job_id: &str,
+        files: RecordFiles<'_>,
+        stat: &dyn Fn(&std::path::Path) -> StatRead,
+    ) -> RecordCustody {
+        let tenant = match files.tenant {
+            MarkerRead::Text(text) => {
+                let label = text.trim_end_matches(['\n', '\r']);
+                Tenant::parse(label).filter(|t| !label.is_empty() && t.to_string() == label)
+            }
+            MarkerRead::Missing | MarkerRead::Unreadable => None,
+        };
+        let job = tenant
+            .as_ref()
+            .filter(|tenant| !tenant.is_restricted())
+            .and_then(|tenant| {
+                let MarkerRead::Text(text) = files.record else {
+                    return None;
+                };
+                let record = CustodyRecordV2::parse(text).ok()?;
+                if record.job_id != job_id || record.tenant != tenant.to_string() {
+                    return None;
+                }
+                let log = match files.log {
+                    MarkerRead::Text(text) => parse_log(text).ok()?,
+                    MarkerRead::Missing => Vec::new(),
+                    MarkerRead::Unreadable => return None,
+                };
+                if effective(Some(&record), &log) != VerdictWord::Open
+                    || log.iter().any(LogEntry::tightens)
+                {
+                    return None;
+                }
+                let MarkerRead::Text(text) = files.validated else {
+                    return None;
+                };
+                let validated: CustodyValidated = serde_json::from_str(text).ok()?;
+                let fresh = validated.schema == CUSTODY_VALIDATED_SCHEMA
+                    && !validated.files.is_empty()
+                    && validated
+                        .files
+                        .iter()
+                        .all(|file| match (stat(&file.path), file.stat) {
+                            (StatRead::Found(now), Some(then)) => now == then,
+                            (StatRead::Missing, None) => true,
+                            _ => false,
+                        });
+                fresh.then(|| SidecarJob {
+                    id: job_id.to_string(),
+                    tenant: tenant.clone(),
+                })
+            });
+        RecordCustody { tenant, job }
     }
 }
 
@@ -350,5 +940,525 @@ mod tests {
             &Tenant::parse("research/dev").unwrap(),
             DataClass::Internal
         ));
+    }
+
+    /// A v2 job's `custody` word reads Restricted to every reader of the
+    /// word, so a sidecar that was not upgraded with the engine stays quiet
+    /// (§5.4), whatever the tenant and whenever the job was minted.
+    #[test]
+    fn the_v2_word_reads_restricted_to_old_readers() {
+        assert_eq!(
+            DataClass::from_marker(CUSTODY_WORD_V2),
+            DataClass::Restricted
+        );
+        assert_eq!(DataClass::from_marker("V2\n"), DataClass::Restricted);
+        for job in ["20261223-000001-000000001", "20261222-235959-999999999"] {
+            for tenant in ["research/dev", "default"] {
+                let custody = JobCustody::of_markers(
+                    job,
+                    MarkerRead::Text(tenant),
+                    MarkerRead::Text(CUSTODY_WORD_V2),
+                );
+                assert_eq!(custody.class, DataClass::Restricted, "{job} {tenant}");
+                assert!(!custody.allows_off_box(), "{job} {tenant}");
+            }
+        }
+    }
+
+    const JOB: &str = "20270101-000000-000000001";
+    const DB: &str = "/data/conversations.db";
+
+    fn stat() -> StatIdentity {
+        StatIdentity {
+            dev: 1,
+            ino: 2,
+            size: 3,
+            mtime_ns: 4,
+        }
+    }
+
+    fn record(verdict: VerdictWord, reasons: Vec<Reason>) -> CustodyRecordV2 {
+        CustodyRecordV2 {
+            schema: CUSTODY_SCHEMA_V2.into(),
+            judge: 1,
+            resolver: 1,
+            job_id: JOB.into(),
+            tenant: "research/dev".into(),
+            minted_unix: 0,
+            verdict,
+            reasons,
+            base: LaunchBase::default(),
+            inputs_digest: "0".repeat(64),
+            grants: vec![Grant::OwnJob],
+            reads: vec![],
+            restriction_epoch: 0,
+        }
+    }
+
+    fn reason(code: ReasonCode) -> Reason {
+        Reason {
+            code,
+            origin: Some(Origin::Node { id: "0".into() }),
+            pointer: "/data".into(),
+        }
+    }
+
+    fn validated(files: Vec<FileFingerprint>) -> String {
+        serde_json::to_string(&CustodyValidated {
+            schema: CUSTODY_VALIDATED_SCHEMA.into(),
+            epochs: vec![StoreEpoch {
+                path: DB.into(),
+                epoch: 7,
+            }],
+            files,
+            validated_unix: 0,
+        })
+        .unwrap()
+    }
+
+    /// Only the fully good case is Open; every way the sidecars cannot be
+    /// sure the job is still open holds it (§9).
+    #[test]
+    fn of_record_table() {
+        use MarkerRead::{Missing, Text, Unreadable};
+        let open = serde_json::to_string(&record(VerdictWord::Open, vec![])).unwrap();
+        let good_files = vec![
+            FileFingerprint {
+                path: DB.into(),
+                stat: Some(stat()),
+            },
+            FileFingerprint {
+                path: format!("{DB}-wal").into(),
+                stat: None,
+            },
+        ];
+        let good_validated = validated(good_files.clone());
+        let now = |path: &std::path::Path| {
+            if path == std::path::Path::new(DB) {
+                StatRead::Found(stat())
+            } else {
+                StatRead::Missing
+            }
+        };
+        let revoked = serde_json::to_string(&LogEntry::Revoked {
+            at_unix: 1,
+            epoch: 8,
+            reasons: vec![reason(ReasonCode::RestrictedRecord)],
+        })
+        .unwrap();
+        let resumed_open = serde_json::to_string(&LogEntry::Resumed {
+            at_unix: 1,
+            seq: 1,
+            verdict: VerdictWord::Open,
+            reasons: vec![],
+        })
+        .unwrap();
+        let legacy_attested = serde_json::to_string(&LogEntry::Attested {
+            at_unix: 1,
+            note: "ok".into(),
+            by: "owner".into(),
+        })
+        .unwrap();
+        let restricted = serde_json::to_string(&record(
+            VerdictWord::Restricted,
+            vec![reason(ReasonCode::UnknownPath)],
+        ))
+        .unwrap();
+        let mut other_job = record(VerdictWord::Open, vec![]);
+        other_job.job_id = "20270101-000000-000000002".into();
+        let other_job = serde_json::to_string(&other_job).unwrap();
+        let mut v3 = record(VerdictWord::Open, vec![]);
+        v3.schema = "blut.custody/v3".into();
+        let v3 = serde_json::to_string(&v3).unwrap();
+        let mut moved = good_files.clone();
+        moved[0].stat = Some(StatIdentity { size: 4, ..stat() });
+        let stale = validated(moved);
+        let mut wal_now = good_files.clone();
+        wal_now[1].stat = Some(stat());
+        let wal_appeared = validated(wal_now);
+        let empty = validated(vec![]);
+        let unknown_field = open.replacen('{', r#"{"extra":1,"#, 1);
+
+        let case = |record, tenant, log, validated| {
+            JobCustody::of_record(
+                JOB,
+                RecordFiles {
+                    record,
+                    tenant,
+                    log,
+                    validated,
+                },
+                &now,
+            )
+        };
+        let good = case(
+            Text(&open),
+            Text("research/dev\n"),
+            Missing,
+            Text(&good_validated),
+        );
+        assert!(good.allows_off_box());
+        assert_eq!(good.job().map(SidecarJob::id), Some(JOB));
+        assert_eq!(good.class(), DataClass::Internal);
+        assert!(
+            case(
+                Text(&open),
+                Text("research/dev"),
+                Text(&resumed_open),
+                Text(&good_validated)
+            )
+            .allows_off_box()
+        );
+
+        for (why, custody) in [
+            (
+                "missing record",
+                case(
+                    Missing,
+                    Text("research/dev"),
+                    Missing,
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "unreadable record",
+                case(
+                    Unreadable,
+                    Text("research/dev"),
+                    Missing,
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "record does not parse",
+                case(
+                    Text("{"),
+                    Text("research/dev"),
+                    Missing,
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "record has an unknown field",
+                case(
+                    Text(&unknown_field),
+                    Text("research/dev"),
+                    Missing,
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "legacy job, even attested",
+                case(
+                    Missing,
+                    Text("research/dev"),
+                    Text(&legacy_attested),
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "unknown schema",
+                case(
+                    Text(&v3),
+                    Text("research/dev"),
+                    Missing,
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "another job's record",
+                case(
+                    Text(&other_job),
+                    Text("research/dev"),
+                    Missing,
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "restricted verdict",
+                case(
+                    Text(&restricted),
+                    Text("research/dev"),
+                    Missing,
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "tenant mismatch",
+                case(
+                    Text(&open),
+                    Text("research/prod"),
+                    Missing,
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "restricted tenant",
+                case(
+                    Text(&open),
+                    Text("clinical/dev"),
+                    Missing,
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "non-canonical tenant",
+                case(
+                    Text(&open),
+                    Text(" research/dev"),
+                    Missing,
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "missing tenant",
+                case(Text(&open), Missing, Missing, Text(&good_validated)),
+            ),
+            (
+                "log revoked",
+                case(
+                    Text(&open),
+                    Text("research/dev"),
+                    Text(&revoked),
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "log does not parse",
+                case(
+                    Text(&open),
+                    Text("research/dev"),
+                    Text("{\n"),
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "log unreadable",
+                case(
+                    Text(&open),
+                    Text("research/dev"),
+                    Unreadable,
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "no custody-validated.json",
+                case(Text(&open), Text("research/dev"), Missing, Missing),
+            ),
+            (
+                "unreadable validation",
+                case(Text(&open), Text("research/dev"), Missing, Unreadable),
+            ),
+            (
+                "fingerprint mismatch",
+                case(Text(&open), Text("research/dev"), Missing, Text(&stale)),
+            ),
+            (
+                "a -wal appeared",
+                case(
+                    Text(&open),
+                    Text("research/dev"),
+                    Missing,
+                    Text(&wal_appeared),
+                ),
+            ),
+            (
+                "a validation of nothing",
+                case(Text(&open), Text("research/dev"), Missing, Text(&empty)),
+            ),
+        ] {
+            assert!(!custody.allows_off_box(), "{why}");
+            assert!(custody.job().is_none(), "{why}");
+            assert_eq!(custody.class(), DataClass::Restricted, "{why}");
+        }
+        // A store that cannot be stat'ed is stale too.
+        let unreadable = JobCustody::of_record(
+            JOB,
+            RecordFiles {
+                record: Text(&open),
+                tenant: Text("research/dev"),
+                log: Missing,
+                validated: Text(&good_validated),
+            },
+            &|_| StatRead::Unreadable,
+        );
+        assert!(!unreadable.allows_off_box());
+    }
+
+    /// The log only tightens; an owner act loosens only the reason kinds
+    /// §5.3 allows, and never `marker`, `tenant`, `restricted-record` or
+    /// `withheld-job`.
+    #[test]
+    fn effective_custody_only_tightens() {
+        use ReasonCode as R;
+        use VerdictWord::{Open, Restricted};
+        let tightened = |code| LogEntry::Tightened {
+            at_unix: 1,
+            cause: Cause::Spawn { seq: 1 },
+            reasons: vec![reason(code)],
+        };
+        let revoked = |code| LogEntry::Revoked {
+            at_unix: 1,
+            epoch: 2,
+            reasons: vec![reason(code)],
+        };
+        let resumed = |verdict, codes: &[ReasonCode]| LogEntry::Resumed {
+            at_unix: 1,
+            seq: 1,
+            verdict,
+            reasons: codes.iter().map(|c| reason(*c)).collect(),
+        };
+        let rejudged = |verdict, codes: &[ReasonCode]| LogEntry::Rejudged {
+            at_unix: 1,
+            verdict,
+            judge: 2,
+            by: "owner".into(),
+            reasons: codes.iter().map(|c| reason(*c)).collect(),
+        };
+        let attested = LogEntry::Attested {
+            at_unix: 1,
+            note: "reviewed".into(),
+            by: "owner".into(),
+        };
+        let open = record(Open, vec![]);
+        let soft = record(Restricted, vec![reason(R::UnknownPath), reason(R::Bound)]);
+        let hard = |code| record(Restricted, vec![reason(R::UnknownHash), reason(code)]);
+
+        // Tightening, from an Open record.
+        assert_eq!(effective(Some(&open), &[]), Open);
+        for entry in [
+            tightened(R::UnknownPath),
+            revoked(R::Drifted),
+            resumed(Restricted, &[R::Unjudgeable]),
+        ] {
+            assert_eq!(
+                effective(Some(&open), std::slice::from_ref(&entry)),
+                Restricted,
+                "{entry:?}"
+            );
+            // An attestation does not undo a tightening.
+            assert_eq!(
+                effective(Some(&open), &[entry, attested.clone()]),
+                Restricted
+            );
+        }
+        assert_eq!(effective(Some(&open), &[resumed(Open, &[])]), Open);
+        // A rejudge clears a tightening whose every reason is loosenable.
+        assert_eq!(
+            effective(
+                Some(&open),
+                &[tightened(R::UnknownHash), rejudged(Open, &[])]
+            ),
+            Open
+        );
+        assert_eq!(
+            effective(
+                Some(&open),
+                &[rejudged(Open, &[]), tightened(R::UnknownHash)]
+            ),
+            Restricted
+        );
+        // A legacy job (no record) opens only on the owner's word.
+        assert_eq!(effective(None, &[]), Restricted);
+        assert_eq!(effective(None, &[rejudged(Open, &[])]), Restricted);
+        assert_eq!(effective(None, std::slice::from_ref(&attested)), Open);
+        assert_eq!(
+            effective(None, &[attested.clone(), revoked(R::UnknownJob)]),
+            Restricted
+        );
+        // Loosenable reasons: an attestation or a rejudge opens the record.
+        assert_eq!(effective(Some(&soft), &[]), Restricted);
+        assert_eq!(
+            effective(Some(&soft), std::slice::from_ref(&attested)),
+            Open
+        );
+        assert_eq!(effective(Some(&soft), &[rejudged(Open, &[])]), Open);
+        assert_eq!(
+            effective(Some(&soft), &[rejudged(Restricted, &[R::UnknownRemote])]),
+            Restricted
+        );
+        // Never these, by any owner act, in the record or in the log.
+        for code in [
+            R::Marker,
+            R::Tenant,
+            R::RestrictedRecord,
+            R::WithheldJob,
+            R::Drifted,
+            R::Unresolvable,
+            R::Store,
+        ] {
+            assert!(!code.loosenable(), "{code:?}");
+            let acts = [attested.clone(), rejudged(Open, &[]), attested.clone()];
+            assert_eq!(effective(Some(&hard(code)), &acts), Restricted, "{code:?}");
+            for entry in [tightened(code), revoked(code), resumed(Restricted, &[code])] {
+                let log = [entry, rejudged(Open, &[]), attested.clone()];
+                assert_eq!(effective(Some(&open), &log), Restricted, "{code:?}");
+            }
+            let log = [
+                rejudged(Restricted, &[code]),
+                rejudged(Open, &[]),
+                attested.clone(),
+            ];
+            assert_eq!(effective(Some(&soft), &log), Restricted, "{code:?}");
+        }
+        for code in [
+            R::UnknownPath,
+            R::UnknownHash,
+            R::UnknownJob,
+            R::UnknownHandle,
+            R::UnknownRemote,
+            R::Unjudgeable,
+            R::Bound,
+        ] {
+            assert!(code.loosenable(), "{code:?}");
+        }
+    }
+
+    /// The wire is the design's (§5.1), and a record whose verdict and
+    /// reasons disagree is refused.
+    #[test]
+    fn the_record_wire() {
+        let mut r = record(
+            VerdictWord::Restricted,
+            vec![reason(ReasonCode::UnknownHandle)],
+        );
+        r.grants = vec![
+            Grant::Record {
+                id: "d1".into(),
+                sha256: "ab".into(),
+            },
+            Grant::Root("/usr".into()),
+            Grant::OwnJob,
+        ];
+        r.reads = vec![
+            Read::Path {
+                value: "/srv/x".into(),
+                stat: Some(stat()),
+            },
+            Read::Write {
+                value: "/srv".into(),
+                rest: "out/x".into(),
+            },
+        ];
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            json["grants"],
+            serde_json::json!([{"record": {"id": "d1", "sha256": "ab"}}, {"root": "/usr"}, "self"])
+        );
+        assert_eq!(
+            json["reads"][1],
+            serde_json::json!({"kind": "write", "value": "/srv", "rest": "out/x"})
+        );
+        assert_eq!(
+            json["reasons"][0],
+            serde_json::json!({"code": "unknown-handle", "origin": {"source": "node", "id": "0"},
+                               "pointer": "/data"})
+        );
+        assert_eq!(CustodyRecordV2::parse(&json.to_string()), Ok(r.clone()));
+        r.reasons.clear();
+        assert_eq!(
+            CustodyRecordV2::parse(&serde_json::to_string(&r).unwrap()),
+            Err(RecordError::Verdict)
+        );
     }
 }

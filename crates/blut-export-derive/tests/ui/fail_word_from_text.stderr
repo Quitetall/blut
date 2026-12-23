@@ -1,0 +1,12 @@
+error[E0597]: `read` does not live long enough
+ --> tests/ui/fail_word_from_text.rs:6:23
+  |
+5 |     let read = String::from("patient Alice");
+  |         ---- binding `read` declared here
+6 |     let _ = Word::new(&read);
+  |             ----------^^^^^-
+  |             |         |
+  |             |         borrowed value does not live long enough
+  |             argument requires that `read` is borrowed for `'static`
+7 | }
+  | - `read` dropped here while still borrowed

@@ -74,8 +74,9 @@ both. It draws no placeholder, and it counts neither.
 
 ## 3. The launch judge
 
-`custody::judge_launch(base, inputs, tenant, stores) -> Verdict` judges one
-launch. It runs after the plan's last launch-time change and before anything
+`custody::judge_launch(base, inputs, tenant, stores) -> Judgement` judges one
+launch: a `Judgement` is its `Verdict`, with the grants and reads behind it and
+each leaf's class (§3.3), which `custody::record::record_launch` records. It runs after the plan's last launch-time change and before anything
 runs (§4.1). Its inputs and its verdict are recorded (§5).
 
 ### 3.1 The full argument set
@@ -89,12 +90,12 @@ compile until it is judged.
 | `RecipeArgs` | The recipe args |
 | `Node{id}` | Each compiled node's args, plus its admission recipe and scope args (`CompiledPlan::launch_args`) |
 | `Template{expansion, node}` | Each node of each map template, walked recursively if templates nest |
-| `Marker{args, source_args, handles}` | The recipe marker's resolved args, source args and resolved handles |
+| `Marker{part}` (`args`, `source-args`, `handles`) | The recipe marker's resolved args, source args and resolved handles |
 | `PlanSpec` | The PlanSpec of a `plan run` or GUI launch: each node and template node, at any depth |
 | `HpoTrial{n}` | Each initial trial, with its overlay applied |
 | `HpoChoice{dim, i}` | For each value of each choice dimension, the base args with that one choice applied (`hpo::apply_overlay`). A continuous dimension gives numbers |
 | `HpoSpace` | The raw search-space JSON |
-| `Overlay` | Each launch overlay that reaches stage args (default needs, PBT base) |
+| `Overlay{name}` | Each launch overlay that reaches stage args (default needs, PBT base) |
 | `LaunchOptions` | `--after` jobs, project, class, deadline, control-policy args |
 | `Cluster` | A k8s launch: either the named recipe compiled locally in judge mode, or the file's text, its parsed JSON and `--args` |
 | `Env{name}` | The value of each `env_pass` name of each command node, and of each name in the owner's `judged_env` list |
@@ -237,13 +238,16 @@ Anything else makes the leaf unjudgeable. That includes:
 
 **Markers.** One classifier, `custody::markers`, is shared with the registry.
 A marker makes the launch Restricted. It runs over every object of every
-origin, each HPO choice shape included. Marked means any of:
+origin, each HPO choice shape included. Keys are matched trimmed, in any case. Marked means any of:
 
-- `restricted` or `clinical` set to anything but `false` or null;
+- `restricted` or `clinical` set to anything but `false` (`null` included: it
+  cannot say "not restricted", as registry metadata has always read it);
 - a `classification`, `data_class`, `security_class` or `access_class` of
-  `restricted`, `clinical` or `phi` (any case), or of a value that is not a
-  word;
-- a `tenant` that is restricted, does not parse or is not a string.
+  `restricted`, `clinical` or `phi` (trimmed, any case), or of a value that is
+  not a word (`[A-Za-z0-9_][A-Za-z0-9_.+-]*`): a number, a boolean, an object,
+  text with a space. A list is judged entry by entry, and `null` is no class;
+- a `tenant` that is restricted, does not parse or is not a string (`null`
+  included).
 
 **What is recorded.** Each leaf is recorded by its JSON pointer into
 `custody-inputs.json` (§5.2), with one class:
@@ -450,13 +454,23 @@ The file is created with `O_EXCL`, mode 0444, before the run starts.
  "restriction_epoch":0}
 ```
 
+A reason is `{"code":"unknown-path","origin":{"source":"node","id":"3"},
+"pointer":"/data"}`. A reader refuses a record whose verdict is `open` with
+reasons, or `restricted` without.
+
 ### 5.2 `<job>/custody-inputs.json` and `<job>/custody-inputs.d/`
 
 This file holds the canonical full argument set with origins, plus each leaf's
-class (§3.3), keyed by JSON pointer. It is content-addressed: its digest is
-`inputs_digest`.
+class (§3.3), keyed by JSON pointer:
+`{"schema":"blut.custody-inputs/v2","job_id":"…","inputs":[{"origin":…,"value":…}],
+"leaves":{"/<entry index><pointer>":{"class":"token"}}}`. It is written as
+canonical JSON (every object's keys sorted, no whitespace), created once,
+mode 0444, before `custody.json`. It is content-addressed: its digest, the
+SHA-256 of its bytes, is `inputs_digest`, and a reader refuses inputs that do
+not hash to it.
 
-Runtime additions are separate immutable files under `custody-inputs.d/`:
+Runtime additions are separate immutable files of the same shape under
+`custody-inputs.d/`, numbered from 1, each created once:
 
 - `spawn-N.json`;
 - `delta-N.json`;
@@ -471,11 +485,14 @@ The log is append-only. Its entries:
 
 | Entry | Written by |
 |---|---|
-| `Tightened{cause, reasons}` | The spawn gate and the node-start gate |
-| `Revoked{epoch, cause}` | The sweep (§9) |
-| `Resumed{verdict}` | `plan resume` |
-| `Rejudged{verdict, judge, by}` | The owner, with `blut export rejudge` only |
+| `Tightened{cause, reasons}` (cause: `spawn{seq}` or `node{node}`) | The spawn gate and the node-start gate |
+| `Revoked{epoch, reasons}` | The sweep (§9) |
+| `Resumed{seq, verdict, reasons}` | `plan resume` |
+| `Rejudged{verdict, judge, by, reasons}` | The owner, with `blut export rejudge` only |
 | `Attested{note, by}` | The owner, with `blut export attest` only, local CLI only, never the web |
+
+Each entry also carries `at_unix`. A log line that does not parse fails the
+whole log, and its reader treats the job as Restricted.
 
 `effective(record, log)` starts from the record's verdict. Any `Tightened`,
 `Revoked` or `Resumed{restricted}` makes it Restricted.
@@ -491,7 +508,12 @@ Only an owner act may loosen it, and only in these cases:
     every read involved still has the stat identity recorded at launch.
 
 Neither ever loosens `marker`, `tenant`, `restricted-record` or
-`withheld-job`.
+`withheld-job`, nor `drifted`, `unresolvable` or `store`. So a
+`Rejudged{open}` clears the tightenings before it only when every reason the
+record and the log hold so far is of a loosenable kind, and an `Attested`
+never undoes a tightening. Whether a cause still holds, and whether every read
+keeps its stat identity, is checked by `blut export rejudge` before it writes
+the entry.
 
 ### 5.4 The `custody` word marker
 
@@ -509,12 +531,16 @@ These live in the dataset registry database. They are created with
   `blut export open-root add|rm|list`.
 - **`judged_env(name)`.** The owner's list of inherited environment variables
   to judge as sources.
-- **`blut_restriction_epoch(epoch)` and `blut_registry_changes(epoch, tbl,
-  row, sha256, path, name)`.** These are filled by triggers on insert, update
-  and delete of `datasets`, `dataset_refs`, `open_roots` and `judged_env`.
-  The model registry has the same triggers on `models`. Triggers fire for
-  every writer of the database, not only blut. A missing trigger makes the
-  epoch unknown, and the sidecars then hold (§9).
+- **`blut_restriction_epoch(id = 1, epoch)` and `blut_registry_changes(epoch,
+  tbl, row, sha256, path, name)`.** These are filled by triggers on insert,
+  update and delete of `datasets`, `dataset_refs`, `open_roots` and
+  `judged_env`: each write bumps the epoch and writes a change row (an update
+  writes one for the old row and one for the new). The model registry has its
+  own epoch and change tables, with the same triggers on `models`. Triggers
+  are named `blut_epoch_v<N>_<table>_{ai,au,ad}`, so a changed body takes a
+  new name. Triggers fire for every writer of the database, not only blut. A
+  missing trigger makes the epoch unknown (`custody::schema::restriction_epoch`
+  answers none), and the sidecars then hold (§9).
 - **`dataset_stat(sha256, dev, ino, size, mtime_ns)`.** The stat cache for
   file records (§3.4).
 
@@ -536,10 +562,11 @@ nothing reads them.
 
 The sweep (§9) writes this file last, by atomic rename. It holds:
 
-- the registry epoch it validated;
+- the epoch it validated of each store, by path (`epochs`);
 - the stat fingerprint (device, inode, size, mtime) of each registry and
-  model-registry database file and its `-wal`, by path;
-- the time.
+  model-registry database file and its `-wal`, by path (`files`); a `-wal`
+  that did not exist is recorded as `null`, and must still not exist;
+- the time (`validated_unix`), under `"schema":"blut.custody-validated/v1"`.
 
 ## 6. The allow predicate
 
@@ -685,7 +712,14 @@ Every value that leaves the box has one of these types, from
 | `Measure<T>` | A number of one admitted row | `Admitted<R>::measure(fn(&R) -> T)` |
 | `Agg<T>` | A count, sum, max or rank over admitted rows | `Agg::sum/count/max/rank(&[Admitted<R>], fn(&R) -> T)` |
 | `Digest` | A hash over emitted content, or an admitted run's recorded fingerprint | `Digest::of(&impl Classified)`, or `Admitted<RunRow>::digest(fn)` |
-| `Template<C>` | Fixed text (`held`, `failed`, `refused`, `text`, `withheld`, ...) | Code |
+| `Template` | Fixed text (`held`, `failed`, `refused`, `text`, `withheld`, ...): a `&'static str` | Code |
+
+`Admitted<R>` is minted only by `ExportBoundary::admit` (through
+`export::token`) and is no class itself: classes are drawn from it. `Agg::count`
+takes `fn(&R) -> bool` and `Agg::rank` a key `fn(&R) -> K` and the row's index.
+The grammar of metric names and parameter keys (`Ident`) is O10 with no
+id-shaped part: no run of 8 or more digits, nor of 12 or more hex digits. No
+class implements `Deserialize`.
 
 `Measure`, `Agg` and `Digest` take function pointers, not closures. A summary
 therefore cannot capture a value from outside the admitted rows.
@@ -781,10 +815,12 @@ The classes are:
 | `Export(surface)` | It leaves the box |
 | `Local` | A view for the box owner |
 | `NoTenantData` | It shows no tenant data |
-| `Workspace` | The GUI's workspace files |
+| `Workspace` | The GUI's workspace files; held, like `NoTenantData`, to reaching no store |
 | `Custody` | A dispatch gated by effective custody |
 
-Tests hold each table to the code in both directions.
+Tests hold each table to the code in both directions. The `blut export`
+commands are classified in `EXPORT_COMMANDS` until they exist, since the
+`CLI_COMMANDS` check refuses a command that does not.
 
 | Surface | Under the allowlist |
 |---|---|
@@ -834,10 +870,11 @@ blut-notify, blut-track and blut-metrics link only blut-types. They read the
 records through one rule, `blut_types::trust::JobCustody::of_record`. A job
 may leave the box only when all of these hold:
 
-- `custody.json` is v2, reads and parses, and its tenant is canonical, open
-  and equal to the `tenant` marker;
-- the log holds no `Tightened`, `Revoked` or `Resumed{restricted}`;
-- `custody-validated.json` exists;
+- `custody.json` is v2, reads and parses, is this job's, and its tenant is
+  canonical, open and equal to the `tenant` marker;
+- its effective custody is Open, and the log, which must parse, holds no
+  `Tightened`, `Revoked` or `Resumed{restricted}`;
+- `custody-validated.json` reads and names at least one store file;
 - the current stat fingerprints of the registry and model-registry files it
   names (each `-wal` included) equal the ones it recorded.
 
