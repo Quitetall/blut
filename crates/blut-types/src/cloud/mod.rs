@@ -14,6 +14,7 @@
 mod classes;
 mod export_line;
 pub mod gatekeeper;
+pub mod queue;
 
 pub use blut_export_derive::Classified;
 pub use classes::{
