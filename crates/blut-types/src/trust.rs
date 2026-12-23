@@ -199,6 +199,12 @@ pub const CUSTODY_REMOTE: &str = "custody.remote.json";
 /// every v2 job on the box (§5.4).
 pub const CUSTODY_WORD_V2: &str = "v2";
 
+/// The oldest judge whose verdicts are still accepted (§6.2, §9, §12). A
+/// record an older judge wrote is Restricted to every reader ([`effective`])
+/// until a `Rejudged` entry by an accepted judge follows it. A judge bug fix
+/// raises it; the sidecars, which link this crate, hold such records too.
+pub const MIN_ACCEPTED_JUDGE: u32 = 1;
+
 /// A verdict as a record spells it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -405,7 +411,7 @@ pub enum RecordError {
     /// Its schema is not [`CUSTODY_SCHEMA_V2`].
     Schema,
     /// Its verdict and its reasons disagree (Open with reasons, or
-    /// Restricted without).
+    /// Restricted without), or a log entry that tightens gives no reasons.
     Verdict,
 }
 
@@ -495,14 +501,38 @@ impl LogEntry {
             Self::Rejudged { .. } | Self::Attested { .. } => false,
         }
     }
+
+    /// Whether its verdict and its reasons agree, as a record's must: a
+    /// `Tightened`, a `Revoked`, and a restricted `Resumed` or `Rejudged`
+    /// give their reasons; an open `Resumed` or `Rejudged` gives none.
+    pub fn consistent(&self) -> bool {
+        match self {
+            Self::Tightened { reasons, .. } | Self::Revoked { reasons, .. } => !reasons.is_empty(),
+            Self::Resumed {
+                verdict, reasons, ..
+            }
+            | Self::Rejudged {
+                verdict, reasons, ..
+            } => (*verdict == VerdictWord::Open) == reasons.is_empty(),
+            Self::Attested { .. } => true,
+        }
+    }
 }
 
 /// Parse a custody log, one entry per line (blank lines skipped). Any line
-/// that does not parse fails the whole log: the caller fails closed.
+/// that does not parse, or whose verdict and reasons disagree
+/// ([`LogEntry::consistent`]), fails the whole log: the caller fails closed.
 pub fn parse_log(text: &str) -> Result<Vec<LogEntry>, RecordError> {
     text.lines()
         .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).map_err(|_| RecordError::Parse))
+        .map(|line| {
+            let entry: LogEntry = serde_json::from_str(line).map_err(|_| RecordError::Parse)?;
+            if entry.consistent() {
+                Ok(entry)
+            } else {
+                Err(RecordError::Verdict)
+            }
+        })
         .collect()
 }
 
@@ -517,13 +547,25 @@ pub fn parse_log(text: &str) -> Result<Vec<LogEntry>, RecordError> {
 ///   record whose every reason so far, the log's included, is loosenable,
 ///   and clears the tightenings before it.
 /// - Nothing loosens `marker`, `tenant`, `restricted-record` or
-///   `withheld-job`, nor `drifted`, `unresolvable` or `store`.
+///   `withheld-job`, nor `drifted`, `unresolvable` or `store`, nor a
+///   tightening that gives no reasons: what it could not name may be any
+///   of those.
+/// - A v2 record written by a judge older than [`MIN_ACCEPTED_JUDGE`] is
+///   Restricted until a `Rejudged` entry by an accepted judge follows it;
+///   an attestation does not lift the floor.
 pub fn effective(record: Option<&CustodyRecordV2>, log: &[LogEntry]) -> VerdictWord {
-    let soft = |reasons: &[Reason]| reasons.iter().all(|reason| reason.code.loosenable());
-    // The record's own verdict, and whether an owner act may open it.
-    let (mut record_open, record_soft) = match record {
-        Some(record) => (record.verdict == VerdictWord::Open, soft(&record.reasons)),
-        None => (false, true),
+    // Reasons an owner act may loosen: given, and each of a loosenable kind.
+    let soft = |reasons: &[Reason]| {
+        !reasons.is_empty() && reasons.iter().all(|reason| reason.code.loosenable())
+    };
+    // The record's own verdict, whether an owner act may open it, and the
+    // judge whose verdict stands (none for a legacy job).
+    let (mut record_open, record_soft, mut judge) = match record {
+        Some(record) => match record.verdict {
+            VerdictWord::Open => (true, true, Some(record.judge)),
+            VerdictWord::Restricted => (false, soft(&record.reasons), Some(record.judge)),
+        },
+        None => (false, true, None),
     };
     let mut tightened = false;
     let mut hard = !record_soft;
@@ -546,18 +588,22 @@ pub fn effective(record: Option<&CustodyRecordV2>, log: &[LogEntry]) -> VerdictW
             LogEntry::Rejudged {
                 verdict: VerdictWord::Restricted,
                 reasons,
+                judge: by,
                 ..
             } => {
                 record_open = false;
                 hard |= !soft(reasons);
+                judge = judge.map(|_| *by);
             }
             LogEntry::Rejudged {
                 verdict: VerdictWord::Open,
+                judge: by,
                 ..
             } => {
                 if record.is_some() && !hard {
                     record_open = true;
                     tightened = false;
+                    judge = Some(*by);
                 }
             }
             LogEntry::Attested { .. } => {
@@ -567,7 +613,8 @@ pub fn effective(record: Option<&CustodyRecordV2>, log: &[LogEntry]) -> VerdictW
             }
         }
     }
-    if record_open && !tightened {
+    let accepted = judge.is_none_or(|judge| judge >= MIN_ACCEPTED_JUDGE);
+    if record_open && !tightened && accepted {
         VerdictWord::Open
     } else {
         VerdictWord::Restricted
@@ -612,18 +659,70 @@ pub enum StatRead {
     Found(StatIdentity),
 }
 
-/// What reading a job's custody files found, for
-/// [`JobCustody::of_record`]. The caller reads; this crate touches no file.
-#[derive(Clone, Copy, Debug)]
-pub struct RecordFiles<'a> {
-    /// `<job>/custody.json`.
-    pub record: MarkerRead<'a>,
-    /// `<job>/tenant`.
-    pub tenant: MarkerRead<'a>,
-    /// `<job>/custody.log.jsonl`.
-    pub log: MarkerRead<'a>,
-    /// `<data>/custody-validated.json`.
-    pub validated: MarkerRead<'a>,
+/// A file [`JobCustody::of_record`] reads, in the order it reads them
+/// ([`CustodyFile::ORDER`]). The caller does the reading; this crate
+/// touches no file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CustodyFile {
+    /// `<data>/custody-validated.json` ([`CUSTODY_VALIDATED`]), read first.
+    Validated,
+    /// `<job>/custody.json` ([`CUSTODY_RECORD`]).
+    Record,
+    /// `<job>/tenant` ([`TENANT_MARKER`]).
+    Tenant,
+    /// `<job>/custody.log.jsonl` ([`CUSTODY_LOG`]).
+    Log,
+}
+
+impl CustodyFile {
+    /// The order [`JobCustody::of_record`] reads the files in. The sweep
+    /// appends `Revoked` before it rewrites the validation, so a reader
+    /// that reads the validation first, the log after it and stats the
+    /// stores last cannot pair a clean log with a validation newer than
+    /// the change it revoked for (§9).
+    pub const ORDER: [Self; 4] = [Self::Validated, Self::Record, Self::Tenant, Self::Log];
+
+    /// Where the file is, for the job in `job_dir` and the data directory
+    /// `data_dir`.
+    pub fn path(self, job_dir: &std::path::Path, data_dir: &std::path::Path) -> std::path::PathBuf {
+        match self {
+            Self::Validated => data_dir.join(CUSTODY_VALIDATED),
+            Self::Record => job_dir.join(CUSTODY_RECORD),
+            Self::Tenant => job_dir.join(TENANT_MARKER),
+            Self::Log => job_dir.join(CUSTODY_LOG),
+        }
+    }
+}
+
+/// What reading one file found, for [`JobCustody::of_record`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileRead {
+    /// There is no such file.
+    Missing,
+    /// It exists and could not be read.
+    Unreadable,
+    /// Its text.
+    Text(String),
+}
+
+impl FileRead {
+    /// What a read returned (`std::fs::read_to_string`): its text, `Missing`
+    /// for `NotFound`, `Unreadable` for any other error.
+    pub fn of(read: std::io::Result<String>) -> Self {
+        match read {
+            Ok(text) => Self::Text(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            Err(_) => Self::Unreadable,
+        }
+    }
+
+    fn marker(&self) -> MarkerRead<'_> {
+        match self {
+            Self::Missing => MarkerRead::Missing,
+            Self::Unreadable => MarkerRead::Unreadable,
+            Self::Text(text) => MarkerRead::Text(text),
+        }
+    }
 }
 
 /// A job a sidecar may relay off the box: only [`JobCustody::of_record`]
@@ -691,26 +790,30 @@ impl RecordCustody {
 
 impl JobCustody {
     /// The custody of `job_id` (its directory's name) for a sidecar that
-    /// relays it off the box (§9), from its v2 record. The job may leave
-    /// only when all of these hold:
+    /// relays it off the box (§9), from its v2 record. `read` reads each
+    /// [`CustodyFile`]; this reads them in [`CustodyFile::ORDER`], the
+    /// validation first, and calls `stat` on the store files last. The job
+    /// may leave only when all of these hold:
     ///
     /// - `custody.json` reads and parses as a v2 record of this job
     ///   ([`CustodyRecordV2::parse`]), and its tenant is canonical, open and
     ///   equal to the tenant marker's;
-    /// - its effective custody ([`effective`]) is Open, and its log, which
-    ///   must parse, holds no `Tightened`, `Revoked` or restricted `Resumed`;
+    /// - its effective custody ([`effective`]) is Open, which needs a judge
+    ///   of at least [`MIN_ACCEPTED_JUDGE`], and its log, which must parse,
+    ///   holds no `Tightened`, `Revoked` or restricted `Resumed`;
     /// - `custody-validated.json` reads and parses, names at least one store
     ///   file, and `stat` finds each file it names as it recorded it.
     ///
     /// Anything else holds the job on the box: a missing or unreadable
-    /// record, a legacy job, a stale validation. The `custody` word is not
-    /// read.
+    /// record, a legacy job, a record below the judge floor, a stale
+    /// validation. The `custody` word is not read.
     pub fn of_record(
         job_id: &str,
-        files: RecordFiles<'_>,
+        read: &mut dyn FnMut(CustodyFile) -> FileRead,
         stat: &dyn Fn(&std::path::Path) -> StatRead,
     ) -> RecordCustody {
-        let tenant = match files.tenant {
+        let [validated, record, tenant, log] = CustodyFile::ORDER.map(read);
+        let tenant = match tenant.marker() {
             MarkerRead::Text(text) => {
                 let label = text.trim_end_matches(['\n', '\r']);
                 Tenant::parse(label).filter(|t| !label.is_empty() && t.to_string() == label)
@@ -721,27 +824,28 @@ impl JobCustody {
             .as_ref()
             .filter(|tenant| !tenant.is_restricted())
             .and_then(|tenant| {
-                let MarkerRead::Text(text) = files.record else {
+                let FileRead::Text(text) = &record else {
                     return None;
                 };
                 let record = CustodyRecordV2::parse(text).ok()?;
                 if record.job_id != job_id || record.tenant != tenant.to_string() {
                     return None;
                 }
-                let log = match files.log {
-                    MarkerRead::Text(text) => parse_log(text).ok()?,
-                    MarkerRead::Missing => Vec::new(),
-                    MarkerRead::Unreadable => return None,
+                let log = match &log {
+                    FileRead::Text(text) => parse_log(text).ok()?,
+                    FileRead::Missing => Vec::new(),
+                    FileRead::Unreadable => return None,
                 };
                 if effective(Some(&record), &log) != VerdictWord::Open
                     || log.iter().any(LogEntry::tightens)
                 {
                     return None;
                 }
-                let MarkerRead::Text(text) = files.validated else {
+                let FileRead::Text(text) = &validated else {
                     return None;
                 };
                 let validated: CustodyValidated = serde_json::from_str(text).ok()?;
+                // Last: the stores as they are now.
                 let fresh = validated.schema == CUSTODY_VALIDATED_SCHEMA
                     && !validated.files.is_empty()
                     && validated
@@ -1003,6 +1107,30 @@ mod tests {
         }
     }
 
+    /// [`JobCustody::of_record`] over these reads of the four files.
+    fn custody_of(
+        record: MarkerRead<'_>,
+        tenant: MarkerRead<'_>,
+        log: MarkerRead<'_>,
+        validated: MarkerRead<'_>,
+        stat: &dyn Fn(&std::path::Path) -> StatRead,
+    ) -> RecordCustody {
+        let owned = |read: MarkerRead<'_>| match read {
+            MarkerRead::Missing => FileRead::Missing,
+            MarkerRead::Unreadable => FileRead::Unreadable,
+            MarkerRead::Text(text) => FileRead::Text(text.to_string()),
+        };
+        let mut read = |file| {
+            owned(match file {
+                CustodyFile::Validated => validated,
+                CustodyFile::Record => record,
+                CustodyFile::Tenant => tenant,
+                CustodyFile::Log => log,
+            })
+        };
+        JobCustody::of_record(JOB, &mut read, stat)
+    }
+
     fn validated(files: Vec<FileFingerprint>) -> String {
         serde_json::to_string(&CustodyValidated {
             schema: CUSTODY_VALIDATED_SCHEMA.into(),
@@ -1079,18 +1207,19 @@ mod tests {
         let empty = validated(vec![]);
         let unknown_field = open.replacen('{', r#"{"extra":1,"#, 1);
 
-        let case = |record, tenant, log, validated| {
-            JobCustody::of_record(
-                JOB,
-                RecordFiles {
-                    record,
-                    tenant,
-                    log,
-                    validated,
-                },
-                &now,
-            )
-        };
+        let mut old_judge = record(VerdictWord::Open, vec![]);
+        old_judge.judge = MIN_ACCEPTED_JUDGE - 1;
+        let old_judge = serde_json::to_string(&old_judge).unwrap();
+        let rejudged = serde_json::to_string(&LogEntry::Rejudged {
+            at_unix: 1,
+            verdict: VerdictWord::Open,
+            judge: MIN_ACCEPTED_JUDGE,
+            by: "owner".into(),
+            reasons: vec![],
+        })
+        .unwrap();
+        let case =
+            |record, tenant, log, validated| custody_of(record, tenant, log, validated, &now);
         let good = case(
             Text(&open),
             Text("research/dev\n"),
@@ -1105,6 +1234,17 @@ mod tests {
                 Text(&open),
                 Text("research/dev"),
                 Text(&resumed_open),
+                Text(&good_validated)
+            )
+            .allows_off_box()
+        );
+        // A record below the judge floor leaves once an accepted judge
+        // rejudged it.
+        assert!(
+            case(
+                Text(&old_judge),
+                Text("research/dev"),
+                Text(&rejudged),
                 Text(&good_validated)
             )
             .allows_off_box()
@@ -1178,6 +1318,15 @@ mod tests {
                 "restricted verdict",
                 case(
                     Text(&restricted),
+                    Text("research/dev"),
+                    Missing,
+                    Text(&good_validated),
+                ),
+            ),
+            (
+                "judge below the floor",
+                case(
+                    Text(&old_judge),
                     Text("research/dev"),
                     Missing,
                     Text(&good_validated),
@@ -1272,17 +1421,95 @@ mod tests {
             assert_eq!(custody.class(), DataClass::Restricted, "{why}");
         }
         // A store that cannot be stat'ed is stale too.
-        let unreadable = JobCustody::of_record(
-            JOB,
-            RecordFiles {
-                record: Text(&open),
-                tenant: Text("research/dev"),
-                log: Missing,
-                validated: Text(&good_validated),
-            },
+        let unreadable = custody_of(
+            Text(&open),
+            Text("research/dev"),
+            Missing,
+            Text(&good_validated),
             &|_| StatRead::Unreadable,
         );
         assert!(!unreadable.allows_off_box());
+    }
+
+    /// A registry write changes the store's fingerprint (w1); its sweep then
+    /// appends `Revoked` (w2) and rewrites the validation (w3). Wherever
+    /// those land among the sidecar's reads, the job leaves only when the
+    /// sidecar stat'ed the stores before the write: `of_record` reads the
+    /// validation first, the log after it, and stats last (§9).
+    #[test]
+    fn of_record_reads_the_validation_first_and_stats_last() {
+        use std::cell::{Cell, RefCell};
+        let open = serde_json::to_string(&record(VerdictWord::Open, vec![])).unwrap();
+        let before = stat();
+        let after = StatIdentity { size: 9, ..stat() };
+        let revoked = serde_json::to_string(&LogEntry::Revoked {
+            at_unix: 1,
+            epoch: 8,
+            reasons: vec![reason(ReasonCode::RestrictedRecord)],
+        })
+        .unwrap();
+        let validation = |stat| {
+            validated(vec![FileFingerprint {
+                path: DB.into(),
+                stat: Some(stat),
+            }])
+        };
+        // Step i is the i-th read, 4 the stat, 5 after it all; event k
+        // happens just before step `at[k]`.
+        let steps = CustodyFile::ORDER.len() + 2;
+        let mut checked = 0;
+        for w1 in 0..steps {
+            for w2 in w1..steps {
+                for w3 in w2..steps {
+                    let at = [w1, w2, w3];
+                    let step = Cell::new(0usize);
+                    let world = RefCell::new((before, String::new(), validation(before)));
+                    let happen = |now: usize| {
+                        let mut world = world.borrow_mut();
+                        if at[0] == now {
+                            world.0 = after;
+                        }
+                        if at[1] == now {
+                            world.1 = revoked.clone();
+                        }
+                        if at[2] == now {
+                            world.2 = validation(after);
+                        }
+                    };
+                    let mut order = Vec::new();
+                    let mut read = |file| {
+                        happen(step.get());
+                        step.set(step.get() + 1);
+                        order.push(file);
+                        let world = world.borrow();
+                        match file {
+                            CustodyFile::Validated => FileRead::Text(world.2.clone()),
+                            CustodyFile::Record => FileRead::Text(open.clone()),
+                            CustodyFile::Tenant => FileRead::Text("research/dev".into()),
+                            CustodyFile::Log if world.1.is_empty() => FileRead::Missing,
+                            CustodyFile::Log => FileRead::Text(world.1.clone()),
+                        }
+                    };
+                    let stats = Cell::new(0);
+                    let now = |path: &std::path::Path| {
+                        assert_eq!(step.get(), CustodyFile::ORDER.len(), "a stat before a read");
+                        if stats.get() == 0 {
+                            happen(step.get());
+                        }
+                        stats.set(stats.get() + 1);
+                        assert_eq!(path, std::path::Path::new(DB));
+                        StatRead::Found(world.borrow().0)
+                    };
+                    let custody = JobCustody::of_record(JOB, &mut read, &now);
+                    happen(steps - 1);
+                    assert_eq!(order, CustodyFile::ORDER);
+                    let stat_before_the_write = w1 == steps - 1;
+                    assert_eq!(custody.allows_off_box(), stat_before_the_write, "{at:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 56);
     }
 
     /// The log only tightens; an owner act loosens only the reason kinds
@@ -1412,6 +1639,79 @@ mod tests {
         ] {
             assert!(code.loosenable(), "{code:?}");
         }
+
+        // A tightening that gives no reasons is hard: no owner act clears
+        // it, and the log refuses it as a record refuses a Restricted
+        // verdict without reasons.
+        let silent = [
+            LogEntry::Tightened {
+                at_unix: 1,
+                cause: Cause::Spawn { seq: 1 },
+                reasons: vec![],
+            },
+            LogEntry::Revoked {
+                at_unix: 1,
+                epoch: 2,
+                reasons: vec![],
+            },
+            resumed(Restricted, &[]),
+        ];
+        for entry in silent {
+            assert!(!entry.consistent(), "{entry:?}");
+            let line = serde_json::to_string(&entry).unwrap();
+            assert_eq!(parse_log(&line), Err(RecordError::Verdict), "{line}");
+            let log = [entry, rejudged(Open, &[]), attested.clone()];
+            assert_eq!(effective(Some(&open), &log), Restricted, "{log:?}");
+        }
+        let log = [rejudged(Restricted, &[]), rejudged(Open, &[])];
+        assert_eq!(effective(Some(&soft), &log), Restricted);
+        for entry in [
+            rejudged(Restricted, &[]),
+            rejudged(Open, &[R::UnknownPath]),
+            resumed(Open, &[R::UnknownPath]),
+        ] {
+            assert!(!entry.consistent(), "{entry:?}");
+            let line = serde_json::to_string(&entry).unwrap();
+            assert_eq!(parse_log(&line), Err(RecordError::Verdict), "{line}");
+        }
+        for entry in [
+            attested.clone(),
+            rejudged(Open, &[]),
+            resumed(Open, &[]),
+            tightened(R::Marker),
+        ] {
+            assert!(entry.consistent(), "{entry:?}");
+        }
+
+        // The judge floor: a record an older judge wrote is Restricted until
+        // an accepted judge rejudges it, and an attestation does not lift it.
+        let by = |judge| LogEntry::Rejudged {
+            at_unix: 1,
+            verdict: Open,
+            judge,
+            by: "owner".into(),
+            reasons: vec![],
+        };
+        let below = MIN_ACCEPTED_JUDGE - 1;
+        let mut old = record(Open, vec![]);
+        old.judge = below;
+        let mut old_soft = soft.clone();
+        old_soft.judge = below;
+        for record in [&old, &old_soft] {
+            assert_eq!(effective(Some(record), &[]), Restricted);
+            assert_eq!(
+                effective(Some(record), std::slice::from_ref(&attested)),
+                Restricted
+            );
+            assert_eq!(effective(Some(record), &[by(below)]), Restricted);
+            assert_eq!(effective(Some(record), &[by(MIN_ACCEPTED_JUDGE)]), Open);
+        }
+        // The latest judgement stands: an older judge's rejudge drops it.
+        assert_eq!(effective(Some(&open), &[by(below)]), Restricted);
+        assert_eq!(
+            effective(Some(&old), &[by(MIN_ACCEPTED_JUDGE), by(below)]),
+            Restricted
+        );
     }
 
     /// The wire is the design's (§5.1), and a record whose verdict and

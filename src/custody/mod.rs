@@ -31,18 +31,18 @@ pub use blut_types::trust::{
     CUSTODY_INPUTS, CUSTODY_INPUTS_DIR, CUSTODY_INPUTS_SCHEMA_V2, CUSTODY_LOG, CUSTODY_RECORD,
     CUSTODY_REMOTE, CUSTODY_SCHEMA_V2, CUSTODY_VALIDATED, CUSTODY_VALIDATED_SCHEMA,
     CUSTODY_WORD_V2, Cause, CustodyRecordV2, CustodyValidated, FileFingerprint, Grant, LaunchBase,
-    LogEntry, MarkerPart, Origin, Read, Reason, ReasonCode, StatIdentity, StoreEpoch, VerdictWord,
-    effective,
+    LogEntry, MIN_ACCEPTED_JUDGE, MarkerPart, Origin, Read, Reason, ReasonCode, StatIdentity,
+    StoreEpoch, VerdictWord, effective,
 };
 
 use crate::tenant::Tenant;
 
 /// The judge's version. A record judged by an older judge than
-/// [`MIN_ACCEPTED_JUDGE`] counts as legacy (§12).
+/// [`MIN_ACCEPTED_JUDGE`] (in `blut_types::trust`, so the sidecars hold to
+/// it too) is Restricted until rejudged (§12).
 pub const JUDGE_VERSION: u32 = 1;
 
-/// The oldest judge whose records are still read as v2 records.
-pub const MIN_ACCEPTED_JUDGE: u32 = 1;
+const _: () = assert!(MIN_ACCEPTED_JUDGE <= JUDGE_VERSION);
 
 /// The resolver's version (`custody.json` `resolver`).
 pub const RESOLVER_VERSION: u32 = 1;
@@ -239,13 +239,227 @@ pub trait Authorities {
     /// registry knows that begins with `prefix` (12 to 63 hex digits).
     fn hashes_known_with_prefix(&self, prefix: &str) -> crate::error::Result<Vec<String>>;
 
-    /// Every registered record name and base name in `text`.
+    /// Every span of `text` that names a registry record, by each spelling
+    /// [`record_spellings`] gives for it: its name, its name before `@`,
+    /// its id, each source id it declares and the base name of its path,
+    /// matched without case at word boundaries, multi-word names included
+    /// (§3.3 item 5). [`conformance::names_in_misses`] checks an
+    /// implementation against that rule.
     fn names_in(&self, text: &str) -> crate::error::Result<Vec<NameMatch>>;
+}
+
+/// Every spelling that names `record` in running text (§3.3 item 5): its
+/// name, its name before `@`, its id, each source id its metadata declares
+/// (`sources[*].id`, read leniently: a declaration the registry would
+/// refuse still names its ids) and the base name of its path. The launch
+/// judge's name index and the export's token check (§7.2) both build from
+/// this; an empty spelling is left out.
+pub fn record_spellings(record: &crate::datasets_db::DatasetRecord) -> Vec<String> {
+    let mut spellings = vec![record.name.clone(), record.id.clone()];
+    if let Some((before, _)) = record.name.split_once('@') {
+        spellings.push(before.to_string());
+    }
+    if let Some(metadata) = record.metadata.as_deref()
+        && let Ok(serde_json::Value::Object(metadata)) = serde_json::from_str(metadata)
+        && let Some(serde_json::Value::Array(sources)) =
+            metadata.get(crate::dataset_sources::SOURCES_KEY)
+    {
+        spellings.extend(
+            sources
+                .iter()
+                .filter_map(|source| source.get("id")?.as_str().map(str::to_string)),
+        );
+    }
+    if let Some(base) = record
+        .source_path
+        .file_name()
+        .and_then(|name| name.to_str())
+    {
+        spellings.push(base.to_string());
+    }
+    spellings.retain(|spelling| !spelling.trim().is_empty());
+    spellings.sort();
+    spellings.dedup();
+    spellings
+}
+
+/// The conformance check every [`Authorities`] implementation runs in its
+/// tests: whatever else it answers, its `names_in` must find a record by
+/// each of its spellings.
+#[cfg(test)]
+pub(crate) mod conformance {
+    use super::{Authorities, record_spellings};
+    use crate::datasets_db::DatasetRecord;
+
+    /// Each spelling of `record` that `authorities.names_in` does not find
+    /// as that record's span, alone, inside prose, in another case and as a
+    /// JSON value's text. `authorities` must know `record`.
+    pub(crate) fn names_in_misses(
+        authorities: &dyn Authorities,
+        record: &DatasetRecord,
+    ) -> Vec<String> {
+        let mut misses = Vec::new();
+        for spelling in record_spellings(record) {
+            let upper = spelling.to_uppercase();
+            let texts = [
+                (spelling.clone(), 0),
+                (format!("read {spelling} first"), 5),
+                (format!("read {upper} first"), 5),
+                (format!(r#"{{"dataset_id":"{spelling}"}}"#), 15),
+            ];
+            for (text, start) in texts {
+                let end = start + spelling.len();
+                let found = authorities.names_in(&text).is_ok_and(|matches| {
+                    matches
+                        .iter()
+                        .any(|m| m.record_id == record.id && m.start <= start && m.end >= end)
+                });
+                if !found {
+                    misses.push(format!("{spelling} in {text}"));
+                }
+            }
+        }
+        misses
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::datasets_db::DatasetRecord;
+
+    fn ward() -> DatasetRecord {
+        DatasetRecord {
+            id: "3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f".into(),
+            name: "Ward 7 ICU@v2".into(),
+            kind: "edf".into(),
+            source_path: "/srv/data/ward7-icu.edf".into(),
+            sha256: "a".repeat(64),
+            n_examples: 1,
+            n_tokens: None,
+            created_at: 0,
+            metadata: Some(
+                r#"{"clinical":true,"sources":[{"id":"chbmit","licence":"x"},{"id":"tuh-eeg"}]}"#
+                    .into(),
+            ),
+        }
+    }
+
+    /// An [`Authorities`] whose `names_in` matches `spellings` of one
+    /// record, without case; every other question is a store error.
+    struct Names {
+        record: DatasetRecord,
+        spellings: fn(&DatasetRecord) -> Vec<String>,
+    }
+
+    impl Authorities for Names {
+        fn path(&self, _: &Path, _: &JobScope) -> crate::error::Result<Answer> {
+            Err(crate::error::TrainError::other("no store"))
+        }
+        fn write_target(&self, _: &Path, _: &str, _: &JobScope) -> crate::error::Result<Answer> {
+            Err(crate::error::TrainError::other("no store"))
+        }
+        fn job(&self, _: &str, _: &JobScope) -> crate::error::Result<Answer> {
+            Err(crate::error::TrainError::other("no store"))
+        }
+        fn hash(&self, _: &str) -> crate::error::Result<Answer> {
+            Err(crate::error::TrainError::other("no store"))
+        }
+        fn record(&self, _: &str) -> crate::error::Result<Answer> {
+            Err(crate::error::TrainError::other("no store"))
+        }
+        fn model(&self, _: &Tenant, _: &str) -> crate::error::Result<Answer> {
+            Err(crate::error::TrainError::other("no store"))
+        }
+        fn url(&self, _: &str) -> crate::error::Result<Answer> {
+            Err(crate::error::TrainError::other("no store"))
+        }
+        fn handle(
+            &self,
+            _: &str,
+            _: &str,
+            _: &Tenant,
+        ) -> crate::error::Result<Option<HandleMatch>> {
+            Err(crate::error::TrainError::other("no store"))
+        }
+        fn hashes_known_with_prefix(&self, _: &str) -> crate::error::Result<Vec<String>> {
+            Err(crate::error::TrainError::other("no store"))
+        }
+        fn names_in(&self, text: &str) -> crate::error::Result<Vec<NameMatch>> {
+            let lower = text.to_lowercase();
+            let mut found = Vec::new();
+            for spelling in (self.spellings)(&self.record) {
+                let spelling = spelling.to_lowercase();
+                found.extend(lower.match_indices(&spelling).map(|(start, _)| NameMatch {
+                    start,
+                    end: start + spelling.len(),
+                    record_id: self.record.id.clone(),
+                }));
+            }
+            Ok(found)
+        }
+    }
+
+    /// §3.3 item 5: a record is named by its name, its name before `@`, its
+    /// id (a UUID, which no hex rule catches), each source id it declares
+    /// and its path's base name; an Authorities that finds only names and
+    /// base names fails the conformance check on the rest.
+    #[test]
+    fn names_in_finds_ids_name_prefixes_and_source_ids() {
+        let record = ward();
+        assert_eq!(
+            record_spellings(&record),
+            [
+                "3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f",
+                "Ward 7 ICU",
+                "Ward 7 ICU@v2",
+                "chbmit",
+                "tuh-eeg",
+                "ward7-icu.edf",
+            ]
+        );
+        let full = Names {
+            record: record.clone(),
+            spellings: record_spellings,
+        };
+        assert_eq!(
+            conformance::names_in_misses(&full, &record),
+            Vec::<String>::new()
+        );
+
+        // The contract this replaced: names and base names only.
+        let names_only = Names {
+            record: record.clone(),
+            spellings: |record| {
+                let base = record.source_path.file_name().unwrap().to_str().unwrap();
+                vec![record.name.clone(), base.to_string()]
+            },
+        };
+        let misses = conformance::names_in_misses(&names_only, &record);
+        for spelling in [
+            "3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f in",
+            "chbmit in",
+            "tuh-eeg in",
+            "Ward 7 ICU in",
+        ] {
+            assert!(
+                misses.iter().any(|miss| miss.starts_with(spelling)),
+                "{spelling}: {misses:#?}"
+            );
+        }
+        // Unparseable metadata names no source; an empty name is no spelling.
+        let mut bare = ward();
+        bare.metadata = Some("{".into());
+        bare.name = "@v1".into();
+        assert_eq!(
+            record_spellings(&bare),
+            [
+                "3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f",
+                "@v1",
+                "ward7-icu.edf"
+            ]
+        );
+    }
 
     #[test]
     fn the_verdict_line_names_three_reasons() {

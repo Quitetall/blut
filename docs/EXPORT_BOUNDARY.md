@@ -201,10 +201,11 @@ Forms compose, up to 16 per leaf.
      are probed with `lstat` on each candidate prefix instead.
 5. **Registry names.** These are record reads wherever they occur in the
    leaf, matched without case at word boundaries, multi-word names included
-   (`Ward 7 ICU`):
+   (`Ward 7 ICU`). One function, `custody::record_spellings`, lists them,
+   and `Authorities::names_in` must find each:
    - each record's name, and its name before `@`;
-   - its id;
-   - each source id it declares;
+   - its id (a UUID, which the hex rule of item 3 does not catch);
+   - each source id it declares (`sources[*].id` in its metadata);
    - the base name of its path.
 6. **Tokens.** The leaf is split into words on white space, after
    shell-unquoting. Leading `(["'` and trailing `)]"',.;:!?` are stripped from
@@ -492,7 +493,10 @@ The log is append-only. Its entries:
 | `Attested{note, by}` | The owner, with `blut export attest` only, local CLI only, never the web |
 
 Each entry also carries `at_unix`. A log line that does not parse fails the
-whole log, and its reader treats the job as Restricted.
+whole log, and its reader treats the job as Restricted. So does a line whose
+verdict and reasons disagree, as a record's may not: a `Tightened` or
+`Revoked` without reasons, a restricted `Resumed` or `Rejudged` without
+reasons, an open one with reasons.
 
 `effective(record, log)` starts from the record's verdict. Any `Tightened`,
 `Revoked` or `Resumed{restricted}` makes it Restricted.
@@ -508,12 +512,19 @@ Only an owner act may loosen it, and only in these cases:
     every read involved still has the stat identity recorded at launch.
 
 Neither ever loosens `marker`, `tenant`, `restricted-record` or
-`withheld-job`, nor `drifted`, `unresolvable` or `store`. So a
+`withheld-job`, nor `drifted`, `unresolvable` or `store`, nor a tightening
+that gives no reasons (what it could not name may be any of those). So a
 `Rejudged{open}` clears the tightenings before it only when every reason the
-record and the log hold so far is of a loosenable kind, and an `Attested`
-never undoes a tightening. Whether a cause still holds, and whether every read
-keeps its stat identity, is checked by `blut export rejudge` before it writes
-the entry.
+record and the log hold so far is given and of a loosenable kind, and an
+`Attested` never undoes a tightening. Whether a cause still holds, and whether
+every read keeps its stat identity, is checked by `blut export rejudge` before
+it writes the entry.
+
+**The judge floor.** `MIN_ACCEPTED_JUDGE` lives in `blut_types::trust`, so the
+sidecars hold to it as the engine does, and `effective` applies it. A v2
+record written by an older judge is Restricted until a `Rejudged` entry by an
+accepted judge follows it; the latest `Rejudged` entry's judge stands, and an
+`Attested` does not lift the floor.
 
 ### 5.4 The `custody` word marker
 
@@ -597,7 +608,8 @@ row names a record or a pin (D6). Otherwise the registry counts as empty.
 
 1. **Record.** `custody.json` exists, from the job directory or the index
    mirror, with schema `blut.custody/v2` and judge at least
-   `MIN_ACCEPTED_JUDGE`. Where both copies exist, their digests agree.
+   `MIN_ACCEPTED_JUDGE`, or rejudged by such a judge (§5.3). Where both
+   copies exist, their digests agree.
    `inputs_digest` matches the inputs file. When an index `runs.args_json`
    exists, it matches the inputs.
 2. **Effective.** `effective(record, log)` is Open.
@@ -867,19 +879,26 @@ admitted job.
 ## 9. Sidecars and the restriction epoch
 
 blut-notify, blut-track and blut-metrics link only blut-types. They read the
-records through one rule, `blut_types::trust::JobCustody::of_record`. A job
-may leave the box only when all of these hold:
+records through one rule, `blut_types::trust::JobCustody::of_record`. The
+caller does the reading, and `of_record` asks for each file itself, in a fixed
+order (`CustodyFile::ORDER`): `custody-validated.json` first, then the
+record, the `tenant` marker and the log, and it stats the store files last.
+The sweep appends `Revoked` before it rewrites the validation, so a reader in
+that order cannot pair a clean log with a validation newer than the change
+it revoked for. A job may leave the box only when all of these hold:
 
 - `custody.json` is v2, reads and parses, is this job's, and its tenant is
   canonical, open and equal to the `tenant` marker;
-- its effective custody is Open, and the log, which must parse, holds no
-  `Tightened`, `Revoked` or `Resumed{restricted}`;
+- its effective custody is Open, the judge floor included (§5.3), and the
+  log, which must parse, holds no `Tightened`, `Revoked` or
+  `Resumed{restricted}`;
 - `custody-validated.json` reads and names at least one store file;
 - the current stat fingerprints of the registry and model-registry files it
   names (each `-wal` included) equal the ones it recorded.
 
 Anything else holds the job's lines on the box: a missing record, an
-unreadable one, a legacy job or a stale validation. Local sinks still get
+unreadable one, a legacy job, a record below the judge floor or a stale
+validation. Local sinks still get
 them. The `custody` word marker is ignored.
 
 **The sweep.** `custody::sweep` makes revocation reach the sidecars. It runs:
@@ -1117,6 +1136,9 @@ These risks remain:
     workspace.
   - `Open<K>` may be constructed only in `src/export/token.rs`, and a manual
     `impl Classified` only in listed files.
+  - Every `Authorities` implementation passes
+    `custody::conformance::names_in_misses`: it finds a record by each of
+    `custody::record_spellings` (§3.3 item 5).
   - A test enumerates every path that mints a job.
 - **Plant tests in CI.** Each plant must make a test fail:
   - a cloud builder calling a local walker;
