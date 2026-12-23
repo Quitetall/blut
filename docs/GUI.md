@@ -467,16 +467,16 @@ Byte-stability rules:
    the workspace root, with the environment of §2 item 8, stdin closed,
    stdout and stderr in `<launch_id>.log` (0600). `SNAPSHOT` is an
    absolute path:
-   - **Dry run:** `<cli> plan run SNAPSHOT --dry-run --tenant default`,
-     waited for (killed after 120 s, 504), and answered 200 with the
-     launch's `RunStatus` (state `exited`, its exit code and output).
-   - **Real run:** start `<cli> plan run SNAPSHOT --json --tenant default`
-     detached, in its own process group, and answer 202 with
-     `{launch_id, pid}`. A CLI that cannot be started is a 502, recorded as
+   - **Dry run:** `<cli> plan run SNAPSHOT --dry-run --tenant default
+     --require-open`, waited for (killed after 120 s, 504), and answered 200
+     with the launch's status (state `exited` and its exit code).
+   - **Real run:** start `<cli> plan run SNAPSHOT --json --tenant default
+     --require-open` detached, in its own process group, and answer 202
+     with `{launch}`. A CLI that cannot be started is a 502, recorded as
      exit 127.
 
-`GET /api/plan/runs/{launch_id}` reads that log, a bounded window of its start
-and its end. It reports the job id once the CLI has printed `job    <id>` (or
+`GET /api/plan/runs/{launch}` reads that log, a bounded window of its start
+and its end, and answers `{launch, state, job, exit_code}`. It reports the job id once the CLI has printed `job    <id>` (or
 its `blut.run-result/v1` line names one), and the exit code once a waiter task
 has recorded it in `<launch_id>.exit`. A launch from an earlier server, whose
 waiter is gone, is `exited` with no code once its result line is there. The
@@ -485,9 +485,8 @@ links to `/queue`.
 
 The status, and a dry run's answer, is an export: a launch whose snapshot
 the boundary would refuse now (or cannot read), or whose job it withholds,
-is the 404 of a launch that does not exist; every log line passes the
-boundary's scrub; and a launch that has not named its job shows no line
-until it exits. Where the boundary cannot read its stores the status is a
+is the 404 of a launch that does not exist; no job is shown until the CLI
+names one the boundary admits; and no line of the log is ever shown. Where the boundary cannot read its stores the status is a
 503, and the page asks again, less often each time (up to every 15 s),
 rather than giving up on a run that goes on; any other refusal ends the
 polling.
@@ -738,7 +737,7 @@ packages.
 | Q8 | Is a ComfyUI node mapped per node? | No. One prompt is one `comfy.prompt` node (§5). |
 | Q9 | Who owns `Action::PlanEdit`? | It was added to the engine in this design package (operator, audited `plan_edit`). |
 | Q10 | Should a remote GUI over plain HTTP be allowed on a trusted LAN? | No: https only. |
-| Q11 | With a token store, should the launch token also open the 0.4 read routes (`/api/jobs/{id}/events`, `/queue`'s API)? | No. Those keep their own rule (store tokens only when a store exists; anonymous on loopback without one). A page opened with the launch token follows a run through `GET /api/plan/runs/{launch}` (its state, job id, exit code and log tail); a store token in the box also opens the event stream. |
+| Q11 | With a token store, should the launch token also open the 0.4 read routes (`/api/jobs/{id}/events`, `/queue`'s API)? | No. Those keep their own rule (store tokens only when a store exists; anonymous on loopback without one). A page opened with the launch token follows a run through `GET /api/plan/runs/{launch}` (its state, job id and exit code); a store token in the box also opens the event stream. |
 
 Status: design and seams landed; gui-editor, gui-run and gui-comfy
 landed.
