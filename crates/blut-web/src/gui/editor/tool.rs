@@ -7,10 +7,11 @@
 //! never in the workspace: created new (mode 0600, in a 0700 directory),
 //! and removed when its [`Scratch`] is dropped, whatever the tool did. Each
 //! argument is one argv element and nothing runs through a shell. A tool
-//! starts as a run does ([`crate::program::command`], docs/GUI.md §2 item
-//! 8): only the path resolved at start-up, with `PATH`, `LD_LIBRARY_PATH`
-//! and `PYTHONPATH` cut to their absolute entries; a `blut-dsl` that was
-//! not found then is refused, never looked up by name later.
+//! starts through the GUI's [`Launcher`](crate::program::Launcher), as a
+//! run does (docs/GUI.md §2 item 8): only the path resolved at start-up, in
+//! the launcher's directory (where blut-web was started, unless that is in
+//! the workspace) and with its environment; a `blut-dsl` that was not found
+//! then is refused, never looked up by name later.
 //!
 //! A tool runs within [`Limits`]: one that does not finish within its time,
 //! or prints more than its limit on stdout or stderr, is killed, and its
@@ -256,15 +257,15 @@ async fn read_kept(
     Ok(text)
 }
 
-/// The command for `program` as [`crate::program::command`] builds it: only
-/// an absolute path (one resolved at start-up), anything else refused with
-/// 502, and `PATH`, `LD_LIBRARY_PATH` and `PYTHONPATH` cut to their absolute
-/// entries. Then [`capped`].
+/// The command for `program` as `launcher` builds it: only an absolute path
+/// (one resolved at start-up), anything else refused with 502, in the
+/// launcher's directory and with its environment. Then [`capped`].
 fn command(
+    launcher: &crate::program::Launcher,
     program: &Path,
     address_space: Option<u64>,
 ) -> Result<tokio::process::Command, ApiError> {
-    let base = crate::program::command(program).map_err(|e| {
+    let base = launcher.command(program).map_err(|e| {
         ApiError::new(
             StatusCode::BAD_GATEWAY,
             format!("could not start {}: {e}", program.display()),
@@ -273,13 +274,13 @@ fn command(
     capped(base, address_space)
 }
 
-/// `base` (a program and its environment, no arguments or working
-/// directory), with `RLIMIT_AS` at `address_space` when one is given (Unix),
+/// `base` (a program, its working directory and its environment, no
+/// arguments), with `RLIMIT_AS` at `address_space` when one is given (Unix),
 /// and then [`CAPPED_ENV`] in its environment. The cap is set in the child
-/// before exec by the engine's rlimit rung, given no arguments and no working
-/// directory of its own (`.` keeps this process's). The rung builds a new
-/// command for `base`'s program, so every variable `base` sets or removes is
-/// set or removed on that one too.
+/// before exec by the engine's rlimit rung, given no arguments and `base`'s
+/// working directory (`.`, this process's, when it has none). The rung
+/// builds a new command for `base`'s program, so every variable `base` sets
+/// or removes is set or removed on that one too.
 fn capped(
     base: std::process::Command,
     address_space: Option<u64>,
@@ -288,6 +289,7 @@ fn capped(
     if let Some(max) = address_space {
         use blut::containment::Containment as _;
         let program = Path::new(base.get_program());
+        let dir = base.get_current_dir().unwrap_or(Path::new("."));
         let mut caps = blut::containment::CapSpec::new();
         caps.mem_max = Some(max);
         let env: Vec<(String, String)> = CAPPED_ENV
@@ -295,7 +297,7 @@ fn capped(
             .map(|&(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let mut cmd = blut::containment::rlimit::RlimitAddressSpace
-            .wrap_command(program, &[], Path::new("."), &env, "blut-web-tool", &caps)
+            .wrap_command(program, &[], dir, &env, "blut-web-tool", &caps)
             .map(|wrapped| wrapped.command)
             .map_err(|e| {
                 ApiError::new(
@@ -316,20 +318,21 @@ fn capped(
     Ok(tokio::process::Command::from(base))
 }
 
-/// Run `program` with `args`, stdin empty, and collect its output within
-/// `limits`. It takes one of the editor's `tools` slots, held by the caller
-/// until this returns. A program that cannot be started, or that is not an
-/// absolute path (one that was not found at start-up), is a 502. One that
-/// overruns its time is killed and is a 504; one that prints more than its
-/// limit on stdout or stderr is killed as soon as it does, and is
-/// `limits.stdout_over` or 502.
+/// Run `program` with `args` through `launcher`, stdin empty, and collect
+/// its output within `limits`. It takes one of the editor's `tools` slots,
+/// held by the caller until this returns. A program that cannot be started,
+/// or that is not an absolute path (one that was not found at start-up), is
+/// a 502. One that overruns its time is killed and is a 504; one that prints
+/// more than its limit on stdout or stderr is killed as soon as it does, and
+/// is `limits.stdout_over` or 502.
 pub async fn run(
     _slot: &Slot,
+    launcher: &crate::program::Launcher,
     program: &Path,
     args: &[OsString],
     limits: &Limits,
 ) -> Result<Ran, ApiError> {
-    let mut cmd = command(program, limits.address_space)?;
+    let mut cmd = command(launcher, program, limits.address_space)?;
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -394,10 +397,14 @@ mod tests {
     use super::*;
     use crate::gui::editor::slots::Slots;
 
-    /// `run` in a slot of its own.
+    /// `run` in a slot of its own, through a launcher that changes nothing
+    /// and runs it in a directory of its own.
     async fn run(program: &Path, args: &[OsString], limits: &Limits) -> Result<Ran, ApiError> {
+        let td = tempfile::tempdir().unwrap();
+        let launcher =
+            crate::program::Launcher::new(&td.path().join("ws"), None, td.path(), []).unwrap();
         let slot = Slots::new("tool runs", 1).take().unwrap();
-        super::run(&slot, program, args, limits).await
+        super::run(&slot, &launcher, program, args, limits).await
     }
 
     #[test]
@@ -557,26 +564,33 @@ mod tests {
         assert_eq!(probe(small).await, "262144 2 2");
     }
 
-    /// A capped tool keeps the environment [`crate::program::command`] gave
-    /// it: what it sets and what it removes, as well as the cap.
+    /// A capped tool keeps the environment and the working directory the
+    /// [`Launcher`](crate::program::Launcher) gave it: what it sets and what
+    /// it removes, and where it runs, as well as the cap.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_capped_tool_keeps_the_search_lists_cut_for_it() {
+        let td = tempfile::tempdir().unwrap();
+        let dir = td.path().canonicalize().unwrap();
         let mut base = std::process::Command::new("/bin/sh");
         base.env("PATH", "/blut-web-tool-test:/usr/bin:/bin")
-            .env_remove("HOME");
+            .env_remove("HOME")
+            .current_dir(&dir);
         let mut cmd = capped(base, Some(512 * 1024 * 1024)).unwrap();
         let out = cmd
             .args([
                 "-c",
-                "echo \"$PATH ${HOME-unset} $(ulimit -v) $MALLOC_ARENA_MAX\"",
+                "echo \"$PATH ${HOME-unset} $(ulimit -v) $MALLOC_ARENA_MAX $(pwd -P)\"",
             ])
             .output()
             .await
             .unwrap();
         assert_eq!(
             String::from_utf8(out.stdout).unwrap().trim(),
-            "/blut-web-tool-test:/usr/bin:/bin unset 524288 2"
+            format!(
+                "/blut-web-tool-test:/usr/bin:/bin unset 524288 2 {}",
+                dir.display()
+            )
         );
     }
 

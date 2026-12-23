@@ -202,6 +202,10 @@ async fn run_server(args: Serve) -> Result<()> {
                 .map_err(|e| anyhow!("workspace {}: {e}", dir.display()))?;
             let programs = blut_web::gui::programs(workspace.root(), &state.cli, &args.dsl)
                 .map_err(|e| anyhow!(e))?;
+            // And a BLUT setting that names a program or script in the
+            // workspace, or a relative one with no start directory to read
+            // it from (docs/GUI.md §2, item 8).
+            blut_web::program::Launcher::check_env(workspace.root()).map_err(|e| anyhow!(e))?;
             if let Some(why) = programs.dsl_missing {
                 tracing::warn!(
                     "{why}; .star files are not evaluated until it is installed \
@@ -239,6 +243,16 @@ async fn run_server(args: Serve) -> Result<()> {
             tracing::info!(
                 "plan editor ON for workspace {}",
                 gui.workspace.root().display()
+            );
+            // What the programs it starts do not get from this environment
+            // (docs/GUI.md §2, item 8): a venv or a library directory in
+            // the workspace, say, is worth seeing before a run fails.
+            for note in gui.launcher.notes() {
+                tracing::warn!("programs the editor starts: {note}");
+            }
+            tracing::info!(
+                "programs the editor starts run in {} unless a run gives them the workspace",
+                gui.launcher.dir().display()
             );
             Some(gui)
         }

@@ -76,7 +76,7 @@ pub struct GuiState {
     pub cli: PathBuf,
     /// The `blut-dsl` binary: canonical and outside the workspace, or, when
     /// it was not found at start-up, the bare name given, which
-    /// [`crate::program::command`] refuses to start.
+    /// [`crate::program::Launcher`] refuses to start.
     pub dsl: PathBuf,
     /// The rbac audit log every write and run is enforced against.
     pub audit_path: PathBuf,
@@ -87,13 +87,20 @@ pub struct GuiState {
     /// How many tools and plans the editor works on at once
     /// ([`editor::slots`]).
     pub editor: editor::slots::Capacity,
+    /// Starts every program the GUI starts, and the exec bridge's: a run,
+    /// a check, a catalog export, `blut-dsl`, a recipe launch, a cancel
+    /// (docs/GUI.md §2, item 8). Made from this process's environment and
+    /// working directory here, with `state_dir` where a program runs when
+    /// blut-web was started in the workspace.
+    pub launcher: crate::program::Launcher,
 }
 
 impl GuiState {
     /// The GUI for a server whose read side is `app`, started with `cfg`.
     /// Refuses an unsafe combination of options (see
-    /// [`security::Access::new`]), a workspace that is not a directory, and
-    /// a `--cli` or `--dsl` [`programs`] refuses. `app.cli` is resolved here
+    /// [`security::Access::new`]), a workspace that is not a directory, a
+    /// `--cli` or `--dsl` [`programs`] refuses, and an environment
+    /// [`crate::program::Launcher::new`] refuses. `app.cli` is resolved here
     /// too, from this process's directory and `PATH`, so a caller that
     /// passes it unresolved gets the file the binary would start, never one
     /// in the workspace.
@@ -132,6 +139,7 @@ impl GuiState {
                 state_dir.display()
             ));
         }
+        let launcher = crate::program::Launcher::from_env(workspace.root(), &state_dir)?;
         Ok(Self {
             workspace,
             access,
@@ -140,6 +148,7 @@ impl GuiState {
             audit_path: app.audit_path.clone(),
             state_dir,
             editor: editor::slots::Capacity::default(),
+            launcher,
         })
     }
 }

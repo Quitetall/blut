@@ -805,6 +805,17 @@ impl Home {
         env: &[(&str, &std::ffi::OsStr)],
         gui_dir: &Path,
     ) -> (Server, u16, String) {
+        self.serve_in(&self.root.join("start"), args, env, gui_dir)
+    }
+
+    /// [`Home::serve_with`], started in `start`.
+    fn serve_in(
+        &self,
+        start: &Path,
+        args: &[&str],
+        env: &[(&str, &std::ffi::OsStr)],
+        gui_dir: &Path,
+    ) -> (Server, u16, String) {
         let ws = self.root.join("ws");
         let mut argv: Vec<&std::ffi::OsStr> = vec![
             "--workspace".as_ref(),
@@ -813,7 +824,7 @@ impl Home {
             "127.0.0.1:0".as_ref(),
         ];
         argv.extend(args.iter().map(|a| std::ffi::OsStr::new(*a)));
-        let mut cmd = binary(&self.root, &self.root.join("start"), &argv);
+        let mut cmd = binary(&self.root, start, &argv);
         cmd.envs(env.iter().copied());
         let stderr = self.root.join("stderr");
         let server = Server(
@@ -850,10 +861,22 @@ impl Home {
     /// is bound: `port` is held, so a start that got as far as binding
     /// fails with "address in use" instead. Returns stderr.
     fn refused(&self, port: u16, args: &[&std::ffi::OsStr]) -> String {
+        self.refused_in(&self.root.join("start"), port, args, &[])
+    }
+
+    /// [`Home::refused`], started in `start` with `env` set.
+    fn refused_in(
+        &self,
+        start: &Path,
+        port: u16,
+        args: &[&std::ffi::OsStr],
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> String {
         let bind = format!("127.0.0.1:{port}");
         let mut argv: Vec<&std::ffi::OsStr> = vec!["--bind".as_ref(), bind.as_ref()];
         argv.extend_from_slice(args);
-        let out = binary(&self.root, &self.root.join("start"), &argv)
+        let out = binary(&self.root, start, &argv)
+            .envs(env.iter().copied())
             .output()
             .expect("run the blut-web binary");
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -862,20 +885,94 @@ impl Home {
     }
 }
 
+impl Home {
+    /// `blut-web --bind 127.0.0.1:0 --cli CLI --tokens tokens.toml`, the
+    /// exec bridge without the GUI, started in `start` with `env` set.
+    fn serve_bridge(
+        &self,
+        start: &Path,
+        cli: &std::ffi::OsStr,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> (Server, u16) {
+        let root = &self.root;
+        let tokens = root.join("tokens.toml");
+        // The server logs on stdout.
+        let log = root.join("stdout");
+        let server = Server(
+            binary(
+                root,
+                start,
+                &[
+                    "--bind".as_ref(),
+                    "127.0.0.1:0".as_ref(),
+                    "--cli".as_ref(),
+                    cli,
+                    "--tokens".as_ref(),
+                    tokens.as_os_str(),
+                ],
+            )
+            .envs(env.iter().copied())
+            .stdout(std::fs::File::create(&log).unwrap())
+            .stderr(std::fs::File::create(root.join("stderr")).unwrap())
+            .spawn()
+            .unwrap(),
+        );
+        // No launch URL without the GUI: the port is in the serving line.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let port = text
+                .split_once("serving on http://127.0.0.1:")
+                .and_then(|(_, rest)| {
+                    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                    digits.parse().ok()
+                });
+            if let Some(port) = port {
+                return (server, port);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "not serving: {text}{}",
+                std::fs::read_to_string(root.join("stderr")).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 /// `POST path` with the JSON `body` on the server at `port`, over a real
 /// socket, as `token`: the status line's code and the JSON answer.
 fn post(port: u16, path: &str, token: &str, body: &Value) -> (u16, Value) {
-    let body = body.to_string();
+    send(port, "POST", path, token, Some(body))
+}
+
+/// `GET path` on the server at `port`, as [`post`] does.
+fn get(port: u16, path: &str, token: &str) -> (u16, Value) {
+    send(port, "GET", path, token, None)
+}
+
+/// `method path`, with the JSON `body` if any, on the server at `port`,
+/// over a real socket, as `token`: the status line's code and the JSON
+/// answer.
+fn send(port: u16, method: &str, path: &str, token: &str, body: Option<&Value>) -> (u16, Value) {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();
+    let body = match body {
+        Some(body) => {
+            let body = body.to_string();
+            format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        }
+        None => "\r\n".to_string(),
+    };
     write!(
         stream,
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
-         Authorization: Bearer {token}\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {token}\r\nConnection: close\r\n{body}"
     )
     .unwrap();
     let mut answer = String::new();
@@ -951,13 +1048,24 @@ fn a_bare_cli_is_never_found_through_a_relative_path_entry() {
     assert_eq!(printed, ["RAN-ABSOLUTE"], "{printed:?}");
 }
 
+/// `dirs` as a launcher passes a search list: each the canonical path it
+/// leads to, a repeat dropped, joined with `:`.
+fn canonical_list(dirs: &[&str]) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    for dir in dirs {
+        let real = Path::new(dir).canonicalize().unwrap().display().to_string();
+        if !kept.contains(&real) {
+            kept.push(real);
+        }
+    }
+    kept.join(":")
+}
+
+/// A CLI, outside the workspace, that starts a bare `helper` and prints its
+/// library and module search lists. The workspace has a `bin/helper` and
+/// `abs` a `helper` and a `lib` directory.
 #[cfg(unix)]
-#[test]
-fn a_run_finds_no_program_library_or_module_through_a_relative_search_entry() {
-    // The CLI, outside the workspace, starts a bare `helper` and prints its
-    // library and module search lists. The server's PATH, LD_LIBRARY_PATH
-    // and PYTHONPATH each hold a relative or an empty entry, and the
-    // workspace, where a run starts, has a `bin/helper`.
+fn search_list_home() -> (Home, PathBuf) {
     let home = Home::new();
     let root = &home.root;
     executable(
@@ -968,11 +1076,24 @@ fn a_run_finds_no_program_library_or_module_through_a_relative_search_entry() {
         &root.join("abs/helper"),
         "#!/bin/sh\necho RAN-ABSOLUTE-HELPER\n",
     );
+    std::fs::create_dir_all(root.join("abs/lib")).unwrap();
     let cli = root.join("cli/blut");
     executable(
         &cli,
         "#!/bin/sh\nhelper\necho \"LD=${LD_LIBRARY_PATH-unset}\"\necho \"PY=${PYTHONPATH-unset}\"\n",
     );
+    (home, cli)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_finds_no_program_library_or_module_through_a_relative_search_entry() {
+    // The server's PATH, LD_LIBRARY_PATH and PYTHONPATH each hold a relative
+    // or an empty entry, and the workspace, where a run starts, has a
+    // `bin/helper`. The dynamic loader splits LD_LIBRARY_PATH at `;` as
+    // well as `:`: `<abs>/lib;lib` is two entries to it, one relative.
+    let (home, cli) = search_list_home();
+    let root = &home.root;
     let path = std::env::join_paths([
         PathBuf::from("bin"),
         PathBuf::new(),
@@ -981,8 +1102,7 @@ fn a_run_finds_no_program_library_or_module_through_a_relative_search_entry() {
         PathBuf::from("/bin"),
     ])
     .unwrap();
-    let lib =
-        std::env::join_paths([PathBuf::from("lib"), PathBuf::new(), root.join("abs/lib")]).unwrap();
+    let lib = std::ffi::OsString::from(format!("lib::{};lib;", root.join("abs/lib").display()));
     let py = std::ffi::OsString::from("py:.");
     let (_server, port, token) = home.serve_with(
         &["--cli", cli.to_str().unwrap()],
@@ -1003,6 +1123,222 @@ fn a_run_finds_no_program_library_or_module_through_a_relative_search_entry() {
             "PY=unset".to_string(),
         ],
         "{printed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_finds_nothing_through_a_search_entry_in_the_workspace() {
+    // The same lists, every entry absolute, but the first of each leads
+    // into the workspace: the server's own environment names it.
+    let (home, cli) = search_list_home();
+    let root = &home.root;
+    std::fs::create_dir_all(root.join("ws/lib")).unwrap();
+    std::fs::create_dir_all(root.join("ws/py")).unwrap();
+    let path = std::env::join_paths([
+        root.join("ws/bin"),
+        root.join("abs"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ])
+    .unwrap();
+    let lib = std::env::join_paths([root.join("ws/lib"), root.join("abs/lib")]).unwrap();
+    let py = root.join("ws/py").into_os_string();
+    let (_server, port, token) = home.serve_with(
+        &["--cli", cli.to_str().unwrap()],
+        &[
+            ("PATH", path.as_os_str()),
+            ("LD_LIBRARY_PATH", lib.as_os_str()),
+            ("PYTHONPATH", py.as_os_str()),
+        ],
+        &root.join("state/web-gui"),
+    );
+    let printed = dry_run_output(port, &token);
+    assert_eq!(
+        printed,
+        [
+            "RAN-ABSOLUTE-HELPER".to_string(),
+            format!("LD={}", root.join("abs/lib").display()),
+            "PY=unset".to_string(),
+        ],
+        "{printed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_search_entry_is_the_directory_it_led_to_at_start_up() {
+    use std::os::unix::fs::symlink;
+    // `PATH=<ws>/tools/bin:…`, where the workspace's `tools` is a link to a
+    // toolchain vendored outside it, with a `bin/helper`.
+    let (home, cli) = search_list_home();
+    let root = &home.root;
+    executable(
+        &root.join("vendored/bin/helper"),
+        "#!/bin/sh\necho RAN-VENDORED-HELPER\n",
+    );
+    symlink(root.join("vendored"), root.join("ws/tools")).unwrap();
+    let path = std::env::join_paths([
+        root.join("ws/tools/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ])
+    .unwrap();
+    let (_server, port, token) = home.serve_with(
+        &["--cli", cli.to_str().unwrap()],
+        &[("PATH", path.as_os_str())],
+        &root.join("state/web-gui"),
+    );
+    let printed = dry_run_output(port, &token);
+    assert_eq!(printed[0], "RAN-VENDORED-HELPER", "{printed:?}");
+    // A checkout then makes `tools` a real directory in the workspace, with
+    // a `bin/helper` of its own. A run still searches the directory the
+    // entry led to at start-up.
+    std::fs::remove_file(root.join("ws/tools")).unwrap();
+    executable(
+        &root.join("ws/tools/bin/helper"),
+        "#!/bin/sh\necho RAN-WORKSPACE-HELPER\n",
+    );
+    let printed = dry_run_output(port, &token);
+    assert_eq!(printed[0], "RAN-VENDORED-HELPER", "{printed:?}");
+}
+
+/// A CLI, outside the workspace, that prints the variables a run must not
+/// take from its working directory, one per line.
+#[cfg(unix)]
+const SHOW_ENV_CLI: &str = r#"#!/bin/sh
+echo "CWD=$(pwd)"
+for v in LD_PRELOAD LD_AUDIT BLUT_SYSTEMCTL BLUT_TRAIN_PYTHON BLUT_USER_RECIPES_DIR \
+    XDG_CACHE_HOME BLUT_MODEL_GATE_CMD BASH_ENV GCONV_PATH; do
+  eval "echo \"$v=\${$v-unset}\""
+done
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_run_gets_no_relative_path_or_loader_entry_from_the_environment() {
+    // The server, started in `start`, has relative values in variables a
+    // program reads one file, directory or program from, relative library
+    // lists the loader loads into every program, and a command line. A run
+    // starts in the workspace, where each would name something else.
+    let home = Home::new();
+    let root = &home.root;
+    let cli = root.join("cli/blut");
+    executable(&cli, SHOW_ENV_CLI);
+    let start = root.join("start");
+    let tokens = root.join("tokens.toml");
+    let env: Vec<(&str, std::ffi::OsString)> = vec![
+        ("LD_PRELOAD", "lib/preload.so".into()),
+        ("LD_AUDIT", "lib/audit.so".into()),
+        ("BLUT_SYSTEMCTL", "bin/systemctl".into()),
+        ("BLUT_TRAIN_PYTHON", "venv/bin/python".into()),
+        ("BLUT_USER_RECIPES_DIR", "recipes".into()),
+        ("XDG_CACHE_HOME", "cache".into()),
+        ("BLUT_MODEL_GATE_CMD", "python gate.py".into()),
+        ("BASH_ENV", "lib/env.sh".into()),
+        ("GCONV_PATH", "gconv".into()),
+    ];
+    let env: Vec<(&str, &std::ffi::OsStr)> = env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+    let (_server, port, token) = home.serve_with(
+        &[
+            "--cli",
+            cli.to_str().unwrap(),
+            "--tokens",
+            tokens.to_str().unwrap(),
+        ],
+        &env,
+        &root.join("state/web-gui"),
+    );
+    // A relative path is the start directory's, as blut-web reads it, and
+    // so is the file bash sources; the loader lists, the relative XDG
+    // directory, the relative module path `iconv` searches and the command
+    // line are not passed.
+    let at_start = |rel: &str| start.join(rel).display().to_string();
+    let expected = |cwd: &Path, gate: &str| {
+        vec![
+            format!("CWD={}", cwd.display()),
+            "LD_PRELOAD=unset".to_string(),
+            "LD_AUDIT=unset".to_string(),
+            format!("BLUT_SYSTEMCTL={}", at_start("bin/systemctl")),
+            format!("BLUT_TRAIN_PYTHON={}", at_start("venv/bin/python")),
+            format!("BLUT_USER_RECIPES_DIR={}", at_start("recipes")),
+            "XDG_CACHE_HOME=unset".to_string(),
+            format!("BLUT_MODEL_GATE_CMD={gate}"),
+            format!("BASH_ENV={}", at_start("lib/env.sh")),
+            "GCONV_PATH=unset".to_string(),
+        ]
+    };
+    assert_eq!(
+        dry_run_output(port, &token),
+        expected(&root.join("ws"), "unset")
+    );
+    // The exec bridge runs in the start directory, where the command line
+    // means what it meant, and gets it.
+    let printed: Vec<String> = bridge_cancel(port).lines().map(String::from).collect();
+    assert_eq!(printed, expected(&start, "python gate.py"));
+}
+
+#[cfg(unix)]
+#[test]
+fn with_the_gui_the_exec_bridge_runs_outside_the_workspace_with_the_runs_environment() {
+    // blut-web is started inside the workspace, with relative PATH and
+    // PYTHONPATH entries, and the workspace has a `bin/helper`. The CLI is
+    // outside, and prints what it finds and where it runs.
+    let home = Home::new();
+    let root = &home.root;
+    let ws = root.join("ws");
+    executable(
+        &ws.join("bin/helper"),
+        "#!/bin/sh\necho RAN-WORKSPACE-HELPER\n",
+    );
+    // One printf: a launch's log is read as soon as it ends a line.
+    let cli = root.join("cli/blut");
+    executable(
+        &cli,
+        "#!/bin/sh\nfound=$(helper 2>/dev/null || echo NO-HELPER)\n\
+         printf '%s\\nCWD=%s\\nPATH=%s\\nPY=%s\\n' \"$found\" \"$(pwd)\" \"$PATH\" \
+         \"${PYTHONPATH-unset}\"\n",
+    );
+    let path = std::ffi::OsString::from("bin:/usr/bin:/bin");
+    let py = std::ffi::OsString::from("py:.");
+    let env = [("PATH", path.as_os_str()), ("PYTHONPATH", py.as_os_str())];
+    let tokens = root.join("tokens.toml");
+    let state = root.join("state/web-gui");
+    let (server, port, token) = home.serve_in(
+        &ws,
+        &[
+            "--cli",
+            cli.to_str().unwrap(),
+            "--tokens",
+            tokens.to_str().unwrap(),
+        ],
+        &env,
+        &state,
+    );
+    let printed = |cwd: &Path| {
+        format!(
+            "NO-HELPER\nCWD={}\nPATH={}\nPY=unset\n",
+            cwd.display(),
+            canonical_list(&["/usr/bin", "/bin"])
+        )
+    };
+    // A run starts in the workspace; the bridge, with no directory of its
+    // own outside the workspace, in the state dir. Neither finds the
+    // workspace's helper.
+    assert_eq!(dry_run_output(port, &token).join("\n") + "\n", printed(&ws));
+    assert_eq!(bridge_cancel(port), printed(&state));
+    assert_eq!(bridge_launch(port), printed(&state));
+    drop(server);
+
+    // Without the GUI there is no workspace to keep it out of: the bridge
+    // runs in blut-web's directory with its environment, as in 0.4.
+    let (_server, port) = home.serve_bridge(&ws, cli.as_os_str(), &env);
+    assert_eq!(
+        bridge_cancel(port),
+        format!(
+            "RAN-WORKSPACE-HELPER\nCWD={}\nPATH=bin:/usr/bin:/bin\nPY=py:.\n",
+            ws.display()
+        )
     );
 }
 
@@ -1130,47 +1466,7 @@ fn without_the_gui_the_exec_bridge_starts_the_cli_by_the_name_given() {
     std::fs::create_dir_all(root.join("opt")).unwrap();
     let link = root.join("opt/blut");
     symlink(root.join("v1/blut"), &link).unwrap();
-    let tokens = root.join("tokens.toml");
-    // The server logs on stdout.
-    let log = root.join("stdout");
-    let _server = Server(
-        binary(
-            root,
-            &root.join("start"),
-            &[
-                "--bind".as_ref(),
-                "127.0.0.1:0".as_ref(),
-                "--cli".as_ref(),
-                link.as_os_str(),
-                "--tokens".as_ref(),
-                tokens.as_os_str(),
-            ],
-        )
-        .stdout(std::fs::File::create(&log).unwrap())
-        .stderr(std::fs::File::create(root.join("stderr")).unwrap())
-        .spawn()
-        .unwrap(),
-    );
-    // No launch URL without the GUI: the port is in the serving line.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let port: u16 = loop {
-        let text = std::fs::read_to_string(&log).unwrap_or_default();
-        let port = text
-            .split_once("serving on http://127.0.0.1:")
-            .and_then(|(_, rest)| {
-                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-                digits.parse().ok()
-            });
-        if let Some(port) = port {
-            break port;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "not serving: {text}{}",
-            std::fs::read_to_string(root.join("stderr")).unwrap_or_default()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let (_server, port) = home.serve_bridge(&root.join("start"), link.as_os_str(), &[]);
     assert_eq!(bridge_cancel(port), "V1\n");
     std::fs::remove_file(&link).unwrap();
     symlink(root.join("v2/blut"), &link).unwrap();
@@ -1248,4 +1544,204 @@ fn the_binary_refuses_a_cli_or_dsl_it_cannot_resolve_or_in_the_workspace_before_
         &["--cli".as_ref(), "blut-web-test-no-such-program".as_ref()],
     );
     assert!(why.contains("bind"), "{why}");
+}
+
+#[cfg(unix)]
+#[test]
+fn started_in_the_workspace_a_run_uses_the_files_blut_web_reads() {
+    // `cd ws && blut-web --workspace ws`, with relative BLUT settings: to
+    // blut-web each names a file in the workspace, and so it does to a run
+    // and to the exec bridge, which run elsewhere.
+    let home = Home::new();
+    let root = &home.root;
+    let ws = root.join("ws");
+    let cli = root.join("cli/blut");
+    executable(
+        &cli,
+        "#!/bin/sh\nprintf 'RECIPES=%s\\nLEDGER=%s\\n' \"${BLUT_USER_RECIPES_DIR-unset}\" \
+         \"${BLUT_COST_LEDGER-unset}\"\n",
+    );
+    let tokens = root.join("tokens.toml");
+    let env: [(&str, &std::ffi::OsStr); 2] = [
+        ("BLUT_USER_RECIPES_DIR", "recipes".as_ref()),
+        ("BLUT_COST_LEDGER", "ledger.jsonl".as_ref()),
+    ];
+    let (_server, port, token) = home.serve_in(
+        &ws,
+        &[
+            "--cli",
+            cli.to_str().unwrap(),
+            "--tokens",
+            tokens.to_str().unwrap(),
+        ],
+        &env,
+        &root.join("state/web-gui"),
+    );
+    let expected = format!(
+        "RECIPES={}\nLEDGER={}\n",
+        ws.join("recipes").display(),
+        ws.join("ledger.jsonl").display()
+    );
+    assert_eq!(dry_run_output(port, &token).join("\n") + "\n", expected);
+    assert_eq!(bridge_cancel(port), expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_binary_refuses_a_blut_program_or_script_in_the_workspace_before_binding() {
+    let home = Home::new();
+    let root = &home.root;
+    let ws = root.join("ws");
+    let python = ws.join("venv/bin/python");
+    executable(&python, "#!/bin/sh\n");
+    let cli = root.join("abs/blut");
+    let args: [&std::ffi::OsStr; 4] = [
+        "--workspace".as_ref(),
+        ws.as_os_str(),
+        "--cli".as_ref(),
+        cli.as_os_str(),
+    ];
+    let (_held, port) = held_port();
+    // An interpreter in the workspace, named by its absolute path, as a
+    // `--cli` there would be.
+    let why = home.refused_in(
+        &root.join("start"),
+        port,
+        &args,
+        &[("BLUT_TRAIN_PYTHON", python.as_os_str())],
+    );
+    let expect = format!(
+        "BLUT_TRAIN_PYTHON: {} leads into the workspace",
+        python.display()
+    );
+    assert!(why.contains(&expect), "{why}");
+    assert!(!why.contains("in use"), "it bound first: {why}");
+    // A relative program, from blut-web started in the workspace.
+    let why = home.refused_in(
+        &ws,
+        port,
+        &args,
+        &[("BLUT_SYSTEMCTL", "bin/systemctl".as_ref())],
+    );
+    let expect = format!(
+        "BLUT_SYSTEMCTL: {} leads into the workspace",
+        ws.join("bin/systemctl").display()
+    );
+    assert!(why.contains(&expect), "{why}");
+    assert!(!why.contains("in use"), "it bound first: {why}");
+    // The control: a bare name gets as far as the bind.
+    let why = home.refused_in(
+        &ws,
+        port,
+        &args,
+        &[("BLUT_SYSTEMCTL", "systemctl".as_ref())],
+    );
+    assert!(why.contains("bind"), "{why}");
+}
+
+/// The editor's tools, faked: the CLI's `plan check` and `catalog export`
+/// and `blut-dsl` each write their working directory and the variables a
+/// launcher changes to `@REC@/<plan|catalog|dsl>`, then print an answer.
+#[cfg(unix)]
+const TOOL_CLI: &str = r#"#!/bin/sh
+case "$1" in plan|catalog) name=$1 ;; *) name=dsl ;; esac
+{
+  echo "CWD=$(pwd)"
+  echo "PATH=$PATH"
+  echo "LD_PRELOAD=${LD_PRELOAD-unset}"
+  echo "BLUT_SYSTEMCTL=${BLUT_SYSTEMCTL-unset}"
+} > "@REC@/$name"
+case "$name" in
+  plan) echo '{"accepted":true}' ;;
+  catalog) echo '{"schema":"blut.catalog/v1","manifest_version":1,"stages":[],"recipes":[]}' ;;
+  dsl) printf '%s' '{"name":"s","nodes":[],"edges":[]}' ;;
+esac
+"#;
+
+#[cfg(unix)]
+#[test]
+fn the_editors_tools_start_through_the_launcher_outside_the_workspace() {
+    // `plan check`, `catalog export` and `blut-dsl` are what a viewer's
+    // token can start. The server's PATH has a relative entry, LD_PRELOAD
+    // a relative library and BLUT_SYSTEMCTL a relative program.
+    let home = Home::new();
+    let root = &home.root;
+    let ws = root.join("ws");
+    let rec = root.join("rec");
+    std::fs::create_dir_all(&rec).unwrap();
+    let tool = TOOL_CLI.replace("@REC@", rec.to_str().unwrap());
+    let cli = root.join("cli/blut");
+    let dsl = root.join("cli/blut-dsl");
+    executable(&cli, &tool);
+    executable(&dsl, &tool);
+    std::fs::write(ws.join("s.star"), "def build(args):\n    pass\n").unwrap();
+    let path = std::env::join_paths([
+        PathBuf::from("bin"),
+        root.join("abs"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ])
+    .unwrap();
+    let args = [
+        "--cli",
+        cli.to_str().unwrap(),
+        "--dsl",
+        dsl.to_str().unwrap(),
+    ];
+    // Each tool, through the editor's routes: what it recorded.
+    let tools = |port: u16, token: &str| -> Vec<String> {
+        let (code, answer) = post(port, "/api/plan/check", token, &json!({"text": PLAN}));
+        assert_eq!(code, 200, "{answer}");
+        let (code, answer) = get(port, "/api/plan/catalog", token);
+        assert_eq!(code, 200, "{answer}");
+        let (code, answer) = post(port, "/api/plan/star", token, &json!({"path": "s.star"}));
+        assert_eq!(code, 200, "{answer}");
+        ["plan", "catalog", "dsl"]
+            .map(|name| std::fs::read_to_string(rec.join(name)).unwrap())
+            .to_vec()
+    };
+    let cut = canonical_list(&[root.join("abs").to_str().unwrap(), "/usr/bin", "/bin"]);
+    let expected = |cwd: &Path, systemctl: &str| {
+        format!(
+            "CWD={}\nPATH={cut}\nLD_PRELOAD=unset\nBLUT_SYSTEMCTL={systemctl}\n",
+            cwd.display()
+        )
+    };
+
+    // Started outside the workspace: each tool runs in the start directory,
+    // with the run's environment.
+    let start = root.join("start");
+    let (server, port, token) = home.serve_with(
+        &args,
+        &[
+            ("PATH", path.as_os_str()),
+            ("LD_PRELOAD", "lib/x.so".as_ref()),
+            ("BLUT_SYSTEMCTL", "bin/systemctl".as_ref()),
+        ],
+        &root.join("state/web-gui"),
+    );
+    let systemctl = start.join("bin/systemctl").display().to_string();
+    for seen in tools(port, &token) {
+        assert_eq!(seen, expected(&start, &systemctl));
+    }
+    drop(server);
+
+    // Started in the workspace (a state dir of its own, so its launch URL
+    // is the only one there): each tool runs in the state dir.
+    let audit = root.join("state2/audit.jsonl");
+    let mut args = args.to_vec();
+    args.extend(["--audit", audit.to_str().unwrap()]);
+    let state = root.join("state2/web-gui");
+    let (_server, port, token) = home.serve_in(
+        &ws,
+        &args,
+        &[
+            ("PATH", path.as_os_str()),
+            ("LD_PRELOAD", "lib/x.so".as_ref()),
+        ],
+        &state,
+    );
+    for seen in tools(port, &token) {
+        assert_eq!(seen, expected(&state, "unset"));
+    }
 }

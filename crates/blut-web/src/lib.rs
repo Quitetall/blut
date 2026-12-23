@@ -87,7 +87,9 @@ pub struct AppState {
     /// theirs (`--cli lqt`); `cancel` works with the bare engine CLI too.
     /// With the GUI on, the binary resolves it at start-up
     /// ([`program::resolve_here`]): it is then canonical, every symlink
-    /// followed once, the file the GUI's runs start too. Without the GUI it
+    /// followed once, the file the GUI's runs start too, and the bridge
+    /// starts the GUI's own copy through the GUI's
+    /// [`Launcher`](program::Launcher) ([`build_app`]). Without the GUI it
     /// is the name given, looked up each time it starts, as in 0.4.
     pub cli: PathBuf,
     /// The ADR-0095 `audit.jsonl` every mutation is enforced against.
@@ -95,6 +97,39 @@ pub struct AppState {
     /// Shared ADR-0094 trigger configuration. A webhook route is closed unless
     /// its trigger has an explicit `webhook_secret` reference here.
     pub triggers: Arc<blut::trigger::TriggerConfig>,
+}
+
+/// How the exec bridge starts the CLI. With the GUI on ([`build_app`] with
+/// a [`gui::GuiState`]), it is the GUI's: its CLI, resolved at start-up,
+/// through its [`Launcher`](program::Launcher), so a launch or a cancel
+/// runs outside the workspace with the environment a run gets
+/// (docs/GUI.md §2, item 8), wherever blut-web was started. Without it,
+/// [`AppState::cli`] by the name given, in blut-web's own directory and
+/// environment, as in 0.4: there is no workspace to keep it out of.
+#[derive(Clone, Default)]
+struct Bridge(Option<Arc<BridgeGui>>);
+
+struct BridgeGui {
+    cli: PathBuf,
+    launcher: program::Launcher,
+}
+
+impl Bridge {
+    /// The program the bridge starts.
+    fn cli<'a>(&'a self, state: &'a AppState) -> &'a std::path::Path {
+        match &self.0 {
+            Some(gui) => &gui.cli,
+            None => &state.cli,
+        }
+    }
+
+    /// A command for the CLI (see [`Bridge`]).
+    fn command(&self, state: &AppState) -> std::io::Result<std::process::Command> {
+        match &self.0 {
+            Some(gui) => gui.launcher.command(&gui.cli),
+            None => Ok(std::process::Command::new(&state.cli)),
+        }
+    }
 }
 
 /// The principal the token middleware resolved for this request (`None` =
@@ -701,6 +736,7 @@ struct RunRequest {
 async fn run_recipe(
     State(state): State<AppState>,
     axum::Extension(MaybePrincipal(principal)): axum::Extension<MaybePrincipal>,
+    axum::Extension(bridge): axum::Extension<Bridge>,
     Json(req): Json<RunRequest>,
 ) -> Response {
     if let Err(deny) = enforce_bridge(&state, principal.as_ref(), blut::rbac::Action::Run) {
@@ -737,7 +773,15 @@ async fn run_recipe(
         Ok(f) => f,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    let mut cmd = std::process::Command::new(&state.cli);
+    let mut cmd = match bridge.command(&state) {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            return err(
+                StatusCode::BAD_GATEWAY,
+                format!("exec {} failed: {e}", bridge.cli(&state).display()),
+            );
+        }
+    };
     cmd.arg("recipe")
         .arg("run")
         .arg(&req.recipe)
@@ -764,7 +808,7 @@ async fn run_recipe(
             .into_response(),
         Err(e) => err(
             StatusCode::BAD_GATEWAY,
-            format!("exec {} failed: {e}", state.cli.display()),
+            format!("exec {} failed: {e}", bridge.cli(&state).display()),
         ),
     }
 }
@@ -779,6 +823,7 @@ async fn cancel_job(
     State(state): State<AppState>,
     AxPath(id): AxPath<String>,
     axum::Extension(MaybePrincipal(principal)): axum::Extension<MaybePrincipal>,
+    axum::Extension(bridge): axum::Extension<Bridge>,
     body: Option<Json<CancelRequest>>,
 ) -> Response {
     if let Err(deny) = enforce_bridge(&state, principal.as_ref(), blut::rbac::Action::Cancel) {
@@ -795,7 +840,15 @@ async fn cancel_job(
     }
     // Cancel is quick (SIGTERM + bookkeeping) — run it synchronously and
     // return the CLI's own words, one enforcement path for human and API.
-    let mut cmd = tokio::process::Command::new(&state.cli);
+    let mut cmd = match bridge.command(&state) {
+        Ok(cmd) => tokio::process::Command::from(cmd),
+        Err(e) => {
+            return err(
+                StatusCode::BAD_GATEWAY,
+                format!("exec {} failed: {e}", bridge.cli(&state).display()),
+            );
+        }
+    };
     cmd.arg("cancel").arg(&id);
     if let Some(g) = grace {
         cmd.arg("--grace").arg(g);
@@ -821,7 +874,7 @@ async fn cancel_job(
         }
         Err(e) => err(
             StatusCode::BAD_GATEWAY,
-            format!("exec {} failed: {e}", state.cli.display()),
+            format!("exec {} failed: {e}", bridge.cli(&state).display()),
         ),
     }
 }
@@ -861,7 +914,13 @@ async fn ui_asset(AxPath(path): AxPath<String>) -> Response {
     ([(axum::http::header::CONTENT_TYPE, mime)], file.contents()).into_response()
 }
 
+/// The read side and the exec bridge, which starts [`AppState::cli`] by the
+/// name given, as in 0.4 (no GUI: see [`build_app`]).
 pub fn build_router(state: AppState) -> Router {
+    router(state, Bridge::default())
+}
+
+fn router(state: AppState, bridge: Bridge) -> Router {
     Router::new()
         .route("/api/jobs", get(jobs).post(run_recipe))
         .route("/api/jobs/{id}/status", get(job_status))
@@ -893,17 +952,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/exp", get(exp::page))
         .route("/plan", get(gui::editor::page))
         .route("/{*path}", get(ui_asset))
+        .layer(axum::Extension(bridge))
         .with_state(state)
 }
 
 /// The whole server: [`build_router`]'s read side and exec bridge, plus the
 /// 0.5 GUI routes when `gui` is given (`--workspace`), or the routes that
-/// say the GUI is off (docs/GUI.md).
+/// say the GUI is off (docs/GUI.md). With the GUI, the exec bridge starts
+/// the GUI's CLI through the GUI's launcher, as the GUI's runs do.
 pub fn build_app(state: AppState, gui: Option<gui::GuiState>) -> Router {
-    let app = build_router(state);
     match gui {
-        Some(gui) => app.merge(gui::router(Arc::new(gui))),
-        None => app.merge(gui::off_router()),
+        Some(gui) => {
+            let bridge = Bridge(Some(Arc::new(BridgeGui {
+                cli: gui.cli.clone(),
+                launcher: gui.launcher.clone(),
+            })));
+            router(state, bridge).merge(gui::router(Arc::new(gui)))
+        }
+        None => build_router(state).merge(gui::off_router()),
     }
 }
 
