@@ -1,16 +1,18 @@
 # BLUT Distributed and Cross-Platform Validation
 
 Evidence ledger for the engine, started at `0.2.0-alpha.2`; the general-runner
-rows came with `0.3.0-alpha.2`. The 0.4 work (experiments and host scheduling)
-adds rows only as its host checks are recorded; until then ROADMAP.md lists
-what is owed. Status means:
+rows came with `0.3.0-alpha.2`. The 0.4 and 0.5 work (experiments, host
+scheduling, participation, clusters, gossip of adverts, key rotation) adds rows
+only as its host checks are recorded; until then ROADMAP.md lists what is
+owed. The first two such rows, the H2 bake-off and the participation proof,
+record runs that did not pass. Status means:
 
 - **Validated:** exercised on named runtime or exact CI gate.
 - **Component-tested:** parser, command construction, or loopback component
   tested; no scale claim.
 - **Deferred:** unsupported in public preview.
 
-Last updated: 2026-12-10.
+Last updated: 2026-12-22.
 
 Nothing in the table below changed when the crates were published on
 2026-08-27. Publication moves code, not evidence: every row still says exactly
@@ -43,6 +45,8 @@ first if you are deciding whether to depend on this.
 | `blut-worker` REST prototype | Deleted (ADR 0083 M3) | Superseded by `src/cloud` + the `blut-web` sidecar |
 | Kubernetes operator | Validated (kind) | `blut-operator` on a three-node kind cluster, Kubernetes 1.35.0, with MinIO in the cluster: a real CPU plan to Succeeded with per-stage status, outputs in S3, a rerun and a retry served from the store, bad specs refused, deletion cleaning up, a deleted pod and a drained node retried, an operator restart without duplicate work, least-privilege RBAC, 2026-10-24; `--launcher k8s` from the CLI submits, follows, cancels and refuses, 2026-10-30 — see below. One host; no GPUs, no managed Kubernetes, no mesh traffic between pool pods |
 | Windows containment | Validated (CI) | Engine job on `windows-latest`, Rust 1.88, per push: a 512 MiB allocation fails under a 128 MiB Job Object cap and succeeds under 2 GiB, directly and through `LocalSystemd::spawn_contained`; the reported peak covers the commit; `TerminateJobObject`, closing the job, and `ContainedChild` cancel and drop each kill a grandchild that was alive a moment before. A cookbook run through BLUT on `windows-latest`, 2026-10-24: a CPU `train_from_dataset` with trainer and evaluator each in a Job Object (cap and peak reported), and a stage timeout and a killed driver each taking the training tree down — see below. `mem_high`/`swap_max` are not mapped, and the cap bounds committed memory, not RSS |
+| H2 bake-off: blut against today's wrappers on one desktop (S6-record) | Component-tested (recorded runs did not prove H2) | Harness and verdict tests; four recorded runs on this desktop, 2026-12-19 and 2026-12-20, none BETTER overall: `ci4` WORSE on supersede, `trace13` WORSE on throughput and responsiveness, its rerun WORSE on correctness and responsiveness, `ci4s` NO DIFFERENCE — see below |
+| Participation caps on one desktop: `present` keeps a 144 Hz frame loop under CI load, `away` uses the whole machine (PT-PROOF) | Component-tested (recorded runs failed) | Cap, presence and tick integration tests on scratch control directories; recorded on this desktop 2026-12-20, both FAIL: `present` frame-time p95 12.7 and 13.5 ms under load against 7.0 ms idle; the `away` runs ran under the `present` runs' leftover caps (CPU busy 0.45) — see below. The cap rework since then has no recorded run |
 
 ## Recorded run: P2P dispatch across network namespaces (2026-09-19)
 
@@ -1526,6 +1530,43 @@ and the API server to lose. Two failure paths of the follower were not
 exercised, here or by a test: no operator reporting within
 `BLUT_K8S_PICKUP_SECS`, and losing the API server while following.
 
+## Recorded runs: the H2 bake-off and the participation proof (2026-12-19, 2026-12-20)
+
+What ran: `scripts/bakeoff/run.sh` (docs/BAKEOFF.md) on this desktop, 32
+logical CPUs, Linux 7.3.8, two repetitions of each schedule: arms W and B in
+the order ABBA for the H2 schedules, and arm B only for the participation
+ones. `verdict.py` and `participation.py` judged them against
+`scripts/bakeoff/criteria.toml`. The evidence is under
+`artifacts/BLUT/keep/bakeoff/<date>/<schedule>/` and is not committed; each
+`verdict.json` is cited by its sha256, which matched its `verdict.json.sha256`
+on 2026-12-22.
+
+| Date | Schedule | blut | Verdict | `verdict.json` sha256 |
+|---|---|---|---|---|
+| 2026-12-19 | `ci4` | `0.4.0-alpha.1+c01f9f6a086f` | WORSE: 2 superseded jobs ran to success under blut; every other criterion NO DIFFERENCE | `baed7f0adfda519c53aa7ae0cfd8f47744dceef3c1542f976ac063a0f6b77c8b` |
+| 2026-12-19 | `trace13` | `0.4.0-alpha.1+c01f9f6a086f` | WORSE on throughput and responsiveness. Makespan 1804 s (wrappers) against 1186 s (blut), but median completion 262 s against 822 s and 95th percentile 551 s against 1054 s; all 14 jobs ended identically | `c18a6d806d38f0b8bb535d0a563e3b86c44ac913bb3e0367938cc73f7711209f` |
+| 2026-12-20 | `ci4s` | `0.4.0-alpha.1+d3012ea8fba8` | NO DIFFERENCE: correct, fairness BETTER, superseded jobs cancelled, no strict win on throughput or responsiveness | `4c7a2a317e69039fb2cbab71e75220bd668d3e0afaa553c8c100fac6bbd59808` |
+| 2026-12-20 | `trace13` (the PT-PROOF rerun) | `0.4.0-alpha.1+d3012ea8fba8` | WORSE on correctness and responsiveness. Makespan 1804 s against 459 s, median completion 270 s against 183 s, 95th percentile 643 s against 339 s (throughput BETTER), but 3 jobs ended differently under blut | `8296684683e95797cf7d517fb53bfd187ed53be727e88b2d4d43b23a59506164` |
+| 2026-12-20 | `present` (participation) | `0.4.0-alpha.1+d3012ea8fba8` | FAIL in both repetitions: frame-time p95 under load 12.733 and 13.546 ms against 7.014 and 7.034 ms idle, p99 14.975 and 15.237 ms, missed frames 7.2% and 9.4% | `401f0b33499cfac55fd444e03f4d83f5c3670f560a443c491ce413fa40f4ab63` |
+| 2026-12-20 | `away` (participation) | `0.4.0-alpha.1+d3012ea8fba8` | FAIL in both repetitions: the `present` runs' caps were still on `ci.slice` (CPU capped at 12.8 cores), and the CPU was busy 0.447 and 0.451 of the saturated span (at least 0.90 required) | `476489b033693544f093611cd28b5c42e69edb85527882533bf823c935d6265f` |
+
+What the runs found, and what changed since:
+
+- The three jobs of the `trace13` rerun that ended differently (p11 to p13)
+  exited 1 under blut and 0 under the wrappers: a launch was refused for RAM
+  instead of waiting for it. #309 made a launch wait for free RAM within
+  `--wait`, before 0.4.0-alpha.1 was published.
+- The `away` runs measured the `present` caps, not `away`: caps outlived the
+  state directory that set them. The caps are now BLUT's own drop-ins,
+  reconciled every tick and lifted whatever state directory set them
+  (CHANGELOG, Unreleased); this is not yet rerun.
+- The `present` caps (40% of the cores, 6 GB) did not keep the frame loop
+  within its limits. Whether the `present` profile gets a cpuset, a lower
+  ceiling or relaxed thresholds is the owner's decision, owed before the
+  rerun.
+
+No row above moves to Validated until a rerun after those changes passes.
+
 ## Required evidence before stronger claims
 
 - Mid-stage checkpoint resume on GPUs, over NCCL, and for FSDP, whose
@@ -1542,6 +1583,15 @@ exercised, here or by a test: no operator reporting within
   dispatch between `BlutWorkerPool` pods.
 - Publish cookbook-specific DDP evidence in each cookbook repository. Engine
   tests prove orchestration contracts, not model-training correctness.
+- Rerun the H2 bake-off and the participation proof (`present`, `away`,
+  `trace13`) on a quiet host after the owner decides the `present` profile's
+  policy, and record them above.
+- Run a cluster across two real machines: `blut cluster join`, gossip of
+  adverts and key rotation between them, placement by estimated finish, and
+  the PT-PROOF2 recorded run (docs/BAKEOFF.md, "Two nodes"). Join, gossip and
+  rotation are tested only on loopback nodes in one machine.
+- Preempt and resume a real trainer on a real GPU through the systemd path
+  (PT-GPU); it is tested end to end with a fake GPU only.
 
 Exact test counts belong to CI at a commit SHA and are intentionally omitted;
 counts drift while capability evidence should remain auditable.

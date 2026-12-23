@@ -97,8 +97,12 @@ checkpointing and exiting, then resumes when the GPU is free again.
 `blut cluster join ADDR@PUBKEY` joins another machine's cluster over the
 encrypted p2p mesh. Each node advertises its profile, measured speed and load,
 and a stage goes to the node that should finish it first. `blut cluster status`
-shows every node. Design and status:
-[docs/PARTICIPATION.md](docs/PARTICIPATION.md).
+shows every node. In the source since 0.4.0-alpha.1, not yet released, members
+also gossip signed adverts, so `blut cluster status` lists nodes the seed is
+not connected to, and `blut p2p keys rotate` hands a node's identity to a new
+key that its peers accept on connect. Joins, gossip and rotation are tested
+only on loopback nodes in one machine; a run across two real machines is still
+owed. Design and status: [docs/PARTICIPATION.md](docs/PARTICIPATION.md).
 
 ## Run any host command
 
@@ -265,7 +269,7 @@ let result = ParallelExecutor::execute(plan.into_compiled(), ctx).await?;
 
 ## Key features
 
-### v0.4.0-alpha.1 — current development preview ([CHANGELOG](CHANGELOG.md))
+### v0.4.0-alpha.1 — the latest release ([CHANGELOG](CHANGELOG.md))
 
 | Feature | What |
 |---------|------|
@@ -288,16 +292,28 @@ let result = ParallelExecutor::execute(plan.into_compiled(), ctx).await?;
 | **Clusters** | `blut cluster join` over the p2p mesh; placement by earliest estimated finish |
 | **Command line** | one standard ([CLI_STANDARD.md](docs/CLI_STANDARD.md)): task-grouped help with examples, `--json` with a schema everywhere, one exit-code table, `status`, `init`, `doctor`, completions and man pages |
 
+### In the source, not yet released
+
+Landed since 0.4.0-alpha.1; the crates still say `0.4.0-alpha.1` until the
+next release ([CHANGELOG](CHANGELOG.md), Unreleased; [ROADMAP.md](ROADMAP.md)):
+
+| Feature | What |
+|---------|------|
+| **GUI plan editor** | `blut-web --workspace DIR` opens, checks, saves and runs PlanSpec files at `/plan`, and imports, exports or delegates ComfyUI workflows ([docs/GUI.md](docs/GUI.md)); tested against a fake CLI and a fake ComfyUI only |
+| **Semantic graphs on the executor** | `crates/blut-semantic` runs an authorized `blut-graph-core` plan through `blut recipe run`; `Seeded` stages are cached per run seed |
+| **Gossip of adverts and key rotation** | `blut cluster status` lists nodes learned by gossip; `blut p2p keys rotate` and `blut p2p peers rotate --fingerprint` ([docs/PARTICIPATION.md](docs/PARTICIPATION.md) P9, P11) |
+| **Estimates by profile** | run history keyed by node and participation profile; `blut queue estimate --profile` |
+
 Registry handles are resolved before typed cookbook/declarative args compile,
 and resumable jobs retain the original handles so datasets are hash-revalidated
 on resume. Model, plan and recipe commands all default to tenant `default`;
 use `--tenant shared` to address model and plan records created under the
 former default.
 
-### Experimental development surface
+### Experimental surface
 
-Landed in the development tree, but not yet cut as a release. Validation status
-per capability is tracked in the
+In the tree, but still under validation. Validation status per capability is
+tracked in the
 [distributed-validation ledger](https://github.com/Quitetall/blut/blob/blut-v0.4.0-alpha.1/docs/DISTRIBUTED_VALIDATION.md):
 
 | Feature | What |
@@ -323,7 +339,7 @@ webhook signing contract, SLA rules, notification sinks, and restart semantics.
 | **Multi-GPU** | 1 machine, N GPUs | `torchrun` argument construction | Component-tested; real training parity is cookbook-owned |
 | **Multi-Node** | 1 cluster, N machines | Slurm submit/track/cancel; torchrun rendezvous | Validated on a two-node Slurm cluster and a two-machine NCCL run ([Slurm guide](docs/SLURM.md)) |
 | **Cluster** | 1 datacenter | Ray `RemoteJob` submit/stream/poll | Two-node Ray cluster validated; at-scale run pending |
-| **P2P Mesh** | N machines, async | Trust-based dispatch and transport | Loopback/component-tested; independent-host run pending |
+| **P2P Mesh** | N machines, async | Trust-based dispatch and transport | Validated across independent hosts on CPU: a four-continent mesh (signed dispatch, gossip, stage data) and a cookbook plan's stages on three hosts; no GPU stage on a mesh worker yet |
 
 ## Platform support
 
@@ -417,7 +433,9 @@ as an optional fallback.
 
 **Version: 0.4.0-alpha.1**, a development preview: experiments, host
 scheduling, participation and the rebuilt command line ([CHANGELOG](CHANGELOG.md),
-[ROADMAP.md](ROADMAP.md)). Releases go to crates.io and are tagged here. Each
+[ROADMAP.md](ROADMAP.md)). The source also carries the unreleased work listed
+[above](#in-the-source-not-yet-released) under the same version until the next
+release. Releases go to crates.io and are tagged here. Each
 published crate has a `<crate>-v<version>` tag and a GitHub release pointing at
 the exact commit it was built from, recovered from the published tarball's own
 `.cargo_vcs_info.json`.
