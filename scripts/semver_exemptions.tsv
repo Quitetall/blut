@@ -143,6 +143,10 @@ blut	0.3.0-alpha.1	function_parameter_count_changed	blut::catalog::project now t
 # editor's workspace writes, audited as `plan_edit`.
 blut	0.3.0-alpha.1	enum_variant_added	variant Action:PlanEdit
 
+# GPU-WEB (blut-web's Computer page, docs/GUI.md): `rbac::Action` gains
+# `HostPresence`, a change of who has the GPU, audited as `host_presence`.
+blut	0.3.0-alpha.1	enum_variant_added	variant Action:HostPresence
+
 # ADVERT-GOSSIP (gossip of adverts, PARTICIPATION.md P9): members push signed
 # adverts in a new frame.
 blut	0.3.0-alpha.1	enum_variant_added	variant MeshFrame:AdvertGossip

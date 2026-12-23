@@ -1815,6 +1815,11 @@ fn drive(surface: ExportSurface, probe: &Probe) -> Vec<(Ask, Check)> {
             }
         }
         ExportSurface::WebCost => vec![get("/api/cost".into())],
+        // The Computer page's view (`blut host presence show --json`
+        // through the boundary). The child's CLI prints nothing, so this
+        // holds the view to the stores' refusal and to one answer in both
+        // worlds; tests/host_page.rs drives it with GPU jobs of both kinds.
+        ExportSurface::WebHostPresence => vec![get("/api/host/presence".into())],
         // The GUI's runs: a launch of a workspace plan (its `sha256` is the
         // file's, which the child fills in), refused where the plan reads
         // restricted data, a marker or a path in an expansion template
@@ -2862,7 +2867,8 @@ fn every_export_surface_is_listed_once() {
             | ExportSurface::WebCancel
             | ExportSurface::WebRun
             | ExportSurface::WebCost
-            | ExportSurface::WebPlanRun => EXPORT_SURFACES.contains(&s),
+            | ExportSurface::WebPlanRun
+            | ExportSurface::WebHostPresence => EXPORT_SURFACES.contains(&s),
         }
     };
     for &surface in EXPORT_SURFACES {
@@ -2870,7 +2876,7 @@ fn every_export_surface_is_listed_once() {
     }
     assert_eq!(
         EXPORT_SURFACES.len(),
-        18,
+        19,
         "a new surface: list it and drive it"
     );
 }

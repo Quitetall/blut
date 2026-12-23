@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>BLUT</title>
+  <rect x="2" y="2" width="60" height="60" rx="12" fill="#101418"/>
+  <g fill="none" stroke="#80cbc4" stroke-width="3" stroke-linecap="round">
+    <rect x="17" y="17" width="30" height="30" rx="3"/>
+    <path d="M25 9v6M32 9v6M39 9v6M25 49v6M32 49v6M39 49v6M9 25h6M9 32h6M9 39h6M49 25h6M49 32h6M49 39h6"/>
+  </g>
+  <g fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M23 28h17l-4-4" stroke="#4fc3f7"/>
+    <path d="M41 36H24l4 4" stroke="#ffb74d"/>
+  </g>
+</svg>

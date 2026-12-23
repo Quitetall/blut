@@ -102,6 +102,9 @@ release has had.
 - **`rbac::Action` gains `PlanEdit`** (the 0.5 GUI's editor writes, see
   Added). `Action` is not `#[non_exhaustive]`, so an exhaustive `match` on it
   needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
+- **`rbac::Action` gains `HostPresence`** (the Computer page's changes, see
+  Added), audited as `host_presence`, operator. An exhaustive `match` on
+  `Action` needs the new arm (recorded in `scripts/semver_exemptions.tsv`).
 - **`blut-graph-core` 0.4.0 closes three compiler gaps.** An input
   port bound at invocation was never checked: its proof and policy
   requirements now must be in the graph's contract, judged by the predicate
@@ -166,6 +169,26 @@ release has had.
   `PresenceProfile::{release, caps_gpu}`, `Trigger::release`,
   `ReleaseSource`, `containment::Signaller` and
   `ContainedChild::signaller`. New `events.jsonl` kind `presence_release`.
+- **The Computer page and `blut-web open` (the GPU handoff's GUI,
+  [docs/GUI.md](docs/GUI.md) §8–9).** `/host` shows whether you count as
+  present, the profile and why, the caps, and each GPU job's state, last and
+  next checkpoint and what stopping it now would lose; its buttons run
+  `blut host presence set present --release next-checkpoint|now`, `set
+  away` and `clear` for 1 h, 3 h or until a time (at most 24 h), with the
+  "now" confirmation in the page and a "Stop now instead" on a pending
+  drain. The `/api/host` routes are on with `--workspace` or with the new
+  `--computer` (loopback only, its own launch token), behind the GUI's
+  guard; a change is audited as `host_presence` before its body is read,
+  its body (1 KiB, 5 s) is read in an intake slot and only the CLI run holds
+  the change slot, and the CLI's answer is parsed into typed, bounded
+  structs, re-serialized and escaped. GPU jobs the export boundary withholds
+  are left out, uncounted, and the host-wide frozen count is not served.
+  `blut-web open` starts `blut-web --computer` when nothing serves
+  127.0.0.1:7838 and opens the page through a private 0600 page handed to
+  `xdg-open`, so the token is on no command line;
+  `contrib/desktop/blut.desktop` (with an icon) and
+  `contrib/systemd/blut-web.service` (a user unit, not enabled) make it an
+  app.
 - **Launch custody and the export boundary's helpers.**
   `export::launch_custody` and `ExportBoundary::launch_class` judge a
   launch; `jobs::write_custody` records it under

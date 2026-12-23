@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BLUT computer</title>
+<style>
+/*blut:nav-css*/
+body { font-family: monospace; background: #101418; color: #cfd8dc; margin: 0; }
+.page { padding: 1em 1.5em; max-width: 60em; }
+header { display: flex; gap: 1em; align-items: baseline; flex-wrap: wrap; }
+h1 { font-size: 1.2em; margin: 0; }
+h2 { font-size: 1em; margin: 1.4em 0 0.4em; color: #90a4ae; font-weight: normal; }
+a { color: #4fc3f7; }
+code { color: #80cbc4; }
+.note { color: #90a4ae; }
+.card { border: 1px solid #263238; background: #0d1117; padding: 0.8em 1em; margin: 0.6em 0; }
+.headline { display: flex; gap: 0.8em; align-items: baseline; flex-wrap: wrap; }
+.big { font-size: 1.6em; font-weight: bold; letter-spacing: 1px; }
+.tone-ok { color: #81c784; }
+.tone-warn { color: #ffb74d; }
+.tone-bad { color: #ef9a9a; }
+.tone-muted { color: #90a4ae; }
+.tone-info { color: #4fc3f7; }
+dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.2em 1em; margin: 0.6em 0 0; }
+dt { color: #90a4ae; }
+dd { margin: 0; overflow-wrap: anywhere; }
+.job-title { font-weight: bold; overflow-wrap: anywhere; }
+.badge { border: 1px solid currentColor; padding: 0 0.5em; margin-left: 0.6em; white-space: nowrap; }
+.job ul { margin: 0.4em 0; padding-left: 1.2em; }
+fieldset { border: 1px solid #263238; margin: 0.6em 0; padding: 0.5em 1em; }
+legend { color: #90a4ae; }
+fieldset label { margin-right: 1.4em; white-space: nowrap; }
+input, button { font: inherit; }
+input[type="time"] { background: #1b2228; color: #cfd8dc; border: 1px solid #37474f; padding: 0.1em 0.3em; }
+.actions { display: grid; gap: 0.6em; margin: 0.8em 0; }
+.action { display: grid; grid-template-columns: minmax(16em, 26em) minmax(0, 1fr); gap: 0.4em 1em; align-items: center; }
+button { cursor: pointer; background: #1b2228; color: #cfd8dc; border: 1px solid #37474f; }
+button.big-button { font-size: 1.1em; padding: 0.8em 1.1em; text-align: left; border-width: 2px; }
+button.go { border-color: #80cbc4; color: #80cbc4; }
+button.danger { border-color: #ef9a9a; color: #ef9a9a; }
+button.back { border-color: #4fc3f7; color: #4fc3f7; }
+button.small { padding: 0.3em 0.7em; }
+button:hover:enabled, button:focus-visible, input:focus-visible { outline: 2px solid #4fc3f7; outline-offset: 1px; }
+button:disabled { color: #546e7a; border-color: #37474f; cursor: default; }
+.confirm { border: 2px solid #ef9a9a; padding: 0.8em 1em; margin: 0.8em 0; background: #1a1012; }
+.confirm p { margin: 0 0 0.7em; }
+.confirm .bar { display: flex; gap: 0.8em; flex-wrap: wrap; }
+#status { min-height: 1.4em; white-space: pre-line; }
+footer { margin-top: 1.6em; color: #90a4ae; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<!--blut:nav-->
+<div class="page">
+<header>
+  <h1>computer</h1>
+  <span class="note">who has this machine's GPU, and the buttons to take it or give it back</span>
+</header>
+<p id="status" role="status" aria-live="polite">reading...</p>
+
+<section class="card" aria-labelledby="presence-label">
+  <div class="headline">
+    <span id="presence-label" class="big tone-muted">...</span>
+    <span id="gpu-line" class="tone-muted"></span>
+  </div>
+  <dl id="facts"></dl>
+</section>
+
+<h2>GPU jobs</h2>
+<div id="jobs"><p class="note">none yet</p></div>
+
+<h2>take the GPU, or give it back</h2>
+<fieldset id="duration">
+  <legend>for how long (at most 24 hours)</legend>
+  <label><input type="radio" name="for" value="1h"> 1 hour</label>
+  <label><input type="radio" name="for" value="3h" checked> 3 hours</label>
+  <label><input type="radio" name="for" value="until"> until <input id="until" type="time" aria-label="until this time"></label>
+  <span id="duration-note" class="note"></span>
+</fieldset>
+
+<div class="actions">
+  <div class="action">
+    <button id="take-next" class="big-button go" type="button">Use the GPU at the next checkpoint</button>
+    <span id="take-next-note" class="note">training stops at its next checkpoint: no work lost</span>
+  </div>
+  <div class="action">
+    <button id="take-now" class="big-button danger" type="button">Use the GPU now</button>
+    <span id="take-now-note" class="note">training stops at once</span>
+  </div>
+  <div class="action">
+    <button id="give-back" class="big-button back" type="button">Give it back to training</button>
+    <span class="note">training may use the GPU again for that long, even while you are here</span>
+  </div>
+  <div class="action">
+    <button id="automatic" class="small" type="button">Let BLUT decide (end the override)</button>
+    <span class="note">BLUT goes back to watching idle time, the screen lock and games</span>
+  </div>
+</div>
+
+<div id="confirm" class="confirm" role="alertdialog" aria-labelledby="confirm-text" hidden>
+  <p id="confirm-text"></p>
+  <div class="bar">
+    <button id="confirm-yes" class="big-button danger" type="button">Stop training now</button>
+    <button id="confirm-no" class="big-button" type="button">Keep it running</button>
+  </div>
+</div>
+
+<footer>
+  <p id="updated"></p>
+  <p>A job this page may not name (one that read restricted data) is left out of the list.
+  <code>blut host presence show</code> on this machine lists every job. The buttons act on the
+  whole machine either way.</p>
+</footer>
+</div>
+
+<script>
+"use strict";
+// What the page shows for a presence view, and what each button sends.
+// Pure: no DOM, no network. The page's tests run these under node.
+const MIN_FOR_SECS = 60;
+const MAX_FOR_SECS = 86400;
+
+function pad2(n) { return (n < 10 ? "0" : "") + n; }
+
+// A length of time: "45 s", "12 min", "1 h 5 min".
+function span(secs) {
+  const s = Math.max(0, Math.round(secs));
+  if (s < 60) return s + " s";
+  const mins = Math.round(s / 60);
+  if (mins < 60) return mins + " min";
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return m ? h + " h " + m + " min" : h + " h";
+}
+
+// A local time of day: "23:40".
+function clock(ms) {
+  const d = new Date(ms);
+  return pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+}
+
+function ago(thenMs, nowMs) {
+  const secs = (nowMs - thenMs) / 1000;
+  return secs < 30 ? "just now" : span(secs) + " ago";
+}
+
+const PRESENCE = {
+  present: ["Present", "tone-ok"],
+  away: ["Away", "tone-info"],
+  unknown: ["Unknown", "tone-muted"],
+  other: ["Unknown", "tone-muted"],
+};
+
+const JOB_STATE = {
+  running: ["training", "tone-ok"],
+  draining: ["stopping at its next checkpoint", "tone-warn"],
+  stopping: ["stopping", "tone-warn"],
+  waiting_for_gpu: ["paused: waiting for the GPU", "tone-info"],
+  resuming: ["resuming from its last checkpoint", "tone-info"],
+  other: ["in a state this page does not know", "tone-muted"],
+};
+
+const RELEASE = {
+  "next-checkpoint": "at its next checkpoint",
+  graceful: "at the end of its current step",
+  now: "at once",
+  other: "in a way this page does not know",
+};
+
+function holder(job) {
+  if (job.node === undefined || job.node === null) return job.job;
+  return job.job + " / " + (typeof job.node === "number" ? "node " + job.node : job.node);
+}
+
+// What "now" would lose for one job, as a sentence.
+function lossText(job, nowMs) {
+  if (!job.preemptible) return "It keeps the GPU until it finishes: it cannot be stopped for you.";
+  if (typeof job.lose_if_now_secs === "number") {
+    if (job.lose_if_now_secs < 30) return "Now would lose almost nothing: it just checkpointed.";
+    return "Now would lose about " + span(job.lose_if_now_secs) + " of work.";
+  }
+  const cp = job.checkpoint;
+  if (cp && typeof cp.last_checkpoint_unix_ms === "number") {
+    return "Now would lose about " + span((nowMs - cp.last_checkpoint_unix_ms) / 1000) + " of work.";
+  }
+  return "Now would lose everything since its last checkpoint; it does not say when that was.";
+}
+
+// The largest loss of "now" over the jobs "now" would stop, in seconds;
+// null when one of them does not say.
+function worstLoss(jobs, nowMs) {
+  let worst = 0;
+  for (const job of jobs) {
+    if (!job.preemptible || job.state === "waiting_for_gpu") continue;
+    let secs = null;
+    if (typeof job.lose_if_now_secs === "number") secs = job.lose_if_now_secs;
+    else if (job.checkpoint && typeof job.checkpoint.last_checkpoint_unix_ms === "number") {
+      secs = Math.max(0, (nowMs - job.checkpoint.last_checkpoint_unix_ms) / 1000);
+    }
+    if (secs === null) return null;
+    worst = Math.max(worst, secs);
+  }
+  return worst;
+}
+
+function jobModel(job, nowMs) {
+  const [label, tone] = JOB_STATE[job.state] || JOB_STATE.other;
+  const facts = [];
+  const cp = job.checkpoint;
+  if (cp && typeof cp.last_checkpoint_unix_ms === "number") {
+    facts.push("last checkpoint " + ago(cp.last_checkpoint_unix_ms, nowMs) + " (" + clock(cp.last_checkpoint_unix_ms) + ")");
+  } else {
+    facts.push("no checkpoint reported yet");
+  }
+  if (typeof job.next_checkpoint_in_secs === "number") {
+    facts.push(job.next_checkpoint_in_secs <= 0
+      ? "next checkpoint due now"
+      : "next checkpoint in ~" + span(job.next_checkpoint_in_secs));
+  } else if (cp && typeof cp.next_checkpoint_eta_unix_ms === "number") {
+    const secs = (cp.next_checkpoint_eta_unix_ms - nowMs) / 1000;
+    facts.push(secs <= 0 ? "next checkpoint due now" : "next checkpoint in ~" + span(secs));
+  }
+  if (job.release) {
+    let line = "giving the GPU up " + (RELEASE[job.release] || RELEASE.other);
+    if (typeof job.release_requested_unix_ms === "number") {
+      line += ", asked " + ago(job.release_requested_unix_ms, nowMs);
+    }
+    facts.push(line);
+  }
+  if (job.release_fallback) {
+    facts.push("it stops " + (RELEASE[job.release] || RELEASE.other) + " instead: " + job.release_fallback);
+  } else if (job.release === "next-checkpoint" && !job.drain) {
+    facts.push("it cannot wait for a checkpoint, so it stops at the end of its current step");
+  }
+  if (typeof job.release_deadline_unix_ms === "number") {
+    facts.push("stops harder at " + clock(job.release_deadline_unix_ms) + " if still running");
+  }
+  if (job.class) facts.push("class " + job.class);
+  return {
+    title: holder(job),
+    state: label,
+    tone: tone,
+    facts: facts,
+    loss: job.state === "waiting_for_gpu" ? "It is not using the GPU: nothing to lose." : lossText(job, nowMs),
+    stopNow: job.preemptible && (job.state === "draining" || (job.state === "stopping" && job.release !== "now")),
+  };
+}
+
+function capsLines(caps) {
+  const out = [];
+  if (!caps) return out;
+  const show = (v) => {
+    if (v === null) return "none";
+    if (Array.isArray(v)) return v.join(", ");
+    if (typeof v === "boolean") return v ? "yes" : "no";
+    return String(v);
+  };
+  for (const key of Object.keys(caps)) {
+    const v = caps[key];
+    if (v !== null && typeof v === "object" && !Array.isArray(v)) {
+      out.push(key + ": " + Object.keys(v).map((k) => k + " " + show(v[k])).join(", "));
+    } else {
+      out.push(key + " " + show(v));
+    }
+  }
+  return out;
+}
+
+// Everything the page shows for `view` (a GET /api/host/presence answer).
+function model(view) {
+  const nowMs = view.now_unix_ms;
+  if (!view.configured) {
+    return {
+      configured: false,
+      presence: ["Presence is off", "tone-muted"],
+      gpu: "BLUT does not watch who uses this machine: there is no [presence] in its broker config.",
+      facts: [],
+      jobs: [],
+      fast: false,
+      worstLoss: 0,
+      overrideLeftSecs: null,
+      takeNextNote: "training stops at its next checkpoint: no work lost",
+    };
+  }
+  const presence = PRESENCE[view.state] || PRESENCE.other;
+  const jobs = (view.gpu_jobs || []).map((j) => jobModel(j, nowMs));
+  const raw = view.gpu_jobs || [];
+  const facts = [];
+  if (view.profile) facts.push(["profile", view.profile]);
+  if (view.why) facts.push(["why", view.why]);
+  let overrideLeftSecs = null;
+  const ov = view.override || null;
+  const until = typeof view.override_until_unix_ms === "number" ? view.override_until_unix_ms
+    : ov && typeof ov.until_unix_ms === "number" ? ov.until_unix_ms : null;
+  if (until !== null) {
+    overrideLeftSecs = Math.max(0, Math.ceil((until - nowMs) / 1000));
+    let line = (view.state || "set") + " until " + clock(until) + " (" + span(overrideLeftSecs) + " left)";
+    if (ov && ov.by) line += ", set by " + ov.by;
+    if (ov && ov.reason) line += ": " + ov.reason;
+    facts.push(["override", line]);
+  } else if (view.source) {
+    facts.push(["from", view.source === "live" ? "what BLUT sees (idle time, screen lock, triggers)" : view.source]);
+  }
+  if (view.trigger) {
+    let t = view.trigger.trigger + " selects " + view.trigger.profile;
+    if (view.trigger.why) t += ": " + view.trigger.why;
+    facts.push(["trigger", t]);
+  }
+  if (view.release && view.release.mode) {
+    facts.push(["sitting down", "training stops " + (RELEASE[view.release.mode] || RELEASE.other)
+      + (view.release.source ? " (" + view.release.source + ")" : "")]);
+  }
+  const caps = capsLines(view.caps);
+  const inForce = (view.profiles || []).find((p) => p.name === view.profile);
+  if (caps.length) facts.push(["caps", caps.join("; ")]);
+  else if (inForce && inForce.summary) facts.push(["caps", inForce.summary]);
+
+  let gpu;
+  const has = (s) => raw.some((j) => j.state === s);
+  if (raw.length === 0) gpu = "No training this page can name is on the GPU.";
+  else if (has("stopping")) gpu = "Training is stopping: the GPU is nearly yours.";
+  else if (has("draining")) {
+    const soon = raw.filter((j) => j.state === "draining" && typeof j.next_checkpoint_in_secs === "number")
+      .map((j) => j.next_checkpoint_in_secs);
+    gpu = soon.length
+      ? "Training gives the GPU back at its next checkpoint, in ~" + span(Math.max(0, ...soon)) + "."
+      : "Training gives the GPU back at its next checkpoint.";
+  } else if (has("resuming")) gpu = "Training is taking the GPU back.";
+  else if (raw.every((j) => j.state === "waiting_for_gpu")) gpu = "The GPU is yours: training waits for it.";
+  else gpu = "Training has the GPU.";
+
+  return {
+    configured: true,
+    presence: presence,
+    gpu: gpu,
+    facts: facts,
+    jobs: jobs,
+    fast: raw.some((j) => j.state === "draining" || j.state === "stopping" || j.state === "resuming"),
+    worstLoss: worstLoss(raw, nowMs),
+    overrideLeftSecs: overrideLeftSecs,
+    takeNextNote: typeof view.drain_max_secs === "number"
+      ? "training stops at its next checkpoint: no work lost (if none comes within "
+        + span(view.drain_max_secs) + ", it is asked to stop)"
+      : "training stops at its next checkpoint: no work lost",
+  };
+}
+
+// The confirmation "Use the GPU now" asks for.
+function confirmText(m) {
+  const running = m.jobs.length > 0;
+  if (!running) return "Take the GPU now? No training this page can name is on it, so nothing is lost here.";
+  if (m.worstLoss === null) {
+    return "Stop training now? It loses everything since its last checkpoint, and one job does not say when that was. "
+      + "It resumes from that checkpoint when you give the GPU back.";
+  }
+  if (m.worstLoss < 30) return "Stop training now? It just checkpointed, so almost nothing is lost. It resumes when you give the GPU back.";
+  return "Stop training now? It loses about " + span(m.worstLoss) + " of work since its last checkpoint. "
+    + "It resumes from that checkpoint when you give the GPU back.";
+}
+
+// Seconds from `nowMs` for the duration picker's choice; null when it
+// names no time. "until" is the next time the clock shows `untilHHMM`.
+function forSecs(choice, untilHHMM, nowMs) {
+  if (choice === "1h") return 3600;
+  if (choice === "3h") return 10800;
+  if (choice !== "until") return null;
+  const m = /^([01][0-9]|2[0-3]):([0-5][0-9])$/.exec(untilHHMM || "");
+  if (!m) return null;
+  const target = new Date(nowMs);
+  target.setHours(Number(m[1]), Number(m[2]), 0, 0);
+  let ms = target.getTime() - nowMs;
+  if (ms < MIN_FOR_SECS * 1000) {
+    target.setDate(target.getDate() + 1);
+    ms = target.getTime() - nowMs;
+  }
+  return Math.min(MAX_FOR_SECS, Math.max(MIN_FOR_SECS, Math.ceil(ms / 1000)));
+}
+
+// The body each button sends.
+function changeBody(kind, secs) {
+  switch (kind) {
+    case "take-next": return { action: "take", release: "next-checkpoint", for_secs: secs };
+    case "take-now": return { action: "take", release: "now", for_secs: secs };
+    case "give-back": return { action: "give-back", for_secs: secs };
+    case "automatic": return { action: "automatic" };
+    default: return null;
+  }
+}
+
+// What the page says when a change went through.
+function doneText(body, answer) {
+  const until = answer && typeof answer.until_unix_ms === "number" ? " until " + clock(answer.until_unix_ms) : "";
+  switch (body.action) {
+    case "take":
+      return body.release === "now"
+        ? "The GPU is yours" + until + ". Training was told to stop at once."
+        : "The GPU is yours" + until + ". Training stops at its next checkpoint.";
+    case "give-back": return "The GPU is training's" + until + ".";
+    default: return answer && answer.cleared === false
+      ? "There was no override: BLUT already decides."
+      : "BLUT decides again from idle time, the screen lock and games.";
+  }
+}
+</script>
+<script>
+"use strict";
+//blut:token-js
+const el = (id) => document.getElementById(id);
+const buttons = ["take-next", "take-now", "give-back", "automatic"].map(el);
+const FAST_MS = 3000;
+const SLOW_MS = 15000;
+const MAX_BACKOFF_MS = 120000;
+// The page stops asking after this long without a click or a key.
+const IDLE_STOP_MS = 30 * 60 * 1000;
+
+let current = null;     // the last model
+let session = null;     // the last GET /api/host/session answer
+let inFlight = false;   // a read is out
+let sending = false;    // a change is out
+let timer = null;
+let delay = SLOW_MS;
+let lastTouch = Date.now();
+let fastUntil = 0;
+let paused = false;
+let pendingNowSecs = null;
+
+function setStatus(tone, text) {
+  const s = el("status");
+  s.className = tone ? "tone-" + tone : "";
+  s.textContent = text;
+}
+
+function headers(json) {
+  const h = {};
+  if (token.value) h["Authorization"] = "Bearer " + token.value;
+  if (json) h["Content-Type"] = "application/json";
+  return h;
+}
+
+async function getJson(url) {
+  const res = await fetch(url, { headers: headers(false), cache: "no-store" });
+  let body = null;
+  try { body = await res.json(); } catch (e) { body = null; }
+  return { status: res.status, body: body };
+}
+
+function problem(answer) {
+  const why = answer.body && typeof answer.body.error === "string" ? answer.body.error : "";
+  if (answer.status === 401) {
+    return "This page needs its token. Open it with `blut-web open`, or paste the token in the box above. " + why;
+  }
+  if (answer.status === 404) return why || "The Computer page's controls are off in this blut-web.";
+  return "HTTP " + answer.status + (why ? ": " + why : "");
+}
+
+function item(tag, text, cls) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+
+function render(m) {
+  current = m;
+  const label = el("presence-label");
+  label.textContent = m.presence[0];
+  label.className = "big " + m.presence[1];
+  el("gpu-line").textContent = m.gpu;
+  const facts = [];
+  for (const [k, v] of m.facts) facts.push(item("dt", k), item("dd", v));
+  el("facts").replaceChildren(...facts);
+  const jobs = [];
+  for (const j of m.jobs) {
+    const card = document.createElement("div");
+    card.className = "card job";
+    const title = item("div", j.title, "job-title");
+    title.appendChild(item("span", j.state, "badge " + j.tone));
+    const list = document.createElement("ul");
+    for (const f of j.facts) list.appendChild(item("li", f));
+    card.append(title, list, item("p", j.loss));
+    if (j.stopNow) {
+      const stop = item("button", "Stop now instead", "small danger");
+      stop.type = "button";
+      stop.addEventListener("click", () => askNow(m.overrideLeftSecs));
+      card.appendChild(stop);
+    }
+    jobs.push(card);
+  }
+  if (!jobs.length) jobs.push(item("p", "No GPU job this page can name.", "note"));
+  el("jobs").replaceChildren(...jobs);
+  el("take-next-note").textContent = m.takeNextNote;
+  const loss = m.worstLoss;
+  el("take-now-note").textContent = !m.jobs.length ? "nothing to stop"
+    : loss === null ? "training stops at once and loses its work since its last checkpoint"
+    : "training stops at once and loses about " + span(loss) + " of work";
+  enable();
+}
+
+function enable() {
+  const may = !!(current && current.configured && session && session.may_change);
+  for (const b of buttons) b.disabled = !may || sending;
+}
+
+async function refresh() {
+  if (inFlight) return true;
+  inFlight = true;
+  try {
+    const s = await getJson("/api/host/session");
+    if (s.status !== 200) { setStatus("bad", problem(s)); return false; }
+    session = s.body;
+    const p = await getJson("/api/host/presence");
+    if (p.status !== 200) { setStatus("bad", problem(p)); return false; }
+    render(model(p.body));
+    el("updated").textContent = "Updated " + clock(Date.now()) + "; it refreshes itself while this tab is open."
+      + (session.may_change ? "" : " Your token may look, not change.");
+    if (el("status").className === "tone-bad" || el("status").textContent === "reading...") setStatus("", "");
+    return true;
+  } catch (e) {
+    setStatus("bad", "Could not reach blut-web: " + e);
+    return false;
+  } finally {
+    inFlight = false;
+  }
+}
+
+function schedule(ok) {
+  clearTimeout(timer);
+  timer = null;
+  if (Date.now() - lastTouch > IDLE_STOP_MS) {
+    paused = true;
+    el("updated").textContent = "Paused after 30 minutes without a click. Click anywhere to refresh.";
+    return;
+  }
+  if (document.hidden) return;
+  const fast = (current && current.fast) || Date.now() < fastUntil;
+  delay = ok ? (fast ? FAST_MS : SLOW_MS) : Math.min(Math.max(delay * 2, SLOW_MS), MAX_BACKOFF_MS);
+  timer = setTimeout(tick, delay);
+}
+
+async function tick() {
+  const ok = await refresh();
+  schedule(ok);
+}
+
+function chosenSecs() {
+  const choice = document.querySelector('input[name="for"]:checked');
+  return forSecs(choice ? choice.value : "", el("until").value, Date.now());
+}
+
+function showDuration() {
+  const secs = chosenSecs();
+  el("duration-note").textContent = secs === null ? "pick a time" : "= " + span(secs) + ", until " + clock(Date.now() + secs * 1000);
+}
+
+async function send(body) {
+  el("confirm").hidden = true;
+  sending = true;
+  enable();
+  setStatus("", "Asking BLUT...");
+  try {
+    const res = await fetch("/api/host/presence", {
+      method: "POST", headers: headers(true), body: JSON.stringify(body), cache: "no-store",
+    });
+    let answer = null;
+    try { answer = await res.json(); } catch (e) { answer = null; }
+    if (res.ok) setStatus("ok", doneText(body, answer));
+    else setStatus("bad", problem({ status: res.status, body: answer }));
+  } catch (e) {
+    setStatus("bad", "Could not reach blut-web: " + e);
+  } finally {
+    sending = false;
+    enable();
+    fastUntil = Date.now() + 60000;
+    tick();
+  }
+}
+
+function press(kind, secs) {
+  if (kind !== "automatic" && secs === null) { setStatus("bad", "Pick for how long first."); return; }
+  send(changeBody(kind, secs));
+}
+
+function askNow(overrideLeftSecs) {
+  const left = overrideLeftSecs !== null && overrideLeftSecs >= MIN_FOR_SECS ? overrideLeftSecs : null;
+  pendingNowSecs = left !== null ? left : chosenSecs();
+  if (pendingNowSecs === null) { setStatus("bad", "Pick for how long first."); return; }
+  el("confirm-text").textContent = confirmText(current);
+  el("confirm").hidden = false;
+  el("confirm-no").focus();
+}
+
+el("take-next").addEventListener("click", () => press("take-next", chosenSecs()));
+el("take-now").addEventListener("click", () => askNow(null));
+el("give-back").addEventListener("click", () => press("give-back", chosenSecs()));
+el("automatic").addEventListener("click", () => press("automatic", null));
+el("confirm-yes").addEventListener("click", () => press("take-now", pendingNowSecs));
+el("confirm-no").addEventListener("click", () => { el("confirm").hidden = true; setStatus("", "Nothing changed."); });
+for (const input of document.querySelectorAll('input[name="for"]')) input.addEventListener("change", showDuration);
+el("until").addEventListener("input", () => { document.querySelector('input[value="until"]').checked = true; showDuration(); });
+token.addEventListener("change", tick);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !timer) tick(); });
+for (const type of ["click", "keydown"]) {
+  document.addEventListener(type, () => {
+    lastTouch = Date.now();
+    if (paused) { paused = false; tick(); }
+  });
+}
+showDuration();
+tick();
+</script>
+</body>
+</html>
