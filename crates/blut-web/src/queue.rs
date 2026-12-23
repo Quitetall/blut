@@ -173,7 +173,7 @@ fn respond(
             .into_response()),
         Format::Text => Ok((
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            b.scrub_rendered(&blut::queue::render::frame(snap, None), snap)?,
+            b.export_rendered(snap, |snap| blut::queue::render::frame(snap, None))?,
         )
             .into_response()),
     }

@@ -185,8 +185,8 @@ struct Memo {
     records: HashMap<usize, bool>,
     /// Whether running text may show each absolute path judged.
     paths: HashMap<String, bool>,
-    /// Whether running text may show each hex prefix judged.
-    prefixes: HashMap<String, bool>,
+    /// Whether running text may show each run of hex judged.
+    hex_runs: HashMap<String, bool>,
 }
 
 /// The export boundary over one lineage index: see the module docs.

@@ -1151,8 +1151,9 @@ fn launch_class_follows_tenant_markers_and_reads() {
 }
 
 /// A withheld record's path is replaced whole wherever it stands, spaces and
-/// delimiters included, and a path inside a withheld directory with it
-/// (E11): tokenizing at the first space found only `<dir>/EEG`.
+/// delimiters included, and a path inside a withheld directory with it, to
+/// the end of its argument (E11): tokenizing at the first space found only
+/// `<dir>/EEG`, and a child of a directory was cut at its first space.
 #[test]
 fn a_withheld_path_with_spaces_and_delimiters_is_replaced_whole() {
     let w = open_world();
@@ -1168,23 +1169,64 @@ fn a_withheld_path_with_spaces_and_delimiters_is_replaced_whole() {
         "ICU Ward=7",
         Some(r#"{"clinical":true}"#),
     );
+    let icu = w.record_at("icu-dir", &h('7'), "icu2", Some(r#"{"clinical":true}"#));
     let file = file.source_path.display().to_string();
     let dir = dir.source_path.display().to_string();
+    let icu = icu.source_path.display().to_string();
     let b = w.boundary();
-    for text in [
-        format!("--data={file}"),
-        format!("load ({file}), then stop"),
-        format!("loading file://{file}"),
-        format!("-i{file}"),
-        format!("x={file}."),
-        format!("--data={dir}/Patient 002/rec.edf"),
-        format!("in {dir}: 3 files"),
+    let leaked = [
+        "EEG Exports",
+        "Patient",
+        "001",
+        "002",
+        "rec (1)",
+        "ICU Ward",
+        "Ward=7",
+        "icu2",
+        "Jane",
+        "Doe",
+        "1999",
+    ];
+    for (text, shown) in [
+        (format!("--data={file}"), "--data=[withheld]"),
+        (
+            format!("load ({file}), then stop"),
+            "load ([withheld]), then stop",
+        ),
+        (
+            format!("loading file://{file}"),
+            "loading file://[withheld]",
+        ),
+        (format!("-i{file}"), "-i[withheld]"),
+        (format!("x={file}."), "x=[withheld]."),
+        (format!("in {dir}: 3 files"), "in [withheld]: 3 files"),
+        // A child of a withheld directory, spaces and all.
+        (
+            format!("--data={dir}/Patient 002/rec.edf"),
+            "--data=[withheld]",
+        ),
+        (
+            format!("--data={icu}/Jane Doe 1999-01-01.edf --epochs 3"),
+            "--data=[withheld] --epochs 3",
+        ),
+        (
+            format!("--data={icu}//Jane Doe 1999.edf"),
+            "--data=[withheld]",
+        ),
+        (
+            format!("--data={icu}/./Jane Doe 1999.edf"),
+            "--data=[withheld]",
+        ),
+        (
+            format!("\"{icu}/Jane Doe (1999).edf\", then /open/x.edf"),
+            "\"[withheld]\", then /open/x.edf",
+        ),
     ] {
         let scrubbed = b.scrub(&text).unwrap();
-        assert!(scrubbed.contains(WITHHELD), "{text} -> {scrubbed}");
-        for leaked in ["EEG Exports", "Patient 001", "ICU Ward", "Ward=7"] {
-            assert!(!scrubbed.contains(leaked), "{text} -> {scrubbed}");
+        for word in leaked {
+            assert!(!scrubbed.contains(word), "{text} -> {scrubbed}");
         }
+        assert_eq!(scrubbed, shown, "{text}");
     }
     // As a JSON value, a key and a JSON pointer too.
     let mut value = serde_json::json!({
@@ -1201,6 +1243,81 @@ fn a_withheld_path_with_spaces_and_delimiters_is_replaced_whole() {
     // A sibling whose name only begins with the record's stays.
     let sibling = format!("--data={dir}2/x.edf");
     assert_eq!(b.scrub(&sibling).unwrap(), sibling);
+}
+
+/// A withheld record's path is replaced however it is written (E11):
+/// percent-encoded, shell-escaped, with `//`, `/./` or `/x/..` in it. Only
+/// the literal spelling was matched.
+#[test]
+fn a_withheld_path_is_replaced_however_it_is_written() {
+    let w = open_world();
+    let record = w.record_at(
+        "ward-file",
+        &h('5'),
+        "EEG Exports/Patient 001/rec (1).edf",
+        Some(r#"{"clinical":true}"#),
+    );
+    let path = record.source_path.display().to_string();
+    let root = w._dir.path().display().to_string();
+    let encoded = path
+        .replace(' ', "%20")
+        .replace('(', "%28")
+        .replace(')', "%29");
+    let escaped = path
+        .replace(' ', "\\ ")
+        .replace('(', "\\(")
+        .replace(')', "\\)");
+    let b = w.boundary();
+    for (text, shown) in [
+        (format!("file://{encoded}"), WITHHELD.to_string()),
+        (
+            format!("--data=file://{encoded} --x"),
+            "--data=file://[withheld] --x".into(),
+        ),
+        (format!("--data={escaped}"), "--data=[withheld]".into()),
+        (
+            format!("--data={}", path.replace("Patient 001/", "Patient 001/./")),
+            "--data=[withheld]".into(),
+        ),
+        (
+            format!("--data={}", path.replace("EEG Exports/", "EEG Exports//")),
+            "--data=[withheld]".into(),
+        ),
+        (
+            format!("--data={root}/open/../EEG Exports/Patient 001/rec (1).edf"),
+            "--data=[withheld]".into(),
+        ),
+        (encoded.clone(), WITHHELD.into()),
+    ] {
+        assert_eq!(b.scrub(&text).unwrap(), shown, "{text}");
+    }
+    let mut value = serde_json::json!({ "url": format!("file://{encoded}"), encoded.clone(): 1 });
+    b.redact(&mut value).unwrap();
+    assert_eq!(value, serde_json::json!({ "url": WITHHELD }));
+    // An open path written so stays as written.
+    for open in [
+        format!("file://{root}/open%20set/x.edf"),
+        format!("{root}/open\\ set//x.edf"),
+    ] {
+        assert_eq!(b.scrub(&open).unwrap(), open);
+    }
+}
+
+/// A record whose path holds `%20` literally (a downloaded file's name) is
+/// found as written, and a path inside it too: text is read with `%20`
+/// decoded, and so are the record's strings.
+#[test]
+fn a_record_path_holding_a_percent_escape_literally_is_found() {
+    let w = open_world();
+    let literal = w.record_at("dl", &h('6'), "dl%20set", Some(r#"{"clinical":true}"#));
+    let literal = literal.source_path.display().to_string();
+    let b = w.boundary();
+    for text in [
+        format!("--data={literal}"),
+        format!("--data={literal}/Jane Doe.edf"),
+    ] {
+        assert_eq!(b.scrub(&text).unwrap(), "--data=[withheld]", "{text}");
+    }
 }
 
 /// A withheld record's name with a space is replaced in running text where
@@ -1268,6 +1385,60 @@ fn a_withheld_hash_with_more_hex_glued_on_is_replaced() {
     assert_eq!(b.scrub(&shown).unwrap(), shown);
 }
 
+/// The prefix of a withheld hash is replaced with more hex glued in front of
+/// it, and a long run of hex costs one look-up, not one judgement per
+/// window (G6): a prefix was judged only from the start of a run, and every
+/// 64-character window of a longer run was judged as a hash.
+#[test]
+fn a_withheld_prefix_is_replaced_wherever_it_starts_in_a_run() {
+    let w = open_world();
+    w.run("job-clin", "clinical/prod");
+    let withheld = hx("c0ffee127777", 'c');
+    w.art("job-clin", 0, &withheld);
+    let b = w.boundary();
+    for text in [
+        "ckpt c0ffee127777",
+        "ckpt c0ffee1200",
+        "ckpt 00c0ffee127777",
+        "ckpt 00c0ffee12777700",
+        "ckpt C0FFEE127777",
+    ] {
+        let scrubbed = b.scrub(text).unwrap();
+        assert_eq!(scrubbed, format!("ckpt {WITHHELD}"), "{text}");
+    }
+    // An open hash's prefix, glued so, stays; so does hex that begins no
+    // known hash.
+    for open in [
+        format!("ckpt 00{}", &h('a')[..12]),
+        "ckpt 00c0ffee1".to_string(),
+        "ckpt 00c0ffee12777".to_string(),
+        "commit 0123456789abcdef0123456789abcdef01234567".to_string(),
+    ] {
+        assert_eq!(b.scrub(&open).unwrap(), open);
+    }
+}
+
+/// A long run of hex costs one look-up of the hashes it could hold, not a
+/// judgement of each of its 64-character windows (G6): every window was
+/// judged as a hash, each a run of the authorities' queries.
+#[test]
+fn a_long_run_of_hex_judges_only_the_hashes_it_could_hold() {
+    let w = open_world();
+    w.run("job-clin", "clinical/prod");
+    let withheld = hx("c0ffee127777", 'c');
+    w.art("job-clin", 0, &withheld);
+    let b = w.boundary();
+    let blob: String = (0..4096u32)
+        .map(|i| char::from_digit((i * 7 + i / 16) % 16, 16).unwrap())
+        .collect();
+    let before = b.memo.borrow().hashes.len();
+    assert_eq!(b.scrub(&blob).unwrap(), blob);
+    let judged = b.memo.borrow().hashes.len() - before;
+    assert!(judged <= 8, "{judged} hashes judged");
+    let glued = format!("{blob}{withheld}{blob}");
+    assert_eq!(b.scrub(&glued).unwrap(), WITHHELD);
+}
+
 /// A record an export may show keeps the names it shares with a withheld
 /// one, its base name and a source id both declare (G15): any string a
 /// withheld record shared was withheld, so `tuh@v3` exported as
@@ -1310,44 +1481,93 @@ fn an_open_record_keeps_the_names_it_shares_with_a_withheld_one() {
     );
 }
 
-/// The bare words `clinical` and `restricted` are words where they are a
-/// key or inside text; a label with its domain is withheld wherever it
-/// stands (G16): every such word was replaced, and every member keyed by
-/// one dropped, a catalog entry's `clinical` field among them.
+/// A restricted tenant label with its domain is withheld wherever it stands
+/// in text, after an `@` too; the bare words `clinical` and `restricted`
+/// inside text are words (G16): `@` became a token character, so
+/// `alice@clinical/icu` passed whole, and every such word was replaced.
 #[test]
-fn bare_restricted_words_stay_and_a_label_with_its_domain_does_not() {
+fn a_restricted_label_with_its_domain_is_withheld_after_an_at_too() {
     let w = open_world();
     let b = w.boundary();
     let licence = "non clinical EEG, Restricted Health Data License";
     assert_eq!(b.scrub(licence).unwrap(), licence);
-    assert_eq!(
-        b.scrub("tenant Clinical/ICU. and restricted/ward").unwrap(),
-        "tenant [withheld]. and [withheld]"
-    );
+    for (text, shown) in [
+        (
+            "tenant Clinical/ICU. and restricted/ward",
+            "tenant [withheld]. and [withheld]",
+        ),
+        ("owner alice@clinical/icu", "owner alice@[withheld]"),
+        ("run@Clinical/ICU-7 done", "run@[withheld] done"),
+        ("?tenant=clinical%2Ficu&x=1", "?tenant=[withheld]&x=1"),
+        ("alice@research/dev", "alice@research/dev"),
+    ] {
+        assert_eq!(b.scrub(text).unwrap(), shown, "{text}");
+    }
     let mut value = serde_json::json!({
-        "clinical": false,
-        "restricted": "no",
-        "tenant": "clinical",
-        "label": "clinical/icu",
+        "owner": "alice@clinical/icu",
         "note": "see clinical/icu, not clinical",
-        "clinical/icu": 1,
+        "label": "clinical/icu",
     });
     b.redact(&mut value).unwrap();
     assert_eq!(
         value,
         serde_json::json!({
-            "clinical": false,
-            "restricted": "no",
-            "tenant": WITHHELD,
-            "label": WITHHELD,
+            "owner": "alice@[withheld]",
             "note": "see [withheld], not clinical",
+            "label": WITHHELD,
         })
     );
+}
+
+/// The bare words `clinical` and `restricted` standing whole as data, a
+/// value or a map's key, are a tenant label; a field of a view's type named
+/// so is a word of the type (G16): keys were judged as words, so a cost
+/// rollup's `by_tenant` kept a restricted tenant, and before that a catalog
+/// entry lost its `clinical` field.
+#[test]
+fn a_bare_restricted_word_standing_whole_as_data_is_a_label() {
+    let w = open_world();
+    let b = w.boundary();
+    // Untyped data: every key is data, judged whole.
+    let mut value = serde_json::json!({
+        "clinical": false,
+        "Restricted": 6,
+        "research/dev": 7,
+        "tenant": "clinical",
+        "clinical/icu": 1,
+        "by_tenant": { "clinical": 5, "research/dev": 2 },
+    });
+    b.redact(&mut value).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "research/dev": 7,
+            "tenant": WITHHELD,
+            "by_tenant": { "research/dev": 2 },
+        })
+    );
+    let untyped = serde_json::json!({ "clinical": 5, "Restricted": 6, "research/dev": 7 });
+    assert_eq!(b.export_json(&untyped).unwrap(), r#"{"research/dev":7}"#);
+    // A typed view keeps a field named so; a map's keys are data.
+    #[derive(serde::Serialize)]
+    struct Rollup {
+        clinical: bool,
+        by_tenant: std::collections::BTreeMap<String, u32>,
+    }
+    let rollup = Rollup {
+        clinical: false,
+        by_tenant: [("clinical", 5), ("Restricted", 6), ("research/dev", 7)]
+            .map(|(k, v)| (k.to_string(), v))
+            .into(),
+    };
+    assert_eq!(
+        b.export_json(&rollup).unwrap(),
+        r#"{"clinical":false,"by_tenant":{"research/dev":7}}"#
+    );
     w.record("open-set", &h('5'), Some(r#"{"modality":"eeg"}"#));
-    let catalog = w
-        .boundary()
-        .redact_json_text(&serde_json::to_string(&w.boundary().catalog().unwrap()).unwrap());
-    assert!(catalog.unwrap().contains(r#""clinical":false"#));
+    let b = w.boundary();
+    let catalog = b.export_json(&b.catalog().unwrap()).unwrap();
+    assert!(catalog.contains(r#""clinical":false"#), "{catalog}");
 }
 
 /// The open model card of a run whose recipe names a withheld job: the
@@ -1426,8 +1646,166 @@ fn a_typed_view_keeps_the_words_of_its_type() {
     let json = b.export_json(&row).unwrap();
     assert!(json.starts_with(r#"{"role":"train","roles":["eval","champion_eval"],"train":1"#));
     // Text rendered from the value keeps them; other text does not.
-    assert_eq!(b.scrub_rendered("role train", &row).unwrap(), "role train");
+    let render = |row: &Row| format!("role train note {}", row.note);
+    assert_eq!(
+        b.export_rendered(&row, render).unwrap(),
+        format!("role train note {WITHHELD}")
+    );
     assert_eq!(b.scrub("role train").unwrap(), format!("role {WITHHELD}"));
+}
+
+/// Text rendered from a value is rendered from the value redacted, so a word
+/// of its type that data spells is replaced in the data and kept as the word
+/// (the queue page rendered its snapshot unredacted, and kept a record
+/// named `pending` wherever it stood).
+#[test]
+fn a_rendering_is_drawn_from_the_redacted_value() {
+    use blut_types::queue::Estimate;
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum State {
+        Pending,
+        Running,
+    }
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Node {
+        state: State,
+        dataset: String,
+        estimate: Estimate,
+    }
+    let w = open_world();
+    w.record("pending", &h('5'), Some(r#"{"clinical":true}"#));
+    let b = w.boundary();
+    let node = Node {
+        state: State::Pending,
+        dataset: "pending".into(),
+        estimate: Estimate::no_history(1, 3),
+    };
+    let rendered = b
+        .export_rendered(&node, |n| {
+            format!("{:?} dataset {}", n.state, n.dataset).to_lowercase()
+        })
+        .unwrap();
+    assert_eq!(rendered, format!("pending dataset {WITHHELD}"));
+    assert_eq!(node.state, State::Pending);
+    assert_ne!(node.state, State::Running);
+}
+
+/// The words serde writes for a type through the calls data takes are kept:
+/// an internally tagged enum's tag, a flattened struct's field names, every
+/// key of a `--json` envelope (G18): a restricted `known@v1` made every
+/// queue estimate unreadable (503), a restricted `metrics@v1` refused every
+/// model card, and a restricted `recipe` dropped a card's recipe.
+#[test]
+fn the_words_serde_writes_as_data_are_kept() {
+    use blut_types::queue::Estimate;
+    let w = open_world();
+    for (i, name) in [
+        "known@v1",
+        "no_history@v1",
+        "metrics@v1",
+        "recipe",
+        "schema",
+        "hits",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        w.record(
+            name,
+            &format!("{:0>64x}", 0x51 + i),
+            Some(r#"{"clinical":true}"#),
+        );
+    }
+    w.record("blocked", &h('5'), Some(r#"{"clinical":true}"#));
+    let b = w.boundary();
+    // An internally tagged enum, its tag a struct's field value.
+    for estimate in [
+        Estimate::known(4, 1_000, 2_000, Some(500)),
+        Estimate::no_history(1, 3),
+        Estimate::blocked("blocked"),
+    ] {
+        let shown = b.redact_typed(&estimate).unwrap();
+        let json = b.export_json(&estimate).unwrap();
+        if let Estimate::Blocked { rule } = &shown {
+            // Its data is still judged.
+            assert_eq!(rule, WITHHELD);
+            assert_eq!(json, r#"{"kind":"blocked","rule":"[withheld]"}"#);
+        } else {
+            assert_eq!(shown, estimate);
+            assert_eq!(json, serde_json::to_string(&estimate).unwrap());
+        }
+    }
+    // A tag written into a map (a flattened variant).
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Tagged {
+        Known {
+            #[serde(flatten)]
+            extra: std::collections::BTreeMap<String, u32>,
+        },
+    }
+    let tagged = Tagged::Known {
+        extra: [("recipe".to_string(), 1), ("open".to_string(), 2)].into(),
+    };
+    assert_eq!(
+        b.redact_typed(&tagged).unwrap(),
+        Tagged::Known {
+            extra: [("open".to_string(), 2)].into()
+        }
+    );
+    // A flattened card: its fields stay, and the card verifies.
+    let mut content = crate::lineage_report::CardContent::new(h('a'));
+    content.recipe = Some("demo".into());
+    content.metrics = vec![("loss".into(), 0.5)];
+    let card = crate::lineage_report::LicensedModelCard::new(
+        crate::lineage_report::ModelCard::new(content),
+        Default::default(),
+    );
+    let shown = b.card_as_shown(&card).unwrap();
+    assert_eq!(shown, card);
+    assert!(shown.verify());
+    // Every key of a `--json` envelope: the schema and the payload's
+    // fields, and a list's key.
+    #[derive(serde::Serialize)]
+    struct Body {
+        recipe: &'static str,
+        metrics: u32,
+    }
+    let env = crate::cli::json_out::Envelope::new(
+        "blut.x/v1",
+        Body {
+            recipe: "demo",
+            metrics: 1,
+        },
+    );
+    assert_eq!(
+        b.export_json(&env).unwrap(),
+        r#"{"schema":"blut.x/v1","recipe":"demo","metrics":1}"#
+    );
+    let listed =
+        crate::cli::json_out::Envelope::new("blut.x/v1", crate::cli::json_out::keyed("hits", [1]));
+    assert_eq!(
+        b.export_json(&listed).unwrap(),
+        r#"{"schema":"blut.x/v1","hits":[1]}"#
+    );
+    // Data written as a type's own value is still judged: a field's string,
+    // a map's string value.
+    #[derive(serde::Serialize)]
+    struct Data<'a> {
+        name: &'a str,
+        owned: String,
+        map: std::collections::BTreeMap<&'a str, &'a str>,
+    }
+    let data = Data {
+        name: "recipe",
+        owned: "recipe".into(),
+        map: [("recipe", "recipe"), ("x", "recipe")].into(),
+    };
+    assert_eq!(
+        b.export_json(&data).unwrap(),
+        r#"{"name":"[withheld]","owned":"[withheld]","map":{"x":"[withheld]"}}"#
+    );
 }
 
 /// The typed export writes what `serde_json` writes when nothing is

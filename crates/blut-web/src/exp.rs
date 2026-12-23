@@ -203,7 +203,7 @@ async fn serve<T, F>(
 ) -> Response
 where
     F: FnOnce(&Sources) -> blut::error::Result<Option<T>> + Send + 'static,
-    T: Exported + serde::Serialize + Send + 'static,
+    T: Exported + serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
 {
     let done = tokio::task::spawn_blocking(move || -> blut::error::Result<Option<String>> {
         let src = Sources::from_env()?;
@@ -214,13 +214,13 @@ where
         crate::with_boundary(&stores, |b| {
             // `export` redacted the value as its type: its JSON is what the
             // export shows, its type's own words (a trial's role) kept, and
-            // the fragment drawn from it keeps them too.
+            // the fragment is drawn from it, keeping them too.
             value.export(b)?;
             Ok(Some(match format {
                 Format::Json => {
                     json_of(&value).map_err(|e| blut::error::TrainError::other(e.to_string()))?
                 }
-                Format::Html => b.scrub_rendered(&html_of(&value), &value)?,
+                Format::Html => b.export_rendered(&value, html_of)?,
             }))
         })
     })

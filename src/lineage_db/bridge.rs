@@ -316,28 +316,34 @@ impl LineageDb {
             .map_err(|e| TrainError::other(format!("artifact rows collect: {e}")))
     }
 
-    /// Every hash the index names that starts with the lowercase hex
-    /// `prefix`: of artifact rows, and of edge inputs and outputs. For the
-    /// redaction of a hash prefix in running text.
-    pub(crate) fn known_hashes_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
-        // `prefix` is hex (checked by the caller), so `LIKE` sees no `%`/`_`.
-        let like = format!("{}%", prefix.to_ascii_lowercase());
+    /// Every hash the index names whose first 8 characters, lowercase, occur
+    /// anywhere in the lowercase hex run `hex`: of artifact rows, and of
+    /// edge inputs and outputs. For the redaction of a hash, or of a prefix
+    /// of one, wherever it stands in a hex run of running text: one scan
+    /// per run, whatever its length.
+    pub(crate) fn known_hashes_in(&self, hex: &str) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT content_hash FROM artifacts WHERE content_hash LIKE ?1
+                "SELECT content_hash FROM artifacts
+                 WHERE length(content_hash) >= 8
+                   AND instr(?1, lower(substr(content_hash, 1, 8))) > 0
                  UNION
-                 SELECT output_hash FROM lineage_edges WHERE output_hash LIKE ?1
+                 SELECT output_hash FROM lineage_edges
+                 WHERE length(output_hash) >= 8
+                   AND instr(?1, lower(substr(output_hash, 1, 8))) > 0
                  UNION
-                 SELECT input_hash FROM lineage_edges WHERE input_hash LIKE ?1
+                 SELECT input_hash FROM lineage_edges
+                 WHERE length(input_hash) >= 8
+                   AND instr(?1, lower(substr(input_hash, 1, 8))) > 0
                  ORDER BY 1",
             )
-            .map_err(|e| TrainError::other(format!("known prefix prepare: {e}")))?;
+            .map_err(|e| TrainError::other(format!("known hashes prepare: {e}")))?;
         let rows = stmt
-            .query_map(params![like], |r| r.get::<_, String>(0))
-            .map_err(|e| TrainError::other(format!("known prefix query: {e}")))?;
+            .query_map(params![hex.to_ascii_lowercase()], |r| r.get::<_, String>(0))
+            .map_err(|e| TrainError::other(format!("known hashes query: {e}")))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| TrainError::other(format!("known prefix collect: {e}")))
+            .map_err(|e| TrainError::other(format!("known hashes collect: {e}")))
     }
 
     /// The distinct hashes that start with the lowercase hex `prefix`: of

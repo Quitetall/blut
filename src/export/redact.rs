@@ -10,34 +10,45 @@
 //!
 //! - the path, name or id of a registry record an export withholds, spaces
 //!   and delimiters included (`--data=/srv/EEG Exports/rec.edf`, `trained
-//!   on Ward 7 ICU`), and any path inside such a record's directory;
-//! - any other absolute path a withheld record or a withheld job's
-//!   directory holds;
+//!   on Ward 7 ICU`);
+//! - a path inside such a record's directory, and any other absolute path a
+//!   withheld record or a withheld job's directory holds, to the end of its
+//!   argument: a file name may hold spaces and brackets, so it runs to a
+//!   quote, a line end, a markup bracket, a closing bracket it did not open,
+//!   or white space before another argument (a flag, a path, a URL);
 //! - a withheld job id, also glued into a longer token (`after:<job>`,
 //!   `blut-<job>-0`, `l-<job>`);
-//! - a withheld hash, also with more hex glued on, and the 8-to-63-character
-//!   prefix of one;
-//! - a restricted tenant label with its domain (`clinical/icu`).
+//! - a withheld hash, and its first 8 or more characters, wherever they
+//!   stand in a run of hex (`<hash>00`, `00<hash>`, `<prefix>00`), 12 or
+//!   more after other hex (`00<prefix>`);
+//! - a restricted tenant label with its domain (`clinical/icu`), also after
+//!   an `@` (`alice@clinical/icu`).
+//!
+//! A path may be written many ways, and every way is read as the one the
+//! registry records (`Projection`): percent-encoded (`EEG%20Exports`),
+//! shell-escaped (`EEG\ Exports`), as a `file://` URL, with `//`, `/./` or
+//! `/x/..` in it. What is replaced is the text as it was written.
 //!
 //! A record's name before `@` and the source ids it declares may be shared
 //! with other records: such a string is withheld only when no record it
 //! names may be shown (`tuh` and `tuh@v3` stay beside a withheld `tuh@v1`).
-//! The bare words `clinical` and `restricted` are a tenant label only where
-//! they stand alone as a value; as a key or inside text they are words (a
-//! catalog entry's `clinical` field, a licence's name). A view serialized
-//! from its type keeps the type's own words, its field and variant names
-//! ([`super::tree`]): they name nothing, whatever a record is called.
+//! The bare words `clinical` and `restricted` are a tenant label where they
+//! stand whole as data, a value or a map's key; inside text they are words
+//! (a licence's name). A view serialized from its type keeps the type's own
+//! words, its field and variant names, a flattened struct's field names and
+//! an internally tagged enum's tag ([`super::tree`]): they name nothing,
+//! whatever a record is called.
 //!
 //! An object member whose key names something withheld is dropped whole.
 //! JSON keeps its key order, and nothing but the replaced strings changes.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::snapshot::Naming;
+use super::snapshot::{Naming, head_in};
 use super::tree::Tree;
 use super::{ExportBoundary, Subject, refused};
 use crate::error::Result;
@@ -56,24 +67,26 @@ pub(super) fn is_token_char(c: char) -> bool {
 /// Where a string stands, for the bare words `clinical` and `restricted`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Place {
-    /// A whole value, or a whole text: a bare restricted project is a
-    /// tenant label.
+    /// A whole string of data: a value, a map's key, a whole text. A bare
+    /// restricted project is a tenant label.
     Value,
-    /// An object member's key, or a word inside running text: a bare
-    /// restricted project is a word.
+    /// A word inside running text: a bare restricted project is a word.
     Word,
 }
 
 impl ExportBoundary<'_> {
     /// Scrub every string of `value` (module docs), and drop every object
-    /// member whose key names something withheld.
+    /// member whose key names something withheld. Every key of an untyped
+    /// value is data: a typed value goes through
+    /// [`redact_typed`](Self::redact_typed) or
+    /// [`export_json`](Self::export_json).
     pub fn redact(&self, value: &mut serde_json::Value) -> Result<()> {
         self.redact_value(value).map(|_| ())
     }
 
     /// `value` through [`redact`](Self::redact): what an export of it may
-    /// show, as the same type. The type's own field and variant names are
-    /// kept. Refused when the redacted value no longer reads as `T`.
+    /// show, as the same type. The type's own words are kept (module docs).
+    /// Refused when the redacted value no longer reads as `T`.
     pub fn redact_typed<T: Serialize + DeserializeOwned>(&self, value: &T) -> Result<T> {
         let mut tree = Tree::of(value).map_err(refused)?;
         self.redact_tree(&mut tree)?;
@@ -82,8 +95,8 @@ impl ExportBoundary<'_> {
     }
 
     /// `value` as compact JSON, through [`redact`](Self::redact) with the
-    /// type's own field and variant names kept: what `serde_json` writes
-    /// for it, but for the strings replaced and the members dropped.
+    /// type's own words kept: what `serde_json` writes for it, but for the
+    /// strings replaced and the members dropped.
     pub fn export_json<T: Serialize + ?Sized>(&self, value: &T) -> Result<String> {
         let mut tree = Tree::of(value).map_err(refused)?;
         self.redact_tree(&mut tree)?;
@@ -122,15 +135,23 @@ impl ExportBoundary<'_> {
             .unwrap_or_else(|| text.to_string()))
     }
 
-    /// [`scrub`](Self::scrub) over `text` rendered from `value`, which
-    /// passed [`redact_typed`](Self::redact_typed): a word `value`'s type
-    /// spells (a field or variant name it holds, such as a trial's role)
-    /// is kept where it stands.
-    pub fn scrub_rendered<T: Serialize + ?Sized>(&self, text: &str, value: &T) -> Result<String> {
-        let spared = Tree::of(value).map_err(refused)?.words();
+    /// What an export of `value` rendered as text shows: `value` through
+    /// [`redact_typed`](Self::redact_typed), rendered by `render`, and the
+    /// rendering scrubbed with the words of the value's type kept where they
+    /// stand (a trial's role, a queue node's state). The redacted value is
+    /// what is rendered: no data is left in it that spells such a word and
+    /// names something withheld, so keeping the words keeps nothing else.
+    pub fn export_rendered<T: Serialize + DeserializeOwned>(
+        &self,
+        value: &T,
+        render: impl FnOnce(&T) -> String,
+    ) -> Result<String> {
+        let shown = self.redact_typed(value)?;
+        let spared = Tree::of(&shown).map_err(refused)?.words();
+        let text = render(&shown);
         Ok(self
-            .scrub_text(text, Place::Value, &spared)?
-            .unwrap_or_else(|| text.to_string()))
+            .scrub_text(&text, Place::Value, &spared)?
+            .unwrap_or(text))
     }
 
     /// A model card as an export shows it: redacted in the shape it is
@@ -160,7 +181,7 @@ impl ExportBoundary<'_> {
                 let mut changed = false;
                 let keys: Vec<String> = object.keys().cloned().collect();
                 for key in keys {
-                    if self.scrub_text(&key, Place::Word, &none)?.is_some() {
+                    if self.scrub_text(&key, Place::Value, &none)?.is_some() {
                         object.remove(&key);
                         changed = true;
                     } else if let Some(value) = object.get_mut(&key) {
@@ -188,8 +209,8 @@ impl ExportBoundary<'_> {
     }
 
     /// Scrub every string of `tree` and drop every member whose key names
-    /// something withheld; the type's own words are kept. Whether anything
-    /// changed.
+    /// something withheld; the type's own words are kept, and every other
+    /// key is judged whole, as data. Whether anything changed.
     fn redact_tree(&self, tree: &mut Tree) -> Result<bool> {
         let none = HashSet::new();
         Ok(match tree {
@@ -197,7 +218,7 @@ impl ExportBoundary<'_> {
                 let mut changed = false;
                 let mut kept = Vec::with_capacity(members.len());
                 for (key, mut value) in members.drain(..) {
-                    if !key.word && self.scrub_text(&key.text, Place::Word, &none)?.is_some() {
+                    if !key.word && self.scrub_text(&key.text, Place::Value, &none)?.is_some() {
                         changed = true;
                         continue;
                     }
@@ -237,7 +258,10 @@ impl ExportBoundary<'_> {
         if trimmed.is_empty() || spared.contains(trimmed) {
             return Ok(None);
         }
-        if self.whole_withheld(trimmed, place)? {
+        let view = Projection::of(text);
+        if self.whole_withheld(trimmed, place)?
+            || (view.text != text && self.whole_withheld(view.text.trim(), place)?)
+        {
             return Ok(Some(WITHHELD.to_string()));
         }
         // A JSON pointer (`$/args/~1srv~1ward.edf`) spells a `/` inside a
@@ -246,22 +270,18 @@ impl ExportBoundary<'_> {
             for segment in text.split('/') {
                 let unescaped = segment.replace("~1", "/").replace("~0", "~");
                 if unescaped.contains('/')
-                    && (self.replace_phrases(&unescaped)?.is_some()
-                        || self.replace_paths(&unescaped)?.is_some())
+                    && !self
+                        .withheld_in(&Projection::of(&unescaped), spared)?
+                        .is_empty()
                 {
                     return Ok(Some(WITHHELD.to_string()));
                 }
             }
         }
-        let phrased = self.replace_phrases(text)?;
-        let text1 = phrased.as_deref().unwrap_or(text);
-        let pathed = self.replace_paths(text1)?;
-        let text2 = pathed.as_deref().unwrap_or(text1);
-        let tokened = self.replace_tokens(text2, spared)?;
-        let text3 = tokened.as_deref().unwrap_or(text2);
-        let uncounted = uncount_queue_holds(text3);
-        let changed = phrased.is_some() || pathed.is_some() || tokened.is_some();
-        Ok((changed || uncounted != text3).then_some(uncounted))
+        let spliced = splice(text, view.original(self.withheld_in(&view, spared)?));
+        let replaced = spliced.as_deref().unwrap_or(text);
+        let uncounted = uncount_queue_holds(replaced);
+        Ok((spliced.is_some() || uncounted != replaced).then_some(uncounted))
     }
 
     /// Whether the whole string `text` names something withheld: a hash
@@ -300,13 +320,27 @@ impl ExportBoundary<'_> {
         Ok(shared_withheld && !shown)
     }
 
-    /// `text` with every withheld registry string that is not one token (a
-    /// path, a name with a space or a delimiter) replaced where it stands,
-    /// longest first; a path followed by more of a path is replaced with
-    /// it. `None` when nothing is.
-    fn replace_phrases(&self, text: &str) -> Result<Option<String>> {
+    /// The ranges of `view`'s text an export withholds (module docs), as
+    /// they are found: they may overlap.
+    fn withheld_in(
+        &self,
+        view: &Projection,
+        spared: &HashSet<String>,
+    ) -> Result<Vec<Range<usize>>> {
+        let text = view.text.as_str();
+        let mut taken = Vec::new();
+        self.take_phrases(text, &mut taken)?;
+        self.take_paths(text, &mut taken)?;
+        self.take_tokens(text, spared, &mut taken)?;
+        Ok(taken)
+    }
+
+    /// Take every withheld registry string of `text` that is not one token
+    /// (a path, a name with a space or a delimiter), longest first; a
+    /// directory's with the path inside it that follows ([`child_end`]).
+    fn take_phrases(&self, text: &str, taken: &mut Vec<Range<usize>>) -> Result<()> {
         if text.chars().all(is_token_char) {
-            return Ok(None);
+            return Ok(());
         }
         let mut candidates: Vec<&str> = Vec::new();
         for run in text.split(|c: char| !is_token_char(c)) {
@@ -320,14 +354,13 @@ impl ExportBoundary<'_> {
         candidates.extend(self.registry.bare_phrases().iter().map(String::as_str));
         candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         candidates.dedup();
-        let mut taken: Vec<Range<usize>> = Vec::new();
         for phrase in candidates {
-            // A path may follow any character (`-i/srv/x`, `file:///srv/x`);
-            // a name begins a word.
+            // A path may follow any character (`-i/srv/x`, `x=/srv/x`); a
+            // name begins a word.
             let path = phrase.starts_with('/');
             let mut verdict = None;
             for (at, _) in text.match_indices(phrase) {
-                let mut end = at + phrase.len();
+                let end = at + phrase.len();
                 if (!path && !starts_word(text, at))
                     || !ends_word(text, end)
                     || taken.iter().any(|r| r.start < end && at < r.end)
@@ -341,47 +374,69 @@ impl ExportBoundary<'_> {
                 if !withheld {
                     break;
                 }
-                if path
-                    && let Some(rest) = paths_in(&text[end..]).first()
-                    && rest.start == 0
-                {
-                    end += rest.end;
-                }
+                let end = if path && text[end..].starts_with('/') {
+                    child_end(text, at, end)
+                } else {
+                    end
+                };
                 taken.push(at..end);
             }
         }
-        Ok(splice(text, taken))
+        Ok(())
     }
 
-    /// `text` with every absolute path an export withholds replaced
-    /// ([`path_withheld`](Self::path_withheld)). `None` when none is.
-    fn replace_paths(&self, text: &str) -> Result<Option<String>> {
-        let mut taken = Vec::new();
+    /// Take every absolute path of `text` an export withholds
+    /// ([`path_withheld`](Self::path_withheld)), to the end of its argument
+    /// ([`child_end`]): the path found stops at the first space.
+    fn take_paths(&self, text: &str, taken: &mut Vec<Range<usize>>) -> Result<()> {
         for range in paths_in(text) {
+            if taken
+                .iter()
+                .any(|r| r.start <= range.start && range.start < r.end)
+            {
+                continue;
+            }
             if self.path_withheld(&text[range.clone()])? {
-                taken.push(range);
+                taken.push(range.start..child_end(text, range.start, range.end));
             }
         }
-        Ok(splice(text, taken))
+        Ok(())
     }
 
-    /// `text` with every token an export withholds replaced, and every
-    /// restricted tenant label with its domain. A word in `spared` and the
-    /// marker [`WITHHELD`] are kept. `None` when nothing is replaced.
-    fn replace_tokens(&self, text: &str, spared: &HashSet<String>) -> Result<Option<String>> {
+    /// Take every token of `text` an export withholds, and every restricted
+    /// tenant label with its domain. A word in `spared` and the marker
+    /// [`WITHHELD`] are kept.
+    fn take_tokens(
+        &self,
+        text: &str,
+        spared: &HashSet<String>,
+        taken: &mut Vec<Range<usize>>,
+    ) -> Result<()> {
         let spans = token_spans(text);
-        let mut taken = Vec::new();
         let mut i = 0;
         while i < spans.len() {
             let span = spans[i].clone();
-            if let Some(end) = label_end(text, &span) {
-                taken.push(span.start..end);
+            i += 1;
+            // A label begins the token, or follows its last `@`
+            // (`alice@clinical/icu`).
+            let label = text[span.clone()]
+                .rfind('@')
+                .map_or(span.start, |at| span.start + at + 1);
+            if label < span.end
+                && let Some(end) = label_end(text, &(label..span.end))
+            {
+                taken.push(label..end);
                 while i < spans.len() && spans[i].start < end {
                     i += 1;
                 }
                 continue;
             }
-            i += 1;
+            if taken
+                .iter()
+                .any(|r| r.start <= span.start && span.end <= r.end)
+            {
+                continue;
+            }
             let token = &text[span.clone()];
             // A token at the end of a sentence keeps its `.`.
             let bare = token.trim_end_matches('.');
@@ -397,7 +452,7 @@ impl ExportBoundary<'_> {
                 taken.push(span);
             }
         }
-        Ok(splice(text, taken))
+        Ok(())
     }
 
     fn token_withheld(&self, token: &str) -> Result<bool> {
@@ -424,69 +479,98 @@ impl ExportBoundary<'_> {
                 return Ok(true);
             }
         }
-        // Hex runs inside the token, 8 or more characters: a hash, a hash
-        // with more hex glued on, or the prefix of one (a rendered view
-        // shows 12 characters).
+        // Hex runs inside the token, 8 or more characters.
         for run in token
             .split(|c: char| !c.is_ascii_hexdigit())
             .filter(|run| run.len() >= 8)
         {
-            if run.len() >= 64 {
-                for start in 0..=run.len() - 64 {
-                    if !self.allows(Subject::Hash(&run[start..start + 64]))? {
-                        return Ok(true);
-                    }
-                }
-                continue;
-            }
-            if self.prefix_withheld(run)? {
+            if self.hex_withheld(run)? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Whether the hex run `run` begins a hash an export withholds and no
-    /// hash it may show: any hash the index, the model registry, the dataset
-    /// registry or this boundary knows. Memoized.
-    fn prefix_withheld(&self, run: &str) -> Result<bool> {
+    /// Whether the hex run `run` holds a hash an export withholds, or its
+    /// first 8 or more characters at the start of the run, or 12 or more
+    /// after other hex: a hash, a hash with more hex glued on either side, a
+    /// rendered view's 12-character prefix. A prefix is withheld when a hash
+    /// it begins is withheld and no hash it begins may be shown. The hashes
+    /// judged are those an authority knows (the index, the model registry,
+    /// the dataset registry, this boundary's judgements) whose first 8
+    /// characters occur in the run: one look-up per run, whatever its
+    /// length. Memoized.
+    fn hex_withheld(&self, run: &str) -> Result<bool> {
         let run = run.to_ascii_lowercase();
-        if let Some(known) = self.memo.borrow().prefixes.get(&run) {
+        if let Some(known) = self.memo.borrow().hex_runs.get(&run) {
             return Ok(*known);
         }
-        let mut known = self
-            .lineage
-            .known_hashes_with_prefix(&run)
-            .map_err(refused)?;
-        known.extend(self.models.hashes_with_prefix(&run));
-        known.extend(self.registry.shas_with_prefix(&run));
-        known.extend(
-            self.memo
-                .borrow()
-                .hashes
-                .keys()
-                .filter(|hash| hash.starts_with(&run))
-                .cloned(),
-        );
+        let mut known = self.lineage.known_hashes_in(&run).map_err(refused)?;
+        known.extend(self.models.hashes_in(&run));
+        known.extend(self.registry.shas_in(&run));
+        let judged: Vec<String> = self
+            .memo
+            .borrow()
+            .hashes
+            .keys()
+            .filter(|hash| head_in(hash, &run))
+            .cloned()
+            .collect();
+        known.extend(judged);
+        for hash in &mut known {
+            hash.make_ascii_lowercase();
+        }
+        known.retain(|hash| {
+            hash.get(..8)
+                .is_some_and(|head| head.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
         known.sort();
         known.dedup();
-        let (mut withheld, mut shown) = (false, false);
+        // The prefixes of them the run holds: from each place a hash's first
+        // 8 characters stand, as far as the run agrees with it.
+        let mut prefixes = BTreeSet::new();
         for hash in &known {
-            if self.hash_verdict(hash)?.name_ok {
-                shown = true;
-            } else {
-                withheld = true;
+            let head = &hash[..8];
+            let mut from = 0;
+            while let Some(found) = run[from..].find(head) {
+                let at = from + found;
+                let agree = run.as_bytes()[at..]
+                    .iter()
+                    .zip(hash.as_bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                // After other hex, a rendered prefix's 12 characters: 8
+                // would agree with some hash by chance in a long run.
+                let least = if at == 0 { 8 } else { 12 };
+                if agree >= least {
+                    prefixes.insert(&run[at..at + agree]);
+                }
+                from = at + 1;
             }
         }
-        let verdict = withheld && !shown;
-        self.memo.borrow_mut().prefixes.insert(run, verdict);
+        let mut verdict = false;
+        for prefix in prefixes {
+            let (mut withheld, mut shown) = (false, false);
+            for hash in known.iter().filter(|hash| hash.starts_with(prefix)) {
+                if self.hash_verdict(hash)?.name_ok {
+                    shown = true;
+                } else {
+                    withheld = true;
+                }
+            }
+            if withheld && !shown {
+                verdict = true;
+                break;
+            }
+        }
+        self.memo.borrow_mut().hex_runs.insert(run, verdict);
         Ok(verdict)
     }
 }
 
 /// Whether `text` is a restricted tenant label: a restricted project with a
-/// domain (`clinical/icu`), or, standing alone as a value, a bare
-/// restricted project (`clinical`).
+/// domain (`clinical/icu`), or, standing whole as data, a bare restricted
+/// project (`clinical`).
 fn restricted_label(text: &str, place: Place) -> bool {
     if text.is_empty() {
         return false;
@@ -557,13 +641,258 @@ fn ends_word(text: &str, end: usize) -> bool {
         .is_none_or(|run| run.chars().all(|c| c == '.'))
 }
 
+/// The end of the withheld path that begins at `start` of `text`, where it
+/// runs on at `end` (a directory's child, a path cut at a space). A file
+/// name may hold spaces and brackets, so the path runs to the end of its
+/// argument: up to a quote (`'` only when one opened it), a line end, a
+/// markup bracket, a closing bracket it did not open, or white space or a
+/// list separator before another argument ([`starts_argument`]). A
+/// sentence's end is not part of it.
+fn child_end(text: &str, start: usize, end: usize) -> usize {
+    let quoted = text[..start].ends_with('\'');
+    let mut depth = 0usize;
+    let mut stop = text.len();
+    for (i, c) in text[end..].char_indices() {
+        let at = end + i;
+        let rest = &text[at + c.len_utf8()..];
+        let ends = match c {
+            '"' | '`' | '<' | '>' | '|' => true,
+            '\'' => quoted,
+            '(' | '[' | '{' => {
+                depth += 1;
+                false
+            }
+            ')' | ']' | '}' => match depth.checked_sub(1) {
+                Some(open) => {
+                    depth = open;
+                    false
+                }
+                None => true,
+            },
+            ',' | ';' | ':' | '=' => starts_argument(rest),
+            c if c.is_control() => true,
+            c if c.is_whitespace() => starts_argument(rest.trim_start()),
+            _ => false,
+        };
+        if ends {
+            stop = at;
+            break;
+        }
+    }
+    let path = text[end..stop]
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':'));
+    end + path.len()
+}
+
+/// Whether `rest` is empty or begins another argument: a flag (`--x`, `-x`),
+/// a path (`/x`, `~/x`), a URL (`https://x`).
+fn starts_argument(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        None | Some('/') => true,
+        Some('~') => matches!(chars.next(), None | Some('/')),
+        Some('-') => match chars.next() {
+            Some('-') => chars.next().is_some_and(|c| c.is_ascii_alphabetic()),
+            Some(c) if c.is_ascii_alphabetic() => {
+                chars.next().is_none_or(|c| !c.is_ascii_alphabetic())
+            }
+            _ => false,
+        },
+        Some(c) if c.is_ascii_alphabetic() => rest.find("://").is_some_and(|at| {
+            rest[..at]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        }),
+        _ => false,
+    }
+}
+
+/// `text` as the backstop reads it ([`Projection`]): how a registry record's
+/// strings are indexed too, so a name or a path that holds `%20` or `\ `
+/// literally is found in text read so.
+pub(super) fn projected(text: &str) -> String {
+    Projection::of(text).text
+}
+
+/// A text as the backstop reads it for identifiers, and where each of its
+/// bytes came from. A path can be written many ways; each is read as the
+/// registry records it:
+///
+/// - percent-encoded bytes decoded (`EEG%20Exports`, `clinical%2Ficu`);
+/// - a character escaped with `\` unescaped (`EEG\ Exports`);
+/// - a `file://` URL read as its path;
+/// - `//` read as `/` (but a URL's `://`), `/./` as `/`, and `/x/..` folded
+///   away, as the registry's lexical form of a path reads them.
+///
+/// What is found in it is replaced in the text as written
+/// ([`original`](Self::original)).
+struct Projection {
+    text: String,
+    /// The bytes of the original each byte of `text` stands for.
+    from: Vec<Range<usize>>,
+}
+
+impl Projection {
+    fn of(original: &str) -> Self {
+        let units = decoded(original);
+        let mut out = Self {
+            text: String::with_capacity(original.len()),
+            from: Vec::with_capacity(original.len()),
+        };
+        let is = |k: usize, c: char| units.get(k).is_some_and(|u| u.0 == c);
+        let mut k = 0;
+        while k < units.len() {
+            let (c, range) = (units[k].0, units[k].1.clone());
+            if file_url_at(&units, k) {
+                k += 7;
+                continue;
+            }
+            if c == '/' {
+                if out.text.ends_with('/') && !out.text.ends_with(":/") {
+                    if let Some(last) = out.from.last_mut() {
+                        last.end = range.end;
+                    }
+                    k += 1;
+                    continue;
+                }
+                if is(k + 1, '.') && is(k + 2, '/') {
+                    out.push(c, range);
+                    k += 2;
+                    continue;
+                }
+                if is(k + 1, '.')
+                    && is(k + 2, '.')
+                    && units
+                        .get(k + 3)
+                        .is_none_or(|u| u.0 == '/' || u.0.is_whitespace())
+                    && out.pop_component()
+                {
+                    k += 3;
+                    continue;
+                }
+            }
+            out.push(c, range);
+            k += 1;
+        }
+        out
+    }
+
+    fn push(&mut self, c: char, range: Range<usize>) {
+        self.text.push(c);
+        for _ in 0..c.len_utf8() {
+            self.from.push(range.clone());
+        }
+    }
+
+    /// Drop the last component of the path `text` ends with, `..` folding
+    /// it: whether there was one.
+    fn pop_component(&mut self) -> bool {
+        let Some(slash) = self.text.rfind('/') else {
+            return false;
+        };
+        let component = &self.text[slash + 1..];
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '"' | '\'' | '`' | '<' | '>'))
+        {
+            return false;
+        }
+        self.text.truncate(slash);
+        self.from.truncate(slash);
+        true
+    }
+
+    /// The ranges of the original the ranges `taken` of the projection
+    /// stand for, in order, those that overlap or touch merged.
+    fn original(&self, taken: Vec<Range<usize>>) -> Vec<Range<usize>> {
+        let mut ranges: Vec<Range<usize>> = taken
+            .into_iter()
+            .filter(|r| r.start < r.end)
+            .map(|r| self.from[r.start].start..self.from[r.end - 1].end)
+            .collect();
+        ranges.sort_by_key(|r| r.start);
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ => merged.push(range),
+            }
+        }
+        merged
+    }
+}
+
+/// Whether a `file://` URL of an absolute path begins at unit `k`.
+fn file_url_at(units: &[(char, Range<usize>)], k: usize) -> bool {
+    (k == 0 || !is_token_char(units[k - 1].0))
+        && units.get(k..k + 7).is_some_and(|scheme| {
+            scheme
+                .iter()
+                .map(|u| u.0.to_ascii_lowercase())
+                .eq("file://".chars())
+        })
+        && units.get(k + 7).is_some_and(|u| u.0 == '/')
+}
+
+/// The characters of `text` with percent-encoded bytes decoded (as far as
+/// they are UTF-8) and a character escaped by `\` unescaped, each with the
+/// bytes of `text` it was written as.
+fn decoded(text: &str) -> Vec<(char, Range<usize>)> {
+    let bytes = text.as_bytes();
+    let hex = |b: u8| (b as char).to_digit(16);
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let (mut raw, mut ends) = (Vec::new(), Vec::new());
+            let mut j = i;
+            while let (Some(&b'%'), Some(high), Some(low)) = (
+                bytes.get(j),
+                bytes.get(j + 1).and_then(|&b| hex(b)),
+                bytes.get(j + 2).and_then(|&b| hex(b)),
+            ) {
+                raw.push((high * 16 + low) as u8);
+                j += 3;
+                ends.push(j);
+            }
+            let valid = match std::str::from_utf8(&raw) {
+                Ok(valid) => valid,
+                Err(e) => std::str::from_utf8(&raw[..e.valid_up_to()]).unwrap_or_default(),
+            };
+            if !valid.is_empty() {
+                let (mut at, mut n) = (i, 0);
+                for c in valid.chars() {
+                    n += c.len_utf8();
+                    out.push((c, at..ends[n - 1]));
+                    at = ends[n - 1];
+                }
+                i = at;
+                continue;
+            }
+        } else if bytes[i] == b'\\'
+            && let Some(c) = text[i + 1..].chars().next()
+            && (c == ' ' || c.is_ascii_punctuation())
+        {
+            out.push((c, i..i + 1 + c.len_utf8()));
+            i += 1 + c.len_utf8();
+            continue;
+        }
+        let c = text[i..].chars().next().unwrap_or_default();
+        out.push((c, i..i + c.len_utf8()));
+        i += c.len_utf8();
+    }
+    out
+}
+
 /// `text` with each range of `taken` replaced by [`WITHHELD`]; `None` when
-/// `taken` is empty. The ranges do not overlap.
-fn splice(text: &str, mut taken: Vec<Range<usize>>) -> Option<String> {
+/// `taken` is empty. The ranges are in order and do not overlap.
+fn splice(text: &str, taken: Vec<Range<usize>>) -> Option<String> {
     if taken.is_empty() {
         return None;
     }
-    taken.sort_by_key(|r| r.start);
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for range in taken {
@@ -599,6 +928,8 @@ fn uncount_queue_holds(text: &str) -> String {
 
 #[cfg(test)]
 mod unit {
+    use super::Projection;
+
     #[test]
     fn a_queue_hold_loses_its_count_only() {
         assert_eq!(
@@ -647,5 +978,87 @@ mod unit {
         assert!(!super::ends_word(text, text.len() - 4));
         assert!(super::starts_word(text, 3));
         assert!(!super::starts_word("xWard", 1));
+    }
+
+    /// Every way of writing a path reads as the path, and what is found in
+    /// it maps back to the text as written.
+    #[test]
+    fn a_projection_reads_a_path_as_the_registry_records_it() {
+        for (written, read) in [
+            (
+                "/srv/EEG%20Exports/rec%20(1).edf",
+                "/srv/EEG Exports/rec (1).edf",
+            ),
+            (
+                r"/srv/EEG\ Exports/rec\ (1).edf",
+                "/srv/EEG Exports/rec (1).edf",
+            ),
+            ("loading file:///srv/x.edf", "loading /srv/x.edf"),
+            ("FILE:///srv/x.edf", "/srv/x.edf"),
+            ("/srv//EEG Exports///rec.edf", "/srv/EEG Exports/rec.edf"),
+            ("//srv/x", "/srv/x"),
+            ("/srv/./x/./y", "/srv/x/y"),
+            ("/srv/open/../icu/x", "/srv/icu/x"),
+            ("/srv/a b/../c", "/srv/c"),
+            ("https://host/x", "https://host/x"),
+            ("profile://x", "profile://x"),
+            ("100% sure, %zz, %C3%A9t%C3%A9", "100% sure, %zz, été"),
+            ("tenant clinical%2Ficu", "tenant clinical/icu"),
+            ("a\\b and \\n", "a\\b and \\n"),
+            ("wait... 1..10", "wait... 1..10"),
+        ] {
+            let view = Projection::of(written);
+            assert_eq!(view.text, read, "{written}");
+            assert_eq!(view.from.len(), view.text.len(), "{written}");
+        }
+        // A range of the projection maps back to what was written.
+        let written = "--data=file:///srv/EEG%20Exports//a/./b x";
+        let view = Projection::of(written);
+        let at = view.text.find("/srv").unwrap();
+        let end = view.text.find(" x").unwrap();
+        let ranges = view.original(std::iter::once(at..end).collect());
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|r| &written[r.clone()])
+                .collect::<Vec<_>>(),
+            ["/srv/EEG%20Exports//a/./b"]
+        );
+    }
+
+    /// A withheld directory's child runs to the end of its argument, spaces
+    /// and brackets included, and no further.
+    #[test]
+    fn a_child_runs_to_the_end_of_its_argument() {
+        let cut = |text: &str| {
+            let at = text.find("/d").unwrap();
+            let end = super::child_end(text, at, at + 2);
+            text[at..end].to_string()
+        };
+        for (text, child) in [
+            (
+                "--data=/d/Jane Doe 1999-01-01.edf",
+                "/d/Jane Doe 1999-01-01.edf",
+            ),
+            (
+                "--data=/d/Patient 002/rec (1).edf --epochs 3",
+                "/d/Patient 002/rec (1).edf",
+            ),
+            ("x /d/a b.edf -i /open/y", "/d/a b.edf"),
+            ("x /d/a b.edf /open/y", "/d/a b.edf"),
+            ("x /d/a b.edf, /open/y", "/d/a b.edf"),
+            ("x=/d/a b.edf:/open/y", "/d/a b.edf"),
+            ("trained on /d/a b.edf.", "/d/a b.edf"),
+            ("(see /d/a b.edf) then", "/d/a b.edf"),
+            ("<td>/d/a b.edf</td>", "/d/a b.edf"),
+            ("\"/d/a b.edf\": 1", "/d/a b.edf"),
+            ("'/d/Jane's file.edf' x", "/d/Jane"),
+            ("/d/Jane's file.edf", "/d/Jane's file.edf"),
+            ("/d/a b.edf\nnext line", "/d/a b.edf"),
+            ("/d/a -Doe.edf", "/d/a -Doe.edf"),
+            ("/d/a b see https://x", "/d/a b see"),
+        ] {
+            assert_eq!(cut(text), child, "{text}");
+        }
     }
 }

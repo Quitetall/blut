@@ -8,10 +8,20 @@
 //! a view's type, not data: they name nothing on the box, whatever a
 //! registry record is called, and a typed view cannot lose them and still
 //! read as its type. [`Tree::of`] marks them ([`Tree::Word`],
-//! [`Key::word`]); every other string is data, judged by the boundary. A
-//! field of a `#[serde(flatten)]` struct reaches the serializer as a map
-//! key, and the tag of an internally tagged enum as a string, so both are
-//! judged as data (fail closed).
+//! [`Key::word`]); every other string is data, judged by the boundary.
+//!
+//! serde writes some of that vocabulary through the calls data takes: the
+//! field names of a `#[serde(flatten)]` struct (every `--json` envelope, a
+//! model card) as map keys, and the tag of an internally tagged enum
+//! (`{"kind": "known"}`) as a field's or a map's value. It writes them as
+//! the literal `&'static str` itself, a `str`, where a field of data reaches
+//! the serializer as its own type (`String`, `&str`, `Option<..>`): a key
+//! or a value that reaches a struct or a map as a `str` is a word of the
+//! type (`is_str`). A `Serialize` impl a view uses must therefore never
+//! write data as a borrowed `str` (a field value, a map key or a map value
+//! given as `name.as_str()`); derive never does, and an impl passes
+//! `&String` or a literal. The value of a serde-private struct (its name
+//! begins with `$`: serde_json's raw value, a TOML datetime) is data.
 
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::ser::{self, Impossible, SerializeMap as _};
@@ -37,8 +47,9 @@ pub(super) enum Tree {
     F64(f64),
     /// A string of data.
     Text(String),
-    /// A variant name of the value's type.
-    Word(&'static str),
+    /// A word of the value's type: a variant name, an internally tagged
+    /// enum's tag.
+    Word(String),
     List(Vec<Tree>),
     Map(Vec<(Key, Tree)>),
 }
@@ -57,7 +68,7 @@ impl Tree {
         while let Some(tree) = pending.pop() {
             match tree {
                 Tree::Word(word) => {
-                    out.insert((*word).to_string());
+                    out.insert(word.clone());
                 }
                 Tree::List(values) => pending.extend(values),
                 Tree::Map(members) => {
@@ -112,7 +123,11 @@ struct MapShaper {
 }
 
 /// A struct: its field names are words.
-struct StructShaper(Vec<(Key, Tree)>);
+struct StructShaper {
+    /// A serde-private struct (its name begins with `$`) carries data.
+    private: bool,
+    members: Vec<(Key, Tree)>,
+}
 
 /// A struct variant: `{"Variant": {..}}`.
 struct StructVariantShaper {
@@ -124,6 +139,22 @@ fn word(name: &'static str) -> Key {
     Key {
         text: name.to_string(),
         word: true,
+    }
+}
+
+/// Whether `T` is `str` itself: how serde writes a literal of the type's own
+/// (an internal tag's value, a flattened field's name), and how a derived
+/// field of data never reaches the serializer (module docs).
+fn is_str<T: ?Sized>() -> bool {
+    std::any::type_name::<T>() == std::any::type_name::<str>()
+}
+
+/// `value` serialized, a word of the type when serde wrote it as a `str`
+/// literal (module docs).
+fn member<T: ?Sized + Serialize>(value: &T, private: bool) -> Result<Tree, ShapeError> {
+    match value.serialize(Shaper)? {
+        Tree::Text(text) if !private && is_str::<T>() => Ok(Tree::Word(text)),
+        tree => Ok(tree),
     }
 }
 
@@ -206,7 +237,7 @@ impl ser::Serializer for Shaper {
         _index: u32,
         variant: &'static str,
     ) -> Result<Tree, ShapeError> {
-        Ok(Tree::Word(variant))
+        Ok(Tree::Word(variant.to_string()))
     }
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
@@ -255,8 +286,11 @@ impl ser::Serializer for Shaper {
             next: None,
         })
     }
-    fn serialize_struct(self, _name: &'static str, len: usize) -> Result<StructShaper, ShapeError> {
-        Ok(StructShaper(Vec::with_capacity(len)))
+    fn serialize_struct(self, name: &'static str, len: usize) -> Result<StructShaper, ShapeError> {
+        Ok(StructShaper {
+            private: name.starts_with('$'),
+            members: Vec::with_capacity(len),
+        })
     }
     fn serialize_struct_variant(
         self,
@@ -325,7 +359,10 @@ impl ser::SerializeMap for MapShaper {
     type Ok = Tree;
     type Error = ShapeError;
     fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), ShapeError> {
-        self.next = Some(key.serialize(KeyShaper)?);
+        let mut key_of = key.serialize(KeyShaper)?;
+        // A flattened struct's field name, an internal tag's name.
+        key_of.word |= is_str::<T>();
+        self.next = Some(key_of);
         Ok(())
     }
     fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), ShapeError> {
@@ -333,7 +370,7 @@ impl ser::SerializeMap for MapShaper {
             .next
             .take()
             .ok_or_else(|| ShapeError("a map value with no key".into()))?;
-        self.members.push((key, value.serialize(Shaper)?));
+        self.members.push((key, member(value, false)?));
         Ok(())
     }
     fn end(self) -> Result<Tree, ShapeError> {
@@ -349,11 +386,11 @@ impl ser::SerializeStruct for StructShaper {
         key: &'static str,
         value: &T,
     ) -> Result<(), ShapeError> {
-        self.0.push((word(key), value.serialize(Shaper)?));
+        self.members.push((word(key), member(value, self.private)?));
         Ok(())
     }
     fn end(self) -> Result<Tree, ShapeError> {
-        Ok(Tree::Map(self.0))
+        Ok(Tree::Map(self.members))
     }
 }
 
@@ -365,7 +402,7 @@ impl ser::SerializeStructVariant for StructVariantShaper {
         key: &'static str,
         value: &T,
     ) -> Result<(), ShapeError> {
-        self.members.push((word(key), value.serialize(Shaper)?));
+        self.members.push((word(key), member(value, false)?));
         Ok(())
     }
     fn end(self) -> Result<Tree, ShapeError> {

@@ -1002,16 +1002,37 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
             );
             ov.word(&spaced_path.display().to_string());
             ov.word(&format!("id-{spaced}"));
+            // Written other ways too: a path inside the record with spaces
+            // in its name, the path percent-encoded in a URL, shell-escaped
+            // and not normalized, a restricted label after an `@`, and the
+            // withheld hash's prefix with hex glued in front of it.
+            let spaced_text = spaced_path.display().to_string();
+            let child = ov.word(&format!("Doe {fill} 1999"));
+            let encoded = ov.word(&spaced_text.replace(' ', "%20"));
+            let escaped = ov.word(&spaced_text.replace(' ', "\\ "));
+            let dotted = ov.word(&spaced_text.replace("/sources/", "/sources/.//"));
+            let label = ov.word(clinical);
+            // Any part of the record's name left behind is a leak, however
+            // it is written.
+            for tail in ["Exports ", "Exports%20", "Exports\\ "] {
+                ov.word(&format!("{tail}{fill}"));
+            }
             let noted = old_job(NOTED_JOB);
             w.run(
                 &noted,
                 OPEN_TENANT,
                 Some(serde_json::json!({
-                    "extra": format!("--data={}", spaced_path.display()),
+                    "extra": format!("--data={spaced_text}"),
                     "note": format!("trained on {spaced}."),
                     "slurm": format!("blut-{r}-0"),
                     "lease": format!("l-{r}"),
                     "ckpt": format!("{h}00"),
+                    "child": format!("--child={spaced_text}/Jane {child}.edf --epochs 3"),
+                    "url": format!("--url=file://{encoded}"),
+                    "esc": format!("--esc={escaped}"),
+                    "dot": format!("--dot={dotted}"),
+                    "owner": format!("alice@{label}"),
+                    "prefix": format!("ckpt 00{}", &h[..12]),
                 })),
                 &[],
             );
@@ -1023,11 +1044,13 @@ fn build_overlay(w: &World, shape: Shape, variant: u32) -> Overlay {
     // one of the shape's own, the same kind in A and B.
     let shape_hashes = ov.hashes.clone();
     // Every world: a restricted version of the open corpus, declaring its
-    // source (the open version keeps both names), and a restricted record
-    // named like a trial's role (a typed view keeps its type's words).
+    // source (the open version keeps both names), and restricted records
+    // named like a trial's role and a model card's field (a typed view
+    // keeps its type's words, a flattened struct's field names too).
     for (name, sha) in [
         (format!("{OPEN_CORPUS}@v1{fill}"), hx("f2", fill)),
         (format!("eval@v{fill}"), hx("f9", fill)),
+        (format!("metrics@v{fill}"), hx("f6", fill)),
     ] {
         let path = w.record(
             &ov.word(&name),
@@ -1980,7 +2003,16 @@ fn run_shape(shape: Shape) -> Vec<String> {
         // An open run's free-text arguments name restricted data: the
         // backstop replaces each where it stands.
         if shape == Shape::S21PathInsideArgs {
-            for needle in ["--data=[withheld]", "trained on [withheld]."] {
+            for needle in [
+                "--data=[withheld]",
+                "trained on [withheld].",
+                "--child=[withheld] --epochs 3",
+                "--url=file://[withheld]",
+                "--esc=[withheld]",
+                "--dot=[withheld]",
+                "alice@[withheld]",
+                "ckpt [withheld]",
+            ] {
                 wanted.push((needle.into(), "CliLineageTrace", noted_hash()));
             }
         }

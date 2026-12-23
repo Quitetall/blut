@@ -1134,7 +1134,7 @@ pub fn card(src: &Sources, tenant: Option<&str>, exp: &str, alias: &str) -> Resu
 /// [`card`], handed to `emit` with the export boundary that judged it, so
 /// whatever prints the card passes the boundary's backstop too (`blut exp
 /// card` prints its JSON through `emit_export` and its text through
-/// `scrub_rendered`). The card passed the boundary's redaction, in the
+/// `export_rendered`). The card passed the boundary's redaction, in the
 /// shape it is printed, before its hash was taken (the boundary's
 /// `model_card_as_shown`): a verdict's champion the boundary withholds, and
 /// any identifier it withholds in the decisions, read `[withheld]`, so the

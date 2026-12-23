@@ -447,21 +447,31 @@ release has had.
 - **The export backstop replaces what it missed, and keeps what it must
   not replace.** `redact` and `scrub` now replace a withheld registry
   record's path or name where spaces or delimiters are in it
-  (`--data=/srv/EEG Exports/rec.edf`, `trained on Ward 7 ICU`) and any path
-  inside its directory, a withheld job glued into a longer token (a Slurm
-  name `blut-<job>-0`, a lease `l-<job>`), and a withheld hash with more hex
-  after it. A record's name before `@` and a source id it declares are
-  withheld only when no record an export may show shares them (an open
-  `tuh@v3` exported as `[withheld]@v3` beside a withheld `tuh@v1`); the bare
-  words `clinical` and `restricted` stay as a key or inside text (every
-  catalog entry lost its `clinical` field, and licence names were cut); a
-  view keeps its type's own field and variant names (a restricted record
-  named `train@v1` made every experiment view answer 503); and a model card
-  is redacted before its hashes are taken (`lineage card` and `GET
-  /api/lineage/card` printed cards that failed their own verification, and
-  whose hash depended on what was withheld). Every `--json` export and every
-  web JSON route is redacted as its type serializes it
-  (`ExportBoundary::export_json`).
+  (`--data=/srv/EEG Exports/rec.edf`, `trained on Ward 7 ICU`), however a
+  path is written (percent-encoded, shell-escaped, a `file://` URL, `//`,
+  `/./`, `/x/..`), a path inside a withheld directory to the end of its
+  argument (`<dir>/Jane Doe 1999.edf` passed from its first space on), a
+  withheld job glued into a longer token (a Slurm name `blut-<job>-0`, a
+  lease `l-<job>`), a withheld hash or its rendered 12-character prefix
+  with more hex glued on either side (one index look-up per run of hex,
+  where every 64-character window was judged), and a restricted label after
+  an `@` (`alice@clinical/icu`). A record's name before `@` and a source id
+  it declares are withheld only when no record an export may show shares
+  them (an open `tuh@v3` exported as `[withheld]@v3` beside a withheld
+  `tuh@v1`); the bare words `clinical` and `restricted` are a label only
+  standing whole as data, a value or a map's key (every catalog entry lost
+  its `clinical` field, and licence names were cut); a view keeps its type's
+  own words, its field and variant names, a flattened struct's field names
+  and an internally tagged enum's tag (a restricted record named `train@v1`,
+  `known@v1` or `metrics@v1` made the experiment views, a queue estimate or
+  a model card answer 503, and one named `recipe` dropped a card's recipe);
+  text drawn from a value is drawn from the value redacted
+  (`ExportBoundary::export_rendered`; the queue page rendered its snapshot
+  unredacted); and a model card is redacted before its hashes are taken
+  (`lineage card` and `GET /api/lineage/card` printed cards that failed
+  their own verification, and whose hash depended on what was withheld).
+  Every `--json` export and every web JSON route is redacted as its type
+  serializes it (`ExportBoundary::export_json`).
 - **One fail-closed export boundary for every surface that leaves the box
   (`blut::export::ExportBoundary`, docs/EXPORT_BOUNDARY.md).** Restricted
   data leaked through one export path after another, each fixed on its own.

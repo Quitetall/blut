@@ -57,7 +57,8 @@ pub(super) struct RegistrySnapshot {
     /// Each record by every string that names it, and how: its name, its
     /// id and its paths (as written, lexical and canonical) are its own; the
     /// name before `@` and its declared source ids it may share with other
-    /// records ([`Naming::Alias`]).
+    /// records ([`Naming::Alias`]). Each also as the backstop reads text
+    /// (`super::redact::projected`).
     by_string: HashMap<String, Vec<(usize, Naming)>>,
     /// Each string of [`by_string`](Self::by_string) that is not one token
     /// (a path, a name with a space): by the first token it holds, longest
@@ -65,7 +66,8 @@ pub(super) struct RegistrySnapshot {
     phrases: HashMap<String, Vec<String>>,
     /// Such strings that hold no token at all.
     bare_phrases: Vec<String>,
-    /// Each record by its path, lexical and canonical.
+    /// Each record by its path, lexical, canonical and as the backstop
+    /// reads text.
     by_path: HashMap<PathBuf, Vec<usize>>,
 }
 
@@ -140,6 +142,11 @@ impl RegistrySnapshot {
                 {
                     names.extend(sources.into_iter().map(|s| (s.id, Naming::Alias)));
                 }
+                // Each also as the backstop reads text (a name or a path that
+                // holds `%20` or `\ ` literally): text is read so.
+                let names = names.into_iter().flat_map(|(name, naming)| {
+                    [(super::redact::projected(&name), naming), (name, naming)]
+                });
                 for (name, naming) in names {
                     if name.trim().is_empty() {
                         continue;
@@ -151,7 +158,8 @@ impl RegistrySnapshot {
                         None => slot.push((index, naming)),
                     }
                 }
-                for at in [lexical, path.clone()] {
+                let read = PathBuf::from(super::redact::projected(&lexical.display().to_string()));
+                for at in [lexical, path.clone(), read] {
                     let slot = snap.by_path.entry(at).or_default();
                     if !slot.contains(&index) {
                         slot.push(index);
@@ -244,13 +252,13 @@ impl RegistrySnapshot {
         self.by_path.get(path).map(Vec::as_slice).unwrap_or(&[])
     }
 
-    /// The SHA-256s of the records that start with the lowercase hex
-    /// `prefix`.
-    pub(super) fn shas_with_prefix(&self, prefix: &str) -> Vec<String> {
+    /// The SHA-256s of the records and bindings whose first 8 characters
+    /// occur in the lowercase hex run `hex`.
+    pub(super) fn shas_in(&self, hex: &str) -> Vec<String> {
         self.by_sha
             .keys()
             .chain(self.pins.keys())
-            .filter(|sha| sha.starts_with(prefix))
+            .filter(|sha| head_in(sha, hex))
             .cloned()
             .collect()
     }
@@ -357,14 +365,20 @@ impl ModelSnapshot {
             .unwrap_or(&[])
     }
 
-    /// The registered hashes that start with the lowercase hex `prefix`.
-    pub(super) fn hashes_with_prefix(&self, prefix: &str) -> Vec<String> {
+    /// The registered hashes whose first 8 characters occur in the
+    /// lowercase hex run `hex`.
+    pub(super) fn hashes_in(&self, hex: &str) -> Vec<String> {
         self.tenants
             .keys()
-            .filter(|hash| hash.starts_with(prefix))
+            .filter(|hash| head_in(hash, hex))
             .cloned()
             .collect()
     }
+}
+
+/// Whether the first 8 characters of `hash` occur in the hex run `hex`.
+pub(super) fn head_in(hash: &str, hex: &str) -> bool {
+    hash.get(..8).is_some_and(|head| hex.contains(head))
 }
 
 /// `path` canonical when it exists, else as given.
