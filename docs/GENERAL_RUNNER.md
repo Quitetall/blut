@@ -239,8 +239,15 @@ predecessor's output in edge order. Plan compilation skips its kind checks.
 ## 15. `EnvMode::Clean`
 
 `LocalSystemd::spawn_contained_with` with `EnvMode::Clean` does not forward
-the caller's environment, only the request's `env`. A systemd unit still
-starts from the user manager's environment, plus `PATH` and `HOME`.
+the caller's environment, only the request's `env`. A systemd unit gets
+`PATH` and `HOME` too, and nothing else of the user manager's environment:
+a unit starts from that environment and `--setenv` only adds to it, so
+BLUT reads it (`systemctl --user show-environment`) and unsets
+(`UnsetEnvironment=`) each variable the unit is not given, in either mode.
+Those systemd sets to describe the unit itself (`INVOCATION_ID`,
+`JOURNAL_STREAM`, …) are left to it. A unit is not started when that
+environment cannot be read. A variable the manager gains between the read
+and the start is not unset.
 
 ## 16. Test overrides
 

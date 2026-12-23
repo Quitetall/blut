@@ -274,6 +274,7 @@ fn one_cpu() -> AdmissionRequest {
         host_needs: ResourceNeeds::default(),
         host_label: None,
         preemptible: false,
+        drain: false,
     }
 }
 

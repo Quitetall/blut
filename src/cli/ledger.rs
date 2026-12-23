@@ -455,6 +455,7 @@ fn render_show(uid: &str, records: &[&Record]) -> String {
             Outcome::Killed => "killed",
             Outcome::Oom => "oom",
             Outcome::Failed => "failed",
+            Outcome::Preempted => "preempted",
         }
     }
     let mut out = format!("run {uid}\n");

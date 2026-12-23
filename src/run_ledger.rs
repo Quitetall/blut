@@ -109,6 +109,12 @@ pub enum Outcome {
     Killed,
     Oom,
     Failed,
+    /// It gave its GPU back on request and stopped at a checkpoint
+    /// (docs/PARTICIPATION.md P12, CONTRACT.md §13): not done and not
+    /// failed. It resumes from that checkpoint when the GPU is offered
+    /// again. A binary at or before 0.4.0-alpha.1 does not know it and
+    /// counts such a line as malformed.
+    Preempted,
 }
 
 /// The join key. Every field is something one of the eleven existing provenance
@@ -848,6 +854,28 @@ mod tests {
             .unwrap();
         let tiers = l.tiers().unwrap();
         assert_eq!(tiers.get("d"), Some(&Tier::Recorded));
+        let _ = std::fs::remove_file(l.path());
+    }
+
+    #[test]
+    fn a_handoff_ends_a_record_as_preempted() {
+        // The wire value blut_core's Python writer uses (OUTCOMES).
+        assert_eq!(
+            serde_json::to_value(Outcome::Preempted).unwrap(),
+            serde_json::json!("preempted")
+        );
+        let l = tmp_ledger("preempted");
+        l.append(&ended("p", Tier::Scratch, Outcome::Preempted))
+            .unwrap();
+        let read = l.read().unwrap();
+        assert_eq!(read.malformed, 0);
+        assert!(read.records.iter().any(|r| matches!(
+            r,
+            Record::RunEnded {
+                outcome: Outcome::Preempted,
+                ..
+            }
+        )));
         let _ = std::fs::remove_file(l.path());
     }
 }

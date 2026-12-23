@@ -182,7 +182,9 @@ The track adds `file`, `withdraw`, `supersede`, `backfill_overrun`,
 `presence_no_victim` and `presence_preempt` (PT-GPU)
 (`blut_types::sched::SCHED_EVENT_KINDS`). PT-CAP adds `presence_caps`
 (`broker::presence_caps::EVENT_PRESENCE_CAPS`), PT-GAME `presence_trigger`
-(`broker::presence_triggers::EVENT_PRESENCE_TRIGGER`). `file` and
+(`broker::presence_triggers::EVENT_PRESENCE_TRIGGER`), PT-REL
+`presence_release` (`broker::preempt::EVENT_PRESENCE_RELEASE`), one per
+release step after the request. `file` and
 `withdraw` are written only once S3-sim turns
 `broker::trace::RECORD_FILE_EVENTS` on, together with the readers that count
 the ledger's records.
@@ -838,13 +840,16 @@ and a change of state reaches it at its next poll. Interactive work is never
 capped, and a nested ticket is never held (its parent holds the lease). A
 node that declares no GPU adds nothing to the cap.
 
-**The CLI** (hidden). `blut host presence show [--explain] [--json]
-[--readings FILE]` prints the effective state and what the next tick would
-conclude from the readings, without writing anything; `--readings` (or
-`$BLUT_ADMISSION_READINGS`) replaces the host's readings, and the output of
-`--explain --json` is itself a readings file. `set present|away --for DUR
-[--reason TEXT]` writes the override: `--for` is required and at most 24h, and
-`set` refuses while `[presence]` is off. `clear` removes it.
+**The CLI.** The owner uses these, so they are not hidden. `blut host
+presence show [--explain] [--json] [--readings FILE]` prints the effective
+state, the profile and release mode in force and the local GPU jobs
+(PT-REL), and what the next tick would conclude from the readings, without
+writing anything; `--readings` (or `$BLUT_ADMISSION_READINGS`) replaces the
+host's readings, and the output of `--explain --json` is itself a readings
+file. `set present|away --for DUR [--profile NAME] [--release MODE]
+[--reason TEXT]` writes the override: `--for` is required and at most 24h,
+`--profile` must name a profile of the config (PT-REL), and `set` refuses
+while `[presence]` is off. `clear` removes it.
 
 **HTCondor mapping.**
 
@@ -2871,18 +2876,22 @@ work and nodes without a GPU are never refused for this.
    preemptible leases, newest admitted first, and writes
    `preempt/<job>/<node>.json` (`blut.preempt-request/v1`: the lease, the
    profile, the reason and `grace_ms`) in the admission state directory,
-   with a `presence_preempt` event. A lease already asked counts as released
-   and is not asked again. Caps still exceeded because nothing left is
-   preemptible are reported in `blut queue tick --json` as `preempt_stuck`;
-   `--dry-run` lists `would_preempt` and writes nothing. Requests whose node
-   holds no lease any more are removed.
-2. The launch process running the node polls for its request (every
-   250 ms), removes it, and sends the command SIGTERM: every process of its
-   systemd unit (`systemctl --user kill --signal=SIGTERM`), else the child's
-   process group when it leads one, else the child. A `sh` node should
-   `exec` its trainer. The command has `[presence] preempt_grace_secs`
-   (default 120, 1 to 3600) to checkpoint and exit; then the tree is
-   killed.
+   with a `presence_preempt` event. A lease already asked is picked first
+   and is not asked again, so no second node is asked while the first is on
+   its way out. Caps still exceeded because nothing left is preemptible are
+   reported in `blut queue tick --json` as `preempt_stuck`; `--dry-run`
+   lists `would_preempt` and writes nothing. Requests whose lease is gone
+   are removed. The tick is the request's only writer (PT-REL).
+2. The executor running the node polls its request (every 250 ms)
+   and acts on its release mode (PT-REL). For `graceful` it calls the
+   stage's release handle's `terminate`; a command node's sends SIGTERM to
+   every process of its systemd unit (`systemctl --user kill
+   --signal=SIGTERM`), else the child's process group when it leads one,
+   else the child. A `sh` node should `exec` its trainer. The stage has
+   `[presence] preempt_grace_secs` (default 120, 1 to 3600) to checkpoint
+   and exit; then the handle's `kill` sends SIGKILL the same way. The
+   executor acts only on a request written for its own lease; the tick
+   removes the request once that lease is gone.
 3. The trainer, on SIGTERM, writes a checkpoint and its `running` marker
    with the checkpoint's `step` (CONTRACT.md §8) and exits. A command that
    exits with a success code within the grace is simply done.
@@ -2904,12 +2913,176 @@ exactly once. `broker::preempt` unit-tests the victim rule and the refusal.
 Running it with a real GPU trainer needs the owner's go.
 <!-- PT-GPU:end -->
 
+<!-- PT-REL:begin -->
+### PT-REL: GPU release modes
+
+Decision P12 of [PARTICIPATION.md](PARTICIPATION.md): the owner chooses how
+the GPU is taken back from training, at the next checkpoint or now, by hand
+or through a profile and its triggers, and it goes back to training at lock
+or bedtime. PT-REL extends PT-GPU; everything there still holds.
+
+**The modes.** `next-checkpoint` < `graceful` < `now`
+(`blut_types::sched::ReleaseMode`).
+
+| Mode | What the executor does to the node | Work lost | GPU back |
+|---|---|---|---|
+| `next-checkpoint` | creates the node's drain file; the command writes its next scheduled checkpoint and exits 75 | none | at that checkpoint |
+| `graceful` | SIGTERM, `preempt_grace_secs`, then SIGKILL (PT-GPU) | none if the command checkpoints on SIGTERM | seconds to minutes |
+| `now` | SIGKILL through the stage's handle (a command node's: every process of its unit with `systemctl --user kill --signal=SIGKILL`, else its process group, else the child); the stage's cancel token fires if it outlives that by 15 s | since the last checkpoint | at once |
+
+**Configuration.**
+
+```toml
+[presence]
+no_session = "away"            # training before login keeps the GPU
+release = "next-checkpoint"    # default graceful
+drain_max_secs = 1800          # a drain pending this long becomes graceful; 60 to 86400
+
+[presence.profiles.present]
+classes = ["batch"]
+gpu = false
+
+[presence.profiles.game]
+classes = ["batch"]
+gpu = false
+release = "now"
+
+[[presence.triggers]]
+source = "gamemode"
+profile = "game"
+linger_secs = 60
+release = "now"                # optional; wins over the profile's
+```
+
+`release` on a profile, or on a trigger, whose profile caps no GPU is
+refused at parse, as is an unknown mode or a `drain_max_secs` out of range.
+
+**Which mode.** First match wins (`PresenceConfig::release_mode`): the
+override's `--release` (`request`), the trigger in force (`trigger`; none
+while an override is in force), the profile in force (`profile`), else
+`[presence] release` (`default`). `blut host presence show` and `blut queue
+tick --json` name the mode and its source.
+
+**Declaring a drain.** A command node with `drain = true` (it needs
+`preemptible = true`, which needs `checkpoint = true`) gets
+`BLUT_DRAIN_FILE` and `BLUT_CHECKPOINT_STATUS` (CONTRACT.md §13): absolute
+paths in `<job dir>/gpu-handoff/<node>/`, `drain.json` and
+`checkpoint-status.json`. The executor removes any drain file before an
+attempt starts, and the status file on a fresh start (not on a resume).
+The ticket carries `meta.drain`. A node without it cannot drain:
+`next-checkpoint` falls back to `graceful` for it, and the request, the
+`presence_preempt` event and `gpu_jobs` say so (`release_asked`,
+`release_fallback`).
+
+**Library stages.** A compiled-in stage declares the same with
+`Stage::checkpoint_slot`, `Stage::preemptible` and `Stage::drains`
+(CONTRACT.md §13). The executor sets `StageContext::handoff`
+(`StageHandoff`: `drain_file()`, `status_file()`, `env_vars()`,
+`apply_to(&mut Command)`) when all three hold, and the stage forwards the two
+variables to its trainer. The stage puts a `StageRelease` handle (`async fn
+terminate(&self) -> bool`, SIGTERM; `async fn kill(&self) -> bool`, SIGKILL)
+in `StageContext::release` (`ReleaseSlot::set`) once its trainer runs; a
+stage with no handle there is stopped through its cancel token. It returns
+`StageError::Preempted { detail }` when its trainer stopped at a checkpoint
+on request (exit 75). A command node is one such stage: it registers its
+process (`containment::Signaller`) and turns exit 75 into `Preempted`.
+
+**The tick.** `preempt_pass` (`broker::preempt::plan`, pure) decides:
+
+- a lease the profile in force takes that is not releasing gets a request
+  with the mode in force, or its fallback (`presence_preempt`, with
+  `release`, `asked`, `fallback` and `source`);
+- a lease already releasing with a milder mode than the one in force is
+  raised to it, and a drain pending `drain_max_secs` or more is raised to
+  `graceful`; a release is never lowered (`presence_release`, step
+  `escalated`, with `from`, `to` and `why`);
+- a draining lease the profile no longer takes (`away`, `clear`, a trigger
+  that ended) has its request removed (`presence_release`, step
+  `cancelled`). A `graceful` or `now` release stays: a signal cannot be
+  taken back, and the node resumes once the GPU is offered again.
+
+`blut queue tick --json` lists `release`, `preempted`, `escalated` and
+`cancelled`; `--dry-run` lists `would_preempt`, `would_escalate` and
+`would_cancel` and writes nothing.
+
+**The node.** While a preemptible stage runs, the executor
+(`framework::executor::release::guard`) polls its request every 250 ms and
+acts once per mode, never weaker: `drain` (the drain file is created),
+`drain_withdrawn` (the request is gone while only the drain was asked: the
+drain file is removed and the stage runs on), `sigterm` (the handle's
+`terminate`; `kill` when the grace ends), `sigkill` (the handle's `kill`),
+and `stopped` (with `how`) when the attempt ends as preempted, each a
+`presence_release` event. The drain file is removed when the attempt ends,
+whatever the end.
+
+**The end of the attempt** (`framework::executor::release::judge`):
+
+- `StageError::Preempted` after a request: preempted (it stopped at a
+  checkpoint); a command node reports exit 75 as `Preempted`;
+- a success: done, even after a request, unless the stage had no handle and
+  was stopped through its cancel token, when it is preempted;
+- any other error after a signal (or the cancel token): preempted;
+- anything else is unchanged, and `Preempted` without a request is a
+  failure.
+
+A preempted attempt is retried without spending a retry, as in PT-GPU. The
+run ledger has the outcome `preempted` (`run_ledger::Outcome::Preempted`,
+`"preempted"` on the wire): a trainer that writes its own run record ends a
+handed-off run with it, and a plan that ends on a `Preempted` stage error
+(not cancelled) is recorded so. Binaries at or before 0.4.0-alpha.1 count
+such a line as malformed (docs/EXPERIMENTS.md D5).
+
+**What the console reads.** `blut host presence show --json`
+(`blut.presence-show/v1`, additive) adds `override` (`state`,
+`since_unix_ms`, `until_unix_ms`, `by`, and `profile`, `release` and
+`reason` when set; absent when there is none), `release` (`mode`,
+`source`), `profiles` (`name`, `caps_gpu`, `summary`, and `release` when
+set), `drain_max_secs`, `preempt_grace_secs`, `participation` (the caps
+applied, as `blut host show`), and `gpu_jobs`: one entry per local
+top-level GPU node in the ledger, leased or waiting. Unlike the top level,
+every key of an entry is always there, null when it is not known, as the
+console contract asks:
+
+| Key | What |
+|---|---|
+| `job`, `node`, `gpus`, `class`, `preemptible`, `drain` | the node |
+| `state` | `running`, `draining` (a drain is asked), `stopping` (a signal is asked), `waiting_for_gpu` (not leased), `resuming` (leased, and its last status is from before this attempt) |
+| `release`, `release_requested_unix_ms` | the release under way |
+| `release_asked`, `release_fallback` | the mode asked when it got a fallback, and why |
+| `release_deadline_unix_ms` | when the release gets stronger by itself: a drain at `drain_max_secs`, `graceful` at the end of its grace |
+| `checkpoint` | the command's last status: `schema` and its six numbers, each null unless a whole number |
+| `lose_if_now_secs` | seconds since the last checkpoint of this attempt, or since the attempt was admitted when that is later |
+| `next_checkpoint_in_secs` | seconds to `next_checkpoint_eta_unix_ms`, rounded up, 0 when past |
+
+The status file is untrusted: it is opened without following a symlink and
+without blocking on a FIFO, must be a regular file of at most 64 KiB holding
+a JSON object with `"schema": "blut.checkpoint-status/v1"`, and only whole
+numbers from 0 to 2^64 - 1 are kept.
+
+`blut host presence set present --for 3h --profile game --release now` is
+the button: `--profile` must name a profile of the config (else exit 2,
+listing them, and nothing is written), and the result
+(`blut.presence-set-result/v1`) adds `profile` and `by`, and `release` and
+`reason` when given. `blut host presence clear`, or the override ending, gives the
+GPU back.
+
+**Tests.** `tests/gpu_release.rs` drives each mode through `blut run
+FILE.toml`, the ledger, `blut host presence set` and `blut queue tick`, with
+a fake GPU and stub trainers that drain and exit 75, checkpoint on SIGTERM,
+or ignore every request: each mode end to end, escalation, a drain cancelled
+when the GPU is given back, `drain_max_secs`, the fallback for a node
+without `drain`, a malicious status file, and `--profile` naming a missing
+profile. `broker::preempt` unit-tests the plan, the exit rule and the status
+reader. Running it on a real GPU is the owner's.
+<!-- PT-REL:end -->
+
 <!-- PT-GPU-UI:begin -->
 ### PT-GPU-UI: taking the GPU from the terminal and the tray
 
 Training holds the GPU while nobody is at the desk. When the owner sits down
 to play or work, they take the GPU, either at the job's next checkpoint (no
-work lost) or now (the work since its last checkpoint is lost). At night they
+work lost) or now (the work since its last checkpoint is lost): PT-REL's
+`next-checkpoint` and `now`. At night they
 give it back, or the override they set simply ends. Two clients do this:
 the cockpit (`blut tui`, key `U`) and a desktop tray icon (`blut-tray`). Both
 read `blut host presence show --json` and act only through `blut host
@@ -2918,7 +3091,8 @@ That one path means a take from the tray, the cockpit or a shell is the same
 audited override.
 
 **What the clients read.** They read the `gpu_jobs` list of `presence show
---json` (schema `blut.presence-show/v1` or `/v2`). Each entry gives the job,
+--json` (schema `blut.presence-show/v1` or `/v2`; PT-REL lists every key).
+Each entry gives the job,
 node, GPUs, class, `preemptible`, `drain`, its state (`running`, `draining`,
 `stopping`, `waiting_for_gpu`, `resuming`), the release asked for, its
 last checkpoint, `lose_if_now_secs` and `next_checkpoint_in_secs`. From this

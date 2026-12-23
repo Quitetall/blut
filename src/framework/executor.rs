@@ -82,6 +82,7 @@ mod node;
 mod parallel;
 mod pipeline;
 mod prepare;
+mod release;
 mod request;
 mod run;
 mod run_node;

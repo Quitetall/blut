@@ -302,6 +302,11 @@ pub trait StageDyn: Send + Sync + 'static {
         false
     }
 
+    /// Erased [`Stage::drains`]. A bad-args deserialize is `false`.
+    fn drains_erased(&self, _args: &serde_json::Value) -> bool {
+        false
+    }
+
     /// Erased [`Stage::semantics`]. Undecodable args give the legacy
     /// semantics of [`deterministic`](Self::deterministic).
     fn semantics_erased(&self, _args: &serde_json::Value) -> blut_types::semantics::StageSemantics {
@@ -874,6 +879,12 @@ impl<S: Stage> StageDyn for S {
     fn preemptible_erased(&self, args: &serde_json::Value) -> bool {
         serde_json::from_value::<S::Args>(args.clone())
             .map(|typed| self.preemptible(&typed))
+            .unwrap_or(false)
+    }
+
+    fn drains_erased(&self, args: &serde_json::Value) -> bool {
+        serde_json::from_value::<S::Args>(args.clone())
+            .map(|typed| self.drains(&typed))
             .unwrap_or(false)
     }
 

@@ -141,27 +141,21 @@ const NOT_FORWARDED: &[&str] = &[
 /// This process's environment as a list a transient service can be given,
 /// with `extra` added last (an `extra` name replaces the inherited value).
 ///
-/// A `systemd-run --user` service starts from the user manager's minimal
+/// A `systemd-run --user` service starts from the user manager's
 /// environment, not the caller's; every other backend's child inherits the
-/// caller's. Passing the caller's environment explicitly makes a
+/// caller's. Passing the caller's environment explicitly, and unsetting the
+/// manager's variables it does not hold ([`names_to_unset`]), makes a
 /// systemd-contained stage see what a directly spawned one would. Skipped:
 /// variables that are not valid UTF-8, whose name is not a portable shell
 /// identifier (exported shell functions such as `BASH_FUNC_x%%`), whose
 /// value holds a control character other than tab or newline (systemd refuses
 /// the assignment), and the ones systemd manages ([`NOT_FORWARDED`]).
 pub(crate) fn inherited_env(extra: &[(String, String)]) -> Vec<(String, String)> {
-    let valid_name = |k: &str| {
-        let mut chars = k.chars();
-        chars
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    };
     let valid_value = |v: &str| !v.chars().any(|c| c.is_control() && c != '\t' && c != '\n');
     let mut out: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .filter(|(k, v)| {
-            valid_name(k)
+            valid_env_name(k)
                 && valid_value(v)
                 && !NOT_FORWARDED.contains(&k.as_str())
                 && !extra.iter().any(|(e, _)| e == k)
@@ -170,6 +164,85 @@ pub(crate) fn inherited_env(extra: &[(String, String)]) -> Vec<(String, String)>
     out.sort();
     out.extend(extra.iter().cloned());
     out
+}
+
+/// The names in the user manager's environment block, which every unit it
+/// starts begins with (`systemctl --user show-environment`, the manager
+/// `systemd-run --user` talks to). Err says why they could not be read.
+pub(crate) fn user_manager_env_names() -> std::result::Result<Vec<String>, String> {
+    read_user_manager_env_names(std::process::Command::new("systemctl"))
+}
+
+/// [`user_manager_env_names`], through `systemctl`.
+fn read_user_manager_env_names(
+    mut systemctl: std::process::Command,
+) -> std::result::Result<Vec<String>, String> {
+    let out = systemctl
+        .args(["--user", "show-environment"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("`systemctl --user show-environment` did not run: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`systemctl --user show-environment` failed ({})",
+            out.status
+        ));
+    }
+    Ok(parse_env_names(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The variable names in `systemctl show-environment` output: what comes
+/// before the first `=` of a line, when that is a portable name. systemd
+/// prints each variable on one line, quoting a value that holds a newline
+/// as `$'…'`; a line that names no variable is skipped.
+fn parse_env_names(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = text
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .filter(|name| valid_env_name(name))
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Whether `name` is a portable environment variable name: a letter or
+/// `_`, then letters, digits and `_`.
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The variables of the user manager's environment block (`manager`) that a
+/// unit given the variables `given` must have unset, sorted: every one it is
+/// not given, except those systemd sets for each unit itself
+/// ([`NOT_FORWARDED`]). A unit starts from that block, and `--setenv` only
+/// adds to it, so without this a variable the run does not have (one a
+/// caller removed, or one a clean command stage does not pass) would reach
+/// the unit with the manager's value. `UnsetEnvironment=` is applied last,
+/// after `--setenv`, so a name given is never in it.
+pub(crate) fn names_to_unset<'a>(
+    manager: &[String],
+    given: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let given: std::collections::BTreeSet<&str> = given.into_iter().collect();
+    let mut unset: Vec<String> = manager
+        .iter()
+        .filter(|name| {
+            valid_env_name(name)
+                && !given.contains(name.as_str())
+                && !NOT_FORWARDED.contains(&name.as_str())
+        })
+        .cloned()
+        .collect();
+    unset.sort();
+    unset.dedup();
+    unset
 }
 
 impl Containment for SystemdCgroup {
@@ -225,6 +298,10 @@ impl SystemdCgroup {
     /// its command line). `LocalSystemd::spawn_contained` names the BLUT job
     /// there, which is how `blut cancel` tells the job's unit from a later
     /// one that got the same name.
+    ///
+    /// The unit gets `PATH`, `HOME` and `env`, and nothing else of the user
+    /// manager's environment block: every other variable there is unset
+    /// ([`names_to_unset`]). Refused when that block cannot be read.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn wrap_described(
         &self,
@@ -235,6 +312,33 @@ impl SystemdCgroup {
         unit: &str,
         caps: &CapSpec,
         description: Option<&str>,
+    ) -> Result<WrappedRun> {
+        self.wrap_in_manager(
+            program,
+            args,
+            cwd,
+            env,
+            unit,
+            caps,
+            description,
+            user_manager_env_names,
+        )
+    }
+
+    /// [`SystemdCgroup::wrap_described`] for a user manager whose
+    /// environment block holds the names `manager_env` gives, read once the
+    /// caps have been checked.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn wrap_in_manager(
+        &self,
+        program: &Path,
+        args: &[String],
+        cwd: &Path,
+        env: &[(String, String)],
+        unit: &str,
+        caps: &CapSpec,
+        description: Option<&str>,
+        manager_env: impl FnOnce() -> std::result::Result<Vec<String>, String>,
     ) -> Result<WrappedRun> {
         if program.as_os_str().is_empty() {
             return Err(TrainError::other("systemd wrap: empty program"));
@@ -253,12 +357,28 @@ impl SystemdCgroup {
         // A SMALL swap ceiling (default 2G) so a residual overshoot OOM-kills
         // the UNIT fast instead of thrashing host swap.
         let swap_max = mem_knob(caps.swap_max, "SWAPMAX", "2G");
-        // PATH + HOME are forwarded too: the --user manager's environment is
-        // minimal otherwise.
+        // PATH + HOME are forwarded too: a clean request may not name them.
         let home_and_path: Vec<(&str, String)> = ["PATH", "HOME"]
             .into_iter()
             .filter_map(|key| Some((key, std::env::var(key).ok()?)))
             .collect();
+        // The unit starts from the manager's environment block: what the run
+        // does not have is unset, so a variable the caller removed (or a
+        // clean request leaves out) does not come back with the manager's
+        // value.
+        let manager = manager_env().map_err(|why| {
+            TrainError::other(format!(
+                "systemd containment: the user manager's environment cannot be read ({why}), \
+                 so {unit} would start with its variables, which this run does not have"
+            ))
+        })?;
+        let unset = names_to_unset(
+            &manager,
+            home_and_path
+                .iter()
+                .map(|(k, _)| *k)
+                .chain(env.iter().map(|(k, _)| k.as_str())),
+        );
         let env_by_name = imports_env_by_name();
         let argv = systemd_run_argv(&SystemdRun {
             unit,
@@ -270,6 +390,7 @@ impl SystemdCgroup {
             caps,
             home_and_path: &home_and_path,
             env,
+            unset: &unset,
             env_by_name,
             verbatim: expansion_can_be_disabled(),
             cpu_idle_supported: cpu_idle_supported(version),
@@ -464,6 +585,9 @@ pub(crate) struct SystemdRun<'a> {
     pub(crate) home_and_path: &'a [(&'a str, String)],
     /// The invocation's variables, forwarded after them.
     pub(crate) env: &'a [(String, String)],
+    /// The user manager's variables the unit must not get
+    /// ([`names_to_unset`]): `UnsetEnvironment=`, when there are any.
+    pub(crate) unset: &'a [String],
     /// Whether `--setenv=NAME` imports the value from the client's
     /// environment ([`imports_env_by_name`]).
     pub(crate) env_by_name: bool,
@@ -487,7 +611,8 @@ pub(crate) struct SystemdRun<'a> {
 /// sets them, so a run without them gets exactly the arguments it got before
 /// they existed. An idle CPU weight is `CPUWeight=idle`, or `CPUWeight=1`
 /// where `run.cpu_idle_supported` is false. The caller checks `run.caps` with
-/// [`check_unit_caps`] first.
+/// [`check_unit_caps`] first. `UnsetEnvironment=` appears only when
+/// `run.unset` names a variable, after the other properties.
 ///
 /// Where `run.env_by_name`, a variable goes on the command line by name only
 /// and the caller puts its value on the client's environment: a command line
@@ -530,6 +655,10 @@ pub(crate) fn systemd_run_argv(run: &SystemdRun<'_>) -> Vec<OsString> {
     }
     if let Some(policy) = run.caps.oom_policy {
         properties.push(format!("OOMPolicy={}", oom_policy_name(policy)));
+    }
+    // Names only (portable identifiers), split at spaces by systemd-run.
+    if !run.unset.is_empty() {
+        properties.push(format!("UnsetEnvironment={}", run.unset.join(" ")));
     }
     for property in properties {
         argv.push("-p".into());
@@ -655,6 +784,16 @@ mod tests {
     /// `/tmp/job`, described, 8G/40G/2G memory, PATH and HOME plus two
     /// invocation variables, `python3 train.py a$b`.
     fn golden_argv(caps: &CapSpec, env_by_name: bool, verbatim: bool) -> Vec<String> {
+        golden_argv_unsetting(caps, env_by_name, verbatim, &[])
+    }
+
+    /// [`golden_argv`], with the manager's variables `unset` unset.
+    fn golden_argv_unsetting(
+        caps: &CapSpec,
+        env_by_name: bool,
+        verbatim: bool,
+        unset: &[String],
+    ) -> Vec<String> {
         let home_and_path = [
             ("PATH", "/usr/bin".to_string()),
             ("HOME", "/home/u".to_string()),
@@ -674,6 +813,7 @@ mod tests {
             caps,
             home_and_path: &home_and_path,
             env: &env,
+            unset,
             env_by_name,
             verbatim,
             cpu_idle_supported: true,
@@ -751,6 +891,47 @@ mod tests {
                 "python3",
                 "train.py",
                 "a$$b",
+            ]
+        );
+    }
+
+    /// The manager's variables the run lacks are unset by one property,
+    /// after the others and before the variables the unit is given.
+    #[test]
+    fn argv_unsets_the_managers_variables_the_run_lacks() {
+        let caps = CapSpec::new().with_mem_max(Some(8 * GIB));
+        let unset = ["TMPDIR".to_string(), "XDG_CONFIG_HOME".to_string()];
+        assert_eq!(
+            golden_argv_unsetting(&caps, true, true, &unset),
+            [
+                "--user",
+                "--pipe",
+                "--wait",
+                "--collect",
+                "--unit=blut-job-stage-7-1",
+                "-p",
+                "MemoryAccounting=yes",
+                "-p",
+                "MemoryMax=8G",
+                "-p",
+                "MemoryHigh=40G",
+                "-p",
+                "MemorySwapMax=2G",
+                "-p",
+                "TimeoutStopSec=10s",
+                "-p",
+                "UnsetEnvironment=TMPDIR XDG_CONFIG_HOME",
+                "--working-directory=/tmp/job",
+                "--description=blut job 20261209-000000-000000001",
+                "--setenv=PATH",
+                "--setenv=HOME",
+                "--setenv=PYTHONPATH",
+                "--setenv=BLUT_JOB",
+                "--expand-environment=no",
+                "--",
+                "python3",
+                "train.py",
+                "a$b",
             ]
         );
     }
@@ -861,13 +1042,15 @@ mod tests {
     #[test]
     fn weights_and_quotas_systemd_would_refuse_are_rejected() {
         let wrap = |caps: CapSpec| {
-            SystemdCgroup.wrap_command(
+            SystemdCgroup.wrap_in_manager(
                 Path::new("sleep"),
                 &["1".into()],
                 Path::new("/tmp/job"),
                 &[],
                 "blut-job-stage",
                 &caps,
+                None,
+                || Ok(Vec::new()),
             )
         };
         for caps in [
@@ -926,13 +1109,15 @@ mod tests {
             ..Default::default()
         };
         let wr = be
-            .wrap_command(
+            .wrap_in_manager(
                 &PathBuf::from("python3"),
                 &["train.py".into(), "--epochs".into(), "5".into()],
                 &PathBuf::from("/tmp/job"),
                 &[("PYTHONPATH".into(), "/x".into())],
                 "blut-job-stage",
                 &caps,
+                None,
+                || Ok(Vec::new()),
             )
             .unwrap();
         let std = wr.command.as_std();
@@ -981,7 +1166,7 @@ mod tests {
     #[test]
     fn a_description_goes_before_the_command() {
         let wr = SystemdCgroup
-            .wrap_described(
+            .wrap_in_manager(
                 &PathBuf::from("sleep"),
                 &["--description=not-an-option".into()],
                 &PathBuf::from("/tmp/job"),
@@ -989,6 +1174,7 @@ mod tests {
                 "blut-job-stage",
                 &CapSpec::default(),
                 Some("blut job 20261030-000000-000000001"),
+                || Ok(Vec::new()),
             )
             .unwrap();
         let argv: Vec<String> = wr
@@ -1004,6 +1190,190 @@ mod tests {
             .expect("description set");
         assert!(described < dd, "{argv:?}");
         assert_eq!(argv[dd + 2], "--description=not-an-option");
+    }
+
+    /// The `systemd-run` arguments [`SystemdCgroup::wrap_in_manager`]
+    /// builds for `env` under a user manager whose environment block holds
+    /// `manager`.
+    fn argv_under(manager: &[&str], env: &[(String, String)]) -> Vec<String> {
+        let manager: Vec<String> = manager.iter().map(|n| n.to_string()).collect();
+        let wr = SystemdCgroup
+            .wrap_in_manager(
+                Path::new("python3"),
+                &["train.py".into()],
+                Path::new("/tmp/job"),
+                env,
+                "blut-job-stage",
+                &CapSpec::default(),
+                None,
+                || Ok(manager),
+            )
+            .unwrap();
+        wr.command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The names of the `UnsetEnvironment=` property in `argv`, `None` when
+    /// it has none.
+    fn unset_in(argv: &[String]) -> Option<Vec<String>> {
+        let at = argv
+            .iter()
+            .position(|a| a.starts_with("UnsetEnvironment="))?;
+        assert_eq!(argv[at - 1], "-p", "{argv:?}");
+        let dd = argv.iter().position(|a| a == "--").unwrap();
+        assert!(at < dd, "after the command: {argv:?}");
+        Some(
+            argv[at]["UnsetEnvironment=".len()..]
+                .split(' ')
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+
+    /// A unit starts from the user manager's environment block, and
+    /// `--setenv` only adds to it: a variable the run does not have (one a
+    /// caller such as blut-web removed, `TMPDIR` here) is unset, or the unit
+    /// would get the manager's value.
+    #[test]
+    fn a_unit_gets_none_of_the_managers_variables_the_run_does_not_have() {
+        let env = [
+            ("PYTHONPATH".to_string(), "/x".to_string()),
+            ("LANG".to_string(), "C.UTF-8".to_string()),
+        ];
+        let argv = argv_under(
+            &[
+                "LANG",
+                "PYTHONPATH",
+                "TMPDIR",
+                "XDG_CONFIG_HOME",
+                "INVOCATION_ID",
+                "PATH",
+                "HOME",
+            ],
+            &env,
+        );
+        let unset = unset_in(&argv).expect("UnsetEnvironment= set");
+        // What the run has is given, and stays; what systemd sets for the
+        // unit itself is left to it. `PATH` and `HOME` are forwarded when
+        // this process has them.
+        let mut expect = vec!["TMPDIR".to_string(), "XDG_CONFIG_HOME".to_string()];
+        for name in ["HOME", "PATH"] {
+            if std::env::var(name).is_err() {
+                expect.push(name.to_string());
+            }
+        }
+        expect.sort();
+        assert_eq!(unset, expect, "{argv:?}");
+        for given in ["PYTHONPATH", "LANG"] {
+            assert!(
+                argv.contains(&format!("--setenv={given}"))
+                    || argv
+                        .iter()
+                        .any(|a| a.starts_with(&format!("--setenv={given}="))),
+                "{argv:?}"
+            );
+        }
+        // A manager with nothing more than the run has: no property at all.
+        let argv = argv_under(&["LANG", "PYTHONPATH"], &env);
+        assert_eq!(unset_in(&argv), None, "{argv:?}");
+    }
+
+    #[test]
+    fn a_unit_is_refused_when_the_managers_environment_cannot_be_read() {
+        let err = SystemdCgroup
+            .wrap_in_manager(
+                Path::new("python3"),
+                &[],
+                Path::new("/tmp/job"),
+                &[],
+                "blut-job-stage",
+                &CapSpec::default(),
+                None,
+                || Err("no bus".to_string()),
+            )
+            .err()
+            .expect("started without the manager's environment");
+        let why = err.to_string();
+        assert!(
+            why.contains("the user manager's environment cannot be read (no bus)"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn the_unset_list_names_only_what_the_unit_is_not_given() {
+        let manager: Vec<String> = [
+            "TMPDIR",
+            "A",
+            "PATH",
+            "MANAGERPID",
+            "NOTIFY_SOCKET",
+            "BASH_FUNC_x%%",
+            "A",
+        ]
+        .iter()
+        .map(|n| n.to_string())
+        .collect();
+        assert_eq!(
+            names_to_unset(&manager, ["PATH", "B"]),
+            ["A".to_string(), "TMPDIR".to_string()]
+        );
+        assert_eq!(
+            names_to_unset(&manager, ["PATH", "A", "TMPDIR"]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn show_environment_output_gives_the_names() {
+        let text = "HOME=/home/u\nTMPDIR=/tmp\nGREETING=$'a\\nb=c'\n\
+                    not a variable\n=x\n1BAD=y\nEMPTY=\nPATH=/usr/bin\n";
+        assert_eq!(
+            parse_env_names(text),
+            ["EMPTY", "GREETING", "HOME", "PATH", "TMPDIR"]
+        );
+    }
+
+    /// The names are read from `systemctl --user show-environment`; a
+    /// failed one is an error, not an empty list.
+    #[cfg(unix)]
+    #[test]
+    fn the_managers_names_are_read_from_systemctl() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let shim = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        // It prints the names when asked for exactly `--user show-environment`.
+        let ok = shim(
+            "ok",
+            r#"[ "$1 $2" = "--user show-environment" ] || exit 3
+printf 'TMPDIR=/srv/ws/tmp\nPATH=/usr/bin\n'"#,
+        );
+        let failing = shim("failing", "exit 1");
+        let read = |path: &Path| {
+            // ETXTBSY while another test's fork holds a fresh script open.
+            for _ in 0..50 {
+                match read_user_manager_env_names(std::process::Command::new(path)) {
+                    Err(why) if why.contains("Text file busy") => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    other => return other,
+                }
+            }
+            panic!("{} stayed busy", path.display())
+        };
+        assert_eq!(read(&ok).unwrap(), ["PATH", "TMPDIR"]);
+        let why = read(&failing).unwrap_err();
+        assert!(why.contains("failed"), "{why}");
+        let why = read(&dir.path().join("missing")).unwrap_err();
+        assert!(why.contains("did not run"), "{why}");
     }
 
     #[test]
@@ -1113,6 +1483,7 @@ cpu_quota_from_needs = false
             caps,
             home_and_path: &[],
             env: &[],
+            unset: &[],
             env_by_name: version >= SETENV_BY_NAME_SINCE,
             verbatim: version >= EXPAND_ENVIRONMENT_SINCE,
             cpu_idle_supported: cpu_idle_supported(Some(version)),

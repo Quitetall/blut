@@ -2,7 +2,9 @@
 
 Frozen 2026-08-08 (ADR 0037 Stage 0); revision 1.1 (2026-10-23) adds §8, mid-stage
 checkpoint slots; revision 1.2 (2026-12-11) adds §9 to §12: the tracking lines, the
-environment of a run, the standalone rule and the stored track records. This is the
+environment of a run, the standalone rule and the stored track records; revision 1.3
+(2026-12-23) adds §13, stopping at the next checkpoint on request, from a command or a
+library stage. This is the
 wire contract between the orchestrator
 (the Rust engine) and every trainer subprocess, across all cookbooks (LLM, LamQuant/EEG).
 The reference implementation will ship publicly as `tritium.torch.contract` (ADR 0037
@@ -426,3 +428,107 @@ makes of that stream, read from node 0, stage `train`, attempt 2, the n-th line 
 `at_ms` 1765400000000 + 1000·n. `tests/contract_golden.rs` checks both golden streams
 through `blut_types::track::classify_line`, and `scripts/contract_lint.py --stream`
 passes both.
+
+## 13. Stopping at the next checkpoint on request (revision 1.3)
+
+A preemptible stage gives its GPU back when a participation profile takes it
+(docs/PARTICIPATION.md P7, P12). Without this section it is asked with SIGTERM: it
+checkpoints at the next safe point and exits. This section lets it be asked instead to
+stop at its **next scheduled checkpoint**, so no work is lost and no extra checkpoint is
+written. It is additive: a stage that does not declare it sees none of the variables
+below, and nothing else changes.
+
+### Declaring it
+
+A command node declares `drain = true` in its DAG file. It needs `preemptible = true`,
+which needs `checkpoint = true` (§8). A library stage declares it with
+`Stage::checkpoint_slot`, `Stage::preemptible` and `Stage::drains` all `true`, and
+forwards the files to its trainer ("Library stages" below).
+
+### Environment the command receives
+
+Beside §8's variables, only when the node declares `drain` and has a slot:
+
+| variable | meaning |
+|---|---|
+| `BLUT_DRAIN_FILE` | an absolute path that does not exist at launch. When it exists, stop at the next scheduled checkpoint |
+| `BLUT_CHECKPOINT_STATUS` | an absolute path the command may write its checkpoint status to |
+
+Both are in the job's state area, outside the slot, and the directory holding them
+exists at launch.
+
+### The drain file
+
+The engine creates it atomically when a drain is asked. Its content is one JSON object:
+
+```json
+{"schema":"blut.drain-request/v1","requested_unix_ms":1766448000000,"reason":"...","profile":"game"}
+```
+
+The command needs only to know that the file exists; the content is for logs. Each time
+it writes a scheduled checkpoint, the command checks for the file once that checkpoint
+is durable (§8: renamed and the directory synced). If the file is there, it exits with
+status **75**. If the engine removes the file before that, the drain is cancelled and
+the command runs on. The engine removes a drain file left from an earlier attempt
+before it starts the next.
+
+### The checkpoint status file
+
+The command may write, atomically (a temp file, then rename), after each checkpoint and
+at most every 10 s otherwise:
+
+```json
+{"schema":"blut.checkpoint-status/v1","step":1200,"last_checkpoint_step":1000,
+ "last_checkpoint_unix_ms":1766448000000,"next_checkpoint_step":2000,
+ "next_checkpoint_eta_unix_ms":1766448300000,"updated_unix_ms":1766448120000}
+```
+
+Every key but `schema` may be `null` or left out. The engine treats the file as
+untrusted peer text: a regular file of at most 64 KiB, never read through a symlink,
+whose `schema` is `blut.checkpoint-status/v1`; it keeps only whole numbers from 0 to
+2^64 - 1 and ignores other keys. It shows what an immediate stop would lose and when the
+next checkpoint is due. The file is kept across a resume and removed on a fresh start.
+
+### Exit status
+
+| status | meaning |
+|---|---|
+| `75` after a drain or SIGTERM | stopped at a checkpoint on request; resume me. Preempted: not done, not failed, and no retry is spent |
+| `0` (a success code) | finished, even after a request |
+| any other, after SIGTERM or SIGKILL | preempted, as in P7 |
+| any other, without a request | a failure, as before; `75` with no request included |
+
+On SIGTERM the command checkpoints at the next safe point and exits 75, with or without
+`drain`. SIGKILL needs nothing from the command.
+
+### Library stages
+
+A compiled-in stage (`blut::framework::Stage`) that runs a trainer subprocess takes part
+through its context. Everything named here is exported from `blut::framework`.
+
+| item | what |
+|---|---|
+| `fn preemptible(&self, args: &Self::Args) -> bool` | it gives its GPU back when asked (P7). Default `false` |
+| `fn drains(&self, args: &Self::Args) -> bool` | it can also stop at its next checkpoint (this section). Default `false`; counts only with `preemptible` and a slot |
+| `StageContext::handoff: Option<StageHandoff>` | set by the engine when the stage drains and has a slot: `drain_file()`, `status_file()`, `env_vars()` (the two variables above, as `(&'static str, String)` pairs) and `apply_to(&mut std::process::Command)` |
+| `StageContext::release: ReleaseSlot` | where the stage puts its handle: `set(handle)` once the trainer runs, `clear()` when it has ended |
+| `#[async_trait] trait StageRelease: Send + Sync` | `async fn terminate(&self) -> bool` (SIGTERM, for `graceful`) and `async fn kill(&self) -> bool` (SIGKILL, for `now`, and when the grace ends); each returns whether a signal was sent |
+| `StageError::Preempted { detail: String }` | what the stage returns when its trainer exited 75 |
+
+The engine watches the node's release request while the stage runs. For a drain it
+creates the drain file; for `graceful` it calls `terminate`, then `kill` after
+`preempt_grace_secs`; for `now`, `kill`. A stage with no handle in the slot, or whose
+handle returns `false`, is stopped through `StageContext::cancel` instead. How the
+attempt ends:
+
+| the stage returns | after | it counts as |
+|---|---|---|
+| `Err(StageError::Preempted { .. })` | a request | preempted: requeued, resumed from its slot, no retry spent |
+| `Err(StageError::Preempted { .. })` | no request | a failure (so a stage cannot requeue itself) |
+| any other `Err` | `terminate`, `kill` or the cancel token | preempted |
+| `Ok` | anything but the cancel token | done |
+| `Ok` | the cancel token | preempted: its output is not trusted |
+| any other `Err` | no signal | as before |
+
+A run ledger record of a run that ends here has the outcome `preempted` (§ run ledger in
+docs/EXPERIMENTS.md).
